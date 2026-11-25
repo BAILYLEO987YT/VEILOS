@@ -1,44 +1,92 @@
 // -----| The hang watchdog |-----
 //
-// The BSP (CPU 0) takes the 1 ms timer interrupt that drives everything
-// interactive: the scheduler, the mouse and keyboard, USB, sleeps, the
-// clocks drivers read. Code that stops it there (interrupts off, or a
-// Windows driver spinning at DISPATCH_LEVEL or above, which CR8 masks the
-// timer at) freezes the whole PC, with nothing on the screen and nothing
-// in a log: a vendor driver waiting forever for its GPU did that on the
-// test PC.
+// The BSP (CPU 0) runs the desktop: the executor's loop (the mouse,
+// keyboard and windows) and the 1 ms timer interrupt (the scheduler, USB,
+// sleeps, the clocks drivers read). Two things there freeze the whole PC,
+// with nothing on the screen and nothing in a log, as a vendor driver
+// starting its GPU did on the test PC:
 //
-// CPU 1 watches the BSP's timer count from its own tick:
+//   * Code on CPU 0 that never gives the CPU back. Kernel threads aren't
+//     preempted (kthread.rs), so a driver busy-polling its device in its
+//     own thread keeps the executor from running, timer or no timer.
+//   * Code that holds the timer off: interrupts off, or a Windows driver
+//     at DISPATCH_LEVEL or above (CR8 masks the timer's vector there).
 //
-//   * While the BSP misses ticks, CPU 1 keeps KUSER_SHARED_DATA's clocks
-//     going, as Windows' clock interrupt (above DISPATCH_LEVEL) would: a
-//     driver waiting with a timeout reads its time there, and with the
-//     clock stopped its wait would never time out.
-//   * After 20 s without one, it sends the BSP an NMI, which no interrupt
-//     flag or IRQL holds off. The BSP then panics, saying where it was
-//     stuck (and in which driver): the crash screen and /var/log/crash.log
-//     take it from there (crash.rs), with the kernel log's end and, while
-//     DRIVER TRACE is on, the driver's last calls.
+// CPU 1 watches both from its own tick:
 //
-// One CPU has no one to watch it.
+//   * While the BSP misses timer ticks, CPU 1 keeps KUSER_SHARED_DATA's
+//     clocks going, as Windows' clock interrupt (above DISPATCH_LEVEL)
+//     would: a driver waiting with a timeout reads its time there, and
+//     with the clock stopped its wait would never time out.
+//   * After 20 s with no timer tick, it sends the BSP an NMI, which no
+//     interrupt flag or IRQL holds off, and the BSP panics, saying where it
+//     was stuck.
+//   * After 20 s with no pass of the executor's loop, it samples where the
+//     BSP is every 5 s (an NMI the BSP answers without taking any lock) and
+//     logs it. After 60 s, if the BSP is in a driver, the NMI panics it.
+//     Elsewhere (VEILOS's own long work) it only goes on logging.
+//
+// The panic shows the crash screen and saves /var/log/crash.log (crash.rs),
+// with the kernel log's end (the samples too) and, while DRIVER TRACE is
+// on, the driver's last calls. One CPU has no one to watch it.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Time without a BSP tick that counts as a hang.
+/// Time without a BSP timer tick that counts as a hang.
 const HANG_MS: u64 = 20_000;
 /// Time without one before CPU 1 keeps the shared clocks going.
 const CLOCK_MS: u64 = 5;
+/// Time without a pass of the executor before sampling starts, between
+/// samples, and before one in a driver ends it.
+const STARVED_MS: u64 = 20_000;
+const SAMPLE_EVERY_MS: u64 = 5_000;
+const STARVED_STOP_MS: u64 = 60_000;
 
-/// The BSP's timer count CPU 1 last saw, and when it changed (CPU 1's
-/// clock, in ms).
+/// Passes of the executor's loop (`executor_beat`).
+static BEATS: AtomicU64 = AtomicU64::new(0);
+
+/// What CPU 1 last saw of each (the count, and when it changed by CPU 1's
+/// clock in ms).
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
-/// The NMI was sent for a hang (the BSP's NMI handler checks it).
+static BEAT_SEEN: AtomicU64 = AtomicU64::new(0);
+static BEAT_CHANGED: AtomicU64 = AtomicU64::new(0);
+/// When the last sample was asked for, and how many were logged in this
+/// stall.
+static SAMPLED_AT: AtomicU64 = AtomicU64::new(0);
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// The NMI was sent to stop the BSP (its NMI handler checks it), and why:
+/// false for no timer tick, true for a driver keeping the CPU.
 static HUNG: AtomicBool = AtomicBool::new(false);
+static IN_DRIVER: AtomicBool = AtomicBool::new(false);
+
+/// A sample asked for, and the BSP's answer: where it was, the interrupted
+/// RFLAGS, its IRQL and the driver addresses on its stack.
+static SAMPLE_ASKED: AtomicBool = AtomicBool::new(false);
+static SAMPLE_SEQ: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_SHOWN: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_RIP: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_FLAGS: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_IRQL: AtomicU64 = AtomicU64::new(0);
+const STACK_N: usize = 12;
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_STACK: [AtomicU64; STACK_N] = [ZERO; STACK_N];
+static SAMPLE_STACK_N: AtomicU64 = AtomicU64::new(0);
+
+/// CRASH BUSY DRIVER (terminal.rs): count CPU 0 as in a driver, to test
+/// the stop.
+pub static TEST_AS_DRIVER: AtomicBool = AtomicBool::new(false);
+
+/// From each pass of the executor's loop (the BSP).
+pub fn executor_beat() {
+    BEATS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// From every AP's timer interrupt; only CPU 1 watches.
 pub fn ap_tick() {
-    if crate::arch::smp::cpu_index() != 1 || crate::sys::crash::stopping() {
+    if crate::arch::smp::cpu_index() != 1 || crate::sys::crash::stopping() || HUNG.load(Ordering::Relaxed) {
         return;
     }
     let ticks = crate::arch::interrupts::bsp_timer_irqs();
@@ -46,19 +94,103 @@ pub fn ap_tick() {
     if ticks == 0 {
         return; // the BSP's timer hasn't started
     }
+    show_sample();
+
+    // The timer.
     if ticks != SEEN.load(Ordering::Relaxed) {
         SEEN.store(ticks, Ordering::Relaxed);
         CHANGED.store(now, Ordering::Relaxed);
+    } else {
+        let stalled = now.saturating_sub(CHANGED.load(Ordering::Relaxed));
+        if stalled >= CLOCK_MS {
+            crate::nt::kusd::tick(now);
+        }
+        if stalled >= HANG_MS {
+            crate::serial_println!("[WATCHDOG] CPU 0 has taken no timer interrupt for {} s: stopping it with an NMI", stalled / 1000);
+            stop_bsp(false);
+            return;
+        }
+    }
+
+    // The executor.
+    let beats = BEATS.load(Ordering::Relaxed);
+    if beats == 0 {
+        return; // not running yet
+    }
+    if beats != BEAT_SEEN.load(Ordering::Relaxed) {
+        BEAT_SEEN.store(beats, Ordering::Relaxed);
+        BEAT_CHANGED.store(now, Ordering::Relaxed);
+        if SAMPLES.swap(0, Ordering::Relaxed) > 0 {
+            crate::serial_println!("[WATCHDOG] the desktop runs on CPU 0 again");
+        }
         return;
     }
-    let stalled = now.saturating_sub(CHANGED.load(Ordering::Relaxed));
-    if stalled >= CLOCK_MS {
-        crate::nt::kusd::tick(now);
+    let starved = now.saturating_sub(BEAT_CHANGED.load(Ordering::Relaxed));
+    if starved < STARVED_MS {
+        return;
     }
-    if stalled >= HANG_MS && !HUNG.swap(true, Ordering::AcqRel) {
-        crate::serial_println!("[WATCHDOG] CPU 0 has taken no timer interrupt for {} s: stopping it with an NMI", stalled / 1000);
+    // Stop it once a sample taken this late put it in a driver.
+    let in_driver = crate::nt::ntos::seh::in_driver(SAMPLE_RIP.load(Ordering::Relaxed)) || TEST_AS_DRIVER.load(Ordering::Relaxed);
+    if starved >= STARVED_STOP_MS && SAMPLES.load(Ordering::Relaxed) > 0 && in_driver {
+        crate::serial_println!("[WATCHDOG] CPU 0 has been in a driver for {} s without the desktop getting a turn: stopping it", starved / 1000);
+        stop_bsp(true);
+        return;
+    }
+    if now.saturating_sub(SAMPLED_AT.load(Ordering::Relaxed)) >= SAMPLE_EVERY_MS {
+        SAMPLED_AT.store(now, Ordering::Relaxed);
+        if SAMPLES.load(Ordering::Relaxed) == 0 {
+            crate::serial_println!("[WATCHDOG] the desktop hasn't run on CPU 0 for {} s: sampling where CPU 0 is", starved / 1000);
+        }
+        SAMPLE_ASKED.store(true, Ordering::Release);
         crate::arch::smp::nmi_bsp();
     }
+}
+
+fn stop_bsp(in_driver: bool) {
+    IN_DRIVER.store(in_driver, Ordering::Relaxed);
+    HUNG.store(true, Ordering::Release);
+    crate::arch::smp::nmi_bsp();
+}
+
+/// CPU 1: log a sample the BSP took since the last one shown.
+fn show_sample() {
+    let seq = SAMPLE_SEQ.load(Ordering::Acquire);
+    if seq == SAMPLE_SHOWN.swap(seq, Ordering::Relaxed) {
+        return;
+    }
+    SAMPLES.fetch_add(1, Ordering::Relaxed);
+    let mut at = Line::new();
+    let _ = crate::nt::ntos::seh::write_address(&mut at, SAMPLE_RIP.load(Ordering::Relaxed));
+    let flags = SAMPLE_FLAGS.load(Ordering::Relaxed);
+    crate::serial_println!(
+        "[WATCHDOG] sample {}: CPU 0 at {}, IRQL {}, interrupts {}",
+        seq, at.as_str(), SAMPLE_IRQL.load(Ordering::Relaxed), if flags & (1 << 9) != 0 { "on" } else { "off" }
+    );
+    let n = (SAMPLE_STACK_N.load(Ordering::Relaxed) as usize).min(STACK_N);
+    for f in &SAMPLE_STACK[..n] {
+        let mut l = Line::new();
+        let _ = crate::nt::ntos::seh::write_address(&mut l, f.load(Ordering::Relaxed));
+        crate::serial_println!("[WATCHDOG]   on its stack: {}", l.as_str());
+    }
+}
+
+/// From the NMI handler: a sample CPU 1 asked for, on the BSP. Takes no
+/// lock (the NMI may have stopped any holder): true if it was one.
+pub fn take_sample(rip: u64, rsp: u64, flags: u64) -> bool {
+    if crate::arch::smp::cpu_index() != 0 || !SAMPLE_ASKED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    SAMPLE_RIP.store(rip, Ordering::Relaxed);
+    SAMPLE_FLAGS.store(flags, Ordering::Relaxed);
+    SAMPLE_IRQL.store(crate::nt::ntos::ke::irql() as u64, Ordering::Relaxed);
+    let mut frames = [0u64; STACK_N];
+    let n = crate::nt::ntos::seh::scan_stack(rsp, &mut frames);
+    for (i, f) in frames[..n].iter().enumerate() {
+        SAMPLE_STACK[i].store(*f, Ordering::Relaxed);
+    }
+    SAMPLE_STACK_N.store(n as u64, Ordering::Relaxed);
+    SAMPLE_SEQ.fetch_add(1, Ordering::Release);
+    true
 }
 
 /// From the NMI handler: true if this NMI is the watchdog's, for this CPU.
@@ -108,6 +240,9 @@ pub fn on_hang(rip: u64, rsp: u64, flags: u64) -> ! {
         let mut l = Line::new();
         let _ = crate::nt::ntos::seh::write_address(&mut l, f);
         crate::serial_println!("[WATCHDOG]   on its stack: {}", l.as_str());
+    }
+    if IN_DRIVER.load(Ordering::Relaxed) {
+        panic!("hang: a driver kept CPU 0 for {} s without the desktop getting a turn; it was at {} at IRQL {}", STARVED_STOP_MS / 1000, at.as_str(), irql);
     }
     panic!("hang: CPU 0 took no timer interrupt for {} s; it was at {} at IRQL {}", HANG_MS / 1000, at.as_str(), irql);
 }

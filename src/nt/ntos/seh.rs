@@ -620,6 +620,11 @@ pub fn scan_stack(rsp: u64, out: &mut [u64]) -> usize {
     n
 }
 
+/// Is `pc` in a driver's image? (False if the list is busy.)
+pub fn in_driver(pc: u64) -> bool {
+    image_of(pc).is_some()
+}
+
 /// `pc` as "driver+0xOFFSET" (or the bare address), without allocating.
 pub fn write_address(w: &mut dyn core::fmt::Write, pc: u64) -> core::fmt::Result {
     if let Some(d) = super::image::DRIVERS.try_lock() {

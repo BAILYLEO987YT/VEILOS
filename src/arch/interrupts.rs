@@ -690,6 +690,14 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
             stack_frame.cpu_flags,
         );
     }
+    // The watchdog asking where the BSP is (it takes no lock, and returns).
+    if crate::sys::watchdog::take_sample(
+        stack_frame.instruction_pointer.as_u64(),
+        stack_frame.stack_pointer.as_u64(),
+        stack_frame.cpu_flags,
+    ) {
+        return;
+    }
     if crate::sys::crash::stopping() {
         loop {
             unsafe { core::arch::asm!("cli; hlt") };

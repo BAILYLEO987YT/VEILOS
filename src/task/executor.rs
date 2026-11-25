@@ -37,6 +37,8 @@ impl Executor {
     /// Starts the infinite execution loop.
     pub fn run(&mut self) -> ! {
         loop {
+            // The hang watchdog's sign that the desktop still gets the CPU.
+            crate::sys::watchdog::executor_beat();
             self.run_ready_tasks();
             // Between task polls this thread holds no locks: a safe point to
             // let a user thread on this CPU run if we've had the CPU a while.
