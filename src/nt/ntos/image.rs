@@ -330,6 +330,8 @@ fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
     DRIVERS.lock().push(Driver { name: name.clone(), path: String::from(path), base: m.base, size: m.size, object: drv as usize });
 
     let entry: extern "win64" fn(*mut u8, *mut u8) -> NtStatus = unsafe { core::mem::transmute(m.entry) };
+    // The PCI bus's device objects, which drivers look for in DriverEntry.
+    super::pnp::ensure_bus();
     super::calltrace::clear();
     let status = entry(drv, registry);
     super::ke::set_irql(0);
