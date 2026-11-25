@@ -1,0 +1,137 @@
+// What a driver called, for `DRIVER TRACE`: while tracing is on, each
+// function a driver imports is bound to a small stub that notes the call
+// (which import, its first three arguments) in a ring and then jumps to the
+// real function with every register and the stack as they were. When a
+// driver fails (DriverEntry, StartDevice), the last calls show what it was
+// doing: the request VEILOS refused is usually among the last few.
+//
+// Return values aren't noted: catching them needs the stub to sit between
+// the function and its caller, which moves the stack arguments.
+//
+// The ring takes no lock (drivers call in from interrupts and DPCs too);
+// entries written while it is read can come out torn, which a log can bear.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+
+/// The imports given stubs: (dll, name).
+static NAMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+const RING: usize = 4096;
+struct Entry {
+    seq: AtomicU64,
+    what: AtomicU64,
+    a: [AtomicU64; 3],
+    /// Calls of the same import straight after this one (a driver that
+    /// converts a string a character at a time would fill the ring).
+    again: AtomicU64,
+}
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY: Entry = Entry {
+    seq: AtomicU64::new(0),
+    what: AtomicU64::new(0),
+    a: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+    again: AtomicU64::new(0),
+};
+static ENTRIES: [Entry; RING] = [EMPTY; RING];
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Calls in all, repeats included.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+extern "win64" fn record(what: u64, a0: u64, a1: u64, a2: u64) {
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    let last = NEXT.load(Ordering::Relaxed);
+    if last > 0 {
+        let e = &ENTRIES[((last - 1) as usize) % RING];
+        if e.seq.load(Ordering::Acquire) == last && e.what.load(Ordering::Relaxed) == what {
+            e.again.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let e = &ENTRIES[(n as usize) % RING];
+    e.what.store(what, Ordering::Relaxed);
+    e.a[0].store(a0, Ordering::Relaxed);
+    e.a[1].store(a1, Ordering::Relaxed);
+    e.a[2].store(a2, Ordering::Relaxed);
+    e.again.store(0, Ordering::Relaxed);
+    e.seq.store(n + 1, Ordering::Release);
+}
+
+/// A stub for `addr`, the function `dll!name`: notes the call, then jumps
+/// there. None if the pool is out (the import is bound directly then).
+pub fn wrap(dll: &str, name: &str, addr: u64) -> Option<u64> {
+    let what = {
+        let mut names = NAMES.lock();
+        match names.iter().position(|(d, n)| d == dll && n == name) {
+            Some(i) => i,
+            None => {
+                names.push((String::from(dll), String::from(name)));
+                names.len() - 1
+            }
+        }
+    } as u64;
+    let mut c: Vec<u8> = Vec::with_capacity(96);
+    // push rax, rcx, rdx, r8, r9, r10, r11: whatever the callee reads in
+    // them (rax for __chkstk, r10 for system-call stubs) survives. Seven
+    // pushes on a stack that was 8 mod 16 leave it 16-aligned.
+    c.extend_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]);
+    c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32 (home space)
+    c.extend_from_slice(&[0x4D, 0x89, 0xC1]); // mov r9, r8
+    c.extend_from_slice(&[0x49, 0x89, 0xD0]); // mov r8, rdx
+    c.extend_from_slice(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+    c.extend_from_slice(&[0x48, 0xB9]); // mov rcx, what
+    c.extend_from_slice(&what.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0xB8]); // mov rax, record
+    c.extend_from_slice(&(record as usize as u64).to_le_bytes());
+    c.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    c.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
+    c.extend_from_slice(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]);
+    c.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend_from_slice(&addr.to_le_bytes());
+    // The pool is mapped executable (pool.rs).
+    let p = super::pool::alloc(c.len(), 16);
+    if p.is_null() {
+        return None;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len()) };
+    Some(p as u64)
+}
+
+/// Forget the calls so far (a driver is about to start).
+pub fn clear() {
+    NEXT.store(0, Ordering::Relaxed);
+    CALLS.store(0, Ordering::Relaxed);
+    for e in ENTRIES.iter() {
+        e.seq.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Log the last `n` calls (oldest first; repeats of one import folded) to the serial log, with how many
+/// calls were made in all.
+pub fn dump(why: &str, n: usize) {
+    let total = NEXT.load(Ordering::Acquire);
+    if total == 0 {
+        return;
+    }
+    let names = NAMES.lock();
+    let n = (n.min(RING) as u64).min(total);
+    crate::serial_println!("[NTOS] {}: the last {} of {} calls into VEILOS:", why, n, CALLS.load(Ordering::Relaxed));
+    for k in total - n..total {
+        let e = &ENTRIES[(k as usize) % RING];
+        if e.seq.load(Ordering::Acquire) != k + 1 {
+            continue; // overwritten while being read
+        }
+        let w = e.what.load(Ordering::Relaxed) as usize;
+        let name = names.get(w).map_or("?", |(_, n)| n.as_str());
+        let again = e.again.load(Ordering::Relaxed);
+        let more = if again > 0 { format!(", then {} more", again) } else { String::new() };
+        crate::serial_println!(
+            "[NTOS]   {}({:#x}, {:#x}, {:#x}){}",
+            name, e.a[0].load(Ordering::Relaxed), e.a[1].load(Ordering::Relaxed), e.a[2].load(Ordering::Relaxed), more
+        );
+    }
+}

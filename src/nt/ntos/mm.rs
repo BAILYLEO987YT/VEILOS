@@ -364,6 +364,7 @@ pub extern "win64" fn MmAllocatePagesForMdlEx(_low: u64, high: u64, _skip: u64, 
                 crate::mm::memory::deallocate_frame(PhysFrame::containing_address(PhysAddr::new(pfn * 4096)));
             }
             pool::free_tracked(mdl);
+            super::refused(format_args!("MmAllocatePagesForMdlEx({:#x} bytes below {:#x}): out after {} pages", total, high, i));
             return core::ptr::null_mut();
         };
         let pa = f.start_address().as_u64();
@@ -410,6 +411,7 @@ pub extern "win64" fn MmAllocateContiguousMemorySpecifyCache(bytes: usize, _low:
     // power of two at least as big) keeps it inside one.
     let align = if boundary != 0 { (pages * 4096).next_power_of_two().min(boundary) / 4096 } else { 1 };
     let Some(f) = crate::mm::memory::allocate_contiguous(pages as usize, align.max(1) as usize, high.saturating_add(1).max(4096)) else {
+        super::refused(format_args!("MmAllocateContiguousMemory({:#x} bytes below {:#x}, boundary {:#x})", bytes, high, boundary));
         return 0;
     };
     let pa = f.start_address().as_u64();
@@ -418,6 +420,7 @@ pub extern "win64" fn MmAllocateContiguousMemorySpecifyCache(bytes: usize, _low:
     let pfns: alloc::vec::Vec<u64> = (0..pages).map(|i| (pa >> 12) + i).collect();
     let Some(va) = map_pfns(&pfns, cache) else {
         crate::mm::memory::deallocate_contiguous(f, pages as usize);
+        super::refused(format_args!("MmAllocateContiguousMemory({:#x} bytes): no mapping", bytes));
         return 0;
     };
     locked(|| RANGES.lock().insert(va, (pa >> 12, pages, true)));
@@ -459,7 +462,10 @@ pub extern "win64" fn MmMapIoSpace(pa: u64, bytes: usize, cache: u32) -> u64 {
     let first = pa >> 12;
     let pages = pages_spanned(pa, bytes as u64);
     let pfns: alloc::vec::Vec<u64> = (0..pages).map(|i| first + i).collect();
-    let Some(va) = map_pfns(&pfns, cache) else { return 0 };
+    let Some(va) = map_pfns(&pfns, cache) else {
+        super::refused(format_args!("MmMapIoSpace({:#x}, {:#x} bytes, cache {})", pa, bytes, cache));
+        return 0;
+    };
     locked(|| RANGES.lock().insert(va, (first, pages, false)));
     va + (pa & 0xFFF)
 }

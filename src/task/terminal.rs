@@ -795,6 +795,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     crate::nt::ntos::TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
                     history.push(alloc::format!("  driver trace {} (serial log)", if on { "on" } else { "off" }));
                 }
+                Some("CALLS") => {
+                    // DRIVER CALLS [N]: the last calls drivers made into VEILOS (traced loads only).
+                    let n = parts.get(2).and_then(|n| n.parse().ok()).unwrap_or(60);
+                    crate::nt::ntos::calltrace::dump("DRIVER CALLS", n);
+                    history.push(alloc::format!("  the last {} driver calls are in the serial log", n));
+                }
                 Some("OPEN") => {
                     // DRIVER OPEN <\Device\X or \??\X>: IRP_MJ_CREATE, then CLOSE.
                     match parts.get(2).and_then(|n| crate::nt::ntos::io::device_by_name(n)) {
@@ -832,7 +838,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     drop(list);
                     history.extend(crate::nt::ntos::pnp::describe());
                     history.extend(crate::nt::dxgk::describe());
-                    history.push(String::from("  USAGE: DRIVER LOAD <path.sys> [PCI IDs] | UNLOAD <name> | OPEN <dev> | IOCTL <dev> <code> [text] | TRACE [OFF]"));
+                    history.push(String::from("  USAGE: DRIVER LOAD <path.sys> [PCI IDs] | UNLOAD <name> | OPEN <dev> | IOCTL <dev> <code> [text] | TRACE [OFF] | CALLS [N]"));
                 }
             }
         }

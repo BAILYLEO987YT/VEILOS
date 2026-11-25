@@ -128,10 +128,14 @@ pub fn map(file: &[u8]) -> Result<Mapped, String> {
                 0
             } else {
                 let name = cstr(img, (thunk & 0x7FFF_FFFF) as usize + 2);
-                exports::lookup(dll, &name).unwrap_or_else(|| {
-                    missing.push(format!("{}!{}", dll, name));
-                    0
-                })
+                match exports::lookup(dll, &name) {
+                    Some(a) if super::tracing() && !exports::is_data(&name) => super::calltrace::wrap(dll, &name, a).unwrap_or(a),
+                    Some(a) => a,
+                    None => {
+                        missing.push(format!("{}!{}", dll, name));
+                        0
+                    }
+                }
             };
             img[iat_rva + 8 * k..iat_rva + 8 * k + 8].copy_from_slice(&addr.to_le_bytes());
             k += 1;
@@ -326,10 +330,12 @@ fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
     DRIVERS.lock().push(Driver { name: name.clone(), path: String::from(path), base: m.base, size: m.size, object: drv as usize });
 
     let entry: extern "win64" fn(*mut u8, *mut u8) -> NtStatus = unsafe { core::mem::transmute(m.entry) };
+    super::calltrace::clear();
     let status = entry(drv, registry);
     super::ke::set_irql(0);
     crate::serial_println!("[NTOS] {} DriverEntry returned {:#010x}", name, status as u32);
     if status < 0 {
+        super::calltrace::dump(&format!("{} DriverEntry failed", name), 400);
         DRIVERS.lock().retain(|d| d.name != name);
     }
     Ok((name, status))

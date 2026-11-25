@@ -52,6 +52,7 @@
 #![allow(non_snake_case)]
 
 pub mod bcrypt;
+pub mod calltrace;
 pub mod cm;
 pub mod crt;
 pub mod dpc;
@@ -82,6 +83,13 @@ pub static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 
 pub fn tracing() -> bool {
     TRACE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// While tracing: log a request VEILOS turned down (memory, a mapping).
+pub fn refused(what: core::fmt::Arguments) {
+    if tracing() {
+        crate::serial_println!("[NTOS] trace: refused {}", what);
+    }
 }
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_TIMEOUT: NtStatus = 0x102;

@@ -723,7 +723,12 @@ pub extern "win64" fn IoEnumerateDeviceObjectList(driver: *mut u8, array: *mut *
 pub extern "win64" fn IoGetDeviceObjectPointer(name: *const u8, _access: u32, file_out: *mut *mut u8, dev_out: *mut *mut u8) -> NtStatus {
     let n = rtl::unicode_to_string(name);
     match open_device(&n) {
-        None => super::STATUS_OBJECT_NAME_NOT_FOUND,
+        None => {
+            if super::tracing() {
+                crate::serial_println!("[NTOS] trace: IoGetDeviceObjectPointer: no device {}", n);
+            }
+            super::STATUS_OBJECT_NAME_NOT_FOUND
+        }
         Some(Err(s)) => s,
         Some(Ok(h)) => {
             let h = core::mem::ManuallyDrop::new(h);

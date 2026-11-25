@@ -354,7 +354,10 @@ pub extern "win64" fn MmCopyMemory(target: *mut u8, source: u64, bytes: usize, f
 /// Reserved mappings: address space set aside now, pages mapped into it
 /// later (MmMapLockedPagesWithReservedMapping).
 pub extern "win64" fn MmAllocateMappingAddress(bytes: usize, _tag: u32) -> u64 {
-    pool::system_va(bytes as u64).unwrap_or(0)
+    pool::system_va(bytes as u64).unwrap_or_else(|| {
+        super::refused(format_args!("MmAllocateMappingAddress({:#x} bytes)", bytes));
+        0
+    })
 }
 pub extern "win64" fn MmFreeMappingAddress(_va: u64, _tag: u32) {}
 

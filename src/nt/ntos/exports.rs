@@ -5,7 +5,11 @@ use super::{bcrypt, cm, crt, dpc, ex, intr, io, iox, ke, misc, mm, ob, pnp, pool
 // -----| pool |-----
 
 pub extern "win64" fn ExAllocatePoolWithTag(_pool_type: u32, size: usize, _tag: u32) -> *mut u8 {
-    pool::alloc_tracked(size)
+    let p = pool::alloc_tracked(size);
+    if p.is_null() {
+        super::refused(format_args!("ExAllocatePoolWithTag({:#x} bytes)", size));
+    }
+    p
 }
 
 pub extern "win64" fn ExAllocatePool(pool_type: u32, size: usize) -> *mut u8 {
@@ -13,8 +17,12 @@ pub extern "win64" fn ExAllocatePool(pool_type: u32, size: usize) -> *mut u8 {
 }
 
 /// ExAllocatePool2(Flags, Size, Tag): always zeroed (pool memory is).
-pub extern "win64" fn ExAllocatePool2(_flags: u64, size: usize, _tag: u32) -> *mut u8 {
-    pool::alloc_tracked(size)
+pub extern "win64" fn ExAllocatePool2(flags: u64, size: usize, _tag: u32) -> *mut u8 {
+    let p = pool::alloc_tracked(size);
+    if p.is_null() {
+        super::refused(format_args!("ExAllocatePool2(flags {:#x}, {:#x} bytes)", flags, size));
+    }
+    p
 }
 
 pub extern "win64" fn ExFreePoolWithTag(p: *mut u8, _tag: u32) {
@@ -29,7 +37,22 @@ pub extern "win64" fn ExFreePool(p: *mut u8) {
 /// functions this way; null when VEILOS doesn't have one.
 pub extern "win64" fn MmGetSystemRoutineAddress(name: *const u8) -> u64 {
     let n = rtl::unicode_to_string(name);
-    lookup("ntoskrnl.exe", &n).or_else(|| lookup("hal.dll", &n)).unwrap_or(0)
+    let a = lookup("ntoskrnl.exe", &n).or_else(|| lookup("hal.dll", &n)).unwrap_or(0);
+    if super::tracing() {
+        crate::serial_println!("[NTOS] trace: MmGetSystemRoutineAddress({}){}", n, if a == 0 { ": VEILOS doesn't have it" } else { "" });
+        if a != 0 && !is_data(&n) {
+            return super::calltrace::wrap("ntoskrnl.exe", &n, a).unwrap_or(a);
+        }
+    }
+    a
+}
+
+/// Is this ntoskrnl export a variable rather than a function? (The call
+/// tracer must leave those alone.)
+pub fn is_data(name: &str) -> bool {
+    ex::data_export(name).is_some()
+        || misc::data_export(name).is_some()
+        || matches!(name, "MmUserProbeAddress" | "MmHighestUserAddress" | "MmSystemRangeStart")
 }
 
 macro_rules! table {
