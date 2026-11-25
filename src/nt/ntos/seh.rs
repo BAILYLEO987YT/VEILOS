@@ -540,6 +540,60 @@ capture!(RtlUnwindEx, unwind_ex_impl);
 capture!(RtlUnwind, unwind_impl);
 capture!(ProbeForRead, probe_read_impl);
 capture!(ProbeForWrite, probe_write_impl);
+capture!(RtlCaptureStackBackTrace, backtrace_impl);
+
+/// RtlCaptureStackBackTrace(FramesToSkip, FramesToCapture, BackTrace,
+/// BackTraceHash): the return addresses of the caller's frames, walked with
+/// the drivers' unwind tables. The walk ends at the first frame outside a
+/// driver (VEILOS's kernel has no unwind tables). While tracing, the frames
+/// are logged too: drivers capture one when they report an error, and the
+/// frames say where in the driver it happened.
+extern "win64" fn backtrace_impl(args: *const u64, c: *mut Context) -> u16 {
+    let (skip, want, out, hash) = unsafe { (*args as u32, *args.add(1) as u32, *args.add(2) as *mut u64, *args.add(3) as *mut u32) };
+    let mut c = unsafe { (*c).clone() };
+    let mut frames: Vec<u64> = Vec::new();
+    while frames.len() < (skip + want).min(64) as usize {
+        let pc = c.rip();
+        if image_of(pc).is_none() {
+            break;
+        }
+        frames.push(pc);
+        let mut base = 0u64;
+        let f = unsafe { RtlLookupFunctionEntry(pc, &mut base, 0) };
+        if f.is_null() {
+            // A leaf function: the return address is on top of the stack.
+            let rsp = c.rsp();
+            c.set_rip(unsafe { rd64(rsp) });
+            c.set_rsp(rsp + 8);
+        } else {
+            let (mut data, mut establisher) = (core::ptr::null(), 0u64);
+            unsafe { RtlVirtualUnwind(0, base, pc, f, &mut c, &mut data, &mut establisher, 0) };
+        }
+        if c.rip() == 0 {
+            break;
+        }
+    }
+    let taken: Vec<u64> = frames.iter().skip(skip as usize).take(want as usize).copied().collect();
+    let mut sum = 0u32;
+    for (i, &pc) in taken.iter().enumerate() {
+        if !out.is_null() {
+            unsafe { out.add(i).write(pc) };
+        }
+        sum = sum.wrapping_add(pc as u32);
+    }
+    if !hash.is_null() {
+        unsafe { hash.write(sum) };
+    }
+    if super::tracing() {
+        let names = super::image::DRIVERS.try_lock().map(|d| d.iter().map(|d| (d.base, d.size, d.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
+        let at = |pc: u64| {
+            names.iter().find(|(b, s, _)| pc >= *b && pc < b + s).map_or(alloc::format!("{:#x}", pc), |(b, _, n)| alloc::format!("{}+{:#x}", n, pc - b))
+        };
+        let all: Vec<alloc::string::String> = frames.iter().map(|&pc| at(pc)).collect();
+        crate::serial_println!("[NTOS] trace: RtlCaptureStackBackTrace(skip {}, {}): {}", skip, want, all.join(" <- "));
+    }
+    taken.len() as u16
+}
 
 extern "win64" fn raise_exception_impl(args: *const u64, c: *mut Context) {
     let rec = unsafe { *args } as *mut ExceptionRecord;

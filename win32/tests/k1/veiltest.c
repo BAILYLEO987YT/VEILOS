@@ -628,7 +628,17 @@ static ULONG ZwTest(PUNICODE_STRING reg) {
                     PUCHAR m = mods + 8 + i * 0x128;
                     ULONG_PTR base = *(ULONG_PTR *)(m + 0x10);
                     ULONG size = *(ULONG *)(m + 0x18);
-                    if (me >= base && me < base + size && strstr((char *)m + 0x28, "veiltest")) ok = TRUE;
+                    if (me >= base && me < base + size && strstr((char *)m + 0x28, "veiltest")) {
+                        // A backtrace from here: the first frame is in this
+                        // function, inside this driver; the walk unwinds
+                        // through its frames (it stops at the kernel's).
+                        PVOID frames[8] = { 0 };
+                        ULONG hash = 0;
+                        USHORT got = RtlCaptureStackBackTrace(0, 8, frames, &hash);
+                        ok = got >= 1 && (ULONG_PTR)frames[0] >= base && (ULONG_PTR)frames[0] < base + size;
+                        DbgPrint("veiltest: backtrace of %u frame(s), first at +%llx\n", got,
+                                 (ULONGLONG)((ULONG_PTR)frames[0] - base));
+                    }
                 }
             }
             if (mods) ExFreePoolWithTag(mods, 'liev');

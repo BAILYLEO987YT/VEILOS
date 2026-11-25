@@ -774,13 +774,6 @@ pub extern "win64" fn RtlRandomEx(seed: *mut u32) -> u32 {
     }
 }
 
-pub extern "win64" fn RtlCaptureStackBackTrace(_skip: u32, _count: u32, _out: *mut u64, hash: *mut u32) -> u16 {
-    if !hash.is_null() {
-        unsafe { hash.write(0) };
-    }
-    0
-}
-
 pub extern "win64" fn RtlVolumeDeviceToDosName(_dev: *mut u8, _name: *mut u8) -> NtStatus {
     STATUS_NOT_IMPLEMENTED
 }

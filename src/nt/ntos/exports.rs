@@ -149,7 +149,7 @@ pub fn lookup(module: &str, name: &str) -> Option<u64> {
                 rtlx::RtlSetDaclSecurityDescriptor, rtlx::RtlGetDaclSecurityDescriptor, rtlx::RtlGetSaclSecurityDescriptor,
                 rtlx::RtlGetOwnerSecurityDescriptor, rtlx::RtlGetGroupSecurityDescriptor, rtlx::RtlLengthSecurityDescriptor,
                 rtlx::RtlAbsoluteToSelfRelativeSD, rtlx::SeCaptureSecurityDescriptor,
-                rtlx::RtlTimeToTimeFields, rtlx::RtlRandomEx, rtlx::RtlCaptureStackBackTrace, rtlx::RtlVolumeDeviceToDosName,
+                rtlx::RtlTimeToTimeFields, rtlx::RtlRandomEx, seh::RtlCaptureStackBackTrace, rtlx::RtlVolumeDeviceToDosName,
                 rtlx::RtlCmDecodeMemIoResource, rtlx::RtlCmEncodeMemIoResource, rtlx::RtlIoDecodeMemIoResource,
                 rtlx::RtlIoEncodeMemIoResource, rtlx::RtlCheckRegistryKey, rtlx::RtlCreateRegistryKey,
                 rtlx::RtlQueryRegistryValues,
