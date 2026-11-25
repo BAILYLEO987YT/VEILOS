@@ -1130,7 +1130,39 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             match parts.get(1).copied() {
                 Some("TEST") if admin => panic!("CRASH TEST typed in the terminal"),
                 Some("TEST") => history.push(String::from("CRASH TEST: administrators only")),
-                _ => history.push(String::from("Usage: CRASH TEST   (stops the system: the crash screen and log)")),
+                // CRASH HANG: hold CPU 0 at DISPATCH_LEVEL for good, as a
+                // driver waiting on its device can: the hang watchdog
+                // (sys/watchdog.rs) should keep the shared clock going and,
+                // after 20 s, stop it with the crash screen.
+                Some("HANG") if admin && crate::arch::smp::cpu_index() != 0 => {
+                    history.push(String::from("CRASH HANG: the terminal isn't on CPU 0 here"));
+                }
+                Some("HANG") if admin => {
+                    crate::serial_println!("[WATCHDOG TEST] holding CPU 0 at DISPATCH_LEVEL");
+                    let clock = || unsafe { core::ptr::read_volatile((crate::nt::kusd::KERNEL_ADDRESS + 8) as *const u32) } as u64;
+                    let old = crate::nt::ntos::ke::irql();
+                    crate::nt::ntos::ke::set_irql(2);
+                    let t0 = clock();
+                    let s0 = crate::arch::time::now_ms();
+                    let mut told = false;
+                    loop {
+                        // The shared clock's low part, 100 ns units: a second on.
+                        if !told && clock().wrapping_sub(t0) & 0xFFFF_FFFF >= 10_000_000 {
+                            told = true;
+                            crate::serial_println!(
+                                "[WATCHDOG TEST] the shared clock kept going: 1 s on it in {} ms with CPU 0 held off",
+                                crate::arch::time::now_ms() - s0
+                            );
+                        }
+                        core::hint::spin_loop();
+                        if crate::sys::crash::stopping() {
+                            break;
+                        }
+                    }
+                    crate::nt::ntos::ke::set_irql(old);
+                }
+                Some("HANG") => history.push(String::from("CRASH HANG: administrators only")),
+                _ => history.push(String::from("Usage: CRASH TEST | HANG   (stops the system: the crash screen and log)")),
             }
         }
         "SYSPROF" => {

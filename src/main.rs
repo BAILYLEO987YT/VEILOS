@@ -90,12 +90,158 @@ macro_rules! println {
 
 #[doc(hidden)]
 pub fn _serial_print(args: fmt::Arguments) {
-    // We disable interrupts while locking the serial port to prevent deadlocks
+    // Interrupts off while the queue is held: an interrupt handler that
+    // logs on this CPU would wait for itself.
     x86_64::instructions::interrupts::without_interrupts(|| {
-        SERIAL_WRITER.lock().write_fmt(args).expect("Printing to serial failed");
+        let mut q = if SERIAL_FORCE.load(core::sync::atomic::Ordering::Relaxed) {
+            // A panic (maybe from an NMI that stopped the queue's holder on
+            // this CPU): never wait for it.
+            match SERIAL_QUEUE.try_lock() {
+                Some(q) => q,
+                None => {
+                    unsafe { SERIAL_QUEUE.force_unlock() };
+                    SERIAL_QUEUE.lock()
+                }
+            }
+        } else {
+            SERIAL_QUEUE.lock()
+        };
+        let _ = q.write_fmt(args);
+        if SERIAL_ASYNC.load(core::sync::atomic::Ordering::Relaxed) {
+            q.pump();
+        } else {
+            q.drain();
+        }
     });
     // Kept in memory too, for DMESG on machines with no serial port.
     crate::sys::klog::record(args);
+}
+
+// Serial output goes through a queue. A real serial port takes about 90 µs
+// a byte (115200 baud), and waiting for it with interrupts off, as every
+// line once did, froze the whole PC for minutes while a driver trace
+// logged thousands of lines: no mouse, no keyboard, no way to stop it.
+// Now a line is queued and as much is sent as the port takes at once (its
+// 16-byte FIFO); the timer interrupt sends more each millisecond, which
+// keeps up with the port. A full queue drops output (the kernel log in
+// memory still has it) and says how much. Before the timer runs, and from
+// a panic on, output is sent straight away, waiting for the port.
+
+/// From a panic on (`serial_sync`): the queue's lock is forced if held.
+static SERIAL_FORCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Queued from the first timer tick on (`serial_tick`), until a panic.
+static SERIAL_ASYNC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+const SERIAL_QUEUE_SIZE: usize = 256 * 1024;
+
+struct SerialQueue {
+    buf: [u8; SERIAL_QUEUE_SIZE],
+    /// Next byte to send, and how many are waiting.
+    head: usize,
+    len: usize,
+    /// Bytes dropped since the queue was last full.
+    dropped: u64,
+}
+
+static SERIAL_QUEUE: Mutex<SerialQueue> = Mutex::new(SerialQueue { buf: [0; SERIAL_QUEUE_SIZE], head: 0, len: 0, dropped: 0 });
+
+impl SerialQueue {
+    fn push(&mut self, b: u8) {
+        if self.len == SERIAL_QUEUE_SIZE {
+            self.dropped += 1;
+            return;
+        }
+        self.buf[(self.head + self.len) % SERIAL_QUEUE_SIZE] = b;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> u8 {
+        let b = self.buf[self.head];
+        self.head = (self.head + 1) % SERIAL_QUEUE_SIZE;
+        self.len -= 1;
+        b
+    }
+
+    /// Line status register: the transmitter is empty (bit 5).
+    fn port_ready() -> bool {
+        unsafe { x86_64::instructions::port::Port::<u8>::new(COM1_ADDR + 5).read() & 0x20 != 0 }
+    }
+
+    fn send(b: u8) {
+        unsafe { x86_64::instructions::port::Port::<u8>::new(COM1_ADDR).write(b) };
+    }
+
+    /// Send what the port takes now, without waiting.
+    fn pump(&mut self) {
+        while self.len > 0 && Self::port_ready() {
+            // An empty transmitter takes a FIFO's worth.
+            for _ in 0..16 {
+                if self.len == 0 {
+                    break;
+                }
+                let b = self.pop();
+                Self::send(b);
+            }
+        }
+        self.note_dropped();
+    }
+
+    /// Send everything, waiting for the port.
+    fn drain(&mut self) {
+        // A missing port reads 0xFF (ready); a stuck one isn't waited for
+        // past about a second a byte.
+        while self.len > 0 {
+            let mut n = 0u32;
+            while !Self::port_ready() && n < 1_000_000 {
+                core::hint::spin_loop();
+                n += 1;
+            }
+            let b = self.pop();
+            Self::send(b);
+        }
+        self.note_dropped();
+    }
+
+    /// Once there is room again, say how much was dropped.
+    fn note_dropped(&mut self) {
+        if self.dropped > 0 && self.len + 64 < SERIAL_QUEUE_SIZE {
+            let n = self.dropped;
+            self.dropped = 0;
+            let _ = write!(self, "\n[SERIAL] {} bytes of output dropped (the port is slower; DMESG has them)\n", n);
+        }
+    }
+}
+
+impl core::fmt::Write for SerialQueue {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for b in s.bytes() {
+            self.push(b);
+        }
+        Ok(())
+    }
+}
+
+/// From the BSP's timer interrupt: send what the port takes, and queue
+/// output from now on.
+pub fn serial_tick() {
+    if SERIAL_FORCE.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    SERIAL_ASYNC.store(true, core::sync::atomic::Ordering::Relaxed);
+    if let Some(mut q) = SERIAL_QUEUE.try_lock() {
+        q.pump();
+    }
+}
+
+/// At a panic: send what is queued and everything after straight away.
+pub fn serial_sync() {
+    SERIAL_ASYNC.store(false, core::sync::atomic::Ordering::Relaxed);
+    SERIAL_FORCE.store(true, core::sync::atomic::Ordering::Relaxed);
+    if SERIAL_QUEUE.try_lock().is_none() {
+        unsafe { SERIAL_QUEUE.force_unlock() };
+    }
+    SERIAL_QUEUE.lock().drain();
 }
 
 // -----| kernel entry point |-----
@@ -974,7 +1120,8 @@ async fn gui_refresh_task() {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    // Log reliably to the serial port
+    // Log reliably to the serial port: what is queued first, then straight.
+    serial_sync();
     serial_println!("\n!!! KERNEL PANIC !!!\n{}", info);
     // Stop the other CPUs, show the crash screen, save the report (crash.rs).
     crate::sys::crash::on_panic(info);

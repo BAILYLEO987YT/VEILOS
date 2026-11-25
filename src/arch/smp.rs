@@ -1192,6 +1192,18 @@ pub fn stop_others() {
     }
 }
 
+/// An NMI to the BSP (CPU 0), from another CPU: the hang watchdog
+/// (sys/watchdog.rs). An NMI is taken whatever IRQL or interrupt flag the
+/// BSP is stuck at.
+pub fn nmi_bsp() -> bool {
+    if LAPIC_BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let id = unsafe { (*percpu_ptr(0)).apic_id } as u32;
+    // Physical destination, level assert, NMI delivery (100b).
+    unsafe { send_icr(id, 0x0000_4400) }
+}
+
 /// Each AP jumps here after the SIPI.
 ///
 /// At this point the AP is in 64-bit mode (QEMU qemu64 CPU) with:

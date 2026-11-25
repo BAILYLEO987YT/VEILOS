@@ -9,3 +9,4 @@ pub mod klog;
 pub mod power;
 pub mod sampler;
 pub mod stability;
+pub mod watchdog;

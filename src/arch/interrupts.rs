@@ -681,7 +681,15 @@ pub(crate) extern "x86-interrupt" fn breakpoint_handler(
 
 /// An NMI: at a kernel panic, the panicking CPU stops every other one with
 /// it (smp::stop_others), and they halt here for good.
-extern "x86-interrupt" fn nmi_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    // The hang watchdog's (sys/watchdog.rs): the BSP stopped ticking.
+    if crate::sys::watchdog::is_hang_nmi() && !crate::sys::crash::stopping() {
+        crate::sys::watchdog::on_hang(
+            stack_frame.instruction_pointer.as_u64(),
+            stack_frame.stack_pointer.as_u64(),
+            stack_frame.cpu_flags,
+        );
+    }
     if crate::sys::crash::stopping() {
         loop {
             unsafe { core::arch::asm!("cli; hlt") };
@@ -990,6 +998,7 @@ impl core::future::Future for SleepFuture {
 /// only ring 3 is ever preempted).
 extern "x86-interrupt" fn ap_timer_interrupt_handler(stack_frame: InterruptStackFrame) {
     crate::arch::smp::lapic_eoi();
+    crate::sys::watchdog::ap_tick();
     if stack_frame.code_segment & 0x3 == 3 {
         crate::exec::loader::kill_if_requested();
         crate::sched::kthread::preempt_from_timer();
@@ -1030,6 +1039,11 @@ extern "x86-interrupt" fn pic_spurious_irq15_handler(_stack_frame: InterruptStac
     unsafe { x86_64::instructions::port::Port::<u8>::new(0x20).write(0x20); }
 }
 
+/// The BSP's timer interrupts so far: the hang watchdog's heartbeat.
+pub fn bsp_timer_irqs() -> u64 {
+    TIMER_IRQS.load(Ordering::Relaxed)
+}
+
 /// Timer interrupts on vector 32 so far (`check_tick_source`).
 static TIMER_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1055,6 +1069,7 @@ extern "x86-interrupt" fn timer_interrupt_handler(
     stack_frame: InterruptStackFrame)
 {
     TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
+    crate::serial_tick();
     crate::sys::sampler::sample(stack_frame.instruction_pointer.as_u64());
     
     let tick = if crate::arch::time::is_calibrated() {

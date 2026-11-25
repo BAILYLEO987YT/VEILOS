@@ -595,6 +595,41 @@ extern "win64" fn backtrace_impl(args: *const u64, c: *mut Context) -> u16 {
     taken.len() as u16
 }
 
+/// Values on the stack from `rsp` up (at most 8 KiB, mapped pages only)
+/// that point into a driver image, nearest first, into `out`; how many.
+/// For the hang watchdog, from an NMI: only rip and rsp are known there,
+/// and unwinding without the other registers could fault, so this is the
+/// rough version (a stale value can show up among the return addresses).
+pub fn scan_stack(rsp: u64, out: &mut [u64]) -> usize {
+    let mut n = 0;
+    let mut at = rsp & !7;
+    let end = at + 8192;
+    while at < end && n < out.len() {
+        if at & 0xFFF == 0 || at == rsp & !7 {
+            if !crate::mm::memory::is_mapped(at) {
+                break;
+            }
+        }
+        let v = unsafe { rd64(at) };
+        if image_of(v).is_some() {
+            out[n] = v;
+            n += 1;
+        }
+        at += 8;
+    }
+    n
+}
+
+/// `pc` as "driver+0xOFFSET" (or the bare address), without allocating.
+pub fn write_address(w: &mut dyn core::fmt::Write, pc: u64) -> core::fmt::Result {
+    if let Some(d) = super::image::DRIVERS.try_lock() {
+        if let Some(d) = d.iter().find(|d| pc >= d.base && pc < d.base + d.size) {
+            return write!(w, "{}+{:#x}", d.name, pc - d.base);
+        }
+    }
+    write!(w, "{:#x}", pc)
+}
+
 extern "win64" fn raise_exception_impl(args: *const u64, c: *mut Context) {
     let rec = unsafe { *args } as *mut ExceptionRecord;
     unsafe {

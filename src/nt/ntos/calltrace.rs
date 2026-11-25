@@ -171,3 +171,35 @@ pub fn dump(why: &str, n: usize) {
     }
     end_run(run);
 }
+
+/// The last `n` calls (routine ones left out, repeats folded) into `w`,
+/// without allocating: for the crash report of a hang.
+pub fn write_last(w: &mut dyn core::fmt::Write, n: usize) {
+    let total = NEXT.load(Ordering::Acquire);
+    if total == 0 {
+        return;
+    }
+    let Some(names) = NAMES.try_lock() else { return };
+    let from = total.saturating_sub(n.min(RING) as u64);
+    let _ = write!(w, "The driver's last calls into VEILOS ({} in all, routine ones left out):\n", CALLS.load(Ordering::Relaxed));
+    for k in from..total {
+        let e = &ENTRIES[(k as usize) % RING];
+        if e.seq.load(Ordering::Acquire) != k + 1 {
+            continue;
+        }
+        let name = names.get(e.what.load(Ordering::Relaxed) as usize).map_or("?", |(_, n)| n.as_str());
+        if ROUTINE.contains(&name) {
+            continue;
+        }
+        let _ = write!(
+            w,
+            "  {}({:#x}, {:#x}, {:#x})",
+            name, e.a[0].load(Ordering::Relaxed), e.a[1].load(Ordering::Relaxed), e.a[2].load(Ordering::Relaxed)
+        );
+        let again = e.again.load(Ordering::Relaxed);
+        if again > 0 {
+            let _ = write!(w, ", then {} more", again);
+        }
+        let _ = w.write_str("\n");
+    }
+}
