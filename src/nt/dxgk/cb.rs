@@ -246,9 +246,112 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
     }
 }
 
-extern "win64" fn query_services(_h: u64, kind: u32, _iface: *mut u8) -> NtStatus {
-    ntos::refused(format_args!("DxgkCbQueryServices(type {}): no services", kind));
-    STATUS_NOT_SUPPORTED
+/// DxgkCbQueryServices(DeviceHandle, ServicesType, Interface): the
+/// timed-operation service (DxgkServicesTimedOperation, 2), which NVIDIA's
+/// StartDevice can't do without. The others answer STATUS_NOT_SUPPORTED.
+extern "win64" fn query_services(_h: u64, kind: u32, iface: *mut u8) -> NtStatus {
+    const TIMED_OPERATION: u32 = 2;
+    if kind != TIMED_OPERATION {
+        ntos::refused(format_args!("DxgkCbQueryServices(type {}): no services", kind));
+        return STATUS_NOT_SUPPORTED;
+    }
+    // DXGK_TIMED_OPERATION_INTERFACE (0x38): Size 0, Version 2, Context 8,
+    // InterfaceReference 0x10, InterfaceDereference 0x18,
+    // TimedOperationStart 0x20, TimedOperationDelay 0x28,
+    // TimedOperationWaitForSingleObject 0x30. The caller sets Size and
+    // Version.
+    if iface.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (size, version) = unsafe { (rd::<u16>(iface, 0), rd::<u16>(iface, 2)) };
+    if (size as usize) < 0x38 || version != 1 {
+        ntos::refused(format_args!("DxgkCbQueryServices(timed operation): size {:#x}, version {}", size, version));
+        return STATUS_NOT_SUPPORTED;
+    }
+    unsafe {
+        wr::<u64>(iface, 8, 0);
+        wr::<u64>(iface, 0x10, interface_reference as *const () as u64);
+        wr::<u64>(iface, 0x18, interface_reference as *const () as u64);
+        wr::<u64>(iface, 0x20, timed_start as *const () as u64);
+        wr::<u64>(iface, 0x28, timed_delay as *const () as u64);
+        wr::<u64>(iface, 0x30, timed_wait as *const () as u64);
+    }
+    STATUS_SUCCESS
+}
+
+extern "win64" fn interface_reference(_context: u64) {}
+
+// DXGK_TIMED_OPERATION (0x28): Size 0, OwnerTag 8, OsHandled 0x10,
+// TimeoutTriggered 0x11, Timeout 0x18, StartTick 0x20. Timeout is kept as
+// a duration and StartTick as interrupt time, both in 100 ns units.
+const TIMED_MAX: i64 = 5 * 10_000_000; // DXGK_TIMED_OPERATION_TIMEOUT_MAX_SECONDS
+
+/// TimedOperationStart(Op, Timeout*, OsHandled): a deadline for what the
+/// driver does next (up to 5 seconds; relative, as Windows takes it).
+extern "win64" fn timed_start(op: *mut u8, timeout: *const i64, os_handled: u8) -> NtStatus {
+    if op.is_null() || timeout.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let t = unsafe { timeout.read() };
+    let dur = t.unsigned_abs().min(TIMED_MAX as u64) as i64;
+    unsafe {
+        wr::<u16>(op, 0, 0x28);
+        wr::<u8>(op, 0x10, os_handled);
+        wr::<u8>(op, 0x11, 0);
+        wr::<i64>(op, 0x18, dur);
+        wr::<u64>(op, 0x20, ke::KeQueryInterruptTime());
+    }
+    STATUS_SUCCESS
+}
+
+/// What is left of an operation's time, in 100 ns units (0 once it ran
+/// out, which is then noted in TimeoutTriggered).
+fn timed_left(op: *mut u8) -> i64 {
+    let (dur, start): (i64, u64) = unsafe { (rd(op, 0x18), rd(op, 0x20)) };
+    let left = dur - ke::KeQueryInterruptTime().saturating_sub(start) as i64;
+    if left <= 0 {
+        unsafe { wr::<u8>(op, 0x11, 1) };
+        return 0;
+    }
+    left
+}
+
+/// TimedOperationDelay(Op, WaitMode, Alertable, Interval*): sleep, but no
+/// longer than the operation has left.
+extern "win64" fn timed_delay(op: *mut u8, mode: u8, alertable: u8, interval: *const i64) -> NtStatus {
+    if op.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let left = timed_left(op);
+    if left == 0 {
+        return ntos::STATUS_TIMEOUT;
+    }
+    let want = if interval.is_null() { left } else { unsafe { interval.read() }.unsigned_abs().min(i64::MAX as u64) as i64 };
+    let rel = -want.min(left);
+    ke::KeDelayExecutionThread(mode, alertable, &rel);
+    if timed_left(op) == 0 && want >= left {
+        return ntos::STATUS_TIMEOUT;
+    }
+    STATUS_SUCCESS
+}
+
+/// TimedOperationWaitForSingleObject(Op, Object, WaitReason, WaitMode,
+/// Alertable, Timeout*): wait, but no longer than the operation has left.
+extern "win64" fn timed_wait(op: *mut u8, object: *mut u8, reason: u32, mode: u8, alertable: u8, timeout: *const i64) -> NtStatus {
+    if op.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let left = timed_left(op);
+    if left == 0 {
+        return ntos::STATUS_TIMEOUT;
+    }
+    let want = if timeout.is_null() { left } else { unsafe { timeout.read() }.unsigned_abs().min(i64::MAX as u64) as i64 };
+    let rel = -want.min(left);
+    let st = ke::KeWaitForSingleObject(object, reason, mode, alertable, &rel);
+    if st == ntos::STATUS_TIMEOUT {
+        timed_left(op);
+    }
+    st
 }
 
 /// DxgkCbReadDeviceSpace(DeviceHandle, DataType, Buffer, Offset, Length,

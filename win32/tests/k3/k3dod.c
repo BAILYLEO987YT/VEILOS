@@ -73,6 +73,43 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT pdo, PVOID *ctx) {
     return STATUS_SUCCESS;
 }
 
+// DxgkCbQueryServices(DxgkServicesTimedOperation): a 50 ms operation; a
+// 10 ms sleep and a 10 ms wait fit in it, a 100 ms sleep is cut short at
+// its end, and nothing more fits after.
+static void TimedOperations(K3 *k) {
+    DXGK_TIMED_OPERATION_INTERFACE t;
+    DXGK_TIMED_OPERATION op;
+    KEVENT ev;
+    LARGE_INTEGER limit, ten, hundred;
+    ULONGLONG t0, ms;
+    NTSTATUS st, s1, s2, s3, s4;
+    BOOLEAN early;
+    RtlZeroMemory(&t, sizeof t);
+    t.Size = sizeof t;
+    t.Version = DXGK_TIMED_OPERATION_INTERFACE_VERSION_1;
+    st = k->Dxgk.DxgkCbQueryServices(k->Dxgk.DeviceHandle, DxgkServicesTimedOperation, (PINTERFACE)&t);
+    if (!NT_SUCCESS(st) || !t.TimedOperationStart) {
+        LOG("timed operation: FAILED, no service (%08x)", st);
+        return;
+    }
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    limit.QuadPart = -50 * 10000LL;
+    ten.QuadPart = -10 * 10000LL;
+    hundred.QuadPart = -100 * 10000LL;
+    t0 = KeQueryInterruptTime();
+    st = t.TimedOperationStart(&op, &limit, FALSE);
+    s1 = t.TimedOperationDelay(&op, KernelMode, FALSE, &ten);
+    s2 = t.TimedOperationWaitForSingleObject(&op, &ev, Executive, KernelMode, FALSE, &ten);
+    early = op.TimeoutTriggered;
+    s3 = t.TimedOperationDelay(&op, KernelMode, FALSE, &hundred);
+    s4 = t.TimedOperationDelay(&op, KernelMode, FALSE, &ten);
+    ms = (KeQueryInterruptTime() - t0) / 10000;
+    LOG("timed operation: %s (start %08x, sleep %08x, wait %08x, cut short %08x, after %08x, %llu ms, timed out %u)",
+        st == 0 && s1 == 0 && s2 == STATUS_TIMEOUT && !early && s3 == STATUS_TIMEOUT && s4 == STATUS_TIMEOUT &&
+        op.TimeoutTriggered && ms >= 45 && ms < 100 ? "ok" : "FAILED",
+        st, s1, s2, s3, s4, ms, op.TimeoutTriggered);
+}
+
 static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFACE dxgk, PULONG sources, PULONG children) {
     K3 *k = (K3 *)ctx;
     ULONG got = 0;
@@ -87,7 +124,8 @@ static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFAC
         k->Vendor, k->Device, k->Pdo, k->DeviceInfo.PhysicalDeviceObject,
         k->DeviceInfo.TranslatedResourceList ? k->DeviceInfo.TranslatedResourceList->Count : 0,
         k->DeviceInfo.SystemMemorySize.QuadPart >> 20, &k->DeviceInfo.DeviceRegistryPath);
-    st = k->Dxgk.DxgkCbAcquirePostDisplayOwnership(k->Dxgk.DeviceHandle, &k->Post);
+    TimedOperations(k);
+    st =k->Dxgk.DxgkCbAcquirePostDisplayOwnership(k->Dxgk.DeviceHandle, &k->Post);
     if (!NT_SUCCESS(st) || k->Post.Width == 0 || !Bpp(k->Post.ColorFormat)) {
         LOG("no POST display to drive (%08x, %ux%u format %u)", st, k->Post.Width, k->Post.Height, k->Post.ColorFormat);
         return STATUS_UNSUCCESSFUL;
