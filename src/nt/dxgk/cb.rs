@@ -66,13 +66,67 @@ pub fn make_interface(id: usize) -> *mut u8 {
         for &(off, f) in slots {
             wr::<u64>(p, off, f as u64);
         }
+        // While `DRIVER TRACE` is on, the callbacks go through the call
+        // tracer too, so a failure dump shows them among the imports (the
+        // stubs stay in pool: a few KiB per start, only while tracing).
+        if ntos::tracing() {
+            let mut off = 0x10;
+            while off < INTERFACE_SIZE {
+                let name = match slot_name(off) {
+                    Some(n) => alloc::string::String::from(n),
+                    None => alloc::format!("DxgkCb+{:#x}", off),
+                };
+                let f = rd::<u64>(p, off);
+                if let Some(s) = ntos::calltrace::wrap("dxgkrnl", &name, f) {
+                    wr::<u64>(p, off, s);
+                }
+                off += 8;
+            }
+        }
     }
     p
+}
+
+/// The DXGKRNL_INTERFACE callback at `off` (d3dkmddi.h order).
+fn slot_name(off: usize) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "DxgkCbEvalAcpiMethod", "DxgkCbGetDeviceInformation", "DxgkCbIndicateChildStatus",
+        "DxgkCbMapMemory", "DxgkCbQueueDpc", "DxgkCbQueryServices", "DxgkCbReadDeviceSpace",
+        "DxgkCbSynchronizeExecution", "DxgkCbUnmapMemory", "DxgkCbWriteDeviceSpace",
+        "DxgkCbIsDevicePresent", "DxgkCbGetHandleData", "DxgkCbGetHandleParent",
+        "DxgkCbEnumHandleChildren", "DxgkCbNotifyInterrupt", "DxgkCbNotifyDpc",
+        "DxgkCbQueryVidPnInterface", "DxgkCbQueryMonitorInterface", "DxgkCbGetCaptureAddress",
+        "DxgkCbLogEtwEvent", "DxgkCbExcludeAdapterAccess", "DxgkCbCreateContextAllocation",
+        "DxgkCbDestroyContextAllocation", "DxgkCbSetPowerComponentActive",
+        "DxgkCbSetPowerComponentIdle", "DxgkCbAcquirePostDisplayOwnership",
+        "DxgkCbPowerRuntimeControlRequest", "DxgkCbSetPowerComponentLatency",
+        "DxgkCbSetPowerComponentResidency", "DxgkCbCompleteFStateTransition",
+        "DxgkCbCompletePStateTransition", "DxgkCbMapContextAllocation",
+        "DxgkCbUpdateContextAllocation", "DxgkCbReserveGpuVirtualAddressRange",
+        "DxgkCbAcquireHandleData", "DxgkCbReleaseHandleData",
+        "DxgkCbHardwareContentProtectionTeardown", "DxgkCbMultiPlaneOverlayDisabled",
+        "DxgkCbMitigatedRangeUpdate", "DxgkCbInvalidateHwContext",
+        "DxgkCbIndicateConnectorChange", "DxgkCbUnblockUEFIFrameBufferRanges",
+        "DxgkCbAcquirePostDisplayOwnership2", "DxgkCbSetProtectedSessionStatus",
+        "DxgkCbAllocateContiguousMemory", "DxgkCbFreeContiguousMemory",
+        "DxgkCbAllocatePagesForMdl", "DxgkCbFreePagesFromMdl",
+        "DxgkCbPinFrameBufferForSave", "DxgkCbUnpinFrameBufferForSave",
+        "DxgkCbMapFrameBufferPointer", "DxgkCbUnmapFrameBufferPointer",
+        "DxgkCbMapMdlToIoMmu", "DxgkCbUnmapMdlFromIoMmu", "DxgkCbReportDiagnostic",
+        "DxgkCbSignalEvent", "DxgkCbIsFeatureEnabled", "DxgkCbSaveMemoryForHotUpdate",
+        "DxgkCbNotifyCursorSupportChange", "DxgkCbQueryFeatureSupport",
+        "DxgkCbCreatePhysicalMemoryObject", "DxgkCbDestroyPhysicalMemoryObject",
+        "DxgkCbMapPhysicalMemory", "DxgkCbUnmapPhysicalMemory", "DxgkCbAllocateAdl",
+        "DxgkCbFreeAdl", "DxgkCbOpenPhysicalMemoryObject", "DxgkCbClosePhysicalMemoryObject",
+        "DxgkCbPinFrameBufferForSave2", "DxgkCbDisconnectDoorbell",
+    ];
+    NAMES.get((off - 0x10) / 8).copied()
 }
 
 /// Any callback VEILOS doesn't do yet.
 extern "win64" fn not_supported(h: u64) -> NtStatus {
     static SEEN: Mutex<bool> = Mutex::new(false);
+    ntos::refused(format_args!("a DxgkCb callback VEILOS doesn't have (the call list names it)"));
     let mut s = SEEN.lock();
     if !*s {
         *s = true;
@@ -81,7 +135,10 @@ extern "win64" fn not_supported(h: u64) -> NtStatus {
     STATUS_NOT_SUPPORTED
 }
 
-extern "win64" fn eval_acpi_method(_h: u64, _uid: u32, _input: *const u8, _in_len: u32, _out: *mut u8, _out_len: u32) -> NtStatus {
+extern "win64" fn eval_acpi_method(_h: u64, uid: u32, input: *const u8, _in_len: u32, _out: *mut u8, _out_len: u32) -> NtStatus {
+    // ACPI_EVAL_INPUT_BUFFER: Signature 0, MethodName (4 chars) 4.
+    let method = if input.is_null() { [0u8; 4] } else { unsafe { rd::<[u8; 4]>(input, 4) } };
+    ntos::refused(format_args!("DxgkCbEvalAcpiMethod({}, child {:#x}): no ACPI methods", core::str::from_utf8(&method).unwrap_or("?"), uid));
     STATUS_NOT_SUPPORTED
 }
 
@@ -130,6 +187,7 @@ static MAPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// space (I/O ports and user-mode mappings aren't supported).
 extern "win64" fn map_memory(_h: u64, phys: u64, len: u32, io_space: u8, user: u8, cache: u32, out: *mut u64) -> NtStatus {
     if io_space != 0 || user != 0 || out.is_null() {
+        ntos::refused(format_args!("DxgkCbMapMemory({:#x}, {:#x}): I/O space {} user {}", phys, len, io_space, user));
         return STATUS_INVALID_PARAMETER;
     }
     let va = mm::MmMapIoSpace(phys, len as usize, cache);
@@ -188,7 +246,8 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
     }
 }
 
-extern "win64" fn query_services(_h: u64, _kind: u32, _iface: *mut u8) -> NtStatus {
+extern "win64" fn query_services(_h: u64, kind: u32, _iface: *mut u8) -> NtStatus {
+    ntos::refused(format_args!("DxgkCbQueryServices(type {}): no services", kind));
     STATUS_NOT_SUPPORTED
 }
 
@@ -204,6 +263,7 @@ extern "win64" fn write_device_space(h: u64, kind: u32, buf: *mut u8, off: u32, 
 
 fn device_space(h: u64, kind: u32, buf: *mut u8, off: u32, len: u32, done: *mut u32, write: bool) -> NtStatus {
     if kind != 0 {
+        ntos::refused(format_args!("DxgkCb{}DeviceSpace(space {}): only PCI config space", if write { "Write" } else { "Read" }, kind));
         return STATUS_NOT_SUPPORTED;
     }
     let Some(pdo) = with_adapter(id_of(h), |a| a.pdo) else { return STATUS_INVALID_PARAMETER };
