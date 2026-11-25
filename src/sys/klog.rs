@@ -48,17 +48,20 @@ pub fn record(args: core::fmt::Arguments) {
     }
 }
 
+/// All of the log (what is kept of it), oldest first.
+pub fn text() -> String {
+    let ring = KLOG.lock();
+    let mut bytes = Vec::with_capacity(SIZE);
+    if ring.full {
+        bytes.extend_from_slice(&ring.buf[ring.head..]);
+    }
+    bytes.extend_from_slice(&ring.buf[..ring.head]);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// The last `max` lines containing `filter` (any case; empty: every line).
 pub fn lines(filter: &str, max: usize) -> Vec<String> {
-    let text = {
-        let ring = KLOG.lock();
-        let mut bytes = Vec::with_capacity(SIZE);
-        if ring.full {
-            bytes.extend_from_slice(&ring.buf[ring.head..]);
-        }
-        bytes.extend_from_slice(&ring.buf[..ring.head]);
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    let text = text();
     let filter = filter.to_ascii_lowercase();
     let mut out: Vec<String> = text
         .lines()

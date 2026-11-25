@@ -71,6 +71,9 @@ pub extern "win64" fn ZwOpenKey(out: *mut u64, _access: u32, oa: *const u8) -> N
         Err(s) => return s,
     };
     if crate::nt::registry::kernel_key(&path, false).is_none() {
+        if super::tracing() {
+            crate::serial_println!("[NTOS] trace: no key {}", path);
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     unsafe { out.write(ob::insert(ob::Object::Key(path))) };
@@ -88,7 +91,12 @@ pub extern "win64" fn ZwQueryValueKey(h: u64, name: *const u8, class: u32, info:
         Err(s) => return s,
     };
     let vname = rtl::unicode_to_string(name);
-    let Some((kind, data)) = crate::nt::registry::kernel_get(&path, &vname) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+    let Some((kind, data)) = crate::nt::registry::kernel_get(&path, &vname) else {
+        if super::tracing() {
+            crate::serial_println!("[NTOS] trace: no value {} : {}", path, vname);
+        }
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
     value_info(&vname, kind, &data, class, info, len, result)
 }
 

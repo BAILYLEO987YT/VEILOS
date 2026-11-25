@@ -987,6 +987,9 @@ unsafe fn deliver(e: *const u8, name: &[u16], kind: u32, data: &[u8], context: u
 pub extern "win64" fn RtlQueryRegistryValues(rel: u32, path: *const u16, table: *const u8, context: u64, _env: u64) -> NtStatus {
     let Some(base) = relative_key(rel, path) else { return STATUS_OBJECT_NAME_NOT_FOUND };
     if crate::nt::registry::kernel_key(&base, false).is_none() {
+        if super::tracing() {
+            crate::serial_println!("[NTOS] trace: RtlQueryRegistryValues: no key {}", base);
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     let mut key = base.clone();
@@ -1018,11 +1021,19 @@ pub extern "win64" fn RtlQueryRegistryValues(rel: u32, path: *const u16, table: 
                     }
                 }
             } else if name.is_empty() {
+                if super::tracing() {
+                    crate::serial_println!("[NTOS] trace: RtlQueryRegistryValues: every value of {} (not supported)", key);
+                }
                 return STATUS_NOT_IMPLEMENTED;
             } else {
                 let st = match crate::nt::registry::kernel_get(&key, &name_s) {
                     Some((kind, data)) => deliver(e, &name, kind, &data, context),
-                    None if flags & RTL_QUERY_REGISTRY_REQUIRED != 0 => return STATUS_OBJECT_NAME_NOT_FOUND,
+                    None if flags & RTL_QUERY_REGISTRY_REQUIRED != 0 => {
+                        if super::tracing() {
+                            crate::serial_println!("[NTOS] trace: RtlQueryRegistryValues: no value {} : {}", key, name_s);
+                        }
+                        return STATUS_OBJECT_NAME_NOT_FOUND;
+                    }
                     None => {
                         let dtype: u32 = rd(e, 0x20);
                         if dtype == REG_NONE {

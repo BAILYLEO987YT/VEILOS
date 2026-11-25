@@ -7,7 +7,11 @@ PCI devices with their resources and message-signaled interrupts, one stack
 per device (see [W2 summary](#w2-summary)). **W3 done (2026-11-24, QEMU):**
 VEILOS has its own dxgkrnl; a display-only driver takes the POST display
 and VEILOS's desktop presents through it (see [W3 summary](#w3-summary)).
-Next: W4 (a vendor driver, mode-setting).
+**W4 in progress (2026-11-25):** a vendor driver's .inf is installed
+before it loads, and NVIDIA 581.80's `DriverEntry` succeeds and registers
+as a full WDDM driver; full WDDM adapters get their interrupt and are
+asked for their capabilities and memory segments (see [W4
+progress](#w4-progress)). Next: the test PC, and the primary surface.
 
 ## Goal
 
@@ -51,9 +55,9 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
   Arc kernel drivers resolves.
 - **dxgkrnl exists (W3).** `src/nt/dxgk/` is VEILOS's display port driver:
   registration through displib, adapter PnP, the DxgkCb callbacks, the VidPN
-  objects, and presenting. NVIDIA's `nvlddmkm.sys` loads and its
-  `DriverEntry` runs to the end, then stops at its registry settings, which
-  its installer would have written (W4).
+  objects, and presenting. Since W4 a driver package's .inf is installed
+  before the driver loads, and NVIDIA's `nvlddmkm.sys` `DriverEntry`
+  succeeds; starting it on a GTX 745 is the next test.
 
 ## What a Windows display driver needs
 
@@ -360,6 +364,46 @@ In QEMU (WHPX), with its standard VGA adapter (Bochs, PCI 1234:1111).
 - **Not run on real hardware.** On the test PC the POST display is the
   firmware's framebuffer on the GTX 745; a display-only driver there would
   take it the same way.
+
+## W4 progress
+
+W4 is in progress. Its first part makes a vendor driver's package install
+and its `DriverEntry` succeed, and starts a full WDDM adapter the way
+dxgkrnl does, up to the point where a mode would be committed.
+
+### First part (2026-11-25)
+
+| Area | Where | What |
+|---|---|---|
+| Installing from the .inf | `src/nt/ntos/inf.rs`, `image.rs`, `pnp.rs` | `DRIVER LOAD` finds the driver's .inf (`<name>.inf` beside the `.sys`, else the .inf in its directory whose `ServiceBinary` is the driver: NVIDIA's is `nv_dispi.inf`) and does what Windows' setup does before a driver first runs. The install section is the one the models sections give the best of the devices' IDs (most specific hardware ID first), with the `.NTamd64`/`.NT` decorations. `[install.Services]` `AddService` writes the service key (`Type`, `Start`, `ErrorControl`, `ImagePath`, `Group`) and runs its `AddReg`, before `DriverEntry`. Before each `AddDevice`, `[install]` `AddReg`/`DelReg` go to the device's driver key and `[install.HW]` to its hardware key (`Device Parameters`). `[Strings]` and `%13%` etc. are substituted; every AddReg value type and flag is handled. Not done: `CopyFiles` (the package stays where it is), `Include`/`Needs`, co-installers |
+| Standard keys | `pnp.rs`, `dxgk/mod.rs` | `Control\Class\{GUID}` for the device classes VEILOS files devices under, and `Control\GraphicsDrivers`, made at boot: every Windows has them and NVIDIA's `DriverEntry` opens both without checking |
+| Kernel calls | `zw.rs` | `ZwQueryInformationProcess` on the System process (basic information, session, WOW64, image name). `ZwSetSecurityObject` accepted for a valid handle: VEILOS keeps no security descriptors on kernel objects (opening a device is for administrators, whatever its descriptor) |
+| Tracing | `cm.rs`, `rtlx.rs`, terminal | `DRIVER TRACE [OFF]` logs every registry key and value a driver looks for and doesn't find, and process queries: how the missing installation was found |
+| Full WDDM tables | `dxgk/mod.rs` | `DRIVER_INITIALIZATION_DATA` and `KMDDOD_INITIALIZATION_DATA` share their entries only up to `DxgkDdiQueryAdapterInfo` (0x88); after it the VidPN entries are at other offsets (`CommitVidPn` 0x150, not 0xD8). Each entry now has its offset in each kind of table (`Ddi`), checked in `layout.c`; before this a full WDDM driver's VidPN calls would have gone to the wrong functions |
+| Interrupts | `dxgk/mod.rs`, `cb.rs`, `intr.rs` | A full WDDM adapter's interrupt is connected by dxgkrnl before `DxgkDdiStartDevice`, to `DxgkDdiInterruptRoutine` (with the message number when it is MSI). `DxgkCbQueueDpc`, the DPC and `DxgkCbNotifyInterrupt` use a per-adapter record reached through the DeviceHandle, never a lock an interrupt could find held. `DxgkCbSynchronizeExecution` takes the interrupt's lock. `DRIVER` shows the counts |
+| Adapter information | `dxgk/mod.rs` | After `DxgkDdiStartDevice`: `DxgkDdiQueryAdapterInfo` for `DXGK_DRIVERCAPS` (WDDM version, pointer, scheduling and memory capabilities) and the memory segments (`QUERYSEGMENT`, or `QUERYSEGMENT3` from WDDM 2.0), logged and kept. Children, their status and the monitor's EDID are read as for display-only drivers; no mode is committed yet, since a full WDDM driver scans out an allocation and dxgkrnl doesn't make one yet |
+| Stopping | `dxgk/mod.rs` | `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` (the screen back to VEILOS), then `DxgkDdiStopDevice`, then the interrupt disconnected |
+| Logs off a real PC | `src/sys/klog.rs`, terminal | `DMESG SAVE [path]` writes the whole kernel log (the last 128 KiB) to a file |
+
+**NVIDIA in QEMU.** With `nv_dispi.inf` beside `nvlddmkm.sys` and the
+GTX 745's ID typed (`DRIVER LOAD /tests/nvlddmkm.sys PCI\VEN_10DE&DEV_1382`,
+since QEMU has no NVIDIA card), VEILOS installs from `[Section006]` (1245
+service values) and NVIDIA 581.80's `DriverEntry` returns success: it
+creates `\Device\NvAdminDevice`, registers with VEILOS's dxgkrnl as a full
+WDDM driver, and unloads cleanly. With no card there is no `AddDevice`;
+the next step is the test PC.
+
+### Next
+
+- The test PC: `StartDevice` on the GTX 745, then the adapter's
+  capabilities and segments, with `DMESG SAVE` to bring the log back.
+- The primary surface: dxgkrnl as a minimal VidMm, creating the primary
+  allocation (`GetStandardAllocationDriverData`, `CreateAllocation`),
+  placing it in a CPU-visible segment, committing the VidPN with it and
+  `SetVidPnSourceAddress`, the desktop drawing into it. A full WDDM test
+  driver for QEMU's adapter (K4) to develop it on.
+- Runtime mode changes need the desktop to change size after boot, which
+  it can't yet (`src/gui/ui.rs` fixes it at boot).
 
 ## W1 record
 

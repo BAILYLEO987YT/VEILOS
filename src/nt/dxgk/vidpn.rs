@@ -844,10 +844,10 @@ pub fn commit(id: usize, tgt: u32, w: u32, h: u32) -> Result<(), String> {
     r
 }
 
-fn call2(id: usize, off: usize, args: &mut [u8]) -> Result<NtStatus, String> {
-    let (f, ctx) = ddi(id, off);
+fn call2(id: usize, which: super::Ddi, args: &mut [u8]) -> Result<NtStatus, String> {
+    let (f, ctx) = ddi(id, which);
     if f == 0 {
-        return Err(format!("the driver has no DDI at {:#x}", off));
+        return Err(format!("the driver has no DDI at {:#x}/{:#x}", which.0, which.1));
     }
     let f: extern "win64" fn(u64, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
     let st = f(ctx, args.as_mut_ptr());

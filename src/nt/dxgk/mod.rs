@@ -30,7 +30,8 @@
 pub mod cb;
 pub mod vidpn;
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::nt::ntos::{self, io, ke, pool, NtStatus, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_SUCCESS};
@@ -45,32 +46,46 @@ const IOCTL_VIDEO_DDI_FUNC_REGISTER_WIN8: u32 = 0x23_0047;
 const IOCTL_VIDEO_KMDOD_DDI_REGISTER: u32 = 0x23_0043;
 const IOCTL_VIDEO_DDI_UNINITIALIZE: u32 = 0x23_004F;
 
-// KMDDOD_INITIALIZATION_DATA (checked in k1's layout.c). The full WDDM
-// table (DRIVER_INITIALIZATION_DATA) shares its first entries.
+// The driver's table of DxgkDdi* entries: KMDDOD_INITIALIZATION_DATA for a
+// display-only driver, DRIVER_INITIALIZATION_DATA for a full WDDM one
+// (both checked in k1's layout.c). They share their first entries (to
+// QueryAdapterInfo at 0x88) and then differ, so each entry has an offset
+// in each (0: not in that kind of table).
+#[derive(Clone, Copy)]
+pub struct Ddi(pub usize, pub usize);
+
 pub const DDI_VERSION: usize = 0x00;
-pub const DDI_ADD_DEVICE: usize = 0x08;
-pub const DDI_START_DEVICE: usize = 0x10;
-pub const DDI_STOP_DEVICE: usize = 0x18;
-pub const DDI_REMOVE_DEVICE: usize = 0x20;
-pub const DDI_INTERRUPT_ROUTINE: usize = 0x30;
-pub const DDI_DPC_ROUTINE: usize = 0x38;
-pub const DDI_QUERY_CHILD_RELATIONS: usize = 0x40;
-pub const DDI_QUERY_CHILD_STATUS: usize = 0x48;
-pub const DDI_QUERY_DEVICE_DESCRIPTOR: usize = 0x50;
-pub const DDI_SET_POWER_STATE: usize = 0x58;
+pub const DDI_ADD_DEVICE: Ddi = Ddi(0x08, 0x08);
+pub const DDI_START_DEVICE: Ddi = Ddi(0x10, 0x10);
+pub const DDI_STOP_DEVICE: Ddi = Ddi(0x18, 0x18);
+pub const DDI_REMOVE_DEVICE: Ddi = Ddi(0x20, 0x20);
+pub const DDI_INTERRUPT_ROUTINE: Ddi = Ddi(0x30, 0x30);
+pub const DDI_DPC_ROUTINE: Ddi = Ddi(0x38, 0x38);
+pub const DDI_QUERY_CHILD_RELATIONS: Ddi = Ddi(0x40, 0x40);
+pub const DDI_QUERY_CHILD_STATUS: Ddi = Ddi(0x48, 0x48);
+pub const DDI_QUERY_DEVICE_DESCRIPTOR: Ddi = Ddi(0x50, 0x50);
+pub const DDI_SET_POWER_STATE: Ddi = Ddi(0x58, 0x58);
 pub const DDI_UNLOAD: usize = 0x70;
-pub const DDI_QUERY_ADAPTER_INFO: usize = 0x88;
-pub const DDI_IS_SUPPORTED_VIDPN: usize = 0xB8;
-pub const DDI_ENUM_VIDPN_COFUNC_MODALITY: usize = 0xC8;
-pub const DDI_SET_VIDPN_SOURCE_VISIBILITY: usize = 0xD0;
-pub const DDI_COMMIT_VIDPN: usize = 0xD8;
-pub const DDI_RECOMMEND_MONITOR_MODES: usize = 0xE8;
-pub const DDI_PRESENT_DISPLAY_ONLY: usize = 0x100;
-pub const DDI_STOP_AND_RELEASE_POST: usize = 0x108;
+pub const DDI_QUERY_ADAPTER_INFO: Ddi = Ddi(0x88, 0x88);
+pub const DDI_CREATE_ALLOCATION: Ddi = Ddi(0, 0x98);
+pub const DDI_DESTROY_ALLOCATION: Ddi = Ddi(0, 0xA0);
+pub const DDI_GET_STANDARD_ALLOCATION_DRIVER_DATA: Ddi = Ddi(0, 0xB0);
+pub const DDI_IS_SUPPORTED_VIDPN: Ddi = Ddi(0xB8, 0x128);
+pub const DDI_ENUM_VIDPN_COFUNC_MODALITY: Ddi = Ddi(0xC8, 0x138);
+pub const DDI_SET_VIDPN_SOURCE_ADDRESS: Ddi = Ddi(0, 0x140);
+pub const DDI_SET_VIDPN_SOURCE_VISIBILITY: Ddi = Ddi(0xD0, 0x148);
+pub const DDI_COMMIT_VIDPN: Ddi = Ddi(0xD8, 0x150);
+pub const DDI_RECOMMEND_MONITOR_MODES: Ddi = Ddi(0xE8, 0x160);
+pub const DDI_CONTROL_INTERRUPT: Ddi = Ddi(0, 0x180);
+pub const DDI_PRESENT_DISPLAY_ONLY: Ddi = Ddi(0x100, 0);
+pub const DDI_STOP_AND_RELEASE_POST: Ddi = Ddi(0x108, 0x258);
 pub const KMDDOD_SIZE: usize = 0x150;
-/// How much of a full WDDM driver's table is kept (it is longer than the
-/// display-only one; the rest is W5's).
-const FULL_INIT_KEEP: usize = 0x400;
+/// How much of a full WDDM driver's table is kept: all of
+/// DRIVER_INITIALIZATION_DATA as the WDK 10.0.26100 headers define it
+/// (drivers built against older headers have shorter tables; the
+/// entries past theirs are what follows in their image, never called,
+/// since VEILOS only calls entries a driver of its DDI version has).
+const FULL_INIT_KEEP: usize = 0x608;
 
 /// A display adapter a Windows display driver runs.
 pub struct Adapter {
@@ -99,6 +114,22 @@ pub struct Adapter {
     pub presents: u64,
     pub started: bool,
     pub log: Vec<String>,
+    /// Its interrupt-time record (`Fast`), the DxgkCb DeviceHandle.
+    pub fast: usize,
+    /// From DxgkDdiQueryAdapterInfo (full WDDM): DXGK_DRIVERCAPS.WDDMVersion
+    /// and the memory segments the driver describes.
+    pub wddm_version: u32,
+    pub segments: Vec<Segment>,
+}
+
+/// A memory segment (DXGK_SEGMENTDESCRIPTOR*): GPU base address, the CPU
+/// physical address it is reached at (0: not CPU-visible), size, flags.
+#[derive(Clone, Copy, Debug)]
+pub struct Segment {
+    pub base: u64,
+    pub cpu: u64,
+    pub size: u64,
+    pub flags: u32,
 }
 
 unsafe impl Send for Adapter {}
@@ -126,6 +157,38 @@ pub struct Display {
 pub const D3DDDIFMT_A8R8G8B8: u32 = 21;
 pub const D3DDDIFMT_X8R8G8B8: u32 = 22;
 
+/// What interrupt-time code needs of an adapter, reachable without the
+/// ADAPTERS lock (an interrupt or DPC can arrive while that lock is held
+/// on the same CPU). The DeviceHandle in DXGKRNL_INTERFACE points at it.
+/// Never freed: one small record per adapter ever added.
+pub struct Fast {
+    pub id: usize,
+    /// The driver's MiniportDeviceContext.
+    pub ctx: AtomicU64,
+    /// DxgkDdiInterruptRoutine and DxgkDdiDpcRoutine.
+    pub isr: u64,
+    pub dpc_routine: u64,
+    /// The KDPC DxgkCbQueueDpc queues (pool).
+    pub dpc: AtomicU64,
+    /// The connected interrupt (Kint), 0 if none.
+    pub kint: AtomicU64,
+    pub interrupts: AtomicU64,
+    /// Interrupts the driver's routine said were its own.
+    pub claimed: AtomicU64,
+    pub dpcs: AtomicU64,
+    /// DxgkCbNotifyInterrupt calls, and the last DXGK_INTERRUPT_TYPE.
+    pub notifies: AtomicU64,
+    pub last_notify: AtomicU64,
+}
+
+pub fn fast_of(h: u64) -> Option<&'static Fast> {
+    if h == 0 {
+        None
+    } else {
+        Some(unsafe { &*(h as *const Fast) })
+    }
+}
+
 pub static ADAPTERS: Mutex<Vec<Adapter>> = Mutex::new(Vec::new());
 /// Drivers registered with dxgkrnl: (DRIVER_OBJECT, display-only, table).
 static DRIVERS: Mutex<Vec<(usize, bool, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -143,10 +206,12 @@ pub fn with_adapter<R>(id: usize, f: impl FnOnce(&mut Adapter) -> R) -> Option<R
     ADAPTERS.lock().iter_mut().find(|a| a.id == id).map(f)
 }
 
-/// A DxgkDdi entry of adapter `id`'s driver (0 if it has none).
-pub fn ddi(id: usize, off: usize) -> (u64, u64) {
+/// A DxgkDdi entry of adapter `id`'s driver (0 if it has none), with the
+/// driver's MiniportDeviceContext.
+pub fn ddi(id: usize, which: Ddi) -> (u64, u64) {
     with_adapter(id, |a| {
-        let f = if off + 8 <= a.ddi.len() { u64::from_le_bytes(a.ddi[off..off + 8].try_into().unwrap()) } else { 0 };
+        let off = if a.display_only { which.0 } else { which.1 };
+        let f = if off != 0 && off + 8 <= a.ddi.len() { u64::from_le_bytes(a.ddi[off..off + 8].try_into().unwrap()) } else { 0 };
         (f, a.ctx)
     })
     .unwrap_or((0, 0))
@@ -161,6 +226,9 @@ pub(crate) fn note(id: usize, s: String) {
 
 /// Make \Device\DxgKrnl (at boot, after ntos::init).
 pub fn init() {
+    // dxgkrnl's settings key, which display drivers read (NVIDIA's
+    // DriverEntry opens it).
+    let _ = crate::nt::registry::kernel_key(r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers", true);
     let drv = pool::alloc_tracked(io::DRV_SIZE);
     let ext = pool::alloc_tracked(0x80);
     if drv.is_null() || ext.is_null() {
@@ -301,6 +369,9 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         presents: 0,
         started: false,
         log: Vec::new(),
+        fast: 0,
+        wddm_version: 0,
+        segments: Vec::new(),
     });
     let (add, _) = ddi(id, DDI_ADD_DEVICE);
     let mut ctx: u64 = 0;
@@ -317,7 +388,30 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         io::IoDeleteDevice(fdo);
         return st;
     }
-    with_adapter(id, |a| a.ctx = ctx);
+    let (isr, _) = ddi(id, DDI_INTERRUPT_ROUTINE);
+    let (dpc_routine, _) = ddi(id, DDI_DPC_ROUTINE);
+    let fast = Box::leak(Box::new(Fast {
+        id,
+        ctx: AtomicU64::new(ctx),
+        isr,
+        dpc_routine,
+        dpc: AtomicU64::new(0),
+        kint: AtomicU64::new(0),
+        interrupts: AtomicU64::new(0),
+        claimed: AtomicU64::new(0),
+        dpcs: AtomicU64::new(0),
+        notifies: AtomicU64::new(0),
+        last_notify: AtomicU64::new(0),
+    }));
+    let dpc = pool::alloc_tracked(0x40);
+    if !dpc.is_null() {
+        ntos::dpc::KeInitializeDpc(dpc, cb::adapter_dpc as *const () as u64, fast as *const Fast as u64);
+        fast.dpc.store(dpc as u64, Ordering::Release);
+    }
+    with_adapter(id, |a| {
+        a.ctx = ctx;
+        a.fast = fast as *const Fast as usize;
+    });
     unsafe { wr::<u32>(fdo, io::DEV_FLAGS, rd::<u32>(fdo, io::DEV_FLAGS) & !io::DO_DEVICE_INITIALIZING) };
     note(id, format!("DxgkDdiAddDevice -> context {:#x}", ctx));
     STATUS_SUCCESS
@@ -413,6 +507,12 @@ fn start(id: usize, translated: *mut u8) -> NtStatus {
         core::ptr::copy_nonoverlapping(g.as_ptr(), info.as_mut_ptr().add(4), 16);
         wr::<u32>(info.as_mut_ptr(), 0x14, 0x1000 + id as u32);
     }
+    // A full WDDM driver's interrupt is dxgkrnl's to connect, before the
+    // driver starts (it enables the GPU's interrupts in StartDevice).
+    let display_only = with_adapter(id, |a| a.display_only).unwrap_or(true);
+    if !display_only {
+        connect_interrupt(id);
+    }
     let (f, ctx) = ddi(id, DDI_START_DEVICE);
     let (mut sources, mut children) = (0u32, 0u32);
     let f: extern "win64" fn(u64, *mut u8, *mut u8, *mut u32, *mut u32) -> NtStatus = unsafe { core::mem::transmute(f) };
@@ -420,14 +520,161 @@ fn start(id: usize, translated: *mut u8) -> NtStatus {
     ke::set_irql(0);
     note(id, format!("DxgkDdiStartDevice -> {:#010x}: {} source(s), {} child(ren)", st as u32, sources, children));
     if st < 0 {
+        disconnect_interrupt(id);
         return st;
     }
     with_adapter(id, |a| {
         a.sources = sources;
         a.started = true;
     });
+    if !display_only {
+        adapter_info(id);
+    }
     bring_up(id, children);
     STATUS_SUCCESS
+}
+
+// -----| a full WDDM adapter's interrupt |-----
+
+fn connect_interrupt(id: usize) {
+    let Some((pdo, fast)) = with_adapter(id, |a| (a.pdo, a.fast)) else { return };
+    let Some(f) = fast_of(fast as u64) else { return };
+    if f.isr == 0 {
+        note(id, String::from("the driver has no DxgkDdiInterruptRoutine"));
+        return;
+    }
+    match ntos::intr::connect_device(pdo as u64, isr_message as *const () as u64, isr_line as *const () as u64, fast as u64) {
+        Ok((k, msg)) => {
+            f.kint.store(k as u64, Ordering::Release);
+            note(id, format!("interrupt connected to DxgkDdiInterruptRoutine ({})", if msg { "message-signaled" } else { "line-based" }));
+        }
+        Err(st) => note(id, format!("no interrupt for the adapter ({:#010x})", st as u32)),
+    }
+}
+
+fn disconnect_interrupt(id: usize) {
+    let Some(fast) = with_adapter(id, |a| a.fast).and_then(|f| fast_of(f as u64)) else { return };
+    let k = fast.kint.swap(0, Ordering::AcqRel);
+    if k != 0 {
+        ntos::intr::disconnect_device(k as *mut ntos::intr::Kint);
+    }
+}
+
+extern "win64" fn isr_message(_k: u64, fast: u64, message: u32) -> u8 {
+    isr(fast, message)
+}
+
+extern "win64" fn isr_line(_k: u64, fast: u64) -> u8 {
+    isr(fast, 0)
+}
+
+/// DxgkDdiInterruptRoutine(MiniportDeviceContext, MessageNumber): TRUE when
+/// the interrupt was the adapter's.
+fn isr(fast: u64, message: u32) -> u8 {
+    let Some(f) = fast_of(fast) else { return 0 };
+    f.interrupts.fetch_add(1, Ordering::Relaxed);
+    let routine: extern "win64" fn(u64, u32) -> u8 = unsafe { core::mem::transmute(f.isr) };
+    let r = routine(f.ctx.load(Ordering::Relaxed), message);
+    if r != 0 {
+        f.claimed.fetch_add(1, Ordering::Relaxed);
+    }
+    r
+}
+
+// -----| DxgkDdiQueryAdapterInfo (full WDDM) |-----
+
+// DXGKARG_QUERYADAPTERINFO (0x30): Type 0, pInputData 8, InputDataSize
+// 0x10, pOutputData 0x18, OutputDataSize 0x20, Flags 0x24,
+// hKmdProcessHandle 0x28 (checked in k1's layout.c).
+const QAI_SIZE: usize = 0x30;
+pub const QAITYPE_DRIVERCAPS: u32 = 1;
+pub const QAITYPE_QUERYSEGMENT: u32 = 2;
+pub const QAITYPE_QUERYSEGMENT3: u32 = 5;
+// DXGK_DRIVERCAPS (0x250): HighestAcceptableAddress 0, MaxPointerWidth
+// 0x18, MaxPointerHeight 0x1C, PointerCaps 0x20, InterruptMessageNumber
+// 0x24, SchedulingCaps 0x40, MemoryManagementCaps 0x44,
+// GpuEngineTopology 0x4C, WDDMVersion 0x150.
+const CAPS_SIZE: usize = 0x250;
+// DXGK_QUERYSEGMENTIN (0x18, zero: no AGP aperture). DXGK_QUERYSEGMENTOUT
+// and ...OUT3 (0x20): NbSegment 0, pSegmentDescriptor 8,
+// PagingBufferSegmentId 0x10, PagingBufferSize 0x14,
+// PagingBufferPrivateDataSize 0x18. DXGK_SEGMENTDESCRIPTOR (0x38):
+// BaseAddress 0, CpuTranslatedAddress 8, Size 0x10, CommitLimit 0x28,
+// Flags 0x30. DXGK_SEGMENTDESCRIPTOR3 (0x48): Flags 0, BaseAddress 8,
+// CpuTranslatedAddress 0x10, Size 0x18, CommitLimit 0x30.
+const SEGIN_SIZE: usize = 0x18;
+const SEGOUT_SIZE: usize = 0x20;
+const SEGDESC_SIZE: usize = 0x38;
+const SEGDESC3_SIZE: usize = 0x48;
+/// DXGK_DRIVERCAPS.WDDMVersion from which drivers describe segments with
+/// QUERYSEGMENT3 (DXGKDDI_WDDMv2).
+const WDDM_2_0: u32 = 0x2000;
+
+fn query_adapter_info(id: usize, kind: u32, input: &mut [u8], output: &mut [u8]) -> NtStatus {
+    let (f, ctx) = ddi(id, DDI_QUERY_ADAPTER_INFO);
+    if f == 0 {
+        return STATUS_NOT_SUPPORTED;
+    }
+    let mut a = [0u8; QAI_SIZE];
+    unsafe {
+        let p = a.as_mut_ptr();
+        wr::<u32>(p, 0, kind);
+        wr::<u64>(p, 8, if input.is_empty() { 0 } else { input.as_mut_ptr() as u64 });
+        wr::<u32>(p, 0x10, input.len() as u32);
+        wr::<u64>(p, 0x18, output.as_mut_ptr() as u64);
+        wr::<u32>(p, 0x20, output.len() as u32);
+    }
+    let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    let st = f(ctx, a.as_ptr());
+    ke::set_irql(0);
+    st
+}
+
+/// What dxgkrnl asks a full WDDM driver after it starts: its capabilities
+/// and its memory segments.
+fn adapter_info(id: usize) {
+    let mut caps = vec![0u8; CAPS_SIZE];
+    let st = query_adapter_info(id, QAITYPE_DRIVERCAPS, &mut [], &mut caps);
+    let u = |o: usize| u32::from_le_bytes(caps[o..o + 4].try_into().unwrap());
+    let version = if st >= 0 { u(0x150) } else { 0 };
+    note(id, format!(
+        "DRIVERCAPS -> {:#010x}: WDDM {:#x}, highest address {:#x}, pointer {}x{} caps {:#x}, interrupt message {}, scheduling {:#x}, memory {:#x}, {} engine node(s)",
+        st as u32, version, u64::from_le_bytes(caps[0..8].try_into().unwrap()), u(0x18), u(0x1C), u(0x20), u(0x24), u(0x40), u(0x44), u(0x4C)
+    ));
+    with_adapter(id, |a| a.wddm_version = version);
+
+    // Segments: the count first, then the descriptors.
+    let (kind, dsize) = if version >= WDDM_2_0 { (QAITYPE_QUERYSEGMENT3, SEGDESC3_SIZE) } else { (QAITYPE_QUERYSEGMENT, SEGDESC_SIZE) };
+    let mut input = vec![0u8; SEGIN_SIZE];
+    let mut out = vec![0u8; SEGOUT_SIZE];
+    let st = query_adapter_info(id, kind, &mut input, &mut out);
+    let n = u32::from_le_bytes(out[0..4].try_into().unwrap()) as usize;
+    if st < 0 || n == 0 || n > 64 {
+        note(id, format!("QUERYSEGMENT{} -> {:#010x}, {} segment(s)", if kind == QAITYPE_QUERYSEGMENT3 { "3" } else { "" }, st as u32, n));
+        return;
+    }
+    let mut descs = vec![0u8; n * dsize];
+    out.fill(0);
+    unsafe {
+        wr::<u32>(out.as_mut_ptr(), 0, n as u32);
+        wr::<u64>(out.as_mut_ptr(), 8, descs.as_mut_ptr() as u64);
+    }
+    let st = query_adapter_info(id, kind, &mut input, &mut out);
+    let q = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let mut segs = Vec::new();
+    for d in descs.chunks_exact(dsize) {
+        segs.push(if kind == QAITYPE_QUERYSEGMENT3 {
+            Segment { flags: u32::from_le_bytes(d[0..4].try_into().unwrap()), base: q(d, 8), cpu: q(d, 0x10), size: q(d, 0x18) }
+        } else {
+            Segment { base: q(d, 0), cpu: q(d, 8), size: q(d, 0x10), flags: u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()) }
+        });
+    }
+    let paging = (u32::from_le_bytes(out[0x10..0x14].try_into().unwrap()), u32::from_le_bytes(out[0x14..0x18].try_into().unwrap()));
+    note(id, format!("segments -> {:#010x}: {}, paging buffers in segment {} ({} bytes)", st as u32, segs.len(), paging.0, paging.1));
+    for (i, sg) in segs.iter().enumerate() {
+        note(id, format!("  segment {}: {} MiB at GPU {:#x}, CPU {:#x}, flags {:#x}", i + 1, sg.size >> 20, sg.base, sg.cpu, sg.flags));
+    }
+    with_adapter(id, |a| a.segments = segs);
 }
 
 /// Memory resources (CmResourceTypeMemory) of a translated resource list.
@@ -510,6 +757,13 @@ fn bring_up(id: usize, children: u32) {
         note(id, String::from("no mode to show"));
         return;
     };
+    if !with_adapter(id, |a| a.display_only).unwrap_or(false) {
+        // A full WDDM driver scans out an allocation VidMm placed; until
+        // dxgkrnl makes one (the primary surface), it keeps showing what
+        // it showed after StartDevice (W4: WDDM_DESIGN.md).
+        note(id, String::from("full WDDM: no primary surface yet, so no mode is committed"));
+        return;
+    }
     match vidpn::commit(id, target, w, h) {
         Ok(()) => {}
         Err(why) => {
@@ -601,8 +855,10 @@ fn stop(id: usize) {
     if !started {
         return;
     }
-    if display_only {
-        // The driver hands the display back: what it shows now.
+    {
+        // The driver hands the display back: what it shows now. A full WDDM
+        // driver (WDDM 1.2 and later) has the same entry, and is stopped
+        // after it.
         let (f, ctx) = ddi(id, DDI_STOP_AND_RELEASE_POST);
         let mut back: Option<Display> = None;
         if f != 0 {
@@ -616,13 +872,16 @@ fn stop(id: usize) {
             note(id, format!("DxgkDdiStopDeviceAndReleasePostDisplayOwnership -> {:#010x}, {:?}", st as u32, back));
         }
         crate::gfx::graphics::give_back(id, back.filter(|d| d.width != 0));
-    } else {
+    }
+    if !display_only {
         let (f, ctx) = ddi(id, DDI_STOP_DEVICE);
         if f != 0 {
             let f: extern "win64" fn(u64) -> NtStatus = unsafe { core::mem::transmute(f) };
-            let _ = f(ctx);
+            let st = f(ctx);
             ke::set_irql(0);
+            note(id, format!("DxgkDdiStopDevice -> {:#010x}", st as u32));
         }
+        disconnect_interrupt(id);
     }
     with_adapter(id, |a| {
         a.started = false;
@@ -652,21 +911,32 @@ fn remove(id: usize) {
 
 /// One line per adapter (the terminal's DRIVER command).
 pub fn describe() -> Vec<String> {
-    ADAPTERS
-        .lock()
-        .iter()
-        .map(|a| {
-            format!(
-                "  adapter {} ({}): {}, mode {}, {} present(s)",
-                a.id,
-                ntos::image::name_of(a.driver_object as *mut u8).unwrap_or_default(),
-                if a.display_only { "display-only" } else { "full WDDM" },
-                match a.mode {
-                    Some(m) => format!("{}x{}", m.width, m.height),
-                    None => String::from("none"),
-                },
-                a.presents
-            )
-        })
-        .collect()
+    let mut out = Vec::new();
+    for a in ADAPTERS.lock().iter() {
+        out.push(format!(
+            "  adapter {} ({}): {}, mode {}, {} present(s)",
+            a.id,
+            ntos::image::name_of(a.driver_object as *mut u8).unwrap_or_default(),
+            if a.display_only { String::from("display-only") } else { format!("full WDDM {:#x}", a.wddm_version) },
+            match a.mode {
+                Some(m) => format!("{}x{}", m.width, m.height),
+                None => String::from("none"),
+            },
+            a.presents
+        ));
+        if let Some(f) = fast_of(a.fast as u64).filter(|f| f.kint.load(Ordering::Relaxed) != 0) {
+            out.push(format!(
+                "    interrupts {} ({} the GPU's), DPCs {}, notifications {} (last type {})",
+                f.interrupts.load(Ordering::Relaxed),
+                f.claimed.load(Ordering::Relaxed),
+                f.dpcs.load(Ordering::Relaxed),
+                f.notifies.load(Ordering::Relaxed),
+                f.last_notify.load(Ordering::Relaxed)
+            ));
+        }
+        for (i, sg) in a.segments.iter().enumerate() {
+            out.push(format!("    segment {}: {} MiB, CPU {:#x}, flags {:#x}", i + 1, sg.size >> 20, sg.cpu, sg.flags));
+        }
+    }
+    out
 }

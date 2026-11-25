@@ -790,6 +790,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     },
                     None => history.push(String::from("USAGE: DRIVER UNLOAD <name>")),
                 },
+                Some("TRACE") => {
+                    let on = parts.get(2).copied() != Some("OFF");
+                    crate::nt::ntos::TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
+                    history.push(alloc::format!("  driver trace {} (serial log)", if on { "on" } else { "off" }));
+                }
                 Some("OPEN") => {
                     // DRIVER OPEN <\Device\X or \??\X>: IRP_MJ_CREATE, then CLOSE.
                     match parts.get(2).and_then(|n| crate::nt::ntos::io::device_by_name(n)) {
@@ -827,7 +832,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     drop(list);
                     history.extend(crate::nt::ntos::pnp::describe());
                     history.extend(crate::nt::dxgk::describe());
-                    history.push(String::from("  USAGE: DRIVER LOAD <path.sys> [PCI IDs] | UNLOAD <name> | OPEN <dev> | IOCTL <dev> <code> [text]"));
+                    history.push(String::from("  USAGE: DRIVER LOAD <path.sys> [PCI IDs] | UNLOAD <name> | OPEN <dev> | IOCTL <dev> <code> [text] | TRACE [OFF]"));
                 }
             }
         }
@@ -1074,13 +1079,23 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "DMESG" => {
             // The kernel log, for machines with no serial port (klog.rs):
             // the last 30 lines, or those containing the text given.
-            let filter = parts[1..].join(" ");
-            let lines = crate::sys::klog::lines(&filter, 30);
-            if lines.is_empty() {
-                history.push(alloc::format!("DMESG: nothing containing '{}'", filter));
-            }
-            for l in lines {
-                history.push(l.chars().take(110).collect());
+            // DMESG SAVE <path>: all of it to a file, to take off the machine.
+            if parts.get(1).copied() == Some("SAVE") {
+                let path = parts.get(2).map(|p| p.to_ascii_lowercase()).unwrap_or_else(|| String::from("/dmesg.txt"));
+                let text = crate::sys::klog::text();
+                match crate::fs::vfs::VFS.write_file(&path, text.as_bytes()) {
+                    Ok(()) => history.push(alloc::format!("DMESG: {} bytes saved to {}", text.len(), path)),
+                    Err(e) => history.push(alloc::format!("DMESG SAVE: {:?}", e)),
+                }
+            } else {
+                let filter = parts[1..].join(" ");
+                let lines = crate::sys::klog::lines(&filter, 30);
+                if lines.is_empty() {
+                    history.push(alloc::format!("DMESG: nothing containing '{}'", filter));
+                }
+                for l in lines {
+                    history.push(l.chars().take(110).collect());
+                }
             }
         }
         "REBOOT" | "RESTART" => {

@@ -170,6 +170,23 @@ fn disconnect(k: *mut Kint) {
     drop(unsafe { Box::from_raw(k) });
 }
 
+/// For dxgkrnl, which connects a display adapter's interrupt itself (a
+/// WDDM driver never calls IoConnectInterruptEx): `message(Kint, context,
+/// message id)` if the device's interrupt is message-signaled, else
+/// `line(Kint, context)`. Returns the object and whether it is messages.
+pub fn connect_device(pdo: u64, message: u64, line: u64, context: u64) -> Result<(*mut Kint, bool), NtStatus> {
+    let vector = super::pnp::vector_of(pdo).ok_or(STATUS_NOT_SUPPORTED)?;
+    if super::pnp::is_message(pdo) {
+        connect(vector, message, context, core::ptr::null_mut(), 0, Some(0)).map(|k| (k, true))
+    } else {
+        connect(vector, line, context, core::ptr::null_mut(), 0, None).map(|k| (k, false))
+    }
+}
+
+pub fn disconnect_device(k: *mut Kint) {
+    disconnect(k);
+}
+
 // -----| IoConnectInterruptEx |-----
 
 // IO_CONNECT_INTERRUPT_PARAMETERS (checked in k1's layout.c). The three

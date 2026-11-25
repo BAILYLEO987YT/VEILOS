@@ -169,6 +169,27 @@ pub fn inf_ids(text: &str) -> Vec<String> {
     out
 }
 
+/// The device setup classes VEILOS's PCI bus driver files devices under:
+/// (GUID, class name).
+const CLASSES: [(&str, &str); 4] = [
+    ("{4d36e968-e325-11ce-bfc1-08002be10318}", "Display"),
+    ("{4d36e972-e325-11ce-bfc1-08002be10318}", "Net"),
+    ("{4d36e96c-e325-11ce-bfc1-08002be10318}", "MEDIA"),
+    ("{4d36e97d-e325-11ce-bfc1-08002be10318}", "System"),
+];
+
+/// Keys every Windows installation has, which drivers open without
+/// checking first (NVIDIA's DriverEntry opens Control\Class).
+pub fn base_keys() {
+    let class = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
+    for (guid, name) in CLASSES {
+        let key = format!(r"{}\{}", class, guid);
+        if crate::nt::registry::kernel_key(&key, true) == Some(true) {
+            crate::nt::registry::kernel_set(&key, "Class", 1, wide_z(name));
+        }
+    }
+}
+
 fn class_guid(pci: &PciDevice) -> &'static str {
     match pci.class {
         0x03 => "{4d36e968-e325-11ce-bfc1-08002be10318}", // Display
@@ -583,6 +604,25 @@ fn pnp_request(top: *mut u8, minor: u8, setup: impl FnOnce(*mut u8)) -> (NtStatu
     )
 }
 
+/// The hardware and compatible IDs (in Windows' order) of every PCI
+/// device whose IDs include one of `wanted`, for choosing an .inf install
+/// section before the driver loads.
+pub fn present_ids(wanted: &[String]) -> Vec<String> {
+    let wanted: Vec<String> = wanted.iter().map(|s| s.to_ascii_uppercase()).collect();
+    let mut out = Vec::new();
+    for dev in crate::hal::devices() {
+        if dev.pci.header_type != 0 {
+            continue;
+        }
+        let (_, hw, compat) = ids_of(&dev.pci);
+        if hw.iter().chain(compat.iter()).any(|id| wanted.contains(id)) {
+            out.extend(hw);
+            out.extend(compat);
+        }
+    }
+    out
+}
+
 /// After DriverEntry: give the driver every unclaimed PCI device whose IDs
 /// match `ids`. The number of devices started.
 pub fn start_driver(name: &str, drv: *mut u8, ids: &[String]) -> usize {
@@ -672,6 +712,11 @@ fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice
         crate::nt::registry::kernel_set(&dk, "Service", 1, wide_z(name));
         crate::nt::registry::kernel_set(&dk, "Driver", 1, wide_z(&format!("{}\\{:04}", class_guid(&d.pci), d.class_index)));
         crate::nt::registry::kernel_set(&dk, "ClassGUID", 1, wide_z(class_guid(&d.pci)));
+        // Then what the driver's .inf installs for this device.
+        let ids: Vec<String> = d.hardware_ids.iter().chain(d.compatible_ids.iter()).cloned().collect();
+        if let Some(what) = super::inf::install_device(name, &ids, &driver_key(d), &dk) {
+            crate::serial_println!("[PNP] {} installed {}", name, what);
+        }
     });
     crate::serial_println!(
         "[PNP] {:02x}:{:02x}.{} {:04x}:{:04x} -> {} ({}, interrupt {})",

@@ -17,8 +17,9 @@ use crate::nt::ntos::{self, ke, mm, pool, NtStatus, STATUS_INVALID_PARAMETER, ST
 pub const INTERFACE_SIZE: usize = 0x240;
 const IF_DEVICE_HANDLE: usize = 0x08;
 
+/// The adapter a DeviceHandle (its `Fast` record) is.
 fn id_of(h: u64) -> usize {
-    h as usize
+    super::fast_of(h).map(|f| f.id).unwrap_or(0)
 }
 
 /// DXGKRNL_INTERFACE for adapter `id`, in pool.
@@ -40,6 +41,7 @@ pub fn make_interface(id: usize) -> *mut u8 {
         (0x50, unmap_memory as *const ()),
         (0x58, write_device_space as *const ()),
         (0x60, is_device_present as *const ()),
+        (0x80, notify_interrupt as *const ()),
         (0x88, notify_dpc as *const ()),
         (0x90, super::vidpn::query_vidpn_interface as *const ()),
         (0x98, super::vidpn::query_monitor_interface as *const ()),
@@ -54,7 +56,7 @@ pub fn make_interface(id: usize) -> *mut u8 {
     unsafe {
         wr::<u32>(p, 0, INTERFACE_SIZE as u32);
         wr::<u32>(p, 4, version);
-        wr::<u64>(p, IF_DEVICE_HANDLE, id as u64);
+        wr::<u64>(p, IF_DEVICE_HANDLE, with_adapter(id, |a| a.fast as u64).unwrap_or(0));
         // Everything not done yet answers STATUS_NOT_SUPPORTED.
         let mut off = 0x10;
         while off < INTERFACE_SIZE {
@@ -154,35 +156,35 @@ extern "win64" fn unmap_memory(_h: u64, va: u64) -> NtStatus {
     }
 }
 
-/// DxgkCbQueueDpc: the driver's DxgkDdiDpcRoutine, as a DPC.
+/// DxgkCbQueueDpc: the driver's DxgkDdiDpcRoutine, as a DPC. Called from
+/// the driver's interrupt routine, so it touches only the adapter's `Fast`.
 extern "win64" fn queue_dpc(h: u64) -> u8 {
-    let dpc = dpc_of(id_of(h));
-    if dpc.is_null() {
+    let Some(f) = super::fast_of(h) else { return 0 };
+    let dpc = f.dpc.load(core::sync::atomic::Ordering::Acquire);
+    if dpc == 0 {
         return 0;
     }
-    ntos::dpc::KeInsertQueueDpc(dpc, 0, 0)
+    ntos::dpc::KeInsertQueueDpc(dpc as *mut u8, 0, 0)
 }
 
-static DPCS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-fn dpc_of(id: usize) -> *mut u8 {
-    let mut list = DPCS.lock();
-    if let Some(&(_, d)) = list.iter().find(|x| x.0 == id) {
-        return d as *mut u8;
+/// The KDPC's routine: DxgkDdiDpcRoutine(MiniportDeviceContext).
+pub extern "win64" fn adapter_dpc(_dpc: *mut u8, fast: u64, _a: u64, _b: u64) {
+    let Some(f) = super::fast_of(fast) else { return };
+    f.dpcs.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if f.dpc_routine != 0 {
+        let r: extern "win64" fn(u64) = unsafe { core::mem::transmute(f.dpc_routine) };
+        r(f.ctx.load(core::sync::atomic::Ordering::Relaxed));
     }
-    let d = pool::alloc_tracked(0x40);
-    if !d.is_null() {
-        ntos::dpc::KeInitializeDpc(d, adapter_dpc as *const () as u64, id as u64);
-        list.push((id, d as usize));
-    }
-    d
 }
 
-extern "win64" fn adapter_dpc(_dpc: *mut u8, id: u64, _a: u64, _b: u64) {
-    let (f, ctx) = super::ddi(id as usize, super::DDI_DPC_ROUTINE);
-    if f != 0 {
-        let f: extern "win64" fn(u64) = unsafe { core::mem::transmute(f) };
-        f(ctx);
+/// DxgkCbNotifyInterrupt(DeviceHandle, DXGKARGCB_NOTIFY_INTERRUPT_DATA*):
+/// from the interrupt routine, what the GPU finished (fences, flips,
+/// vsync). Counted; acting on it is the scheduler's (W5).
+extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
+    let Some(f) = super::fast_of(h) else { return };
+    f.notifies.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if !data.is_null() {
+        f.last_notify.store(unsafe { rd::<u32>(data, 0) } as u64, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -228,9 +230,18 @@ fn device_space(h: u64, kind: u32, buf: *mut u8, off: u32, len: u32, done: *mut 
 /// MessageNumber, ReturnValue*): the routine with the device's interrupt
 /// held off. Display-only drivers have no interrupt connected through
 /// dxgkrnl, so this runs it at the highest driver IRQL.
-extern "win64" fn synchronize_execution(_h: u64, routine: u64, context: u64, _message: u32, ret: *mut u8) -> NtStatus {
+extern "win64" fn synchronize_execution(h: u64, routine: u64, context: u64, _message: u32, ret: *mut u8) -> NtStatus {
     if routine == 0 {
         return STATUS_INVALID_PARAMETER;
+    }
+    // A full WDDM adapter's interrupt is connected: under its lock.
+    let kint = super::fast_of(h).map(|f| f.kint.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(0);
+    if kint != 0 {
+        let r = ntos::intr::KeSynchronizeExecution(kint as *mut ntos::intr::Kint, routine, context);
+        if !ret.is_null() {
+            unsafe { ret.write(r) };
+        }
+        return STATUS_SUCCESS;
     }
     let old = ke::KfRaiseIrql(0x8);
     let f: extern "win64" fn(u64) -> u8 = unsafe { core::mem::transmute(routine) };
