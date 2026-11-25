@@ -110,8 +110,19 @@ pub fn clear() {
     }
 }
 
-/// Log the last `n` calls (oldest first; repeats of one import folded) to the serial log, with how many
-/// calls were made in all.
+/// Calls too common to say much about what a driver was doing: left out
+/// of a dump (counted), so the ones that matter fit in the kernel log.
+const ROUTINE: &[&str] = &[
+    "KeGetCurrentIrql", "KfRaiseIrql", "KeLowerIrql", "KeGetCurrentProcessorNumberEx",
+    "ExFreePoolWithTag", "ExFreePool", "ExDeleteResourceLite",
+    "KeAcquireInStackQueuedSpinLock", "KeReleaseInStackQueuedSpinLock",
+    "KeAcquireSpinLockRaiseToDpc", "KeReleaseSpinLock",
+    "ExAcquireResourceExclusiveLite", "ExAcquireResourceSharedLite", "ExReleaseResourceLite",
+    "KeEnterCriticalRegion", "KeLeaveCriticalRegion", "RtlAnsiCharToUnicodeChar",
+];
+
+/// Log the last `n` calls (oldest first; repeats of one import folded, the
+/// ROUTINE ones left out) to the serial log.
 pub fn dump(why: &str, n: usize) {
     let total = NEXT.load(Ordering::Acquire);
     if total == 0 {
@@ -119,7 +130,18 @@ pub fn dump(why: &str, n: usize) {
     }
     let names = NAMES.lock();
     let n = (n.min(RING) as u64).min(total);
-    crate::serial_println!("[NTOS] {}: the last {} of {} calls into VEILOS:", why, n, CALLS.load(Ordering::Relaxed));
+    crate::serial_println!(
+        "[NTOS] {}: the last {} of {} calls into VEILOS (routine ones left out):",
+        why, n, CALLS.load(Ordering::Relaxed)
+    );
+    let mut skipped = 0u64;
+    // Runs of one import (with routine calls between) print once.
+    let (mut last, mut run) = (usize::MAX, 0u64);
+    let end_run = |run: u64| {
+        if run > 0 {
+            crate::serial_println!("[NTOS]     ... and {} more of these", run);
+        }
+    };
     for k in total - n..total {
         let e = &ENTRIES[(k as usize) % RING];
         if e.seq.load(Ordering::Acquire) != k + 1 {
@@ -128,10 +150,24 @@ pub fn dump(why: &str, n: usize) {
         let w = e.what.load(Ordering::Relaxed) as usize;
         let name = names.get(w).map_or("?", |(_, n)| n.as_str());
         let again = e.again.load(Ordering::Relaxed);
+        if ROUTINE.contains(&name) {
+            skipped += 1 + again;
+            continue;
+        }
+        if w == last {
+            run += 1 + again;
+            skipped = 0;
+            continue;
+        }
+        end_run(run);
+        (last, run) = (w, 0);
         let more = if again > 0 { format!(", then {} more", again) } else { String::new() };
+        let gap = if skipped > 0 { format!(" [{} routine]", skipped) } else { String::new() };
+        skipped = 0;
         crate::serial_println!(
-            "[NTOS]   {}({:#x}, {:#x}, {:#x}){}",
-            name, e.a[0].load(Ordering::Relaxed), e.a[1].load(Ordering::Relaxed), e.a[2].load(Ordering::Relaxed), more
+            "[NTOS]   {}({:#x}, {:#x}, {:#x}){}{}",
+            name, e.a[0].load(Ordering::Relaxed), e.a[1].load(Ordering::Relaxed), e.a[2].load(Ordering::Relaxed), more, gap
         );
     }
+    end_run(run);
 }

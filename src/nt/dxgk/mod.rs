@@ -383,7 +383,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
     };
     ke::set_irql(0);
     if st < 0 {
-        ntos::calltrace::dump(&format!("adapter {}: DxgkDdiAddDevice failed ({:#010x})", id, st as u32), 120);
+        ntos::calltrace::dump(&format!("adapter {}: DxgkDdiAddDevice failed ({:#010x})", id, st as u32), 4096);
         ADAPTERS.lock().retain(|a| a.id != id);
         io::IoDetachDevice(lower);
         io::IoDeleteDevice(fdo);
@@ -522,7 +522,7 @@ fn start(id: usize, translated: *mut u8) -> NtStatus {
     ke::set_irql(0);
     note(id, format!("DxgkDdiStartDevice -> {:#010x}: {} source(s), {} child(ren)", st as u32, sources, children));
     if st < 0 {
-        ntos::calltrace::dump(&format!("adapter {}: DxgkDdiStartDevice failed ({:#010x})", id, st as u32), 200);
+        ntos::calltrace::dump(&format!("adapter {}: DxgkDdiStartDevice failed ({:#010x})", id, st as u32), 4096);
         disconnect_interrupt(id);
         return st;
     }

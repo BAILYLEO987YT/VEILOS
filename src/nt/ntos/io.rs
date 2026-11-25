@@ -725,7 +725,16 @@ pub extern "win64" fn IoGetDeviceObjectPointer(name: *const u8, _access: u32, fi
     match open_device(&n) {
         None => {
             if super::tracing() {
-                crate::serial_println!("[NTOS] trace: IoGetDeviceObjectPointer: no device {}", n);
+                // NVIDIA probes \Device\NTPNP_PCI0000 to 9999: one line for a
+                // numbered series, not 10,000 (each line is slow on a real
+                // serial port, and they would push the rest out of DMESG).
+                static LAST: Mutex<String> = Mutex::new(String::new());
+                let series = n.trim_end_matches(|c: char| c.is_ascii_digit());
+                let mut last = LAST.lock();
+                if last.as_str() != series {
+                    crate::serial_println!("[NTOS] trace: IoGetDeviceObjectPointer: no device {} (later ones in this series not logged)", n);
+                    *last = String::from(series);
+                }
             }
             super::STATUS_OBJECT_NAME_NOT_FOUND
         }

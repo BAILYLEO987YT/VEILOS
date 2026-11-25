@@ -335,7 +335,7 @@ fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
     super::ke::set_irql(0);
     crate::serial_println!("[NTOS] {} DriverEntry returned {:#010x}", name, status as u32);
     if status < 0 {
-        super::calltrace::dump(&format!("{} DriverEntry failed", name), 400);
+        super::calltrace::dump(&format!("{} DriverEntry failed", name), 4096);
         DRIVERS.lock().retain(|d| d.name != name);
     }
     Ok((name, status))

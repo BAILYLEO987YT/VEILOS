@@ -2,7 +2,7 @@
 // VEILOS: the kernel log, kept in memory
 // =============================================================================
 //
-// Everything `serial_println!` writes is also kept here, the last 128 KiB of
+// Everything `serial_println!` writes is also kept here, the last 1 MiB of
 // it, so it can be read on a machine with no serial port: the terminal's
 // `DMESG [TEXT]` shows the last lines (those containing TEXT). On a real PC
 // that is how a driver's start-up gets reported back.
@@ -14,7 +14,7 @@
 use alloc::{string::String, vec::Vec};
 use spin::Mutex;
 
-const SIZE: usize = 128 * 1024;
+const SIZE: usize = 1024 * 1024;
 
 pub struct Ring {
     buf: [u8; SIZE],
