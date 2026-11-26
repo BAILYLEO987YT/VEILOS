@@ -215,7 +215,9 @@ pub extern "win64" fn open_physical_memory_object(a: *mut u8) -> NtStatus {
     if !locked(|| PMOS.lock().contains_key(&h)) {
         return STATUS_INVALID_PARAMETER;
     }
-    unsafe { wr::<u64>(a, 0x10, open_amo(h)) };
+    let amo = open_amo(h);
+    unsafe { wr::<u64>(a, 0x10, amo) };
+    ntos::trace_note(format_args!("DxgkCbOpenPhysicalMemoryObject({:#x}) -> {:#x}", h, amo));
     STATUS_SUCCESS
 }
 
@@ -227,19 +229,19 @@ pub extern "win64" fn close_physical_memory_object(a: *const u8) {
 }
 
 // DXGKARGCB_ALLOCATE_ADL: hAdapterMemoryObject 0, Offset 8, Size 0x10,
-// Flags 0x18 (RequireContiguous 1, PreferContiguous 2), pAdl 0x20 (the
-// driver's DXGK_ADL to fill: PageCount 0, Flags 4 (Contiguous 1),
-// BasePageNumber or Pages* 8). A list of pages points into the object's
-// own, which lives as long as it does. FREE_ADL: hAdapterMemoryObject 0,
+// Flags 0x18 (RequireContiguous 1, PreferContiguous 2), pAdl 0x20: out,
+// the DXGK_ADL dxgkrnl allocates (PageCount 0, Flags 4 (Contiguous 1),
+// BasePageNumber or Pages* 8), freed with FreeAdl. VEILOS's is one pool
+// block: the ADL, then its own copy of the page list when the pages
+// aren't contiguous. (It was taken for the driver's to fill once: NVIDIA
+// passes none, got STATUS_INVALID_PARAMETER, and its start-up ended
+// waiting for the buffer's pages.) FREE_ADL: hAdapterMemoryObject 0,
 // pAdl 8.
 pub extern "win64" fn allocate_adl(a: *mut u8) -> NtStatus {
     if a.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (amo, off, size, flags, adl): (u64, u64, u64, u32, u64) = unsafe { (rd(a, 0), rd(a, 8), rd(a, 0x10), rd(a, 0x18), rd(a, 0x20)) };
-    if adl == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
+    let (amo, off, size, flags): (u64, u64, u64, u32) = unsafe { (rd(a, 0), rd(a, 8), rd(a, 0x10), rd(a, 0x18)) };
     let got = locked(|| {
         let pmo_h = *AMOS.lock().get(&amo)?;
         let pmos = PMOS.lock();
@@ -249,28 +251,49 @@ pub extern "win64" fn allocate_adl(a: *mut u8) -> NtStatus {
         if last > pmo.pfns.len() || first >= last {
             return None;
         }
-        let run = &pmo.pfns[first..last];
-        let contiguous = run.windows(2).all(|w| w[1] == w[0] + 1);
-        Some((run.len() as u32, contiguous, run[0], run.as_ptr() as u64))
+        Some(pmo.pfns[first..last].to_vec())
     });
-    let Some((count, contiguous, base, list)) = got else {
+    let Some(run) = got else {
         ntos::refused(format_args!("DxgkCbAllocateAdl({:#x}, {:#x}+{:#x})", amo, off, size));
         return STATUS_INVALID_PARAMETER;
     };
+    let contiguous = run.windows(2).all(|w| w[1] == w[0] + 1);
     if flags & 1 != 0 && !contiguous {
         ntos::refused(format_args!("DxgkCbAllocateAdl({:#x}): contiguous required, the pages aren't", amo));
         return STATUS_NO_MEMORY;
     }
-    unsafe {
-        let p = adl as *mut u8;
-        wr::<u32>(p, 0, count);
-        wr::<u32>(p, 4, contiguous as u32);
-        wr::<u64>(p, 8, if contiguous { base } else { list });
+    let bytes = 0x10 + if contiguous { 0 } else { run.len() * 8 };
+    let adl = ntos::pool::alloc_tracked(bytes);
+    if adl.is_null() {
+        return STATUS_NO_MEMORY;
     }
+    unsafe {
+        wr::<u32>(adl, 0, run.len() as u32);
+        wr::<u32>(adl, 4, contiguous as u32);
+        if contiguous {
+            wr::<u64>(adl, 8, run[0]);
+        } else {
+            let list = adl.add(0x10) as *mut u64;
+            core::ptr::copy_nonoverlapping(run.as_ptr(), list, run.len());
+            wr::<u64>(adl, 8, list as u64);
+        }
+        wr::<u64>(a, 0x20, adl as u64);
+    }
+    ntos::trace_note(format_args!(
+        "DxgkCbAllocateAdl({:#x}, {:#x}+{:#x}) -> {} page(s){}, first {:#x}",
+        amo, off, size, run.len(), if contiguous { ", contiguous" } else { "" }, run[0]
+    ));
     STATUS_SUCCESS
 }
 
-pub extern "win64" fn free_adl(_a: *const u8) {}
+pub extern "win64" fn free_adl(a: *const u8) {
+    if !a.is_null() {
+        let adl: u64 = unsafe { rd(a, 8) };
+        if adl != 0 {
+            ntos::pool::free_tracked(adl as *mut u8);
+        }
+    }
+}
 
 // -----| WDDM 2.4: (hAdapter, arguments) |-----
 

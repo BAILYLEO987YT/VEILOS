@@ -168,17 +168,19 @@ static void MemoryCallbacks(K3 *k) {
         pfn0 = (ULONG64)(MmGetPhysicalAddress(m1.pMappedAddress).QuadPart >> 12);
     }
     // Its pages, for the device.
-    a.hAdapterMemoryObject = c.hAdapterMemoryObject; a.Size = 0x10000; a.pAdl = &adl;
+    a.hAdapterMemoryObject = c.hAdapterMemoryObject; a.Size = 0x10000; // pAdl: dxgkrnl's, out
     s4 = NT_SUCCESS(s1) ? k->Dxgk.DxgkCbAllocateAdl(&a) : s1;
+    if (NT_SUCCESS(s4) && a.pAdl) adl = *a.pAdl;
     if (NT_SUCCESS(s4) && adl.PageCount == 16)
         first_ok = (adl.Flags.Contiguous ? adl.BasePageNumber : adl.Pages[0]) == pfn0;
     // A contiguous one says so in its ADL.
     cc.hAdapter = k->Dxgk.DeviceHandle; cc.Size = 0x4000; cc.Type = DXGK_PHYSICAL_MEMORY_TYPE_CONTIGUOUS_MEMORY;
     cc.CacheType = DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED; cc.ContiguousMemory.HighestAcceptableAddress.QuadPart = 0xFFFFFFFF;
     s5 = k->Dxgk.DxgkCbCreatePhysicalMemoryObject(&cc);
-    ac.hAdapterMemoryObject = cc.hAdapterMemoryObject; ac.Size = 0x4000; ac.pAdl = &adlc;
+    ac.hAdapterMemoryObject = cc.hAdapterMemoryObject; ac.Size = 0x4000;
     ac.Flags.RequireContiguous = 1;
     s6 = NT_SUCCESS(s5) ? k->Dxgk.DxgkCbAllocateAdl(&ac) : s5;
+    if (NT_SUCCESS(s6) && ac.pAdl) adlc = *ac.pAdl;
     // WDDM 2.4's two.
     acm.NumberOfBytes = 0x2000; acm.HighestAcceptableAddress.QuadPart = -1; acm.CacheType = DXGK_MEMORY_CACHING_TYPE_CACHED;
     s7 = k->Dxgk.DxgkCbAllocateContiguousMemory(k->Dxgk.DeviceHandle, &acm);
@@ -191,7 +193,8 @@ static void MemoryCallbacks(K3 *k) {
         NT_SUCCESS(s5) && NT_SUCCESS(s6) && adlc.PageCount == 4 && adlc.Flags.Contiguous && NT_SUCCESS(s7) && NT_SUCCESS(s8) && mdl_ok ? "ok" : "FAILED",
         s1, s2, s3, s4, adl.PageCount, first_ok ? "matches" : "DIFFERS", s5, s6, adlc.Flags.Contiguous, s7, s8, mdl_ok, seen);
     // Taken down again.
-    if (NT_SUCCESS(s4)) { fa.hAdapterMemoryObject = a.hAdapterMemoryObject; fa.pAdl = &adl; k->Dxgk.DxgkCbFreeAdl(&fa); }
+    if (NT_SUCCESS(s4)) { fa.hAdapterMemoryObject = a.hAdapterMemoryObject; fa.pAdl = a.pAdl; k->Dxgk.DxgkCbFreeAdl(&fa); }
+    if (NT_SUCCESS(s6)) { fa.hAdapterMemoryObject = ac.hAdapterMemoryObject; fa.pAdl = ac.pAdl; k->Dxgk.DxgkCbFreeAdl(&fa); }
     if (NT_SUCCESS(s3)) { u.hPhysicalMemoryObject = c.hPhysicalMemoryObject; u.pBaseAddress = m2.pMappedAddress; u.Size = 0x1000; k->Dxgk.DxgkCbUnmapPhysicalMemory(&u); }
     if (NT_SUCCESS(s2)) { u.hPhysicalMemoryObject = c.hPhysicalMemoryObject; u.pBaseAddress = m1.pMappedAddress; u.Size = 0x10000; k->Dxgk.DxgkCbUnmapPhysicalMemory(&u); }
     if (NT_SUCCESS(s1)) { d.hPhysicalMemoryObject = c.hPhysicalMemoryObject; d.hAdapterMemoryObject = c.hAdapterMemoryObject; k->Dxgk.DxgkCbDestroyPhysicalMemoryObject(&d); }
