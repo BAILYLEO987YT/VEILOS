@@ -572,6 +572,28 @@ extern "win64" fn isr_line(_k: u64, fast: u64) -> u8 {
     isr(fast, 0)
 }
 
+/// Each adapter's interrupt counts, to the log: whether its device's
+/// interrupts arrive and what the driver makes of them (DRIVER LOAD logs
+/// them with each save of the kernel log, terminal.rs).
+pub fn log_interrupt_counts() {
+    let fasts: Vec<u64> = match ADAPTERS.try_lock() {
+        Some(a) => a.iter().map(|a| a.fast as u64).collect(),
+        None => return,
+    };
+    for h in fasts {
+        let Some(f) = fast_of(h) else { continue };
+        crate::serial_println!(
+            "[DXGK] adapter {}: {} interrupt(s), {} claimed, {} DPC(s), {} DxgkCbNotifyInterrupt (last type {})",
+            f.id,
+            f.interrupts.load(Ordering::Relaxed),
+            f.claimed.load(Ordering::Relaxed),
+            f.dpcs.load(Ordering::Relaxed),
+            f.notifies.load(Ordering::Relaxed),
+            f.last_notify.load(Ordering::Relaxed)
+        );
+    }
+}
+
 /// DxgkDdiInterruptRoutine(MiniportDeviceContext, MessageNumber): TRUE when
 /// the interrupt was the adapter's.
 fn isr(fast: u64, message: u32) -> u8 {

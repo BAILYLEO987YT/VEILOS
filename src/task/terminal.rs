@@ -44,6 +44,7 @@ const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
 /// driver can take the screen away (the PC went black), and DMESG SAVE then
 /// means typing blind. Its line for the terminal.
 fn save_driver_log() -> String {
+    crate::nt::dxgk::log_interrupt_counts();
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
         Ok(()) => {
