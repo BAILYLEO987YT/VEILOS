@@ -1066,9 +1066,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
         InitializeObjectAttributes(&soa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         if (NT_SUCCESS(ZwOpenFile(&sf, GENERIC_READ, &soa, &sio, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
             ZwClose(sf);
+            // A wait nothing ends but its timeout: the log names it.
+            KEVENT never;
+            KeInitializeEvent(&never, NotificationEvent, FALSE);
             DbgPrint("veiltest: slow load, 40 s\n");
             forty.QuadPart = -400000000LL;
-            KeDelayExecutionThread(KernelMode, FALSE, &forty);
+            KeWaitForSingleObject(&never, Executive, KernelMode, FALSE, &forty);
         }
     }
 

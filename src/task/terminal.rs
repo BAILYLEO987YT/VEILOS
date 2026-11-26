@@ -45,6 +45,7 @@ const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
 /// means typing blind. Its line for the terminal.
 fn save_driver_log() -> String {
     crate::nt::dxgk::log_interrupt_counts();
+    crate::nt::ntos::ke::log_long_waits(5_000);
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
         Ok(()) => {

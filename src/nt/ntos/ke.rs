@@ -321,11 +321,89 @@ fn pause() {
 }
 
 pub extern "win64" fn KeWaitForSingleObject(obj: *mut u8, _reason: u32, _mode: u8, _alertable: u8, timeout: *const i64) -> NtStatus {
+    let tracing = super::tracing();
+    let token = if tracing && !try_take_peek(obj) { Some(wait_begin(obj, timeout)) } else { None };
     let st = wait_until(|| try_take(obj), timeout);
-    if st == STATUS_TIMEOUT && super::tracing() {
+    if let Some(t) = token {
+        wait_end(t);
+    }
+    if st == STATUS_TIMEOUT && tracing {
         note_timeout(obj, timeout);
     }
     st
+}
+
+/// Whether a wait on `obj` would be satisfied at once (without taking it).
+fn try_take_peek(obj: *mut u8) -> bool {
+    signal(obj).load(Ordering::Acquire) > 0
+}
+
+// While tracing: the waits under way, so a driver stuck waiting (its
+// start-up on the PC stopped with no error and no timed-out wait) can be
+// named: what, since when, the thread, and the driver frames on its stack.
+
+struct Waiting {
+    token: u64,
+    obj: u64,
+    thread: u64,
+    since: u64,
+    timeout: i64,
+    frames: [u64; 8],
+    n: usize,
+}
+
+static WAITS: spin::Mutex<alloc::vec::Vec<Waiting>> = spin::Mutex::new(alloc::vec::Vec::new());
+static WAIT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn wait_begin(obj: *mut u8, timeout: *const i64) -> u64 {
+    let token = WAIT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    let mut frames = [0u64; 8];
+    let n = super::seh::scan_stack(rsp, &mut frames);
+    let w = Waiting {
+        token,
+        obj: obj as u64,
+        thread: crate::arch::smp::current_thread(),
+        since: crate::arch::time::now_ms(),
+        timeout: if timeout.is_null() { i64::MIN } else { unsafe { timeout.read() } },
+        frames,
+        n,
+    };
+    x86_64::instructions::interrupts::without_interrupts(|| WAITS.lock().push(w));
+    token
+}
+
+fn wait_end(token: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| WAITS.lock().retain(|w| w.token != token));
+}
+
+/// Log the waits under way for at least `min_ms`: the object (kind, state,
+/// a mutex's owner), the waiting thread, how long, and its driver frames.
+pub fn log_long_waits(min_ms: u64) {
+    let now = crate::arch::time::now_ms();
+    let lines: alloc::vec::Vec<alloc::string::String> = x86_64::instructions::interrupts::without_interrupts(|| {
+        WAITS.lock().iter().filter(|w| now.saturating_sub(w.since) >= min_ms).map(|w| {
+            let obj = w.obj as *mut u8;
+            let kind = unsafe { obj.read() };
+            let owner = if kind == MUTANT { mutant_owner(obj).load(Ordering::Relaxed) } else { 0 };
+            let mut at = alloc::string::String::new();
+            let _ = super::seh::write_address(&mut at, w.obj);
+            let mut s = alloc::format!(
+                "[NTOS] trace: thread {:#x} has waited {} s on {} (kind {}, signal {}, owner {:#x}), timeout {}:",
+                w.thread, now.saturating_sub(w.since) / 1000, at, kind, signal(obj).load(Ordering::Relaxed), owner,
+                if w.timeout == i64::MIN { alloc::string::String::from("none") } else { alloc::format!("{} ms", w.timeout.unsigned_abs() / 10_000) }
+            );
+            for &f in &w.frames[..w.n] {
+                s.push(' ');
+                let _ = super::seh::write_address(&mut s, f);
+            }
+            s
+        }).collect()
+    });
+    for l in lines {
+        crate::serial_println!("{}", l);
+    }
 }
 
 /// While tracing: a wait on `obj` that timed out, logged the first time
