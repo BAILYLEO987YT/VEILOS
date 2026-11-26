@@ -682,6 +682,45 @@ fn log_device(dev: &PciDevice) {
 // -----| Registry queries |-----
 // =====================================================================
 
+/// The bridges between bus `bus` and the root, nearest first: each one's
+/// secondary..subordinate range (config 0x19, 0x1A) holds the bus below.
+pub fn bridges_above(bus: u8) -> Vec<PciDevice> {
+    let all = devices();
+    let mut out = Vec::new();
+    let mut bus = bus;
+    while bus != 0 {
+        let up = all.iter().filter(|d| d.is_bridge()).find(|d| {
+            let n = d.address().read_u32(REG_BUS_NUMBERS);
+            let (secondary, subordinate) = ((n >> 8) as u8, (n >> 16) as u8);
+            secondary == bus || (secondary < bus && bus <= subordinate && secondary != 0)
+        });
+        let Some(b) = up else { break };
+        bus = b.bus;
+        out.push(b.clone());
+        if out.len() > 16 {
+            break;
+        }
+    }
+    out
+}
+
+/// Let a device reach memory and be reached: memory decode and bus
+/// mastering on every bridge above it, as Windows' PCI bus driver sets them
+/// when it starts a device (a bridge without bus mastering stops the
+/// device's DMA on its way up). Each bridge's command register before, for
+/// the log: (bridge, old value).
+pub fn open_path_to(dev: &PciDevice) -> Vec<(PciDevice, u16)> {
+    let mut changed = Vec::new();
+    for b in bridges_above(dev.bus) {
+        let old = b.command();
+        if old & (CMD_MEMORY_SPACE | CMD_BUS_MASTER) != (CMD_MEMORY_SPACE | CMD_BUS_MASTER) {
+            b.set_command_bits(CMD_MEMORY_SPACE | CMD_BUS_MASTER);
+        }
+        changed.push((b, old));
+    }
+    changed
+}
+
 /// Snapshot of every registered device.
 pub fn devices() -> Vec<PciDevice> {
     DEVICES.lock().clone()

@@ -498,7 +498,21 @@ extern "win64" fn pdo_dispatch(dev: *mut u8, irp: *mut u8) -> NtStatus {
     let Some((pci, device_id, instance, hw, compat)) = found else { return complete(irp, current, 0) };
     match minor {
         IRP_MN_START_DEVICE => {
+            let before = pci.command();
             pci.set_command_bits(crate::hal::pci::CMD_MEMORY_SPACE | crate::hal::pci::CMD_IO_SPACE | crate::hal::pci::CMD_BUS_MASTER);
+            // And every bridge above it, as Windows' PCI driver does.
+            let path = crate::hal::pci::open_path_to(&pci);
+            let mut line = alloc::format!(
+                "[PNP] {:02x}:{:02x}.{} started: command {:#06x} -> {:#06x}",
+                pci.bus, pci.device, pci.function, before, pci.command()
+            );
+            for (b, old) in &path {
+                line.push_str(&alloc::format!(
+                    "; bridge {:02x}:{:02x}.{} {:#06x} -> {:#06x}",
+                    b.bus, b.device, b.function, old, b.command()
+                ));
+            }
+            crate::serial_println!("{}", line);
             complete(irp, STATUS_SUCCESS, 0)
         }
         IRP_MN_QUERY_REMOVE_DEVICE | IRP_MN_REMOVE_DEVICE | IRP_MN_STOP_DEVICE | 0x03 | 0x05 | 0x06 | IRP_MN_SURPRISE_REMOVAL
