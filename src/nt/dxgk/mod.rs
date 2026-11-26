@@ -651,6 +651,40 @@ fn log_nvidia_registers() {
         }
         ntos::mm::MmUnmapIoSpace(va, 0x3000);
         crate::serial_println!("{}", line);
+        dump_nvidia_engines(id, bar0);
+    }
+}
+
+/// Once per adapter, the second time it's asked (30 s into a driver load):
+/// raw dumps of the GPU's command fetch and scheduling state, reads only.
+/// NVIDIA's start-up on the PC waits forever on a completion word its
+/// first work should write: whether the work reached the GPU shows here.
+/// PFIFO runlist/scheduling 0x2200..0x2400, PBDMA 0 0x40000..0x40200,
+/// PGRAPH status 0x400700..0x400720, the channel table 0x800000 (first 32
+/// channels, 8 bytes each), PCCSR.
+fn dump_nvidia_engines(id: usize, bar0: u64) {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    if ASKED.fetch_add(1, Ordering::Relaxed) != 1 {
+        return;
+    }
+    let ranges: &[(u64, u64)] = &[(0x2200, 0x200), (0x40000, 0x200), (0x400700, 0x20), (0x800000, 0x100)];
+    for &(off, len) in ranges {
+        let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
+        if va == 0 {
+            continue;
+        }
+        let base = va + (off & 0xFFF);
+        for row in (0..len).step_by(0x20) {
+            let mut line = alloc::format!("[DXGK] adapter {}: GPU {:#08x}:", id, off + row);
+            for k in (0..0x20).step_by(4) {
+                if row + k < len {
+                    let v = unsafe { core::ptr::read_volatile((base + row + k) as *const u32) };
+                    line.push_str(&alloc::format!(" {:08x}", v));
+                }
+            }
+            crate::serial_println!("{}", line);
+        }
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
     }
 }
 
