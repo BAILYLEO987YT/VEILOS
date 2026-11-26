@@ -206,6 +206,12 @@ pub fn set_current_thread(cpu: usize, thread: u64) {
     unsafe { (*percpu_ptr(cpu)).current_thread = thread };
 }
 
+/// KPRCB.CurrentThread on this CPU: the running thread as Windows drivers
+/// see it (KeGetCurrentThread).
+pub fn current_thread() -> u64 {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe { (*percpu_ptr(cpu_index())).current_thread })
+}
+
 #[repr(C, align(16))]
 struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
 

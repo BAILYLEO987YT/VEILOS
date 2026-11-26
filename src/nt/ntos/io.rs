@@ -997,8 +997,13 @@ pub extern "win64" fn PsGetCurrentProcessId() -> u64 {
     crate::sched::kthread::current_pid() as u64 * 4
 }
 
+/// Each thread's own: (CPU, thread number on it), as Windows ids go (a
+/// multiple of 4). It used to be one per CPU, which two of a driver's
+/// threads on one CPU then shared.
 pub extern "win64" fn PsGetCurrentThreadId() -> u64 {
-    (crate::arch::smp::cpu_index() as u64 + 1) * 4
+    let id = crate::sched::kthread::current_id();
+    let (cpu, n) = (id >> 48, id & 0xFFFF_FFFF);
+    ((cpu << 20 | n) + 1) * 4
 }
 
 pub extern "win64" fn IoIsWdmVersionAvailable(major: u8, _minor: u8) -> u8 {

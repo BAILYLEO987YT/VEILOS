@@ -81,7 +81,7 @@ pub fn lookup(module: &str, name: &str) -> Option<u64> {
                 ke::KeAcquireInStackQueuedSpinLock, ke::KeReleaseInStackQueuedSpinLock,
                 ke::KeAcquireInStackQueuedSpinLockAtDpcLevel, ke::KeReleaseInStackQueuedSpinLockFromDpcLevel,
                 ke::KeInitializeEvent, ke::KeSetEvent, ke::KeResetEvent, ke::KeClearEvent, ke::KeReadStateEvent,
-                ke::KeInitializeSemaphore, ke::KeReleaseSemaphore, ke::KeInitializeMutex, ke::KeReleaseMutex,
+                ke::KeInitializeSemaphore, ke::KeReleaseSemaphore, ke::KeInitializeMutex, ke::KeReleaseMutex, ke::KeReadStateMutex,
                 ke::KeWaitForSingleObject, ke::KeWaitForMultipleObjects, ke::KeDelayExecutionThread,
                 ke::KeEnterCriticalRegion, ke::KeLeaveCriticalRegion,
                 // time, processors, bug checks

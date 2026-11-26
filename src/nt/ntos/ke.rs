@@ -179,14 +179,53 @@ pub extern "win64" fn KeReleaseSemaphore(sem: *mut u8, _increment: i32, adjustme
     old
 }
 
-/// KMUTANT: header, then MutantListEntry, OwnerThread (at 0x28), ...
-/// VEILOS's version: SignalState 1 = free, 0 = owned (no recursion count).
+/// KMUTANT: header, then MutantListEntry (0x18), OwnerThread (0x28), Abandoned
+/// (0x30), ApcDisable (0x31). As Windows keeps it: SignalState 1 = free,
+/// and 1 - n while its owner holds it n times over (a mutex is recursive
+/// for its owner). OwnerThread is the owner's KeGetCurrentThread.
+const MUTANT_OWNER: usize = 0x28;
+
 pub extern "win64" fn KeInitializeMutex(m: *mut u8, _level: u32) {
     header_init(m, MUTANT, 0x38, 1);
+    unsafe { core::ptr::write_bytes(m.add(0x18), 0, 0x20) };
 }
 
+fn mutant_owner(m: *mut u8) -> &'static AtomicU64 {
+    unsafe { &*(m.add(MUTANT_OWNER) as *const AtomicU64) }
+}
+
+/// Take a mutex if it's free, or again if this thread owns it.
+fn mutant_take(m: *mut u8) -> bool {
+    let me = crate::arch::smp::current_thread();
+    let s = signal(m);
+    if s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        mutant_owner(m).store(me, Ordering::Release);
+        return true;
+    }
+    // Only the owner changes the count while it's held.
+    if mutant_owner(m).load(Ordering::Acquire) == me && s.load(Ordering::Acquire) <= 0 {
+        s.fetch_sub(1, Ordering::AcqRel);
+        return true;
+    }
+    false
+}
+
+/// KeReleaseMutex: one hold less; free once the last is given back. The
+/// previous SignalState.
 pub extern "win64" fn KeReleaseMutex(m: *mut u8, _wait: u8) -> i32 {
-    signal(m).swap(1, Ordering::AcqRel)
+    let s = signal(m);
+    let old = s.load(Ordering::Acquire);
+    if old >= 1 {
+        return old; // not held (Windows bugchecks: MUTANT_NOT_OWNED)
+    }
+    if old == 0 {
+        mutant_owner(m).store(0, Ordering::Release);
+    }
+    s.fetch_add(1, Ordering::AcqRel)
+}
+
+pub extern "win64" fn KeReadStateMutex(m: *mut u8) -> i32 {
+    signal(m).load(Ordering::Acquire)
 }
 
 /// Take the object if it's signalled; true if this wait is satisfied.
@@ -195,8 +234,9 @@ fn try_take(obj: *mut u8) -> bool {
     let s = signal(obj);
     match kind {
         NOTIFICATION_EVENT => s.load(Ordering::Acquire) > 0,
+        MUTANT => mutant_take(obj),
         // Satisfying a wait on these consumes a signal.
-        SYNCHRONIZATION_EVENT | MUTANT | SYNCHRONIZATION_TIMER => s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
+        SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
         SEMAPHORE => {
             let mut v = s.load(Ordering::Acquire);
             while v > 0 {
@@ -281,7 +321,57 @@ fn pause() {
 }
 
 pub extern "win64" fn KeWaitForSingleObject(obj: *mut u8, _reason: u32, _mode: u8, _alertable: u8, timeout: *const i64) -> NtStatus {
-    wait_until(|| try_take(obj), timeout)
+    let st = wait_until(|| try_take(obj), timeout);
+    if st == STATUS_TIMEOUT && super::tracing() {
+        note_timeout(obj, timeout);
+    }
+    st
+}
+
+/// While tracing: a wait on `obj` that timed out, logged the first time
+/// and every 10000th (a driver waiting in a loop for something VEILOS
+/// never signals timed out 200000 times on the test PC): the object's kind,
+/// state, owner if a mutex, and the timeout.
+fn note_timeout(obj: *mut u8, timeout: *const i64) {
+    static SEEN: spin::Mutex<alloc::vec::Vec<(u64, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
+    let Some(mut seen) = SEEN.try_lock() else { return };
+    let n = match seen.iter_mut().find(|e| e.0 == obj as u64) {
+        Some(e) => {
+            e.1 += 1;
+            e.1
+        }
+        None => {
+            if seen.len() >= 64 {
+                return;
+            }
+            seen.push((obj as u64, 1));
+            1
+        }
+    };
+    drop(seen);
+    if n != 1 && n % 10_000 != 0 {
+        return;
+    }
+    let kind = unsafe { obj.read() };
+    let name = match kind {
+        NOTIFICATION_EVENT => "notification event",
+        SYNCHRONIZATION_EVENT => "synchronization event",
+        MUTANT => "mutex",
+        SEMAPHORE => "semaphore",
+        8 => "notification timer",
+        SYNCHRONIZATION_TIMER => "synchronization timer",
+        6 => "thread",
+        _ => "object",
+    };
+    let owner = if kind == MUTANT { mutant_owner(obj).load(Ordering::Relaxed) } else { 0 };
+    let t = if timeout.is_null() { 0 } else { unsafe { timeout.read() } };
+    let mut at = alloc::string::String::new();
+    let _ = super::seh::write_address(&mut at, obj as u64);
+    crate::serial_println!(
+        "[NTOS] trace: wait #{} on {} ({} {}, signal {}, owner {:#x}) timed out after {} ms; this thread {:#x}",
+        n, at, name, kind, signal(obj).load(Ordering::Relaxed), owner, t.unsigned_abs() / 10_000,
+        crate::arch::smp::current_thread()
+    );
 }
 
 /// WaitAny (1): the index of the object that ended the wait; WaitAll (0):

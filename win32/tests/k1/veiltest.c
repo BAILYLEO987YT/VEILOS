@@ -215,11 +215,21 @@ NTSTATUS VeilIoctl(PDEVICE_OBJECT dev, PIRP irp) {
 }
 
 static PKTHREAD g_sys_kthread;
+// The thread's id, and its wait on a mutex DriverEntry owns (it must not
+// get it: STATUS_TIMEOUT).
+static KMUTEX g_mutex;
+static HANDLE g_thread_tid;
+static NTSTATUS g_thread_mutex = -1;
 
 static VOID VeilThread(PVOID ctx) {
+    LARGE_INTEGER zero;
     UNREFERENCED_PARAMETER(ctx);
     g_sys_kthread = KeGetCurrentThread(); // gs:[0x188], inline
     KeWaitForSingleObject(&g_go, Executive, KernelMode, FALSE, NULL);
+    g_thread_tid = PsGetCurrentThreadId();
+    zero.QuadPart = 0;
+    g_thread_mutex = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+    if (g_thread_mutex == STATUS_SUCCESS) KeReleaseMutex(&g_mutex, FALSE);
     g_thread_value = 7;
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -735,16 +745,35 @@ static void SelfTest(PUNICODE_STRING reg, PDEVICE_OBJECT dev) {
     }
 
     // A system thread: waits for g_go, sets a value, ends; we wait on its object.
+    // Meanwhile this thread owns a mutex twice over (a KMUTEX is recursive
+    // for its owner), which the other thread can't take; its thread id is
+    // its own.
     {
         HANDLE th;
         PVOID obj;
+        LARGE_INTEGER zero;
+        NTSTATUS m1, m2, m3;
+        BOOLEAN owner;
+        zero.QuadPart = 0;
+        KeInitializeMutex(&g_mutex, 0);
+        m1 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+        m2 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+        owner = g_mutex.OwnerThread == KeGetCurrentThread();
         KeInitializeEvent(&g_go, SynchronizationEvent, FALSE);
         st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, VeilThread, NULL);
         if (NT_SUCCESS(st) && NT_SUCCESS(ObReferenceObjectByHandle(th, SYNCHRONIZE, NULL, KernelMode, &obj, NULL))) {
             KeSetEvent(&g_go, IO_NO_INCREMENT, FALSE);
             st = KeWaitForSingleObject(obj, Executive, KernelMode, FALSE, &second);
-            if (st == STATUS_SUCCESS && g_thread_value == 7) g_passed |= T_THREAD;
-            DbgPrint("veiltest: system thread wait %08lx, value %ld\n", st, g_thread_value);
+            KeReleaseMutex(&g_mutex, FALSE);
+            KeReleaseMutex(&g_mutex, FALSE);
+            // Free again: anyone may take it.
+            m3 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+            if (m3 == STATUS_SUCCESS) KeReleaseMutex(&g_mutex, FALSE);
+            if (st == STATUS_SUCCESS && g_thread_value == 7 && m1 == STATUS_SUCCESS && m2 == STATUS_SUCCESS && owner &&
+                g_thread_mutex == STATUS_TIMEOUT && m3 == STATUS_SUCCESS && g_thread_tid != PsGetCurrentThreadId())
+                g_passed |= T_THREAD;
+            DbgPrint("veiltest: system thread wait %08lx, value %ld; mutex %08lx %08lx owner %d, other thread %08lx, after %08lx; thread ids %p %p\n",
+                     st, g_thread_value, m1, m2, owner, g_thread_mutex, m3, PsGetCurrentThreadId(), g_thread_tid);
             ObDereferenceObject(obj);
             ZwClose(th);
         }
