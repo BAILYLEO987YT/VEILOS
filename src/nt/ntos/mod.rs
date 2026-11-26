@@ -85,6 +85,13 @@ pub fn tracing() -> bool {
     TRACE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// While tracing: note what a driver asked and what VEILOS answered.
+pub fn trace_note(what: core::fmt::Arguments) {
+    if tracing() {
+        crate::serial_println!("[NTOS] trace: {}", what);
+    }
+}
+
 /// While tracing: log a request VEILOS turned down (memory, a mapping).
 pub fn refused(what: core::fmt::Arguments) {
     if tracing() {

@@ -110,6 +110,29 @@ static void TimedOperations(K3 *k) {
         st, s1, s2, s3, s4, ms, op.TimeoutTriggered);
 }
 
+// The feature callbacks a WDDM 2.6+ driver asks at start (NVIDIA's does):
+// nothing optional is on, a feature the driver always has on stays on, and
+// the second POST-display call answers as the first.
+static void FeatureCallbacks(K3 *k) {
+    DXGKARGCB_ISFEATUREENABLED fe;
+    DXGKARGCB_QUERYFEATURESUPPORT q1, q2;
+    DXGK_DISPLAY_INFORMATION d;
+    DXGK_DISPLAY_OWNERSHIP_FLAGS fl;
+    NTSTATUS s1, s2, s3, s4;
+    RtlZeroMemory(&fe, sizeof fe); RtlZeroMemory(&q1, sizeof q1); RtlZeroMemory(&q2, sizeof q2);
+    fe.DeviceHandle = k->Dxgk.DeviceHandle; fe.FeatureId = 1; fe.Enabled = TRUE;
+    q1.DeviceHandle = k->Dxgk.DeviceHandle; q1.FeatureId = 1; q1.DriverSupportState = DXGK_FEATURE_SUPPORT_STABLE; q1.Enabled = TRUE;
+    q2.DeviceHandle = k->Dxgk.DeviceHandle; q2.FeatureId = 1; q2.DriverSupportState = DXGK_FEATURE_SUPPORT_ALWAYS_ON;
+    fl.Value = 0xFFFFFFFF;
+    s1 = k->Dxgk.DxgkCbIsFeatureEnabled(&fe);
+    s2 = k->Dxgk.DxgkCbQueryFeatureSupport(&q1);
+    s3 = k->Dxgk.DxgkCbQueryFeatureSupport(&q2);
+    s4 = k->Dxgk.DxgkCbAcquirePostDisplayOwnership2(k->Dxgk.DeviceHandle, &d, &fl);
+    LOG("feature callbacks: %s (%08x %08x %08x %08x; enabled %u, stable %u, always on %u, POST %ux%u flags %x)",
+        s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && !fe.Enabled && !q1.Enabled && q2.Enabled && d.Width != 0 && fl.Value == 0 ? "ok" : "FAILED",
+        s1, s2, s3, s4, fe.Enabled, q1.Enabled, q2.Enabled, d.Width, d.Height, fl.Value);
+}
+
 static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFACE dxgk, PULONG sources, PULONG children) {
     K3 *k = (K3 *)ctx;
     ULONG got = 0;
@@ -125,7 +148,8 @@ static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFAC
         k->DeviceInfo.TranslatedResourceList ? k->DeviceInfo.TranslatedResourceList->Count : 0,
         k->DeviceInfo.SystemMemorySize.QuadPart >> 20, &k->DeviceInfo.DeviceRegistryPath);
     TimedOperations(k);
-    st =k->Dxgk.DxgkCbAcquirePostDisplayOwnership(k->Dxgk.DeviceHandle, &k->Post);
+    FeatureCallbacks(k);
+    st = k->Dxgk.DxgkCbAcquirePostDisplayOwnership(k->Dxgk.DeviceHandle, &k->Post);
     if (!NT_SUCCESS(st) || k->Post.Width == 0 || !Bpp(k->Post.ColorFormat)) {
         LOG("no POST display to drive (%08x, %ux%u format %u)", st, k->Post.Width, k->Post.Height, k->Post.ColorFormat);
         return STATUS_UNSUCCESSFUL;

@@ -52,6 +52,10 @@ pub fn make_interface(id: usize) -> *mut u8 {
         (0xD8, acquire_post_display_ownership as *const ()),
         (0xE8, power_component as *const ()),
         (0xF0, power_component as *const ()),
+        (slot_of("DxgkCbAcquirePostDisplayOwnership2"), acquire_post_display_ownership2 as *const ()),
+        (slot_of("DxgkCbReportDiagnostic"), report_diagnostic as *const ()),
+        (slot_of("DxgkCbIsFeatureEnabled"), is_feature_enabled as *const ()),
+        (slot_of("DxgkCbQueryFeatureSupport"), query_feature_support as *const ()),
     ];
     unsafe {
         wr::<u32>(p, 0, INTERFACE_SIZE as u32);
@@ -85,6 +89,11 @@ pub fn make_interface(id: usize) -> *mut u8 {
         }
     }
     p
+}
+
+/// The offset of the callback called `name` (in slot_name's list).
+fn slot_of(name: &str) -> usize {
+    (0x10..INTERFACE_SIZE).step_by(8).find(|&o| slot_name(o) == Some(name)).expect("a DxgkCb callback slot_name knows")
 }
 
 /// The DXGKRNL_INTERFACE callback at `off` (d3dkmddi.h order).
@@ -124,15 +133,64 @@ fn slot_name(off: usize) -> Option<&'static str> {
 }
 
 /// Any callback VEILOS doesn't do yet.
-extern "win64" fn not_supported(h: u64) -> NtStatus {
+/// While tracing, the call tracer's stub for the slot ran just before: its
+/// newest entry names the callback.
+extern "win64" fn not_supported(_h: u64) -> NtStatus {
     static SEEN: Mutex<bool> = Mutex::new(false);
-    ntos::refused(format_args!("a DxgkCb callback VEILOS doesn't have (the call list names it)"));
+    if ntos::tracing() {
+        let mut which = alloc::string::String::new();
+        ntos::calltrace::write_latest(&mut which);
+        ntos::refused(format_args!("a DxgkCb callback VEILOS doesn't have ({})", which));
+    }
     let mut s = SEEN.lock();
     if !*s {
         *s = true;
-        crate::serial_println!("[DXGK] adapter {}: a DxgkCb callback VEILOS doesn't have yet was called", h);
+        crate::serial_println!("[DXGK] a DxgkCb callback VEILOS doesn't have yet was called (DRIVER TRACE names it)");
     }
     STATUS_NOT_SUPPORTED
+}
+
+// DXGKARGCB_ISFEATUREENABLED: DeviceHandle 0, FeatureId 8, Enabled 0xC.
+/// DxgkCbIsFeatureEnabled: no optional OS feature is on here.
+extern "win64" fn is_feature_enabled(args: *mut u8) -> NtStatus {
+    if args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let id: u32 = unsafe { rd(args, 8) };
+    unsafe { wr::<u8>(args, 0xC, 0) };
+    ntos::trace_note(format_args!("DxgkCbIsFeatureEnabled(feature {}): no", id));
+    STATUS_SUCCESS
+}
+
+// DXGKARGCB_QUERYFEATURESUPPORT: DeviceHandle 0, FeatureId 8,
+// DriverSupportState 0xC (0 always off, 1 experimental, 2 stable, 3
+// always on), Enabled 0x10.
+/// DxgkCbQueryFeatureSupport: only what the driver always has on.
+extern "win64" fn query_feature_support(args: *mut u8) -> NtStatus {
+    if args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (id, state): (u32, u32) = unsafe { (rd(args, 8), rd(args, 0xC)) };
+    let on = state == 3;
+    unsafe { wr::<u8>(args, 0x10, on as u8) };
+    ntos::trace_note(format_args!("DxgkCbQueryFeatureSupport(feature {}, driver state {}): {}", id, state, if on { "on" } else { "off" }));
+    STATUS_SUCCESS
+}
+
+/// DxgkCbReportDiagnostic(DeviceHandle, DXGK_DIAGNOSTIC_HEADER*): taken
+/// and dropped.
+extern "win64" fn report_diagnostic(_h: u64, _diag: *const u8) -> NtStatus {
+    STATUS_SUCCESS
+}
+
+/// DxgkCbAcquirePostDisplayOwnership2(DeviceHandle, DisplayInfo*,
+/// DXGK_DISPLAY_OWNERSHIP_FLAGS*): the first version's answer, with no
+/// flags (framebuffer state unknown).
+extern "win64" fn acquire_post_display_ownership2(h: u64, info: *mut u8, flags: *mut u32) -> NtStatus {
+    if !flags.is_null() {
+        unsafe { flags.write(0) };
+    }
+    acquire_post_display_ownership(h, info)
 }
 
 extern "win64" fn eval_acpi_method(_h: u64, uid: u32, input: *const u8, _in_len: u32, _out: *mut u8, _out_len: u32) -> NtStatus {
