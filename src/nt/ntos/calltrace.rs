@@ -230,3 +230,20 @@ pub fn write_last(w: &mut dyn core::fmt::Write, n: usize) {
         let _ = w.write_str("\n");
     }
 }
+
+/// Calls noted so far (the next entry's number): with `what_at`, what code
+/// that can't take a lock or allocate (an interrupt routine) called.
+pub fn seq() -> u64 {
+    NEXT.load(Ordering::Acquire)
+}
+
+/// The import entry `n` (a `seq` value) called, if it's still in the ring.
+pub fn what_at(n: u64) -> Option<u64> {
+    let e = &ENTRIES[(n as usize) % RING];
+    (e.seq.load(Ordering::Acquire) == n + 1).then(|| e.what.load(Ordering::Relaxed))
+}
+
+/// An import's name by its number (`what_at`), for the log.
+pub fn name_of(what: u64) -> alloc::string::String {
+    NAMES.lock().get(what as usize).map_or_else(|| format!("#{}", what), |(_, n)| n.clone())
+}

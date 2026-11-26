@@ -34,6 +34,10 @@ const TIMER_DUE: usize = 0x18;
 const TIMER_DPC: usize = 0x30;
 const TIMER_PERIOD: usize = 0x3C;
 
+/// DPCs run so far, every driver's (the hang watchdog's and DRIVER LOAD's
+/// logs: whether a driver's DPCs run at all).
+pub static RUN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Queued DPCs, oldest first.
 static QUEUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Set timers: (timer, due time in VEILOS milliseconds).
@@ -131,6 +135,7 @@ fn drain_inner() {
         });
         let Some(d) = next else { break };
         let dpc = d as *mut u8;
+        RUN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         unsafe {
             field(dpc, DPC_DATA).write(0);
             let routine: extern "win64" fn(*mut u8, u64, u64, u64) = core::mem::transmute(field(dpc, DPC_ROUTINE).read());

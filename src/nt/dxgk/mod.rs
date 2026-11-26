@@ -180,7 +180,14 @@ pub struct Fast {
     /// DxgkCbNotifyInterrupt calls, and the last DXGK_INTERRUPT_TYPE.
     pub notifies: AtomicU64,
     pub last_notify: AtomicU64,
+    /// While tracing: the calls into VEILOS the driver's interrupt routine
+    /// made the last time (import numbers, calltrace), and the IRQL it ran at.
+    pub isr_calls: [AtomicU64; ISR_CALLS],
+    pub isr_calls_n: AtomicU64,
+    pub isr_irql: AtomicU64,
 }
+
+pub const ISR_CALLS: usize = 12;
 
 pub fn fast_of(h: u64) -> Option<&'static Fast> {
     if h == 0 {
@@ -404,6 +411,9 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         dpcs: AtomicU64::new(0),
         notifies: AtomicU64::new(0),
         last_notify: AtomicU64::new(0),
+        isr_calls: [const { AtomicU64::new(0) }; ISR_CALLS],
+        isr_calls_n: AtomicU64::new(0),
+        isr_irql: AtomicU64::new(0),
     }));
     let dpc = pool::alloc_tracked(0x40);
     if !dpc.is_null() {
@@ -591,7 +601,16 @@ pub fn log_interrupt_counts() {
             f.notifies.load(Ordering::Relaxed),
             f.last_notify.load(Ordering::Relaxed)
         );
+        let n = (f.isr_calls_n.load(Ordering::Relaxed) as usize).min(ISR_CALLS);
+        if f.interrupts.load(Ordering::Relaxed) > 0 && ntos::tracing() {
+            let calls: Vec<alloc::string::String> = f.isr_calls[..n].iter().map(|w| ntos::calltrace::name_of(w.load(Ordering::Relaxed))).collect();
+            crate::serial_println!(
+                "[DXGK] adapter {}: its interrupt routine, last time, ran at IRQL {} and called: {}",
+                f.id, f.isr_irql.load(Ordering::Relaxed), if calls.is_empty() { alloc::string::String::from("nothing in VEILOS") } else { calls.join(", ") }
+            );
+        }
     }
+    crate::serial_println!("[NTOS] {} DPC(s) run so far, all drivers'", ntos::dpc::RUN.load(Ordering::Relaxed));
 }
 
 /// DxgkDdiInterruptRoutine(MiniportDeviceContext, MessageNumber): TRUE when
@@ -600,7 +619,27 @@ fn isr(fast: u64, message: u32) -> u8 {
     let Some(f) = fast_of(fast) else { return 0 };
     f.interrupts.fetch_add(1, Ordering::Relaxed);
     let routine: extern "win64" fn(u64, u32) -> u8 = unsafe { core::mem::transmute(f.isr) };
+    let tracing = ntos::tracing();
+    let before = if tracing { ntos::calltrace::seq() } else { 0 };
+    if tracing {
+        f.isr_irql.store(ntos::ke::irql() as u64, Ordering::Relaxed);
+    }
     let r = routine(f.ctx.load(Ordering::Relaxed), message);
+    if tracing {
+        // What it called: numbers only (no lock, no allocation here).
+        let after = ntos::calltrace::seq();
+        let mut n = 0;
+        for k in before..after {
+            if n == ISR_CALLS {
+                break;
+            }
+            if let Some(w) = ntos::calltrace::what_at(k) {
+                f.isr_calls[n].store(w, Ordering::Relaxed);
+                n += 1;
+            }
+        }
+        f.isr_calls_n.store(n as u64, Ordering::Relaxed);
+    }
     if r != 0 {
         f.claimed.fetch_add(1, Ordering::Relaxed);
     }
