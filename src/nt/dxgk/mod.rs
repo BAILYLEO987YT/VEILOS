@@ -187,7 +187,7 @@ pub struct Fast {
     pub isr_irql: AtomicU64,
 }
 
-pub const ISR_CALLS: usize = 12;
+pub const ISR_CALLS: usize = 24;
 
 pub fn fast_of(h: u64) -> Option<&'static Fast> {
     if h == 0 {

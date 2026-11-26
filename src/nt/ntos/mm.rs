@@ -54,6 +54,23 @@ pub fn phys_of(va: u64) -> Option<u64> {
     mapper.translate_addr(VirtAddr::new_truncate(va)).map(|p| p.as_u64())
 }
 
+/// Write back and drop the cache lines of [va, va + len), then fence.
+/// Fresh pages are zeroed through the physical-memory map, which is cached:
+/// left in the cache, those zeros could be written back to memory any time
+/// later, over what a driver has since written through an uncached or
+/// write-combining mapping of the same page, and a device that reads memory
+/// without snooping (a GPU's uncached buffers) would see neither in time.
+/// Windows flushes the same way when it hands out memory of another
+/// cache type.
+fn flush_lines(va: u64, len: u64) {
+    let mut p = va & !63;
+    while p < va + len {
+        unsafe { core::arch::x86_64::_mm_clflush(p as *const u8) };
+        p += 64;
+    }
+    unsafe { core::arch::x86_64::_mm_mfence() };
+}
+
 fn cache_flags(cache: u32) -> PageTableFlags {
     match cache {
         MM_NON_CACHED => PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH,
@@ -386,6 +403,7 @@ pub extern "win64" fn MmAllocatePagesForMdlEx(_low: u64, high: u64, _skip: u64, 
         let pa = f.start_address().as_u64();
         unsafe {
             core::ptr::write_bytes((off + pa) as *mut u8, 0, 4096);
+            flush_lines(off + pa, 4096);
             pfn_array(mdl).add(i as usize).write(pa >> 12);
         }
     }
@@ -433,6 +451,7 @@ pub extern "win64" fn MmAllocateContiguousMemorySpecifyCache(bytes: usize, _low:
     let pa = f.start_address().as_u64();
     let off = crate::mm::memory::get_phys_mem_offset().as_u64();
     unsafe { core::ptr::write_bytes((off + pa) as *mut u8, 0, (pages * 4096) as usize) };
+    flush_lines(off + pa, pages * 4096);
     let pfns: alloc::vec::Vec<u64> = (0..pages).map(|i| (pa >> 12) + i).collect();
     let Some(va) = map_pfns(&pfns, cache) else {
         crate::mm::memory::deallocate_contiguous(f, pages as usize);
