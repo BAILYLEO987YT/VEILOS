@@ -268,7 +268,7 @@ pub fn take_sample(rip: u64, rsp: u64, flags: u64) -> bool {
     if crate::arch::smp::cpu_index() == 0 && TEST_DEAF.load(Ordering::Relaxed) && !crate::sys::crash::stopping() {
         return true; // CRASH BUSY DEAF: as if the NMI never got through
     }
-    if crate::arch::smp::cpu_index() != 0 || !SAMPLE_ASKED.swap(false, Ordering::AcqRel) {
+    if crate::arch::smp::cpu_index() != SAMPLE_CPU.load(Ordering::Acquire) || !SAMPLE_ASKED.swap(false, Ordering::AcqRel) {
         return false;
     }
     SAMPLE_RIP.store(rip, Ordering::Relaxed);
@@ -282,6 +282,47 @@ pub fn take_sample(rip: u64, rsp: u64, flags: u64) -> bool {
     SAMPLE_STACK_N.store(n as u64, Ordering::Relaxed);
     SAMPLE_SEQ.fetch_add(1, Ordering::Release);
     true
+}
+
+/// The CPU a sample is asked of: the BSP, or `sample_cpu`'s.
+static SAMPLE_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Where CPU `cpu` is now (from another CPU, with interrupts on): an NMI
+/// it answers in the NMI handler, as the BSP's samples. (rip, IRQL, the
+/// interrupted RFLAGS, driver addresses on its stack), or None if it
+/// didn't answer in 50 ms (or a sample of the BSP is under way). For
+/// DRIVER LOAD's log: where a driver's start-up thread is.
+pub fn sample_cpu(cpu: usize) -> Option<(u64, u64, u64, alloc::vec::Vec<u64>)> {
+    if cpu == crate::arch::smp::cpu_index() || SAMPLE_ASKED.load(Ordering::Acquire) || SAMPLES.load(Ordering::Relaxed) > 0 {
+        return None;
+    }
+    let seq = SAMPLE_SEQ.load(Ordering::Acquire);
+    SAMPLE_CPU.store(cpu, Ordering::Release);
+    SAMPLE_ASKED.store(true, Ordering::Release);
+    if !crate::arch::smp::nmi_cpu(cpu) {
+        SAMPLE_ASKED.store(false, Ordering::Release);
+        SAMPLE_CPU.store(0, Ordering::Release);
+        return None;
+    }
+    let end = crate::arch::time::now_ms() + 50;
+    while SAMPLE_SEQ.load(Ordering::Acquire) == seq && crate::arch::time::now_ms() < end {
+        core::hint::spin_loop();
+    }
+    let got = SAMPLE_SEQ.load(Ordering::Acquire) != seq;
+    SAMPLE_ASKED.store(false, Ordering::Release);
+    SAMPLE_CPU.store(0, Ordering::Release);
+    // The watchdog's own log isn't for this one.
+    SAMPLE_SHOWN.store(SAMPLE_SEQ.load(Ordering::Acquire), Ordering::Relaxed);
+    if !got {
+        return None;
+    }
+    let n = (SAMPLE_STACK_N.load(Ordering::Relaxed) as usize).min(STACK_N);
+    Some((
+        SAMPLE_RIP.load(Ordering::Relaxed),
+        SAMPLE_IRQL.load(Ordering::Relaxed),
+        SAMPLE_FLAGS.load(Ordering::Relaxed),
+        SAMPLE_STACK[..n].iter().map(|f| f.load(Ordering::Relaxed)).collect(),
+    ))
 }
 
 /// From the NMI handler: true if this NMI is the watchdog's, for this CPU.

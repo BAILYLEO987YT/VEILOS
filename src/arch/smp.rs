@@ -1210,6 +1210,16 @@ pub fn nmi_bsp() -> bool {
     unsafe { send_icr(id, 0x0000_4400) }
 }
 
+/// An NMI to CPU `cpu` (an online one): the watchdog's sample of where it
+/// is (sys/watchdog.rs `sample_cpu`). False if it can't be sent.
+pub fn nmi_cpu(cpu: usize) -> bool {
+    if LAPIC_BASE.load(Ordering::Relaxed) == 0 || cpu >= MAX_CPUS || CPU_ONLINE.load(Ordering::Acquire) & (1 << cpu) == 0 {
+        return false;
+    }
+    let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+    unsafe { send_icr(id, 0x0000_4400) }
+}
+
 /// Each AP jumps here after the SIPI.
 ///
 /// At this point the AP is in 64-bit mode (QEMU qemu64 CPU) with:

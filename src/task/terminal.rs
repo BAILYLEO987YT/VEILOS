@@ -46,6 +46,24 @@ const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
 fn save_driver_log() -> String {
     crate::nt::dxgk::log_interrupt_counts();
     crate::nt::ntos::ke::log_long_waits(5_000);
+    // Where the load's own thread is (the PC's start-up stalled outside
+    // any wait VEILOS saw).
+    if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() {
+        let cpu = load_cpu();
+        match crate::sys::watchdog::sample_cpu(cpu) {
+            Some((rip, irql, flags, frames)) => {
+                let mut line = alloc::format!("[NTOS] trace: the driver-load CPU {} is at ", cpu);
+                let _ = crate::nt::ntos::seh::write_address(&mut line, rip);
+                line.push_str(&alloc::format!(", IRQL {}, interrupts {}; on its stack:", irql, if flags & (1 << 9) != 0 { "on" } else { "off" }));
+                for f in frames {
+                    line.push(' ');
+                    let _ = crate::nt::ntos::seh::write_address(&mut line, f);
+                }
+                crate::serial_println!("{}", line);
+            }
+            None => crate::serial_println!("[NTOS] trace: the driver-load CPU {} didn't answer a sample", cpu),
+        }
+    }
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
         Ok(()) => {

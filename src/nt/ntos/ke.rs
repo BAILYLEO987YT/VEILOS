@@ -270,7 +270,7 @@ fn deadline(timeout: *const i64) -> Option<u64> {
 
 /// Wait until `done()` (another part of ntos's own wait: KeRemoveQueue).
 pub fn wait_for(done: impl FnMut() -> bool, timeout: *const i64) -> NtStatus {
-    wait_until(done, timeout)
+    wait_until(done, timeout, 0)
 }
 
 /// While spinning on a lock or a busy object: pause below DISPATCH_LEVEL,
@@ -283,21 +283,32 @@ pub fn pause_at_current_irql() {
     }
 }
 
-fn wait_until(mut done: impl FnMut() -> bool, timeout: *const i64) -> NtStatus {
+/// Every wait's loop (one object, several, a delay, a queue). `what`: the
+/// object waited on (the first of several), 0 for none. While tracing, a
+/// wait not over at once is noted for the long-wait log.
+fn wait_until(mut done: impl FnMut() -> bool, timeout: *const i64, what: u64) -> NtStatus {
     let end = deadline(timeout);
-    loop {
+    if done() {
+        return STATUS_SUCCESS;
+    }
+    let token = super::tracing().then(|| wait_begin(what as *mut u8, timeout));
+    let st = loop {
         if done() {
-            return STATUS_SUCCESS;
+            break STATUS_SUCCESS;
         }
         if end.is_some_and(|e| crate::arch::time::now_ms() >= e) {
-            return STATUS_TIMEOUT;
+            break STATUS_TIMEOUT;
         }
         if irql() < DISPATCH_LEVEL {
             pause();
         } else {
             core::hint::spin_loop();
         }
+    };
+    if let Some(t) = token {
+        wait_end(t);
     }
+    st
 }
 
 /// Between looks at what a wait waits for, below DISPATCH_LEVEL: another
@@ -321,21 +332,11 @@ fn pause() {
 }
 
 pub extern "win64" fn KeWaitForSingleObject(obj: *mut u8, _reason: u32, _mode: u8, _alertable: u8, timeout: *const i64) -> NtStatus {
-    let tracing = super::tracing();
-    let token = if tracing && !try_take_peek(obj) { Some(wait_begin(obj, timeout)) } else { None };
-    let st = wait_until(|| try_take(obj), timeout);
-    if let Some(t) = token {
-        wait_end(t);
-    }
-    if st == STATUS_TIMEOUT && tracing {
+    let st = wait_until(|| try_take(obj), timeout, obj as u64);
+    if st == STATUS_TIMEOUT && super::tracing() {
         note_timeout(obj, timeout);
     }
     st
-}
-
-/// Whether a wait on `obj` would be satisfied at once (without taking it).
-fn try_take_peek(obj: *mut u8) -> bool {
-    signal(obj).load(Ordering::Acquire) > 0
 }
 
 // While tracing: the waits under way, so a driver stuck waiting (its
@@ -385,13 +386,18 @@ pub fn log_long_waits(min_ms: u64) {
     let lines: alloc::vec::Vec<alloc::string::String> = x86_64::instructions::interrupts::without_interrupts(|| {
         WAITS.lock().iter().filter(|w| now.saturating_sub(w.since) >= min_ms).map(|w| {
             let obj = w.obj as *mut u8;
-            let kind = unsafe { obj.read() };
-            let owner = if kind == MUTANT { mutant_owner(obj).load(Ordering::Relaxed) } else { 0 };
-            let mut at = alloc::string::String::new();
-            let _ = super::seh::write_address(&mut at, w.obj);
+            let what = if obj.is_null() {
+                alloc::string::String::from("no object (a delay or a queue)")
+            } else {
+                let kind = unsafe { obj.read() };
+                let owner = if kind == MUTANT { mutant_owner(obj).load(Ordering::Relaxed) } else { 0 };
+                let mut at = alloc::string::String::new();
+                let _ = super::seh::write_address(&mut at, w.obj);
+                alloc::format!("{} (kind {}, signal {}, owner {:#x})", at, kind, signal(obj).load(Ordering::Relaxed), owner)
+            };
             let mut s = alloc::format!(
-                "[NTOS] trace: thread {:#x} has waited {} s on {} (kind {}, signal {}, owner {:#x}), timeout {}:",
-                w.thread, now.saturating_sub(w.since) / 1000, at, kind, signal(obj).load(Ordering::Relaxed), owner,
+                "[NTOS] trace: thread {:#x} has waited {} s on {}, timeout {}:",
+                w.thread, now.saturating_sub(w.since) / 1000, what,
                 if w.timeout == i64::MIN { alloc::string::String::from("none") } else { alloc::format!("{} ms", w.timeout.unsigned_abs() / 10_000) }
             );
             for &f in &w.frames[..w.n] {
@@ -478,6 +484,7 @@ pub extern "win64" fn KeWaitForMultipleObjects(
                 false
             },
             timeout,
+            objs.first().map_or(0, |&o| o as u64),
         );
         if st == STATUS_SUCCESS { which as NtStatus } else { st }
     } else {
@@ -492,12 +499,13 @@ pub extern "win64" fn KeWaitForMultipleObjects(
                 taken.iter().all(|&t| t)
             },
             timeout,
+            objs.first().map_or(0, |&o| o as u64),
         )
     }
 }
 
 pub extern "win64" fn KeDelayExecutionThread(_mode: u8, _alertable: u8, interval: *const i64) -> NtStatus {
-    let _ = wait_until(|| false, interval);
+    let _ = wait_until(|| false, interval, 0);
     STATUS_SUCCESS
 }
 
