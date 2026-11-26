@@ -280,7 +280,21 @@ pub fn spawn_user(name: &'static str, cr3: u64, pid: u32, f: impl FnOnce() + Sen
     spawn_with(name, cr3, pid, USER_STACK_SIZE, f)
 }
 
+/// A kernel thread on CPU `cpu` (an online one) rather than this one: work
+/// that may keep its CPU a long time without giving it back (a Windows
+/// driver starting, ntos/image.rs) goes where it can't freeze the desktop
+/// on the BSP. The CPU is woken to run it.
+pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> u64 {
+    let id = spawn_for(cpu, name, 0, 0, STACK_SIZE, f);
+    crate::arch::smp::wake_aps();
+    id
+}
+
 fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
+    spawn_for(crate::arch::smp::cpu_index(), name, cr3, pid, stack_size, f)
+}
+
+fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
     let mut stack = alloc::vec![0u8; stack_size].into_boxed_slice();
     let top = (stack.as_mut_ptr() as u64 + stack_size as u64) & !0xF;
 
@@ -293,7 +307,6 @@ fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl
         core::ptr::copy_nonoverlapping(frame.as_ptr(), rsp as *mut u64, frame.len());
     }
 
-    let cpu = crate::arch::smp::cpu_index();
     let mut thread = Box::new(Thread {
         id: 0,
         name,

@@ -30,6 +30,33 @@ pub async fn terminal_task() {
 }
 
 /// Public entry point used by the native terminal emulator app.
+// DRIVER LOAD runs the driver (DriverEntry, then starting its devices) on a
+// kernel thread of its own on the last CPU, not in the terminal: a vendor
+// driver can take minutes, or wait forever, without giving the CPU back,
+// and on the BSP that froze the desktop with it. Its result lines come
+// back through DRIVER_OUTPUT, which a terminal's tick moves into its
+// history (`take_driver_output`).
+
+/// A DRIVER LOAD is running: another load or an unload waits for it.
+static DRIVER_LOADING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Its result lines, not yet shown.
+static DRIVER_OUTPUT: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+
+/// The CPU a driver loads on: the last one online (the BSP when it's the
+/// only one; the thread then runs whenever the driver waits).
+fn load_cpu() -> usize {
+    let online = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire);
+    (63 - online.leading_zeros()) as usize
+}
+
+/// From a terminal's tick: DRIVER LOAD's result lines, once it's done.
+pub fn take_driver_output() -> Vec<String> {
+    x86_64::instructions::interrupts::without_interrupts(|| match DRIVER_OUTPUT.try_lock() {
+        Some(mut o) if !o.is_empty() => core::mem::take(&mut *o),
+        _ => Vec::new(),
+    })
+}
+
 pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
     execute_command(cmd, history);
 }
@@ -766,20 +793,33 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some("LOAD") | Some("UNLOAD") | Some("IOCTL") | Some("OPEN") if !admin => {
                     history.push(String::from("DRIVER: administrators only"));
                 }
+                Some("LOAD") | Some("UNLOAD") if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) => {
+                    history.push(String::from("  DRIVER: a driver is still loading; its result comes here when it's done"));
+                }
                 Some("LOAD") => match parts.get(2) {
                     // Any further words are PCI hardware IDs (PCI\VEN_xxxx&DEV_xxxx)
                     // for a PnP driver, besides those in its .inf.
                     Some(p) => {
                         let ids: Vec<String> = parts.iter().skip(3).map(|s| s.to_ascii_uppercase()).collect();
-                        match crate::nt::ntos::image::load_with(&p.to_ascii_lowercase(), &ids) {
-                            Ok((name, st, devices)) => {
-                                history.push(alloc::format!("  {}: DriverEntry returned {:#010X}", name, st as u32));
-                                if devices > 0 {
-                                    history.push(alloc::format!("  {}: {} device(s) started", name, devices));
+                        let path = p.to_ascii_lowercase();
+                        let cpu = load_cpu();
+                        history.push(alloc::format!("  loading {} on CPU {}: the desktop stays usable; the result comes here", path, cpu));
+                        DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
+                        crate::sched::kthread::spawn_on(cpu, "driver load", move || {
+                            let mut out = Vec::new();
+                            match crate::nt::ntos::image::load_with(&path, &ids) {
+                                Ok((name, st, devices)) => {
+                                    out.push(alloc::format!("  {}: DriverEntry returned {:#010X}", name, st as u32));
+                                    if devices > 0 {
+                                        out.push(alloc::format!("  {}: {} device(s) started", name, devices));
+                                    }
                                 }
+                                Err(e) => out.push(alloc::format!("  DRIVER LOAD: {}", e)),
                             }
-                            Err(e) => history.push(alloc::format!("  DRIVER LOAD: {}", e)),
-                        }
+                            x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(out));
+                            DRIVER_LOADING.store(false, core::sync::atomic::Ordering::Release);
+                            crate::sched::kthread::exit_current()
+                        });
                     }
                     None => history.push(String::from("USAGE: DRIVER LOAD <path.sys> [PCI IDs]")),
                 },
