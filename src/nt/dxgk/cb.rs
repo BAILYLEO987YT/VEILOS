@@ -554,7 +554,21 @@ extern "win64" fn acquire_post_display_ownership(h: u64, info: *mut u8) -> NtSta
         wr::<u32>(info, 0xC, d.format);
         wr::<u64>(info, 0x10, d.phys);
     }
-    with_adapter(id, |a| a.post = Some(d));
+    let display_only = with_adapter(id, |a| {
+        a.post = Some(d);
+        a.display_only
+    })
+    .unwrap_or(true);
     crate::serial_println!("[DXGK] adapter {}: POST display {}x{} pitch {} at {:#x} handed to the driver", id, d.width, d.height, d.pitch, d.phys);
+    // The framebuffer is the driver's from here, as on Windows: a full
+    // WDDM driver rebuilds the BAR1 mappings it sits behind, and the
+    // desktop's writes there then fault the GPU (NVIDIA's GTX 745 on the PC
+    // faulted on every frame: a host write to BAR1 offset 0, read-only now,
+    // and its driver took each fault for a hung channel). The desktop draws
+    // into a copy from now on. (A display-only driver presents that copy
+    // only once it's started, so its head is taken then, as before.)
+    if !display_only {
+        super::take_head(id);
+    }
     STATUS_SUCCESS
 }

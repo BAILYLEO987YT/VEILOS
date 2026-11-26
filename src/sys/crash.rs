@@ -194,7 +194,9 @@ pub fn paint_stop(headline: &[u8], notes: &[&[u8]], body: &[u8]) {
 /// list is busy.
 pub fn paint_banner(lines: &[&[u8]]) {
     let Some(heads) = crate::gfx::graphics::HEADS.try_lock() else { return };
-    for head in heads.iter() {
+    // Not a head a Windows driver has taken: its framebuffer is the
+    // driver's (a write there can fault the GPU).
+    for head in heads.iter().filter(|h| h.wddm.is_none()) {
         let fb = &head.direct;
         let px = |x: usize, y: usize, c: u32| {
             if x < fb.width && y < fb.height {

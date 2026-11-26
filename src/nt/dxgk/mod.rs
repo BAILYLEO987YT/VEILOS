@@ -895,8 +895,10 @@ fn bring_up(id: usize, children: u32) {
     }
 }
 
-/// Make the head this adapter shows present through the driver.
-fn take_head(id: usize) {
+/// Make the head this adapter shows present through the driver. From
+/// then on the desktop draws into a copy in system memory, never the
+/// framebuffer the head showed.
+pub(crate) fn take_head(id: usize) {
     if with_adapter(id, |a| a.head.is_some()).unwrap_or(true) {
         return;
     }
