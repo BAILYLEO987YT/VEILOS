@@ -28,6 +28,7 @@
 // started, but rendering (VidMm, VidSch) is W5.
 
 pub mod cb;
+pub mod pmo;
 pub mod vidpn;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};

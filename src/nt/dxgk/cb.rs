@@ -56,6 +56,21 @@ pub fn make_interface(id: usize) -> *mut u8 {
         (slot_of("DxgkCbReportDiagnostic"), report_diagnostic as *const ()),
         (slot_of("DxgkCbIsFeatureEnabled"), is_feature_enabled as *const ()),
         (slot_of("DxgkCbQueryFeatureSupport"), query_feature_support as *const ()),
+        // System memory for the GPU (pmo.rs).
+        (slot_of("DxgkCbCreatePhysicalMemoryObject"), super::pmo::create_physical_memory_object as *const ()),
+        (slot_of("DxgkCbDestroyPhysicalMemoryObject"), super::pmo::destroy_physical_memory_object as *const ()),
+        (slot_of("DxgkCbMapPhysicalMemory"), super::pmo::map_physical_memory as *const ()),
+        (slot_of("DxgkCbUnmapPhysicalMemory"), super::pmo::unmap_physical_memory as *const ()),
+        (slot_of("DxgkCbOpenPhysicalMemoryObject"), super::pmo::open_physical_memory_object as *const ()),
+        (slot_of("DxgkCbClosePhysicalMemoryObject"), super::pmo::close_physical_memory_object as *const ()),
+        (slot_of("DxgkCbAllocateAdl"), super::pmo::allocate_adl as *const ()),
+        (slot_of("DxgkCbFreeAdl"), super::pmo::free_adl as *const ()),
+        (slot_of("DxgkCbAllocateContiguousMemory"), super::pmo::allocate_contiguous_memory as *const ()),
+        (slot_of("DxgkCbFreeContiguousMemory"), super::pmo::free_memory as *const ()),
+        (slot_of("DxgkCbAllocatePagesForMdl"), super::pmo::allocate_pages_for_mdl as *const ()),
+        (slot_of("DxgkCbFreePagesFromMdl"), super::pmo::free_memory as *const ()),
+        (slot_of("DxgkCbMapMdlToIoMmu"), super::pmo::map_mdl_to_iommu as *const ()),
+        (slot_of("DxgkCbUnmapMdlFromIoMmu"), super::pmo::unmap_mdl_from_iommu as *const ()),
     ];
     unsafe {
         wr::<u32>(p, 0, INTERFACE_SIZE as u32);

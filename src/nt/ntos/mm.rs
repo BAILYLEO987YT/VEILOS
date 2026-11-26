@@ -151,6 +151,22 @@ fn pfn_array(mdl: *mut u8) -> *mut u64 {
     unsafe { mdl.add(MDL_HEADER) as *mut u64 }
 }
 
+/// The page frame numbers an MDL describes (dxgk's memory objects).
+pub fn mdl_pfns(mdl: *mut u8) -> alloc::vec::Vec<u64> {
+    (0..mdl_pages(mdl)).map(|i| unsafe { pfn_array(mdl).add(i as usize).read() }).collect()
+}
+
+/// Map frames into system space, contiguously, with a Windows cache type
+/// (0 uncached, 1 cached, 2 write-combined); the base VA. Undone with
+/// `unmap_frames`; the frames stay their owner's.
+pub fn map_frames(pfns: &[u64], cache: u32) -> Option<u64> {
+    map_pfns(pfns, cache)
+}
+
+pub fn unmap_frames(va: u64, pages: u64) {
+    unmap(va, pages)
+}
+
 /// Fill in the PFNs of a nonpaged (pool) buffer the MDL describes.
 pub extern "win64" fn MmBuildMdlForNonPagedPool(mdl: *mut u8) {
     unsafe {
