@@ -172,6 +172,33 @@ pub fn dump(why: &str, n: usize) {
     end_run(run);
 }
 
+/// "last call NAME (+N repeats), CALLS calls": the newest call while
+/// tracing, without allocating or waiting (the hang watchdog's banner).
+pub fn write_latest(w: &mut dyn core::fmt::Write) {
+    let total = NEXT.load(Ordering::Acquire);
+    if total == 0 {
+        let _ = w.write_str("no traced calls (DRIVER TRACE off?)");
+        return;
+    }
+    let e = &ENTRIES[((total - 1) as usize) % RING];
+    let what = e.what.load(Ordering::Relaxed) as usize;
+    let again = e.again.load(Ordering::Relaxed);
+    let calls = CALLS.load(Ordering::Relaxed);
+    match NAMES.try_lock() {
+        Some(names) => {
+            let name = names.get(what).map_or("?", |(_, n)| n.as_str());
+            let _ = write!(w, "last call {}", name);
+        }
+        None => {
+            let _ = write!(w, "last call #{}", what);
+        }
+    }
+    if again > 0 {
+        let _ = write!(w, " (+{} repeats)", again);
+    }
+    let _ = write!(w, ", {} calls", calls);
+}
+
 /// The last `n` calls (routine ones left out, repeats folded) into `w`,
 /// without allocating: for the crash report of a hang.
 pub fn write_last(w: &mut dyn core::fmt::Write, n: usize) {

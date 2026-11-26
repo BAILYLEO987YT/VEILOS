@@ -158,7 +158,11 @@ pub fn ap_tick() {
         return;
     }
     // Stop it once a sample taken this late put it in a driver.
-    let in_driver = crate::nt::ntos::seh::in_driver(SAMPLE_RIP.load(Ordering::Relaxed)) || TEST_AS_DRIVER.load(Ordering::Relaxed);
+    // In a driver, or in VEILOS on a driver's behalf (one is on the stack:
+    // the PC's hang sat in VEILOS functions NVIDIA called).
+    let in_driver = crate::nt::ntos::seh::in_driver(SAMPLE_RIP.load(Ordering::Relaxed))
+        || SAMPLE_STACK_N.load(Ordering::Relaxed) > 0
+        || TEST_AS_DRIVER.load(Ordering::Relaxed);
     if starved >= STARVED_STOP_MS && SAMPLES.load(Ordering::Relaxed) > 0 && in_driver {
         crate::serial_println!("[WATCHDOG] CPU 0 has been in a driver for {} s without the desktop getting a turn: stopping it", starved / 1000);
         stop_bsp(true);
@@ -214,12 +218,26 @@ fn banner(now: u64) {
     let mut l = Line::new();
     use core::fmt::Write;
     let _ = write!(l, "WATCHDOG (CPU 1): desktop stalled {} s, CPU 0 timer stalled {} s", beat / 1000, tick / 1000);
+    let mut l2 = Line::new();
     if SAMPLE_SEQ.load(Ordering::Relaxed) > 0 {
         let _ = l.write_str("; CPU 0 at ");
         let _ = crate::nt::ntos::seh::write_address(&mut l, SAMPLE_RIP.load(Ordering::Relaxed));
         let _ = write!(l, " IRQL {}", SAMPLE_IRQL.load(Ordering::Relaxed));
+        // The driver frames nearest the top of its stack.
+        let n = (SAMPLE_STACK_N.load(Ordering::Relaxed) as usize).min(3);
+        if n > 0 {
+            let _ = l2.write_str("driver on its stack:");
+            for f in &SAMPLE_STACK[..n] {
+                let _ = l2.write_str(" ");
+                let _ = crate::nt::ntos::seh::write_address(&mut l2, f.load(Ordering::Relaxed));
+            }
+            let _ = l2.write_str("; ");
+        }
     }
-    crate::sys::crash::paint_banner(&l.b[..l.len]);
+    // What the driver called last, and how many calls so far (two photos
+    // a few seconds apart tell whether it is going round in a loop).
+    crate::nt::ntos::calltrace::write_latest(&mut l2);
+    crate::sys::crash::paint_banner(&[&l.b[..l.len], &l2.b[..l2.len]]);
 }
 
 /// CPU 1: log a sample the BSP took since the last one shown.
@@ -274,7 +292,7 @@ pub fn is_hang_nmi() -> bool {
 /// A line built without allocating (the NMI may have stopped the heap's
 /// holder).
 struct Line {
-    b: [u8; 160],
+    b: [u8; 200],
     len: usize,
 }
 
@@ -289,7 +307,7 @@ impl core::fmt::Write for Line {
 
 impl Line {
     fn new() -> Self {
-        Line { b: [0; 160], len: 0 }
+        Line { b: [0; 200], len: 0 }
     }
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.b[..self.len]).unwrap_or("?")

@@ -192,7 +192,7 @@ pub fn paint_stop(headline: &[u8], notes: &[&[u8]], body: &[u8]) {
 /// framebuffer: the hang watchdog's status while the desktop can't draw
 /// (watchdog.rs, from CPU 1's timer interrupt). Skipped if the display
 /// list is busy.
-pub fn paint_banner(line: &[u8]) {
+pub fn paint_banner(lines: &[&[u8]]) {
     let Some(heads) = crate::gfx::graphics::HEADS.try_lock() else { return };
     for head in heads.iter() {
         let fb = &head.direct;
@@ -201,22 +201,24 @@ pub fn paint_banner(line: &[u8]) {
                 unsafe { core::ptr::write_volatile((fb.base_addr + (y * fb.stride + x) as u64 * 4) as *mut u32, c) };
             }
         };
-        for y in 0..14 {
+        for y in 0..2 + 12 * lines.len() {
             for x in 0..fb.width {
                 px(x, y, 0x0080_0000);
             }
         }
-        let mut x = 4;
-        for &ch in line {
-            let g = crate::gui::ui::glyph(ch as char);
-            for (dy, row) in g.iter().enumerate() {
-                for dx in 0..8 {
-                    if row & (0x80 >> dx) != 0 {
-                        px(x + dx, 1 + dy, 0x00FF_FF60);
+        for (i, line) in lines.iter().enumerate() {
+            let mut x = 4;
+            for &ch in line.iter() {
+                let g = crate::gui::ui::glyph(ch as char);
+                for (dy, row) in g.iter().enumerate() {
+                    for dx in 0..8 {
+                        if row & (0x80 >> dx) != 0 {
+                            px(x + dx, 2 + 12 * i + dy, 0x00FF_FF60);
+                        }
                     }
                 }
+                x += 9;
             }
-            x += 9;
         }
     }
 }
