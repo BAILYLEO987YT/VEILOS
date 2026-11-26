@@ -617,8 +617,9 @@ pub fn log_interrupt_counts() {
 /// While tracing, an NVIDIA adapter's state as its own registers tell it
 /// (reads only, from BAR0's first 12 KiB): NVIDIA's start-up on the PC
 /// loops on a PFIFO interrupt (0x2100 bit 24, detail in 0x258C) whose
-/// cause its binary log doesn't spell out. PMC: BOOT_0 0x0, INTR_0 0x100,
-/// ENABLE 0x200; PBUS 0x1700..0x1714 (BAR windows); PFIFO INTR_0 0x2100,
+/// cause its binary log doesn't spell out. PMC: BOOT_0 0x0, INTR_0 0x100
+/// (stalling) and INTR_1 0x104 (non-stalling: work done), their enables
+/// 0x140 and 0x144, ENABLE 0x200; PBUS 0x1700..0x1714 (BAR windows); PFIFO INTR_0 0x2100,
 /// INTR_EN_0 0x2140, details 0x252C 0x254C 0x256C 0x258C 0x259C, and the
 /// fault records at 0x2800 (16 bytes each).
 fn log_nvidia_registers() {
@@ -638,8 +639,8 @@ fn log_nvidia_registers() {
         }
         let r = |off: u64| unsafe { core::ptr::read_volatile((va + off) as *const u32) };
         let mut line = alloc::format!(
-            "[DXGK] adapter {}: GPU BOOT_0 {:#010x}, PMC intr {:#010x} enable {:#010x}; BAR windows {:#010x} {:#010x} {:#010x}; PFIFO intr {:#010x} enabled {:#010x}, details {:#010x} {:#010x} {:#010x} {:#010x} {:#010x}",
-            id, r(0), r(0x100), r(0x200), r(0x1700), r(0x1704), r(0x1714),
+            "[DXGK] adapter {}: GPU BOOT_0 {:#010x}, PMC intr {:#010x} (nonstall {:#010x}; enabled {:#010x} {:#010x}) enable {:#010x}; BAR windows {:#010x} {:#010x} {:#010x}; PFIFO intr {:#010x} enabled {:#010x}, details {:#010x} {:#010x} {:#010x} {:#010x} {:#010x}",
+            id, r(0), r(0x100), r(0x104), r(0x140), r(0x144), r(0x200), r(0x1700), r(0x1704), r(0x1714),
             r(0x2100), r(0x2140), r(0x252C), r(0x254C), r(0x256C), r(0x258C), r(0x259C)
         );
         for u in 0..8u64 {
