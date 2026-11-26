@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use super::{ke, mm, pool, NtStatus, STATUS_SUCCESS, STATUS_TIMEOUT};
+use crate::nt::dxgk::rd;
 
 const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
@@ -301,11 +302,79 @@ pub extern "win64" fn EtwProviderEnabled(_handle: u64, _level: u8, _keyword: u64
 pub extern "win64" fn EtwSetInformation(_handle: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
     STATUS_SUCCESS
 }
-pub extern "win64" fn EtwWrite(_handle: u64, _desc: *const u8, _activity: *const u8, _count: u32, _data: *const u8) -> NtStatus {
+/// EtwWrite(RegHandle, EVENT_DESCRIPTOR*, ActivityId*, UserDataCount,
+/// EVENT_DATA_DESCRIPTOR*): nothing listens, but while tracing each event
+/// is logged, since a driver's events say in its own words what went
+/// wrong (NVIDIA writes one with each of its internal errors).
+pub extern "win64" fn EtwWrite(handle: u64, desc: *const u8, _activity: *const u8, count: u32, data: *const u8) -> NtStatus {
+    if super::tracing() {
+        log_event(handle, desc, count, data);
+    }
     STATUS_SUCCESS
 }
-pub extern "win64" fn EtwWriteTransfer(_handle: u64, _desc: *const u8, _activity: *const u8, _related: *const u8, _count: u32, _data: *const u8) -> NtStatus {
+pub extern "win64" fn EtwWriteTransfer(handle: u64, desc: *const u8, _activity: *const u8, _related: *const u8, count: u32, data: *const u8) -> NtStatus {
+    if super::tracing() {
+        log_event(handle, desc, count, data);
+    }
     STATUS_SUCCESS
+}
+
+/// One event as a log line. EVENT_DESCRIPTOR: Id (u16) 0, Version 2,
+/// Channel 3, Level 4, Opcode 5, Task (u16) 6, Keyword (u64) 8.
+/// EVENT_DATA_DESCRIPTOR (0x10 each): Ptr 0, Size (u32) 8, Reserved (u32)
+/// 0xC: 1 for TraceLogging provider metadata, 2 for event metadata (the
+/// event's name and its fields', NUL-terminated UTF-8), else a field.
+fn log_event(handle: u64, desc: *const u8, count: u32, data: *const u8) {
+    use core::fmt::Write;
+    let mut line = alloc::string::String::new();
+    if !desc.is_null() {
+        let (id, level, task): (u16, u8, u16) = unsafe { (rd(desc, 0), rd(desc, 4), rd(desc, 6)) };
+        let _ = write!(line, "event {} level {} task {}", id, level, task);
+    }
+    for i in 0..count.min(12) as usize {
+        let d = unsafe { data.add(i * 0x10) };
+        let (ptr, size, kind): (u64, u32, u32) = unsafe { (rd(d, 0), rd(d, 8), rd(d, 0xC)) };
+        if ptr == 0 || size == 0 || !crate::mm::memory::is_mapped(ptr) {
+            continue;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, size.min(96) as usize) };
+        line.push_str(" |");
+        if kind == 1 {
+            continue; // the provider's name: the same each time
+        }
+        if kind == 2 {
+            // Names: the readable runs.
+            for run in bytes.split(|&b| !(0x20..0x7F).contains(&b)).filter(|r| r.len() >= 3) {
+                let _ = write!(line, " {}", core::str::from_utf8(run).unwrap_or("?"));
+            }
+            continue;
+        }
+        match size {
+            1 => { let _ = write!(line, " {}", bytes[0]); }
+            2 => { let _ = write!(line, " {}", u16::from_le_bytes([bytes[0], bytes[1]])); }
+            4 => { let _ = write!(line, " {:#x}", u32::from_le_bytes(bytes[..4].try_into().unwrap())); }
+            8 => { let _ = write!(line, " {:#x}", u64::from_le_bytes(bytes[..8].try_into().unwrap())); }
+            _ => {
+                let ascii = bytes.iter().take_while(|&&b| b != 0).all(|&b| (0x20..0x7F).contains(&b));
+                let utf16 = bytes.len() >= 4 && bytes.chunks(2).take_while(|c| c != &[0, 0]).all(|c| c.len() == 2 && c[1] == 0 && (0x20..0x7F).contains(&c[0]));
+                if utf16 && bytes[1] == 0 {
+                    let s: alloc::string::String = bytes.chunks(2).take_while(|c| c != &[0, 0]).map(|c| c[0] as char).collect();
+                    let _ = write!(line, " \"{}\"", s);
+                } else if ascii && bytes[0] != 0 {
+                    let s: alloc::string::String = bytes.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+                    let _ = write!(line, " \"{}\"", s);
+                } else {
+                    for b in bytes.iter().take(24) {
+                        let _ = write!(line, "{:02x}", b);
+                    }
+                    if size > 24 {
+                        let _ = write!(line, "..({} bytes)", size);
+                    }
+                }
+            }
+        }
+    }
+    crate::serial_println!("[NTOS] trace: ETW {:#x}: {}", handle, line);
 }
 
 // -----| Mm odds and ends |-----

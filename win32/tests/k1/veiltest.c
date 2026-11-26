@@ -779,6 +779,25 @@ static void SelfTest(PUNICODE_STRING reg, PDEVICE_OBJECT dev) {
         }
     }
 
+    // An ETW event: VEILOS logs it while DRIVER TRACE is on (k1run checks
+    // the line: event 7, "veil event", 0x1234abcd).
+    {
+        static const GUID provider = { 0x5ee1e5e1, 0x1234, 0x4abc, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        REGHANDLE reg;
+        EVENT_DESCRIPTOR ed;
+        EVENT_DATA_DESCRIPTOR dd[2];
+        static const WCHAR text[] = L"veil event";
+        ULONG value = 0x1234ABCD;
+        if (NT_SUCCESS(EtwRegister(&provider, NULL, NULL, &reg))) {
+            EventDescCreate(&ed, 7, 0, 0, 2, 0, 0, 0);
+            EventDataDescCreate(&dd[0], text, sizeof text);
+            EventDataDescCreate(&dd[1], &value, sizeof value);
+            st = EtwWrite(reg, &ed, NULL, 2, dd);
+            DbgPrint("veiltest: EtwWrite %08lx\n", st);
+            EtwUnregister(reg);
+        }
+    }
+
     // A DPC queued at PASSIVE_LEVEL runs at once, at DISPATCH_LEVEL.
     KeInitializeDpc(&g_dpc, VeilDpc, NULL);
     KeInsertQueueDpc(&g_dpc, NULL, NULL);
