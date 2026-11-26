@@ -552,7 +552,9 @@ extern "win64" fn backtrace_impl(args: *const u64, c: *mut Context) -> u16 {
     let (skip, want, out, hash) = unsafe { (*args as u32, *args.add(1) as u32, *args.add(2) as *mut u64, *args.add(3) as *mut u32) };
     let mut c = unsafe { (*c).clone() };
     let mut frames: Vec<u64> = Vec::new();
-    while frames.len() < (skip + want).min(64) as usize {
+    // While tracing, the whole stack (up to 16 frames) for the log.
+    let limit = if super::tracing() { (skip + want).max(16) } else { skip + want }.min(64) as usize;
+    while frames.len() < limit {
         let pc = c.rip();
         if image_of(pc).is_none() {
             break;
@@ -589,8 +591,21 @@ extern "win64" fn backtrace_impl(args: *const u64, c: *mut Context) -> u16 {
         let at = |pc: u64| {
             names.iter().find(|(b, s, _)| pc >= *b && pc < b + s).map_or(alloc::format!("{:#x}", pc), |(b, _, n)| alloc::format!("{}+{:#x}", n, pc - b))
         };
-        let all: Vec<alloc::string::String> = frames.iter().map(|&pc| at(pc)).collect();
-        crate::serial_println!("[NTOS] trace: RtlCaptureStackBackTrace(skip {}, {}): {}", skip, want, all.join(" <- "));
+        // A driver's error report captures one stack at skip 1, 2, 3...:
+        // logged once (the PC's log was mostly these, a dozen per error).
+        static LAST: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+        let again = LAST.try_lock().is_some_and(|mut last| {
+            let same = *last == frames;
+            if !same {
+                last.clear();
+                last.extend_from_slice(&frames);
+            }
+            same
+        });
+        if !again {
+            let all: Vec<alloc::string::String> = frames.iter().map(|&pc| at(pc)).collect();
+            crate::serial_println!("[NTOS] trace: stack {}", all.join(" <- "));
+        }
     }
     taken.len() as u16
 }
