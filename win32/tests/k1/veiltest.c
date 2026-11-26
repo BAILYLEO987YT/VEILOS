@@ -220,6 +220,9 @@ static PKTHREAD g_sys_kthread;
 static KMUTEX g_mutex;
 static HANDLE g_thread_tid;
 static NTSTATUS g_thread_mutex = -1;
+// Kernel stacks are system addresses, as Windows code expects (NVIDIA
+// refuses a parameter block below MmUserProbeAddress as a user caller's).
+static BOOLEAN g_thread_stack_high;
 
 static VOID VeilThread(PVOID ctx) {
     LARGE_INTEGER zero;
@@ -227,6 +230,7 @@ static VOID VeilThread(PVOID ctx) {
     g_sys_kthread = KeGetCurrentThread(); // gs:[0x188], inline
     KeWaitForSingleObject(&g_go, Executive, KernelMode, FALSE, NULL);
     g_thread_tid = PsGetCurrentThreadId();
+    g_thread_stack_high = (ULONG_PTR)&zero >= (ULONG_PTR)MmSystemRangeStart;
     zero.QuadPart = 0;
     g_thread_mutex = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
     if (g_thread_mutex == STATUS_SUCCESS) KeReleaseMutex(&g_mutex, FALSE);
@@ -770,10 +774,12 @@ static void SelfTest(PUNICODE_STRING reg, PDEVICE_OBJECT dev) {
             m3 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
             if (m3 == STATUS_SUCCESS) KeReleaseMutex(&g_mutex, FALSE);
             if (st == STATUS_SUCCESS && g_thread_value == 7 && m1 == STATUS_SUCCESS && m2 == STATUS_SUCCESS && owner &&
-                g_thread_mutex == STATUS_TIMEOUT && m3 == STATUS_SUCCESS && g_thread_tid != PsGetCurrentThreadId())
+                g_thread_mutex == STATUS_TIMEOUT && m3 == STATUS_SUCCESS && g_thread_tid != PsGetCurrentThreadId() &&
+                g_thread_stack_high && (ULONG_PTR)&zero >= (ULONG_PTR)MmSystemRangeStart)
                 g_passed |= T_THREAD;
-            DbgPrint("veiltest: system thread wait %08lx, value %ld; mutex %08lx %08lx owner %d, other thread %08lx, after %08lx; thread ids %p %p\n",
-                     st, g_thread_value, m1, m2, owner, g_thread_mutex, m3, PsGetCurrentThreadId(), g_thread_tid);
+            DbgPrint("veiltest: system thread wait %08lx, value %ld; mutex %08lx %08lx owner %d, other thread %08lx, after %08lx; thread ids %p %p; stack at %p, %s\n",
+                     st, g_thread_value, m1, m2, owner, g_thread_mutex, m3, PsGetCurrentThreadId(), g_thread_tid, &zero,
+                     g_thread_stack_high && (ULONG_PTR)&zero >= (ULONG_PTR)MmSystemRangeStart ? "both system addresses" : "NOT both system addresses");
             ObDereferenceObject(obj);
             ZwClose(th);
         }

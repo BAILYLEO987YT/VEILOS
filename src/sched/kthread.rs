@@ -114,7 +114,7 @@ struct Thread {
     /// Lives inside the Box, so its address is stable while the thread exists.
     saved: SavedState,
     /// None for a CPU's boot thread, which runs on the stack it booted on.
-    stack: Option<Box<[u8]>>,
+    stack: Option<Stack>,
     entry: Option<Box<dyn FnOnce() + Send>>,
     /// Page tables this thread runs on (address_space); 0 = the kernel's.
     cr3: u64,
@@ -294,9 +294,48 @@ fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl
     spawn_for(crate::arch::smp::cpu_index(), name, cr3, pid, stack_size, f)
 }
 
+/// A thread's stack. Windows code expects kernel addresses in the upper
+/// half (above MmUserProbeAddress): NVIDIA's driver refuses a parameter
+/// block on a stack below it as a user-mode caller's. VEILOS's heap is in
+/// the lower half, so a stack is physically contiguous frames used through
+/// the physical-memory map (upper half, in every address space), and comes
+/// from the heap only when no such run is free.
+enum Stack {
+    Frames { base: u64, first: x86_64::structures::paging::PhysFrame, count: usize },
+    Heap(Box<[u8]>),
+}
+
+impl Stack {
+    fn new(size: usize) -> Stack {
+        let count = size.div_ceil(4096);
+        if let Some(first) = crate::mm::memory::allocate_contiguous(count, 1, u64::MAX) {
+            let base = crate::mm::memory::get_phys_mem_offset().as_u64() + first.start_address().as_u64();
+            unsafe { core::ptr::write_bytes(base as *mut u8, 0, count * 4096) };
+            return Stack::Frames { base, first, count };
+        }
+        Stack::Heap(alloc::vec![0u8; size].into_boxed_slice())
+    }
+
+    /// Lowest address, one past the highest.
+    fn range(&self) -> (u64, u64) {
+        match self {
+            Stack::Frames { base, count, .. } => (*base, *base + *count as u64 * 4096),
+            Stack::Heap(b) => (b.as_ptr() as u64, b.as_ptr() as u64 + b.len() as u64),
+        }
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if let Stack::Frames { first, count, .. } = self {
+            crate::mm::memory::deallocate_contiguous(*first, *count);
+        }
+    }
+}
+
 fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
-    let mut stack = alloc::vec![0u8; stack_size].into_boxed_slice();
-    let top = (stack.as_mut_ptr() as u64 + stack_size as u64) & !0xF;
+    let stack = Stack::new(stack_size);
+    let top = stack.range().1 & !0xF;
 
     // Initial frame, in the order switch_context pops it: r15 r14 r13 r12 rbx
     // rbp, RFLAGS (IF=0), return address, then a dummy return slot so
@@ -430,9 +469,7 @@ pub fn current_stack() -> Option<(u64, u64)> {
     let cpu = crate::arch::smp::cpu_index();
     without_interrupts(|| {
         let ct = CPUS[cpu].lock();
-        let s = ct.threads.get(ct.current)?.stack.as_ref()?;
-        let lo = s.as_ptr() as u64;
-        Some((lo, lo + s.len() as u64))
+        Some(ct.threads.get(ct.current)?.stack.as_ref()?.range())
     })
 }
 
