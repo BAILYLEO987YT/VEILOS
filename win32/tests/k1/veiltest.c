@@ -1055,6 +1055,23 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
 
     DbgPrint("veiltest: DriverEntry, registry path %wZ, irql %d\n", reg, KeGetCurrentIrql());
 
+    // With /tests/veilslow.txt on the disk (a test image's only): a load
+    // that takes 40 s, for DRIVER LOAD's log saves while one runs.
+    {
+        OBJECT_ATTRIBUTES soa;
+        IO_STATUS_BLOCK sio;
+        HANDLE sf;
+        LARGE_INTEGER forty;
+        RtlInitUnicodeString(&name, L"\\??\\C:\\tests\\veilslow.txt");
+        InitializeObjectAttributes(&soa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(ZwOpenFile(&sf, GENERIC_READ, &soa, &sio, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
+            ZwClose(sf);
+            DbgPrint("veiltest: slow load, 40 s\n");
+            forty.QuadPart = -400000000LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &forty);
+        }
+    }
+
     g_scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, 'liev');
     if (!g_scratch) return STATUS_INSUFFICIENT_RESOURCES;
     DbgPrint("veiltest: pool %p, first word %Ix (zeroed: %s)\n", g_scratch, *(ULONG_PTR *)g_scratch,

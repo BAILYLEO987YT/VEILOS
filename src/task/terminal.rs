@@ -40,6 +40,21 @@ pub async fn terminal_task() {
 /// Where DRIVER LOAD leaves the kernel log when it's done.
 const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
 
+/// The kernel log to the system volume (and flushed), by itself: a display
+/// driver can take the screen away (the PC went black), and DMESG SAVE then
+/// means typing blind. Its line for the terminal.
+fn save_driver_log() -> String {
+    let text = crate::sys::klog::text();
+    match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
+        Ok(()) => {
+            crate::fs::block::flush_all();
+            crate::serial_println!("[NTOS] the kernel log ({} bytes) is saved in {}", text.len(), DRIVER_LOAD_LOG);
+            alloc::format!("  the kernel log is saved in {}", DRIVER_LOAD_LOG)
+        }
+        Err(e) => alloc::format!("  {} not saved: {:?}", DRIVER_LOAD_LOG, e),
+    }
+}
+
 /// A DRIVER LOAD is running: another load or an unload waits for it.
 static DRIVER_LOADING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Its result lines, not yet shown.
@@ -808,6 +823,18 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         let cpu = load_cpu();
                         history.push(alloc::format!("  loading {} on CPU {}: the desktop stays usable; the result comes here", path, cpu));
                         DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
+                        // While it runs, the log is saved every 15 s too: a
+                        // driver can take minutes, or never finish, with the
+                        // screen black (the desktop's CPU still saves it).
+                        crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async {
+                            loop {
+                                crate::arch::interrupts::SleepFuture::new(15_000).await;
+                                if !DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                save_driver_log();
+                            }
+                        }));
                         crate::sched::kthread::spawn_on(cpu, "driver load", move || {
                             let mut out = Vec::new();
                             match crate::nt::ntos::image::load_with(&path, &ids) {
@@ -819,20 +846,9 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                                 }
                                 Err(e) => out.push(alloc::format!("  DRIVER LOAD: {}", e)),
                             }
-                            // The kernel log to the system volume, by itself: a
-                            // display driver can take the screen away (the PC
-                            // went black), and DMESG SAVE then means typing blind.
-                            let text = crate::sys::klog::text();
-                            match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
-                                Ok(()) => {
-                                    crate::fs::block::flush_all();
-                                    crate::serial_println!("[NTOS] the kernel log ({} bytes) is saved in {}", text.len(), DRIVER_LOAD_LOG);
-                                    out.push(alloc::format!("  the kernel log is saved in {}", DRIVER_LOAD_LOG));
-                                }
-                                Err(e) => out.push(alloc::format!("  {} not saved: {:?}", DRIVER_LOAD_LOG, e)),
-                            }
-                            x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(out));
                             DRIVER_LOADING.store(false, core::sync::atomic::Ordering::Release);
+                            out.push(save_driver_log());
+                            x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(out));
                             crate::sched::kthread::exit_current()
                         });
                     }
