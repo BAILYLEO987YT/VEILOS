@@ -79,14 +79,29 @@ static SAMPLE_STACK_N: AtomicU64 = AtomicU64::new(0);
 /// the stop.
 pub static TEST_AS_DRIVER: AtomicBool = AtomicBool::new(false);
 
+/// CRASH BUSY DEAF: CPU 0 ignores the watchdog's NMIs, as one stuck on a
+/// device access can't take them, to test CPU 1 stopping the system.
+pub static TEST_DEAF: AtomicBool = AtomicBool::new(false);
+
 /// From each pass of the executor's loop (the BSP).
 pub fn executor_beat() {
     BEATS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// When CPU 1 sent the NMI that stops the BSP, and when it asked for the
+/// sample still unanswered (0: none).
+static STOP_SENT: AtomicU64 = AtomicU64::new(0);
+static ASKED_AT: AtomicU64 = AtomicU64::new(0);
+/// An NMI the BSP doesn't answer in this long: it is stuck past what an
+/// NMI reaches (a device read that never completes), and CPU 1 stops the
+/// system itself.
+const NO_ANSWER_MS: u64 = 2_000;
+/// When the banner was last drawn.
+static BANNER_AT: AtomicU64 = AtomicU64::new(0);
+
 /// From every AP's timer interrupt; only CPU 1 watches.
 pub fn ap_tick() {
-    if crate::arch::smp::cpu_index() != 1 || crate::sys::crash::stopping() || HUNG.load(Ordering::Relaxed) {
+    if crate::arch::smp::cpu_index() != 1 || crate::sys::crash::stopping() {
         return;
     }
     let ticks = crate::arch::interrupts::bsp_timer_irqs();
@@ -94,7 +109,19 @@ pub fn ap_tick() {
     if ticks == 0 {
         return; // the BSP's timer hasn't started
     }
+    // Told to stop and hasn't: CPU 0 can't take the NMI. Stop from here.
+    if HUNG.load(Ordering::Relaxed) {
+        if now.saturating_sub(STOP_SENT.load(Ordering::Relaxed)) >= NO_ANSWER_MS {
+            stuck_past_nmi(now);
+        }
+        return;
+    }
+    let asked = ASKED_AT.load(Ordering::Relaxed);
+    if asked != 0 && SAMPLE_ASKED.load(Ordering::Acquire) && now.saturating_sub(asked) >= NO_ANSWER_MS {
+        stuck_past_nmi(now);
+    }
     show_sample();
+    banner(now);
 
     // The timer.
     if ticks != SEEN.load(Ordering::Relaxed) {
@@ -120,6 +147,7 @@ pub fn ap_tick() {
     if beats != BEAT_SEEN.load(Ordering::Relaxed) {
         BEAT_SEEN.store(beats, Ordering::Relaxed);
         BEAT_CHANGED.store(now, Ordering::Relaxed);
+        ASKED_AT.store(0, Ordering::Relaxed);
         if SAMPLES.swap(0, Ordering::Relaxed) > 0 {
             crate::serial_println!("[WATCHDOG] the desktop runs on CPU 0 again");
         }
@@ -141,6 +169,7 @@ pub fn ap_tick() {
         if SAMPLES.load(Ordering::Relaxed) == 0 {
             crate::serial_println!("[WATCHDOG] the desktop hasn't run on CPU 0 for {} s: sampling where CPU 0 is", starved / 1000);
         }
+        ASKED_AT.store(now, Ordering::Relaxed);
         SAMPLE_ASKED.store(true, Ordering::Release);
         crate::arch::smp::nmi_bsp();
     }
@@ -148,8 +177,49 @@ pub fn ap_tick() {
 
 fn stop_bsp(in_driver: bool) {
     IN_DRIVER.store(in_driver, Ordering::Relaxed);
+    STOP_SENT.store(crate::arch::time::now_ms(), Ordering::Relaxed);
     HUNG.store(true, Ordering::Release);
     crate::arch::smp::nmi_bsp();
+}
+
+/// CPU 1: CPU 0 didn't answer an NMI. Say what is known and panic here
+/// (crash.rs stops the other CPUs, paints the screen, saves the report).
+fn stuck_past_nmi(now: u64) -> ! {
+    let mut at = Line::new();
+    let seen = SAMPLE_SEQ.load(Ordering::Acquire) > 0;
+    if seen {
+        let _ = crate::nt::ntos::seh::write_address(&mut at, SAMPLE_RIP.load(Ordering::Relaxed));
+    } else {
+        let _ = core::fmt::Write::write_str(&mut at, "no sample");
+    }
+    let beat = now.saturating_sub(BEAT_CHANGED.load(Ordering::Relaxed)) / 1000;
+    let tick = now.saturating_sub(CHANGED.load(Ordering::Relaxed)) / 1000;
+    panic!(
+        "hang: CPU 0 doesn't answer an NMI (stuck on a device access?); the desktop last ran {} s ago, its timer {} s ago; its last sample was at {}",
+        beat, tick, at.as_str()
+    );
+}
+
+/// CPU 1, once a second while CPU 0 is stuck: a line across the top of the
+/// screen, for a PC with no serial cable (a photo of it tells whether the
+/// watchdog is alive and where CPU 0 is).
+fn banner(now: u64) {
+    let beat = now.saturating_sub(BEAT_CHANGED.load(Ordering::Relaxed));
+    let tick = now.saturating_sub(CHANGED.load(Ordering::Relaxed));
+    let stalled = beat.max(tick);
+    if stalled < 5_000 || BEATS.load(Ordering::Relaxed) == 0 || now.saturating_sub(BANNER_AT.load(Ordering::Relaxed)) < 1_000 {
+        return;
+    }
+    BANNER_AT.store(now, Ordering::Relaxed);
+    let mut l = Line::new();
+    use core::fmt::Write;
+    let _ = write!(l, "WATCHDOG (CPU 1): desktop stalled {} s, CPU 0 timer stalled {} s", beat / 1000, tick / 1000);
+    if SAMPLE_SEQ.load(Ordering::Relaxed) > 0 {
+        let _ = l.write_str("; CPU 0 at ");
+        let _ = crate::nt::ntos::seh::write_address(&mut l, SAMPLE_RIP.load(Ordering::Relaxed));
+        let _ = write!(l, " IRQL {}", SAMPLE_IRQL.load(Ordering::Relaxed));
+    }
+    crate::sys::crash::paint_banner(&l.b[..l.len]);
 }
 
 /// CPU 1: log a sample the BSP took since the last one shown.
@@ -177,6 +247,9 @@ fn show_sample() {
 /// From the NMI handler: a sample CPU 1 asked for, on the BSP. Takes no
 /// lock (the NMI may have stopped any holder): true if it was one.
 pub fn take_sample(rip: u64, rsp: u64, flags: u64) -> bool {
+    if crate::arch::smp::cpu_index() == 0 && TEST_DEAF.load(Ordering::Relaxed) && !crate::sys::crash::stopping() {
+        return true; // CRASH BUSY DEAF: as if the NMI never got through
+    }
     if crate::arch::smp::cpu_index() != 0 || !SAMPLE_ASKED.swap(false, Ordering::AcqRel) {
         return false;
     }
@@ -195,7 +268,7 @@ pub fn take_sample(rip: u64, rsp: u64, flags: u64) -> bool {
 
 /// From the NMI handler: true if this NMI is the watchdog's, for this CPU.
 pub fn is_hang_nmi() -> bool {
-    crate::arch::smp::cpu_index() == 0 && HUNG.load(Ordering::Acquire)
+    crate::arch::smp::cpu_index() == 0 && HUNG.load(Ordering::Acquire) && !TEST_DEAF.load(Ordering::Relaxed)
 }
 
 /// A line built without allocating (the NMI may have stopped the heap's

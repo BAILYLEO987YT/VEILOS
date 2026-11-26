@@ -1162,26 +1162,30 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     crate::nt::ntos::ke::set_irql(old);
                 }
                 Some("HANG") => history.push(String::from("CRASH HANG: administrators only")),
-                // CRASH BUSY [DRIVER]: keep CPU 0 for 70 s at PASSIVE_LEVEL
+                // CRASH BUSY [DRIVER | DEAF]: keep CPU 0 for 70 s at PASSIVE_LEVEL
                 // without giving the desktop a turn, as a driver polling its
                 // device can. The watchdog samples it from 20 s on; counted
-                // as a driver (DRIVER), it stops it at 60 s.
+                // as a driver (DRIVER), it stops it at 60 s; ignoring the
+                // watchdog's NMIs (DEAF), CPU 1 stops the system itself.
                 Some("BUSY") if admin && crate::arch::smp::cpu_index() != 0 => {
                     history.push(String::from("CRASH BUSY: the terminal isn't on CPU 0 here"));
                 }
                 Some("BUSY") if admin => {
                     let as_driver = parts.get(2).copied() == Some("DRIVER");
+                    let deaf = parts.get(2).copied() == Some("DEAF");
                     crate::sys::watchdog::TEST_AS_DRIVER.store(as_driver, core::sync::atomic::Ordering::Relaxed);
-                    crate::serial_println!("[WATCHDOG TEST] keeping CPU 0 for 70 s{}", if as_driver { ", as a driver" } else { "" });
+                    crate::sys::watchdog::TEST_DEAF.store(deaf, core::sync::atomic::Ordering::Relaxed);
+                    crate::serial_println!("[WATCHDOG TEST] keeping CPU 0 for 70 s{}", if as_driver { ", as a driver" } else if deaf { ", deaf to NMIs" } else { "" });
                     let end = crate::arch::time::now_ms() + 70_000;
                     while crate::arch::time::now_ms() < end {
                         core::hint::spin_loop();
                     }
                     crate::sys::watchdog::TEST_AS_DRIVER.store(false, core::sync::atomic::Ordering::Relaxed);
+                    crate::sys::watchdog::TEST_DEAF.store(false, core::sync::atomic::Ordering::Relaxed);
                     crate::serial_println!("[WATCHDOG TEST] CPU 0 given back");
                 }
                 Some("BUSY") => history.push(String::from("CRASH BUSY: administrators only")),
-                _ => history.push(String::from("Usage: CRASH TEST | HANG | BUSY [DRIVER]   (stops the system: the crash screen and log)")),
+                _ => history.push(String::from("Usage: CRASH TEST | HANG | BUSY [DRIVER|DEAF]   (stops the system: the crash screen and log)")),
             }
         }
         "SYSPROF" => {

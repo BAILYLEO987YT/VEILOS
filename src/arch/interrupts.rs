@@ -682,8 +682,15 @@ pub(crate) extern "x86-interrupt" fn breakpoint_handler(
 /// An NMI: at a kernel panic, the panicking CPU stops every other one with
 /// it (smp::stop_others), and they halt here for good.
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
-    // The hang watchdog's (sys/watchdog.rs): the BSP stopped ticking.
-    if crate::sys::watchdog::is_hang_nmi() && !crate::sys::crash::stopping() {
+    // A panic elsewhere stops this CPU, before anything the watchdog asked
+    // for (a sample left pending would otherwise answer this NMI).
+    if crate::sys::crash::stopping() {
+        loop {
+            unsafe { core::arch::asm!("cli; hlt") };
+        }
+    }
+    // The hang watchdog's (sys/watchdog.rs): the BSP is to stop.
+    if crate::sys::watchdog::is_hang_nmi() {
         crate::sys::watchdog::on_hang(
             stack_frame.instruction_pointer.as_u64(),
             stack_frame.stack_pointer.as_u64(),
@@ -697,11 +704,6 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
         stack_frame.cpu_flags,
     ) {
         return;
-    }
-    if crate::sys::crash::stopping() {
-        loop {
-            unsafe { core::arch::asm!("cli; hlt") };
-        }
     }
 }
 
