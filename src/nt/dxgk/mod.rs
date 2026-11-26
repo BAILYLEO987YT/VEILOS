@@ -611,6 +611,47 @@ pub fn log_interrupt_counts() {
         }
     }
     crate::serial_println!("[NTOS] {} DPC(s) run so far, all drivers'", ntos::dpc::RUN.load(Ordering::Relaxed));
+    log_nvidia_registers();
+}
+
+/// While tracing, an NVIDIA adapter's state as its own registers tell it
+/// (reads only, from BAR0's first 12 KiB): NVIDIA's start-up on the PC
+/// loops on a PFIFO interrupt (0x2100 bit 24, detail in 0x258C) whose
+/// cause its binary log doesn't spell out. PMC: BOOT_0 0x0, INTR_0 0x100,
+/// ENABLE 0x200; PBUS 0x1700..0x1714 (BAR windows); PFIFO INTR_0 0x2100,
+/// INTR_EN_0 0x2140, details 0x252C 0x254C 0x256C 0x258C 0x259C, and the
+/// fault records at 0x2800 (16 bytes each).
+fn log_nvidia_registers() {
+    if !ntos::tracing() {
+        return;
+    }
+    let found: Vec<(usize, u64)> = match ADAPTERS.try_lock() {
+        Some(a) => a.iter().filter_map(|a| Some((a.id, a.pdo, a.memory.first()?.0))).filter(|&(_, pdo, _)| {
+            ntos::pnp::with_device(pdo as *mut u8, |d| d.pci.vendor_id == 0x10DE).unwrap_or(false)
+        }).map(|(id, _, bar0)| (id, bar0)).collect(),
+        None => return,
+    };
+    for (id, bar0) in found {
+        let va = ntos::mm::MmMapIoSpace(bar0, 0x3000, 0);
+        if va == 0 {
+            continue;
+        }
+        let r = |off: u64| unsafe { core::ptr::read_volatile((va + off) as *const u32) };
+        let mut line = alloc::format!(
+            "[DXGK] adapter {}: GPU BOOT_0 {:#010x}, PMC intr {:#010x} enable {:#010x}; BAR windows {:#010x} {:#010x} {:#010x}; PFIFO intr {:#010x} enabled {:#010x}, details {:#010x} {:#010x} {:#010x} {:#010x} {:#010x}",
+            id, r(0), r(0x100), r(0x200), r(0x1700), r(0x1704), r(0x1714),
+            r(0x2100), r(0x2140), r(0x252C), r(0x254C), r(0x256C), r(0x258C), r(0x259C)
+        );
+        for u in 0..8u64 {
+            let f = 0x2800 + u * 0x10;
+            let (a, b, c, d) = (r(f), r(f + 4), r(f + 8), r(f + 0xC));
+            if a | b | c | d != 0 {
+                line.push_str(&alloc::format!("; fault {}: {:#010x} {:#010x} {:#010x} {:#010x}", u, a, b, c, d));
+            }
+        }
+        ntos::mm::MmUnmapIoSpace(va, 0x3000);
+        crate::serial_println!("{}", line);
+    }
 }
 
 /// DxgkDdiInterruptRoutine(MiniportDeviceContext, MessageNumber): TRUE when
