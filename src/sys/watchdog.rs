@@ -74,6 +74,13 @@ const STACK_N: usize = 12;
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static SAMPLE_STACK: [AtomicU64; STACK_N] = [ZERO; STACK_N];
 static SAMPLE_STACK_N: AtomicU64 = AtomicU64::new(0);
+/// The sampled stack itself, from the interrupted RSP up: what a stalled
+/// driver keeps in its callee-saved registers (pointers to what it's
+/// polling) is in there.
+const RAW_N: usize = 160;
+static SAMPLE_RSP: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_RAW: [AtomicU64; RAW_N] = [ZERO; RAW_N];
+static SAMPLE_RAW_N: AtomicU64 = AtomicU64::new(0);
 
 /// CRASH BUSY DRIVER (terminal.rs): count CPU 0 as in a driver, to test
 /// the stop.
@@ -280,6 +287,18 @@ pub fn take_sample(rip: u64, rsp: u64, flags: u64) -> bool {
         SAMPLE_STACK[i].store(*f, Ordering::Relaxed);
     }
     SAMPLE_STACK_N.store(n as u64, Ordering::Relaxed);
+    let mut raw = 0;
+    let base = rsp & !7;
+    while raw < RAW_N {
+        let at = base + raw as u64 * 8;
+        if (raw == 0 || at & 0xFFF == 0) && !crate::mm::memory::is_mapped(at) {
+            break;
+        }
+        SAMPLE_RAW[raw].store(unsafe { core::ptr::read_volatile(at as *const u64) }, Ordering::Relaxed);
+        raw += 1;
+    }
+    SAMPLE_RSP.store(base, Ordering::Relaxed);
+    SAMPLE_RAW_N.store(raw as u64, Ordering::Relaxed);
     SAMPLE_SEQ.fetch_add(1, Ordering::Release);
     true
 }
@@ -323,6 +342,12 @@ pub fn sample_cpu(cpu: usize) -> Option<(u64, u64, u64, alloc::vec::Vec<u64>)> {
         SAMPLE_FLAGS.load(Ordering::Relaxed),
         SAMPLE_STACK[..n].iter().map(|f| f.load(Ordering::Relaxed)).collect(),
     ))
+}
+
+/// The last sample's stack words: (the RSP they start at, the words).
+pub fn sampled_stack() -> (u64, alloc::vec::Vec<u64>) {
+    let n = (SAMPLE_RAW_N.load(Ordering::Relaxed) as usize).min(RAW_N);
+    (SAMPLE_RSP.load(Ordering::Relaxed), SAMPLE_RAW[..n].iter().map(|w| w.load(Ordering::Relaxed)).collect())
 }
 
 /// From the NMI handler: true if this NMI is the watchdog's, for this CPU.

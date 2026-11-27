@@ -180,6 +180,19 @@ pub fn is_mapped(addr: u64) -> bool {
     mapper.translate_addr(VirtAddr::new(addr)).is_some()
 }
 
+/// Where `addr` is mapped in the active tables: its physical address and
+/// the flags of the entry that maps it (None if it isn't).
+pub fn translate_with_flags(addr: u64) -> Option<(u64, x86_64::structures::paging::PageTableFlags)> {
+    use x86_64::structures::paging::{mapper::TranslateResult, Translate};
+    let offset = phys_mem_offset()?;
+    let l4 = unsafe { active_level_4_table(offset) };
+    let mapper = unsafe { OffsetPageTable::new(l4, offset) };
+    match mapper.translate(VirtAddr::new(addr)) {
+        TranslateResult::Mapped { frame, offset, flags } => Some((frame.start_address().as_u64() + offset, flags)),
+        _ => None,
+    }
+}
+
 /// Validate a user-mode buffer before the kernel dereferences it.
 ///
 /// Every page spanned by `[ptr, ptr+len)` must be present AND marked

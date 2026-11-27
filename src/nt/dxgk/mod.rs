@@ -656,7 +656,7 @@ fn log_nvidia_registers() {
     }
 }
 
-/// Once per adapter, the second time it's asked (30 s into a driver load):
+/// Twice per adapter, at the second and fourth saves of a driver load:
 /// raw dumps of the GPU's command fetch and scheduling state, reads only.
 /// NVIDIA's start-up on the PC waits forever on a completion word its
 /// first work should write: whether the work reached the GPU shows here.
@@ -665,10 +665,29 @@ fn log_nvidia_registers() {
 /// channels, 8 bytes each), PCCSR.
 fn dump_nvidia_engines(id: usize, bar0: u64) {
     static ASKED: AtomicU64 = AtomicU64::new(0);
-    if ASKED.fetch_add(1, Ordering::Relaxed) != 1 {
+    // At the second and fourth saves (30 s and 60 s in): what changed between.
+    let n = ASKED.fetch_add(1, Ordering::Relaxed);
+    if n != 1 && n != 3 {
         return;
     }
-    let ranges: &[(u64, u64)] = &[(0x2200, 0x200), (0x40000, 0x200), (0x400700, 0x20), (0x800000, 0x100)];
+    crate::serial_println!("[DXGK] adapter {}: GPU register dump {}", id, if n == 1 { 1 } else { 2 });
+    // PFIFO runlist/engine status 0x2200-0x2700, PBDMA0, PGRAPH interrupts
+    // and traps 0x400100, PGRAPH status 0x400700, the FECS falcon (the
+    // graphics engine's context-switch controller: IRQ state, mailboxes,
+    // CPUCTL 0x409100, BOOTVEC, HWCFG, DMACTL) 0x409000, its scratch and
+    // status 0x409800, current/next context 0x409b00, GPC0's GPCCS falcon
+    // 0x502000, and the channel table.
+    let ranges: &[(u64, u64)] = &[
+        (0x2200, 0x500),
+        (0x40000, 0x200),
+        (0x400100, 0x40),
+        (0x400700, 0x40),
+        (0x409000, 0x200),
+        (0x409800, 0x80),
+        (0x409b00, 0x20),
+        (0x502000, 0x200),
+        (0x800000, 0x100),
+    ];
     for &(off, len) in ranges {
         let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
         if va == 0 {

@@ -37,6 +37,43 @@ pub async fn terminal_task() {
 // back through DRIVER_OUTPUT, which a terminal's tick moves into its
 // history (`take_driver_output`).
 
+/// The first few samples' stack words, and for each one that points at
+/// mapped kernel data (not code), where that is, how it's cached and the
+/// u32 there: what a stalled driver is polling.
+fn log_sampled_stack() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static SHOWN: AtomicU32 = AtomicU32::new(0);
+    if SHOWN.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let (rsp, words) = crate::sys::watchdog::sampled_stack();
+    for (row, chunk) in words.chunks(4).enumerate() {
+        let mut line = alloc::format!("[NTOS] trace: stack {:#x}:", rsp + row as u64 * 32);
+        for w in chunk {
+            line.push_str(&alloc::format!(" {:016x}", w));
+        }
+        crate::serial_println!("{}", line);
+    }
+    let mut seen: Vec<u64> = Vec::new();
+    for (i, &w) in words.iter().enumerate() {
+        if w < 0xFFFF_8000_0000_0000 || w & 3 != 0 || seen.contains(&w) || crate::nt::ntos::seh::in_driver(w) {
+            continue;
+        }
+        seen.push(w);
+        let Some((pa, flags)) = crate::mm::memory::translate_with_flags(w) else { continue };
+        // Not device memory (the PC hole below 4 GiB): a register read can
+        // have side effects.
+        let device = (0xA000_0000..0x1_0000_0000).contains(&pa);
+        let v = if device { 0xFFFF_FFFF } else { unsafe { core::ptr::read_volatile(w as *const u32) } };
+        // Entry bits: PWT 3, PCD 4, and 7 (PAT in a 4 KiB entry, the size
+        // in a larger one).
+        crate::serial_println!(
+            "[NTOS] trace: stack word {} -> {:#x}: physical {:#x}, entry flags {:#x}, u32 {}",
+            i, w, pa, flags.bits() & 0xFFF, if device { alloc::string::String::from("(device, not read)") } else { alloc::format!("{:#010x}", v) }
+        );
+    }
+}
+
 /// Where DRIVER LOAD leaves the kernel log when it's done.
 const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
 
@@ -60,6 +97,7 @@ fn save_driver_log() -> String {
                     let _ = crate::nt::ntos::seh::write_address(&mut line, f);
                 }
                 crate::serial_println!("{}", line);
+                log_sampled_stack();
             }
             None => crate::serial_println!("[NTOS] trace: the driver-load CPU {} didn't answer a sample", cpu),
         }
