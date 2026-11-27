@@ -777,6 +777,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // PCIe hot-plug slots (hotplug.rs).
             history.extend(crate::hal::hotplug::describe());
         }
+        "IOMMU" => {
+            // The VT-d units the firmware describes and what it left on.
+            for l in crate::hal::vtd::report() {
+                history.push(alloc::format!("  {}", l.trim_start_matches("[VT-d] ")));
+            }
+        }
         "DISPLAYS" => {
             // The heads behind the one logical display (HAL 7D).
             history.extend(crate::gfx::graphics::describe_heads());
@@ -843,6 +849,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         let cpu = load_cpu();
                         history.push(alloc::format!("  loading {} on CPU {}: the desktop stays usable; the result comes here", path, cpu));
                         DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
+                        // Whether the IOMMU can get in a device's way (hal/vtd.rs).
+                        for l in crate::hal::vtd::report() {
+                            crate::serial_println!("{}", l);
+                        }
                         // While it runs, the log is saved every 15 s too: a
                         // driver can take minutes, or never finish, with the
                         // screen black (the desktop's CPU still saves it).
