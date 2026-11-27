@@ -372,3 +372,49 @@ pub extern "win64" fn map_mdl_to_iommu(_adapter: u64, a: *mut u8) -> NtStatus {
 }
 
 pub extern "win64" fn unmap_mdl_from_iommu(_adapter: u64, _a: *const u8) {}
+
+/// Every physical memory object's pages, as they are now, for a driver
+/// load's log (what the driver has put in memory its GPU reads: command
+/// lists, page tables, fences). Read through the physical-memory map and
+/// flushed from the cache again after, so no cached copy outlives the read
+/// in front of a device that writes without snooping. Device I/O space
+/// isn't read. Format, little-endian: "VPMO", u32 count, then for each:
+/// handle u64, kind u32, cache u32, pages u32, 0 u32, the frame numbers
+/// (u64 each), then the pages' bytes (none for I/O space). At most `cap`
+/// bytes of pages in all; past it, objects get their header only.
+pub fn snapshot(cap: usize) -> Vec<u8> {
+    let list: Vec<(u64, u32, u32, Vec<u64>)> =
+        locked(|| PMOS.lock().iter().map(|(h, p)| (*h, p.kind, p.cache, p.pfns.clone())).collect());
+    let off = crate::mm::memory::get_phys_mem_offset().as_u64();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"VPMO");
+    out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    let mut budget = cap;
+    for (h, kind, cache, pfns) in list {
+        let read = kind != KIND_IO_SPACE && pfns.len() * 4096 <= budget;
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&cache.to_le_bytes());
+        out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(read as u32).to_le_bytes());
+        for f in &pfns {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        if !read {
+            continue;
+        }
+        budget -= pfns.len() * 4096;
+        for f in &pfns {
+            let va = off + f * 4096;
+            let page = unsafe { core::slice::from_raw_parts(va as *const u8, 4096) };
+            out.extend_from_slice(page);
+            let mut p = va;
+            while p < va + 4096 {
+                unsafe { core::arch::x86_64::_mm_clflush(p as *const u8) };
+                p += 64;
+            }
+        }
+    }
+    unsafe { core::arch::x86_64::_mm_mfence() };
+    out
+}

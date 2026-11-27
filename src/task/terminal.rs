@@ -83,6 +83,20 @@ const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
 fn save_driver_log() -> String {
     crate::nt::dxgk::log_interrupt_counts();
     crate::nt::ntos::ke::log_long_waits(5_000);
+    // The display driver's memory objects, at the second and fourth saves
+    // (30 s and 60 s in): what it gave its GPU to read and write.
+    if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() {
+        static SAVES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let n = SAVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n == 1 || n == 3 {
+            let path = if n == 1 { "/var/log/pmo1.bin" } else { "/var/log/pmo2.bin" };
+            let snap = crate::nt::dxgk::pmo::snapshot(32 << 20);
+            match crate::fs::vfs::VFS.write_file(path, &snap) {
+                Ok(()) => crate::serial_println!("[NTOS] trace: the memory objects' pages ({} bytes) are saved in {}", snap.len(), path),
+                Err(e) => crate::serial_println!("[NTOS] trace: {} not saved: {:?}", path, e),
+            }
+        }
+    }
     // Where the load's own thread is (the PC's start-up stalled outside
     // any wait VEILOS saw).
     if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() {
