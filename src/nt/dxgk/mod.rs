@@ -185,7 +185,19 @@ pub struct Fast {
     pub isr_calls: [AtomicU64; ISR_CALLS],
     pub isr_calls_n: AtomicU64,
     pub isr_irql: AtomicU64,
+    /// While tracing an NVIDIA adapter: BAR0's first page and its display
+    /// page (0x610000) mapped, and the distinct interrupt states its
+    /// routine was called in (see `isr`).
+    pub nv_pmc: AtomicU64,
+    pub nv_disp: AtomicU64,
+    pub nv_seen: [AtomicU64; NV_SEEN * 3],
+    pub nv_seen_n: AtomicU64,
 }
+
+/// Distinct interrupt states kept per adapter: (PMC 0x100 << 32 | display
+/// 0x610088), (display 0x6100ac before << 32 | after the driver's
+/// routine), and how many times.
+pub const NV_SEEN: usize = 24;
 
 pub const ISR_CALLS: usize = 24;
 
@@ -414,6 +426,10 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         isr_calls: [const { AtomicU64::new(0) }; ISR_CALLS],
         isr_calls_n: AtomicU64::new(0),
         isr_irql: AtomicU64::new(0),
+        nv_pmc: AtomicU64::new(0),
+        nv_disp: AtomicU64::new(0),
+        nv_seen: [const { AtomicU64::new(0) }; NV_SEEN * 3],
+        nv_seen_n: AtomicU64::new(0),
     }));
     let dpc = pool::alloc_tracked(0x40);
     if !dpc.is_null() {
@@ -557,6 +573,16 @@ fn connect_interrupt(id: usize) {
         note(id, String::from("the driver has no DxgkDdiInterruptRoutine"));
         return;
     }
+    // NVIDIA, while tracing: map the registers the interrupt states are
+    // read from (here, not at DIRQL).
+    if ntos::tracing() {
+        let bar0 = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten();
+        let nvidia = ntos::pnp::with_device(pdo as *mut u8, |d| d.pci.vendor_id == 0x10DE).unwrap_or(false);
+        if let (Some(bar0), true) = (bar0, nvidia) {
+            f.nv_pmc.store(ntos::mm::MmMapIoSpace(bar0, 0x1000, 0), Ordering::Release);
+            f.nv_disp.store(ntos::mm::MmMapIoSpace(bar0 + 0x610000, 0x1000, 0), Ordering::Release);
+        }
+    }
     match ntos::intr::connect_device(pdo as u64, isr_message as *const () as u64, isr_line as *const () as u64, fast as u64) {
         Ok((k, msg)) => {
             f.kint.store(k as u64, Ordering::Release);
@@ -607,6 +633,17 @@ pub fn log_interrupt_counts() {
             crate::serial_println!(
                 "[DXGK] adapter {}: its interrupt routine, last time, ran at IRQL {} and called: {}",
                 f.id, f.isr_irql.load(Ordering::Relaxed), if calls.is_empty() { alloc::string::String::from("nothing in VEILOS") } else { calls.join(", ") }
+            );
+        }
+    }
+    for h in match ADAPTERS.try_lock() { Some(a) => a.iter().map(|a| a.fast as u64).collect::<Vec<u64>>(), None => Vec::new() } {
+        let Some(f) = fast_of(h) else { continue };
+        let n = (f.nv_seen_n.load(Ordering::Relaxed) as usize).min(NV_SEEN);
+        for i in 0..n {
+            let (a, b, c) = (f.nv_seen[i * 3].load(Ordering::Relaxed), f.nv_seen[i * 3 + 1].load(Ordering::Relaxed), f.nv_seen[i * 3 + 2].load(Ordering::Relaxed));
+            crate::serial_println!(
+                "[DXGK] adapter {}: interrupt state {}: PMC {:#010x}, display {:#010x}, supervisor {:#010x} -> {:#010x} after the routine, {} time(s)",
+                f.id, i, a >> 32, a as u32, b >> 32, b as u32, c
             );
         }
     }
@@ -676,7 +713,7 @@ fn dump_nvidia_engines(id: usize, bar0: u64) {
     // graphics engine's context-switch controller: IRQ state, mailboxes,
     // CPUCTL 0x409100, BOOTVEC, HWCFG, DMACTL) 0x409000, its scratch and
     // status 0x409800, current/next context 0x409b00, GPC0's GPCCS falcon
-    // 0x502000, and the channel table.
+    // 0x502000, the channel table, and the display engine.
     let ranges: &[(u64, u64)] = &[
         (0x2200, 0x500),
         (0x40000, 0x200),
@@ -687,6 +724,14 @@ fn dump_nvidia_engines(id: usize, bar0: u64) {
         (0x409b00, 0x20),
         (0x502000, 0x200),
         (0x800000, 0x100),
+        // The display engine (GF119-style): interrupts and channel errors
+        // 0x610000, channel control and push buffer addresses 0x610490
+        // (core channel 0, 0x10 each), VGA control 0x619f00, the core
+        // channel's PUT/GET 0x640000.
+        (0x610000, 0x200),
+        (0x610400, 0x100),
+        (0x619f00, 0x20),
+        (0x640000, 0x20),
     ];
     for &(off, len) in ranges {
         let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
@@ -719,7 +764,32 @@ fn isr(fast: u64, message: u32) -> u8 {
     if tracing {
         f.isr_irql.store(ntos::ke::irql() as u64, Ordering::Relaxed);
     }
+    let (pmc, disp) = (f.nv_pmc.load(Ordering::Acquire), f.nv_disp.load(Ordering::Acquire));
+    let nv = tracing && pmc != 0 && disp != 0;
+    let rd = |va: u64, off: u64| unsafe { core::ptr::read_volatile((va + off) as *const u32) } as u64;
+    // Reads only: the top-level and display interrupt status (0x610088
+    // bit 20 is a display supervisor stage, 0x6100ac bits 0-2 which one).
+    let (top, sup) = if nv { (rd(pmc, 0x100) << 32 | rd(disp, 0x88), rd(disp, 0xAC)) } else { (0, 0) };
     let r = routine(f.ctx.load(Ordering::Relaxed), message);
+    if nv {
+        let key1 = top;
+        let key2 = sup << 32 | rd(disp, 0xAC);
+        let n = (f.nv_seen_n.load(Ordering::Relaxed) as usize).min(NV_SEEN);
+        let mut found = false;
+        for i in 0..n {
+            if f.nv_seen[i * 3].load(Ordering::Relaxed) == key1 && f.nv_seen[i * 3 + 1].load(Ordering::Relaxed) == key2 {
+                f.nv_seen[i * 3 + 2].fetch_add(1, Ordering::Relaxed);
+                found = true;
+                break;
+            }
+        }
+        if !found && n < NV_SEEN {
+            f.nv_seen[n * 3].store(key1, Ordering::Relaxed);
+            f.nv_seen[n * 3 + 1].store(key2, Ordering::Relaxed);
+            f.nv_seen[n * 3 + 2].store(1, Ordering::Relaxed);
+            f.nv_seen_n.store(n as u64 + 1, Ordering::Relaxed);
+        }
+    }
     if tracing {
         // What it called: numbers only (no lock, no allocation here).
         let after = ntos::calltrace::seq();
