@@ -542,8 +542,23 @@ pub extern "win64" fn KeQueryPerformanceCounter(freq: *mut i64) -> i64 {
     unsafe { core::arch::x86_64::_rdtsc() as i64 }
 }
 
+/// How long a driver thread may busy-wait in KeStallExecutionProcessor at
+/// PASSIVE_LEVEL before the other threads on its CPU get a turn.
+const STALL_SLICE_MS: u64 = 10;
+
+/// KeStallExecutionProcessor(MicroSeconds): spin. At PASSIVE_LEVEL, once the
+/// thread has had its slice, the CPU's other threads get a turn too. Windows
+/// preempts a thread that polls like this; VEILOS's kernel threads switch
+/// only where they choose to, and a driver polling here for something its
+/// own work item does (NVIDIA's start-up waiting on a display mode change,
+/// its work items queued on the polling thread's CPU) would wait forever.
+/// At PASSIVE_LEVEL the driver holds no spinlock, and VEILOS holds nothing
+/// here.
 pub extern "win64" fn KeStallExecutionProcessor(us: u32) {
     crate::arch::time::spin_until(us as u64, || false);
+    if irql() == 0 && x86_64::instructions::interrupts::are_enabled() {
+        crate::sched::kthread::yield_if_slice_used(STALL_SLICE_MS);
+    }
 }
 
 pub extern "win64" fn KeQueryInterruptTime() -> u64 {

@@ -254,6 +254,14 @@ static VOID VeilWork(PDEVICE_OBJECT dev, PVOID ctx) {
     KeSetEvent(&g_done, IO_NO_INCREMENT, FALSE);
 }
 
+// Set by a work item the self-test busy-waits for (no wait object).
+static volatile LONG g_work_flag;
+
+static VOID VeilWorkFlag(PDEVICE_OBJECT dev, PVOID ctx) {
+    UNREFERENCED_PARAMETER(dev); UNREFERENCED_PARAMETER(ctx);
+    InterlockedExchange(&g_work_flag, 1);
+}
+
 // -----| structured exception handling |-----
 
 // An address nothing maps: the far end of VEILOS's driver image region
@@ -829,9 +837,28 @@ static void SelfTest(PUNICODE_STRING reg, PDEVICE_OBJECT dev) {
         if (w) {
             IoQueueWorkItem(w, VeilWork, DelayedWorkQueue, (PVOID)(ULONG_PTR)0x1234);
             st = KeWaitForSingleObject(&g_done, Executive, KernelMode, FALSE, &second);
-            if (st == STATUS_SUCCESS) g_passed |= T_WORKITEM;
             DbgPrint("veiltest: work item wait %08lx\n", st);
             IoFreeWorkItem(w);
+            // A work item polled for without waiting: KeStallExecutionProcessor
+            // at PASSIVE_LEVEL, as NVIDIA's start-up polls for a display
+            // change its own work item finishes. Windows preempts the poller;
+            // the work item must get to run (2 s at most).
+            w = IoAllocateWorkItem(dev);
+            if (st == STATUS_SUCCESS && w) {
+                ULONG spins = 0;
+                g_work_flag = 0;
+                IoQueueWorkItem(w, VeilWorkFlag, DelayedWorkQueue, NULL);
+                while (!g_work_flag && spins < 200000) {
+                    KeStallExecutionProcessor(10);
+                    spins++;
+                }
+                DbgPrint("veiltest: polled work item %s after %lu stalls\n", g_work_flag ? "ran" : "never ran", spins);
+                if (g_work_flag) g_passed |= T_WORKITEM;
+                // Not freed if it never ran: it still may.
+                if (g_work_flag) IoFreeWorkItem(w);
+            } else if (w) {
+                IoFreeWorkItem(w);
+            }
         }
     }
     // Memory: contiguous, device (I/O space) mappings, MDLs.
