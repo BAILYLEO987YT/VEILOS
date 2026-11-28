@@ -145,6 +145,7 @@ var PolicyBtn:        element.button = { ...SettingsSmall, on_click: settings_po
 var GuestBtn:         element.button = { ...SettingsButton, label: "Turn on/off", on_click: settings_toggle_guest };
 var StepsBtn:         element.button = { ...SettingsButton, label: "Change", on_click: settings_steps_click };
 var NewAccountBtn:    element.button = { ...SettingsButton, label: "New account...", on_click: settings_new_account };
+var ElevateBtn:       element.button = { ...SettingsButton, label: "Confirm it's me...", on_click: settings_elevate };
 var AccountToggleBtn: element.button = { ...SettingsButton, on_click: settings_toggle_account };
 var AccountRoleBtn:   element.button = { ...SettingsButton, on_click: settings_toggle_role };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
@@ -287,6 +288,13 @@ function settings_toggle_steps(name) {
     settings_refresh();
 }
 
+// Sensitive changes need you to have confirmed it's you lately (sign-in
+// counts for 10 minutes): the kernel's hidden prompt.
+function settings_elevate() {
+    SETTINGS_OPEN = false;
+    request_elevation();
+}
+
 function settings_new_account() {
     SETTINGS_OPEN = false;
     user_create_dialog();
@@ -326,7 +334,9 @@ function settings_build(parent) {
     add element.button(MyLockDefaultBtn, parent: lock);
 
     // System: admins (the buttons would be refused for anyone else).
-    add element.label(AdminTitle, parent: settings_ref);
+    var sys_head: element_ref = add element.row(AdminRow, parent: settings_ref);
+    add element.label(AdminTitle, parent: sys_head, size: (300, 24));
+    add element.button(ElevateBtn, parent: sys_head);
     var sl: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(SysLockText, parent: sl);
     add element.button(PolicyBtn, parent: sl, label: "-", setting: "LOCK_IDLE_TIMEOUT", delta: -60, lowest: 0);

@@ -261,6 +261,11 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::vsh::shell::request_terminal("PASSWD", true);
             Ok(VValue::None)
         }
+        // Confirm it's you (sensitive admin actions): the hidden prompt.
+        "request_elevation" => {
+            crate::vsh::shell::request_terminal("ELEVATE", true);
+            Ok(VValue::None)
+        }
         "user_create_dialog" => {
             if users::authorize(Action::CreateUser(UserRole::Standard)).is_err() {
                 return Some(outcome(Err(String::from("only an admin can create accounts"))));

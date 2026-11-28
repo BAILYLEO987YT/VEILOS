@@ -2519,6 +2519,8 @@ enum SecretFlow {
     Recover,
     /// KEYS RECOVERY|ADMINSLOT ON|OFF: the user's password.
     KeySlot(crate::task::terminal::KeySlotChange),
+    /// ELEVATE: the user's password.
+    Elevate,
 }
 
 /// A command waiting for its passwords, asked one at a time with hidden
@@ -2544,7 +2546,7 @@ impl SecretPrompt {
             SecretFlow::Create(n, _) => alloc::vec![alloc::format!("Password for {} (Enter for none)", n), String::from("Repeat it")],
             SecretFlow::Relink => alloc::vec![String::from("Old password"), String::from("Current password")],
             SecretFlow::Recover => alloc::vec![String::from("Recovery key"), String::from("Current password (Enter if none)")],
-            SecretFlow::KeySlot(_) => alloc::vec![String::from("Your password (Enter if none)")],
+            SecretFlow::KeySlot(_) | SecretFlow::Elevate => alloc::vec![String::from("Your password (Enter if none)")],
         }
     }
 
@@ -2567,6 +2569,7 @@ impl SecretPrompt {
             SecretFlow::Relink => t::account_relink_keys(&a[0], &a[1]),
             SecretFlow::Recover => t::account_recover_keys(&a[0], &a[1]),
             SecretFlow::KeySlot(change) => t::account_key_slot(*change, &a[0]),
+            SecretFlow::Elevate => t::account_elevate(&a[0]),
         };
         self.wipe();
         out
@@ -2587,6 +2590,7 @@ fn secret_prompt_for(line: &str) -> Option<Result<SecretPrompt, String>> {
     let first = w.first()?.to_ascii_uppercase();
     match (first.as_str(), w.len()) {
         ("PASSWD", 1) => Some(Ok(SecretPrompt::new(SecretFlow::OwnPassword))),
+        ("ELEVATE", 1) => Some(Ok(SecretPrompt::new(SecretFlow::Elevate))),
         ("PASSWD", 2) => {
             let me = crate::security::users::SESSION.lock().username.clone();
             if w[1].eq_ignore_ascii_case(&me) {

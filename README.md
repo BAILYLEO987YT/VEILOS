@@ -31,7 +31,7 @@ You don't need Rust. Every push to `main` is built and boot-tested in CI, then p
 3. Run it:
    - **Windows:** double-click `run-windows.bat`
    - **macOS / Linux:** `sh run.sh`
-4. Log in as `admin` with password `veilos` (or `root` with no password).
+4. On the first boot, the setup wizard creates your account: a username, a password or PIN (recommended, but you can skip it and turn on auto-login), and whether to keep the guest account. After that you sign in from the account tiles. A disk from an older VEILOS keeps its accounts and asks which one becomes the first admin.
 
 The first boot can take a minute or two, because VEILOS runs emulated. VirtualBox and VMware aren't supported yet: the only display driver is for QEMU's. Files you create are kept in `veilos-storage.img`, and the boot messages go to `serial.log`.
 

@@ -470,6 +470,17 @@ pub fn note_deleted(path: &str) {
     }
 }
 
+/// The upgrade chose its first admin: files already on the disk (the
+/// table's default, if it is a user) are theirs.
+pub fn set_default_owner(uid: u32) {
+    let mut o = OWNERS.lock();
+    o.load();
+    if matches!(o.default, Owner::User(_)) && o.default != Owner::User(uid) {
+        o.default = Owner::User(uid);
+        o.save();
+    }
+}
+
 /// A file or folder was renamed: its entries (and those under it) follow.
 pub fn note_renamed(from: &str, to: &str) {
     let (f, t) = (norm(from), norm(to));

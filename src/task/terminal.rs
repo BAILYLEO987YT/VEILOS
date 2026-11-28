@@ -71,12 +71,18 @@ pub fn account_create(name: &str, role: UserRole, password: &str) -> Vec<String>
             return out;
         }
     }
-    match users::USER_DB.lock().add(users::User::new(name, password, role)) {
+    let mut user = users::User::new(name, password, role);
+    // Whoever made it knows this password: the holder picks their own at
+    // their first sign-in.
+    user.must_change = !password.is_empty();
+    match users::USER_DB.lock().add(user) {
         Ok(()) => {
             crate::security::access::seclog(&alloc::format!("created account '{}' ({})", name, role.name()));
             out.push(alloc::format!("useradd: created '{}' ({})", name, role.name()));
             if password.is_empty() {
                 out.push(String::from("useradd: no password - anyone here can sign in as it"));
+            } else {
+                out.push(String::from("useradd: they pick a new one at first sign-in"));
             }
         }
         Err(e) => out.push(alloc::format!("useradd: {}", e)),
@@ -107,6 +113,7 @@ pub fn account_reset_password(target: &str, new: &str) -> Vec<String> {
             drop(db);
             crate::security::access::seclog(&alloc::format!("reset the password of '{}' (keys: {:?})", target, outcome));
             out.push(alloc::format!("passwd: password reset for '{}'", target));
+            out.push(String::from("passwd: they pick a new one at next sign-in"));
             out.push(String::from(match outcome {
                 ResetOutcome::NothingSaved => "passwd: they had no saved keys",
                 ResetOutcome::Rewrapped => "passwd: their saved keys were kept (admin slot)",
@@ -139,10 +146,33 @@ pub fn account_change_own_password(old: &str, new: &str) -> Vec<String> {
             crate::security::access::seclog("changed their password");
             out.push(String::from("passwd: password changed"));
         }
-        Some(Err(e)) => out.push(alloc::format!("passwd: {}", e)),
+        Some(Err(e)) => {
+            // A wrong current password counts toward the back-off: keep it.
+            db.save();
+            out.push(alloc::format!("passwd: {}", e));
+        }
         None => out.push(String::from("passwd: this account has no password to change")),
     }
     out
+}
+
+/// The signed-in user's first step again, with the sign-in back-off
+/// (users::User::confirm_first_step). `wrong`: what to say for a wrong one.
+fn confirm_me(me: &str, secret: &str, wrong: &str) -> Result<(), String> {
+    if me.is_empty() {
+        return Err(String::from(wrong));
+    }
+    let mut db = users::USER_DB.lock();
+    let r = match db.find_mut(me) {
+        Some(u) => u.confirm_first_step(secret),
+        None => return Err(String::from(wrong)),
+    };
+    db.save();
+    match r {
+        Ok(()) => Ok(()),
+        Err(users::AuthError::Incorrect) => Err(String::from(wrong)),
+        Err(e) => Err(e.message()),
+    }
 }
 
 /// KEYS RELINK: the saved keys were left wrapped with an older password, so
@@ -151,15 +181,32 @@ pub fn account_change_own_password(old: &str, new: &str) -> Vec<String> {
 pub fn account_relink_keys(old: &str, current: &str) -> Vec<String> {
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    let current_ok = !me.is_empty()
-        && users::USER_DB.lock().find(&me).is_some_and(|u| u.first_step_accepts(current));
-    if !current_ok {
-        out.push(String::from("keys: that is not your current password"));
+    if let Err(e) = confirm_me(&me, current, "that is not your current password") {
+        out.push(alloc::format!("keys: {}", e));
         return out;
     }
     match crate::security::encryption::cen_relink(&me, old, current) {
         Ok(n) => out.push(alloc::format!("keys: re-locked; {} saved key(s) loaded", n)),
         Err(e) => out.push(alloc::format!("keys: {}", e)),
+    }
+    out
+}
+
+/// ELEVATE: the signed-in user's own password again; their sensitive admin
+/// actions then go ahead for a while (users::elevate).
+pub fn account_elevate(password: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let me = users::SESSION.lock().username.clone();
+    match confirm_me(&me, password, "that is not your password") {
+        Ok(()) => {
+            users::elevate();
+            crate::security::access::seclog("confirmed it's them (ELEVATE)");
+            out.push(alloc::format!("elevate: confirmed for {} minutes", users::ELEVATION_MS / 60_000));
+        }
+        Err(e) => {
+            crate::security::access::seclog(&alloc::format!("ELEVATE refused ({})", e));
+            out.push(alloc::format!("elevate: {}", e));
+        }
     }
     out
 }
@@ -197,9 +244,8 @@ pub fn account_key_slot(change: KeySlotChange, password: &str) -> Vec<String> {
     use crate::security::encryption as cen;
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    let ok = !me.is_empty() && users::USER_DB.lock().find(&me).is_some_and(|u| u.first_step_accepts(password));
-    if !ok {
-        out.push(String::from("keys: that is not your password; nothing changed"));
+    if let Err(e) = confirm_me(&me, password, "that is not your password") {
+        out.push(alloc::format!("keys: {}; nothing changed", e));
         return out;
     }
     let result = match change {
@@ -237,12 +283,11 @@ pub fn account_recover_keys(code: &str, current: &str) -> Vec<String> {
     use crate::security::encryption as cen;
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    let (ok, has_secret) = users::USER_DB.lock().find(&me)
-        .map_or((false, false), |u| (u.first_step_accepts(current), u.has_secret()));
-    if me.is_empty() || !ok {
-        out.push(String::from("keys: that is not your current password"));
+    if let Err(e) = confirm_me(&me, current, "that is not your current password") {
+        out.push(alloc::format!("keys: {}", e));
         return out;
     }
+    let has_secret = users::USER_DB.lock().find(&me).is_some_and(|u| u.has_secret());
     let with = if has_secret { cen::Unlock::Secret(current) } else { cen::Unlock::System };
     match cen::cen_recover(&me, code, with) {
         Ok(n) => out.push(alloc::format!("keys: recovered; {} saved key(s) loaded", n)),
@@ -429,7 +474,7 @@ pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
 /// in here, an admin included.
 const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
-    "CHOWN", "GRANT",
+    "CHOWN", "GRANT", "ELEVATE",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
 ];
@@ -469,7 +514,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" SDK:     SDK INFO  SDK HEADERS"));
             history.push(String::from(" STAB:    FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" DIST:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
-            history.push(String::from(" USERS:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  LOGOUT"));
+            history.push(String::from(" USERS:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  LOGOUT"));
             history.push(String::from(" FILES:   OWNER <PATH>  CHOWN <PATH> <USER|SHARED|SYSTEM>  GRANT <PATH> <USER> <R|RW|NONE>"));
             history.push(String::from(" KEYS:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
             history.push(String::from(" UTIL:    ECHO  DATE  UPTIME  FREE  NET STATUS  PEERS  DMESG [TEXT]"));
@@ -1009,6 +1054,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "USERMOD" => history.extend(usermod(&parts[1..])),
+        "ELEVATE" => {
+            // The password is asked for, hidden, by the terminal app.
+            history.push(String::from("USAGE: ELEVATE   (your password is asked for, hidden; admin actions then go ahead for 10 minutes)"));
+        }
         "OWNER" | "CHOWN" | "GRANT" => history.extend(ownership_command(parts[0], &parts[1..])),
         "GUEST" => {
             // GUEST ON|OFF: the built-in guest account (admins).

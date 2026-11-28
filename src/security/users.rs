@@ -677,6 +677,9 @@ pub struct User {
     /// Their own idle lock, in seconds (0: the policy's); never longer than
     /// the policy's.
     pub idle_secs:       u64,
+    /// They chose their saved-key options (recovery key, admin slot): at the
+    /// first-boot wizard, or at their first sign-in (gui::login).
+    pub keys_chosen:     bool,
 }
 
 impl User {
@@ -712,6 +715,7 @@ impl User {
             admin_slot:      false,
             recovery_key:    false,
             idle_secs:       0,
+            keys_chosen:     false,
         }
     }
 
@@ -756,14 +760,34 @@ impl User {
             }
             all
         };
+        self.note_attempt(ok, now)?;
+        // Turned off: said only once the secrets were right, so a wrong
+        // guess doesn't learn that the account exists.
+        if !self.enabled {
+            return Err(AuthError::Disabled);
+        }
+        Ok(())
+    }
+
+    /// A signed-in user proving it's them again (ELEVATE, a password
+    /// change, the KEYS commands): the first step, with the same back-off
+    /// as a sign-in, so an unlocked desktop is no place to guess the
+    /// password at full speed.
+    pub fn confirm_first_step(&mut self, secret: &str) -> Result<(), AuthError> {
+        let now = now_ticks();
+        if self.backoff_until > now {
+            return Err(AuthError::Wait((self.backoff_until - now).div_ceil(1_000)));
+        }
+        let ok = self.first_step_accepts(secret);
+        self.note_attempt(ok, now)
+    }
+
+    /// Count a checked attempt: a right one clears the back-off, a wrong
+    /// one adds to it (POLICY).
+    fn note_attempt(&mut self, ok: bool, now: u64) -> Result<(), AuthError> {
         if ok {
             self.failed_attempts = 0;
             self.backoff_until = 0;
-            // Turned off: said only once the secrets were right, so a wrong
-            // guess doesn't learn that the account exists.
-            if !self.enabled {
-                return Err(AuthError::Disabled);
-            }
             Ok(())
         } else {
             self.failed_attempts = self.failed_attempts.saturating_add(1);
@@ -792,8 +816,10 @@ impl User {
     /// (empty for an account with no password).
     pub fn change_password(&mut self, old_password: &str, new_password: &str) -> Result<(), String> {
         validate_secret(SecretKind::Password, new_password)?;
-        if !self.first_step_accepts(old_password) {
-            return Err(String::from("Current password is incorrect"));
+        match self.confirm_first_step(old_password) {
+            Ok(()) => {}
+            Err(AuthError::Incorrect) => return Err(String::from("Current password is incorrect")),
+            Err(e) => return Err(e.message()),
         }
         // The saved keys' master key is re-wrapped with the new password
         // FIRST. If that fails the password stays as it was: storing the
@@ -816,6 +842,9 @@ impl User {
             .map_err(|e| format!("saved keys: {}; password not changed", e))?;
         self.set_first_step_method(Method::password(new_password));
         self.unlock();
+        // The admin knows it: the holder picks their own at their next
+        // sign-in (the first-sign-in setup's password page).
+        self.must_change = true;
         Ok(outcome)
     }
 
@@ -832,6 +861,7 @@ impl User {
         if self.hidden { f.push('h'); }
         if self.auto_login { f.push('a'); }
         if self.must_change { f.push('m'); }
+        if self.keys_chosen { f.push('k'); }
         f
     }
 
@@ -871,6 +901,7 @@ impl User {
                     u.hidden = v.contains('h');
                     u.auto_login = v.contains('a');
                     u.must_change = v.contains('m');
+                    u.keys_chosen = v.contains('k');
                 }
                 "steps" => {
                     u.steps = v.split(';').filter(|s| !s.is_empty())
@@ -928,11 +959,25 @@ pub struct UserDatabase {
     /// There was no user file at all this boot: VEILOS was just installed
     /// (access.rs: files already on the disk are then the system's).
     pub fresh_install: bool,
+    /// What the pending setup is (gui::login): the first-boot wizard, or
+    /// the upgrade step for accounts moved over from v1.
+    pub setup: Setup,
+}
+
+/// The setup the login screen still has to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setup {
+    /// Nothing: accounts are set up.
+    Done,
+    /// A new install: create the first account (no account exists yet).
+    Wizard,
+    /// Accounts came from before v2: choose the first admin.
+    Upgrade,
 }
 
 impl UserDatabase {
     pub const fn new() -> Self {
-        Self { users: Vec::new(), setup_pending: false, fresh_install: false }
+        Self { users: Vec::new(), setup_pending: false, fresh_install: false, setup: Setup::Done }
     }
 
     /// Load /etc/users2.vdb; else move /etc/users.vdb (v1) over, leaving
@@ -946,7 +991,15 @@ impl UserDatabase {
             for line in text.lines() {
                 let line = line.trim_end_matches('\r');
                 if let Some(v) = line.strip_prefix("@setup=") {
-                    self.setup_pending = v == "pending";
+                    self.setup = match v {
+                        "wizard" => Setup::Wizard,
+                        "upgrade" => Setup::Upgrade,
+                        // Builds before the wizard: "pending" was either a
+                        // new install (only the seeded admin, classified
+                        // below) or an upgrade.
+                        "pending" => Setup::Upgrade,
+                        _ => Setup::Done,
+                    };
                     continue;
                 }
                 if line.is_empty() || line.starts_with('#') { continue; }
@@ -965,20 +1018,36 @@ impl UserDatabase {
                     self.users.push(u);
                 }
             }
-            // The upgrade step (choose the first admin, replace the default
-            // passwords) runs once the wizard exists (A6).
-            self.setup_pending = true;
+            // The upgrade step (gui::login): choose the first admin.
+            self.setup = Setup::Upgrade;
             println!("[USERS] Moved {} account(s) from {} to {} (the old file is kept)",
                 self.users.len(), USERS_VDB_PATH, USERS2_VDB_PATH);
         } else {
-            // First boot. Until the first-boot wizard (A6) creates the first
-            // account, the default admin keeps VEILOS usable.
-            println!("[USERS] No user database: seeding the default admin until first-boot setup exists");
-            self.users.push(User::new("admin", "veilos", UserRole::Admin));
-            self.setup_pending = true;
+            // First boot: no accounts but the built-in ones; the first-boot
+            // wizard (gui::login) creates the first, an Admin.
+            println!("[USERS] No user database: the first-boot wizard creates the first account");
+            self.setup = Setup::Wizard;
             self.fresh_install = true;
         }
         self.ensure_builtin();
+        // A disk from a build that seeded `admin`/`veilos` before the wizard
+        // existed, with nothing else on it: a new install after all.
+        if self.setup == Setup::Upgrade {
+            let people: Vec<&User> = self.users.iter()
+                .filter(|u| u.role != UserRole::Root && u.uid != GUEST_UID).collect();
+            if people.len() == 1 && people[0].username == "admin" && people[0].first_step_accepts("veilos") {
+                self.users.retain(|u| u.username != "admin");
+                self.setup = Setup::Wizard;
+            }
+        }
+        self.setup_pending = self.setup != Setup::Done;
+        self.save();
+    }
+
+    /// The pending setup is finished (gui::login).
+    pub fn finish_setup(&mut self) {
+        self.setup = Setup::Done;
+        self.setup_pending = false;
         self.save();
     }
 
@@ -1020,7 +1089,11 @@ impl UserDatabase {
     pub fn save(&self) {
         let vfs = &crate::fs::vfs::VFS;
         let mut text = String::from("# VEILOS users v2 - do not edit by hand\n");
-        text.push_str(if self.setup_pending { "@setup=pending\n" } else { "@setup=done\n" });
+        text.push_str(match self.setup {
+            Setup::Wizard => "@setup=wizard\n",
+            Setup::Upgrade => "@setup=upgrade\n",
+            Setup::Done => "@setup=done\n",
+        });
         for u in &self.users {
             text.push_str(&u.to_line());
             text.push('\n');
@@ -1082,12 +1155,16 @@ impl UserDatabase {
     }
 
     /// The account that signs in at boot without asking, if any: enabled,
-    /// auto-login on, no sign-in steps, and its role allows that.
+    /// auto-login on, no sign-in steps, and its role allows that. Not
+    /// before its holder has made their first-sign-in choices (the saved
+    /// keys): until then the login screen shows, and signing in there
+    /// takes them through the setup.
     pub fn auto_login_user(&self) -> Option<String> {
         let policy = *POLICY.lock();
         self.users.iter()
             .find(|u| u.auto_login && u.enabled && !u.has_secret() && u.role != UserRole::Root
-                && policy.min_steps_for(u.role) == 0)
+                && policy.min_steps_for(u.role) == 0
+                && (u.keys_chosen || u.role == UserRole::Guest))
             .map(|u| u.username.clone())
     }
 
@@ -1178,6 +1255,35 @@ pub enum Action<'a> {
     SetPolicy,
 }
 
+/// Until when (TICKS) the signed-in admin's sensitive actions go ahead
+/// without confirming it's them: sign-in, unlocking and ELEVATE set it,
+/// sign-out and locking clear it (sudo's timestamp).
+pub static ELEVATED_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// How long proving it's you lasts.
+pub const ELEVATION_MS: u64 = 10 * 60 * 1_000;
+
+/// The signed-in user just proved who they are (signed in, unlocked, ELEVATE).
+pub fn elevate() {
+    ELEVATED_UNTIL.store(now_ticks() + ELEVATION_MS, Ordering::Relaxed);
+}
+
+/// Sign-out and locking: the next sensitive action asks again.
+pub fn drop_elevation() {
+    ELEVATED_UNTIL.store(0, Ordering::Relaxed);
+}
+
+/// Actions an admin confirms it's them for (role changes, resets,
+/// deletions, account creation, the policy, Performance Mode).
+fn sensitive(action: &Action) -> bool {
+    matches!(action, Action::CreateUser(_) | Action::DeleteUser(_) | Action::ResetPassword(_)
+        | Action::SetRole(..) | Action::SetEnabled(..) | Action::SetPolicy | Action::EnterPerformanceMode)
+}
+
+/// Is the signed-in user's last proof of identity recent enough?
+pub fn elevated() -> bool {
+    ELEVATED_UNTIL.load(Ordering::Relaxed) > now_ticks()
+}
+
 /// May the signed-in user do `action`? Ok, or a reason to show them.
 ///
 ///   user.manage (the Admin role; root has everything): create accounts
@@ -1209,12 +1315,17 @@ pub fn authorize(action: Action) -> Result<(), &'static str> {
     // Actions the holder of an account may do to it themselves.
     let own = |target: &str| target.eq_ignore_ascii_case(&me);
 
+    // A sensitive action by someone allowed to do it: only within a while
+    // of proving it's them (elevation).
+    let needs_proof = sensitive(&action) && !elevated();
     match action {
         Action::EnterPerformanceMode => {
-            return if caps.has(Capability::PolicySwitch) {
-                Ok(())
-            } else {
+            return if !caps.has(Capability::PolicySwitch) {
                 Err("Performance Mode needs an admin account")
+            } else if needs_proof {
+                Err("confirm it's you first: ELEVATE in a terminal")
+            } else {
+                Ok(())
             };
         }
         Action::SetDisplayName(t) | Action::SetAutoLogin(t) if own(t) => return Ok(()),
@@ -1223,6 +1334,9 @@ pub fn authorize(action: Action) -> Result<(), &'static str> {
 
     if !manager {
         return Err("permission denied: only an admin can do that");
+    }
+    if needs_proof {
+        return Err("confirm it's you first: ELEVATE in a terminal");
     }
 
     match action {

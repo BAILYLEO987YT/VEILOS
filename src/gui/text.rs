@@ -152,3 +152,30 @@ pub fn draw_centred(face: Face, s: &str, centre_x: i32, y: i32, color: Color) {
     let w = measure(face, s);
     draw(face, s, centre_x - w / 2, y, color);
 }
+
+/// Draw `s` in the UI font at `size_px` (headings, the lock screen's clock),
+/// its capitals centred on `centre_y`. Returns its width in pixels.
+pub fn draw_px(s: &str, x: i32, centre_y: i32, size_px: u32, color: Color) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let drawn = with_text(|canvas, glyphs, lib| {
+        let f = ui_font(lib)?;
+        let style = TextStyle::px(size_px);
+        let baseline = f.baseline_for_centre(centre_y, style.size_q6);
+        let c = crate::gfx::render2d::Color32::rgb(color.r, color.g, color.b);
+        Some((font::draw_text(canvas, glyphs, f, s, x, baseline, c, 255, &style) + 63) / 64)
+    }).flatten();
+    match drawn {
+        Some(w) => w,
+        None => draw(Face::Ui, s, x, centre_y - 4, color),
+    }
+}
+
+/// The width `draw_px` gives `s`.
+pub fn measure_px(s: &str, size_px: u32) -> i32 {
+    FONTS.try_lock().and_then(|lib| {
+        let f = ui_font(&lib)?;
+        Some((font::measure(f, s, &TextStyle::px(size_px)) + 63) / 64)
+    }).unwrap_or(s.chars().count() as i32 * BITMAP_PITCH)
+}

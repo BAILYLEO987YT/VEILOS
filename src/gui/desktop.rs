@@ -1907,418 +1907,7 @@ fn ui_text_width(s: &str) -> usize {
 // =====================================================================
 // =====================================================================
 
-/// Which field has keyboard focus in the login form.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LoginFocus { Username, Password }
-
-pub struct LoginScreen {
-    pub username_buf:   String,
-    pub password_buf:   String,  // never displayed — shown as '●' chars
-    pub focus:          LoginFocus,
-    pub error_msg:      String,
-    pub failed_count:   u32,
-    pub locked_until_ms: u64,    // 0 = not locked
-    pub last_username:  String,  // remembered across reboots
-}
-
-impl LoginScreen {
-    pub const fn new() -> Self {
-        Self {
-            username_buf:    String::new(),
-            password_buf:    String::new(),
-            focus:           LoginFocus::Username,
-            error_msg:       String::new(),
-            failed_count:    0,
-            locked_until_ms: 0,
-            last_username:   String::new(),
-        }
-    }
-
-    /// Load the last-used username hint from the VFS.
-    pub fn load_last_user(&mut self) {
-        let vfs = &crate::fs::vfs::VFS;
-        if let Ok(bytes) = vfs.read_file(crate::security::users::LAST_USER_PATH) {
-            if let Ok(s) = core::str::from_utf8(&bytes) {
-                let s = s.trim();
-                if !s.is_empty() {
-                    self.last_username = String::from(s);
-                    self.username_buf  = String::from(s);
-                }
-            }
-        }
-    }
-
-    /// Handle a character from the keyboard.
-    pub fn on_key(&mut self, ch: char) {
-        // Keys are never swallowed: during a sign-in delay the fields stay
-        // editable and only signing in waits (User::authenticate). Ignoring
-        // every key here, Backspace and Tab included, made the screen look
-        // frozen.
-        match ch {
-            '\n' | '\r' => {
-                if self.focus == LoginFocus::Username {
-                    self.focus = LoginFocus::Password;
-                } else {
-                    self.attempt_login();
-                }
-            }
-            '\t' => {
-                self.focus = match self.focus {
-                    LoginFocus::Username => LoginFocus::Password,
-                    LoginFocus::Password => LoginFocus::Username,
-                };
-            }
-            '\x08' => {
-                match self.focus {
-                    LoginFocus::Username => { self.username_buf.pop(); }
-                    LoginFocus::Password => { self.password_buf.pop(); }
-                }
-            }
-            c if !c.is_control() => {
-                match self.focus {
-                    LoginFocus::Username => {
-                        if self.username_buf.len() < 32 {
-                            self.username_buf.push(c);
-                        }
-                    }
-                    LoginFocus::Password => {
-                        if self.password_buf.chars().count() < crate::security::users::PASSWORD_MAX {
-                            self.password_buf.push(c);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Attempt to log in with the current username/password buffers.
-    /// (One field, so one sign-in step; accounts with several steps sign in
-    /// once the new login screen asks for each, stage A6.)
-    fn attempt_login(&mut self) {
-        use crate::security::users::{self, AuthError};
-
-        // Guest is an ordinary account now (no password, can be turned off).
-        let result = {
-            let mut db = users::USER_DB.lock();
-            let r = match db.find_mut(&self.username_buf) {
-                None => {
-                    // As long as checking a password, so the time taken
-                    // doesn't say whether the account exists.
-                    users::spend_verify_time(&self.password_buf);
-                    Err(AuthError::Incorrect)
-                }
-                // The account's own spelling: names match ignoring case, but
-                // the session, home folder and saved keys use the stored one.
-                Some(u) => u.authenticate(&[self.password_buf.as_str()])
-                    .map(|_| (u.username.clone(), u.has_secret(), u.must_change, u.role)),
-            };
-            if r.is_ok() || db.find(&self.username_buf).is_some() {
-                db.save(); // failed sign-ins in a row survive a restart
-            }
-            let needs_setup = match &r {
-                Ok((name, ..)) => db.find(name).is_some_and(|u| u.must_change || !db.meets_role_rule(u)),
-                Err(_) => false,
-            };
-            r.map(|(name, has_secret, _, role)| (name, has_secret, needs_setup, role))
-        };
-
-        match result {
-            Ok((username, has_secret, needs_setup, role)) => {
-                crate::security::users::SESSION.lock().login(&username);
-                session_started(&username, "signed in");
-                // The user's saved keys (encryption.rs, key slots): opened by
-                // this password, or, for an account with no password, by
-                // the system key (whatever was typed).
-                use crate::security::encryption::{self as cen, Unlock};
-                let with = if has_secret { Unlock::Secret(self.password_buf.as_str()) } else { Unlock::System };
-                let keys = if role == users::UserRole::Guest {
-                    Ok(0) // the guest keeps nothing
-                } else {
-                    cen::cen_unlock_user(&username, with)
-                };
-                if let Err(e) = keys {
-                    crate::serial_println!("[CEN] {}: keys not unlocked: {}", username, e);
-                    // The saved keys were kept, not replaced (encryption.rs,
-                    // cen_unlock_user): say how to get them back.
-                    let msg = match e {
-                        cen::CenError::DecryptionFailed if cen::cen_slot_info(&username).recovery =>
-                            "Kept, not opened: terminal KEYS RECOVER",
-                        cen::CenError::DecryptionFailed =>
-                            "Kept, not opened: terminal KEYS RELINK",
-                        _ => "Not opened (serial log); kept",
-                    };
-                    notify(NotifCategory::Warning, "SAVED KEYS", msg);
-                }
-                DESKTOP_PHASE.store(DesktopPhase::Desktop as u8, Ordering::Release);
-                self.clear_buffers();
-                notify(NotifCategory::Success, "Welcome",
-                    &alloc::format!("Logged in as {}", username));
-                if needs_setup {
-                    // The setup screen arrives with the new login screen (A6).
-                    notify(NotifCategory::Warning, "ACCOUNT",
-                        "Your role needs a password: PASSWD");
-                }
-            }
-            Err(e) => {
-                self.failed_count += 1;
-                self.password_buf.clear();
-                self.error_msg = e.message();
-                // The name as typed (printable, at most 32 characters).
-                let typed: String = self.username_buf.chars().filter(|c| !c.is_control()).take(32).collect();
-                crate::security::access::seclog_line(&typed, &alloc::format!("sign-in refused ({:?})", e));
-                println!("[LOGIN] Failed sign-in for '{}': {:?}", self.username_buf, e);
-            }
-        }
-    }
-
-    fn clear_buffers(&mut self) {
-        self.username_buf.clear();
-        self.password_buf.clear();
-        self.error_msg.clear();
-        self.failed_count = 0;
-        self.locked_until_ms = 0;
-        self.focus = LoginFocus::Username;
-    }
-
-    /// Paint the login screen over the full framebuffer.
-    pub fn paint(&self) {
-        use crate::gui::ui::{draw_rect_atomic, commit_dirty_rect};
-
-        let sw = screen_w();
-        let sh = screen_h();
-
-        // Background — deep navy.
-        draw_rect_atomic(0, 0, sw, sh, Color { r: 8, g: 12, b: 28 });
-
-        // Subtle grid pattern — thin lines every 48px.
-        let grid = Color { r: 16, g: 22, b: 44 };
-        let mut gx = 0;
-        while gx < sw { draw_rect_atomic(gx, 0, 1, sh, grid); gx += 48; }
-        let mut gy = 0;
-        while gy < sh { draw_rect_atomic(0, gy, sw, 1, grid); gy += 48; }
-
-        // Card.
-        let card_w: usize = 380;
-        let card_h: usize = 300;
-        let card_x = (sw - card_w) / 2;
-        let card_y = (sh - card_h) / 2;
-        // Shadow (slightly offset block).
-        draw_rect_atomic(card_x + 6, card_y + 6, card_w, card_h, Color { r: 0, g: 0, b: 0 });
-        // Card background.
-        draw_rect_atomic(card_x, card_y, card_w, card_h, Color { r: 18, g: 24, b: 48 });
-        // Card border.
-        draw_rect_atomic(card_x, card_y, card_w, 1, Color { r: 60, g: 100, b: 200 });
-        draw_rect_atomic(card_x, card_y + card_h - 1, card_w, 1, Color { r: 40, g: 70, b: 140 });
-        draw_rect_atomic(card_x, card_y, 1, card_h, Color { r: 40, g: 70, b: 140 });
-        draw_rect_atomic(card_x + card_w - 1, card_y, 1, card_h, Color { r: 40, g: 70, b: 140 });
-
-        // Logo + title.
-        ui_text_centred("VEILOS", card_x + card_w / 2, card_y + 22, Color { r: 80, g: 140, b: 255 });
-        ui_text("v0.1.0", card_x + card_w - 24 - ui_text_width("v0.1.0"), card_y + 22, Color { r: 60, g: 80, b: 130 });
-        ui_text_centred("Sign in to continue", card_x + card_w / 2, card_y + 44, Color { r: 120, g: 140, b: 180 });
-
-        // Divider.
-        draw_rect_atomic(card_x + 24, card_y + 62, card_w - 48, 1, Color { r: 40, g: 55, b: 100 });
-
-        // Username field.
-        let field_x = card_x + 24;
-        let field_w = card_w - 48;
-        let u_y = card_y + 76;
-        ui_text("Username", field_x, u_y, Color { r: 100, g: 130, b: 190 });
-        let u_field_y = u_y + 16;
-        let u_focused = self.focus == LoginFocus::Username;
-        let field_bg = Color { r: 12, g: 18, b: 38 };
-        let border_active = Color { r: 80, g: 140, b: 255 };
-        let border_idle   = Color { r: 40, g: 55, b: 100 };
-        draw_rect_atomic(field_x, u_field_y, field_w, 28, field_bg);
-        draw_rect_atomic(field_x, u_field_y + 27, field_w, 1,
-            if u_focused { border_active } else { border_idle });
-        ui_text(&self.username_buf, field_x + 6, u_field_y + 8,
-            Color { r: 220, g: 230, b: 255 });
-        if u_focused {
-            let cx = field_x + 6 + ui_text_width(&self.username_buf);
-            draw_rect_atomic(cx, u_field_y + 6, 2, 16, border_active);
-        }
-
-        // Password field.
-        let p_y = u_field_y + 44;
-        ui_text("Password", field_x, p_y, Color { r: 100, g: 130, b: 190 });
-        let p_field_y = p_y + 16;
-        let p_focused = self.focus == LoginFocus::Password;
-        draw_rect_atomic(field_x, p_field_y, field_w, 28, field_bg);
-        draw_rect_atomic(field_x, p_field_y + 27, field_w, 1,
-            if p_focused { border_active } else { border_idle });
-        // Show bullets for each password character.
-        let bullets: String = self.password_buf.chars().map(|_| '*').collect();
-        ui_text(&bullets, field_x + 6, p_field_y + 8,
-            Color { r: 220, g: 230, b: 255 });
-        if p_focused {
-            let cx = field_x + 6 + ui_text_width(&bullets);
-            draw_rect_atomic(cx, p_field_y + 6, 2, 16, border_active);
-        }
-
-        // Error message.
-        if !self.error_msg.is_empty() {
-            ui_text(&self.error_msg, field_x, p_field_y + 36,
-                Color { r: 255, g: 80, b: 80 });
-        }
-
-        // Sign-in button.
-        let btn_y = p_field_y + 56;
-        let btn_x = field_x;
-        let btn_w = field_w;
-        draw_rect_atomic(btn_x, btn_y, btn_w, 32, Color { r: 40, g: 80, b: 200 });
-        ui_text_centred("SIGN IN  (Enter)", btn_x + btn_w / 2, btn_y + 10,
-            Color { r: 255, g: 255, b: 255 });
-
-        // Guest session hint.
-        ui_text("Guest session: type 'guest' as username",
-            card_x + 24, card_y + card_h - 20,
-            Color { r: 60, g: 80, b: 130 });
-
-        commit_dirty_rect(0, 0, sw, sh);
-    }
-}
-
-pub static LOGIN_SCREEN: Mutex<LoginScreen> = Mutex::new(LoginScreen::new());
-
-// =====================================================================
-// -----| Lock Screen (Phase 18) |-----
-// =====================================================================
-
-pub struct LockScreen {
-    pub password_buf: String,
-    pub error_msg:    String,
-    pub show_tick:    u64,  // tick when the lock screen appeared
-}
-
-impl LockScreen {
-    pub const fn new() -> Self {
-        Self {
-            password_buf: String::new(),
-            error_msg:    String::new(),
-            show_tick:    0,
-        }
-    }
-
-    pub fn on_show(&mut self) {
-        self.password_buf.clear();
-        self.error_msg.clear();
-        self.show_tick = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-    }
-
-    pub fn on_key(&mut self, ch: char) {
-        match ch {
-            '\n' | '\r' => self.attempt_unlock(),
-            '\x08' => { self.password_buf.pop(); }
-            c if !c.is_control() => {
-                if self.password_buf.chars().count() < crate::security::users::PASSWORD_MAX {
-                    self.password_buf.push(c);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn attempt_unlock(&mut self) {
-        let pwd = self.password_buf.clone();
-
-        // LOCK ORDER: verify password with USER_DB locked first (no SESSION
-        // lock held), then re-lock SESSION to flip the flag.  This matches
-        // the USER_DB → SESSION ordering used everywhere else and avoids the
-        // previous inversion (SESSION locked → USER_DB acquired inside).
-        // The same check and back-off as signing in. An account with no
-        // password unlocks on Enter (the lock is a screensaver for it).
-        let result = {
-            let session = crate::security::users::SESSION.lock();
-            session.verify_unlock(&[pwd.as_str()]).map_err(|e| e.message())
-        };  // SESSION lock released here before we re-acquire below.
-
-        match result {
-            Ok(()) => {
-                self.password_buf.clear();
-                self.error_msg.clear();
-                crate::security::users::SESSION.lock().complete_unlock();
-                DESKTOP_PHASE.store(DesktopPhase::Desktop as u8, Ordering::Release);
-                notify(NotifCategory::Success, "Unlocked", "Welcome back");
-                crate::security::access::seclog("unlocked the screen");
-                let name = crate::security::users::SESSION.lock().username.clone();
-                crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Unlocked(name));
-            }
-            Err(msg) => {
-                self.password_buf.clear();
-                crate::security::access::seclog(&alloc::format!("screen unlock refused ({})", msg));
-                self.error_msg = msg;
-            }
-        }
-    }
-
-    /// Paint the lock screen over the full framebuffer.
-    pub fn paint(&self, ms: u64) {
-        use crate::gui::ui::{draw_rect_atomic, commit_dirty_rect};
-
-        let sw = screen_w();
-        let sh = screen_h();
-
-        // Dark overlay.
-        draw_rect_atomic(0, 0, sw, sh, Color { r: 4, g: 6, b: 16 });
-
-        // Clock — compute seconds since epoch as HH:MM:SS from TICKS.
-        let total_secs = ms / 1_000;
-        let hh = (total_secs / 3_600) % 24;
-        let mm = (total_secs / 60) % 60;
-        let ss = total_secs % 60;
-        let time_str = alloc::format!("{:02}:{:02}:{:02}", hh, mm, ss);
-        // Draw big clock — 3x scaled by drawing each glyph as 3×3 blocks.
-        let clock_y = sh / 2 - 100;
-        ui_text_centred(&time_str, sw / 2, clock_y, Color { r: 200, g: 220, b: 255 });
-
-        // Locked indicator.
-        ui_text_centred("SCREEN LOCKED", sw / 2, clock_y + 24,
-            Color { r: 80, g: 100, b: 160 });
-
-        // Get current username.
-        let username = crate::security::users::SESSION.lock().username.clone();
-        ui_text_centred(
-            &alloc::format!("Signed in as: {}", username),
-            sw / 2, clock_y + 48,
-            Color { r: 100, g: 120, b: 180 },
-        );
-
-        // Password box.
-        let box_w: usize = 320;
-        let box_x = (sw - box_w) / 2;
-        let box_y = sh / 2 + 20;
-        draw_rect_atomic(box_x, box_y, box_w, 36, Color { r: 12, g: 16, b: 36 });
-        draw_rect_atomic(box_x, box_y + 35, box_w, 1, Color { r: 80, g: 120, b: 220 });
-        let bullets: String = self.password_buf.chars().map(|_| '*').collect();
-        let hint = if self.password_buf.is_empty() { "Enter password to unlock" } else { &bullets };
-        let hint_col = if self.password_buf.is_empty() {
-            Color { r: 60, g: 75, b: 120 }
-        } else {
-            Color { r: 200, g: 210, b: 255 }
-        };
-        ui_text(hint, box_x + 12, box_y + 10, hint_col);
-        // Cursor blink.
-        if (ms / 500) % 2 == 0 && !self.password_buf.is_empty() {
-            let cx = box_x + 12 + ui_text_width(&bullets);
-            draw_rect_atomic(cx, box_y + 8, 2, 18, Color { r: 80, g: 140, b: 255 });
-        }
-
-        if !self.error_msg.is_empty() {
-            ui_text(&self.error_msg, box_x, box_y + 44,
-                Color { r: 255, g: 80, b: 80 });
-        }
-
-        ui_text_centred("Press Enter to unlock  |  Super+L to lock",
-            sw / 2, sh - 30, Color { r: 40, g: 55, b: 100 });
-
-        commit_dirty_rect(0, 0, sw, sh);
-    }
-}
-
-pub static LOCK_SCREEN: Mutex<LockScreen> = Mutex::new(LockScreen::new());
+// The login and lock screens themselves are gui::login (ACCOUNTS_DESIGN.md, A6).
 
 // =====================================================================
 // -----| Desktop Phase state machine |-----
@@ -2415,8 +2004,10 @@ pub fn sign_out() {
     }
     crate::security::access::seclog("signed out");
     crate::security::access::end_session();
+    crate::security::users::drop_elevation();
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Logout(name.clone()));
     crate::security::users::SESSION.lock().logout();
+    crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
 }
 
@@ -2428,7 +2019,8 @@ pub fn lock_desktop() {
     };
     if logged_in {
         crate::security::users::SESSION.lock().lock();
-        LOCK_SCREEN.lock().on_show();
+        crate::security::access::seclog("locked the screen");
+        crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
         crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
     }
@@ -2884,6 +2476,7 @@ pub fn handle_drop(source_path: alloc::string::String, x: i32, y: i32) {
 /// Deliver a key character to whichever phase owns the keyboard right now.
 pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
+        DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
             let mut wm = DESKTOP_WM.lock();
             // A Windows program's window had the key itself (nt_user::key_event).
@@ -2892,7 +2485,6 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
             }
             let _ = wm.handle_arrow_navigation(key);
         }
-        _ => {}
     }
 }
 
@@ -2901,8 +2493,7 @@ pub fn dispatch_key(ch: char) {
     crate::security::users::SESSION.lock().touch();
 
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
-        DesktopPhase::Login  => LOGIN_SCREEN.lock().on_key(ch),
-        DesktopPhase::Locked => LOCK_SCREEN.lock().on_key(ch),
+        DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_char(ch),
         DesktopPhase::Desktop => {
             let focused_id = DESKTOP_WM.lock().focused_id;
 
@@ -2952,9 +2543,6 @@ pub fn dispatch_key(ch: char) {
 /// Initialise the desktop environment.
 pub fn init() {
 
-    // Load the last-used username hint for the login screen.
-    LOGIN_SCREEN.lock().load_last_user();
-
     // The TrueType fonts (gui::text), so the login screen has them from its
     // first frame; the bitmap font until then, and if /FONTS has none.
     crate::gfx::render2d_kernel::ensure_fonts();
@@ -2962,9 +2550,14 @@ pub fn init() {
     // Boot starts at the login screen, unless an account with no password
     // has auto-login on (users::UserDatabase::auto_login_user).
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
-    let auto = crate::security::users::USER_DB.lock().auto_login_user();
+    // Not while the first-boot wizard or the upgrade step is pending.
+    let auto = {
+        let db = crate::security::users::USER_DB.lock();
+        if db.setup_pending { None } else { db.auto_login_user() }
+    };
     if let Some(name) = auto {
         crate::security::users::SESSION.lock().login(&name);
+        crate::security::users::elevate();
         if let Err(e) = crate::security::encryption::cen_unlock_user(&name, crate::security::encryption::Unlock::System) {
             crate::serial_println!("[CEN] {}: keys not unlocked: {}", name, e);
         }
@@ -3042,22 +2635,22 @@ pub fn paint_desktop(ms: u64) {
         if should_lock {
             let name = crate::security::users::SESSION.lock().username.clone();
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
-            LOCK_SCREEN.lock().on_show();
+            crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
-            LOCK_SCREEN.lock().paint(ms);
+            crate::gui::login::paint(ms);
             return;
         }
     }
 
     match phase {
         DesktopPhase::Login => {
-            LOGIN_SCREEN.lock().paint();
+            crate::gui::login::paint(ms);
             // Still show pending role dialog during login (on top)
             PENDING_ROLE_DIALOG.lock().check_timeout();
             PENDING_ROLE_DIALOG.lock().paint();
         }
         DesktopPhase::Locked => {
-            LOCK_SCREEN.lock().paint(ms);
+            crate::gui::login::paint(ms);
             // Still show pending role dialog during lock screen (on top)
             PENDING_ROLE_DIALOG.lock().check_timeout();
             PENDING_ROLE_DIALOG.lock().paint();

@@ -62,6 +62,52 @@ lock screens, looks, first-boot wizard).
 - Standard users have `system.power` (restart and shut down); the guest
   doesn't, and VSH `shutdown()`/`restart()` check it.
 
+**A6 done (2026-11-28):** `gui/login.rs` draws and runs the login and lock
+screens. They have a real text field (caret, arrows, Home/End, Delete, click
+to place, Show/Hide), Tab/Shift+Tab focus, a Caps Lock warning, a live
+countdown during a sign-in delay, and Restart/Shut down. The screens:
+- the first-boot wizard (account, password or PIN or none with auto-login,
+  guest on/off, admin slot, recovery key);
+- the upgrade step (pick the first admin, who gets the files already on the
+  disk);
+- account tiles, then that account's sign-in steps;
+- "Other user" for hidden accounts;
+- the first-sign-in setup (a new password where needed, then the key
+  choices);
+- the lock screen (Unlock, Sign out, Switch user).
+
+Looks come from the account's `login.vsh`, the last user's, then
+`/etc/greeter.vsh`. They are read in a sandbox that allows only the `LOGIN_*`
+settings: no handlers, functions or calls. A new install no longer has an
+`admin`/`veilos` account. The wizard's and setup's key choices are written to
+the security log, and so are locks.
+
+**Changed from the plan in A6:**
+- Sensitive admin actions need recent proof that it's you, like `sudo`:
+  10 minutes from signing in, unlocking, or `ELEVATE` (the settings panel's
+  "Confirm it's me..." opens it). The plan didn't define this window.
+- Every place a signed-in user types their password again (`ELEVATE`,
+  `PASSWD`'s current password, the `KEYS` commands) counts toward the same
+  sign-in back-off. An unlocked desktop is then no place to guess at full
+  speed.
+- A password set by an admin (`USERADD` with a password, or an admin
+  `PASSWD` reset) must be replaced by the holder at their next sign-in, and
+  can't be kept as it is. Auto-login waits until the holder has made their
+  first-sign-in choices.
+- "Other user" never looks the account up. The holder of a hidden account
+  with several steps adds the fields ("Add a step"). A name that is no
+  account gets the same answer, the same back-off and a check per secret
+  typed. The tiles still show that hidden accounts exist (the "Other user"
+  tile).
+- "Switch user" on the lock screen signs out: there is one session at a
+  time.
+- No answer file for automated tests: the CI boot test only waits for the
+  GUI, so the wizard doesn't stop it.
+- `SHELL.VSH` opens the file manager in its `start` handler ("so the user
+  lands somewhere useful"). Since A4 rebuilds the shell at each sign-in,
+  this now happens at every sign-in, not once per boot. That's the shell
+  script's choice; it's unchanged here.
+
 ## Goal
 
 - A first-boot wizard creates the first account. No built-in `root` or
@@ -480,10 +526,9 @@ after the GPU work (WDDM_DESIGN.md) has settled.
 | **A6** | Text field, login and lock screens, looks, first-boot wizard, upgrade step, first-sign-in setup, premade settings window | `desktop.rs`, `gui_toolkit.rs`, `main.rs`, `storage/` |
 | **A7** | Plug-in sign-in method interface (password and PIN become its first two methods) | `security/` |
 
-README's "Log in as `admin` with password `veilos`" changes in A6. The CI
-boot test (`tools/boot_test.sh`) only waits for the GUI to start, so it is
-unaffected; a test build will need a way past the wizard (a preset answer
-file on the test disk).
+The README now describes the first-boot wizard (A6). The CI boot test
+(`tools/boot_test.sh`) only waits for the GUI to start, so the wizard
+doesn't stop it.
 
 ## Rules
 
