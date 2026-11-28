@@ -27,6 +27,8 @@ struct Entry {
     /// Calls of the same import straight after this one (a driver that
     /// converts a string a character at a time would fill the ring).
     again: AtomicU64,
+    /// The CPU that made the call.
+    cpu: AtomicU64,
 }
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY: Entry = Entry {
@@ -34,6 +36,7 @@ const EMPTY: Entry = Entry {
     what: AtomicU64::new(0),
     a: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
     again: AtomicU64::new(0),
+    cpu: AtomicU64::new(0),
 };
 static ENTRIES: [Entry; RING] = [EMPTY; RING];
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -58,6 +61,7 @@ extern "win64" fn record(what: u64, a0: u64, a1: u64, a2: u64) {
     e.a[1].store(a1, Ordering::Relaxed);
     e.a[2].store(a2, Ordering::Relaxed);
     e.again.store(0, Ordering::Relaxed);
+    e.cpu.store(crate::arch::smp::cpu_index() as u64, Ordering::Relaxed);
     e.seq.store(n + 1, Ordering::Release);
 }
 
@@ -241,6 +245,12 @@ pub fn seq() -> u64 {
 pub fn what_at(n: u64) -> Option<u64> {
     let e = &ENTRIES[(n as usize) % RING];
     (e.seq.load(Ordering::Acquire) == n + 1).then(|| e.what.load(Ordering::Relaxed))
+}
+
+/// The CPU entry `n` was called on, if it's still in the ring.
+pub fn cpu_at(n: u64) -> Option<u64> {
+    let e = &ENTRIES[(n as usize) % RING];
+    (e.seq.load(Ordering::Acquire) == n + 1).then(|| e.cpu.load(Ordering::Relaxed))
 }
 
 /// An import's name by its number (`what_at`), for the log.

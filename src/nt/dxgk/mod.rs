@@ -29,6 +29,7 @@
 
 pub mod cb;
 pub mod pmo;
+pub mod vidmm;
 pub mod vidpn;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
@@ -192,6 +193,11 @@ pub struct Fast {
     pub nv_disp: AtomicU64,
     pub nv_seen: [AtomicU64; NV_SEEN * 3],
     pub nv_seen_n: AtomicU64,
+    /// For each distinct state, the first time: what the driver's routine
+    /// called (import numbers, as `isr_calls`), and how many plus its
+    /// answer (n | claimed << 32).
+    pub nv_calls: Box<[AtomicU64]>,
+    pub nv_calls_n: [AtomicU64; NV_SEEN],
 }
 
 /// Distinct interrupt states kept per adapter: (PMC 0x100 << 32 | display
@@ -199,7 +205,7 @@ pub struct Fast {
 /// routine), and how many times.
 pub const NV_SEEN: usize = 24;
 
-pub const ISR_CALLS: usize = 24;
+pub const ISR_CALLS: usize = 256;
 
 pub fn fast_of(h: u64) -> Option<&'static Fast> {
     if h == 0 {
@@ -430,6 +436,8 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         nv_disp: AtomicU64::new(0),
         nv_seen: [const { AtomicU64::new(0) }; NV_SEEN * 3],
         nv_seen_n: AtomicU64::new(0),
+        nv_calls: (0..NV_SEEN * ISR_CALLS).map(|_| AtomicU64::new(0)).collect(),
+        nv_calls_n: [const { AtomicU64::new(0) }; NV_SEEN],
     }));
     let dpc = pool::alloc_tracked(0x40);
     if !dpc.is_null() {
@@ -645,9 +653,25 @@ pub fn log_interrupt_counts() {
                 "[DXGK] adapter {}: interrupt state {}: PMC {:#010x}, display {:#010x}, supervisor {:#010x} -> {:#010x} after the routine, {} time(s)",
                 f.id, i, a >> 32, a as u32, b >> 32, b as u32, c
             );
+            let cn = f.nv_calls_n[i].load(Ordering::Relaxed);
+            // Without the IRQL and clock queries it makes all the time.
+            const NOISE: [&str; 5] = ["KeGetCurrentIrql", "KfRaiseIrql", "KeLowerIrql", "KeGetCurrentProcessorNumberEx", "KeQueryTimeIncrement"];
+            let all = (cn as u32 as usize).min(ISR_CALLS);
+            let mut names: Vec<alloc::string::String> = (0..all)
+                .map(|k| ntos::calltrace::name_of(f.nv_calls[i * ISR_CALLS + k].load(Ordering::Relaxed)))
+                .filter(|n| !NOISE.contains(&n.as_str()))
+                .collect();
+            names.push(alloc::format!("({} calls in all{})", all, if all == ISR_CALLS { ", maybe more" } else { "" }));
+            crate::serial_println!(
+                "[DXGK] adapter {}:   the first time the routine answered {} and called: {}",
+                f.id, if cn >> 32 != 0 { "TRUE" } else { "FALSE" }, if names.is_empty() { alloc::string::String::from("nothing in VEILOS") } else { names.join(", ") }
+            );
         }
     }
     crate::serial_println!("[NTOS] {} DPC(s) run so far, all drivers'", ntos::dpc::RUN.load(Ordering::Relaxed));
+    if ntos::tracing() {
+        ntos::dpc::log_runs();
+    }
     log_nvidia_registers();
 }
 
@@ -771,6 +795,21 @@ fn isr(fast: u64, message: u32) -> u8 {
     // bit 20 is a display supervisor stage, 0x6100ac bits 0-2 which one).
     let (top, sup) = if nv { (rd(pmc, 0x100) << 32 | rd(disp, 0x88), rd(disp, 0xAC)) } else { (0, 0) };
     let r = routine(f.ctx.load(Ordering::Relaxed), message);
+    if tracing {
+        // What it called: numbers only (no lock, no allocation here).
+        let after = ntos::calltrace::seq();
+        let mut n = 0;
+        for k in before..after {
+            if n == ISR_CALLS {
+                break;
+            }
+            if let Some(w) = ntos::calltrace::what_at(k) {
+                f.isr_calls[n].store(w, Ordering::Relaxed);
+                n += 1;
+            }
+        }
+        f.isr_calls_n.store(n as u64, Ordering::Relaxed);
+    }
     if nv {
         let key1 = top;
         let key2 = sup << 32 | rd(disp, 0xAC);
@@ -787,23 +826,13 @@ fn isr(fast: u64, message: u32) -> u8 {
             f.nv_seen[n * 3].store(key1, Ordering::Relaxed);
             f.nv_seen[n * 3 + 1].store(key2, Ordering::Relaxed);
             f.nv_seen[n * 3 + 2].store(1, Ordering::Relaxed);
+            let calls = (f.isr_calls_n.load(Ordering::Relaxed) as usize).min(ISR_CALLS);
+            for k in 0..calls {
+                f.nv_calls[n * ISR_CALLS + k].store(f.isr_calls[k].load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            f.nv_calls_n[n].store(calls as u64 | ((r != 0) as u64) << 32, Ordering::Relaxed);
             f.nv_seen_n.store(n as u64 + 1, Ordering::Relaxed);
         }
-    }
-    if tracing {
-        // What it called: numbers only (no lock, no allocation here).
-        let after = ntos::calltrace::seq();
-        let mut n = 0;
-        for k in before..after {
-            if n == ISR_CALLS {
-                break;
-            }
-            if let Some(w) = ntos::calltrace::what_at(k) {
-                f.isr_calls[n].store(w, Ordering::Relaxed);
-                n += 1;
-            }
-        }
-        f.isr_calls_n.store(n as u64, Ordering::Relaxed);
     }
     if r != 0 {
         f.claimed.fetch_add(1, Ordering::Relaxed);
@@ -988,10 +1017,15 @@ fn bring_up(id: usize, children: u32) {
         return;
     };
     if !with_adapter(id, |a| a.display_only).unwrap_or(false) {
-        // A full WDDM driver scans out an allocation VidMm placed; until
-        // dxgkrnl makes one (the primary surface), it keeps showing what
-        // it showed after StartDevice (W4: WDDM_DESIGN.md).
-        note(id, String::from("full WDDM: no primary surface yet, so no mode is committed"));
+        // A full WDDM driver scans out an allocation VidMm placed. So far
+        // dxgkrnl only has the driver describe the primary surface (and
+        // destroys it again): placing it, committing the VidPN with it and
+        // the scan-out address come next (W4: WDDM_DESIGN.md).
+        match vidmm::create_primary(id, w, h, 60, 0) {
+            Ok(p) => vidmm::destroy_primary(id, &p),
+            Err(why) => note(id, format!("primary surface: {}", why)),
+        }
+        note(id, String::from("full WDDM: the primary surface isn't placed yet, so no mode is committed"));
         return;
     }
     match vidpn::commit(id, target, w, h) {
