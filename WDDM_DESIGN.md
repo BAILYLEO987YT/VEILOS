@@ -393,17 +393,63 @@ creates `\Device\NvAdminDevice`, registers with VEILOS's dxgkrnl as a full
 WDDM driver, and unloads cleanly. With no card there is no `AddDevice`;
 the next step is the test PC.
 
-### Next
+### On the test PC (2026-11-27/28)
 
-- The test PC: `StartDevice` on the GTX 745, then the adapter's
-  capabilities and segments, with `DMESG SAVE` to bring the log back.
-- The primary surface: dxgkrnl as a minimal VidMm, creating the primary
-  allocation (`GetStandardAllocationDriverData`, `CreateAllocation`),
-  placing it in a CPU-visible segment, committing the VidPN with it and
-  `SetVidPnSourceAddress`, the desktop drawing into it. A full WDDM test
-  driver for QEMU's adapter (K4) to develop it on.
-- Runtime mode changes need the desktop to change size after boot, which
-  it can't yet (`src/gui/ui.rs` fixes it at boot).
+NVIDIA 581.80's `StartDevice` succeeds on the GTX 745. What it took, in
+the order the PC showed it (commits on `claude/wddm-w4`):
+
+- **Diagnosing hangs off a real PC.** A hang watchdog on CPU 1 (NMI
+  samples, `CRASH HANG`/`BUSY`, an on-screen banner), `DRIVER LOAD` on a
+  kernel thread of its own so the desktop stays usable, the kernel log
+  saved to `/var/log/driver-load.log` every 15 s, call tracing of every
+  import and `DxgkCb*` callback, long-wait records, register dumps of the
+  GPU (PFIFO, PBDMA, PGRAPH, the context-switch falcons, the display
+  engine), the interrupt states the driver's routine sees and what it
+  calls, its DPC runs, and the driver's memory objects saved to the stick.
+- **ntos fixes it needed.** Timed operations; KMUTEX owners and
+  recursion; per-thread `PsGetCurrentThreadId`; physical memory objects
+  and ADLs (2.9) and the 2.4 memory callbacks; kernel-thread stacks in the
+  upper half (NVIDIA treated lower-half parameter blocks as user mode);
+  bus mastering on the bridges above a device; the desktop giving up the
+  POST framebuffer at `AcquirePostDisplayOwnership` (its writes into BAR1
+  were MMU faults); and `KeStallExecutionProcessor` at PASSIVE_LEVEL
+  sharing the CPU. The last one: NVIDIA's start-up busy-waits for a
+  display mode change that its own work item finishes, queued from a DPC
+  on the polling thread's CPU, and VEILOS's kernel threads switch only
+  where they choose to. The stall happened only when the display engine
+  raised its supervisor interrupt, which explains runs that got through.
+  K1 tests the pattern.
+- **What NVIDIA reports.** WDDM 3.2, 13 engine nodes; segment 1 a 16 GiB
+  aperture (system memory), segment 2 its 4 GiB of video memory (not
+  CPU-visible). Its 1920x1080 primary: 0x870000 bytes (pitch 8192), 64 KiB
+  aligned, segment 2 only, evicted to segment 1, accessed physically.
+
+### Mode-setting plan
+
+1. **Primary placed, mode committed** (`vidmm.rs`): the primary at the
+   start of segment 2, `CommitVidPn` with it, `SetVidPnSourceAddress`,
+   the source visible. The monitor shows what video memory held.
+2. **A paging context.** The system device and the paging context on
+   the paging node (`CreateDevice`, `CreateContext` with `SystemContext`),
+   the paging buffers (`QUERYSEGMENT`: 128 KiB in segment 1), and, since
+   NVIDIA is a GPU-VA (GpuMmu) driver, the paging process's page tables
+   (`CreateProcess`, page-table allocations, `UPDATEPAGETABLE` paging
+   operations) as far as the paging buffer itself needs them.
+3. **Submission and completion.** `BuildPagingBuffer`, `SubmitCommand`
+   with a fence, the interrupt's `DxgkCbNotifyInterrupt` (DMA completed)
+   and the DPC (`DxgkCbNotifyDpc`) completing it. Software scheduling only
+   (no hardware scheduling, no preemption yet).
+4. **The desktop into video memory.** The desktop draws into a system
+   memory copy (as for display-only drivers); each present is a
+   `TRANSFER` paging operation from that copy (an MDL in the aperture
+   segment) to the primary, the dirty rectangles' rows, by the copy
+   engine.
+5. **K4**, a full WDDM test driver for QEMU, to develop 2 and 3 on: its
+   "GPU" copies in software when a DMA buffer is submitted, raises the
+   interrupt and completes the fence, so the paging path runs in QEMU.
+
+Runtime mode changes still need the desktop to change size after boot,
+which it can't yet (`src/gui/ui.rs` fixes it at boot).
 
 ## W1 record
 
