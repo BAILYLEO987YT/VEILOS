@@ -250,8 +250,66 @@ pub extern "win64" fn PsDereferenceImpersonationToken(_token: u64) {}
 pub extern "win64" fn SeTokenIsAdmin(_token: u64) -> u8 {
     1
 }
-pub extern "win64" fn SeQueryInformationToken(_token: u64, _class: u32, _info: *mut u64) -> NtStatus {
-    STATUS_NOT_SUPPORTED
+/// SeQueryInformationToken(Token, TokenInformationClass, *Info): the
+/// answer in pool the caller frees (ExFreePool).
+pub extern "win64" fn SeQueryInformationToken(_token: u64, class: u32, info: *mut u64) -> NtStatus {
+    let Some(out) = system_token_info(class) else {
+        crate::serial_println!("[NTOS] SeQueryInformationToken: class {} not supported yet", class);
+        return STATUS_NOT_SUPPORTED;
+    };
+    let p = super::pool::alloc_tracked(out.len());
+    if p.is_null() || info.is_null() {
+        return super::STATUS_NO_MEMORY;
+    }
+    copy_token_info(&out, p);
+    unsafe { info.write(p as u64) };
+    STATUS_SUCCESS
+}
+
+/// The LocalSystem account's SID, S-1-5-18, and the system integrity
+/// level's, S-1-16-16384.
+const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+const SYSTEM_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x40, 0, 0];
+
+/// What a token query answers for the system's token: the bytes, where a
+/// structure points into itself holding offsets from the start (made
+/// addresses by `copy_token_info`). None: a class not answered yet.
+pub fn system_token_info(class: u32) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    let sid_and_attributes = |v: &mut Vec<u8>, sid: &[u8], attrs: u32| {
+        // SID_AND_ATTRIBUTES: Sid (pointer, here its offset +1 so 0 stays
+        // "none") 0, Attributes 8; the SID after it at 16.
+        v.extend_from_slice(&(16u64 + 1).to_le_bytes());
+        v.extend_from_slice(&attrs.to_le_bytes());
+        v.extend_from_slice(&[0; 4]);
+        v.extend_from_slice(sid);
+    };
+    match class {
+        1 => sid_and_attributes(&mut v, &SYSTEM_SID, 0), // TokenUser
+        2 | 3 => v.extend_from_slice(&[0; 8]), // TokenGroups, TokenPrivileges: none
+        8 => v.extend_from_slice(&1u32.to_le_bytes()), // TokenType: primary
+        12 => v.extend_from_slice(&0u32.to_le_bytes()), // TokenSessionId: 0
+        18 => v.extend_from_slice(&1u32.to_le_bytes()), // TokenElevationType: default
+        20 => v.extend_from_slice(&1u32.to_le_bytes()), // TokenElevation: elevated
+        25 => sid_and_attributes(&mut v, &SYSTEM_INTEGRITY_SID, 0x60), // TokenIntegrityLevel
+        29 => v.extend_from_slice(&0u32.to_le_bytes()), // TokenIsAppContainer: no
+        _ => return None,
+    }
+    Some(v)
+}
+
+/// Copy `system_token_info`'s answer to `to`, its pointer made an address.
+pub fn copy_token_info(out: &[u8], to: *mut u8) {
+    unsafe {
+        core::ptr::copy_nonoverlapping(out.as_ptr(), to, out.len());
+        // A SID_AND_ATTRIBUTES at 0 holding an offset (+1) gets its address.
+        if out.len() >= 28 {
+            let off = u64::from_le_bytes(out[0..8].try_into().unwrap());
+            if off == 17 {
+                (to as *mut u64).write_unaligned(to as u64 + 16);
+            }
+        }
+    }
 }
 pub extern "win64" fn PsChargePoolQuota(_process: u64, _pool: u32, _amount: usize) {}
 pub extern "win64" fn PsReturnPoolQuota(_process: u64, _pool: u32, _amount: usize) {}

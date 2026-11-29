@@ -690,8 +690,28 @@ pub extern "win64" fn ZwQueryInformationProcess(p: u64, class: u32, info: *mut u
 pub extern "win64" fn ZwOpenProcessTokenEx(_p: u64, _access: u32, _attrs: u32, _out: *mut u64) -> NtStatus {
     unsupported("ZwOpenProcessTokenEx")
 }
-pub extern "win64" fn ZwQueryInformationToken(_t: u64, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
-    unsupported("ZwQueryInformationToken")
+/// ZwQueryInformationToken(TokenHandle, TokenInformationClass, Info,
+/// Length, ReturnLength). Every token a driver sees is the system's (the
+/// driver layer runs as LocalSystem, S-1-5-18): NVIDIA asks about the
+/// process making a GPU process, with the current process's token
+/// (NtCurrentProcessToken, -4).
+pub extern "win64" fn ZwQueryInformationToken(_t: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
+    match super::misc::system_token_info(class) {
+        Some(out) => {
+            if !ret.is_null() {
+                unsafe { ret.write(out.len() as u32) };
+            }
+            if (len as usize) < out.len() || info.is_null() {
+                return super::STATUS_BUFFER_TOO_SMALL;
+            }
+            super::misc::copy_token_info(&out, info);
+            STATUS_SUCCESS
+        }
+        None => {
+            crate::serial_println!("[NTOS] ZwQueryInformationToken: class {} not supported yet", class);
+            STATUS_INVALID_PARAMETER
+        }
+    }
 }
 /// ZwSetSecurityObject(Handle, SecurityInformation, SecurityDescriptor).
 /// Drivers restrict who may open their devices (NVIDIA's DriverEntry does
