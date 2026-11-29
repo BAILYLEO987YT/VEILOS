@@ -946,6 +946,23 @@ pub extern "C" fn kernel_fault(t: &KernelTrap) -> ! {
         _ => rec.code = 0xC000_001D,
     }
     crate::serial_println!("[NTOS] driver exception {:#010x} at {:#x}", rec.code, rec.address);
+    if super::tracing() {
+        // What it touched, its arguments' registers, and the driver code
+        // that called it (the PC's access violations came through function
+        // tables: no direct caller to find).
+        crate::serial_println!(
+            "[NTOS] trace: the fault's address {:#x}; rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rbx {:#x} rsi {:#x} rdi {:#x}",
+            rec.info[1], t.rcx, t.rdx, t.r8, t.r9, t.rax, t.rbx, t.rsi, t.rdi
+        );
+        let mut frames = [0u64; 16];
+        let n = scan_stack(t.rsp, &mut frames);
+        let mut line = alloc::string::String::from("[NTOS] trace: on its stack:");
+        for &f in &frames[..n] {
+            line.push(' ');
+            let _ = write_address(&mut line, f);
+        }
+        crate::serial_println!("{}", line);
+    }
     // #PF and #GP arrive on IST stacks, where a second fault would start
     // over at the top. Dispatch on the driver's own stack instead, as
     // Windows does: the context and record go below its RSP (with room for
