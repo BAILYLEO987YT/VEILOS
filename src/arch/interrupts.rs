@@ -147,6 +147,11 @@ lazy_static! {
             idt.non_maskable_interrupt
                 .set_handler_fn(nmi_handler)
                 .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+            // A hardware error (sys/mce.rs): a crash report, on a known-good
+            // stack.
+            idt.machine_check
+                .set_handler_fn(machine_check_handler)
+                .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
         }
         
         // ── Hardware interrupt handlers ───────────────────────────────────────
@@ -184,6 +189,7 @@ lazy_static! {
 pub fn init_idt() {
     IDT.load();
     init_syscall();
+    crate::sys::mce::enable();
 }
 
 /// Load the shared IDT on an Application Processor.
@@ -705,6 +711,11 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     ) {
         return;
     }
+}
+
+/// Exception 18: the CPU reports a hardware error (sys/mce.rs).
+extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
+    crate::sys::mce::on_machine_check(stack_frame.instruction_pointer.as_u64())
 }
 
 // Catches crashes that fail to catch themselves (e.g., stack overflows)

@@ -1247,6 +1247,7 @@ pub extern "C" fn ap_entry(cpu_index: u32) -> ! {
     //     instruction (the first syscall it handles, or the app itself).
     enable_sse();
     init_pat();
+    crate::sys::mce::enable();
 
     // 3. Enable the LAPIC and configure the timer on this core.
     unsafe {

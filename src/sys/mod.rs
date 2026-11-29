@@ -6,6 +6,7 @@ pub mod debugger;
 pub mod hypervisor;
 pub mod install;
 pub mod klog;
+pub mod mce;
 pub mod power;
 pub mod sampler;
 pub mod stability;

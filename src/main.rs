@@ -516,6 +516,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
+    crate::sys::mce::report_previous();
     if crate::fs::block::root_on_ram_disk() {
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
