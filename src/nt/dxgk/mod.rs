@@ -28,12 +28,14 @@
 // started, but rendering (VidMm, VidSch) is W5.
 
 pub mod cb;
+pub mod device;
+pub mod gpuva;
 pub mod pmo;
 pub mod vidmm;
 pub mod vidpn;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::nt::ntos::{self, io, ke, pool, NtStatus, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_SUCCESS};
@@ -81,6 +83,7 @@ pub const DDI_RECOMMEND_MONITOR_MODES: Ddi = Ddi(0xE8, 0x160);
 pub const DDI_CONTROL_INTERRUPT: Ddi = Ddi(0, 0x180);
 pub const DDI_PRESENT_DISPLAY_ONLY: Ddi = Ddi(0x100, 0);
 pub const DDI_STOP_AND_RELEASE_POST: Ddi = Ddi(0x108, 0x258);
+pub const DDI_SET_TIMINGS_FROM_VIDPN: Ddi = Ddi(0, 0x3B8);
 pub const KMDDOD_SIZE: usize = 0x150;
 /// How much of a full WDDM driver's table is kept: all of
 /// DRIVER_INITIALIZATION_DATA as the WDK 10.0.26100 headers define it
@@ -122,6 +125,10 @@ pub struct Adapter {
     /// and the memory segments the driver describes.
     pub wddm_version: u32,
     pub segments: Vec<Segment>,
+    /// Full WDDM: the primary surface the head scans out, where it was put.
+    pub primary: Option<vidmm::Placed>,
+    /// dxgkrnl's system device and context on the driver (full WDDM).
+    pub system: Option<device::System>,
 }
 
 /// A memory segment (DXGK_SEGMENTDESCRIPTOR*): GPU base address, the CPU
@@ -398,6 +405,8 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         fast: 0,
         wddm_version: 0,
         segments: Vec::new(),
+        primary: None,
+        system: None,
     });
     let (add, _) = ddi(id, DDI_ADD_DEVICE);
     let mut ctx: u64 = 0;
@@ -777,6 +786,103 @@ fn dump_nvidia_engines(id: usize, bar0: u64) {
     }
 }
 
+/// The mode set below returned (the watcher stops).
+static MODE_SET_DONE: AtomicBool = AtomicBool::new(false);
+
+/// On another CPU while a traced NVIDIA mode set runs: at 5, 20 and 60 s,
+/// where the load's CPU and the BSP are, the driver's last calls and the
+/// interrupt counts, saved to the driver-load log. The PC hung inside the
+/// mode set with the BSP (and so its 15 s saves) stuck.
+fn watch_mode_set() {
+    MODE_SET_DONE.store(false, Ordering::Release);
+    let me = crate::arch::smp::cpu_index();
+    let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
+    let Some(cpu) = (1..64usize).rev().find(|&c| c != me && online & (1 << c) != 0) else { return };
+    crate::sched::kthread::spawn_on(cpu, "mode-set watch", move || {
+        let mut waited = 0i64;
+        for at in [5i64, 20, 60] {
+            let wait = -(at - waited) * 10_000_000;
+            waited = at;
+            ntos::ke::KeDelayExecutionThread(0, 0, &wait);
+            if MODE_SET_DONE.load(Ordering::Acquire) {
+                break;
+            }
+            crate::serial_println!("[DXGK] the mode set has run {} s", at);
+            for c in [me, 0] {
+                match crate::sys::watchdog::sample_cpu(c) {
+                    Some((rip, irql, flags, frames)) => {
+                        let mut line = format!("[DXGK] CPU {} is at ", c);
+                        let _ = ntos::seh::write_address(&mut line, rip);
+                        line.push_str(&format!(", IRQL {}, interrupts {}; on its stack:", irql, if flags & (1 << 9) != 0 { "on" } else { "off" }));
+                        for f in frames {
+                            line.push(' ');
+                            let _ = ntos::seh::write_address(&mut line, f);
+                        }
+                        crate::serial_println!("{}", line);
+                    }
+                    None => crate::serial_println!("[DXGK] CPU {} didn't answer a sample", c),
+                }
+            }
+            ntos::calltrace::dump("during the mode set", 40);
+            log_interrupt_counts();
+            crate::task::terminal::save_kernel_log_now(if at == 5 { "5 s into the mode set" } else if at == 20 { "20 s into the mode set" } else { "60 s into the mode set" });
+        }
+        crate::sched::kthread::exit_current()
+    });
+}
+
+/// An NVIDIA adapter's display engine (GF119-style, nouveau's names), into
+/// the adapter's notes (and so the driver-load log): interrupts and the
+/// supervisor 0x610000, channel control 0x610400, the heads 0x616000 and
+/// 0x616800, the DACs 0x61a000, the SORs (power and sequencer) 0x61c000 +
+/// 0x800 each, the VGA control 0x619f00, and the core channel's armed
+/// state 0x640000 (SOR control 0x640200, heads 0x640400 + 0x300 each) and
+/// assembly state 0x660000. Reads only.
+fn note_nvidia_display(id: usize, when: &str) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    note(id, format!("display engine {}:", when));
+    let ranges: &[(u64, u64)] = &[
+        (0x610000, 0x100),
+        (0x610400, 0x80),
+        (0x616000, 0x400),
+        (0x616800, 0x400),
+        (0x619f00, 0x20),
+        (0x61a000, 0x40),
+        (0x61a800, 0x40),
+        (0x61c000, 0x140),
+        (0x61c800, 0x140),
+        (0x61d000, 0x140),
+        (0x61d800, 0x140),
+        (0x640000, 0x20),
+        (0x640200, 0x80),
+        (0x640400, 0x300),
+        (0x640700, 0x300),
+        (0x660200, 0x80),
+        (0x660400, 0x300),
+    ];
+    for &(off, len) in ranges {
+        let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
+        if va == 0 {
+            continue;
+        }
+        let base = va + (off & 0xFFF);
+        for row in (0..len).step_by(0x20) {
+            let words: Vec<u32> = (0..0x20u64).step_by(4).filter(|k| row + k < len)
+                .map(|k| unsafe { core::ptr::read_volatile((base + row + k) as *const u32) }).collect();
+            // Rows of nothing but zeroes or "no such register" stay out.
+            if words.iter().all(|&w| w == 0 || w >> 16 == 0xbadf) {
+                continue;
+            }
+            let mut line = format!("  {:#08x}:", off + row);
+            for w in words {
+                line.push_str(&format!(" {:08x}", w));
+            }
+            note(id, line);
+        }
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
+    }
+}
+
 /// DxgkDdiInterruptRoutine(MiniportDeviceContext, MessageNumber): TRUE when
 /// the interrupt was the adapter's.
 fn isr(fast: u64, message: u32) -> u8 {
@@ -1017,18 +1123,71 @@ fn bring_up(id: usize, children: u32) {
         return;
     };
     if !with_adapter(id, |a| a.display_only).unwrap_or(false) {
+        // The POST framebuffer is the driver's once it has started (its
+        // mode set may remap the memory behind it): the desktop draws into
+        // a copy in system memory from here on. Nothing reaches the screen
+        // until presents go through the GPU (W4's copy engine).
+        take_head(id);
+        // dxgkrnl powers a monitor's output up before it sets a mode on it:
+        // DxgkDdiSetPowerState(context, child's uid, PowerDeviceD0 1,
+        // PowerActionNone 0). NVIDIA detaches the output of a target that
+        // wasn't (its SOR left with no head: no signal).
+        let (f, ctx) = ddi(id, DDI_SET_POWER_STATE);
+        if f != 0 {
+            let f: extern "win64" fn(u64, u32, u32, u32) -> NtStatus = unsafe { core::mem::transmute(f) };
+            let st = f(ctx, target, 1, 0);
+            ke::set_irql(0);
+            note(id, format!("DxgkDdiSetPowerState(target {}, D0) -> {:#010x}", target, st as u32));
+        }
         // A full WDDM driver scans out an allocation VidMm placed. So far
         // dxgkrnl only has the driver describe the primary surface (and
         // destroys it again): placing it, committing the VidPN with it and
         // the scan-out address come next (W4: WDDM_DESIGN.md).
-        match vidmm::create_primary(id, w, h, 60, 0) {
-            Ok(p) => vidmm::destroy_primary(id, &p),
-            Err(why) => note(id, format!("primary surface: {}", why)),
+        let nvidia = ntos::tracing() && with_adapter(id, |a| a.pdo).map_or(false, |pdo| {
+            ntos::pnp::with_device(pdo as *mut u8, |d| d.pci.vendor_id == 0x10DE).unwrap_or(false)
+        });
+        if nvidia {
+            note_nvidia_display(id, "before the mode set");
         }
-        note(id, String::from("full WDDM: the primary surface isn't placed yet, so no mode is committed"));
+        if nvidia {
+            crate::task::terminal::save_kernel_log_now("before the mode set");
+            watch_mode_set();
+        }
+        // The system device and a context on node 0: flips are made on a
+        // context (NVIDIA's scan-out call read through a null one).
+        let context = match device::create_system(id, 0) {
+            Ok(sys) => {
+                with_adapter(id, |a| a.system = Some(sys));
+                sys.context
+            }
+            Err(why) => {
+                note(id, format!("no system device: {}", why));
+                0
+            }
+        };
+        let shown = vidmm::show_primary(id, target, w, h, 60, context);
+        MODE_SET_DONE.store(true, Ordering::Release);
+        if nvidia {
+            crate::task::terminal::save_kernel_log_now("after the mode set");
+            // Let the mode change's three supervisor stages run out.
+            let wait: i64 = -20_000_000; // 2 s, relative
+            ntos::ke::KeDelayExecutionThread(0, 0, &wait);
+            note_nvidia_display(id, "2 s after the mode set");
+            crate::task::terminal::save_kernel_log_now("2 s after the mode set");
+        }
+        match shown {
+            Ok(p) => {
+                note(id, format!(
+                    "full WDDM: {}x{} committed, scanning out the primary at segment {} address {:#x} ({:#x} bytes)",
+                    w, h, p.segment, p.address, p.primary.size
+                ));
+                with_adapter(id, |a| a.primary = Some(p));
+            }
+            Err(why) => note(id, format!("full WDDM: no mode committed: {}", why)),
+        }
         return;
     }
-    match vidpn::commit(id, target, w, h) {
+    match vidpn::commit(id, target, w, h, &mut |_, _, _| Ok(0)) {
         Ok(()) => {}
         Err(why) => {
             note(id, format!("VidPN not committed: {}", why));
@@ -1122,6 +1281,14 @@ fn stop(id: usize) {
         return;
     }
     {
+        // The primary surface goes first: the driver shows its own POST
+        // display again once it's released.
+        if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
+            vidmm::destroy_primary(id, &p.primary);
+        }
+        if let Some(sys) = with_adapter(id, |a| a.system.take()).flatten() {
+            device::destroy_system(id, &sys);
+        }
         // The driver hands the display back: what it shows now. A full WDDM
         // driver (WDDM 1.2 and later) has the same entry, and is stopped
         // after it.

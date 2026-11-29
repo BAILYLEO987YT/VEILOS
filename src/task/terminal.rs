@@ -127,6 +127,18 @@ fn save_driver_log() -> String {
     }
 }
 
+/// The kernel log to the driver-load log now, from the load's own thread:
+/// a step that may hang the desktop's CPU (and so its 15 s saves) leaves
+/// what came before it on disk.
+pub fn save_kernel_log_now(why: &str) {
+    crate::serial_println!("[NTOS] the kernel log is saved {}", why);
+    let text = crate::sys::klog::text();
+    match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
+        Ok(()) => crate::fs::block::flush_all(),
+        Err(e) => crate::serial_println!("[NTOS] {} not saved: {:?}", DRIVER_LOAD_LOG, e),
+    }
+}
+
 /// A DRIVER LOAD is running: another load or an unload waits for it.
 static DRIVER_LOADING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Its result lines, not yet shown.

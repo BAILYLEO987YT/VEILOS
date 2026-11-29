@@ -56,6 +56,8 @@ pub fn make_interface(id: usize) -> *mut u8 {
         (slot_of("DxgkCbReportDiagnostic"), report_diagnostic as *const ()),
         (slot_of("DxgkCbIsFeatureEnabled"), is_feature_enabled as *const ()),
         (slot_of("DxgkCbQueryFeatureSupport"), query_feature_support as *const ()),
+        // GPU virtual address ranges (gpuva.rs).
+        (slot_of("DxgkCbReserveGpuVirtualAddressRange"), super::gpuva::reserve_gpu_virtual_address_range as *const ()),
         // System memory for the GPU (pmo.rs).
         (slot_of("DxgkCbCreatePhysicalMemoryObject"), super::pmo::create_physical_memory_object as *const ()),
         (slot_of("DxgkCbDestroyPhysicalMemoryObject"), super::pmo::destroy_physical_memory_object as *const ()),

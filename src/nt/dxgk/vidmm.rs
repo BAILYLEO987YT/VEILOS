@@ -3,8 +3,12 @@
 // primary of the mode's size and format is to it (its private data,
 // DxgkDdiGetStandardAllocationDriverData), then has it create the
 // allocation (DxgkDdiCreateAllocation): the driver says how big, how
-// aligned and in which segments it may live. Placing it in a segment,
-// committing the VidPN with it and DxgkDdiSetVidPnSourceAddress come next.
+// aligned and in which segments it may live. dxgkrnl places it (`place`:
+// the primary is the only allocation in a segment so far, so the start of
+// the segment the driver prefers), commits the VidPN with it, points the
+// source at it (DxgkDdiSetVidPnSourceAddress) and makes the source visible.
+// Its contents: what the segment held. Getting the desktop's pixels there,
+// through the GPU's copy engine (paging buffers), comes next.
 //
 // Layouts (d3dkmddi.h / d3dkmdt.h, WDK 10.0.26100, to go in k1's layout.c):
 //   DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA (0x30): StandardAllocationType
@@ -25,10 +29,15 @@
 //     1, ...), pAllocationUsageHint 0x48, AllocationPriority 0x50.
 //   DXGKARG_DESTROYALLOCATION (0x20): NumAllocations 0, pAllocationList 8,
 //     hResource 0x10, Flags 0x18 (DestroyResource 1).
+//   DXGKARG_SETVIDPNSOURCEADDRESS (0x840): VidPnSourceId 0, PrimarySegment
+//     4, PrimaryAddress 8, hAllocation 0x10, ContextCount 0x18, Context
+//     0x20, Flags 0x228 (ModeChange 1), Duration 0x22C.
+//   DXGK_SEGMENTPREFERENCE: SegmentId0 in bits 0-4. A segment set: bit
+//     n-1 for segment n.
 
 use alloc::{format, string::String, vec, vec::Vec};
 
-use super::{ddi, note, rd, wr, DDI_CREATE_ALLOCATION, DDI_DESTROY_ALLOCATION, DDI_GET_STANDARD_ALLOCATION_DRIVER_DATA};
+use super::{ddi, note, rd, with_adapter, wr, DDI_CREATE_ALLOCATION, DDI_DESTROY_ALLOCATION, DDI_GET_STANDARD_ALLOCATION_DRIVER_DATA, DDI_SET_VIDPN_SOURCE_ADDRESS, DDI_SET_VIDPN_SOURCE_VISIBILITY};
 use crate::nt::ntos::{ke, NtStatus};
 
 const STANDARD_SHARED_PRIMARY: u32 = 1;
@@ -51,7 +60,7 @@ pub struct Primary {
 
 /// The driver's private data for a shared primary of `w`x`h` at `hz` on
 /// `source`: (allocation's, resource's).
-fn standard_primary_data(id: usize, w: u32, h: u32, hz: u32, source: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn standard_primary_data(id: usize, w: u32, h: u32, format: u32, hz: u32, source: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
     let (f, ctx) = ddi(id, DDI_GET_STANDARD_ALLOCATION_DRIVER_DATA);
     if f == 0 {
         return Err(String::from("no DxgkDdiGetStandardAllocationDriverData"));
@@ -62,7 +71,7 @@ fn standard_primary_data(id: usize, w: u32, h: u32, hz: u32, source: u32) -> Res
         let s = surface.as_mut_ptr();
         wr::<u32>(s, 0, w);
         wr::<u32>(s, 4, h);
-        wr::<u32>(s, 8, FORMAT_X8R8G8B8);
+        wr::<u32>(s, 8, format);
         wr::<u32>(s, 0xC, hz);
         wr::<u32>(s, 0x10, 1);
         wr::<u32>(s, 0x14, source);
@@ -93,13 +102,13 @@ fn standard_primary_data(id: usize, w: u32, h: u32, hz: u32, source: u32) -> Res
     if st < 0 {
         return Err(format!("DxgkDdiGetStandardAllocationDriverData -> {:#010x}", st as u32));
     }
-    note(id, format!("primary {}x{}: the driver's private data {} bytes, resource's {}", w, h, asize, rsize));
+    note(id, format!("primary {}x{} format {}: the driver's private data {} bytes, resource's {}", w, h, format, asize, rsize));
     Ok((adata, rdata))
 }
 
 /// Have the driver create a shared primary of `w`x`h` on `source`.
-pub fn create_primary(id: usize, w: u32, h: u32, hz: u32, source: u32) -> Result<Primary, String> {
-    let (mut adata, rdata) = standard_primary_data(id, w, h, hz, source)?;
+pub fn create_primary(id: usize, w: u32, h: u32, format: u32, hz: u32, source: u32) -> Result<Primary, String> {
+    let (mut adata, rdata) = standard_primary_data(id, w, h, format, hz, source)?;
     let (f, ctx) = ddi(id, DDI_CREATE_ALLOCATION);
     if f == 0 {
         return Err(String::from("no DxgkDdiCreateAllocation"));
@@ -163,4 +172,128 @@ pub fn destroy_primary(id: usize, p: &Primary) {
     let st = f(ctx, a.as_ptr());
     ke::set_irql(0);
     note(id, format!("DxgkDdiDestroyAllocation (primary) -> {:#010x}", st as u32));
+}
+
+/// A primary surface where dxgkrnl put it.
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub primary: Primary,
+    /// The segment (1-based) and the address in it the head scans out.
+    pub segment: u32,
+    pub address: u64,
+}
+
+/// Where the primary goes: the segment the driver prefers (else the first
+/// it can write), at the segment's start rounded up to its alignment.
+fn place(id: usize, p: &Primary) -> Result<(u32, u64), String> {
+    let segs = with_adapter(id, |a| a.segments.clone()).unwrap_or_default();
+    let preferred = p.preferred_segment & 0x1F;
+    let seg = if preferred != 0 && p.write_segments & (1 << (preferred - 1)) != 0 {
+        preferred
+    } else if p.write_segments != 0 {
+        p.write_segments.trailing_zeros() + 1
+    } else {
+        return Err(String::from("the driver names no segment it can write"));
+    };
+    let Some(d) = segs.get(seg as usize - 1) else {
+        return Err(format!("segment {} wasn't described", seg));
+    };
+    let align = (p.alignment as u64).max(4096);
+    let address = d.base.div_ceil(align) * align;
+    if address + p.size > d.base + d.size {
+        return Err(format!("segment {} ({:#x} bytes) is too small", seg, d.size));
+    }
+    Ok((seg, address))
+}
+
+/// DxgkDdiSetVidPnSourceAddress: `source` scans out `address` in `segment`.
+fn set_source_address(id: usize, source: u32, segment: u32, address: u64, allocation: u64, mode_change: bool, context: u64) -> Result<(), String> {
+    let (f, ctx) = ddi(id, DDI_SET_VIDPN_SOURCE_ADDRESS);
+    if f == 0 {
+        return Err(String::from("no DxgkDdiSetVidPnSourceAddress"));
+    }
+    let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    let mut a = vec![0u8; 0x840];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u32>(q, 0, source);
+        wr::<u32>(q, 4, segment);
+        wr::<u64>(q, 8, address);
+        wr::<u64>(q, 0x10, allocation);
+        // ContextCount 0x18, Context[] 0x20: the context the flip is made on.
+        if context != 0 {
+            wr::<u32>(q, 0x18, 1);
+            wr::<u64>(q, 0x20, context);
+        }
+        wr::<u32>(q, 0x228, mode_change as u32);
+        // PrimaryData[0] 0x230 (DXGK_PRIMARYDATA, 0x18): hAllocation 0,
+        // SegmentId 8, SegmentAddress 0x10: the primary, per context.
+        wr::<u64>(q, 0x230, allocation);
+        wr::<u16>(q, 0x238, segment as u16);
+        wr::<u64>(q, 0x240, address);
+    }
+    let st = f(ctx, a.as_ptr());
+    ke::set_irql(0);
+    note(id, format!("DxgkDdiSetVidPnSourceAddress(source {}, segment {}, {:#x}, context {:#x}) -> {:#010x}", source, segment, address, context, st as u32));
+    if st < 0 {
+        return Err(format!("DxgkDdiSetVidPnSourceAddress -> {:#010x}", st as u32));
+    }
+    Ok(())
+}
+
+fn set_visible(id: usize, source: u32, visible: bool) {
+    let (f, ctx) = ddi(id, DDI_SET_VIDPN_SOURCE_VISIBILITY);
+    if f == 0 {
+        return;
+    }
+    // DXGKARG_SETVIDPNSOURCEVISIBILITY: VidPnSourceId 0, Visible 4.
+    let mut v = [0u8; 8];
+    unsafe { wr::<u32>(v.as_mut_ptr(), 0, source) };
+    v[4] = visible as u8;
+    let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    let st = f(ctx, v.as_ptr());
+    ke::set_irql(0);
+    note(id, format!("DxgkDdiSetVidPnSourceVisibility({}, {}) -> {:#010x}", source, visible, st as u32));
+}
+
+/// A full WDDM driver's mode set: the VidPN (source 0 -> `target`) pinned
+/// at `w`x`h`, its primary created in the pinned source mode's size and
+/// format and placed, the VidPN committed with it, the source pointed at
+/// it and made visible. On failure the primary is destroyed.
+pub fn show_primary(id: usize, target: u32, w: u32, h: u32, hz: u32, context: u64) -> Result<Placed, String> {
+    let mut made: Option<(Primary, u32, u64)> = None;
+    let r = super::vidpn::commit(id, target, w, h, &mut |sw, sh, format| {
+        let primary = create_primary(id, sw, sh, format, hz, 0)?;
+        let handle = primary.h_allocation;
+        match place(id, &primary) {
+            Ok((segment, address)) => {
+                note(id, format!("primary placed in segment {} at {:#x}", segment, address));
+                made = Some((primary, segment, address));
+                Ok(handle)
+            }
+            Err(why) => {
+                destroy_primary(id, &primary);
+                Err(why)
+            }
+        }
+    })
+    .and_then(|()| {
+        let (primary, segment, address) = made.as_ref().ok_or("the primary wasn't made")?;
+        if context == 0 {
+            // NVIDIA reads the flip's context without checking: none, no call.
+            return Err(String::from("no system context: the scan-out address isn't set"));
+        }
+        set_source_address(id, 0, *segment, *address, primary.h_allocation, true, context)?;
+        set_visible(id, 0, true);
+        Ok(())
+    });
+    match (r, made) {
+        (Ok(()), Some((primary, segment, address))) => Ok(Placed { primary, segment, address }),
+        (r, made) => {
+            if let Some((primary, _, _)) = made {
+                destroy_primary(id, &primary);
+            }
+            Err(r.err().unwrap_or_else(|| String::from("the primary wasn't made")))
+        }
+    }
 }
