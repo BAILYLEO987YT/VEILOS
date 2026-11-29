@@ -30,6 +30,9 @@ use x86_64::instructions::interrupts::without_interrupts;
 
 use crate::arch::smp::MAX_CPUS;
 
+/// Threads (by id, per CPU) whose spawning and reaping is always logged.
+const LOGGED_THREADS: u64 = 2000;
+
 const STACK_SIZE: usize = 64 * 1024;
 /// A user thread's stack is also its kernel stack for syscalls and
 /// interrupts from ring 3.
@@ -370,7 +373,11 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         thread.id = ct.next_id;
         ct.next_id += 1;
         let id = thread.id;
-        crate::trace_println!("[KTHREAD] CPU {}: spawned thread {} '{}'", cpu, id, name);
+        // A driver queuing work items in a loop spawns thousands: past the
+        // first LOGGED_THREADS, one in a thousand is logged.
+        if id < LOGGED_THREADS || id % 1000 == 0 {
+            crate::trace_println!("[KTHREAD] CPU {}: spawned thread {} '{}'", cpu, id, name);
+        }
         ct.threads.push(thread);
         id
     })
@@ -544,7 +551,9 @@ fn reap(cpu: usize) {
         dead
     });
     for t in &dead {
-        crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, t.id, t.name);
+        if t.id < LOGGED_THREADS || t.id % 1000 == 0 {
+            crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, t.id, t.name);
+        }
     }
     // Dropped here, with interrupts on (heap frees are IRQ-safe either way).
 }

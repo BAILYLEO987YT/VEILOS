@@ -42,6 +42,12 @@ pub extern "win64" fn KfRaiseIrql(new: u8) -> u8 {
 
 pub extern "win64" fn KeLowerIrql(new: u8) {
     set_irql(new);
+    // Back at PASSIVE_LEVEL, where Windows would preempt it: a driver that
+    // polls by raising and lowering IRQL (NVIDIA's mode set does, in a work
+    // item) shares its CPU, as at KeStallExecutionProcessor.
+    if new == 0 && x86_64::instructions::interrupts::are_enabled() {
+        crate::sched::kthread::yield_if_slice_used(STALL_SLICE_MS);
+    }
 }
 
 // -----| spinlocks (KSPIN_LOCK: one pointer-sized word) |-----

@@ -205,6 +205,21 @@ fn stuck_past_nmi(now: u64) -> ! {
     }
     let beat = now.saturating_sub(BEAT_CHANGED.load(Ordering::Relaxed)) / 1000;
     let tick = now.saturating_sub(CHANGED.load(Ordering::Relaxed)) / 1000;
+    if seen {
+        // The kernel's return addresses among the sample's stack words (the
+        // report's log tail keeps them): who called what it was in.
+        let mut l = Line::new();
+        let _ = core::fmt::Write::write_str(&mut l, "[WATCHDOG] the sample's stack, kernel code:");
+        let n = (SAMPLE_RAW_N.load(Ordering::Relaxed) as usize).min(RAW_N);
+        let mut shown = 0;
+        for w in SAMPLE_RAW[..n].iter().map(|w| w.load(Ordering::Relaxed)) {
+            if (0xffff_ffff_8000_0000..0xffff_ffff_8100_0000).contains(&w) && shown < 14 {
+                let _ = core::fmt::Write::write_fmt(&mut l, format_args!(" {:x}", w & 0xff_ffff));
+                shown += 1;
+            }
+        }
+        crate::serial_println!("{}", l.as_str());
+    }
     panic!(
         "hang: CPU 0 doesn't answer an NMI (stuck on a device access?); the desktop last ran {} s ago, its timer {} s ago; its last sample was at {}",
         beat, tick, at.as_str()

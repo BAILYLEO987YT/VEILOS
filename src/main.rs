@@ -134,6 +134,11 @@ static SERIAL_FORCE: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 static SERIAL_ASYNC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const SERIAL_QUEUE_SIZE: usize = 256 * 1024;
+/// Bytes `pump` sends at most a call (more than a real port takes in a
+/// millisecond, one timer tick).
+const PUMP_MAX: usize = 2048;
+/// Bytes `drain` sends at most (the newest): about 1.4 s at 115200 baud.
+const DRAIN_MAX: usize = 16 * 1024;
 
 struct SerialQueue {
     buf: [u8; SERIAL_QUEUE_SIZE],
@@ -174,7 +179,13 @@ impl SerialQueue {
 
     /// Send what the port takes now, without waiting.
     fn pump(&mut self) {
-        while self.len > 0 && Self::port_ready() {
+        // With interrupts off: a missing port reads ready (0xFF) for every
+        // byte, so at most PUMP_MAX a call (the timer sends more next tick).
+        // Sending all of a queue a driver kept refilling held the BSP with
+        // interrupts off for good on the test PC.
+        let mut sent = 0;
+        while self.len > 0 && sent < PUMP_MAX && Self::port_ready() {
+            sent += 16;
             // An empty transmitter takes a FIFO's worth.
             for _ in 0..16 {
                 if self.len == 0 {
@@ -190,7 +201,15 @@ impl SerialQueue {
     /// Send everything, waiting for the port.
     fn drain(&mut self) {
         // A missing port reads 0xFF (ready); a stuck one isn't waited for
-        // past about a second a byte.
+        // past about a second a byte. At 115200 baud a full queue takes 22 s
+        // with interrupts off (a driver's trace filled it on the test PC):
+        // past DRAIN_MAX the rest is dropped (DMESG keeps it).
+        if self.len > DRAIN_MAX {
+            let drop = self.len - DRAIN_MAX;
+            self.head = (self.head + drop) % SERIAL_QUEUE_SIZE;
+            self.len -= drop;
+            self.dropped += drop as u64;
+        }
         while self.len > 0 {
             let mut n = 0u32;
             while !Self::port_ready() && n < 1_000_000 {

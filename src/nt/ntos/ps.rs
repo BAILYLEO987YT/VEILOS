@@ -97,11 +97,31 @@ pub extern "win64" fn IoFreeWorkItem(w: *mut u8) {
     pool::free_tracked(w);
 }
 
+/// The CPU a work item runs on: the next online one after the BSP, in
+/// turn. Windows runs them on worker threads it preempts; VEILOS's kernel
+/// threads switch only when one waits or yields, and NVIDIA's mode set
+/// polls in a work item: on the BSP (where its interrupt's DPC queued it)
+/// that froze the desktop, and anything else queued there.
+fn worker_cpu() -> usize {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire) & !1;
+    if online == 0 {
+        return 0;
+    }
+    loop {
+        let c = NEXT.fetch_add(1, Ordering::Relaxed) % 64;
+        if online & (1 << c) != 0 {
+            return c;
+        }
+    }
+}
+
 /// IoQueueWorkItem(IoWorkItem, WorkerRoutine(DeviceObject, Context),
 /// QueueType, Context).
 pub extern "win64" fn IoQueueWorkItem(w: *mut u8, routine: extern "win64" fn(u64, u64), _queue: u32, context: u64) {
     let dev = unsafe { (w as *const u64).read() };
-    crate::sched::kthread::spawn("driver work item", move || {
+    crate::sched::kthread::spawn_on(worker_cpu(), "driver work item", move || {
         ke::set_irql(0);
         routine(dev, context);
         crate::sched::kthread::exit_current()
@@ -112,7 +132,7 @@ pub extern "win64" fn IoQueueWorkItem(w: *mut u8, routine: extern "win64" fn(u64
 pub extern "win64" fn IoQueueWorkItemEx(w: *mut u8, routine: extern "win64" fn(u64, u64, u64), _queue: u32, context: u64) {
     let dev = unsafe { (w as *const u64).read() };
     let item = w as u64;
-    crate::sched::kthread::spawn("driver work item", move || {
+    crate::sched::kthread::spawn_on(worker_cpu(), "driver work item", move || {
         ke::set_irql(0);
         routine(dev, context, item);
         crate::sched::kthread::exit_current()
@@ -124,7 +144,7 @@ pub extern "win64" fn IoQueueWorkItemEx(w: *mut u8, routine: extern "win64" fn(u
 pub extern "win64" fn ExQueueWorkItem(item: *mut u8, _queue: u32) {
     let (routine, param) = unsafe { ((item.add(0x10) as *const u64).read(), (item.add(0x18) as *const u64).read()) };
     let routine: extern "win64" fn(u64) = unsafe { core::mem::transmute(routine) };
-    crate::sched::kthread::spawn("driver work item", move || {
+    crate::sched::kthread::spawn_on(worker_cpu(), "driver work item", move || {
         ke::set_irql(0);
         routine(param);
         crate::sched::kthread::exit_current()

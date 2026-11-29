@@ -374,7 +374,18 @@ fn log_event(handle: u64, desc: *const u8, count: u32, data: *const u8) {
             }
         }
     }
-    crate::serial_println!("[NTOS] trace: ETW {:#x}: {}", handle, line);
+    // A driver polling in a loop can write an event per pass, millions of
+    // them: past the first ETW_SHOWN, one in ETW_EVERY reaches the log.
+    static SHOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const ETW_SHOWN: u64 = 20_000;
+    const ETW_EVERY: u64 = 1_000;
+    let n = SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n == ETW_SHOWN {
+        crate::serial_println!("[NTOS] trace: {} ETW events so far: from here on, one in {} is shown", n, ETW_EVERY);
+    }
+    if n < ETW_SHOWN || n % ETW_EVERY == 0 {
+        crate::serial_println!("[NTOS] trace: ETW {:#x}: {}", handle, line);
+    }
 }
 
 // -----| Mm odds and ends |-----

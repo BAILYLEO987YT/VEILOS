@@ -233,6 +233,37 @@ pub fn write_last(w: &mut dyn core::fmt::Write, n: usize) {
         }
         let _ = w.write_str("\n");
     }
+    // A driver polling in a loop of routine calls: all of them, with the
+    // CPU that made each, and each CPU's newest.
+    let _ = w.write_str("All of the last 24, with the CPU:\n");
+    for k in total.saturating_sub(24)..total {
+        let e = &ENTRIES[(k as usize) % RING];
+        if e.seq.load(Ordering::Acquire) != k + 1 {
+            continue;
+        }
+        let name = names.get(e.what.load(Ordering::Relaxed) as usize).map_or("?", |(_, n)| n.as_str());
+        let _ = write!(w, "  CPU {}: {}({:#x}, {:#x})", e.cpu.load(Ordering::Relaxed), name, e.a[0].load(Ordering::Relaxed), e.a[1].load(Ordering::Relaxed));
+        let again = e.again.load(Ordering::Relaxed);
+        if again > 0 {
+            let _ = write!(w, ", then {} more", again);
+        }
+        let _ = w.write_str("\n");
+    }
+    let mut seen = 0u64;
+    for back in 0..(RING as u64).min(total) {
+        let k = total - 1 - back;
+        let e = &ENTRIES[(k as usize) % RING];
+        if e.seq.load(Ordering::Acquire) != k + 1 {
+            continue;
+        }
+        let cpu = e.cpu.load(Ordering::Relaxed);
+        if cpu >= 64 || seen & (1 << cpu) != 0 {
+            continue;
+        }
+        seen |= 1 << cpu;
+        let name = names.get(e.what.load(Ordering::Relaxed) as usize).map_or("?", |(_, n)| n.as_str());
+        let _ = write!(w, "CPU {}'s newest call: {} ({} entries back, then {} more)\n", cpu, name, back, e.again.load(Ordering::Relaxed));
+    }
 }
 
 /// Calls noted so far (the next entry's number): with `what_at`, what code
