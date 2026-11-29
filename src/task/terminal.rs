@@ -158,12 +158,15 @@ pub fn account_change_own_password(old: &str, new: &str) -> Vec<String> {
 
 /// The signed-in user's first step again, with the sign-in back-off
 /// (users::User::confirm_first_step). `wrong`: what to say for a wrong one.
-fn confirm_me(me: &str, secret: &str, wrong: &str) -> Result<(), String> {
+/// `any_method`: a plug-in sign-in method will do too (ELEVATE); otherwise
+/// only the password or PIN, which the caller uses as the key material.
+fn confirm_me(me: &str, secret: &str, wrong: &str, any_method: bool) -> Result<(), String> {
     if me.is_empty() {
         return Err(String::from(wrong));
     }
     let mut db = users::USER_DB.lock();
     let r = match db.find_mut(me) {
+        Some(u) if any_method => u.confirm_presence(secret),
         Some(u) => u.confirm_first_step(secret),
         None => return Err(String::from(wrong)),
     };
@@ -181,7 +184,7 @@ fn confirm_me(me: &str, secret: &str, wrong: &str) -> Result<(), String> {
 pub fn account_relink_keys(old: &str, current: &str) -> Vec<String> {
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    if let Err(e) = confirm_me(&me, current, "that is not your current password") {
+    if let Err(e) = confirm_me(&me, current, "that is not your current password", false) {
         out.push(alloc::format!("keys: {}", e));
         return out;
     }
@@ -197,7 +200,7 @@ pub fn account_relink_keys(old: &str, current: &str) -> Vec<String> {
 pub fn account_elevate(password: &str) -> Vec<String> {
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    match confirm_me(&me, password, "that is not your password") {
+    match confirm_me(&me, password, "that is not your password", true) {
         Ok(()) => {
             users::elevate();
             crate::security::access::seclog("confirmed it's them (ELEVATE)");
@@ -221,7 +224,7 @@ pub fn account_key_status() -> Vec<String> {
         out.push(String::from("keys: no saved keys yet (made at your next sign-in)"));
         return out;
     }
-    out.push(alloc::format!("keys: {} for this session", if open { "open" } else { "NOT open (KEYS RELINK or KEYS RECOVER)" }));
+    out.push(alloc::format!("keys: {} for this session", if open { "open" } else { "NOT open (KEYS OPEN; or RELINK, RECOVER)" }));
     out.push(alloc::format!("  sign-in slots: {}", info.sign_in));
     out.push(alloc::format!("  recovery key:  {}", if info.recovery { "yes" } else { "no  (KEYS RECOVERY ON)" }));
     out.push(alloc::format!("  admin slot:    {}", if info.system { "yes (admins can open them)" } else { "no" }));
@@ -244,7 +247,7 @@ pub fn account_key_slot(change: KeySlotChange, password: &str) -> Vec<String> {
     use crate::security::encryption as cen;
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    if let Err(e) = confirm_me(&me, password, "that is not your password") {
+    if let Err(e) = confirm_me(&me, password, "that is not your password", false) {
         out.push(alloc::format!("keys: {}; nothing changed", e));
         return out;
     }
@@ -283,7 +286,7 @@ pub fn account_recover_keys(code: &str, current: &str) -> Vec<String> {
     use crate::security::encryption as cen;
     let mut out = Vec::new();
     let me = users::SESSION.lock().username.clone();
-    if let Err(e) = confirm_me(&me, current, "that is not your current password") {
+    if let Err(e) = confirm_me(&me, current, "that is not your current password", false) {
         out.push(alloc::format!("keys: {}", e));
         return out;
     }
@@ -292,6 +295,208 @@ pub fn account_recover_keys(code: &str, current: &str) -> Vec<String> {
     match cen::cen_recover(&me, code, with) {
         Ok(n) => out.push(alloc::format!("keys: recovered; {} saved key(s) loaded", n)),
         Err(cen::CenError::DecryptionFailed) => out.push(String::from("keys: that recovery key doesn't open them")),
+        Err(e) => out.push(alloc::format!("keys: {}", e)),
+    }
+    out
+}
+
+// -----| sign-in methods (security/signin.rs) |-----
+
+/// SIGNIN [LIST] | INSTALL <path.sys> | REMOVE <method>. ADD and DROP ask
+/// for passwords, so the terminal app runs them (signin_add, signin_drop).
+pub fn signin_command(args: &[&str]) -> Vec<String> {
+    use crate::security::signin;
+    let mut out = Vec::new();
+    match args.first().map(|a| a.to_ascii_uppercase()).as_deref() {
+        None | Some("LIST") => {
+            let me = users::SESSION.lock().username.clone();
+            let mine = users::USER_DB.lock().find(&me).map(|u| u.plugin_methods()).unwrap_or_default();
+            // Fits the terminal: name, label, how it asks, +keys (opens the
+            // saved keys), its driver, and whether it's on for you.
+            out.push(String::from("signin: sign-in methods"));
+            out.push(String::from("  name      label       asks"));
+            for m in signin::list() {
+                let how = match m.prompt { signin::Prompt::Text => "typed", signin::Prompt::Device => "device" };
+                let keys = if m.gives_secret { " +keys" } else { "" };
+                let from = m.driver.as_deref().map(|d| alloc::format!(" {}.sys", d)).unwrap_or_default();
+                let on = if mine.contains(&m.name) { " ON" } else { "" };
+                out.push(alloc::format!("  {:<9} {:<11} {}{}{}{}", m.name, m.label, how, keys, from, on));
+            }
+            for (file, names) in signin::installed() {
+                let loaded = names.split(',').all(|n| n.is_empty() || signin::find(n).is_some());
+                if !loaded {
+                    out.push(alloc::format!("  {} not loaded: see the serial log", file));
+                }
+            }
+            out.push(String::from("signin: SIGNIN ADD|DROP <method>: yours"));
+        }
+        Some("INSTALL") => match args.get(1) {
+            None => out.push(String::from("USAGE: SIGNIN INSTALL <path.sys>   (admins)")),
+            Some(path) => {
+                if let Err(e) = users::authorize(Action::ManageSignInMethods) {
+                    out.push(alloc::format!("signin: {}", e));
+                    return out;
+                }
+                let path = normalize_path(path);
+                if !crate::security::access::user_may(&path, Op::Read) {
+                    out.push(alloc::format!("signin: you may not read {}", path));
+                    return out;
+                }
+                match signin::install(&path) {
+                    Ok(names) => {
+                        crate::security::access::seclog(&alloc::format!("installed sign-in method(s) {} from {}", names.join(", "), path));
+                        out.push(alloc::format!("signin: installed {}", names.join(", ")));
+                        out.push(String::from("signin: it loads at every start;"));
+                        out.push(String::from("signin: each person: SIGNIN ADD <method>"));
+                    }
+                    Err(e) => out.push(alloc::format!("signin: {}", e)),
+                }
+            }
+        },
+        Some("REMOVE") => match args.get(1) {
+            None => out.push(String::from("USAGE: SIGNIN REMOVE <method>   (admins)")),
+            Some(what) => {
+                if let Err(e) = users::authorize(Action::ManageSignInMethods) {
+                    out.push(alloc::format!("signin: {}", e));
+                    return out;
+                }
+                match signin::remove(what) {
+                    Ok((file, names)) => {
+                        let using = users::USER_DB.lock().users.iter()
+                            .filter(|u| u.plugin_methods().iter().any(|m| names.contains(m))).count();
+                        crate::security::access::seclog(&alloc::format!("removed sign-in method(s) {} ({})", names.join(", "), file));
+                        out.push(alloc::format!("signin: removed {} ({})", names.join(", "), file));
+                        if using > 0 {
+                            out.push(alloc::format!("signin: {} account(s) had it: back to password/PIN", using));
+                        }
+                    }
+                    Err(e) => out.push(alloc::format!("signin: {}", e)),
+                }
+            }
+        },
+        Some("ADD") | Some("DROP") => {
+            out.push(String::from("USAGE: SIGNIN ADD <method>    your password, then the method (asked for, hidden)"));
+            out.push(String::from("       SIGNIN DROP <method>   your password (asked for, hidden)"));
+        }
+        _ => out.push(String::from("USAGE: SIGNIN [LIST] | INSTALL <path.sys> | REMOVE <method> | ADD <method> | DROP <method>")),
+    }
+    out
+}
+
+/// SIGNIN ADD <method>, before anything is asked: the method, how it asks,
+/// its label; or why not.
+pub fn signin_prepare_add(method: &str) -> Result<(String, crate::security::signin::Prompt, String), String> {
+    let me = users::SESSION.lock().username.clone();
+    if me.is_empty() {
+        return Err(String::from("signin: nobody is signed in"));
+    }
+    let method = method.to_ascii_lowercase();
+    let m = crate::security::signin::find(&method)
+        .ok_or_else(|| alloc::format!("signin: no installed method '{}' (SIGNIN)", method))?;
+    let db = users::USER_DB.lock();
+    let u = db.find(&me).ok_or_else(|| String::from("signin: account not found"))?;
+    if u.role == UserRole::Guest {
+        return Err(String::from("signin: not for the guest account"));
+    }
+    if !u.steps.first().is_some_and(|s| s.methods.iter().any(|m| m.is_builtin())) {
+        return Err(String::from("signin: set a password or PIN first (the backup)"));
+    }
+    Ok((method, m.prompt, m.label))
+}
+
+/// SIGNIN ADD: turn `method` on for the signed-in account. `input`: what
+/// they'll type for it (empty for a device).
+pub fn signin_add(method: &str, password: &str, input: &str) -> Vec<String> {
+    use crate::security::{encryption as cen, signin};
+    let mut out = Vec::new();
+    let me = users::SESSION.lock().username.clone();
+    if let Err(e) = confirm_me(&me, password, "that is not your password", false) {
+        out.push(alloc::format!("signin: {}; nothing changed", e));
+        return out;
+    }
+    let data = match signin::enroll(method, &me, input) {
+        Ok(d) => d,
+        Err(e) => {
+            out.push(alloc::format!("signin: {}; nothing changed", e));
+            return out;
+        }
+    };
+    // Straight away, as at a sign-in: it has to work before it's kept.
+    let Some(secret) = signin::verify(method, &me, &data, input) else {
+        out.push(String::from("signin: it failed its own check; nothing changed"));
+        return out;
+    };
+    {
+        let mut db = users::USER_DB.lock();
+        let r = db.find_mut(&me).ok_or_else(|| String::from("account not found")).and_then(|u| u.add_plugin_method(method, &data));
+        if let Err(e) = r {
+            out.push(alloc::format!("signin: {}", e));
+            return out;
+        }
+        db.save();
+    }
+    crate::security::access::seclog(&alloc::format!("turned on sign-in method {}", method));
+    out.push(alloc::format!("signin: {} is on (password/PIN still work)", method));
+    match secret {
+        Some(mut k) if cen::cen_is_open(&me) => {
+            match cen::cen_add_method_slot(&me, method, &k) {
+                Ok(()) => out.push(String::from("signin: it opens your saved keys too")),
+                Err(e) => out.push(alloc::format!("signin: no key slot for it ({})", e)),
+            }
+            k.iter_mut().for_each(|b| *b = 0);
+        }
+        Some(_) => out.push(String::from("signin: keys closed: KEYS OPEN, then ADD again")),
+        None => out.push(String::from("signin: it can't open keys: then use KEYS OPEN")),
+    }
+    out
+}
+
+/// SIGNIN DROP: turn `method` off for the signed-in account.
+pub fn signin_drop(method: &str, password: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let me = users::SESSION.lock().username.clone();
+    let method = method.to_ascii_lowercase();
+    if let Err(e) = confirm_me(&me, password, "that is not your password", false) {
+        out.push(alloc::format!("signin: {}; nothing changed", e));
+        return out;
+    }
+    let removed = {
+        let mut db = users::USER_DB.lock();
+        let r = db.find_mut(&me).is_some_and(|u| u.remove_plugin_method(&method));
+        db.save();
+        r
+    };
+    if !removed {
+        out.push(alloc::format!("signin: '{}' isn't on for your account", method));
+        return out;
+    }
+    if let Err(e) = crate::security::encryption::cen_remove_method_slot(&me, &method) {
+        out.push(alloc::format!("signin: its key slot wasn't removed ({})", e));
+    }
+    crate::security::access::seclog(&alloc::format!("turned off sign-in method {}", method));
+    out.push(alloc::format!("signin: {} is off", method));
+    out
+}
+
+/// KEYS OPEN: open the saved keys with the password, after signing in with
+/// a method that doesn't (or when they didn't open at sign-in).
+pub fn account_open_keys(password: &str) -> Vec<String> {
+    use crate::security::encryption as cen;
+    let mut out = Vec::new();
+    let me = users::SESSION.lock().username.clone();
+    if cen::cen_is_open(&me) {
+        out.push(String::from("keys: already open"));
+        return out;
+    }
+    if let Err(e) = confirm_me(&me, password, "that is not your password", false) {
+        out.push(alloc::format!("keys: {}", e));
+        return out;
+    }
+    let has_secret = users::USER_DB.lock().find(&me).is_some_and(|u| u.has_secret());
+    let with = if has_secret { cen::Unlock::Secret(password) } else { cen::Unlock::System };
+    match cen::cen_unlock_user(&me, with) {
+        Ok(n) => out.push(alloc::format!("keys: open; {} saved key(s) loaded", n)),
+        Err(cen::CenError::DecryptionFailed) => out.push(String::from("keys: your password doesn't open them: KEYS RELINK or KEYS RECOVER")),
         Err(e) => out.push(alloc::format!("keys: {}", e)),
     }
     out
@@ -474,7 +679,7 @@ pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
 /// in here, an admin included.
 const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
-    "CHOWN", "GRANT", "ELEVATE",
+    "CHOWN", "GRANT", "ELEVATE", "SIGNIN",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
 ];
@@ -514,7 +719,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" SDK:     SDK INFO  SDK HEADERS"));
             history.push(String::from(" STAB:    FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" DIST:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
-            history.push(String::from(" USERS:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  LOGOUT"));
+            history.push(String::from(" USERS:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" FILES:   OWNER <PATH>  CHOWN <PATH> <USER|SHARED|SYSTEM>  GRANT <PATH> <USER> <R|RW|NONE>"));
             history.push(String::from(" KEYS:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
             history.push(String::from(" UTIL:    ECHO  DATE  UPTIME  FREE  NET STATUS  PEERS  DMESG [TEXT]"));
@@ -1059,6 +1264,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("USAGE: ELEVATE   (your password is asked for, hidden; admin actions then go ahead for 10 minutes)"));
         }
         "OWNER" | "CHOWN" | "GRANT" => history.extend(ownership_command(parts[0], &parts[1..])),
+        "SIGNIN" => history.extend(signin_command(&parts[1..])),
         "GUEST" => {
             // GUEST ON|OFF: the built-in guest account (admins).
             let on = match parts.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
@@ -1140,11 +1346,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         Err(e) => out.push(alloc::format!("keys: {}", e)),
                     }
                 }
-                Some("RELINK") | Some("RECOVER") | Some("RECOVERY") | Some("ADMINSLOT") => {
+                Some("RELINK") | Some("RECOVER") | Some("RECOVERY") | Some("ADMINSLOT") | Some("OPEN") => {
                     // The passwords are asked for, hidden, by the terminal app
                     // (account_relink_keys, account_recover_keys,
                     // account_key_slot).
                     out.push(String::from("USAGE: KEYS RELINK              old password -> current (asked for, hidden)"));
+                    out.push(String::from("       KEYS OPEN                open them with your password (asked for, hidden)"));
                     out.push(String::from("       KEYS RECOVER             open them with your recovery key"));
                     out.push(String::from("       KEYS RECOVERY ON|OFF     make a recovery key (shown once) / remove it"));
                     out.push(String::from("       KEYS ADMINSLOT ON|OFF    let an admin reset keep your keys / not"));

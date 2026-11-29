@@ -51,6 +51,8 @@ pub fn lookup(module: &str, name: &str) -> Option<u64> {
                 // pool
                 ExAllocatePoolWithTag, ExAllocatePool, ExAllocatePool2, ExFreePoolWithTag, ExFreePool,
                 MmGetSystemRoutineAddress,
+                // VEILOS's own: sign-in methods (security/signin.rs)
+                crate::security::signin::VeilRegisterSignInMethod,
                 // IRQL, locks, dispatcher objects, waits
                 ke::KeGetCurrentIrql, ke::KfRaiseIrql, ke::KeLowerIrql,
                 ke::KeInitializeSpinLock, ke::KeAcquireSpinLockRaiseToDpc, ke::KeReleaseSpinLock,

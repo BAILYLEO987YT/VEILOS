@@ -501,6 +501,9 @@ pub enum Unlock<'a> {
     Secret(&'a str),
     /// The system key: an account with no password.
     System,
+    /// A plug-in sign-in method's secret (its own slot; never makes a new
+    /// master key: that is the password's or the system's to do).
+    Key(&'a [u8]),
 }
 
 fn master_path(user: &str) -> String {
@@ -658,6 +661,40 @@ fn with_system_slot(mut slots: Vec<Slot>, master: &[u8; 32], on: bool) -> Result
     Ok(slots)
 }
 
+/// The key slot id of plug-in sign-in method `method`.
+fn method_slot_id(method: &str) -> String {
+    format!("method.{}", method)
+}
+
+/// A plug-in sign-in method with a secret gets its own slot (the keys
+/// must be open: the user is signed in). Replaces an earlier one.
+pub fn cen_add_method_slot(user: &str, method: &str, secret: &[u8]) -> Result<(), CenError> {
+    let master = master_of_signed_in(user)?;
+    let (mut slots, _) = read_slots(user).ok_or(CenError::LedgerIo("there are no saved keys"))??;
+    let id = method_slot_id(method);
+    slots.retain(|s| !(s.kind == SlotKind::SignIn && s.id == id));
+    slots.push(make_slot(SlotKind::SignIn, &id, &master, secret)?);
+    write_slots(user, &slots)
+}
+
+/// Remove plug-in method `method`'s slot, if there is one.
+pub fn cen_remove_method_slot(user: &str, method: &str) -> Result<(), CenError> {
+    let Some(read) = read_slots(user) else { return Ok(()) };
+    let (mut slots, _) = read?;
+    let id = method_slot_id(method);
+    let before = slots.len();
+    slots.retain(|s| !(s.kind == SlotKind::SignIn && s.id == id));
+    if slots.len() == before {
+        return Ok(());
+    }
+    write_slots(user, &slots)
+}
+
+/// Are the signed-in `user`'s saved keys open?
+pub fn cen_is_open(user: &str) -> bool {
+    MASTER.lock().as_ref().is_some_and(|(_, u)| u == user)
+}
+
 /// The signed-in `user`'s master key, from memory.
 fn master_of_signed_in(user: &str) -> Result<[u8; 32], CenError> {
     MASTER.lock().as_ref().filter(|(_, u)| u == user).map(|(m, _)| *m)
@@ -695,6 +732,7 @@ pub fn cen_unlock_user(user: &str, with: Unlock) -> Result<usize, CenError> {
             let slots = match with {
                 Unlock::Secret(s) => vec![make_slot(SlotKind::SignIn, PASSWORD_SLOT, &m, s.as_bytes())?],
                 Unlock::System => with_system_slot(Vec::new(), &m, true)?,
+                Unlock::Key(_) => return Err(CenError::LedgerIo("no saved keys yet: sign in with the password or PIN once")),
             };
             write_slots(user, &slots)?;
             crate::serial_println!("[CEN] {}: new master key", user);
@@ -707,6 +745,7 @@ pub fn cen_unlock_user(user: &str, with: Unlock) -> Result<usize, CenError> {
         Some(Ok((slots, v1))) => {
             let opened = match with {
                 Unlock::Secret(s) => open_kind(&slots, SlotKind::SignIn, s.as_bytes()),
+                Unlock::Key(k) => open_kind(&slots, SlotKind::SignIn, k),
                 // No password: the system slot, or (made before slots) a
                 // sign-in slot wrapped by the empty password, which then
                 // becomes a system slot.
@@ -762,6 +801,7 @@ pub fn cen_recover(user: &str, code: &str, current: Unlock) -> Result<usize, Cen
     let slots = match current {
         Unlock::Secret(p) => with_password_slot(slots, &master, p)?,
         Unlock::System => with_system_slot(slots, &master, true)?,
+        Unlock::Key(_) => return Err(CenError::LedgerIo("recovering needs the password or PIN")),
     };
     write_slots(user, &slots)?;
     crate::serial_println!("[CEN] {}: opened with the recovery key and re-wrapped", user);

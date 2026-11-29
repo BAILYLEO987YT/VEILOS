@@ -9,4 +9,5 @@ pub mod entropy;
 pub mod mode;
 pub mod policy;
 pub mod sandbox;
+pub mod signin;
 pub mod users;

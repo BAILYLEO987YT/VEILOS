@@ -327,6 +327,11 @@ extern "win64" fn invalid_request(_dev: *mut u8, irp: *mut u8) -> NtStatus {
     super::STATUS_INVALID_DEVICE_REQUEST
 }
 
+/// Is a driver called `name` loaded?
+pub fn is_loaded(name: &str) -> bool {
+    DRIVERS.lock().iter().any(|d| d.name == name)
+}
+
 /// Remove the driver's PnP devices, call its DriverUnload, free its image
 /// and forget it.
 pub fn unload(name: &str) -> Result<(), String> {
@@ -336,6 +341,8 @@ pub fn unload(name: &str) -> Result<(), String> {
     if unload == 0 {
         return Err(format!("{} has no unload routine", name));
     }
+    // Its sign-in methods go before its code does.
+    crate::security::signin::forget_driver(name);
     let removed = super::pnp::remove_driver(drv);
     if removed > 0 {
         crate::serial_println!("[NTOS] {}: {} device(s) removed", name, removed);

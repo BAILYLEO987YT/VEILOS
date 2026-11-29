@@ -108,6 +108,66 @@ the security log, and so are locks.
   this now happens at every sign-in, not once per boot. That's the shell
   script's choice; it's unchanged here.
 
+**A7 done (2026-11-29):** plug-in sign-in methods (`security/signin.rs`,
+which documents the interface). A method is a Windows kernel driver
+(`.sys`). From its DriverEntry it calls `VeilRegisterSignInMethod`, found
+with `MmGetSystemRoutineAddress`, once per method, giving:
+- a name and a label;
+- how it asks: typed, or a device (Sign in with the field empty);
+- whether it gives a stable secret;
+- Enroll and Verify functions.
+
+One registry lists password and PIN first, then the installed methods.
+- `SIGNIN INSTALL <path.sys>` (admins, with recent proof): VEILOS keeps its
+  own copy under `/etc/signin/`, loads it, and keeps it only if it
+  registers a method. Installed methods load at every start, before the
+  login screen.
+- `SIGNIN REMOVE <method>` (admins, with recent proof): the driver's methods
+  stop at once and it is unloaded.
+- `SIGNIN ADD <method>`: you give your password, the method is set up, and
+  it must accept itself before it's kept. `SIGNIN DROP <method>` turns it
+  off. The settings panel has a button per installed method.
+- `KEYS OPEN` opens the saved keys with the password.
+- Sign-ins and unlocks name the plug-in method used in the security log.
+
+A sample driver, `win32/tests/a7/veilauth.c`, is built with clang and
+lld-link (no WDK) into `storage/tests/veilauth.sys`. Its methods are
+`testcode` (typed, gives a secret) and `testkey` (a simulated device, no
+secret). It is for testing only: its checks are a toy, not cryptography.
+
+**Changed from the plan in A7:**
+- **What a plug-in is:** a Windows `.sys` driver. VEILOS has no native
+  loadable modules, and drivers already load, admin-only, through ntos.
+- **Who may register:** only a driver being loaded as an installed sign-in
+  method. A driver loaded with `DRIVER LOAD` is refused. `DRIVER UNLOAD`
+  of a method driver drops its methods before its code goes.
+- **Where a method sits:** it's an alternative in the account's first step,
+  beside the password or PIN, which always stays as the backup. It never
+  adds a step, so it doesn't count toward a role's minimum steps.
+- **Password and PIN:** they are the registry's first two methods, but
+  `users.rs` still checks them itself rather than through the driver
+  interface.
+- **What a method can't do:**
+  - change the password;
+  - open the keys for `KEYS RELINK`, `RECOVER`, `RECOVERY` or `ADMINSLOT`;
+  - sign in to an account that must change its password.
+
+  Those take the password or PIN itself. `ELEVATE` accepts a method.
+- **Saved keys:** a method that gives a secret (16–64 bytes) gets its own
+  key slot (`method.<name>`). After signing in with one that doesn't, the
+  keys stay closed until `KEYS OPEN`.
+- **The order of checks:** typed text is checked against the password and
+  PIN first, and only if neither matches is it passed to a typed method's
+  driver. A mistyped password can therefore reach that driver. It runs in
+  the kernel and could read memory anyway, which is why only admins
+  install methods.
+- **Faults and blocking:** Verify runs synchronously at PASSIVE_LEVEL, with
+  the screen waiting. A fault in a method driver is a kernel fault, as with
+  any driver. A device method should answer within a few seconds.
+- **Removing:** one driver may register several methods, and `SIGNIN
+  REMOVE` takes them all. Accounts keep the method entries, but they fail
+  until the driver is installed again.
+
 ## Goal
 
 - A first-boot wizard creates the first account. No built-in `root` or
@@ -580,5 +640,5 @@ doesn't stop it.
 | Password / PIN length | Password ≤ 256 characters; PIN 4–64 digits |
 | Several required steps | All checked at the end; failure never says which |
 | Role step minimums | Yes, set in the system script |
-| Plug-in methods | Kernel modules, admin-installed; never VSH |
+| Plug-in methods | Kernel modules, admin-installed; never VSH. Built as Windows `.sys` drivers (2026-11-29) |
 | Fonts | User-selected TrueType everywhere; bitmap only as fallback |

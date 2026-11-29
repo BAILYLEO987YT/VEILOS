@@ -7,13 +7,14 @@
 // /SHELL.VSH are the system's, a user's own script is in their home.
 //
 // Read:   session_user() session_role() session_is_admin() idle_ms()
-//         users() policy() file_owner(path)
+//         users() policy() file_owner(path) signin_methods()
 // Change: policy_set(name, value) my_lock_timeout(seconds)
 //         user_role(name, role) user_enable(name, bool) user_hide(name, bool)
 //         user_display(name, text) user_autologin(name, bool)
 //         user_unlock(name) user_delete(name)
 //         file_set_owner(path, owner) file_grant(path, user, "r"|"rw"|"none")
 // Secrets: request_password_change() user_create_dialog()
+//         request_signin_add(method) request_signin_drop(method)
 //         open a terminal whose hidden prompts ask for them: a script never
 //         sees a password.
 //
@@ -131,6 +132,26 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                     VValue::Object(o)
                 })
                 .collect();
+            Ok(VValue::Array(list))
+        }
+        // The sign-in methods (password, PIN, installed ones) and which the
+        // signed-in account has on.
+        "signin_methods" => {
+            let me = users::SESSION.lock().username.clone();
+            let mine = users::USER_DB.lock().find(&me).map(|u| u.plugin_methods()).unwrap_or_default();
+            let list = crate::security::signin::list().into_iter().map(|m| {
+                let mut o = BTreeMap::new();
+                o.insert(String::from("name"), VValue::String(m.name.clone()));
+                o.insert(String::from("label"), VValue::String(m.label.clone()));
+                o.insert(String::from("prompt"), VValue::String(String::from(match m.prompt {
+                    crate::security::signin::Prompt::Text => "typed",
+                    crate::security::signin::Prompt::Device => "device",
+                })));
+                o.insert(String::from("opens_keys"), VValue::Boolean(m.gives_secret));
+                o.insert(String::from("builtin"), VValue::Boolean(m.driver.is_none()));
+                o.insert(String::from("mine"), VValue::Boolean(mine.contains(&m.name)));
+                VValue::Object(o)
+            }).collect();
             Ok(VValue::Array(list))
         }
         "policy" => {
@@ -266,6 +287,20 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             crate::vsh::shell::request_terminal("ELEVATE", true);
             Ok(VValue::None)
         }
+        // Turn an installed method on or off for your own account: the
+        // terminal's hidden prompts ask for the password (and the method).
+        "request_signin_add" | "request_signin_drop" => match arg_str(args, 0, name) {
+            Ok(m) => {
+                let m = m.to_ascii_lowercase();
+                if m.is_empty() || !m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    return Some(outcome(Err(format!("'{}' isn't a sign-in method", m))));
+                }
+                let verb = if name == "request_signin_add" { "ADD" } else { "DROP" };
+                crate::vsh::shell::request_terminal(&format!("SIGNIN {} {}", verb, m), true);
+                Ok(VValue::None)
+            }
+            Err(e) => Err(e),
+        },
         "user_create_dialog" => {
             if users::authorize(Action::CreateUser(UserRole::Standard)).is_err() {
                 return Some(outcome(Err(String::from("only an admin can create accounts"))));

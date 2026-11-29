@@ -2519,8 +2519,15 @@ enum SecretFlow {
     Recover,
     /// KEYS RECOVERY|ADMINSLOT ON|OFF: the user's password.
     KeySlot(crate::task::terminal::KeySlotChange),
-    /// ELEVATE: the user's password.
+    /// ELEVATE: the user's password (or another sign-in method).
     Elevate,
+    /// KEYS OPEN: the user's password.
+    KeysOpen,
+    /// SIGNIN ADD <method>: the user's password, then the method's own
+    /// input (typed methods; a device method just waits for Enter).
+    MethodAdd(String, crate::security::signin::Prompt, String),
+    /// SIGNIN DROP <method>: the user's password.
+    MethodDrop(String),
 }
 
 /// A command waiting for its passwords, asked one at a time with hidden
@@ -2546,7 +2553,15 @@ impl SecretPrompt {
             SecretFlow::Create(n, _) => alloc::vec![alloc::format!("Password for {} (Enter for none)", n), String::from("Repeat it")],
             SecretFlow::Relink => alloc::vec![String::from("Old password"), String::from("Current password")],
             SecretFlow::Recover => alloc::vec![String::from("Recovery key"), String::from("Current password (Enter if none)")],
-            SecretFlow::KeySlot(_) | SecretFlow::Elevate => alloc::vec![String::from("Your password (Enter if none)")],
+            SecretFlow::KeySlot(_) | SecretFlow::KeysOpen | SecretFlow::MethodDrop(_) => alloc::vec![String::from("Your password (Enter if none)")],
+            SecretFlow::Elevate => alloc::vec![String::from("Your password or PIN (Enter: a device method)")],
+            SecretFlow::MethodAdd(_, prompt, label) => alloc::vec![
+                String::from("Your password"),
+                match prompt {
+                    crate::security::signin::Prompt::Text => alloc::format!("{} (what you'll type to sign in)", label),
+                    crate::security::signin::Prompt::Device => alloc::format!("Get {} ready, then press Enter", label),
+                },
+            ],
         }
     }
 
@@ -2570,6 +2585,13 @@ impl SecretPrompt {
             SecretFlow::Recover => t::account_recover_keys(&a[0], &a[1]),
             SecretFlow::KeySlot(change) => t::account_key_slot(*change, &a[0]),
             SecretFlow::Elevate => t::account_elevate(&a[0]),
+            SecretFlow::KeysOpen => t::account_open_keys(&a[0]),
+            SecretFlow::MethodAdd(method, prompt, _) => {
+                // A device method takes nothing typed.
+                let input = if *prompt == crate::security::signin::Prompt::Device { "" } else { a[1].as_str() };
+                t::signin_add(method, &a[0], input)
+            }
+            SecretFlow::MethodDrop(method) => t::signin_drop(method, &a[0]),
         };
         self.wipe();
         out
@@ -2603,6 +2625,10 @@ fn secret_prompt_for(line: &str) -> Option<Result<SecretPrompt, String>> {
             .map(|(name, role)| SecretPrompt::new(SecretFlow::Create(name, role)))),
         ("KEYS", 2) if w[1].eq_ignore_ascii_case("RELINK") => Some(Ok(SecretPrompt::new(SecretFlow::Relink))),
         ("KEYS", 2) if w[1].eq_ignore_ascii_case("RECOVER") => Some(Ok(SecretPrompt::new(SecretFlow::Recover))),
+        ("KEYS", 2) if w[1].eq_ignore_ascii_case("OPEN") => Some(Ok(SecretPrompt::new(SecretFlow::KeysOpen))),
+        ("SIGNIN", 3) if w[1].eq_ignore_ascii_case("ADD") => Some(t::signin_prepare_add(w[2])
+            .map(|(m, prompt, label)| SecretPrompt::new(SecretFlow::MethodAdd(m, prompt, label)))),
+        ("SIGNIN", 3) if w[1].eq_ignore_ascii_case("DROP") => Some(Ok(SecretPrompt::new(SecretFlow::MethodDrop(w[2].to_ascii_lowercase())))),
         ("KEYS", 3) => {
             use crate::task::terminal::KeySlotChange as K;
             let change = match (w[1].to_ascii_uppercase().as_str(), w[2].to_ascii_uppercase().as_str()) {

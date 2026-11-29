@@ -8,11 +8,12 @@
 //  do in the terminal - no more:
 //
 //    read    session_user() session_role() session_is_admin()
-//            policy() users()
+//            policy() users() signin_methods()
 //    change  policy_set(name, value)   (admins)
 //            my_lock_timeout(seconds)  (anyone, for themselves)
 //            user_role / user_enable / user_delete (admins)
 //    secrets request_password_change() user_create_dialog()
+//            request_signin_add(method) request_signin_drop(method)
 //            open the kernel's hidden prompts: no script ever sees
 //            a password.
 //
@@ -39,6 +40,9 @@ var S_POLICY = {};
 var settings_ref:      element_ref;
 var settings_list_ref: element_ref;
 var settings_rows: list = [];
+// The password row, and the sign-in method buttons rebuilt in it.
+var settings_pw_ref:    element_ref;
+var settings_method_btns: list = [];
 
 // -- Definitions ----------------------------------------------
 
@@ -148,6 +152,7 @@ var NewAccountBtn:    element.button = { ...SettingsButton, label: "New account.
 var ElevateBtn:       element.button = { ...SettingsButton, label: "Confirm it's me...", on_click: settings_elevate };
 var AccountToggleBtn: element.button = { ...SettingsButton, on_click: settings_toggle_account };
 var AccountRoleBtn:   element.button = { ...SettingsButton, on_click: settings_toggle_role };
+var MethodBtn:        element.button = { ...SettingsButton, on_click: settings_method_click };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
 
 // One account in the list: its name is published on each button
@@ -188,7 +193,26 @@ function settings_refresh() {
     S_LENGTHS     = "PIN " + format(int, p.PIN_MIN_LENGTH) + "+ digits, password " + format(int, p.PASSWORD_MIN_LENGTH) + "+";
     S_STEPS_ADMIN = yes_no(p.MIN_STEPS_ADMIN > 0);
     S_STEPS_STD   = yes_no(p.MIN_STEPS_STANDARD > 0);
+    settings_rebuild_methods();
     settings_rebuild_accounts();
+}
+
+// Installed sign-in methods (security keys and the like), for this
+// account: one button each, beside Change password.
+function settings_rebuild_methods() {
+    for ref in settings_method_btns {
+        destroy(ref);
+    }
+    settings_method_btns = [];
+    for m in signin_methods() {
+        if (m.builtin) {
+            continue;
+        }
+        var b: element_ref = add element.button(MethodBtn, parent: settings_pw_ref,
+            method: m.name, on_now: m.mine,
+            label: if(m.mine, "Turn off ", "Turn on ") + m.label + "...");
+        settings_method_btns.append(b);
+    }
 }
 
 // The account list: destroy and add again (structural change).
@@ -295,6 +319,16 @@ function settings_elevate() {
     request_elevation();
 }
 
+// Your password, then the method: the kernel's hidden prompts.
+function settings_method_click(self) {
+    SETTINGS_OPEN = false;
+    if (self[on_now]) {
+        request_signin_drop(self[method]);
+    } else {
+        request_signin_add(self[method]);
+    }
+}
+
 function settings_new_account() {
     SETTINGS_OPEN = false;
     user_create_dialog();
@@ -325,8 +359,8 @@ function settings_build(parent) {
 
     // This account: everyone.
     add element.label(AccountTitle, parent: settings_ref);
-    var pw: element_ref = add element.row(SettingsRow, parent: settings_ref);
-    add element.button(PasswordBtn, parent: pw);
+    settings_pw_ref = add element.row(SettingsRow, parent: settings_ref);
+    add element.button(PasswordBtn, parent: settings_pw_ref);
     var lock: element_ref = add element.row(SettingsRow, parent: settings_ref);
     add element.label(MyLockText, parent: lock);
     add element.button(MyLockBtn, parent: lock, label: "-", delta: -60);

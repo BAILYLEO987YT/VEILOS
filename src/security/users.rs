@@ -576,11 +576,17 @@ impl Method {
         }
     }
 
+    /// Password and PIN. A plug-in method is checked by its driver
+    /// (User::meet_step), never here.
     fn verify(&self, secret: &str) -> bool {
         match self {
             Method::Password(h) | Method::Pin(h) => verify_password(secret, h),
             Method::Plugin { .. } => false,
         }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, Method::Plugin { .. })
     }
 
     /// `kind:data` for the user file. Data never holds `|`, `;` or tabs.
@@ -601,6 +607,39 @@ impl Method {
             k => k.strip_prefix("plugin.").map(|n| Method::Plugin { name: String::from(n), data }),
         }
     }
+}
+
+/// What opens a user's saved keys after their sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyProof {
+    /// The password or PIN typed for the first step.
+    Typed(String),
+    /// Plug-in method `method`'s secret (its own key slot).
+    Secret { method: String, key: Vec<u8> },
+    /// Plug-in method `method`, which has no secret: the keys stay closed
+    /// until the password or PIN is given (KEYS OPEN).
+    Closed { method: String },
+    /// No sign-in steps: the system key (admin slot).
+    System,
+}
+
+impl KeyProof {
+    /// The plug-in method it came from, for the security log.
+    pub fn method(&self) -> Option<&str> {
+        match self {
+            KeyProof::Secret { method, .. } | KeyProof::Closed { method } => Some(method),
+            _ => None,
+        }
+    }
+}
+
+/// How a step was met.
+#[derive(Debug)]
+enum StepMet {
+    No,
+    Builtin,
+    /// The method's name, and its secret if it gives one.
+    Plugin(String, Option<Vec<u8>>),
 }
 
 /// A sign-in step: met by any one of its methods.
@@ -738,6 +777,11 @@ impl User {
     /// Failures in a row bring growing delays (POLICY); there is no
     /// permanent lock.
     pub fn authenticate(&mut self, secrets: &[&str]) -> Result<(), AuthError> {
+        self.authenticate_with_proof(secrets).map(|_| ())
+    }
+
+    /// `authenticate`, also saying what opens the saved keys.
+    pub fn authenticate_with_proof(&mut self, secrets: &[&str]) -> Result<KeyProof, AuthError> {
         if self.role == UserRole::Root {
             return Err(AuthError::SystemAccount);
         }
@@ -745,20 +789,27 @@ impl User {
         if self.backoff_until > now {
             return Err(AuthError::Wait((self.backoff_until - now).div_ceil(1_000)));
         }
-        let ok = if self.steps.is_empty() {
+        let (ok, proof) = if self.steps.is_empty() {
             // No password: whatever was typed, it opens.
-            true
+            (true, KeyProof::System)
         } else {
             let mut all = secrets.len() == self.steps.len();
-            for (i, step) in self.steps.iter().enumerate() {
+            let mut proof = KeyProof::System;
+            for i in 0..self.steps.len() {
                 let secret = secrets.get(i).copied().unwrap_or("");
-                let mut any = false;
-                for m in &step.methods {
-                    any |= m.verify(secret);
+                let met = self.meet_step(i, secret, !self.must_change);
+                all &= !matches!(met, StepMet::No);
+                if i == 0 {
+                    proof = match met {
+                        StepMet::Builtin => KeyProof::Typed(String::from(secret)),
+                        StepMet::Plugin(method, Some(key)) => KeyProof::Secret { method, key },
+                        StepMet::Plugin(method, None) => KeyProof::Closed { method },
+                        // Not met: the sign-in fails below.
+                        StepMet::No => KeyProof::System,
+                    };
                 }
-                all &= any;
             }
-            all
+            (all, proof)
         };
         self.note_attempt(ok, now)?;
         // Turned off: said only once the secrets were right, so a wrong
@@ -766,7 +817,85 @@ impl User {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
+        Ok(proof)
+    }
+
+    /// Does `secret` meet step `i`? Every password and PIN in it is checked
+    /// (the same work whichever matches). Plug-in methods are asked only if
+    /// none did and `plugins` (a device isn't woken for a typed password),
+    /// in order, until one says yes.
+    fn meet_step(&self, i: usize, secret: &str, plugins: bool) -> StepMet {
+        let Some(step) = self.steps.get(i) else { return StepMet::No };
+        let mut builtin = false;
+        for m in step.methods.iter().filter(|m| m.is_builtin()) {
+            builtin |= m.verify(secret);
+        }
+        if builtin {
+            return StepMet::Builtin;
+        }
+        if plugins {
+            for m in &step.methods {
+                if let Method::Plugin { name, data } = m {
+                    let Some(data) = crate::security::signin::from_hex(data) else { continue };
+                    if let Some(key) = crate::security::signin::verify(name, &self.username, &data, secret) {
+                        return StepMet::Plugin(name.clone(), key);
+                    }
+                }
+            }
+        }
+        StepMet::No
+    }
+
+    /// ELEVATE: the first step again, plug-in methods included (not for an
+    /// account that must change its password), with the sign-in back-off.
+    pub fn confirm_presence(&mut self, secret: &str) -> Result<(), AuthError> {
+        let now = now_ticks();
+        if self.backoff_until > now {
+            return Err(AuthError::Wait((self.backoff_until - now).div_ceil(1_000)));
+        }
+        let ok = if self.steps.is_empty() {
+            secret.is_empty()
+        } else {
+            !matches!(self.meet_step(0, secret, !self.must_change), StepMet::No)
+        };
+        self.note_attempt(ok, now)
+    }
+
+    /// Turn plug-in `method` on for this account with its enrolment `data`:
+    /// an alternative in the first step, beside the password or PIN, which
+    /// stays as the backup. Replaces an earlier enrolment of it.
+    pub fn add_plugin_method(&mut self, method: &str, data: &[u8]) -> Result<(), String> {
+        let Some(step) = self.steps.first_mut() else {
+            return Err(String::from("set a password or PIN first: it stays as the backup"));
+        };
+        if !step.methods.iter().any(|m| m.is_builtin()) {
+            return Err(String::from("the first sign-in step has no password or PIN to keep as the backup"));
+        }
+        if data.len() > crate::security::signin::DATA_MAX {
+            return Err(String::from("the method's data is too long"));
+        }
+        step.methods.retain(|m| !matches!(m, Method::Plugin { name, .. } if name == method));
+        step.methods.push(Method::Plugin { name: String::from(method), data: crate::security::signin::to_hex(data) });
         Ok(())
+    }
+
+    /// Turn plug-in `method` off for this account: whether it was on.
+    pub fn remove_plugin_method(&mut self, method: &str) -> bool {
+        let mut removed = false;
+        for step in &mut self.steps {
+            let before = step.methods.len();
+            step.methods.retain(|m| !matches!(m, Method::Plugin { name, .. } if name == method));
+            removed |= step.methods.len() != before;
+        }
+        removed
+    }
+
+    /// The plug-in methods this account has on.
+    pub fn plugin_methods(&self) -> Vec<String> {
+        self.steps.iter().flat_map(|s| s.methods.iter()).filter_map(|m| match m {
+            Method::Plugin { name, .. } => Some(name.clone()),
+            _ => None,
+        }).collect()
     }
 
     /// A signed-in user proving it's them again (ELEVATE, a password
@@ -1253,6 +1382,9 @@ pub enum Action<'a> {
     EnterPerformanceMode,
     /// Change the account policy (users::policy_set).
     SetPolicy,
+    /// Install or remove a plug-in sign-in method (SIGNIN INSTALL/REMOVE):
+    /// kernel code that decides sign-ins.
+    ManageSignInMethods,
 }
 
 /// Until when (TICKS) the signed-in admin's sensitive actions go ahead
@@ -1276,7 +1408,8 @@ pub fn drop_elevation() {
 /// deletions, account creation, the policy, Performance Mode).
 fn sensitive(action: &Action) -> bool {
     matches!(action, Action::CreateUser(_) | Action::DeleteUser(_) | Action::ResetPassword(_)
-        | Action::SetRole(..) | Action::SetEnabled(..) | Action::SetPolicy | Action::EnterPerformanceMode)
+        | Action::SetRole(..) | Action::SetEnabled(..) | Action::SetPolicy | Action::EnterPerformanceMode
+        | Action::ManageSignInMethods)
 }
 
 /// Is the signed-in user's last proof of identity recent enough?
@@ -1340,7 +1473,7 @@ pub fn authorize(action: Action) -> Result<(), &'static str> {
     }
 
     match action {
-        Action::AdminTask | Action::ListAllUsers | Action::SetPolicy => Ok(()),
+        Action::AdminTask | Action::ListAllUsers | Action::SetPolicy | Action::ManageSignInMethods => Ok(()),
         Action::CreateUser(role) => {
             if role == UserRole::Root && !is_root {
                 return Err("only root can create a root account");
@@ -1517,11 +1650,12 @@ impl Session {
 
     /// Verify the signed-in user's secret(s) at the lock screen: the same
     /// steps and back-off as signing in. Caller must NOT hold USER_DB.
-    pub fn verify_unlock(&self, secrets: &[&str]) -> Result<(), AuthError> {
+    /// Ok: how (as at a sign-in; the keys stay as they are).
+    pub fn verify_unlock(&self, secrets: &[&str]) -> Result<KeyProof, AuthError> {
         if self.username.is_empty() { return Err(AuthError::Incorrect); }
         let mut db = USER_DB.lock();
         let result = match db.find_mut(&self.username) {
-            Some(user) => user.authenticate(secrets),
+            Some(user) => user.authenticate_with_proof(secrets),
             None => Err(AuthError::Incorrect),
         };
         db.save();

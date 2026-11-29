@@ -27,7 +27,7 @@ use spin::Mutex;
 use crate::gfx::graphics::Color;
 use crate::gui::text::{self, Face};
 use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic, screen_h, screen_w};
-use crate::security::users::{self, AuthError, Method, Setup, Step, User, UserRole};
+use crate::security::users::{self, AuthError, KeyProof, Method, Setup, Step, User, UserRole};
 
 /// Caps Lock is on (main.rs, from the keyboard's scancodes).
 pub static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
@@ -396,14 +396,38 @@ fn step_fields(user: &str) -> Vec<Field> {
     let db = users::USER_DB.lock();
     let Some(u) = db.find(user) else { return alloc::vec![Field::new("Password", true)] };
     u.steps.iter().enumerate().map(|(i, s)| {
-        let pw = s.methods.iter().any(|m| matches!(m, Method::Password(_)));
-        let pin = s.methods.iter().any(|m| matches!(m, Method::Pin(_)));
-        let what = match (pw, pin) {
-            (true, true) => "Password or PIN",
-            (false, true) => "PIN",
-            _ => "Password",
+        // What the field takes: password, PIN and the account's installed
+        // methods (not while it must change its password: only then the
+        // password works). A device method: the field left empty.
+        let mut typed: Vec<String> = Vec::new();
+        let mut device: Vec<String> = Vec::new();
+        if s.methods.iter().any(|m| matches!(m, Method::Password(_))) {
+            typed.push(String::from("Password"));
+        }
+        if s.methods.iter().any(|m| matches!(m, Method::Pin(_))) {
+            typed.push(String::from("PIN"));
+        }
+        if !u.must_change {
+            for m in &s.methods {
+                if let Method::Plugin { name, .. } = m {
+                    if let Some(info) = crate::security::signin::find(name) {
+                        match info.prompt {
+                            crate::security::signin::Prompt::Text => typed.push(info.label),
+                            crate::security::signin::Prompt::Device => device.push(info.label),
+                        }
+                    }
+                }
+            }
+        }
+        let mut what = match typed.len() {
+            0 => String::from("Password"),
+            1 => typed[0].clone(),
+            n => format!("{} or {}", typed[..n - 1].join(", "), typed[n - 1]),
         };
-        let label = if u.steps.len() > 1 { format!("{} (step {} of {})", what, i + 1, u.steps.len()) } else { String::from(what) };
+        if !device.is_empty() {
+            what.push_str(&format!(" (empty: {})", device.join(" or ")));
+        }
+        let label = if u.steps.len() > 1 { format!("{} (step {} of {})", what, i + 1, u.steps.len()) } else { what };
         Field::new(&label, true)
     }).collect()
 }
@@ -449,13 +473,26 @@ fn go_desktop() {
 
 /// After the secrets were right: the session, the saved keys, the user's
 /// clipboard and script. `first` opens the saved keys (None: no password).
-fn start_session(user: &str, first: Option<&str>, how: &str) {
+fn start_session(user: &str, proof: &KeyProof, how: &str) {
     use crate::security::encryption::{self as cen, Unlock};
     users::SESSION.lock().login(user);
     users::elevate();
     let role = users::USER_DB.lock().find(user).map(|u| u.role);
     if role != Some(UserRole::Guest) {
-        let with = match first { Some(s) => Unlock::Secret(s), None => Unlock::System };
+        let with = match proof {
+            KeyProof::Typed(s) => Some(Unlock::Secret(s)),
+            KeyProof::Secret { key, .. } => Some(Unlock::Key(key)),
+            KeyProof::System => Some(Unlock::System),
+            KeyProof::Closed { .. } => None,
+        };
+        // A sign-in method without a secret: the keys wait for the
+        // password or PIN.
+        let Some(with) = with else {
+            crate::serial_println!("[CEN] {}: signed in by a method with no secret; saved keys stay closed", user);
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "SAVED KEYS", "Closed: KEYS OPEN with your password");
+            crate::gui::desktop::session_started(user, how);
+            return;
+        };
         if let Err(e) = cen::cen_unlock_user(user, with) {
             crate::serial_println!("[CEN] {}: keys not unlocked: {}", user, e);
             let msg = match e {
@@ -509,7 +546,7 @@ fn try_sign_in(ui: &mut Ui) {
         let mut db = users::USER_DB.lock();
         let r = match db.find_mut(&user) {
             None => no_such_account(&user, &refs),
-            Some(u) => u.authenticate(&refs).map(|_| (u.username.clone(), u.has_secret())),
+            Some(u) => u.authenticate_with_proof(&refs).map(|p| (u.username.clone(), p)),
         };
         db.save();
         r
@@ -521,11 +558,15 @@ fn try_sign_in(ui: &mut Ui) {
         }
     }
     match result {
-        Ok((name, has_secret)) => {
+        Ok((name, proof)) => {
             if upgrade {
                 finish_upgrade(&name);
             }
-            start_session(&name, has_secret.then(|| refs_first(&secrets)), "signed in");
+            let how = match proof.method() {
+                Some(m) => format!("signed in with {}", m),
+                None => String::from("signed in"),
+            };
+            start_session(&name, &proof, &how);
             match needs_setup(&name) {
                 Some(mut st) => {
                     st.old = secrets.first().cloned().unwrap_or_default();
@@ -561,7 +602,7 @@ const MISSES_KEPT: usize = 32;
 /// A sign-in to a name that is no account: the same time spent (a check
 /// per secret typed), the same back-off and the same answers as a wrong
 /// secret for a real one.
-fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, bool), AuthError> {
+fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, KeyProof), AuthError> {
     let name = name.to_ascii_lowercase();
     let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
     let mut misses = MISSES.lock();
@@ -587,10 +628,6 @@ fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, bool), AuthE
         misses[i].2 = now + delay * 1_000;
     }
     Err(AuthError::Incorrect)
-}
-
-fn refs_first(secrets: &[String]) -> &str {
-    secrets.first().map(|s| s.as_str()).unwrap_or("")
 }
 
 /// Leaving the login screen (the Ui is dropped by go_desktop's caller).
@@ -631,10 +668,13 @@ fn try_unlock(ui: &mut Ui) {
     }
     let name = users::SESSION.lock().username.clone();
     match result {
-        Ok(()) => {
+        Ok(proof) => {
             users::SESSION.lock().complete_unlock();
             users::elevate();
-            crate::security::access::seclog("unlocked the screen");
+            crate::security::access::seclog(&match proof.method() {
+                Some(m) => format!("unlocked the screen with {}", m),
+                None => String::from("unlocked the screen"),
+            });
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Unlocked(name));
             crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Unlocked", "Welcome back");
             go_desktop_from(ui);
@@ -729,7 +769,8 @@ fn wizard_finish(ui: &mut Ui) {
         finish_upgrade(&name);
     }
     crate::security::access::seclog_line(&name, if w.upgrade { "created as the first admin (upgrade)" } else { "created as the first account (first boot)" });
-    start_session(&name, (!pw.is_empty()).then_some(pw.as_str()), "signed in (first boot)");
+    let proof = if pw.is_empty() { KeyProof::System } else { KeyProof::Typed(pw.clone()) };
+    start_session(&name, &proof, "signed in (first boot)");
     let (code, error) = apply_key_choices(&name, w.admin_slot, w.recovery);
     w.code = code;
     w.pw.wipe();

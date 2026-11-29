@@ -423,6 +423,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::userland::pkgmgr::init();
     serial_println!("[BOOT] >> security::users::init ...");
     crate::security::users::init();
+    // Installed sign-in methods, before the login screen needs them.
+    crate::security::signin::load_installed();
     crate::security::access::init();
     serial_println!("[BOOT] >> gui::gui_toolkit::init ...");
     crate::gui::gui_toolkit::init();
