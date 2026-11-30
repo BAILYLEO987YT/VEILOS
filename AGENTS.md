@@ -1,0 +1,78 @@
+# AGENTS.md
+
+Instructions for AI coding agents working on VEILOS. This file is loaded at the
+start of every session, so it is kept short: [README.md](README.md) has the
+full overview, layout tables and build options.
+
+VEILOS is a from-scratch x86_64 OS in Rust (`no_std`, bare-metal target
+`x86_64-unknown-none` with `build-std`) that runs Windows programs through its
+own NT syscall layer and Rust-written Windows DLLs.
+
+## Toolchain: use the pinned nightly
+
+`rust-toolchain.toml` only says `nightly`, so a fresh install picks up the
+newest nightly, and on recent ones the `x86_64 0.14` dependency fails to
+compile (`E0046: missing forward_overflowing, backward_overflowing`). That
+error is the toolchain, not the code. Use the nightly CI pins
+(`RUSTUP_TOOLCHAIN` in `.github/workflows/release.yml`):
+
+```bash
+rustup toolchain install nightly-2026-05-11 --profile minimal --component rust-src,llvm-tools-preview
+```
+
+## Checking a change
+
+The quickest way to verify a change is `cargo check`; both of these run on Linux:
+
+```bash
+cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s cold
+(cd win32 && cargo +nightly-2026-05-11 check)    # Windows DLLs, ~20 s cold
+```
+
+- The kernel currently builds with about 18 warnings. Don't treat them as
+  failures, and don't add new ones.
+- There is no host-side unit test suite: `cargo test` doesn't apply to the
+  bare-metal target. Runtime verification is a QEMU boot to the desktop:
+  `bash tools/boot_test.sh DIR tcg` (CI does this after
+  `bash tools/package_release.sh`). This is slow, so run it only when a change
+  affects boot or runtime behaviour.
+- Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
+  for `tools/mkimage`. See README.md.
+- `win32/build.sh` (the real DLL build) needs Git Bash on Windows with LLVM's
+  `lld-link`/`clang-cl`. It can't run on Linux. The prebuilt DLLs in
+  `storage/system/` are committed. If you change `win32/` code and can't
+  rebuild, say so: the committed DLLs will be out of date until someone runs
+  the script on Windows.
+
+## Reading the repo efficiently
+
+- Many source files are 70–140 KB (for example `src/gui/desktop.rs`,
+  `src/nt/subsystem.rs`, `src/drivers/net/iwlwifi.rs`, `src/gfx/raster3d.rs`,
+  `src/net/distributed.rs`, `src/task/terminal.rs`, `src/vsh/vsh_lang.rs`,
+  `win32/opengl32/src/lib.rs`). Search them for the function you need and read
+  that range, rather than reading the whole file.
+- The design docs are large and some have very long lines (`WIN32_DESIGN.md`
+  is ~127 KB on ~108 lines, and `WDDM_DESIGN.md` and `ACCOUNTS_DESIGN.md` are
+  33–52 KB). Search them for the relevant heading; only open the doc for the
+  area you're changing:
+  - Windows programs, NT syscalls, DLLs, GDI → `WIN32_DESIGN.md`
+  - Windows display/kernel drivers, dxgkrnl → `WDDM_DESIGN.md`
+  - accounts, sign-in, permissions, security log → `ACCOUNTS_DESIGN.md`
+  - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
+  - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
+  - what's left for v1 → `V1_CHECKLIST.md`
+- Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in
+  `win32/nt_abi`. Change both sides together.
+- Skip unless the task is about them: `storage/` (the boot disk contents:
+  binaries, fonts, images, prebuilt DLLs and test `.exe`s), `target/`,
+  `scratch/` (one-off reverse-engineering helpers), and `*.lock` files.
+
+## Conventions
+
+- Kernel module map: see the "The kernel (`src/`)" table in README.md.
+- Commits: a short subject describing the change; multi-part features use a
+  series prefix (e.g. `Accounts A3: file ownership, ...`).
+- CI (`.github/workflows/`) builds and QEMU-boot-tests every push. Pushes to
+  `main` publish the public `latest` release, so work on a branch.
+- Source-available licence (OCVSAL 1.0, see `LICENSE`). Don't add code
+  copied from incompatible sources.
