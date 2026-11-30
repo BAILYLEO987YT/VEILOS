@@ -31,7 +31,7 @@ You don't need Rust. Every push to `main` is built and boot-tested in CI, then p
 3. Run it:
    - **Windows:** double-click `run-windows.bat`
    - **macOS / Linux:** `sh run.sh`
-4. Log in as `admin` with password `veilos` (or `root` with no password).
+4. On the first boot, the setup wizard creates your account: a username, a password or PIN (recommended, but you can skip it and turn on auto-login), and whether to keep the guest account. After that you sign in from the account tiles. A disk from an older VEILOS keeps its accounts and asks which one becomes the first admin.
 
 The first boot can take a minute or two, because VEILOS runs emulated. VirtualBox and VMware aren't supported yet: the only display driver is for QEMU's. Files you create are kept in `veilos-storage.img`, and the boot messages go to `serial.log`.
 
@@ -43,7 +43,8 @@ VEILOS can currently do the following, in QEMU:
 |---|---|
 | **Desktop** | Window manager with snapping and tiling, taskbar, launcher, notifications, terminal, file manager (browse and open), text editor, image viewer, multiple displays and runtime resolution |
 | **Windows compatibility** | Console and classic GUI programs: `cmd.exe`, Notepad, regedit, Git Bash, git, cargo, curl, and more. A real registry, GDI with TrueType text, common controls, dialogs and menus. Direct3D 9 / 11 and OpenGL are in progress. Windows kernel drivers (`.sys`) load, answer programs' requests and run PCI devices with their interrupts (Plug and Play), and a Windows display-only driver can present the desktop through VEILOS's own dxgkrnl: the first steps toward running the GPU vendors' own drivers ([WDDM_DESIGN.md](WDDM_DESIGN.md)) |
-| **Kernel** | Preemptive multitasking, SMP, per-process address spaces, threads, a user/role system with hashed passwords and a lock screen |
+| **Kernel** | Preemptive multitasking, SMP, per-process address spaces, threads |
+| **Accounts** | A first-boot wizard, account tiles and a lock screen (their look customisable from VSH, their behaviour not), passwords, PINs and several sign-in steps, sign-in delays instead of lockouts, plug-in sign-in methods that admins install as `.sys` drivers (`SIGNIN`), saved keys with a recovery key, file ownership, and a security log ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
 | **Hardware** | SATA (AHCI) with GPT/MBR, FAT32 read/write, NTFS and exFAT read-only, virtio-net (with NIC bonding), Intel HD Audio, PCIe hot-plug |
 | **Networking** | DHCP, TCP/UDP, DNS and TLS |
 
@@ -133,6 +134,7 @@ VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built fr
 |---|---|
 | [VEILOS_DESIGN.md](VEILOS_DESIGN.md) | Philosophy and long-term vision: the Security/Performance duality, Windows compatibility, customisation, the Adaptive Resource Engine, Cluster Mode |
 | [WIN32_DESIGN.md](WIN32_DESIGN.md) | How Windows programs run: the loader, the NT syscall ABI, the DLLs and the graphics stack |
+| [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) | Accounts, sign-in and permissions: the wizard, login and lock screens, sign-in methods, saved keys, file ownership, the security log |
 | [HAL_DESIGN.md](HAL_DESIGN.md) | The hardware abstraction layer: device registry, multi-CPU and multi-device rendering, hot-plug, power states |
 | [V1_CHECKLIST.md](V1_CHECKLIST.md) | What's left before VEILOS could be someone's everyday system |
 | [AUDIT_2026-10.md](AUDIT_2026-10.md) | A code audit from October 2026 |

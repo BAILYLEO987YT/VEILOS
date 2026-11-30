@@ -1,5 +1,6 @@
 //! Security: capabilities, sandboxing, execution policy, users and crypto.
 
+pub mod access;
 pub mod anticheat;
 pub mod capability;
 pub mod credentials;
@@ -8,4 +9,5 @@ pub mod entropy;
 pub mod mode;
 pub mod policy;
 pub mod sandbox;
+pub mod signin;
 pub mod users;

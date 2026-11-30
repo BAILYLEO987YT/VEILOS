@@ -423,6 +423,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::userland::pkgmgr::init();
     serial_println!("[BOOT] >> security::users::init ...");
     crate::security::users::init();
+    // Installed sign-in methods, before the login screen needs them.
+    crate::security::signin::load_installed();
+    crate::security::access::init();
     serial_println!("[BOOT] >> gui::gui_toolkit::init ...");
     crate::gui::gui_toolkit::init();
     serial_println!("[BOOT] >> gui::desktop::init ...");
@@ -599,6 +602,9 @@ async fn gui_refresh_task() {
                     Some(s) => s,
                     None    => break,
                 };
+                // Every key event (PS/2 and USB, presses, releases and
+                // modifiers alone) is activity for the idle lock.
+                crate::security::users::note_input();
                 // Detect extended prefix (0xE0) for Super/arrow keys. The
                 // decoder needs it too, or End, the arrows and the other
                 // grey keys decode as their numeric-keypad twins.
@@ -641,6 +647,8 @@ async fn gui_refresh_task() {
                     0x1D        => { CTRL_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }  // LCtrl down (also RCtrl via 0xE0 prefix)
                     0x9D        => { CTRL_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LCtrl/RCtrl up
                     0x38        => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // LAlt down
+                    // Caps Lock pressed: the login screen warns while it's on.
+                    0x3A        => { crate::gui::login::CAPS_LOCK.fetch_xor(true, core::sync::atomic::Ordering::Relaxed); }
                     0xB8        => { ALT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); }  // LAlt up
                     _ => {}
                 } }
@@ -678,7 +686,13 @@ async fn gui_refresh_task() {
                     filters.insert(alloc::string::String::from("key"), alloc::string::String::from(key_name));
                     filters.insert(alloc::string::String::from("action"), alloc::string::String::from(action_name));
                     
-                    {
+                    // Scripts get key events on the desktop only: on the login
+                    // and lock screens they could count and time the keys of
+                    // a password being typed.
+                    let on_desktop = crate::gui::desktop::DesktopPhase::from_u8(
+                        crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire),
+                    ) == crate::gui::desktop::DesktopPhase::Desktop;
+                    if on_desktop {
                         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
                         let _ = eng.trigger_event("key_event", Some(&filters));
                     }
@@ -767,6 +781,10 @@ async fn gui_refresh_task() {
         }
         // crate::gui::compositor::COMPOSITOR.lock().tick(ms); // Disabled: competing with new Desktop WM and causing lag.
 
+        // Sign-in, sign-out, lock and unlock: the user's script and the VSH
+        // events (vsh::shell), with no lock held.
+        crate::vsh::shell::drain_session_events();
+
         let phase = crate::gui::desktop::DesktopPhase::from_u8(
             crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)
         );
@@ -792,9 +810,25 @@ async fn gui_refresh_task() {
                 if d.handle_click(mx as i32, my as i32) {
                     ui_dirty = true; // Repaint to remove dialog
                 }
+            } else if crate::gui::login::pointer(mx as i32, my as i32, mb && !last_mb) {
+                // The login and lock screens use the mouse (gui::login).
+                ui_dirty = true;
             }
+            // The caret's blink, a sign-in countdown, the clock.
+            if crate::gui::login::needs_repaint(ms) {
+                ui_dirty = true;
+            }
+            let cursor_moved = mx != last_mx || my != last_my;
             if ui_dirty {
                 crate::gui::desktop::paint_desktop(ms);
+            } else if cursor_moved {
+                crate::gui::ui::commit_dirty_rect(last_mx, last_my, 16, 16);
+            }
+            if ui_dirty || cursor_moved {
+                let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
+                wm.cursor_x = mx;
+                wm.cursor_y = my;
+                wm.draw_cursor_hw();
             }
             last_mb = mb;
             last_mx = mx;

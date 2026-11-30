@@ -1,9 +1,172 @@
 # VEILOS: accounts, sign-in and permissions
 
-**Status:** design agreed (2026-11-26), nothing built yet. Replaces the
-placeholder login screen, the seeded `root`/`admin` accounts and the
-unchecked account commands with a first-boot wizard, real user profiles,
-per-user file ownership and a sign-in system that can grow new methods.
+**Status:** in progress on one branch, merged when every stage is done.
+**A0 done (2026-11-28):** idle lock counts all input; account commands,
+Performance Mode and the admin tasks go through `users::authorize`; mesh
+commands can't run them; saved keys are never silently replaced
+(`KEYS RELINK`); random salts; username rules. **A1 done (2026-11-28):**
+accounts v2 in `/etc/users2.vdb` (the v1 file is read once and left for
+older builds), sign-in steps and methods, length rules, per-account
+back-off instead of lockout, built-in guest that can be turned off, `root`
+can't sign in, `user.manage`, `USERMOD`/`GUEST`, auto-login, and passwords
+asked for with hidden input instead of on the command line. **A2 done
+(2026-11-28):** saved keys in key slots (sign-in, recovery key, admin slot
+through the system key); a password change rewrites only its slot; an admin
+reset re-wraps through the admin slot or keeps the keys for the recovery
+key; accounts with no password use the system key; `KEYS STATUS`,
+`KEYS RECOVERY ON|OFF`, `KEYS ADMINSLOT ON|OFF`, `KEYS RECOVER`. Sign-out
+also closes the user's windows. **A3 done (2026-11-28):** file owners
+(`security/access.rs`, `/etc/owners.vdb`), one `may_access` for every way
+in and in both modes, processes run as a uid, `OWNER`/`CHOWN`/`GRANT`, the
+security log (`/etc/log/security.log`), a per-user clipboard, the guest's
+home emptied at sign-out. Next: A4 (VSH interface).
+
+**Changed from the plan in A3:** "system" files outside `/system` and `/etc`
+can be changed by admins, not only by root. With root-only, admins could
+no longer write anywhere outside the homes and shared folders on a new
+install (everything there is the system's), which broke Windows programs
+saving at `/`. `/system`, `/etc` and the sensitive files stay root-only.
+
+**A4 done (2026-11-28):** the VSH interface (`vsh/accounts_api.rs`): the
+account policy (idle lock, sign-in delays, PIN/password minimums, which
+roles need a password, guest, auto-login) kept in `/etc/policy.vdb` and
+read and changed from scripts (`policy()`, `policy_set`, `set NAME = value`),
+a per-user idle lock (`my_lock_timeout`, never longer than the system's),
+account and file-owner functions, `login`/`logout`/`session_locked`/
+`session_unlocked` events, the user's own `/home/<name>/user.vsh` loaded at
+sign-in and unloaded at sign-out (the shell is rebuilt then), and the
+ready-made settings panel (`/SETTINGS.VSH`, opened from the Settings menu
+item).
+
+**A5 done (2026-11-28):** `gui/text.rs` draws the kernel's own screens
+(login and lock screens, window titles, notifications, the panel, the file
+manager, launcher and other apps) in the theme's TrueType font, and the
+terminal and text editor in a monospaced face (Cascadia Mono) sized to their
+9-pixel character cell. Widths are measured (carets, centring, labels fitted
+with an ellipsis); `THEME[font_family]` and `font_size` now apply. Fonts load
+when the desktop starts, so the login screen has them; the bitmap font is
+the fallback (no fonts, early boot, the panic screen). Next: A6 (login and
+lock screens, looks, first-boot wizard).
+
+**Changed from the plan in A4:**
+- Scripts act with the signed-in account's rights (every call goes through
+  `authorize`), instead of the interpreter tracking a "system" and a "user"
+  level per script. Functions share one namespace, so a per-user script
+  could replace a system script's helper and run with its level; account
+  rights can't be borrowed that way. Where scripts live is protected by A3:
+  `/config.vsh` and `/SHELL.VSH` are the system's, a user's script is theirs.
+- The settings live in `/etc/policy.vdb`, written by the kernel, not in a
+  system script: they are changed from the panel or `policy_set` and kept.
+- Until the new screens (A6), the password dialogs are the terminal's hidden
+  prompts, opened by `request_password_change()` and `user_create_dialog()`.
+- Standard users have `system.power` (restart and shut down); the guest
+  doesn't, and VSH `shutdown()`/`restart()` check it.
+
+**A6 done (2026-11-28):** `gui/login.rs` draws and runs the login and lock
+screens. They have a real text field (caret, arrows, Home/End, Delete, click
+to place, Show/Hide), Tab/Shift+Tab focus, a Caps Lock warning, a live
+countdown during a sign-in delay, and Restart/Shut down. The screens:
+- the first-boot wizard (account, password or PIN or none with auto-login,
+  guest on/off, admin slot, recovery key);
+- the upgrade step (pick the first admin, who gets the files already on the
+  disk);
+- account tiles, then that account's sign-in steps;
+- "Other user" for hidden accounts;
+- the first-sign-in setup (a new password where needed, then the key
+  choices);
+- the lock screen (Unlock, Sign out, Switch user).
+
+Looks come from the account's `login.vsh`, the last user's, then
+`/etc/greeter.vsh`. They are read in a sandbox that allows only the `LOGIN_*`
+settings: no handlers, functions or calls. A new install no longer has an
+`admin`/`veilos` account. The wizard's and setup's key choices are written to
+the security log, and so are locks.
+
+**Changed from the plan in A6:**
+- Sensitive admin actions need recent proof that it's you, like `sudo`:
+  10 minutes from signing in, unlocking, or `ELEVATE` (the settings panel's
+  "Confirm it's me..." opens it). The plan didn't define this window.
+- Every place a signed-in user types their password again (`ELEVATE`,
+  `PASSWD`'s current password, the `KEYS` commands) counts toward the same
+  sign-in back-off. An unlocked desktop is then no place to guess at full
+  speed.
+- A password set by an admin (`USERADD` with a password, or an admin
+  `PASSWD` reset) must be replaced by the holder at their next sign-in, and
+  can't be kept as it is. Auto-login waits until the holder has made their
+  first-sign-in choices.
+- "Other user" never looks the account up. The holder of a hidden account
+  with several steps adds the fields ("Add a step"). A name that is no
+  account gets the same answer, the same back-off and a check per secret
+  typed. The tiles still show that hidden accounts exist (the "Other user"
+  tile).
+- "Switch user" on the lock screen signs out: there is one session at a
+  time.
+- No answer file for automated tests: the CI boot test only waits for the
+  GUI, so the wizard doesn't stop it.
+- `SHELL.VSH` opens the file manager in its `start` handler ("so the user
+  lands somewhere useful"). Since A4 rebuilds the shell at each sign-in,
+  this now happens at every sign-in, not once per boot. That's the shell
+  script's choice; it's unchanged here.
+
+**A7 done (2026-11-29):** plug-in sign-in methods (`security/signin.rs`,
+which documents the interface). A method is a Windows kernel driver
+(`.sys`). From its DriverEntry it calls `VeilRegisterSignInMethod`, found
+with `MmGetSystemRoutineAddress`, once per method, giving:
+- a name and a label;
+- how it asks: typed, or a device (Sign in with the field empty);
+- whether it gives a stable secret;
+- Enroll and Verify functions.
+
+One registry lists password and PIN first, then the installed methods.
+- `SIGNIN INSTALL <path.sys>` (admins, with recent proof): VEILOS keeps its
+  own copy under `/etc/signin/`, loads it, and keeps it only if it
+  registers a method. Installed methods load at every start, before the
+  login screen.
+- `SIGNIN REMOVE <method>` (admins, with recent proof): the driver's methods
+  stop at once and it is unloaded.
+- `SIGNIN ADD <method>`: you give your password, the method is set up, and
+  it must accept itself before it's kept. `SIGNIN DROP <method>` turns it
+  off. The settings panel has a button per installed method.
+- `KEYS OPEN` opens the saved keys with the password.
+- Sign-ins and unlocks name the plug-in method used in the security log.
+
+A sample driver, `win32/tests/a7/veilauth.c`, is built with clang and
+lld-link (no WDK) into `storage/tests/veilauth.sys`. Its methods are
+`testcode` (typed, gives a secret) and `testkey` (a simulated device, no
+secret). It is for testing only: its checks are a toy, not cryptography.
+
+**Changed from the plan in A7:**
+- **What a plug-in is:** a Windows `.sys` driver. VEILOS has no native
+  loadable modules, and drivers already load, admin-only, through ntos.
+- **Who may register:** only a driver being loaded as an installed sign-in
+  method. A driver loaded with `DRIVER LOAD` is refused. `DRIVER UNLOAD`
+  of a method driver drops its methods before its code goes.
+- **Where a method sits:** it's an alternative in the account's first step,
+  beside the password or PIN, which always stays as the backup. It never
+  adds a step, so it doesn't count toward a role's minimum steps.
+- **Password and PIN:** they are the registry's first two methods, but
+  `users.rs` still checks them itself rather than through the driver
+  interface.
+- **What a method can't do:**
+  - change the password;
+  - open the keys for `KEYS RELINK`, `RECOVER`, `RECOVERY` or `ADMINSLOT`;
+  - sign in to an account that must change its password.
+
+  Those take the password or PIN itself. `ELEVATE` accepts a method.
+- **Saved keys:** a method that gives a secret (16–64 bytes) gets its own
+  key slot (`method.<name>`). After signing in with one that doesn't, the
+  keys stay closed until `KEYS OPEN`.
+- **The order of checks:** typed text is checked against the password and
+  PIN first, and only if neither matches is it passed to a typed method's
+  driver. A mistyped password can therefore reach that driver. It runs in
+  the kernel and could read memory anyway, which is why only admins
+  install methods.
+- **Faults and blocking:** Verify runs synchronously at PASSIVE_LEVEL, with
+  the screen waiting. A fault in a method driver is a kernel fault, as with
+  any driver. A device method should answer within a few seconds.
+- **Removing:** one driver may register several methods, and `SIGNIN
+  REMOVE` takes them all. Accounts keep the method entries, but they fail
+  until the driver is installed again.
 
 ## Goal
 
@@ -423,10 +586,9 @@ after the GPU work (WDDM_DESIGN.md) has settled.
 | **A6** | Text field, login and lock screens, looks, first-boot wizard, upgrade step, first-sign-in setup, premade settings window | `desktop.rs`, `gui_toolkit.rs`, `main.rs`, `storage/` |
 | **A7** | Plug-in sign-in method interface (password and PIN become its first two methods) | `security/` |
 
-README's "Log in as `admin` with password `veilos`" changes in A6. The CI
-boot test (`tools/boot_test.sh`) only waits for the GUI to start, so it is
-unaffected; a test build will need a way past the wizard (a preset answer
-file on the test disk).
+The README now describes the first-boot wizard (A6). The CI boot test
+(`tools/boot_test.sh`) only waits for the GUI to start, so the wizard
+doesn't stop it.
 
 ## Rules
 
@@ -478,5 +640,5 @@ file on the test disk).
 | Password / PIN length | Password ≤ 256 characters; PIN 4–64 digits |
 | Several required steps | All checked at the end; failure never says which |
 | Role step minimums | Yes, set in the system script |
-| Plug-in methods | Kernel modules, admin-installed; never VSH |
+| Plug-in methods | Kernel modules, admin-installed; never VSH. Built as Windows `.sys` drivers (2026-11-29) |
 | Fonts | User-selected TrueType everywhere; bitmap only as fallback |
