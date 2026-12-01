@@ -457,10 +457,17 @@ the order the PC showed it (commits on `claude/wddm-w4`):
    and the DPC (`DxgkCbNotifyDpc`) completing it. Software scheduling only
    (no hardware scheduling, no preemption yet).
 4. **The desktop into video memory.** The desktop draws into a system
-   memory copy (as for display-only drivers); each present is a
-   `TRANSFER` paging operation from that copy (an MDL in the aperture
-   segment) to the primary, the dirty rectangles' rows, by the copy
-   engine.
+   memory copy (as for display-only drivers). NVIDIA's primary isn't a
+   linear image VEILOS can fill byte for byte (2026-12-01: the old
+   frame, at the same place and pitch, showed as a jumble; writing a
+   linear test pattern through the POST framebuffer's window turned the
+   screen a single colour, black with alpha 0 and green with 0xFF), so
+   a `TRANSFER` of rows won't show the desktop. Each present is the
+   driver's blit instead: a standard staging allocation
+   (`GetStandardAllocationDriverData`, `STAGINGSURFACE`) the CPU writes,
+   in the aperture segment, and `DxgkDdiPresent` (Blt, staging to
+   primary) on the system context, submitted with a fence: the driver
+   converts to the primary's layout.
 5. **K4**, a full WDDM test driver for QEMU, to develop 2 and 3 on: its
    "GPU" copies in software when a DMA buffer is submitted, raises the
    interrupt and completes the fence, so the paging path runs in QEMU.
