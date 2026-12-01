@@ -1,0 +1,34 @@
+; K4's driver package: a full WDDM test driver for QEMU's bochs VGA
+; (PCI 1234:1111) only. VEILOS reads the PCI IDs from it (nt/ntos/pnp.rs).
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %VEILOS%
+DriverVer   = 12/01/2026,1.0.0.0
+
+[Manufacturer]
+%VEILOS% = Veilos,NTamd64
+
+[Veilos.NTamd64]
+%K4Desc% = K4_Install, PCI\VEN_1234&DEV_1111
+
+[K4_Install.NT]
+CopyFiles = K4_Files
+FeatureScore = F8
+
+[K4_Install.NT.Services]
+AddService = k4wddm, 0x00000002, K4_Service
+
+[K4_Service]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\k4wddm.sys
+
+[K4_Files]
+k4wddm.sys
+
+[Strings]
+VEILOS = "VEILOS"
+K4Desc = "VEILOS K4 full WDDM test driver"
