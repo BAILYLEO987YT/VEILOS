@@ -429,6 +429,23 @@ the order the PC showed it (commits on `claude/wddm-w4`):
 1. **Primary placed, mode committed** (`vidmm.rs`): the primary at the
    start of segment 2, `CommitVidPn` with it, `SetVidPnSourceAddress`,
    the source visible. The monitor shows what video memory held.
+   **Done on the test PC (2026-12-01)**, the WDDM 3.2 way, each step a run:
+   - the mode through `SetTimingsFromVidPn` (NVIDIA refuses `CommitVidPn`;
+     the path list is structures, not pointers), the monitor powered (D0)
+     first;
+   - dxgkrnl's system process, device and context (`device.rs`): the
+     process needs `DxgkCbReserveGpuVirtualAddressRange` (`gpuva.rs`) and
+     token queries answered (LocalSystem); the context needs
+     `EngineAffinity` 1 and `VirtualAddressing` (node 0: a 12 KiB DMA
+     buffer in segment 1, 0x11a0 bytes of private data);
+   - the scan-out through MPO3 (`SetVidPnSourceAddressWithMultiPlaneOverlay3`,
+     one full-screen plane on the system context): NVIDIA's
+     `SetVidPnSourceAddress` reads through a per-head object only its
+     other paths register;
+   - work items off the BSP and a yield at `KeLowerIrql` to PASSIVE (its
+     mode set polls in one), and the desktop off the POST framebuffer.
+   The monitor shows segment 2's first 8.4 MB as the primary: the old
+   frame, read in the primary's layout (a jumble of colours).
 2. **A paging context.** The system device and the paging context on
    the paging node (`CreateDevice`, `CreateContext` with `SystemContext`),
    the paging buffers (`QUERYSEGMENT`: 128 KiB in segment 1), and, since

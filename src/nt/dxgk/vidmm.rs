@@ -241,6 +241,95 @@ fn set_source_address(id: usize, source: u32, segment: u32, address: u64, alloca
     Ok(())
 }
 
+/// DRIVER_INITIALIZATION_DATA.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3.
+const DDI_SET_SOURCE_ADDRESS_MPO3: super::Ddi = super::Ddi(0, 0x348);
+
+/// DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3: one plane, the
+/// primary, full screen, opaque, flipped immediately, on `context`.
+/// Layouts (checked in k1's layout.c):
+///   DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 (0x38): VidPnSourceId
+///     0, InputFlags 4, OutputFlags 8, PlaneCount 0xC, ppPlanes 0x10,
+///     pPostComposition 0x18, Duration 0x20, pHDRMetaData 0x28,
+///     TargetFlipTime 0x30.
+///   DXGK_MULTIPLANE_OVERLAY_PLANE3 (0x90): LayerIndex 0, PresentId 8,
+///     InputFlags 0x10 (Enabled 1, FlipImmediate 2, FlipOnNextVSync 4),
+///     OutputFlags 0x14, MaxImmediateFlipLine 0x18, ContextCount 0x1C,
+///     ppContextData 0x20, DriverPrivateDataSize 0x28, pDriverPrivateData
+///     0x30, PlaneAttributes 0x38.
+///   DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 (0x58, at 0x38): Flags 0, SrcRect 4,
+///     DstRect 0x14, ClipRect 0x24 (RECTs: left, top, right, bottom),
+///     Rotation 0x34 (IDENTITY 1), Blend 0x38 (OPAQUE 0), ColorSpaceType 0x3C
+///     (RGB full G22 P709 0), StretchQuality 0x40 (BILINEAR 1),
+///     SDRWhiteLevel 0x44 (1000: 80 nits), DirtyRectCnt 0x48, pDirtyRects
+///     0x50.
+///   DXGK_PRIMARYCONTEXTDATA (0x20): hContext 0, hAllocation 8, SegmentId
+///     0x10, SegmentAddress 0x18.
+///   DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION (0x28): Flags 0, SrcRect 4,
+///     DstRect 0x14, Rotation 0x24.
+fn set_source_address_mpo3(id: usize, source: u32, (w, h): (u32, u32), segment: u32, address: u64, allocation: u64, context: u64) -> Result<(), String> {
+    let (f, ctx) = ddi(id, DDI_SET_SOURCE_ADDRESS_MPO3);
+    if f == 0 {
+        return Err(String::from("no DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3"));
+    }
+    let f: extern "win64" fn(u64, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    let rect = |p: *mut u8, off: usize| unsafe {
+        wr::<i32>(p, off, 0);
+        wr::<i32>(p, off + 4, 0);
+        wr::<i32>(p, off + 8, w as i32);
+        wr::<i32>(p, off + 12, h as i32);
+    };
+    let mut cd = [0u8; 0x20];
+    let mut plane = [0u8; 0x90];
+    let mut post = [0u8; 0x28];
+    let mut a = [0u8; 0x38];
+    unsafe {
+        let c = cd.as_mut_ptr();
+        wr::<u64>(c, 0, context);
+        wr::<u64>(c, 8, allocation);
+        wr::<u16>(c, 0x10, segment as u16);
+        wr::<u64>(c, 0x18, address);
+    }
+    let cd_list = [cd.as_mut_ptr() as u64];
+    unsafe {
+        let p = plane.as_mut_ptr();
+        wr::<u32>(p, 0, 0); // LayerIndex
+        wr::<u64>(p, 8, 1); // PresentId
+        wr::<u32>(p, 0x10, 1 | 2); // Enabled, FlipImmediate
+        wr::<u32>(p, 0x1C, 1); // ContextCount
+        wr::<u64>(p, 0x20, cd_list.as_ptr() as u64);
+        let at = p.add(0x38);
+        rect(at, 4);
+        rect(at, 0x14);
+        rect(at, 0x24);
+        wr::<u32>(at, 0x34, 1); // D3DDDI_ROTATION_IDENTITY
+        wr::<u32>(at, 0x40, 1); // bilinear
+        wr::<u32>(at, 0x44, 1000); // SDR white: 80 nits
+    }
+    let planes = [plane.as_mut_ptr() as u64];
+    unsafe {
+        let q = post.as_mut_ptr();
+        rect(q, 4);
+        rect(q, 0x14);
+        wr::<u32>(q, 0x24, 1);
+        let p = a.as_mut_ptr();
+        wr::<u32>(p, 0, source);
+        wr::<u32>(p, 0xC, 1); // PlaneCount
+        wr::<u64>(p, 0x10, planes.as_ptr() as u64);
+        wr::<u64>(p, 0x18, q as u64);
+    }
+    let st = f(ctx, a.as_mut_ptr());
+    ke::set_irql(0);
+    let (out, plane_out): (u32, u32) = unsafe { (rd(a.as_ptr(), 8), rd(plane.as_ptr(), 0x14)) };
+    note(id, format!(
+        "DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(source {}, {}x{}, segment {} {:#x}, context {:#x}) -> {:#010x}: output flags {:#x}, the plane's {:#x}",
+        source, w, h, segment, address, context, st as u32, out, plane_out
+    ));
+    if st < 0 {
+        return Err(format!("DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 -> {:#010x}", st as u32));
+    }
+    Ok(())
+}
+
 fn set_visible(id: usize, source: u32, visible: bool) {
     let (f, ctx) = ddi(id, DDI_SET_VIDPN_SOURCE_VISIBILITY);
     if f == 0 {
@@ -262,7 +351,9 @@ fn set_visible(id: usize, source: u32, visible: bool) {
 /// it and made visible. On failure the primary is destroyed.
 pub fn show_primary(id: usize, target: u32, w: u32, h: u32, hz: u32, context: u64) -> Result<Placed, String> {
     let mut made: Option<(Primary, u32, u64)> = None;
+    let mut dims = (w, h);
     let r = super::vidpn::commit(id, target, w, h, &mut |sw, sh, format| {
+        dims = (sw, sh);
         let primary = create_primary(id, sw, sh, format, hz, 0)?;
         let handle = primary.h_allocation;
         match place(id, &primary) {
@@ -283,7 +374,14 @@ pub fn show_primary(id: usize, target: u32, w: u32, h: u32, hz: u32, context: u6
             // NVIDIA reads the flip's context without checking: none, no call.
             return Err(String::from("no system context: the scan-out address isn't set"));
         }
-        set_source_address(id, 0, *segment, *address, primary.h_allocation, true, context)?;
+        // A WDDM 2.3+ driver with the MPO3 DDI gets its flips through it
+        // (NVIDIA's SetVidPnSourceAddress read through an unregistered
+        // per-head object on the PC); SetVidPnSourceAddress otherwise.
+        if ddi(id, DDI_SET_SOURCE_ADDRESS_MPO3).0 != 0 {
+            set_source_address_mpo3(id, 0, dims, *segment, *address, primary.h_allocation, context)?;
+        } else {
+            set_source_address(id, 0, *segment, *address, primary.h_allocation, true, context)?;
+        }
         set_visible(id, 0, true);
         Ok(())
     });
@@ -297,3 +395,4 @@ pub fn show_primary(id: usize, target: u32, w: u32, h: u32, hz: u32, context: u6
         }
     }
 }
+
