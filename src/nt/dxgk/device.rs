@@ -77,14 +77,21 @@ pub fn create_system(id: usize, node: u32) -> Result<System, String> {
         destroy_process(id, process);
         return Err(format!("DxgkDdiCreateDevice -> {:#010x}", st as u32));
     }
-    match create_context(id, device, node) {
-        Ok(context) => Ok(System { process, device, context, node }),
-        Err(why) => {
-            destroy_device(id, device);
-            destroy_process(id, process);
-            Err(why)
+    // SystemContext on `node`; failing that VirtualAddressing too (a GpuMmu
+    // driver's contexts address the GPU virtually), then the other nodes:
+    // the first that takes one. (EngineAffinity 0 failed them all.)
+    let mut tries = alloc::vec![(node, 1u32), (node, 1 | 4)];
+    tries.extend((0..13u32).filter(|&n| n != node).map(|n| (n, 1 | 4)));
+    let mut last = String::new();
+    for (n, flags) in tries {
+        match create_context(id, device, n, flags) {
+            Ok(context) => return Ok(System { process, device, context, node: n }),
+            Err(why) => last = why,
         }
     }
+    destroy_device(id, device);
+    destroy_process(id, process);
+    Err(last)
 }
 
 /// The system process's object in the driver (WDDM 2): 0 if the driver has
@@ -122,7 +129,8 @@ fn destroy_process(id: usize, process: u64) {
     }
 }
 
-fn create_context(id: usize, device: u64, node: u32) -> Result<u64, String> {
+/// `flags`: DXGK_CREATECONTEXTFLAGS (SystemContext 1, VirtualAddressing 4).
+fn create_context(id: usize, device: u64, node: u32, flags: u32) -> Result<u64, String> {
     let (f, _) = ddi(id, DDI_CREATE_CONTEXT);
     if f == 0 {
         return Err(String::from("no DxgkDdiCreateContext"));
@@ -132,7 +140,10 @@ fn create_context(id: usize, device: u64, node: u32) -> Result<u64, String> {
     unsafe {
         wr::<u64>(a.as_mut_ptr(), 0, RUNTIME_CONTEXT);
         wr::<u32>(a.as_mut_ptr(), 8, node);
-        wr::<u32>(a.as_mut_ptr(), 0x10, 1); // SystemContext
+        // EngineAffinity: one bit, the node's engine the context runs on
+        // (NVIDIA rejects 0: it looks for the set bit).
+        wr::<u32>(a.as_mut_ptr(), 0xC, 1);
+        wr::<u32>(a.as_mut_ptr(), 0x10, flags);
     }
     let st = f(device, a.as_mut_ptr());
     ke::set_irql(0);
@@ -140,8 +151,8 @@ fn create_context(id: usize, device: u64, node: u32) -> Result<u64, String> {
         (rd(a.as_ptr(), 0), core::array::from_fn(|i| rd(a.as_ptr(), 0x24 + i * 4)))
     };
     note(id, format!(
-        "DxgkDdiCreateContext (system, node {}) -> {:#010x}: context {:#x}; DMA buffer {:#x} bytes in segments {:#x}, private data {:#x}, allocation list {}, patch list {}, caps {:#x}, paging companion node {}",
-        node, st as u32, context, info[0], info[1], info[2], info[3], info[4], info[6], info[7]
+        "DxgkDdiCreateContext (node {}, flags {:#x}) -> {:#010x}: context {:#x}; DMA buffer {:#x} bytes in segments {:#x}, private data {:#x}, allocation list {}, patch list {}, caps {:#x}, paging companion node {}",
+        node, flags, st as u32, context, info[0], info[1], info[2], info[3], info[4], info[6], info[7]
     ));
     if st < 0 {
         return Err(format!("DxgkDdiCreateContext -> {:#010x}", st as u32));
