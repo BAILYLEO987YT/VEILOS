@@ -317,7 +317,14 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
     let Some(f) = super::fast_of(h) else { return };
     f.notifies.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if !data.is_null() {
-        f.last_notify.store(unsafe { rd::<u32>(data, 0) } as u64, core::sync::atomic::Ordering::Relaxed);
+        let kind = unsafe { rd::<u32>(data, 0) };
+        f.last_notify.store(kind as u64, core::sync::atomic::Ordering::Relaxed);
+        // DXGK_INTERRUPT_DMA_COMPLETED (1): DmaCompleted.SubmissionFenceId
+        // at 8 (the union is 8-aligned).
+        if kind == 1 {
+            let fence = unsafe { rd::<u32>(data, 8) } as u64;
+            f.fence_done.fetch_max(fence, core::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 

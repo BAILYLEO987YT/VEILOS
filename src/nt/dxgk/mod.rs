@@ -29,6 +29,7 @@
 
 pub mod cb;
 pub mod device;
+pub mod gpu;
 pub mod gpuva;
 pub mod pmo;
 pub mod vidmm;
@@ -125,6 +126,9 @@ pub struct Adapter {
     /// and the memory segments the driver describes.
     pub wddm_version: u32,
     pub segments: Vec<Segment>,
+    /// QUERYSEGMENT's paging buffers: their segment (0: system memory),
+    /// size and private data's size.
+    pub paging: (u32, u32, u32),
     /// Full WDDM: the primary surface the head scans out, where it was put.
     pub primary: Option<vidmm::Placed>,
     /// dxgkrnl's system device and context on the driver (full WDDM).
@@ -188,6 +192,9 @@ pub struct Fast {
     /// DxgkCbNotifyInterrupt calls, and the last DXGK_INTERRUPT_TYPE.
     pub notifies: AtomicU64,
     pub last_notify: AtomicU64,
+    /// The last DMA buffer's fence the driver reported done
+    /// (DXGK_INTERRUPT_DMA_COMPLETED).
+    pub fence_done: AtomicU64,
     /// While tracing: the calls into VEILOS the driver's interrupt routine
     /// made the last time (import numbers, calltrace), and the IRQL it ran at.
     pub isr_calls: [AtomicU64; ISR_CALLS],
@@ -405,6 +412,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         fast: 0,
         wddm_version: 0,
         segments: Vec::new(),
+        paging: (0, 0, 0),
         primary: None,
         system: None,
     });
@@ -438,6 +446,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         dpcs: AtomicU64::new(0),
         notifies: AtomicU64::new(0),
         last_notify: AtomicU64::new(0),
+        fence_done: AtomicU64::new(0),
         isr_calls: [const { AtomicU64::new(0) }; ISR_CALLS],
         isr_calls_n: AtomicU64::new(0),
         isr_irql: AtomicU64::new(0),
@@ -1034,12 +1043,16 @@ fn adapter_info(id: usize) {
             Segment { base: q(d, 0), cpu: q(d, 8), size: q(d, 0x10), flags: u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()) }
         });
     }
-    let paging = (u32::from_le_bytes(out[0x10..0x14].try_into().unwrap()), u32::from_le_bytes(out[0x14..0x18].try_into().unwrap()));
+    let rd32 = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+    let paging = (rd32(0x10), rd32(0x14), rd32(0x18));
     note(id, format!("segments -> {:#010x}: {}, paging buffers in segment {} ({} bytes)", st as u32, segs.len(), paging.0, paging.1));
     for (i, sg) in segs.iter().enumerate() {
         note(id, format!("  segment {}: {} MiB at GPU {:#x}, CPU {:#x}, flags {:#x}", i + 1, sg.size >> 20, sg.base, sg.cpu, sg.flags));
     }
-    with_adapter(id, |a| a.segments = segs);
+    with_adapter(id, |a| {
+        a.segments = segs;
+        a.paging = paging;
+    });
 }
 
 /// Memory resources (CmResourceTypeMemory) of a translated resource list.
@@ -1181,7 +1194,15 @@ fn bring_up(id: usize, children: u32) {
                     "full WDDM: {}x{} committed, scanning out the primary at segment {} address {:#x} ({:#x} bytes)",
                     w, h, p.segment, p.address, p.primary.size
                 ));
+                // Presents through the driver's engine, if it can (gpu.rs).
+                if let Some(sys) = with_adapter(id, |a| a.system).flatten() {
+                    let (pw, ph) = with_adapter(id, |a| a.mode.map(|m| (m.width, m.height))).flatten().unwrap_or((w, h));
+                    gpu::start(id, &sys, &p, pw, ph);
+                }
                 with_adapter(id, |a| a.primary = Some(p));
+                if gpu::running(id) {
+                    present_all(id);
+                }
             }
             Err(why) => note(id, format!("full WDDM: no mode committed: {}", why)),
         }
@@ -1247,6 +1268,10 @@ fn present_all(id: usize) {
 /// them.
 pub fn present(id: usize, x: usize, y: usize, w: usize, h: usize) {
     let Some((src, stride)) = crate::gfx::graphics::shadow_of(id) else { return };
+    if gpu::running(id) {
+        gpu::present(id, src, stride, x, y, w, h);
+        return;
+    }
     let (f, ctx) = ddi(id, DDI_PRESENT_DISPLAY_ONLY);
     if f == 0 || w == 0 || h == 0 {
         return;
@@ -1281,8 +1306,10 @@ fn stop(id: usize) {
         return;
     }
     {
-        // The primary surface goes first: the driver shows its own POST
-        // display again once it's released.
+        // The present engine first (its staging surface), then the primary
+        // surface: the driver shows its own POST display again once it's
+        // released.
+        gpu::stop(id);
         if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
             vidmm::destroy_primary(id, &p.primary);
         }

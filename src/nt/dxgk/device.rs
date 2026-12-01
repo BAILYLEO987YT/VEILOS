@@ -52,6 +52,14 @@ pub struct System {
     pub device: u64,
     pub context: u64,
     pub node: u32,
+    /// The context's DMA buffers (DXGK_CONTEXTINFO): their size, the
+    /// segments they may be in (0: system memory), their private data's
+    /// size, and the allocation and patch lists' lengths.
+    pub dma_size: u32,
+    pub dma_segments: u32,
+    pub private_size: u32,
+    pub allocation_list: u32,
+    pub patch_list: u32,
 }
 
 /// Have the driver make the system device and a system context on `node`.
@@ -85,7 +93,19 @@ pub fn create_system(id: usize, node: u32) -> Result<System, String> {
     let mut last = String::new();
     for (n, flags) in tries {
         match create_context(id, device, n, flags) {
-            Ok(context) => return Ok(System { process, device, context, node: n }),
+            Ok((context, info)) => {
+                return Ok(System {
+                    process,
+                    device,
+                    context,
+                    node: n,
+                    dma_size: info[0],
+                    dma_segments: info[1],
+                    private_size: info[2],
+                    allocation_list: info[3],
+                    patch_list: info[4],
+                })
+            }
             Err(why) => last = why,
         }
     }
@@ -130,7 +150,7 @@ fn destroy_process(id: usize, process: u64) {
 }
 
 /// `flags`: DXGK_CREATECONTEXTFLAGS (SystemContext 1, VirtualAddressing 4).
-fn create_context(id: usize, device: u64, node: u32, flags: u32) -> Result<u64, String> {
+fn create_context(id: usize, device: u64, node: u32, flags: u32) -> Result<(u64, [u32; 8]), String> {
     let (f, _) = ddi(id, DDI_CREATE_CONTEXT);
     if f == 0 {
         return Err(String::from("no DxgkDdiCreateContext"));
@@ -157,7 +177,7 @@ fn create_context(id: usize, device: u64, node: u32, flags: u32) -> Result<u64, 
     if st < 0 {
         return Err(format!("DxgkDdiCreateContext -> {:#010x}", st as u32));
     }
-    Ok(context)
+    Ok((context, info))
 }
 
 fn destroy_device(id: usize, device: u64) {

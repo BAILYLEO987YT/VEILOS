@@ -1,0 +1,442 @@
+// VEILOS: VidMm's engine for a full WDDM driver's presents (W4 steps 2-4,
+// WDDM_DESIGN.md)
+//
+// The desktop draws into a copy in system memory (graphics.rs). A full
+// WDDM driver's primary can't always be filled byte for byte (NVIDIA's
+// isn't linear), so a present is the driver's blit:
+//
+// 1. at start, a staging surface (a standard allocation the driver
+//    describes) in the aperture segment: system pages, an MDL over them,
+//    and a MAP_APERTURE_SEGMENT paging operation (BuildPagingBuffer) the
+//    driver's GPU runs, submitted with a fence;
+// 2. per present, the changed rows copied into the staging surface, a
+//    Present (Blt, staging to primary) into the system context's DMA
+//    buffer, Patch with the two allocations' places, SubmitCommand with
+//    the next fence;
+// 3. the driver reports fences from its interrupt routine
+//    (DxgkCbNotifyInterrupt, DMA completed: cb.rs keeps the last); a
+//    present waits a little for the one before it (the staging surface is
+//    reused), else keeps its rectangle for the next.
+//
+// A WDDM 1.x driver with segments (K4) so far. NVIDIA's GpuMmu needs GPU
+// virtual addresses for its DMA buffers and allocations (SubmitCommandVirtual,
+// page tables): next, on the test PC.
+//
+// Layouts (d3dkmddi.h, checked in k1's layout.c):
+//   DXGKARG_BUILDPAGINGBUFFER (0x140): pDmaBuffer 0, DmaSize 8,
+//     pDmaBufferPrivateData 0x10, DmaBufferPrivateDataSize 0x18, Operation
+//     0x1C (MAP_APERTURE_SEGMENT 5, UNMAP 6), MultipassOffset 0x20; at 0x28
+//     MapApertureSegment: hDevice 0, hAllocation 8, SegmentId 0x10,
+//     OffsetInPages 0x18, NumberOfPages 0x20, pMdl 0x28, Flags 0x30,
+//     MdlOffset 0x34.
+//   DXGKARG_PRESENT (0xA8): pDmaBuffer 0, DmaSize 8, pDmaBufferPrivateData
+//     0x10, DmaBufferPrivateDataSize 0x18, pAllocationList 0x20,
+//     pPatchLocationListOut 0x28, PatchLocationListOutSize 0x30,
+//     MultipassOffset 0x34, Color 0x38, DstRect 0x3C, SrcRect 0x4C,
+//     SubRectCnt 0x5C, pDstSubRects 0x60, FlipInterval 0x68, Flags 0x6C
+//     (Blt bit 0), DmaBufferSegmentId 0x70, DmaBufferPhysicalAddress 0x78.
+//   DXGK_ALLOCATIONLIST (0x18): hDeviceSpecificAllocation 0, flags 8
+//     (WriteOperation bit 0, SegmentId bits 1-5), PhysicalAddress 0x10. A
+//     present's: [DXGK_PRESENT_SOURCE_INDEX 1], [_DESTINATION_INDEX 2].
+//   DXGKARG_PATCH (0x78): hContext 0, DmaBufferSegmentId 8,
+//     DmaBufferPhysicalAddress 0x10, pDmaBuffer 0x18, DmaBufferSize 0x20,
+//     Submission start 0x24 / end 0x28, pDmaBufferPrivateData 0x30,
+//     DmaBufferPrivateDataSize 0x38, private start 0x3C / end 0x40,
+//     pAllocationList 0x48, AllocationListSize 0x50, pPatchLocationList
+//     0x58, PatchLocationListSize 0x60, its submission's start 0x64 and
+//     length 0x68, SubmissionFenceId 0x6C, Flags 0x70, EngineOrdinal 0x74.
+//   DXGKARG_SUBMITCOMMAND (0x60): hContext 0, DmaBufferSegmentId 8,
+//     DmaBufferPhysicalAddress 0x10, DmaBufferSize 0x18, start 0x1C / end
+//     0x20, pDmaBufferPrivateData 0x28, DmaBufferPrivateDataSize 0x30,
+//     private start 0x34 / end 0x38, SubmissionFenceId 0x3C, VidPnSourceId
+//     0x40, FlipInterval 0x44, Flags 0x48 (Paging bit 0, Present 1),
+//     EngineOrdinal 0x4C, DmaBufferVirtualAddress 0x50, NodeOrdinal 0x58.
+//   D3DKMDT_STAGINGSURFACEDATA (0xC): Width, Height, Pitch (out).
+//   DRIVER_INITIALIZATION_DATA: DxgkDdiPatch 0xC8, DxgkDdiSubmitCommand
+//     0xD0, DxgkDdiBuildPagingBuffer 0xE0, DxgkDdiPresent 0x1B0.
+
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use spin::Mutex;
+
+use super::{ddi, fast_of, note, rd, with_adapter, wr, Ddi};
+use crate::nt::ntos::{ke, mm, NtStatus};
+
+const DDI_PATCH: Ddi = Ddi(0, 0xC8);
+const DDI_SUBMIT_COMMAND: Ddi = Ddi(0, 0xD0);
+const DDI_BUILD_PAGING_BUFFER: Ddi = Ddi(0, 0xE0);
+const DDI_PRESENT: Ddi = Ddi(0, 0x1B0);
+
+const STANDARD_STAGING: u32 = 3;
+const OP_MAP_APERTURE: u32 = 5;
+const OP_UNMAP_APERTURE: u32 = 6;
+const SUBMIT_PAGING: u32 = 1;
+const SUBMIT_PRESENT: u32 = 2;
+const STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: NtStatus = 0xC01E_0001u32 as i32;
+
+/// How long a present waits for the one before it.
+const WAIT_MS: u64 = 50;
+
+/// A buffer the GPU reads: kernel address, physical address, size.
+struct Dma {
+    va: u64,
+    phys: u64,
+    size: usize,
+}
+
+impl Dma {
+    fn new(size: usize) -> Option<Dma> {
+        let size = (size.max(4096) + 4095) & !4095;
+        let va = mm::MmAllocateContiguousMemory(size, u64::MAX);
+        if va == 0 {
+            return None;
+        }
+        unsafe { core::ptr::write_bytes(va as *mut u8, 0, size) };
+        Some(Dma { va, phys: mm::MmGetPhysicalAddress(va), size })
+    }
+}
+
+impl Drop for Dma {
+    fn drop(&mut self) {
+        mm::MmFreeContiguousMemory(self.va);
+    }
+}
+
+struct Staging {
+    allocation: super::vidmm::Primary,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    memory: Dma,
+    mdl: *mut u8,
+    segment: u32,
+    page: u64,
+}
+
+/// One adapter's engine.
+struct Engine {
+    context: u64,
+    device: u64,
+    /// The DMA buffer and its private data (system memory: the driver's
+    /// DMA buffers are in segment 0, its paging buffers too).
+    dma: Dma,
+    private: Vec<u8>,
+    fence: u32,
+    staging: Option<Staging>,
+    primary: (u64, u32, u64), // allocation, segment, address
+    /// Rectangles waiting for the staging surface (x0, y0, x1, y1).
+    pending: Option<(usize, usize, usize, usize)>,
+    presents: u64,
+    skipped: u64,
+}
+
+unsafe impl Send for Engine {}
+
+static ENGINES: Mutex<BTreeMap<usize, Engine>> = Mutex::new(BTreeMap::new());
+
+fn fence_done(id: usize) -> u32 {
+    with_adapter(id, |a| a.fast).and_then(|f| fast_of(f as u64)).map_or(0, |f| f.fence_done.load(core::sync::atomic::Ordering::Acquire) as u32)
+}
+
+fn wait_fence(id: usize, fence: u32, ms: u64) -> bool {
+    let end = crate::arch::time::now_ms() + ms;
+    loop {
+        if fence_done(id).wrapping_sub(fence) as i32 >= 0 {
+            return true;
+        }
+        if crate::arch::time::now_ms() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn call(id: usize, which: Ddi, handle: Option<u64>, args: *mut u8) -> Result<NtStatus, String> {
+    let (f, ctx) = ddi(id, which);
+    if f == 0 {
+        return Err(format!("the driver has no DDI at {:#x}", which.1));
+    }
+    let f: extern "win64" fn(u64, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    let st = f(handle.unwrap_or(ctx), args);
+    ke::set_irql(0);
+    Ok(st)
+}
+
+/// Patch (if `list` has allocations) and submit the DMA buffer's first
+/// `dma_used` bytes and its private data's first `private_used`, with the
+/// next fence.
+fn submit(id: usize, e: &mut Engine, dma_used: u32, private_used: u32, list: &mut [u8], entries: u32, flags: u32) -> Result<u32, String> {
+    e.fence = e.fence.wrapping_add(1).max(1);
+    let fence = e.fence;
+    if entries > 0 {
+        let mut p = [0u8; 0x78];
+        unsafe {
+            let q = p.as_mut_ptr();
+            wr::<u64>(q, 0, e.context);
+            wr::<u32>(q, 8, 0);
+            wr::<u64>(q, 0x10, e.dma.phys);
+            wr::<u64>(q, 0x18, e.dma.va);
+            wr::<u32>(q, 0x20, e.dma.size as u32);
+            wr::<u32>(q, 0x28, dma_used);
+            wr::<u64>(q, 0x30, e.private.as_mut_ptr() as u64);
+            wr::<u32>(q, 0x38, e.private.len() as u32);
+            wr::<u32>(q, 0x40, private_used);
+            wr::<u64>(q, 0x48, list.as_mut_ptr() as u64);
+            wr::<u32>(q, 0x50, entries);
+            wr::<u32>(q, 0x6C, fence);
+        }
+        let st = call(id, DDI_PATCH, None, p.as_mut_ptr())?;
+        if st < 0 {
+            return Err(format!("DxgkDdiPatch -> {:#010x}", st as u32));
+        }
+    }
+    let mut s = [0u8; 0x60];
+    unsafe {
+        let q = s.as_mut_ptr();
+        wr::<u64>(q, 0, e.context);
+        wr::<u32>(q, 8, 0);
+        wr::<u64>(q, 0x10, e.dma.phys);
+        wr::<u32>(q, 0x18, e.dma.size as u32);
+        wr::<u32>(q, 0x20, dma_used);
+        wr::<u64>(q, 0x28, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x30, e.private.len() as u32);
+        wr::<u32>(q, 0x38, private_used);
+        wr::<u32>(q, 0x3C, fence);
+        wr::<u32>(q, 0x48, flags);
+    }
+    let st = call(id, DDI_SUBMIT_COMMAND, None, s.as_mut_ptr())?;
+    if st < 0 {
+        return Err(format!("DxgkDdiSubmitCommand -> {:#010x}", st as u32));
+    }
+    Ok(fence)
+}
+
+/// A paging operation (`op`, its arguments written by `fill` at 0x28)
+/// built and submitted, and waited for.
+fn paging(id: usize, e: &mut Engine, op: u32, fill: impl Fn(*mut u8)) -> Result<(), String> {
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, e.dma.va);
+        wr::<u32>(q, 8, e.dma.size as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u32>(q, 0x1C, op);
+        fill(q.add(0x28));
+    }
+    let st = call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr())?;
+    if st < 0 {
+        return Err(format!("DxgkDdiBuildPagingBuffer (operation {}) -> {:#010x}", op, st as u32));
+    }
+    let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
+    let dma_used = (dma_end - e.dma.va) as u32;
+    let private_used = (priv_end - e.private.as_ptr() as u64) as u32;
+    let fence = submit(id, e, dma_used, private_used, &mut [], 0, SUBMIT_PAGING)?;
+    if !wait_fence(id, fence, 1000) {
+        return Err(format!("paging operation {} (fence {}): not done in 1 s", op, fence));
+    }
+    Ok(())
+}
+
+/// The first segment with the Aperture flag (bit 0), 1-based.
+fn aperture_segment(id: usize) -> Option<u32> {
+    with_adapter(id, |a| a.segments.iter().position(|s| s.flags & 1 != 0).map(|i| i as u32 + 1)).flatten()
+}
+
+fn make_staging(id: usize, e: &mut Engine, w: u32, h: u32) -> Result<Staging, String> {
+    let segment = aperture_segment(id).ok_or("no aperture segment")?;
+    let mut surface = [0u8; 0xC];
+    unsafe {
+        wr::<u32>(surface.as_mut_ptr(), 0, w);
+        wr::<u32>(surface.as_mut_ptr(), 4, h);
+    }
+    let (mut adata, rdata) = super::vidmm::standard_data(id, STANDARD_STAGING, &mut surface)?;
+    let pitch: u32 = unsafe { rd(surface.as_ptr(), 8) };
+    let allocation = super::vidmm::create_allocation(id, "staging", &mut adata, &rdata)?;
+    let size = allocation.size.max(pitch as u64 * h as u64) as usize;
+    let Some(memory) = Dma::new(size) else {
+        super::vidmm::destroy_primary(id, &allocation);
+        return Err(format!("no {} bytes of memory for the staging surface", size));
+    };
+    let mdl = mm::IoAllocateMdl(memory.va, memory.size as u32, 0, 0, core::ptr::null_mut());
+    if mdl.is_null() {
+        super::vidmm::destroy_primary(id, &allocation);
+        return Err(String::from("no MDL for the staging surface"));
+    }
+    mm::MmBuildMdlForNonPagedPool(mdl);
+    // The aperture's first pages (the one aperture allocation so far).
+    let page = 0u64;
+    let pages = (memory.size / 4096) as u64;
+    let h_alloc = allocation.h_allocation;
+    let device = e.device;
+    let r = paging(id, e, OP_MAP_APERTURE, |m| unsafe {
+        wr::<u64>(m, 0, device);
+        wr::<u64>(m, 8, h_alloc);
+        wr::<u32>(m, 0x10, segment);
+        wr::<u64>(m, 0x18, page);
+        wr::<u64>(m, 0x20, pages);
+        wr::<u64>(m, 0x28, mdl as u64);
+    });
+    if let Err(why) = r {
+        mm::IoFreeMdl(mdl);
+        super::vidmm::destroy_primary(id, &allocation);
+        return Err(why);
+    }
+    note(id, format!("staging surface {}x{} pitch {}: {} pages at aperture segment {} page {}", w, h, pitch, pages, segment, page));
+    Ok(Staging { allocation, pitch, width: w, height: h, memory, mdl, segment, page })
+}
+
+/// After the mode set: the engine for presents, if the driver has the
+/// DDIs (BuildPagingBuffer, Patch, SubmitCommand, Present) and isn't GpuMmu.
+pub fn start(id: usize, sys: &super::device::System, primary: &super::vidmm::Placed, w: u32, h: u32) {
+    let has = [DDI_BUILD_PAGING_BUFFER, DDI_PATCH, DDI_SUBMIT_COMMAND, DDI_PRESENT].iter().all(|&d| ddi(id, d).0 != 0);
+    let gpummu = with_adapter(id, |a| a.wddm_version >= super::WDDM_2_0).unwrap_or(false);
+    if !has || gpummu {
+        note(id, format!("no present engine: {}", if !has { "the driver lacks a DDI it needs" } else { "GpuMmu (GPU virtual addresses) isn't done yet" }));
+        return;
+    }
+    let paging = with_adapter(id, |a| a.paging).unwrap_or((0, 0, 0));
+    if sys.dma_segments != 0 || paging.0 != 0 {
+        note(id, format!("no present engine: DMA buffers in segments {:#x}, paging buffers in segment {} (only system memory so far)", sys.dma_segments, paging.0));
+        return;
+    }
+    let Some(dma) = Dma::new((sys.dma_size.max(paging.1)) as usize) else {
+        note(id, String::from("no present engine: no memory for a DMA buffer"));
+        return;
+    };
+    let mut e = Engine {
+        context: sys.context,
+        device: sys.device,
+        dma,
+        private: vec![0u8; sys.private_size.max(paging.2).max(64) as usize],
+        fence: fence_done(id),
+        staging: None,
+        primary: (primary.primary.h_allocation, primary.segment, primary.address),
+        pending: None,
+        presents: 0,
+        skipped: 0,
+    };
+    match make_staging(id, &mut e, w, h) {
+        Ok(s) => e.staging = Some(s),
+        Err(why) => {
+            note(id, format!("no present engine: {}", why));
+            return;
+        }
+    }
+    note(id, format!("present engine: context {:#x}, DMA buffer {} bytes, private data {} bytes", e.context, e.dma.size, e.private.len()));
+    ENGINES.lock().insert(id, e);
+}
+
+/// Whether adapter `id` presents through its engine.
+pub fn running(id: usize) -> bool {
+    ENGINES.lock().contains_key(&id)
+}
+
+/// The desktop changed [x, x+w) x [y, y+h) of the shadow `src` (pitch
+/// `stride` pixels): into the staging surface, and a blit of it.
+pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize, h: usize) {
+    let Some(mut engines) = ENGINES.try_lock() else { return };
+    let Some(e) = engines.get_mut(&id) else { return };
+    let Some(st) = e.staging.as_ref() else { return };
+    let (sw, sh) = (st.width as usize, st.height as usize);
+    // The rectangle, with any left waiting, clipped to the surface.
+    let (mut x0, mut y0, mut x1, mut y1) = (x, y, (x + w).min(sw), (y + h).min(sh));
+    if let Some((a, b, c, d)) = e.pending.take() {
+        (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // The staging surface is the last blit's source until it's done.
+    if !wait_fence(id, e.fence, WAIT_MS) {
+        e.pending = Some((x0, y0, x1, y1));
+        e.skipped += 1;
+        return;
+    }
+    let pitch = st.pitch as usize;
+    for row in y0..y1 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (src as *const u32).add(row * stride + x0),
+                (st.memory.va as *mut u8).add(row * pitch + x0 * 4) as *mut u32,
+                x1 - x0,
+            );
+        }
+    }
+    if let Err(why) = blit(id, e, (x0, y0, x1, y1)) {
+        if e.presents < 3 || e.skipped < 3 {
+            note(id, format!("present: {}", why));
+        }
+        e.skipped += 1;
+        return;
+    }
+    e.presents += 1;
+    if e.presents == 1 || e.presents % 500 == 0 {
+        note(id, format!("present {}: ({},{})-({},{}) through the engine (fence {}, done {}), {} waited", e.presents, x0, y0, x1, y1, e.fence, fence_done(id), e.skipped));
+    }
+}
+
+fn blit(id: usize, e: &mut Engine, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Result<(), String> {
+    let st = e.staging.as_ref().ok_or("no staging surface")?;
+    // The allocation list: [1] the staging surface, [2] the primary.
+    let mut list = [0u8; 3 * 0x18];
+    unsafe {
+        let l = list.as_mut_ptr();
+        wr::<u64>(l, 0x18, st.allocation.h_allocation);
+        wr::<u32>(l, 0x18 + 8, st.segment << 1);
+        wr::<u64>(l, 0x18 + 0x10, st.page * 4096);
+        wr::<u64>(l, 0x30, e.primary.0);
+        wr::<u32>(l, 0x30 + 8, (e.primary.1 << 1) | 1);
+        wr::<u64>(l, 0x30 + 0x10, e.primary.2);
+    }
+    let mut a = [0u8; 0xA8];
+    let rect = |p: *mut u8| unsafe {
+        wr::<i32>(p, 0, x0 as i32);
+        wr::<i32>(p, 4, y0 as i32);
+        wr::<i32>(p, 8, x1 as i32);
+        wr::<i32>(p, 12, y1 as i32);
+    };
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, e.dma.va);
+        wr::<u32>(q, 8, e.dma.size as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u64>(q, 0x20, list.as_mut_ptr() as u64);
+        rect(q.add(0x3C));
+        rect(q.add(0x4C));
+        wr::<u32>(q, 0x6C, 1); // Blt
+        wr::<u32>(q, 0x70, 0);
+        wr::<u64>(q, 0x78, e.dma.phys);
+    }
+    let r = call(id, DDI_PRESENT, Some(e.context), a.as_mut_ptr())?;
+    if r == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER || r < 0 {
+        return Err(format!("DxgkDdiPresent -> {:#010x}", r as u32));
+    }
+    let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
+    let dma_used = (dma_end - e.dma.va) as u32;
+    let private_used = (priv_end - e.private.as_ptr() as u64) as u32;
+    submit(id, e, dma_used, private_used, &mut list, 3, SUBMIT_PRESENT)?;
+    Ok(())
+}
+
+/// Before the driver stops: the last present waited for, the staging
+/// surface unmapped from the aperture and destroyed.
+pub fn stop(id: usize) {
+    let Some(mut e) = ENGINES.lock().remove(&id) else { return };
+    wait_fence(id, e.fence, 1000);
+    if let Some(st) = e.staging.take() {
+        let (segment, page, pages, h_alloc, device) = (st.segment, st.page, (st.memory.size / 4096) as u64, st.allocation.h_allocation, e.device);
+        if let Err(why) = paging(id, &mut e, OP_UNMAP_APERTURE, |m| unsafe {
+            wr::<u64>(m, 0, device);
+            wr::<u64>(m, 8, h_alloc);
+            wr::<u32>(m, 0x10, segment);
+            wr::<u64>(m, 0x18, page);
+            wr::<u64>(m, 0x20, pages);
+        }) {
+            note(id, format!("staging surface: {}", why));
+        }
+        mm::IoFreeMdl(st.mdl);
+        super::vidmm::destroy_primary(id, &st.allocation);
+    }
+    note(id, format!("present engine stopped: {} present(s), {} waited, fence {} done {}", e.presents, e.skipped, e.fence, fence_done(id)));
+}

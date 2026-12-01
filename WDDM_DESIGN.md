@@ -471,6 +471,14 @@ the order the PC showed it (commits on `claude/wddm-w4`):
 5. **K4**, a full WDDM test driver for QEMU, to develop 2 and 3 on: its
    "GPU" copies in software when a DMA buffer is submitted, raises the
    interrupt and completes the fence, so the paging path runs in QEMU.
+   **Done in QEMU (2026-12-01)** for a WDDM 1.x driver with segments
+   (`win32/tests/k4`, `src/nt/dxgk/gpu.rs`): the staging surface mapped
+   into the aperture by a paging buffer, then every desktop present a
+   `Present` blit, `Patch`, `SubmitCommand` with a fence the driver
+   reports done (DxgkCbNotifyInterrupt); the desktop stays live through
+   it (over 1,000 presents a run). Left for NVIDIA: GpuMmu, its DMA
+   buffers and allocations at GPU virtual addresses (page tables,
+   `SubmitCommandVirtual`), and opening allocations on the device.
 
 Runtime mode changes still need the desktop to change size after boot,
 which it can't yet (`src/gui/ui.rs` fixes it at boot).

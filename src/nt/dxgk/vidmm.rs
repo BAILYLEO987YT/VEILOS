@@ -61,11 +61,8 @@ pub struct Primary {
 /// The driver's private data for a shared primary of `w`x`h` at `hz` on
 /// `source`: (allocation's, resource's).
 fn standard_primary_data(id: usize, w: u32, h: u32, format: u32, hz: u32, source: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let (f, ctx) = ddi(id, DDI_GET_STANDARD_ALLOCATION_DRIVER_DATA);
-    if f == 0 {
-        return Err(String::from("no DxgkDdiGetStandardAllocationDriverData"));
-    }
-    let f: extern "win64" fn(u64, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    // D3DKMDT_SHAREDPRIMARYSURFACEDATA (0x18): Width, Height, Format,
+    // RefreshRate (num, den), VidPnSourceId.
     let mut surface = [0u8; 0x18];
     unsafe {
         let s = surface.as_mut_ptr();
@@ -76,10 +73,25 @@ fn standard_primary_data(id: usize, w: u32, h: u32, format: u32, hz: u32, source
         wr::<u32>(s, 0x10, 1);
         wr::<u32>(s, 0x14, source);
     }
+    let r = standard_data(id, STANDARD_SHARED_PRIMARY, &mut surface)?;
+    note(id, format!("primary {}x{} format {}: the driver's private data {} bytes, resource's {}", w, h, format, r.0.len(), r.1.len()));
+    Ok(r)
+}
+
+/// DxgkDdiGetStandardAllocationDriverData for a standard allocation of
+/// `kind` described by `surface` (its D3DKMDT_*SURFACEDATA, which the
+/// driver may fill in, a staging surface's pitch say): (allocation's
+/// private data, resource's).
+pub fn standard_data(id: usize, kind: u32, surface: &mut [u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let (f, ctx) = ddi(id, DDI_GET_STANDARD_ALLOCATION_DRIVER_DATA);
+    if f == 0 {
+        return Err(String::from("no DxgkDdiGetStandardAllocationDriverData"));
+    }
+    let f: extern "win64" fn(u64, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
     // The sizes first (no buffers), then the data.
     let mut a = [0u8; 0x30];
     unsafe {
-        wr::<u32>(a.as_mut_ptr(), 0, STANDARD_SHARED_PRIMARY);
+        wr::<u32>(a.as_mut_ptr(), 0, kind);
         wr::<u64>(a.as_mut_ptr(), 8, surface.as_mut_ptr() as u64);
     }
     let st = f(ctx, a.as_mut_ptr());
@@ -102,13 +114,18 @@ fn standard_primary_data(id: usize, w: u32, h: u32, format: u32, hz: u32, source
     if st < 0 {
         return Err(format!("DxgkDdiGetStandardAllocationDriverData -> {:#010x}", st as u32));
     }
-    note(id, format!("primary {}x{} format {}: the driver's private data {} bytes, resource's {}", w, h, format, asize, rsize));
     Ok((adata, rdata))
 }
 
 /// Have the driver create a shared primary of `w`x`h` on `source`.
 pub fn create_primary(id: usize, w: u32, h: u32, format: u32, hz: u32, source: u32) -> Result<Primary, String> {
     let (mut adata, rdata) = standard_primary_data(id, w, h, format, hz, source)?;
+    create_allocation(id, "primary", &mut adata, &rdata)
+}
+
+/// DxgkDdiCreateAllocation of one allocation from its private data
+/// (`adata`, `rdata`: the resource's, if any); `what` names it in the log.
+pub fn create_allocation(id: usize, what: &str, adata: &mut [u8], rdata: &[u8]) -> Result<Primary, String> {
     let (f, ctx) = ddi(id, DDI_CREATE_ALLOCATION);
     if f == 0 {
         return Err(String::from("no DxgkDdiCreateAllocation"));
@@ -146,8 +163,8 @@ pub fn create_primary(id: usize, w: u32, h: u32, format: u32, hz: u32, source: u
         }
     };
     note(id, format!(
-        "DxgkDdiCreateAllocation (primary) -> {:#010x}: allocation {:#x}, resource {:#x}, {:#x} bytes (pitch-aligned {:#x}) aligned {:#x}, preferred segment {:#x}, segments read {:#x} write {:#x} eviction {:#x}, flags {:#x}",
-        st as u32, p.h_allocation, p.h_resource, p.size, unsafe { rd::<u64>(i, 0x18) }, p.alignment, p.preferred_segment,
+        "DxgkDdiCreateAllocation ({}) -> {:#010x}: allocation {:#x}, resource {:#x}, {:#x} bytes (pitch-aligned {:#x}) aligned {:#x}, preferred segment {:#x}, segments read {:#x} write {:#x} eviction {:#x}, flags {:#x}",
+        what, st as u32, p.h_allocation, p.h_resource, p.size, unsafe { rd::<u64>(i, 0x18) }, p.alignment, p.preferred_segment,
         p.read_segments, p.write_segments, unsafe { rd::<u32>(i, 0x30) }, p.flags
     ));
     Ok(p)
