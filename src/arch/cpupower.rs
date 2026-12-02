@@ -1,0 +1,255 @@
+// =============================================================================
+// VEILOS: CPU power — speed (P-states), idle sleep (C-states), temperature
+// =============================================================================
+//
+// Speed. On a CPU with hardware P-states (Intel Speed Shift, CPUID.06H:EAX[7],
+// Skylake on), `init_cpu` turns them on (IA32_PM_ENABLE) and lets the CPU
+// pick its own speed across the whole range IA32_HWP_CAPABILITIES gives,
+// from the lowest ratio to the highest turbo one, with the balanced energy
+// preference (0x80), as Windows' balanced plan does. Without it the
+// firmware's setting stays (no governor yet).
+//
+// Idle. `idle` replaces `sti; hlt` where a CPU has nothing to run: with
+// MONITOR/MWAIT (CPUID.01H:ECX[3]) and an APIC timer that keeps running in
+// deep C-states (ARAT, CPUID.06H:EAX[2]), MWAIT asks for the deepest core
+// C-state up to C6 the CPU lists in CPUID leaf 5 (hint 0x20 on Skylake); the
+// CPU demotes it itself when the firmware has capped C-states. ECX bit 0
+// lets an interrupt wake it with interrupts masked, so the caller's
+// cli-check-sleep stays race free: the interrupt is taken after the sti.
+// HLT (C1) otherwise.
+//
+// Temperature. IA32_THERM_STATUS (per core) and IA32_PACKAGE_THERM_STATUS
+// read degrees below TjMax (MSR_TEMPERATURE_TARGET); each CPU records its
+// core's reading, and its APERF/MPERF speed, from its idle path at most
+// twice a second. `watch_task` warns once when the package comes within 10
+// degrees of TjMax (the CPU throttles there) and again after it cooled off.
+
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use x86_64::registers::model_specific::Msr;
+
+const IA32_MPERF: u32 = 0xE7;
+const IA32_APERF: u32 = 0xE8;
+const MSR_PLATFORM_INFO: u32 = 0xCE;
+const IA32_THERM_STATUS: u32 = 0x19C;
+const MSR_TEMPERATURE_TARGET: u32 = 0x1A2;
+const IA32_PACKAGE_THERM_STATUS: u32 = 0x1B1;
+const IA32_PM_ENABLE: u32 = 0x770;
+const IA32_HWP_CAPABILITIES: u32 = 0x771;
+const IA32_HWP_REQUEST: u32 = 0x774;
+
+const MAX_CPUS: usize = 64;
+
+/// What the BSP found (the same on every CPU).
+static HWP: AtomicBool = AtomicBool::new(false);
+static HWP_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// MWAIT hint for idle, or u32::MAX for HLT.
+static MWAIT_HINT: AtomicU32 = AtomicU32::new(u32::MAX);
+static THERMAL: AtomicBool = AtomicBool::new(false);
+static PACKAGE_THERMAL: AtomicBool = AtomicBool::new(false);
+static TJMAX: AtomicI32 = AtomicI32::new(100);
+/// Base (non-turbo) speed in MHz, from MSR_PLATFORM_INFO.
+static BASE_MHZ: AtomicU32 = AtomicU32::new(0);
+static APERF_MPERF: AtomicBool = AtomicBool::new(false);
+
+/// Per CPU: core temperature (degrees C, i32::MIN unknown), its average
+/// speed while running over the last sample (MHz), and the sample state.
+static CORE_TEMP: [AtomicI32; MAX_CPUS] = [const { AtomicI32::new(i32::MIN) }; MAX_CPUS];
+static CORE_MHZ: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static LAST_SAMPLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static LAST_APERF: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static LAST_MPERF: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
+    unsafe { core::arch::x86_64::__cpuid_count(leaf, 0) }
+}
+
+fn rdmsr(msr: u32) -> u64 {
+    unsafe { Msr::new(msr).read() }
+}
+
+fn wrmsr(msr: u32, v: u64) {
+    unsafe { Msr::new(msr).write(v) }
+}
+
+fn is_intel() -> bool {
+    let v = cpuid(0);
+    (v.ebx, v.edx, v.ecx) == (0x756E_6547, 0x4965_6E69, 0x6C65_746E) // "GenuineIntel"
+}
+
+/// Every CPU, early (the BSP first, before the heap): find what the CPU
+/// offers, turn on hardware P-states. Allocates nothing.
+pub fn init_cpu(bsp: bool) {
+    let max = cpuid(0).eax;
+    if max < 6 || !is_intel() {
+        return;
+    }
+    let pm = cpuid(6).eax;
+    let ecx1 = cpuid(1).ecx;
+    if bsp {
+        THERMAL.store(pm & 1 != 0, Ordering::Relaxed);
+        PACKAGE_THERMAL.store(pm & (1 << 6) != 0, Ordering::Relaxed);
+        APERF_MPERF.store(cpuid(6).ecx & 1 != 0, Ordering::Relaxed);
+        if pm & 1 != 0 {
+            let t = ((rdmsr(MSR_TEMPERATURE_TARGET) >> 16) & 0xFF) as i32;
+            if t > 0 {
+                TJMAX.store(t, Ordering::Relaxed);
+            }
+        }
+        // Family 6: MSR_PLATFORM_INFO's maximum non-turbo ratio, 100 MHz bus.
+        let ratio = ((rdmsr(MSR_PLATFORM_INFO) >> 8) & 0xFF) as u32;
+        BASE_MHZ.store(ratio * 100, Ordering::Relaxed);
+        // Idle: the deepest core C-state up to C6 that leaf 5 lists.
+        let arat = pm & (1 << 2) != 0;
+        if ecx1 & (1 << 3) != 0 && arat && max >= 5 {
+            let substates = cpuid(5).edx;
+            // Nibble n: sub-states of C(n); hint (n - 1) << 4.
+            let deepest = (1..=3).rev().find(|&n| (substates >> (4 * n)) & 0xF != 0);
+            if let Some(n) = deepest {
+                MWAIT_HINT.store(((n - 1) << 4) as u32, Ordering::Relaxed);
+            }
+        }
+    }
+    if pm & (1 << 7) != 0 {
+        // Hardware P-states: once on, only a reset turns them off.
+        wrmsr(IA32_PM_ENABLE, 1);
+        let caps = rdmsr(IA32_HWP_CAPABILITIES);
+        let (highest, lowest) = (caps & 0xFF, (caps >> 24) & 0xFF);
+        let epp = if pm & (1 << 10) != 0 { 0x80u64 } else { 0 };
+        let request = lowest | highest << 8 | epp << 24;
+        wrmsr(IA32_HWP_REQUEST, request);
+        if bsp {
+            HWP.store(true, Ordering::Relaxed);
+            HWP_REQUEST.store(request, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One line on speed and idle.
+pub fn summary() -> alloc::string::String {
+    let hint = MWAIT_HINT.load(Ordering::Relaxed);
+    let speed = if HWP.load(Ordering::Relaxed) {
+        let r = HWP_REQUEST.load(Ordering::Relaxed);
+        alloc::format!("hardware P-states {}-{} MHz, energy preference {:#x}", (r & 0xFF) * 100, ((r >> 8) & 0xFF) * 100, (r >> 24) & 0xFF)
+    } else {
+        alloc::string::String::from("speed left to the firmware (no hardware P-states)")
+    };
+    let idle = if hint == u32::MAX {
+        alloc::string::String::from("idle HLT (C1)")
+    } else {
+        alloc::format!("idle MWAIT hint {:#04x} (C{})", hint, [1, 3, 6][(hint >> 4) as usize % 3])
+    };
+    alloc::format!("{}; {}; base {} MHz, TjMax {} C", speed, idle, BASE_MHZ.load(Ordering::Relaxed), TJMAX.load(Ordering::Relaxed))
+}
+
+/// Sleep until an interrupt. Called with interrupts disabled, after the
+/// caller found nothing to do; returns with them enabled, the interrupt
+/// handled.
+pub fn idle() {
+    sample();
+    let hint = MWAIT_HINT.load(Ordering::Relaxed);
+    if hint == u32::MAX {
+        x86_64::instructions::interrupts::enable_and_hlt();
+        return;
+    }
+    static LINE: AtomicU64 = AtomicU64::new(0);
+    unsafe {
+        core::arch::asm!("monitor", in("rax") LINE.as_ptr(), in("ecx") 0u32, in("edx") 0u32, options(nostack));
+        core::arch::asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack));
+    }
+    x86_64::instructions::interrupts::enable();
+}
+
+/// This CPU's temperature and speed, at most twice a second.
+fn sample() {
+    if !THERMAL.load(Ordering::Relaxed) {
+        return;
+    }
+    let cpu = crate::arch::smp::cpu_index();
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let now = crate::arch::time::now_ms();
+    if now.saturating_sub(LAST_SAMPLE[cpu].load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+    LAST_SAMPLE[cpu].store(now, Ordering::Relaxed);
+    let s = rdmsr(IA32_THERM_STATUS);
+    if s & (1 << 31) != 0 {
+        CORE_TEMP[cpu].store(TJMAX.load(Ordering::Relaxed) - ((s >> 16) & 0x7F) as i32, Ordering::Relaxed);
+    }
+    if APERF_MPERF.load(Ordering::Relaxed) {
+        let (a, m) = (rdmsr(IA32_APERF), rdmsr(IA32_MPERF));
+        let (da, dm) = (a.wrapping_sub(LAST_APERF[cpu].swap(a, Ordering::Relaxed)), m.wrapping_sub(LAST_MPERF[cpu].swap(m, Ordering::Relaxed)));
+        if dm > 0 {
+            CORE_MHZ[cpu].store((da as u128 * BASE_MHZ.load(Ordering::Relaxed) as u128 / dm as u128) as u32, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The package's temperature now (degrees C), if the CPU reports one;
+/// else the hottest core's last reading.
+pub fn package_temp() -> Option<i32> {
+    if PACKAGE_THERMAL.load(Ordering::Relaxed) {
+        let s = rdmsr(IA32_PACKAGE_THERM_STATUS);
+        return Some(TJMAX.load(Ordering::Relaxed) - ((s >> 16) & 0x7F) as i32);
+    }
+    CORE_TEMP.iter().map(|t| t.load(Ordering::Relaxed)).filter(|&t| t != i32::MIN).max()
+}
+
+/// Per CPU: (index, temperature, MHz while running) for those sampled.
+pub fn cores() -> alloc::vec::Vec<(usize, i32, u32)> {
+    (0..MAX_CPUS)
+        .filter_map(|i| {
+            let t = CORE_TEMP[i].load(Ordering::Relaxed);
+            (t != i32::MIN).then(|| (i, t, CORE_MHZ[i].load(Ordering::Relaxed)))
+        })
+        .collect()
+}
+
+/// Whether the package is throttling now, or did since the last check (the
+/// thermal status bit and its log, which is cleared by writing 0 to it; the
+/// other log bits are written 1, which leaves them).
+fn throttled() -> bool {
+    if !PACKAGE_THERMAL.load(Ordering::Relaxed) {
+        return false;
+    }
+    let s = rdmsr(IA32_PACKAGE_THERM_STATUS);
+    if s & 2 != 0 {
+        wrmsr(IA32_PACKAGE_THERM_STATUS, 0xAA8);
+    }
+    s & 3 != 0
+}
+
+/// Watches the package temperature every 2 s: a notification when it
+/// comes within 10 degrees of TjMax, or the CPU throttles, and again when
+/// it has cooled 15 degrees below.
+pub async fn watch_task() {
+    // (init_cpu runs before the heap exists: its findings are logged here.)
+    crate::serial_println!("[CPUPOWER] {}", summary());
+    if !THERMAL.load(Ordering::Relaxed) {
+        return;
+    }
+    if PACKAGE_THERMAL.load(Ordering::Relaxed) {
+        // Logs from before VEILOS (the firmware, a previous boot) cleared.
+        wrmsr(IA32_PACKAGE_THERM_STATUS, 0);
+    }
+    let mut warned = false;
+    loop {
+        crate::arch::interrupts::SleepFuture::new(2000).await;
+        let Some(t) = package_temp() else { continue };
+        let tj = TJMAX.load(Ordering::Relaxed);
+        let hot = t >= tj - 10 || throttled();
+        if hot && !warned {
+            warned = true;
+            crate::serial_println!("[CPUPOWER] CPU at {} C (TjMax {} C): hot", t, tj);
+            crate::gui::desktop::notify(
+                crate::gui::desktop::NotifCategory::Warning,
+                "CPU overheating",
+                &alloc::format!("The CPU is at {} C, near its {} C limit, and slows itself down. Check its fan and cooler.", t, tj),
+            );
+        } else if warned && t < tj - 15 {
+            warned = false;
+            crate::serial_println!("[CPUPOWER] CPU cooled to {} C", t);
+        }
+    }
+}

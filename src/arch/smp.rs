@@ -1163,7 +1163,7 @@ pub fn park_and_wait_for_work() -> ! {
         if crate::sched::workers::pending() || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
             x86_64::instructions::interrupts::enable();
         } else {
-            x86_64::instructions::interrupts::enable_and_hlt();
+            crate::arch::cpupower::idle();
         }
     }
 }
@@ -1247,6 +1247,7 @@ pub extern "C" fn ap_entry(cpu_index: u32) -> ! {
     //     instruction (the first syscall it handles, or the app itself).
     enable_sse();
     init_pat();
+    crate::arch::cpupower::init_cpu(false);
     crate::sys::mce::enable();
 
     // 3. Enable the LAPIC and configure the timer on this core.

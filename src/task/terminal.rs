@@ -841,7 +841,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS SHELL - AVAILABLE COMMANDS:"));
             history.push(String::from(" FS:      LS [PATH]  CAT [FILE]  HEAD [FILE]  MKDIR [DIR]  RM [FILE]  PWD"));
             history.push(String::from(" PROC:    PS  KILL [PID]  CAPS [PID]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME]  RUN"));
+            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  CPU  RUN"));
             history.push(String::from(" PKG:     PKG LIST  PKG INSTALL [NAME]  PKG REMOVE [NAME]"));
             history.push(String::from(" DEBUG:   TRACE [N]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [PID/ADDR]"));
             history.push(String::from(" POLICY:  POLICY  POLICY SET [PROFILE] [PID]  MODE [SECURITY|PERFORMANCE]"));
@@ -851,7 +851,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" USERS:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" FILES:   OWNER <PATH>  CHOWN <PATH> <USER|SHARED|SYSTEM>  GRANT <PATH> <USER> <R|RW|NONE>"));
             history.push(String::from(" KEYS:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
-            history.push(String::from(" UTIL:    ECHO  DATE  UPTIME  FREE  NET STATUS  PEERS  DMESG [TEXT]"));
+            history.push(String::from(" UTIL:    ECHO  DATE  UPTIME  CPU  FREE  NET STATUS  PEERS  DMESG [TEXT]"));
             history.push(String::from(" WI-FI:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" POWER:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from(" MESH:    PING [IP]  EXEC [ID/ALIAS] [CMD] [ARGS]  DFSGET [ID/ALIAS] [PATH] [LOCAL]  DFSPUT [LOCAL] [ID/ALIAS] [PATH]  (see PEERS for aliases like peer1)"));
@@ -1446,6 +1446,19 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     s.duration_secs()/60, s.duration_secs()%60));
             }
         }
+        "CPU" => {
+            // Speed, idle state and temperatures (arch/cpupower.rs).
+            for part in crate::arch::cpupower::summary().split("; ") {
+                history.push(alloc::format!("  {}", part));
+            }
+            match crate::arch::cpupower::package_temp() {
+                Some(t) => history.push(alloc::format!("  Package {} C", t)),
+                None => history.push(String::from("  No temperature sensor")),
+            }
+            for (cpu, t, mhz) in crate::arch::cpupower::cores() {
+                history.push(alloc::format!("  CPU {}: {} C, {} MHz while running", cpu, t, mhz));
+            }
+        }
         "WORKERS" => {
             // Worker-pool benchmark: 64 chunks of busy work, run on this CPU
             // alone and then spread over every CPU (workers::for_each).
@@ -1511,8 +1524,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "SOUND" => {
             // SOUND [0-100]: the sound device, and the master volume (audio.rs).
+            // SOUND TEST: a tone, one second left, then one second right.
             if let Some(v) = parts.get(1).and_then(|v| v.parse::<u8>().ok()) {
                 crate::drivers::audio::set_volume(v);
+            }
+            if parts.get(1).is_some_and(|w| w.eq_ignore_ascii_case("TEST")) {
+                crate::drivers::audio::test_tone();
+                history.push(String::from("  Test tone: left for 1 s, then right"));
             }
             history.push(alloc::format!("  {}", crate::drivers::audio::describe()));
         }

@@ -171,6 +171,9 @@ struct HidEndpoint {
     len: usize,
     /// The keyboard's previous report (for key-up/key-down).
     last: [u8; 8],
+    /// Its interface, and the lock lights last sent to it (0xFF: none yet).
+    iface: u8,
+    lights: u8,
     /// Non-zero: the last transfer failed with this completion code and the
     /// endpoint waits for `service` to reset it.
     failed: u8,
@@ -294,6 +297,7 @@ pub fn service_hotplug() {
         let found = {
             let mut g = c.lock();
             g.process_events();
+            g.send_lock_lights();
             if !g.hotplug {
                 continue;
             }
@@ -873,7 +877,7 @@ impl Controller {
             let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
             let len = (e.max_packet as usize).clamp(3, 64);
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], failed: 0 });
+            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0 });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -935,7 +939,7 @@ impl Controller {
             let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
             let len = (ports as usize / 8 + 1).min(e.max_packet.max(1) as usize);
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], failed: 0 });
+            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0 });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1246,6 +1250,36 @@ impl Controller {
 
     pub fn control_out(&mut self, slot: u8, setup: Setup) -> Result<(), String> {
         self.control(slot, setup, false).map(|_| ())
+    }
+
+    /// A control request with `data` for the device (at most a page).
+    fn control_out_data(&mut self, slot: u8, mut setup: Setup, data: &[u8]) -> Result<(), String> {
+        let n = data.len().min(4096);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.ctl, n) };
+        setup.length = n as u16;
+        self.control(slot, setup, false).map(|_| ())
+    }
+
+    /// Every keyboard whose lock lights differ from LOCK_LIGHTS gets them:
+    /// HID SET_REPORT, an output report of one byte. A keyboard that refuses
+    /// isn't asked again until the lights change.
+    fn send_lock_lights(&mut self) {
+        let want = super::hid::LOCK_LIGHTS.load(core::sync::atomic::Ordering::Relaxed);
+        let mut todo: Vec<(u8, u8)> = Vec::new();
+        for (slot, s) in self.slots.iter_mut().enumerate() {
+            let Some(s) = s.as_mut() else { continue };
+            for h in s.hid.iter_mut().filter(|h| h.kind == HidKind::Keyboard && h.lights != want) {
+                h.lights = want;
+                todo.push((slot as u8, h.iface));
+            }
+        }
+        for (slot, iface) in todo {
+            let setup = Setup { request_type: 0x21, request: 0x09, value: 0x0200, index: iface as u16, length: 1 };
+            match self.control_out_data(slot, setup, &[want]) {
+                Ok(()) => crate::serial_println!("[XHCI] slot {}: keyboard lights {:#x}", slot, want),
+                Err(why) => crate::serial_println!("[XHCI] slot {}: keyboard lights not set: {}", slot, why),
+            }
+        }
     }
 
     /// A bulk transfer of `len` bytes at physical `phys` (contiguous) on

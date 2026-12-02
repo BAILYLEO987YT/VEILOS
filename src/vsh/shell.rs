@@ -549,6 +549,9 @@ pub fn pump(ms: u64) -> bool {
         // 3. Kernel-owned variables (a write only happens when the value changes).
         if let Some(cpu) = cpu_usage(now_sec) {
             eng.set_global("CPU_USAGE", VValue::Float(cpu));
+            // The package temperature beside it, when the CPU has a sensor.
+            let temp = crate::arch::cpupower::package_temp().map(|t| alloc::format!(" {}C", t)).unwrap_or_default();
+            eng.set_global("CPU_TEMP", VValue::String(temp));
         }
         // heap_usage() locks the allocator: interrupts are off inside it so an ISR
         // that allocates cannot spin on a lock this task holds.

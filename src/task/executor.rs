@@ -101,7 +101,7 @@ impl Executor {
             crate::sched::kthread::yield_now();
         } else if self.task_queue.is_empty() {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            interrupts::enable_and_hlt();
+            crate::arch::cpupower::idle();
             crate::vsh::shell::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         } else {
             interrupts::enable();

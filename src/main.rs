@@ -426,6 +426,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::arch::smp::enable_sse();
     // Write-combining memory type for framebuffers (same PAT on every CPU).
     crate::arch::smp::init_pat();
+    crate::arch::cpupower::init_cpu(true);
     crate::serial_println!("[INIT] SSE enabled (CR4.OSFXSR+OSXMMEXCPT, CR0.EM/TS cleared)");
 
     // Calibrate the TSC against the PIT: the clock for delay_us and driver timeouts.
@@ -636,6 +637,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     executor.spawn(task::Task::new(gui_refresh_task()));
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
     executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
+    executor.spawn(task::Task::new(crate::arch::cpupower::watch_task()));
     
     // (All non-blocking system apps are initialized in userland::apps::init())
     
@@ -834,6 +836,17 @@ async fn gui_refresh_task() {
                 }
 
                 if let Some(ev) = maybe_event {
+                    // The lock keys' lights on USB keyboards follow the
+                    // decoder's toggles.
+                    if ev.state == pc_keyboard::KeyState::Down {
+                        use crate::drivers::usb::hid;
+                        match ev.code {
+                            pc_keyboard::KeyCode::CapsLock => hid::toggle_lock(hid::CAPS_LOCK),
+                            pc_keyboard::KeyCode::NumpadLock => hid::toggle_lock(hid::NUM_LOCK),
+                            pc_keyboard::KeyCode::ScrollLock => hid::toggle_lock(hid::SCROLL_LOCK),
+                            _ => {}
+                        }
+                    }
                     // A Windows program's window gets the key itself too.
                     let program_key = crate::nt::user::key_event(ev.code, ev.state);
                     let key_name = match ev.code {
