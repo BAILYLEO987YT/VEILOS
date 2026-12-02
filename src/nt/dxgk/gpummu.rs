@@ -40,7 +40,9 @@
 // scrambled pixels; kind 0xfe with plain rows was right). A VIRTUAL_TRANSFER
 // copies bytes as they are, so the CPU places the pixels in the staging
 // surface where their GOB has them (gob_offset), and the copy engine moves
-// the block rows a present touched. The copy
+// the blocks a present touched (8 KiB each, side by side along a block
+// row). The staging surface is write-combining memory: uncached, the
+// CPU's 16-byte writes went out one bus transaction at a time. The copy
 // engine's own pitch-to-block-linear copy (MAXWELL_DMA_COPY_A, nv96/nv97)
 // stopped the engine: NVIDIA's fence behind it never ran.
 //
@@ -97,7 +99,7 @@ struct Engine {
     /// The primary's video memory address.
     vram: u64,
     fence: u32,
-    /// Rows per paging operation (halved when a DMA buffer is too small).
+    /// Blocks per paging operation (halved when a DMA buffer is too small).
     chunk: usize,
     pending: Option<(usize, usize, usize, usize)>,
     presents: u64,
@@ -162,7 +164,7 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
     }
     let paging = with_adapter(id, |a| a.paging).unwrap_or((0, 0, 0));
     let dma = Dma::new_uncached((paging.1.max(sys.dma_size) as usize).max(0x10000)).ok_or("no memory for a paging buffer")?;
-    let staging = Dma::new_uncached(bytes).ok_or_else(|| format!("no {} bytes for the staging surface", bytes))?;
+    let staging = Dma::new_write_combined(bytes).ok_or_else(|| format!("no {} bytes for the staging surface", bytes))?;
     // The tables, written through PRAMIN before the context uses them.
     let mut root = vec![0u8; ROOT_ENTRIES as usize * 8];
     let ri = (VA_BASE >> 26) as usize * 8;
@@ -200,7 +202,7 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
         primary: primary.primary.h_allocation,
         vram: primary.address,
         fence: fence_done(id),
-        chunk: (h + BLOCK_ROWS - 1) / BLOCK_ROWS,
+        chunk: gobs,
         pending: None,
         presents: 0,
         skipped: 0,
@@ -213,7 +215,7 @@ pub fn running(id: usize) -> bool {
 
 /// The desktop changed [x, x+w) x [y, y+h) of the shadow `src` (pitch
 /// `stride` pixels): into the staging surface, and the copy engine moves
-/// those rows to the primary.
+/// those blocks to the primary.
 pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize, h: usize) {
     let Some(mut engines) = ENGINES.try_lock() else { return };
     let Some(e) = engines.get_mut(&id) else { return };
@@ -230,33 +232,44 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
         e.skipped += 1;
         return;
     }
-    // Whole GOBs: 8 rows, 4 pixels.
-    let (x0, x1) = (x0 & !3, ((x1 + 3) & !3).min(e.width));
-    let (y0, y1) = (y0 & !7, ((y1 + 7) & !7).min(e.height));
+    // Whole GOB rows: 16 pixels, 64 bytes, one write-combined burst each.
+    // (The rows themselves needn't be whole GOBs: the staging surface keeps
+    // the rest.)
+    let (x0, x1) = (x0 & !15, ((x1 + 15) & !15).min(e.width));
     for row in y0..y1 {
-        for px in (x0..x1).step_by(4) {
+        let mut px = x0;
+        while px < x1 {
+            let n = (x1 - px).min(16);
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (src as *const u32).add(row * stride + px) as *const u8,
                     (e.staging.va as *mut u8).add(gob_offset(px * 4, row, e.gobs)),
-                    16,
+                    n * 4,
                 );
             }
+            px += n;
         }
     }
-    // The block rows touched, a chunk of them a copy.
+    // Out of the write-combining buffers before the GPU reads.
+    unsafe { core::arch::x86_64::_mm_sfence() };
+    // The blocks touched, block row by block row: those of one block row
+    // are side by side, a chunk of them a copy.
     let (b0, b1) = (y0 / BLOCK_ROWS, (y1 + BLOCK_ROWS - 1) / BLOCK_ROWS);
-    let row_bytes = e.gobs * BLOCK_BYTES;
-    let mut b = b0;
+    let (c0, c1) = (x0 / 16, (x1 + 15) / 16);
+    let (mut b, mut c) = (b0, c0);
     while b < b1 {
-        let n = e.chunk.min(b1 - b);
-        let (offset, len) = (b * row_bytes, (n * row_bytes).min(e.size - b * row_bytes));
+        let n = e.chunk.min(c1 - c);
+        let offset = (b * e.gobs + c) * BLOCK_BYTES;
+        let len = (n * BLOCK_BYTES).min(e.size - offset);
         match transfer(id, e, offset as u64, len as u64) {
             Ok(fence) => {
-                b += n;
+                c += n;
+                if c >= c1 {
+                    (b, c) = (b + 1, c0);
+                }
                 if b < b1 && !wait_fence(id, fence, WAIT_MS) {
                     // The paging buffer is reused: the rest next time.
-                    e.pending = Some((x0, b * BLOCK_ROWS, x1, y1));
+                    e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
                     e.skipped += 1;
                     break;
                 }
@@ -268,14 +281,14 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
                 e.skipped += 1;
                 return;
             }
-            // The DMA buffer was too small: fewer block rows at a time.
+            // The DMA buffer was too small: fewer blocks at a time.
             Err(None) if e.chunk > 1 => e.chunk /= 2,
             Err(None) => return,
         }
     }
     e.presents += 1;
     if e.presents == 1 || e.presents % 500 == 0 {
-        note(id, format!("GpuMmu present {}: ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, {} block row(s) a copy",
+        note(id, format!("GpuMmu present {}: ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, up to {} block(s) a copy",
             e.presents, x0, y0, x1, y1, e.fence, fence_done(id), e.skipped, e.chunk));
         if e.presents == 1 && ntos::tracing() {
             // Whether the copy arrived: the primary's first changed GOB,

@@ -82,6 +82,9 @@ pub(super) struct Dma {
     pub size: usize,
 }
 
+/// MEMORY_CACHING_TYPE MmWriteCombined.
+const MM_WRITE_COMBINED: u32 = 2;
+
 impl Dma {
     fn new(size: usize) -> Option<Dma> {
         Self::alloc(size, false)
@@ -93,9 +96,25 @@ impl Dma {
         Self::alloc(size, true)
     }
 
+    /// Write-combining: like uncached for the GPU (nothing stays in the
+    /// CPU's caches once an sfence drains the buffers), but the CPU's writes
+    /// go out in bursts. For large surfaces the CPU only writes.
+    pub fn new_write_combined(size: usize) -> Option<Dma> {
+        Self::alloc_cache(size, MM_WRITE_COMBINED)
+    }
+
     fn alloc(size: usize, uncached: bool) -> Option<Dma> {
         let size = (size.max(4096) + 4095) & !4095;
         let va = if uncached { mm::MmAllocateNonCachedMemory(size) } else { mm::MmAllocateContiguousMemory(size, u64::MAX) };
+        Self::zeroed(va, size)
+    }
+
+    fn alloc_cache(size: usize, cache: u32) -> Option<Dma> {
+        let size = (size.max(4096) + 4095) & !4095;
+        Self::zeroed(mm::MmAllocateContiguousMemorySpecifyCache(size, 0, u64::MAX, 0, cache), size)
+    }
+
+    fn zeroed(va: u64, size: usize) -> Option<Dma> {
         if va == 0 {
             return None;
         }
