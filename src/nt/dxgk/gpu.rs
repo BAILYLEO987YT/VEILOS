@@ -688,12 +688,14 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     note(id, format!("GpuMmu work: DxgkDdiSetRootPageTable(context {:#x}, segment 2 {:#x}, {} entries) done; VA {:#x} maps the DMA buffer", sys.context, ROOT, ROOT_ENTRIES, VA_BASE));
     // The work: four entries written at the target, by the GPU.
     let mut ptes: Vec<u8> = (0..4u64).flat_map(|i| pte(2, 0x3000 + i, false)).collect();
-    // The target in system memory (segment 1 at its physical address), so
-    // the CPU reads what the GPU wrote.
-    let Some(sink) = Dma::new_uncached(0x1000) else { return };
-    unsafe { core::ptr::write_bytes(sink.va as *mut u8, 0xA5, 64) };
-    note(id, format!("GpuMmu work: the target: system memory {:#x}, before: {}", sink.phys, hex(sink.va as *const u8, 32)));
-    let (st, used, pused) = match build_update(id, sys, &dma, &mut private, 0, (1, sink.phys), 0, &mut ptes, VA_BASE) {
+    // The target in video memory, after the tables: NVIDIA writes page
+    // tables in video memory whatever segment it's told (nv92: segment 1
+    // came out as a copy to video memory at the system address). Read
+    // back through PRAMIN.
+    let sink = leaf_at + (128 << 10);
+    pramin_write(id, sink, &[0xA5u8; 64]);
+    note(id, format!("GpuMmu work: the target: segment 2 {:#x}, before: {}", sink, hex(pramin_read(id, sink, 32).as_ptr(), 32)));
+    let (st, used, pused) = match build_update(id, sys, &dma, &mut private, 0, (2, sink), 0, &mut ptes, VA_BASE) {
         Ok(r) => r,
         Err(why) => {
             note(id, format!("GpuMmu work: {}", why));
@@ -760,11 +762,11 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
         let wait: i64 = -1_000_000; // 100 ms
         ke::KeDelayExecutionThread(0, 0, &wait);
         log_channels(id, "100 ms after ENABLE_SET");
-        note(id, format!("GpuMmu work: the target 100 ms after ENABLE_SET: {}", hex(sink.va as *const u8, 32)));
+        note(id, format!("GpuMmu work: the target 100 ms after ENABLE_SET: {}", hex(pramin_read(id, sink, 32).as_ptr(), 32)));
         roots("after ENABLE_SET");
         let done = wait_fence(id, fence, 2000);
         log_fifo(id, "2 s after the submission");
-        note(id, format!("GpuMmu work: the target after: {}", hex(sink.va as *const u8, 32)));
+        note(id, format!("GpuMmu work: the target after: {}", hex(pramin_read(id, sink, 32).as_ptr(), 32)));
         if let Some(f) = with_adapter(id, |a| a.fast).and_then(|f| fast_of(f as u64)) {
             let types: Vec<String> = (0..16).filter_map(|t| {
                 let n = f.notify_types[t].load(core::sync::atomic::Ordering::Relaxed);
@@ -776,7 +778,6 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     }
     // The buffers stay: the GPU may still use them.
     core::mem::forget(dma);
-    core::mem::forget(sink);
     ntos::mm::MmUnmapIoSpace(tables, table_pages as usize * 4096);
 }
 
@@ -803,6 +804,26 @@ fn pramin_write(id: usize, addr: u64, data: &[u8]) {
     }
     unsafe { core::ptr::write_volatile((v + 0x1700) as *mut u32, saved) };
     ntos::mm::MmUnmapIoSpace(v, 0x80_0000);
+}
+
+/// `n` bytes of video memory at `addr`, through the PRAMIN window.
+fn pramin_read(id: usize, addr: u64, n: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n];
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return out };
+    let v = ntos::mm::MmMapIoSpace(bar0, 0x80_0000, 0);
+    if v == 0 {
+        return out;
+    }
+    let saved = unsafe { core::ptr::read_volatile((v + 0x1700) as *const u32) };
+    for (i, c) in out.chunks_mut(4).enumerate() {
+        let at = addr + i as u64 * 4;
+        unsafe { core::ptr::write_volatile((v + 0x1700) as *mut u32, (at >> 16) as u32) };
+        let d = unsafe { core::ptr::read_volatile((v + 0x700000 + (at & 0xFFFF)) as *const u32) }.to_le_bytes();
+        c.copy_from_slice(&d[..c.len()]);
+    }
+    unsafe { core::ptr::write_volatile((v + 0x1700) as *mut u32, saved) };
+    ntos::mm::MmUnmapIoSpace(v, 0x80_0000);
+    out
 }
 
 /// The channel on PBDMA 1: its instance block (PCCSR's INST, 0x800000 +
