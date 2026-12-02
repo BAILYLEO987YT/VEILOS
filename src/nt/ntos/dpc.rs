@@ -156,7 +156,7 @@ fn drain_inner() {
 /// Distinct runs of a driver's DPC routine: the routine, the calls it made
 /// on its CPU (repeats folded), how many runs made exactly those. Fixed
 /// size, no allocation: DPCs run at DISPATCH_LEVEL.
-const SIGS: usize = 16;
+const SIGS: usize = 32;
 const SIG_CALLS: usize = 96;
 struct Sig {
     routine: u64,
@@ -238,6 +238,11 @@ pub extern "win64" fn KeInitializeTimer(t: *mut u8) {
 
 /// KeSetTimerEx(Timer, DueTime (100 ns, negative = relative), Period (ms),
 /// Dpc): TRUE if it was already set.
+/// Whether timer `t` is still waiting to fire.
+pub fn timer_pending(t: u64) -> bool {
+    TIMERS.lock().iter().any(|&(x, _)| x as u64 == t)
+}
+
 pub extern "win64" fn KeSetTimerEx(t: *mut u8, due: i64, period: i32, dpc: *mut u8) -> u8 {
     let now = crate::arch::time::now_ms();
     let at = if due < 0 {

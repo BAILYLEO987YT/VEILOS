@@ -278,6 +278,12 @@ pub fn what_at(n: u64) -> Option<u64> {
     (e.seq.load(Ordering::Acquire) == n + 1).then(|| e.what.load(Ordering::Relaxed))
 }
 
+/// Entry `n`'s first three arguments, if it's still in the ring.
+pub fn args_at(n: u64) -> Option<[u64; 3]> {
+    let e = &ENTRIES[(n as usize) % RING];
+    (e.seq.load(Ordering::Acquire) == n + 1).then(|| core::array::from_fn(|i| e.a[i].load(Ordering::Relaxed)))
+}
+
 /// The CPU entry `n` was called on, if it's still in the ring.
 pub fn cpu_at(n: u64) -> Option<u64> {
     let e = &ENTRIES[(n as usize) % RING];

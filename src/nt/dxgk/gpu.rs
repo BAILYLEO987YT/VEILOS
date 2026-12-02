@@ -669,6 +669,7 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     let calls_before = ntos::calltrace::seq();
     set(ctx, r.as_ptr());
     log_calls(id, calls_before, "DxgkDdiSetRootPageTable");
+    log_channels(id, "after SetRootPageTable");
     ke::set_irql(0);
     note(id, format!("GpuMmu work: DxgkDdiSetRootPageTable(context {:#x}, segment 2 {:#x}, {} entries) done; VA {:#x} maps the DMA buffer", sys.context, ROOT, ROOT_ENTRIES, VA_BASE));
     // The work: four entries written at the target, by the GPU.
@@ -705,6 +706,33 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     let calls_before = ntos::calltrace::seq();
     let st = call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()).unwrap_or(-1);
     log_calls(id, calls_before, "DxgkDdiSubmitCommandVirtual");
+    // Its timer (KeSetTimerEx(timer, due, period, dpc); the KDPC's
+    // DeferredRoutine at 0x18): what it is and whether it fires.
+    let mut timer = 0u64;
+    for n in calls_before..ntos::calltrace::seq() {
+        if ntos::calltrace::what_at(n).map(ntos::calltrace::name_of).as_deref() == Some("KeSetTimerEx") {
+            if let Some([t, due, period]) = ntos::calltrace::args_at(n) {
+                timer = t;
+                let dpc = unsafe { core::ptr::read_volatile((t + 0x30) as *const u64) };
+                let routine = if dpc != 0 && crate::mm::memory::is_mapped(dpc + 0x18) { unsafe { core::ptr::read_volatile((dpc + 0x18) as *const u64) } } else { 0 };
+                let mut at = String::new();
+                let _ = ntos::seh::write_address(&mut at, routine);
+                note(id, format!("GpuMmu work: the submit's timer {:#x}: due {} (100 ns, negative: relative), period {}, DPC {:#x} running {}", t, due as i64, period as i32, dpc, at));
+            }
+        }
+    }
+    log_channels(id, "right after the submit");
+    // (DxgkDdiResumeContext, 0x448, here never returned on the PC: it
+    // waits, without a timeout, on an event in the context NVIDIA's
+    // parked channel never sets.)
+    let after_submit = ntos::calltrace::seq();
+    let wait: i64 = -500_000; // 50 ms
+    ke::KeDelayExecutionThread(0, 0, &wait);
+    log_channels(id, "50 ms after the submit");
+    if timer != 0 {
+        note(id, format!("GpuMmu work: the submit's timer is {}", if ntos::dpc::timer_pending(timer) { "still waiting" } else { "no longer waiting (fired or cancelled)" }));
+    }
+    log_calls(id, after_submit, "the driver, in the 50 ms after the submit,");
     note(id, format!("GpuMmu work: DxgkDdiSubmitCommandVirtual(paging, VA {:#x}, {} bytes, fence {}) -> {:#010x}", VA_BASE, used, fence, st as u32));
     if st >= 0 {
         let done = wait_fence(id, fence, 2000);
@@ -734,7 +762,7 @@ fn log_fifo(id: usize, when: &str) {
     note(id, format!("GpuMmu work: command fetch {}:", when));
     // Only registers that exist: reading one that doesn't raises a bus
     // (MMIO fault) interrupt NVIDIA logs as an error.
-    for &(off, len) in &[(0x2100u64, 0x4u64), (0x2270, 0x8), (0x2280, 0x28), (0x2640, 0x10), (0x2668, 0x4), (0x40000, 0x4), (0x40008, 0x5c), (0x42000, 0x4), (0x42008, 0x5c), (0x42084, 0x1c), (0x420a0, 0x4), (0x420ac, 0x8), (0x420c0, 0x20), (0x420e0, 0x1c), (0x42100, 0x30), (0x800000, 0x80)] {
+    for &(off, len) in &[(0x2100u64, 0x4u64), (0x2270, 0x8), (0x2280, 0x28), (0x2640, 0x40), (0x40000, 0x4), (0x40008, 0x5c), (0x42000, 0x4), (0x42008, 0x5c), (0x42084, 0x1c), (0x420a0, 0x4), (0x420ac, 0x8), (0x420c0, 0x20), (0x420e0, 0x1c), (0x42100, 0x30), (0x800000, 0x100)] {
         let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
         if va == 0 {
             continue;
@@ -762,4 +790,22 @@ fn log_calls(id: usize, from: u64, what: &str) {
         }
     }
     note(id, format!("GpuMmu work: {} made {} call(s) into VEILOS: {}", what, to - from, names.join(", ")));
+}
+
+/// Channels 16-19's control words (PCCSR 0x800080+: instance, then bit 0
+/// enable, 22 PBDMA faulted, 23 engine faulted, 24-27 status, 28 busy) and
+/// PBDMA 1's status, while tracing.
+fn log_channels(id: usize, when: &str) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let va = ntos::mm::MmMapIoSpace(bar0 + 0x800000, 0x1000, 0);
+    let vb = ntos::mm::MmMapIoSpace(bar0 + 0x42000, 0x1000, 0);
+    if va == 0 || vb == 0 {
+        return;
+    }
+    let r = |base: u64, off: u64| unsafe { core::ptr::read_volatile((base + off) as *const u32) };
+    note(id, format!("GpuMmu work: channels {}: 16 {:08x} {:08x}, 17 {:08x} {:08x}, 18 {:08x} {:08x}, 19 {:08x} {:08x}; PBDMA 1 status {:08x}, channel {:#x}, GP get/put {:#x}/{:#x}",
+        when, r(va, 0x80), r(va, 0x84), r(va, 0x88), r(va, 0x8C), r(va, 0x90), r(va, 0x94), r(va, 0x98), r(va, 0x9C),
+        r(vb, 0x100), r(vb, 0x120), r(vb, 0x14), r(vb, 0)));
+    ntos::mm::MmUnmapIoSpace(va, 0x1000);
+    ntos::mm::MmUnmapIoSpace(vb, 0x1000);
 }
