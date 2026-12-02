@@ -30,6 +30,7 @@
 pub mod cb;
 pub mod device;
 pub mod gpu;
+pub mod gpummu;
 pub mod gpuva;
 pub mod pmo;
 pub mod vidmm;
@@ -1290,13 +1291,14 @@ fn bring_up(id: usize, children: u32) {
                 // Presents through the driver's engine, if it can (gpu.rs).
                 if let Some(sys) = with_adapter(id, |a| a.system).flatten() {
                     let (pw, ph) = with_adapter(id, |a| a.mode.map(|m| (m.width, m.height))).flatten().unwrap_or((w, h));
-                    gpu::start(id, &sys, &p, pw, ph);
-                    if !gpu::running(id) && ntos::tracing() && with_adapter(id, |a| a.wddm_version >= WDDM_2_0).unwrap_or(false) {
-                        gpu::first_gpu_work(id, &sys);
+                    if with_adapter(id, |a| a.wddm_version >= WDDM_2_0).unwrap_or(false) {
+                        gpummu::start(id, &sys, &p, pw, ph);
+                    } else {
+                        gpu::start(id, &sys, &p, pw, ph);
                     }
                 }
                 with_adapter(id, |a| a.primary = Some(p));
-                if gpu::running(id) {
+                if gpu::running(id) || gpummu::running(id) {
                     present_all(id);
                 }
             }
@@ -1368,6 +1370,10 @@ pub fn present(id: usize, x: usize, y: usize, w: usize, h: usize) {
         gpu::present(id, src, stride, x, y, w, h);
         return;
     }
+    if gpummu::running(id) {
+        gpummu::present(id, src, stride, x, y, w, h);
+        return;
+    }
     let (f, ctx) = ddi(id, DDI_PRESENT_DISPLAY_ONLY);
     if f == 0 || w == 0 || h == 0 {
         return;
@@ -1406,6 +1412,7 @@ fn stop(id: usize) {
         // surface: the driver shows its own POST display again once it's
         // released.
         gpu::stop(id);
+        gpummu::stop(id);
         if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
             vidmm::destroy_primary(id, &p.primary);
         }
