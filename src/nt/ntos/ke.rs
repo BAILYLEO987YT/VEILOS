@@ -326,12 +326,12 @@ fn wait_until(mut done: impl FnMut() -> bool, timeout: *const i64, what: u64) ->
 /// DPCs still comes. Elsewhere they're left as they were.
 fn pause() {
     use x86_64::instructions::interrupts;
-    if crate::sched::kthread::others_ready() {
-        crate::sched::kthread::yield_now();
+    if crate::sched::kthread::idle_yield() {
         return;
     }
     let were_on = interrupts::are_enabled();
     interrupts::enable_and_hlt();
+    crate::sched::kthread::woke();
     if !were_on {
         interrupts::disable();
     }

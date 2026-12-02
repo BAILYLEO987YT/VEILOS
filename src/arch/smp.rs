@@ -1155,8 +1155,7 @@ pub fn park_and_wait_for_work() -> ! {
                 continue;
             }
         }
-        if crate::sched::kthread::others_ready() {
-            crate::sched::kthread::yield_now();
+        if crate::sched::kthread::idle_yield() {
             continue;
         }
         x86_64::instructions::interrupts::disable();

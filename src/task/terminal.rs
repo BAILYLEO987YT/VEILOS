@@ -1455,8 +1455,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some(t) => history.push(alloc::format!("  Package {} C", t)),
                 None => history.push(String::from("  No temperature sensor")),
             }
-            for (cpu, t, mhz) in crate::arch::cpupower::cores() {
-                history.push(alloc::format!("  CPU {}: {} C, {} MHz while running", cpu, t, mhz));
+            for (cpu, t, mhz, busy) in crate::arch::cpupower::cores() {
+                history.push(alloc::format!("  CPU {}: {} C, {}% busy, {} MHz while running", cpu, t, busy, mhz));
             }
         }
         "WORKERS" => {

@@ -121,6 +121,11 @@ struct Thread {
     entry: Option<Box<dyn FnOnce() + Send>>,
     /// Page tables this thread runs on (address_space); 0 = the kernel's.
     cr3: u64,
+    /// It last gave up the CPU with nothing to do but look again at what
+    /// it waits for (`idle_yield`)...
+    polling: bool,
+    /// ...and had looked at the CPU's `wakes` count this was.
+    seen: u64,
 }
 
 struct CpuThreads {
@@ -130,11 +135,14 @@ struct CpuThreads {
     /// TICKS when the running thread was switched in.
     slice_start: u64,
     next_id: u64,
+    /// Times this CPU woke from sleep (`woke`): what a polling thread waits
+    /// for can only have changed since then.
+    wakes: u64,
 }
 
 impl CpuThreads {
     const fn new() -> Self {
-        Self { threads: Vec::new(), current: 0, slice_start: 0, next_id: 1 }
+        Self { threads: Vec::new(), current: 0, slice_start: 0, next_id: 1, wakes: 0 }
     }
 
     fn ensure_boot_thread(&mut self) {
@@ -150,6 +158,8 @@ impl CpuThreads {
                 stack: None,
                 entry: None,
                 cr3: 0,
+                polling: false,
+                seen: 0,
             }));
             self.current = 0;
         }
@@ -159,6 +169,18 @@ impl CpuThreads {
     fn next_ready(&self) -> Option<usize> {
         let n = self.threads.len();
         (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].state == State::Ready)
+    }
+
+    /// Next Ready thread worth switching to from an idle one: one with
+    /// work, or a polling one that hasn't looked since the CPU last woke.
+    /// (Polling threads handing the CPU round between themselves would
+    /// keep it busy forever and never let it sleep.)
+    fn next_worth_running(&self) -> Option<usize> {
+        let n = self.threads.len();
+        (1..n).map(|k| (self.current + k) % n).find(|&i| {
+            let t = &self.threads[i];
+            t.state == State::Ready && (!t.polling || t.seen != self.wakes)
+        })
     }
 }
 
@@ -228,12 +250,16 @@ extern "C" fn thread_start() -> ! {
 /// Switch from the running thread to the next Ready one, leaving the running
 /// one in `becomes`. Interrupts must be off. Returns false (and does nothing)
 /// if no other thread is Ready.
-unsafe fn reschedule(cpu: usize, becomes: State) -> bool {
+unsafe fn reschedule(cpu: usize, becomes: State, idle: bool) -> bool {
     let (old, new) = {
         let mut ct = CPUS[cpu].lock();
         ct.ensure_boot_thread();
-        let Some(next) = ct.next_ready() else { return false };
+        let next = if idle { ct.next_worth_running() } else { ct.next_ready() };
         let cur = ct.current;
+        let wakes = ct.wakes;
+        ct.threads[cur].polling = idle;
+        ct.threads[cur].seen = wakes;
+        let Some(next) = next else { return false };
         ct.threads[cur].state = becomes;
         ct.threads[next].state = State::Running;
         ct.current = next;
@@ -363,6 +389,8 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         stack: Some(stack),
         entry: Some(Box::new(f)),
         cr3,
+        polling: false,
+        seen: 0,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };
@@ -388,7 +416,7 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
 pub fn exit_current() -> ! {
     x86_64::instructions::interrupts::disable();
     let cpu = crate::arch::smp::cpu_index();
-    unsafe { reschedule(cpu, State::Dead) };
+    unsafe { reschedule(cpu, State::Dead, false) };
     // reschedule only fails if nothing else is Ready, but the CPU's boot
     // thread always is, unless this *is* the boot thread.
     panic!("[KTHREAD] boot thread tried to exit");
@@ -399,9 +427,29 @@ pub fn exit_current() -> ! {
 pub fn yield_now() {
     let cpu = crate::arch::smp::cpu_index();
     without_interrupts(|| unsafe {
-        reschedule(cpu, State::Ready);
+        reschedule(cpu, State::Ready, false);
     });
     reap(cpu);
+}
+
+/// For a thread with nothing to do but look again at what it waits for
+/// (a CPU's idle loop, a driver's wait): give the CPU to a thread with
+/// work, or to another such thread that hasn't looked since the CPU last
+/// woke. False: nobody needs it, so sleep until an interrupt (then call
+/// `woke`).
+pub fn idle_yield() -> bool {
+    let cpu = crate::arch::smp::cpu_index();
+    let switched = without_interrupts(|| unsafe { reschedule(cpu, State::Ready, true) });
+    reap(cpu);
+    switched
+}
+
+/// This CPU woke from sleep: every polling thread may look again.
+pub fn woke() {
+    let cpu = crate::arch::smp::cpu_index();
+    if cpu < MAX_CPUS {
+        without_interrupts(|| CPUS[cpu].lock().wakes += 1);
+    }
 }
 
 /// Yield if another thread is waiting and this one has run for `slice_ms`.
@@ -445,7 +493,7 @@ pub fn preempt_from_timer() {
         now_ms().wrapping_sub(ct.slice_start) >= slice
     };
     if due {
-        unsafe { reschedule(cpu, State::Ready) };
+        unsafe { reschedule(cpu, State::Ready, false) };
     }
 }
 

@@ -1020,6 +1020,7 @@ impl core::future::Future for SleepFuture {
 extern "x86-interrupt" fn ap_timer_interrupt_handler(stack_frame: InterruptStackFrame) {
     crate::arch::smp::lapic_eoi();
     crate::sys::watchdog::ap_tick();
+    crate::arch::cpupower::sample();
     if stack_frame.code_segment & 0x3 == 3 {
         crate::exec::loader::kill_if_requested();
         crate::sched::kthread::preempt_from_timer();
@@ -1092,6 +1093,7 @@ extern "x86-interrupt" fn timer_interrupt_handler(
     TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::serial_tick();
     crate::sys::sampler::sample(stack_frame.instruction_pointer.as_u64());
+    crate::arch::cpupower::sample();
     
     let tick = if crate::arch::time::is_calibrated() {
         let now = crate::arch::time::now_ms();

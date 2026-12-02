@@ -58,6 +58,9 @@ static CORE_MHZ: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS]
 static LAST_SAMPLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_APERF: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_MPERF: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static LAST_TSC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Percent of the time each CPU was running (not asleep), last half second.
+static CORE_BUSY: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
     unsafe { core::arch::x86_64::__cpuid_count(leaf, 0) }
@@ -145,10 +148,10 @@ pub fn summary() -> alloc::string::String {
 /// caller found nothing to do; returns with them enabled, the interrupt
 /// handled.
 pub fn idle() {
-    sample();
     let hint = MWAIT_HINT.load(Ordering::Relaxed);
     if hint == u32::MAX {
         x86_64::instructions::interrupts::enable_and_hlt();
+        crate::sched::kthread::woke();
         return;
     }
     static LINE: AtomicU64 = AtomicU64::new(0);
@@ -157,10 +160,12 @@ pub fn idle() {
         core::arch::asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack));
     }
     x86_64::instructions::interrupts::enable();
+    crate::sched::kthread::woke();
 }
 
-/// This CPU's temperature and speed, at most twice a second.
-fn sample() {
+/// This CPU's temperature, speed and how busy it was, at most twice a
+/// second: from its timer tick, so a CPU that never idles is measured too.
+pub fn sample() {
     if !THERMAL.load(Ordering::Relaxed) {
         return;
     }
@@ -183,6 +188,12 @@ fn sample() {
         if dm > 0 {
             CORE_MHZ[cpu].store((da as u128 * BASE_MHZ.load(Ordering::Relaxed) as u128 / dm as u128) as u32, Ordering::Relaxed);
         }
+        // MPERF counts at the TSC's rate, only while the CPU runs (C0).
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let dt = tsc.wrapping_sub(LAST_TSC[cpu].swap(tsc, Ordering::Relaxed));
+        if dt > 0 {
+            CORE_BUSY[cpu].store((dm as u128 * 100 / dt as u128).min(100) as u32, Ordering::Relaxed);
+        }
     }
 }
 
@@ -196,12 +207,13 @@ pub fn package_temp() -> Option<i32> {
     CORE_TEMP.iter().map(|t| t.load(Ordering::Relaxed)).filter(|&t| t != i32::MIN).max()
 }
 
-/// Per CPU: (index, temperature, MHz while running) for those sampled.
-pub fn cores() -> alloc::vec::Vec<(usize, i32, u32)> {
+/// Per CPU: (index, temperature, MHz while running, percent busy) for
+/// those sampled.
+pub fn cores() -> alloc::vec::Vec<(usize, i32, u32, u32)> {
     (0..MAX_CPUS)
         .filter_map(|i| {
             let t = CORE_TEMP[i].load(Ordering::Relaxed);
-            (t != i32::MIN).then(|| (i, t, CORE_MHZ[i].load(Ordering::Relaxed)))
+            (t != i32::MIN).then(|| (i, t, CORE_MHZ[i].load(Ordering::Relaxed), CORE_BUSY[i].load(Ordering::Relaxed)))
         })
         .collect()
 }
