@@ -605,52 +605,64 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     // Not cache coherent: the buffer is uncached.
     let mut leaf_in: Vec<u8> = (0..pages).flat_map(|i| pte(1, (dma.phys >> 12) + i, false)).collect();
     let Some(leaf_out) = encode(id, sys, &dma, &mut private, 0, &mut leaf_in) else { return };
-    // The tables in system memory (uncached), where the CPU writes them:
-    // video memory's are the GPU's to write (segment 2 has no CPU window),
-    // and unwritten ones stopped PBDMA 1 at our buffer's first command.
-    // The leaf table in system memory (the CPU writes it); the root table
-    // in video memory (NVIDIA refuses a context whose root is elsewhere),
-    // written through segment 2's CPU host aperture: pages of it mapped
-    // onto the root's with DxgkDdiMapCpuHostAperture.
-    let Some(leaf) = Dma::new_uncached(128 << 10) else { return };
-    let mut root_in = pte(1, leaf.phys >> 12, false).to_vec();
-    let Some(root_out) = encode(id, sys, &dma, &mut private, 1, &mut root_in) else { return };
-    note(id, format!("GpuMmu work: page {:#x} as a leaf entry: {}; the leaf table (system memory {:#x}) as a root entry: {}",
-        dma.phys, hex(leaf_out.as_ptr(), 8), leaf.phys, hex(root_out.as_ptr(), 8)));
-    unsafe {
-        let li = ((VA_BASE >> 12) & 0x3FFF) as usize;
-        core::ptr::copy_nonoverlapping(leaf_out.as_ptr(), (leaf.va as *mut u8).add(li * 8), leaf_out.len());
-    }
+    // Both tables in video memory, where GPUMMUCAPS puts every level
+    // (segment 2), written through segment 2's CPU host aperture: pages of
+    // it mapped onto theirs with DxgkDdiMapCpuHostAperture. The root's 16
+    // pages at ROOT (NVIDIA refuses a context whose root is elsewhere), the
+    // leaf's 32 right after it.
     const ROOT: u64 = 34 << 20;
     let root_pages = (ROOT_ENTRIES as u64 * 8 / 4096) as u32;
-    let mut aperture: Vec<u32> = (0..root_pages).collect();
-    let mut segment: Vec<u64> = (0..root_pages as u64).map(|i| (ROOT >> 12) + i).collect();
+    let leaf_at = ROOT + root_pages as u64 * 4096;
+    let table_pages = root_pages + (128 << 10) / 4096;
+    let mut root_in = pte(2, leaf_at >> 12, false).to_vec();
+    let Some(root_out) = encode(id, sys, &dma, &mut private, 1, &mut root_in) else { return };
+    note(id, format!("GpuMmu work: page {:#x} as a leaf entry: {}; the leaf table (segment 2 {:#x}) as a root entry: {}",
+        dma.phys, hex(leaf_out.as_ptr(), 8), leaf_at, hex(root_out.as_ptr(), 8)));
+    let mut aperture: Vec<u32> = (0..table_pages).collect();
+    let mut segment: Vec<u64> = (0..table_pages as u64).map(|i| (ROOT >> 12) + i).collect();
     let mut m = [0u8; 0x28];
     unsafe {
         wr::<u16>(m.as_mut_ptr(), 8, 2);
-        wr::<u64>(m.as_mut_ptr(), 0x10, root_pages as u64);
+        wr::<u64>(m.as_mut_ptr(), 0x10, table_pages as u64);
         wr::<u64>(m.as_mut_ptr(), 0x18, aperture.as_mut_ptr() as u64);
         wr::<u64>(m.as_mut_ptr(), 0x20, segment.as_mut_ptr() as u64);
     }
     let st = call(id, DDI_MAP_CPU_HOST_APERTURE, None, m.as_mut_ptr()).unwrap_or(-1);
-    note(id, format!("GpuMmu work: DxgkDdiMapCpuHostAperture({} pages: aperture 0.. onto segment 2 {:#x}) -> {:#010x}", root_pages, ROOT, st as u32));
+    note(id, format!("GpuMmu work: DxgkDdiMapCpuHostAperture({} pages: aperture 0.. onto segment 2 {:#x}) -> {:#010x}", table_pages, ROOT, st as u32));
     if st < 0 {
         return;
     }
-    let root_cpu = ntos::mm::MmMapIoSpace(seg2.cpu, root_pages as usize * 4096, 0);
-    if root_cpu == 0 {
+    let tables = ntos::mm::MmMapIoSpace(seg2.cpu, table_pages as usize * 4096, 0);
+    if tables == 0 {
         return;
     }
+    let ri = (VA_BASE >> 26) as usize;
+    let li = ((VA_BASE >> 12) & 0x3FFF) as usize;
+    let leaf_cpu = tables + root_pages as u64 * 4096;
     unsafe {
-        core::ptr::write_bytes(root_cpu as *mut u8, 0, root_pages as usize * 4096);
-        let ri = (VA_BASE >> 26) as usize;
-        core::ptr::copy_nonoverlapping(root_out.as_ptr(), (root_cpu as *mut u8).add(ri * 8), 8);
-        let back = hex((root_cpu as *const u8).add(ri * 8), 8);
-        let first = hex(root_cpu as *const u8, 8);
-        let page1 = hex((root_cpu as *const u8).add(4096), 8);
-        note(id, format!("GpuMmu work: the root table through the aperture: entry {} reads {}, entry 0 {}, page 1 {}", ri, back, first, page1));
+        core::ptr::write_bytes(tables as *mut u8, 0, table_pages as usize * 4096);
+        core::ptr::copy_nonoverlapping(root_out.as_ptr(), (tables as *mut u8).add(ri * 8), 8);
+        core::ptr::copy_nonoverlapping(leaf_out.as_ptr(), (leaf_cpu as *mut u8).add(li * 8), leaf_out.len());
     }
-    ntos::mm::MmUnmapIoSpace(root_cpu, root_pages as usize * 4096);
+    // The root's first entries (NVIDIA reserved 0x4000000+0x8000000 in
+    // this process, root entries 1 and 2: whether it fills them in ours)
+    // and ours, read back through the aperture.
+    let roots = |when: &str| {
+        note(id, format!("GpuMmu work: root entries {}: 0-3 {}, {} {}; leaf entry {} {}",
+            when, hex(tables as *const u8, 32), ri, hex((tables + ri as u64 * 8) as *const u8, 8), li, hex((leaf_cpu + li as u64 * 8) as *const u8, 8)));
+    };
+    roots("as written");
+    // nv91: the channel's page directory IS ROOT, but read through PRAMIN
+    // it held none of the above (entry 64 0xffffffff, NVIDIA's entry 1
+    // there): the aperture's pages land elsewhere. What MapCpuHostAperture
+    // left in its page arrays, then the tables written through PRAMIN.
+    note(id, format!("GpuMmu work: after MapCpuHostAperture, aperture pages {:?}.., segment pages {:#x?}..", &aperture[..4], &segment[..4]));
+    let mut root_img = vec![0u8; root_pages as usize * 4096];
+    root_img[ri * 8..ri * 8 + 8].copy_from_slice(&root_out[..8]);
+    let mut leaf_img = vec![0u8; 128 << 10];
+    leaf_img[li * 8..li * 8 + leaf_out.len()].copy_from_slice(&leaf_out);
+    pramin_write(id, ROOT, &root_img);
+    pramin_write(id, leaf_at, &leaf_img);
     log_fifo(id, "before the submission");
     // The context uses them.
     let mut r = [0u8; 0x20];
@@ -671,6 +683,8 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     log_calls(id, calls_before, "DxgkDdiSetRootPageTable");
     log_channels(id, "after SetRootPageTable");
     ke::set_irql(0);
+    roots("after SetRootPageTable");
+    log_instance(id, "after SetRootPageTable");
     note(id, format!("GpuMmu work: DxgkDdiSetRootPageTable(context {:#x}, segment 2 {:#x}, {} entries) done; VA {:#x} maps the DMA buffer", sys.context, ROOT, ROOT_ENTRIES, VA_BASE));
     // The work: four entries written at the target, by the GPU.
     let mut ptes: Vec<u8> = (0..4u64).flat_map(|i| pte(2, 0x3000 + i, false)).collect();
@@ -733,8 +747,21 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
         note(id, format!("GpuMmu work: the submit's timer is {}", if ntos::dpc::timer_pending(timer) { "still waiting" } else { "no longer waiting (fired or cancelled)" }));
     }
     log_calls(id, after_submit, "the driver, in the 50 ms after the submit,");
+    roots("50 ms after the submit");
+    log_instance(id, "50 ms after the submit");
+    log_pri_timeout(id);
     note(id, format!("GpuMmu work: DxgkDdiSubmitCommandVirtual(paging, VA {:#x}, {} bytes, fence {}) -> {:#010x}", VA_BASE, used, fence, st as u32));
     if st >= 0 {
+        // The experiment: the channel NVIDIA left disabled, enabled again
+        // (PCCSR ENABLE_SET, bit 10, as nouveau does), and whether PBDMA 1
+        // then fetches our commands. The log saved first: it may hang.
+        crate::task::terminal::save_kernel_log_now("before the channel enable test");
+        enable_parked_channel(id);
+        let wait: i64 = -1_000_000; // 100 ms
+        ke::KeDelayExecutionThread(0, 0, &wait);
+        log_channels(id, "100 ms after ENABLE_SET");
+        note(id, format!("GpuMmu work: the target 100 ms after ENABLE_SET: {}", hex(sink.va as *const u8, 32)));
+        roots("after ENABLE_SET");
         let done = wait_fence(id, fence, 2000);
         log_fifo(id, "2 s after the submission");
         note(id, format!("GpuMmu work: the target after: {}", hex(sink.va as *const u8, 32)));
@@ -750,7 +777,122 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     // The buffers stay: the GPU may still use them.
     core::mem::forget(dma);
     core::mem::forget(sink);
-    core::mem::forget(leaf);
+    ntos::mm::MmUnmapIoSpace(tables, table_pages as usize * 4096);
+}
+
+/// Video memory at `addr` written through the PRAMIN window (0x1700 =
+/// address >> 16, then 0x700000 + the low 16 bits), NVIDIA's value of
+/// 0x1700 put back after.
+fn pramin_write(id: usize, addr: u64, data: &[u8]) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let v = ntos::mm::MmMapIoSpace(bar0, 0x80_0000, 0);
+    if v == 0 {
+        return;
+    }
+    let saved = unsafe { core::ptr::read_volatile((v + 0x1700) as *const u32) };
+    let mut window = u64::MAX;
+    for (i, c) in data.chunks(4).enumerate() {
+        let at = addr + i as u64 * 4;
+        if at >> 16 != window {
+            window = at >> 16;
+            unsafe { core::ptr::write_volatile((v + 0x1700) as *mut u32, window as u32) };
+        }
+        let mut d = [0u8; 4];
+        d[..c.len()].copy_from_slice(c);
+        unsafe { core::ptr::write_volatile((v + 0x700000 + (at & 0xFFFF)) as *mut u32, u32::from_le_bytes(d)) };
+    }
+    unsafe { core::ptr::write_volatile((v + 0x1700) as *mut u32, saved) };
+    ntos::mm::MmUnmapIoSpace(v, 0x80_0000);
+}
+
+/// The channel on PBDMA 1: its instance block (PCCSR's INST, 0x800000 +
+/// channel * 8: bits 27:0 the block's address >> 12, 29:28 its target, 0
+/// video memory) and in it the page directory the GPU walks (RAMIN 0x200
+/// address and target, 0x204 the high bits, 0x208/0x20c the limit); then
+/// that directory's entries 0-3 (NVIDIA's command ring, VA 0x43c8000, is
+/// under entry 1) and 64 (ours). Video memory read through the PRAMIN
+/// window (0x1700 = address >> 16, then 0x700000 + the low 16 bits),
+/// which NVIDIA also uses: its value put back after.
+fn log_instance(id: usize, when: &str) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let v = ntos::mm::MmMapIoSpace(bar0, 0x80_0000 + 0x1000, 0);
+    if v == 0 {
+        return;
+    }
+    let r = |off: u64| unsafe { core::ptr::read_volatile((v + off) as *const u32) };
+    let w = |off: u64, x: u32| unsafe { core::ptr::write_volatile((v + off) as *mut u32, x) };
+    let ch = (r(0x42120) & 0xFFF) as u64;
+    let inst = r(0x800000 + ch * 8);
+    let mut s = format!("GpuMmu work: channel {} instance {:08x} {}", ch, inst, when);
+    if inst >> 28 & 3 == 0 && ch < 0x200 {
+        let block = (inst as u64 & 0x0FFF_FFFF) << 12;
+        let saved = r(0x1700);
+        let read = |addr: u64| {
+            w(0x1700, (addr >> 16) as u32);
+            r(0x700000 + (addr & 0xFFFF))
+        };
+        let pd: Vec<u32> = (0..4).map(|i| read(block + 0x200 + i * 4)).collect();
+        s.push_str(&format!(": page directory {:08x} {:08x}, limit {:08x} {:08x}", pd[0], pd[1], pd[2], pd[3]));
+        let dir = ((pd[1] as u64) << 32 | pd[0] as u64) & !0xFFF;
+        if pd[0] & 3 == 0 {
+            let e: Vec<String> = [0u64, 1, 2, 3, 64].iter().map(|&i| format!("{}: {:08x} {:08x}", i, read(dir + i * 8), read(dir + i * 8 + 4))).collect();
+            s.push_str(&format!("; at {:#x} entries {}", dir, e.join(", ")));
+            // Entry 64's 4 KiB-page table (high dword: address >> 8, low
+            // bits its target, 1 video memory) and its first entries.
+            let small = read(dir + 64 * 8 + 4);
+            if small & 0xF == 1 {
+                let t = ((small & !0xFF) as u64) << 8;
+                s.push_str(&format!("; its leaf at {:#x}: {:08x} {:08x} {:08x} {:08x}", t, read(t), read(t + 4), read(t + 8), read(t + 12)));
+            }
+        } else {
+            s.push_str(&format!("; directory {:#x} not in video memory", dir));
+        }
+        w(0x1700, saved);
+    }
+    note(id, s);
+    ntos::mm::MmUnmapIoSpace(v, 0x80_0000 + 0x1000);
+}
+
+/// PTIMER's PRI timeout record (0x9080 control, 0x9084/0x9088 the saved
+/// address and data, 0x908c FECS's error code): NVIDIA logs a PRI timeout
+/// (ETW event 10, code 0x8d) while it submits.
+fn log_pri_timeout(id: usize) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let v = ntos::mm::MmMapIoSpace(bar0 + 0x9000, 0x1000, 0);
+    if v == 0 {
+        return;
+    }
+    let r = |off: u64| unsafe { core::ptr::read_volatile((v + off) as *const u32) };
+    note(id, format!("GpuMmu work: PRI timeout record: {:08x} {:08x} {:08x} {:08x}", r(0x80), r(0x84), r(0x88), r(0x8C)));
+    ntos::mm::MmUnmapIoSpace(v, 0x1000);
+}
+
+/// PCCSR ENABLE_SET (bit 10 of 0x800004 + channel * 8) for the channel on
+/// PBDMA 1 (its CHANNEL register, 0x42120), if NVIDIA left it disabled.
+fn enable_parked_channel(id: usize) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let pb = ntos::mm::MmMapIoSpace(bar0 + 0x42000, 0x1000, 0);
+    let cc = ntos::mm::MmMapIoSpace(bar0 + 0x800000, 0x1000, 0);
+    if pb != 0 && cc != 0 {
+        let ch = unsafe { core::ptr::read_volatile((pb + 0x120) as *const u32) } & 0xFFF;
+        if ch < 0x200 {
+            let reg = (cc + 4 + ch as u64 * 8) as *mut u32;
+            let before = unsafe { core::ptr::read_volatile(reg) };
+            if before & 1 == 0 {
+                unsafe { core::ptr::write_volatile(reg, before | 0x400) };
+                let after = unsafe { core::ptr::read_volatile(reg) };
+                note(id, format!("GpuMmu work: channel {} PCCSR {:08x} -> ENABLE_SET -> {:08x}", ch, before, after));
+            } else {
+                note(id, format!("GpuMmu work: channel {} PCCSR {:08x}: already enabled", ch, before));
+            }
+        }
+    }
+    if pb != 0 {
+        ntos::mm::MmUnmapIoSpace(pb, 0x1000);
+    }
+    if cc != 0 {
+        ntos::mm::MmUnmapIoSpace(cc, 0x1000);
+    }
 }
 
 /// NVIDIA's command fetch (GM107, nouveau's names; reads only): PFIFO's
