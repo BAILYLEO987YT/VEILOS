@@ -59,7 +59,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
 use super::{ddi, fast_of, note, rd, with_adapter, wr, Ddi};
-use crate::nt::ntos::{ke, mm, NtStatus};
+use crate::nt::ntos::{self, ke, mm, NtStatus};
 
 const DDI_PATCH: Ddi = Ddi(0, 0xC8);
 const DDI_SUBMIT_COMMAND: Ddi = Ddi(0, 0xD0);
@@ -85,8 +85,18 @@ struct Dma {
 
 impl Dma {
     fn new(size: usize) -> Option<Dma> {
+        Self::alloc(size, false)
+    }
+
+    /// Uncached: a GPU that doesn't snoop the CPU's caches reads what was
+    /// written (NVIDIA ran an older copy of a cached paging buffer on the PC).
+    fn new_uncached(size: usize) -> Option<Dma> {
+        Self::alloc(size, true)
+    }
+
+    fn alloc(size: usize, uncached: bool) -> Option<Dma> {
         let size = (size.max(4096) + 4095) & !4095;
-        let va = mm::MmAllocateContiguousMemory(size, u64::MAX);
+        let va = if uncached { mm::MmAllocateNonCachedMemory(size) } else { mm::MmAllocateContiguousMemory(size, u64::MAX) };
         if va == 0 {
             return None;
         }
@@ -439,4 +449,272 @@ pub fn stop(id: usize) {
         super::vidmm::destroy_primary(id, &st.allocation);
     }
     note(id, format!("present engine stopped: {} present(s), {} waited, fence {} done {}", e.presents, e.skipped, e.fence, fence_done(id)));
+}
+
+// -----| GpuMmu: the first work (W4, NVIDIA on the test PC) |-----
+//
+// NVIDIA (WDDM 3.2) is a GpuMmu driver: page table update mode 2 (the GPU
+// writes page table entries from paging buffers, at physical addresses),
+// 40-bit GPU virtual addresses, two levels (leaf 0: 128 KiB, 4 KiB pages;
+// root 1: resizable, GetRootPageTableSize), both in segment 2 (video
+// memory). Segment 1, its aperture, is the size of system memory: assumed
+// to be system memory at its physical addresses.
+//
+// While tracing, once (an experiment, W4): the system process's address
+// space made by hand and a paging buffer submitted in it.
+// 1. The driver encodes page table entries (BuildPagingBuffer
+//    UPDATE_PAGE_TABLE starts its paging buffer with them, 8 bytes each:
+//    a leaf entry is (address >> 8) | valid, target bits above 32; a root
+//    entry has the 4 KiB-page table's (address >> 8) | 1 in its upper
+//    half, the 64 KiB one's in its lower).
+// 2. Writing them needs the GPU: segment 2's "CPU address" is one page
+//    mirrored at every offset over memory NVIDIA uses (markers written
+//    through it reached the screen). So the tables at ROOT and LEAF are
+//    only named, not written, so far.
+// 3. SetRootPageTable on the system context, then an UPDATE_PAGE_TABLE
+//    writing four entries into a system memory page, submitted with
+//    SubmitCommandVirtual. On the PC (2026-12-02): with the context on node
+//    0 nothing reached the GPU; on the paging node (5) the runlist is
+//    resubmitted and PBDMA 1 fetches, but the paging buffer doesn't run
+//    (the page is unchanged) and no DMA completion is reported.
+//
+// DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (at 0x28; 0x68): PageTableLevel 0,
+// hAllocation 8, PageTableAddress 0x10 (D3DGPU_PHYSICAL_ADDRESS: SegmentId,
+// pad, SegmentOffset), pPageTableEntries 0x20, StartIndex 0x28,
+// NumPageTableEntries 0x2C, Flags 0x34, DriverProtection 0x38,
+// AllocationOffsetInBytes 0x40, hProcess 0x48, UpdateMode 0x50,
+// pPageTableEntries64KB 0x58, FirstPteVirtualAddress 0x60.
+// DXGKARG_BUILDPAGINGBUFFER: hSystemContext 0x128, DmaBufferGpuVirtualAddress
+// 0x130, DmaBufferWriteOffset 0x138. DXGK_PTE (0x10): flags (Valid 0, Zero
+// 1, CacheCoherent 2, ReadOnly 3, NoExecute 4, Segment 5-9, LargePage 10),
+// PageAddress (>> 12). DXGKARG_SUBMITCOMMANDVIRTUAL (0x40): hContext 0,
+// DmaBufferVirtualAddress 8, DmaBufferSize 0x10, pDmaBufferPrivateData 0x18,
+// DmaBufferPrivateDataSize 0x20, DmaBufferUmdPrivateDataSize 0x24,
+// SubmissionFenceId 0x28, VidPnSourceId 0x2C, FlipInterval 0x30, Flags
+// 0x34, EngineOrdinal 0x38, NodeOrdinal 0x3C.
+
+const OP_UPDATE_PAGE_TABLE: u32 = 11;
+const DDI_SUBMIT_COMMAND_VIRTUAL: Ddi = Ddi(0, 0x2D0);
+const TARGET: u64 = 32 << 20;
+
+fn hex(p: *const u8, n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!("{:02x}", unsafe { core::ptr::read_volatile(p.add(i)) }));
+        if i % 4 == 3 {
+            s.push(' ');
+        }
+    }
+    s
+}
+
+/// DXGK_PTE flags: Valid 0, CacheCoherent 2, Segment 5-9,
+/// PageTablePageSize 17-18 (4 KiB 0).
+fn pte(segment: u32, page: u64, coherent: bool) -> [u8; 0x10] {
+    let flags: u64 = 1 | ((coherent as u64) << 2) | ((segment as u64 & 0x1F) << 5);
+    let mut e = [0u8; 0x10];
+    e[0..8].copy_from_slice(&flags.to_le_bytes());
+    e[8..16].copy_from_slice(&page.to_le_bytes());
+    e
+}
+
+/// A paging buffer the driver builds for an UPDATE_PAGE_TABLE of `entries`
+/// at `level`, written at segment 2 `table` from index `start`; the buffer
+/// at GPU virtual address `va`. (status, DMA bytes, private bytes).
+fn build_update(id: usize, sys: &super::device::System, dma: &Dma, private: &mut [u8], level: u32, (segment, table): (u32, u64), start: u32, entries: &mut [u8], va: u64) -> Result<(NtStatus, u64, u64), String> {
+    let n = (entries.len() / 0x10) as u32;
+    // The 64 KiB-page entries beside them (a dual page table): none valid.
+    // NVIDIA reads them for a root entry (a null list faulted on the PC).
+    let mut big = vec![0u8; entries.len()];
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, dma.va);
+        wr::<u32>(q, 8, dma.size as u32);
+        wr::<u64>(q, 0x10, private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, private.len() as u32);
+        wr::<u32>(q, 0x1C, OP_UPDATE_PAGE_TABLE);
+        let u = q.add(0x28);
+        wr::<u32>(u, 0, level);
+        wr::<u32>(u, 0x10, segment);
+        wr::<u64>(u, 0x18, table);
+        wr::<u64>(u, 0x20, entries.as_mut_ptr() as u64);
+        wr::<u32>(u, 0x28, start);
+        wr::<u32>(u, 0x2C, n);
+        // The process whose page table it is: NVIDIA reads it (a null one
+        // faulted on the PC).
+        wr::<u64>(u, 0x48, sys.process);
+        wr::<u32>(u, 0x50, 2); // DXGK_PAGETABLEUPDATE_GPU_PHYSICAL
+        wr::<u64>(u, 0x58, big.as_mut_ptr() as u64);
+        wr::<u64>(q, 0x128, sys.context);
+        wr::<u64>(q, 0x130, va);
+    }
+    let st = call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr())?;
+    let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
+    Ok((st, dma_end.wrapping_sub(dma.va), priv_end.wrapping_sub(private.as_ptr() as u64)))
+}
+
+/// The driver's own encoding of `entries` at `level`: NVIDIA's paging
+/// buffer for an update starts with the entries as it writes them, 8 bytes
+/// each (seen on the PC: (address >> 8) | valid). Built, not submitted.
+fn encode(id: usize, sys: &super::device::System, dma: &Dma, private: &mut [u8], level: u32, entries: &mut [u8]) -> Option<Vec<u8>> {
+    let n = entries.len() / 0x10;
+    unsafe { core::ptr::write_bytes(dma.va as *mut u8, 0, n * 8) };
+    match build_update(id, sys, dma, private, level, (2, TARGET), 0, entries, VA_BASE) {
+        Ok((st, used, _)) if st >= 0 && used as usize >= n * 8 => {
+            Some(unsafe { core::slice::from_raw_parts(dma.va as *const u8, n * 8) }.to_vec())
+        }
+        Ok((st, used, _)) => {
+            note(id, format!("GpuMmu: encoding level {} -> {:#010x}, {} bytes", level, st as u32, used));
+            None
+        }
+        Err(why) => {
+            note(id, format!("GpuMmu: encoding level {}: {}", level, why));
+            None
+        }
+    }
+}
+
+/// The system process's GPU address space, in segment 2: its root table
+/// (8192 entries) at ROOT, one leaf table (64 MiB of 4 KiB pages) at LEAF,
+/// mapping VA_BASE.. to the DMA buffer's pages.
+const ROOT: u64 = 34 << 20;
+const LEAF: u64 = 35 << 20;
+const VA_BASE: u64 = 1 << 32;
+const ROOT_ENTRIES: u32 = 8192;
+const DDI_SET_ROOT_PAGE_TABLE: Ddi = Ddi(0, 0x2D8);
+
+pub fn first_gpu_work(id: usize, sys: &super::device::System) {
+    let Some(seg2) = with_adapter(id, |a| a.segments.get(1).copied()).flatten() else { return };
+    let paging = with_adapter(id, |a| a.paging).unwrap_or((0, 0, 0));
+    let Some(dma) = Dma::new_uncached(paging.1.max(sys.dma_size).max(0x10000) as usize) else { return };
+    let mut private = vec![0u8; paging.2.max(sys.private_size).max(0x1000) as usize];
+    if seg2.cpu == 0 {
+        note(id, String::from("GpuMmu work: segment 2 has no CPU window"));
+        return;
+    }
+    // No writes through segment 2's "CPU window": it's one page mirrored
+    // at every offset, over memory NVIDIA uses (its markers reached the
+    // screen, and NVIDIA's interrupt handler logged errors after them).
+    let _ = seg2;
+    // The encodings: the DMA buffer's pages (system memory, segment 1) as
+    // leaf entries, the leaf table (segment 2) as a root entry.
+    let pages = (dma.size / 4096) as u64;
+    // Not cache coherent: the buffer is uncached.
+    let mut leaf_in: Vec<u8> = (0..pages).flat_map(|i| pte(1, (dma.phys >> 12) + i, false)).collect();
+    let Some(leaf_out) = encode(id, sys, &dma, &mut private, 0, &mut leaf_in) else { return };
+    let mut root_in = pte(2, LEAF >> 12, false).to_vec();
+    let Some(root_out) = encode(id, sys, &dma, &mut private, 1, &mut root_in) else { return };
+    note(id, format!("GpuMmu work: page {:#x} as a leaf entry: {}; the leaf table as a root entry: {}", dma.phys, hex(leaf_out.as_ptr(), 8), hex(root_out.as_ptr(), 8)));
+    let _ = (root_out, leaf_out);
+    log_fifo(id, "before the submission");
+    // The context uses them.
+    let mut r = [0u8; 0x20];
+    unsafe {
+        wr::<u64>(r.as_mut_ptr(), 0, sys.context);
+        wr::<u32>(r.as_mut_ptr(), 8, 2);
+        wr::<u64>(r.as_mut_ptr(), 0x10, ROOT);
+        wr::<u32>(r.as_mut_ptr(), 0x18, ROOT_ENTRIES);
+    }
+    let (f, ctx) = ddi(id, DDI_SET_ROOT_PAGE_TABLE);
+    if f == 0 {
+        note(id, String::from("GpuMmu work: no DxgkDdiSetRootPageTable"));
+        return;
+    }
+    let set: extern "win64" fn(u64, *const u8) = unsafe { core::mem::transmute(f) };
+    let calls_before = ntos::calltrace::seq();
+    set(ctx, r.as_ptr());
+    log_calls(id, calls_before, "DxgkDdiSetRootPageTable");
+    ke::set_irql(0);
+    note(id, format!("GpuMmu work: DxgkDdiSetRootPageTable(context {:#x}, segment 2 {:#x}, {} entries) done; VA {:#x} maps the DMA buffer", sys.context, ROOT, ROOT_ENTRIES, VA_BASE));
+    // The work: four entries written at the target, by the GPU.
+    let mut ptes: Vec<u8> = (0..4u64).flat_map(|i| pte(2, 0x3000 + i, false)).collect();
+    // The target in system memory (segment 1 at its physical address), so
+    // the CPU reads what the GPU wrote.
+    let Some(sink) = Dma::new_uncached(0x1000) else { return };
+    unsafe { core::ptr::write_bytes(sink.va as *mut u8, 0xA5, 64) };
+    note(id, format!("GpuMmu work: the target: system memory {:#x}, before: {}", sink.phys, hex(sink.va as *const u8, 32)));
+    let (st, used, pused) = match build_update(id, sys, &dma, &mut private, 0, (1, sink.phys), 0, &mut ptes, VA_BASE) {
+        Ok(r) => r,
+        Err(why) => {
+            note(id, format!("GpuMmu work: {}", why));
+            return;
+        }
+    };
+    note(id, format!("GpuMmu work: the update -> {:#010x}: {} DMA bytes; {}", st as u32, used, hex(dma.va as *const u8, (used as usize).min(96))));
+    if st < 0 || used == 0 || used > dma.size as u64 {
+        return;
+    }
+    let fence = fence_done(id).wrapping_add(1).max(1);
+    let mut v = [0u8; 0x40];
+    unsafe {
+        let q = v.as_mut_ptr();
+        wr::<u64>(q, 0, sys.context);
+        wr::<u64>(q, 8, VA_BASE);
+        wr::<u32>(q, 0x10, used as u32);
+        wr::<u64>(q, 0x18, private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x20, pused as u32);
+        wr::<u32>(q, 0x28, fence);
+        wr::<u32>(q, 0x34, SUBMIT_PAGING);
+        wr::<u32>(q, 0x3C, sys.node);
+    }
+    let calls_before = ntos::calltrace::seq();
+    let st = call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()).unwrap_or(-1);
+    log_calls(id, calls_before, "DxgkDdiSubmitCommandVirtual");
+    note(id, format!("GpuMmu work: DxgkDdiSubmitCommandVirtual(paging, VA {:#x}, {} bytes, fence {}) -> {:#010x}", VA_BASE, used, fence, st as u32));
+    if st >= 0 {
+        let done = wait_fence(id, fence, 2000);
+        log_fifo(id, "2 s after the submission");
+        note(id, format!("GpuMmu work: the target after: {}", hex(sink.va as *const u8, 32)));
+        if let Some(f) = with_adapter(id, |a| a.fast).and_then(|f| fast_of(f as u64)) {
+            let types: Vec<String> = (0..16).filter_map(|t| {
+                let n = f.notify_types[t].load(core::sync::atomic::Ordering::Relaxed);
+                (n > 0).then(|| format!("type {}: {}", t, n))
+            }).collect();
+            note(id, format!("GpuMmu work: DxgkCbNotifyInterrupt calls so far: {}", types.join(", ")));
+        }
+        note(id, format!("GpuMmu work: fence {} {} (last reported {})", fence, if done { "done" } else { "NOT done in 2 s" }, fence_done(id)));
+    }
+    // The buffers stay: the GPU may still use them.
+    core::mem::forget(dma);
+    core::mem::forget(sink);
+}
+
+/// NVIDIA's command fetch (GM107, nouveau's names; reads only): PFIFO's
+/// interrupt 0x2100, the runlist 0x2270-0x2284, the channel table's first
+/// entries 0x800000, and PBDMA 0's GPFIFO get/put and push buffer state
+/// 0x40000-0x40100: whether a submission reached the GPU.
+fn log_fifo(id: usize, when: &str) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    note(id, format!("GpuMmu work: command fetch {}:", when));
+    // Only registers that exist: reading one that doesn't raises a bus
+    // (MMIO fault) interrupt NVIDIA logs as an error.
+    for &(off, len) in &[(0x2100u64, 0x4u64), (0x2270, 0x8), (0x2280, 0x28), (0x2640, 0x10), (0x2668, 0x4), (0x40000, 0x4), (0x40008, 0x5c), (0x42000, 0x4), (0x42008, 0x5c), (0x800000, 0x80)] {
+        let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
+        if va == 0 {
+            continue;
+        }
+        let base = va + (off & 0xFFF);
+        for row in (0..len).step_by(0x20) {
+            let mut line = format!("  {:#08x}:", off + row);
+            for k in (0..0x20u64).step_by(4).filter(|k| row + k < len) {
+                line.push_str(&format!(" {:08x}", unsafe { core::ptr::read_volatile((base + row + k) as *const u32) }));
+            }
+            note(id, line);
+        }
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
+    }
+}
+
+/// The driver's calls into VEILOS since `from` (calltrace's numbering),
+/// while tracing: what a DDI did.
+fn log_calls(id: usize, from: u64, what: &str) {
+    let to = ntos::calltrace::seq();
+    let mut names: Vec<String> = Vec::new();
+    for n in from..to.min(from + 64) {
+        if let Some(w) = ntos::calltrace::what_at(n) {
+            names.push(ntos::calltrace::name_of(w));
+        }
+    }
+    note(id, format!("GpuMmu work: {} made {} call(s) into VEILOS: {}", what, to - from, names.join(", ")));
 }

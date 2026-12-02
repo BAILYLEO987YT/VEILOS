@@ -125,6 +125,8 @@ pub struct Adapter {
     /// From DxgkDdiQueryAdapterInfo (full WDDM): DXGK_DRIVERCAPS.WDDMVersion
     /// and the memory segments the driver describes.
     pub wddm_version: u32,
+    /// DXGK_DRIVERCAPS.MemoryManagementCaps.PagingNode.
+    pub paging_node: u32,
     pub segments: Vec<Segment>,
     /// QUERYSEGMENT's paging buffers: their segment (0: system memory),
     /// size and private data's size.
@@ -191,6 +193,8 @@ pub struct Fast {
     pub dpcs: AtomicU64,
     /// DxgkCbNotifyInterrupt calls, and the last DXGK_INTERRUPT_TYPE.
     pub notifies: AtomicU64,
+    /// DxgkCbNotifyInterrupt calls by DXGK_INTERRUPT_TYPE (0-15).
+    pub notify_types: [AtomicU64; 16],
     pub last_notify: AtomicU64,
     /// The last DMA buffer's fence the driver reported done
     /// (DXGK_INTERRUPT_DMA_COMPLETED).
@@ -411,6 +415,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         log: Vec::new(),
         fast: 0,
         wddm_version: 0,
+        paging_node: 0,
         segments: Vec::new(),
         paging: (0, 0, 0),
         primary: None,
@@ -445,6 +450,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         claimed: AtomicU64::new(0),
         dpcs: AtomicU64::new(0),
         notifies: AtomicU64::new(0),
+        notify_types: [const { AtomicU64::new(0) }; 16],
         last_notify: AtomicU64::new(0),
         fence_done: AtomicU64::new(0),
         isr_calls: [const { AtomicU64::new(0) }; ISR_CALLS],
@@ -1012,10 +1018,16 @@ fn adapter_info(id: usize) {
     let u = |o: usize| u32::from_le_bytes(caps[o..o + 4].try_into().unwrap());
     let version = if st >= 0 { u(0x150) } else { 0 };
     note(id, format!(
-        "DRIVERCAPS -> {:#010x}: WDDM {:#x}, highest address {:#x}, pointer {}x{} caps {:#x}, interrupt message {}, scheduling {:#x}, memory {:#x}, {} engine node(s)",
-        st as u32, version, u64::from_le_bytes(caps[0..8].try_into().unwrap()), u(0x18), u(0x1C), u(0x20), u(0x24), u(0x40), u(0x44), u(0x4C)
+        "DRIVERCAPS -> {:#010x}: WDDM {:#x}, highest address {:#x}, pointer {}x{} caps {:#x}, interrupt message {}, scheduling {:#x}, memory {:#x} (paging node {}), {} engine node(s)",
+        st as u32, version, u64::from_le_bytes(caps[0..8].try_into().unwrap()), u(0x18), u(0x1C), u(0x20), u(0x24), u(0x40), u(0x44), u(0x48), u(0x4C)
     ));
-    with_adapter(id, |a| a.wddm_version = version);
+    // DXGK_VIDMMCAPS.PagingNode (0x48): the node paging buffers run on;
+    // the system context goes there.
+    let paging_node = if st >= 0 && u(0x48) < u(0x4C).max(1) { u(0x48) } else { 0 };
+    with_adapter(id, |a| {
+        a.wddm_version = version;
+        a.paging_node = paging_node;
+    });
 
     // Segments: the count first, then the descriptors.
     let (kind, dsize) = if version >= WDDM_2_0 { (QAITYPE_QUERYSEGMENT3, SEGDESC3_SIZE) } else { (QAITYPE_QUERYSEGMENT, SEGDESC_SIZE) };
@@ -1053,6 +1065,86 @@ fn adapter_info(id: usize) {
         a.segments = segs;
         a.paging = paging;
     });
+    if version >= WDDM_2_0 && ntos::tracing() {
+        probe_gpummu(id);
+    }
+}
+
+/// While tracing, a WDDM 2 driver's answers for a GpuMmu VidMm (reads
+/// only; W4: NVIDIA's DMA buffers and allocations are at GPU virtual
+/// addresses). DXGK_GPUMMUCAPS (QAI 13, in: PhysicalAdapterIndex; 0x18):
+/// flags 0, PageTableUpdateMode 4 (CPU virtual 0, GPU virtual 1, GPU
+/// physical 2), VirtualAddressBitCount 8, LeafPageTableSizeFor64KPages 0xC,
+/// PageTableLevelCount 0x10, LegacyBehaviors 0x14. DXGK_PAGE_TABLE_LEVEL_DESC
+/// (QAI 14, in: LevelIndex, PhysicalAdapterIndex as u16s; 0x14):
+/// PageTableIndexBitCount, PageTableSegmentId, PagingProcessPageTableSegmentId,
+/// PageTableSizeInBytes, PageTableAlignmentInBytes. DxgkDdiGetRootPageTableSize
+/// (0x2E0; DXGKARG_GETROOTPAGETABLESIZE: NumberOfPte in/out,
+/// PhysicalAdapterIndex; returns the size). QUERYSEGMENT4 (QAI 11; out 0x28:
+/// NbSegment 0, pSegmentDescriptor 8, paging buffers 0x10..0x18, stride
+/// 0x20; DXGK_SEGMENTDESCRIPTOR4 0x60: Flags 0, BaseAddress 8, Size 0x10,
+/// CommitLimit 0x18, CpuTranslatedAddress 0x28, NumInvalidMemoryRanges 0x38,
+/// NumUEFIFrameBufferRanges 0x5C).
+fn probe_gpummu(id: usize) {
+    let mut input = [0u8; 4];
+    let mut caps = [0u8; 0x18];
+    let st = query_adapter_info(id, 13, &mut input, &mut caps);
+    let c = |o: usize| u32::from_le_bytes(caps[o..o + 4].try_into().unwrap());
+    note(id, format!("GPUMMUCAPS -> {:#010x}: flags {:#x}, page table update mode {}, {} address bits, 64K leaf page table {} bytes, {} level(s), legacy {:#x}",
+        st as u32, c(0), c(4), c(8), c(0xC), c(0x10), c(0x14)));
+    for level in 0..c(0x10).min(8) {
+        let mut input = [0u8; 4];
+        input[0..2].copy_from_slice(&(level as u16).to_le_bytes());
+        let mut d = [0u8; 0x14];
+        let st = query_adapter_info(id, 14, &mut input, &mut d);
+        let v = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        note(id, format!("  page table level {} -> {:#010x}: {} index bits, in segment {} (paging process: {}), {} bytes, aligned {}",
+            level, st as u32, v(0), v(4), v(8), v(0xC), v(0x10)));
+    }
+    let (f, ctx) = ddi(id, Ddi(0, 0x2E0));
+    if f != 0 {
+        for want in [0u32, 512] {
+            let mut a = [0u8; 8];
+            a[0..4].copy_from_slice(&want.to_le_bytes());
+            let g: extern "win64" fn(u64, *mut u8) -> u64 = unsafe { core::mem::transmute(f) };
+            let size = g(ctx, a.as_mut_ptr());
+            ke::set_irql(0);
+            note(id, format!("  DxgkDdiGetRootPageTableSize({} PTEs asked) -> {} bytes, {} PTEs", want, size, u32::from_le_bytes(a[0..4].try_into().unwrap())));
+        }
+    }
+    // DXGK_PHYSICALADAPTERCAPS (QAI 15, in: PhysicalAdapterIndex; 0x20):
+    // NumExecutionNodes (u16) 0, PagingNodeIndex (u16) 2,
+    // DxgkPhysicalAdapterHandle 8, Flags 0x10, VPRPagingNode 0x14,
+    // VirtualCopyNodeIndex 0x18.
+    let mut input = [0u8; 4];
+    let mut pa = [0u8; 0x20];
+    let st = query_adapter_info(id, 15, &mut input, &mut pa);
+    let w16 = |o: usize| u16::from_le_bytes(pa[o..o + 2].try_into().unwrap());
+    let w32 = |o: usize| u32::from_le_bytes(pa[o..o + 4].try_into().unwrap());
+    note(id, format!("  PHYSICALADAPTERCAPS -> {:#010x}: {} execution node(s), paging node {}, flags {:#x}, VPR paging node {}, virtual copy node {}",
+        st as u32, w16(0), w16(2), w32(0x10), w32(0x14), w32(0x18)));
+    let has = |off: usize| if ddi(id, Ddi(0, off)).0 != 0 { "yes" } else { "no" };
+    note(id, format!("  DDIs: SubmitCommandVirtual {}, SetRootPageTable {}, GetRootPageTableSize {}, BuildPagingBuffer {}, Patch {}, SubmitCommand {}, Present {}, OpenAllocation {}",
+        has(0x2D0), has(0x2D8), has(0x2E0), has(0xE0), has(0xC8), has(0xD0), has(0x1B0), has(0x198)));
+    // QUERYSEGMENT4: the count, then the descriptors.
+    let mut input = [0u8; 4];
+    let mut out = [0u8; 0x28];
+    let st = query_adapter_info(id, 11, &mut input, &mut out);
+    let n = u32::from_le_bytes(out[0..4].try_into().unwrap()).min(16) as usize;
+    let stride = (u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize).max(0x60);
+    let mut descs = vec![0u8; n * stride];
+    out.fill(0);
+    out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+    out[8..16].copy_from_slice(&(descs.as_mut_ptr() as u64).to_le_bytes());
+    out[0x20..0x28].copy_from_slice(&(stride as u64).to_le_bytes());
+    let st2 = query_adapter_info(id, 11, &mut input, &mut out);
+    note(id, format!("  QUERYSEGMENT4 -> {:#010x} / {:#010x}: {} segment(s), stride {:#x}", st as u32, st2 as u32, n, stride));
+    for (i, d) in descs.chunks_exact(stride).enumerate() {
+        let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        note(id, format!("    segment {}: flags {:#x}, base {:#x}, {:#x} bytes, commit limit {:#x}, CPU {:#x}, {} invalid range(s), {} UEFI framebuffer range(s)",
+            i + 1, w(0), q(8), q(0x10), q(0x18), q(0x28), w(0x38), w(0x5C)));
+    }
 }
 
 /// Memory resources (CmResourceTypeMemory) of a translated resource list.
@@ -1168,7 +1260,8 @@ fn bring_up(id: usize, children: u32) {
         }
         // The system device and a context on node 0: flips are made on a
         // context (NVIDIA's scan-out call read through a null one).
-        let context = match device::create_system(id, 0) {
+        let paging_node = with_adapter(id, |a| a.paging_node).unwrap_or(0);
+        let context = match device::create_system(id, paging_node) {
             Ok(sys) => {
                 with_adapter(id, |a| a.system = Some(sys));
                 sys.context
@@ -1198,6 +1291,9 @@ fn bring_up(id: usize, children: u32) {
                 if let Some(sys) = with_adapter(id, |a| a.system).flatten() {
                     let (pw, ph) = with_adapter(id, |a| a.mode.map(|m| (m.width, m.height))).flatten().unwrap_or((w, h));
                     gpu::start(id, &sys, &p, pw, ph);
+                    if !gpu::running(id) && ntos::tracing() && with_adapter(id, |a| a.wddm_version >= WDDM_2_0).unwrap_or(false) {
+                        gpu::first_gpu_work(id, &sys);
+                    }
                 }
                 with_adapter(id, |a| a.primary = Some(p));
                 if gpu::running(id) {

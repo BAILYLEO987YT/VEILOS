@@ -319,6 +319,7 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
     if !data.is_null() {
         let kind = unsafe { rd::<u32>(data, 0) };
         f.last_notify.store(kind as u64, core::sync::atomic::Ordering::Relaxed);
+        f.notify_types[(kind as usize).min(15)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // DXGK_INTERRUPT_DMA_COMPLETED (1): DmaCompleted.SubmissionFenceId
         // at 8 (the union is 8-aligned).
         if kind == 1 {
