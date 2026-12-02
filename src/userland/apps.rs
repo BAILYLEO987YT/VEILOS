@@ -1239,6 +1239,12 @@ impl TerminalEmulator {
     }
 
     pub fn tick(&mut self, ms: u64) {
+        // A DRIVER LOAD finished in the background (terminal.rs).
+        let done = crate::task::terminal::take_driver_output();
+        if !done.is_empty() {
+            self.history.extend(done);
+            TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
+        }
         if ms.wrapping_sub(self.blink_tick) > 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;

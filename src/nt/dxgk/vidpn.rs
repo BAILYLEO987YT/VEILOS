@@ -41,6 +41,7 @@ const PA_SCALING_SUPPORT: usize = 0x10;
 const PA_ROTATION: usize = 0x14;
 const PA_ROTATION_SUPPORT: usize = 0x18;
 const PA_COLOR_BASIS: usize = 0x2C;
+const PA_COLOR_RANGES: usize = 0x30;
 const PA_CONTENT: usize = 0x40;
 const PA_COPY_PROTECTION: usize = 0x44;
 const PA_GAMMA_RAMP: usize = 0x150;
@@ -56,6 +57,8 @@ const SM_STRIDE: usize = 0x18;
 const SM_FORMAT: usize = 0x1C;
 // D3DKMDT_VIDEO_SIGNAL_INFO, at 0x08 in target and monitor modes.
 const VSI: usize = 0x08;
+/// D3DKMDT_VIDPN_TARGET_MODE.WireFormatAndPreference.
+const TM_WIRE: usize = 0x40;
 const VSI_TOTAL: usize = 0x04;
 const VSI_ACTIVE: usize = 0x0C;
 const VSI_VSYNC: usize = 0x14;
@@ -231,7 +234,13 @@ fn table(which: usize) -> u64 {
 }
 
 /// DxgkCbQueryVidPnInterface(hVidPn, Version, ppVidPnInterface).
-pub extern "win64" fn query_vidpn_interface(h: u64, _version: u32, out: *mut u64) -> NtStatus {
+pub extern "win64" fn query_vidpn_interface(h: u64, version: u32, out: *mut u64) -> NtStatus {
+    let st = query_vidpn_interface_in(h, version, out);
+    note_call("query_vidpn_interface", h as u64, version as u64, st);
+    st
+}
+
+fn query_vidpn_interface_in(h: u64, _version: u32, out: *mut u64) -> NtStatus {
     if !locked(|o| o.vidpns.contains_key(&h)) {
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
@@ -240,14 +249,72 @@ pub extern "win64" fn query_vidpn_interface(h: u64, _version: u32, out: *mut u64
 }
 
 /// DxgkCbQueryMonitorInterface(DeviceHandle, Version, ppMonitorInterface).
-pub extern "win64" fn query_monitor_interface(_h: u64, _version: u32, out: *mut u64) -> NtStatus {
+pub extern "win64" fn query_monitor_interface(h: u64, version: u32, out: *mut u64) -> NtStatus {
+    let st = query_monitor_interface_in(h, version, out);
+    note_call("query_monitor_interface", h as u64, version as u64, st);
+    st
+}
+
+fn query_monitor_interface_in(_h: u64, _version: u32, out: *mut u64) -> NtStatus {
     unsafe { out.write(table(T_MONITOR)) };
     STATUS_SUCCESS
+}
+
+// -----| the calls a driver makes while it commits |-----
+
+/// While set, every interface call is recorded: (name, first two
+/// arguments, status). The log is printed after the DDI returns.
+static CALLS_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CALLS: Mutex<Vec<(&'static str, u64, u64, NtStatus)>> = Mutex::new(Vec::new());
+const CALLS_MAX: usize = 400;
+
+fn note_call(name: &'static str, a: u64, b: u64, st: NtStatus) {
+    if !CALLS_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(mut c) = CALLS.try_lock() {
+            if c.len() < CALLS_MAX {
+                c.push((name, a, b, st));
+            }
+        }
+    });
+}
+
+fn calls_start() {
+    x86_64::instructions::interrupts::without_interrupts(|| CALLS.lock().clear());
+    CALLS_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stop recording and write what was recorded to the adapter's notes.
+fn calls_log(id: usize, what: &str) {
+    CALLS_ON.store(false, core::sync::atomic::Ordering::Relaxed);
+    let c = x86_64::instructions::interrupts::without_interrupts(|| core::mem::take(&mut *CALLS.lock()));
+    super::note(id, format!("{}: {} interface call(s)", what, c.len()));
+    for (name, a, b, st) in c {
+        super::note(id, format!("  {}({:#x}, {:#x}) -> {:#010x}", name, a, b, st as u32));
+    }
+}
+
+/// Write a path's fields (as the topology holds it) to the notes.
+fn log_paths(id: usize, v: u64) {
+    let paths = locked(|o| o.vidpns.get(&v).map(|x| x.paths.clone())).unwrap_or_default();
+    for p in paths {
+        let w = |off: usize| u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
+        let head: Vec<String> = (0..0x48).step_by(4).map(|o| format!("{:x}", w(o))).collect();
+        super::note(id, format!("  path: {} | gamma {:x} {:x}", head.join(" "), w(PA_GAMMA_RAMP), w(PA_GAMMA_RAMP + 4)));
+    }
 }
 
 // -----| DXGK_VIDPN_INTERFACE |-----
 
 extern "win64" fn get_topology(h: u64, topo: *mut u64, iface: *mut u64) -> NtStatus {
+    let st = get_topology_in(h, topo, iface);
+    note_call("get_topology", h as u64, topo as u64, st);
+    st
+}
+
+fn get_topology_in(h: u64, topo: *mut u64, iface: *mut u64) -> NtStatus {
     if !locked(|o| o.vidpns.contains_key(&h)) {
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
@@ -287,16 +354,34 @@ fn acquire_set(h: u64, id: u32, target: bool, out: *mut u64, iface: *mut u64) ->
 }
 
 extern "win64" fn acquire_source_mode_set(h: u64, src: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+    let st = acquire_source_mode_set_in(h, src, out, iface);
+    note_call("acquire_source_mode_set", h as u64, src as u64, st);
+    st
+}
+
+fn acquire_source_mode_set_in(h: u64, src: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
     acquire_set(h, src, false, out, iface)
 }
 
 extern "win64" fn acquire_target_mode_set(h: u64, tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+    let st = acquire_target_mode_set_in(h, tgt, out, iface);
+    note_call("acquire_target_mode_set", h as u64, tgt as u64, st);
+    st
+}
+
+fn acquire_target_mode_set_in(h: u64, tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
     acquire_set(h, tgt, true, out, iface)
 }
 
 /// Releasing a set the VidPN holds changes nothing; one made with
 /// CreateNew*ModeSet and never assigned is freed.
 extern "win64" fn release_mode_set_of_vidpn(h: u64, set: u64) -> NtStatus {
+    let st = release_mode_set_of_vidpn_in(h, set);
+    note_call("release_mode_set_of_vidpn", h as u64, set as u64, st);
+    st
+}
+
+fn release_mode_set_of_vidpn_in(h: u64, set: u64) -> NtStatus {
     locked(|o| {
         let held = o.vidpns.get(&h).is_some_and(|v| v.sources.values().chain(v.targets.values()).any(|&s| s == set));
         if !held {
@@ -319,11 +404,23 @@ fn create_set(h: u64, target: bool, out: *mut u64, iface: *mut u64) -> NtStatus 
     STATUS_SUCCESS
 }
 
-extern "win64" fn create_new_source_mode_set(h: u64, _src: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+extern "win64" fn create_new_source_mode_set(h: u64, src: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+    let st = create_new_source_mode_set_in(h, src, out, iface);
+    note_call("create_new_source_mode_set", h as u64, src as u64, st);
+    st
+}
+
+fn create_new_source_mode_set_in(h: u64, _src: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
     create_set(h, false, out, iface)
 }
 
-extern "win64" fn create_new_target_mode_set(h: u64, _tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+extern "win64" fn create_new_target_mode_set(h: u64, tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+    let st = create_new_target_mode_set_in(h, tgt, out, iface);
+    note_call("create_new_target_mode_set", h as u64, tgt as u64, st);
+    st
+}
+
+fn create_new_target_mode_set_in(h: u64, _tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
     create_set(h, true, out, iface)
 }
 
@@ -344,14 +441,32 @@ fn assign_set(h: u64, id: u32, set: u64, target: bool) -> NtStatus {
 }
 
 extern "win64" fn assign_source_mode_set(h: u64, src: u32, set: u64) -> NtStatus {
+    let st = assign_source_mode_set_in(h, src, set);
+    note_call("assign_source_mode_set", h as u64, src as u64, st);
+    st
+}
+
+fn assign_source_mode_set_in(h: u64, src: u32, set: u64) -> NtStatus {
     assign_set(h, src, set, false)
 }
 
 extern "win64" fn assign_target_mode_set(h: u64, tgt: u32, set: u64) -> NtStatus {
+    let st = assign_target_mode_set_in(h, tgt, set);
+    note_call("assign_target_mode_set", h as u64, tgt as u64, st);
+    st
+}
+
+fn assign_target_mode_set_in(h: u64, tgt: u32, set: u64) -> NtStatus {
     assign_set(h, tgt, set, true)
 }
 
-extern "win64" fn assign_multisampling_method_set(_h: u64, _src: u32, _n: u32, _methods: *const u8) -> NtStatus {
+extern "win64" fn assign_multisampling_method_set(h: u64, src: u32, n: u32, methods: *const u8) -> NtStatus {
+    let st = assign_multisampling_method_set_in(h, src, n, methods);
+    note_call("assign_multisampling_method_set", h as u64, src as u64, st);
+    st
+}
+
+fn assign_multisampling_method_set_in(_h: u64, _src: u32, _n: u32, _methods: *const u8) -> NtStatus {
     STATUS_SUCCESS
 }
 
@@ -371,6 +486,12 @@ fn path_tgt(p: &[u8]) -> u32 {
 
 /// Counts and indexes are SIZE_T.
 extern "win64" fn get_num_paths(t: u64, n: *mut u64) -> NtStatus {
+    let st = get_num_paths_in(t, n);
+    note_call("get_num_paths", t as u64, n as u64, st);
+    st
+}
+
+fn get_num_paths_in(t: u64, n: *mut u64) -> NtStatus {
     match locked(|o| o.vidpns.get(&vidpn_of(t)).map(|v| v.paths.len())) {
         Some(c) => {
             unsafe { n.write(c as u64) };
@@ -381,6 +502,12 @@ extern "win64" fn get_num_paths(t: u64, n: *mut u64) -> NtStatus {
 }
 
 extern "win64" fn get_num_paths_from_source(t: u64, src: u32, n: *mut u64) -> NtStatus {
+    let st = get_num_paths_from_source_in(t, src, n);
+    note_call("get_num_paths_from_source", t as u64, src as u64, st);
+    st
+}
+
+fn get_num_paths_from_source_in(t: u64, src: u32, n: *mut u64) -> NtStatus {
     match locked(|o| o.vidpns.get(&vidpn_of(t)).map(|v| v.paths.iter().filter(|p| path_src(&p[..]) == src).count())) {
         Some(0) => STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY,
         Some(c) => {
@@ -392,6 +519,12 @@ extern "win64" fn get_num_paths_from_source(t: u64, src: u32, n: *mut u64) -> Nt
 }
 
 extern "win64" fn enum_path_targets_from_source(t: u64, src: u32, index: u64, tgt: *mut u32) -> NtStatus {
+    let st = enum_path_targets_from_source_in(t, src, index, tgt);
+    note_call("enum_path_targets_from_source", t as u64, src as u64, st);
+    st
+}
+
+fn enum_path_targets_from_source_in(t: u64, src: u32, index: u64, tgt: *mut u32) -> NtStatus {
     let r = locked(|o| {
         o.vidpns.get(&vidpn_of(t)).map(|v| v.paths.iter().filter(|p| path_src(&p[..]) == src).nth(index as usize).map(|p| path_tgt(&p[..])))
     });
@@ -406,6 +539,12 @@ extern "win64" fn enum_path_targets_from_source(t: u64, src: u32, index: u64, tg
 }
 
 extern "win64" fn get_path_source_from_target(t: u64, tgt: u32, src: *mut u32) -> NtStatus {
+    let st = get_path_source_from_target_in(t, tgt, src);
+    note_call("get_path_source_from_target", t as u64, tgt as u64, st);
+    st
+}
+
+fn get_path_source_from_target_in(t: u64, tgt: u32, src: *mut u32) -> NtStatus {
     let r = locked(|o| o.vidpns.get(&vidpn_of(t)).map(|v| v.paths.iter().find(|p| path_tgt(&p[..]) == tgt).map(|p| path_src(&p[..]))));
     match r {
         Some(Some(x)) => {
@@ -447,6 +586,12 @@ fn path_index(t: u64, src: u32, tgt: u32) -> Option<usize> {
 }
 
 extern "win64" fn acquire_path_info(t: u64, src: u32, tgt: u32, out: *mut u64) -> NtStatus {
+    let st = acquire_path_info_in(t, src, tgt, out);
+    note_call("acquire_path_info", t as u64, src as u64, st);
+    st
+}
+
+fn acquire_path_info_in(t: u64, src: u32, tgt: u32, out: *mut u64) -> NtStatus {
     match path_index(t, src, tgt) {
         Some(i) => copy_path(t, i, out),
         None => STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY,
@@ -454,11 +599,23 @@ extern "win64" fn acquire_path_info(t: u64, src: u32, tgt: u32, out: *mut u64) -
 }
 
 extern "win64" fn acquire_first_path_info(t: u64, out: *mut u64) -> NtStatus {
+    let st = acquire_first_path_info_in(t, out);
+    note_call("acquire_first_path_info", t as u64, out as u64, st);
+    st
+}
+
+fn acquire_first_path_info_in(t: u64, out: *mut u64) -> NtStatus {
     let st = copy_path(t, 0, out);
     if st == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET { STATUS_GRAPHICS_DATASET_IS_EMPTY } else { st }
 }
 
 extern "win64" fn acquire_next_path_info(t: u64, current: *const u8, out: *mut u64) -> NtStatus {
+    let st = acquire_next_path_info_in(t, current, out);
+    note_call("acquire_next_path_info", t as u64, current as u64, st);
+    st
+}
+
+fn acquire_next_path_info_in(t: u64, current: *const u8, out: *mut u64) -> NtStatus {
     let (src, tgt) = unsafe { (rd::<u32>(current, 0), rd::<u32>(current, PA_TARGET)) };
     match path_index(t, src, tgt) {
         Some(i) => copy_path(t, i + 1, out),
@@ -469,6 +626,12 @@ extern "win64" fn acquire_next_path_info(t: u64, current: *const u8, out: *mut u
 /// The driver changed what a path supports (scaling, rotation): copy its
 /// info back into the topology.
 extern "win64" fn update_path_support_info(t: u64, info: *const u8) -> NtStatus {
+    let st = update_path_support_info_in(t, info);
+    note_call("update_path_support_info", t as u64, info as u64, st);
+    st
+}
+
+fn update_path_support_info_in(t: u64, info: *const u8) -> NtStatus {
     let mut p = [0u8; PATH_SIZE];
     unsafe { core::ptr::copy_nonoverlapping(info, p.as_mut_ptr(), PATH_SIZE) };
     let (src, tgt) = (path_src(&p[..]), path_tgt(&p[..]));
@@ -484,7 +647,13 @@ extern "win64" fn update_path_support_info(t: u64, info: *const u8) -> NtStatus 
     })
 }
 
-extern "win64" fn release_path_info(_t: u64, info: *mut u8) -> NtStatus {
+extern "win64" fn release_path_info(t: u64, info: *mut u8) -> NtStatus {
+    let st = release_path_info_in(t, info);
+    note_call("release_path_info", t as u64, info as u64, st);
+    st
+}
+
+fn release_path_info_in(_t: u64, info: *mut u8) -> NtStatus {
     if locked(|o| o.path_copies.remove(&(info as usize))).is_some() {
         pool::free_tracked(info);
     }
@@ -504,13 +673,24 @@ fn default_path(src: u32, tgt: u32) -> [u8; PATH_SIZE] {
     put(PA_ROTATION, 1);
     put(PA_ROTATION_SUPPORT, 1);
     put(PA_COLOR_BASIS, 2);
+    // VidPnTargetColorCoeffDynamicRanges: 8 bits per channel, as dxgkrnl
+    // fills it for an sRGB target.
+    put(PA_COLOR_RANGES, 8);
+    put(PA_COLOR_RANGES + 4, 8);
+    put(PA_COLOR_RANGES + 8, 8);
     put(PA_CONTENT, 1);
     put(PA_COPY_PROTECTION, 1);
     put(PA_GAMMA_RAMP, 1);
     p
 }
 
-extern "win64" fn create_new_path_info(_t: u64, out: *mut u64) -> NtStatus {
+extern "win64" fn create_new_path_info(t: u64, out: *mut u64) -> NtStatus {
+    let st = create_new_path_info_in(t, out);
+    note_call("create_new_path_info", t as u64, out as u64, st);
+    st
+}
+
+fn create_new_path_info_in(_t: u64, out: *mut u64) -> NtStatus {
     let c = pool::alloc_tracked(PATH_SIZE);
     if c.is_null() {
         return STATUS_NO_MEMORY;
@@ -525,6 +705,12 @@ extern "win64" fn create_new_path_info(_t: u64, out: *mut u64) -> NtStatus {
 
 /// AddPath takes the info (made by CreateNewPathInfo) into the topology.
 extern "win64" fn add_path(t: u64, info: *mut u8) -> NtStatus {
+    let st = add_path_in(t, info);
+    note_call("add_path", t as u64, info as u64, st);
+    st
+}
+
+fn add_path_in(t: u64, info: *mut u8) -> NtStatus {
     let mut p = [0u8; PATH_SIZE];
     unsafe { core::ptr::copy_nonoverlapping(info, p.as_mut_ptr(), PATH_SIZE) };
     let st = locked(|o| {
@@ -542,6 +728,12 @@ extern "win64" fn add_path(t: u64, info: *mut u8) -> NtStatus {
 }
 
 extern "win64" fn remove_path(t: u64, src: u32, tgt: u32) -> NtStatus {
+    let st = remove_path_in(t, src, tgt);
+    note_call("remove_path", t as u64, src as u64, st);
+    st
+}
+
+fn remove_path_in(t: u64, src: u32, tgt: u32) -> NtStatus {
     locked(|o| {
         let Some(v) = o.vidpns.get_mut(&vidpn_of(t)) else { return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY };
         let before = v.paths.len();
@@ -553,6 +745,12 @@ extern "win64" fn remove_path(t: u64, src: u32, tgt: u32) -> NtStatus {
 // -----| mode sets: source, target and monitor |-----
 
 extern "win64" fn set_get_num_modes(s: u64, n: *mut u64) -> NtStatus {
+    let st = set_get_num_modes_in(s, n);
+    note_call("set_get_num_modes", s as u64, n as u64, st);
+    st
+}
+
+fn set_get_num_modes_in(s: u64, n: *mut u64) -> NtStatus {
     match locked(|o| o.sets.get(&s).map(|x| x.modes.len())) {
         Some(c) => {
             unsafe { n.write(c as u64) };
@@ -563,6 +761,12 @@ extern "win64" fn set_get_num_modes(s: u64, n: *mut u64) -> NtStatus {
 }
 
 extern "win64" fn set_acquire_first(s: u64, out: *mut u64) -> NtStatus {
+    let st = set_acquire_first_in(s, out);
+    note_call("set_acquire_first", s as u64, out as u64, st);
+    st
+}
+
+fn set_acquire_first_in(s: u64, out: *mut u64) -> NtStatus {
     match locked(|o| o.sets.get(&s).map(|x| x.modes.first().copied())) {
         Some(Some(p)) => {
             unsafe { out.write(p as u64) };
@@ -577,6 +781,12 @@ extern "win64" fn set_acquire_first(s: u64, out: *mut u64) -> NtStatus {
 }
 
 extern "win64" fn set_acquire_next(s: u64, current: *const u8, out: *mut u64) -> NtStatus {
+    let st = set_acquire_next_in(s, current, out);
+    note_call("set_acquire_next", s as u64, current as u64, st);
+    st
+}
+
+fn set_acquire_next_in(s: u64, current: *const u8, out: *mut u64) -> NtStatus {
     let r = locked(|o| {
         o.sets.get(&s).map(|x| {
             let at = x.modes.iter().position(|&p| p == current as usize);
@@ -598,6 +808,12 @@ extern "win64" fn set_acquire_next(s: u64, current: *const u8, out: *mut u64) ->
 
 /// The pinned mode, or success with null when none is pinned.
 extern "win64" fn set_acquire_pinned(s: u64, out: *mut u64) -> NtStatus {
+    let st = set_acquire_pinned_in(s, out);
+    note_call("set_acquire_pinned", s as u64, out as u64, st);
+    st
+}
+
+fn set_acquire_pinned_in(s: u64, out: *mut u64) -> NtStatus {
     let r = locked(|o| o.sets.get(&s).map(|x| x.pinned.and_then(|id| x.modes.iter().copied().find(|&p| mode_id(p) == id))));
     match r {
         Some(p) => {
@@ -609,6 +825,12 @@ extern "win64" fn set_acquire_pinned(s: u64, out: *mut u64) -> NtStatus {
 }
 
 extern "win64" fn set_acquire_preferred(s: u64, out: *mut u64) -> NtStatus {
+    let st = set_acquire_preferred_in(s, out);
+    note_call("set_acquire_preferred", s as u64, out as u64, st);
+    st
+}
+
+fn set_acquire_preferred_in(s: u64, out: *mut u64) -> NtStatus {
     let r = locked(|o| o.sets.get(&s).map(|x| x.preferred.and_then(|id| x.modes.iter().copied().find(|&p| mode_id(p) == id))));
     match r {
         Some(Some(p)) => {
@@ -625,6 +847,12 @@ extern "win64" fn set_acquire_preferred(s: u64, out: *mut u64) -> NtStatus {
 
 /// Infos in a set stay the set's; a new one never added is freed.
 extern "win64" fn set_release_mode(s: u64, info: *mut u8) -> NtStatus {
+    let st = set_release_mode_in(s, info);
+    note_call("set_release_mode", s as u64, info as u64, st);
+    st
+}
+
+fn set_release_mode_in(s: u64, info: *mut u8) -> NtStatus {
     let free = locked(|o| {
         let Some(x) = o.sets.get_mut(&s) else { return false };
         let before = x.loose.len();
@@ -638,6 +866,12 @@ extern "win64" fn set_release_mode(s: u64, info: *mut u8) -> NtStatus {
 }
 
 extern "win64" fn set_create_new(s: u64, out: *mut u64) -> NtStatus {
+    let st = set_create_new_in(s, out);
+    note_call("set_create_new", s as u64, out as u64, st);
+    st
+}
+
+fn set_create_new_in(s: u64, out: *mut u64) -> NtStatus {
     let r = locked(|o| {
         let x = o.sets.get_mut(&s)?;
         let p = pool::alloc_tracked(x.kind.size());
@@ -660,6 +894,12 @@ extern "win64" fn set_create_new(s: u64, out: *mut u64) -> NtStatus {
 }
 
 extern "win64" fn set_add_mode(s: u64, info: *mut u8) -> NtStatus {
+    let st = set_add_mode_in(s, info);
+    note_call("set_add_mode", s as u64, info as u64, st);
+    st
+}
+
+fn set_add_mode_in(s: u64, info: *mut u8) -> NtStatus {
     locked(|o| {
         let Some(x) = o.sets.get_mut(&s) else { return STATUS_GRAPHICS_INVALID_MODE_SET };
         if !x.loose.contains(&(info as usize)) {
@@ -676,6 +916,12 @@ extern "win64" fn set_add_mode(s: u64, info: *mut u8) -> NtStatus {
 }
 
 extern "win64" fn set_pin_mode(s: u64, id: u32) -> NtStatus {
+    let st = set_pin_mode_in(s, id);
+    note_call("set_pin_mode", s as u64, id as u64, st);
+    st
+}
+
+fn set_pin_mode_in(s: u64, id: u32) -> NtStatus {
     locked(|o| {
         let Some(x) = o.sets.get_mut(&s) else { return STATUS_GRAPHICS_INVALID_MODE_SET };
         if !x.modes.iter().any(|&p| mode_id(p) == id) {
@@ -689,6 +935,12 @@ extern "win64" fn set_pin_mode(s: u64, id: u32) -> NtStatus {
 // -----| DXGK_MONITOR_INTERFACE |-----
 
 extern "win64" fn acquire_monitor_source_mode_set(h: u64, tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
+    let st = acquire_monitor_source_mode_set_in(h, tgt, out, iface);
+    note_call("acquire_monitor_source_mode_set", h as u64, tgt as u64, st);
+    st
+}
+
+fn acquire_monitor_source_mode_set_in(h: u64, tgt: u32, out: *mut u64, iface: *mut u64) -> NtStatus {
     let s = locked(|o| o.monitors.get(&(h as usize, tgt)).copied());
     let Some(s) = s else { return STATUS_INVALID_PARAMETER };
     unsafe {
@@ -698,11 +950,23 @@ extern "win64" fn acquire_monitor_source_mode_set(h: u64, tgt: u32, out: *mut u6
     STATUS_SUCCESS
 }
 
-extern "win64" fn release_monitor_source_mode_set(_h: u64, _s: u64) -> NtStatus {
+extern "win64" fn release_monitor_source_mode_set(h: u64, s: u64) -> NtStatus {
+    let st = release_monitor_source_mode_set_in(h, s);
+    note_call("release_monitor_source_mode_set", h as u64, s as u64, st);
+    st
+}
+
+fn release_monitor_source_mode_set_in(_h: u64, _s: u64) -> NtStatus {
     STATUS_SUCCESS
 }
 
-extern "win64" fn monitor_not_supported(_h: u64) -> NtStatus {
+extern "win64" fn monitor_not_supported(h: u64) -> NtStatus {
+    let st = monitor_not_supported_in(h);
+    note_call("monitor_not_supported", h as u64, 0, st);
+    st
+}
+
+fn monitor_not_supported_in(_h: u64) -> NtStatus {
     STATUS_NOT_SUPPORTED
 }
 
@@ -826,14 +1090,17 @@ fn edid_name(e: &[u8; 128]) -> String {
 
 /// Build a VidPN with one path (source 0 -> `tgt`), let the driver fill its
 /// mode sets, pin `w` x `h` and commit it.
-pub fn commit(id: usize, tgt: u32, w: u32, h: u32) -> Result<(), String> {
+/// `primary` is called once the modes are pinned, with the source mode's
+/// width, height and format, and gives the driver's handle of the primary
+/// allocation to scan out (full WDDM), or 0 (a display-only driver).
+pub fn commit(id: usize, tgt: u32, w: u32, h: u32, primary: &mut dyn FnMut(u32, u32, u32) -> Result<u64, String>) -> Result<(), String> {
     make_monitor_modes(id, tgt, &[(w, h)]);
     let v = locked(|o| {
         let h = new_handle(o);
         o.vidpns.insert(h, VidPn { paths: alloc::vec![default_path(0, tgt)], sources: BTreeMap::new(), targets: BTreeMap::new() });
         h
     });
-    let r = commit_in(id, v, tgt, w, h);
+    let r = commit_in(id, v, tgt, w, h, primary);
     locked(|o| {
         if let Some(x) = o.vidpns.remove(&v) {
             for s in x.sources.values().chain(x.targets.values()) {
@@ -844,10 +1111,10 @@ pub fn commit(id: usize, tgt: u32, w: u32, h: u32) -> Result<(), String> {
     r
 }
 
-fn call2(id: usize, off: usize, args: &mut [u8]) -> Result<NtStatus, String> {
-    let (f, ctx) = ddi(id, off);
+fn call2(id: usize, which: super::Ddi, args: &mut [u8]) -> Result<NtStatus, String> {
+    let (f, ctx) = ddi(id, which);
     if f == 0 {
-        return Err(format!("the driver has no DDI at {:#x}", off));
+        return Err(format!("the driver has no DDI at {:#x}/{:#x}", which.0, which.1));
     }
     let f: extern "win64" fn(u64, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
     let st = f(ctx, args.as_mut_ptr());
@@ -898,7 +1165,7 @@ fn pin_matching(s: u64, w: u32, h: u32, target: bool) -> Option<usize> {
     (set_pin_mode(s, mode_id(pick)) >= 0).then_some(pick)
 }
 
-fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32) -> Result<(), String> {
+fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32, primary: &mut dyn FnMut(u32, u32, u32) -> Result<u64, String>) -> Result<(), String> {
     if !is_supported(id, v)? {
         return Err(String::from("the driver doesn't support the topology"));
     }
@@ -919,10 +1186,35 @@ fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32) -> Result<(), String> 
     let tgt_set = locked(|o| o.vidpns.get(&v).and_then(|x| x.targets.get(&tgt).copied())).or(tgt_set);
     let tgt_mode = tgt_set.and_then(|s| pin_matching(s, sw, sh, true)).ok_or("the driver offered no target mode")?;
     let (tw, th) = unsafe { (rd::<u32>(tgt_mode as *const u8, VSI + VSI_ACTIVE), rd::<u32>(tgt_mode as *const u8, VSI + VSI_ACTIVE + 4)) };
-    super::note(id, format!("target mode pinned: {}x{}", tw, th));
+    let (total, vsync, pixel) = unsafe {
+        let p = tgt_mode as *const u8;
+        (
+            (rd::<u32>(p, VSI + VSI_TOTAL), rd::<u32>(p, VSI + VSI_TOTAL + 4)),
+            (rd::<u32>(p, VSI + VSI_VSYNC), rd::<u32>(p, VSI + VSI_VSYNC + 4)),
+            rd::<u64>(p, VSI + VSI_PIXEL_RATE),
+        )
+    };
+    super::note(id, format!("target mode pinned: {}x{} (total {}x{}, vsync {}/{}, pixel rate {} Hz, wire {:#x})",
+        tw, th, total.0, total.1, vsync.0, vsync.1, pixel, unsafe { rd::<u32>(tgt_mode as *const u8, TM_WIRE) }));
     if !is_supported(id, v)? {
         return Err(String::from("the driver doesn't support the pinned modes"));
     }
+    let primary = primary(sw, sh, format)?;
+    if ddi(id, super::DDI_SET_TIMINGS_FROM_VIDPN).0 != 0 {
+        // A WDDM 2.2+ driver with SetTimingsFromVidPn: dxgkrnl sets the
+        // mode with it, not CommitVidPn.
+        let wire = unsafe { rd::<u32>(tgt_mode as *const u8, TM_WIRE) };
+        set_timings(id, v, tgt, wire)?;
+    } else {
+        commit_vidpn(id, v, primary)?;
+    }
+    let phys = with_adapter(id, |a| a.post.map_or(0, |p| p.phys)).unwrap_or(0);
+    with_adapter(id, |a| a.mode = Some(Display { width: sw, height: sh, pitch: stride, format, phys, target: tgt }));
+    Ok(())
+}
+
+/// DxgkDdiCommitVidPn with `primary` on source 0.
+fn commit_vidpn(id: usize, v: u64, primary: u64) -> Result<(), String> {
     // DXGKARG_COMMITVIDPN: hFunctionalVidPn 0, AffectedVidPnSourceId 8,
     // MonitorConnectivityChecks 0xC, hPrimaryAllocation 0x10, Flags 0x18.
     let mut a = [0u8; 0x20];
@@ -930,13 +1222,62 @@ fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32) -> Result<(), String> 
         wr::<u64>(a.as_mut_ptr(), 0, v);
         wr::<u32>(a.as_mut_ptr(), 8, 0);
         wr::<u32>(a.as_mut_ptr(), 0xC, 2); // D3DKMDT_MCC_ENFORCE
+        wr::<u64>(a.as_mut_ptr(), 0x10, primary);
     }
-    let st = call2(id, super::DDI_COMMIT_VIDPN, &mut a)?;
+    log_paths(id, v);
+    calls_start();
+    let st = call2(id, super::DDI_COMMIT_VIDPN, &mut a);
+    calls_log(id, "DxgkDdiCommitVidPn");
+    let st = st?;
     super::note(id, format!("DxgkDdiCommitVidPn -> {:#010x}", st as u32));
     if st < 0 {
         return Err(format!("DxgkDdiCommitVidPn -> {:#010x}", st as u32));
     }
-    let phys = with_adapter(id, |a| a.post.map_or(0, |p| p.phys)).unwrap_or(0);
-    with_adapter(id, |a| a.mode = Some(Display { width: sw, height: sh, pitch: stride, format, phys, target: tgt }));
+    Ok(())
+}
+
+/// DxgkDdiSetTimingsFromVidPn for the one path (source 0 -> `tgt`), newly
+/// added and active, in the wire format `wire` offers (8 bits per channel
+/// RGB if it can).
+fn set_timings(id: usize, v: u64, tgt: u32, wire: u32) -> Result<(), String> {
+    // D3DKMDT_WIRE_FORMAT_AND_PREFERENCE: Preference bits 0-1, Rgb 2-7.
+    let rgb = (wire >> 2) & 0x3f;
+    let pick = if rgb & 2 != 0 { 2 } else if rgb != 0 { rgb & rgb.wrapping_neg() } else { 2 };
+    // DXGK_SET_TIMING_PATH_INFO (0x38): VidPnTargetId 0, OutputWireColorSpace 4
+    // (0: RGB full range, G2.2, P709), SelectedWireFormat 8, InputFlags 0xC
+    // (VidPnPathUpdates 0-1: ADDED 1; Active bit 2), OutputFlags 0x10,
+    // TargetState 0x18 (DXGK_CONNECTION_CHANGE, 0x18), DiagnosticInfo 0x30.
+    let mut info = [0u8; 0x38];
+    let mut results = 0u32;
+    unsafe {
+        let i = info.as_mut_ptr();
+        wr::<u32>(i, 0, tgt);
+        wr::<u32>(i, 8, pick << 2);
+        wr::<u32>(i, 0xC, 1 | 4);
+    }
+    // DXGKARG_SETTIMINGSFROMVIDPN (0x28): hFunctionalVidPn 0, SetFlags 8,
+    // pResultsFlags 0x10, PathCount 0x18, pSetTimingPathInfo 0x20: the
+    // paths' structures one after another (the header's comment says "array
+    // of pointers", its type and _Field_size_ say otherwise).
+    let mut a = [0u8; 0x28];
+    unsafe {
+        wr::<u64>(a.as_mut_ptr(), 0, v);
+        wr::<u64>(a.as_mut_ptr(), 0x10, &mut results as *mut u32 as u64);
+        wr::<u32>(a.as_mut_ptr(), 0x18, 1);
+        wr::<u64>(a.as_mut_ptr(), 0x20, info.as_mut_ptr() as u64);
+    }
+    log_paths(id, v);
+    calls_start();
+    let st = call2(id, super::DDI_SET_TIMINGS_FROM_VIDPN, &mut a);
+    calls_log(id, "DxgkDdiSetTimingsFromVidPn");
+    let st = st?;
+    let w = |o: usize| u32::from_le_bytes([info[o], info[o + 1], info[o + 2], info[o + 3]]);
+    super::note(id, format!(
+        "DxgkDdiSetTimingsFromVidPn(target {}, wire {:#x} of {:#x}) -> {:#010x}: results {:#x}, output flags {:#x}, target state {:x} {:x} {:x} {:x} {:x} {:x}, diagnostic {:#x}",
+        tgt, pick << 2, wire, st as u32, results, w(0x10), w(0x18), w(0x1C), w(0x20), w(0x24), w(0x28), w(0x2C), w(0x30)
+    ));
+    if st < 0 {
+        return Err(format!("DxgkDdiSetTimingsFromVidPn -> {:#010x}", st as u32));
+    }
     Ok(())
 }

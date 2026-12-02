@@ -723,7 +723,21 @@ pub extern "win64" fn IoEnumerateDeviceObjectList(driver: *mut u8, array: *mut *
 pub extern "win64" fn IoGetDeviceObjectPointer(name: *const u8, _access: u32, file_out: *mut *mut u8, dev_out: *mut *mut u8) -> NtStatus {
     let n = rtl::unicode_to_string(name);
     match open_device(&n) {
-        None => super::STATUS_OBJECT_NAME_NOT_FOUND,
+        None => {
+            if super::tracing() {
+                // NVIDIA probes \Device\NTPNP_PCI0000 to 9999: one line for a
+                // numbered series, not 10,000 (each line is slow on a real
+                // serial port, and they would push the rest out of DMESG).
+                static LAST: Mutex<String> = Mutex::new(String::new());
+                let series = n.trim_end_matches(|c: char| c.is_ascii_digit());
+                let mut last = LAST.lock();
+                if last.as_str() != series {
+                    crate::serial_println!("[NTOS] trace: IoGetDeviceObjectPointer: no device {} (later ones in this series not logged)", n);
+                    *last = String::from(series);
+                }
+            }
+            super::STATUS_OBJECT_NAME_NOT_FOUND
+        }
         Some(Err(s)) => s,
         Some(Ok(h)) => {
             let h = core::mem::ManuallyDrop::new(h);
@@ -983,8 +997,13 @@ pub extern "win64" fn PsGetCurrentProcessId() -> u64 {
     crate::sched::kthread::current_pid() as u64 * 4
 }
 
+/// Each thread's own: (CPU, thread number on it), as Windows ids go (a
+/// multiple of 4). It used to be one per CPU, which two of a driver's
+/// threads on one CPU then shared.
 pub extern "win64" fn PsGetCurrentThreadId() -> u64 {
-    (crate::arch::smp::cpu_index() as u64 + 1) * 4
+    let id = crate::sched::kthread::current_id();
+    let (cpu, n) = (id >> 48, id & 0xFFFF_FFFF);
+    ((cpu << 20 | n) + 1) * 4
 }
 
 pub extern "win64" fn IoIsWdmVersionAvailable(major: u8, _minor: u8) -> u8 {

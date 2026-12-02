@@ -52,12 +52,14 @@
 #![allow(non_snake_case)]
 
 pub mod bcrypt;
+pub mod calltrace;
 pub mod cm;
 pub mod crt;
 pub mod dpc;
 pub mod ex;
 pub mod exports;
 pub mod image;
+pub mod inf;
 pub mod intr;
 pub mod io;
 pub mod iox;
@@ -74,6 +76,28 @@ pub mod seh;
 pub mod zw;
 
 pub type NtStatus = i32;
+
+/// `DRIVER TRACE ON`: log what drivers look for and don't find (registry
+/// keys and values), to see what an installer would have written.
+pub static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn tracing() -> bool {
+    TRACE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// While tracing: note what a driver asked and what VEILOS answered.
+pub fn trace_note(what: core::fmt::Arguments) {
+    if tracing() {
+        crate::serial_println!("[NTOS] trace: {}", what);
+    }
+}
+
+/// While tracing: log a request VEILOS turned down (memory, a mapping).
+pub fn refused(what: core::fmt::Arguments) {
+    if tracing() {
+        crate::serial_println!("[NTOS] trace: refused {}", what);
+    }
+}
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_TIMEOUT: NtStatus = 0x102;
 pub const STATUS_PENDING: NtStatus = 0x103;
@@ -97,6 +121,7 @@ pub fn init() {
     }
     ex::init();
     misc::init();
+    pnp::base_keys();
 }
 
 /// Run `f` (driver code) with GS on this CPU's per-CPU block, where

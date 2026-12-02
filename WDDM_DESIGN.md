@@ -7,7 +7,11 @@ PCI devices with their resources and message-signaled interrupts, one stack
 per device (see [W2 summary](#w2-summary)). **W3 done (2026-11-24, QEMU):**
 VEILOS has its own dxgkrnl; a display-only driver takes the POST display
 and VEILOS's desktop presents through it (see [W3 summary](#w3-summary)).
-Next: W4 (a vendor driver, mode-setting).
+**W4 in progress (2026-11-25):** a vendor driver's .inf is installed
+before it loads, and NVIDIA 581.80's `DriverEntry` succeeds and registers
+as a full WDDM driver; full WDDM adapters get their interrupt and are
+asked for their capabilities and memory segments (see [W4
+progress](#w4-progress)). Next: the test PC, and the primary surface.
 
 ## Goal
 
@@ -51,9 +55,9 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
   Arc kernel drivers resolves.
 - **dxgkrnl exists (W3).** `src/nt/dxgk/` is VEILOS's display port driver:
   registration through displib, adapter PnP, the DxgkCb callbacks, the VidPN
-  objects, and presenting. NVIDIA's `nvlddmkm.sys` loads and its
-  `DriverEntry` runs to the end, then stops at its registry settings, which
-  its installer would have written (W4).
+  objects, and presenting. Since W4 a driver package's .inf is installed
+  before the driver loads, and NVIDIA's `nvlddmkm.sys` `DriverEntry`
+  succeeds; starting it on a GTX 745 is the next test.
 
 ## What a Windows display driver needs
 
@@ -360,6 +364,124 @@ In QEMU (WHPX), with its standard VGA adapter (Bochs, PCI 1234:1111).
 - **Not run on real hardware.** On the test PC the POST display is the
   firmware's framebuffer on the GTX 745; a display-only driver there would
   take it the same way.
+
+## W4 progress
+
+W4 is in progress. Its first part makes a vendor driver's package install
+and its `DriverEntry` succeed, and starts a full WDDM adapter the way
+dxgkrnl does, up to the point where a mode would be committed.
+
+### First part (2026-11-25)
+
+| Area | Where | What |
+|---|---|---|
+| Installing from the .inf | `src/nt/ntos/inf.rs`, `image.rs`, `pnp.rs` | `DRIVER LOAD` finds the driver's .inf (`<name>.inf` beside the `.sys`, else the .inf in its directory whose `ServiceBinary` is the driver: NVIDIA's is `nv_dispi.inf`) and does what Windows' setup does before a driver first runs. The install section is the one the models sections give the best of the devices' IDs (most specific hardware ID first), with the `.NTamd64`/`.NT` decorations. `[install.Services]` `AddService` writes the service key (`Type`, `Start`, `ErrorControl`, `ImagePath`, `Group`) and runs its `AddReg`, before `DriverEntry`. Before each `AddDevice`, `[install]` `AddReg`/`DelReg` go to the device's driver key and `[install.HW]` to its hardware key (`Device Parameters`). `[Strings]` and `%13%` etc. are substituted; every AddReg value type and flag is handled. Not done: `CopyFiles` (the package stays where it is), `Include`/`Needs`, co-installers |
+| Standard keys | `pnp.rs`, `dxgk/mod.rs` | `Control\Class\{GUID}` for the device classes VEILOS files devices under, and `Control\GraphicsDrivers`, made at boot: every Windows has them and NVIDIA's `DriverEntry` opens both without checking |
+| Kernel calls | `zw.rs` | `ZwQueryInformationProcess` on the System process (basic information, session, WOW64, image name). `ZwSetSecurityObject` accepted for a valid handle: VEILOS keeps no security descriptors on kernel objects (opening a device is for administrators, whatever its descriptor) |
+| Tracing | `cm.rs`, `rtlx.rs`, terminal | `DRIVER TRACE [OFF]` logs every registry key and value a driver looks for and doesn't find, and process queries: how the missing installation was found |
+| Full WDDM tables | `dxgk/mod.rs` | `DRIVER_INITIALIZATION_DATA` and `KMDDOD_INITIALIZATION_DATA` share their entries only up to `DxgkDdiQueryAdapterInfo` (0x88); after it the VidPN entries are at other offsets (`CommitVidPn` 0x150, not 0xD8). Each entry now has its offset in each kind of table (`Ddi`), checked in `layout.c`; before this a full WDDM driver's VidPN calls would have gone to the wrong functions |
+| Interrupts | `dxgk/mod.rs`, `cb.rs`, `intr.rs` | A full WDDM adapter's interrupt is connected by dxgkrnl before `DxgkDdiStartDevice`, to `DxgkDdiInterruptRoutine` (with the message number when it is MSI). `DxgkCbQueueDpc`, the DPC and `DxgkCbNotifyInterrupt` use a per-adapter record reached through the DeviceHandle, never a lock an interrupt could find held. `DxgkCbSynchronizeExecution` takes the interrupt's lock. `DRIVER` shows the counts |
+| Adapter information | `dxgk/mod.rs` | After `DxgkDdiStartDevice`: `DxgkDdiQueryAdapterInfo` for `DXGK_DRIVERCAPS` (WDDM version, pointer, scheduling and memory capabilities) and the memory segments (`QUERYSEGMENT`, or `QUERYSEGMENT3` from WDDM 2.0), logged and kept. Children, their status and the monitor's EDID are read as for display-only drivers; no mode is committed yet, since a full WDDM driver scans out an allocation and dxgkrnl doesn't make one yet |
+| Stopping | `dxgk/mod.rs` | `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` (the screen back to VEILOS), then `DxgkDdiStopDevice`, then the interrupt disconnected |
+| Logs off a real PC | `src/sys/klog.rs`, terminal | `DMESG SAVE [path]` writes the whole kernel log (the last 128 KiB) to a file |
+
+**NVIDIA in QEMU.** With `nv_dispi.inf` beside `nvlddmkm.sys` and the
+GTX 745's ID typed (`DRIVER LOAD /tests/nvlddmkm.sys PCI\VEN_10DE&DEV_1382`,
+since QEMU has no NVIDIA card), VEILOS installs from `[Section006]` (1245
+service values) and NVIDIA 581.80's `DriverEntry` returns success: it
+creates `\Device\NvAdminDevice`, registers with VEILOS's dxgkrnl as a full
+WDDM driver, and unloads cleanly. With no card there is no `AddDevice`;
+the next step is the test PC.
+
+### On the test PC (2026-11-27/28)
+
+NVIDIA 581.80's `StartDevice` succeeds on the GTX 745. What it took, in
+the order the PC showed it (commits on `claude/wddm-w4`):
+
+- **Diagnosing hangs off a real PC.** A hang watchdog on CPU 1 (NMI
+  samples, `CRASH HANG`/`BUSY`, an on-screen banner), `DRIVER LOAD` on a
+  kernel thread of its own so the desktop stays usable, the kernel log
+  saved to `/var/log/driver-load.log` every 15 s, call tracing of every
+  import and `DxgkCb*` callback, long-wait records, register dumps of the
+  GPU (PFIFO, PBDMA, PGRAPH, the context-switch falcons, the display
+  engine), the interrupt states the driver's routine sees and what it
+  calls, its DPC runs, and the driver's memory objects saved to the stick.
+- **ntos fixes it needed.** Timed operations; KMUTEX owners and
+  recursion; per-thread `PsGetCurrentThreadId`; physical memory objects
+  and ADLs (2.9) and the 2.4 memory callbacks; kernel-thread stacks in the
+  upper half (NVIDIA treated lower-half parameter blocks as user mode);
+  bus mastering on the bridges above a device; the desktop giving up the
+  POST framebuffer at `AcquirePostDisplayOwnership` (its writes into BAR1
+  were MMU faults); and `KeStallExecutionProcessor` at PASSIVE_LEVEL
+  sharing the CPU. The last one: NVIDIA's start-up busy-waits for a
+  display mode change that its own work item finishes, queued from a DPC
+  on the polling thread's CPU, and VEILOS's kernel threads switch only
+  where they choose to. The stall happened only when the display engine
+  raised its supervisor interrupt, which explains runs that got through.
+  K1 tests the pattern.
+- **What NVIDIA reports.** WDDM 3.2, 13 engine nodes; segment 1 a 16 GiB
+  aperture (system memory), segment 2 its 4 GiB of video memory (not
+  CPU-visible). Its 1920x1080 primary: 0x870000 bytes (pitch 8192), 64 KiB
+  aligned, segment 2 only, evicted to segment 1, accessed physically.
+
+### Mode-setting plan
+
+1. **Primary placed, mode committed** (`vidmm.rs`): the primary at the
+   start of segment 2, `CommitVidPn` with it, `SetVidPnSourceAddress`,
+   the source visible. The monitor shows what video memory held.
+   **Done on the test PC (2026-12-01)**, the WDDM 3.2 way, each step a run:
+   - the mode through `SetTimingsFromVidPn` (NVIDIA refuses `CommitVidPn`;
+     the path list is structures, not pointers), the monitor powered (D0)
+     first;
+   - dxgkrnl's system process, device and context (`device.rs`): the
+     process needs `DxgkCbReserveGpuVirtualAddressRange` (`gpuva.rs`) and
+     token queries answered (LocalSystem); the context needs
+     `EngineAffinity` 1 and `VirtualAddressing` (node 0: a 12 KiB DMA
+     buffer in segment 1, 0x11a0 bytes of private data);
+   - the scan-out through MPO3 (`SetVidPnSourceAddressWithMultiPlaneOverlay3`,
+     one full-screen plane on the system context): NVIDIA's
+     `SetVidPnSourceAddress` reads through a per-head object only its
+     other paths register;
+   - work items off the BSP and a yield at `KeLowerIrql` to PASSIVE (its
+     mode set polls in one), and the desktop off the POST framebuffer.
+   The monitor shows segment 2's first 8.4 MB as the primary: the old
+   frame, read in the primary's layout (a jumble of colours).
+2. **A paging context.** The system device and the paging context on
+   the paging node (`CreateDevice`, `CreateContext` with `SystemContext`),
+   the paging buffers (`QUERYSEGMENT`: 128 KiB in segment 1), and, since
+   NVIDIA is a GPU-VA (GpuMmu) driver, the paging process's page tables
+   (`CreateProcess`, page-table allocations, `UPDATEPAGETABLE` paging
+   operations) as far as the paging buffer itself needs them.
+3. **Submission and completion.** `BuildPagingBuffer`, `SubmitCommand`
+   with a fence, the interrupt's `DxgkCbNotifyInterrupt` (DMA completed)
+   and the DPC (`DxgkCbNotifyDpc`) completing it. Software scheduling only
+   (no hardware scheduling, no preemption yet).
+4. **The desktop into video memory.** The desktop draws into a system
+   memory copy (as for display-only drivers). NVIDIA's primary isn't a
+   linear image VEILOS can fill byte for byte (2026-12-01: the old
+   frame, at the same place and pitch, showed as a jumble; writing a
+   linear test pattern through the POST framebuffer's window turned the
+   screen a single colour, black with alpha 0 and green with 0xFF), so
+   a `TRANSFER` of rows won't show the desktop. Each present is the
+   driver's blit instead: a standard staging allocation
+   (`GetStandardAllocationDriverData`, `STAGINGSURFACE`) the CPU writes,
+   in the aperture segment, and `DxgkDdiPresent` (Blt, staging to
+   primary) on the system context, submitted with a fence: the driver
+   converts to the primary's layout.
+5. **K4**, a full WDDM test driver for QEMU, to develop 2 and 3 on: its
+   "GPU" copies in software when a DMA buffer is submitted, raises the
+   interrupt and completes the fence, so the paging path runs in QEMU.
+   **Done in QEMU (2026-12-01)** for a WDDM 1.x driver with segments
+   (`win32/tests/k4`, `src/nt/dxgk/gpu.rs`): the staging surface mapped
+   into the aperture by a paging buffer, then every desktop present a
+   `Present` blit, `Patch`, `SubmitCommand` with a fence the driver
+   reports done (DxgkCbNotifyInterrupt); the desktop stays live through
+   it (over 1,000 presents a run). Left for NVIDIA: GpuMmu, its DMA
+   buffers and allocations at GPU virtual addresses (page tables,
+   `SubmitCommandVirtual`), and opening allocations on the device.
+
+Runtime mode changes still need the desktop to change size after boot,
+which it can't yet (`src/gui/ui.rs` fixes it at boot).
 
 ## W1 record
 

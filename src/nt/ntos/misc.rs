@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use super::{ke, mm, pool, NtStatus, STATUS_SUCCESS, STATUS_TIMEOUT};
+use crate::nt::dxgk::rd;
 
 const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
@@ -249,8 +250,66 @@ pub extern "win64" fn PsDereferenceImpersonationToken(_token: u64) {}
 pub extern "win64" fn SeTokenIsAdmin(_token: u64) -> u8 {
     1
 }
-pub extern "win64" fn SeQueryInformationToken(_token: u64, _class: u32, _info: *mut u64) -> NtStatus {
-    STATUS_NOT_SUPPORTED
+/// SeQueryInformationToken(Token, TokenInformationClass, *Info): the
+/// answer in pool the caller frees (ExFreePool).
+pub extern "win64" fn SeQueryInformationToken(_token: u64, class: u32, info: *mut u64) -> NtStatus {
+    let Some(out) = system_token_info(class) else {
+        crate::serial_println!("[NTOS] SeQueryInformationToken: class {} not supported yet", class);
+        return STATUS_NOT_SUPPORTED;
+    };
+    let p = super::pool::alloc_tracked(out.len());
+    if p.is_null() || info.is_null() {
+        return super::STATUS_NO_MEMORY;
+    }
+    copy_token_info(&out, p);
+    unsafe { info.write(p as u64) };
+    STATUS_SUCCESS
+}
+
+/// The LocalSystem account's SID, S-1-5-18, and the system integrity
+/// level's, S-1-16-16384.
+const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+const SYSTEM_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x40, 0, 0];
+
+/// What a token query answers for the system's token: the bytes, where a
+/// structure points into itself holding offsets from the start (made
+/// addresses by `copy_token_info`). None: a class not answered yet.
+pub fn system_token_info(class: u32) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    let sid_and_attributes = |v: &mut Vec<u8>, sid: &[u8], attrs: u32| {
+        // SID_AND_ATTRIBUTES: Sid (pointer, here its offset +1 so 0 stays
+        // "none") 0, Attributes 8; the SID after it at 16.
+        v.extend_from_slice(&(16u64 + 1).to_le_bytes());
+        v.extend_from_slice(&attrs.to_le_bytes());
+        v.extend_from_slice(&[0; 4]);
+        v.extend_from_slice(sid);
+    };
+    match class {
+        1 => sid_and_attributes(&mut v, &SYSTEM_SID, 0), // TokenUser
+        2 | 3 => v.extend_from_slice(&[0; 8]), // TokenGroups, TokenPrivileges: none
+        8 => v.extend_from_slice(&1u32.to_le_bytes()), // TokenType: primary
+        12 => v.extend_from_slice(&0u32.to_le_bytes()), // TokenSessionId: 0
+        18 => v.extend_from_slice(&1u32.to_le_bytes()), // TokenElevationType: default
+        20 => v.extend_from_slice(&1u32.to_le_bytes()), // TokenElevation: elevated
+        25 => sid_and_attributes(&mut v, &SYSTEM_INTEGRITY_SID, 0x60), // TokenIntegrityLevel
+        29 => v.extend_from_slice(&0u32.to_le_bytes()), // TokenIsAppContainer: no
+        _ => return None,
+    }
+    Some(v)
+}
+
+/// Copy `system_token_info`'s answer to `to`, its pointer made an address.
+pub fn copy_token_info(out: &[u8], to: *mut u8) {
+    unsafe {
+        core::ptr::copy_nonoverlapping(out.as_ptr(), to, out.len());
+        // A SID_AND_ATTRIBUTES at 0 holding an offset (+1) gets its address.
+        if out.len() >= 28 {
+            let off = u64::from_le_bytes(out[0..8].try_into().unwrap());
+            if off == 17 {
+                (to as *mut u64).write_unaligned(to as u64 + 16);
+            }
+        }
+    }
 }
 pub extern "win64" fn PsChargePoolQuota(_process: u64, _pool: u32, _amount: usize) {}
 pub extern "win64" fn PsReturnPoolQuota(_process: u64, _pool: u32, _amount: usize) {}
@@ -301,11 +360,90 @@ pub extern "win64" fn EtwProviderEnabled(_handle: u64, _level: u8, _keyword: u64
 pub extern "win64" fn EtwSetInformation(_handle: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
     STATUS_SUCCESS
 }
-pub extern "win64" fn EtwWrite(_handle: u64, _desc: *const u8, _activity: *const u8, _count: u32, _data: *const u8) -> NtStatus {
+/// EtwWrite(RegHandle, EVENT_DESCRIPTOR*, ActivityId*, UserDataCount,
+/// EVENT_DATA_DESCRIPTOR*): nothing listens, but while tracing each event
+/// is logged, since a driver's events say in its own words what went
+/// wrong (NVIDIA writes one with each of its internal errors).
+pub extern "win64" fn EtwWrite(handle: u64, desc: *const u8, _activity: *const u8, count: u32, data: *const u8) -> NtStatus {
+    if super::tracing() {
+        log_event(handle, desc, count, data);
+    }
     STATUS_SUCCESS
 }
-pub extern "win64" fn EtwWriteTransfer(_handle: u64, _desc: *const u8, _activity: *const u8, _related: *const u8, _count: u32, _data: *const u8) -> NtStatus {
+pub extern "win64" fn EtwWriteTransfer(handle: u64, desc: *const u8, _activity: *const u8, _related: *const u8, count: u32, data: *const u8) -> NtStatus {
+    if super::tracing() {
+        log_event(handle, desc, count, data);
+    }
     STATUS_SUCCESS
+}
+
+/// One event as a log line. EVENT_DESCRIPTOR: Id (u16) 0, Version 2,
+/// Channel 3, Level 4, Opcode 5, Task (u16) 6, Keyword (u64) 8.
+/// EVENT_DATA_DESCRIPTOR (0x10 each): Ptr 0, Size (u32) 8, Reserved (u32)
+/// 0xC: 1 for TraceLogging provider metadata, 2 for event metadata (the
+/// event's name and its fields', NUL-terminated UTF-8), else a field.
+fn log_event(handle: u64, desc: *const u8, count: u32, data: *const u8) {
+    use core::fmt::Write;
+    let mut line = alloc::string::String::new();
+    if !desc.is_null() {
+        let (id, level, task): (u16, u8, u16) = unsafe { (rd(desc, 0), rd(desc, 4), rd(desc, 6)) };
+        let _ = write!(line, "event {} level {} task {}", id, level, task);
+    }
+    for i in 0..count.min(12) as usize {
+        let d = unsafe { data.add(i * 0x10) };
+        let (ptr, size, kind): (u64, u32, u32) = unsafe { (rd(d, 0), rd(d, 8), rd(d, 0xC)) };
+        if ptr == 0 || size == 0 || !crate::mm::memory::is_mapped(ptr) {
+            continue;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, size.min(96) as usize) };
+        line.push_str(" |");
+        if kind == 1 {
+            continue; // the provider's name: the same each time
+        }
+        if kind == 2 {
+            // Names: the readable runs.
+            for run in bytes.split(|&b| !(0x20..0x7F).contains(&b)).filter(|r| r.len() >= 3) {
+                let _ = write!(line, " {}", core::str::from_utf8(run).unwrap_or("?"));
+            }
+            continue;
+        }
+        match size {
+            1 => { let _ = write!(line, " {}", bytes[0]); }
+            2 => { let _ = write!(line, " {}", u16::from_le_bytes([bytes[0], bytes[1]])); }
+            4 => { let _ = write!(line, " {:#x}", u32::from_le_bytes(bytes[..4].try_into().unwrap())); }
+            8 => { let _ = write!(line, " {:#x}", u64::from_le_bytes(bytes[..8].try_into().unwrap())); }
+            _ => {
+                let ascii = bytes.iter().take_while(|&&b| b != 0).all(|&b| (0x20..0x7F).contains(&b));
+                let utf16 = bytes.len() >= 4 && bytes.chunks(2).take_while(|c| c != &[0, 0]).all(|c| c.len() == 2 && c[1] == 0 && (0x20..0x7F).contains(&c[0]));
+                if utf16 && bytes[1] == 0 {
+                    let s: alloc::string::String = bytes.chunks(2).take_while(|c| c != &[0, 0]).map(|c| c[0] as char).collect();
+                    let _ = write!(line, " \"{}\"", s);
+                } else if ascii && bytes[0] != 0 {
+                    let s: alloc::string::String = bytes.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+                    let _ = write!(line, " \"{}\"", s);
+                } else {
+                    for b in bytes.iter().take(24) {
+                        let _ = write!(line, "{:02x}", b);
+                    }
+                    if size > 24 {
+                        let _ = write!(line, "..({} bytes)", size);
+                    }
+                }
+            }
+        }
+    }
+    // A driver polling in a loop can write an event per pass, millions of
+    // them: past the first ETW_SHOWN, one in ETW_EVERY reaches the log.
+    static SHOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const ETW_SHOWN: u64 = 20_000;
+    const ETW_EVERY: u64 = 1_000;
+    let n = SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n == ETW_SHOWN {
+        crate::serial_println!("[NTOS] trace: {} ETW events so far: from here on, one in {} is shown", n, ETW_EVERY);
+    }
+    if n < ETW_SHOWN || n % ETW_EVERY == 0 {
+        crate::serial_println!("[NTOS] trace: ETW {:#x}: {}", handle, line);
+    }
 }
 
 // -----| Mm odds and ends |-----
@@ -354,7 +492,10 @@ pub extern "win64" fn MmCopyMemory(target: *mut u8, source: u64, bytes: usize, f
 /// Reserved mappings: address space set aside now, pages mapped into it
 /// later (MmMapLockedPagesWithReservedMapping).
 pub extern "win64" fn MmAllocateMappingAddress(bytes: usize, _tag: u32) -> u64 {
-    pool::system_va(bytes as u64).unwrap_or(0)
+    pool::system_va(bytes as u64).unwrap_or_else(|| {
+        super::refused(format_args!("MmAllocateMappingAddress({:#x} bytes)", bytes));
+        0
+    })
 }
 pub extern "win64" fn MmFreeMappingAddress(_va: u64, _tag: u32) {}
 

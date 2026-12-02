@@ -128,10 +128,14 @@ pub fn map(file: &[u8]) -> Result<Mapped, String> {
                 0
             } else {
                 let name = cstr(img, (thunk & 0x7FFF_FFFF) as usize + 2);
-                exports::lookup(dll, &name).unwrap_or_else(|| {
-                    missing.push(format!("{}!{}", dll, name));
-                    0
-                })
+                match exports::lookup(dll, &name) {
+                    Some(a) if super::tracing() && !exports::is_data(&name) => super::calltrace::wrap(dll, &name, a).unwrap_or(a),
+                    Some(a) => a,
+                    None => {
+                        missing.push(format!("{}!{}", dll, name));
+                        0
+                    }
+                }
             };
             img[iat_rva + 8 * k..iat_rva + 8 * k + 8].copy_from_slice(&addr.to_le_bytes());
             k += 1;
@@ -260,22 +264,39 @@ pub fn load(path: &str) -> Result<(String, NtStatus), String> {
 /// devices matching its .inf (beside the .sys) or `ids` (pnp.rs). Also
 /// returns how many devices it started.
 pub fn load_with(path: &str, ids: &[String]) -> Result<(String, NtStatus, usize), String> {
+    let service = service_name(path);
+    let mut wanted: Vec<String> = ids.to_vec();
+    let inf = super::inf::find_for(path);
+    if let Some((_, text)) = &inf {
+        wanted.extend(super::pnp::inf_ids(text));
+    }
+    // Install from the .inf first, as Windows' setup has before a driver
+    // runs: the section for the devices present (else the IDs typed).
+    if let Some((inf_path, text)) = &inf {
+        let mut prefer = super::pnp::present_ids(&wanted);
+        prefer.extend(ids.iter().cloned());
+        match super::inf::install_service(&service, inf_path, text, &prefer) {
+            Some(what) => crate::serial_println!("[NTOS] {} installed from {}", service, what),
+            None => crate::serial_println!("[NTOS] {}: {} has no install section for a device here", service, inf_path),
+        }
+    }
     let (name, status) = load_driver(path)?;
     if status < 0 {
+        super::inf::forget(&name);
         return Ok((name, status, 0));
-    }
-    let mut wanted: Vec<String> = ids.to_vec();
-    let inf = format!("{}.inf", path.trim_end_matches(".sys").trim_end_matches(".SYS"));
-    if let Ok(text) = crate::fs::vfs::VFS.read_file(&inf) {
-        wanted.extend(super::pnp::inf_ids(&String::from_utf8_lossy(&text)));
     }
     let obj = DRIVERS.lock().iter().find(|d| d.name == name).map(|d| d.object).unwrap_or(0);
     let started = if obj != 0 { super::pnp::start_driver(&name, obj as *mut u8, &wanted) } else { 0 };
     Ok((name, status, started))
 }
 
+/// A driver's service name: its file name without `.sys`.
+fn service_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).trim_end_matches(".sys").trim_end_matches(".SYS").to_ascii_lowercase()
+}
+
 fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
-    let name = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".sys").trim_end_matches(".SYS").to_ascii_lowercase();
+    let name = service_name(path);
     if DRIVERS.lock().iter().any(|d| d.name == name) {
         return Err(format!("{} is already loaded", name));
     }
@@ -309,10 +330,14 @@ fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
     DRIVERS.lock().push(Driver { name: name.clone(), path: String::from(path), base: m.base, size: m.size, object: drv as usize });
 
     let entry: extern "win64" fn(*mut u8, *mut u8) -> NtStatus = unsafe { core::mem::transmute(m.entry) };
+    // The PCI bus's device objects, which drivers look for in DriverEntry.
+    super::pnp::ensure_bus();
+    super::calltrace::clear();
     let status = entry(drv, registry);
     super::ke::set_irql(0);
     crate::serial_println!("[NTOS] {} DriverEntry returned {:#010x}", name, status as u32);
     if status < 0 {
+        super::calltrace::dump(&format!("{} DriverEntry failed", name), 4096);
         DRIVERS.lock().retain(|d| d.name != name);
     }
     Ok((name, status))
@@ -356,6 +381,7 @@ pub fn unload(name: &str) -> Result<(), String> {
         let d = list.remove(at);
         (d.base, d.size)
     };
+    super::inf::forget(name);
     // Its image goes; whatever the driver left behind (a queued DPC, a
     // timer) would now point at nothing, as on Windows.
     let pages = pool::free_image(base, size);

@@ -206,6 +206,12 @@ pub fn set_current_thread(cpu: usize, thread: u64) {
     unsafe { (*percpu_ptr(cpu)).current_thread = thread };
 }
 
+/// KPRCB.CurrentThread on this CPU: the running thread as Windows drivers
+/// see it (KeGetCurrentThread).
+pub fn current_thread() -> u64 {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe { (*percpu_ptr(cpu_index())).current_thread })
+}
+
 #[repr(C, align(16))]
 struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
 
@@ -1192,6 +1198,28 @@ pub fn stop_others() {
     }
 }
 
+/// An NMI to the BSP (CPU 0), from another CPU: the hang watchdog
+/// (sys/watchdog.rs). An NMI is taken whatever IRQL or interrupt flag the
+/// BSP is stuck at.
+pub fn nmi_bsp() -> bool {
+    if LAPIC_BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let id = unsafe { (*percpu_ptr(0)).apic_id } as u32;
+    // Physical destination, level assert, NMI delivery (100b).
+    unsafe { send_icr(id, 0x0000_4400) }
+}
+
+/// An NMI to CPU `cpu` (an online one): the watchdog's sample of where it
+/// is (sys/watchdog.rs `sample_cpu`). False if it can't be sent.
+pub fn nmi_cpu(cpu: usize) -> bool {
+    if LAPIC_BASE.load(Ordering::Relaxed) == 0 || cpu >= MAX_CPUS || CPU_ONLINE.load(Ordering::Acquire) & (1 << cpu) == 0 {
+        return false;
+    }
+    let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+    unsafe { send_icr(id, 0x0000_4400) }
+}
+
 /// Each AP jumps here after the SIPI.
 ///
 /// At this point the AP is in 64-bit mode (QEMU qemu64 CPU) with:
@@ -1219,6 +1247,7 @@ pub extern "C" fn ap_entry(cpu_index: u32) -> ! {
     //     instruction (the first syscall it handles, or the app itself).
     enable_sse();
     init_pat();
+    crate::sys::mce::enable();
 
     // 3. Enable the LAPIC and configure the timer on this core.
     unsafe {

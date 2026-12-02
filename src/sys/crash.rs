@@ -110,7 +110,9 @@ impl<const N: usize> Write for Buf<N> {
 }
 
 /// The report. Static: a panic may have little stack to spare.
-static mut REPORT: Buf<8192> = Buf::new();
+/// Most of crash.log: the kernel log fills what the rest leaves.
+const REPORT_BYTES: usize = 48 * 1024;
+static mut REPORT: Buf<REPORT_BYTES> = Buf::new();
 
 /// From the panic handler. Returns when the screen and the log are done
 /// (the handler then halts this CPU).
@@ -137,18 +139,28 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
     }
     // "panicked at FILE:LINE:COL:" and the message.
     let _ = write!(r, "\n{}\n", info);
+    let shown = r.len;
+
+    // Only in the file: what a driver was doing (while DRIVER TRACE is
+    // on) and the end of the kernel log, which on a PC with no serial
+    // cable is the only record of what led here.
+    let _ = r.write_str("\n");
+    crate::nt::ntos::calltrace::write_last(r, 40);
+    let _ = r.write_str("\nThe kernel log, the end:\n");
+    let room = REPORT_BYTES - r.len - 64;
+    crate::sys::klog::write_tail(r, room);
 
     paint(
         b"VEILOS RAN INTO A PROBLEM AND STOPPED.",
         &[b"THE REPORT BELOW WAS SAVED TO /VAR/LOG/CRASH.LOG AND IS KEPT AT THE NEXT START.", b"PRESS ANY KEY TO RESTART."],
-        r.bytes(),
+        &r.bytes()[..shown],
     );
 
     // Pad to whole sectors; write the runs of consecutive sectors.
     if let Some(guard) = TARGET.try_lock() {
         if let Some((disk, lbas)) = guard.as_ref() {
             let used = r.len.div_ceil(512).min(lbas.len());
-            static mut SECTORS: [u8; 8192] = [0; 8192];
+            static mut SECTORS: [u8; REPORT_BYTES] = [0; REPORT_BYTES];
             #[allow(static_mut_refs)]
             let s = unsafe { &mut SECTORS };
             s[..r.len].copy_from_slice(r.bytes());
@@ -174,6 +186,43 @@ pub fn paint_stop(headline: &[u8], notes: &[&[u8]], body: &[u8]) {
     let mut report: Vec<u8> = Vec::from(&b"\n"[..]);
     report.extend_from_slice(body);
     paint(headline, notes, &report);
+}
+
+/// One line across the top of every display, straight onto the
+/// framebuffer: the hang watchdog's status while the desktop can't draw
+/// (watchdog.rs, from CPU 1's timer interrupt). Skipped if the display
+/// list is busy.
+pub fn paint_banner(lines: &[&[u8]]) {
+    let Some(heads) = crate::gfx::graphics::HEADS.try_lock() else { return };
+    // Not a head a Windows driver has taken: its framebuffer is the
+    // driver's (a write there can fault the GPU).
+    for head in heads.iter().filter(|h| h.wddm.is_none()) {
+        let fb = &head.direct;
+        let px = |x: usize, y: usize, c: u32| {
+            if x < fb.width && y < fb.height {
+                unsafe { core::ptr::write_volatile((fb.base_addr + (y * fb.stride + x) as u64 * 4) as *mut u32, c) };
+            }
+        };
+        for y in 0..2 + 12 * lines.len() {
+            for x in 0..fb.width {
+                px(x, y, 0x0080_0000);
+            }
+        }
+        for (i, line) in lines.iter().enumerate() {
+            let mut x = 4;
+            for &ch in line.iter() {
+                let g = crate::gui::ui::glyph(ch as char);
+                for (dy, row) in g.iter().enumerate() {
+                    for dx in 0..8 {
+                        if row & (0x80 >> dx) != 0 {
+                            px(x + dx, 2 + 12 * i + dy, 0x00FF_FF60);
+                        }
+                    }
+                }
+                x += 9;
+            }
+        }
+    }
 }
 
 /// The crash screen, straight onto every display. The report's first line

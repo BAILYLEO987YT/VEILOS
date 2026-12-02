@@ -54,6 +54,23 @@ pub fn phys_of(va: u64) -> Option<u64> {
     mapper.translate_addr(VirtAddr::new_truncate(va)).map(|p| p.as_u64())
 }
 
+/// Write back and drop the cache lines of [va, va + len), then fence.
+/// Fresh pages are zeroed through the physical-memory map, which is cached:
+/// left in the cache, those zeros could be written back to memory any time
+/// later, over what a driver has since written through an uncached or
+/// write-combining mapping of the same page, and a device that reads memory
+/// without snooping (a GPU's uncached buffers) would see neither in time.
+/// Windows flushes the same way when it hands out memory of another
+/// cache type.
+fn flush_lines(va: u64, len: u64) {
+    let mut p = va & !63;
+    while p < va + len {
+        unsafe { core::arch::x86_64::_mm_clflush(p as *const u8) };
+        p += 64;
+    }
+    unsafe { core::arch::x86_64::_mm_mfence() };
+}
+
 fn cache_flags(cache: u32) -> PageTableFlags {
     match cache {
         MM_NON_CACHED => PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH,
@@ -149,6 +166,22 @@ fn mdl_pages(mdl: *mut u8) -> u64 {
 
 fn pfn_array(mdl: *mut u8) -> *mut u64 {
     unsafe { mdl.add(MDL_HEADER) as *mut u64 }
+}
+
+/// The page frame numbers an MDL describes (dxgk's memory objects).
+pub fn mdl_pfns(mdl: *mut u8) -> alloc::vec::Vec<u64> {
+    (0..mdl_pages(mdl)).map(|i| unsafe { pfn_array(mdl).add(i as usize).read() }).collect()
+}
+
+/// Map frames into system space, contiguously, with a Windows cache type
+/// (0 uncached, 1 cached, 2 write-combined); the base VA. Undone with
+/// `unmap_frames`; the frames stay their owner's.
+pub fn map_frames(pfns: &[u64], cache: u32) -> Option<u64> {
+    map_pfns(pfns, cache)
+}
+
+pub fn unmap_frames(va: u64, pages: u64) {
+    unmap(va, pages)
 }
 
 /// Fill in the PFNs of a nonpaged (pool) buffer the MDL describes.
@@ -364,11 +397,13 @@ pub extern "win64" fn MmAllocatePagesForMdlEx(_low: u64, high: u64, _skip: u64, 
                 crate::mm::memory::deallocate_frame(PhysFrame::containing_address(PhysAddr::new(pfn * 4096)));
             }
             pool::free_tracked(mdl);
+            super::refused(format_args!("MmAllocatePagesForMdlEx({:#x} bytes below {:#x}): out after {} pages", total, high, i));
             return core::ptr::null_mut();
         };
         let pa = f.start_address().as_u64();
         unsafe {
             core::ptr::write_bytes((off + pa) as *mut u8, 0, 4096);
+            flush_lines(off + pa, 4096);
             pfn_array(mdl).add(i as usize).write(pa >> 12);
         }
     }
@@ -410,14 +445,17 @@ pub extern "win64" fn MmAllocateContiguousMemorySpecifyCache(bytes: usize, _low:
     // power of two at least as big) keeps it inside one.
     let align = if boundary != 0 { (pages * 4096).next_power_of_two().min(boundary) / 4096 } else { 1 };
     let Some(f) = crate::mm::memory::allocate_contiguous(pages as usize, align.max(1) as usize, high.saturating_add(1).max(4096)) else {
+        super::refused(format_args!("MmAllocateContiguousMemory({:#x} bytes below {:#x}, boundary {:#x})", bytes, high, boundary));
         return 0;
     };
     let pa = f.start_address().as_u64();
     let off = crate::mm::memory::get_phys_mem_offset().as_u64();
     unsafe { core::ptr::write_bytes((off + pa) as *mut u8, 0, (pages * 4096) as usize) };
+    flush_lines(off + pa, pages * 4096);
     let pfns: alloc::vec::Vec<u64> = (0..pages).map(|i| (pa >> 12) + i).collect();
     let Some(va) = map_pfns(&pfns, cache) else {
         crate::mm::memory::deallocate_contiguous(f, pages as usize);
+        super::refused(format_args!("MmAllocateContiguousMemory({:#x} bytes): no mapping", bytes));
         return 0;
     };
     locked(|| RANGES.lock().insert(va, (pa >> 12, pages, true)));
@@ -459,7 +497,10 @@ pub extern "win64" fn MmMapIoSpace(pa: u64, bytes: usize, cache: u32) -> u64 {
     let first = pa >> 12;
     let pages = pages_spanned(pa, bytes as u64);
     let pfns: alloc::vec::Vec<u64> = (0..pages).map(|i| first + i).collect();
-    let Some(va) = map_pfns(&pfns, cache) else { return 0 };
+    let Some(va) = map_pfns(&pfns, cache) else {
+        super::refused(format_args!("MmMapIoSpace({:#x}, {:#x} bytes, cache {})", pa, bytes, cache));
+        return 0;
+    };
     locked(|| RANGES.lock().insert(va, (first, pages, false)));
     va + (pa & 0xFFF)
 }

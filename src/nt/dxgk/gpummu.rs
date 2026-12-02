@@ -1,0 +1,420 @@
+// VEILOS: VidMm's present engine for a GpuMmu driver (W4, NVIDIA on the
+// test PC; WDDM_DESIGN.md)
+//
+// A WDDM 2 GpuMmu driver runs its paging buffers at GPU virtual addresses
+// in the system process's address space, whose page tables VidMm owns.
+// What the PC showed (2026-12-02, nv89-nv93):
+// - the system context's channel walks the root page table VidMm gives
+//   DxgkDdiSetRootPageTable (its instance block's page directory is the
+//   root's video memory: segment 2 offsets are video memory addresses);
+// - writes through segment 2's CPU host aperture don't reach that memory,
+//   so VidMm writes its tables through the PRAMIN window (gpu.rs);
+// - the driver fills root entries for the range it reserved itself
+//   (DxgkCbReserveGpuVirtualAddressRange, 0x4000000+0x8000000);
+// - with the tables in place the copy engine runs the paging buffer and
+//   the driver reports its fence (DMA_COMPLETED).
+//
+// So presents go: the desktop's changed rows into a staging surface in
+// system memory, then a VIRTUAL_TRANSFER paging operation (the driver
+// builds the copy engine's commands) from it to the primary, submitted on
+// the system context with SubmitCommandVirtual.
+//
+// The address space (one root, one leaf table: 64 MiB of 4 KiB pages at
+// VA_BASE):
+//   VA_BASE          the paging buffer (system memory)
+//   VA_BASE + 16 MiB the staging surface (system memory)
+//   VA_BASE + 32 MiB the primary (video memory)
+// Entries (NVIDIA's encoding, from its UPDATE_PAGE_TABLE buffers): a leaf
+// entry is (address >> 8) | 1 with the target in the high dword (0 video
+// memory, 7 non-coherent system memory); a root entry has its 4 KiB-page
+// table's (address >> 8) | 1 in the high dword.
+//
+// NVIDIA's primary is block-linear (nv94: the copy arrived byte for byte,
+// the screen showed the desktop in 16x8-pixel tiles): GOBs of 64 bytes x 8
+// rows, in blocks 16 GOBs (128 rows) tall (nv98's one-GOB guess gave 16
+// vertical bars); its 0x870000 bytes are 120 GOBs (1920 pixels) x 9 block
+// rows x 8 KiB. The primary's pages are mapped with memory kind 0xfe
+// (generic block-linear): with it the memory system does the swizzle inside
+// a GOB, so a GOB is eight plain 64-byte rows as the copy engine writes it
+// (nv100: kind 0 with the Maxwell in-GOB order, and kind 0xfe with it, both
+// scrambled pixels; kind 0xfe with plain rows was right). A VIRTUAL_TRANSFER
+// copies bytes as they are, so the CPU places the pixels in the staging
+// surface where their GOB has them (gob_offset), and the copy engine moves
+// the blocks a present touched (8 KiB each, side by side along a block
+// row). The staging surface is write-combining memory: uncached, the
+// CPU's 16-byte writes went out one bus transaction at a time. The copy
+// engine's own pitch-to-block-linear copy (MAXWELL_DMA_COPY_A, nv96/nv97)
+// stopped the engine: NVIDIA's fence behind it never ran.
+//
+// DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL (at 0x28 of DXGKARG_BUILDPAGINGBUFFER;
+// k1 layout.c): hAllocation 0, AllocationOffsetInBytes 8,
+// TransferSizeInBytes 0x10, SourceVirtualAddress 0x18,
+// DestinationVirtualAddress 0x20, SourcePageTable 0x28, TransferDirection
+// 0x30 (SYSTEM_TO_LOCAL 1), Flags 0x34, DestinationPageTable 0x38.
+// DXGKARG_BUILDPAGINGBUFFER: hSystemContext 0x128,
+// DmaBufferGpuVirtualAddress 0x130.
+
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use spin::Mutex;
+
+use super::gpu::{call, fence_done, pramin_read, pramin_write, wait_fence, Dma};
+use super::{ddi, note, rd, with_adapter, wr, Ddi};
+use crate::nt::ntos::{self, NtStatus};
+
+const DDI_BUILD_PAGING_BUFFER: Ddi = Ddi(0, 0xE0);
+const DDI_SUBMIT_COMMAND_VIRTUAL: Ddi = Ddi(0, 0x2D0);
+const DDI_SET_ROOT_PAGE_TABLE: Ddi = Ddi(0, 0x2D8);
+const OP_VIRTUAL_TRANSFER: u32 = 8;
+const SYSTEM_TO_LOCAL: u32 = 1;
+const SUBMIT_PAGING: u32 = 1;
+const STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: NtStatus = 0xC01E_0001u32 as i32;
+
+/// The tables in segment 2: the root (8192 entries, 64 KiB), its leaf
+/// (128 KiB) right after.
+const ROOT: u64 = 34 << 20;
+const ROOT_ENTRIES: u32 = 8192;
+const LEAF: u64 = ROOT + ROOT_ENTRIES as u64 * 8;
+const LEAF_ENTRIES: usize = 1 << 14;
+
+const VA_BASE: u64 = 1 << 32;
+const VA_DMA: u64 = VA_BASE;
+const VA_STAGING: u64 = VA_BASE + (16 << 20);
+const VA_PRIMARY: u64 = VA_BASE + (32 << 20);
+
+/// How long a present waits for the one before it.
+const WAIT_MS: u64 = 50;
+
+/// Paging buffers in flight: the DMA buffer is cut into this many slots, so
+/// the copies of one present go to the GPU back to back.
+const SLOTS: usize = 8;
+
+struct Engine {
+    context: u64,
+    node: u32,
+    dma: Dma,
+    /// Bytes of each of the SLOTS paging buffers in `dma`, and the fence of
+    /// each one's last copy.
+    slot: usize,
+    slot_fence: [u32; SLOTS],
+    private: Vec<u8>,
+    staging: Dma,
+    /// GOBs across a row of blocks, and the primary's bytes.
+    gobs: usize,
+    size: usize,
+    width: usize,
+    height: usize,
+    primary: u64,
+    /// The primary's video memory address.
+    vram: u64,
+    fence: u32,
+    /// Blocks per paging operation (halved when a DMA buffer is too small).
+    chunk: usize,
+    pending: Option<(usize, usize, usize, usize)>,
+    presents: u64,
+    skipped: u64,
+}
+
+unsafe impl Send for Engine {}
+
+static ENGINES: Mutex<BTreeMap<usize, Engine>> = Mutex::new(BTreeMap::new());
+
+/// Memory kind of the primary's pages: generic block-linear.
+const KIND_BLOCK_LINEAR: u32 = 0xFE;
+
+/// Leaf entries for `pages` pages from `address`: video memory (target 0,
+/// memory kind `kind` in bits 36-43) or non-coherent system memory (7).
+fn leaf_entries(leaf: &mut [u8], va: u64, address: u64, pages: u64, video: Option<u32>) {
+    let first = ((va - VA_BASE) >> 12) as usize;
+    for i in 0..pages as usize {
+        let at = (first + i) * 8;
+        let lo = (((address + i as u64 * 4096) >> 8) | 1) as u32;
+        leaf[at..at + 4].copy_from_slice(&lo.to_le_bytes());
+        let hi = match video { Some(kind) => (kind & 0xFF) << 4, None => 7 };
+        leaf[at + 4..at + 8].copy_from_slice(&hi.to_le_bytes());
+    }
+}
+
+/// After the mode set, for a GpuMmu driver: the system process's address
+/// space built and given to the system context, and the engine for presents.
+pub fn start(id: usize, sys: &super::device::System, primary: &super::vidmm::Placed, w: u32, h: u32) {
+    match try_start(id, sys, primary, w as usize, h as usize) {
+        Ok(e) => {
+            note(id, format!(
+                "GpuMmu present engine: context {:#x} (node {}), {} paging buffers of {:#x} bytes, primary {}x{} block-linear ({} GOBs across, {:#x} bytes) at video memory {:#x}, staging {:#x}, fence {}",
+                e.context, e.node, SLOTS, e.slot, e.width, e.height, e.gobs, e.size, primary.address, e.staging.phys, e.fence
+            ));
+            ENGINES.lock().insert(id, e);
+        }
+        Err(why) => note(id, format!("no GpuMmu present engine: {}", why)),
+    }
+}
+
+fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Placed, w: usize, h: usize) -> Result<Engine, String> {
+    if sys.process == 0 || sys.context == 0 {
+        return Err(String::from("no system process or context"));
+    }
+    if [DDI_BUILD_PAGING_BUFFER, DDI_SUBMIT_COMMAND_VIRTUAL, DDI_SET_ROOT_PAGE_TABLE].iter().any(|&d| ddi(id, d).0 == 0) {
+        return Err(String::from("the driver lacks a DDI it needs"));
+    }
+    if primary.segment != 2 {
+        return Err(format!("the primary is in segment {}, not video memory", primary.segment));
+    }
+    // Block-linear: GOBs across the row, blocks of BLOCK_ROWS rows.
+    let size = primary.primary.size as usize;
+    let gobs = (w * 4 + 63) / 64;
+    let need = gobs * ((h + BLOCK_ROWS - 1) / BLOCK_ROWS) * BLOCK_BYTES;
+    if size < need {
+        return Err(format!("the primary's {:#x} bytes are fewer than {}x{} block-linear needs ({:#x})", size, w, h, need));
+    }
+    let bytes = (size + 4095) & !4095;
+    if bytes > 16 << 20 {
+        return Err(format!("a {}-byte primary doesn't fit its 16 MiB of address space", bytes));
+    }
+    let paging = with_adapter(id, |a| a.paging).unwrap_or((0, 0, 0));
+    let slot = ((paging.1.max(sys.dma_size) as usize).clamp(0x1000, 2 << 20) + 4095) & !4095;
+    let dma = Dma::new_uncached(slot * SLOTS).ok_or("no memory for the paging buffers")?;
+    let staging = Dma::new_write_combined(bytes).ok_or_else(|| format!("no {} bytes for the staging surface", bytes))?;
+    // The tables, written through PRAMIN before the context uses them.
+    let mut root = vec![0u8; ROOT_ENTRIES as usize * 8];
+    let ri = (VA_BASE >> 26) as usize * 8;
+    root[ri + 4..ri + 8].copy_from_slice(&(((LEAF >> 8) | 1) as u32).to_le_bytes());
+    let mut leaf = vec![0u8; LEAF_ENTRIES * 8];
+    leaf_entries(&mut leaf, VA_DMA, dma.phys, (dma.size / 4096) as u64, None);
+    leaf_entries(&mut leaf, VA_STAGING, staging.phys, (staging.size / 4096) as u64, None);
+    leaf_entries(&mut leaf, VA_PRIMARY, primary.address, (bytes / 4096) as u64, Some(KIND_BLOCK_LINEAR));
+    pramin_write(id, ROOT, &root);
+    pramin_write(id, LEAF, &leaf);
+    let mut r = [0u8; 0x20];
+    unsafe {
+        wr::<u64>(r.as_mut_ptr(), 0, sys.context);
+        wr::<u32>(r.as_mut_ptr(), 8, 2);
+        wr::<u64>(r.as_mut_ptr(), 0x10, ROOT);
+        wr::<u32>(r.as_mut_ptr(), 0x18, ROOT_ENTRIES);
+    }
+    let (f, ctx) = ddi(id, DDI_SET_ROOT_PAGE_TABLE);
+    let set: extern "win64" fn(u64, *const u8) = unsafe { core::mem::transmute(f) };
+    ntos::with_kernel_gs(|| set(ctx, r.as_ptr()));
+    ntos::ke::set_irql(0);
+    if ntos::tracing() {
+        super::gpu::log_instance(id, "after SetRootPageTable");
+    }
+    Ok(Engine {
+        context: sys.context,
+        node: sys.node,
+        dma,
+        slot,
+        slot_fence: [0; SLOTS],
+        private: vec![0u8; (paging.2.max(sys.private_size) as usize).max(0x1000)],
+        staging,
+        gobs,
+        size,
+        width: w,
+        height: h,
+        primary: primary.primary.h_allocation,
+        vram: primary.address,
+        fence: fence_done(id),
+        chunk: gobs,
+        pending: None,
+        presents: 0,
+        skipped: 0,
+    })
+}
+
+pub fn running(id: usize) -> bool {
+    ENGINES.lock().contains_key(&id)
+}
+
+/// The desktop changed [x, x+w) x [y, y+h) of the shadow `src` (pitch
+/// `stride` pixels): into the staging surface, and the copy engine moves
+/// those blocks to the primary.
+pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize, h: usize) {
+    let Some(mut engines) = ENGINES.try_lock() else { return };
+    let Some(e) = engines.get_mut(&id) else { return };
+    let (mut x0, mut y0, mut x1, mut y1) = (x, y, (x + w).min(e.width), (y + h).min(e.height));
+    if let Some((a, b, c, d)) = e.pending.take() {
+        (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // No wait for the copies still under way: one reading the staging
+    // surface as it changes picks up some newer pixels, and the copy this
+    // present submits brings the rest.
+    // Whole GOB rows: 16 pixels, 64 bytes, one write-combined burst each.
+    // (The rows themselves needn't be whole GOBs: the staging surface keeps
+    // the rest.)
+    let (x0, x1) = (x0 & !15, ((x1 + 15) & !15).min(e.width));
+    for row in y0..y1 {
+        let mut px = x0;
+        while px < x1 {
+            let n = (x1 - px).min(16);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (src as *const u32).add(row * stride + px) as *const u8,
+                    (e.staging.va as *mut u8).add(gob_offset(px * 4, row, e.gobs)),
+                    n * 4,
+                );
+            }
+            px += n;
+        }
+    }
+    // Out of the write-combining buffers before the GPU reads.
+    unsafe { core::arch::x86_64::_mm_sfence() };
+    // The blocks touched, block row by block row: those of one block row
+    // are side by side, a chunk of them a copy.
+    let (b0, b1) = (y0 / BLOCK_ROWS, (y1 + BLOCK_ROWS - 1) / BLOCK_ROWS);
+    let (c0, c1) = (x0 / 16, (x1 + 15) / 16);
+    let (mut b, mut c) = (b0, c0);
+    while b < b1 {
+        let n = e.chunk.min(c1 - c);
+        let offset = (b * e.gobs + c) * BLOCK_BYTES;
+        let len = (n * BLOCK_BYTES).min(e.size - offset);
+        // The next slot, once the copy it last held is done (with SLOTS of
+        // them, normally long since).
+        let k = slot_of(e.fence.wrapping_add(1).max(1));
+        if !wait_fence(id, e.slot_fence[k], WAIT_MS) {
+            e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
+            e.skipped += 1;
+            break;
+        }
+        match transfer(id, e, k, offset as u64, len as u64) {
+            Ok(fence) => {
+                e.slot_fence[k] = fence;
+                c += n;
+                if c >= c1 {
+                    (b, c) = (b + 1, c0);
+                }
+            }
+            Err(Some(why)) => {
+                if e.presents < 3 || e.skipped < 3 {
+                    note(id, format!("GpuMmu present: {}", why));
+                }
+                e.skipped += 1;
+                return;
+            }
+            // The DMA buffer was too small: fewer blocks at a time.
+            Err(None) if e.chunk > 1 => e.chunk /= 2,
+            Err(None) => return,
+        }
+    }
+    e.presents += 1;
+    if e.presents == 1 || e.presents % 500 == 0 {
+        note(id, format!("GpuMmu present {}: ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, up to {} block(s) a copy",
+            e.presents, x0, y0, x1, y1, e.fence, fence_done(id), e.skipped, e.chunk));
+        if e.presents == 1 && ntos::tracing() {
+            // Whether the copy arrived: the primary's first changed GOB,
+            // read back through PRAMIN, beside the staging surface's.
+            let done = wait_fence(id, e.fence, 500);
+            let at = gob_offset(x0 * 4, y0, e.gobs) as u64;
+            let vram = pramin_read(id, e.vram + at, 16);
+            let sys = unsafe { core::slice::from_raw_parts((e.staging.va + at) as *const u8, 16) };
+            note(id, format!("GpuMmu present 1: fence {}; the primary's GOB at row {} reads {:02x?}, the staging surface {:02x?}",
+                if done { "done" } else { "NOT done in 500 ms" }, y0, vram, sys));
+            super::gpu::log_channels(id, "after the first present");
+        }
+    }
+}
+
+/// Bytes [offset, offset + size) from the staging surface to the primary:
+/// the driver's VIRTUAL_TRANSFER paging buffer, submitted. Err(None): the
+/// DMA buffer is too small for it.
+fn transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -> Result<u32, Option<String>> {
+    let (used, pused) = build_transfer(id, e, k, offset, size)?;
+    submit(id, e, k, used, pused).map_err(Some)
+}
+
+/// The paging buffer slot the copy with fence `fence` uses.
+fn slot_of(fence: u32) -> usize {
+    fence as usize % SLOTS
+}
+
+/// NVIDIA's VIRTUAL_TRANSFER paging buffer for bytes [offset, offset +
+/// size), built in slot `k`: (DMA bytes, private bytes).
+fn build_transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -> Result<(u64, u64), Option<String>> {
+    let base = e.dma.va + (k * e.slot) as u64;
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, base);
+        wr::<u32>(q, 8, e.slot as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u32>(q, 0x1C, OP_VIRTUAL_TRANSFER);
+        let t = q.add(0x28);
+        wr::<u64>(t, 0, e.primary);
+        wr::<u64>(t, 8, offset);
+        wr::<u64>(t, 0x10, size);
+        wr::<u64>(t, 0x18, VA_STAGING + offset);
+        wr::<u64>(t, 0x20, VA_PRIMARY + offset);
+        wr::<u32>(t, 0x30, SYSTEM_TO_LOCAL);
+        wr::<u64>(q, 0x128, e.context);
+        wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);
+    }
+    let st = ntos::with_kernel_gs(|| call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr())).map_err(Some)?;
+    if st == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER {
+        return Err(None);
+    }
+    if st < 0 {
+        return Err(Some(format!("DxgkDdiBuildPagingBuffer (virtual transfer, {} bytes) -> {:#010x}", size, st as u32)));
+    }
+    let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
+    let used = dma_end.wrapping_sub(base);
+    let pused = priv_end.wrapping_sub(e.private.as_ptr() as u64);
+    if used == 0 || used > e.slot as u64 {
+        return Err(Some(format!("the virtual transfer's paging buffer is {} bytes", used)));
+    }
+    Ok((used, pused))
+}
+
+/// Slot `k`'s paging buffer, its first `used` bytes (private data `pused`),
+/// submitted on the system context with the next fence. The private data
+/// has one buffer (NVIDIA's transfers use none): when there is some, the
+/// copy is waited for before it's reused.
+fn submit(id: usize, e: &mut Engine, k: usize, used: u64, pused: u64) -> Result<u32, String> {
+    let fence = e.fence.wrapping_add(1).max(1);
+    let mut v = [0u8; 0x40];
+    unsafe {
+        let q = v.as_mut_ptr();
+        wr::<u64>(q, 0, e.context);
+        wr::<u64>(q, 8, VA_DMA + (k * e.slot) as u64);
+        wr::<u32>(q, 0x10, used as u32);
+        wr::<u64>(q, 0x18, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x20, pused as u32);
+        wr::<u32>(q, 0x28, fence);
+        wr::<u32>(q, 0x34, SUBMIT_PAGING);
+        wr::<u32>(q, 0x3C, e.node);
+    }
+    let st = ntos::with_kernel_gs(|| call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()))?;
+    if st < 0 {
+        return Err(format!("DxgkDdiSubmitCommandVirtual -> {:#010x}", st as u32));
+    }
+    e.fence = fence;
+    if pused > 0 {
+        wait_fence(id, fence, WAIT_MS);
+    }
+    Ok(fence)
+}
+
+/// Block-linear blocks: one GOB wide, 16 GOBs (128 rows) tall.
+const BLOCK_ROWS: usize = 128;
+const BLOCK_BYTES: usize = 16 * 512;
+
+/// Where byte `xb` of row `y` is in the block-linear primary `gobs` GOBs
+/// wide, as seen through kind 0xfe pages: blocks of 16 GOBs stacked
+/// (8 KiB), row after row of them; GOBs of eight 64-byte rows (512 bytes).
+fn gob_offset(xb: usize, y: usize, gobs: usize) -> usize {
+    let block = (y / BLOCK_ROWS) * gobs + xb / 64;
+    block * BLOCK_BYTES + ((y % BLOCK_ROWS) / 8) * 512 + (y % 8) * 64 + xb % 64
+}
+
+/// Before the driver stops: the last copy waited for. (The tables stay:
+/// the system context goes with the device.)
+pub fn stop(id: usize) {
+    let Some(e) = ENGINES.lock().remove(&id) else { return };
+    let done = wait_fence(id, e.fence, 1000);
+    note(id, format!("GpuMmu present engine stopped: {} present(s), {} waited, fence {} {}", e.presents, e.skipped, e.fence, if done { "done" } else { "NOT done" }));
+    if !done {
+        // The GPU may still read them.
+        core::mem::forget(e);
+    }
+}

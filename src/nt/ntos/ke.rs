@@ -42,6 +42,12 @@ pub extern "win64" fn KfRaiseIrql(new: u8) -> u8 {
 
 pub extern "win64" fn KeLowerIrql(new: u8) {
     set_irql(new);
+    // Back at PASSIVE_LEVEL, where Windows would preempt it: a driver that
+    // polls by raising and lowering IRQL (NVIDIA's mode set does, in a work
+    // item) shares its CPU, as at KeStallExecutionProcessor.
+    if new == 0 && x86_64::instructions::interrupts::are_enabled() {
+        crate::sched::kthread::yield_if_slice_used(STALL_SLICE_MS);
+    }
 }
 
 // -----| spinlocks (KSPIN_LOCK: one pointer-sized word) |-----
@@ -179,14 +185,53 @@ pub extern "win64" fn KeReleaseSemaphore(sem: *mut u8, _increment: i32, adjustme
     old
 }
 
-/// KMUTANT: header, then MutantListEntry, OwnerThread (at 0x28), ...
-/// VEILOS's version: SignalState 1 = free, 0 = owned (no recursion count).
+/// KMUTANT: header, then MutantListEntry (0x18), OwnerThread (0x28), Abandoned
+/// (0x30), ApcDisable (0x31). As Windows keeps it: SignalState 1 = free,
+/// and 1 - n while its owner holds it n times over (a mutex is recursive
+/// for its owner). OwnerThread is the owner's KeGetCurrentThread.
+const MUTANT_OWNER: usize = 0x28;
+
 pub extern "win64" fn KeInitializeMutex(m: *mut u8, _level: u32) {
     header_init(m, MUTANT, 0x38, 1);
+    unsafe { core::ptr::write_bytes(m.add(0x18), 0, 0x20) };
 }
 
+fn mutant_owner(m: *mut u8) -> &'static AtomicU64 {
+    unsafe { &*(m.add(MUTANT_OWNER) as *const AtomicU64) }
+}
+
+/// Take a mutex if it's free, or again if this thread owns it.
+fn mutant_take(m: *mut u8) -> bool {
+    let me = crate::arch::smp::current_thread();
+    let s = signal(m);
+    if s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        mutant_owner(m).store(me, Ordering::Release);
+        return true;
+    }
+    // Only the owner changes the count while it's held.
+    if mutant_owner(m).load(Ordering::Acquire) == me && s.load(Ordering::Acquire) <= 0 {
+        s.fetch_sub(1, Ordering::AcqRel);
+        return true;
+    }
+    false
+}
+
+/// KeReleaseMutex: one hold less; free once the last is given back. The
+/// previous SignalState.
 pub extern "win64" fn KeReleaseMutex(m: *mut u8, _wait: u8) -> i32 {
-    signal(m).swap(1, Ordering::AcqRel)
+    let s = signal(m);
+    let old = s.load(Ordering::Acquire);
+    if old >= 1 {
+        return old; // not held (Windows bugchecks: MUTANT_NOT_OWNED)
+    }
+    if old == 0 {
+        mutant_owner(m).store(0, Ordering::Release);
+    }
+    s.fetch_add(1, Ordering::AcqRel)
+}
+
+pub extern "win64" fn KeReadStateMutex(m: *mut u8) -> i32 {
+    signal(m).load(Ordering::Acquire)
 }
 
 /// Take the object if it's signalled; true if this wait is satisfied.
@@ -195,8 +240,9 @@ fn try_take(obj: *mut u8) -> bool {
     let s = signal(obj);
     match kind {
         NOTIFICATION_EVENT => s.load(Ordering::Acquire) > 0,
+        MUTANT => mutant_take(obj),
         // Satisfying a wait on these consumes a signal.
-        SYNCHRONIZATION_EVENT | MUTANT | SYNCHRONIZATION_TIMER => s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
+        SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
         SEMAPHORE => {
             let mut v = s.load(Ordering::Acquire);
             while v > 0 {
@@ -230,7 +276,7 @@ fn deadline(timeout: *const i64) -> Option<u64> {
 
 /// Wait until `done()` (another part of ntos's own wait: KeRemoveQueue).
 pub fn wait_for(done: impl FnMut() -> bool, timeout: *const i64) -> NtStatus {
-    wait_until(done, timeout)
+    wait_until(done, timeout, 0)
 }
 
 /// While spinning on a lock or a busy object: pause below DISPATCH_LEVEL,
@@ -243,21 +289,32 @@ pub fn pause_at_current_irql() {
     }
 }
 
-fn wait_until(mut done: impl FnMut() -> bool, timeout: *const i64) -> NtStatus {
+/// Every wait's loop (one object, several, a delay, a queue). `what`: the
+/// object waited on (the first of several), 0 for none. While tracing, a
+/// wait not over at once is noted for the long-wait log.
+fn wait_until(mut done: impl FnMut() -> bool, timeout: *const i64, what: u64) -> NtStatus {
     let end = deadline(timeout);
-    loop {
+    if done() {
+        return STATUS_SUCCESS;
+    }
+    let token = super::tracing().then(|| wait_begin(what as *mut u8, timeout));
+    let st = loop {
         if done() {
-            return STATUS_SUCCESS;
+            break STATUS_SUCCESS;
         }
         if end.is_some_and(|e| crate::arch::time::now_ms() >= e) {
-            return STATUS_TIMEOUT;
+            break STATUS_TIMEOUT;
         }
         if irql() < DISPATCH_LEVEL {
             pause();
         } else {
             core::hint::spin_loop();
         }
+    };
+    if let Some(t) = token {
+        wait_end(t);
     }
+    st
 }
 
 /// Between looks at what a wait waits for, below DISPATCH_LEVEL: another
@@ -281,7 +338,130 @@ fn pause() {
 }
 
 pub extern "win64" fn KeWaitForSingleObject(obj: *mut u8, _reason: u32, _mode: u8, _alertable: u8, timeout: *const i64) -> NtStatus {
-    wait_until(|| try_take(obj), timeout)
+    let st = wait_until(|| try_take(obj), timeout, obj as u64);
+    if st == STATUS_TIMEOUT && super::tracing() {
+        note_timeout(obj, timeout);
+    }
+    st
+}
+
+// While tracing: the waits under way, so a driver stuck waiting (its
+// start-up on the PC stopped with no error and no timed-out wait) can be
+// named: what, since when, the thread, and the driver frames on its stack.
+
+struct Waiting {
+    token: u64,
+    obj: u64,
+    thread: u64,
+    since: u64,
+    timeout: i64,
+    frames: [u64; 8],
+    n: usize,
+}
+
+static WAITS: spin::Mutex<alloc::vec::Vec<Waiting>> = spin::Mutex::new(alloc::vec::Vec::new());
+static WAIT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn wait_begin(obj: *mut u8, timeout: *const i64) -> u64 {
+    let token = WAIT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    let mut frames = [0u64; 8];
+    let n = super::seh::scan_stack(rsp, &mut frames);
+    let w = Waiting {
+        token,
+        obj: obj as u64,
+        thread: crate::arch::smp::current_thread(),
+        since: crate::arch::time::now_ms(),
+        timeout: if timeout.is_null() { i64::MIN } else { unsafe { timeout.read() } },
+        frames,
+        n,
+    };
+    x86_64::instructions::interrupts::without_interrupts(|| WAITS.lock().push(w));
+    token
+}
+
+fn wait_end(token: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| WAITS.lock().retain(|w| w.token != token));
+}
+
+/// Log the waits under way for at least `min_ms`: the object (kind, state,
+/// a mutex's owner), the waiting thread, how long, and its driver frames.
+pub fn log_long_waits(min_ms: u64) {
+    let now = crate::arch::time::now_ms();
+    let lines: alloc::vec::Vec<alloc::string::String> = x86_64::instructions::interrupts::without_interrupts(|| {
+        WAITS.lock().iter().filter(|w| now.saturating_sub(w.since) >= min_ms).map(|w| {
+            let obj = w.obj as *mut u8;
+            let what = if obj.is_null() {
+                alloc::string::String::from("no object (a delay or a queue)")
+            } else {
+                let kind = unsafe { obj.read() };
+                let owner = if kind == MUTANT { mutant_owner(obj).load(Ordering::Relaxed) } else { 0 };
+                let mut at = alloc::string::String::new();
+                let _ = super::seh::write_address(&mut at, w.obj);
+                alloc::format!("{} (kind {}, signal {}, owner {:#x})", at, kind, signal(obj).load(Ordering::Relaxed), owner)
+            };
+            let mut s = alloc::format!(
+                "[NTOS] trace: thread {:#x} has waited {} s on {}, timeout {}:",
+                w.thread, now.saturating_sub(w.since) / 1000, what,
+                if w.timeout == i64::MIN { alloc::string::String::from("none") } else { alloc::format!("{} ms", w.timeout.unsigned_abs() / 10_000) }
+            );
+            for &f in &w.frames[..w.n] {
+                s.push(' ');
+                let _ = super::seh::write_address(&mut s, f);
+            }
+            s
+        }).collect()
+    });
+    for l in lines {
+        crate::serial_println!("{}", l);
+    }
+}
+
+/// While tracing: a wait on `obj` that timed out, logged the first time
+/// and every 10000th (a driver waiting in a loop for something VEILOS
+/// never signals timed out 200000 times on the test PC): the object's kind,
+/// state, owner if a mutex, and the timeout.
+fn note_timeout(obj: *mut u8, timeout: *const i64) {
+    static SEEN: spin::Mutex<alloc::vec::Vec<(u64, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
+    let Some(mut seen) = SEEN.try_lock() else { return };
+    let n = match seen.iter_mut().find(|e| e.0 == obj as u64) {
+        Some(e) => {
+            e.1 += 1;
+            e.1
+        }
+        None => {
+            if seen.len() >= 64 {
+                return;
+            }
+            seen.push((obj as u64, 1));
+            1
+        }
+    };
+    drop(seen);
+    if n != 1 && n % 10_000 != 0 {
+        return;
+    }
+    let kind = unsafe { obj.read() };
+    let name = match kind {
+        NOTIFICATION_EVENT => "notification event",
+        SYNCHRONIZATION_EVENT => "synchronization event",
+        MUTANT => "mutex",
+        SEMAPHORE => "semaphore",
+        8 => "notification timer",
+        SYNCHRONIZATION_TIMER => "synchronization timer",
+        6 => "thread",
+        _ => "object",
+    };
+    let owner = if kind == MUTANT { mutant_owner(obj).load(Ordering::Relaxed) } else { 0 };
+    let t = if timeout.is_null() { 0 } else { unsafe { timeout.read() } };
+    let mut at = alloc::string::String::new();
+    let _ = super::seh::write_address(&mut at, obj as u64);
+    crate::serial_println!(
+        "[NTOS] trace: wait #{} on {} ({} {}, signal {}, owner {:#x}) timed out after {} ms; this thread {:#x}",
+        n, at, name, kind, signal(obj).load(Ordering::Relaxed), owner, t.unsigned_abs() / 10_000,
+        crate::arch::smp::current_thread()
+    );
 }
 
 /// WaitAny (1): the index of the object that ended the wait; WaitAll (0):
@@ -310,6 +490,7 @@ pub extern "win64" fn KeWaitForMultipleObjects(
                 false
             },
             timeout,
+            objs.first().map_or(0, |&o| o as u64),
         );
         if st == STATUS_SUCCESS { which as NtStatus } else { st }
     } else {
@@ -324,12 +505,13 @@ pub extern "win64" fn KeWaitForMultipleObjects(
                 taken.iter().all(|&t| t)
             },
             timeout,
+            objs.first().map_or(0, |&o| o as u64),
         )
     }
 }
 
 pub extern "win64" fn KeDelayExecutionThread(_mode: u8, _alertable: u8, interval: *const i64) -> NtStatus {
-    let _ = wait_until(|| false, interval);
+    let _ = wait_until(|| false, interval, 0);
     STATUS_SUCCESS
 }
 
@@ -366,8 +548,23 @@ pub extern "win64" fn KeQueryPerformanceCounter(freq: *mut i64) -> i64 {
     unsafe { core::arch::x86_64::_rdtsc() as i64 }
 }
 
+/// How long a driver thread may busy-wait in KeStallExecutionProcessor at
+/// PASSIVE_LEVEL before the other threads on its CPU get a turn.
+const STALL_SLICE_MS: u64 = 10;
+
+/// KeStallExecutionProcessor(MicroSeconds): spin. At PASSIVE_LEVEL, once the
+/// thread has had its slice, the CPU's other threads get a turn too. Windows
+/// preempts a thread that polls like this; VEILOS's kernel threads switch
+/// only where they choose to, and a driver polling here for something its
+/// own work item does (NVIDIA's start-up waiting on a display mode change,
+/// its work items queued on the polling thread's CPU) would wait forever.
+/// At PASSIVE_LEVEL the driver holds no spinlock, and VEILOS holds nothing
+/// here.
 pub extern "win64" fn KeStallExecutionProcessor(us: u32) {
     crate::arch::time::spin_until(us as u64, || false);
+    if irql() == 0 && x86_64::instructions::interrupts::are_enabled() {
+        crate::sched::kthread::yield_if_slice_used(STALL_SLICE_MS);
+    }
 }
 
 pub extern "win64" fn KeQueryInterruptTime() -> u64 {

@@ -670,6 +670,135 @@ pub fn account_modify(args: &[&str]) -> Result<String, String> {
 }
 
 /// Public entry point used by the native terminal emulator app.
+// DRIVER LOAD runs the driver (DriverEntry, then starting its devices) on a
+// kernel thread of its own on the last CPU, not in the terminal: a vendor
+// driver can take minutes, or wait forever, without giving the CPU back,
+// and on the BSP that froze the desktop with it. Its result lines come
+// back through DRIVER_OUTPUT, which a terminal's tick moves into its
+// history (`take_driver_output`).
+
+/// The first few samples' stack words, and for each one that points at
+/// mapped kernel data (not code), where that is, how it's cached and the
+/// u32 there: what a stalled driver is polling.
+fn log_sampled_stack() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static SHOWN: AtomicU32 = AtomicU32::new(0);
+    if SHOWN.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let (rsp, words) = crate::sys::watchdog::sampled_stack();
+    for (row, chunk) in words.chunks(4).enumerate() {
+        let mut line = alloc::format!("[NTOS] trace: stack {:#x}:", rsp + row as u64 * 32);
+        for w in chunk {
+            line.push_str(&alloc::format!(" {:016x}", w));
+        }
+        crate::serial_println!("{}", line);
+    }
+    let mut seen: Vec<u64> = Vec::new();
+    for (i, &w) in words.iter().enumerate() {
+        if w < 0xFFFF_8000_0000_0000 || w & 3 != 0 || seen.contains(&w) || crate::nt::ntos::seh::in_driver(w) {
+            continue;
+        }
+        seen.push(w);
+        let Some((pa, flags)) = crate::mm::memory::translate_with_flags(w) else { continue };
+        // Not device memory (the PC hole below 4 GiB): a register read can
+        // have side effects.
+        let device = (0xA000_0000..0x1_0000_0000).contains(&pa);
+        let v = if device { 0xFFFF_FFFF } else { unsafe { core::ptr::read_volatile(w as *const u32) } };
+        // Entry bits: PWT 3, PCD 4, and 7 (PAT in a 4 KiB entry, the size
+        // in a larger one).
+        crate::serial_println!(
+            "[NTOS] trace: stack word {} -> {:#x}: physical {:#x}, entry flags {:#x}, u32 {}",
+            i, w, pa, flags.bits() & 0xFFF, if device { alloc::string::String::from("(device, not read)") } else { alloc::format!("{:#010x}", v) }
+        );
+    }
+}
+
+/// Where DRIVER LOAD leaves the kernel log when it's done.
+const DRIVER_LOAD_LOG: &str = "/var/log/driver-load.log";
+
+/// The kernel log to the system volume (and flushed), by itself: a display
+/// driver can take the screen away (the PC went black), and DMESG SAVE then
+/// means typing blind. Its line for the terminal.
+fn save_driver_log() -> String {
+    crate::nt::dxgk::log_interrupt_counts();
+    crate::nt::ntos::ke::log_long_waits(5_000);
+    // The display driver's memory objects, at the second and fourth saves
+    // (30 s and 60 s in): what it gave its GPU to read and write.
+    if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() {
+        static SAVES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let n = SAVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n == 1 || n == 3 {
+            let path = if n == 1 { "/var/log/pmo1.bin" } else { "/var/log/pmo2.bin" };
+            let snap = crate::nt::dxgk::pmo::snapshot(32 << 20);
+            match crate::fs::vfs::VFS.write_file(path, &snap) {
+                Ok(()) => crate::serial_println!("[NTOS] trace: the memory objects' pages ({} bytes) are saved in {}", snap.len(), path),
+                Err(e) => crate::serial_println!("[NTOS] trace: {} not saved: {:?}", path, e),
+            }
+        }
+    }
+    // Where the load's own thread is (the PC's start-up stalled outside
+    // any wait VEILOS saw).
+    if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() {
+        let cpu = load_cpu();
+        match crate::sys::watchdog::sample_cpu(cpu) {
+            Some((rip, irql, flags, frames)) => {
+                let mut line = alloc::format!("[NTOS] trace: the driver-load CPU {} is at ", cpu);
+                let _ = crate::nt::ntos::seh::write_address(&mut line, rip);
+                line.push_str(&alloc::format!(", IRQL {}, interrupts {}; on its stack:", irql, if flags & (1 << 9) != 0 { "on" } else { "off" }));
+                for f in frames {
+                    line.push(' ');
+                    let _ = crate::nt::ntos::seh::write_address(&mut line, f);
+                }
+                crate::serial_println!("{}", line);
+                log_sampled_stack();
+            }
+            None => crate::serial_println!("[NTOS] trace: the driver-load CPU {} didn't answer a sample", cpu),
+        }
+    }
+    let text = crate::sys::klog::text();
+    match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
+        Ok(()) => {
+            crate::fs::block::flush_all();
+            crate::serial_println!("[NTOS] the kernel log ({} bytes) is saved in {}", text.len(), DRIVER_LOAD_LOG);
+            alloc::format!("  the kernel log is saved in {}", DRIVER_LOAD_LOG)
+        }
+        Err(e) => alloc::format!("  {} not saved: {:?}", DRIVER_LOAD_LOG, e),
+    }
+}
+
+/// The kernel log to the driver-load log now, from the load's own thread:
+/// a step that may hang the desktop's CPU (and so its 15 s saves) leaves
+/// what came before it on disk.
+pub fn save_kernel_log_now(why: &str) {
+    crate::serial_println!("[NTOS] the kernel log is saved {}", why);
+    let text = crate::sys::klog::text();
+    match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
+        Ok(()) => crate::fs::block::flush_all(),
+        Err(e) => crate::serial_println!("[NTOS] {} not saved: {:?}", DRIVER_LOAD_LOG, e),
+    }
+}
+
+/// A DRIVER LOAD is running: another load or an unload waits for it.
+static DRIVER_LOADING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Its result lines, not yet shown.
+static DRIVER_OUTPUT: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+
+/// The CPU a driver loads on: the last one online (the BSP when it's the
+/// only one; the thread then runs whenever the driver waits).
+fn load_cpu() -> usize {
+    let online = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire);
+    (63 - online.leading_zeros()) as usize
+}
+
+/// From a terminal's tick: DRIVER LOAD's result lines, once it's done.
+pub fn take_driver_output() -> Vec<String> {
+    x86_64::instructions::interrupts::without_interrupts(|| match DRIVER_OUTPUT.try_lock() {
+        Some(mut o) if !o.is_empty() => core::mem::take(&mut *o),
+        _ => Vec::new(),
+    })
+}
+
 pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
     execute_command(cmd, history);
 }
@@ -1402,6 +1531,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // PCIe hot-plug slots (hotplug.rs).
             history.extend(crate::hal::hotplug::describe());
         }
+        "IOMMU" => {
+            // The VT-d units the firmware describes and what it left on.
+            for l in crate::hal::vtd::report() {
+                history.push(alloc::format!("  {}", l.trim_start_matches("[VT-d] ")));
+            }
+        }
         "DISPLAYS" => {
             // The heads behind the one logical display (HAL 7D).
             history.extend(crate::gfx::graphics::describe_heads());
@@ -1450,20 +1585,50 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some("LOAD") | Some("UNLOAD") | Some("IOCTL") | Some("OPEN") if !admin => {
                     history.push(String::from("DRIVER: administrators only"));
                 }
+                Some("LOAD") | Some("UNLOAD") if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) => {
+                    history.push(String::from("  DRIVER: a driver is still loading; its result comes here when it's done"));
+                }
                 Some("LOAD") => match parts.get(2) {
                     // Any further words are PCI hardware IDs (PCI\VEN_xxxx&DEV_xxxx)
                     // for a PnP driver, besides those in its .inf.
                     Some(p) => {
                         let ids: Vec<String> = parts.iter().skip(3).map(|s| s.to_ascii_uppercase()).collect();
-                        match crate::nt::ntos::image::load_with(&p.to_ascii_lowercase(), &ids) {
-                            Ok((name, st, devices)) => {
-                                history.push(alloc::format!("  {}: DriverEntry returned {:#010X}", name, st as u32));
-                                if devices > 0 {
-                                    history.push(alloc::format!("  {}: {} device(s) started", name, devices));
-                                }
-                            }
-                            Err(e) => history.push(alloc::format!("  DRIVER LOAD: {}", e)),
+                        let path = p.to_ascii_lowercase();
+                        let cpu = load_cpu();
+                        history.push(alloc::format!("  loading {} on CPU {}: the desktop stays usable; the result comes here", path, cpu));
+                        DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
+                        // Whether the IOMMU can get in a device's way (hal/vtd.rs).
+                        for l in crate::hal::vtd::report() {
+                            crate::serial_println!("{}", l);
                         }
+                        // While it runs, the log is saved every 15 s too: a
+                        // driver can take minutes, or never finish, with the
+                        // screen black (the desktop's CPU still saves it).
+                        crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async {
+                            loop {
+                                crate::arch::interrupts::SleepFuture::new(15_000).await;
+                                if !DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                save_driver_log();
+                            }
+                        }));
+                        crate::sched::kthread::spawn_on(cpu, "driver load", move || {
+                            let mut out = Vec::new();
+                            match crate::nt::ntos::image::load_with(&path, &ids) {
+                                Ok((name, st, devices)) => {
+                                    out.push(alloc::format!("  {}: DriverEntry returned {:#010X}", name, st as u32));
+                                    if devices > 0 {
+                                        out.push(alloc::format!("  {}: {} device(s) started", name, devices));
+                                    }
+                                }
+                                Err(e) => out.push(alloc::format!("  DRIVER LOAD: {}", e)),
+                            }
+                            DRIVER_LOADING.store(false, core::sync::atomic::Ordering::Release);
+                            out.push(save_driver_log());
+                            x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(out));
+                            crate::sched::kthread::exit_current()
+                        });
                     }
                     None => history.push(String::from("USAGE: DRIVER LOAD <path.sys> [PCI IDs]")),
                 },
@@ -1474,6 +1639,17 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     },
                     None => history.push(String::from("USAGE: DRIVER UNLOAD <name>")),
                 },
+                Some("TRACE") => {
+                    let on = parts.get(2).copied() != Some("OFF");
+                    crate::nt::ntos::TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
+                    history.push(alloc::format!("  driver trace {} (serial log)", if on { "on" } else { "off" }));
+                }
+                Some("CALLS") => {
+                    // DRIVER CALLS [N]: the last calls drivers made into VEILOS (traced loads only).
+                    let n = parts.get(2).and_then(|n| n.parse().ok()).unwrap_or(60);
+                    crate::nt::ntos::calltrace::dump("DRIVER CALLS", n);
+                    history.push(alloc::format!("  the last {} driver calls are in the serial log", n));
+                }
                 Some("OPEN") => {
                     // DRIVER OPEN <\Device\X or \??\X>: IRP_MJ_CREATE, then CLOSE.
                     match parts.get(2).and_then(|n| crate::nt::ntos::io::device_by_name(n)) {
@@ -1511,7 +1687,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     drop(list);
                     history.extend(crate::nt::ntos::pnp::describe());
                     history.extend(crate::nt::dxgk::describe());
-                    history.push(String::from("  USAGE: DRIVER LOAD <path.sys> [PCI IDs] | UNLOAD <name> | OPEN <dev> | IOCTL <dev> <code> [text]"));
+                    history.push(String::from("  USAGE: DRIVER LOAD <path.sys> [PCI IDs] | UNLOAD <name> | OPEN <dev> | IOCTL <dev> <code> [text] | TRACE [OFF] | CALLS [N]"));
                 }
             }
         }
@@ -1770,13 +1946,23 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "DMESG" => {
             // The kernel log, for machines with no serial port (klog.rs):
             // the last 30 lines, or those containing the text given.
-            let filter = parts[1..].join(" ");
-            let lines = crate::sys::klog::lines(&filter, 30);
-            if lines.is_empty() {
-                history.push(alloc::format!("DMESG: nothing containing '{}'", filter));
-            }
-            for l in lines {
-                history.push(l.chars().take(110).collect());
+            // DMESG SAVE <path>: all of it to a file, to take off the machine.
+            if parts.get(1).copied() == Some("SAVE") {
+                let path = parts.get(2).map(|p| p.to_ascii_lowercase()).unwrap_or_else(|| String::from("/dmesg.txt"));
+                let text = crate::sys::klog::text();
+                match crate::fs::vfs::VFS.write_file(&path, text.as_bytes()) {
+                    Ok(()) => history.push(alloc::format!("DMESG: {} bytes saved to {}", text.len(), path)),
+                    Err(e) => history.push(alloc::format!("DMESG SAVE: {:?}", e)),
+                }
+            } else {
+                let filter = parts[1..].join(" ");
+                let lines = crate::sys::klog::lines(&filter, 30);
+                if lines.is_empty() {
+                    history.push(alloc::format!("DMESG: nothing containing '{}'", filter));
+                }
+                for l in lines {
+                    history.push(l.chars().take(110).collect());
+                }
             }
         }
         "REBOOT" | "RESTART" => {
@@ -1802,7 +1988,62 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             match parts.get(1).copied() {
                 Some("TEST") if admin => panic!("CRASH TEST typed in the terminal"),
                 Some("TEST") => history.push(String::from("CRASH TEST: administrators only")),
-                _ => history.push(String::from("Usage: CRASH TEST   (stops the system: the crash screen and log)")),
+                // CRASH HANG: hold CPU 0 at DISPATCH_LEVEL for good, as a
+                // driver waiting on its device can: the hang watchdog
+                // (sys/watchdog.rs) should keep the shared clock going and,
+                // after 20 s, stop it with the crash screen.
+                Some("HANG") if admin && crate::arch::smp::cpu_index() != 0 => {
+                    history.push(String::from("CRASH HANG: the terminal isn't on CPU 0 here"));
+                }
+                Some("HANG") if admin => {
+                    crate::serial_println!("[WATCHDOG TEST] holding CPU 0 at DISPATCH_LEVEL");
+                    let clock = || unsafe { core::ptr::read_volatile((crate::nt::kusd::KERNEL_ADDRESS + 8) as *const u32) } as u64;
+                    let old = crate::nt::ntos::ke::irql();
+                    crate::nt::ntos::ke::set_irql(2);
+                    let t0 = clock();
+                    let s0 = crate::arch::time::now_ms();
+                    let mut told = false;
+                    loop {
+                        // The shared clock's low part, 100 ns units: a second on.
+                        if !told && clock().wrapping_sub(t0) & 0xFFFF_FFFF >= 10_000_000 {
+                            told = true;
+                            crate::serial_println!(
+                                "[WATCHDOG TEST] the shared clock kept going: 1 s on it in {} ms with CPU 0 held off",
+                                crate::arch::time::now_ms() - s0
+                            );
+                        }
+                        core::hint::spin_loop();
+                        if crate::sys::crash::stopping() {
+                            break;
+                        }
+                    }
+                    crate::nt::ntos::ke::set_irql(old);
+                }
+                Some("HANG") => history.push(String::from("CRASH HANG: administrators only")),
+                // CRASH BUSY [DRIVER | DEAF]: keep CPU 0 for 70 s at PASSIVE_LEVEL
+                // without giving the desktop a turn, as a driver polling its
+                // device can. The watchdog samples it from 20 s on; counted
+                // as a driver (DRIVER), it stops it at 60 s; ignoring the
+                // watchdog's NMIs (DEAF), CPU 1 stops the system itself.
+                Some("BUSY") if admin && crate::arch::smp::cpu_index() != 0 => {
+                    history.push(String::from("CRASH BUSY: the terminal isn't on CPU 0 here"));
+                }
+                Some("BUSY") if admin => {
+                    let as_driver = parts.get(2).copied() == Some("DRIVER");
+                    let deaf = parts.get(2).copied() == Some("DEAF");
+                    crate::sys::watchdog::TEST_AS_DRIVER.store(as_driver, core::sync::atomic::Ordering::Relaxed);
+                    crate::sys::watchdog::TEST_DEAF.store(deaf, core::sync::atomic::Ordering::Relaxed);
+                    crate::serial_println!("[WATCHDOG TEST] keeping CPU 0 for 70 s{}", if as_driver { ", as a driver" } else if deaf { ", deaf to NMIs" } else { "" });
+                    let end = crate::arch::time::now_ms() + 70_000;
+                    while crate::arch::time::now_ms() < end {
+                        core::hint::spin_loop();
+                    }
+                    crate::sys::watchdog::TEST_AS_DRIVER.store(false, core::sync::atomic::Ordering::Relaxed);
+                    crate::sys::watchdog::TEST_DEAF.store(false, core::sync::atomic::Ordering::Relaxed);
+                    crate::serial_println!("[WATCHDOG TEST] CPU 0 given back");
+                }
+                Some("BUSY") => history.push(String::from("CRASH BUSY: administrators only")),
+                _ => history.push(String::from("Usage: CRASH TEST | HANG | BUSY [DRIVER|DEAF]   (stops the system: the crash screen and log)")),
             }
         }
         "SYSPROF" => {

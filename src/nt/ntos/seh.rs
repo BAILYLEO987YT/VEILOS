@@ -540,6 +540,115 @@ capture!(RtlUnwindEx, unwind_ex_impl);
 capture!(RtlUnwind, unwind_impl);
 capture!(ProbeForRead, probe_read_impl);
 capture!(ProbeForWrite, probe_write_impl);
+capture!(RtlCaptureStackBackTrace, backtrace_impl);
+
+/// RtlCaptureStackBackTrace(FramesToSkip, FramesToCapture, BackTrace,
+/// BackTraceHash): the return addresses of the caller's frames, walked with
+/// the drivers' unwind tables. The walk ends at the first frame outside a
+/// driver (VEILOS's kernel has no unwind tables). While tracing, the frames
+/// are logged too: drivers capture one when they report an error, and the
+/// frames say where in the driver it happened.
+extern "win64" fn backtrace_impl(args: *const u64, c: *mut Context) -> u16 {
+    let (skip, want, out, hash) = unsafe { (*args as u32, *args.add(1) as u32, *args.add(2) as *mut u64, *args.add(3) as *mut u32) };
+    let mut c = unsafe { (*c).clone() };
+    let mut frames: Vec<u64> = Vec::new();
+    // While tracing, the whole stack (up to 16 frames) for the log.
+    let limit = if super::tracing() { (skip + want).max(16) } else { skip + want }.min(64) as usize;
+    while frames.len() < limit {
+        let pc = c.rip();
+        if image_of(pc).is_none() {
+            break;
+        }
+        frames.push(pc);
+        let mut base = 0u64;
+        let f = unsafe { RtlLookupFunctionEntry(pc, &mut base, 0) };
+        if f.is_null() {
+            // A leaf function: the return address is on top of the stack.
+            let rsp = c.rsp();
+            c.set_rip(unsafe { rd64(rsp) });
+            c.set_rsp(rsp + 8);
+        } else {
+            let (mut data, mut establisher) = (core::ptr::null(), 0u64);
+            unsafe { RtlVirtualUnwind(0, base, pc, f, &mut c, &mut data, &mut establisher, 0) };
+        }
+        if c.rip() == 0 {
+            break;
+        }
+    }
+    let taken: Vec<u64> = frames.iter().skip(skip as usize).take(want as usize).copied().collect();
+    let mut sum = 0u32;
+    for (i, &pc) in taken.iter().enumerate() {
+        if !out.is_null() {
+            unsafe { out.add(i).write(pc) };
+        }
+        sum = sum.wrapping_add(pc as u32);
+    }
+    if !hash.is_null() {
+        unsafe { hash.write(sum) };
+    }
+    if super::tracing() {
+        let names = super::image::DRIVERS.try_lock().map(|d| d.iter().map(|d| (d.base, d.size, d.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
+        let at = |pc: u64| {
+            names.iter().find(|(b, s, _)| pc >= *b && pc < b + s).map_or(alloc::format!("{:#x}", pc), |(b, _, n)| alloc::format!("{}+{:#x}", n, pc - b))
+        };
+        // A driver's error report captures one stack at skip 1, 2, 3...:
+        // logged once (the PC's log was mostly these, a dozen per error).
+        static LAST: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+        let again = LAST.try_lock().is_some_and(|mut last| {
+            let same = *last == frames;
+            if !same {
+                last.clear();
+                last.extend_from_slice(&frames);
+            }
+            same
+        });
+        if !again {
+            let all: Vec<alloc::string::String> = frames.iter().map(|&pc| at(pc)).collect();
+            crate::serial_println!("[NTOS] trace: stack {}", all.join(" <- "));
+        }
+    }
+    taken.len() as u16
+}
+
+/// Values on the stack from `rsp` up (at most 8 KiB, mapped pages only)
+/// that point into a driver image, nearest first, into `out`; how many.
+/// For the hang watchdog, from an NMI: only rip and rsp are known there,
+/// and unwinding without the other registers could fault, so this is the
+/// rough version (a stale value can show up among the return addresses).
+pub fn scan_stack(rsp: u64, out: &mut [u64]) -> usize {
+    let mut n = 0;
+    let mut at = rsp & !7;
+    let end = at + 8192;
+    while at < end && n < out.len() {
+        if at & 0xFFF == 0 || at == rsp & !7 {
+            if !crate::mm::memory::is_mapped(at) {
+                break;
+            }
+        }
+        let v = unsafe { rd64(at) };
+        if image_of(v).is_some() {
+            out[n] = v;
+            n += 1;
+        }
+        at += 8;
+    }
+    n
+}
+
+/// Is `pc` in a driver's image? (False if the list is busy.)
+pub fn in_driver(pc: u64) -> bool {
+    image_of(pc).is_some()
+}
+
+/// `pc` as "driver+0xOFFSET" (or the bare address), without allocating.
+pub fn write_address(w: &mut dyn core::fmt::Write, pc: u64) -> core::fmt::Result {
+    if let Some(d) = super::image::DRIVERS.try_lock() {
+        if let Some(d) = d.iter().find(|d| pc >= d.base && pc < d.base + d.size) {
+            return write!(w, "{}+{:#x}", d.name, pc - d.base);
+        }
+    }
+    write!(w, "{:#x}", pc)
+}
 
 extern "win64" fn raise_exception_impl(args: *const u64, c: *mut Context) {
     let rec = unsafe { *args } as *mut ExceptionRecord;
@@ -837,6 +946,23 @@ pub extern "C" fn kernel_fault(t: &KernelTrap) -> ! {
         _ => rec.code = 0xC000_001D,
     }
     crate::serial_println!("[NTOS] driver exception {:#010x} at {:#x}", rec.code, rec.address);
+    if super::tracing() {
+        // What it touched, its arguments' registers, and the driver code
+        // that called it (the PC's access violations came through function
+        // tables: no direct caller to find).
+        crate::serial_println!(
+            "[NTOS] trace: the fault's address {:#x}; rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rax {:#x} rbx {:#x} rsi {:#x} rdi {:#x}",
+            rec.info[1], t.rcx, t.rdx, t.r8, t.r9, t.rax, t.rbx, t.rsi, t.rdi
+        );
+        let mut frames = [0u64; 16];
+        let n = scan_stack(t.rsp, &mut frames);
+        let mut line = alloc::string::String::from("[NTOS] trace: on its stack:");
+        for &f in &frames[..n] {
+            line.push(' ');
+            let _ = write_address(&mut line, f);
+        }
+        crate::serial_println!("{}", line);
+    }
     // #PF and #GP arrive on IST stacks, where a second fault would start
     // over at the top. Dispatch on the driver's own stack instead, as
     // Windows does: the context and record go below its RSP (with room for

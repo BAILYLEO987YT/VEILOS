@@ -123,7 +123,8 @@ pub fn map_kernel_view() -> Result<(), &'static str> {
     crate::mm::memory::map_page_checked(Page::containing_address(VirtAddr::new(KERNEL_ADDRESS)), frame, flags, &mut mapper, &mut fa)
 }
 
-/// The BSP's timer: update the clocks to kernel time `now_ms`.
+/// The BSP's timer (or, while it is held off, the hang watchdog on CPU 1):
+/// update the clocks to kernel time `now_ms`.
 pub fn tick(now_ms: u64) {
     let Some(p) = page() else { return };
     let interrupt_time = now_ms * 10_000;

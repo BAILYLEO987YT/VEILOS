@@ -23,6 +23,7 @@
 
 pub mod hotplug;
 pub mod pci;
+pub mod vtd;
 
 use alloc::{format, string::String, vec::Vec};
 use spin::Mutex;

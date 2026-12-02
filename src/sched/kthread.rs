@@ -30,6 +30,9 @@ use x86_64::instructions::interrupts::without_interrupts;
 
 use crate::arch::smp::MAX_CPUS;
 
+/// Threads (by id, per CPU) whose spawning and reaping is always logged.
+const LOGGED_THREADS: u64 = 2000;
+
 const STACK_SIZE: usize = 64 * 1024;
 /// A user thread's stack is also its kernel stack for syscalls and
 /// interrupts from ring 3.
@@ -114,7 +117,7 @@ struct Thread {
     /// Lives inside the Box, so its address is stable while the thread exists.
     saved: SavedState,
     /// None for a CPU's boot thread, which runs on the stack it booted on.
-    stack: Option<Box<[u8]>>,
+    stack: Option<Stack>,
     entry: Option<Box<dyn FnOnce() + Send>>,
     /// Page tables this thread runs on (address_space); 0 = the kernel's.
     cr3: u64,
@@ -280,9 +283,62 @@ pub fn spawn_user(name: &'static str, cr3: u64, pid: u32, f: impl FnOnce() + Sen
     spawn_with(name, cr3, pid, USER_STACK_SIZE, f)
 }
 
+/// A kernel thread on CPU `cpu` (an online one) rather than this one: work
+/// that may keep its CPU a long time without giving it back (a Windows
+/// driver starting, ntos/image.rs) goes where it can't freeze the desktop
+/// on the BSP. The CPU is woken to run it.
+pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> u64 {
+    let id = spawn_for(cpu, name, 0, 0, STACK_SIZE, f);
+    crate::arch::smp::wake_aps();
+    id
+}
+
 fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
-    let mut stack = alloc::vec![0u8; stack_size].into_boxed_slice();
-    let top = (stack.as_mut_ptr() as u64 + stack_size as u64) & !0xF;
+    spawn_for(crate::arch::smp::cpu_index(), name, cr3, pid, stack_size, f)
+}
+
+/// A thread's stack. Windows code expects kernel addresses in the upper
+/// half (above MmUserProbeAddress): NVIDIA's driver refuses a parameter
+/// block on a stack below it as a user-mode caller's. VEILOS's heap is in
+/// the lower half, so a stack is physically contiguous frames used through
+/// the physical-memory map (upper half, in every address space), and comes
+/// from the heap only when no such run is free.
+enum Stack {
+    Frames { base: u64, first: x86_64::structures::paging::PhysFrame, count: usize },
+    Heap(Box<[u8]>),
+}
+
+impl Stack {
+    fn new(size: usize) -> Stack {
+        let count = size.div_ceil(4096);
+        if let Some(first) = crate::mm::memory::allocate_contiguous(count, 1, u64::MAX) {
+            let base = crate::mm::memory::get_phys_mem_offset().as_u64() + first.start_address().as_u64();
+            unsafe { core::ptr::write_bytes(base as *mut u8, 0, count * 4096) };
+            return Stack::Frames { base, first, count };
+        }
+        Stack::Heap(alloc::vec![0u8; size].into_boxed_slice())
+    }
+
+    /// Lowest address, one past the highest.
+    fn range(&self) -> (u64, u64) {
+        match self {
+            Stack::Frames { base, count, .. } => (*base, *base + *count as u64 * 4096),
+            Stack::Heap(b) => (b.as_ptr() as u64, b.as_ptr() as u64 + b.len() as u64),
+        }
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if let Stack::Frames { first, count, .. } = self {
+            crate::mm::memory::deallocate_contiguous(*first, *count);
+        }
+    }
+}
+
+fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
+    let stack = Stack::new(stack_size);
+    let top = stack.range().1 & !0xF;
 
     // Initial frame, in the order switch_context pops it: r15 r14 r13 r12 rbx
     // rbp, RFLAGS (IF=0), return address, then a dummy return slot so
@@ -293,7 +349,6 @@ fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl
         core::ptr::copy_nonoverlapping(frame.as_ptr(), rsp as *mut u64, frame.len());
     }
 
-    let cpu = crate::arch::smp::cpu_index();
     let mut thread = Box::new(Thread {
         id: 0,
         name,
@@ -318,7 +373,11 @@ fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl
         thread.id = ct.next_id;
         ct.next_id += 1;
         let id = thread.id;
-        crate::trace_println!("[KTHREAD] CPU {}: spawned thread {} '{}'", cpu, id, name);
+        // A driver queuing work items in a loop spawns thousands: past the
+        // first LOGGED_THREADS, one in a thousand is logged.
+        if id < LOGGED_THREADS || id % 1000 == 0 {
+            crate::trace_println!("[KTHREAD] CPU {}: spawned thread {} '{}'", cpu, id, name);
+        }
         ct.threads.push(thread);
         id
     })
@@ -417,9 +476,7 @@ pub fn current_stack() -> Option<(u64, u64)> {
     let cpu = crate::arch::smp::cpu_index();
     without_interrupts(|| {
         let ct = CPUS[cpu].lock();
-        let s = ct.threads.get(ct.current)?.stack.as_ref()?;
-        let lo = s.as_ptr() as u64;
-        Some((lo, lo + s.len() as u64))
+        Some(ct.threads.get(ct.current)?.stack.as_ref()?.range())
     })
 }
 
@@ -494,7 +551,9 @@ fn reap(cpu: usize) {
         dead
     });
     for t in &dead {
-        crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, t.id, t.name);
+        if t.id < LOGGED_THREADS || t.id % 1000 == 0 {
+            crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, t.id, t.name);
+        }
     }
     // Dropped here, with interrupts on (heap frees are IRQ-safe either way).
 }

@@ -73,6 +73,134 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT pdo, PVOID *ctx) {
     return STATUS_SUCCESS;
 }
 
+// DxgkCbQueryServices(DxgkServicesTimedOperation): a 50 ms operation; a
+// 10 ms sleep and a 10 ms wait fit in it, a 100 ms sleep is cut short at
+// its end, and nothing more fits after.
+static void TimedOperations(K3 *k) {
+    DXGK_TIMED_OPERATION_INTERFACE t;
+    DXGK_TIMED_OPERATION op;
+    KEVENT ev;
+    LARGE_INTEGER limit, ten, hundred;
+    ULONGLONG t0, ms;
+    NTSTATUS st, s1, s2, s3, s4;
+    BOOLEAN early;
+    RtlZeroMemory(&t, sizeof t);
+    t.Size = sizeof t;
+    t.Version = DXGK_TIMED_OPERATION_INTERFACE_VERSION_1;
+    st = k->Dxgk.DxgkCbQueryServices(k->Dxgk.DeviceHandle, DxgkServicesTimedOperation, (PINTERFACE)&t);
+    if (!NT_SUCCESS(st) || !t.TimedOperationStart) {
+        LOG("timed operation: FAILED, no service (%08x)", st);
+        return;
+    }
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    limit.QuadPart = -50 * 10000LL;
+    ten.QuadPart = -10 * 10000LL;
+    hundred.QuadPart = -100 * 10000LL;
+    t0 = KeQueryInterruptTime();
+    st = t.TimedOperationStart(&op, &limit, FALSE);
+    s1 = t.TimedOperationDelay(&op, KernelMode, FALSE, &ten);
+    s2 = t.TimedOperationWaitForSingleObject(&op, &ev, Executive, KernelMode, FALSE, &ten);
+    early = op.TimeoutTriggered;
+    s3 = t.TimedOperationDelay(&op, KernelMode, FALSE, &hundred);
+    s4 = t.TimedOperationDelay(&op, KernelMode, FALSE, &ten);
+    ms = (KeQueryInterruptTime() - t0) / 10000;
+    LOG("timed operation: %s (start %08x, sleep %08x, wait %08x, cut short %08x, after %08x, %llu ms, timed out %u)",
+        st == 0 && s1 == 0 && s2 == STATUS_TIMEOUT && !early && s3 == STATUS_TIMEOUT && s4 == STATUS_TIMEOUT &&
+        op.TimeoutTriggered && ms >= 45 && ms < 100 ? "ok" : "FAILED",
+        st, s1, s2, s3, s4, ms, op.TimeoutTriggered);
+}
+
+// The feature callbacks a WDDM 2.6+ driver asks at start (NVIDIA's does):
+// nothing optional is on, a feature the driver always has on stays on, and
+// the second POST-display call answers as the first.
+static void FeatureCallbacks(K3 *k) {
+    DXGKARGCB_ISFEATUREENABLED fe;
+    DXGKARGCB_QUERYFEATURESUPPORT q1, q2;
+    DXGK_DISPLAY_INFORMATION d;
+    DXGK_DISPLAY_OWNERSHIP_FLAGS fl;
+    NTSTATUS s1, s2, s3, s4;
+    RtlZeroMemory(&fe, sizeof fe); RtlZeroMemory(&q1, sizeof q1); RtlZeroMemory(&q2, sizeof q2);
+    fe.DeviceHandle = k->Dxgk.DeviceHandle; fe.FeatureId = 1; fe.Enabled = TRUE;
+    q1.DeviceHandle = k->Dxgk.DeviceHandle; q1.FeatureId = 1; q1.DriverSupportState = DXGK_FEATURE_SUPPORT_STABLE; q1.Enabled = TRUE;
+    q2.DeviceHandle = k->Dxgk.DeviceHandle; q2.FeatureId = 1; q2.DriverSupportState = DXGK_FEATURE_SUPPORT_ALWAYS_ON;
+    fl.Value = 0xFFFFFFFF;
+    s1 = k->Dxgk.DxgkCbIsFeatureEnabled(&fe);
+    s2 = k->Dxgk.DxgkCbQueryFeatureSupport(&q1);
+    s3 = k->Dxgk.DxgkCbQueryFeatureSupport(&q2);
+    s4 = k->Dxgk.DxgkCbAcquirePostDisplayOwnership2(k->Dxgk.DeviceHandle, &d, &fl);
+    LOG("feature callbacks: %s (%08x %08x %08x %08x; enabled %u, stable %u, always on %u, POST %ux%u flags %x)",
+        s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && !fe.Enabled && !q1.Enabled && q2.Enabled && d.Width != 0 && fl.Value == 0 ? "ok" : "FAILED",
+        s1, s2, s3, s4, fe.Enabled, q1.Enabled, q2.Enabled, d.Width, d.Height, fl.Value);
+}
+
+// The memory callbacks a full WDDM driver gets GPU-visible system memory
+// through (NVIDIA's StartDevice: CreatePhysicalMemoryObject).
+static void MemoryCallbacks(K3 *k) {
+    DXGKARGCB_CREATE_PHYSICAL_MEMORY_OBJECT c, cc;
+    DXGKARGCB_MAP_PHYSICAL_MEMORY m1, m2;
+    DXGKARGCB_UNMAP_PHYSICAL_MEMORY u;
+    DXGKARGCB_ALLOCATE_ADL a, ac;
+    DXGKARGCB_FREE_ADL fa;
+    DXGKARGCB_DESTROY_PHYSICAL_MEMORY_OBJECT d;
+    DXGKARGCB_ALLOCATECONTIGUOUSMEMORY acm;
+    DXGKARGCB_FREECONTIGUOUSMEMORY fcm;
+    DXGKARGCB_ALLOCATEPAGESFORMDL apm;
+    DXGKARGCB_FREEPAGESFROMMDL fpm;
+    DXGK_ADL adl, adlc;
+    NTSTATUS s1, s2, s3, s4, s5, s6, s7, s8;
+    BOOLEAN seen = FALSE, first_ok = FALSE, mdl_ok = FALSE;
+    ULONG64 pfn0 = 0;
+    RtlZeroMemory(&c, sizeof c); RtlZeroMemory(&cc, sizeof cc); RtlZeroMemory(&m1, sizeof m1); RtlZeroMemory(&m2, sizeof m2);
+    RtlZeroMemory(&a, sizeof a); RtlZeroMemory(&ac, sizeof ac); RtlZeroMemory(&adl, sizeof adl); RtlZeroMemory(&adlc, sizeof adlc);
+    RtlZeroMemory(&acm, sizeof acm); RtlZeroMemory(&apm, sizeof apm);
+    // 64 KiB of an MDL's pages, for this adapter.
+    c.hAdapter = k->Dxgk.DeviceHandle; c.Size = 0x10000; c.Type = DXGK_PHYSICAL_MEMORY_TYPE_MDL;
+    c.CacheType = DXGK_MEMORY_CACHING_TYPE_CACHED; c.Mdl.HighAddress.QuadPart = -1;
+    s1 = k->Dxgk.DxgkCbCreatePhysicalMemoryObject(&c);
+    // Mapped whole, and its second page on its own: one write, seen in both.
+    m1.hPhysicalMemoryObject = c.hPhysicalMemoryObject; m1.AccessMode = DXGK_ACCESS_MODE_KERNEL_MODE; m1.Size = 0x10000;
+    s2 = NT_SUCCESS(s1) ? k->Dxgk.DxgkCbMapPhysicalMemory(&m1) : s1;
+    m2.hPhysicalMemoryObject = c.hPhysicalMemoryObject; m2.AccessMode = DXGK_ACCESS_MODE_KERNEL_MODE; m2.Offset = 0x1000; m2.Size = 0x1000;
+    s3 = NT_SUCCESS(s2) ? k->Dxgk.DxgkCbMapPhysicalMemory(&m2) : s2;
+    if (NT_SUCCESS(s3)) {
+        ((volatile ULONG *)m1.pMappedAddress)[0x1000 / 4 + 3] = 0x4B33AD1;
+        seen = ((volatile ULONG *)m2.pMappedAddress)[3] == 0x4B33AD1;
+        pfn0 = (ULONG64)(MmGetPhysicalAddress(m1.pMappedAddress).QuadPart >> 12);
+    }
+    // Its pages, for the device.
+    a.hAdapterMemoryObject = c.hAdapterMemoryObject; a.Size = 0x10000; // pAdl: dxgkrnl's, out
+    s4 = NT_SUCCESS(s1) ? k->Dxgk.DxgkCbAllocateAdl(&a) : s1;
+    if (NT_SUCCESS(s4) && a.pAdl) adl = *a.pAdl;
+    if (NT_SUCCESS(s4) && adl.PageCount == 16)
+        first_ok = (adl.Flags.Contiguous ? adl.BasePageNumber : adl.Pages[0]) == pfn0;
+    // A contiguous one says so in its ADL.
+    cc.hAdapter = k->Dxgk.DeviceHandle; cc.Size = 0x4000; cc.Type = DXGK_PHYSICAL_MEMORY_TYPE_CONTIGUOUS_MEMORY;
+    cc.CacheType = DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED; cc.ContiguousMemory.HighestAcceptableAddress.QuadPart = 0xFFFFFFFF;
+    s5 = k->Dxgk.DxgkCbCreatePhysicalMemoryObject(&cc);
+    ac.hAdapterMemoryObject = cc.hAdapterMemoryObject; ac.Size = 0x4000;
+    ac.Flags.RequireContiguous = 1;
+    s6 = NT_SUCCESS(s5) ? k->Dxgk.DxgkCbAllocateAdl(&ac) : s5;
+    if (NT_SUCCESS(s6) && ac.pAdl) adlc = *ac.pAdl;
+    // WDDM 2.4's two.
+    acm.NumberOfBytes = 0x2000; acm.HighestAcceptableAddress.QuadPart = -1; acm.CacheType = DXGK_MEMORY_CACHING_TYPE_CACHED;
+    s7 = k->Dxgk.DxgkCbAllocateContiguousMemory(k->Dxgk.DeviceHandle, &acm);
+    if (NT_SUCCESS(s7)) { ((volatile UCHAR *)acm.pMemory)[0x1FFF] = 1; fcm.hMemoryHandle = acm.hMemoryHandle; k->Dxgk.DxgkCbFreeContiguousMemory(k->Dxgk.DeviceHandle, &fcm); }
+    apm.HighAddress.QuadPart = -1; apm.TotalBytes = 0x2000; apm.CacheType = DXGK_MEMORY_CACHING_TYPE_CACHED;
+    s8 = k->Dxgk.DxgkCbAllocatePagesForMdl(k->Dxgk.DeviceHandle, &apm);
+    if (NT_SUCCESS(s8)) { mdl_ok = apm.pMdl && MmGetMdlByteCount(apm.pMdl) == 0x2000; fpm.hMemoryHandle = apm.hMemoryHandle; k->Dxgk.DxgkCbFreePagesFromMdl(k->Dxgk.DeviceHandle, &fpm); }
+    LOG("memory callbacks: %s (create %08x map %08x %08x adl %08x: %u pages, first %s; contiguous %08x adl %08x contiguous %u; 2.4 %08x %08x mdl %u; write seen %u)",
+        NT_SUCCESS(s1) && NT_SUCCESS(s2) && NT_SUCCESS(s3) && NT_SUCCESS(s4) && adl.PageCount == 16 && first_ok && seen &&
+        NT_SUCCESS(s5) && NT_SUCCESS(s6) && adlc.PageCount == 4 && adlc.Flags.Contiguous && NT_SUCCESS(s7) && NT_SUCCESS(s8) && mdl_ok ? "ok" : "FAILED",
+        s1, s2, s3, s4, adl.PageCount, first_ok ? "matches" : "DIFFERS", s5, s6, adlc.Flags.Contiguous, s7, s8, mdl_ok, seen);
+    // Taken down again.
+    if (NT_SUCCESS(s4)) { fa.hAdapterMemoryObject = a.hAdapterMemoryObject; fa.pAdl = a.pAdl; k->Dxgk.DxgkCbFreeAdl(&fa); }
+    if (NT_SUCCESS(s6)) { fa.hAdapterMemoryObject = ac.hAdapterMemoryObject; fa.pAdl = ac.pAdl; k->Dxgk.DxgkCbFreeAdl(&fa); }
+    if (NT_SUCCESS(s3)) { u.hPhysicalMemoryObject = c.hPhysicalMemoryObject; u.pBaseAddress = m2.pMappedAddress; u.Size = 0x1000; k->Dxgk.DxgkCbUnmapPhysicalMemory(&u); }
+    if (NT_SUCCESS(s2)) { u.hPhysicalMemoryObject = c.hPhysicalMemoryObject; u.pBaseAddress = m1.pMappedAddress; u.Size = 0x10000; k->Dxgk.DxgkCbUnmapPhysicalMemory(&u); }
+    if (NT_SUCCESS(s1)) { d.hPhysicalMemoryObject = c.hPhysicalMemoryObject; d.hAdapterMemoryObject = c.hAdapterMemoryObject; k->Dxgk.DxgkCbDestroyPhysicalMemoryObject(&d); }
+    if (NT_SUCCESS(s5)) { d.hPhysicalMemoryObject = cc.hPhysicalMemoryObject; d.hAdapterMemoryObject = cc.hAdapterMemoryObject; k->Dxgk.DxgkCbDestroyPhysicalMemoryObject(&d); }
+}
+
 static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFACE dxgk, PULONG sources, PULONG children) {
     K3 *k = (K3 *)ctx;
     ULONG got = 0;
@@ -87,6 +215,9 @@ static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFAC
         k->Vendor, k->Device, k->Pdo, k->DeviceInfo.PhysicalDeviceObject,
         k->DeviceInfo.TranslatedResourceList ? k->DeviceInfo.TranslatedResourceList->Count : 0,
         k->DeviceInfo.SystemMemorySize.QuadPart >> 20, &k->DeviceInfo.DeviceRegistryPath);
+    TimedOperations(k);
+    FeatureCallbacks(k);
+    MemoryCallbacks(k);
     st = k->Dxgk.DxgkCbAcquirePostDisplayOwnership(k->Dxgk.DeviceHandle, &k->Post);
     if (!NT_SUCCESS(st) || k->Post.Width == 0 || !Bpp(k->Post.ColorFormat)) {
         LOG("no POST display to drive (%08x, %ux%u format %u)", st, k->Post.Width, k->Post.Height, k->Post.ColorFormat);

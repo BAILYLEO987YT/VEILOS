@@ -1,15 +1,22 @@
 // Plug and Play for Windows drivers: PCI devices handed to a driver's
 // AddDevice, started with their resources, and removed again.
 //
+// Before the first Windows driver's DriverEntry, every PCI function
+// (bridges too) gets a physical device object (PDO), \Device\NTPNP_PCInnnn,
+// owned by VEILOS's own "PCI bus driver" (`pdo_dispatch` below), as Windows'
+// pci.sys makes them at boot. It answers the PnP requests function drivers
+// pass down: IDs, capabilities, the bus interface (PCI configuration space),
+// device text, config reads. Drivers find the bus this way too: NVIDIA's
+// DriverEntry opens \Device\NTPNP_PCI0000, takes its driver's device list
+// (IoEnumerateDeviceObjectList) and reads every function's configuration
+// through the bus interface, and fails without them on real hardware.
+//
 // When a driver with an AddDevice routine loads (image.rs), every PCI
 // device no VEILOS driver runs whose IDs match the driver's (its .inf,
 // beside the .sys, or IDs given to DRIVER LOAD) becomes a device of that
 // driver, as Windows' PnP manager would make it:
 //
-//   1. A physical device object (PDO), \Device\NTPNP_PCInnnn, owned by
-//      VEILOS's own "PCI bus driver" (`pdo_dispatch` below). It answers the
-//      PnP requests function drivers pass down: IDs, capabilities, the bus
-//      interface (PCI configuration space), device text, config reads.
+//   1. Its PDO is bound to the driver.
 //   2. The device's interrupt: a vector of its own (intr.rs), with the
 //      device's MSI (or MSI-X entry 0) pointed at it.
 //   3. AddDevice(driver, PDO): the driver makes its device object and
@@ -62,11 +69,14 @@ const GUID_BUS_INTERFACE_STANDARD: [u8; 16] = [0x80, 0x82, 0x6B, 0x49, 0x25, 0x6
 /// GUID_BUS_TYPE_PCI {C8EBDFB0-B510-11D0-80E5-00A0C92542E3}.
 pub const GUID_BUS_TYPE_PCI: [u8; 16] = [0xB0, 0xDF, 0xEB, 0xC8, 0x10, 0xB5, 0xD0, 0x11, 0x80, 0xE5, 0x00, 0xA0, 0xC9, 0x25, 0x42, 0xE3];
 
-/// A PCI device a Windows driver runs.
+/// A PCI function with a PDO; `driver_object` is 0 until a Windows driver
+/// runs it.
 pub struct PnpDevice {
     pub hal_id: usize,
     pub pci: PciDevice,
     pub pdo: usize,
+    /// Its name, \Device\NTPNP_PCInnnn.
+    pub pdo_name: String,
     /// The device's interrupt vector, and whether it is message-signaled.
     pub vector: Option<u8>,
     pub message: Option<(u64, u32)>,
@@ -167,6 +177,27 @@ pub fn inf_ids(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The device setup classes VEILOS's PCI bus driver files devices under:
+/// (GUID, class name).
+const CLASSES: [(&str, &str); 4] = [
+    ("{4d36e968-e325-11ce-bfc1-08002be10318}", "Display"),
+    ("{4d36e972-e325-11ce-bfc1-08002be10318}", "Net"),
+    ("{4d36e96c-e325-11ce-bfc1-08002be10318}", "MEDIA"),
+    ("{4d36e97d-e325-11ce-bfc1-08002be10318}", "System"),
+];
+
+/// Keys every Windows installation has, which drivers open without
+/// checking first (NVIDIA's DriverEntry opens Control\Class).
+pub fn base_keys() {
+    let class = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
+    for (guid, name) in CLASSES {
+        let key = format!(r"{}\{}", class, guid);
+        if crate::nt::registry::kernel_key(&key, true) == Some(true) {
+            crate::nt::registry::kernel_set(&key, "Class", 1, wide_z(name));
+        }
+    }
 }
 
 fn class_guid(pci: &PciDevice) -> &'static str {
@@ -354,6 +385,73 @@ fn bus_driver() -> *mut u8 {
     *b as *mut u8
 }
 
+static BUS_READY: Mutex<bool> = Mutex::new(false);
+
+/// Make a PDO for every PCI function, once (before the first Windows
+/// driver's DriverEntry). Functions that appear later get theirs when a
+/// driver takes them.
+pub fn ensure_bus() {
+    let mut ready = BUS_READY.lock();
+    if *ready {
+        return;
+    }
+    *ready = true;
+    drop(ready);
+    let mut made = 0;
+    for dev in crate::hal::devices() {
+        if dev.state == crate::hal::DeviceState::Removed {
+            continue;
+        }
+        if new_pdo(dev.id, &dev.pci).is_ok() {
+            made += 1;
+        }
+    }
+    crate::serial_println!("[PNP] PCI bus: {} device objects, \\Device\\NTPNP_PCI0000 to {:04}", made, made.max(1) - 1);
+}
+
+/// A PDO for one PCI function, not bound to a driver yet: its record.
+fn new_pdo(hal_id: usize, pci: &PciDevice) -> Result<*mut u8, String> {
+    let n = {
+        let mut next = NEXT_PDO.lock();
+        let n = *next;
+        *next += 1;
+        n
+    };
+    let pdo_name = format!("\\Device\\NTPNP_PCI{:04}", n);
+    let mut pdo: *mut u8 = core::ptr::null_mut();
+    let us = super::image::pool_unicode(&pdo_name);
+    let st = io::IoCreateDevice(bus_driver(), 0, us, 0x1B /* FILE_DEVICE_BUS_EXTENDER */, 0, 0, &mut pdo);
+    if st < 0 {
+        return Err(format!("no device object ({:#x})", st as u32));
+    }
+    unsafe {
+        let flags: u32 = rd(pdo, io::DEV_FLAGS);
+        wr::<u32>(pdo, io::DEV_FLAGS, (flags & !io::DO_DEVICE_INITIALIZING) | 0x1000 /* DO_BUS_ENUMERATED_DEVICE */);
+    }
+    let (device_id, hw, compat) = ids_of(pci);
+    let instance = format!("3&{:08x}&0&{:02X}", (pci.bus as u32) << 8 | 0x11, (pci.device << 3) | pci.function);
+    DEVICES.lock().push(PnpDevice {
+        hal_id,
+        pci: pci.clone(),
+        pdo: pdo as usize,
+        pdo_name,
+        vector: None,
+        message: None,
+        driver: String::new(),
+        driver_object: 0,
+        device_id,
+        instance,
+        hardware_ids: hw,
+        compatible_ids: compat,
+        raw: 0,
+        translated: 0,
+        started: false,
+        class_index: 0,
+        props: Vec::new(),
+    });
+    Ok(pdo)
+}
+
 fn complete(irp: *mut u8, status: NtStatus, info: u64) -> NtStatus {
     unsafe {
         wr(irp, io::IRP_STATUS, status);
@@ -400,7 +498,21 @@ extern "win64" fn pdo_dispatch(dev: *mut u8, irp: *mut u8) -> NtStatus {
     let Some((pci, device_id, instance, hw, compat)) = found else { return complete(irp, current, 0) };
     match minor {
         IRP_MN_START_DEVICE => {
+            let before = pci.command();
             pci.set_command_bits(crate::hal::pci::CMD_MEMORY_SPACE | crate::hal::pci::CMD_IO_SPACE | crate::hal::pci::CMD_BUS_MASTER);
+            // And every bridge above it, as Windows' PCI driver does.
+            let path = crate::hal::pci::open_path_to(&pci);
+            let mut line = alloc::format!(
+                "[PNP] {:02x}:{:02x}.{} started: command {:#06x} -> {:#06x}",
+                pci.bus, pci.device, pci.function, before, pci.command()
+            );
+            for (b, old) in &path {
+                line.push_str(&alloc::format!(
+                    "; bridge {:02x}:{:02x}.{} {:#06x} -> {:#06x}",
+                    b.bus, b.device, b.function, old, b.command()
+                ));
+            }
+            crate::serial_println!("{}", line);
             complete(irp, STATUS_SUCCESS, 0)
         }
         IRP_MN_QUERY_REMOVE_DEVICE | IRP_MN_REMOVE_DEVICE | IRP_MN_STOP_DEVICE | 0x03 | 0x05 | 0x06 | IRP_MN_SURPRISE_REMOVAL
@@ -583,6 +695,25 @@ fn pnp_request(top: *mut u8, minor: u8, setup: impl FnOnce(*mut u8)) -> (NtStatu
     )
 }
 
+/// The hardware and compatible IDs (in Windows' order) of every PCI
+/// device whose IDs include one of `wanted`, for choosing an .inf install
+/// section before the driver loads.
+pub fn present_ids(wanted: &[String]) -> Vec<String> {
+    let wanted: Vec<String> = wanted.iter().map(|s| s.to_ascii_uppercase()).collect();
+    let mut out = Vec::new();
+    for dev in crate::hal::devices() {
+        if dev.pci.header_type != 0 {
+            continue;
+        }
+        let (_, hw, compat) = ids_of(&dev.pci);
+        if hw.iter().chain(compat.iter()).any(|id| wanted.contains(id)) {
+            out.extend(hw);
+            out.extend(compat);
+        }
+    }
+    out
+}
+
 /// After DriverEntry: give the driver every unclaimed PCI device whose IDs
 /// match `ids`. The number of devices started.
 pub fn start_driver(name: &str, drv: *mut u8, ids: &[String]) -> usize {
@@ -618,22 +749,14 @@ pub fn start_driver(name: &str, drv: *mut u8, ids: &[String]) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice, device_id: String, hw: Vec<String>, compat: Vec<String>) -> Result<(), String> {
-    let n = {
-        let mut next = NEXT_PDO.lock();
-        *next += 1;
-        *next
+    // Its PDO: made with the bus (ensure_bus), or now for a function that
+    // appeared since.
+    let existing = DEVICES.lock().iter().find(|d| d.hal_id == hal_id).map(|d| d.pdo);
+    let pdo = match existing {
+        Some(p) => p as *mut u8,
+        None => new_pdo(hal_id, pci)?,
     };
-    let pdo_name = format!("\\Device\\NTPNP_PCI{:04}", n);
-    let mut pdo: *mut u8 = core::ptr::null_mut();
-    let us = super::image::pool_unicode(&pdo_name);
-    let st = io::IoCreateDevice(bus_driver(), 0, us, 0x1B /* FILE_DEVICE_BUS_EXTENDER */, 0, 0, &mut pdo);
-    if st < 0 {
-        return Err(format!("no device object ({:#x})", st as u32));
-    }
-    unsafe {
-        let flags: u32 = rd(pdo, io::DEV_FLAGS);
-        wr::<u32>(pdo, io::DEV_FLAGS, (flags & !io::DO_DEVICE_INITIALIZING) | 0x1000 /* DO_BUS_ENUMERATED_DEVICE */);
-    }
+    let pdo_name = with_device(pdo, |d| d.pdo_name.clone()).unwrap_or_default();
     let vector = super::intr::alloc_vector();
     let message = vector.and_then(|v| route_msi(pci, v));
     let vector = match (vector, message) {
@@ -644,25 +767,19 @@ fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice
         (v, _) => v,
     };
     let (raw, translated) = resource_lists(pci, vector, message.is_some());
-    let class_index = DEVICES.lock().iter().filter(|d| class_guid(&d.pci) == class_guid(pci)).count() as u32;
-    let instance = format!("3&{:08x}&0&{:02X}", (pci.bus as u32) << 8 | 0x11, (pci.device << 3) | pci.function);
-    DEVICES.lock().push(PnpDevice {
-        hal_id,
-        pci: pci.clone(),
-        pdo: pdo as usize,
-        vector,
-        message,
-        driver: String::from(name),
-        driver_object: drv as usize,
-        device_id,
-        instance,
-        hardware_ids: hw,
-        compatible_ids: compat,
-        raw: raw as usize,
-        translated: translated as usize,
-        started: false,
-        class_index,
-        props: Vec::new(),
+    let class_index = DEVICES.lock().iter().filter(|d| d.driver_object != 0 && class_guid(&d.pci) == class_guid(pci)).count() as u32;
+    with_device(pdo, |d| {
+        d.vector = vector;
+        d.message = message;
+        d.driver = String::from(name);
+        d.driver_object = drv as usize;
+        d.device_id = device_id;
+        d.hardware_ids = hw;
+        d.compatible_ids = compat;
+        d.raw = raw as usize;
+        d.translated = translated as usize;
+        d.started = false;
+        d.class_index = class_index;
     });
     // Its registry keys, as installing it would leave them.
     with_device(pdo, |d| {
@@ -672,6 +789,11 @@ fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice
         crate::nt::registry::kernel_set(&dk, "Service", 1, wide_z(name));
         crate::nt::registry::kernel_set(&dk, "Driver", 1, wide_z(&format!("{}\\{:04}", class_guid(&d.pci), d.class_index)));
         crate::nt::registry::kernel_set(&dk, "ClassGUID", 1, wide_z(class_guid(&d.pci)));
+        // Then what the driver's .inf installs for this device.
+        let ids: Vec<String> = d.hardware_ids.iter().chain(d.compatible_ids.iter()).cloned().collect();
+        if let Some(what) = super::inf::install_device(name, &ids, &driver_key(d), &dk) {
+            crate::serial_println!("[PNP] {} installed {}", name, what);
+        }
     });
     crate::serial_println!(
         "[PNP] {:02x}:{:02x}.{} {:04x}:{:04x} -> {} ({}, interrupt {})",
@@ -722,23 +844,31 @@ fn wide_z(s: &str) -> Vec<u8> {
     s.encode_utf16().chain(core::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect()
 }
 
-/// Forget a device: its PDO, interfaces, vector and resource lists.
+/// A driver let go of a device: its interfaces, vector and resource lists
+/// go; the PDO stays on the bus, unbound.
 fn remove_record(pdo: *mut u8) {
-    let rec = {
-        let mut list = DEVICES.lock();
-        let at = list.iter().position(|d| d.pdo == pdo as usize);
-        at.map(|i| list.remove(i))
-    };
-    let Some(d) = rec else { return };
+    let rec = with_device(pdo, |d| {
+        let r = (d.hal_id, d.pci.clone(), d.vector, d.raw, d.translated);
+        d.vector = None;
+        d.message = None;
+        d.driver = String::new();
+        d.driver_object = 0;
+        d.raw = 0;
+        d.translated = 0;
+        d.started = false;
+        d.props.clear();
+        r
+    });
+    let Some((hal_id, pci, vector, raw, translated)) = rec else { return };
     super::iox::forget_interfaces(pdo);
-    unroute_msi(&d.pci);
-    if let Some(v) = d.vector {
+    unroute_msi(&pci);
+    if let Some(v) = vector {
         super::intr::free_vector(v);
     }
-    pool::free_tracked(d.raw as *mut u8);
-    pool::free_tracked(d.translated as *mut u8);
-    io::IoDeleteDevice(pdo);
-    crate::hal::release(d.hal_id, None);
+    pool::free_tracked(raw as *mut u8);
+    pool::free_tracked(translated as *mut u8);
+    unsafe { wr::<u64>(pdo, io::DEV_ATTACHED_DEVICE, 0) };
+    crate::hal::release(hal_id, None);
 }
 
 /// Before a driver unloads: IRP_MN_REMOVE_DEVICE to each of its stacks
@@ -761,6 +891,7 @@ pub fn describe() -> Vec<String> {
     DEVICES
         .lock()
         .iter()
+        .filter(|d| d.driver_object != 0)
         .map(|d| {
             format!(
                 "  {:02x}:{:02x}.{} {:04x}:{:04x} {} {}{}",
@@ -889,7 +1020,7 @@ pub fn instance_path(dev: *mut u8) -> Option<String> {
     with_device(dev, |d| format!("{}\\{}", d.device_id, d.instance))
 }
 
-/// Every PDO that has a record (DRIVER LIST, interface lookups).
+/// Every PDO a driver runs.
 pub fn pdos() -> Vec<usize> {
-    DEVICES.lock().iter().map(|d| d.pdo).collect()
+    DEVICES.lock().iter().filter(|d| d.driver_object != 0).map(|d| d.pdo).collect()
 }

@@ -34,6 +34,10 @@ const TIMER_DUE: usize = 0x18;
 const TIMER_DPC: usize = 0x30;
 const TIMER_PERIOD: usize = 0x3C;
 
+/// DPCs run so far, every driver's (the hang watchdog's and DRIVER LOAD's
+/// logs: whether a driver's DPCs run at all).
+pub static RUN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Queued DPCs, oldest first.
 static QUEUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Set timers: (timer, due time in VEILOS milliseconds).
@@ -131,13 +135,88 @@ fn drain_inner() {
         });
         let Some(d) = next else { break };
         let dpc = d as *mut u8;
+        RUN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         unsafe {
             field(dpc, DPC_DATA).write(0);
-            let routine: extern "win64" fn(*mut u8, u64, u64, u64) = core::mem::transmute(field(dpc, DPC_ROUTINE).read());
+            let routine_va = field(dpc, DPC_ROUTINE).read();
+            let routine: extern "win64" fn(*mut u8, u64, u64, u64) = core::mem::transmute(routine_va);
+            let watch = super::tracing() && super::seh::in_driver(routine_va);
+            let before = if watch { super::calltrace::seq() } else { 0 };
             routine(dpc, field(dpc, DPC_CONTEXT).read(), field(dpc, DPC_ARG1).read(), field(dpc, DPC_ARG2).read());
+            if watch {
+                note_run(routine_va, before, super::calltrace::seq());
+            }
         }
     }
     ke::set_irql(old);
+}
+
+// -----| what drivers' DPCs do, while tracing |-----
+
+/// Distinct runs of a driver's DPC routine: the routine, the calls it made
+/// on its CPU (repeats folded), how many runs made exactly those. Fixed
+/// size, no allocation: DPCs run at DISPATCH_LEVEL.
+const SIGS: usize = 32;
+const SIG_CALLS: usize = 96;
+struct Sig {
+    routine: u64,
+    hash: u64,
+    count: u64,
+    n: usize,
+    calls: [u32; SIG_CALLS],
+}
+static RUNS: Mutex<[Sig; SIGS]> = Mutex::new([const { Sig { routine: 0, hash: 0, count: 0, n: 0, calls: [0; SIG_CALLS] } }; SIGS]);
+
+fn note_run(routine: u64, from: u64, to: u64) {
+    let cpu = crate::arch::smp::cpu_index() as u64;
+    let mut calls = [0u32; SIG_CALLS];
+    let mut n = 0;
+    let mut all = 0usize;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ routine;
+    for k in from..to {
+        if super::calltrace::cpu_at(k) != Some(cpu) {
+            continue;
+        }
+        let Some(w) = super::calltrace::what_at(k) else { continue };
+        all += 1;
+        hash = (hash ^ w).wrapping_mul(0x100_0000_01b3);
+        if n < SIG_CALLS {
+            calls[n] = w as u32;
+            n += 1;
+        }
+    }
+    hash = (hash ^ all as u64).wrapping_mul(0x100_0000_01b3);
+    locked(|| {
+        let Some(mut runs) = RUNS.try_lock() else { return };
+        if let Some(r) = runs.iter_mut().find(|r| r.count > 0 && r.hash == hash) {
+            r.count += 1;
+        } else if let Some(r) = runs.iter_mut().find(|r| r.count == 0) {
+            *r = Sig { routine, hash, count: 1, n, calls };
+        }
+    });
+}
+
+/// For DRIVER LOAD's log: each distinct DPC run kept so far.
+pub fn log_runs() {
+    const NOISE: [&str; 5] = ["KeGetCurrentIrql", "KfRaiseIrql", "KeLowerIrql", "KeGetCurrentProcessorNumberEx", "KeQueryTimeIncrement"];
+    let copy: Vec<(u64, u64, Vec<u32>)> = locked(|| {
+        let runs = RUNS.lock();
+        runs.iter().filter(|r| r.count > 0).map(|r| (r.routine, r.count, r.calls[..r.n].to_vec())).collect()
+    });
+    for (i, (routine, count, calls)) in copy.iter().enumerate() {
+        let mut at = alloc::string::String::new();
+        let _ = super::seh::write_address(&mut at, *routine);
+        let names: Vec<alloc::string::String> = calls
+            .iter()
+            .map(|&w| super::calltrace::name_of(w as u64))
+            .filter(|n| !NOISE.contains(&n.as_str()))
+            .collect();
+        crate::serial_println!(
+            "[NTOS] trace: DPC run kind {}: {} ran {} time(s) calling: {} ({} calls{})",
+            i, at, count, if names.is_empty() { alloc::string::String::from("nothing else") } else { names.join(", ") },
+            calls.len(), if calls.len() == SIG_CALLS { ", maybe more" } else { "" }
+        );
+    }
 }
 
 // -----| timers |-----
@@ -159,6 +238,11 @@ pub extern "win64" fn KeInitializeTimer(t: *mut u8) {
 
 /// KeSetTimerEx(Timer, DueTime (100 ns, negative = relative), Period (ms),
 /// Dpc): TRUE if it was already set.
+/// Whether timer `t` is still waiting to fire.
+pub fn timer_pending(t: u64) -> bool {
+    TIMERS.lock().iter().any(|&(x, _)| x as u64 == t)
+}
+
 pub extern "win64" fn KeSetTimerEx(t: *mut u8, due: i64, period: i32, dpc: *mut u8) -> u8 {
     let now = crate::arch::time::now_ms();
     let at = if due < 0 {

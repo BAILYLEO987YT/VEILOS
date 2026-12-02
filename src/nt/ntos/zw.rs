@@ -647,17 +647,86 @@ pub extern "win64" fn ZwUnmapViewOfSection(_p: u64, _base: u64) -> NtStatus {
 pub extern "win64" fn ZwOpenProcess(_out: *mut u64, _access: u32, _oa: *const u8, _cid: *const u8) -> NtStatus {
     unsupported("ZwOpenProcess")
 }
-pub extern "win64" fn ZwQueryInformationProcess(_p: u64, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
-    unsupported("ZwQueryInformationProcess")
+/// ZwQueryInformationProcess(Process, Class, Info, Length, ReturnLength*).
+/// Drivers ask about the process they run in, the System process
+/// (NtCurrentProcess, -1): basic information (0), the session (24), WOW64
+/// (26) and the image name (27 and 43, empty for System, as on Windows).
+pub extern "win64" fn ZwQueryInformationProcess(p: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
+    const STATUS_INFO_LENGTH_MISMATCH: NtStatus = 0xC000_0004u32 as i32;
+    if super::tracing() {
+        crate::serial_println!("[NTOS] trace: ZwQueryInformationProcess({:#x}, class {}, {} bytes)", p, class, len);
+    }
+    if p != u64::MAX {
+        return unsupported("ZwQueryInformationProcess (another process)");
+    }
+    let mut out = [0u8; 0x30];
+    let size = match class {
+        0 => {
+            // PROCESS_BASIC_INFORMATION: ExitStatus 0 (STATUS_PENDING: running),
+            // PebBaseAddress 8 (none), AffinityMask 0x10, BasePriority 0x18,
+            // UniqueProcessId 0x20 (System is 4), InheritedFrom 0x28.
+            out[0..4].copy_from_slice(&(super::STATUS_PENDING as u32).to_le_bytes());
+            let cpus = (super::ke::KeQueryActiveProcessorCount(core::ptr::null_mut()) as u32).min(64);
+            let mask: u64 = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+            out[0x10..0x18].copy_from_slice(&mask.to_le_bytes());
+            out[0x18..0x1C].copy_from_slice(&8u32.to_le_bytes());
+            out[0x20..0x28].copy_from_slice(&4u64.to_le_bytes());
+            0x30
+        }
+        24 => 4,       // PROCESS_SESSION_INFORMATION: session 0
+        26 => 8,       // not a WOW64 process
+        27 | 43 => 16, // an empty UNICODE_STRING (System has no image file)
+        _ => return unsupported("ZwQueryInformationProcess (that class)"),
+    };
+    if !ret.is_null() {
+        unsafe { ret.write(size as u32) };
+    }
+    if (len as usize) < size || info.is_null() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), info, size) };
+    STATUS_SUCCESS
 }
 pub extern "win64" fn ZwOpenProcessTokenEx(_p: u64, _access: u32, _attrs: u32, _out: *mut u64) -> NtStatus {
     unsupported("ZwOpenProcessTokenEx")
 }
-pub extern "win64" fn ZwQueryInformationToken(_t: u64, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
-    unsupported("ZwQueryInformationToken")
+/// ZwQueryInformationToken(TokenHandle, TokenInformationClass, Info,
+/// Length, ReturnLength). Every token a driver sees is the system's (the
+/// driver layer runs as LocalSystem, S-1-5-18): NVIDIA asks about the
+/// process making a GPU process, with the current process's token
+/// (NtCurrentProcessToken, -4).
+pub extern "win64" fn ZwQueryInformationToken(_t: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
+    match super::misc::system_token_info(class) {
+        Some(out) => {
+            if !ret.is_null() {
+                unsafe { ret.write(out.len() as u32) };
+            }
+            if (len as usize) < out.len() || info.is_null() {
+                return super::STATUS_BUFFER_TOO_SMALL;
+            }
+            super::misc::copy_token_info(&out, info);
+            STATUS_SUCCESS
+        }
+        None => {
+            crate::serial_println!("[NTOS] ZwQueryInformationToken: class {} not supported yet", class);
+            STATUS_INVALID_PARAMETER
+        }
+    }
 }
-pub extern "win64" fn ZwSetSecurityObject(_h: u64, _info: u32, _sd: *const u8) -> NtStatus {
-    unsupported("ZwSetSecurityObject")
+/// ZwSetSecurityObject(Handle, SecurityInformation, SecurityDescriptor).
+/// Drivers restrict who may open their devices (NVIDIA's DriverEntry does
+/// for \Device\NvAdminDevice). VEILOS keeps no security descriptors on
+/// kernel objects yet (opening a device is for administrators, whatever
+/// its descriptor), so for a valid handle the call is accepted and the
+/// descriptor isn't kept.
+pub extern "win64" fn ZwSetSecurityObject(h: u64, _info: u32, sd: *const u8) -> NtStatus {
+    if sd.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ob::get(h).is_none() {
+        return STATUS_INVALID_HANDLE;
+    }
+    STATUS_SUCCESS
 }
 pub extern "win64" fn ZwQueryInformationThread(_t: u64, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
     unsupported("ZwQueryInformationThread")

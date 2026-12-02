@@ -215,11 +215,25 @@ NTSTATUS VeilIoctl(PDEVICE_OBJECT dev, PIRP irp) {
 }
 
 static PKTHREAD g_sys_kthread;
+// The thread's id, and its wait on a mutex DriverEntry owns (it must not
+// get it: STATUS_TIMEOUT).
+static KMUTEX g_mutex;
+static HANDLE g_thread_tid;
+static NTSTATUS g_thread_mutex = -1;
+// Kernel stacks are system addresses, as Windows code expects (NVIDIA
+// refuses a parameter block below MmUserProbeAddress as a user caller's).
+static BOOLEAN g_thread_stack_high;
 
 static VOID VeilThread(PVOID ctx) {
+    LARGE_INTEGER zero;
     UNREFERENCED_PARAMETER(ctx);
     g_sys_kthread = KeGetCurrentThread(); // gs:[0x188], inline
     KeWaitForSingleObject(&g_go, Executive, KernelMode, FALSE, NULL);
+    g_thread_tid = PsGetCurrentThreadId();
+    g_thread_stack_high = (ULONG_PTR)&zero >= (ULONG_PTR)MmSystemRangeStart;
+    zero.QuadPart = 0;
+    g_thread_mutex = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+    if (g_thread_mutex == STATUS_SUCCESS) KeReleaseMutex(&g_mutex, FALSE);
     g_thread_value = 7;
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -238,6 +252,14 @@ static VOID VeilWork(PDEVICE_OBJECT dev, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev);
     DbgPrint("veiltest: work item at irql %d, context %p\n", KeGetCurrentIrql(), ctx);
     KeSetEvent(&g_done, IO_NO_INCREMENT, FALSE);
+}
+
+// Set by a work item the self-test busy-waits for (no wait object).
+static volatile LONG g_work_flag;
+
+static VOID VeilWorkFlag(PDEVICE_OBJECT dev, PVOID ctx) {
+    UNREFERENCED_PARAMETER(dev); UNREFERENCED_PARAMETER(ctx);
+    InterlockedExchange(&g_work_flag, 1);
 }
 
 // -----| structured exception handling |-----
@@ -628,7 +650,17 @@ static ULONG ZwTest(PUNICODE_STRING reg) {
                     PUCHAR m = mods + 8 + i * 0x128;
                     ULONG_PTR base = *(ULONG_PTR *)(m + 0x10);
                     ULONG size = *(ULONG *)(m + 0x18);
-                    if (me >= base && me < base + size && strstr((char *)m + 0x28, "veiltest")) ok = TRUE;
+                    if (me >= base && me < base + size && strstr((char *)m + 0x28, "veiltest")) {
+                        // A backtrace from here: the first frame is in this
+                        // function, inside this driver; the walk unwinds
+                        // through its frames (it stops at the kernel's).
+                        PVOID frames[8] = { 0 };
+                        ULONG hash = 0;
+                        USHORT got = RtlCaptureStackBackTrace(0, 8, frames, &hash);
+                        ok = got >= 1 && (ULONG_PTR)frames[0] >= base && (ULONG_PTR)frames[0] < base + size;
+                        DbgPrint("veiltest: backtrace of %u frame(s), first at +%llx\n", got,
+                                 (ULONGLONG)((ULONG_PTR)frames[0] - base));
+                    }
                 }
             }
             if (mods) ExFreePoolWithTag(mods, 'liev');
@@ -725,18 +757,58 @@ static void SelfTest(PUNICODE_STRING reg, PDEVICE_OBJECT dev) {
     }
 
     // A system thread: waits for g_go, sets a value, ends; we wait on its object.
+    // Meanwhile this thread owns a mutex twice over (a KMUTEX is recursive
+    // for its owner), which the other thread can't take; its thread id is
+    // its own.
     {
         HANDLE th;
         PVOID obj;
+        LARGE_INTEGER zero;
+        NTSTATUS m1, m2, m3;
+        BOOLEAN owner;
+        zero.QuadPart = 0;
+        KeInitializeMutex(&g_mutex, 0);
+        m1 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+        m2 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+        owner = g_mutex.OwnerThread == KeGetCurrentThread();
         KeInitializeEvent(&g_go, SynchronizationEvent, FALSE);
         st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, VeilThread, NULL);
         if (NT_SUCCESS(st) && NT_SUCCESS(ObReferenceObjectByHandle(th, SYNCHRONIZE, NULL, KernelMode, &obj, NULL))) {
             KeSetEvent(&g_go, IO_NO_INCREMENT, FALSE);
             st = KeWaitForSingleObject(obj, Executive, KernelMode, FALSE, &second);
-            if (st == STATUS_SUCCESS && g_thread_value == 7) g_passed |= T_THREAD;
-            DbgPrint("veiltest: system thread wait %08lx, value %ld\n", st, g_thread_value);
+            KeReleaseMutex(&g_mutex, FALSE);
+            KeReleaseMutex(&g_mutex, FALSE);
+            // Free again: anyone may take it.
+            m3 = KeWaitForSingleObject(&g_mutex, Executive, KernelMode, FALSE, &zero);
+            if (m3 == STATUS_SUCCESS) KeReleaseMutex(&g_mutex, FALSE);
+            if (st == STATUS_SUCCESS && g_thread_value == 7 && m1 == STATUS_SUCCESS && m2 == STATUS_SUCCESS && owner &&
+                g_thread_mutex == STATUS_TIMEOUT && m3 == STATUS_SUCCESS && g_thread_tid != PsGetCurrentThreadId() &&
+                g_thread_stack_high && (ULONG_PTR)&zero >= (ULONG_PTR)MmSystemRangeStart)
+                g_passed |= T_THREAD;
+            DbgPrint("veiltest: system thread wait %08lx, value %ld; mutex %08lx %08lx owner %d, other thread %08lx, after %08lx; thread ids %p %p; stack at %p, %s\n",
+                     st, g_thread_value, m1, m2, owner, g_thread_mutex, m3, PsGetCurrentThreadId(), g_thread_tid, &zero,
+                     g_thread_stack_high && (ULONG_PTR)&zero >= (ULONG_PTR)MmSystemRangeStart ? "both system addresses" : "NOT both system addresses");
             ObDereferenceObject(obj);
             ZwClose(th);
+        }
+    }
+
+    // An ETW event: VEILOS logs it while DRIVER TRACE is on (k1run checks
+    // the line: event 7, "veil event", 0x1234abcd).
+    {
+        static const GUID provider = { 0x5ee1e5e1, 0x1234, 0x4abc, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        REGHANDLE reg;
+        EVENT_DESCRIPTOR ed;
+        EVENT_DATA_DESCRIPTOR dd[2];
+        static const WCHAR text[] = L"veil event";
+        ULONG value = 0x1234ABCD;
+        if (NT_SUCCESS(EtwRegister(&provider, NULL, NULL, &reg))) {
+            EventDescCreate(&ed, 7, 0, 0, 2, 0, 0, 0);
+            EventDataDescCreate(&dd[0], text, sizeof text);
+            EventDataDescCreate(&dd[1], &value, sizeof value);
+            st = EtwWrite(reg, &ed, NULL, 2, dd);
+            DbgPrint("veiltest: EtwWrite %08lx\n", st);
+            EtwUnregister(reg);
         }
     }
 
@@ -765,9 +837,28 @@ static void SelfTest(PUNICODE_STRING reg, PDEVICE_OBJECT dev) {
         if (w) {
             IoQueueWorkItem(w, VeilWork, DelayedWorkQueue, (PVOID)(ULONG_PTR)0x1234);
             st = KeWaitForSingleObject(&g_done, Executive, KernelMode, FALSE, &second);
-            if (st == STATUS_SUCCESS) g_passed |= T_WORKITEM;
             DbgPrint("veiltest: work item wait %08lx\n", st);
             IoFreeWorkItem(w);
+            // A work item polled for without waiting: KeStallExecutionProcessor
+            // at PASSIVE_LEVEL, as NVIDIA's start-up polls for a display
+            // change its own work item finishes. Windows preempts the poller;
+            // the work item must get to run (2 s at most).
+            w = IoAllocateWorkItem(dev);
+            if (st == STATUS_SUCCESS && w) {
+                ULONG spins = 0;
+                g_work_flag = 0;
+                IoQueueWorkItem(w, VeilWorkFlag, DelayedWorkQueue, NULL);
+                while (!g_work_flag && spins < 200000) {
+                    KeStallExecutionProcessor(10);
+                    spins++;
+                }
+                DbgPrint("veiltest: polled work item %s after %lu stalls\n", g_work_flag ? "ran" : "never ran", spins);
+                if (g_work_flag) g_passed |= T_WORKITEM;
+                // Not freed if it never ran: it still may.
+                if (g_work_flag) IoFreeWorkItem(w);
+            } else if (w) {
+                IoFreeWorkItem(w);
+            }
         }
     }
     // Memory: contiguous, device (I/O space) mappings, MDLs.
@@ -990,6 +1081,26 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
     KIRQL old;
 
     DbgPrint("veiltest: DriverEntry, registry path %wZ, irql %d\n", reg, KeGetCurrentIrql());
+
+    // With /tests/veilslow.txt on the disk (a test image's only): a load
+    // that takes 40 s, for DRIVER LOAD's log saves while one runs.
+    {
+        OBJECT_ATTRIBUTES soa;
+        IO_STATUS_BLOCK sio;
+        HANDLE sf;
+        LARGE_INTEGER forty;
+        RtlInitUnicodeString(&name, L"\\??\\C:\\tests\\veilslow.txt");
+        InitializeObjectAttributes(&soa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(ZwOpenFile(&sf, GENERIC_READ, &soa, &sio, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
+            ZwClose(sf);
+            // A wait nothing ends but its timeout: the log names it.
+            KEVENT never;
+            KeInitializeEvent(&never, NotificationEvent, FALSE);
+            DbgPrint("veiltest: slow load, 40 s\n");
+            forty.QuadPart = -400000000LL;
+            KeWaitForSingleObject(&never, Executive, KernelMode, FALSE, &forty);
+        }
+    }
 
     g_scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, 'liev');
     if (!g_scratch) return STATUS_INSUFFICIENT_RESOURCES;
