@@ -84,10 +84,18 @@ const VA_PRIMARY: u64 = VA_BASE + (32 << 20);
 /// How long a present waits for the one before it.
 const WAIT_MS: u64 = 50;
 
+/// Paging buffers in flight: the DMA buffer is cut into this many slots, so
+/// the copies of one present go to the GPU back to back.
+const SLOTS: usize = 8;
+
 struct Engine {
     context: u64,
     node: u32,
     dma: Dma,
+    /// Bytes of each of the SLOTS paging buffers in `dma`, and the fence of
+    /// each one's last copy.
+    slot: usize,
+    slot_fence: [u32; SLOTS],
     private: Vec<u8>,
     staging: Dma,
     /// GOBs across a row of blocks, and the primary's bytes.
@@ -132,8 +140,8 @@ pub fn start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
     match try_start(id, sys, primary, w as usize, h as usize) {
         Ok(e) => {
             note(id, format!(
-                "GpuMmu present engine: context {:#x} (node {}), primary {}x{} block-linear ({} GOBs across, {:#x} bytes) at video memory {:#x}, staging {:#x}, fence {}",
-                e.context, e.node, e.width, e.height, e.gobs, e.size, primary.address, e.staging.phys, e.fence
+                "GpuMmu present engine: context {:#x} (node {}), {} paging buffers of {:#x} bytes, primary {}x{} block-linear ({} GOBs across, {:#x} bytes) at video memory {:#x}, staging {:#x}, fence {}",
+                e.context, e.node, SLOTS, e.slot, e.width, e.height, e.gobs, e.size, primary.address, e.staging.phys, e.fence
             ));
             ENGINES.lock().insert(id, e);
         }
@@ -163,7 +171,8 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
         return Err(format!("a {}-byte primary doesn't fit its 16 MiB of address space", bytes));
     }
     let paging = with_adapter(id, |a| a.paging).unwrap_or((0, 0, 0));
-    let dma = Dma::new_uncached((paging.1.max(sys.dma_size) as usize).max(0x10000)).ok_or("no memory for a paging buffer")?;
+    let slot = ((paging.1.max(sys.dma_size) as usize).clamp(0x1000, 2 << 20) + 4095) & !4095;
+    let dma = Dma::new_uncached(slot * SLOTS).ok_or("no memory for the paging buffers")?;
     let staging = Dma::new_write_combined(bytes).ok_or_else(|| format!("no {} bytes for the staging surface", bytes))?;
     // The tables, written through PRAMIN before the context uses them.
     let mut root = vec![0u8; ROOT_ENTRIES as usize * 8];
@@ -193,6 +202,8 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
         context: sys.context,
         node: sys.node,
         dma,
+        slot,
+        slot_fence: [0; SLOTS],
         private: vec![0u8; (paging.2.max(sys.private_size) as usize).max(0x1000)],
         staging,
         gobs,
@@ -226,12 +237,9 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    // The staging surface is the last copy's source until it's done.
-    if !wait_fence(id, e.fence, WAIT_MS) {
-        e.pending = Some((x0, y0, x1, y1));
-        e.skipped += 1;
-        return;
-    }
+    // No wait for the copies still under way: one reading the staging
+    // surface as it changes picks up some newer pixels, and the copy this
+    // present submits brings the rest.
     // Whole GOB rows: 16 pixels, 64 bytes, one write-combined burst each.
     // (The rows themselves needn't be whole GOBs: the staging surface keeps
     // the rest.)
@@ -261,17 +269,20 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
         let n = e.chunk.min(c1 - c);
         let offset = (b * e.gobs + c) * BLOCK_BYTES;
         let len = (n * BLOCK_BYTES).min(e.size - offset);
-        match transfer(id, e, offset as u64, len as u64) {
+        // The next slot, once the copy it last held is done (with SLOTS of
+        // them, normally long since).
+        let k = slot_of(e.fence.wrapping_add(1).max(1));
+        if !wait_fence(id, e.slot_fence[k], WAIT_MS) {
+            e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
+            e.skipped += 1;
+            break;
+        }
+        match transfer(id, e, k, offset as u64, len as u64) {
             Ok(fence) => {
+                e.slot_fence[k] = fence;
                 c += n;
                 if c >= c1 {
                     (b, c) = (b + 1, c0);
-                }
-                if b < b1 && !wait_fence(id, fence, WAIT_MS) {
-                    // The paging buffer is reused: the rest next time.
-                    e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
-                    e.skipped += 1;
-                    break;
                 }
             }
             Err(Some(why)) => {
@@ -307,19 +318,25 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
 /// Bytes [offset, offset + size) from the staging surface to the primary:
 /// the driver's VIRTUAL_TRANSFER paging buffer, submitted. Err(None): the
 /// DMA buffer is too small for it.
-fn transfer(id: usize, e: &mut Engine, offset: u64, size: u64) -> Result<u32, Option<String>> {
-    let (used, pused) = build_transfer(id, e, offset, size)?;
-    submit(id, e, used, pused).map_err(Some)
+fn transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -> Result<u32, Option<String>> {
+    let (used, pused) = build_transfer(id, e, k, offset, size)?;
+    submit(id, e, k, used, pused).map_err(Some)
+}
+
+/// The paging buffer slot the copy with fence `fence` uses.
+fn slot_of(fence: u32) -> usize {
+    fence as usize % SLOTS
 }
 
 /// NVIDIA's VIRTUAL_TRANSFER paging buffer for bytes [offset, offset +
-/// size): (DMA bytes, private bytes).
-fn build_transfer(id: usize, e: &mut Engine, offset: u64, size: u64) -> Result<(u64, u64), Option<String>> {
+/// size), built in slot `k`: (DMA bytes, private bytes).
+fn build_transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -> Result<(u64, u64), Option<String>> {
+    let base = e.dma.va + (k * e.slot) as u64;
     let mut a = vec![0u8; 0x140];
     unsafe {
         let q = a.as_mut_ptr();
-        wr::<u64>(q, 0, e.dma.va);
-        wr::<u32>(q, 8, e.dma.size as u32);
+        wr::<u64>(q, 0, base);
+        wr::<u32>(q, 8, e.slot as u32);
         wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
         wr::<u32>(q, 0x18, e.private.len() as u32);
         wr::<u32>(q, 0x1C, OP_VIRTUAL_TRANSFER);
@@ -331,7 +348,7 @@ fn build_transfer(id: usize, e: &mut Engine, offset: u64, size: u64) -> Result<(
         wr::<u64>(t, 0x20, VA_PRIMARY + offset);
         wr::<u32>(t, 0x30, SYSTEM_TO_LOCAL);
         wr::<u64>(q, 0x128, e.context);
-        wr::<u64>(q, 0x130, VA_DMA);
+        wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);
     }
     let st = ntos::with_kernel_gs(|| call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr())).map_err(Some)?;
     if st == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER {
@@ -341,23 +358,25 @@ fn build_transfer(id: usize, e: &mut Engine, offset: u64, size: u64) -> Result<(
         return Err(Some(format!("DxgkDdiBuildPagingBuffer (virtual transfer, {} bytes) -> {:#010x}", size, st as u32)));
     }
     let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
-    let used = dma_end.wrapping_sub(e.dma.va);
+    let used = dma_end.wrapping_sub(base);
     let pused = priv_end.wrapping_sub(e.private.as_ptr() as u64);
-    if used == 0 || used > e.dma.size as u64 {
+    if used == 0 || used > e.slot as u64 {
         return Err(Some(format!("the virtual transfer's paging buffer is {} bytes", used)));
     }
     Ok((used, pused))
 }
 
-/// The paging buffer's first `used` bytes (private data `pused`) submitted
-/// on the system context with the next fence.
-fn submit(id: usize, e: &mut Engine, used: u64, pused: u64) -> Result<u32, String> {
+/// Slot `k`'s paging buffer, its first `used` bytes (private data `pused`),
+/// submitted on the system context with the next fence. The private data
+/// has one buffer (NVIDIA's transfers use none): when there is some, the
+/// copy is waited for before it's reused.
+fn submit(id: usize, e: &mut Engine, k: usize, used: u64, pused: u64) -> Result<u32, String> {
     let fence = e.fence.wrapping_add(1).max(1);
     let mut v = [0u8; 0x40];
     unsafe {
         let q = v.as_mut_ptr();
         wr::<u64>(q, 0, e.context);
-        wr::<u64>(q, 8, VA_DMA);
+        wr::<u64>(q, 8, VA_DMA + (k * e.slot) as u64);
         wr::<u32>(q, 0x10, used as u32);
         wr::<u64>(q, 0x18, e.private.as_mut_ptr() as u64);
         wr::<u32>(q, 0x20, pused as u32);
@@ -370,6 +389,9 @@ fn submit(id: usize, e: &mut Engine, used: u64, pused: u64) -> Result<u32, Strin
         return Err(format!("DxgkDdiSubmitCommandVirtual -> {:#010x}", st as u32));
     }
     e.fence = fence;
+    if pused > 0 {
+        wait_fence(id, fence, WAIT_MS);
+    }
     Ok(fence)
 }
 
