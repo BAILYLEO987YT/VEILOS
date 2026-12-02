@@ -575,14 +575,16 @@ fn encode(id: usize, sys: &super::device::System, dma: &Dma, private: &mut [u8],
     }
 }
 
-/// The system process's GPU address space, in segment 2: its root table
-/// (8192 entries) at ROOT, one leaf table (64 MiB of 4 KiB pages) at LEAF,
-/// mapping VA_BASE.. to the DMA buffer's pages.
-const ROOT: u64 = 34 << 20;
-const LEAF: u64 = 35 << 20;
+/// The system process's GPU address space: its root table (8192 entries)
+/// and one leaf table (64 MiB of 4 KiB pages) in system memory, mapping
+/// VA_BASE.. to the DMA buffer's pages.
 const VA_BASE: u64 = 1 << 32;
 const ROOT_ENTRIES: u32 = 8192;
 const DDI_SET_ROOT_PAGE_TABLE: Ddi = Ddi(0, 0x2D8);
+/// DxgkDdiMapCpuHostAperture; DXGKARG_MAPCPUHOSTAPERTURE (0x28): hAllocation 0,
+/// SegmentId (u16) 8, PhysicalAdapterIndex (u16) 0xA, NumberOfPages 0x10,
+/// pCpuHostAperturePages (u32s) 0x18, pMemorySegmentPages (u64s) 0x20.
+const DDI_MAP_CPU_HOST_APERTURE: Ddi = Ddi(0, 0x2E8);
 
 pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     let Some(seg2) = with_adapter(id, |a| a.segments.get(1).copied()).flatten() else { return };
@@ -603,10 +605,52 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     // Not cache coherent: the buffer is uncached.
     let mut leaf_in: Vec<u8> = (0..pages).flat_map(|i| pte(1, (dma.phys >> 12) + i, false)).collect();
     let Some(leaf_out) = encode(id, sys, &dma, &mut private, 0, &mut leaf_in) else { return };
-    let mut root_in = pte(2, LEAF >> 12, false).to_vec();
+    // The tables in system memory (uncached), where the CPU writes them:
+    // video memory's are the GPU's to write (segment 2 has no CPU window),
+    // and unwritten ones stopped PBDMA 1 at our buffer's first command.
+    // The leaf table in system memory (the CPU writes it); the root table
+    // in video memory (NVIDIA refuses a context whose root is elsewhere),
+    // written through segment 2's CPU host aperture: pages of it mapped
+    // onto the root's with DxgkDdiMapCpuHostAperture.
+    let Some(leaf) = Dma::new_uncached(128 << 10) else { return };
+    let mut root_in = pte(1, leaf.phys >> 12, false).to_vec();
     let Some(root_out) = encode(id, sys, &dma, &mut private, 1, &mut root_in) else { return };
-    note(id, format!("GpuMmu work: page {:#x} as a leaf entry: {}; the leaf table as a root entry: {}", dma.phys, hex(leaf_out.as_ptr(), 8), hex(root_out.as_ptr(), 8)));
-    let _ = (root_out, leaf_out);
+    note(id, format!("GpuMmu work: page {:#x} as a leaf entry: {}; the leaf table (system memory {:#x}) as a root entry: {}",
+        dma.phys, hex(leaf_out.as_ptr(), 8), leaf.phys, hex(root_out.as_ptr(), 8)));
+    unsafe {
+        let li = ((VA_BASE >> 12) & 0x3FFF) as usize;
+        core::ptr::copy_nonoverlapping(leaf_out.as_ptr(), (leaf.va as *mut u8).add(li * 8), leaf_out.len());
+    }
+    const ROOT: u64 = 34 << 20;
+    let root_pages = (ROOT_ENTRIES as u64 * 8 / 4096) as u32;
+    let mut aperture: Vec<u32> = (0..root_pages).collect();
+    let mut segment: Vec<u64> = (0..root_pages as u64).map(|i| (ROOT >> 12) + i).collect();
+    let mut m = [0u8; 0x28];
+    unsafe {
+        wr::<u16>(m.as_mut_ptr(), 8, 2);
+        wr::<u64>(m.as_mut_ptr(), 0x10, root_pages as u64);
+        wr::<u64>(m.as_mut_ptr(), 0x18, aperture.as_mut_ptr() as u64);
+        wr::<u64>(m.as_mut_ptr(), 0x20, segment.as_mut_ptr() as u64);
+    }
+    let st = call(id, DDI_MAP_CPU_HOST_APERTURE, None, m.as_mut_ptr()).unwrap_or(-1);
+    note(id, format!("GpuMmu work: DxgkDdiMapCpuHostAperture({} pages: aperture 0.. onto segment 2 {:#x}) -> {:#010x}", root_pages, ROOT, st as u32));
+    if st < 0 {
+        return;
+    }
+    let root_cpu = ntos::mm::MmMapIoSpace(seg2.cpu, root_pages as usize * 4096, 0);
+    if root_cpu == 0 {
+        return;
+    }
+    unsafe {
+        core::ptr::write_bytes(root_cpu as *mut u8, 0, root_pages as usize * 4096);
+        let ri = (VA_BASE >> 26) as usize;
+        core::ptr::copy_nonoverlapping(root_out.as_ptr(), (root_cpu as *mut u8).add(ri * 8), 8);
+        let back = hex((root_cpu as *const u8).add(ri * 8), 8);
+        let first = hex(root_cpu as *const u8, 8);
+        let page1 = hex((root_cpu as *const u8).add(4096), 8);
+        note(id, format!("GpuMmu work: the root table through the aperture: entry {} reads {}, entry 0 {}, page 1 {}", ri, back, first, page1));
+    }
+    ntos::mm::MmUnmapIoSpace(root_cpu, root_pages as usize * 4096);
     log_fifo(id, "before the submission");
     // The context uses them.
     let mut r = [0u8; 0x20];
@@ -678,6 +722,7 @@ pub fn first_gpu_work(id: usize, sys: &super::device::System) {
     // The buffers stay: the GPU may still use them.
     core::mem::forget(dma);
     core::mem::forget(sink);
+    core::mem::forget(leaf);
 }
 
 /// NVIDIA's command fetch (GM107, nouveau's names; reads only): PFIFO's
@@ -689,7 +734,7 @@ fn log_fifo(id: usize, when: &str) {
     note(id, format!("GpuMmu work: command fetch {}:", when));
     // Only registers that exist: reading one that doesn't raises a bus
     // (MMIO fault) interrupt NVIDIA logs as an error.
-    for &(off, len) in &[(0x2100u64, 0x4u64), (0x2270, 0x8), (0x2280, 0x28), (0x2640, 0x10), (0x2668, 0x4), (0x40000, 0x4), (0x40008, 0x5c), (0x42000, 0x4), (0x42008, 0x5c), (0x800000, 0x80)] {
+    for &(off, len) in &[(0x2100u64, 0x4u64), (0x2270, 0x8), (0x2280, 0x28), (0x2640, 0x10), (0x2668, 0x4), (0x40000, 0x4), (0x40008, 0x5c), (0x42000, 0x4), (0x42008, 0x5c), (0x42084, 0x1c), (0x420a0, 0x4), (0x420ac, 0x8), (0x420c0, 0x20), (0x420e0, 0x1c), (0x42100, 0x30), (0x800000, 0x80)] {
         let va = ntos::mm::MmMapIoSpace(bar0 + (off & !0xFFF), 0x1000, 0);
         if va == 0 {
             continue;

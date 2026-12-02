@@ -1142,8 +1142,8 @@ fn probe_gpummu(id: usize) {
     for (i, d) in descs.chunks_exact(stride).enumerate() {
         let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
         let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
-        note(id, format!("    segment {}: flags {:#x}, base {:#x}, {:#x} bytes, commit limit {:#x}, CPU {:#x}, {} invalid range(s), {} UEFI framebuffer range(s)",
-            i + 1, w(0), q(8), q(0x10), q(0x18), q(0x28), w(0x38), w(0x5C)));
+        note(id, format!("    segment {}: flags {:#x}, base {:#x}, {:#x} bytes, commit limit {:#x}, CPU {:#x} ({} host aperture pages), {} invalid range(s), {} UEFI framebuffer range(s)",
+            i + 1, w(0), q(8), q(0x10), q(0x18), q(0x28), w(0x30), w(0x38), w(0x5C)));
     }
 }
 
