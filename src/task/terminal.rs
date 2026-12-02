@@ -1550,7 +1550,23 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.extend(crate::hal::hotplug::describe());
         }
         "IOMMU" => {
-            // The VT-d units the firmware describes and what it left on.
+            // The VT-d units, what's isolated, what DMA was blocked.
+            // IOMMU ISOLATE bb:dd.f [ALL]: a test, put a device in the
+            // isolated domain (ALL: first grant every page below 4 GiB).
+            if parts.get(1).is_some_and(|w| w.eq_ignore_ascii_case("ISOLATE")) {
+                let loc = parts.get(2).copied().unwrap_or("");
+                let mut it = loc.split(|c| c == ':' || c == '.').map(|x| u8::from_str_radix(x, 16).ok());
+                match (it.next().flatten(), it.next().flatten(), it.next().flatten()) {
+                    (Some(b), Some(d), Some(f)) if crate::hal::vtd::active() => {
+                        if parts.get(3).is_some_and(|w| w.eq_ignore_ascii_case("ALL")) {
+                            crate::hal::vtd::grant(0, 1 << 20);
+                        }
+                        crate::hal::vtd::isolate(b, d, f);
+                    }
+                    (Some(_), Some(_), Some(_)) => history.push(String::from("  DMA remapping is off")),
+                    _ => history.push(String::from("USAGE: IOMMU ISOLATE BB:DD.F [ALL]")),
+                }
+            }
             for l in crate::hal::vtd::report() {
                 history.push(alloc::format!("  {}", l.trim_start_matches("[VT-d] ")));
             }

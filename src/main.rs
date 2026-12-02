@@ -500,6 +500,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // queries the registry from here on; nothing may rescan the bus.
     hal::pci::init();
     crate::hal::init();
+    // The IOMMU on (devices pass through) before any driver starts DMA.
+    crate::hal::vtd::init();
     // Hot-plug slots: empty ones are powered off before drivers bind.
     crate::hal::hotplug::init();
 
@@ -638,6 +640,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
     executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
     executor.spawn(task::Task::new(crate::arch::cpupower::watch_task()));
+    executor.spawn(task::Task::new(crate::hal::vtd::watch_task()));
     
     // (All non-blocking system apps are initialized in userland::apps::init())
     
