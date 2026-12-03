@@ -32,6 +32,7 @@
 pub mod bt;
 pub mod hid;
 pub mod msc;
+pub mod sbc;
 pub mod xhci;
 
 /// xHCI controllers (class 0C, subclass 03, interface 30). Bound by

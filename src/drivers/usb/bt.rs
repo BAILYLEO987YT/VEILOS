@@ -11,7 +11,8 @@
 //     that endpoint like a keyboard's and hands the bytes to `event_bytes`
 //     (in its interrupt), which keeps them in a ring until the adapter's
 //     thread puts them back together;
-//   * ACL data (connections) on its bulk endpoints: not used yet.
+//   * ACL data (connections) on its bulk endpoints: L2CAP, SDP, AVDTP and
+//     the audio stream (a2dp.rs).
 //
 // Pairing (classic Secure Simple Pairing) is the adapter's own crypto; the
 // host answers its questions. VEILOS says it has a display and yes/no
@@ -22,8 +23,9 @@
 // the user started the pairing (BT PAIR) or made it visible (BT VISIBLE,
 // 2 minutes): nothing pairs without being asked. Link keys are kept in
 // /etc/bluetooth.keys and given back when a paired device reconnects
-// (page scan stays on, so headphones can). Profiles (audio, HID) aren't
-// there yet: a device that connects finds nothing to talk to and leaves.
+// (page scan stays on, so headphones can). BT PLAY sends the PC's sound to
+// paired headphones (A2DP, a2dp.rs); other profiles (HID, phones' own)
+// aren't there yet, so a phone finds nothing to talk to and leaves.
 //
 // The adapter's work runs on a kernel thread of its own, on an AP, whose
 // waits sleep: setting up (Intel's Read Version, Reset, the address, the
@@ -42,6 +44,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use super::xhci::{BtFound, Controller};
+
+#[path = "a2dp.rs"]
+mod a2dp;
 
 // Command opcodes (OGF << 10 | OCF).
 const OP_INQUIRY: u16 = 0x0401;
@@ -89,6 +94,8 @@ const EV_IO_CAPABILITY_REQUEST: u8 = 0x31;
 const EV_IO_CAPABILITY_RESPONSE: u8 = 0x32;
 const EV_USER_CONFIRM_REQUEST: u8 = 0x33;
 const EV_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+const EV_NUM_COMPLETED_PACKETS: u8 = 0x13;
+const EV_MODE_CHANGE: u8 = 0x14;
 const EV_COMMAND_COMPLETE: u8 = 0x0E;
 const EV_COMMAND_STATUS: u8 = 0x0F;
 const EV_INQUIRY_RESULT_RSSI: u8 = 0x22;
@@ -122,9 +129,21 @@ struct Rx {
 /// (with interrupts off, so the interrupt never finds it locked).
 static RX: Mutex<Rx> = Mutex::new(Rx { buf: [0; RX_SIZE], head: 0, tail: 0, dropped: 0 });
 
+/// ACL data bytes, the same way (a2dp.rs puts packets together).
+static ACL_RX: Mutex<Rx> = Mutex::new(Rx { buf: [0; RX_SIZE], head: 0, tail: 0, dropped: 0 });
+
 /// From xhci.rs, in its interrupt: one transfer's worth of an event.
 pub fn event_bytes(_slot: u8, bytes: &[u8]) {
-    let mut rx = RX.lock();
+    rx_put(&RX, bytes);
+}
+
+/// From xhci.rs, in its interrupt: one transfer's worth of ACL data.
+pub fn acl_bytes(_slot: u8, bytes: &[u8]) {
+    rx_put(&ACL_RX, bytes);
+}
+
+fn rx_put(ring: &Mutex<Rx>, bytes: &[u8]) {
+    let mut rx = ring.lock();
     for &b in bytes {
         let next = (rx.head + 1) % RX_SIZE;
         if next == rx.tail {
@@ -137,9 +156,9 @@ pub fn event_bytes(_slot: u8, bytes: &[u8]) {
     }
 }
 
-fn rx_take(out: &mut Vec<u8>) {
+fn rx_take(ring: &Mutex<Rx>, out: &mut Vec<u8>) {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut rx = RX.lock();
+        let mut rx = ring.lock();
         while rx.tail != rx.head {
             let t = rx.tail;
             out.push(rx.buf[t]);
@@ -177,6 +196,12 @@ struct Info {
     /// What pairing is doing (or how it ended).
     pairing: Option<String>,
     visible: bool,
+    /// What the audio stream is doing (BT PLAY).
+    audio: Option<String>,
+    /// What the adapter's thread is doing, and since when (to see a stuck
+    /// one).
+    step: &'static str,
+    step_ms: u64,
 }
 
 /// What the terminal asks the adapter's thread to do.
@@ -187,6 +212,9 @@ enum Req {
     Visible,
     Disconnect,
     Forget([u8; 6]),
+    /// A paired device, and the SBC bit pool to aim for.
+    Play([u8; 6], u8),
+    Stop,
 }
 
 static INFO: Mutex<Option<Info>> = Mutex::new(None);
@@ -217,6 +245,9 @@ pub fn attach(ctrl: Arc<Mutex<Controller>>, found: BtFound) {
             confirm: None,
             pairing: None,
             visible: false,
+            audio: None,
+            step: "starting",
+            step_ms: crate::arch::time::now_ms(),
         });
     });
     PENDING.lock().push((ctrl, found));
@@ -248,6 +279,9 @@ pub fn start_pending() {
             auth_done: None,
             conn_failed: None,
             encrypted: None,
+            acl_out: found.acl_out,
+            link: a2dp::Link::new(),
+            log_dirty: false,
         };
         a.run();
         RUNNING.store(false, Ordering::Release);
@@ -311,6 +345,18 @@ pub fn disconnect() -> Result<(), String> {
     request(Req::Disconnect)
 }
 
+/// BT PLAY <n|address>: the PC's sound to paired headphones (n: number in
+/// the paired list).
+pub fn play(arg: &str, bitpool: &str) -> Result<(), String> {
+    let bp = if bitpool.is_empty() { a2dp::DEFAULT_BITPOOL } else { bitpool.parse::<u8>().ok().filter(|b| (2..=53).contains(b)).ok_or("the bit pool is 2 to 53")? };
+    request(Req::Play(pick(arg, true)?, bp))
+}
+
+/// BT STOP: sound back to the PC.
+pub fn stop() -> Result<(), String> {
+    request(Req::Stop)
+}
+
 /// BT FORGET <n|address>: unpair (n: number in the paired list).
 pub fn forget(arg: &str) -> Result<(), String> {
     request(Req::Forget(pick(arg, true)?))
@@ -357,6 +403,13 @@ pub fn describe(all: bool) -> Vec<String> {
         if let Some(p) = &i.pairing {
             out.push(format!("  pairing: {}", p));
         }
+        if let Some(a) = &i.audio {
+            out.push(format!("  audio: {}", a));
+        }
+        let busy = crate::arch::time::now_ms().saturating_sub(i.step_ms);
+        if busy > 3000 {
+            out.push(format!("  (adapter thread: {} for {} s)", i.step, busy / 1000));
+        }
         for (_, addr, enc) in &i.connections {
             let name = i.paired.iter().find(|p| p.0 == *addr).map(|p| p.1.clone()).unwrap_or_default();
             out.push(format!("  connected: {} {}{}", fmt_addr(addr), name, if *enc { " (encrypted)" } else { "" }));
@@ -392,6 +445,10 @@ pub fn describe(all: bool) -> Vec<String> {
         out.push(String::from("Bluetooth: no adapter"));
         return out;
     };
+    // Into the log too, so a saved log shows what BT showed.
+    for l in &out {
+        crate::serial_println!("[BT] > {}", l);
+    }
     out
 }
 
@@ -493,11 +550,30 @@ struct Adapter {
     conn_failed: Option<([u8; 6], u8)>,
     /// The last Encryption Change: handle, status.
     encrypted: Option<(u16, u8)>,
+    /// The bulk-OUT endpoint for ACL data.
+    acl_out: Option<u8>,
+    /// L2CAP channels and the audio stream (a2dp.rs).
+    link: a2dp::Link,
+    /// Something happened since the log was last saved to /bt.txt.
+    log_dirty: bool,
 }
 
 impl Adapter {
     fn alive(&self) -> bool {
         self.ctrl.lock().slot_alive(self.slot, self.generation)
+    }
+
+    /// Note what the thread is doing (BT shows it if it stays long).
+    fn step(&self, s: &'static str) {
+        let now = crate::arch::time::now_ms();
+        info(|i| {
+            if i.step != s {
+                i.step = s;
+                i.step_ms = now;
+            } else if s == "idle" {
+                i.step_ms = now;
+            }
+        });
     }
 
     fn set_state(&self, s: &str) {
@@ -513,7 +589,36 @@ impl Adapter {
                 return;
             }
         }
+        let mut beat = 0u64;
+        let mut saved = 0u64;
         loop {
+            let now = crate::arch::time::now_ms();
+            // The kernel log to /bt.txt after anything happened (not while
+            // streaming: the stick shares the USB controller), so a test's
+            // log is there without saving it by hand.
+            if self.log_dirty && !self.link.streaming() && now >= saved + 15_000 {
+                saved = now;
+                self.log_dirty = false;
+                self.step("saving /bt.txt");
+                let text = crate::sys::klog::text();
+                if let Err(e) = crate::fs::vfs::VFS.write_file("/bt.txt", text.as_bytes()) {
+                    crate::serial_println!("[BT] couldn't save /bt.txt: {:?}", e);
+                }
+            }
+            if now >= beat {
+                beat = now + 10_000;
+                let (step, since) = info(|i| (i.step, i.step_ms)).unwrap_or(("?", now));
+                crate::serial_println!(
+                    "[BT] alive: {} ({} ms), requests {}, {}, bytes lost: events {} ACL {}",
+                    step,
+                    now.saturating_sub(since),
+                    x86_64::instructions::interrupts::without_interrupts(|| REQUESTS.lock().len()),
+                    self.link.counters(),
+                    x86_64::instructions::interrupts::without_interrupts(|| RX.lock().dropped),
+                    x86_64::instructions::interrupts::without_interrupts(|| ACL_RX.lock().dropped)
+                );
+            }
+            self.step("checking the adapter");
             if !self.alive() {
                 crate::serial_println!("[BT] adapter gone");
                 x86_64::instructions::interrupts::without_interrupts(|| *INFO.lock() = None);
@@ -521,6 +626,7 @@ impl Adapter {
             }
             let reqs: Vec<Req> = x86_64::instructions::interrupts::without_interrupts(|| core::mem::take(&mut *REQUESTS.lock()));
             for r in reqs {
+                self.log_dirty = true;
                 match r {
                     Req::Scan => {
                         info(|i| {
@@ -537,7 +643,11 @@ impl Adapter {
                         .unwrap_or(0);
                         crate::serial_println!("[BT] scan done: {} device(s)", n);
                     }
-                    Req::Pair(addr) => self.pair(addr),
+                    Req::Pair(addr) => {
+                        self.step("BT PAIR");
+                        self.pair(addr);
+                        self.step("BT PAIR done");
+                    }
                     Req::Answer(yes) => self.answer(yes),
                     Req::Visible => {
                         if self.command(OP_WRITE_SCAN_ENABLE, &[SCAN_BOTH]).is_ok() {
@@ -556,14 +666,26 @@ impl Adapter {
                         self.keys.retain(|k| k.0 != addr);
                         self.save_keys();
                     }
+                    Req::Play(addr, bitpool) => {
+                        self.step("BT PLAY");
+                        self.play(addr, bitpool)
+                    }
+                    Req::Stop => self.stop_audio(),
                 }
             }
+            self.step("time-outs");
             self.tick();
             // Events nobody asked for (a device's name late, a connection).
+            self.step("events");
             while let Some(ev) = self.next_event(0) {
                 self.note(&ev);
             }
-            sleep_ms(100);
+            self.step("idle");
+            self.pump_acl();
+            self.stream_tick();
+            self.step("idle");
+            // Media is due every few ms while streaming.
+            sleep_ms(if self.link.streaming() { 2 } else { 20 });
         }
     }
 
@@ -644,6 +766,7 @@ impl Adapter {
         }
         self.command(OP_WRITE_CLASS, &[0x04, 0x01, 0x00])?;
         self.command(OP_WRITE_SCAN_ENABLE, &[SCAN_PAGE])?;
+        self.acl_setup();
         self.load_keys();
         Ok(())
     }
@@ -713,7 +836,9 @@ impl Adapter {
             if !self.alive() {
                 return false;
             }
-            if let Some(ev) = self.next_event(50) {
+            self.pump_acl();
+            self.stream_tick();
+            if let Some(ev) = self.next_event(if self.link.streaming() { 2 } else { 50 }) {
                 self.note(&ev);
             }
         }
@@ -747,31 +872,81 @@ impl Adapter {
         info(|i| i.connections.iter().find(|c| c.1 == *addr).map(|c| c.0)).flatten()
     }
 
-    /// BT PAIR: connect, authenticate (pairing if there's no key), encrypt.
-    fn pair(&mut self, addr: [u8; 6]) {
-        let name = self.name_of(&addr);
-        self.pairing_with = Some(addr);
-        self.set_pairing(&format!("connecting to {}", name));
-        if Self::handle_of(&addr).is_none() {
+    /// A connection to `addr` (the one there is, or a new one): its handle.
+    /// Three tries: a device busy with another (its own reconnect to us, a
+    /// phone) often answers the next page.
+    fn connect(&mut self, addr: [u8; 6], name: &str) -> Result<u16, String> {
+        let mut why = String::new();
+        for attempt in 1..=3 {
+            if let Some(h) = Self::handle_of(&addr) {
+                return Ok(h);
+            }
+            self.step("connecting");
             self.conn_failed = None;
             // Packet types DM/DH 1, 3, 5; page scan R1; any clock offset;
             // role switch allowed.
             let mut p = Vec::from(addr);
             p.extend_from_slice(&[0x18, 0xCC, 0x01, 0x00, 0x00, 0x00, 0x01]);
-            if let Err(why) = self.command(OP_CREATE_CONNECTION, &p) {
-                self.set_pairing(&format!("couldn't connect to {}: {}", name, why));
-                self.pairing_with = None;
-                return;
+            match self.command(OP_CREATE_CONNECTION, &p) {
+                Ok(_) => {
+                    self.wait_until(20_000, |s| Self::handle_of(&addr).is_some() || s.conn_failed.is_some_and(|f| f.0 == addr));
+                    if let Some(h) = Self::handle_of(&addr) {
+                        return Ok(h);
+                    }
+                    why = self.conn_failed.map(|f| format!("status {:#04x} {}", f.1, hci_status(f.1))).unwrap_or_else(|| String::from("no answer"));
+                    if self.conn_failed.is_none() {
+                        // Still paging: stop it before trying again.
+                        let _ = self.command(0x0408, &addr);
+                        self.wait_until(2_000, |s| Self::handle_of(&addr).is_some() || s.conn_failed.is_some());
+                    }
+                }
+                Err(e) => why = e,
             }
-            let ok = self.wait_until(20_000, |s| Self::handle_of(&addr).is_some() || s.conn_failed.is_some_and(|f| f.0 == addr));
-            if !ok || Self::handle_of(&addr).is_none() {
-                let why = self.conn_failed.map(|f| format!("status {:#04x}", f.1)).unwrap_or_else(|| String::from("no answer"));
-                self.set_pairing(&format!("couldn't connect to {} ({}): is it in pairing mode?", name, why));
-                self.pairing_with = None;
-                return;
-            }
+            crate::serial_println!("[BT] connect to {}, try {}: {}", name, attempt, why);
+            self.set_pairing(&format!("connecting to {} (try {} failed: {})", name, attempt, why));
+            self.wait_until(1_000, |_| Self::handle_of(&addr).is_some());
         }
-        let handle = Self::handle_of(&addr).unwrap();
+        Self::handle_of(&addr).ok_or_else(|| format!("couldn't connect to {} ({})", name, why))
+    }
+
+    /// A connection to a paired device, authenticated (with its key) and
+    /// encrypted: its handle.
+    fn secure_link(&mut self, addr: [u8; 6], name: &str) -> Result<u16, String> {
+        let handle = self.connect(addr, name).map_err(|why| format!("{}: is it on, and not connected to a phone?", why))?;
+        if info(|i| i.connections.iter().any(|c| c.0 == handle && c.2)).unwrap_or(false) {
+            return Ok(handle); // already encrypted (it connected to us)
+        }
+        self.auth_done = None;
+        self.command(OP_AUTH_REQUESTED, &handle.to_le_bytes())?;
+        self.wait_until(CONFIRM_MS, |s| s.auth_done.is_some_and(|a| a.0 == handle) || Self::handle_of(&addr).is_none());
+        match self.auth_done {
+            Some((h, 0)) if h == handle => {}
+            Some((_, st)) => return Err(format!("authentication failed (status {:#04x} {}): pair it again?", st, hci_status(st))),
+            None => return Err(String::from("authentication: no answer")),
+        }
+        self.encrypted = None;
+        let mut p = Vec::from(handle.to_le_bytes());
+        p.push(1);
+        self.command(OP_SET_ENCRYPTION, &p)?;
+        self.wait_until(5_000, |s| s.encrypted.is_some_and(|e| e.0 == handle));
+        Ok(handle)
+    }
+
+    /// BT PAIR: connect, authenticate (pairing if there's no key), encrypt.
+    fn pair(&mut self, addr: [u8; 6]) {
+        let name = self.name_of(&addr);
+        self.pairing_with = Some(addr);
+        self.set_pairing(&format!("connecting to {}", name));
+        if let Err(why) = self.connect(addr, &name) {
+            self.set_pairing(&format!("{}: is it in pairing mode (and not connected to a phone)?", why));
+            self.pairing_with = None;
+            return;
+        }
+        let Some(handle) = Self::handle_of(&addr) else {
+            self.set_pairing(&format!("{} disconnected", name));
+            self.pairing_with = None;
+            return;
+        };
         self.set_pairing(&format!("pairing with {}", name));
         self.auth_done = None;
         if let Err(why) = self.command(OP_AUTH_REQUESTED, &handle.to_le_bytes()) {
@@ -790,7 +965,9 @@ impl Adapter {
                     self.wait_until(5_000, |s| s.encrypted.is_some_and(|e| e.0 == handle));
                 }
                 self.set_pairing(&format!("paired with {}", name));
+                self.step("BT PAIR: notification");
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Bluetooth", &format!("Paired with {}", name));
+                self.step("BT PAIR: finishing");
             }
             Some((h, st)) if h == handle => self.set_pairing(&format!("{} failed (status {:#04x}: {})", name, st, hci_status(st))),
             _ => self.set_pairing(&format!("{}: no answer (disconnected or timed out)", name)),
@@ -860,6 +1037,9 @@ impl Adapter {
     /// Record what an event says about devices around.
     fn note(&mut self, ev: &[u8]) {
         let p = &ev[2..];
+        if !matches!(ev[0], EV_INQUIRY_RESULT | EV_INQUIRY_RESULT_RSSI | EV_EXTENDED_INQUIRY_RESULT | EV_LE_META | EV_NUM_COMPLETED_PACKETS | EV_REMOTE_NAME) {
+            self.log_dirty = true;
+        }
         match ev[0] {
             EV_INQUIRY_RESULT | EV_INQUIRY_RESULT_RSSI | EV_EXTENDED_INQUIRY_RESULT => {
                 let n = *p.first().unwrap_or(&0) as usize;
@@ -934,10 +1114,12 @@ impl Adapter {
                 }
             }
             // Disconnection Complete: status, handle 2, reason.
+            EV_NUM_COMPLETED_PACKETS => self.acl_completed(p),
             EV_DISCONNECTION_COMPLETE if p.len() >= 4 && p[0] == 0 => {
                 let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
                 crate::serial_println!("[BT] handle {:#x} disconnected (reason {:#04x} {})", handle, p[3], hci_status(p[3]));
                 info(|i| i.connections.retain(|c| c.0 != handle));
+                self.link_down(handle);
             }
             // Link Key Request: address. The key we keep for it, if any.
             EV_LINK_KEY_REQUEST if p.len() >= 6 => {
@@ -1057,6 +1239,23 @@ impl Adapter {
                     at += 10 + len;
                 }
             }
+            // Mode Change: status, handle 2, mode (0 active, 2 sniff),
+            // interval 2.
+            EV_MODE_CHANGE if p.len() >= 6 => {
+                let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
+                crate::serial_println!("[BT] handle {:#x}: mode {} (status {:#04x}, interval {} slots)", handle, p[3], p[0], u16::from_le_bytes([p[4], p[5]]));
+                if p[0] == 0 {
+                    self.link_mode(handle, p[3]);
+                }
+            }
+            // Anything else worth knowing (not inquiry or LE results).
+            // Flush Occurred: media the sink didn't take in time, dropped.
+            0x11 => self.link_flushed(),
+            // Read Remote Supported Features complete: status, handle, 8.
+            0x0B if p.len() >= 11 => crate::serial_println!("[BT] remote features {:02x?} (EDR 2/3 Mb/s: {}/{})", &p[3..11], p[6] & 2 != 0, p[6] & 4 != 0),
+            0x10 | 0x12 | 0x14..=0x16 | 0x1A..=0x1E | 0x20 | 0x21 | 0x24 | 0x27 | 0x30 => {
+                crate::serial_println!("[BT] event {:#04x}: {:02x?}", ev[0], p);
+            }
             _ => {}
         }
     }
@@ -1123,7 +1322,12 @@ impl Adapter {
             if let Some(mut c) = self.ctrl.try_lock() {
                 c.process_events();
             }
-            rx_take(&mut self.pending);
+            rx_take(&RX, &mut self.pending);
+            let mut acl = Vec::new();
+            rx_take(&ACL_RX, &mut acl);
+            if !acl.is_empty() {
+                a2dp::split_acl(&mut self.link, &acl);
+            }
             if self.pending.len() >= 2 {
                 let len = 2 + self.pending[1] as usize;
                 if self.pending.len() >= len {

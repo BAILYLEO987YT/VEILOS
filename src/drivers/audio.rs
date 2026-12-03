@@ -199,9 +199,35 @@ static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 
 /// Is there a device to play on?
 pub fn present() -> bool {
-    PRESENT.load(Ordering::Relaxed)
+    PRESENT.load(Ordering::Relaxed) || BLUETOOTH.load(Ordering::Relaxed)
 }
 static PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// While Bluetooth headphones play (usb/a2dp.rs), the mix goes to them:
+/// their thread pulls it (`pull`) at their pace, and the sound card plays
+/// silence.
+static BLUETOOTH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_bluetooth(on: bool) {
+    BLUETOOTH.store(on, Ordering::Relaxed);
+}
+
+/// The next `out.len() / 2` stereo frames of the mix at 48 kHz, master
+/// volume applied (for Bluetooth audio).
+pub fn pull(out: &mut [i16]) {
+    let mut acc = vec![0i32; out.len() & !1];
+    without_interrupts(|| {
+        let streams = STREAMS.lock();
+        for s in streams.iter() {
+            s.state.lock().mix_into(&mut acc);
+        }
+        mix_tone(&mut acc);
+    });
+    let master = master_gain();
+    for (o, v) in out.iter_mut().zip(acc) {
+        *o = ((v as i64 * master) >> 16).clamp(-32768, 32767) as i16;
+    }
+}
 
 /// Lock a stream's state with interrupts off (the mixer may want it).
 pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
@@ -522,10 +548,12 @@ impl Hda {
             let frames = need.min(CHUNK_FRAMES);
             let acc = &mut self.acc[..frames * 2];
             acc.fill(0);
-            for s in streams.iter() {
-                s.state.lock().mix_into(acc);
+            if !BLUETOOTH.load(Ordering::Relaxed) {
+                for s in streams.iter() {
+                    s.state.lock().mix_into(acc);
+                }
+                mix_tone(acc);
             }
-            mix_tone(acc);
             let mut pos = self.write_pos / 2; // in samples
             for &v in acc.iter() {
                 let v = ((v as i64 * master) >> 16).clamp(-32768, 32767) as i16;
@@ -579,7 +607,7 @@ fn mix_tone(acc: &mut [i32]) {
 
 /// From the timer interrupt: top the ring up every 4 ms or so.
 pub fn tick(now_ms: u64) {
-    if !present() {
+    if !PRESENT.load(Ordering::Relaxed) {
         return;
     }
     let last = LAST_MIX_MS.load(Ordering::Relaxed);

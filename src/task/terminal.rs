@@ -841,7 +841,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS SHELL - AVAILABLE COMMANDS:"));
             history.push(String::from(" FS:      LS [PATH]  CAT [FILE]  HEAD [FILE]  MKDIR [DIR]  RM [FILE]  PWD"));
             history.push(String::from(" PROC:    PS  KILL [PID]  CAPS [PID]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  BT [SCAN|PAIR|VISIBLE]  CPU  RUN"));
+            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" PKG:     PKG LIST  PKG INSTALL [NAME]  PKG REMOVE [NAME]"));
             history.push(String::from(" DEBUG:   TRACE [N]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [PID/ADDR]"));
             history.push(String::from(" POLICY:  POLICY  POLICY SET [PROFILE] [PID]  MODE [SECURITY|PERFORMANCE]"));
@@ -1560,8 +1560,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some("VISIBLE") => Some(bt::visible().map(|_| "Visible as VEILOS for 2 minutes: pair from the other device now")),
                 Some("DISCONNECT") => Some(bt::disconnect().map(|_| "Disconnecting")),
                 Some("FORGET") => Some(bt::forget(arg).map(|_| "Forgotten")),
+                Some("PLAY") => Some(bt::play(arg, parts.get(3).copied().unwrap_or("")).map(|_| "Connecting; type BT to follow it")),
+                Some("STOP") => Some(bt::stop().map(|_| "Stopping; sound goes back to the PC")),
                 Some("ALL") => None,
-                Some(_) => Some(Err(String::from("USAGE: BT [SCAN | ALL | PAIR <n> | YES | NO | VISIBLE | DISCONNECT | FORGET <n>]"))),
+                Some(_) => Some(Err(String::from("USAGE: BT [SCAN | ALL | PAIR <n> | YES | NO | VISIBLE | PLAY <n> [bitpool] | STOP | DISCONNECT | FORGET <n>]"))),
                 None => None,
             };
             match done {

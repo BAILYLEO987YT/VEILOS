@@ -162,6 +162,8 @@ pub enum HidKind {
     Hub,
     /// Not HID: a Bluetooth adapter's HCI event endpoint (bt.rs).
     Bluetooth,
+    /// Not HID: a Bluetooth adapter's bulk-IN endpoint, ACL data (bt.rs).
+    BluetoothAcl,
 }
 
 /// An interrupt-IN endpoint delivering boot-protocol reports.
@@ -224,6 +226,8 @@ pub struct BtFound {
     pub interface: u8,
     pub vendor: u16,
     pub product: u16,
+    /// Its bulk-OUT endpoint (DCI) for ACL data, if it has one.
+    pub acl_out: Option<u8>,
 }
 
 /// Where a device hangs: which root port, through which hubs, at what speed.
@@ -288,6 +292,8 @@ pub struct Controller {
     irq: &'static str,
     /// Bluetooth adapters set up since the last look (for bt.rs).
     bt_found: Vec<BtFound>,
+    /// A page for ACL data going out to a Bluetooth adapter (`acl_send`).
+    bt_dma: Option<(u64, *mut u8)>,
 }
 
 // Its raw pointers are DMA memory and MMIO owned by this controller, used
@@ -448,6 +454,7 @@ pub fn status() -> Vec<String> {
                     HidKind::Mouse => "mouse",
                     HidKind::Hub => "hub",
                     HidKind::Bluetooth => "Bluetooth",
+                    HidKind::BluetoothAcl => "Bluetooth data",
                 }).collect();
                 kinds.join(" + ")
             } else {
@@ -570,6 +577,7 @@ impl Controller {
             gens: vec![0; max_slots as usize + 1],
             irq: "polled",
             bt_found: Vec::new(),
+            bt_dma: None,
         })
     }
 
@@ -651,6 +659,7 @@ impl Controller {
                 HidKind::Keyboard => super::hid::keyboard_report(report, &mut h.last),
                 HidKind::Mouse => super::hid::mouse_report(report),
                 HidKind::Bluetooth => super::bt::event_bytes(slot as u8, report),
+                HidKind::BluetoothAcl => super::bt::acl_bytes(slot as u8, report),
                 HidKind::Hub => {
                     let mut bits = 0u32;
                     for (i, b) in report.iter().take(4).enumerate() {
@@ -886,6 +895,19 @@ impl Controller {
                 }
             }
         }
+        // The adapter's ACL data: bulk IN (run like the event endpoint, one
+        // packet at a time) and bulk OUT (`acl_send`).
+        let mut acl_out = None;
+        if let Some(i) = &bluetooth {
+            let bin = i.endpoints.iter().find(|e| e.kind == 2 && e.is_in());
+            let bout = i.endpoints.iter().find(|e| e.kind == 2 && !e.is_in());
+            if let (Some(bin), Some(bout)) = (bin, bout) {
+                eps.push(*bin);
+                eps.push(*bout);
+                hid.push((i.clone(), HidKind::BluetoothAcl, *bin));
+                acl_out = Some(bout.dci());
+            }
+        }
         let mut msc = None;
         if let Some(i) = &storage {
             let bin = i.endpoints.iter().find(|e| e.kind == 2 && e.is_in());
@@ -899,13 +921,13 @@ impl Controller {
         self.configure_endpoints(slot, speed, &eps, None)?;
 
         for (iface, kind, e) in hid {
-            if kind != HidKind::Bluetooth {
+            if !matches!(kind, HidKind::Bluetooth | HidKind::BluetoothAcl) {
                 // Boot protocol (fixed report formats), and reports only on change.
                 let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
                 let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
             }
-            let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
-            let len = (e.max_packet as usize).clamp(3, 64);
+            let (buf_phys, buf) = dma(1024).ok_or("no DMA memory")?;
+            let len = (e.max_packet as usize).clamp(3, if kind == HidKind::BluetoothAcl { 1024 } else { 64 });
             let s = self.slots[slot as usize].as_mut().unwrap();
             s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0 });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
@@ -919,7 +941,7 @@ impl Controller {
             found.push(m);
         }
         if let Some(i) = bluetooth {
-            self.bt_found.push(BtFound { slot, generation: self.gens[slot as usize], interface: i.number, vendor: vid, product: pid });
+            self.bt_found.push(BtFound { slot, generation: self.gens[slot as usize], interface: i.number, vendor: vid, product: pid, acl_out });
         }
         Ok(())
     }
@@ -1289,6 +1311,21 @@ impl Controller {
     /// carrying the command packet.
     pub fn hci_command(&mut self, slot: u8, interface: u8, packet: &[u8]) -> Result<(), String> {
         self.control_out_data(slot, Setup { request_type: 0x20, request: 0, value: 0, index: interface as u16, length: 0 }, packet)
+    }
+
+    /// ACL data for a Bluetooth adapter: one packet (header and data, at
+    /// most a page) on its bulk-OUT endpoint `dci`.
+    pub fn acl_send(&mut self, slot: u8, dci: u8, packet: &[u8]) -> Result<(), String> {
+        if self.bt_dma.is_none() {
+            self.bt_dma = Some(dma(4096).ok_or("no DMA memory")?);
+        }
+        let (phys, virt) = self.bt_dma.unwrap();
+        let n = packet.len().min(4096);
+        unsafe { core::ptr::copy_nonoverlapping(packet.as_ptr(), virt, n) };
+        match self.bulk(slot, dci, phys, n, 200_000) {
+            Ok(_) => Ok(()),
+            Err(cc) => Err(format!("ACL out failed: code {}", cc)),
+        }
     }
 
     /// A control request with `data` for the device (at most a page).
