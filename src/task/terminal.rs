@@ -841,7 +841,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS SHELL - AVAILABLE COMMANDS:"));
             history.push(String::from(" FS:      LS [PATH]  CAT [FILE]  HEAD [FILE]  MKDIR [DIR]  RM [FILE]  PWD"));
             history.push(String::from(" PROC:    PS  KILL [PID]  CAPS [PID]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  BT [SCAN]  CPU  RUN"));
+            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  BT [SCAN|PAIR|VISIBLE]  CPU  RUN"));
             history.push(String::from(" PKG:     PKG LIST  PKG INSTALL [NAME]  PKG REMOVE [NAME]"));
             history.push(String::from(" DEBUG:   TRACE [N]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [PID/ADDR]"));
             history.push(String::from(" POLICY:  POLICY  POLICY SET [PROFILE] [PID]  MODE [SECURITY|PERFORMANCE]"));
@@ -1546,16 +1546,30 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             crate::userland::apps::open_file_absolute(&path, &name);
         }
         "BT" | "BLUETOOTH" => {
-            // BT: the Bluetooth adapter and what the last scan found.
-            // BT SCAN: look for devices nearby for 10 s (bt.rs).
-            if parts.get(1).is_some_and(|w| w.eq_ignore_ascii_case("SCAN")) {
-                if crate::drivers::usb::bt::scan() {
-                    history.push(String::from("  Scanning for 10 s; type BT afterwards to see what was found"));
-                } else {
-                    history.push(String::from("  No Bluetooth adapter ready"));
-                }
+            // BT: the Bluetooth adapter, connections, paired devices and
+            // what the last scan found. BT SCAN | PAIR <n> | YES | NO |
+            // VISIBLE | DISCONNECT | FORGET <n> (bt.rs).
+            use crate::drivers::usb::bt;
+            let word = parts.get(1).map(|w| w.to_ascii_uppercase());
+            let arg = parts.get(2).copied().unwrap_or("");
+            let done = match word.as_deref() {
+                Some("SCAN") => Some(bt::scan().map(|_| "Scanning for 10 s; type BT afterwards to see what was found")),
+                Some("PAIR") => Some(bt::pair(arg).map(|_| "Pairing; type BT to follow it (the other device may ask too)")),
+                Some("YES") => Some(bt::answer(true).map(|_| "Accepted")),
+                Some("NO") => Some(bt::answer(false).map(|_| "Refused")),
+                Some("VISIBLE") => Some(bt::visible().map(|_| "Visible as VEILOS for 2 minutes: pair from the other device now")),
+                Some("DISCONNECT") => Some(bt::disconnect().map(|_| "Disconnecting")),
+                Some("FORGET") => Some(bt::forget(arg).map(|_| "Forgotten")),
+                Some("ALL") => None,
+                Some(_) => Some(Err(String::from("USAGE: BT [SCAN | ALL | PAIR <n> | YES | NO | VISIBLE | DISCONNECT | FORGET <n>]"))),
+                None => None,
+            };
+            match done {
+                Some(Ok(msg)) => history.push(alloc::format!("  {}", msg)),
+                Some(Err(why)) => history.push(alloc::format!("  {}", why)),
+                None => {}
             }
-            history.extend(crate::drivers::usb::bt::describe());
+            history.extend(bt::describe(word.as_deref() == Some("ALL")));
         }
         "SLOTS" => {
             // PCIe hot-plug slots (hotplug.rs).

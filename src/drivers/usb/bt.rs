@@ -13,6 +13,18 @@
 //     thread puts them back together;
 //   * ACL data (connections) on its bulk endpoints: not used yet.
 //
+// Pairing (classic Secure Simple Pairing) is the adapter's own crypto; the
+// host answers its questions. VEILOS says it has a display and yes/no
+// (IO capability DisplayYesNo, MITM protection and general bonding), so a
+// phone gets numeric comparison: the 6-digit code shows on the phone and in
+// a notification, and BT YES / BT NO answers within 30 s. A device with
+// neither (headphones) pairs "just works", which VEILOS accepts only when
+// the user started the pairing (BT PAIR) or made it visible (BT VISIBLE,
+// 2 minutes): nothing pairs without being asked. Link keys are kept in
+// /etc/bluetooth.keys and given back when a paired device reconnects
+// (page scan stays on, so headphones can). Profiles (audio, HID) aren't
+// there yet: a device that connects finds nothing to talk to and leaves.
+//
 // The adapter's work runs on a kernel thread of its own, on an AP, whose
 // waits sleep: setting up (Intel's Read Version, Reset, the address, the
 // event mask, extended inquiry results) when it is found, then scans on
@@ -34,7 +46,25 @@ use super::xhci::{BtFound, Controller};
 // Command opcodes (OGF << 10 | OCF).
 const OP_INQUIRY: u16 = 0x0401;
 const OP_INQUIRY_CANCEL: u16 = 0x0402;
+const OP_CREATE_CONNECTION: u16 = 0x0405;
+const OP_DISCONNECT: u16 = 0x0406;
+const OP_ACCEPT_CONNECTION: u16 = 0x0409;
+const OP_REJECT_CONNECTION: u16 = 0x040A;
+const OP_LINK_KEY_REPLY: u16 = 0x040B;
+const OP_LINK_KEY_NEGATIVE: u16 = 0x040C;
+const OP_AUTH_REQUESTED: u16 = 0x0411;
+const OP_SET_ENCRYPTION: u16 = 0x0413;
 const OP_REMOTE_NAME: u16 = 0x0419;
+const OP_IO_CAPABILITY_REPLY: u16 = 0x042B;
+const OP_USER_CONFIRM_REPLY: u16 = 0x042C;
+const OP_USER_CONFIRM_NEGATIVE: u16 = 0x042D;
+const OP_WRITE_LOCAL_NAME: u16 = 0x0C13;
+const OP_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
+const OP_WRITE_CLASS: u16 = 0x0C24;
+const OP_WRITE_SSP_MODE: u16 = 0x0C56;
+const OP_WRITE_EIR: u16 = 0x0C52;
+const OP_WRITE_SC_SUPPORT: u16 = 0x0C7A;
+const OP_SET_EVENT_MASK_2: u16 = 0x0C63;
 const OP_SET_EVENT_MASK: u16 = 0x0C01;
 const OP_RESET: u16 = 0x0C03;
 const OP_WRITE_INQUIRY_MODE: u16 = 0x0C45;
@@ -47,7 +77,18 @@ const OP_INTEL_READ_VERSION: u16 = 0xFC05;
 // Events.
 const EV_INQUIRY_COMPLETE: u8 = 0x01;
 const EV_INQUIRY_RESULT: u8 = 0x02;
+const EV_CONNECTION_COMPLETE: u8 = 0x03;
+const EV_CONNECTION_REQUEST: u8 = 0x04;
+const EV_DISCONNECTION_COMPLETE: u8 = 0x05;
+const EV_AUTH_COMPLETE: u8 = 0x06;
 const EV_REMOTE_NAME: u8 = 0x07;
+const EV_ENCRYPTION_CHANGE: u8 = 0x08;
+const EV_LINK_KEY_REQUEST: u8 = 0x17;
+const EV_LINK_KEY_NOTIFICATION: u8 = 0x18;
+const EV_IO_CAPABILITY_REQUEST: u8 = 0x31;
+const EV_IO_CAPABILITY_RESPONSE: u8 = 0x32;
+const EV_USER_CONFIRM_REQUEST: u8 = 0x33;
+const EV_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
 const EV_COMMAND_COMPLETE: u8 = 0x0E;
 const EV_COMMAND_STATUS: u8 = 0x0F;
 const EV_INQUIRY_RESULT_RSSI: u8 = 0x22;
@@ -57,6 +98,14 @@ const LE_ADVERTISING_REPORT: u8 = 0x02;
 
 /// How long a classic inquiry runs, in 1.28 s units (8: 10.24 s).
 const INQUIRY_LENGTH: u8 = 8;
+const KEYS_FILE: &str = "/etc/bluetooth.keys";
+/// How long a code waits for BT YES / BT NO, and BT VISIBLE lasts.
+const CONFIRM_MS: u64 = 60_000;
+const VISIBLE_MS: u64 = 120_000;
+/// Scan enable: page scan (connectable by paired devices), plus inquiry
+/// scan (discoverable) while visible.
+const SCAN_PAGE: u8 = 2;
+const SCAN_BOTH: u8 = 3;
 
 // -----| event bytes from the interrupt |-----
 
@@ -119,13 +168,31 @@ struct Info {
     version: String,
     scanning: bool,
     found: Vec<Found>,
+    /// Paired devices: address, name.
+    paired: Vec<([u8; 6], String)>,
+    /// Connected now: handle, address, encrypted.
+    connections: Vec<(u16, [u8; 6], bool)>,
+    /// A code waiting for BT YES / BT NO: the device, the code.
+    confirm: Option<([u8; 6], u32)>,
+    /// What pairing is doing (or how it ended).
+    pairing: Option<String>,
+    visible: bool,
+}
+
+/// What the terminal asks the adapter's thread to do.
+enum Req {
+    Scan,
+    Pair([u8; 6]),
+    Answer(bool),
+    Visible,
+    Disconnect,
+    Forget([u8; 6]),
 }
 
 static INFO: Mutex<Option<Info>> = Mutex::new(None);
+static REQUESTS: Mutex<Vec<Req>> = Mutex::new(Vec::new());
 /// Found but not started yet (its thread starts from the hot-plug task).
 static PENDING: Mutex<Vec<(Arc<Mutex<Controller>>, BtFound)>> = Mutex::new(Vec::new());
-/// The running adapter's thread should scan.
-static SCAN: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn info<R>(f: impl FnOnce(&mut Info) -> R) -> Option<R> {
@@ -138,7 +205,19 @@ pub fn attach(ctrl: Arc<Mutex<Controller>>, found: BtFound) {
     crate::serial_println!("[BT] adapter {:04x}:{:04x} on slot {}, interface {}", found.vendor, found.product, found.slot, found.interface);
     let name = if found.vendor == 0x8087 { format!("Intel {:04x}:{:04x}", found.vendor, found.product) } else { format!("{:04x}:{:04x}", found.vendor, found.product) };
     x86_64::instructions::interrupts::without_interrupts(|| {
-        *INFO.lock() = Some(Info { name, state: String::from("starting"), address: None, version: String::new(), scanning: false, found: Vec::new() });
+        *INFO.lock() = Some(Info {
+            name,
+            state: String::from("starting"),
+            address: None,
+            version: String::new(),
+            scanning: false,
+            found: Vec::new(),
+            paired: Vec::new(),
+            connections: Vec::new(),
+            confirm: None,
+            pairing: None,
+            visible: false,
+        });
     });
     PENDING.lock().push((ctrl, found));
 }
@@ -155,24 +234,111 @@ pub fn start_pending() {
     let Some((ctrl, found)) = PENDING.lock().pop() else { return };
     RUNNING.store(true, Ordering::Release);
     crate::sched::kthread::spawn_on(cpu, "bluetooth", move || {
-        let mut a = Adapter { ctrl, slot: found.slot, generation: found.generation, interface: found.interface, pending: Vec::new() };
+        let mut a = Adapter {
+            ctrl,
+            slot: found.slot,
+            generation: found.generation,
+            interface: found.interface,
+            pending: Vec::new(),
+            keys: Vec::new(),
+            pairing_with: None,
+            confirm_since: 0,
+            visible_until: 0,
+            remote_io: Vec::new(),
+            auth_done: None,
+            conn_failed: None,
+            encrypted: None,
+        };
         a.run();
         RUNNING.store(false, Ordering::Release);
     });
 }
 
-/// Start a scan (the terminal's BT SCAN). False if there is no adapter
-/// ready.
-pub fn scan() -> bool {
-    let ready = info(|i| i.state == "ready").unwrap_or(false);
-    if ready {
-        SCAN.store(true, Ordering::Release);
+fn request(r: Req) -> Result<(), String> {
+    if !info(|i| i.state == "ready").unwrap_or(false) {
+        return Err(String::from("No Bluetooth adapter ready"));
     }
-    ready
+    x86_64::instructions::interrupts::without_interrupts(|| REQUESTS.lock().push(r));
+    Ok(())
 }
 
-/// The terminal's BT: the adapter, and what the last scan found.
-pub fn describe() -> Vec<String> {
+/// Start a scan (the terminal's BT SCAN).
+pub fn scan() -> Result<(), String> {
+    request(Req::Scan)
+}
+
+/// A device from the last scan by its number in BT's list, or an address.
+fn pick(arg: &str, from_paired: bool) -> Result<[u8; 6], String> {
+    if let Ok(n) = arg.parse::<usize>() {
+        let list: Vec<[u8; 6]> = if from_paired {
+            info(|i| i.paired.iter().map(|p| p.0).collect()).unwrap_or_default()
+        } else {
+            info(|i| sorted(&i.found, SHOW_ALL.load(Ordering::Relaxed)).iter().map(|d| d.addr).collect()).unwrap_or_default()
+        };
+        return list.get(n.wrapping_sub(1)).copied().ok_or_else(|| format!("No device {} in the list", n));
+    }
+    let parts: Vec<u8> = arg.split(':').filter_map(|p| u8::from_str_radix(p, 16).ok()).collect();
+    if parts.len() != 6 {
+        return Err(format!("{}: a list number or an address like 01:23:45:67:89:AB", arg));
+    }
+    Ok([parts[5], parts[4], parts[3], parts[2], parts[1], parts[0]])
+}
+
+/// BT PAIR <n|address>: pair with a device from the last scan.
+pub fn pair(arg: &str) -> Result<(), String> {
+    let addr = pick(arg, false)?;
+    if info(|i| i.found.iter().any(|d| d.addr == addr && d.le) && !i.found.iter().any(|d| d.addr == addr && !d.le)).unwrap_or(false) {
+        return Err(String::from("That's a Bluetooth LE device: VEILOS pairs classic devices only so far"));
+    }
+    request(Req::Pair(addr))
+}
+
+/// BT YES / BT NO: the answer to a pairing code.
+pub fn answer(yes: bool) -> Result<(), String> {
+    if info(|i| i.confirm.is_none()).unwrap_or(true) {
+        return Err(String::from("No pairing code is waiting"));
+    }
+    request(Req::Answer(yes))
+}
+
+/// BT VISIBLE: discoverable as "VEILOS" for 2 minutes.
+pub fn visible() -> Result<(), String> {
+    request(Req::Visible)
+}
+
+/// BT DISCONNECT: drop every connection.
+pub fn disconnect() -> Result<(), String> {
+    request(Req::Disconnect)
+}
+
+/// BT FORGET <n|address>: unpair (n: number in the paired list).
+pub fn forget(arg: &str) -> Result<(), String> {
+    request(Req::Forget(pick(arg, true)?))
+}
+
+/// Whether the last BT listing included LE devices with no name (BT ALL),
+/// so BT PAIR <n> counts in the list the user saw.
+static SHOW_ALL: AtomicBool = AtomicBool::new(false);
+
+/// Nameless LE devices: phones, watches, earbuds and trackers advertising
+/// with random addresses. Crowded places have dozens; none can be paired
+/// here yet, so BT leaves them out unless asked (BT ALL).
+fn noise(d: &Found) -> bool {
+    d.le && d.name.is_none()
+}
+
+/// The found list as BT shows it: classic devices (what BT PAIR can pair)
+/// first, then named ones, strongest signal first within each.
+fn sorted(found: &[Found], all: bool) -> Vec<Found> {
+    let mut list: Vec<Found> = found.iter().filter(|d| all || !noise(d)).cloned().collect();
+    list.sort_by_key(|d| (d.le, d.name.is_none(), core::cmp::Reverse(d.rssi.unwrap_or(-127))));
+    list
+}
+
+/// The terminal's BT: the adapter, and what the last scan found (all of
+/// it with `all`).
+pub fn describe(all: bool) -> Vec<String> {
+    SHOW_ALL.store(all, Ordering::Relaxed);
     let mut out = Vec::new();
     let Some(()) = info(|i| {
         out.push(format!("Bluetooth: {} ({})", i.name, i.state));
@@ -182,16 +348,35 @@ pub fn describe() -> Vec<String> {
         if let Some(a) = i.address {
             out.push(format!("  address {}", fmt_addr(&a)));
         }
+        if i.visible {
+            out.push(String::from("  visible as VEILOS"));
+        }
+        if let Some((addr, code)) = i.confirm {
+            out.push(format!("  PAIRING CODE {:06} for {}: type BT YES if the other device shows it, else BT NO", code, fmt_addr(&addr)));
+        }
+        if let Some(p) = &i.pairing {
+            out.push(format!("  pairing: {}", p));
+        }
+        for (_, addr, enc) in &i.connections {
+            let name = i.paired.iter().find(|p| p.0 == *addr).map(|p| p.1.clone()).unwrap_or_default();
+            out.push(format!("  connected: {} {}{}", fmt_addr(addr), name, if *enc { " (encrypted)" } else { "" }));
+        }
+        if !i.paired.is_empty() {
+            out.push(format!("  {} paired:", i.paired.len()));
+            for (n, (addr, name)) in i.paired.iter().enumerate() {
+                out.push(format!("  {:>2}. {} {}", n + 1, fmt_addr(addr), name));
+            }
+        }
         if i.scanning {
             out.push(String::from("  scanning (10 s)..."));
         }
+        let hidden = if all { 0 } else { i.found.iter().filter(|d| noise(d)).count() };
         if !i.found.is_empty() {
-            out.push(format!("  {} device(s) found:", i.found.len()));
-            let mut list = i.found.clone();
-            list.sort_by_key(|d| core::cmp::Reverse(d.rssi.unwrap_or(-127)));
-            for d in list {
+            out.push(format!("  {} device(s) found (BT PAIR <number> to pair):", i.found.len() - hidden));
+            for (n, d) in sorted(&i.found, all).into_iter().enumerate() {
                 out.push(format!(
-                    "  {} {} {:<24} {}{}",
+                    "  {:>2}. {} {} {:<24} {}{}",
+                    n + 1,
                     fmt_addr(&d.addr),
                     if d.le { "LE     " } else { "classic" },
                     d.name.as_deref().unwrap_or("(no name)"),
@@ -200,11 +385,45 @@ pub fn describe() -> Vec<String> {
                 ));
             }
         }
+        if hidden > 0 {
+            out.push(format!("  ({} LE device(s) with no name not shown: BT ALL lists them)", hidden));
+        }
     }) else {
         out.push(String::from("Bluetooth: no adapter"));
         return out;
     };
     out
+}
+
+/// What a failed pairing's status means (Bluetooth Core, Vol 1 Part F).
+fn hci_status(st: u8) -> &'static str {
+    match st {
+        0x04 => "page timeout",
+        0x05 => "authentication failure",
+        0x06 => "PIN or key missing",
+        0x08 => "connection timeout",
+        0x13 => "the other side ended it",
+        0x16 => "ended here",
+        0x18 => "pairing not allowed",
+        0x22 | 0x3C => "LMP response timeout",
+        0x25 => "encryption mode not acceptable",
+        0x29 => "pairing with unit key not supported",
+        0x2F => "insufficient security",
+        0x37 => "simple pairing not supported by host",
+        _ => "",
+    }
+}
+
+/// 32 hex digits: a link key.
+fn hex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut k = [0u8; 16];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(k)
 }
 
 /// Addresses are sent least significant byte first; shown the usual way.
@@ -257,6 +476,23 @@ struct Adapter {
     interface: u8,
     /// Event bytes not yet a whole event.
     pending: Vec<u8>,
+    /// Paired devices: address, link key, key type, name.
+    keys: Vec<([u8; 6], [u8; 16], u8, String)>,
+    /// The device BT PAIR is pairing with.
+    pairing_with: Option<[u8; 6]>,
+    /// When the code now waiting was shown.
+    confirm_since: u64,
+    /// BT VISIBLE ends then (0: not visible).
+    visible_until: u64,
+    /// What each device said it can do (IO capability: 3 = no input or
+    /// output, "just works").
+    remote_io: Vec<([u8; 6], u8)>,
+    /// The last Authentication Complete: handle, status.
+    auth_done: Option<(u16, u8)>,
+    /// A connection attempt that failed: address, status.
+    conn_failed: Option<([u8; 6], u8)>,
+    /// The last Encryption Change: handle, status.
+    encrypted: Option<(u16, u8)>,
 }
 
 impl Adapter {
@@ -283,26 +519,51 @@ impl Adapter {
                 x86_64::instructions::interrupts::without_interrupts(|| *INFO.lock() = None);
                 return;
             }
-            if SCAN.swap(false, Ordering::AcqRel) {
-                info(|i| {
-                    i.scanning = true;
-                    i.found.clear();
-                });
-                if let Err(why) = self.scan() {
-                    crate::serial_println!("[BT] scan: {}", why);
+            let reqs: Vec<Req> = x86_64::instructions::interrupts::without_interrupts(|| core::mem::take(&mut *REQUESTS.lock()));
+            for r in reqs {
+                match r {
+                    Req::Scan => {
+                        info(|i| {
+                            i.scanning = true;
+                            i.found.clear();
+                        });
+                        if let Err(why) = self.scan() {
+                            crate::serial_println!("[BT] scan: {}", why);
+                        }
+                        let n = info(|i| {
+                            i.scanning = false;
+                            i.found.len()
+                        })
+                        .unwrap_or(0);
+                        crate::serial_println!("[BT] scan done: {} device(s)", n);
+                    }
+                    Req::Pair(addr) => self.pair(addr),
+                    Req::Answer(yes) => self.answer(yes),
+                    Req::Visible => {
+                        if self.command(OP_WRITE_SCAN_ENABLE, &[SCAN_BOTH]).is_ok() {
+                            self.visible_until = crate::arch::time::now_ms() + VISIBLE_MS;
+                            info(|i| i.visible = true);
+                        }
+                    }
+                    Req::Disconnect => {
+                        let handles: Vec<u16> = info(|i| i.connections.iter().map(|c| c.0).collect()).unwrap_or_default();
+                        for h in handles {
+                            // Reason: remote user terminated connection.
+                            let _ = self.command(OP_DISCONNECT, &[h as u8, (h >> 8) as u8, 0x13]);
+                        }
+                    }
+                    Req::Forget(addr) => {
+                        self.keys.retain(|k| k.0 != addr);
+                        self.save_keys();
+                    }
                 }
-                let n = info(|i| {
-                    i.scanning = false;
-                    i.found.len()
-                })
-                .unwrap_or(0);
-                crate::serial_println!("[BT] scan done: {} device(s)", n);
             }
-            // Events nobody asked for (a device's name late, say).
+            self.tick();
+            // Events nobody asked for (a device's name late, a connection).
             while let Some(ev) = self.next_event(0) {
                 self.note(&ev);
             }
-            sleep_ms(200);
+            sleep_ms(100);
         }
     }
 
@@ -359,7 +620,192 @@ impl Adapter {
         self.command(OP_SET_EVENT_MASK, &0x3DBF_F807_FFFB_FFFFu64.to_le_bytes())?;
         // Inquiry results with RSSI and the device's own data (its name).
         self.command(OP_WRITE_INQUIRY_MODE, &[2])?;
+        // Secure Simple Pairing; "VEILOS", a desktop computer (major class
+        // 1, minor 1); connectable by paired devices, not discoverable.
+        self.command(OP_WRITE_SSP_MODE, &[1])?;
+        // Secure Connections (P-256 pairing, AES-CCM): phones expect it,
+        // and some refuse the older P-192 pairing. Bluetooth 4.1 and later.
+        let sc = self.command(OP_WRITE_SC_SUPPORT, &[1]).map_or(false, |r| r.first() == Some(&0));
+        crate::serial_println!("[BT] secure connections {}", if sc { "on" } else { "not supported" });
+        if sc {
+            // Page 2: Authenticated Payload Timeout Expired (bit 23).
+            let _ = self.command(OP_SET_EVENT_MASK_2, &(1u64 << 23).to_le_bytes());
+        }
+        let mut name = [0u8; 248];
+        name[..6].copy_from_slice(b"VEILOS");
+        self.command(OP_WRITE_LOCAL_NAME, &name)?;
+        // The name in the inquiry reply too (AD type 0x09), so a device
+        // scanning sees "VEILOS" without asking for it separately.
+        let mut eir = [0u8; 241];
+        eir[1..4].copy_from_slice(&[7, 0x09, 0]);
+        eir[3..9].copy_from_slice(b"VEILOS");
+        if self.command(OP_WRITE_EIR, &eir).map_or(true, |r| r.first() != Some(&0)) {
+            crate::serial_println!("[BT] extended inquiry response not taken");
+        }
+        self.command(OP_WRITE_CLASS, &[0x04, 0x01, 0x00])?;
+        self.command(OP_WRITE_SCAN_ENABLE, &[SCAN_PAGE])?;
+        self.load_keys();
         Ok(())
+    }
+
+    // -----| pairing |-----
+
+    fn load_keys(&mut self) {
+        let Ok(text) = crate::fs::vfs::VFS.read_file(KEYS_FILE) else { return };
+        // One line per device: address, key (32 hex digits), key type, name.
+        for line in String::from_utf8_lossy(&text).lines() {
+            let mut f = line.splitn(4, ' ');
+            let (Some(a), Some(k), Some(t)) = (f.next(), f.next(), f.next()) else { continue };
+            let (Ok(addr), Some(key), Ok(kind)) = (pick(a, false), hex16(k), t.parse::<u8>()) else { continue };
+            self.keys.push((addr, key, kind, String::from(f.next().unwrap_or(""))));
+        }
+        crate::serial_println!("[BT] {} paired device(s)", self.keys.len());
+        self.publish_paired();
+    }
+
+    fn save_keys(&mut self) {
+        let mut text = String::new();
+        for (addr, key, kind, name) in &self.keys {
+            let hex: String = key.iter().map(|b| format!("{:02x}", b)).collect();
+            text += &format!("{} {} {} {}\n", fmt_addr(addr), hex, kind, name);
+        }
+        if let Err(e) = crate::fs::vfs::VFS.write_file(KEYS_FILE, text.as_bytes()) {
+            crate::serial_println!("[BT] couldn't save {}: {:?}", KEYS_FILE, e);
+        }
+        self.publish_paired();
+    }
+
+    fn publish_paired(&self) {
+        let list: Vec<([u8; 6], String)> = self.keys.iter().map(|k| (k.0, k.3.clone())).collect();
+        info(|i| i.paired = list);
+    }
+
+    fn set_pairing(&self, s: &str) {
+        crate::serial_println!("[BT] pairing: {}", s);
+        info(|i| i.pairing = Some(String::from(s)));
+    }
+
+    fn name_of(&self, addr: &[u8; 6]) -> String {
+        info(|i| i.found.iter().find(|d| d.addr == *addr && !d.le).and_then(|d| d.name.clone()))
+            .flatten()
+            .or_else(|| self.keys.iter().find(|k| k.0 == *addr).map(|k| k.3.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| fmt_addr(addr))
+    }
+
+    /// Wait up to `ms` for `done`, noting events (which answer the
+    /// adapter's pairing questions) and BT YES / BT NO meanwhile.
+    fn wait_until(&mut self, ms: u64, done: impl Fn(&Self) -> bool) -> bool {
+        let end = crate::arch::time::now_ms() + ms;
+        while crate::arch::time::now_ms() < end {
+            if done(self) {
+                return true;
+            }
+            let answers: Vec<bool> = x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut q = REQUESTS.lock();
+                let a = q.iter().filter_map(|r| if let Req::Answer(y) = r { Some(*y) } else { None }).collect();
+                q.retain(|r| !matches!(r, Req::Answer(_)));
+                a
+            });
+            for a in answers {
+                self.answer(a);
+            }
+            self.tick();
+            if !self.alive() {
+                return false;
+            }
+            if let Some(ev) = self.next_event(50) {
+                self.note(&ev);
+            }
+        }
+        done(self)
+    }
+
+    /// Time-outs: an unanswered code, the end of BT VISIBLE.
+    fn tick(&mut self) {
+        let now = crate::arch::time::now_ms();
+        if self.confirm_since != 0 && now > self.confirm_since + CONFIRM_MS {
+            self.answer(false);
+        }
+        if self.visible_until != 0 && now > self.visible_until {
+            self.visible_until = 0;
+            let _ = self.command(OP_WRITE_SCAN_ENABLE, &[SCAN_PAGE]);
+            info(|i| i.visible = false);
+        }
+    }
+
+    fn answer(&mut self, yes: bool) {
+        let Some((addr, _)) = info(|i| i.confirm.take()).flatten() else { return };
+        self.confirm_since = 0;
+        let r = self.command(if yes { OP_USER_CONFIRM_REPLY } else { OP_USER_CONFIRM_NEGATIVE }, &addr);
+        crate::serial_println!("[BT] answered the code: {} ({:?})", if yes { "yes" } else { "no" }, r.as_ref().map(|r| r.first().copied()));
+        if !yes {
+            self.set_pairing("refused");
+        }
+    }
+
+    fn handle_of(addr: &[u8; 6]) -> Option<u16> {
+        info(|i| i.connections.iter().find(|c| c.1 == *addr).map(|c| c.0)).flatten()
+    }
+
+    /// BT PAIR: connect, authenticate (pairing if there's no key), encrypt.
+    fn pair(&mut self, addr: [u8; 6]) {
+        let name = self.name_of(&addr);
+        self.pairing_with = Some(addr);
+        self.set_pairing(&format!("connecting to {}", name));
+        if Self::handle_of(&addr).is_none() {
+            self.conn_failed = None;
+            // Packet types DM/DH 1, 3, 5; page scan R1; any clock offset;
+            // role switch allowed.
+            let mut p = Vec::from(addr);
+            p.extend_from_slice(&[0x18, 0xCC, 0x01, 0x00, 0x00, 0x00, 0x01]);
+            if let Err(why) = self.command(OP_CREATE_CONNECTION, &p) {
+                self.set_pairing(&format!("couldn't connect to {}: {}", name, why));
+                self.pairing_with = None;
+                return;
+            }
+            let ok = self.wait_until(20_000, |s| Self::handle_of(&addr).is_some() || s.conn_failed.is_some_and(|f| f.0 == addr));
+            if !ok || Self::handle_of(&addr).is_none() {
+                let why = self.conn_failed.map(|f| format!("status {:#04x}", f.1)).unwrap_or_else(|| String::from("no answer"));
+                self.set_pairing(&format!("couldn't connect to {} ({}): is it in pairing mode?", name, why));
+                self.pairing_with = None;
+                return;
+            }
+        }
+        let handle = Self::handle_of(&addr).unwrap();
+        self.set_pairing(&format!("pairing with {}", name));
+        self.auth_done = None;
+        if let Err(why) = self.command(OP_AUTH_REQUESTED, &handle.to_le_bytes()) {
+            self.set_pairing(&format!("{}: {}", name, why));
+            self.pairing_with = None;
+            return;
+        }
+        // Long enough for a code to be read and answered.
+        self.wait_until(CONFIRM_MS + 15_000, |s| s.auth_done.is_some_and(|a| a.0 == handle) || Self::handle_of(&addr).is_none());
+        match self.auth_done {
+            Some((h, 0)) if h == handle => {
+                self.encrypted = None;
+                let mut p = Vec::from(handle.to_le_bytes());
+                p.push(1);
+                if self.command(OP_SET_ENCRYPTION, &p).is_ok() {
+                    self.wait_until(5_000, |s| s.encrypted.is_some_and(|e| e.0 == handle));
+                }
+                self.set_pairing(&format!("paired with {}", name));
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Bluetooth", &format!("Paired with {}", name));
+            }
+            Some((h, st)) if h == handle => self.set_pairing(&format!("{} failed (status {:#04x}: {})", name, st, hci_status(st))),
+            _ => self.set_pairing(&format!("{}: no answer (disconnected or timed out)", name)),
+        }
+        if !matches!(self.auth_done, Some((h, 0)) if h == handle) {
+            // Start the next try from nothing: drop the link and what this
+            // attempt left behind.
+            info(|i| i.confirm = None);
+            self.confirm_since = 0;
+            self.remote_io.retain(|r| r.0 != addr);
+            if Self::handle_of(&addr).is_some() {
+                let _ = self.command(OP_DISCONNECT, &[handle as u8, (handle >> 8) as u8, 0x13]);
+            }
+        }
+        self.pairing_with = None;
     }
 
     fn scan(&mut self) -> Result<(), String> {
@@ -440,12 +886,161 @@ impl Adapter {
                 let addr: [u8; 6] = p[1..7].try_into().unwrap();
                 let raw = &p[7..];
                 let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                let name = String::from_utf8_lossy(&raw[..end]).into();
+                let name: String = String::from_utf8_lossy(&raw[..end]).into();
                 info(|i| {
                     if let Some(d) = i.found.iter_mut().find(|d| d.addr == addr && !d.le) {
-                        d.name = Some(name);
+                        d.name = Some(name.clone());
                     }
                 });
+                // A paired device that had no name yet (one that paired
+                // with us, not found by a scan).
+                if let Some(k) = self.keys.iter_mut().find(|k| k.0 == addr && k.3.is_empty()) {
+                    k.3 = name;
+                    self.save_keys();
+                }
+            }
+            // -----| connections and pairing |-----
+            // Connection Request: address 6, class 3, link type 1 (1 ACL).
+            EV_CONNECTION_REQUEST if p.len() >= 10 => {
+                let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                let known = self.keys.iter().any(|k| k.0 == addr) || self.pairing_with == Some(addr) || self.visible_until != 0;
+                if p[9] == 1 && known {
+                    // Accept; it stays the central (we don't take the role).
+                    let mut r = Vec::from(addr);
+                    r.push(0x01);
+                    let _ = self.command(OP_ACCEPT_CONNECTION, &r);
+                } else {
+                    // Reason 0x0F: unacceptable address (unknown, or audio
+                    // links, which nothing here uses yet).
+                    let mut r = Vec::from(addr);
+                    r.push(0x0F);
+                    let _ = self.command(OP_REJECT_CONNECTION, &r);
+                    crate::serial_println!("[BT] connection from {} refused (not paired, not visible)", fmt_addr(&addr));
+                }
+            }
+            // Connection Complete: status, handle 2, address 6, link type, encryption.
+            EV_CONNECTION_COMPLETE if p.len() >= 11 => {
+                let addr: [u8; 6] = p[3..9].try_into().unwrap();
+                let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
+                if p[0] == 0 {
+                    crate::serial_println!("[BT] connected to {} (handle {:#x})", fmt_addr(&addr), handle);
+                    info(|i| {
+                        i.connections.retain(|c| c.1 != addr);
+                        i.connections.push((handle, addr, p[10] != 0));
+                    });
+                } else {
+                    crate::serial_println!("[BT] connection to {} failed: status {:#04x}", fmt_addr(&addr), p[0]);
+                    self.conn_failed = Some((addr, p[0]));
+                }
+            }
+            // Disconnection Complete: status, handle 2, reason.
+            EV_DISCONNECTION_COMPLETE if p.len() >= 4 && p[0] == 0 => {
+                let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
+                crate::serial_println!("[BT] handle {:#x} disconnected (reason {:#04x} {})", handle, p[3], hci_status(p[3]));
+                info(|i| i.connections.retain(|c| c.0 != handle));
+            }
+            // Link Key Request: address. The key we keep for it, if any.
+            EV_LINK_KEY_REQUEST if p.len() >= 6 => {
+                let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                crate::serial_println!("[BT] link key asked for {}: {}", fmt_addr(&addr), if self.keys.iter().any(|k| k.0 == addr) { "have one" } else { "none" });
+                match self.keys.iter().find(|k| k.0 == addr).map(|k| k.1) {
+                    Some(key) => {
+                        let mut r = Vec::from(addr);
+                        r.extend_from_slice(&key);
+                        let _ = self.command(OP_LINK_KEY_REPLY, &r);
+                    }
+                    None => {
+                        let _ = self.command(OP_LINK_KEY_NEGATIVE, &addr);
+                    }
+                }
+            }
+            // IO Capability Request: address. Display and yes/no, no
+            // out-of-band data, MITM protection with general bonding.
+            EV_IO_CAPABILITY_REQUEST if p.len() >= 6 => {
+                crate::serial_println!("[BT] IO capability asked; answering display yes/no, MITM + general bonding");
+                let mut r = Vec::from(&p[0..6]);
+                r.extend_from_slice(&[0x01, 0x00, 0x05]);
+                let _ = self.command(OP_IO_CAPABILITY_REPLY, &r);
+            }
+            // IO Capability Response: address, capability, OOB, auth.
+            EV_IO_CAPABILITY_RESPONSE if p.len() >= 9 => {
+                let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                crate::serial_println!("[BT] remote IO capability {}, OOB {}, auth {:#04x}", p[6], p[7], p[8]);
+                self.remote_io.retain(|r| r.0 != addr);
+                self.remote_io.push((addr, p[6]));
+            }
+            // User Confirmation Request: address, the 6-digit value.
+            EV_USER_CONFIRM_REQUEST if p.len() >= 10 => {
+                let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                let code = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
+                let just_works = self.remote_io.iter().any(|r| r.0 == addr && r.1 == 3);
+                crate::serial_println!("[BT] confirmation asked ({})", if just_works { "just works" } else { "compare codes" });
+                let asked = self.pairing_with == Some(addr) || self.visible_until != 0;
+                let name = self.name_of(&addr);
+                if just_works {
+                    // Nothing to compare: fine if the user started this.
+                    let op = if asked { OP_USER_CONFIRM_REPLY } else { OP_USER_CONFIRM_NEGATIVE };
+                    let _ = self.command(op, &addr);
+                    if !asked {
+                        crate::serial_println!("[BT] pairing from {} refused: not asked for", name);
+                    }
+                } else {
+                    info(|i| i.confirm = Some((addr, code)));
+                    self.confirm_since = crate::arch::time::now_ms();
+                    self.set_pairing(&format!("code {:06} for {}: BT YES or BT NO", code, name));
+                    crate::gui::desktop::notify(
+                        crate::gui::desktop::NotifCategory::Info,
+                        "Bluetooth pairing",
+                        &format!("Does {} show {:06}? Type BT YES in a terminal to pair, BT NO if not.", name, code),
+                    );
+                }
+            }
+            // Simple Pairing Complete: status, address.
+            EV_SIMPLE_PAIRING_COMPLETE if p.len() >= 7 => {
+                let addr: [u8; 6] = p[1..7].try_into().unwrap();
+                crate::serial_println!("[BT] simple pairing with {}: status {:#04x} {}", fmt_addr(&addr), p[0], hci_status(p[0]));
+                if p[0] != 0 {
+                    self.set_pairing(&format!("{} failed (status {:#04x})", self.name_of(&addr), p[0]));
+                }
+            }
+            // Link Key Notification: address, key 16, key type. Kept.
+            EV_LINK_KEY_NOTIFICATION if p.len() >= 23 => {
+                let addr: [u8; 6] = p[0..6].try_into().unwrap();
+                let key: [u8; 16] = p[6..22].try_into().unwrap();
+                let name = info(|i| i.found.iter().find(|d| d.addr == addr && !d.le).and_then(|d| d.name.clone())).flatten();
+                self.keys.retain(|k| k.0 != addr);
+                self.keys.push((addr, key, p[22], name.clone().unwrap_or_default()));
+                self.save_keys();
+                crate::serial_println!("[BT] paired with {} (key type {})", fmt_addr(&addr), p[22]);
+                if name.is_none() {
+                    let mut r = Vec::from(addr);
+                    r.extend_from_slice(&[1, 0, 0, 0]);
+                    let _ = self.command(OP_REMOTE_NAME, &r);
+                }
+                if self.pairing_with != Some(addr) {
+                    // It paired with us (BT VISIBLE).
+                    let n = self.name_of(&addr);
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Bluetooth", &format!("Paired with {}", n));
+                    self.set_pairing(&format!("paired with {}", n));
+                }
+            }
+            // Authentication Complete: status, handle 2.
+            EV_AUTH_COMPLETE if p.len() >= 3 => {
+                crate::serial_println!("[BT] authentication complete: status {:#04x}", p[0]);
+                self.auth_done = Some((u16::from_le_bytes([p[1], p[2]]) & 0x0FFF, p[0]));
+            }
+            // Encryption Change: status, handle 2, on.
+            EV_ENCRYPTION_CHANGE if p.len() >= 4 => {
+                let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
+                crate::serial_println!("[BT] encryption change: status {:#04x}, mode {}", p[0], p[3]);
+                self.encrypted = Some((handle, p[0]));
+                if p[0] == 0 {
+                    info(|i| {
+                        if let Some(c) = i.connections.iter_mut().find(|c| c.0 == handle) {
+                            c.2 = p[3] != 0;
+                        }
+                    });
+                }
             }
             EV_LE_META if p.first() == Some(&LE_ADVERTISING_REPORT) => {
                 // n x (event type 1, address type 1, address 6, data
@@ -482,7 +1077,13 @@ impl Adapter {
                     f.class = d.class;
                 }
             }
-            None if i.found.len() < 64 => i.found.push(d),
+            None if i.found.len() < 128 => i.found.push(d),
+            None if !noise(&d) => {
+                // Full (a crowded place): drop the weakest nameless LE one.
+                if let Some(k) = (0..i.found.len()).filter(|&k| noise(&i.found[k])).min_by_key(|&k| i.found[k].rssi.unwrap_or(-127)) {
+                    i.found[k] = d;
+                }
+            }
             None => {}
         });
     }
