@@ -27,6 +27,20 @@ const USAGE_TO_SET1: [u16; 0x66] = [
     0x56, 0xE05D, // non-US \, application
 ];
 
+/// The lock keys' lights every USB keyboard should show, as a boot
+/// keyboard's LED report: bit 0 Num Lock, 1 Caps Lock, 2 Scroll Lock. The
+/// desktop's key decoder toggles them (`toggle_lock`), so they follow what
+/// typing does; Num Lock starts on, as the decoder's does.
+pub static LOCK_LIGHTS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(NUM_LOCK);
+pub const NUM_LOCK: u8 = 1;
+pub const CAPS_LOCK: u8 = 2;
+pub const SCROLL_LOCK: u8 = 4;
+
+/// A lock key went down: its light flips (sent within 100 ms).
+pub fn toggle_lock(light: u8) {
+    LOCK_LIGHTS.fetch_xor(light, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Modifier bits 0..7 (left ctrl, shift, alt, GUI; right ctrl, shift, alt, GUI).
 const MODIFIER_SET1: [u16; 8] = [0x1D, 0x2A, 0x38, 0xE05B, 0xE01D, 0x36, 0xE038, 0xE05C];
 

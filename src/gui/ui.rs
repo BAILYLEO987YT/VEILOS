@@ -479,10 +479,49 @@ fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
             continue;
         }
         let target = crate::gfx::lgpu::Surface { ptr: fb.base_addr as *mut u32, width: fb.width, height: fb.height, stride: fb.stride };
+        // A head a Windows driver presents keeps its copy in ordinary
+        // memory: send the driver only what differs from it (a full
+        // repaint for a blinking caret changes a few pixels, and each
+        // present copies through the GPU).
+        let (hx0, y, hx1, hy1) = if head.wddm.is_some() {
+            match changed(bb_ptr, screen_w(), fb.base_addr as *const u32, fb.stride, head.x, hx0, y, hx1, hy1) {
+                Some(r) => r,
+                None => continue,
+            }
+        } else {
+            (hx0, y, hx1, hy1)
+        };
         let dst = crate::gfx::lgpu::Rect::new(hx0 - head.x, y, hx1 - head.x, hy1);
         crate::gfx::lgpu::execute(&[crate::gfx::lgpu::Op::Copy { src, src_x: hx0, src_y: y, dst, transparent: None }], &target);
         crate::gfx::graphics::presented(head, hx0 - head.x, y, hx1 - hx0, hy1 - y);
     }
+}
+
+/// The part of [x0, x1) x [y0, y1) (logical coordinates) where the back
+/// buffer differs from a head's copy (`head` holds logical column `hx`
+/// at its column 0): the bounding box, None if nothing changed.
+#[allow(clippy::too_many_arguments)]
+fn changed(bb: *mut u32, bb_stride: usize, head: *const u32, head_stride: usize, hx: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<(usize, usize, usize, usize)> {
+    let row = |y: usize| unsafe {
+        (
+            core::slice::from_raw_parts(bb.add(y * bb_stride + x0) as *const u32, x1 - x0),
+            core::slice::from_raw_parts(head.add(y * head_stride + x0 - hx), x1 - x0),
+        )
+    };
+    let (mut lo, mut hi, mut top, mut bottom) = (x1, x0, None, 0);
+    for y in y0..y1 {
+        let (a, b) = row(y);
+        if a == b {
+            continue;
+        }
+        let first = a.iter().zip(b).position(|(p, q)| p != q).unwrap_or(0);
+        let last = a.len() - a.iter().rev().zip(b.iter().rev()).position(|(p, q)| p != q).unwrap_or(0);
+        lo = lo.min(x0 + first);
+        hi = hi.max(x0 + last);
+        top.get_or_insert(y);
+        bottom = y + 1;
+    }
+    top.map(|t| (lo, t, hi, bottom))
 }
 
 /// `commit_from` with every pixel scaled by `k`/256 (the brightness slider):

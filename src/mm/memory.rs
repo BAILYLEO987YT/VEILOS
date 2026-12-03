@@ -427,6 +427,11 @@ pub fn total_frame_count() -> usize {
 
 static TOTAL_FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// The end of the highest usable RAM (0 before the allocator is up).
+pub fn top_of_ram() -> u64 {
+    with_frames(|b| b.frames as u64 * 4096).unwrap_or(0)
+}
+
 pub fn free_frame_count() -> usize {
     with_frames(|b| b.free).unwrap_or(0)
 }

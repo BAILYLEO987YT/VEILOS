@@ -499,12 +499,11 @@ impl WaitNote {
 }
 
 pub fn wait_a_little() {
-    if crate::sched::kthread::others_ready() {
-        crate::sched::kthread::yield_now();
-    } else {
+    if !crate::sched::kthread::idle_yield() {
         // A timer interrupt in ring 0 never switches threads, so this only
         // pauses until it (or a keystroke) arrives.
         x86_64::instructions::interrupts::enable_and_hlt();
+        crate::sched::kthread::woke();
         x86_64::instructions::interrupts::disable();
     }
 }

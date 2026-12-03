@@ -360,13 +360,17 @@ pub extern "win64" fn free_memory(_adapter: u64, a: *const u8) {
     }
 }
 
-// DXGKARGCB_MAPMDLTOIOMMU: pMdl 0, hMemoryHandle 8 (out). No IOMMU: the
-// device sees the MDL's physical pages as they are.
+// DXGKARGCB_MAPMDLTOIOMMU: pMdl 0, hMemoryHandle 8 (out). The IOMMU maps
+// one to one (hal/vtd.rs): the device sees the MDL's physical pages as
+// they are, once granted.
 pub extern "win64" fn map_mdl_to_iommu(_adapter: u64, a: *mut u8) -> NtStatus {
     if a.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let mdl: u64 = unsafe { rd(a, 0) };
+    if mdl != 0 {
+        crate::hal::vtd::grant_frames(&mm::mdl_pfns(mdl as *mut u8));
+    }
     unsafe { wr::<u64>(a, 8, mdl) };
     STATUS_SUCCESS
 }

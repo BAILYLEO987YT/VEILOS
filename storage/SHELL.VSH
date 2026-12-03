@@ -117,6 +117,7 @@ var MENU_OPEN:      bool  = false;   // start menu visibility
 var NOTIFY_COUNT:   int   = 0;       // unread notifications
 var CPU_USAGE:      float = 0.0;     // 0.0 - 100.0
 var MEM_USAGE:      float = 0.0;     // 0.0 - 100.0
+var CPU_TEMP:       string = "";     // " 45C", or "" with no sensor
 var VOLUME_LEVEL:   int   = 65;      // 0 - 100
 var NETWORK_UP:     bool  = true;
 
@@ -381,7 +382,7 @@ var NetworkLabel: element.label = {
 // place keeps the label width stable.
 var CpuLabel: element.label = {
     ...TrayLabel,
-    text: "CPU {format(float, CPU_USAGE, 1)}%",
+    text: "CPU {format(float, CPU_USAGE, 1)}%{format(string, CPU_TEMP)}",
 };
 
 // -- Tray: clock -----------------------------------------------

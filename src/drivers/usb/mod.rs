@@ -29,8 +29,10 @@
 // (MSI or MSI-X to the BSP), or from the BSP's timer tick on a controller
 // without one. Not yet: isochronous transfers, USB 2 EHCI controllers.
 
+pub mod bt;
 pub mod hid;
 pub mod msc;
+pub mod sbc;
 pub mod xhci;
 
 /// xHCI controllers (class 0C, subclass 03, interface 30). Bound by

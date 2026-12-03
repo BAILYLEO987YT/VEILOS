@@ -757,6 +757,8 @@ fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice
         None => new_pdo(hal_id, pci)?,
     };
     let pdo_name = with_device(pdo, |d| d.pdo_name.clone()).unwrap_or_default();
+    // A Windows driver's device reaches only memory granted for its DMA.
+    crate::hal::vtd::isolate(pci.bus, pci.device, pci.function);
     let vector = super::intr::alloc_vector();
     let message = vector.and_then(|v| route_msi(pci, v));
     let vector = match (vector, message) {
