@@ -841,7 +841,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS SHELL - AVAILABLE COMMANDS:"));
             history.push(String::from(" FS:      LS [PATH]  CAT [FILE]  HEAD [FILE]  MKDIR [DIR]  RM [FILE]  PWD"));
             history.push(String::from(" PROC:    PS  KILL [PID]  CAPS [PID]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  CPU  RUN"));
+            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [VOLUME|TEST]  BT [SCAN]  CPU  RUN"));
             history.push(String::from(" PKG:     PKG LIST  PKG INSTALL [NAME]  PKG REMOVE [NAME]"));
             history.push(String::from(" DEBUG:   TRACE [N]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [PID/ADDR]"));
             history.push(String::from(" POLICY:  POLICY  POLICY SET [PROFILE] [PID]  MODE [SECURITY|PERFORMANCE]"));
@@ -1544,6 +1544,18 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             let name = String::from(path.rsplit('/').next().unwrap_or(&path));
             history.push(alloc::format!("  starting {}", path));
             crate::userland::apps::open_file_absolute(&path, &name);
+        }
+        "BT" | "BLUETOOTH" => {
+            // BT: the Bluetooth adapter and what the last scan found.
+            // BT SCAN: look for devices nearby for 10 s (bt.rs).
+            if parts.get(1).is_some_and(|w| w.eq_ignore_ascii_case("SCAN")) {
+                if crate::drivers::usb::bt::scan() {
+                    history.push(String::from("  Scanning for 10 s; type BT afterwards to see what was found"));
+                } else {
+                    history.push(String::from("  No Bluetooth adapter ready"));
+                }
+            }
+            history.extend(crate::drivers::usb::bt::describe());
         }
         "SLOTS" => {
             // PCIe hot-plug slots (hotplug.rs).

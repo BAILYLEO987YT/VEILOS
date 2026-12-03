@@ -160,6 +160,8 @@ pub enum HidKind {
     Mouse,
     /// Not HID: a hub's status-change endpoint (a bitmap of ports that changed).
     Hub,
+    /// Not HID: a Bluetooth adapter's HCI event endpoint (bt.rs).
+    Bluetooth,
 }
 
 /// An interrupt-IN endpoint delivering boot-protocol reports.
@@ -212,6 +214,16 @@ pub struct MscFound {
     pub interface: u8,
     pub bulk_in: Endpoint,
     pub bulk_out: Endpoint,
+}
+
+/// A Bluetooth adapter (HCI over USB: class E0, subclass 1, protocol 1),
+/// its event endpoint already running; handed to bt.rs.
+pub struct BtFound {
+    pub slot: u8,
+    pub generation: u32,
+    pub interface: u8,
+    pub vendor: u16,
+    pub product: u16,
 }
 
 /// Where a device hangs: which root port, through which hubs, at what speed.
@@ -274,6 +286,8 @@ pub struct Controller {
     gens: Vec<u32>,
     /// How its events arrive: "MSI", "MSI-X" or "polled".
     irq: &'static str,
+    /// Bluetooth adapters set up since the last look (for bt.rs).
+    bt_found: Vec<BtFound>,
 }
 
 // Its raw pointers are DMA memory and MMIO owned by this controller, used
@@ -306,7 +320,12 @@ pub fn service_hotplug() {
         for m in found {
             super::msc::attach(c.clone(), m);
         }
+        let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
+        for b in bt {
+            super::bt::attach(c.clone(), b);
+        }
     }
+    super::bt::start_pending();
 }
 
 fn r32(a: u64) -> u32 {
@@ -360,6 +379,10 @@ pub fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     CONTROLLERS.lock().push(c.clone());
     for m in found {
         super::msc::attach(c.clone(), m);
+    }
+    let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
+    for b in bt {
+        super::bt::attach(c.clone(), b);
     }
     Ok(())
 }
@@ -424,6 +447,7 @@ pub fn status() -> Vec<String> {
                     HidKind::Keyboard => "keyboard",
                     HidKind::Mouse => "mouse",
                     HidKind::Hub => "hub",
+                    HidKind::Bluetooth => "Bluetooth",
                 }).collect();
                 kinds.join(" + ")
             } else {
@@ -545,6 +569,7 @@ impl Controller {
             hotplug: false,
             gens: vec![0; max_slots as usize + 1],
             irq: "polled",
+            bt_found: Vec::new(),
         })
     }
 
@@ -625,6 +650,7 @@ impl Controller {
             match h.kind {
                 HidKind::Keyboard => super::hid::keyboard_report(report, &mut h.last),
                 HidKind::Mouse => super::hid::mouse_report(report),
+                HidKind::Bluetooth => super::bt::event_bytes(slot as u8, report),
                 HidKind::Hub => {
                     let mut bits = 0u32;
                     for (i, b) in report.iter().take(4).enumerate() {
@@ -842,7 +868,9 @@ impl Controller {
         let keyboard = interfaces.iter().find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 1).cloned();
         let mouse = interfaces.iter().find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 2).cloned();
         let storage = interfaces.iter().find(|i| i.class == 8 && i.subclass == 6 && i.protocol == 0x50).cloned();
-        if keyboard.is_none() && mouse.is_none() && storage.is_none() {
+        // Its first interface (alternate setting 0): events and ACL data.
+        let bluetooth = interfaces.iter().find(|i| i.class == 0xE0 && i.subclass == 1 && i.protocol == 1).cloned();
+        if keyboard.is_none() && mouse.is_none() && storage.is_none() && bluetooth.is_none() {
             crate::serial_println!("[XHCI]   nothing VEILOS drives on it");
             return Ok(());
         }
@@ -850,7 +878,7 @@ impl Controller {
 
         let mut eps: Vec<Endpoint> = Vec::new();
         let mut hid: Vec<(Interface, HidKind, Endpoint)> = Vec::new();
-        for (iface, kind) in [(keyboard, HidKind::Keyboard), (mouse, HidKind::Mouse)] {
+        for (iface, kind) in [(keyboard, HidKind::Keyboard), (mouse, HidKind::Mouse), (bluetooth.clone(), HidKind::Bluetooth)] {
             if let Some(i) = iface {
                 if let Some(e) = i.endpoints.iter().find(|e| e.kind == 3 && e.is_in()) {
                     eps.push(*e);
@@ -871,9 +899,11 @@ impl Controller {
         self.configure_endpoints(slot, speed, &eps, None)?;
 
         for (iface, kind, e) in hid {
-            // Boot protocol (fixed report formats), and reports only on change.
-            let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
-            let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
+            if kind != HidKind::Bluetooth {
+                // Boot protocol (fixed report formats), and reports only on change.
+                let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
+                let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
+            }
             let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
             let len = (e.max_packet as usize).clamp(3, 64);
             let s = self.slots[slot as usize].as_mut().unwrap();
@@ -887,6 +917,9 @@ impl Controller {
         if let Some(m) = msc {
             crate::serial_println!("[XHCI]   mass storage (bulk-only SCSI)");
             found.push(m);
+        }
+        if let Some(i) = bluetooth {
+            self.bt_found.push(BtFound { slot, generation: self.gens[slot as usize], interface: i.number, vendor: vid, product: pid });
         }
         Ok(())
     }
@@ -1250,6 +1283,12 @@ impl Controller {
 
     pub fn control_out(&mut self, slot: u8, setup: Setup) -> Result<(), String> {
         self.control(slot, setup, false).map(|_| ())
+    }
+
+    /// A Bluetooth HCI command: a class request to the adapter's interface
+    /// carrying the command packet.
+    pub fn hci_command(&mut self, slot: u8, interface: u8, packet: &[u8]) -> Result<(), String> {
+        self.control_out_data(slot, Setup { request_type: 0x20, request: 0, value: 0, index: interface as u16, length: 0 }, packet)
     }
 
     /// A control request with `data` for the device (at most a page).
