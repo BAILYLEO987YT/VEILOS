@@ -663,6 +663,31 @@ pub static CTRL_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 pub static ALT_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Either Windows key (E0 5B / E0 5C) is down. Shortcuts are Win+key; the
+/// Windows key alone does nothing here and reaches programs as on Windows.
+pub static WIN_HELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// The key that finished a Win+key shortcut (its make code, 0xE0xx when
+/// extended): its repeats and release are swallowed too, so programs don't
+/// see a release with no press.
+static SHORTCUT_KEY: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+/// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
+/// False if it isn't one, and the key goes on as usual.
+fn win_shortcut(code: u16) -> bool {
+    use pc_keyboard::KeyCode;
+    match code {
+        // Win+L: lock the desktop.
+        0x26 => crate::gui::desktop::lock_desktop(),
+        // Win+arrows: move the focused window between tiles.
+        0xE048 => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
+        0xE050 => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
+        0xE04B => crate::gui::desktop::tile_focused(KeyCode::ArrowLeft),
+        0xE04D => crate::gui::desktop::tile_focused(KeyCode::ArrowRight),
+        _ => return false,
+    }
+    true
+}
 
 /// True when pointer motion ALONE must trigger a full-scene repaint.
 ///
@@ -819,10 +844,41 @@ async fn gui_refresh_task() {
                     _ => {}
                 } }
 
-                // Super+L (0xE0 0x5B) — lock the desktop.
-                if extended && sc == 0x5B {
-                    crate::gui::desktop::lock_desktop();
-                    continue;
+                // The Windows keys (E0 5B left, E0 5C right; E0 DB / E0 DC
+                // released). They go on to the decoder and programs.
+                if extended {
+                    match sc {
+                        0x5B | 0x5C => WIN_HELD.store(true, core::sync::atomic::Ordering::Relaxed),
+                        0xDB | 0xDC => WIN_HELD.store(false, core::sync::atomic::Ordering::Relaxed),
+                        _ => {}
+                    }
+                }
+                // Win+key shortcuts: the key's press, repeats and release are
+                // the shell's, not the focused program's. The byte still goes
+                // through the decoder (not process_keyevent), which after an
+                // E0 is waiting for it and would misread the next key.
+                if pause_event.is_none() {
+                    use core::sync::atomic::Ordering::Relaxed;
+                    let code = if extended { 0xE000 | sc as u16 } else { sc as u16 };
+                    let held = SHORTCUT_KEY.load(Relaxed);
+                    let swallow = if held != 0 && code == (held | 0x80) {
+                        SHORTCUT_KEY.store(0, Relaxed);
+                        true
+                    } else if held != 0 && code == held {
+                        // The key repeating while held: the shortcut ran once.
+                        true
+                    } else if WIN_HELD.load(Relaxed) && sc < 0x80 && win_shortcut(code) {
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else {
+                        false
+                    };
+                    if swallow {
+                        if let Some(kb) = KB.lock().as_mut() {
+                            let _ = kb.add_byte(sc);
+                        }
+                        continue;
+                    }
                 }
                 // Decode and dispatch.
                 let mut maybe_event = pause_event.take();

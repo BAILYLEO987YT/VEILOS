@@ -294,27 +294,135 @@ impl TextEditorState {
         self.draw_bar(&r, area, p.surface, p.border, p.accent);
     }
 
+    /// The selection as (low, high) character indices, if there is one.
+    fn selection(&self) -> Option<(usize, usize)> {
+        match (self.selection_start, self.selection_end) {
+            (Some(a), Some(b)) if a != b => Some((a.min(b), a.max(b))),
+            _ => None,
+        }
+    }
+
+    /// Remove the selected text, if any; the cursor goes where it was.
+    fn delete_selection(&mut self, chars: &mut Vec<char>) -> bool {
+        let sel = self.selection();
+        self.selection_start = None;
+        self.selection_end = None;
+        let Some((lo, hi)) = sel else { return false };
+        let hi = hi.min(chars.len());
+        let lo = lo.min(hi);
+        chars.drain(lo..hi);
+        self.cursor_pos = lo;
+        true
+    }
+
     pub fn on_key(&mut self, ch: char) {
+        // pc-keyboard decodes Delete as the character DEL (0x7F).
+        if ch == '\x7f' {
+            self.on_raw(pc_keyboard::KeyCode::Delete);
+            return;
+        }
         let mut chars: Vec<char> = self.content.chars().collect();
         match ch {
             '\x08' => {
-                if self.cursor_pos > 0 && self.cursor_pos <= chars.len() {
-                    chars.remove(self.cursor_pos - 1);
-                    self.content = chars.into_iter().collect();
-                    self.cursor_pos -= 1;
+                // Backspace takes the selection, or the character before the
+                // cursor (a CRLF line end whole).
+                if !self.delete_selection(&mut chars) && self.cursor_pos > 0 && self.cursor_pos <= chars.len() {
+                    let mut from = self.cursor_pos - 1;
+                    if chars[from] == '\n' && from > 0 && chars[from - 1] == '\r' { from -= 1; }
+                    chars.drain(from..self.cursor_pos);
+                    self.cursor_pos = from;
                 }
+                self.content = chars.into_iter().collect();
             }
             c if (!c.is_control() || c == '\n' || c == '\r') => {
+                // Typing replaces the selection.
+                self.delete_selection(&mut chars);
                 let to_insert = if c == '\r' { '\n' } else { c };
                 if self.cursor_pos <= chars.len() {
                     chars.insert(self.cursor_pos, to_insert);
-                    self.content = chars.into_iter().collect();
                     self.cursor_pos += 1;
                 }
+                self.content = chars.into_iter().collect();
             }
             _ => {}
         }
-        
+        self.follow_cursor();
+    }
+
+    /// Keys with no character: the arrows, Home/End, Page Up/Down and Delete.
+    pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
+        use pc_keyboard::KeyCode as K;
+        let mut chars: Vec<char> = self.content.chars().collect();
+        let len = chars.len();
+        let pos = self.cursor_pos.min(len);
+        // A CRLF line end is one place: the cursor never sits between them.
+        let line_start = |p: usize| chars[..p].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+        let line_end = |p: usize| {
+            let e = chars[p..].iter().position(|&c| c == '\n').map_or(len, |i| p + i);
+            if e > p && chars[e - 1] == '\r' { e - 1 } else { e }
+        };
+        // Move `n` lines up (negative) or down, keeping the column if the
+        // line is long enough.
+        let by_lines = |p: usize, n: i32| {
+            let col = p - line_start(p);
+            let mut s = line_start(p);
+            if n < 0 {
+                for _ in 0..(-n) {
+                    if s == 0 { return 0; }
+                    s = line_start(s - 1);
+                }
+            } else {
+                for _ in 0..n {
+                    match chars[s..].iter().position(|&c| c == '\n') {
+                        Some(i) => s = s + i + 1,
+                        None => return line_end(s),
+                    }
+                }
+            }
+            (s + col).min(line_end(s))
+        };
+        let page = {
+            let id = self.window_id;
+            DESKTOP_WM.try_lock()
+                .and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.rect))
+                .map_or(10, |rect| self.area(rect).rows.saturating_sub(1).max(1) as i32)
+        };
+        let new_pos = match key {
+            K::ArrowLeft => {
+                let mut p = pos.saturating_sub(1);
+                if p > 0 && chars.get(p) == Some(&'\n') && chars[p - 1] == '\r' { p -= 1; }
+                p
+            }
+            K::ArrowRight => {
+                let mut p = (pos + 1).min(len);
+                if chars.get(pos) == Some(&'\r') && chars.get(pos + 1) == Some(&'\n') { p = pos + 2; }
+                p
+            }
+            K::ArrowUp => by_lines(pos, -1),
+            K::ArrowDown => by_lines(pos, 1),
+            K::Home => line_start(pos),
+            K::End => line_end(pos),
+            K::PageUp => by_lines(pos, -page),
+            K::PageDown => by_lines(pos, page),
+            K::Delete => {
+                if !self.delete_selection(&mut chars) && pos < len {
+                    let to = if chars[pos] == '\r' && chars.get(pos + 1) == Some(&'\n') { pos + 2 } else { pos + 1 };
+                    chars.drain(pos..to);
+                }
+                self.content = chars.into_iter().collect();
+                self.follow_cursor();
+                return;
+            }
+            _ => return,
+        };
+        self.selection_start = None;
+        self.selection_end = None;
+        self.cursor_pos = new_pos;
+        self.follow_cursor();
+    }
+
+    /// Scroll so the cursor's line is in view.
+    fn follow_cursor(&mut self) {
         // The view follows the cursor. Key handlers may hold the window list,
         // so with no answer from it the view stays as it is.
         let mut row = 0;
@@ -353,6 +461,15 @@ impl TextEditorState {
     }
 }
 
+/// Every slot of an app's pool is in use: close the window just opened for
+/// it and say so. (Taking over slot 0 instead used to put the new window's
+/// contents in an open one: an unsaved file, a running console program.)
+fn pool_full(id: u32, what: &str) -> Option<(u32, usize)> {
+    crate::gui::desktop::DESKTOP_WM.lock().close_silent(id);
+    notify(NotifCategory::Warning, what, "Too many open: close one first");
+    None
+}
+
 pub const MAX_TEXT_EDITORS: usize = 4;
 pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] = [
     Mutex::new(TextEditorState::new_const()),
@@ -361,7 +478,7 @@ pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] = [
     Mutex::new(TextEditorState::new_const()),
 ];
 
-pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> (u32, usize) {
+pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> Option<(u32, usize)> {
     let id = crate::gui::desktop::DESKTOP_WM.lock().open(&alloc::format!("TEXT EDITOR - {}", path), x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
@@ -373,15 +490,11 @@ pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> (
                 *ed = TextEditorState::new_const();
                 ed.window_id = id;
                 ed.path = String::from(path);
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-    let mut ed = TEXT_EDITOR_POOL[0].lock();
-    *ed = TextEditorState::new_const();
-    ed.window_id = id;
-    ed.path = String::from(path);
-    (id, 0)
+    pool_full(id, "Text editors")
 }
 
 pub fn text_editor_slot_for_window(id: u32) -> Option<usize> {
@@ -534,7 +647,7 @@ pub static MEDIA_VIEWER_POOL: [Mutex<MediaViewer>; 4] = [
     Mutex::new(MediaViewer::new()),
 ];
 
-pub fn open_media_viewer(path: &str, data: Vec<u8>) -> (u32, usize) {
+pub fn open_media_viewer(path: &str, data: Vec<u8>) -> Option<(u32, usize)> {
     let id = crate::gui::desktop::DESKTOP_WM.lock().open(&alloc::format!("MEDIA: {}", path.split('/').last().unwrap_or("FILE")), 120, 120, 600, 480, 0);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
@@ -548,19 +661,11 @@ pub fn open_media_viewer(path: &str, data: Vec<u8>) -> (u32, usize) {
                 mv.path = String::from(path);
                 mv.media_data = data;
                 mv.prepare();
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-    
-    // Fallback if full
-    let mut mv = MEDIA_VIEWER_POOL[0].lock();
-    *mv = MediaViewer::new();
-    mv.window_id = id;
-    mv.path = String::from(path);
-    mv.media_data = data;
-    mv.prepare();
-    (id, 0)
+    pool_full(id, "Viewers")
 }
 
 pub fn media_viewer_slot_for_window(id: u32) -> Option<usize> {
@@ -913,7 +1018,13 @@ pub fn open_file_absolute(path: &str, name: &str) {
                     // program hasn't run yet (it's queued on the executor this
                     // code runs on), so nothing it writes is missed.
                     if let Some(console) = &process.console {
-                        let (_id, idx) = open_terminal(120, 100, 560, 400, 0);
+                        let Some((_id, idx)) = open_terminal(120, 100, 560, 400, 0) else {
+                            // No terminal for its output: end it, as closing
+                            // its window would (STATUS_CONTROL_C_EXIT).
+                            process.terminate(0xC000_013Au32 as i32);
+                            crate::exec::loader::request_kill(process.pid);
+                            return;
+                        };
                         let mut term = TERMINAL_POOL[idx].lock();
                         term.history.clear();
                         term.history.push(alloc::format!("=== {} ===", name));
@@ -962,7 +1073,7 @@ pub fn open_file_absolute(path: &str, name: &str) {
         match core::str::from_utf8(&data) {
             Ok(text) => {
                 // Text file — open in native text editor.
-                let (_id, idx) = open_text_editor(100, 80, 560, 400, 0, path);
+                let Some((_id, idx)) = open_text_editor(100, 80, 560, 400, 0, path) else { return };
                 let mut editor = TEXT_EDITOR_POOL[idx].lock();
                 editor.content = String::from(text);
                 editor.cursor_pos = text.chars().count();
@@ -970,7 +1081,7 @@ pub fn open_file_absolute(path: &str, name: &str) {
             Err(_) => {
 
                 // Show hex dump falling back to terminal.
-                let (_id, idx) = open_terminal(100, 80, 560, 400, 0);
+                let Some((_id, idx)) = open_terminal(100, 80, 560, 400, 0) else { return };
                 let mut term = TERMINAL_POOL[idx].lock();
                 term.history.clear();
                 term.history.push(alloc::format!("=== {} ===", path));
@@ -1010,7 +1121,7 @@ pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] = [
 ];
 
 /// Open a new File Manager window and bind it to a free pool slot.
-pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize) {
+pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = DESKTOP_WM.lock().open("FILE MANAGER", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
@@ -1023,17 +1134,11 @@ pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize)
                 fm.window_id = id;
                 fm.cwd = String::from("/");
                 fm.refresh();
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-    // Evict slot 0.
-    let mut fm = FILE_MANAGER_POOL[0].lock();
-    *fm = FileManagerState::new_const();
-    fm.window_id = id;
-    fm.cwd = String::from("/");
-    fm.refresh();
-    (id, 0)
+    pool_full(id, "File managers")
 }
 
 /// Find the pool slot whose `window_id` matches `id`.
@@ -1446,8 +1551,8 @@ impl TerminalEmulator {
 pub const MAX_TERMINALS: usize = 4;
 
 /// Pool of independent terminal instances.
-/// Each call to `open_terminal()` claims a free slot (or reuses the least-recently-used
-/// one if all slots are taken). Instances are completely isolated — they have their own
+/// Each call to `open_terminal()` claims a free slot (none if all are taken:
+/// the window isn't opened). Instances are completely isolated — they have their own
 /// history, input buffer, cursor state and window ID.
 /// At sign-out (desktop::sign_out): end console programs still running in
 /// terminals and empty the terminals, text editors and file managers, so
@@ -1493,7 +1598,7 @@ pub static TERMINAL_EMU: Mutex<TerminalEmulator> = Mutex::new(TerminalEmulator::
 /// A terminal with `line` typed in; `run`: press Enter (VSH
 /// request_password_change runs PASSWD, so its hidden prompts start).
 pub fn open_terminal_with(line: &str, run: bool) {
-    let (_id, idx) = open_terminal(80, 80, 550, 380, 0);
+    let Some((_id, idx)) = open_terminal(80, 80, 550, 380, 0) else { return };
     let mut term = TERMINAL_POOL[idx].lock();
     term.input_buf = String::from(line);
     if run {
@@ -1501,7 +1606,7 @@ pub fn open_terminal_with(line: &str, run: bool) {
     }
 }
 
-pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize) {
+pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = crate::gui::desktop::DESKTOP_WM.lock().open("TERMINAL", x, y, w, h, z);
 
     // Try to find a slot that has no live window (window_id == 0 or window no
@@ -1520,17 +1625,11 @@ pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize) {
                 term.window_id = id;
                 term.slot = idx;
                 term.populate_welcome();
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-
-    // All slots are occupied — evict slot 0 (oldest) with a fresh instance.
-    let mut term = TERMINAL_POOL[0].lock();
-    *term = TerminalEmulator::new_const();
-    term.window_id = id;
-    term.populate_welcome();
-    (id, 0)
+    pool_full(id, "Terminals")
 }
 
 /// Find the pool index whose `window_id` matches `id`, if any.
@@ -1725,7 +1824,7 @@ impl AppLauncher {
                 for (i, (path, count)) in freq.files.iter().enumerate() {
                     let fy = ry + 30 + (i as i32 * 24);
                     let mut label = path.clone();
-                    if label.len() > 24 { label.truncate(21); label.push_str("..."); }
+                    if label.chars().count() > 24 { label = label.chars().take(21).collect(); label.push_str("..."); }
                     r.draw_text(&alloc::format!("{} ({})", label, count), rx, fy, p.text_primary);
                 }
             }
@@ -1768,7 +1867,7 @@ impl AppLauncher {
                 lines.push((String::from("Wi-Fi: no adapter"), p.text_secondary));
                 for (i, (text, colour)) in lines.iter().enumerate().take(8) {
                     let mut t = text.clone();
-                    if t.len() > 40 { t.truncate(37); t.push_str("..."); }
+                    if t.chars().count() > 40 { t = t.chars().take(37).collect(); t.push_str("..."); }
                     r.draw_text(&t, rx, ry + 30 + (i as i32 * 22), *colour);
                 }
             }
@@ -1792,7 +1891,11 @@ impl AppLauncher {
             let qs_btn_w = cw / 6;
             let idx = (x - cx) / qs_btn_w as i32;
             match idx {
-                0 => crate::vsh::shell::power_off(),
+                0 => {
+                    if crate::gui::desktop::confirm_twice("Shut down", "Click POWER again to shut down") {
+                        crate::vsh::shell::power_off();
+                    }
+                }
                 1 => { 
                     if self.overlay == QuickSettingOverlay::Volume { self.overlay = QuickSettingOverlay::None; }
                     else { self.overlay = QuickSettingOverlay::Volume; }
@@ -1810,7 +1913,9 @@ impl AppLauncher {
                     notify(NotifCategory::Info, "LOCKED", "Desktop locked");
                 }
                 5 => {
-                    crate::gui::desktop::sign_out();
+                    if crate::gui::desktop::confirm_twice("Sign out", "Click LOGOUT again to sign out") {
+                        crate::gui::desktop::sign_out();
+                    }
                 }
                 _ => {}
             }
@@ -1855,16 +1960,10 @@ impl AppLauncher {
                     return;
                 }
             }
-            QuickSettingOverlay::Network => {
-                if x >= rx && y >= ry + 30 && y < qs_y {
-                    let idx = (y - (ry + 30)) / 30;
-                    if idx >= 0 && idx < 4 {
-                        notify(NotifCategory::Success, "NETWORK", "Connected to network");
-                        self.overlay = QuickSettingOverlay::None;
-                        return;
-                    }
-                }
-            }
+            // The network panel only shows the connection as it is. (Its rows
+            // used to answer a click with "Connected to network", left from
+            // when they were a made-up Wi-Fi list.)
+            QuickSettingOverlay::Network => {}
         }
 
         // Check App grid
@@ -1972,7 +2071,7 @@ pub static APP_LAUNCHER_POOL: [Mutex<AppLauncher>; MAX_LAUNCHERS] = [
     Mutex::new(AppLauncher::new()),
 ];
 
-pub fn open_app_launcher(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize) {
+pub fn open_app_launcher(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = DESKTOP_WM.lock().open("APP LAUNCHER", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
@@ -1983,14 +2082,11 @@ pub fn open_app_launcher(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize)
             if launcher.window_id == 0 || !live_ids.contains(&launcher.window_id) {
                 *launcher = AppLauncher::new();
                 launcher.window_id = id;
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-    let mut launcher = APP_LAUNCHER_POOL[0].lock();
-    *launcher = AppLauncher::new();
-    launcher.window_id = id;
-    (id, 0)
+    pool_full(id, "Launchers")
 }
 
 pub fn launcher_slot_for_window(id: u32) -> Option<usize> {
@@ -2105,7 +2201,7 @@ pub static CLIPBOARD_VIEWER_POOL: [Mutex<ClipboardViewerApp>; MAX_CLIPBOARD_VIEW
     Mutex::new(ClipboardViewerApp::new()),
 ];
 
-pub fn open_clipboard_viewer(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize) {
+pub fn open_clipboard_viewer(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = DESKTOP_WM.lock().open("CLIPBOARD", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
@@ -2116,14 +2212,11 @@ pub fn open_clipboard_viewer(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, us
             if app.window_id == 0 || !live_ids.contains(&app.window_id) {
                 *app = ClipboardViewerApp::new();
                 app.window_id = id;
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-    let mut app = CLIPBOARD_VIEWER_POOL[0].lock();
-    *app = ClipboardViewerApp::new();
-    app.window_id = id;
-    (id, 0)
+    pool_full(id, "Clipboard viewers")
 }
 
 pub fn clipboard_viewer_slot_for_window(id: u32) -> Option<usize> {
@@ -2385,7 +2478,7 @@ pub static MESH_MANAGER_POOL: [Mutex<MeshManagerState>; MAX_MESH_MANAGERS] = [
     Mutex::new(MeshManagerState::new()),
 ];
 
-pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize) {
+pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = DESKTOP_WM.lock().open("MESH MANAGER", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
@@ -2396,14 +2489,11 @@ pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> (u32, usize)
             if app.window_id == 0 || !live_ids.contains(&app.window_id) {
                 *app = MeshManagerState::new();
                 app.window_id = id;
-                return (id, idx);
+                return Some((id, idx));
             }
         }
     }
-    let mut app = MESH_MANAGER_POOL[0].lock();
-    *app = MeshManagerState::new();
-    app.window_id = id;
-    (id, 0)
+    pool_full(id, "Mesh managers")
 }
 
 pub fn mesh_manager_slot_for_window(id: u32) -> Option<usize> {

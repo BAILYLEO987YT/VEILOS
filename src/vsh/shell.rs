@@ -70,8 +70,9 @@ enum OsAction {
     Launch(String),
     Focus(u32),
     Lock,
-    Shutdown,
-    Restart,
+    /// True: ask first (click again to confirm); false: `shutdown("now")`.
+    Shutdown(bool),
+    Restart(bool),
     /// A terminal with this line typed in; true: run it (Enter). How
     /// scripts reach the kernel's hidden password prompts.
     Terminal(String, bool),
@@ -191,7 +192,7 @@ fn read_text(path: &str) -> Result<String, String> {
         let vfs = &crate::fs::vfs::VFS;
         vfs.read_file(path)
     };
-    let bytes = bytes.map_err(|_| format!("cannot read {} (8.3 names only: e.g. /SHELL.VSH)", path))?;
+    let bytes = bytes.map_err(|_| format!("cannot read {}", path))?;
     core::str::from_utf8(&bytes).map(|s| s.to_string()).map_err(|_| format!("{} is not valid UTF-8", path))
 }
 
@@ -348,12 +349,19 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(VValue::None)
         }
         // Power needs system.power (the guest has none).
+        // shutdown() / restart() ask first (a second call within 5 s goes
+        // ahead), as a menu click should; shutdown("now") doesn't ask.
         "shutdown" | "restart" => {
+            let ask = match args.first().map(|a| &a.value) {
+                None => true,
+                Some(VValue::String(s)) if s.eq_ignore_ascii_case("now") => false,
+                Some(other) => return Some(Err(format!("{}(): expected no argument or \"now\", got {}", name, other.to_display()))),
+            };
             let me = crate::security::users::SESSION.lock().username.clone();
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
                 .capability_set_for(&me).has(crate::security::capability::Capability::SystemPower);
             if may {
-                PENDING.lock().push(if name == "shutdown" { OsAction::Shutdown } else { OsAction::Restart });
+                PENDING.lock().push(if name == "shutdown" { OsAction::Shutdown(ask) } else { OsAction::Restart(ask) });
             } else {
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", "This account can't restart or shut down");
             }
@@ -627,8 +635,16 @@ fn run_action(a: OsAction) {
         }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
-        OsAction::Shutdown => power_off(),
-        OsAction::Restart => crate::sys::power::reboot(crate::sys::power::Method::Any),
+        OsAction::Shutdown(ask) => {
+            if !ask || crate::gui::desktop::confirm_twice("Shut down", "Choose Shut down again to turn off") {
+                power_off();
+            }
+        }
+        OsAction::Restart(ask) => {
+            if !ask || crate::gui::desktop::confirm_twice("Restart", "Choose Restart again to restart") {
+                crate::sys::power::reboot(crate::sys::power::Method::Any);
+            }
+        }
     }
 }
 

@@ -42,7 +42,7 @@ use alloc::boxed::Box;
 use spin::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicBool, Ordering};
 use crate::println;
-use crate::gui::ui::{screen_w, screen_h};
+use crate::gui::ui::screen_w;
 use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{Widget, Renderer, Rect, ThemeKind, ACTIVE_THEME};
 use crate::net::distributed::NodeId;
@@ -188,6 +188,11 @@ impl DesktopWindow {
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> WindowHit {
+        // A minimized window isn't drawn, so it takes no clicks: without
+        // this, clicking where it last stood focused it while hidden.
+        if self.state == WindowState::Minimized {
+            return WindowHit::None;
+        }
         if self.frameless {
             return if self.rect.contains(x, y) { WindowHit::Content } else { WindowHit::None };
         }
@@ -479,7 +484,7 @@ impl DesktopWindowManager {
         // duplicate removal is harmless (retain with no match is a no-op).
         self.windows.retain(|w| w.id != id);
         if self.focused_id == Some(id) {
-            self.focused_id = self.windows.last().map(|w| w.id);
+            self.focus_next(id);
         }
         self.z_order_dirty = true;
     }
@@ -490,7 +495,7 @@ impl DesktopWindowManager {
     pub fn close_silent(&mut self, id: u32) {
         self.windows.retain(|w| w.id != id);
         if self.focused_id == Some(id) {
-            self.focused_id = self.windows.last().map(|w| w.id);
+            self.focus_next(id);
         }
         self.z_order_dirty = true;
     }
@@ -521,6 +526,30 @@ impl DesktopWindowManager {
     pub fn minimize(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
             w.state = WindowState::Minimized;
+        }
+        if self.focused_id == Some(id) {
+            self.focus_next(id);
+        }
+    }
+
+    /// Give the keyboard to the topmost window still showing other than
+    /// `except` (not to a minimized one, where typing would go unseen), or
+    /// to none.
+    fn focus_next(&mut self, except: u32) {
+        let next = self.windows.iter()
+            .filter(|w| w.id != except && w.state != WindowState::Minimized && !w.frameless)
+            .max_by_key(|w| w.z_order)
+            .map(|w| w.id);
+        match next {
+            Some(n) => {
+                // focus() returns early for the focused window.
+                self.focused_id = None;
+                self.focus(n);
+            }
+            None => {
+                self.focused_id = None;
+                crate::sched::kthread::FOREGROUND_PID.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -986,7 +1015,7 @@ impl DesktopBackground {
                 notify(
                     NotifCategory::Warning,
                     "Wallpaper",
-                    &alloc::format!("could not load {} (8.3 names only, JPG/PNG/GIF)", path),
+                    &alloc::format!("could not load {} (a JPG, PNG or GIF)", path),
                 );
                 // Keep the current wallpaper; with none, try the request this one replaced.
                 if self.wallpaper_path.is_none() {
@@ -1216,7 +1245,8 @@ impl Panel {
         for win in listed {
             self.taskbar_buttons.push(TaskbarButton {
                 window_id: win.id,
-                label:     win.title[..win.title.len().min(14)].to_uppercase(),
+                // Characters, not bytes: slicing a title mid-character panics.
+                label:     win.title.chars().take(14).collect::<String>().to_uppercase(),
                 active:    wm.focused_id == Some(win.id),
             });
         }
@@ -1354,7 +1384,8 @@ impl NotificationSystem {
 
     pub fn paint(&self) {
         let r = Renderer::new(0);
-        let mut y = screen_h() as i32 - TOAST_H as i32 - 8;
+        // Above the shell's taskbar, which is at the bottom (work_area).
+        let mut y = work_area().1 - TOAST_H as i32 - 8;
         let x     = screen_w() as i32 - TOAST_W as i32 - 8;
 
         for toast in self.toasts.iter().rev() {
@@ -1392,6 +1423,30 @@ impl NotificationSystem {
 }
 
 pub static NOTIF_SYS: Mutex<NotificationSystem> = Mutex::new(NotificationSystem::new());
+
+/// The action waiting for its second click (confirm_twice), and when it was
+/// asked for.
+static CONFIRM_ARMED: Mutex<Option<(&'static str, u64)>> = Mutex::new(None);
+const CONFIRM_MS: u64 = 5000;
+
+/// Ask before something that can't be undone (shut down, sign out): the first
+/// call says so in a notification and returns false; the same action again
+/// within 5 s returns true.
+pub fn confirm_twice(action: &'static str, prompt: &str) -> bool {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    {
+        let mut armed = CONFIRM_ARMED.lock();
+        if let Some((a, at)) = *armed {
+            if a == action && now.saturating_sub(at) < CONFIRM_MS {
+                *armed = None;
+                return true;
+            }
+        }
+        *armed = Some((action, now));
+    }
+    notify(NotifCategory::Warning, action, prompt);
+    false
+}
 
 /// Push a notification.
 pub fn notify(cat: NotifCategory, title: &str, body: &str) -> u64 {
@@ -2478,14 +2533,24 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
-            let mut wm = DESKTOP_WM.lock();
+            let Some(id) = DESKTOP_WM.lock().focused_id else { return };
             // A Windows program's window had the key itself (nt_user::key_event).
-            if wm.focused_id.is_some_and(crate::nt::user::owns) {
+            if crate::nt::user::owns(id) {
                 return;
             }
-            let _ = wm.handle_arrow_navigation(key);
+            // The focused app's own keys: arrows, Home/End, Page Up/Down,
+            // Delete. (Moving windows between tiles is Win+arrows.)
+            if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+                crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().on_raw(key);
+            }
         }
     }
+}
+
+/// Win+arrows: move the focused window to the next tile that way (a Windows
+/// program's window too, as on Windows).
+pub fn tile_focused(key: pc_keyboard::KeyCode) {
+    let _ = DESKTOP_WM.lock().handle_arrow_navigation(key);
 }
 
 pub fn dispatch_key(ch: char) {
@@ -2517,8 +2582,8 @@ pub fn dispatch_key(ch: char) {
                 // Check whether this is a live Win32 window before dispatching.
                 // If the EXE has exited and its veilos window ID is stale (the
                 // window was removed from WIN32_USER but focused_id hasn't been
-                // updated yet), find_hwnd_by_veilos_id() returns None and we fall
-                // through to the terminal instead of silently dropping the key.
+                // updated yet), find_hwnd_by_veilos_id() returns None and the
+                // key is dropped below.
                 let is_live_win32 = crate::exec::loader::lock_guard::lock_tracked(&crate::nt::win32_user::WIN32_USER)
                     .find_hwnd_by_veilos_id(id)
                     .is_some();
@@ -2527,13 +2592,16 @@ pub fn dispatch_key(ch: char) {
                     crate::nt::win32_user::dispatch_veilos_input(id, crate::nt::win32_user::WM_CHAR, ch as u64, 0);
                     return;
                 }
-                // focused_id points at a window that no longer exists in any known
-                // pool.  Clear stale focus so the next interaction refocuses naturally,
-                // then route to the boot terminal.
-                DESKTOP_WM.lock().focused_id = None;
+                // A window that takes no typing (the file manager, a viewer):
+                // the key does nothing. One that's gone: drop the stale focus.
+                let mut wm = DESKTOP_WM.lock();
+                if wm.focused_id == Some(id) && !wm.windows.iter().any(|w| w.id == id) {
+                    wm.focused_id = None;
+                }
             }
-            // Fallback: send to pool slot 0 (the boot terminal).
-            crate::userland::apps::TERMINAL_POOL[0].lock().on_key(ch);
+            // No window has the keyboard: the key goes nowhere. (It used to go
+            // to terminal slot 0, whose window was closed by then, so typing on
+            // an empty desktop ran commands nobody could see.)
         }
     }
 }
@@ -2875,8 +2943,8 @@ pub mod dispatch_key_bug_tests {
 //         terminal `focused_id` values, the char arrives in exactly the
 //         correct pool slot's input_buf — no other slot is affected.
 //
-//   P2b — None fallback: for all printable chars with `focused_id = None`,
-//         the char arrives in TERMINAL_POOL[0].input_buf.
+//   P2b — No focus: for all printable chars with `focused_id = None`,
+//         the char reaches no terminal (TERMINAL_POOL[0] is unchanged).
 //
 //   P2c — Live Win32 routing: for all printable chars with a live Win32
 //         `focused_id`, a WM_CHAR message with the correct w_param is
@@ -3082,19 +3150,16 @@ pub mod dispatch_key_preservation_tests {
     }
 
     // ------------------------------------------------------------------
-    // P2b — None Fallback Preservation
+    // P2b — No focus, no typing
     //
-    // For every printable character with focused_id = None, dispatch_key
-    // must route the character to TERMINAL_POOL[0].input_buf.  This path
-    // was correct before the fix and must remain correct after it.
+    // With focused_id = None no window has the keyboard, so dispatch_key
+    // must not route characters anywhere. (It used to fall back to
+    // TERMINAL_POOL[0], whose window was closed by then: typing on an empty
+    // desktop ran commands in a terminal nobody could see.)
     // ------------------------------------------------------------------
     pub fn test_p2b_none_fallback() {
         setup();
 
-        // Make sure TERMINAL_POOL[0] has no registered window so
-        // terminal_slot_for_window(0) returns None and we truly exercise
-        // the fallback path (focused_id == None → bottom of dispatch_key).
-        // We save and restore window_id in case the boot terminal is set up.
         let saved_win_id = TERMINAL_POOL[0].lock().window_id;
         TERMINAL_POOL[0].lock().window_id = 0;
 
@@ -3109,10 +3174,9 @@ pub mod dispatch_key_preservation_tests {
             let post = TERMINAL_POOL[0].lock().input_buf.len();
 
             assert!(
-                post > pre,
-                "P2b FAIL: dispatch_key({:?}) with focused_id=None did NOT \
-                 route character to TERMINAL_POOL[0].input_buf. \
-                 pre={}, post={}. Fallback path is broken.",
+                post == pre,
+                "P2b FAIL: dispatch_key({:?}) with focused_id=None reached \
+                 TERMINAL_POOL[0].input_buf (pre={}, post={}).",
                 ch, pre, post
             );
         }
@@ -3208,9 +3272,9 @@ pub mod dispatch_key_preservation_tests {
         test_p2a_live_terminal_routing();
         crate::println!("[TEST]   P2a: PASS — chars routed to correct terminal slot only");
 
-        crate::println!("[TEST]   P2b: None fallback preservation ...");
+        crate::println!("[TEST]   P2b: no focus, no typing ...");
         test_p2b_none_fallback();
-        crate::println!("[TEST]   P2b: PASS — chars with focused_id=None reached TERMINAL_POOL[0]");
+        crate::println!("[TEST]   P2b: PASS — chars with focused_id=None went nowhere");
 
         crate::println!("[TEST]   P2c: Live Win32 routing preservation ...");
         test_p2c_live_win32_routing();
@@ -3219,7 +3283,7 @@ pub mod dispatch_key_preservation_tests {
         crate::println!("[TEST] dispatch_key preservation — ALL PASS");
         crate::println!("[TEST] All three preservation properties hold:");
         crate::println!("[TEST]   Terminal routing:  correct slot only, no spillover");
-        crate::println!("[TEST]   None fallback:     always reaches TERMINAL_POOL[0]");
+        crate::println!("[TEST]   No focus:          keys go nowhere");
         crate::println!("[TEST]   Win32 routing:     WM_CHAR queued, no double-route");
     }
 }

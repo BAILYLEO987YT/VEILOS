@@ -296,12 +296,24 @@ impl ClipboardManager {
     }
 
     pub fn paste_files(&mut self, pid: u32) -> Option<(Vec<String>, bool)> {
+        // A cut that has been pasted leaves nothing to paste, as on Windows
+        // (not the entry copied before it).
+        let newest = self.history.iter().position(|e| match e.channel {
+            ClipboardChannel::AppRestricted => e.source_pid == pid,
+            _ => true,
+        });
+        if let Some(i) = newest {
+            if self.history[i].consumed && self.history[i].is_cut {
+                return None;
+            }
+        }
         let idx = self.latest_for_pid(pid)?;
         let result = match &self.history[idx].data {
             ClipboardData::FilePaths(p) => Some((p.clone(), self.history[idx].is_cut)),
             _ => None,
         };
-        if self.history[idx].storage == ClipboardStorage::Clear {
+        // A cut is used up by its paste (the files have moved), as on Windows.
+        if self.history[idx].storage == ClipboardStorage::Clear || self.history[idx].is_cut {
             self.history[idx].consumed = true;
         }
         result
@@ -537,28 +549,73 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
             let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
             let dest_dir = fm.cwd.clone();
             drop(fm);
+            let mut done = 0usize;
+            let mut failed = 0usize;
             for src_path in &paths {
-                let file_name = src_path.split('/').last().unwrap_or("file");
-                let dest_path = if dest_dir == "/" {
-                    format!("/{}", file_name)
-                } else {
-                    format!("{}/{}", dest_dir, file_name)
-                };
-                let data = match crate::fs::vfs::VFS.read_file(src_path) {
-                    Ok(d) => d, Err(_) => continue,
-                };
-                let _ = crate::fs::vfs::VFS.write_file(&dest_path, &data);
-                // For cut, we'd delete source but VFS has no delete_file yet.
-                let _ = is_cut;
+                match paste_one(src_path, &dest_dir, is_cut) {
+                    Ok(()) => done += 1,
+                    Err(()) => failed += 1,
+                }
             }
             crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-            crate::gui::desktop::notify(
-                crate::gui::desktop::NotifCategory::Success, "CLIPBOARD",
-                &format!("Pasted {} file(s)", paths.len()),
-            );
+            let verb = if is_cut { "Moved" } else { "Pasted" };
+            if failed == 0 {
+                crate::gui::desktop::notify(
+                    crate::gui::desktop::NotifCategory::Success, "CLIPBOARD",
+                    &format!("{} {} file(s)", verb, done),
+                );
+            } else {
+                crate::gui::desktop::notify(
+                    crate::gui::desktop::NotifCategory::Warning, "CLIPBOARD",
+                    &format!("{} {} file(s); {} could not be", verb, done, failed),
+                );
+            }
         }
         return;
     }
+}
+
+/// Copy (or with `is_cut`, move) the file at `src` into the folder `dest_dir`,
+/// with the same checks as dragging it there (security::access, which says
+/// why in a notification). An existing file of that name is kept: the copy is
+/// named "name (2).ext" and so on. Folders aren't copied yet.
+fn paste_one(src: &str, dest_dir: &str, is_cut: bool) -> Result<(), ()> {
+    use crate::security::access::{user_may, note_created, session_uid, Op};
+    let vfs = &crate::fs::vfs::VFS;
+    let file_name = src.rsplit('/').next().unwrap_or("file");
+    let join = |name: &str| if dest_dir == "/" { format!("/{}", name) } else { format!("{}/{}", dest_dir.trim_end_matches('/'), name) };
+    let mut dest = join(file_name);
+    if dest.eq_ignore_ascii_case(src) {
+        // Cut and pasted where it already is: nothing to do. A copy there
+        // gets the next free name.
+        if is_cut { return Ok(()); }
+    }
+    if vfs.stat(&dest).is_some() {
+        let (stem, ext) = match file_name.rfind('.') {
+            Some(i) if i > 0 => (&file_name[..i], &file_name[i..]),
+            _ => (file_name, ""),
+        };
+        dest = (2..1000)
+            .map(|n| join(&format!("{} ({}){}", stem, n, ext)))
+            .find(|p| vfs.stat(p).is_none())
+            .ok_or(())?;
+    }
+    if !user_may(src, Op::Read)
+        || !crate::security::mode::user_may_change(&dest, false)
+        || (is_cut && !crate::security::mode::user_may_change(src, true)) {
+        return Err(());
+    }
+    note_created(session_uid(), &dest);
+    // A move on one volume is a rename; otherwise copy, then delete.
+    if is_cut && vfs.rename(src, &dest).is_ok() {
+        return Ok(());
+    }
+    let data = vfs.read_file(src).map_err(|_| ())?;
+    vfs.write_file(&dest, &data).map_err(|_| ())?;
+    if is_cut {
+        vfs.delete_file(src).map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 pub fn clipboard_select_all() {
