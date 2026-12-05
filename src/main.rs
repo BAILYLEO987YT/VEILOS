@@ -671,6 +671,9 @@ pub static WIN_HELD: core::sync::atomic::AtomicBool =
 /// extended): its repeats and release are swallowed too, so programs don't
 /// see a release with no press.
 static SHORTCUT_KEY: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+/// Ctrl+Shift+C (1) or V (2) went to the clipboard, not a console program:
+/// its release is kept from the program too.
+static CLIP_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
 /// False if it isn't one, and the key goes on as usual.
@@ -833,8 +836,12 @@ async fn gui_refresh_task() {
 
                 // -----| Track modifier key state from raw scancodes |-----
                 if pause_event.is_none() { match sc {
-                    0x2A | 0x36 => { SHIFT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift down
-                    0xAA | 0xB6 => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
+                    // E0 2A / E0 AA are not Shift: a keyboard sends them
+                    // around the extended keys (arrows, Home, ...) as "fake
+                    // shifts", E0 AA before one while Shift is held. Taking
+                    // them as Shift up lost Shift for Shift+arrow selection.
+                    0x2A | 0x36 if !extended => { SHIFT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift down
+                    0xAA | 0xB6 if !extended => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
                     0x1D        => { CTRL_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }  // LCtrl down (also RCtrl via 0xE0 prefix)
                     0x9D        => { CTRL_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LCtrl/RCtrl up
                     0x38        => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // LAlt down
@@ -923,6 +930,39 @@ async fn gui_refresh_task() {
                         let mut kb_guard = KB.lock();
                         kb_guard.as_mut().unwrap().process_keyevent(ev.clone())
                     };
+
+                    // Ctrl+Shift+C / Ctrl+Shift+V copy and paste in a
+                    // terminal running a console program, which otherwise
+                    // has every key (its Ctrl+C is a break, as on Windows).
+                    // The key's release is kept from the program too.
+                    if !program_key && on_desktop {
+                        use core::sync::atomic::Ordering::Relaxed;
+                        let code = match ev.code {
+                            pc_keyboard::KeyCode::C => 1,
+                            pc_keyboard::KeyCode::V => 2,
+                            _ => 0,
+                        };
+                        if code != 0 {
+                            if ev.state == pc_keyboard::KeyState::Up {
+                                if CLIP_KEY.load(Relaxed) == code {
+                                    CLIP_KEY.store(0, Relaxed);
+                                    continue;
+                                }
+                            } else if CTRL_HELD.load(Relaxed) && SHIFT_HELD.load(Relaxed)
+                                && crate::userland::apps::console_has_keyboard()
+                            {
+                                CLIP_KEY.store(code, Relaxed);
+                                crate::security::users::SESSION.lock().touch();
+                                if code == 1 {
+                                    crate::gui::clipboard::clipboard_copy();
+                                } else {
+                                    crate::gui::clipboard::clipboard_paste();
+                                }
+                                ui_dirty = true;
+                                continue;
+                            }
+                        }
+                    }
 
                     // A terminal running a console program takes keys whole:
                     // key events with VK codes and modifiers, down and up.

@@ -1506,8 +1506,8 @@ pub enum ContextAction {
     NewFolder, NewFile, Properties,
     ChannelSelect(crate::gui::clipboard::ClipboardChannel),
     PasteFromHistory(usize),
-    CopyToDesktop(alloc::string::String),
-    MoveToDesktop(alloc::string::String),
+    CopyToDesktop(alloc::vec::Vec<alloc::string::String>),
+    MoveToDesktop(alloc::vec::Vec<alloc::string::String>),
 }
 
 pub struct ContextMenuItem {
@@ -2225,6 +2225,9 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().handle_click(x, y);
     } else if let Some(idx) = crate::userland::apps::mesh_manager_slot_for_window(window_id) {
         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
+        // Selecting the output with the mouse.
+        crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -2233,12 +2236,6 @@ pub fn dispatch_pending_click(click: PendingClick) {
             0, 
             (y as u64) << 16 | (x as u64)
         );
-    }
-    // Terminals are keyboard-driven; a content click just transfers focus,
-    // which on_mouse_down already handled before returning the PendingClick.
-    // However, we should also send a message to ensure the app knows it was clicked.
-    if let Some(_idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
-        crate::nt::win32_user::dispatch_veilos_input(window_id, crate::nt::win32_user::WM_LBUTTONDOWN, 0, (y as u64) << 16 | (x as u64));
     }
 }
 
@@ -2301,30 +2298,15 @@ pub fn poll_input() {
                         ContextAction::PasteFromHistory(idx) => {
                             crate::gui::clipboard::clipboard_paste_at(idx);
                         }
-                        ContextAction::CopyToDesktop(src) => {
-                            let file_name = src.split('/').last().unwrap_or("file");
-                            let dest = alloc::format!("/Desktop/{}", file_name);
-                            if !crate::security::access::user_may(&src, crate::security::access::Op::Read)
-                                || !crate::security::mode::user_may_change(&dest, false) {
-                                // (told in a notification)
-                            } else if let Ok(data) = crate::fs::vfs::VFS.read_file(&src) {
-                                crate::security::access::note_created(crate::security::access::session_uid(), &dest);
-                                let _ = crate::fs::vfs::VFS.write_file(&dest, &data);
-                            }
+                        // Into the signed-in user's desktop folder, as a
+                        // paste there (a file of the same name is kept).
+                        ContextAction::CopyToDesktop(paths) => {
+                            let dir = DESKTOP_BG.lock().get_desktop_dir();
+                            crate::gui::clipboard::copy_files_into(&paths, &dir, false, "DESKTOP", "Copied");
                         }
-                        ContextAction::MoveToDesktop(src) => {
-                            let file_name = src.split('/').last().unwrap_or("file");
-                            let dest = alloc::format!("/Desktop/{}", file_name);
-                            let vfs = &crate::fs::vfs::VFS;
-                            if !crate::security::access::user_may(&src, crate::security::access::Op::Read)
-                                || !crate::security::mode::user_may_change(&dest, false) || !crate::security::mode::user_may_change(&src, true) {
-                                // (told in a notification)
-                            } else if let Ok(data) = vfs.read_file(&src) {
-                                crate::security::access::note_created(crate::security::access::session_uid(), &dest);
-                                if vfs.write_file(&dest, &data).is_ok() {
-                                    let _ = vfs.delete_file(&src);
-                                }
-                            }
+                        ContextAction::MoveToDesktop(paths) => {
+                            let dir = DESKTOP_BG.lock().get_desktop_dir();
+                            crate::gui::clipboard::copy_files_into(&paths, &dir, true, "DESKTOP", "Moved");
                         }
                         _ => {}
                     }
@@ -2477,10 +2459,16 @@ pub fn poll_input() {
         }
     } else {
         if !mb && last_mb {
-            let mut dd = crate::userland::apps::GLOBAL_DRAG_DROP.lock();
-            if let Some(state) = dd.take() {
+            let taken = crate::userland::apps::GLOBAL_DRAG_DROP.lock().take();
+            if let Some(state) = taken {
                 if state.is_dragging {
-                    handle_drop(state.source_path, mx as i32, my as i32);
+                    handle_drop(state.sources, mx as i32, my as i32);
+                } else if let Some((wid, row)) = state.collapse_to {
+                    if let Some(idx) = crate::userland::apps::fm_slot_for_window(wid) {
+                        if let Some(mut fm) = crate::userland::apps::FILE_MANAGER_POOL[idx].try_lock() {
+                            fm.collapse_selection(row);
+                        }
+                    }
                 }
             }
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
@@ -2536,57 +2524,47 @@ pub fn poll_input() {
     }
 }
 
-pub fn handle_drop(source_path: alloc::string::String, x: i32, y: i32) {
+/// Files dragged from a File Manager were let go at (x, y): into a File
+/// Manager's folder they are copied (clipboard::copy_files_into: checked,
+/// and a file of the same name there is kept, the copy renamed); on the
+/// desktop a menu offers to copy or move them there. Onto another window,
+/// its title bar or the taskbar, nothing happens.
+pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+    let (top, bottom) = work_area();
+    if y < top || y >= bottom {
+        return;
+    }
     let wm = DESKTOP_WM.lock();
-    let target_win_id = wm.windows.iter().rev().find(|w| {
-        x >= w.rect.x && x < w.rect.x + w.rect.w as i32 &&
-        y >= w.rect.y && y < w.rect.y + w.rect.h as i32
-    }).map(|w| w.id);
+    let over_window = wm.window_at(x, y);
+    let target_win_id = wm.content_at(x, y);
     drop(wm);
 
     if let Some(id) = target_win_id {
         if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-            let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-            let target_cwd = fm.cwd.clone();
-            drop(fm);
-            
-            let source_filename = match source_path.rfind('/') {
-                Some(pos) => &source_path[pos + 1..],
-                None => &source_path,
-            };
-            
-            let target_path = if target_cwd == "/" {
-                alloc::format!("/{}", source_filename)
-            } else {
-                alloc::format!("{}/{}", target_cwd, source_filename)
-            };
-            
-            if target_path != source_path
-                && crate::security::access::user_may(&source_path, crate::security::access::Op::Read)
-                && crate::security::mode::user_may_change(&target_path, false) {
-                crate::security::access::note_created(crate::security::access::session_uid(), &target_path);
-                let vfs = &crate::fs::vfs::VFS;
-                if let Ok(data) = vfs.read_file(&source_path) {
-                    if vfs.write_file(&target_path, &data).is_ok() {
-                        notify(NotifCategory::Success, "COPIED", &target_path);
-                        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-                    }
-                }
+            let target_cwd = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().cwd.clone();
+            // Dropped into the folder they're in: nothing to do.
+            let parent = |p: &str| match p.rfind('/') { Some(0) | None => alloc::string::String::from("/"), Some(i) => alloc::string::String::from(&p[..i]) };
+            let to_copy: alloc::vec::Vec<alloc::string::String> = sources.into_iter()
+                .filter(|p| !parent(p).eq_ignore_ascii_case(&target_cwd))
+                .collect();
+            if !to_copy.is_empty() {
+                crate::gui::clipboard::copy_files_into(&to_copy, &target_cwd, false, "FILE MANAGER", "Copied");
+                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
             }
         }
-    } else {
+    } else if !over_window {
         // Dropped on the desktop background
         let mut cm = CONTEXT_MENU.lock();
         cm.items.clear();
-        cm.items.push(ContextMenuItem { 
-            label: alloc::string::String::from("Copy to Desktop"), 
-            action: ContextAction::CopyToDesktop(source_path.clone()), 
-            enabled: true 
+        cm.items.push(ContextMenuItem {
+            label: alloc::string::String::from("Copy to Desktop"),
+            action: ContextAction::CopyToDesktop(sources.clone()),
+            enabled: true
         });
-        cm.items.push(ContextMenuItem { 
-            label: alloc::string::String::from("Move to Desktop"), 
-            action: ContextAction::MoveToDesktop(source_path), 
-            enabled: true 
+        cm.items.push(ContextMenuItem {
+            label: alloc::string::String::from("Move to Desktop"),
+            action: ContextAction::MoveToDesktop(sources),
+            enabled: true
         });
         cm.x = x;
         cm.y = y;
@@ -2616,8 +2594,6 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     }
 }
 
-/// Win+arrows: move the focused window to the next tile that way (a Windows
-/// program's window too, as on Windows).
 /// Ctrl+S: save the focused text editor's file.
 pub fn save_focused() {
     let focused = DESKTOP_WM.lock().focused_id;
@@ -2628,6 +2604,8 @@ pub fn save_focused() {
     }
 }
 
+/// Win+arrows: move the focused window to the next tile that way (a Windows
+/// program's window too, as on Windows).
 pub fn tile_focused(key: pc_keyboard::KeyCode) {
     let _ = DESKTOP_WM.lock().handle_arrow_navigation(key);
 }
@@ -2940,9 +2918,10 @@ pub fn paint_desktop(ms: u64) {
                         let my = state_mouse.y as i32;
                         drop(state_mouse);
                         let r = crate::gui::gui_toolkit::Renderer::new(0);
-                        let filename = match state.source_path.rfind('/') {
-                            Some(pos) => &state.source_path[pos + 1..],
-                            None => &state.source_path,
+                        let label;
+                        let filename = match state.sources.as_slice() {
+                            [one] => one.rsplit('/').next().unwrap_or(one),
+                            many => { label = alloc::format!("{} items", many.len()); &label }
                         };
                         let w = (r.text_width(filename) + 16) as u32;
                         r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });

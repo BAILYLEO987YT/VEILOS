@@ -148,6 +148,10 @@ fn click_in<T: Scrollable>(pool: &[Mutex<T>], id: u32, rect: Rect, x: i32, y: i3
     false
 }
 
+/// A drag selection changed while the pointer may be standing still (it
+/// scrolled the text): the next frame repaints (needs_animation_refresh).
+static SELECTION_MOVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// The wheel and scroll bar thumbs, from the input poll. May run in the timer
 /// interrupt: try_lock only, and nothing is held across the two kinds.
 pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
@@ -166,8 +170,39 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
-    drag_in(&TEXT_EDITOR_POOL, y, left);
+    for slot in &TEXT_EDITOR_POOL {
+        let Some(mut ed) = slot.try_lock() else { continue };
+        if !ed.selecting { continue; }
+        let id = ed.window_id;
+        let rect = if left {
+            match DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.rect)) {
+                Some(r) => r,
+                None => continue,
+            }
+        } else {
+            Rect::new(0, 0, 0, 0) // Not used once the button is up.
+        };
+        if ed.drag_select(rect, x, y, left) {
+            SELECTION_MOVED.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
     drag_in(&TERMINAL_POOL, y, left);
+    for slot in &TERMINAL_POOL {
+        let Some(mut term) = slot.try_lock() else { continue };
+        if !term.selecting { continue; }
+        let id = term.window_id;
+        let rect = if left {
+            match DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.rect)) {
+                Some(r) => Some(r),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        if term.drag_select(rect, x, y) {
+            SELECTION_MOVED.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
 }
 
@@ -193,6 +228,11 @@ pub struct TextEditorState {
     thumb_grab: Option<i32>,
     /// The path being typed into the header (Save as), while it's edited.
     pub path_edit: Option<String>,
+    /// The left button went down in the text and is still held: moving the
+    /// pointer extends the selection (scroll_pointer).
+    selecting: bool,
+    /// When a drag past the top or bottom of the text last scrolled a row.
+    auto_scroll_ms: u64,
 }
 
 const EDITOR_ROW_H: i32 = 16;
@@ -229,7 +269,7 @@ impl Scrollable for TextEditorState {
 
 impl TextEditorState {
     pub const fn new_const() -> Self {
-        Self { window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0, selection_start: None, selection_end: None, thumb_grab: None, path_edit: None }
+        Self { window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0, selection_start: None, selection_end: None, thumb_grab: None, path_edit: None, selecting: false, auto_scroll_ms: 0 }
     }
 
     pub fn paint(&self) {
@@ -325,6 +365,53 @@ impl TextEditorState {
         match (self.selection_start, self.selection_end) {
             (Some(a), Some(b)) if a != b => Some((a.min(b), a.max(b))),
             _ => None,
+        }
+    }
+
+    /// The selected text, if any (Ctrl+C).
+    pub fn selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.selection()?;
+        Some(self.content.chars().skip(lo).take(hi - lo).collect())
+    }
+
+    /// Take the selected text out and return it (Ctrl+X).
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        let mut chars: Vec<char> = self.content.chars().collect();
+        self.delete_selection(&mut chars);
+        self.content = chars.into_iter().collect();
+        self.follow_cursor();
+        Some(text)
+    }
+
+    /// Put `text` in place of the selection, or at the cursor (Ctrl+V).
+    pub fn insert_text(&mut self, text: &str) {
+        if self.path_edit.is_some() { return; }
+        let mut chars: Vec<char> = self.content.chars().collect();
+        self.delete_selection(&mut chars);
+        let pos = self.cursor_pos.min(chars.len());
+        let n = text.chars().count();
+        chars.splice(pos..pos, text.chars());
+        self.content = chars.into_iter().collect();
+        self.cursor_pos = pos + n;
+        self.follow_cursor();
+    }
+
+    /// Select the whole text, the cursor at its end (Ctrl+A).
+    pub fn select_all(&mut self) {
+        let len = self.content.chars().count();
+        self.selection_start = Some(0);
+        self.selection_end = Some(len);
+        self.cursor_pos = len;
+        self.follow_cursor();
+    }
+
+    /// Where a Shift selection runs from: the end of the selection away from
+    /// the cursor, or the cursor when nothing is selected.
+    fn anchor(&self) -> usize {
+        match (self.selection(), self.selection_start, self.selection_end) {
+            (Some(_), Some(a), Some(b)) => if a == self.cursor_pos { b } else { a },
+            _ => self.cursor_pos,
         }
     }
 
@@ -459,10 +546,91 @@ impl TextEditorState {
             }
             _ => return,
         };
-        self.selection_start = None;
-        self.selection_end = None;
-        self.cursor_pos = new_pos;
+        let sel = self.selection();
+        if crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed) {
+            // Shift: the selection runs from where it was anchored (the end
+            // away from the cursor, or the cursor itself) to the new place.
+            self.selection_start = Some(self.anchor());
+            self.selection_end = Some(new_pos);
+        } else {
+            self.selection_start = None;
+            self.selection_end = None;
+        }
+        self.cursor_pos = match (key, sel) {
+            // Without Shift, Left/Right leave a selection at its start/end.
+            (K::ArrowLeft, Some((lo, _))) if !crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed) => lo,
+            (K::ArrowRight, Some((_, hi))) if !crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed) => hi,
+            _ => new_pos,
+        };
         self.follow_cursor();
+    }
+
+    /// The character place nearest the point (x, y) in the text, for a
+    /// window at `rect`. Above or below the text it is on the line just out
+    /// of view, so a drag there selects on into it.
+    fn pos_at(&self, rect: Rect, x: i32, y: i32) -> usize {
+        let chars: Vec<char> = self.content.chars().collect();
+        let a = self.area(rect);
+        let top = self.top(a.rows);
+        let row = if y < a.y {
+            top.saturating_sub(1)
+        } else if y >= a.y + a.h as i32 {
+            top + a.rows
+        } else {
+            top + ((y - a.y) / EDITOR_ROW_H) as usize
+        };
+        // The line's start: past `row` newlines; beyond the last line, the
+        // end of the text.
+        let mut s = 0;
+        for _ in 0..row {
+            match chars[s..].iter().position(|&c| c == '\n') {
+                Some(i) => s += i + 1,
+                None => return chars.len(),
+            }
+        }
+        let mut end = chars[s..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| s + i);
+        if end > s && chars[end - 1] == '\r' { end -= 1; }
+        // The column boundary nearest the pointer (half a cell rounds up).
+        let cell = crate::gui::text::MONO_CELL_W;
+        let dx = x - (rect.x + 1 + 8);
+        let col = if dx <= 0 { 0 } else { ((dx + cell / 2) / cell) as usize };
+        let mut q = s;
+        while q < end && editor_col(&chars, s, q + 1) <= col { q += 1; }
+        q
+    }
+
+    /// The pointer moved with the left button held after a click in the
+    /// text: the selection follows it, scrolling a row at a time (every
+    /// 60 ms) while it is past the top or bottom. False once the button is
+    /// up or nothing changed.
+    fn drag_select(&mut self, rect: Rect, x: i32, y: i32, left: bool) -> bool {
+        if !self.selecting { return false; }
+        if !left {
+            self.selecting = false;
+            if self.selection().is_none() {
+                self.selection_start = None;
+                self.selection_end = None;
+            }
+            return false;
+        }
+        let a = self.area(rect);
+        let now = crate::arch::time::now_ms();
+        let mut scrolled = false;
+        if (y < a.y || y >= a.y + a.h as i32) && now.wrapping_sub(self.auto_scroll_ms) >= 60 {
+            let before = self.scroll_y;
+            if y < a.y {
+                self.scroll_y = self.scroll_y.saturating_sub(1);
+            } else if self.scroll_y + a.rows < self.total() {
+                self.scroll_y += 1;
+            }
+            self.auto_scroll_ms = now;
+            scrolled = self.scroll_y != before;
+        }
+        let p = self.pos_at(rect, x, y);
+        let moved = self.selection_end != Some(p);
+        self.selection_end = Some(p);
+        self.cursor_pos = p;
+        moved || scrolled
     }
 
     /// Scroll so the cursor's line is in view.
@@ -488,11 +656,25 @@ impl TextEditorState {
         let cx = win.rect.x + 1;
         let cy = win.rect.y + 36;
         let cw = win.rect.w.saturating_sub(2);
+        let rect = win.rect;
         drop(wm);
 
         let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
         let path_rect = Rect::new(cx, cy, (save_rect.x - cx).max(0) as u32, EDITOR_HEADER_H);
-        if save_rect.contains(x, y) {
+        if y >= self.area(rect).y {
+            // In the text: the cursor goes where the click is and a
+            // selection starts there (Shift: the selection runs on from its
+            // anchor, or from the cursor, to the click).
+            let p = self.pos_at(rect, x, y);
+            if crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed) {
+                self.selection_start = Some(self.anchor());
+            } else {
+                self.selection_start = Some(p);
+            }
+            self.selection_end = Some(p);
+            self.cursor_pos = p;
+            self.selecting = true;
+        } else if save_rect.contains(x, y) {
             if self.path_edit.is_some() { self.finish_save_as(); } else { self.save(); }
         } else if path_rect.contains(x, y) && self.path_edit.is_none() {
             self.begin_save_as();
@@ -776,6 +958,9 @@ pub fn needs_animation_refresh(ms: u64) -> bool {
     if TERMINAL_OUTPUT.swap(false, core::sync::atomic::Ordering::AcqRel) {
         return true;
     }
+    if SELECTION_MOVED.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return true;
+    }
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     if let Some(fid) = focused_id {
         for slot in MEDIA_VIEWER_POOL.iter() {
@@ -801,7 +986,9 @@ pub struct FileManagerState {
     pub entries:   Vec<FileEntry>,
     pub selected:  Option<usize>,
     pub scroll_y:  u32,
-    /// Indices of multi-selected entries (Ctrl+Click to toggle).
+    /// The selected entries when there is more than one, or one chosen
+    /// with Ctrl+click (Ctrl+click toggles, Shift+click takes a range from
+    /// `selected`, Ctrl+A all). Empty: just `selected` is.
     pub multi_selected: Vec<usize>,
     /// Drag-and-drop state.
     pub dragging_entry: Option<usize>,
@@ -861,10 +1048,48 @@ impl FileManagerState {
         }
     }
 
+    /// Entry `i` is selected (drawn highlighted; copied, cut and dragged).
+    pub fn is_selected(&self, i: usize) -> bool {
+        if self.multi_selected.is_empty() { self.selected == Some(i) } else { self.multi_selected.contains(&i) }
+    }
+
+    /// The selected entries' full paths, in list order (not "..").
+    pub fn selected_paths(&self) -> Vec<String> {
+        (0..self.entries.len())
+            .filter(|&i| self.is_selected(i) && self.entries[i].name != "..")
+            .map(|i| self.entry_path(i))
+            .collect()
+    }
+
+    fn entry_path(&self, i: usize) -> String {
+        let name = &self.entries[i].name;
+        if self.cwd == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", self.cwd, name) }
+    }
+
+    /// Ctrl+A: every entry but "..".
+    pub fn select_all(&mut self) {
+        self.multi_selected = (0..self.entries.len()).filter(|&i| self.entries[i].name != "..").collect();
+        if self.selected.is_none() { self.selected = self.multi_selected.first().copied(); }
+    }
+
     pub fn refresh(&mut self) {
         // Set default cwd if not yet initialised.
         if self.cwd.is_empty() { self.cwd = String::from("/"); }
+        // Rows are numbered by place in the list, which can change: the
+        // selected entries are found again by name afterwards.
+        let multi: Vec<String> = self.multi_selected.iter()
+            .filter_map(|&i| self.entries.get(i))
+            .map(|e| e.name.clone())
+            .collect();
+        let anchor = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
         self.entries.clear();
+        self.list_entries();
+        self.selected = anchor.and_then(|n| self.entries.iter().position(|e| e.name == n));
+        self.multi_selected = (0..self.entries.len()).filter(|&i| multi.contains(&self.entries[i].name)).collect();
+    }
+
+    /// refresh: read the folder into `entries` (and the notice).
+    fn list_entries(&mut self) {
         self.notice = None;
         if self.cwd != "/" {
             self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true });
@@ -901,6 +1126,7 @@ impl FileManagerState {
             self.cwd = alloc::format!("{}/{}", self.cwd, name);
         }
         self.selected = None;
+        self.multi_selected.clear();
         self.scroll_y = 0;
         self.thumb_grab = None;
         self.refresh();
@@ -939,7 +1165,7 @@ impl FileManagerState {
 
         for (i, entry) in self.entries.iter().enumerate().skip(start).take(max_rows) {
             let ey     = list_y + (i - start) as i32 * row_h;
-            let row_bg = if self.selected == Some(i) { p.selection }
+            let row_bg = if self.is_selected(i)  { p.selection }
                          else if i % 2 == 0           { p.background }
                          else                          { p.surface };
             r.fill_rect(Rect::new(cx, ey, cw, row_h as u32), row_bg);
@@ -991,72 +1217,103 @@ impl FileManagerState {
         let visible = (y - list.y) / FM_ROW_H;
         if visible as usize >= list.rows { return; }
         let row = visible as usize + self.top(list.rows);
+        let ctrl = crate::CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
 
-        if row < self.entries.len() {
-            let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-            if self.selected == Some(row) {
-                if self.last_click_row == Some(row) && now.saturating_sub(self.last_click_ms) < 500 {
-                    // Snapshot name and is_dir BEFORE navigate(), which clears entries.
-                    let name   = self.entries[row].name.clone();
-                    let is_dir = self.entries[row].is_dir;
-                    // Snapshot path for drag-drop BEFORE any mutation.
-                    let drag_path = if name != ".." {
-                        Some(if self.cwd == "/" {
-                            alloc::format!("/{}", name)
-                        } else {
-                            alloc::format!("{}/{}", self.cwd, name)
-                        })
-                    } else {
-                        None
-                    };
-
-                    // Navigate or open — this may call refresh() and clear entries.
-                    if is_dir {
-                        self.navigate(&name);
-                    } else {
-                        self.open_file(&name);
-                    }
-
-                    // Update drag-drop state using the pre-snapshot path.
-                    if let Some(path) = drag_path {
-                        let state = crate::task::mouse::MOUSE_STATE.lock();
-                        *GLOBAL_DRAG_DROP.lock() = Some(DragDropState {
-                            source_path: path,
-                            drag_start_x: state.x as i32,
-                            drag_start_y: state.y as i32,
-                            is_dragging: false,
-                        });
-                    } else {
-                        *GLOBAL_DRAG_DROP.lock() = None;
-                    }
-                }
-            } else {
-                self.selected = Some(row);
-
-                // Update drag-drop state. entries[row] is still valid here
-                // because we did NOT navigate (no double-click yet).
-                let name = self.entries[row].name.clone();
-                if name != ".." {
-                    let path = if self.cwd == "/" {
-                        alloc::format!("/{}", name)
-                    } else {
-                        alloc::format!("{}/{}", self.cwd, name)
-                    };
-                    let state = crate::task::mouse::MOUSE_STATE.lock();
-                    *GLOBAL_DRAG_DROP.lock() = Some(DragDropState {
-                        source_path: path,
-                        drag_start_x: state.x as i32,
-                        drag_start_y: state.y as i32,
-                        is_dragging: false,
-                    });
-                } else {
-                    *GLOBAL_DRAG_DROP.lock() = None;
-                }
+        if row >= self.entries.len() {
+            // Below the last entry: a plain click selects nothing.
+            if !ctrl && !shift {
+                self.selected = None;
+                self.multi_selected.clear();
             }
-
-            self.last_click_ms  = now;
-            self.last_click_row = Some(row);
+            *GLOBAL_DRAG_DROP.lock() = None;
+            self.last_click_row = None;
+            return;
         }
+
+        if ctrl || shift {
+            if shift {
+                // Shift: from the anchor (the entry last clicked) to here;
+                // Ctrl+Shift adds that range to the selection.
+                let anchor = self.selected.unwrap_or(row);
+                let (lo, hi) = (anchor.min(row), anchor.max(row));
+                let mut set: Vec<usize> = if ctrl {
+                    (0..self.entries.len()).filter(|&i| self.is_selected(i)).collect()
+                } else {
+                    Vec::new()
+                };
+                for i in lo..=hi {
+                    if self.entries[i].name != ".." && !set.contains(&i) { set.push(i); }
+                }
+                set.sort_unstable();
+                self.selected = Some(anchor);
+                self.multi_selected = set;
+            } else {
+                // Ctrl: this entry in or out of the selection.
+                let mut set: Vec<usize> = (0..self.entries.len()).filter(|&i| self.is_selected(i)).collect();
+                match set.iter().position(|&i| i == row) {
+                    Some(at) => { set.remove(at); }
+                    None => { set.push(row); set.sort_unstable(); }
+                }
+                self.selected = if set.is_empty() { None } else { Some(row) };
+                self.multi_selected = set;
+            }
+            // A modifier click neither drags nor counts towards a double-click.
+            *GLOBAL_DRAG_DROP.lock() = None;
+            self.last_click_ms = now;
+            self.last_click_row = None;
+            return;
+        }
+
+        if self.selected == Some(row) && self.last_click_row == Some(row) && now.saturating_sub(self.last_click_ms) < 500 {
+            // Double-click: open it. This may call refresh() and clear
+            // entries, so take what's needed first. Nothing is dragged.
+            let name   = self.entries[row].name.clone();
+            let is_dir = self.entries[row].is_dir;
+            *GLOBAL_DRAG_DROP.lock() = None;
+            self.last_click_row = None;
+            self.multi_selected.clear();
+            if is_dir {
+                self.navigate(&name);
+            } else {
+                self.open_file(&name);
+            }
+            return;
+        }
+
+        // A press on an entry of a multiple selection keeps it, so all of
+        // it can be dragged; otherwise the selection is just this entry.
+        let in_multi = self.multi_selected.len() > 1 && self.multi_selected.contains(&row);
+        if !in_multi { self.multi_selected.clear(); }
+        self.selected = Some(row);
+        let sources = if in_multi {
+            self.selected_paths()
+        } else if self.entries[row].name != ".." {
+            alloc::vec![self.entry_path(row)]
+        } else {
+            Vec::new()
+        };
+        let state = crate::task::mouse::MOUSE_STATE.lock();
+        *GLOBAL_DRAG_DROP.lock() = if sources.is_empty() { None } else {
+            Some(DragDropState {
+                sources,
+                drag_start_x: state.x as i32,
+                drag_start_y: state.y as i32,
+                is_dragging: false,
+                collapse_to: if in_multi { Some((self.window_id, row)) } else { None },
+            })
+        };
+        drop(state);
+        self.last_click_ms  = now;
+        self.last_click_row = Some(row);
+    }
+
+    /// A press on one entry of a multiple selection was let go without a
+    /// drag: the selection becomes just that entry.
+    pub fn collapse_selection(&mut self, row: usize) {
+        self.multi_selected.clear();
+        if row < self.entries.len() { self.selected = Some(row); }
     }
 
     // -----| file viewing |-----
@@ -1075,10 +1332,15 @@ impl FileManagerState {
 }
 
 pub struct DragDropState {
-    pub source_path: String,
+    /// The files being dragged: a File Manager's selection.
+    pub sources: Vec<String>,
     pub drag_start_x: i32,
     pub drag_start_y: i32,
     pub is_dragging: bool,
+    /// The press was on one entry of a multiple selection, which stays for
+    /// the drag; released without dragging, the selection becomes just that
+    /// entry (window id, row), as in Explorer.
+    pub collapse_to: Option<(u32, usize)>,
 }
 
 pub static GLOBAL_DRAG_DROP: Mutex<Option<DragDropState>> = Mutex::new(None);
@@ -1267,9 +1529,19 @@ pub struct TerminalEmulator {
     thumb_grab:       Option<i32>,
     pub cursor_blink: bool,
     pub blink_tick:   u64,
-    /// Selection state: (row, col) of start and end.
+    /// Selection state: (row, col) of start and end: a line of `history`
+    /// and a character in it, or while a console program runs (`sel_console`)
+    /// a row and column of its screen buffer. The end is a place between
+    /// characters: the selection is start..end.
     pub selection_start: Option<(usize, usize)>,
     pub selection_end:   Option<(usize, usize)>,
+    /// The selection is in a console program's buffer, not `history`.
+    sel_console: bool,
+    /// The left button went down in the output and is still held: moving
+    /// the pointer extends the selection (scroll_pointer).
+    selecting: bool,
+    /// When a drag past the top or bottom of the output last scrolled a row.
+    auto_scroll_ms: u64,
     /// This terminal's TERMINAL_POOL slot.
     pub slot: usize,
     /// The console of the program running in this terminal: while it runs,
@@ -1283,6 +1555,27 @@ pub struct TerminalEmulator {
     /// Asking for passwords (PASSWD, USERADD, KEYS RELINK): typed input is
     /// shown as `*` and never reaches the history.
     secret: Option<SecretPrompt>,
+}
+
+/// Where a terminal's output is on screen (TerminalEmulator::sel_geometry).
+struct SelGeometry {
+    /// The top of the output's first row.
+    y: i32,
+    /// Rows on show, and the first one's number (in `history`, or the
+    /// console's buffer).
+    rows: usize,
+    top: usize,
+    console: Option<ConsoleGeometry>,
+}
+
+/// A console program's buffer: its window's left column and width, the
+/// buffer's size, and the window's top row.
+struct ConsoleGeometry {
+    left: usize,
+    cols: usize,
+    width: usize,
+    height: usize,
+    window_top: usize,
 }
 
 const TERM_ROW_H: i32 = 16;
@@ -1343,6 +1636,9 @@ impl TerminalEmulator {
             blink_tick:   0,
             selection_start: None,
             selection_end: None,
+            sel_console: false,
+            selecting: false,
+            auto_scroll_ms: 0,
             slot: 0,
             console: None,
             console_view: None,
@@ -1436,6 +1732,25 @@ impl TerminalEmulator {
                 x = end;
             }
         }
+        // The selection: inverse video, as Windows' console shows it.
+        if let Some((lo, hi)) = self.sel_range() {
+            for row in 0..h {
+                let y = t + row;
+                if y >= b.height { break; }
+                let Some((from, to)) = Self::sel_cols(lo, hi, y, b.width) else { continue };
+                let (from, to) = (from.max(l), to.min(l + w));
+                if from >= to { continue; }
+                let mut text = String::new();
+                for x in from..to {
+                    let ch = b.cell(x, y).ch as u32;
+                    text.push(if ch < 0x20 { ' ' } else { char::from_u32(ch).unwrap_or('?') });
+                }
+                let px = x0 + (from - l) as i32 * TERM_CELL_W;
+                let py = y0 + row as i32 * TERM_ROW_H;
+                r.fill_rect(Rect::new(px, py, (to - from) as u32 * TERM_CELL_W as u32, TERM_ROW_H as u32), Color { r: 204, g: 204, b: 204 });
+                r.draw_mono(&text, px, py + 2, Color { r: 12, g: 12, b: 12 });
+            }
+        }
         let (cx_, cy_) = b.cursor;
         if b.cursor_visible && self.cursor_blink && cx_ >= l && cx_ < l + w && cy_ >= t && cy_ < t + h {
             let (fg, _) = console_colours(b.attr);
@@ -1443,6 +1758,211 @@ impl TerminalEmulator {
             let py = y0 + (cy_ - t) as i32 * TERM_ROW_H;
             r.fill_rect(Rect::new(px, py + TERM_ROW_H - 4, TERM_CELL_W as u32, 2), fg);
         }
+    }
+
+    /// Where the output is on screen for a window at `rect`, without
+    /// waiting on any lock (the drag runs from the input poll, which may be
+    /// the timer interrupt). None if the console's buffer is busy.
+    fn sel_geometry(&self, rect: Rect) -> Option<SelGeometry> {
+        let y = rect.y + 36 + 4;
+        match self.live_console() {
+            Some(c) => {
+                let a = c.try_active()?;
+                let b = a.buf.try_lock()?;
+                let (l, window_top, w, h) = b.window;
+                let rows = h.max(1);
+                Some(SelGeometry {
+                    y, rows, top: self.console_view.map_or(window_top, |v| v.min(window_top)),
+                    console: Some(ConsoleGeometry { left: l, cols: w, width: b.width, height: b.height, window_top }),
+                })
+            }
+            None => {
+                let a = self.area(rect);
+                Some(SelGeometry { y, rows: a.rows, top: self.top(a.rows), console: None })
+            }
+        }
+    }
+
+    /// The place between characters nearest (x, y): a row and a column of
+    /// `history`, or of the console's buffer. Above or below the output it
+    /// is on the row just out of view, so a drag there selects on into it.
+    fn place_at(&self, rect: Rect, g: &SelGeometry, x: i32, y: i32) -> (usize, usize) {
+        let off = if y < g.y {
+            -1
+        } else if y >= g.y + g.rows as i32 * TERM_ROW_H {
+            g.rows as i64
+        } else {
+            ((y - g.y) / TERM_ROW_H) as i64
+        };
+        let row = (g.top as i64 + off).max(0) as usize;
+        let dx = x - (rect.x + 1 + 8);
+        let col = if dx <= 0 { 0 } else { ((dx + TERM_CELL_W / 2) / TERM_CELL_W) as usize };
+        match &g.console {
+            Some(c) => (row.min(c.height.saturating_sub(1)), (c.left + col).min(c.left + c.cols).min(c.width)),
+            None => {
+                let row = row.min(self.history.len().saturating_sub(1));
+                let len = self.history.get(row).map_or(0, |l| l.chars().count());
+                (row, col.min(len))
+            }
+        }
+    }
+
+    /// The selection, ordered and not empty, if there is one in the output
+    /// on show now (a console program's selection goes when it ends).
+    fn sel_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = (self.selection_start?, self.selection_end?);
+        if a == b || self.sel_console != self.live_console().is_some() {
+            return None;
+        }
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+
+    /// The columns of `row` inside the selection (lo..hi), with `len`
+    /// columns in the row.
+    fn sel_cols(lo: (usize, usize), hi: (usize, usize), row: usize, len: usize) -> Option<(usize, usize)> {
+        if row < lo.0 || row > hi.0 { return None; }
+        let from = if row == lo.0 { lo.1 } else { 0 };
+        let to = if row == hi.0 { hi.1 } else { len };
+        let to = to.min(len);
+        if from < to { Some((from, to)) } else { None }
+    }
+
+    /// The selected text (Ctrl+C; Ctrl+Shift+C while a console program
+    /// runs). A console row's trailing blanks are left out, as Windows'
+    /// console does.
+    pub fn selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.sel_range()?;
+        let mut out = String::new();
+        match self.live_console() {
+            Some(c) => {
+                let a = c.active();
+                let b = a.buf.lock();
+                for row in lo.0..=hi.0.min(b.height.saturating_sub(1)) {
+                    let mut line = String::new();
+                    if let Some((from, to)) = Self::sel_cols(lo, hi, row, b.width) {
+                        for x in from..to {
+                            let ch = b.cell(x, row).ch as u32;
+                            line.push(if ch < 0x20 { ' ' } else { char::from_u32(ch).unwrap_or('?') });
+                        }
+                    }
+                    out.push_str(line.trim_end_matches(' '));
+                    if row < hi.0 { out.push('\n'); }
+                }
+            }
+            None => {
+                for row in lo.0..=hi.0.min(self.history.len().saturating_sub(1)) {
+                    let line = &self.history[row];
+                    if let Some((from, to)) = Self::sel_cols(lo, hi, row, line.chars().count()) {
+                        out.extend(line.chars().skip(from).take(to - from));
+                    }
+                    if row < hi.0 { out.push('\n'); }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Ctrl+A: all the output (a console program's whole buffer).
+    pub fn select_all(&mut self) {
+        let end = match self.live_console() {
+            Some(c) => {
+                let a = c.active();
+                let b = a.buf.lock();
+                (b.height.saturating_sub(1), b.width)
+            }
+            None => {
+                let last = self.history.len().saturating_sub(1);
+                (last, self.history.get(last).map_or(0, |l| l.chars().count()))
+            }
+        };
+        self.sel_console = self.live_console().is_some();
+        self.selection_start = Some((0, 0));
+        self.selection_end = Some(end);
+        self.selecting = false;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_start = None;
+        self.selection_end = None;
+        self.selecting = false;
+    }
+
+    /// A click in the window's content: in the output it starts a selection
+    /// there (Shift: the selection runs on from where it started).
+    pub fn handle_click(&mut self, x: i32, y: i32) {
+        let rect = {
+            let wm = DESKTOP_WM.lock();
+            match wm.windows.iter().find(|w| w.id == self.window_id) { Some(w) => w.rect, None => return }
+        };
+        let console = self.live_console().is_some();
+        let g = match console {
+            // Not in the drag: here the buffer can be waited for.
+            true => {
+                let Some(c) = self.live_console() else { return };
+                let a = c.active();
+                let b = a.buf.lock();
+                let (l, window_top, w, h) = b.window;
+                SelGeometry {
+                    y: rect.y + 36 + 4, rows: h.max(1), top: self.console_view.map_or(window_top, |v| v.min(window_top)),
+                    console: Some(ConsoleGeometry { left: l, cols: w, width: b.width, height: b.height, window_top }),
+                }
+            }
+            false => match self.sel_geometry(rect) { Some(g) => g, None => return },
+        };
+        // The native prompt's line below the output doesn't select.
+        if y < g.y || y >= g.y + g.rows as i32 * TERM_ROW_H {
+            self.clear_selection();
+            return;
+        }
+        let at = self.place_at(rect, &g, x, y);
+        let keep = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed)
+            && self.selection_start.is_some()
+            && self.sel_console == console;
+        if !keep {
+            self.selection_start = Some(at);
+        }
+        self.selection_end = Some(at);
+        self.sel_console = console;
+        self.selecting = true;
+    }
+
+    /// The pointer moved with the left button held after a click in the
+    /// output: the selection follows it, scrolling a row at a time (every
+    /// 60 ms) while it is past the top or bottom. True if anything changed.
+    fn drag_select(&mut self, rect: Option<Rect>, x: i32, y: i32) -> bool {
+        if !self.selecting { return false; }
+        let Some(rect) = rect else {
+            // The button is up.
+            self.selecting = false;
+            if self.sel_range().is_none() {
+                self.selection_start = None;
+                self.selection_end = None;
+            }
+            return false;
+        };
+        let Some(g) = self.sel_geometry(rect) else { return false };
+        let now = crate::arch::time::now_ms();
+        let mut scrolled = false;
+        let past = if y < g.y { -1 } else if y >= g.y + g.rows as i32 * TERM_ROW_H { 1 } else { 0 };
+        if past != 0 && now.wrapping_sub(self.auto_scroll_ms) >= 60 {
+            self.auto_scroll_ms = now;
+            match &g.console {
+                Some(c) => {
+                    let to = (g.top as i64 + past).clamp(0, c.window_top as i64) as usize;
+                    scrolled = to != g.top;
+                    self.console_view = if to >= c.window_top { None } else { Some(to) };
+                }
+                None => {
+                    self.scroll_rows(past as i32, g.rows);
+                    scrolled = self.top(g.rows) != g.top;
+                }
+            }
+        }
+        let g = if scrolled { match self.sel_geometry(rect) { Some(g) => g, None => return true } } else { g };
+        let at = self.place_at(rect, &g, x, y);
+        let moved = self.selection_end != Some(at);
+        self.selection_end = Some(at);
+        moved || scrolled
     }
 
     pub fn tick(&mut self, ms: u64) {
@@ -1510,8 +2030,19 @@ impl TerminalEmulator {
         let start  = self.top(area.rows);
 
         let text_c = Color { r: 0, g: 240, b: 60 };
+        let sel = self.sel_range();
         for (i, line) in self.history.iter().enumerate().skip(start).take(area.rows) {
-            r.draw_mono(line, cx + 8, area.y + (i - start) as i32 * row_h, text_c);
+            // The row's band is ly..ly + row_h, which the mouse selects by;
+            // text centres its capitals on y + 4, so y = ly + 4 centres it.
+            let ly = area.y + (i - start) as i32 * row_h;
+            r.draw_mono(line, cx + 8, ly + 4, text_c);
+            // The selection: inverse video.
+            if let Some((from, to)) = sel.and_then(|(lo, hi)| Self::sel_cols(lo, hi, i, line.chars().count())) {
+                let sx = cx + 8 + from as i32 * TERM_CELL_W;
+                r.fill_rect(Rect::new(sx, ly, (to - from) as u32 * TERM_CELL_W as u32, row_h as u32), text_c);
+                let part: String = line.chars().skip(from).take(to - from).collect();
+                r.draw_mono(&part, sx, ly + 4, Color { r: 8, g: 12, b: 8 });
+            }
         }
         self.draw_bar(&r, area, Color { r: 10, g: 18, b: 10 }, Color { r: 0, g: 120, b: 40 }, text_c);
 
@@ -1534,9 +2065,30 @@ impl TerminalEmulator {
         let _ = p; // suppress unused warning
     }
 
+    /// Pasted text, typed in: to the console program running here, or the
+    /// command line (each line break runs the line before it, as typing it
+    /// would). Line ends become Enter; other control characters are left
+    /// out, so pasted text can't act as Backspace or Esc.
+    pub fn paste(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') { chars.next(); }
+                    self.on_key('\n');
+                }
+                '\n' | '\t' => self.on_key(c),
+                c if c.is_control() => {}
+                c => self.on_key(c),
+            }
+        }
+    }
+
     pub fn on_key(&mut self, ch: char) {
-        // Typing brings the prompt's latest output back into view.
+        // Typing brings the prompt's latest output back into view, and ends
+        // a selection.
         self.scroll_anchor = None;
+        self.clear_selection();
         // A program is running here: keys go to its console, which edits
         // and echoes lines itself (console.rs).
         if let Some(console) = self.console.clone().filter(|c| c.is_live()) {
@@ -1791,10 +2343,26 @@ pub fn console_key(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState, deco
             push(false);
         }
     }
-    // Typing brings the program's latest output back into view.
-    TERMINAL_POOL[idx].lock().console_view = None;
+    // Typing brings the program's latest output back into view and ends a
+    // selection; a modifier alone (Shift, Ctrl, Alt, Windows, Caps Lock)
+    // does neither, so Ctrl+Shift+C still has the selection to copy.
+    if state != pc_keyboard::KeyState::Up && !matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        let mut term = TERMINAL_POOL[idx].lock();
+        term.console_view = None;
+        term.clear_selection();
+    }
     console.typed(&records);
     true
+}
+
+/// The focused window is a terminal running a console program (which then
+/// takes the keyboard, console_key).
+pub fn console_has_keyboard() -> bool {
+    let Some(id) = crate::gui::desktop::DESKTOP_WM.lock().focused_id else { return false };
+    TERMINAL_POOL.iter().any(|slot| {
+        let term = slot.lock();
+        term.window_id == id && term.live_console().is_some()
+    })
 }
 
 pub fn terminal_slot_for_window(id: u32) -> Option<usize> {

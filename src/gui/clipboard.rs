@@ -436,28 +436,22 @@ pub fn clipboard_copy() {
     let Some(id) = focused_id else { return };
 
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
-        let ed = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock();
-        if let (Some(start), Some(end)) = (ed.selection_start, ed.selection_end) {
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
-            let selected: String = ed.content.chars().skip(lo).take(hi - lo).collect();
-            if !selected.is_empty() {
-                drop(ed);
-                CLIPBOARD.lock().copy_text(selected, 0, false);
-            }
+        let selected = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().selected_text();
+        if let Some(selected) = selected {
+            CLIPBOARD.lock().copy_text(selected, 0, false);
         }
         return;
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
         let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-        let paths = collect_selected_file_paths(&fm);
+        let paths = fm.selected_paths();
         if !paths.is_empty() { drop(fm); CLIPBOARD.lock().copy_files(paths, 0, false); }
         return;
     }
     if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
-        let term = crate::userland::apps::TERMINAL_POOL[idx].lock();
-        if let (Some(start), Some(end)) = (term.selection_start, term.selection_end) {
-            let selected = collect_terminal_selection(&term, start, end);
-            if !selected.is_empty() { drop(term); CLIPBOARD.lock().copy_text(selected, 0, false); }
+        let selected = crate::userland::apps::TERMINAL_POOL[idx].lock().selected_text();
+        if let Some(selected) = selected.filter(|t| !t.is_empty()) {
+            CLIPBOARD.lock().copy_text(selected, 0, false);
         }
         return;
     }
@@ -468,26 +462,15 @@ pub fn clipboard_cut() {
     let Some(id) = focused_id else { return };
 
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
-        let mut ed = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock();
-        if let (Some(start), Some(end)) = (ed.selection_start, ed.selection_end) {
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
-            let selected: String = ed.content.chars().skip(lo).take(hi - lo).collect();
-            if !selected.is_empty() {
-                let mut chars: Vec<char> = ed.content.chars().collect();
-                chars.drain(lo..hi);
-                ed.content = chars.into_iter().collect();
-                ed.cursor_pos = lo;
-                ed.selection_start = None;
-                ed.selection_end = None;
-                drop(ed);
-                CLIPBOARD.lock().copy_text(selected, 0, true);
-            }
+        let selected = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().cut_selection();
+        if let Some(selected) = selected {
+            CLIPBOARD.lock().copy_text(selected, 0, true);
         }
         return;
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
         let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-        let paths = collect_selected_file_paths(&fm);
+        let paths = fm.selected_paths();
         if !paths.is_empty() { drop(fm); CLIPBOARD.lock().copy_files(paths, 0, true); }
         return;
     }
@@ -512,23 +495,7 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
             CLIPBOARD.lock().paste_text(0)
         };
         if let Some(text) = text {
-            let mut ed = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock();
-            // Delete active selection first.
-            if let (Some(s), Some(e)) = (ed.selection_start, ed.selection_end) {
-                let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-                let mut chars: Vec<char> = ed.content.chars().collect();
-                chars.drain(lo..hi);
-                ed.content = chars.into_iter().collect();
-                ed.cursor_pos = lo;
-                ed.selection_start = None;
-                ed.selection_end = None;
-            }
-            let mut chars: Vec<char> = ed.content.chars().collect();
-            let paste_chars: Vec<char> = text.chars().collect();
-            let pos = ed.cursor_pos.min(chars.len());
-            for (i, c) in paste_chars.iter().enumerate() { chars.insert(pos + i, *c); }
-            ed.content = chars.into_iter().collect();
-            ed.cursor_pos = pos + paste_chars.len();
+            crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().insert_text(&text);
         }
         return;
     }
@@ -539,7 +506,7 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
             CLIPBOARD.lock().paste_text(0)
         };
         if let Some(text) = text {
-            crate::userland::apps::TERMINAL_POOL[idx].lock().input_buf.push_str(&text);
+            crate::userland::apps::TERMINAL_POOL[idx].lock().paste(&text);
         }
         return;
     }
@@ -549,29 +516,36 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
             let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
             let dest_dir = fm.cwd.clone();
             drop(fm);
-            let mut done = 0usize;
-            let mut failed = 0usize;
-            for src_path in &paths {
-                match paste_one(src_path, &dest_dir, is_cut) {
-                    Ok(()) => done += 1,
-                    Err(()) => failed += 1,
-                }
-            }
+            copy_files_into(&paths, &dest_dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
             crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-            let verb = if is_cut { "Moved" } else { "Pasted" };
-            if failed == 0 {
-                crate::gui::desktop::notify(
-                    crate::gui::desktop::NotifCategory::Success, "CLIPBOARD",
-                    &format!("{} {} file(s)", verb, done),
-                );
-            } else {
-                crate::gui::desktop::notify(
-                    crate::gui::desktop::NotifCategory::Warning, "CLIPBOARD",
-                    &format!("{} {} file(s); {} could not be", verb, done, failed),
-                );
-            }
         }
         return;
+    }
+}
+
+/// Copy (or with `is_cut`, move) each file of `paths` into the folder
+/// `dest_dir` (paste_one), and say how it went in a notification titled
+/// `title`: "<verb> 3 files", and how many couldn't be.
+pub fn copy_files_into(paths: &[String], dest_dir: &str, is_cut: bool, title: &str, verb: &str) {
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    for src_path in paths {
+        match paste_one(src_path, dest_dir, is_cut) {
+            Ok(()) => done += 1,
+            Err(()) => failed += 1,
+        }
+    }
+    let files = |n: usize| if n == 1 { String::from("1 file") } else { format!("{} files", n) };
+    if failed == 0 {
+        crate::gui::desktop::notify(
+            crate::gui::desktop::NotifCategory::Success, title,
+            &format!("{} {}", verb, files(done)),
+        );
+    } else {
+        crate::gui::desktop::notify(
+            crate::gui::desktop::NotifCategory::Warning, title,
+            &format!("{} {}; {} could not be", verb, files(done), failed),
+        );
     }
 }
 
@@ -622,51 +596,11 @@ pub fn clipboard_select_all() {
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     let Some(id) = focused_id else { return };
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
-        let mut ed = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock();
-        let len = ed.content.chars().count();
-        ed.selection_start = Some(0);
-        ed.selection_end = Some(len);
+        crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().select_all();
+    } else if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().select_all();
+    } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
+        crate::userland::apps::TERMINAL_POOL[idx].lock().select_all();
     }
 }
 
-// =====================================================================
-// -----| Helpers |-----
-// =====================================================================
-
-fn collect_selected_file_paths(fm: &crate::userland::apps::FileManagerState) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Some(sel) = fm.selected {
-        if sel < fm.entries.len() && fm.entries[sel].name != ".." {
-            let path = if fm.cwd == "/" { format!("/{}", fm.entries[sel].name) }
-                       else { format!("{}/{}", fm.cwd, fm.entries[sel].name) };
-            paths.push(path);
-        }
-    }
-    for &idx in &fm.multi_selected {
-        if idx < fm.entries.len() && fm.entries[idx].name != ".." {
-            let path = if fm.cwd == "/" { format!("/{}", fm.entries[idx].name) }
-                       else { format!("{}/{}", fm.cwd, fm.entries[idx].name) };
-            if !paths.contains(&path) { paths.push(path); }
-        }
-    }
-    paths
-}
-
-fn collect_terminal_selection(
-    term: &crate::userland::apps::TerminalEmulator,
-    start: (usize, usize), end: (usize, usize),
-) -> String {
-    let (sr, sc) = start;
-    let (er, ec) = end;
-    let (lr, lc, hr, hc) = if sr < er || (sr == er && sc <= ec) { (sr, sc, er, ec) } else { (er, ec, sr, sc) };
-    let mut result = String::new();
-    for row in lr..=hr {
-        if row >= term.history.len() { break; }
-        let line = &term.history[row];
-        let from = if row == lr { lc } else { 0 };
-        let to = if row == hr { hc.min(line.len()) } else { line.len() };
-        if from < line.len() { result.push_str(&line[from..to.min(line.len())]); }
-        if row < hr { result.push('\n'); }
-    }
-    result
-}
