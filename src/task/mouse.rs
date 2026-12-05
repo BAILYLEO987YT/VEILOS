@@ -2,7 +2,7 @@ use conquer_once::spin::Lazy;
 use crossbeam_queue::ArrayQueue;
 use x86_64::instructions::port::Port;
 use spin::Mutex;
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 static MOUSE_BYTE_QUEUE: Lazy<ArrayQueue<u8>> = Lazy::new(|| ArrayQueue::new(256));
 
@@ -27,6 +27,38 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
     dy: 0,
     wheel: 0,
 });
+
+/// The buttons as the last report had them (bit 0 left, bit 1 right), and
+/// the presses of each so far. Kept here, not only in MOUSE_STATE, so that
+/// a report that finds MOUSE_STATE locked still counts: the desktop compares
+/// the presses with the ones it has seen, and a click that came and went
+/// between two of its polls isn't lost (desktop::poll_input).
+static BUTTONS: AtomicU8 = AtomicU8::new(0);
+static LEFT_PRESSES: AtomicU32 = AtomicU32::new(0);
+static RIGHT_PRESSES: AtomicU32 = AtomicU32::new(0);
+
+/// A report's buttons: count the presses. ISR-safe (atomics only).
+pub fn note_buttons(left: bool, right: bool) {
+    let now = left as u8 | (right as u8) << 1;
+    let was = BUTTONS.swap(now, Ordering::AcqRel);
+    if now & 1 != 0 && was & 1 == 0 {
+        LEFT_PRESSES.fetch_add(1, Ordering::AcqRel);
+    }
+    if now & 2 != 0 && was & 2 == 0 {
+        RIGHT_PRESSES.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The buttons now (left, right), from the latest report.
+pub fn buttons() -> (bool, bool) {
+    let b = BUTTONS.load(Ordering::Acquire);
+    (b & 1 != 0, b & 2 != 0)
+}
+
+/// Presses so far (left, right).
+pub fn presses() -> (u32, u32) {
+    (LEFT_PRESSES.load(Ordering::Acquire), RIGHT_PRESSES.load(Ordering::Acquire))
+}
 
 /// Bytes in a packet: 3, or 4 once the mouse says it has a wheel.
 static PACKET_SIZE: AtomicUsize = AtomicUsize::new(3);
@@ -83,9 +115,13 @@ pub fn add_byte_and_process(byte: u8) {
         if (flags & 0x10) != 0 { dx -= 256; }
         if (flags & 0x20) != 0 { dy -= 256; }
 
+        let (left, right) = ((flags & 0x01) != 0, (flags & 0x02) != 0);
+        note_buttons(left, right);
+
         // try_lock: non-blocking. If the async task holds the lock right now
         // we skip this packet rather than spinning inside an ISR. The next
-        // packet (a few milliseconds later) will catch up on position.
+        // packet (a few milliseconds later) will catch up on position; the
+        // buttons are in BUTTONS already.
         if let Some(mut state) = MOUSE_STATE.try_lock() {
             // Fold in movement from any packets that arrived while the lock was busy.
             let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
@@ -93,8 +129,8 @@ pub fn add_byte_and_process(byte: u8) {
             state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
             state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
             state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // PS/2 Y is inverted
-            state.left_button  = (flags & 0x01) != 0;
-            state.right_button = (flags & 0x02) != 0;
+            state.left_button  = left;
+            state.right_button = right;
         } else {
             // Lock busy: remember the movement instead of dropping it.
             PENDING_DX.fetch_add(dx, Ordering::Relaxed);
@@ -113,6 +149,7 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     if dx != 0 || dy != 0 || wheel != 0 || left || right {
         crate::security::users::note_input();
     }
+    note_buttons(left, right);
     if let Some(mut state) = MOUSE_STATE.try_lock() {
         let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
         // PENDING_DY holds PS/2 (upwards) units.
@@ -384,6 +421,7 @@ fn process_packet(p: [u8; 3]) {
 
     let left  = (flags & 0x01) != 0;
     let right = (flags & 0x02) != 0;
+    note_buttons(left, right);
 
     let mut state = MOUSE_STATE.lock();
     state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);

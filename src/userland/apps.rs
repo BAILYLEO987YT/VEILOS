@@ -1345,7 +1345,7 @@ pub fn paint_properties_panel(r: &Renderer, panel: Rect, title: &str, rows: &[(S
 }
 
 /// Bytes for people: "512 bytes", "12.3 KB".
-fn human_size(n: u64) -> String {
+pub fn human_size(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if n < 1024 {
         return if n == 1 { String::from("1 byte") } else { alloc::format!("{} bytes", n) };
@@ -1587,12 +1587,9 @@ pub fn properties_of(paths: Vec<String>, cwd: &str) -> (String, Vec<(String, Str
 /// already taken, then every File Manager on the folders involved (and the
 /// desktop, if it's one) reads them again.
 pub fn finish_transfer_to(t: &Transfer, clash: crate::gui::clipboard::Clash) {
-    crate::gui::clipboard::copy_files_into_as(&t.paths, &t.dest, t.is_cut, t.title, t.verb, clash);
-    // Other windows showing the folder, or (a move) where they came from.
-    refresh_file_managers_at(&t.dest, None);
-    if t.is_cut {
-        for p in &t.paths { refresh_file_managers_at(&parent_dir(p), None); }
-    }
+    // On a worker thread, with a progress card; the folders involved are
+    // read again as it goes and when it's done (gui::file_ops).
+    crate::gui::file_ops::start(t.paths.clone(), t.dest.clone(), t.is_cut, clash, t.title, t.verb);
 }
 
 /// What's in a folder, counted for Properties: (files, folders, bytes,

@@ -21,6 +21,8 @@ pub enum VfsError {
     GenericError,
     /// The volume is mounted read-only (it isn't VEILOS's; see block.rs).
     ReadOnly,
+    /// The volume has no free space left.
+    NoSpace,
 }
 
 pub struct DirEntry {
@@ -98,6 +100,11 @@ pub trait FileSystem: Send + Sync {
     fn create_dir(&self, device: &dyn BlockDevice, path: &str) -> Result<(), VfsError> {
         let _ = (device, path);
         Err(VfsError::WriteError)
+    }
+    /// Bytes free on the volume. None where it can't say.
+    fn free_bytes(&self, device: &dyn BlockDevice) -> Option<u64> {
+        let _ = device;
+        None
     }
     /// What's at `path`. The default looks through its parent's listing.
     fn stat(&self, device: &dyn BlockDevice, path: &str) -> Option<Stat> {
@@ -398,6 +405,24 @@ impl VfsManager {
         let (dir, name) = trimmed.rsplit_once('/')?;
         let dir = if dir.is_empty() { "/" } else { dir };
         self.mount_children(dir).iter().any(|c| c.eq_ignore_ascii_case(name)).then_some(Stat { is_dir: true, size: 0, mtime: 0 })
+    }
+
+    /// Are `a` and `b` on the same volume?
+    pub fn same_volume(&self, a: &str, b: &str) -> bool {
+        match (self.resolve(a), self.resolve(b)) {
+            (Some((m, _)), Some((n, _))) => Arc::ptr_eq(&m, &n),
+            _ => false,
+        }
+    }
+
+    /// Bytes free on the volume holding `path`. None where it can't say
+    /// (no such volume, or its filesystem doesn't know); 0 if read-only.
+    pub fn free_bytes(&self, path: &str) -> Option<u64> {
+        let (m, _) = self.resolve(path)?;
+        if m.read_only {
+            return Some(0);
+        }
+        m.fs.free_bytes(&*m.device)
     }
 
     pub fn open(&self, path: &str) -> Result<VfsFile, VfsError> {

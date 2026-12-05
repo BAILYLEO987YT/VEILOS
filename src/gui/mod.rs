@@ -5,6 +5,7 @@ pub mod compositor;
 pub mod desktop;
 pub mod desktop_files;
 pub mod file_icons;
+pub mod file_ops;
 pub mod thumbs;
 pub mod gui_toolkit;
 pub mod login;

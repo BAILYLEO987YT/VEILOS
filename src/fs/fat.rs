@@ -15,11 +15,15 @@
 // directory sectors. A per-volume lock serialises operations, so a reader
 // never sees the FAT or a directory half-updated.
 //
-// Not done yet: keeping the FAT32 FSInfo free count (it is marked "unknown"
-// on the first write, which makes other systems recount), last-access
-// dates, and file handles/seek (the VFS API is whole-file).
+// The free-cluster count is kept in memory (`free_bytes`), counted from the
+// FAT when first asked for.
+//
+// Not done yet: writing that count to the FAT32 FSInfo sector (it is marked
+// "unknown" on the first write, which makes other systems recount), and
+// last-access dates.
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::fs::vfs::{BlockDevice, DirEntry, FileState, FileSystem, FileType, Stat, VfsError};
@@ -100,8 +104,15 @@ pub struct FatFileSystem {
     /// two entries for one file, as a rename does for a moment, so here a file
     /// moves by copying and a folder can't move.
     vvfat: bool,
+    /// A per-volume lock: every change to the FAT or a directory is made
+    /// holding it (each is a read-modify-write of a shared sector).
     state: Mutex<State>,
+    /// Free clusters, counted from the FAT the first time it's asked for
+    /// and kept by `fat_set` after that; `UNCOUNTED` until then.
+    free: AtomicU32,
 }
+
+const UNCOUNTED: u32 = u32::MAX;
 
 fn le16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -182,6 +193,7 @@ pub fn detect(device: &dyn BlockDevice) -> Option<(Box<dyn FileSystem>, &'static
         fs_info_sector,
         vvfat: b[43..54] == *b"QEMU VVFAT " || b[71..82] == *b"QEMU VVFAT ",
         state: Mutex::new(State { next_free: 2, fsinfo_invalidated: false }),
+        free: AtomicU32::new(UNCOUNTED),
     };
     Some((Box::new(fs), name))
 }
@@ -264,9 +276,12 @@ impl FatFileSystem {
         })
     }
 
-    /// Set `cluster`'s entry in every FAT copy.
+    /// Set `cluster`'s entry in every FAT copy. Called holding the volume
+    /// lock.
     fn fat_set(&self, dev: &dyn BlockDevice, cluster: u32, value: u32) -> Result<(), VfsError> {
         let off = self.fat_offset(cluster);
+        // The entry as the first copy had it, for the free count.
+        let mut was = None;
         for copy in 0..self.fat_count {
             let lba = (self.reserved + copy * self.sectors_per_fat + off / SECTOR as u32) as u64;
             let i = (off % SECTOR as u32) as usize;
@@ -277,6 +292,9 @@ impl FatFileSystem {
                     let mut next = if straddles { self.read_sector(dev, lba + 1)? } else { [0u8; SECTOR] };
                     let hi_byte = if straddles { next[0] } else { s[i + 1] };
                     let old = u16::from_le_bytes([s[i], hi_byte]);
+                    if copy == 0 {
+                        was = Some(if cluster & 1 == 1 { old >> 4 } else { old & 0xFFF } as u32);
+                    }
                     let v = (value & 0xFFF) as u16;
                     let new = if cluster & 1 == 1 { (old & 0x000F) | (v << 4) } else { (old & 0xF000) | v };
                     let [lo, hi] = new.to_le_bytes();
@@ -288,8 +306,16 @@ impl FatFileSystem {
                         s[i + 1] = hi;
                     }
                 }
-                FatType::Fat16 => s[i..i + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+                FatType::Fat16 => {
+                    if copy == 0 {
+                        was = Some(le16(&s, i) as u32);
+                    }
+                    s[i..i + 2].copy_from_slice(&(value as u16).to_le_bytes());
+                }
                 FatType::Fat32 => {
+                    if copy == 0 {
+                        was = Some(le32(&s, i) & 0x0FFF_FFFF);
+                    }
                     // The top 4 bits are reserved and must be preserved.
                     let v = (le32(&s, i) & 0xF000_0000) | (value & 0x0FFF_FFFF);
                     s[i..i + 4].copy_from_slice(&v.to_le_bytes());
@@ -297,7 +323,123 @@ impl FatFileSystem {
             }
             self.write_sector(dev, lba, &s)?;
         }
+        if let Some(was) = was {
+            self.note_free_change(was, value);
+        }
         Ok(())
+    }
+
+    /// An entry went from `was` to `value`: keep the free count.
+    fn note_free_change(&self, was: u32, value: u32) {
+        let now_free = value & self.eoc() == 0;
+        let n = self.free.load(Ordering::Relaxed);
+        if n != UNCOUNTED {
+            if was == 0 && !now_free {
+                self.free.store(n.saturating_sub(1), Ordering::Relaxed);
+            } else if was != 0 && now_free {
+                self.free.store(n + 1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Set many entries (cluster, value), in order, reading and writing each
+    /// FAT sector once per copy rather than once per entry: freeing or
+    /// allocating a 160 MB file is about 640 sector writes, not 160 000
+    /// (the cache writes through to the disk). Called holding the volume
+    /// lock.
+    fn fat_set_many(&self, dev: &dyn BlockDevice, entries: &[(u32, u32)]) -> Result<(), VfsError> {
+        if self.fat_type == FatType::Fat12 {
+            // Its entries straddle sectors, and its volumes are small.
+            for &(c, v) in entries {
+                self.fat_set(dev, c, v)?;
+            }
+            return Ok(());
+        }
+        let sector_of = |c: u32| self.fat_offset(c) / SECTOR as u32;
+        let mut sorted = entries.to_vec();
+        // Stable: an entry set twice ends as the later value says.
+        sorted.sort_by_key(|&(c, _)| c);
+        let mut i = 0;
+        while i < sorted.len() {
+            let sector = sector_of(sorted[i].0);
+            let j = i + sorted[i..].iter().take_while(|&&(c, _)| sector_of(c) == sector).count();
+            for copy in 0..self.fat_count {
+                let lba = (self.reserved + copy * self.sectors_per_fat + sector) as u64;
+                let mut s = self.read_sector(dev, lba)?;
+                for &(c, v) in &sorted[i..j] {
+                    let o = (self.fat_offset(c) % SECTOR as u32) as usize;
+                    if self.fat_type == FatType::Fat16 {
+                        if copy == 0 {
+                            self.note_free_change(le16(&s, o) as u32, v);
+                        }
+                        s[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    } else {
+                        let old = le32(&s, o);
+                        if copy == 0 {
+                            self.note_free_change(old & 0x0FFF_FFFF, v);
+                        }
+                        // The top 4 bits are reserved and must be preserved.
+                        let new = (old & 0xF000_0000) | (v & 0x0FFF_FFFF);
+                        s[o..o + 4].copy_from_slice(&new.to_le_bytes());
+                    }
+                }
+                self.write_sector(dev, lba, &s)?;
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Count the free clusters by reading the first FAT. Called holding the
+    /// volume lock.
+    fn count_free(&self, dev: &dyn BlockDevice) -> Result<u32, VfsError> {
+        let entries = self.cluster_count as usize + 2;
+        let mut free = 0u32;
+        if self.fat_type == FatType::Fat12 {
+            // At most 4084 clusters (6 KiB), and entries straddle sectors:
+            // read it whole.
+            let bytes = entries + entries / 2 + 1;
+            let sectors = bytes.div_ceil(SECTOR).min(self.sectors_per_fat as usize);
+            let mut fat = vec![0u8; sectors * SECTOR];
+            if !dev.read_sectors(self.reserved as u64, sectors as u32, fat.as_mut_ptr() as u64) {
+                return Err(VfsError::ReadError);
+            }
+            for c in 2..entries {
+                let o = c + c / 2;
+                if o + 1 >= fat.len() {
+                    break;
+                }
+                let v = le16(&fat, o);
+                if (if c & 1 == 1 { v >> 4 } else { v & 0xFFF }) == 0 {
+                    free += 1;
+                }
+            }
+            return Ok(free);
+        }
+        let width = if self.fat_type == FatType::Fat16 { 2 } else { 4 };
+        let end = (entries * width).min(self.sectors_per_fat as usize * SECTOR);
+        const RUN: usize = 64;
+        let mut buf = vec![0u8; RUN * SECTOR];
+        let mut off = 0;
+        while off < end {
+            let sectors = (end - off).div_ceil(SECTOR).min(RUN);
+            let lba = (self.reserved as usize + off / SECTOR) as u64;
+            if !dev.read_sectors(lba, sectors as u32, buf.as_mut_ptr() as u64) {
+                return Err(VfsError::ReadError);
+            }
+            let n = (sectors * SECTOR).min(end - off);
+            for i in (0..n).step_by(width) {
+                if (off + i) / width < 2 {
+                    continue;
+                }
+                let v = if width == 2 { le16(&buf, i) as u32 } else { le32(&buf, i) & 0x0FFF_FFFF };
+                if v == 0 {
+                    free += 1;
+                }
+            }
+            off += sectors * SECTOR;
+        }
+        Ok(free)
     }
 
     /// The clusters of the chain starting at `start` (empty for 0).
@@ -321,6 +463,9 @@ impl FatFileSystem {
 
     /// Allocate one free cluster and mark it end-of-chain.
     fn alloc_cluster(&self, dev: &dyn BlockDevice, st: &mut State) -> Result<u32, VfsError> {
+        if self.free.load(Ordering::Relaxed) == 0 {
+            return Err(VfsError::NoSpace);
+        }
         self.invalidate_fsinfo(dev, st)?;
         let n = self.cluster_count;
         let start = st.next_free.clamp(2, n + 1);
@@ -333,36 +478,57 @@ impl FatFileSystem {
             }
         }
         crate::serial_println!("[FAT] volume full");
-        Err(VfsError::WriteError)
+        self.free.store(0, Ordering::Relaxed);
+        Err(VfsError::NoSpace)
     }
 
-    /// Allocate a linked chain of `n` clusters. On failure nothing stays allocated.
+    /// Allocate a linked chain of `n` clusters. On failure nothing stays
+    /// allocated. The free clusters are found first, then the chain is
+    /// written in one go (fat_set_many).
     fn alloc_chain(&self, dev: &dyn BlockDevice, st: &mut State, n: usize) -> Result<Vec<u32>, VfsError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let free = self.free.load(Ordering::Relaxed);
+        if free != UNCOUNTED && (free as usize) < n {
+            return Err(VfsError::NoSpace);
+        }
+        self.invalidate_fsinfo(dev, st)?;
+        let total = self.cluster_count;
+        let start = st.next_free.clamp(2, total + 1);
         let mut chain: Vec<u32> = Vec::with_capacity(n);
-        for _ in 0..n {
-            match self.alloc_cluster(dev, st) {
-                Ok(c) => {
-                    if let Some(&prev) = chain.last() {
-                        self.fat_set(dev, prev, c)?;
-                    }
-                    chain.push(c);
-                }
-                Err(e) => {
-                    if let Some(&first) = chain.first() {
-                        let _ = self.free_chain(dev, first);
-                    }
-                    return Err(e);
+        for k in 0..total {
+            let c = 2 + (start - 2 + k) % total;
+            if self.fat_get(dev, c)? == 0 {
+                chain.push(c);
+                if chain.len() == n {
+                    break;
                 }
             }
         }
+        if chain.len() < n {
+            // The whole FAT was read: what was found is all that's free.
+            crate::serial_println!("[FAT] volume full ({} clusters free, {} wanted)", chain.len(), n);
+            self.free.store(chain.len() as u32, Ordering::Relaxed);
+            return Err(VfsError::NoSpace);
+        }
+        let links: Vec<(u32, u32)> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, chain.get(i + 1).copied().unwrap_or(self.eoc())))
+            .collect();
+        if let Err(e) = self.fat_set_many(dev, &links) {
+            let undo: Vec<(u32, u32)> = chain.iter().map(|&c| (c, 0)).collect();
+            let _ = self.fat_set_many(dev, &undo);
+            return Err(e);
+        }
+        st.next_free = chain[n - 1] + 1;
         Ok(chain)
     }
 
     fn free_chain(&self, dev: &dyn BlockDevice, start: u32) -> Result<(), VfsError> {
-        for c in self.chain(dev, start)? {
-            self.fat_set(dev, c, 0)?;
-        }
-        Ok(())
+        let entries: Vec<(u32, u32)> = self.chain(dev, start)?.into_iter().map(|c| (c, 0)).collect();
+        self.fat_set_many(dev, &entries)
     }
 
     /// FAT32 keeps a free-cluster count in its FSInfo sector. Rather than
@@ -610,10 +776,12 @@ impl FatFileSystem {
         if size > u32::MAX as u64 {
             return Err(VfsError::WriteError);
         }
+        // The FAT and the directory entry change: hold the volume lock.
+        let mut st = self.state.lock();
         self.load_chain(dev, f)?;
         let need = (size as usize).div_ceil(self.cluster_bytes());
         if need > f.chain.len() {
-            let extra = self.alloc_chain(dev, &mut self.state.lock(), need - f.chain.len())?;
+            let extra = self.alloc_chain(dev, &mut st, need - f.chain.len())?;
             match f.chain.last() {
                 Some(&last) => self.fat_set(dev, last, extra[0])?,
                 None => f.first = extra[0],
@@ -732,6 +900,16 @@ fn filetime_to_fat(ft: i64) -> (u16, u16) {
 }
 
 impl FileSystem for FatFileSystem {
+    fn free_bytes(&self, dev: &dyn BlockDevice) -> Option<u64> {
+        let _guard = self.state.lock();
+        let mut n = self.free.load(Ordering::Relaxed);
+        if n == UNCOUNTED {
+            n = self.count_free(dev).ok()?;
+            self.free.store(n, Ordering::Relaxed);
+        }
+        Some(n as u64 * self.cluster_bytes() as u64)
+    }
+
     fn file_sectors(&self, dev: &dyn BlockDevice, path: &str) -> Option<Vec<u64>> {
         let mut f = self.open_file(dev, path).ok()?;
         self.load_chain(dev, &mut f).ok()?;
@@ -829,6 +1007,7 @@ impl FileSystem for FatFileSystem {
     fn sync(&self, dev: &dyn BlockDevice, f: &mut FileState) -> Result<(), VfsError> {
         if f.dirty {
             f.dirty = false;
+            let _guard = self.state.lock();
             self.write_entry(dev, f, None)?;
         }
         Ok(())
@@ -836,6 +1015,7 @@ impl FileSystem for FatFileSystem {
 
     fn set_mtime(&self, dev: &dyn BlockDevice, f: &mut FileState, mtime: i64) -> Result<(), VfsError> {
         f.dirty = false;
+        let _guard = self.state.lock();
         self.write_entry(dev, f, Some(mtime))
     }
 

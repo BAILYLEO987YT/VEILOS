@@ -467,14 +467,15 @@ var MenuLock: element.button = {
 var MenuRestart: element.button = {
     ...MenuItem,
     label:    "Restart",
-    on_click: { restart(); },
+    // Closes once it goes ahead (the first click only asks).
+    on_click: { if (restart()) { MENU_OPEN = false; } },
 };
 
 var MenuShutdown: element.button = {
     ...MenuItem,
     label:    "Shut down",
     color:    THEME[danger],
-    on_click: { shutdown(); },
+    on_click: { if (shutdown()) { MENU_OPEN = false; } },
 };
 
 

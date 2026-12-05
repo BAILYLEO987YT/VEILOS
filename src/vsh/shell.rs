@@ -70,9 +70,9 @@ enum OsAction {
     Launch(String),
     Focus(u32),
     Lock,
-    /// True: ask first (click again to confirm); false: `shutdown("now")`.
-    Shutdown(bool),
-    Restart(bool),
+    /// Power, from shutdown() / restart() (which asked first if they had to).
+    Shutdown,
+    Restart,
     /// A terminal with this line typed in; true: run it (Enter). How
     /// scripts reach the kernel's hidden password prompts.
     Terminal(String, bool),
@@ -355,6 +355,8 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
         // Power needs system.power (the guest has none).
         // shutdown() / restart() ask first (a second call within 5 s goes
         // ahead), as a menu click should; shutdown("now") doesn't ask.
+        // True if it goes ahead (the menu closes then), false if it only
+        // asked or the account may not.
         "shutdown" | "restart" => {
             let ask = match args.first().map(|a| &a.value) {
                 None => true,
@@ -364,12 +366,20 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             let me = crate::security::users::SESSION.lock().username.clone();
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
                 .capability_set_for(&me).has(crate::security::capability::Capability::SystemPower);
-            if may {
-                PENDING.lock().push(if name == "shutdown" { OsAction::Shutdown(ask) } else { OsAction::Restart(ask) });
-            } else {
+            if !may {
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", "This account can't restart or shut down");
+                return Some(Ok(VValue::Boolean(false)));
             }
-            Ok(VValue::Boolean(may))
+            let go = !ask
+                || if name == "shutdown" {
+                    crate::gui::desktop::confirm_twice("Shut down", "Choose Shut down again to turn off")
+                } else {
+                    crate::gui::desktop::confirm_twice("Restart", "Choose Restart again to restart")
+                };
+            if go {
+                PENDING.lock().push(if name == "shutdown" { OsAction::Shutdown } else { OsAction::Restart });
+            }
+            Ok(VValue::Boolean(go))
         }
         _ => return None,
     })
@@ -687,16 +697,8 @@ fn run_action(a: OsAction) {
         }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
-        OsAction::Shutdown(ask) => {
-            if !ask || crate::gui::desktop::confirm_twice("Shut down", "Choose Shut down again to turn off") {
-                crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
-            }
-        }
-        OsAction::Restart(ask) => {
-            if !ask || crate::gui::desktop::confirm_twice("Restart", "Choose Restart again to restart") {
-                crate::gui::session_end::request(crate::gui::session_end::Action::Restart);
-            }
-        }
+        OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),
+        OsAction::Restart => crate::gui::session_end::request(crate::gui::session_end::Action::Restart),
     }
 }
 

@@ -50,6 +50,50 @@ use smoltcp::wire::Ipv4Address;
 
 // Tracking for input state when the executor is frozen.
 static LAST_MB: AtomicBool = AtomicBool::new(false);
+/// The presses seen so far (task::mouse::presses).
+static SEEN_LEFT_PRESSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SEEN_RIGHT_PRESSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Is a press of the left (or right) button waiting? Counted by the mouse
+/// driver, so a click that came and went between two polls, or whose report
+/// found MOUSE_STATE locked, still counts.
+fn press_waiting(left: bool) -> bool {
+    let (l, r) = crate::task::mouse::presses();
+    let (seen, now) = if left { (&SEEN_LEFT_PRESSES, l) } else { (&SEEN_RIGHT_PRESSES, r) };
+    seen.load(Ordering::Relaxed) != now
+}
+
+/// Take one waiting press of the left (or right) button: true if there was
+/// one. One at a time, so two clicks between polls are still two. Whoever
+/// has the mouse takes them (poll_input; the sign-in and lock screens), so
+/// a press there isn't replayed on the desktop later.
+pub fn take_press(left: bool) -> bool {
+    let seen = if left { &SEEN_LEFT_PRESSES } else { &SEEN_RIGHT_PRESSES };
+    if !press_waiting(left) {
+        return false;
+    }
+    seen.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// A button as this poll sees it: `held` now, `last` as the last poll saw
+/// it. A press that came and went since is down now and up the next poll;
+/// a press waiting while the last poll had it down waits for a poll that
+/// sees it up first, so each click is a press and a release.
+fn button_this_poll(left: bool, held: bool, last: bool) -> (bool, bool) {
+    if last {
+        if press_waiting(left) {
+            // Let go and pressed again since: up now, down the next poll.
+            (false, true)
+        } else {
+            (held, true)
+        }
+    } else if take_press(left) {
+        (true, false)
+    } else {
+        (held, false)
+    }
+}
 static LAST_RMB: AtomicBool = AtomicBool::new(false);
 
 /// Screen brightness, 0-100 (the Quick Settings slider). With no backlight to
@@ -1456,8 +1500,42 @@ pub static PANEL: Mutex<Panel> = Mutex::new(Panel::new());
 
 const MAX_TOASTS: usize = 5;
 const TOAST_W:    u32   = 320;
+/// A toast with one line of text; each more line adds TOAST_LINE_H.
 const TOAST_H:    u32   = 60;
+const TOAST_LINE_H: u32 = 17;
+/// Lines of text a toast shows at most; the last is cut with an ellipsis.
+const TOAST_MAX_LINES: usize = 3;
 const TOAST_TTL_MS: u64 = 4000; // 4 seconds
+/// More time to read each line after the first.
+const TOAST_LINE_MS: u64 = 1500;
+
+/// `body` broken into lines that fit a toast, at spaces where it can.
+fn toast_lines(body: &str) -> Vec<String> {
+    let r = Renderer::new(0);
+    let room = TOAST_W as i32 - 20;
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in body.split(' ') {
+        let tried = if line.is_empty() { String::from(word) } else { alloc::format!("{} {}", line, word) };
+        if line.is_empty() || r.text_width(&tried) <= room {
+            line = tried;
+            continue;
+        }
+        lines.push(core::mem::replace(&mut line, String::from(word)));
+    }
+    lines.push(line);
+    if lines.len() > TOAST_MAX_LINES {
+        let rest = lines.split_off(TOAST_MAX_LINES - 1).join(" ");
+        lines.push(rest);
+    }
+    // A line still too wide (one long word, or the rest) ends in "...".
+    for l in lines.iter_mut() {
+        if r.text_width(l) > room {
+            *l = r.fit_text(l, room);
+        }
+    }
+    lines
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifCategory { Info, Warning, Error, Success }
@@ -1487,9 +1565,10 @@ impl NotificationSystem {
             self.toasts.remove(0);
         }
 
+        let extra = toast_lines(body).len().saturating_sub(1) as u64;
         self.toasts.push(Notification {
             id, category: cat, title: String::from(title), body: String::from(body),
-            expires: now_ms + TOAST_TTL_MS, dismissed: false,
+            expires: now_ms + TOAST_TTL_MS + extra * TOAST_LINE_MS, dismissed: false,
         });
         id
     }
@@ -1507,11 +1586,15 @@ impl NotificationSystem {
 
     pub fn paint(&self) {
         let r = Renderer::new(0);
-        // Above the shell's taskbar, which is at the bottom (work_area).
-        let mut y = work_area().1 - TOAST_H as i32 - 8;
+        // Above the shell's taskbar, which is at the bottom (work_area),
+        // and any copy's progress card (file_ops).
+        let mut bottom = work_area().1 - crate::gui::file_ops::stack_height() - 8;
         let x     = screen_w() as i32 - TOAST_W as i32 - 8;
 
         for toast in self.toasts.iter().rev() {
+            let lines = toast_lines(&toast.body);
+            let h = TOAST_H + (lines.len() as u32 - 1) * TOAST_LINE_H;
+            let y = bottom - h as i32;
             let t  = ACTIVE_THEME.lock();
             let bg = match toast.category {
                 NotifCategory::Info    => t.palette.surface,
@@ -1531,16 +1614,18 @@ impl NotificationSystem {
             drop(t);
 
             // Toast background
-            r.fill_rect(Rect::new(x, y, TOAST_W, TOAST_H), bg);
-            r.stroke_rect(Rect::new(x, y, TOAST_W, TOAST_H), bd);
+            r.fill_rect(Rect::new(x, y, TOAST_W, h), bg);
+            r.stroke_rect(Rect::new(x, y, TOAST_W, h), bd);
             // Left accent stripe
-            r.fill_rect(Rect::new(x, y, 4, TOAST_H), accent);
+            r.fill_rect(Rect::new(x, y, 4, h), accent);
             // Text
             let room = TOAST_W as i32 - 20;
             r.draw_text(&r.fit_text(&toast.title, room), x + 12, y + 10, tp);
-            r.draw_text(&r.fit_text(&toast.body, room),  x + 12, y + 28, ts);
+            for (i, line) in lines.iter().enumerate() {
+                r.draw_text(line, x + 12, y + 28 + i as i32 * TOAST_LINE_H as i32, ts);
+            }
 
-            y -= TOAST_H as i32 + 6;
+            bottom = y - 6;
         }
     }
 }
@@ -2226,6 +2311,8 @@ fn remove_contents(dir: &str) {
 /// Must not be called with DESKTOP_WM held. Safe from inside a terminal's
 /// key handling (its own slot is skipped there and clears itself).
 pub fn sign_out() {
+    // A copy still going was asked about (session_end); stop what's left.
+    crate::gui::file_ops::cancel_all();
     // Every window and the program behind it (pid 0: the kernel's own apps).
     let wins: alloc::vec::Vec<(u32, u32)> = {
         let wm = DESKTOP_WM.lock();
@@ -2470,16 +2557,20 @@ pub fn poll_input() {
         }
     }
 
-    let (mx, my, mb, rmb, wheel) = {
+    let (mx, my, wheel) = {
         let mut state = crate::task::mouse::MOUSE_STATE.lock();
-        (state.x as usize, state.y as usize, state.left_button, state.right_button, core::mem::replace(&mut state.wheel, 0))
+        (state.x as usize, state.y as usize, core::mem::replace(&mut state.wheel, 0))
     };
+    // A press since the last poll is a press now, even if the button is up
+    // again already (a click shorter than one turn of the loop) or the
+    // report found MOUSE_STATE locked (button_this_poll).
+    let (held_l, held_r) = crate::task::mouse::buttons();
+    let (mb, last_mb) = button_this_poll(true, held_l, LAST_MB.load(Ordering::Relaxed));
+    let (rmb, last_rmb) = button_this_poll(false, held_r, LAST_RMB.load(Ordering::Relaxed));
     // Windows programs' windows follow the pointer themselves.
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
-    let last_mb = LAST_MB.load(Ordering::Relaxed);
-    let last_rmb = LAST_RMB.load(Ordering::Relaxed);
     let last_mx = LAST_MX.load(Ordering::Relaxed);
     let last_my = LAST_MY.load(Ordering::Relaxed);
 
@@ -2522,6 +2613,10 @@ pub fn poll_input() {
     // takes every press; a press away from an icon's rename box finishes
     // the rename first (desktop_files).
     if (mb && !last_mb) || (rmb && !last_rmb) {
+        // A copy's progress card (its X cancels it).
+        if crate::gui::file_ops::pointer_press(mx as i32, my as i32) {
+            return;
+        }
         if crate::gui::desktop_files::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
             return;
         }
@@ -2667,6 +2762,10 @@ pub fn poll_input() {
                 hit
             }
         } else {
+            // The window manager is busy (another CPU): leave the press
+            // unseen, so the next poll has it again.
+            SEEN_LEFT_PRESSES.fetch_sub(1, Ordering::Relaxed);
+            LAST_MB.store(false, Ordering::Relaxed);
             PendingClick::None
         }
     } else {
@@ -3143,6 +3242,9 @@ pub fn paint_desktop(ms: u64) {
             crate::vsh::shell::paint_overlay_layer();
             // The desktop's question or Properties panel (desktop_files).
             crate::gui::desktop_files::paint_panel();
+            // Copies and moves under way (file_ops), with notifications
+            // above them.
+            crate::gui::file_ops::paint();
             // Notifications (topmost layer, writes into back buffer).
             {
                 let mut ns = NOTIF_SYS.lock();

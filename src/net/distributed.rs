@@ -2347,7 +2347,7 @@ pub fn rdp_handle_input(data: &[u8]) {
                 let x       = i32::from_le_bytes(payload[0..4].try_into().unwrap_or([0;4]));
                 let y       = i32::from_le_bytes(payload[4..8].try_into().unwrap_or([0;4]));
                 let buttons = payload[8];
-                
+                crate::task::mouse::note_buttons(buttons & 1 != 0, buttons & 2 != 0);
                 if let Some(mut state) = crate::task::mouse::MOUSE_STATE.try_lock() {
                     state.x = x.clamp(0, crate::gui::ui::screen_w() as i32 - 1);
                     state.y = y.clamp(0, crate::gui::ui::screen_h() as i32 - 1);

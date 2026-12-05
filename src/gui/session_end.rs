@@ -19,6 +19,11 @@
 //   4. Then the session ends: sign_out() ends what is still running, or the
 //      machine powers off or restarts (both save first).
 //
+// A file copy or move under way (gui::file_ops) holds it up too, after the
+// programs have answered: "Waiting for a file copy to finish", with
+// "<Sign out> anyway", which cancels the copy (the file half written is
+// deleted), and Cancel. From the lock screen the copy is cancelled.
+//
 // A request from the login or lock screen (nobody can answer a program's
 // prompt there) still asks, but a program that hasn't answered within
 // HUNG_MS, or says no, doesn't stop it: as Windows forces a shutdown chosen
@@ -168,7 +173,8 @@ pub fn tick() -> bool {
         CANCEL.store(false, Ordering::Release);
         SHOWN.store(guard.as_ref().is_some_and(|e| e.interactive), Ordering::Release);
         BUTTONS.store(false, Ordering::Release);
-        crate::serial_println!("[SESSION] {:?}: asking {} window(s)", action, guard.as_ref().map_or(0, |e| e.windows.len()));
+        crate::serial_println!("[SESSION] {:?}: asking {} window(s){}", action, guard.as_ref().map_or(0, |e| e.windows.len()),
+            if REQUEST_INTERACTIVE.load(Ordering::Acquire) { "" } else { " (not from the desktop: nobody to answer)" });
     }
     let e = guard.as_mut().unwrap();
     let before = (e.stage == Stage::End, e.waiting_for.clone());
@@ -261,7 +267,7 @@ fn lparam(action: Action) -> u64 {
 fn step(e: &mut Ending) -> Next {
     let now = now_ms();
     if CANCEL.swap(false, Ordering::AcqRel) && e.stage == Stage::Query {
-        let who = e.windows.get(e.at).map(|w| w.title.clone()).unwrap_or_default();
+        let who = e.windows.get(e.at).map(|w| w.title.clone()).or_else(|| e.waiting_for.clone()).unwrap_or_default();
         cancel(e);
         return Next::Cancelled(alloc::format!("Still waiting for {}", who));
     }
@@ -272,11 +278,26 @@ fn step(e: &mut Ending) -> Next {
                 if let Some(t) = e.token.take() {
                     crate::nt::user::forget(t);
                 }
+                crate::gui::file_ops::cancel_all();
                 begin_end(e);
                 return Next::Wait;
             }
             loop {
                 let Some(w) = e.windows.get(e.at) else {
+                    // Every program has answered; a copy still going holds
+                    // it up until it ends, or "anyway" cancels it.
+                    if crate::gui::file_ops::busy() {
+                        if !e.interactive {
+                            crate::serial_println!("[SESSION] a file copy is cancelled");
+                            crate::gui::file_ops::cancel_all();
+                        } else {
+                            if e.waiting_for.is_none() {
+                                crate::serial_println!("[SESSION] waiting for a file copy");
+                            }
+                            e.waiting_for = Some(String::from("a file copy to finish"));
+                            return Next::Wait;
+                        }
+                    }
                     begin_end(e);
                     return Next::Wait;
                 };
@@ -344,7 +365,9 @@ fn step(e: &mut Ending) -> Next {
             e.consoles.retain(|&pid| {
                 crate::sched::process::PROCESSOR.lock().find(pid).is_some_and(|p| p.is_alive())
             });
-            if (e.ending.is_empty() && e.consoles.is_empty()) || anyway || now.saturating_sub(e.since) >= END_MS {
+            // A cancelled copy stops within a chunk (file_ops).
+            let copying = crate::gui::file_ops::busy();
+            if (e.ending.is_empty() && e.consoles.is_empty() && !copying) || anyway || now.saturating_sub(e.since) >= END_MS {
                 for &(token, _) in &e.ending {
                     crate::nt::user::forget(token);
                 }
