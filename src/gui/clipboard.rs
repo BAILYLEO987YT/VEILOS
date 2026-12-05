@@ -457,7 +457,8 @@ pub static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 
 pub fn clipboard_copy() {
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
-    let Some(id) = focused_id else { return };
+    // No window focused: the desktop's (its icons, or the rename box).
+    let Some(id) = focused_id else { return crate::gui::desktop_files::clipboard_key('c') };
 
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
         let selected = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().selected_text();
@@ -492,7 +493,7 @@ pub fn clipboard_copy() {
 
 pub fn clipboard_cut() {
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
-    let Some(id) = focused_id else { return };
+    let Some(id) = focused_id else { return crate::gui::desktop_files::clipboard_key('x') };
 
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
         let selected = crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().cut_selection();
@@ -529,7 +530,11 @@ pub fn clipboard_paste_at(idx: usize) {
 
 fn clipboard_paste_idx(opt_idx: Option<usize>) {
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
-    let Some(id) = focused_id else { return };
+    let Some(id) = focused_id else {
+        // Ctrl+V on the desktop (a menu's "paste from history" has a window).
+        if opt_idx.is_none() { crate::gui::desktop_files::clipboard_key('v'); }
+        return;
+    };
 
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
         let text = if let Some(history_idx) = opt_idx {
@@ -710,7 +715,7 @@ fn paste_one(src: &str, dest_dir: &str, is_cut: bool, clash: Clash) -> Result<bo
 
 pub fn clipboard_select_all() {
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
-    let Some(id) = focused_id else { return };
+    let Some(id) = focused_id else { return crate::gui::desktop_files::clipboard_key('a') };
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
         crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().select_all();
     } else if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {

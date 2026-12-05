@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod compositor;
 pub mod desktop;
+pub mod desktop_files;
 pub mod gui_toolkit;
 pub mod login;
 pub mod session_end;

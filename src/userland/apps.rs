@@ -1075,7 +1075,7 @@ pub fn refused_notice(path: bool) {
 impl NameEdit {
     /// Editing `name`, with the part before its extension selected (all of
     /// a folder's name), as Explorer starts a rename.
-    fn new(name: &str, is_dir: bool) -> Self {
+    pub fn new(name: &str, is_dir: bool) -> Self {
         let chars: Vec<char> = name.chars().collect();
         let stem = if is_dir { chars.len() } else { chars.iter().rposition(|&c| c == '.').filter(|&i| i > 0).unwrap_or(chars.len()) };
         NameEdit { original: String::from(name), chars, caret: stem, anchor: 0, path: false }
@@ -1151,6 +1151,188 @@ impl NameEdit {
         self.caret = to.min(self.chars.len());
         if !shift { self.anchor = self.caret; }
     }
+
+    /// How far the text in a box `field_w` wide is scrolled left, so the
+    /// caret shows.
+    fn scroll(&self, field_w: i32) -> i32 {
+        let r = Renderer::new(0);
+        let caret_x = r.text_width(&self.chars[..self.caret].iter().collect::<String>());
+        (caret_x - (field_w - 12)).max(0)
+    }
+
+    /// A click in the box at `f`: the caret goes to the nearest gap between
+    /// characters (Shift: the selection grows to it).
+    pub fn place_caret(&mut self, f: Rect, x: i32) {
+        let r = Renderer::new(0);
+        let at = x - (f.x + 4) + self.scroll(f.w as i32);
+        let mut best = (0usize, i32::MAX);
+        for i in 0..=self.chars.len() {
+            let d = (r.text_width(&self.chars[..i].iter().collect::<String>()) - at).abs();
+            if d < best.1 { best = (i, d); }
+        }
+        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        self.move_to(best.0, shift);
+    }
+
+    /// A typed character other than Enter and Esc: Backspace, Delete (DEL,
+    /// as pc-keyboard decodes it), or one to insert (a character the box
+    /// can't hold is refused, saying so).
+    pub fn type_char(&mut self, ch: char) {
+        match ch {
+            '\x08' => self.backspace(),
+            '\x7f' => self.delete(),
+            c if !c.is_control() => {
+                let mut buf = [0u8; 4];
+                if !self.insert_str(c.encode_utf8(&mut buf)) { refused_notice(self.path); }
+            }
+            _ => {}
+        }
+    }
+
+    /// A key without a character: the caret keys (Shift selects), Delete.
+    pub fn raw_key(&mut self, key: pc_keyboard::KeyCode) {
+        use pc_keyboard::KeyCode as K;
+        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        match key {
+            K::ArrowLeft => {
+                let (lo, hi) = self.selection();
+                let to = if lo != hi && !shift { lo } else { self.caret.saturating_sub(1) };
+                self.move_to(to, shift);
+            }
+            K::ArrowRight => {
+                let (lo, hi) = self.selection();
+                let to = if lo != hi && !shift { hi } else { self.caret + 1 };
+                self.move_to(to, shift);
+            }
+            K::Home => self.move_to(0, shift),
+            K::End => self.move_to(self.chars.len(), shift),
+            K::Delete => self.delete(),
+            _ => {}
+        }
+    }
+}
+
+/// A text box being typed in, at `f`: the text, its selection and the
+/// caret, scrolled so the caret shows. The clip is reset after (a window's
+/// caller sets its own again).
+pub fn paint_edit_box(r: &Renderer, edit: &NameEdit, f: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+    r.fill_rect(f, p.background);
+    r.stroke_rect(f, p.accent);
+    let x0 = f.x + 4 - edit.scroll(f.w as i32);
+    let width_to = |i: usize| r.text_width(&edit.chars[..i].iter().collect::<String>());
+    // The text stays inside the box.
+    crate::gui::ui::clip_set(f.x + 2, f.y, f.w.saturating_sub(4), f.h);
+    let (lo, hi) = edit.selection();
+    if lo != hi {
+        let (a, b) = (x0 + width_to(lo), x0 + width_to(hi));
+        r.fill_rect(Rect::new(a, f.y + 2, (b - a).max(1) as u32, f.h.saturating_sub(4)), p.selection);
+    }
+    r.draw_text(&edit.text(), x0, f.y + 5, p.text_primary);
+    r.fill_rect(Rect::new(x0 + width_to(edit.caret), f.y + 3, 1, f.h.saturating_sub(6)), p.cursor);
+    crate::gui::ui::clip_reset();
+}
+
+// -----| Questions and panels (a File Manager's, and the desktop's) |-----
+
+/// The delete question's height.
+pub const CONFIRM_H: u32 = 118;
+
+/// The Properties panel's height for `rows` rows.
+pub fn properties_height(rows: usize) -> u32 { 48 + rows as u32 * 22 + 46 }
+
+/// A panel's buttons, from the right: [0] the rightmost.
+pub fn panel_button(panel: Rect, from_right: i32) -> Rect {
+    Rect::new(panel.x + panel.w as i32 - 100 - from_right * 96, panel.y + panel.h as i32 - 38, 88, 26)
+}
+
+/// "Replace or skip?": its panel, `place(h)` giving it at height h, and its
+/// buttons in the order Replace, Keep both, Skip, Cancel, on as many rows
+/// as the panel's width needs.
+pub fn replace_layout_with(place: impl Fn(u32) -> Rect) -> (Rect, [Rect; 4]) {
+    let probe = place(0);
+    let per_row = (((probe.w as i32 - 16) / 92).max(1) as usize).min(4);
+    let rows = (4 + per_row - 1) / per_row;
+    let panel = place(86 + rows as u32 * 34);
+    let mut b = [Rect::new(0, 0, 0, 0); 4];
+    for (i, r) in b.iter_mut().enumerate() {
+        let (row, col) = (i / per_row, i % per_row);
+        let in_row = (4 - row * per_row).min(per_row);
+        // Right-aligned, in reading order.
+        let x = panel.x + panel.w as i32 - 12 - (in_row - col) as i32 * 92 + 4;
+        let y = panel.y + 80 + row as i32 * 34;
+        *r = Rect::new(x, y, 86, 26);
+    }
+    (panel, b)
+}
+
+fn panel_button_paint(r: &Renderer, b: Rect, label: &str, fill: crate::gfx::graphics::Color, text: crate::gfx::graphics::Color, p: crate::gui::gui_toolkit::ColorPalette) {
+    r.fill_rect(b, fill);
+    r.stroke_rect(b, p.border);
+    let w = r.text_width(label);
+    r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 9, text);
+}
+
+/// "Delete X?" with Delete and Cancel.
+pub fn paint_delete_panel(r: &Renderer, panel: Rect, paths: &[String], p: crate::gui::gui_toolkit::ColorPalette) {
+    r.fill_rect(panel, p.surface);
+    r.stroke_rect(panel, p.danger);
+    let inner = panel.w as i32 - 32;
+    let question = if paths.len() == 1 {
+        alloc::format!("Delete {}?", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
+    } else {
+        alloc::format!("Delete these {} items?", paths.len())
+    };
+    r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
+    let any_dir = paths.iter().any(|p| VFS.stat(p).is_some_and(|s| s.is_dir));
+    let detail = if any_dir { "Folders go with everything in them. This can't be undone." } else { "This can't be undone." };
+    r.draw_text(&r.fit_text(detail, inner), panel.x + 16, panel.y + 40, p.text_secondary);
+    panel_button_paint(r, panel_button(panel, 1), "Delete", p.danger, p.titlebar_text, p);
+    panel_button_paint(r, panel_button(panel, 0), "Cancel", p.background, p.text_primary, p);
+}
+
+/// "X is already in FOLDER": Replace, Keep both, Skip, Cancel (at `b`).
+pub fn paint_replace_panel(r: &Renderer, panel: Rect, b: &[Rect; 4], t: &Transfer, p: crate::gui::gui_toolkit::ColorPalette) {
+    r.fill_rect(panel, p.surface);
+    r.stroke_rect(panel, p.warning);
+    let inner = panel.w as i32 - 32;
+    let folder = t.dest.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/");
+    let question = if t.clashes.len() == 1 {
+        alloc::format!("{} is already in {}", t.clashes[0], folder)
+    } else {
+        alloc::format!("{} files with these names are already in {}", t.clashes.len(), folder)
+    };
+    r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
+    let ask = if t.clashes.len() == 1 { "Replace it, keep both, or skip it?" } else { "Replace them, keep both, or skip them?" };
+    r.draw_text(&r.fit_text(ask, inner), panel.x + 16, panel.y + 40, p.text_secondary);
+    // Black or white, whichever reads on the warning colour (a light
+    // yellow in every theme today).
+    let w = p.warning;
+    let on_warning = if (w.r as u32 * 299 + w.g as u32 * 587 + w.b as u32 * 114) / 1000 > 140 {
+        crate::gfx::graphics::Color { r: 0, g: 0, b: 0 }
+    } else {
+        crate::gfx::graphics::Color { r: 255, g: 255, b: 255 }
+    };
+    panel_button_paint(r, b[0], "Replace", p.warning, on_warning, p);
+    panel_button_paint(r, b[1], "Keep both", p.accent, p.titlebar_text, p);
+    panel_button_paint(r, b[2], "Skip", p.background, p.text_primary, p);
+    panel_button_paint(r, b[3], "Cancel", p.background, p.text_primary, p);
+}
+
+/// The Properties panel: its title, (label, value) rows, and OK.
+pub fn paint_properties_panel(r: &Renderer, panel: Rect, title: &str, rows: &[(String, String)], p: crate::gui::gui_toolkit::ColorPalette) {
+    r.fill_rect(panel, p.surface);
+    r.stroke_rect(panel, p.accent);
+    r.draw_text(&r.fit_text(title, panel.w as i32 - 32), panel.x + 16, panel.y + 16, p.text_primary);
+    let value_x = panel.x + 110;
+    let value_w = panel.x + panel.w as i32 - 16 - value_x;
+    let bottom = panel.y + panel.h as i32 - 46;
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let y = panel.y + 46 + i as i32 * 22;
+        if y + 16 > bottom { break; }
+        r.draw_text(k, panel.x + 16, y, p.text_secondary);
+        r.draw_text(&r.fit_text(v, value_w), value_x, y, p.text_primary);
+    }
+    panel_button_paint(r, panel_button(panel, 0), "OK", p.accent, p.titlebar_text, p);
 }
 
 /// Bytes for people: "512 bytes", "12.3 KB".
@@ -1225,6 +1407,185 @@ fn delete_tree(path: &str, top: bool) -> bool {
     ok && VFS.delete_file(path).is_ok()
 }
 
+/// What became of a rename (rename_entry).
+pub enum Renamed {
+    /// To this name.
+    Done(String),
+    /// The name typed is the one it had.
+    Same,
+    /// The name can't be used (said why): the box stays open.
+    Refused,
+    /// The disk wouldn't (said why).
+    Failed,
+}
+
+/// Rename the entry `edit` was opened on, in folder `dir`, to the name
+/// typed in it.
+pub fn rename_entry(dir: &str, edit: &NameEdit) -> Renamed {
+    use crate::gui::desktop::{notify, NotifCategory::Warning};
+    let typed = edit.text();
+    // Leading and trailing spaces, and trailing dots, go (as on Windows).
+    let name = String::from(typed.trim().trim_end_matches('.').trim_end());
+    if name == edit.original { return Renamed::Same; }
+    if name.is_empty() {
+        notify(Warning, "RENAME", "A name can't be empty");
+        return Renamed::Refused;
+    }
+    let (from, to) = (join_in(dir, &edit.original), join_in(dir, &name));
+    // Only a change of case may find the entry itself.
+    if !name.eq_ignore_ascii_case(&edit.original) && VFS.stat(&to).is_some() {
+        notify(Warning, "RENAME", &alloc::format!("There's already something named {} here", name));
+        return Renamed::Refused;
+    }
+    if !crate::security::mode::user_may_change(&from, true) || !crate::security::mode::user_may_change(&to, false) {
+        return Renamed::Same;
+    }
+    match VFS.rename(&from, &to) {
+        Ok(()) => Renamed::Done(name),
+        Err(e) => {
+            let why = match e {
+                crate::fs::vfs::VfsError::ReadOnly => ": the disk is read-only",
+                crate::fs::vfs::VfsError::FileNotFound => ": it isn't there any more",
+                _ => "",
+            };
+            notify(Warning, "RENAME", &alloc::format!("{} couldn't be renamed{}", edit.original, why));
+            Renamed::Failed
+        }
+    }
+}
+
+/// `name` in folder `dir`.
+pub fn join_in(dir: &str, name: &str) -> String {
+    if dir == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", dir.trim_end_matches('/'), name) }
+}
+
+/// Delete `paths` (folders with everything in them), saying how it went.
+pub fn delete_and_report(paths: &[String]) {
+    use crate::gui::desktop::{notify, NotifCategory};
+    let (mut done, mut failed) = (0usize, 0usize);
+    for p in paths {
+        if delete_tree(p, true) { done += 1; } else { failed += 1; }
+    }
+    let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
+    if failed == 0 {
+        let text = if paths.len() == 1 {
+            alloc::format!("Deleted {}", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
+        } else {
+            alloc::format!("Deleted {}", what(done))
+        };
+        notify(NotifCategory::Success, "DELETE", &text);
+    } else {
+        notify(NotifCategory::Warning, "DELETE", &alloc::format!("Deleted {}; {} couldn't be", what(done), what(failed)));
+    }
+}
+
+/// New folder / New text file in `dir`, with the next free name: that
+/// name, or None (said why).
+pub fn new_item_in(dir: &str, folder: bool) -> Option<String> {
+    use crate::gui::desktop::{notify, NotifCategory::Warning};
+    let (stem, ext) = if folder { ("New folder", "") } else { ("New text document", ".txt") };
+    let name = (1..1000)
+        .map(|n| if n == 1 { alloc::format!("{}{}", stem, ext) } else { alloc::format!("{} ({}){}", stem, n, ext) })
+        .find(|n| VFS.stat(&join_in(dir, n)).is_none())?;
+    let path = join_in(dir, &name);
+    if !crate::security::mode::user_may_change(&path, false) { return None; }
+    let made = if folder { VFS.create_dir(&path) } else { VFS.write_file(&path, &[]) };
+    match made {
+        Ok(()) => {
+            crate::security::access::note_created(crate::security::access::session_uid(), &path);
+            Some(name)
+        }
+        Err(e) => {
+            let why = if e == crate::fs::vfs::VfsError::ReadOnly { ": the disk is read-only" } else { "" };
+            notify(Warning, if folder { "NEW FOLDER" } else { "NEW FILE" },
+                &alloc::format!("Couldn't make {} here{}", name, why));
+            None
+        }
+    }
+}
+
+/// The Properties panel's title and (label, value) rows: for `paths`, or
+/// with none, for the folder `cwd`.
+pub fn properties_of(paths: Vec<String>, cwd: &str) -> (String, Vec<(String, String)>) {
+    let size_text = |b: u64| if b < 1024 { human_size(b) } else { alloc::format!("{} ({} bytes)", human_size(b), grouped(b)) };
+    let count = |n: u64, one: &str, many: &str| if n == 1 { alloc::format!("1 {}", one) } else { alloc::format!("{} {}", n, many) };
+    let parent = |p: &str| match p.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(i) => String::from(&p[..i]),
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let row = |rows: &mut Vec<(String, String)>, k: &str, v: String| rows.push((String::from(k), v));
+    let title;
+    if paths.len() > 1 {
+        title = alloc::format!("{} items", paths.len());
+        let (mut files, mut dirs, mut bytes, mut cut) = (0u64, 0u64, 0u64, false);
+        for p in &paths {
+            match VFS.stat(p) {
+                Some(s) if s.is_dir => {
+                    let (f, d, b, c) = tally(p);
+                    dirs += 1 + d;
+                    files += f;
+                    bytes += b;
+                    cut |= c;
+                }
+                Some(s) => { files += 1; bytes += s.size; }
+                None => {}
+            }
+        }
+        row(&mut rows, "Location", String::from(cwd));
+        row(&mut rows, "Contains", alloc::format!("{}, {}", count(files, "file", "files"), count(dirs, "folder", "folders")));
+        row(&mut rows, "Size", alloc::format!("{}{}", size_text(bytes), if cut { " or more" } else { "" }));
+    } else {
+        let path = paths.into_iter().next().unwrap_or_else(|| String::from(cwd));
+        let name = if path == "/" { String::from("/") } else { String::from(path.rsplit('/').next().unwrap_or(&path)) };
+        title = alloc::format!("{} properties", name);
+        let st = VFS.stat(&path);
+        let is_dir = path == "/" || st.is_some_and(|s| s.is_dir);
+        row(&mut rows, "Name", name.clone());
+        let kind = if is_dir {
+            String::from(if VFS.holds_mount(&path) && path != "/" { "Folder (holds a disk)" } else { "Folder" })
+        } else {
+            match name.rfind('.').filter(|&i| i > 0 && i + 1 < name.len()) {
+                Some(i) => alloc::format!("{} file", name[i + 1..].to_uppercase()),
+                None => String::from("File"),
+            }
+        };
+        row(&mut rows, "Type", kind);
+        if path != "/" { row(&mut rows, "Location", parent(&path)); }
+        if is_dir {
+            let (f, d, b, cut) = tally(&path);
+            row(&mut rows, "Size", alloc::format!("{}{}", size_text(b), if cut { " or more" } else { "" }));
+            row(&mut rows, "Contains", alloc::format!("{}, {}{}", count(f, "file", "files"), count(d, "folder", "folders"), if cut { " (or more)" } else { "" }));
+        } else if let Some(s) = st {
+            row(&mut rows, "Size", size_text(s.size));
+        }
+        if let Some(s) = st.filter(|s| s.mtime != 0) {
+            row(&mut rows, "Modified", filetime_text(s.mtime));
+        }
+        let (owner, grants) = crate::security::access::describe(&path);
+        row(&mut rows, "Owner", owner);
+        if !grants.is_empty() {
+            let list: Vec<String> = grants.iter()
+                .map(|(who, rw)| alloc::format!("{} ({})", who, if *rw { "can change" } else { "can read" }))
+                .collect();
+            row(&mut rows, "Shared with", list.join(", "));
+        }
+    }
+    (title, rows)
+}
+
+/// Copy (or move) a paste or drop's files with `clash` deciding names
+/// already taken, then every File Manager on the folders involved (and the
+/// desktop, if it's one) reads them again.
+pub fn finish_transfer_to(t: &Transfer, clash: crate::gui::clipboard::Clash) {
+    crate::gui::clipboard::copy_files_into_as(&t.paths, &t.dest, t.is_cut, t.title, t.verb, clash);
+    // Other windows showing the folder, or (a move) where they came from.
+    refresh_file_managers_at(&t.dest, None);
+    if t.is_cut {
+        for p in &t.paths { refresh_file_managers_at(&parent_dir(p), None); }
+    }
+}
+
 /// What's in a folder, counted for Properties: (files, folders, bytes,
 /// stopped early). Only so many entries are counted, so a huge tree can't
 /// hold up the desktop.
@@ -1257,6 +1618,13 @@ pub fn refresh_file_managers_in(dir: &str) {
 }
 
 fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
+    // The desktop shows its folder too (not while its own code has it
+    // locked: that code reads it again itself).
+    if let Some(mut bg) = crate::gui::desktop::DESKTOP_BG.try_lock() {
+        if bg.get_desktop_dir().trim_end_matches('/').eq_ignore_ascii_case(dir.trim_end_matches('/')) {
+            bg.reload();
+        }
+    }
     for (i, slot) in FILE_MANAGER_POOL.iter().enumerate() {
         if Some(i) == except { continue; }
         if let Some(mut fm) = slot.try_lock() {
@@ -1290,7 +1658,7 @@ pub struct FileEntry {
 }
 
 /// The folder `path` is in ("/" for "/" and its entries).
-fn parent_dir(path: &str) -> String {
+pub fn parent_dir(path: &str) -> String {
     match path.rfind('/') {
         Some(0) | None => String::from("/"),
         Some(i) => String::from(&path[..i]),
@@ -1683,20 +2051,7 @@ impl FileManagerState {
     /// bar): the text, its selection and the caret, scrolled so the caret
     /// shows.
     fn paint_edit(r: &Renderer, edit: &NameEdit, f: Rect, win: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
-        r.fill_rect(f, p.background);
-        r.stroke_rect(f, p.accent);
-        let scroll = Self::rename_scroll(edit, f.w as i32);
-        let x0 = f.x + 4 - scroll;
-        let width_to = |i: usize| r.text_width(&edit.chars[..i].iter().collect::<String>());
-        // The text stays inside the box.
-        crate::gui::ui::clip_set(f.x + 2, f.y, f.w.saturating_sub(4), f.h);
-        let (lo, hi) = edit.selection();
-        if lo != hi {
-            let (a, b) = (x0 + width_to(lo), x0 + width_to(hi));
-            r.fill_rect(Rect::new(a, f.y + 2, (b - a).max(1) as u32, f.h.saturating_sub(4)), p.selection);
-        }
-        r.draw_text(&edit.text(), x0, f.y + 5, p.text_primary);
-        r.fill_rect(Rect::new(x0 + width_to(edit.caret), f.y + 3, 1, f.h.saturating_sub(6)), p.cursor);
+        paint_edit_box(r, edit, f, p);
         // Back to the window's content area (desktop::clip_to_window).
         let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
         crate::gui::ui::clip_set(win.x + 1, win.y + title_h, win.w.saturating_sub(2), win.h.saturating_sub(title_h as u32));
@@ -1704,71 +2059,15 @@ impl FileManagerState {
 
     /// The delete question and the Properties panel, over the list.
     fn paint_panels(&self, r: &Renderer, win: Rect, list: &ScrollArea, p: crate::gui::gui_toolkit::ColorPalette) {
-        let button = |b: Rect, label: &str, fill: crate::gfx::graphics::Color, text: crate::gfx::graphics::Color| {
-            r.fill_rect(b, fill);
-            r.stroke_rect(b, p.border);
-            let w = r.text_width(label);
-            r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 9, text);
-        };
         if let Some(paths) = self.confirm_delete.as_ref() {
-            let panel = Self::confirm_rect(win, list);
-            r.fill_rect(panel, p.surface);
-            r.stroke_rect(panel, p.danger);
-            let inner = panel.w as i32 - 32;
-            let question = if paths.len() == 1 {
-                alloc::format!("Delete {}?", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
-            } else {
-                alloc::format!("Delete these {} items?", paths.len())
-            };
-            r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
-            let any_dir = paths.iter().any(|p| VFS.stat(p).is_some_and(|s| s.is_dir));
-            let detail = if any_dir { "Folders go with everything in them. This can't be undone." } else { "This can't be undone." };
-            r.draw_text(&r.fit_text(detail, inner), panel.x + 16, panel.y + 40, p.text_secondary);
-            button(Self::panel_button(panel, 1), "Delete", p.danger, p.titlebar_text);
-            button(Self::panel_button(panel, 0), "Cancel", p.background, p.text_primary);
+            paint_delete_panel(r, Self::confirm_rect(win, list), paths, p);
         }
         if let Some(t) = self.confirm_replace.as_ref() {
             let (panel, b) = Self::replace_layout(win, list);
-            r.fill_rect(panel, p.surface);
-            r.stroke_rect(panel, p.warning);
-            let inner = panel.w as i32 - 32;
-            let folder = t.dest.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/");
-            let question = if t.clashes.len() == 1 {
-                alloc::format!("{} is already in {}", t.clashes[0], folder)
-            } else {
-                alloc::format!("{} files with these names are already in {}", t.clashes.len(), folder)
-            };
-            r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
-            let ask = if t.clashes.len() == 1 { "Replace it, keep both, or skip it?" } else { "Replace them, keep both, or skip them?" };
-            r.draw_text(&r.fit_text(ask, inner), panel.x + 16, panel.y + 40, p.text_secondary);
-            // Black or white, whichever reads on the warning colour (a light
-            // yellow in every theme today).
-            let w = p.warning;
-            let on_warning = if (w.r as u32 * 299 + w.g as u32 * 587 + w.b as u32 * 114) / 1000 > 140 {
-                crate::gfx::graphics::Color { r: 0, g: 0, b: 0 }
-            } else {
-                crate::gfx::graphics::Color { r: 255, g: 255, b: 255 }
-            };
-            button(b[0], "Replace", p.warning, on_warning);
-            button(b[1], "Keep both", p.accent, p.titlebar_text);
-            button(b[2], "Skip", p.background, p.text_primary);
-            button(b[3], "Cancel", p.background, p.text_primary);
+            paint_replace_panel(r, panel, &b, t, p);
         }
         if let Some((title, rows)) = self.properties.as_ref() {
-            let panel = self.properties_rect(win, list);
-            r.fill_rect(panel, p.surface);
-            r.stroke_rect(panel, p.accent);
-            r.draw_text(&r.fit_text(title, panel.w as i32 - 32), panel.x + 16, panel.y + 16, p.text_primary);
-            let value_x = panel.x + 110;
-            let value_w = panel.x + panel.w as i32 - 16 - value_x;
-            let bottom = panel.y + panel.h as i32 - 46;
-            for (i, (k, v)) in rows.iter().enumerate() {
-                let y = panel.y + 46 + i as i32 * 22;
-                if y + 16 > bottom { break; }
-                r.draw_text(k, panel.x + 16, y, p.text_secondary);
-                r.draw_text(&r.fit_text(v, value_w), value_x, y, p.text_primary);
-            }
-            button(Self::panel_button(panel, 0), "OK", p.accent, p.titlebar_text);
+            paint_properties_panel(r, self.properties_rect(win, list), title, rows, p);
         }
     }
 
@@ -1913,7 +2212,7 @@ impl FileManagerState {
         let field = Self::path_rect(win);
         if field.contains(x, y) {
             match self.path_edit.as_mut() {
-                Some(edit) => Self::place_caret(edit, field, x),
+                Some(edit) => edit.place_caret(field, x),
                 None => self.begin_path_edit(),
             }
             return;
@@ -1926,20 +2225,6 @@ impl FileManagerState {
         } else if Self::nav_button(win, 2).contains(x, y) {
             self.go_up();
         }
-    }
-
-    /// A click in a text box at `f`: the caret goes to the nearest gap
-    /// between characters (Shift: the selection grows to it).
-    fn place_caret(edit: &mut NameEdit, f: Rect, x: i32) {
-        let r = Renderer::new(0);
-        let at = x - (f.x + 4) + Self::rename_scroll(edit, f.w as i32);
-        let mut best = (0usize, i32::MAX);
-        for i in 0..=edit.chars.len() {
-            let d = (r.text_width(&edit.chars[..i].iter().collect::<String>()) - at).abs();
-            if d < best.1 { best = (i, d); }
-        }
-        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-        edit.move_to(best.0, shift);
     }
 
     // -----| Open, Rename, Delete, New folder, Properties |-----
@@ -1987,13 +2272,9 @@ impl FileManagerState {
     }
 
     fn finish_transfer(&mut self, t: Transfer, clash: crate::gui::clipboard::Clash) {
-        crate::gui::clipboard::copy_files_into_as(&t.paths, &t.dest, t.is_cut, t.title, t.verb, clash);
+        finish_transfer_to(&t, clash);
+        // This window's slot is locked here, so finish_transfer_to passed it.
         self.refresh();
-        // Other windows showing the folder, or (a move) where they came from.
-        refresh_file_managers_at(&t.dest, None);
-        if t.is_cut {
-            for p in &t.paths { refresh_file_managers_at(&parent_dir(p), None); }
-        }
     }
 
     /// Cancel on "Replace or skip?": nothing is copied, and a cut can be
@@ -2043,20 +2324,7 @@ impl FileManagerState {
     /// Replace, Keep both, Skip, Cancel, on as many rows as the panel's
     /// width needs.
     fn replace_layout(win: Rect, list: &ScrollArea) -> (Rect, [Rect; 4]) {
-        let probe = Self::panel_rect(win, list, 0);
-        let per_row = (((probe.w as i32 - 16) / 92).max(1) as usize).min(4);
-        let rows = (4 + per_row - 1) / per_row;
-        let panel = Self::panel_rect(win, list, 86 + rows as u32 * 34);
-        let mut b = [Rect::new(0, 0, 0, 0); 4];
-        for (i, r) in b.iter_mut().enumerate() {
-            let (row, col) = (i / per_row, i % per_row);
-            let in_row = (4 - row * per_row).min(per_row);
-            // Right-aligned, in reading order.
-            let x = panel.x + panel.w as i32 - 12 - (in_row - col) as i32 * 92 + 4;
-            let y = panel.y + 80 + row as i32 * 34;
-            *r = Rect::new(x, y, 86, 26);
-        }
-        (panel, b)
+        replace_layout_with(|h| Self::panel_rect(win, list, h))
     }
 
     /// Scroll so that entry `i` is in view.
@@ -2081,15 +2349,13 @@ impl FileManagerState {
     }
 
     /// A panel's buttons, from the right: [0] the rightmost.
-    fn panel_button(panel: Rect, from_right: i32) -> Rect {
-        Rect::new(panel.x + panel.w as i32 - 100 - from_right * 96, panel.y + panel.h as i32 - 38, 88, 26)
-    }
+    fn panel_button(panel: Rect, from_right: i32) -> Rect { panel_button(panel, from_right) }
 
-    fn confirm_rect(win: Rect, list: &ScrollArea) -> Rect { Self::panel_rect(win, list, 118) }
+    fn confirm_rect(win: Rect, list: &ScrollArea) -> Rect { Self::panel_rect(win, list, CONFIRM_H) }
 
     fn properties_rect(&self, win: Rect, list: &ScrollArea) -> Rect {
-        let rows = self.properties.as_ref().map_or(0, |p| p.1.len()) as u32;
-        Self::panel_rect(win, list, (48 + rows * 22 + 46).min(list.h.max(120)))
+        let rows = self.properties.as_ref().map_or(0, |p| p.1.len());
+        Self::panel_rect(win, list, properties_height(rows).min(list.h.max(120)))
     }
 
     /// The rename box over row `row`'s name, and the name column's width.
@@ -2107,13 +2373,6 @@ impl FileManagerState {
     fn rename_row(&self) -> Option<usize> {
         let edit = self.rename.as_ref()?;
         self.entries.iter().position(|e| e.name == edit.original)
-    }
-
-    /// How far the rename box's text is scrolled left, so the caret shows.
-    fn rename_scroll(edit: &NameEdit, field_w: i32) -> i32 {
-        let r = Renderer::new(0);
-        let caret_x = r.text_width(&edit.chars[..edit.caret].iter().collect::<String>());
-        (caret_x - (field_w - 12)).max(0)
     }
 
     /// Right-click at y: what's under the pointer is selected (a right
@@ -2218,43 +2477,17 @@ impl FileManagerState {
     /// Enter, or a click away: rename to what was typed. A name that can't
     /// be used keeps the box open, saying why.
     pub fn commit_rename(&mut self) {
-        use crate::gui::desktop::{notify, NotifCategory::Warning};
         let Some(edit) = self.rename.take() else { return };
-        let typed = edit.text();
-        // Leading and trailing spaces, and trailing dots, go (as on Windows).
-        let name = String::from(typed.trim().trim_end_matches('.').trim_end());
-        if name == edit.original { return; }
-        if name.is_empty() {
-            notify(Warning, "RENAME", "A name can't be empty");
-            self.rename = Some(edit);
-            return;
-        }
-        let (from, to) = (self.join(&edit.original), self.join(&name));
-        // Only a change of case may find the entry itself.
-        if !name.eq_ignore_ascii_case(&edit.original) && VFS.stat(&to).is_some() {
-            notify(Warning, "RENAME", &alloc::format!("There's already something named {} here", name));
-            self.rename = Some(edit);
-            return;
-        }
-        if !crate::security::mode::user_may_change(&from, true) || !crate::security::mode::user_may_change(&to, false) {
-            return;
-        }
-        match VFS.rename(&from, &to) {
-            Ok(()) => {
+        match rename_entry(&self.cwd.clone(), &edit) {
+            Renamed::Same => {}
+            Renamed::Refused => self.rename = Some(edit),
+            Renamed::Failed => self.refresh(),
+            Renamed::Done(name) => {
                 self.refresh();
                 self.multi_selected.clear();
                 self.selected = self.entries.iter().position(|e| e.name == name);
                 if let Some(i) = self.selected { self.scroll_to(i); }
                 refresh_file_managers_at(&self.cwd.clone(), None);
-            }
-            Err(e) => {
-                let why = match e {
-                    crate::fs::vfs::VfsError::ReadOnly => ": the disk is read-only",
-                    crate::fs::vfs::VfsError::FileNotFound => ": it isn't there any more",
-                    _ => "",
-                };
-                notify(Warning, "RENAME", &alloc::format!("{} couldn't be renamed{}", edit.original, why));
-                self.refresh();
             }
         }
     }
@@ -2274,130 +2507,32 @@ impl FileManagerState {
 
     /// The answer was Delete.
     fn delete_paths(&mut self, paths: Vec<String>) {
-        use crate::gui::desktop::{notify, NotifCategory};
-        let (mut done, mut failed) = (0usize, 0usize);
-        for p in &paths {
-            if delete_tree(p, true) { done += 1; } else { failed += 1; }
-        }
         self.selected = None;
         self.multi_selected.clear();
+        delete_and_report(&paths);
         self.refresh();
         refresh_file_managers_at(&self.cwd.clone(), None);
-        let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
-        if failed == 0 {
-            let text = if paths.len() == 1 {
-                alloc::format!("Deleted {}", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
-            } else {
-                alloc::format!("Deleted {}", what(done))
-            };
-            notify(NotifCategory::Success, "DELETE", &text);
-        } else {
-            notify(NotifCategory::Warning, "DELETE", &alloc::format!("Deleted {}; {} couldn't be", what(done), what(failed)));
-        }
     }
 
     /// New folder / New text file: made with the next free name, then
     /// renamed in place.
     fn new_item(&mut self, folder: bool) {
-        use crate::gui::desktop::{notify, NotifCategory::Warning};
         if self.modal() { return; }
-        let (stem, ext) = if folder { ("New folder", "") } else { ("New text document", ".txt") };
-        let Some(name) = (1..1000)
-            .map(|n| if n == 1 { alloc::format!("{}{}", stem, ext) } else { alloc::format!("{} ({}){}", stem, n, ext) })
-            .find(|n| VFS.stat(&self.join(n)).is_none())
-        else { return };
-        let path = self.join(&name);
-        if !crate::security::mode::user_may_change(&path, false) { return; }
-        let made = if folder { VFS.create_dir(&path) } else { VFS.write_file(&path, &[]) };
-        match made {
-            Ok(()) => {
-                crate::security::access::note_created(crate::security::access::session_uid(), &path);
-                self.refresh();
-                self.multi_selected.clear();
-                self.selected = self.entries.iter().position(|e| e.name == name);
-                if let Some(i) = self.selected {
-                    self.scroll_to(i);
-                    self.rename = Some(NameEdit::new(&name, folder));
-                }
-                refresh_file_managers_at(&self.cwd.clone(), None);
-            }
-            Err(e) => {
-                let why = if e == crate::fs::vfs::VfsError::ReadOnly { ": the disk is read-only" } else { "" };
-                notify(Warning, if folder { "NEW FOLDER" } else { "NEW FILE" },
-                    &alloc::format!("Couldn't make {} here{}", name, why));
-            }
+        let Some(name) = new_item_in(&self.cwd.clone(), folder) else { return };
+        self.refresh();
+        self.multi_selected.clear();
+        self.selected = self.entries.iter().position(|e| e.name == name);
+        if let Some(i) = self.selected {
+            self.scroll_to(i);
+            self.rename = Some(NameEdit::new(&name, folder));
         }
+        refresh_file_managers_at(&self.cwd.clone(), None);
     }
 
     /// Properties: of the selection, or of the folder shown.
     pub fn show_properties(&mut self) {
         if self.modal() { return; }
-        let size_text = |b: u64| if b < 1024 { human_size(b) } else { alloc::format!("{} ({} bytes)", human_size(b), grouped(b)) };
-        let count = |n: u64, one: &str, many: &str| if n == 1 { alloc::format!("1 {}", one) } else { alloc::format!("{} {}", n, many) };
-        let parent = |p: &str| match p.rfind('/') {
-            Some(0) | None => String::from("/"),
-            Some(i) => String::from(&p[..i]),
-        };
-        let paths = self.selected_paths();
-        let mut rows: Vec<(String, String)> = Vec::new();
-        let row = |rows: &mut Vec<(String, String)>, k: &str, v: String| rows.push((String::from(k), v));
-        let title;
-        if paths.len() > 1 {
-            title = alloc::format!("{} items", paths.len());
-            let (mut files, mut dirs, mut bytes, mut cut) = (0u64, 0u64, 0u64, false);
-            for p in &paths {
-                match VFS.stat(p) {
-                    Some(s) if s.is_dir => {
-                        let (f, d, b, c) = tally(p);
-                        dirs += 1 + d;
-                        files += f;
-                        bytes += b;
-                        cut |= c;
-                    }
-                    Some(s) => { files += 1; bytes += s.size; }
-                    None => {}
-                }
-            }
-            row(&mut rows, "Location", self.cwd.clone());
-            row(&mut rows, "Contains", alloc::format!("{}, {}", count(files, "file", "files"), count(dirs, "folder", "folders")));
-            row(&mut rows, "Size", alloc::format!("{}{}", size_text(bytes), if cut { " or more" } else { "" }));
-        } else {
-            let path = paths.into_iter().next().unwrap_or_else(|| self.cwd.clone());
-            let name = if path == "/" { String::from("/") } else { String::from(path.rsplit('/').next().unwrap_or(&path)) };
-            title = alloc::format!("{} properties", name);
-            let st = VFS.stat(&path);
-            let is_dir = path == "/" || st.is_some_and(|s| s.is_dir);
-            row(&mut rows, "Name", name.clone());
-            let kind = if is_dir {
-                String::from(if VFS.holds_mount(&path) && path != "/" { "Folder (holds a disk)" } else { "Folder" })
-            } else {
-                match name.rfind('.').filter(|&i| i > 0 && i + 1 < name.len()) {
-                    Some(i) => alloc::format!("{} file", name[i + 1..].to_uppercase()),
-                    None => String::from("File"),
-                }
-            };
-            row(&mut rows, "Type", kind);
-            if path != "/" { row(&mut rows, "Location", parent(&path)); }
-            if is_dir {
-                let (f, d, b, cut) = tally(&path);
-                row(&mut rows, "Size", alloc::format!("{}{}", size_text(b), if cut { " or more" } else { "" }));
-                row(&mut rows, "Contains", alloc::format!("{}, {}{}", count(f, "file", "files"), count(d, "folder", "folders"), if cut { " (or more)" } else { "" }));
-            } else if let Some(s) = st {
-                row(&mut rows, "Size", size_text(s.size));
-            }
-            if let Some(s) = st.filter(|s| s.mtime != 0) {
-                row(&mut rows, "Modified", filetime_text(s.mtime));
-            }
-            let (owner, grants) = crate::security::access::describe(&path);
-            row(&mut rows, "Owner", owner);
-            if !grants.is_empty() {
-                let list: Vec<String> = grants.iter()
-                    .map(|(who, rw)| alloc::format!("{} ({})", who, if *rw { "can change" } else { "can read" }))
-                    .collect();
-                row(&mut rows, "Shared with", list.join(", "));
-            }
-        }
-        self.properties = Some((title, rows));
+        self.properties = Some(properties_of(self.selected_paths(), &self.cwd.clone()));
     }
 
     /// A click while a rename, the question or the panel is open. True:
@@ -2437,7 +2572,7 @@ impl FileManagerState {
             let field = self.rename_row().and_then(|row| self.rename_rect(win, list, row));
             match field {
                 Some(f) if f.contains(x, y) => {
-                    if let Some(edit) = self.rename.as_mut() { Self::place_caret(edit, f, x); }
+                    if let Some(edit) = self.rename.as_mut() { edit.place_caret(f, x); }
                 }
                 _ => self.commit_rename(),
             }
@@ -2483,19 +2618,7 @@ impl FileManagerState {
             match ch {
                 '\n' | '\r' => if path { self.commit_path() } else { self.commit_rename() },
                 '\x1b' => if path { self.path_edit = None } else { self.rename = None },
-                _ => {
-                    let Some(edit) = self.edit_box() else { return };
-                    match ch {
-                        '\x08' => edit.backspace(),
-                        // pc-keyboard decodes Delete as DEL (0x7F).
-                        '\x7f' => edit.delete(),
-                        c if !c.is_control() => {
-                            let mut buf = [0u8; 4];
-                            if !edit.insert_str(c.encode_utf8(&mut buf)) { refused_notice(path); }
-                        }
-                        _ => {}
-                    }
-                }
+                _ => if let Some(edit) = self.edit_box() { edit.type_char(ch) },
             }
             return;
         }
@@ -2518,22 +2641,7 @@ impl FileManagerState {
         let alt = crate::ALT_HELD.load(core::sync::atomic::Ordering::Relaxed);
         if self.properties.is_some() || self.confirm_delete.is_some() || self.confirm_replace.is_some() { return; }
         if let Some(edit) = self.edit_box() {
-            match key {
-                K::ArrowLeft => {
-                    let (lo, hi) = edit.selection();
-                    let to = if lo != hi && !shift { lo } else { edit.caret.saturating_sub(1) };
-                    edit.move_to(to, shift);
-                }
-                K::ArrowRight => {
-                    let (lo, hi) = edit.selection();
-                    let to = if lo != hi && !shift { hi } else { edit.caret + 1 };
-                    edit.move_to(to, shift);
-                }
-                K::Home => edit.move_to(0, shift),
-                K::End => edit.move_to(edit.chars.len(), shift),
-                K::Delete => edit.delete(),
-                _ => {}
-            }
+            edit.raw_key(key);
             return;
         }
         if self.modal() { return; }
@@ -2691,6 +2799,12 @@ pub fn open_file_absolute(path: &str, name: &str) {
     if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
         return;
     }
+    // A folder (on the desktop, or a path typed) opens in a File Manager:
+    // read as a file, it said "Cannot read".
+    if VFS.stat(path).is_some_and(|s| s.is_dir) {
+        open_folder(path);
+        return;
+    }
         FREQUENT_FILES.lock().record(path);
         if name.ends_with(".exe") || name.ends_with(".EXE") {
             // It's an executable, so attempt to load and spawn it.
@@ -2825,6 +2939,12 @@ pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32,
         }
     }
     pool_full(id, "File managers")
+}
+
+/// A File Manager window showing folder `path`.
+pub fn open_folder(path: &str) {
+    let Some((_id, idx)) = open_file_manager(50, 60, 480, 360, 0) else { return };
+    FILE_MANAGER_POOL[idx].lock().go_to(String::from(path), false);
 }
 
 /// Find the pool slot whose `window_id` matches `id`.

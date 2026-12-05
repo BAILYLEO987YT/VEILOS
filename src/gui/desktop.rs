@@ -85,19 +85,14 @@ fn run_menu_action(action: ContextAction, window_id: u32) {
     // Into the signed-in user's desktop folder, as a paste there (a file of
     // the same name is kept).
     match action {
+        // Asking first if names on the desktop are taken; the folders
+        // involved are read again (apps::finish_transfer_to).
         ContextAction::CopyToDesktop(paths) => {
-            let dir = DESKTOP_BG.lock().get_desktop_dir();
-            crate::gui::clipboard::copy_files_into(&paths, &dir, false, "DESKTOP", "Copied");
+            crate::gui::desktop_files::drop_here(paths, false);
             return;
         }
         ContextAction::MoveToDesktop(paths) => {
-            let dir = DESKTOP_BG.lock().get_desktop_dir();
-            crate::gui::clipboard::copy_files_into(&paths, &dir, true, "DESKTOP", "Moved");
-            // Gone from the folders they were in.
-            for p in &paths {
-                let from = match p.rfind('/') { Some(0) | None => String::from("/"), Some(i) => String::from(&p[..i]) };
-                crate::userland::apps::refresh_file_managers_in(&from);
-            }
+            crate::gui::desktop_files::drop_here(paths, true);
             return;
         }
         _ => {}
@@ -316,8 +311,9 @@ pub enum PendingClick {
     RightClick { window_id: u32, x: i32, y: i32 },
     OpenAppLauncher,
     DesktopIcon(String),
-    DesktopIconRightClick(String),
-    DesktopRightClick,
+    /// A right click on a desktop icon, or on empty desktop, at (x, y).
+    DesktopIconRightClick(String, i32, i32),
+    DesktopRightClick(i32, i32),
 }
 
 // =====================================================================
@@ -563,6 +559,13 @@ impl DesktopWindowManager {
             w.z_order = new_max;
         }
         self.z_order_dirty = true;
+    }
+
+    /// No window has the keyboard (a click on the desktop): the desktop
+    /// does (desktop_files).
+    pub fn blur(&mut self) {
+        self.focused_id = None;
+        crate::sched::kthread::FOREGROUND_PID.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn minimize(&mut self, id: u32) {
@@ -977,6 +980,11 @@ pub struct DesktopBackground {
     pub selected: Option<String>,
     /// When the selected icon was last clicked (TICKS, ms).
     pub selected_at: u64,
+    /// An icon being renamed: the name typed, under it (desktop_files).
+    pub rename: Option<crate::userland::apps::NameEdit>,
+    /// The delete question, "Replace or skip?" or Properties, over
+    /// everything (desktop_files).
+    pub panel: Option<crate::gui::desktop_files::DeskPanel>,
 }
 
 impl DesktopBackground {
@@ -998,6 +1006,8 @@ impl DesktopBackground {
             wallpaper_position: WallpaperPosition::Stretch,
             selected: None,
             selected_at: 0,
+            rename: None,
+            panel: None,
         }
     }
 
@@ -1120,7 +1130,13 @@ impl DesktopBackground {
 
         if ms - self.last_refresh < 2000 { return; } // refresh file list every 2 seconds
         self.last_refresh = ms;
-        
+        self.reload();
+    }
+
+    /// Read the desktop's folder again (now: a file made, renamed or
+    /// deleted shows at once). A selection or rename of a file that's gone
+    /// goes too.
+    pub fn reload(&mut self) {
         let vfs = &crate::fs::vfs::VFS;
         self.entries.clear();
         let target_dir = self.get_desktop_dir();
@@ -1144,6 +1160,29 @@ impl DesktopBackground {
                 name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory
             });
         }
+        let has = |n: &str| self.entries.iter().any(|e| e.name == n);
+        if self.selected.as_deref().is_some_and(|n| !has(n)) { self.selected = None; }
+        if self.rename.as_ref().is_some_and(|e| !has(&e.original)) { self.rename = None; }
+    }
+
+    /// Icon `i`'s cell: icons go down a column, then on to the next.
+    fn cell(i: usize) -> Rect {
+        let (top, bottom) = work_area();
+        let per_col = ((bottom - top - 20) / DESK_CELL_H).max(1) as usize;
+        Rect::new(20 + (i / per_col) as i32 * DESK_CELL_W, top + 20 + (i % per_col) as i32 * DESK_CELL_H,
+            DESK_CELL_W as u32, DESK_CELL_H as u32)
+    }
+
+    /// The rename box, under the icon being renamed: wider than its column,
+    /// as names often are, and kept on screen.
+    pub fn rename_rect(&self) -> Option<Rect> {
+        let edit = self.rename.as_ref()?;
+        let i = self.entries.iter().position(|e| e.name == edit.original)?;
+        let c = Self::cell(i);
+        let w = 140;
+        let sw = crate::gui::ui::screen_w() as i32;
+        let x = (c.x + (DESK_CELL_W - w) / 2).clamp(2, (sw - w - 2).max(2));
+        Some(Rect::new(x, c.y + DESK_ICON + 1, w as u32, 20))
     }
 
     pub fn paint(&self) {
@@ -1221,14 +1260,10 @@ impl DesktopBackground {
         let p = t.palette;
         drop(t);
 
-        let icon_size = 48;
-        let spacing_x = 80;
-        let spacing_y = 100;
-        let (top, bottom) = work_area();
-        let mut x = 20;
-        let mut y = top + 20;
-
-        for entry in &self.entries {
+        let icon_size = DESK_ICON;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let Rect { x, y, .. } = Self::cell(i);
+            let (spacing_x, spacing_y) = (DESK_CELL_W, DESK_CELL_H);
             if self.selected.as_deref() == Some(entry.name.as_str()) {
                 r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 24), p.selection);
             }
@@ -1238,43 +1273,31 @@ impl DesktopBackground {
             if !entry.is_dir {
                 r.stroke_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), p.border);
             }
-            
+            // The name being typed, in place of the label.
+            if self.rename.as_ref().is_some_and(|e| e.original == entry.name) { continue; }
+
             // The name fitted to the icon's column (measured, with an
             // ellipsis) and centred under the icon.
             let label = r.fit_text(&entry.name, spacing_x - 4);
             let lw = r.text_width(&label);
             r.draw_text(&label, x + (spacing_x - lw) / 2, y + icon_size as i32 + 4, p.text_primary);
-
-            y += spacing_y;
-            if y + spacing_y > bottom {
-                y = top + 20;
-                x += spacing_x;
-            }
+        }
+        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_rect()) {
+            crate::userland::apps::paint_edit_box(&r, edit, f, p);
         }
     }
 
     pub fn hit_test(&self, mx: i32, my: i32) -> Option<String> {
-        let spacing_x = 80;
-        let spacing_y = 100;
-        let (top, bottom) = work_area();
-        let mut x = 20;
-        let mut y = top + 20;
-
-        for entry in &self.entries {
-            let rect = Rect::new(x, y, spacing_x as u32, spacing_y as u32);
-            if rect.contains(mx, my) {
-                return Some(entry.name.clone());
-            }
-
-            y += spacing_y;
-            if y + spacing_y > bottom {
-                y = top + 20;
-                x += spacing_x;
-            }
-        }
-        None
+        self.entries.iter().enumerate()
+            .find(|&(i, _)| Self::cell(i).contains(mx, my))
+            .map(|(_, e)| e.name.clone())
     }
 }
+
+/// A desktop icon's cell, and its picture's size.
+const DESK_CELL_W: i32 = 80;
+const DESK_CELL_H: i32 = 100;
+const DESK_ICON: i32 = 48;
 pub static DESKTOP_BG: Mutex<DesktopBackground> = Mutex::new(DesktopBackground::new());
 
 // =====================================================================
@@ -1553,6 +1576,9 @@ pub enum ContextAction {
     /// Paste the clipboard's files into this folder (a File Manager's
     /// menu on a folder).
     PasteInto(alloc::string::String),
+    /// The desktop's menu: read its folder again; open it in a File Manager.
+    Refresh,
+    OpenFolder,
 }
 
 pub struct ContextMenuItem {
@@ -1568,6 +1594,8 @@ pub struct ContextMenu {
     pub visible: bool,
     pub hovered_idx: Option<usize>,
     pub source_window: Option<u32>,
+    /// Wide enough for the longest label (open), and at least 160.
+    pub w: i32,
     pub channel_dropdown_idx: Option<usize>,
     pub history_dropdown_open: bool,
 }
@@ -1580,6 +1608,7 @@ impl ContextMenu {
             visible: false,
             hovered_idx: None,
             source_window: None,
+            w: 160,
             channel_dropdown_idx: None,
             history_dropdown_open: false,
         }
@@ -1590,8 +1619,13 @@ impl ContextMenu {
     pub fn open(&mut self, items: Vec<ContextMenuItem>, x: i32, y: i32, source: Option<u32>) {
         let h = 8 + items.len() as i32 * 24;
         let (sw, sh) = (crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32);
+        // The label at x+12, and room after it for the ">" of Copy, Cut
+        // and Paste.
+        let r = Renderer::new(0);
+        let widest = items.iter().map(|i| r.text_width(&i.label)).max().unwrap_or(0);
+        self.w = (widest + 12 + 32).max(160);
         self.items = items;
-        self.x = x.min(sw - 160 - 2).max(0);
+        self.x = x.min(sw - self.w - 2).max(0);
         self.y = y.min(sh - h - 2).max(0);
         self.visible = true;
         self.source_window = source;
@@ -1648,7 +1682,7 @@ impl ContextMenu {
 
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Main menu
@@ -1728,7 +1762,7 @@ impl ContextMenu {
         
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Check channel submenu click
@@ -1817,7 +1851,7 @@ impl ContextMenu {
         if !self.visible { return; }
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         if mx >= self.x && mx < self.x + menu_w && my >= self.y && my < self.y + menu_h {
@@ -2291,12 +2325,12 @@ pub fn dispatch_pending_click(click: PendingClick) {
             crate::userland::apps::open_file_absolute(&path, &name);
             return;
         }
-        PendingClick::DesktopIconRightClick(_name) => {
-            // Future: File-specific context menu
+        PendingClick::DesktopIconRightClick(name, x, y) => {
+            crate::gui::desktop_files::open_menu(Some(name), x, y);
             return;
         }
-        PendingClick::DesktopRightClick => {
-            // Future: Desktop context menu
+        PendingClick::DesktopRightClick(x, y) => {
+            crate::gui::desktop_files::open_menu(None, x, y);
             return;
         }
         PendingClick::AppContent { window_id, x, y } => (window_id, x, y, false),
@@ -2362,6 +2396,11 @@ pub fn dispatch_pending_click(click: PendingClick) {
 /// (`source`). From a click (poll_input) or from Enter (menu_key), both in
 /// the GUI task.
 fn run_context_action(action: ContextAction, source: Option<u32>) {
+    // The desktop's own menus.
+    if source == Some(crate::gui::desktop_files::DESKTOP_SOURCE) {
+        crate::gui::desktop_files::run(action);
+        return;
+    }
     match action {
         // A File Manager's own.
         ContextAction::Open | ContextAction::Rename | ContextAction::Delete
@@ -2457,6 +2496,15 @@ pub fn poll_input() {
         }
     }
 
+    // The desktop's question or Properties panel is above the windows, and
+    // takes every press; a press away from an icon's rename box finishes
+    // the rename first (desktop_files).
+    if (mb && !last_mb) || (rmb && !last_rmb) {
+        if crate::gui::desktop_files::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
+            return;
+        }
+    }
+
     // VSH shell elements sit above windows, so they see the pointer first.
     // ISR-safe: try_lock only, no allocation, handlers run later in pump().
     if crate::vsh::shell::pointer_hook(mx as i32, my as i32, mb, last_mb) {
@@ -2480,14 +2528,16 @@ pub fn poll_input() {
             match hit {
                 PendingClick::AppContent { window_id, x, y } => PendingClick::RightClick { window_id, x, y },
                 PendingClick::None if !over_window => {
-                    if let Some(bg) = DESKTOP_BG.try_lock() {
-                        if let Some(name) = bg.hit_test(mx as i32, my as i32) {
-                            PendingClick::DesktopIconRightClick(name)
-                        } else {
-                            PendingClick::DesktopRightClick
-                        }
-                    } else {
-                        PendingClick::DesktopRightClick
+                    // The panel strip is the taskbar's, not the desktop's.
+                    let in_panel = !crate::vsh::shell::is_active() && (my as i32) < PANEL_HEIGHT as i32;
+                    let (mx, my) = (mx as i32, my as i32);
+                    match DESKTOP_BG.try_lock() {
+                        _ if in_panel => PendingClick::None,
+                        Some(bg) => match bg.hit_test(mx, my) {
+                            Some(name) => PendingClick::DesktopIconRightClick(name, mx, my),
+                            None => PendingClick::DesktopRightClick(mx, my),
+                        },
+                        None => PendingClick::DesktopRightClick(mx, my),
                     }
                 }
                 _ => PendingClick::None
@@ -2563,8 +2613,11 @@ pub fn poll_input() {
             let over_window = wm.window_at(mx as i32, my as i32);
             let hit = wm.on_mouse_down(mx as i32, my as i32);
             if hit == PendingClick::None && !over_window {
-                // Clicked on the desktop: one click selects an icon, a
-                // second on the same icon within 500 ms opens it.
+                // Clicked on the desktop: it has the keyboard now (F2,
+                // Delete, Ctrl+C on its icons: desktop_files), not a window.
+                wm.blur();
+                // One click selects an icon, a second on the same icon
+                // within 500 ms opens it.
                 if let Some(mut bg) = DESKTOP_BG.try_lock() {
                     let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
                     match bg.hit_test(mx as i32, my as i32) {
@@ -2743,6 +2796,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
             if menu_key(None, Some(key)) { return; }
+            // The desktop's panel, rename box or icons (desktop_files).
+            if crate::gui::desktop_files::on_raw(key) { return; }
             let Some(id) = DESKTOP_WM.lock().focused_id else { return };
             // A Windows program's window had the key itself (nt_user::key_event).
             if crate::nt::user::owns(id) {
@@ -2784,6 +2839,8 @@ pub fn dispatch_key(ch: char) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_char(ch),
         DesktopPhase::Desktop => {
             if menu_key(Some(ch), None) { return; }
+            // The desktop's panel, rename box or icons (desktop_files).
+            if crate::gui::desktop_files::on_key(ch) { return; }
             let focused_id = DESKTOP_WM.lock().focused_id;
 
             if let Some(id) = focused_id {
@@ -3062,6 +3119,8 @@ pub fn paint_desktop(ms: u64) {
             }
             // Everything else in the shell: above windows, below notifications/menus.
             crate::vsh::shell::paint_overlay_layer();
+            // The desktop's question or Properties panel (desktop_files).
+            crate::gui::desktop_files::paint_panel();
             // Notifications (topmost layer, writes into back buffer).
             {
                 let mut ns = NOTIF_SYS.lock();
