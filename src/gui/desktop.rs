@@ -79,27 +79,42 @@ pub fn schedule_close_silent(veilos_id: u32) {
 // context) every frame to actually execute them.
 static DEFERRED_CLICKS: Mutex<Vec<PendingClick>> = Mutex::new(Vec::new());
 
-/// Menu actions chosen in poll_input, for the window that opened the menu.
-static DEFERRED_MENU: Mutex<Vec<(ContextAction, u32)>> = Mutex::new(Vec::new());
-
-/// A File Manager's menu action (from drain_deferred_clicks).
+/// A File Manager's menu action, for the window `window_id` that opened the
+/// menu, or (window 0) copying dropped files to the desktop.
 fn run_menu_action(action: ContextAction, window_id: u32) {
+    // Into the signed-in user's desktop folder, as a paste there (a file of
+    // the same name is kept).
+    match action {
+        ContextAction::CopyToDesktop(paths) => {
+            let dir = DESKTOP_BG.lock().get_desktop_dir();
+            crate::gui::clipboard::copy_files_into(&paths, &dir, false, "DESKTOP", "Copied");
+            return;
+        }
+        ContextAction::MoveToDesktop(paths) => {
+            let dir = DESKTOP_BG.lock().get_desktop_dir();
+            crate::gui::clipboard::copy_files_into(&paths, &dir, true, "DESKTOP", "Moved");
+            // Gone from the folders they were in.
+            for p in &paths {
+                let from = match p.rfind('/') { Some(0) | None => String::from("/"), Some(i) => String::from(&p[..i]) };
+                crate::userland::apps::refresh_file_managers_in(&from);
+            }
+            return;
+        }
+        _ => {}
+    }
     let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) else { return };
     match action {
-        ContextAction::PasteInto(dir) => {
+        // Into that folder, or the one the window shows; if names there are
+        // taken, the window asks first (FileManagerState::transfer).
+        ContextAction::PasteInto(_) | ContextAction::Paste => {
             let files = crate::gui::clipboard::CLIPBOARD.lock().paste_files(0);
             if let Some((paths, is_cut)) = files {
-                crate::gui::clipboard::copy_files_into(&paths, &dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
-                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-            }
-        }
-        // Into the folder the window shows.
-        ContextAction::Paste => {
-            let dir = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().cwd.clone();
-            let files = crate::gui::clipboard::CLIPBOARD.lock().paste_files(0);
-            if let Some((paths, is_cut)) = files {
-                crate::gui::clipboard::copy_files_into(&paths, &dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
-                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
+                let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+                let dir = match action {
+                    ContextAction::PasteInto(dir) => dir,
+                    _ => fm.cwd.clone(),
+                };
+                fm.transfer(paths, dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
             }
         }
         other => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().run_action(&other),
@@ -109,12 +124,6 @@ fn run_menu_action(action: ContextAction, window_id: u32) {
 /// Drain and dispatch any deferred desktop-icon / app-launcher clicks.
 /// MUST be called from the executor (gui_refresh_task), never from the ISR.
 pub fn drain_deferred_clicks() {
-    let actions: Vec<(ContextAction, u32)> = core::mem::take(&mut *DEFERRED_MENU.lock());
-    for (action, window_id) in actions {
-        run_menu_action(action, window_id);
-    }
-    // File work a click in a File Manager asked for (a rename, a delete).
-    crate::userland::apps::file_manager_work();
     let clicks: Vec<PendingClick> = {
         let mut q = DEFERRED_CLICKS.lock();
         if q.is_empty() { return; }
@@ -2350,24 +2359,19 @@ pub fn dispatch_pending_click(click: PendingClick) {
 /// Polls mouse input and updates the window manager state.
 /// This is called from the timer ISR so it works even when the async executor is blocked.
 /// Do what a context-menu item says, for the window the menu was opened on
-/// (`source`). From a click (poll_input, maybe in the timer interrupt) or
-/// from Enter (the main loop).
+/// (`source`). From a click (poll_input) or from Enter (menu_key), both in
+/// the GUI task.
 fn run_context_action(action: ContextAction, source: Option<u32>) {
     match action {
-        // A File Manager's own: file work, so not here in the
-        // timer interrupt; drain_deferred_clicks runs them.
+        // A File Manager's own.
         ContextAction::Open | ContextAction::Rename | ContextAction::Delete
         | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
         | ContextAction::SelectAll | ContextAction::PasteInto(_) => {
-            if let (Some(id), Some(mut q)) = (source, DEFERRED_MENU.try_lock()) {
-                q.push((action, id));
-            }
+            if let Some(id) = source { run_menu_action(action, id); }
         }
-        // A File Manager's Paste copies files: later too.
+        // A File Manager's Paste: files into its folder.
         ContextAction::Paste if source.is_some_and(|id| crate::userland::apps::fm_slot_for_window(id).is_some()) => {
-            if let (Some(id), Some(mut q)) = (source, DEFERRED_MENU.try_lock()) {
-                q.push((action, id));
-            }
+            if let Some(id) = source { run_menu_action(action, id); }
         }
         ContextAction::ChannelSelect(ch) => {
             crate::gui::clipboard::CLIPBOARD.lock().active_channel = ch;
@@ -2384,15 +2388,8 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::PasteFromHistory(idx) => {
             crate::gui::clipboard::clipboard_paste_at(idx);
         }
-        // Into the signed-in user's desktop folder, as a
-        // paste there (a file of the same name is kept).
-        ContextAction::CopyToDesktop(paths) => {
-            let dir = DESKTOP_BG.lock().get_desktop_dir();
-            crate::gui::clipboard::copy_files_into(&paths, &dir, false, "DESKTOP", "Copied");
-        }
-        ContextAction::MoveToDesktop(paths) => {
-            let dir = DESKTOP_BG.lock().get_desktop_dir();
-            crate::gui::clipboard::copy_files_into(&paths, &dir, true, "DESKTOP", "Moved");
+        ContextAction::CopyToDesktop(_) | ContextAction::MoveToDesktop(_) => {
+            run_menu_action(action, 0);
         }
         _ => {}
     }
@@ -2664,9 +2661,9 @@ pub fn poll_input() {
     }
 }
 
-/// Files dragged from a File Manager were let go at (x, y): into a File
-/// Manager's folder they are copied (clipboard::copy_files_into: checked,
-/// and a file of the same name there is kept, the copy renamed); on the
+/// Files dragged from a File Manager were let go at (x, y): onto a File
+/// Manager they are copied into the folder under the pointer, or the one it
+/// shows (FileManagerState::drop_files, which asks before replacing); on the
 /// desktop a menu offers to copy or move them there. Onto another window,
 /// its title bar or the taskbar, nothing happens.
 pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
@@ -2681,16 +2678,7 @@ pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i
 
     if let Some(id) = target_win_id {
         if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-            let target_cwd = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().cwd.clone();
-            // Dropped into the folder they're in: nothing to do.
-            let parent = |p: &str| match p.rfind('/') { Some(0) | None => alloc::string::String::from("/"), Some(i) => alloc::string::String::from(&p[..i]) };
-            let to_copy: alloc::vec::Vec<alloc::string::String> = sources.into_iter()
-                .filter(|p| !parent(p).eq_ignore_ascii_case(&target_cwd))
-                .collect();
-            if !to_copy.is_empty() {
-                crate::gui::clipboard::copy_files_into(&to_copy, &target_cwd, false, "FILE MANAGER", "Copied");
-                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-            }
+            crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_files(sources, y);
         }
     } else if !over_window {
         // Dropped on the desktop background
@@ -2711,7 +2699,7 @@ pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i
 }
 /// A context menu is open (it takes the keyboard: menu_key).
 pub fn menu_open() -> bool {
-    x86_64::instructions::interrupts::without_interrupts(|| CONTEXT_MENU.lock().visible)
+    CONTEXT_MENU.lock().visible
 }
 
 /// An open context menu has the keyboard, as on Windows: Up/Down pick an
@@ -2721,9 +2709,8 @@ pub fn menu_open() -> bool {
 /// took the key.
 fn menu_key(ch: Option<char>, raw: Option<pc_keyboard::KeyCode>) -> bool {
     use pc_keyboard::KeyCode;
-    // poll_input also takes this lock, from the timer interrupt while a
-    // program runs: hold it with interrupts off.
-    let picked = x86_64::instructions::interrupts::without_interrupts(|| {
+    // The action runs once the menu's lock is let go.
+    let picked = (|| {
         let mut cm = CONTEXT_MENU.lock();
         if !cm.visible { return None; }
         match (ch, raw) {
@@ -2739,7 +2726,7 @@ fn menu_key(ch: Option<char>, raw: Option<pc_keyboard::KeyCode>) -> bool {
             _ => {}
         }
         Some(None)
-    });
+    })();
     match picked {
         None => false,
         Some(None) => true,

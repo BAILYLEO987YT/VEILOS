@@ -1007,42 +1007,50 @@ pub struct FileManagerState {
     pub confirm_delete: Option<Vec<String>>,
     /// The Properties panel: its title and (label, value) rows.
     pub properties: Option<(String, Vec<(String, String)>)>,
-    /// File work a click asked for. Clicks arrive in the timer interrupt
-    /// (desktop::poll_input), so it is done later, from the GUI task
-    /// (file_manager_work).
-    work: Option<FmWork>,
+    /// A path being typed in the address bar (a click on it, Alt+D, F4).
+    pub path_edit: Option<NameEdit>,
+    /// Folders shown before (Back) and after (Forward) this one.
+    back: Vec<String>,
+    forward: Vec<String>,
+    /// The entry the arrow keys move from, when Shift has grown a selection
+    /// away from `selected` (the anchor); None: `selected`.
+    cursor: Option<usize>,
+    /// Letters typed to find an entry by name, and when the last was.
+    find: String,
+    find_ms: u64,
+    /// Files to paste or drop where some names are taken, waiting for
+    /// Replace, Keep both, Skip or Cancel.
+    pub confirm_replace: Option<Transfer>,
 }
 
-/// File work for file_manager_work.
-enum FmWork {
-    /// Rename to what the box holds (a click away from it).
-    CommitRename,
-    /// The delete question was answered Delete.
-    Delete(Vec<String>),
+/// Files going into a folder (a paste or a drop), for
+/// FileManagerState::transfer.
+pub struct Transfer {
+    pub paths: Vec<String>,
+    pub dest: String,
+    pub is_cut: bool,
+    /// The notification's title and verb ("CLIPBOARD", "Pasted").
+    pub title: &'static str,
+    pub verb: &'static str,
+    /// The names already taken in `dest`.
+    pub clashes: Vec<String>,
 }
 
-/// From the GUI task each frame (desktop::drain_deferred_clicks): the file
-/// work clicks asked for. A window busy just now is done next frame.
-pub fn file_manager_work() {
-    for slot in FILE_MANAGER_POOL.iter() {
-        let Some(mut fm) = slot.try_lock() else { continue };
-        match fm.work.take() {
-            Some(FmWork::CommitRename) => fm.commit_rename(),
-            Some(FmWork::Delete(paths)) => fm.delete_paths(paths),
-            None => {}
-        }
-    }
-}
+/// How many folders Back remembers.
+const FM_HISTORY: usize = 50;
 
 /// A name being typed in place of an entry's (renaming, or naming a new
 /// folder): the characters, a caret, and a selection from `anchor` to the
 /// caret.
 pub struct NameEdit {
-    /// The entry's name now.
+    /// The entry's name now (for the address bar, the folder shown).
     pub original: String,
     pub chars: Vec<char>,
     pub caret: usize,
     pub anchor: usize,
+    /// A path typed in the address bar: '/' is allowed, and '\' is
+    /// taken as '/'.
+    pub path: bool,
 }
 
 /// Characters a file name can't hold (FAT, as on Windows).
@@ -1054,13 +1062,29 @@ pub fn bad_name_notice() {
         "A name can't contain any of these characters: \\ / : * ? \" < > |");
 }
 
+/// The same for a path typed in the address bar (path: true) or a name.
+pub fn refused_notice(path: bool) {
+    if path {
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "FILE MANAGER",
+            "A path can't contain any of these characters: : * ? \" < > |");
+    } else {
+        bad_name_notice();
+    }
+}
+
 impl NameEdit {
     /// Editing `name`, with the part before its extension selected (all of
     /// a folder's name), as Explorer starts a rename.
     fn new(name: &str, is_dir: bool) -> Self {
         let chars: Vec<char> = name.chars().collect();
         let stem = if is_dir { chars.len() } else { chars.iter().rposition(|&c| c == '.').filter(|&i| i > 0).unwrap_or(chars.len()) };
-        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0 }
+        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0, path: false }
+    }
+
+    /// The address bar's path, all of it selected (typing replaces it).
+    fn for_path(path: &str) -> Self {
+        let chars: Vec<char> = path.chars().collect();
+        NameEdit { original: String::from(path), caret: chars.len(), chars, anchor: 0, path: true }
     }
 
     fn text(&self) -> String { self.chars.iter().collect() }
@@ -1082,12 +1106,14 @@ impl NameEdit {
     pub fn insert_str(&mut self, s: &str) -> bool {
         self.delete_selection();
         let mut clean = true;
+        let limit = if self.path { 1024 } else { 255 };
         for c in s.chars() {
-            if c.is_control() || BAD_NAME_CHARS.contains(&c) {
+            let c = if self.path && c == '\\' { '/' } else { c };
+            if c.is_control() || (BAD_NAME_CHARS.contains(&c) && !(self.path && c == '/')) {
                 clean = false;
                 continue;
             }
-            if self.chars.len() >= 255 { break; }
+            if self.chars.len() >= limit { break; }
             self.chars.insert(self.caret, c);
             self.caret += 1;
         }
@@ -1225,6 +1251,11 @@ fn tally(root: &str) -> (u64, u64, u64, bool) {
 }
 
 /// Every File Manager showing `dir` but the one at `except`, read again.
+/// Every File Manager showing folder `dir` reads it again.
+pub fn refresh_file_managers_in(dir: &str) {
+    refresh_file_managers_at(dir, None);
+}
+
 fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
     for (i, slot) in FILE_MANAGER_POOL.iter().enumerate() {
         if Some(i) == except { continue; }
@@ -1258,6 +1289,57 @@ pub struct FileEntry {
     pub is_dir: bool,
 }
 
+/// The folder `path` is in ("/" for "/" and its entries).
+fn parent_dir(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(i) => String::from(&path[..i]),
+    }
+}
+
+/// A path typed in the address bar, from folder `cwd`: absolute, or
+/// relative to it, with "." and ".." (and "\" read as "/"). Each name is
+/// matched as the folder spells it, so "/fonts" finds "/FONTS". The full
+/// path and whether it is a folder; None if there's no such entry.
+fn resolve_path(cwd: &str, typed: &str) -> Option<(String, bool)> {
+    let typed = typed.replace('\\', "/");
+    let mut parts: Vec<String> = if typed.starts_with('/') {
+        Vec::new()
+    } else {
+        cwd.split('/').filter(|s| !s.is_empty()).map(String::from).collect()
+    };
+    for comp in typed.split('/') {
+        match comp.trim() {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            c => parts.push(String::from(c)),
+        }
+    }
+    let mut path = String::from("/");
+    let mut is_dir = true;
+    for comp in &parts {
+        if !is_dir { return None; }
+        let joined = |name: &str| if path == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", path, name) };
+        let listed = VFS.list_dir(&path).ok().and_then(|list| {
+            list.iter()
+                .find(|e| e.name == *comp)
+                .or_else(|| list.iter().find(|e| e.name.eq_ignore_ascii_case(comp)))
+                .map(|e| (e.name.clone(), e.file_type == crate::fs::vfs::FileType::Directory))
+        });
+        let (name, dir) = match listed {
+            Some(found) => found,
+            // A mount point need not be listed in its parent.
+            None => {
+                let st = VFS.stat(&joined(comp))?;
+                (comp.clone(), st.is_dir)
+            }
+        };
+        path = joined(&name);
+        is_dir = dir;
+    }
+    Some((path, is_dir))
+}
+
 impl FileManagerState {
     /// Const-safe empty state for static initialisation.
     pub const fn new_const() -> Self {
@@ -1279,7 +1361,13 @@ impl FileManagerState {
             rename: None,
             confirm_delete: None,
             properties: None,
-            work: None,
+            path_edit: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            cursor: None,
+            find: String::new(),
+            find_ms: 0,
+            confirm_replace: None,
         }
     }
 
@@ -1303,6 +1391,7 @@ impl FileManagerState {
 
     /// Ctrl+A: every entry but "..".
     pub fn select_all(&mut self) {
+        self.cursor = None;
         self.multi_selected = (0..self.entries.len()).filter(|&i| self.entries[i].name != "..").collect();
         if self.selected.is_none() { self.selected = self.multi_selected.first().copied(); }
     }
@@ -1317,6 +1406,7 @@ impl FileManagerState {
             .map(|e| e.name.clone())
             .collect();
         let anchor = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
+        self.cursor = None;
         self.entries.clear();
         self.list_entries();
         self.selected = anchor.and_then(|n| self.entries.iter().position(|e| e.name == n));
@@ -1349,22 +1439,112 @@ impl FileManagerState {
         }
     }
 
+    /// Into the entry `name` of this folder, or ".." to its parent.
     pub fn navigate(&mut self, name: &str) {
-        if name == ".." {
-            if let Some(pos) = self.cwd.rfind('/') {
-                if pos == 0 { self.cwd = String::from("/"); }
-                else         { self.cwd.truncate(pos); }
-            }
-        } else if self.cwd == "/" {
-            self.cwd = alloc::format!("/{}", name);
+        let to = if name == ".." {
+            parent_dir(&self.cwd)
         } else {
-            self.cwd = alloc::format!("{}/{}", self.cwd, name);
+            self.join(name)
+        };
+        self.go_to(to, true);
+    }
+
+    /// Show folder `to`; with `record`, the folder left is remembered for
+    /// Back (and Forward is forgotten), as Explorer does. Coming up out of a
+    /// folder selects it.
+    fn go_to(&mut self, to: String, record: bool) {
+        let from = core::mem::replace(&mut self.cwd, to);
+        if record && from != self.cwd {
+            self.back.push(from.clone());
+            if self.back.len() > FM_HISTORY { self.back.remove(0); }
+            self.forward.clear();
         }
+        self.path_edit = None;
         self.selected = None;
+        self.cursor = None;
         self.multi_selected.clear();
         self.scroll_y = 0;
         self.thumb_grab = None;
+        self.last_click_row = None;
         self.refresh();
+        // The child of the new folder that the old one was in, if any.
+        let prefix = if self.cwd == "/" { String::from("/") } else { alloc::format!("{}/", self.cwd) };
+        if from.len() > prefix.len() && from.starts_with(&prefix) {
+            let child = from[prefix.len()..].split('/').next().unwrap_or("");
+            if let Some(i) = self.entries.iter().position(|e| e.name == child) {
+                self.selected = Some(i);
+                self.scroll_to(i);
+            }
+        }
+    }
+
+    /// Back (Backspace, Alt+Left, the < button).
+    pub fn go_back(&mut self) {
+        let Some(to) = self.back.pop() else { return };
+        let here = self.cwd.clone();
+        self.forward.push(here);
+        self.go_to(to, false);
+    }
+
+    /// Forward (Alt+Right, the > button).
+    pub fn go_forward(&mut self) {
+        let Some(to) = self.forward.pop() else { return };
+        let here = self.cwd.clone();
+        self.back.push(here);
+        self.go_to(to, false);
+    }
+
+    /// Up to the parent folder (Alt+Up, the ^ button).
+    pub fn go_up(&mut self) {
+        if self.cwd != "/" {
+            let to = parent_dir(&self.cwd);
+            self.go_to(to, true);
+        }
+    }
+
+    /// The text box that has the keyboard: the rename box or the address
+    /// bar (clipboard keys edit its text).
+    pub fn edit_box(&mut self) -> Option<&mut NameEdit> {
+        if self.rename.is_some() { self.rename.as_mut() } else { self.path_edit.as_mut() }
+    }
+
+    pub fn edit_box_ref(&self) -> Option<&NameEdit> {
+        self.rename.as_ref().or(self.path_edit.as_ref())
+    }
+
+    /// Alt+D, F4, or a click on the address bar: type a path there.
+    pub fn begin_path_edit(&mut self) {
+        if self.modal() { return; }
+        self.path_edit = Some(NameEdit::for_path(&self.cwd));
+    }
+
+    /// Enter in the address bar: go to the folder typed, or open the file;
+    /// if there's no such thing, say so and leave the text to be put right.
+    fn commit_path(&mut self) {
+        let Some(edit) = self.path_edit.as_ref() else { return };
+        let typed = edit.text();
+        let typed = typed.trim();
+        if typed.is_empty() || typed == self.cwd {
+            self.path_edit = None;
+            return;
+        }
+        match resolve_path(&self.cwd, typed) {
+            Some((path, true)) => {
+                // user_may says why not, and the box stays.
+                if crate::security::access::user_may(&path, crate::security::access::Op::Read) {
+                    self.go_to(path, true);
+                }
+            }
+            Some((path, false)) => {
+                self.path_edit = None;
+                let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+                open_file_absolute(&path, &name);
+            }
+            None => {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "FILE MANAGER",
+                    &alloc::format!("Can't find \"{}\". Check the spelling and try again.", typed));
+            }
+        }
     }
 
     pub fn paint(&self) {
@@ -1381,11 +1561,50 @@ impl FileManagerState {
         let cy = win.rect.y + 36;
         let cw = win.rect.w.saturating_sub(2);
         let list = self.area(win.rect);
+        // Files being dragged over this window: the folder row they'd go
+        // into is outlined (drop_files).
+        let drop_row = {
+            let (mx, my) = {
+                let m = crate::task::mouse::MOUSE_STATE.lock();
+                (m.x as i32, m.y as i32)
+            };
+            let sources = if wm.content_at(mx, my) == Some(self.window_id) {
+                GLOBAL_DRAG_DROP.try_lock().and_then(|d| d.as_ref().filter(|s| s.is_dragging).map(|s| s.sources.clone()))
+            } else {
+                None
+            };
+            sources.and_then(|src| self.drop_row(&list, my, &src))
+        };
 
-        // Address bar
+        // Address bar: Back, Forward, Up, and the path (typed over in
+        // paint_edit while path_edit is open).
         r.fill_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.border);
-        r.draw_text(&alloc::format!("  PATH: {}", self.cwd), cx + 4, cy + 8, p.text_secondary);
+        let can = [!self.back.is_empty(), !self.forward.is_empty(), self.cwd != "/"];
+        for (i, label) in ["<", ">", "^"].iter().enumerate() {
+            let b = Self::nav_button(win.rect, i as i32);
+            r.fill_rect(b, p.background);
+            r.stroke_rect(b, p.border);
+            let w = r.text_width(label);
+            let tc = if can[i] { p.text_primary } else { p.text_secondary };
+            r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 5, tc);
+        }
+        let field = Self::path_rect(win.rect);
+        r.fill_rect(field, p.background);
+        r.stroke_rect(field, p.border);
+        if self.path_edit.is_none() {
+            // A long path shows its end, the folder you're in.
+            let room = field.w as i32 - 12;
+            let mut shown: &str = &self.cwd;
+            let mut cut = false;
+            while r.text_width(shown) + if cut { r.text_width("...") } else { 0 } > room && !shown.is_empty() {
+                let next = shown.char_indices().nth(1).map_or(shown.len(), |(i, _)| i);
+                shown = &shown[next..];
+                cut = true;
+            }
+            let text = if cut { alloc::format!("...{}", shown) } else { String::from(shown) };
+            r.draw_text(&text, field.x + 6, field.y + 5, p.text_primary);
+        }
 
         // File list
         let list_y  = list.y;
@@ -1405,6 +1624,9 @@ impl FileManagerState {
                          else if i % 2 == 0           { p.background }
                          else                          { p.surface };
             r.fill_rect(Rect::new(cx, ey, cw, row_h as u32), row_bg);
+            if drop_row == Some(i) {
+                r.stroke_rect(Rect::new(cx + 1, ey, cw.saturating_sub(2), row_h as u32), p.accent);
+            }
 
             let icon = if entry.is_dir { "[DIR] " } else { "[FILE]" };
             let tc   = if entry.is_dir { p.accent } else { p.text_primary };
@@ -1438,21 +1660,29 @@ impl FileManagerState {
         // Status bar: ".." isn't an item in the folder.
         let sb_y = list_y + list_h as i32;
         let count = self.entries.iter().filter(|e| e.name != "..").count();
-        let status = if count == 1 { String::from("  1 item") } else { alloc::format!("  {} items", count) };
+        let mut status = if count == 1 { String::from("  1 item") } else { alloc::format!("  {} items", count) };
+        let chosen = (0..self.entries.len()).filter(|&i| self.is_selected(i) && self.entries[i].name != "..").count();
+        if chosen > 0 {
+            status.push_str(&alloc::format!("     {} selected", chosen));
+        }
         r.fill_rect(Rect::new(cx, sb_y, cw, FM_STATUS_H), p.surface);
         r.draw_text(&status, cx + 4, sb_y + 4, p.text_secondary);
 
         let rect = win.rect;
         drop(wm);
-        self.paint_rename(&r, rect, &list, p);
+        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_row().and_then(|row| self.rename_rect(rect, &list, row))) {
+            Self::paint_edit(&r, edit, f, rect, p);
+        }
+        if let Some(edit) = self.path_edit.as_ref() {
+            Self::paint_edit(&r, edit, Self::path_rect(rect), rect, p);
+        }
         self.paint_panels(&r, rect, &list, p);
     }
 
-    /// The rename box: the typed name, its selection and the caret,
-    /// scrolled so the caret shows.
-    fn paint_rename(&self, r: &Renderer, win: Rect, list: &ScrollArea, p: crate::gui::gui_toolkit::ColorPalette) {
-        let Some(edit) = self.rename.as_ref() else { return };
-        let Some(f) = self.rename_row().and_then(|row| self.rename_rect(win, list, row)) else { return };
+    /// A text box being typed in (the rename box at `f`, or the address
+    /// bar): the text, its selection and the caret, scrolled so the caret
+    /// shows.
+    fn paint_edit(r: &Renderer, edit: &NameEdit, f: Rect, win: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
         r.fill_rect(f, p.background);
         r.stroke_rect(f, p.accent);
         let scroll = Self::rename_scroll(edit, f.w as i32);
@@ -1497,6 +1727,33 @@ impl FileManagerState {
             button(Self::panel_button(panel, 1), "Delete", p.danger, p.titlebar_text);
             button(Self::panel_button(panel, 0), "Cancel", p.background, p.text_primary);
         }
+        if let Some(t) = self.confirm_replace.as_ref() {
+            let (panel, b) = Self::replace_layout(win, list);
+            r.fill_rect(panel, p.surface);
+            r.stroke_rect(panel, p.warning);
+            let inner = panel.w as i32 - 32;
+            let folder = t.dest.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/");
+            let question = if t.clashes.len() == 1 {
+                alloc::format!("{} is already in {}", t.clashes[0], folder)
+            } else {
+                alloc::format!("{} files with these names are already in {}", t.clashes.len(), folder)
+            };
+            r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
+            let ask = if t.clashes.len() == 1 { "Replace it, keep both, or skip it?" } else { "Replace them, keep both, or skip them?" };
+            r.draw_text(&r.fit_text(ask, inner), panel.x + 16, panel.y + 40, p.text_secondary);
+            // Black or white, whichever reads on the warning colour (a light
+            // yellow in every theme today).
+            let w = p.warning;
+            let on_warning = if (w.r as u32 * 299 + w.g as u32 * 587 + w.b as u32 * 114) / 1000 > 140 {
+                crate::gfx::graphics::Color { r: 0, g: 0, b: 0 }
+            } else {
+                crate::gfx::graphics::Color { r: 255, g: 255, b: 255 }
+            };
+            button(b[0], "Replace", p.warning, on_warning);
+            button(b[1], "Keep both", p.accent, p.titlebar_text);
+            button(b[2], "Skip", p.background, p.text_primary);
+            button(b[3], "Cancel", p.background, p.text_primary);
+        }
         if let Some((title, rows)) = self.properties.as_ref() {
             let panel = self.properties_rect(win, list);
             r.fill_rect(panel, p.surface);
@@ -1528,6 +1785,14 @@ impl FileManagerState {
             *GLOBAL_DRAG_DROP.lock() = None;
             return;
         }
+        self.cursor = None;
+        if y >= rect.y + 36 && y < list.y {
+            *GLOBAL_DRAG_DROP.lock() = None;
+            self.address_click(x, y, rect);
+            return;
+        }
+        // A click anywhere else leaves the path typed unused, as in Explorer.
+        self.path_edit = None;
         if y < list.y || y >= list.y + list.h as i32 { return; }
 
         let visible = (y - list.y) / FM_ROW_H;
@@ -1585,16 +1850,14 @@ impl FileManagerState {
         if self.selected == Some(row) && self.last_click_row == Some(row) && now.saturating_sub(self.last_click_ms) < 500 {
             // Double-click: open it. This may call refresh() and clear
             // entries, so take what's needed first. Nothing is dragged.
+            // Opening may call refresh() and clear entries, so take what's
+            // needed first.
             let name   = self.entries[row].name.clone();
             let is_dir = self.entries[row].is_dir;
             *GLOBAL_DRAG_DROP.lock() = None;
             self.last_click_row = None;
             self.multi_selected.clear();
-            if is_dir {
-                self.navigate(&name);
-            } else {
-                self.open_file(&name);
-            }
+            if is_dir { self.navigate(&name); } else { self.open_file(&name); }
             return;
         }
 
@@ -1632,6 +1895,53 @@ impl FileManagerState {
         if row < self.entries.len() { self.selected = Some(row); }
     }
 
+    /// The address bar's Back, Forward and Up buttons (`i` 0, 1, 2). Clear
+    /// of the window's resize border (6 px in from each side: hit_test).
+    fn nav_button(win: Rect, i: i32) -> Rect {
+        Rect::new(win.x + 8 + i * 28, win.y + 36 + 3, 26, FM_ADDRESS_H - 6)
+    }
+
+    /// The address bar's path box.
+    fn path_rect(win: Rect) -> Rect {
+        let x = win.x + 8 + 3 * 28 + 2;
+        Rect::new(x, win.y + 36 + 3, (win.x + win.w as i32 - 8 - x).max(40) as u32, FM_ADDRESS_H - 6)
+    }
+
+    /// A click on the address bar: Back, Forward, Up, or the path box to
+    /// type in.
+    fn address_click(&mut self, x: i32, y: i32, win: Rect) {
+        let field = Self::path_rect(win);
+        if field.contains(x, y) {
+            match self.path_edit.as_mut() {
+                Some(edit) => Self::place_caret(edit, field, x),
+                None => self.begin_path_edit(),
+            }
+            return;
+        }
+        self.path_edit = None;
+        if Self::nav_button(win, 0).contains(x, y) {
+            self.go_back();
+        } else if Self::nav_button(win, 1).contains(x, y) {
+            self.go_forward();
+        } else if Self::nav_button(win, 2).contains(x, y) {
+            self.go_up();
+        }
+    }
+
+    /// A click in a text box at `f`: the caret goes to the nearest gap
+    /// between characters (Shift: the selection grows to it).
+    fn place_caret(edit: &mut NameEdit, f: Rect, x: i32) {
+        let r = Renderer::new(0);
+        let at = x - (f.x + 4) + Self::rename_scroll(edit, f.w as i32);
+        let mut best = (0usize, i32::MAX);
+        for i in 0..=edit.chars.len() {
+            let d = (r.text_width(&edit.chars[..i].iter().collect::<String>()) - at).abs();
+            if d < best.1 { best = (i, d); }
+        }
+        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        edit.move_to(best.0, shift);
+    }
+
     // -----| Open, Rename, Delete, New folder, Properties |-----
 
     /// The window's rectangle and its list.
@@ -1655,7 +1965,98 @@ impl FileManagerState {
 
     /// A rename, a question or the Properties panel has this window's input.
     pub fn modal(&self) -> bool {
-        self.rename.is_some() || self.confirm_delete.is_some() || self.properties.is_some() || self.work.is_some()
+        self.rename.is_some() || self.confirm_delete.is_some() || self.properties.is_some()
+            || self.confirm_replace.is_some()
+    }
+
+    // -----| Pasting and dropping files in |-----
+
+    /// Copy (or with `is_cut`, move) `paths` into folder `dest`: at once if
+    /// no name there is taken, otherwise once Replace, Keep both or Skip is
+    /// chosen (Cancel: nothing happens).
+    pub fn transfer(&mut self, paths: Vec<String>, dest: String, is_cut: bool, title: &'static str, verb: &'static str) {
+        let clashes = crate::gui::clipboard::clashes(&paths, &dest);
+        let t = Transfer { paths, dest, is_cut, title, verb, clashes };
+        if t.clashes.is_empty() || self.modal() {
+            // A question already open: keep both, as before there was a question.
+            self.finish_transfer(t, crate::gui::clipboard::Clash::KeepBoth);
+        } else {
+            self.path_edit = None;
+            self.confirm_replace = Some(t);
+        }
+    }
+
+    fn finish_transfer(&mut self, t: Transfer, clash: crate::gui::clipboard::Clash) {
+        crate::gui::clipboard::copy_files_into_as(&t.paths, &t.dest, t.is_cut, t.title, t.verb, clash);
+        self.refresh();
+        // Other windows showing the folder, or (a move) where they came from.
+        refresh_file_managers_at(&t.dest, None);
+        if t.is_cut {
+            for p in &t.paths { refresh_file_managers_at(&parent_dir(p), None); }
+        }
+    }
+
+    /// Cancel on "Replace or skip?": nothing is copied, and a cut can be
+    /// pasted again.
+    fn cancel_transfer(&mut self) {
+        if let Some(t) = self.confirm_replace.take() {
+            if t.is_cut { crate::gui::clipboard::CLIPBOARD.lock().restore_cut(&t.paths); }
+        }
+    }
+
+    /// Files dropped at y (desktop::handle_drop): onto a
+    /// folder's row, into that folder ("..": the one above); elsewhere, into
+    /// the folder shown. A file dropped where it already is stays.
+    pub fn drop_files(&mut self, sources: Vec<String>, y: i32) {
+        let Some(dest) = self.drop_folder(y, &sources) else { return };
+        let to_copy: Vec<String> = sources.into_iter()
+            .filter(|p| !parent_dir(p).eq_ignore_ascii_case(&dest))
+            .collect();
+        if !to_copy.is_empty() {
+            self.transfer(to_copy, dest, false, "FILE MANAGER", "Copied");
+        }
+    }
+
+    /// The row a drop at y would go into: a folder's (not one of the files
+    /// dragged), if the pointer is over one. None: no such row.
+    fn drop_row(&self, list: &ScrollArea, y: i32, sources: &[String]) -> Option<usize> {
+        if y < list.y || y >= list.y + list.h as i32 { return None; }
+        let row = ((y - list.y) / FM_ROW_H) as usize + self.top(list.rows);
+        let e = self.entries.get(row)?;
+        if !e.is_dir { return None; }
+        if e.name == ".." { return (self.cwd != "/").then_some(row); }
+        let path = self.entry_path(row);
+        (!sources.iter().any(|s| s.eq_ignore_ascii_case(&path))).then_some(row)
+    }
+
+    /// The folder a drop at y goes into.
+    fn drop_folder(&self, y: i32, sources: &[String]) -> Option<String> {
+        let (_, list) = self.geometry()?;
+        Some(match self.drop_row(&list, y, sources) {
+            Some(row) if self.entries[row].name == ".." => parent_dir(&self.cwd),
+            Some(row) => self.entry_path(row),
+            None => self.cwd.clone(),
+        })
+    }
+
+    /// "Replace or skip?": its panel, and its buttons in the order
+    /// Replace, Keep both, Skip, Cancel, on as many rows as the panel's
+    /// width needs.
+    fn replace_layout(win: Rect, list: &ScrollArea) -> (Rect, [Rect; 4]) {
+        let probe = Self::panel_rect(win, list, 0);
+        let per_row = (((probe.w as i32 - 16) / 92).max(1) as usize).min(4);
+        let rows = (4 + per_row - 1) / per_row;
+        let panel = Self::panel_rect(win, list, 86 + rows as u32 * 34);
+        let mut b = [Rect::new(0, 0, 0, 0); 4];
+        for (i, r) in b.iter_mut().enumerate() {
+            let (row, col) = (i / per_row, i % per_row);
+            let in_row = (4 - row * per_row).min(per_row);
+            // Right-aligned, in reading order.
+            let x = panel.x + panel.w as i32 - 12 - (in_row - col) as i32 * 92 + 4;
+            let y = panel.y + 80 + row as i32 * 34;
+            *r = Rect::new(x, y, 86, 26);
+        }
+        (panel, b)
     }
 
     /// Scroll so that entry `i` is in view.
@@ -1722,11 +2123,14 @@ impl FileManagerState {
     pub fn context_menu(&mut self, y: i32) -> Option<Vec<crate::gui::desktop::ContextMenuItem>> {
         use crate::gui::desktop::{ContextAction as A, ContextMenuItem};
         use crate::security::access::{user_may_quiet, Op};
-        if self.confirm_delete.is_some() || self.properties.is_some() || self.work.is_some() { return None; }
-        // A right click away from the rename box ends it, as a left click does.
+        if self.confirm_delete.is_some() || self.properties.is_some() || self.confirm_replace.is_some() { return None; }
+        self.path_edit = None;
+        self.cursor = None;
+        // A right click away from the rename box ends it, as a left click
+        // does; if the name is refused, the box stays and there's no menu.
         if self.rename.is_some() {
-            self.work = Some(FmWork::CommitRename);
-            return None;
+            self.commit_rename();
+            if self.rename.is_some() { return None; }
         }
         let (_, list) = self.geometry()?;
         if y < list.y || y >= list.y + list.h as i32 { return None; }
@@ -1999,6 +2403,20 @@ impl FileManagerState {
     /// A click while a rename, the question or the panel is open. True:
     /// it was theirs.
     fn modal_click(&mut self, x: i32, y: i32, win: Rect, list: &ScrollArea) -> bool {
+        if self.confirm_replace.is_some() {
+            use crate::gui::clipboard::Clash;
+            let (_, b) = Self::replace_layout(win, list);
+            if b[3].contains(x, y) {
+                self.cancel_transfer();
+            } else {
+                let pick = [Clash::Replace, Clash::KeepBoth, Clash::Skip].into_iter()
+                    .zip(b.iter()).find(|(_, r)| r.contains(x, y)).map(|(c, _)| c);
+                if let Some(c) = pick {
+                    if let Some(t) = self.confirm_replace.take() { self.finish_transfer(t, c); }
+                }
+            }
+            return true;
+        }
         if self.properties.is_some() {
             if Self::panel_button(self.properties_rect(win, list), 0).contains(x, y) {
                 self.properties = None;
@@ -2009,7 +2427,7 @@ impl FileManagerState {
             let panel = Self::confirm_rect(win, list);
             if Self::panel_button(panel, 1).contains(x, y) {
                 let paths = self.confirm_delete.take().unwrap_or_default();
-                self.work = Some(FmWork::Delete(paths));
+                self.delete_paths(paths);
             } else if Self::panel_button(panel, 0).contains(x, y) {
                 self.confirm_delete = None;
             }
@@ -2019,19 +2437,9 @@ impl FileManagerState {
             let field = self.rename_row().and_then(|row| self.rename_rect(win, list, row));
             match field {
                 Some(f) if f.contains(x, y) => {
-                    // The caret goes to the nearest gap between characters.
-                    let r = Renderer::new(0);
-                    let edit = self.rename.as_mut().unwrap();
-                    let at = x - (f.x + 4) + Self::rename_scroll(edit, f.w as i32);
-                    let mut best = (0usize, i32::MAX);
-                    for i in 0..=edit.chars.len() {
-                        let d = (r.text_width(&edit.chars[..i].iter().collect::<String>()) - at).abs();
-                        if d < best.1 { best = (i, d); }
-                    }
-                    let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-                    edit.move_to(best.0, shift);
+                    if let Some(edit) = self.rename.as_mut() { Self::place_caret(edit, f, x); }
                 }
-                _ => self.work = Some(FmWork::CommitRename),
+                _ => self.commit_rename(),
             }
             return true;
         }
@@ -2040,6 +2448,20 @@ impl FileManagerState {
 
     /// A typed key (desktop::dispatch_key).
     pub fn on_key(&mut self, ch: char) {
+        if self.confirm_replace.is_some() {
+            use crate::gui::clipboard::Clash;
+            let pick = match ch {
+                'r' | 'R' => Some(Clash::Replace),
+                'k' | 'K' | '\n' | '\r' => Some(Clash::KeepBoth),
+                's' | 'S' => Some(Clash::Skip),
+                '\x1b' => { self.cancel_transfer(); None }
+                _ => None,
+            };
+            if let Some(c) = pick {
+                if let Some(t) = self.confirm_replace.take() { self.finish_transfer(t, c); }
+            }
+            return;
+        }
         if self.properties.is_some() {
             if matches!(ch, '\n' | '\r' | '\x1b' | ' ') { self.properties = None; }
             return;
@@ -2055,30 +2477,47 @@ impl FileManagerState {
             }
             return;
         }
-        if let Some(edit) = self.rename.as_mut() {
+        // The rename box, or a path typed in the address bar.
+        let path = self.rename.is_none();
+        if self.rename.is_some() || self.path_edit.is_some() {
             match ch {
-                '\n' | '\r' => self.commit_rename(),
-                '\x1b' => self.rename = None,
-                '\x08' => edit.backspace(),
-                // pc-keyboard decodes Delete as DEL (0x7F).
-                '\x7f' => edit.delete(),
-                c if !c.is_control() => {
-                    let mut buf = [0u8; 4];
-                    if !edit.insert_str(c.encode_utf8(&mut buf)) { bad_name_notice(); }
+                '\n' | '\r' => if path { self.commit_path() } else { self.commit_rename() },
+                '\x1b' => if path { self.path_edit = None } else { self.rename = None },
+                _ => {
+                    let Some(edit) = self.edit_box() else { return };
+                    match ch {
+                        '\x08' => edit.backspace(),
+                        // pc-keyboard decodes Delete as DEL (0x7F).
+                        '\x7f' => edit.delete(),
+                        c if !c.is_control() => {
+                            let mut buf = [0u8; 4];
+                            if !edit.insert_str(c.encode_utf8(&mut buf)) { refused_notice(path); }
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
             }
             return;
         }
-        if ch == '\x7f' { self.ask_delete(); }
+        let alt = crate::ALT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        match ch {
+            '\n' | '\r' => self.open_selection(),
+            // Backspace is Back, as in Explorer.
+            '\x08' => self.go_back(),
+            '\x7f' => self.ask_delete(),
+            'd' | 'D' if alt => self.begin_path_edit(),
+            c if !alt && !c.is_control() => self.find_typed(c),
+            _ => {}
+        }
     }
 
-    /// A key without a character (desktop::dispatch_raw_key): F2 renames;
-    /// in the rename box, the caret keys.
+    /// A key without a character (desktop::dispatch_raw_key).
     pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
         use pc_keyboard::KeyCode as K;
         let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-        if let Some(edit) = self.rename.as_mut() {
+        let alt = crate::ALT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        if self.properties.is_some() || self.confirm_delete.is_some() || self.confirm_replace.is_some() { return; }
+        if let Some(edit) = self.edit_box() {
             match key {
                 K::ArrowLeft => {
                     let (lo, hi) = edit.selection();
@@ -2098,10 +2537,104 @@ impl FileManagerState {
             return;
         }
         if self.modal() { return; }
+        let page = self.geometry().map_or(1, |(_, list)| list.rows.saturating_sub(1).max(1)) as isize;
         match key {
+            K::ArrowLeft if alt => self.go_back(),
+            K::ArrowRight if alt => self.go_forward(),
+            K::ArrowUp if alt => self.go_up(),
+            K::ArrowUp => self.move_cursor(-1, shift),
+            K::ArrowDown => self.move_cursor(1, shift),
+            K::PageUp => self.move_cursor(-page, shift),
+            K::PageDown => self.move_cursor(page, shift),
+            K::Home if !self.entries.is_empty() => self.move_to_row(0, shift),
+            K::End if !self.entries.is_empty() => self.move_to_row(self.entries.len() - 1, shift),
             K::F2 => self.begin_rename(),
+            K::F4 => self.begin_path_edit(),
+            K::F5 => self.refresh(),
             K::Delete => self.ask_delete(),
             _ => {}
+        }
+    }
+
+    /// Enter: open what's selected. One entry opens (a folder is gone
+    /// into); several open each of their files, as Explorer does.
+    fn open_selection(&mut self) {
+        if self.single_selected().is_some() {
+            self.open_selected();
+            return;
+        }
+        if self.multi_selected.is_empty() {
+            if self.selected.and_then(|i| self.entries.get(i)).is_some_and(|e| e.name == "..") {
+                self.navigate("..");
+            }
+            return;
+        }
+        let files: Vec<String> = (0..self.entries.len())
+            .filter(|&i| self.is_selected(i) && !self.entries[i].is_dir)
+            .map(|i| self.entries[i].name.clone())
+            .collect();
+        for name in files { self.open_file(&name); }
+    }
+
+    /// Just entry `i` selected, scrolled into view.
+    fn select_only(&mut self, i: usize) {
+        self.selected = Some(i);
+        self.cursor = None;
+        self.multi_selected.clear();
+        self.last_click_row = None;
+        self.scroll_to(i);
+    }
+
+    /// Up/Down/Page Up/Page Down: `delta` entries from where the keys
+    /// last were (from the top or bottom if nothing is selected).
+    fn move_cursor(&mut self, delta: isize, shift: bool) {
+        let n = self.entries.len();
+        if n == 0 { return; }
+        let to = match self.cursor.or(self.selected) {
+            None => if delta > 0 { 0 } else { n - 1 },
+            Some(i) => (i as isize + delta).clamp(0, n as isize - 1) as usize,
+        };
+        self.move_to_row(to, shift);
+    }
+
+    /// Select entry `to`; with Shift, everything from the anchor
+    /// (`selected`, kept) to it.
+    fn move_to_row(&mut self, to: usize, shift: bool) {
+        if !shift {
+            self.select_only(to);
+            return;
+        }
+        let anchor = self.selected.unwrap_or(to);
+        let (lo, hi) = (anchor.min(to), anchor.max(to));
+        self.multi_selected = (lo..=hi).filter(|&i| self.entries[i].name != "..").collect();
+        self.selected = Some(anchor);
+        self.cursor = Some(to);
+        self.last_click_row = None;
+        self.scroll_to(to);
+    }
+
+    /// A letter typed with nothing else to take it: the next entry whose
+    /// name starts with the letters typed in the last second; one letter
+    /// again goes on to the next entry with it, as in Explorer.
+    fn find_typed(&mut self, c: char) {
+        let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(self.find_ms) > 1000 { self.find.clear(); }
+        if c == ' ' && self.find.is_empty() { return; }
+        self.find_ms = now;
+        self.find.extend(c.to_lowercase());
+        let n = self.entries.len();
+        let Some(first) = self.find.chars().next() else { return };
+        let repeat = self.find.chars().all(|x| x == first);
+        let needle = if repeat { first.to_lowercase().collect::<String>() } else { self.find.clone() };
+        let here = self.cursor.or(self.selected);
+        let start = match here { Some(i) if repeat => i + 1, Some(i) => i, None => 0 };
+        for k in 0..n {
+            let i = (start + k) % n;
+            let name = &self.entries[i].name;
+            if name != ".." && name.to_lowercase().starts_with(&needle) {
+                self.select_only(i);
+                return;
+            }
         }
     }
 
