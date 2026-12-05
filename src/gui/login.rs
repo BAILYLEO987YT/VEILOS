@@ -1109,19 +1109,21 @@ pub fn pointer(mx: i32, my: i32, down_edge: bool) -> bool {
                 Btn::Back => back(ui),
                 Btn::Primary => primary(ui),
                 Btn::Toggle(t) => toggle(ui, t),
+                // Programs are asked first (session_end); from here nobody
+                // can answer their prompts, so they can't stop it.
                 Btn::SignOut => {
                     drop(g);
-                    crate::gui::desktop::sign_out();
+                    crate::gui::session_end::request(crate::gui::session_end::Action::SignOut);
                     return true;
                 }
                 Btn::Restart => {
                     drop(g);
-                    crate::vsh::shell::save_for_power_off();
-                    crate::sys::power::reboot(crate::sys::power::Method::Any);
+                    crate::gui::session_end::request(crate::gui::session_end::Action::Restart);
+                    return true;
                 }
                 Btn::Shutdown => {
                     drop(g);
-                    crate::vsh::shell::power_off();
+                    crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
                     return true;
                 }
             }

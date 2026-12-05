@@ -753,10 +753,14 @@ async fn gui_refresh_task() {
         // The power button: shut down, saving what power-off saves.
         if crate::sys::power::take_button_press() {
             crate::serial_println!("[POWER] power button pressed");
-            crate::vsh::shell::power_off();
+            crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
         }
         diag_iters += 1;
         let mut ui_dirty = false;
+        // A sign-out, shutdown or restart asking programs first.
+        if crate::gui::session_end::tick() {
+            ui_dirty = true;
+        }
         // Separate flag: only the panel clock needs repainting, not the whole scene.
         let mut clock_dirty = false;
 

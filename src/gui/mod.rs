@@ -5,6 +5,7 @@ pub mod compositor;
 pub mod desktop;
 pub mod gui_toolkit;
 pub mod login;
+pub mod session_end;
 pub mod text;
 pub mod ui;
 pub mod ui_runtime;

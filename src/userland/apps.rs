@@ -2575,7 +2575,7 @@ impl AppLauncher {
             match idx {
                 0 => {
                     if crate::gui::desktop::confirm_twice("Shut down", "Click POWER again to shut down") {
-                        crate::vsh::shell::power_off();
+                        crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
                     }
                 }
                 1 => { 
@@ -2596,7 +2596,7 @@ impl AppLauncher {
                 }
                 5 => {
                     if crate::gui::desktop::confirm_twice("Sign out", "Click LOGOUT again to sign out") {
-                        crate::gui::desktop::sign_out();
+                        crate::gui::session_end::request(crate::gui::session_end::Action::SignOut);
                     }
                 }
                 _ => {}

@@ -205,6 +205,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_USER_GET_MESSAGE => crate::nt::user::get_message(a0, a1, a2, a3),
         sys::VEIL_USER_TIMER => crate::nt::user::timer(a0, a1, a2),
         sys::VEIL_USER_QUERY => crate::nt::user::query(a0, a1),
+        sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
         sys::VEIL_REG => crate::nt::registry::call(proc.pid as u32, a0),

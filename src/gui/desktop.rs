@@ -2060,8 +2060,8 @@ fn remove_contents(dir: &str) {
     }
 }
 
-/// Sign the user out: end their programs, close every window and clear the
-/// apps' contents, so the next person to sign in sees nothing of theirs
+/// Sign the user out: end their programs (session_end asked them first),
+/// close every window and clear the apps' contents, so the next person to sign in sees nothing of theirs
 /// (signing out used to leave the last user's terminal, with its history,
 /// on the next user's desktop). Then the login screen.
 ///
@@ -2073,13 +2073,26 @@ pub fn sign_out() {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|w| (w.id, w.owner_pid)).collect()
     };
-    for &(_, pid) in &wins {
-        if pid > 0 {
-            if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                proc.terminate(0);
+    // Their programs: those with windows, and any running as them without
+    // one (a program started in the background, a console program's
+    // children). They were asked to close first (session_end); what's left
+    // ends here, as Windows ends a session's processes.
+    let uid = crate::security::access::session_uid();
+    let mut pids: alloc::vec::Vec<u32> = wins.iter().map(|&(_, pid)| pid).filter(|&pid| pid > 0).collect();
+    if uid != 0 {
+        let procs = crate::sched::process::PROCESSOR.lock().all();
+        for p in procs {
+            let pid = p.pid as u32;
+            if p.is_alive() && p.uid.load(Ordering::Relaxed) == uid && !pids.contains(&pid) {
+                pids.push(pid);
             }
-            crate::exec::loader::request_kill(pid);
         }
+    }
+    for &pid in &pids {
+        if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
+            proc.terminate(0);
+        }
+        crate::exec::loader::request_kill(pid);
     }
     {
         let mut wm = DESKTOP_WM.lock();
@@ -2273,6 +2286,11 @@ pub fn poll_input() {
     LAST_RMB.store(rmb, Ordering::Relaxed);
     LAST_MX.store(mx as u32, Ordering::Relaxed);
     LAST_MY.store(my as u32, Ordering::Relaxed);
+
+    // The sign-out / shutdown bar's buttons (session_end).
+    if mb && !last_mb && crate::gui::session_end::click(mx as i32, my as i32) {
+        return;
+    }
 
     // Context menu intercept
     {
@@ -2896,6 +2914,9 @@ pub fn paint_desktop(ms: u64) {
                 ns.tick(ms);
                 ns.paint();
             }
+
+            // A sign-out or shutdown waiting for programs (session_end).
+            crate::gui::session_end::paint();
 
             // Context Menu (absolute topmost)
             {

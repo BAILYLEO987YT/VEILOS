@@ -241,7 +241,12 @@ pub mod sys {
     /// in*, in_length, out*, out_length): an IRP_MJ_DEVICE_CONTROL to the
     /// Windows driver behind a device handle (src/nt/ntos/io.rs).
     pub const NT_DEVICE_IO_CONTROL_FILE: u32 = BASE + 90;
-    pub const END: u32 = BASE + 91;
+    /// VEIL_USER_REPLY(token, result): what a window procedure returned for
+    /// a message the kernel asked a question with (WM_QUERYENDSESSION,
+    /// WM_ENDSESSION). The kernel marks such a message with a token in
+    /// MSG's `private` field; DispatchMessage reports the result with it.
+    pub const VEIL_USER_REPLY: u32 = BASE + 91;
+    pub const END: u32 = BASE + 92;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).
