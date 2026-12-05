@@ -985,6 +985,9 @@ pub struct DesktopBackground {
     /// The delete question, "Replace or skip?" or Properties, over
     /// everything (desktop_files).
     pub panel: Option<crate::gui::desktop_files::DeskPanel>,
+    /// The folder `entries` were read from (get_desktop_dir, or /desktop
+    /// if that couldn't be read): where their thumbnails are read.
+    listed_dir: String,
 }
 
 impl DesktopBackground {
@@ -1008,6 +1011,7 @@ impl DesktopBackground {
             selected_at: 0,
             rename: None,
             panel: None,
+            listed_dir: String::new(),
         }
     }
 
@@ -1139,12 +1143,12 @@ impl DesktopBackground {
     pub fn reload(&mut self) {
         let vfs = &crate::fs::vfs::VFS;
         self.entries.clear();
-        let target_dir = self.get_desktop_dir();
-        
+        let mut target_dir = self.get_desktop_dir();
         let list = match vfs.list_dir(&target_dir) {
             Ok(l) => l,
             Err(_) => {
                 if target_dir != "/desktop" {
+                    target_dir = String::from("/desktop");
                     vfs.list_dir("/desktop").unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1157,9 +1161,15 @@ impl DesktopBackground {
                 continue;
             }
             self.entries.push(crate::userland::apps::FileEntry {
-                name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory
+                name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory,
+                mtime: e.mtime,
             });
         }
+        // Folders first, then by name: an icon keeps its place by its name
+        // (a renamed one moves to where its new name goes), not by where
+        // FAT put it in the folder.
+        crate::userland::apps::sort_entries(&mut self.entries, crate::userland::apps::SortBy::Name, false);
+        self.listed_dir = target_dir;
         let has = |n: &str| self.entries.iter().any(|e| e.name == n);
         if self.selected.as_deref().is_some_and(|n| !has(n)) { self.selected = None; }
         if self.rename.as_ref().is_some_and(|e| !has(&e.original)) { self.rename = None; }
@@ -1265,22 +1275,29 @@ impl DesktopBackground {
             let Rect { x, y, .. } = Self::cell(i);
             let (spacing_x, spacing_y) = (DESK_CELL_W, DESK_CELL_H);
             if self.selected.as_deref() == Some(entry.name.as_str()) {
-                r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 24), p.selection);
+                r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 8), p.selection);
             }
-            // Draw icon background/shape
-            let icon_col = if entry.is_dir { p.accent } else { p.surface };
-            r.fill_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), icon_col);
-            if !entry.is_dir {
-                r.stroke_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), p.border);
+            // The icon, or a picture's thumbnail once it's made.
+            let ix = x + (spacing_x - icon_size) / 2;
+            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
+                .then(|| crate::gui::thumbs::get(&crate::userland::apps::join_in(&self.listed_dir, &entry.name), entry.size, entry.mtime))
+                .flatten();
+            match thumb {
+                Some(t) => crate::gui::thumbs::draw(&t, ix, y, icon_size),
+                None => crate::gui::file_icons::draw(&r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, y, icon_size, p),
             }
             // The name being typed, in place of the label.
             if self.rename.as_ref().is_some_and(|e| e.original == entry.name) { continue; }
 
-            // The name fitted to the icon's column (measured, with an
-            // ellipsis) and centred under the icon.
-            let label = r.fit_text(&entry.name, spacing_x - 4);
-            let lw = r.text_width(&label);
-            r.draw_text(&label, x + (spacing_x - lw) / 2, y + icon_size as i32 + 4, p.text_primary);
+            // The name in up to two lines (measured, the second ending
+            // with an ellipsis if it's still too long), centred under the
+            // icon.
+            let (one, two) = crate::userland::apps::label_lines(&r, &entry.name, spacing_x - 4);
+            let ly = y + icon_size as i32 + 4;
+            r.draw_text(&one, x + (spacing_x - r.text_width(&one)) / 2, ly, p.text_primary);
+            if let Some(two) = two {
+                r.draw_text(&two, x + (spacing_x - r.text_width(&two)) / 2, ly + crate::userland::apps::LABEL_LINE_H, p.text_primary);
+            }
         }
         if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_rect()) {
             crate::userland::apps::paint_edit_box(&r, edit, f, p);
@@ -1579,6 +1596,10 @@ pub enum ContextAction {
     /// The desktop's menu: read its folder again; open it in a File Manager.
     Refresh,
     OpenFolder,
+    /// A File Manager's menu on empty space: sort by a column (the one
+    /// sorted by already: the other way); the icon view (true) or details.
+    FmSort(crate::userland::apps::SortBy),
+    FmView(bool),
 }
 
 pub struct ContextMenuItem {
@@ -2346,7 +2367,7 @@ pub fn dispatch_pending_click(click: PendingClick) {
         // A File Manager's own menu: for the entries under the pointer, or
         // the folder.
         if let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) {
-            let items = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().context_menu(y);
+            let items = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().context_menu(x, y);
             if let Some(items) = items {
                 CONTEXT_MENU.lock().open(items, x, y, Some(window_id));
             }
@@ -2405,7 +2426,8 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         // A File Manager's own.
         ContextAction::Open | ContextAction::Rename | ContextAction::Delete
         | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
-        | ContextAction::SelectAll | ContextAction::PasteInto(_) => {
+        | ContextAction::SelectAll | ContextAction::PasteInto(_)
+        | ContextAction::FmSort(_) | ContextAction::FmView(_) => {
             if let Some(id) = source { run_menu_action(action, id); }
         }
         // A File Manager's Paste: files into its folder.
@@ -2731,7 +2753,7 @@ pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i
 
     if let Some(id) = target_win_id {
         if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-            crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_files(sources, y);
+            crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_files(sources, x, y);
         }
     } else if !over_window {
         // Dropped on the desktop background

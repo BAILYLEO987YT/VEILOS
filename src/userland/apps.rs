@@ -1021,6 +1021,15 @@ pub struct FileManagerState {
     /// Files to paste or drop where some names are taken, waiting for
     /// Replace, Keep both, Skip or Cancel.
     pub confirm_replace: Option<Transfer>,
+    /// The column the list is sorted by, and which way.
+    pub sort: SortBy,
+    pub sort_desc: bool,
+    /// Icons (with pictures' thumbnails) in a grid, rather than the list.
+    pub icons_view: bool,
+    /// The window's width when its list was last laid out (area): how many
+    /// icons a line of the icon view holds, for Scrollable::total, which
+    /// isn't given the window.
+    view_w: core::cell::Cell<u32>,
 }
 
 /// Files going into a folder (a paste or a drop), for
@@ -1636,14 +1645,76 @@ fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
 const FM_ROW_H: i32 = 22;
 const FM_ADDRESS_H: u32 = 28;
 const FM_STATUS_H: u32 = 20;
+/// The list's column headings (not in the icon view).
+const FM_HEADER_H: u32 = 22;
+/// The icon view's cells, and its icons.
+const FM_CELL_W: i32 = 96;
+const FM_CELL_H: i32 = 104;
+const FM_BIG_ICON: i32 = 64;
+/// The address bar's view button (Icons / Details).
+const FM_VIEW_W: i32 = 72;
+
+/// Where a File Manager's list columns are: the name from `name_x`,
+/// `name_w` wide; the date and type where there's room for them; the size
+/// right-aligned to `size_r`.
+struct Cols {
+    name_x: i32,
+    name_w: i32,
+    date_x: Option<i32>,
+    type_x: Option<i32>,
+    size_x: i32,
+    size_r: i32,
+}
+
+impl Cols {
+    /// For content from `cx`, `cw` wide, less `bar_room` for the scroll bar,
+    /// the list sorted by `sorted`.
+    fn new(cx: i32, cw: u32, bar_room: i32, sorted: SortBy) -> Self {
+        const SIZE_W: i32 = 76;
+        const TYPE_W: i32 = 176;
+        const DATE_W: i32 = 132;
+        let size_r = cx + cw as i32 - 8 - bar_room;
+        let size_x = size_r - SIZE_W;
+        let name_x = cx + 30;
+        let room = size_x - name_x;
+        // The name keeps at least 120 px beside one of them, 140 beside
+        // both. Where only one fits it's the date, unless the list is
+        // sorted by type: the column sorted by stays in view.
+        let both = room - DATE_W - TYPE_W >= 140;
+        let (show_date, show_type) = if sorted == SortBy::Type {
+            (both, room - TYPE_W >= 120)
+        } else {
+            (room - DATE_W >= 120, both)
+        };
+        let type_x = show_type.then_some(size_x - TYPE_W);
+        let date_x = show_date.then(|| type_x.unwrap_or(size_x) - DATE_W);
+        let name_end = date_x.or(type_x).unwrap_or(size_x) - 8;
+        Cols { name_x, name_w: (name_end - name_x).max(40), date_x, type_x, size_x, size_r }
+    }
+
+    /// The column a heading click at x is on.
+    fn at(&self, x: i32) -> SortBy {
+        if x >= self.size_x { SortBy::Size }
+        else if self.type_x.is_some_and(|t| x >= t) { SortBy::Type }
+        else if self.date_x.is_some_and(|d| x >= d) { SortBy::Date }
+        else { SortBy::Name }
+    }
+}
 
 impl Scrollable for FileManagerState {
     fn window_id(&self) -> u32 { self.window_id }
+    /// In the icon view a "row" is a line of cells.
     fn area(&self, win: Rect) -> ScrollArea {
-        let h = win.h.saturating_sub(38 + FM_ADDRESS_H + FM_STATUS_H);
-        ScrollArea { right: win.x + win.w as i32 - 1, y: win.y + 36 + FM_ADDRESS_H as i32, h, rows: ((h as i32 / FM_ROW_H) as usize).max(1) }
+        self.view_w.set(win.w);
+        let header = if self.icons_view { 0 } else { FM_HEADER_H };
+        let h = win.h.saturating_sub(38 + FM_ADDRESS_H + header + FM_STATUS_H);
+        let line_h = if self.icons_view { FM_CELL_H } else { FM_ROW_H };
+        ScrollArea { right: win.x + win.w as i32 - 1, y: win.y + 36 + (FM_ADDRESS_H + header) as i32, h, rows: ((h as i32 / line_h) as usize).max(1) }
     }
-    fn total(&self) -> usize { self.entries.len() }
+    fn total(&self) -> usize {
+        let per = self.per_line();
+        (self.entries.len() + per - 1) / per
+    }
     fn raw_top(&self) -> usize { self.scroll_y as usize }
     fn set_top(&mut self, top: usize, _max: usize) { self.scroll_y = top as u32; }
     fn grab(&self) -> Option<i32> { self.thumb_grab }
@@ -1655,6 +1726,102 @@ pub struct FileEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
+    /// Last write, as a FILETIME (0: not known).
+    pub mtime: i64,
+}
+
+/// What a File Manager's list is sorted by (a click on a column's heading).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortBy { Name, Date, Type, Size }
+
+/// Names as people read them: letters without regard to case, and runs of
+/// digits by their value ("file2" before "file10").
+pub fn natural_cmp(a: &str, b: &str) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut core::iter::Peekable<core::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(&c) = it.peek() {
+                        if !c.is_ascii_digit() { break; }
+                        digits.push(c);
+                        it.next();
+                    }
+                    digits
+                };
+                let (m, n) = (take(&mut x), take(&mut y));
+                let (m0, n0) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
+                let ord = m0.len().cmp(&n0.len()).then_with(|| m0.cmp(n0));
+                if ord != Ordering::Equal { return ord; }
+            }
+            (Some(c), Some(d)) => {
+                let ord = c.to_lowercase().cmp(d.to_lowercase());
+                if ord != Ordering::Equal { return ord; }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// The icon view's margin, for FileManagerState::index_at: empty space.
+const FM_EMPTY: usize = usize::MAX;
+/// From one line of an icon's label to the next.
+pub const LABEL_LINE_H: i32 = 15;
+
+/// A size for the list's Size column: KB from 1 KB, as Explorer shows it,
+/// MB and GB with a decimal under 10.
+fn list_size(n: u64) -> String {
+    const K: u64 = 1024;
+    if n < K { return alloc::format!("{} B", n); }
+    if n < K * K { return alloc::format!("{} KB", (n + K - 1) / K); }
+    let (unit, div) = if n < K * K * K { ("MB", K * K) } else { ("GB", K * K * K) };
+    let tenths = n * 10 / div;
+    if tenths < 100 { alloc::format!("{}.{} {}", tenths / 10, tenths % 10, unit) } else { alloc::format!("{} {}", n / div, unit) }
+}
+
+/// An icon's label in up to two lines of `w` pixels: broken after a space,
+/// '.', '-' or '_' where one falls on the first line, else where it's full;
+/// the second line ends with an ellipsis if it's still too long.
+pub fn label_lines(r: &Renderer, name: &str, w: i32) -> (String, Option<String>) {
+    if r.text_width(name) <= w { return (String::from(name), None); }
+    let chars: Vec<char> = name.chars().collect();
+    let mut fit = 0;
+    let mut line = String::new();
+    for (k, &c) in chars.iter().enumerate() {
+        line.push(c);
+        if r.text_width(&line) > w { break; }
+        fit = k + 1;
+    }
+    let fit = fit.max(1);
+    let brk = chars[..fit].iter().rposition(|&c| c == ' ' || c == '.' || c == '-' || c == '_')
+        .filter(|&k| k > 0 && k + 1 < chars.len())
+        .map_or(fit, |k| k + 1);
+    let one: String = chars[..brk].iter().collect();
+    let rest: String = chars[brk..].iter().collect();
+    (String::from(one.trim_end()), Some(r.fit_text(rest.trim_start(), w)))
+}
+
+/// Sort `entries` by `by` (reversed with `desc`), folders before files as
+/// Explorer has them; ties go by name. A ".." first stays first.
+pub fn sort_entries(entries: &mut [FileEntry], by: SortBy, desc: bool) {
+    let from = usize::from(entries.first().is_some_and(|e| e.name == ".."));
+    entries[from..].sort_by(|a, b| {
+        let key = match by {
+            SortBy::Name => core::cmp::Ordering::Equal,
+            SortBy::Date => a.mtime.cmp(&b.mtime),
+            SortBy::Size => a.size.cmp(&b.size),
+            SortBy::Type => crate::gui::file_icons::type_label(&a.name, a.is_dir)
+                .to_lowercase().cmp(&crate::gui::file_icons::type_label(&b.name, b.is_dir).to_lowercase()),
+        };
+        let within = key.then_with(|| natural_cmp(&a.name, &b.name));
+        b.is_dir.cmp(&a.is_dir).then(if desc { within.reverse() } else { within })
+    });
 }
 
 /// The folder `path` is in ("/" for "/" and its entries).
@@ -1736,6 +1903,10 @@ impl FileManagerState {
             find: String::new(),
             find_ms: 0,
             confirm_replace: None,
+            sort: SortBy::Name,
+            sort_desc: false,
+            icons_view: false,
+            view_w: core::cell::Cell::new(0),
         }
     }
 
@@ -1785,7 +1956,7 @@ impl FileManagerState {
     fn list_entries(&mut self) {
         self.notice = None;
         if self.cwd != "/" {
-            self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true });
+            self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true, mtime: 0 });
         }
         // Another user's folder (security::access): shown as no access.
         if !crate::security::access::user_may_quiet(&self.cwd, crate::security::access::Op::Read) {
@@ -1800,8 +1971,10 @@ impl FileManagerState {
                         name:   e.name.clone(),
                         size:   e.size,
                         is_dir: e.file_type == crate::fs::vfs::FileType::Directory,
+                        mtime:  e.mtime,
                     });
                 }
+                sort_entries(&mut self.entries, self.sort, self.sort_desc);
             }
             Err(_) => self.notice = Some("This folder can't be read"),
         }
@@ -1920,17 +2093,10 @@ impl FileManagerState {
         let win = match wm.windows.iter().find(|w| w.id == self.window_id) {
             Some(w) => w, None => return,
         };
-        let r  = Renderer::new(0);
-        let t  = ACTIVE_THEME.lock();
-        let p  = t.palette;
-        drop(t);
-
-        let cx = win.rect.x + 1;
-        let cy = win.rect.y + 36;
-        let cw = win.rect.w.saturating_sub(2);
-        let list = self.area(win.rect);
-        // Files being dragged over this window: the folder row they'd go
-        // into is outlined (drop_files).
+        let rect = win.rect;
+        let list = self.area(rect);
+        // Files being dragged over this window: the folder they'd go into
+        // is outlined (drop_files).
         let drop_row = {
             let (mx, my) = {
                 let m = crate::task::mouse::MOUSE_STATE.lock();
@@ -1941,23 +2107,41 @@ impl FileManagerState {
             } else {
                 None
             };
-            sources.and_then(|src| self.drop_row(&list, my, &src))
+            sources.and_then(|src| self.drop_row(rect, &list, mx, my, &src))
         };
+        drop(wm);
+        let r  = Renderer::new(0);
+        let t  = ACTIVE_THEME.lock();
+        let p  = t.palette;
+        drop(t);
 
-        // Address bar: Back, Forward, Up, and the path (typed over in
-        // paint_edit while path_edit is open).
+        let cx = rect.x + 1;
+        let cy = rect.y + 36;
+        let cw = rect.w.saturating_sub(2);
+
+        // Address bar: Back, Forward, Up, the path (typed over in
+        // paint_edit while path_edit is open), and the view button.
         r.fill_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.border);
         let can = [!self.back.is_empty(), !self.forward.is_empty(), self.cwd != "/"];
         for (i, label) in ["<", ">", "^"].iter().enumerate() {
-            let b = Self::nav_button(win.rect, i as i32);
+            let b = Self::nav_button(rect, i as i32);
             r.fill_rect(b, p.background);
             r.stroke_rect(b, p.border);
             let w = r.text_width(label);
             let tc = if can[i] { p.text_primary } else { p.text_secondary };
             r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 5, tc);
         }
-        let field = Self::path_rect(win.rect);
+        {
+            let b = Self::view_button(rect);
+            r.fill_rect(b, p.background);
+            r.stroke_rect(b, p.border);
+            // What a click changes to.
+            let label = if self.icons_view { "Details" } else { "Icons" };
+            let w = r.text_width(label);
+            r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 5, p.text_primary);
+        }
+        let field = Self::path_rect(rect);
         r.fill_rect(field, p.background);
         r.stroke_rect(field, p.border);
         if self.path_edit.is_none() {
@@ -1974,51 +2158,21 @@ impl FileManagerState {
             r.draw_text(&text, field.x + 6, field.y + 5, p.text_primary);
         }
 
-        // File list
-        let list_y  = list.y;
-        let list_h  = list.h;
-        r.fill_rect(Rect::new(cx, list_y, cw, list_h), p.background);
-
-        let row_h      = FM_ROW_H;
-        let max_rows   = list.rows;
-        let start      = self.top(max_rows);
+        r.fill_rect(Rect::new(cx, list.y, cw, list.h), p.background);
         let rename_row = self.rename_row();
-        // The sizes stay clear of the bar.
-        let bar_room   = if self.thumb(list).is_some() { BAR_W } else { 0 };
-
-        for (i, entry) in self.entries.iter().enumerate().skip(start).take(max_rows) {
-            let ey     = list_y + (i - start) as i32 * row_h;
-            let row_bg = if self.is_selected(i)  { p.selection }
-                         else if i % 2 == 0           { p.background }
-                         else                          { p.surface };
-            r.fill_rect(Rect::new(cx, ey, cw, row_h as u32), row_bg);
-            if drop_row == Some(i) {
-                r.stroke_rect(Rect::new(cx + 1, ey, cw.saturating_sub(2), row_h as u32), p.accent);
-            }
-
-            let icon = if entry.is_dir { "[DIR] " } else { "[FILE]" };
-            let tc   = if entry.is_dir { p.accent } else { p.text_primary };
-            r.draw_text(icon,        cx + 8,  ey + 6, tc);
-            // Up to the size column (the rename box covers it while renaming).
-            if rename_row != Some(i) {
-                let name = r.fit_text(&entry.name, cw as i32 - 60 - 96 - bar_room);
-                r.draw_text(&name, cx + 60, ey + 6, p.text_primary);
-            }
-            if !entry.is_dir && entry.size > 0 {
-                let size_str = if entry.size >= 1024*1024 {
-                    alloc::format!("{} MB", entry.size / 1024 / 1024)
-                } else if entry.size >= 1024 {
-                    alloc::format!("{} KB", entry.size / 1024)
-                } else {
-                    alloc::format!("{} B", entry.size)
-                };
-                r.draw_text(&size_str, cx + cw as i32 - 80 - bar_room, ey + 6, p.text_secondary);
-            }
+        if self.icons_view {
+            self.paint_icons(&r, rect, &list, drop_row, rename_row, p);
+        } else {
+            self.paint_details(&r, rect, &list, drop_row, rename_row, p);
         }
 
         if let Some(notice) = self.notice {
-            // Below the ".." row, if there is one.
-            let ny = list_y + (self.entries.len().saturating_sub(start)) as i32 * row_h + 10;
+            // Below the ".." entry, if there is one.
+            let ny = if self.icons_view {
+                list.y + if self.entries.is_empty() { 0 } else { FM_CELL_H } + 10
+            } else {
+                list.y + (self.entries.len().saturating_sub(self.top(list.rows))) as i32 * FM_ROW_H + 10
+            };
             r.draw_text(notice, cx + 16, ny, p.text_secondary);
         }
 
@@ -2026,7 +2180,7 @@ impl FileManagerState {
         self.draw_bar(&r, list, p.surface, p.border, p.accent);
 
         // Status bar: ".." isn't an item in the folder.
-        let sb_y = list_y + list_h as i32;
+        let sb_y = list.y + list.h as i32;
         let count = self.entries.iter().filter(|e| e.name != "..").count();
         let mut status = if count == 1 { String::from("  1 item") } else { alloc::format!("  {} items", count) };
         let chosen = (0..self.entries.len()).filter(|&i| self.is_selected(i) && self.entries[i].name != "..").count();
@@ -2036,8 +2190,6 @@ impl FileManagerState {
         r.fill_rect(Rect::new(cx, sb_y, cw, FM_STATUS_H), p.surface);
         r.draw_text(&status, cx + 4, sb_y + 4, p.text_secondary);
 
-        let rect = win.rect;
-        drop(wm);
         if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_row().and_then(|row| self.rename_rect(rect, &list, row))) {
             Self::paint_edit(&r, edit, f, rect, p);
         }
@@ -2045,6 +2197,200 @@ impl FileManagerState {
             Self::paint_edit(&r, edit, Self::path_rect(rect), rect, p);
         }
         self.paint_panels(&r, rect, &list, p);
+    }
+
+    /// The list's columns, for a window at `win`.
+    fn cols(&self, win: Rect, list: &ScrollArea) -> Cols {
+        let bar_room = if self.thumb(*list).is_some() { BAR_W } else { 0 };
+        Cols::new(win.x + 1, win.w.saturating_sub(2), bar_room, self.sort)
+    }
+
+    /// The details view: headings to sort by, then a row for each entry
+    /// with its icon, name, date, type and size.
+    fn paint_details(&self, r: &Renderer, win: Rect, list: &ScrollArea, drop_row: Option<usize>,
+                     rename_row: Option<usize>, p: crate::gui::gui_toolkit::ColorPalette) {
+        let cx = win.x + 1;
+        let cw = win.w.saturating_sub(2);
+        let cols = self.cols(win, list);
+
+        // Headings, the one sorted by with an arrow: up, A to Z (or oldest,
+        // smallest, first); down, the other way.
+        let hy = list.y - FM_HEADER_H as i32;
+        r.fill_rect(Rect::new(cx, hy, cw, FM_HEADER_H), p.surface);
+        r.fill_rect(Rect::new(cx, hy + FM_HEADER_H as i32 - 1, cw, 1), p.border);
+        let size_label = "Size";
+        let size_lx = cols.size_r - r.text_width(size_label);
+        let mut heads = alloc::vec![(SortBy::Name, "Name", cx + 8)];
+        if let Some(x) = cols.date_x { heads.push((SortBy::Date, "Date modified", x)); }
+        if let Some(x) = cols.type_x { heads.push((SortBy::Type, "Type", x)); }
+        heads.push((SortBy::Size, size_label, size_lx));
+        for &(by, label, x) in heads.iter() {
+            if by != SortBy::Name {
+                // A divider before each column but the first.
+                let dx = if by == SortBy::Size { cols.size_x } else { x - 6 };
+                r.fill_rect(Rect::new(dx, hy + 4, 1, FM_HEADER_H - 8), p.border);
+            }
+            r.draw_text(label, x, hy + 5, p.text_secondary);
+            if by == self.sort {
+                // Right of the label; left of the right-aligned Size.
+                let ax = if by == SortBy::Size { x - 12 } else { x + r.text_width(label) + 6 };
+                let ay = hy + FM_HEADER_H as i32 / 2 - 2;
+                for k in 0..4 {
+                    // Up: narrow at the top; down: narrow at the bottom.
+                    let row = if self.sort_desc { 3 - k } else { k };
+                    r.fill_rect(Rect::new(ax + 3 - row, ay + k, (row * 2 + 1) as u32, 1), p.text_secondary);
+                }
+            }
+        }
+
+        let start = self.top(list.rows);
+        for (i, entry) in self.entries.iter().enumerate().skip(start).take(list.rows) {
+            let ey     = list.y + (i - start) as i32 * FM_ROW_H;
+            let row_bg = if self.is_selected(i)  { p.selection }
+                         else if i % 2 == 0           { p.background }
+                         else                          { p.surface };
+            r.fill_rect(Rect::new(cx, ey, cw, FM_ROW_H as u32), row_bg);
+            if drop_row == Some(i) {
+                r.stroke_rect(Rect::new(cx + 1, ey, cw.saturating_sub(2), FM_ROW_H as u32), p.accent);
+            }
+            crate::gui::file_icons::draw(r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), cx + 8, ey + 3, 16, p);
+            // The rename box covers the name while renaming.
+            if rename_row != Some(i) {
+                let name = r.fit_text(&entry.name, cols.name_w);
+                r.draw_text(&name, cols.name_x, ey + 6, p.text_primary);
+            }
+            if entry.name == ".." { continue; }
+            if let Some(x) = cols.date_x {
+                if entry.mtime > 0 {
+                    r.draw_text(&filetime_text(entry.mtime), x, ey + 6, p.text_secondary);
+                }
+            }
+            if let Some(x) = cols.type_x {
+                let ty = r.fit_text(&crate::gui::file_icons::type_label(&entry.name, entry.is_dir), cols.size_x - x - 8);
+                r.draw_text(&ty, x, ey + 6, p.text_secondary);
+            }
+            if !entry.is_dir {
+                let size = list_size(entry.size);
+                r.draw_text(&size, cols.size_r - r.text_width(&size), ey + 6, p.text_secondary);
+            }
+        }
+    }
+
+    /// The icon view: a grid of cells, each a big icon (a picture's
+    /// thumbnail, once made) over its name in up to two lines. The line cut
+    /// off at the bottom shows as far as it fits.
+    fn paint_icons(&self, r: &Renderer, win: Rect, list: &ScrollArea, drop_row: Option<usize>,
+                   rename_row: Option<usize>, p: crate::gui::gui_toolkit::ColorPalette) {
+        // Drawing is kept to the list (the part-shown line), then the
+        // window's content area again (desktop::clip_to_window).
+        crate::gui::ui::clip_set(win.x + 1, list.y, win.w.saturating_sub(2), list.h);
+        let per = self.per_line();
+        let first = self.top(list.rows) * per;
+        let shown = (list.rows + 1) * per;
+        for (i, entry) in self.entries.iter().enumerate().skip(first).take(shown) {
+            let Some(c) = self.item_rect(win, list, i) else { continue };
+            let inner = Rect::new(c.x + 2, c.y + 2, c.w - 4, c.h - 4);
+            if self.is_selected(i) { r.fill_rect(inner, p.selection); }
+            if drop_row == Some(i) { r.stroke_rect(inner, p.accent); }
+            let (ix, iy) = (c.x + (FM_CELL_W - FM_BIG_ICON) / 2, c.y + 4);
+            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
+                .then(|| crate::gui::thumbs::get(&self.entry_path(i), entry.size, entry.mtime))
+                .flatten();
+            match thumb {
+                Some(t) => crate::gui::thumbs::draw(&t, ix, iy, FM_BIG_ICON),
+                None => crate::gui::file_icons::draw(r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, iy, FM_BIG_ICON, p),
+            }
+            if rename_row == Some(i) { continue; }
+            let (one, two) = label_lines(r, &entry.name, FM_CELL_W - 8);
+            let ly = iy + FM_BIG_ICON + 4;
+            r.draw_text(&one, c.x + (FM_CELL_W - r.text_width(&one)) / 2, ly, p.text_primary);
+            if let Some(two) = two {
+                r.draw_text(&two, c.x + (FM_CELL_W - r.text_width(&two)) / 2, ly + LABEL_LINE_H, p.text_primary);
+            }
+        }
+        let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+        crate::gui::ui::clip_set(win.x + 1, win.y + title_h, win.w.saturating_sub(2), win.h.saturating_sub(title_h as u32));
+    }
+
+    /// Icons on a line of the icon view (1 in the details view): as many
+    /// cells as fit beside the scroll bar.
+    fn per_line(&self) -> usize {
+        if !self.icons_view { return 1; }
+        let cw = self.view_w.get().saturating_sub(2) as i32;
+        ((cw - 8 - BAR_W) / FM_CELL_W).max(1) as usize
+    }
+
+    /// The entry under (x, y) in the list: Some(i) with i past the last
+    /// entry (FM_EMPTY in the icon view's margin) for empty space in it,
+    /// None outside it.
+    fn index_at(&self, win: Rect, list: &ScrollArea, x: i32, y: i32) -> Option<usize> {
+        if y < list.y || y >= list.y + list.h as i32 { return None; }
+        let top = self.top(list.rows);
+        if !self.icons_view {
+            let line = ((y - list.y) / FM_ROW_H) as usize;
+            return (line < list.rows).then_some(top + line);
+        }
+        let per = self.per_line();
+        let gx = win.x + 1 + 4;
+        let col = (x - gx).div_euclid(FM_CELL_W);
+        if x < gx || col as usize >= per { return Some(FM_EMPTY); }
+        Some((top + ((y - list.y) / FM_CELL_H) as usize) * per + col as usize)
+    }
+
+    /// Entry `i`'s row (details) or cell (icons), if it's on show: in the
+    /// icon view, also the line cut off at the bottom.
+    fn item_rect(&self, win: Rect, list: &ScrollArea, i: usize) -> Option<Rect> {
+        let top = self.top(list.rows);
+        if !self.icons_view {
+            if i < top || i >= top + list.rows { return None; }
+            return Some(Rect::new(win.x + 1, list.y + (i - top) as i32 * FM_ROW_H, win.w.saturating_sub(2), FM_ROW_H as u32));
+        }
+        let per = self.per_line();
+        let line = i / per;
+        if line < top || line > top + list.rows { return None; }
+        Some(Rect::new(win.x + 1 + 4 + (i % per) as i32 * FM_CELL_W, list.y + (line - top) as i32 * FM_CELL_H,
+            FM_CELL_W as u32, FM_CELL_H as u32))
+    }
+
+    /// Sort by `by`: the column already sorted by goes the other way.
+    pub fn set_sort(&mut self, by: SortBy) {
+        if self.sort == by {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort = by;
+            self.sort_desc = false;
+        }
+        self.resort();
+    }
+
+    /// Sort the entries again, keeping what's selected selected.
+    fn resort(&mut self) {
+        let name = |s: &Self, i: Option<usize>| i.and_then(|i| s.entries.get(i)).map(|e| e.name.clone());
+        let anchor = name(self, self.selected);
+        let cursor = name(self, self.cursor);
+        let multi: Vec<String> = self.multi_selected.iter().filter_map(|&i| self.entries.get(i).map(|e| e.name.clone())).collect();
+        sort_entries(&mut self.entries, self.sort, self.sort_desc);
+        let find = |s: &Self, n: Option<String>| n.and_then(|n| s.entries.iter().position(|e| e.name == n));
+        self.selected = find(self, anchor);
+        self.cursor = find(self, cursor);
+        let mut set: Vec<usize> = multi.into_iter().filter_map(|n| self.entries.iter().position(|e| e.name == n)).collect();
+        set.sort_unstable();
+        self.multi_selected = set;
+        self.last_click_row = None;
+        self.dragging_entry = None;
+        if let Some(i) = self.cursor.or(self.selected) { self.scroll_to(i); }
+    }
+
+    /// The icon view (`icons`) or the details view: what was at the top
+    /// stays in view, and so does the selection.
+    pub fn set_view(&mut self, icons: bool) {
+        if self.icons_view == icons { return; }
+        let first = self.geometry().map_or(0, |(_, list)| self.top(list.rows) * self.per_line());
+        self.icons_view = icons;
+        // The new layout's width (area records it).
+        let _ = self.geometry();
+        self.scroll_y = (first / self.per_line()) as u32;
+        if let Some(i) = self.cursor.or(self.selected) { self.scroll_to(i); }
     }
 
     /// A text box being typed in (the rename box at `f`, or the address
@@ -2085,18 +2431,24 @@ impl FileManagerState {
             return;
         }
         self.cursor = None;
-        if y >= rect.y + 36 && y < list.y {
+        let address_end = rect.y + 36 + FM_ADDRESS_H as i32;
+        if y >= rect.y + 36 && y < address_end {
             *GLOBAL_DRAG_DROP.lock() = None;
             self.address_click(x, y, rect);
             return;
         }
         // A click anywhere else leaves the path typed unused, as in Explorer.
         self.path_edit = None;
-        if y < list.y || y >= list.y + list.h as i32 { return; }
-
-        let visible = (y - list.y) / FM_ROW_H;
-        if visible as usize >= list.rows { return; }
-        let row = visible as usize + self.top(list.rows);
+        if y >= address_end && y < list.y {
+            // A column's heading: sort by it.
+            *GLOBAL_DRAG_DROP.lock() = None;
+            if !self.icons_view {
+                let by = self.cols(rect, &list).at(x);
+                self.set_sort(by);
+            }
+            return;
+        }
+        let Some(row) = self.index_at(rect, &list, x, y) else { return };
         let ctrl = crate::CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed);
         let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
         let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -2200,10 +2552,15 @@ impl FileManagerState {
         Rect::new(win.x + 8 + i * 28, win.y + 36 + 3, 26, FM_ADDRESS_H - 6)
     }
 
-    /// The address bar's path box.
+    /// The address bar's path box, between the Up and view buttons.
     fn path_rect(win: Rect) -> Rect {
         let x = win.x + 8 + 3 * 28 + 2;
-        Rect::new(x, win.y + 36 + 3, (win.x + win.w as i32 - 8 - x).max(40) as u32, FM_ADDRESS_H - 6)
+        Rect::new(x, win.y + 36 + 3, (Self::view_button(win).x - 4 - x).max(40) as u32, FM_ADDRESS_H - 6)
+    }
+
+    /// The address bar's Icons / Details button, at its right end.
+    fn view_button(win: Rect) -> Rect {
+        Rect::new(win.x + win.w as i32 - 8 - FM_VIEW_W, win.y + 36 + 3, FM_VIEW_W as u32, FM_ADDRESS_H - 6)
     }
 
     /// A click on the address bar: Back, Forward, Up, or the path box to
@@ -2224,6 +2581,8 @@ impl FileManagerState {
             self.go_forward();
         } else if Self::nav_button(win, 2).contains(x, y) {
             self.go_up();
+        } else if Self::view_button(win).contains(x, y) {
+            self.set_view(!self.icons_view);
         }
     }
 
@@ -2285,11 +2644,11 @@ impl FileManagerState {
         }
     }
 
-    /// Files dropped at y (desktop::handle_drop): onto a
-    /// folder's row, into that folder ("..": the one above); elsewhere, into
-    /// the folder shown. A file dropped where it already is stays.
-    pub fn drop_files(&mut self, sources: Vec<String>, y: i32) {
-        let Some(dest) = self.drop_folder(y, &sources) else { return };
+    /// Files dropped at (x, y) (desktop::handle_drop): onto a
+    /// folder, into it ("..": the one above); elsewhere, into the folder
+    /// shown. A file dropped where it already is stays.
+    pub fn drop_files(&mut self, sources: Vec<String>, x: i32, y: i32) {
+        let Some(dest) = self.drop_folder(x, y, &sources) else { return };
         let to_copy: Vec<String> = sources.into_iter()
             .filter(|p| !parent_dir(p).eq_ignore_ascii_case(&dest))
             .collect();
@@ -2298,11 +2657,10 @@ impl FileManagerState {
         }
     }
 
-    /// The row a drop at y would go into: a folder's (not one of the files
-    /// dragged), if the pointer is over one. None: no such row.
-    fn drop_row(&self, list: &ScrollArea, y: i32, sources: &[String]) -> Option<usize> {
-        if y < list.y || y >= list.y + list.h as i32 { return None; }
-        let row = ((y - list.y) / FM_ROW_H) as usize + self.top(list.rows);
+    /// The entry a drop at (x, y) would go into: a folder (not one of the
+    /// files dragged), if the pointer is over one. None: no such entry.
+    fn drop_row(&self, win: Rect, list: &ScrollArea, x: i32, y: i32, sources: &[String]) -> Option<usize> {
+        let row = self.index_at(win, list, x, y)?;
         let e = self.entries.get(row)?;
         if !e.is_dir { return None; }
         if e.name == ".." { return (self.cwd != "/").then_some(row); }
@@ -2310,10 +2668,10 @@ impl FileManagerState {
         (!sources.iter().any(|s| s.eq_ignore_ascii_case(&path))).then_some(row)
     }
 
-    /// The folder a drop at y goes into.
-    fn drop_folder(&self, y: i32, sources: &[String]) -> Option<String> {
-        let (_, list) = self.geometry()?;
-        Some(match self.drop_row(&list, y, sources) {
+    /// The folder a drop at (x, y) goes into.
+    fn drop_folder(&self, x: i32, y: i32, sources: &[String]) -> Option<String> {
+        let (win, list) = self.geometry()?;
+        Some(match self.drop_row(win, &list, x, y, sources) {
             Some(row) if self.entries[row].name == ".." => parent_dir(&self.cwd),
             Some(row) => self.entry_path(row),
             None => self.cwd.clone(),
@@ -2327,10 +2685,11 @@ impl FileManagerState {
         replace_layout_with(|h| Self::panel_rect(win, list, h))
     }
 
-    /// Scroll so that entry `i` is in view.
+    /// Scroll so that entry `i` is in view (its line, in the icon view).
     fn scroll_to(&mut self, i: usize) {
         let Some((_, list)) = self.geometry() else { return };
-        let top = self.scroll_y as usize;
+        let i = i / self.per_line();
+        let top = self.top(list.rows);
         if i < top {
             self.scroll_y = i as u32;
         } else if i >= top + list.rows {
@@ -2358,15 +2717,17 @@ impl FileManagerState {
         Self::panel_rect(win, list, properties_height(rows).min(list.h.max(120)))
     }
 
-    /// The rename box over row `row`'s name, and the name column's width.
+    /// The rename box over entry `row`'s name: the name column's width in
+    /// the details view, the cell's under an icon (if it's all on show).
     fn rename_rect(&self, win: Rect, list: &ScrollArea, row: usize) -> Option<Rect> {
-        let start = self.top(list.rows);
-        if row < start || row >= start + list.rows { return None; }
-        let cw = win.w.saturating_sub(2);
-        let bar_room = if self.thumb(*list).is_some() { BAR_W } else { 0 };
-        let w = (cw as i32 - 60 - 96 - bar_room + 8).max(60) as u32;
-        let ey = list.y + (row - start) as i32 * FM_ROW_H;
-        Some(Rect::new(win.x + 1 + 56, ey + 1, w, FM_ROW_H as u32 - 2))
+        let c = self.item_rect(win, list, row)?;
+        if self.icons_view {
+            let y = c.y + 4 + FM_BIG_ICON + 1;
+            if y + FM_ROW_H > list.y + list.h as i32 { return None; }
+            return Some(Rect::new(c.x + 1, y, c.w - 2, FM_ROW_H as u32 - 2));
+        }
+        let cols = self.cols(win, list);
+        Some(Rect::new(cols.name_x - 4, c.y + 1, (cols.name_w + 8) as u32, FM_ROW_H as u32 - 2))
     }
 
     /// The row being renamed.
@@ -2379,7 +2740,7 @@ impl FileManagerState {
     /// click inside the selection keeps it), and its menu: the entries' or,
     /// on empty space, the folder's. None: no menu (outside the list, or a
     /// question is open).
-    pub fn context_menu(&mut self, y: i32) -> Option<Vec<crate::gui::desktop::ContextMenuItem>> {
+    pub fn context_menu(&mut self, x: i32, y: i32) -> Option<Vec<crate::gui::desktop::ContextMenuItem>> {
         use crate::gui::desktop::{ContextAction as A, ContextMenuItem};
         use crate::security::access::{user_may_quiet, Op};
         if self.confirm_delete.is_some() || self.properties.is_some() || self.confirm_replace.is_some() { return None; }
@@ -2391,9 +2752,8 @@ impl FileManagerState {
             self.commit_rename();
             if self.rename.is_some() { return None; }
         }
-        let (_, list) = self.geometry()?;
-        if y < list.y || y >= list.y + list.h as i32 { return None; }
-        let row = ((y - list.y) / FM_ROW_H) as usize + self.top(list.rows);
+        let (win, list) = self.geometry()?;
+        let row = self.index_at(win, &list, x, y)?;
         let over = (row < self.entries.len() && self.entries[row].name != "..").then_some(row);
         match over {
             Some(r) if !self.is_selected(r) => {
@@ -2433,6 +2793,21 @@ impl FileManagerState {
             items.push(item("New folder", A::NewFolder, may_write));
             items.push(item("New text file", A::NewFile, may_write));
             items.push(item("Select all", A::SelectAll, self.entries.iter().any(|e| e.name != "..")));
+            items.push(item(if self.icons_view { "View as details" } else { "View as icons" }, A::FmView(!self.icons_view), true));
+            // The order sorted by now, and which way a click on it would go.
+            for (by, label, up, down) in [
+                (SortBy::Name, "Sort by name", "A to Z", "Z to A"),
+                (SortBy::Date, "Sort by date", "oldest first", "newest first"),
+                (SortBy::Type, "Sort by type", "A to Z", "Z to A"),
+                (SortBy::Size, "Sort by size", "smallest first", "largest first"),
+            ] {
+                let text = if by == self.sort {
+                    alloc::format!("{} ({})", label, if self.sort_desc { down } else { up })
+                } else {
+                    String::from(label)
+                };
+                items.push(ContextMenuItem { label: text, action: A::FmSort(by), enabled: true });
+            }
             items.push(item("Properties", A::Properties, true));
         }
         Some(items)
@@ -2449,6 +2824,8 @@ impl FileManagerState {
             A::NewFile => self.new_item(false),
             A::Properties => self.show_properties(),
             A::SelectAll => self.select_all(),
+            A::FmSort(by) => self.set_sort(*by),
+            A::FmView(icons) => self.set_view(*icons),
             _ => {}
         }
     }
@@ -2645,11 +3022,18 @@ impl FileManagerState {
             return;
         }
         if self.modal() { return; }
-        let page = self.geometry().map_or(1, |(_, list)| list.rows.saturating_sub(1).max(1)) as isize;
+        // Up and Down go a line (of icons, in the icon view), a page all
+        // the lines but one on show.
+        let line = self.per_line() as isize;
+        let page = self.geometry().map_or(1, |(_, list)| list.rows.saturating_sub(1).max(1)) as isize * line;
         match key {
             K::ArrowLeft if alt => self.go_back(),
             K::ArrowRight if alt => self.go_forward(),
             K::ArrowUp if alt => self.go_up(),
+            K::ArrowLeft if self.icons_view => self.move_cursor(-1, shift),
+            K::ArrowRight if self.icons_view => self.move_cursor(1, shift),
+            K::ArrowUp if self.icons_view => self.move_line(false, shift),
+            K::ArrowDown if self.icons_view => self.move_line(true, shift),
             K::ArrowUp => self.move_cursor(-1, shift),
             K::ArrowDown => self.move_cursor(1, shift),
             K::PageUp => self.move_cursor(-page, shift),
@@ -2701,6 +3085,25 @@ impl FileManagerState {
         let to = match self.cursor.or(self.selected) {
             None => if delta > 0 { 0 } else { n - 1 },
             Some(i) => (i as isize + delta).clamp(0, n as isize - 1) as usize,
+        };
+        self.move_to_row(to, shift);
+    }
+
+    /// Up or Down in the icon view: the icon above or below; from a line
+    /// with none below it, Down goes to the last icon, and nothing moves
+    /// from the first line up or the last down, as in Explorer.
+    fn move_line(&mut self, down: bool, shift: bool) {
+        let (per, n) = (self.per_line(), self.entries.len());
+        let Some(i) = self.cursor.or(self.selected).filter(|&i| i < n) else {
+            self.move_cursor(if down { 1 } else { -1 }, shift);
+            return;
+        };
+        let to = if down {
+            if i / per == (n - 1) / per { return; }
+            (i + per).min(n - 1)
+        } else {
+            if i < per { return; }
+            i - per
         };
         self.move_to_row(to, shift);
     }

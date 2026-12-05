@@ -1233,11 +1233,20 @@ pub fn draw_decoded_rgb_ext(pixels: &[u8], width: i32, height: i32, channels: us
 // -----| JPEG decoder (zune-jpeg, no_std) |-----
 
 pub fn decode_jpeg(raw: &[u8]) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
+    decode_jpeg_within(raw, usize::MAX)
+}
+
+/// decode_jpeg, but None for an image of more than `max_pixels` (read from
+/// its header first, so nothing big is allocated for it).
+pub fn decode_jpeg_within(raw: &[u8], max_pixels: usize) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
 
     let cursor = ZCursor::new(raw);
     let mut decoder = JpegDecoder::new(cursor);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    if w.saturating_mul(h) > max_pixels { return None; }
     let pixels = decoder.decode().ok()?;
     let (w, h) = decoder.dimensions()?;
     
@@ -1255,12 +1264,21 @@ pub fn draw_jpeg_atomic(raw: &[u8], x: i32, y: i32, target_w: Option<i32>, targe
 // -----| PNG decoder (zune-png, no_std) |-----
 
 pub fn decode_png(raw: &[u8]) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
+    decode_png_within(raw, usize::MAX)
+}
+
+/// decode_png, but None for an image of more than `max_pixels` (read from
+/// its header first).
+pub fn decode_png_within(raw: &[u8], max_pixels: usize) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
     use zune_png::PngDecoder;
     use zune_png::zune_core::bytestream::ZCursor;
     use zune_png::zune_core::colorspace::ColorSpace;
 
     let cursor = ZCursor::new(raw);
     let mut decoder = PngDecoder::new(cursor);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    if w.saturating_mul(h) > max_pixels { return None; }
     let pixels = decoder.decode_raw().ok()?;
     let (w, h) = decoder.dimensions()?;
     let cs = decoder.colorspace()?;

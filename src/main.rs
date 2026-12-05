@@ -1148,6 +1148,11 @@ async fn gui_refresh_task() {
             ui_dirty = true;
         }
 
+        // A thumbnail made (gui/thumbs.rs): drawn in place of its icon.
+        if crate::gui::thumbs::take_updated() {
+            ui_dirty = true;
+        }
+
         // Advance animations for focused windows or wallpaper
         if !ui_dirty && (crate::userland::apps::needs_animation_refresh(ms) || crate::gui::desktop::needs_wallpaper_refresh(ms)) {
             ui_dirty = true;
