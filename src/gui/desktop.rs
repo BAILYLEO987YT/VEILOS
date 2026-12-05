@@ -571,6 +571,11 @@ impl DesktopWindowManager {
         }
     }
 
+    /// Whether any part of a window (frame, title bar, content) is at (x, y).
+    pub fn window_at(&self, x: i32, y: i32) -> bool {
+        self.windows.iter().any(|w| w.hit_test(x, y) != WindowHit::None)
+    }
+
     /// The window whose content is at (x, y), if the topmost there is one.
     pub fn content_at(&self, x: i32, y: i32) -> Option<u32> {
         self.windows.iter().rev().find_map(|w| match w.hit_test(x, y) {
@@ -676,7 +681,15 @@ impl DesktopWindowManager {
             _ => return true,
         }
 
-        if orig_tx == t_x && orig_ty == t_y { return true; }
+        if orig_tx == t_x && orig_ty == t_y {
+            // Already at the grid's edge that way: fill the cell it's in (a
+            // window dragged or resized loose used to stay as it was).
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.rect = Rect::new(old_tx, old_ty, old_tw, old_th);
+                w.dirty = true;
+            }
+            return true;
+        }
 
         let tx = x_lines[t_x];
         let ty = y_lines[t_y];
@@ -722,11 +735,25 @@ impl DesktopWindowManager {
         let (x_lines, y_lines) = if snap_dist > 0 { self.get_grid_lines() } else { (Vec::new(), Vec::new()) };
 
         if let Some(id) = self.dragging_id {
-            let ox = self.drag_offset_x;
+            let mut ox = self.drag_offset_x;
             let oy = self.drag_offset_y;
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                // Dragging a maximized window un-maximizes it, keeping the
+                // pointer at the same fraction of the (narrower) title bar.
+                if w.state == WindowState::Maximized {
+                    // Not for the jitter of a click: wait for a real drag.
+                    let (px, py) = (w.rect.x + ox, w.rect.y + oy);
+                    if (x - px).abs() <= 4 && (y - py).abs() <= 4 {
+                        return;
+                    }
+                    let full_w = w.rect.w.max(1) as i64;
+                    ox = (ox as i64 * w.saved_rect.w as i64 / full_w) as i32;
+                    w.rect = w.saved_rect;
+                    w.state = WindowState::Normal;
+                    self.drag_offset_x = ox;
+                }
                 let mut nx = x - ox;
-                let top = work_area().0;
+                let (top, bottom) = work_area();
                 let mut ny = (y - oy).max(top);
                 
                 if snap_dist > 0 {
@@ -753,8 +780,13 @@ impl DesktopWindowManager {
                     }
                 }
                 
-                w.rect.x = nx;
-                w.rect.y = ny.max(top);
+                // Keep enough of the title bar on screen to grab it again.
+                const GRIP: i32 = 48;
+                let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+                let max_x = (screen_w() as i32 - GRIP).max(0);
+                let min_x = (GRIP - w.rect.w as i32).min(max_x);
+                w.rect.x = nx.clamp(min_x, max_x);
+                w.rect.y = ny.min(bottom - title_h).max(top);
                 w.dirty  = true;
             }
         } else if let Some(id) = self.resizing_id {
@@ -899,6 +931,10 @@ pub struct DesktopBackground {
     /// path fails to load, this one gets its turn instead of being lost.
     pub fallback_wallpaper_path: Option<String>,
     pub wallpaper_position: WallpaperPosition,
+    /// The icon a single click selected; a second click opens it.
+    pub selected: Option<String>,
+    /// When the selected icon was last clicked (TICKS, ms).
+    pub selected_at: u64,
 }
 
 impl DesktopBackground {
@@ -918,6 +954,8 @@ impl DesktopBackground {
             pending_wallpaper_path: None,
             fallback_wallpaper_path: None,
             wallpaper_position: WallpaperPosition::Stretch,
+            selected: None,
+            selected_at: 0,
         }
     }
 
@@ -1149,6 +1187,9 @@ impl DesktopBackground {
         let mut y = top + 20;
 
         for entry in &self.entries {
+            if self.selected.as_deref() == Some(entry.name.as_str()) {
+                r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 24), p.selection);
+            }
             // Draw icon background/shape
             let icon_col = if entry.is_dir { p.accent } else { p.surface };
             r.fill_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), icon_col);
@@ -2306,10 +2347,20 @@ pub fn poll_input() {
     // 1. Clicks and window buttons.
     let pending_click = if rmb && !last_rmb {
         if let Some(mut wm) = DESKTOP_WM.try_lock() {
-            let hit = wm.on_mouse_down(mx as i32, my as i32);
+            // A right press only goes to a window's content: through
+            // on_mouse_down it started a title-bar drag that nothing ended
+            // (on_mouse_up is left-button only), and closed on the X.
+            let over_window = wm.window_at(mx as i32, my as i32);
+            let hit = match wm.content_at(mx as i32, my as i32) {
+                Some(id) if over_window => {
+                    wm.focus(id);
+                    PendingClick::AppContent { window_id: id, x: mx as i32, y: my as i32 }
+                }
+                _ => PendingClick::None,
+            };
             match hit {
                 PendingClick::AppContent { window_id, x, y } => PendingClick::RightClick { window_id, x, y },
-                PendingClick::None => {
+                PendingClick::None if !over_window => {
                     if let Some(bg) = DESKTOP_BG.try_lock() {
                         if let Some(name) = bg.hit_test(mx as i32, my as i32) {
                             PendingClick::DesktopIconRightClick(name)
@@ -2388,14 +2439,32 @@ pub fn poll_input() {
                 PendingClick::None
             }
         } else if let Some(mut wm) = DESKTOP_WM.try_lock() {
+            // on_mouse_down also returns None for a window's title bar,
+            // buttons and borders: only a click on no window is the desktop's.
+            let over_window = wm.window_at(mx as i32, my as i32);
             let hit = wm.on_mouse_down(mx as i32, my as i32);
-            if hit == PendingClick::None {
-                // Clicked on empty desktop background
-                if let Some(bg) = DESKTOP_BG.try_lock() {
-                    if let Some(name) = bg.hit_test(mx as i32, my as i32) {
-                        PendingClick::DesktopIcon(name)
-                    } else {
-                        PendingClick::None
+            if hit == PendingClick::None && !over_window {
+                // Clicked on the desktop: one click selects an icon, a
+                // second on the same icon within 500 ms opens it.
+                if let Some(mut bg) = DESKTOP_BG.try_lock() {
+                    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+                    match bg.hit_test(mx as i32, my as i32) {
+                        Some(name) => {
+                            if bg.selected.as_deref() == Some(name.as_str())
+                                && now.saturating_sub(bg.selected_at) < 500
+                            {
+                                bg.selected_at = 0;
+                                PendingClick::DesktopIcon(name)
+                            } else {
+                                bg.selected = Some(name);
+                                bg.selected_at = now;
+                                PendingClick::None
+                            }
+                        }
+                        None => {
+                            bg.selected = None;
+                            PendingClick::None
+                        }
                     }
                 } else {
                     PendingClick::None
@@ -2549,6 +2618,16 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
 
 /// Win+arrows: move the focused window to the next tile that way (a Windows
 /// program's window too, as on Windows).
+/// Ctrl+S: save the focused text editor's file.
+pub fn save_focused() {
+    let focused = DESKTOP_WM.lock().focused_id;
+    if let Some(id) = focused {
+        if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+            crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().save();
+        }
+    }
+}
+
 pub fn tile_focused(key: pc_keyboard::KeyCode) {
     let _ = DESKTOP_WM.lock().handle_arrow_navigation(key);
 }

@@ -191,9 +191,27 @@ pub struct TextEditorState {
     /// Character index where the selection ends (None = no selection).
     pub selection_end: Option<usize>,
     thumb_grab: Option<i32>,
+    /// The path being typed into the header (Save as), while it's edited.
+    pub path_edit: Option<String>,
 }
 
 const EDITOR_ROW_H: i32 = 16;
+/// A tab advances to the next multiple of this many columns.
+const EDITOR_TAB_W: usize = 4;
+
+/// The screen column `chars[start..p]` ends at, tabs expanded (`start` is a
+/// line start; a CR takes no room).
+fn editor_col(chars: &[char], start: usize, p: usize) -> usize {
+    let mut col = 0;
+    for &c in &chars[start..p] {
+        match c {
+            '\t' => col = (col / EDITOR_TAB_W + 1) * EDITOR_TAB_W,
+            '\r' => {}
+            _ => col += 1,
+        }
+    }
+    col
+}
 const EDITOR_HEADER_H: u32 = 28;
 
 impl Scrollable for TextEditorState {
@@ -211,7 +229,7 @@ impl Scrollable for TextEditorState {
 
 impl TextEditorState {
     pub const fn new_const() -> Self {
-        Self { window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0, selection_start: None, selection_end: None, thumb_grab: None }
+        Self { window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0, selection_start: None, selection_end: None, thumb_grab: None, path_edit: None }
     }
 
     pub fn paint(&self) {
@@ -234,7 +252,12 @@ impl TextEditorState {
         // Header / Save button
         r.fill_rect(Rect::new(cx, cy, cw, 28), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, 28), p.border);
-        r.draw_text(&alloc::format!("  PATH: {}", self.path), cx + 4, cy + 8, p.text_secondary);
+        match &self.path_edit {
+            // Typing a path: Enter saves there, Esc cancels.
+            Some(edit) => r.draw_text(&alloc::format!("  SAVE AS: {}_", edit), cx + 4, cy + 8, p.text_primary),
+            None if self.path.is_empty() => r.draw_text("  PATH: (not saved yet: click here or SAVE)", cx + 4, cy + 8, p.text_secondary),
+            None => r.draw_text(&alloc::format!("  PATH: {}", self.path), cx + 4, cy + 8, p.text_secondary),
+        }
 
         let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
         r.fill_rect(save_rect, p.accent);
@@ -264,7 +287,9 @@ impl TextEditorState {
             if i == self.cursor_pos { cursor_r = row; cursor_c = col; }
             if c == '\n' { row += 1; col = 0; continue; }
             if c == '\r' { continue; }
-            
+            // A tab is blank up to the next tab stop.
+            let cells = if c == '\t' { EDITOR_TAB_W as i32 - col % EDITOR_TAB_W as i32 } else { 1 };
+
             if row >= top && row < top + max_rows {
                 let sy = text_y + (row - top) * row_h;
                 // A character grid: the monospaced face, one cell each.
@@ -272,15 +297,16 @@ impl TextEditorState {
 
                 // Draw selection highlight behind the character.
                 if i >= sel_lo && i < sel_hi {
-                    r.fill_rect(Rect::new(sx, sy, crate::gui::text::MONO_CELL_W as u32, row_h as u32), p.selection);
+                    r.fill_rect(Rect::new(sx, sy, (crate::gui::text::MONO_CELL_W * cells) as u32, row_h as u32), p.selection);
                 }
 
-                let mut tmp = String::new();
-                tmp.push(c);
-                let text_color = if i >= sel_lo && i < sel_hi { p.text_primary } else { p.text_primary };
-                r.draw_mono(&tmp, sx, sy + 4, text_color);
+                if c != '\t' {
+                    let mut tmp = String::new();
+                    tmp.push(c);
+                    r.draw_mono(&tmp, sx, sy + 4, p.text_primary);
+                }
             }
-            col += 1;
+            col += cells;
         }
         if self.cursor_pos == self.content.chars().count() {
             cursor_r = row; cursor_c = col;
@@ -318,7 +344,19 @@ impl TextEditorState {
     pub fn on_key(&mut self, ch: char) {
         // pc-keyboard decodes Delete as the character DEL (0x7F).
         if ch == '\x7f' {
-            self.on_raw(pc_keyboard::KeyCode::Delete);
+            if self.path_edit.is_none() {
+                self.on_raw(pc_keyboard::KeyCode::Delete);
+            }
+            return;
+        }
+        if let Some(edit) = self.path_edit.as_mut() {
+            match ch {
+                '\x08' => { edit.pop(); }
+                '\x1b' => self.path_edit = None,
+                '\n' | '\r' => self.finish_save_as(),
+                c if !c.is_control() => edit.push(c),
+                _ => {}
+            }
             return;
         }
         let mut chars: Vec<char> = self.content.chars().collect();
@@ -334,7 +372,7 @@ impl TextEditorState {
                 }
                 self.content = chars.into_iter().collect();
             }
-            c if (!c.is_control() || c == '\n' || c == '\r') => {
+            c if (!c.is_control() || c == '\n' || c == '\r' || c == '\t') => {
                 // Typing replaces the selection.
                 self.delete_selection(&mut chars);
                 let to_insert = if c == '\r' { '\n' } else { c };
@@ -352,6 +390,7 @@ impl TextEditorState {
     /// Keys with no character: the arrows, Home/End, Page Up/Down and Delete.
     pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
         use pc_keyboard::KeyCode as K;
+        if self.path_edit.is_some() { return; }
         let mut chars: Vec<char> = self.content.chars().collect();
         let len = chars.len();
         let pos = self.cursor_pos.min(len);
@@ -364,7 +403,7 @@ impl TextEditorState {
         // Move `n` lines up (negative) or down, keeping the column if the
         // line is long enough.
         let by_lines = |p: usize, n: i32| {
-            let col = p - line_start(p);
+            let col = editor_col(&chars, line_start(p), p);
             let mut s = line_start(p);
             if n < 0 {
                 for _ in 0..(-n) {
@@ -379,7 +418,12 @@ impl TextEditorState {
                     }
                 }
             }
-            (s + col).min(line_end(s))
+            // The place on the new line at or just before the same screen
+            // column (tabs make that differ from the character count).
+            let end = line_end(s);
+            let mut q = s;
+            while q < end && editor_col(&chars, s, q + 1) <= col { q += 1; }
+            q
         };
         let page = {
             let id = self.window_id;
@@ -447,17 +491,63 @@ impl TextEditorState {
         drop(wm);
 
         let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
+        let path_rect = Rect::new(cx, cy, (save_rect.x - cx).max(0) as u32, EDITOR_HEADER_H);
         if save_rect.contains(x, y) {
-            // Only where the signed-in user may write (security::access).
-            if !crate::security::access::user_may(&self.path, crate::security::access::Op::Write) {
-                return;
-            }
-            crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
-            match crate::fs::vfs::VFS.write_file(&self.path, self.content.as_bytes()) {
-                Ok(_) => { notify(NotifCategory::Success, "SAVED", &self.path); },
-                Err(_) => { notify(NotifCategory::Warning, "ERROR", "Could not save file"); },
+            if self.path_edit.is_some() { self.finish_save_as(); } else { self.save(); }
+        } else if path_rect.contains(x, y) && self.path_edit.is_none() {
+            self.begin_save_as();
+        }
+    }
+
+    /// Save to the file's path, or ask for one if it has none (Ctrl+S, SAVE).
+    pub fn save(&mut self) {
+        if self.path.is_empty() {
+            self.begin_save_as();
+            return;
+        }
+        // Only where the signed-in user may write (security::access).
+        if !crate::security::access::user_may(&self.path, crate::security::access::Op::Write) {
+            return;
+        }
+        crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
+        match crate::fs::vfs::VFS.write_file(&self.path, self.content.as_bytes()) {
+            Ok(_) => { notify(NotifCategory::Success, "SAVED", &self.path); },
+            Err(_) => { notify(NotifCategory::Warning, "ERROR", &alloc::format!("Could not save {}", self.path)); },
+        }
+    }
+
+    /// Start typing a path into the header, from the current one (or a new
+    /// file's name on the desktop).
+    fn begin_save_as(&mut self) {
+        let start = if self.path.is_empty() {
+            let dir = crate::gui::desktop::DESKTOP_BG.try_lock()
+                .map(|bg| bg.get_desktop_dir())
+                .unwrap_or_else(|| String::from("/"));
+            if dir.ends_with('/') { alloc::format!("{}UNTITLED.TXT", dir) } else { alloc::format!("{}/UNTITLED.TXT", dir) }
+        } else {
+            self.path.clone()
+        };
+        self.path_edit = Some(start);
+    }
+
+    /// Enter in the header: take the typed path and save there.
+    fn finish_save_as(&mut self) {
+        let Some(edit) = self.path_edit.as_ref() else { return };
+        let typed = String::from(edit.trim());
+        if !typed.starts_with('/') || typed.ends_with('/') {
+            notify(NotifCategory::Warning, "Save as", "Type a full file path, like /desktop/NOTES.TXT");
+            return;
+        }
+        self.path_edit = None;
+        self.path = typed;
+        let id = self.window_id;
+        if let Some(mut wm) = DESKTOP_WM.try_lock() {
+            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                w.title = alloc::format!("TEXT EDITOR - {}", self.path);
+                w.dirty = true;
             }
         }
+        self.save();
     }
 }
 
@@ -721,6 +811,9 @@ pub struct FileManagerState {
     pub last_click_ms: u64,
     pub last_click_row: Option<usize>,
     thumb_grab: Option<i32>,
+    /// Why the folder shows no files (no access, unreadable, empty): drawn
+    /// in the list, not a row, so it can't be opened, copied or dragged.
+    pub notice: Option<&'static str>,
 }
 
 const FM_ROW_H: i32 = 22;
@@ -763,6 +856,7 @@ impl FileManagerState {
             is_dragging: false,
             last_click_ms: 0,
             last_click_row: None,
+            notice: None,
             thumb_grab: None,
         }
     }
@@ -771,16 +865,18 @@ impl FileManagerState {
         // Set default cwd if not yet initialised.
         if self.cwd.is_empty() { self.cwd = String::from("/"); }
         self.entries.clear();
+        self.notice = None;
         if self.cwd != "/" {
             self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true });
         }
         // Another user's folder (security::access): shown as no access.
         if !crate::security::access::user_may_quiet(&self.cwd, crate::security::access::Op::Read) {
-            self.entries.push(FileEntry { name: String::from("(no access)"), size: 0, is_dir: false });
+            self.notice = Some("You don't have access to this folder");
             return;
         }
         match VFS.list_dir(&self.cwd) {
             Ok(list) => {
+                if list.is_empty() { self.notice = Some("This folder is empty"); }
                 for e in list {
                     self.entries.push(FileEntry {
                         name:   e.name.clone(),
@@ -789,11 +885,7 @@ impl FileManagerState {
                     });
                 }
             }
-            Err(_) => {
-                self.entries.push(FileEntry {
-                    name: String::from("(empty or unreadable)"), size: 0, is_dir: false
-                });
-            }
+            Err(_) => self.notice = Some("This folder can't be read"),
         }
     }
 
@@ -870,13 +962,21 @@ impl FileManagerState {
             }
         }
 
+        if let Some(notice) = self.notice {
+            // Below the ".." row, if there is one.
+            let ny = list_y + (self.entries.len().saturating_sub(start)) as i32 * row_h + 10;
+            r.draw_text(notice, cx + 16, ny, p.text_secondary);
+        }
+
         // Scrollbar
         self.draw_bar(&r, list, p.surface, p.border, p.accent);
 
-        // Status bar
+        // Status bar: ".." isn't an item in the folder.
         let sb_y = list_y + list_h as i32;
+        let count = self.entries.iter().filter(|e| e.name != "..").count();
+        let status = if count == 1 { String::from("  1 item") } else { alloc::format!("  {} items", count) };
         r.fill_rect(Rect::new(cx, sb_y, cw, FM_STATUS_H), p.surface);
-        r.draw_text(&alloc::format!("  {} items", self.entries.len()), cx + 4, sb_y + 4, p.text_secondary);
+        r.draw_text(&status, cx + 4, sb_y + 4, p.text_secondary);
     }
 
     pub fn handle_click(&mut self, _x: i32, y: i32) {
@@ -1076,7 +1176,9 @@ pub fn open_file_absolute(path: &str, name: &str) {
                 let Some((_id, idx)) = open_text_editor(100, 80, 560, 400, 0, path) else { return };
                 let mut editor = TEXT_EDITOR_POOL[idx].lock();
                 editor.content = String::from(text);
-                editor.cursor_pos = text.chars().count();
+                // Start at the top, with the view: it used to put the cursor
+                // at the end while showing the first page.
+                editor.cursor_pos = 0;
             }
             Err(_) => {
 
@@ -1798,7 +1900,19 @@ impl AppLauncher {
             .filter(|a| filter_str.is_empty() || a.name.contains(filter_str))
             .collect();
 
-        for (i, app) in filtered.iter().enumerate() {
+        // Only the rows that fit above Quick Settings (a tiled launcher is
+        // shorter than the grid); the last cell then says what's left out.
+        let slots = Self::grid_slots(cy, qs_y);
+        let shown = if filtered.len() > slots { slots - 1 } else { filtered.len() };
+        if filtered.len() > shown {
+            let i = shown as u32;
+            let ax = cx + 16 + ((i % cols) * cell_w) as i32;
+            let ay = cy + 56 + ((i / cols) * cell_h) as i32;
+            let more = alloc::format!("+{} more:", filtered.len() - shown);
+            r.draw_text(&more, ax + 8, ay + 20, p.text_secondary);
+            r.draw_text("type to search", ax + 8, ay + 40, p.text_secondary);
+        }
+        for (i, app) in filtered.iter().enumerate().take(shown) {
             let col  = (i as u32) % cols;
             let row  = (i as u32) / cols;
             let ax   = cx + 16 + (col * cell_w) as i32;
@@ -1983,7 +2097,9 @@ impl AppLauncher {
                 .filter(|a| filter_str.is_empty() || a.name.contains(filter_str))
                 .collect();
                 
-            if idx < filtered.len() {
+            let slots = Self::grid_slots(cy, qs_y);
+            let shown = if filtered.len() > slots { slots - 1 } else { filtered.len() };
+            if idx < shown {
                 match filtered[idx].name {
                     "FILE MANAGER" => {
                         open_file_manager(100, 60, 520, 400, 0);
@@ -2047,6 +2163,13 @@ impl AppLauncher {
         }
     }
 
+    /// How many app cells fit between the search box and Quick Settings
+    /// (2 columns of 80-pixel rows; at least one row).
+    fn grid_slots(cy: i32, qs_y: i32) -> usize {
+        let rows = ((qs_y - (cy + 56) + 8) / 80).max(1);
+        rows as usize * 2
+    }
+
     pub fn handle_key(&mut self, ch: char) {
         match ch {
             '\x08' => { self.search.pop(); }
@@ -2070,6 +2193,15 @@ pub static APP_LAUNCHER_POOL: [Mutex<AppLauncher>; MAX_LAUNCHERS] = [
     Mutex::new(AppLauncher::new()),
     Mutex::new(AppLauncher::new()),
 ];
+
+/// An open launcher's (window id, pool slot), if there is one.
+pub fn live_launcher() -> Option<(u32, usize)> {
+    let live: Vec<u32> = DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect();
+    APP_LAUNCHER_POOL.iter().enumerate().find_map(|(idx, slot)| {
+        let l = slot.lock();
+        (l.window_id != 0 && live.contains(&l.window_id)).then_some((l.window_id, idx))
+    })
+}
 
 pub fn open_app_launcher(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
     let id = DESKTOP_WM.lock().open("APP LAUNCHER", x, y, w, h, z);

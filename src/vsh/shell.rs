@@ -177,7 +177,11 @@ pub fn drain_session_events() {
 }
 
 /// App names `launch()` understands.
-pub const APPS: &[&str] = &["files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor"];
+pub const APPS: &[&str] = &[
+    "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
+    // The taskbar's Search, volume, network and clock (SHELL.VSH).
+    "search", "volume", "network_settings", "calendar",
+];
 
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -568,10 +572,18 @@ pub fn pump(ms: u64) -> bool {
         eng.set_global("NETWORK_UP", VValue::Boolean(crate::net::network::is_ready()));
         eng.set_global("FOCUSED_WINDOW", VValue::Integer(focused));
         // Script -> kernel: volume.
+        // Kernel -> script: a change made elsewhere (the launcher's volume
+        // slider) shows on the taskbar instead of leaving it stale.
         if let Some(VValue::Integer(v)) = eng.get_global("VOLUME_LEVEL") {
             let v = (*v).clamp(0, 100) as u64;
             if LAST_VOLUME.swap(v, Ordering::Relaxed) != v {
                 crate::drivers::audio::set_volume(v as u8);
+            } else {
+                let actual = crate::drivers::audio::get_volume() as u64;
+                if actual != v {
+                    LAST_VOLUME.store(actual, Ordering::Relaxed);
+                    eng.set_global("VOLUME_LEVEL", VValue::Integer(actual as i64));
+                }
             }
         }
         // 4. Live refresh + layout.
@@ -598,6 +610,19 @@ pub fn pump(ms: u64) -> bool {
     changed | DIRTY.swap(false, Ordering::AcqRel)
 }
 
+/// "Saturday 5 December 2026".
+fn long_date(d: &DateTime) -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December"];
+    let m = d.month.clamp(1, 12) as usize;
+    // Sakamoto's day-of-week method (0 = Sunday).
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = d.year as i32 - if m < 3 { 1 } else { 0 };
+    let dow = (y + y / 4 - y / 100 + y / 400 + T[m - 1] + d.day as i32).rem_euclid(7) as usize;
+    format!("{} {} {} {}", DAYS[dow], d.day, MONTHS[m - 1], d.year)
+}
+
 fn run_action(a: OsAction) {
     match a {
         OsAction::Launch(app) => {
@@ -615,8 +640,35 @@ fn run_action(a: OsAction) {
                 "mesh" => {
                     crate::userland::apps::open_mesh_manager(150, 100, 600, 450, 0);
                 }
-                "launcher" | "apps" => {
-                    crate::userland::apps::open_app_launcher(0, p, 600, 480, 0);
+                // Search: the launcher filters its apps as you type. Volume
+                // and network: its panels. An open launcher is reused.
+                "launcher" | "apps" | "search" | "volume" | "network_settings" => {
+                    use crate::userland::apps::QuickSettingOverlay as O;
+                    let panel = match app.as_str() {
+                        "volume" => O::Volume,
+                        "network_settings" => O::Network,
+                        _ => O::None,
+                    };
+                    let slot = match crate::userland::apps::live_launcher() {
+                        Some((id, idx)) => {
+                            let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+                            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                                if w.state == crate::gui::desktop::WindowState::Minimized {
+                                    w.state = crate::gui::desktop::WindowState::Normal;
+                                }
+                            }
+                            wm.focus(id);
+                            Some(idx)
+                        }
+                        None => crate::userland::apps::open_app_launcher(0, p, 600, 480, 0).map(|(_, idx)| idx),
+                    };
+                    if let Some(idx) = slot {
+                        crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().overlay = panel;
+                    }
+                }
+                "calendar" => {
+                    let now = wall_clock();
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Today", &long_date(&now));
                 }
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");

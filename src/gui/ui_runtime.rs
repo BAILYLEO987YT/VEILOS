@@ -1256,6 +1256,44 @@ impl Shell {
         }
     }
 
+    /// The smallest size along one axis that `id` can be shrunk to in a
+    /// full flow row: a fixed size, a text element's `min_width`/`min_height`
+    /// (its whole text if it has none), or a container's children's minimums.
+    fn min_main(&self, id: u32, horizontal: bool, avail: (i32, i32), fonts: Option<&FontLibrary>, depth: u32) -> i32 {
+        let e = match self.elems.get(&id) {
+            Some(e) => e,
+            None => return 0,
+        };
+        if !e.live.visible || depth > 64 {
+            return 0;
+        }
+        let measured = self.measure(id, avail, fonts, depth);
+        let full = if horizontal { measured.0 } else { measured.1 };
+        let dim = if horizontal { e.snap.size.0 } else { e.snap.size.1 };
+        let floor = if horizontal { e.snap.min.0 } else { e.snap.min.1 };
+        if !dim.is_auto() {
+            return full;
+        }
+        let kids: Vec<u32> = e
+            .children
+            .iter()
+            .filter(|c| self.elems.get(c).map_or(false, |ce| ce.live.visible && Self::in_flow(ce)))
+            .copied()
+            .collect();
+        if kids.is_empty() {
+            // Text: down to its minimum if it has one, else not at all.
+            return if floor > 0 { floor.min(full) } else { full };
+        }
+        let pad = Self::content_pad(e);
+        let pad_main = if horizontal { pad[1] + pad[3] } else { pad[0] + pad[2] };
+        let mins = kids.iter().map(|&c| self.min_main(c, horizontal, avail, fonts, depth + 1));
+        let inner = match &e.snap.flow {
+            Some(f) if f.horizontal == horizontal => mins.sum::<i32>() + f.gap * (kids.len() as i32 - 1),
+            _ => mins.max().unwrap_or(0),
+        };
+        (inner + pad_main).max(floor).min(full)
+    }
+
     fn place_abs(e: &Elem, parent: IRect, size: (i32, i32)) -> IRect {
         let (dx, dy) = e.snap.position.unwrap_or((Dim::px(0), Dim::px(0)));
         let ox = dx.resolve(parent.w, 0);
@@ -1316,7 +1354,31 @@ impl Shell {
         };
         let n = flow_kids.len() as i32;
         let (main_len, cross_len) = if flow.horizontal { (content.w, content.h) } else { (content.h, content.w) };
-        let total: i32 = flow_kids.iter().map(|(_, s)| if flow.horizontal { s.0 } else { s.1 }).sum::<i32>() + flow.gap * (n - 1);
+        let mut total: i32 = flow_kids.iter().map(|(_, s)| if flow.horizontal { s.0 } else { s.1 }).sum::<i32>() + flow.gap * (n - 1);
+        // Too long for the row: children shrink toward their minimums, each in
+        // proportion to how far above it they are (a taskbar full of window
+        // buttons used to push the tray and clock off the screen).
+        if total > main_len {
+            let mins: Vec<i32> = flow_kids
+                .iter()
+                .map(|(c, _)| self.min_main(*c, flow.horizontal, (content.w, content.h), fonts, depth + 1))
+                .collect();
+            let slack: Vec<i64> = flow_kids
+                .iter()
+                .zip(&mins)
+                .map(|((_, s), &m)| ((if flow.horizontal { s.0 } else { s.1 }) - m).max(0) as i64)
+                .collect();
+            let all_slack: i64 = slack.iter().sum();
+            if all_slack > 0 {
+                let deficit = ((total - main_len) as i64).min(all_slack);
+                for ((_, s), &sl) in flow_kids.iter_mut().zip(&slack) {
+                    let cut = (deficit * sl + all_slack - 1) / all_slack; // round up: fit for sure
+                    let cut = cut.min(sl) as i32;
+                    if flow.horizontal { s.0 -= cut } else { s.1 -= cut }
+                    total -= cut;
+                }
+            }
+        }
         let free = (main_len - total).max(0);
         let (mut cursor, extra) = match flow.justify {
             Justify::Start => (0, 0),
@@ -1341,6 +1403,10 @@ impl Shell {
                     cw = cross_len;
                 }
             }
+            // Whatever still doesn't fit is cut at the row's end rather than
+            // drawn over what lies past it.
+            let room = (main_len - cursor).max(0);
+            if flow.horizontal { cw = cw.min(room) } else { ch = ch.min(room) }
             let (m_size, c_size) = if flow.horizontal { (cw, ch) } else { (ch, cw) };
             let cross_off = match flow.align {
                 Align::Start | Align::Stretch => 0,
