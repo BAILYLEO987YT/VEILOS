@@ -357,6 +357,20 @@ impl VfsManager {
         }
     }
 
+    /// Is `path` a mount point, or a folder with one somewhere under it?
+    /// Deleting or renaming it would reach into another volume.
+    pub fn holds_mount(&self, path: &str) -> bool {
+        let p = path.trim_end_matches('/');
+        if p.is_empty() {
+            return true;
+        }
+        self.mounts.lock().iter().any(|m| {
+            m.path.len() >= p.len()
+                && m.path.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+                && (m.path.len() == p.len() || m.path.as_bytes()[p.len()] == b'/')
+        })
+    }
+
     /// Names of the next path component of every mount point below `dir`.
     fn mount_children(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.ends_with('/') { String::from(dir) } else { alloc::format!("{}/", dir) };

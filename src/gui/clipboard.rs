@@ -295,6 +295,20 @@ impl ClipboardManager {
         result
     }
 
+    /// Would paste_files(pid) give files? Nothing is used up (a menu's
+    /// Paste is greyed out when not).
+    pub fn has_files(&self, pid: u32) -> bool {
+        let newest = self.history.iter().position(|e| match e.channel {
+            ClipboardChannel::AppRestricted => e.source_pid == pid,
+            _ => true,
+        });
+        if newest.is_some_and(|i| self.history[i].consumed && self.history[i].is_cut) {
+            return false;
+        }
+        self.latest_for_pid(pid)
+            .is_some_and(|i| matches!(&self.history[i].data, ClipboardData::FilePaths(p) if !p.is_empty()))
+    }
+
     pub fn paste_files(&mut self, pid: u32) -> Option<(Vec<String>, bool)> {
         // A cut that has been pasted leaves nothing to paste, as on Windows
         // (not the entry copied before it).
@@ -444,6 +458,14 @@ pub fn clipboard_copy() {
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
         let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+        // The rename box's text, not the files; nothing while a question is open.
+        if let Some(edit) = fm.rename.as_ref() {
+            let text = edit.selected_text();
+            drop(fm);
+            if !text.is_empty() { CLIPBOARD.lock().copy_text(text, 0, false); }
+            return;
+        }
+        if fm.modal() { return; }
         let paths = fm.selected_paths();
         if !paths.is_empty() { drop(fm); CLIPBOARD.lock().copy_files(paths, 0, false); }
         return;
@@ -469,7 +491,17 @@ pub fn clipboard_cut() {
         return;
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-        let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+        let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+        if let Some(edit) = fm.rename.as_mut() {
+            let text = edit.selected_text();
+            if !text.is_empty() {
+                edit.insert_str("");
+                drop(fm);
+                CLIPBOARD.lock().copy_text(text, 0, true);
+            }
+            return;
+        }
+        if fm.modal() { return; }
         let paths = fm.selected_paths();
         if !paths.is_empty() { drop(fm); CLIPBOARD.lock().copy_files(paths, 0, true); }
         return;
@@ -511,6 +543,27 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         return;
     }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+        // Into the rename box: its text, on one line.
+        let (renaming, modal) = {
+            let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+            (fm.rename.is_some(), fm.modal())
+        };
+        if renaming {
+            let text = if let Some(history_idx) = opt_idx {
+                CLIPBOARD.lock().paste_text_at(history_idx)
+            } else {
+                CLIPBOARD.lock().paste_text(0)
+            };
+            if let Some(text) = text {
+                let line = text.lines().next().unwrap_or("");
+                let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+                if let Some(edit) = fm.rename.as_mut() {
+                    if !edit.insert_str(line) { drop(fm); crate::userland::apps::bad_name_notice(); }
+                }
+            }
+            return;
+        }
+        if modal { return; }
         let result = CLIPBOARD.lock().paste_files(0);
         if let Some((paths, is_cut)) = result {
             let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
@@ -598,7 +651,12 @@ pub fn clipboard_select_all() {
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
         crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().select_all();
     } else if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().select_all();
+        let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+        if let Some(edit) = fm.rename.as_mut() {
+            edit.select_all();
+        } else if !fm.modal() {
+            fm.select_all();
+        }
     } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().select_all();
     }

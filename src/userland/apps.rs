@@ -1001,6 +1001,237 @@ pub struct FileManagerState {
     /// Why the folder shows no files (no access, unreadable, empty): drawn
     /// in the list, not a row, so it can't be opened, copied or dragged.
     pub notice: Option<&'static str>,
+    /// An entry being renamed in place (F2, or Rename in its menu).
+    pub rename: Option<NameEdit>,
+    /// "Delete these?", waiting for an answer: the paths to delete.
+    pub confirm_delete: Option<Vec<String>>,
+    /// The Properties panel: its title and (label, value) rows.
+    pub properties: Option<(String, Vec<(String, String)>)>,
+    /// File work a click asked for. Clicks arrive in the timer interrupt
+    /// (desktop::poll_input), so it is done later, from the GUI task
+    /// (file_manager_work).
+    work: Option<FmWork>,
+}
+
+/// File work for file_manager_work.
+enum FmWork {
+    /// Rename to what the box holds (a click away from it).
+    CommitRename,
+    /// The delete question was answered Delete.
+    Delete(Vec<String>),
+}
+
+/// From the GUI task each frame (desktop::drain_deferred_clicks): the file
+/// work clicks asked for. A window busy just now is done next frame.
+pub fn file_manager_work() {
+    for slot in FILE_MANAGER_POOL.iter() {
+        let Some(mut fm) = slot.try_lock() else { continue };
+        match fm.work.take() {
+            Some(FmWork::CommitRename) => fm.commit_rename(),
+            Some(FmWork::Delete(paths)) => fm.delete_paths(paths),
+            None => {}
+        }
+    }
+}
+
+/// A name being typed in place of an entry's (renaming, or naming a new
+/// folder): the characters, a caret, and a selection from `anchor` to the
+/// caret.
+pub struct NameEdit {
+    /// The entry's name now.
+    pub original: String,
+    pub chars: Vec<char>,
+    pub caret: usize,
+    pub anchor: usize,
+}
+
+/// Characters a file name can't hold (FAT, as on Windows).
+const BAD_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// A character a name can't hold was typed or pasted: say which can't.
+pub fn bad_name_notice() {
+    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "RENAME",
+        "A name can't contain any of these characters: \\ / : * ? \" < > |");
+}
+
+impl NameEdit {
+    /// Editing `name`, with the part before its extension selected (all of
+    /// a folder's name), as Explorer starts a rename.
+    fn new(name: &str, is_dir: bool) -> Self {
+        let chars: Vec<char> = name.chars().collect();
+        let stem = if is_dir { chars.len() } else { chars.iter().rposition(|&c| c == '.').filter(|&i| i > 0).unwrap_or(chars.len()) };
+        NameEdit { original: String::from(name), chars, caret: stem, anchor: 0 }
+    }
+
+    fn text(&self) -> String { self.chars.iter().collect() }
+
+    fn selection(&self) -> (usize, usize) { (self.anchor.min(self.caret), self.anchor.max(self.caret)) }
+
+    /// Take out the selection; false if there was none.
+    fn delete_selection(&mut self) -> bool {
+        let (lo, hi) = self.selection();
+        if lo == hi { return false; }
+        self.chars.drain(lo..hi);
+        self.caret = lo;
+        self.anchor = lo;
+        true
+    }
+
+    /// Type `s` over the selection. Characters a name can't hold are left
+    /// out: false if any were.
+    pub fn insert_str(&mut self, s: &str) -> bool {
+        self.delete_selection();
+        let mut clean = true;
+        for c in s.chars() {
+            if c.is_control() || BAD_NAME_CHARS.contains(&c) {
+                clean = false;
+                continue;
+            }
+            if self.chars.len() >= 255 { break; }
+            self.chars.insert(self.caret, c);
+            self.caret += 1;
+        }
+        self.anchor = self.caret;
+        clean
+    }
+
+    pub fn selected_text(&self) -> String {
+        let (lo, hi) = self.selection();
+        self.chars[lo..hi].iter().collect()
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.chars.len();
+    }
+
+    fn backspace(&mut self) {
+        if !self.delete_selection() && self.caret > 0 {
+            self.caret -= 1;
+            self.chars.remove(self.caret);
+            self.anchor = self.caret;
+        }
+    }
+
+    fn delete(&mut self) {
+        if !self.delete_selection() && self.caret < self.chars.len() {
+            self.chars.remove(self.caret);
+        }
+    }
+
+    /// Move the caret to `to`; with Shift the selection grows, otherwise it
+    /// goes.
+    fn move_to(&mut self, to: usize, shift: bool) {
+        self.caret = to.min(self.chars.len());
+        if !shift { self.anchor = self.caret; }
+    }
+}
+
+/// Bytes for people: "512 bytes", "12.3 KB".
+fn human_size(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return if n == 1 { String::from("1 byte") } else { alloc::format!("{} bytes", n) };
+    }
+    // In tenths of the unit, in integers (no floating point here).
+    let mut div: u64 = 1024;
+    let mut u = 0;
+    while n / div >= 1024 && u < UNITS.len() - 1 {
+        div *= 1024;
+        u += 1;
+    }
+    let tenths = (n as u128 * 10 / div as u128) as u64;
+    if tenths >= 1000 { alloc::format!("{} {}", tenths / 10, UNITS[u]) } else { alloc::format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[u]) }
+}
+
+/// "12,345": digits grouped in threes.
+fn grouped(n: u64) -> String {
+    let d = alloc::format!("{}", n);
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 { out.push(','); }
+        out.push(c);
+    }
+    out
+}
+
+/// A FILETIME (100 ns since 1601, as the clock keeps it) as
+/// "2026-12-05 13:02".
+fn filetime_text(ft: i64) -> String {
+    let secs = ft / 10_000_000 - 11_644_473_600;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    // civil_from_days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    alloc::format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rem / 3600, rem % 3600 / 60)
+}
+
+/// Delete `path`, and first everything in it if it's a folder. Every
+/// entry needs the signed-in user's leave to delete (security::access): the
+/// top one says why not in a notification, the rest are counted quietly.
+/// False if anything stayed (so the folder did too).
+fn delete_tree(path: &str, top: bool) -> bool {
+    use crate::security::access::{user_may, user_may_quiet, Op};
+    let allowed = if top { user_may(path, Op::Delete) } else { user_may_quiet(path, Op::Delete) };
+    if !allowed { return false; }
+    if VFS.holds_mount(path) { return false; }
+    let mut ok = true;
+    if VFS.stat(path).is_some_and(|s| s.is_dir) {
+        match VFS.list_dir(path) {
+            Ok(list) => {
+                for e in list {
+                    if e.name == "." || e.name == ".." { continue; }
+                    let child = alloc::format!("{}/{}", path.trim_end_matches('/'), e.name);
+                    ok &= delete_tree(&child, false);
+                }
+            }
+            Err(_) => ok = false,
+        }
+    }
+    ok && VFS.delete_file(path).is_ok()
+}
+
+/// What's in a folder, counted for Properties: (files, folders, bytes,
+/// stopped early). Only so many entries are counted, so a huge tree can't
+/// hold up the desktop.
+fn tally(root: &str) -> (u64, u64, u64, bool) {
+    const LIMIT: usize = 5000;
+    let (mut files, mut dirs, mut bytes, mut seen) = (0u64, 0u64, 0u64, 0usize);
+    let mut stack = alloc::vec![String::from(root)];
+    while let Some(dir) = stack.pop() {
+        let Ok(list) = VFS.list_dir(&dir) else { continue };
+        for e in list {
+            if e.name == "." || e.name == ".." { continue; }
+            seen += 1;
+            if seen > LIMIT { return (files, dirs, bytes, true); }
+            if e.file_type == crate::fs::vfs::FileType::Directory {
+                dirs += 1;
+                stack.push(alloc::format!("{}/{}", dir.trim_end_matches('/'), e.name));
+            } else {
+                files += 1;
+                bytes += e.size;
+            }
+        }
+    }
+    (files, dirs, bytes, false)
+}
+
+/// Every File Manager showing `dir` but the one at `except`, read again.
+fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
+    for (i, slot) in FILE_MANAGER_POOL.iter().enumerate() {
+        if Some(i) == except { continue; }
+        if let Some(mut fm) = slot.try_lock() {
+            if fm.window_id != 0 && fm.cwd.eq_ignore_ascii_case(dir) { fm.refresh(); }
+        }
+    }
 }
 
 const FM_ROW_H: i32 = 22;
@@ -1045,6 +1276,10 @@ impl FileManagerState {
             last_click_row: None,
             notice: None,
             thumb_grab: None,
+            rename: None,
+            confirm_delete: None,
+            properties: None,
+            work: None,
         }
     }
 
@@ -1160,6 +1395,7 @@ impl FileManagerState {
         let row_h      = FM_ROW_H;
         let max_rows   = list.rows;
         let start      = self.top(max_rows);
+        let rename_row = self.rename_row();
         // The sizes stay clear of the bar.
         let bar_room   = if self.thumb(list).is_some() { BAR_W } else { 0 };
 
@@ -1173,9 +1409,11 @@ impl FileManagerState {
             let icon = if entry.is_dir { "[DIR] " } else { "[FILE]" };
             let tc   = if entry.is_dir { p.accent } else { p.text_primary };
             r.draw_text(icon,        cx + 8,  ey + 6, tc);
-            // Up to the size column.
-            let name = r.fit_text(&entry.name, cw as i32 - 60 - 96 - bar_room);
-            r.draw_text(&name, cx + 60, ey + 6, p.text_primary);
+            // Up to the size column (the rename box covers it while renaming).
+            if rename_row != Some(i) {
+                let name = r.fit_text(&entry.name, cw as i32 - 60 - 96 - bar_room);
+                r.draw_text(&name, cx + 60, ey + 6, p.text_primary);
+            }
             if !entry.is_dir && entry.size > 0 {
                 let size_str = if entry.size >= 1024*1024 {
                     alloc::format!("{} MB", entry.size / 1024 / 1024)
@@ -1203,15 +1441,93 @@ impl FileManagerState {
         let status = if count == 1 { String::from("  1 item") } else { alloc::format!("  {} items", count) };
         r.fill_rect(Rect::new(cx, sb_y, cw, FM_STATUS_H), p.surface);
         r.draw_text(&status, cx + 4, sb_y + 4, p.text_secondary);
+
+        let rect = win.rect;
+        drop(wm);
+        self.paint_rename(&r, rect, &list, p);
+        self.paint_panels(&r, rect, &list, p);
     }
 
-    pub fn handle_click(&mut self, _x: i32, y: i32) {
+    /// The rename box: the typed name, its selection and the caret,
+    /// scrolled so the caret shows.
+    fn paint_rename(&self, r: &Renderer, win: Rect, list: &ScrollArea, p: crate::gui::gui_toolkit::ColorPalette) {
+        let Some(edit) = self.rename.as_ref() else { return };
+        let Some(f) = self.rename_row().and_then(|row| self.rename_rect(win, list, row)) else { return };
+        r.fill_rect(f, p.background);
+        r.stroke_rect(f, p.accent);
+        let scroll = Self::rename_scroll(edit, f.w as i32);
+        let x0 = f.x + 4 - scroll;
+        let width_to = |i: usize| r.text_width(&edit.chars[..i].iter().collect::<String>());
+        // The text stays inside the box.
+        crate::gui::ui::clip_set(f.x + 2, f.y, f.w.saturating_sub(4), f.h);
+        let (lo, hi) = edit.selection();
+        if lo != hi {
+            let (a, b) = (x0 + width_to(lo), x0 + width_to(hi));
+            r.fill_rect(Rect::new(a, f.y + 2, (b - a).max(1) as u32, f.h.saturating_sub(4)), p.selection);
+        }
+        r.draw_text(&edit.text(), x0, f.y + 5, p.text_primary);
+        r.fill_rect(Rect::new(x0 + width_to(edit.caret), f.y + 3, 1, f.h.saturating_sub(6)), p.cursor);
+        // Back to the window's content area (desktop::clip_to_window).
+        let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+        crate::gui::ui::clip_set(win.x + 1, win.y + title_h, win.w.saturating_sub(2), win.h.saturating_sub(title_h as u32));
+    }
+
+    /// The delete question and the Properties panel, over the list.
+    fn paint_panels(&self, r: &Renderer, win: Rect, list: &ScrollArea, p: crate::gui::gui_toolkit::ColorPalette) {
+        let button = |b: Rect, label: &str, fill: crate::gfx::graphics::Color, text: crate::gfx::graphics::Color| {
+            r.fill_rect(b, fill);
+            r.stroke_rect(b, p.border);
+            let w = r.text_width(label);
+            r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 9, text);
+        };
+        if let Some(paths) = self.confirm_delete.as_ref() {
+            let panel = Self::confirm_rect(win, list);
+            r.fill_rect(panel, p.surface);
+            r.stroke_rect(panel, p.danger);
+            let inner = panel.w as i32 - 32;
+            let question = if paths.len() == 1 {
+                alloc::format!("Delete {}?", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
+            } else {
+                alloc::format!("Delete these {} items?", paths.len())
+            };
+            r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
+            let any_dir = paths.iter().any(|p| VFS.stat(p).is_some_and(|s| s.is_dir));
+            let detail = if any_dir { "Folders go with everything in them. This can't be undone." } else { "This can't be undone." };
+            r.draw_text(&r.fit_text(detail, inner), panel.x + 16, panel.y + 40, p.text_secondary);
+            button(Self::panel_button(panel, 1), "Delete", p.danger, p.titlebar_text);
+            button(Self::panel_button(panel, 0), "Cancel", p.background, p.text_primary);
+        }
+        if let Some((title, rows)) = self.properties.as_ref() {
+            let panel = self.properties_rect(win, list);
+            r.fill_rect(panel, p.surface);
+            r.stroke_rect(panel, p.accent);
+            r.draw_text(&r.fit_text(title, panel.w as i32 - 32), panel.x + 16, panel.y + 16, p.text_primary);
+            let value_x = panel.x + 110;
+            let value_w = panel.x + panel.w as i32 - 16 - value_x;
+            let bottom = panel.y + panel.h as i32 - 46;
+            for (i, (k, v)) in rows.iter().enumerate() {
+                let y = panel.y + 46 + i as i32 * 22;
+                if y + 16 > bottom { break; }
+                r.draw_text(k, panel.x + 16, y, p.text_secondary);
+                r.draw_text(&r.fit_text(v, value_w), value_x, y, p.text_primary);
+            }
+            button(Self::panel_button(panel, 0), "OK", p.accent, p.titlebar_text);
+        }
+    }
+
+    pub fn handle_click(&mut self, x: i32, y: i32) {
         let wm  = DESKTOP_WM.lock();
         let win = match wm.windows.iter().find(|w| w.id == self.window_id) {
             Some(w) => w, None => return,
         };
-        let list = self.area(win.rect);
+        let rect = win.rect;
+        let list = self.area(rect);
         drop(wm);
+        // A rename, the delete question or Properties takes the click.
+        if self.modal_click(x, y, rect, &list) {
+            *GLOBAL_DRAG_DROP.lock() = None;
+            return;
+        }
         if y < list.y || y >= list.y + list.h as i32 { return; }
 
         let visible = (y - list.y) / FM_ROW_H;
@@ -1314,6 +1630,479 @@ impl FileManagerState {
     pub fn collapse_selection(&mut self, row: usize) {
         self.multi_selected.clear();
         if row < self.entries.len() { self.selected = Some(row); }
+    }
+
+    // -----| Open, Rename, Delete, New folder, Properties |-----
+
+    /// The window's rectangle and its list.
+    fn geometry(&self) -> Option<(Rect, ScrollArea)> {
+        let wm = DESKTOP_WM.lock();
+        let win = wm.windows.iter().find(|w| w.id == self.window_id)?;
+        Some((win.rect, self.area(win.rect)))
+    }
+
+    /// `name` in the folder shown.
+    fn join(&self, name: &str) -> String {
+        if self.cwd == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", self.cwd, name) }
+    }
+
+    /// The one entry selected (not ".."), if exactly one is.
+    fn single_selected(&self) -> Option<usize> {
+        let mut it = (0..self.entries.len()).filter(|&i| self.is_selected(i) && self.entries[i].name != "..");
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    }
+
+    /// A rename, a question or the Properties panel has this window's input.
+    pub fn modal(&self) -> bool {
+        self.rename.is_some() || self.confirm_delete.is_some() || self.properties.is_some() || self.work.is_some()
+    }
+
+    /// Scroll so that entry `i` is in view.
+    fn scroll_to(&mut self, i: usize) {
+        let Some((_, list)) = self.geometry() else { return };
+        let top = self.scroll_y as usize;
+        if i < top {
+            self.scroll_y = i as u32;
+        } else if i >= top + list.rows {
+            self.scroll_y = (i + 1 - list.rows) as u32;
+        }
+    }
+
+    /// The delete question or the Properties panel: `h` high, centred on
+    /// the list.
+    fn panel_rect(win: Rect, list: &ScrollArea, h: u32) -> Rect {
+        let cw = win.w.saturating_sub(2);
+        let w = cw.saturating_sub(24).clamp(200, 440);
+        let x = win.x + 1 + (cw as i32 - w as i32) / 2;
+        let y = list.y + ((list.h as i32 - h as i32) / 2).max(4);
+        Rect::new(x, y, w, h)
+    }
+
+    /// A panel's buttons, from the right: [0] the rightmost.
+    fn panel_button(panel: Rect, from_right: i32) -> Rect {
+        Rect::new(panel.x + panel.w as i32 - 100 - from_right * 96, panel.y + panel.h as i32 - 38, 88, 26)
+    }
+
+    fn confirm_rect(win: Rect, list: &ScrollArea) -> Rect { Self::panel_rect(win, list, 118) }
+
+    fn properties_rect(&self, win: Rect, list: &ScrollArea) -> Rect {
+        let rows = self.properties.as_ref().map_or(0, |p| p.1.len()) as u32;
+        Self::panel_rect(win, list, (48 + rows * 22 + 46).min(list.h.max(120)))
+    }
+
+    /// The rename box over row `row`'s name, and the name column's width.
+    fn rename_rect(&self, win: Rect, list: &ScrollArea, row: usize) -> Option<Rect> {
+        let start = self.top(list.rows);
+        if row < start || row >= start + list.rows { return None; }
+        let cw = win.w.saturating_sub(2);
+        let bar_room = if self.thumb(*list).is_some() { BAR_W } else { 0 };
+        let w = (cw as i32 - 60 - 96 - bar_room + 8).max(60) as u32;
+        let ey = list.y + (row - start) as i32 * FM_ROW_H;
+        Some(Rect::new(win.x + 1 + 56, ey + 1, w, FM_ROW_H as u32 - 2))
+    }
+
+    /// The row being renamed.
+    fn rename_row(&self) -> Option<usize> {
+        let edit = self.rename.as_ref()?;
+        self.entries.iter().position(|e| e.name == edit.original)
+    }
+
+    /// How far the rename box's text is scrolled left, so the caret shows.
+    fn rename_scroll(edit: &NameEdit, field_w: i32) -> i32 {
+        let r = Renderer::new(0);
+        let caret_x = r.text_width(&edit.chars[..edit.caret].iter().collect::<String>());
+        (caret_x - (field_w - 12)).max(0)
+    }
+
+    /// Right-click at y: what's under the pointer is selected (a right
+    /// click inside the selection keeps it), and its menu: the entries' or,
+    /// on empty space, the folder's. None: no menu (outside the list, or a
+    /// question is open).
+    pub fn context_menu(&mut self, y: i32) -> Option<Vec<crate::gui::desktop::ContextMenuItem>> {
+        use crate::gui::desktop::{ContextAction as A, ContextMenuItem};
+        use crate::security::access::{user_may_quiet, Op};
+        if self.confirm_delete.is_some() || self.properties.is_some() || self.work.is_some() { return None; }
+        // A right click away from the rename box ends it, as a left click does.
+        if self.rename.is_some() {
+            self.work = Some(FmWork::CommitRename);
+            return None;
+        }
+        let (_, list) = self.geometry()?;
+        if y < list.y || y >= list.y + list.h as i32 { return None; }
+        let row = ((y - list.y) / FM_ROW_H) as usize + self.top(list.rows);
+        let over = (row < self.entries.len() && self.entries[row].name != "..").then_some(row);
+        match over {
+            Some(r) if !self.is_selected(r) => {
+                self.selected = Some(r);
+                self.multi_selected.clear();
+            }
+            Some(_) => {}
+            None => {
+                self.selected = None;
+                self.multi_selected.clear();
+            }
+        }
+        *GLOBAL_DRAG_DROP.lock() = None;
+        self.last_click_row = None;
+
+        let item = |label: &str, action: A, enabled: bool| ContextMenuItem { label: String::from(label), action, enabled };
+        let has_files = crate::gui::clipboard::CLIPBOARD.lock().has_files(0);
+        let mut items = Vec::new();
+        if over.is_some() {
+            let paths = self.selected_paths();
+            let single = self.single_selected();
+            let may_delete = paths.iter().all(|p| user_may_quiet(p, Op::Delete) && !VFS.holds_mount(p));
+            items.push(item("Open", A::Open, single.is_some()));
+            items.push(item("Cut", A::Cut, may_delete));
+            items.push(item("Copy", A::Copy, true));
+            if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
+                let dir = self.entry_path(i);
+                let may = has_files && user_may_quiet(&dir, Op::Write);
+                items.push(item("Paste into folder", A::PasteInto(dir), may));
+            }
+            items.push(item("Rename", A::Rename, single.is_some() && may_delete));
+            items.push(item("Delete", A::Delete, may_delete));
+            items.push(item("Properties", A::Properties, true));
+        } else {
+            let may_write = user_may_quiet(&self.cwd, Op::Write);
+            items.push(item("Paste", A::Paste, has_files && may_write));
+            items.push(item("New folder", A::NewFolder, may_write));
+            items.push(item("New text file", A::NewFile, may_write));
+            items.push(item("Select all", A::SelectAll, self.entries.iter().any(|e| e.name != "..")));
+            items.push(item("Properties", A::Properties, true));
+        }
+        Some(items)
+    }
+
+    /// One of this window's menu actions (desktop::run_menu_action).
+    pub fn run_action(&mut self, action: &crate::gui::desktop::ContextAction) {
+        use crate::gui::desktop::ContextAction as A;
+        match action {
+            A::Open => self.open_selected(),
+            A::Rename => self.begin_rename(),
+            A::Delete => self.ask_delete(),
+            A::NewFolder => self.new_item(true),
+            A::NewFile => self.new_item(false),
+            A::Properties => self.show_properties(),
+            A::SelectAll => self.select_all(),
+            _ => {}
+        }
+    }
+
+    fn open_selected(&mut self) {
+        let Some(i) = self.single_selected() else { return };
+        let (name, is_dir) = (self.entries[i].name.clone(), self.entries[i].is_dir);
+        if is_dir { self.navigate(&name); } else { self.open_file(&name); }
+    }
+
+    /// F2, or Rename: type a new name over the selected entry's.
+    pub fn begin_rename(&mut self) {
+        if self.modal() { return; }
+        let Some(i) = self.single_selected() else { return };
+        let path = self.entry_path(i);
+        if VFS.holds_mount(&path) {
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "RENAME",
+                &alloc::format!("{} holds a disk, so it can't be renamed", self.entries[i].name));
+            return;
+        }
+        if !crate::security::access::user_may(&path, crate::security::access::Op::Delete) { return; }
+        self.rename = Some(NameEdit::new(&self.entries[i].name, self.entries[i].is_dir));
+        self.scroll_to(i);
+    }
+
+    /// Enter, or a click away: rename to what was typed. A name that can't
+    /// be used keeps the box open, saying why.
+    pub fn commit_rename(&mut self) {
+        use crate::gui::desktop::{notify, NotifCategory::Warning};
+        let Some(edit) = self.rename.take() else { return };
+        let typed = edit.text();
+        // Leading and trailing spaces, and trailing dots, go (as on Windows).
+        let name = String::from(typed.trim().trim_end_matches('.').trim_end());
+        if name == edit.original { return; }
+        if name.is_empty() {
+            notify(Warning, "RENAME", "A name can't be empty");
+            self.rename = Some(edit);
+            return;
+        }
+        let (from, to) = (self.join(&edit.original), self.join(&name));
+        // Only a change of case may find the entry itself.
+        if !name.eq_ignore_ascii_case(&edit.original) && VFS.stat(&to).is_some() {
+            notify(Warning, "RENAME", &alloc::format!("There's already something named {} here", name));
+            self.rename = Some(edit);
+            return;
+        }
+        if !crate::security::mode::user_may_change(&from, true) || !crate::security::mode::user_may_change(&to, false) {
+            return;
+        }
+        match VFS.rename(&from, &to) {
+            Ok(()) => {
+                self.refresh();
+                self.multi_selected.clear();
+                self.selected = self.entries.iter().position(|e| e.name == name);
+                if let Some(i) = self.selected { self.scroll_to(i); }
+                refresh_file_managers_at(&self.cwd.clone(), None);
+            }
+            Err(e) => {
+                let why = match e {
+                    crate::fs::vfs::VfsError::ReadOnly => ": the disk is read-only",
+                    crate::fs::vfs::VfsError::FileNotFound => ": it isn't there any more",
+                    _ => "",
+                };
+                notify(Warning, "RENAME", &alloc::format!("{} couldn't be renamed{}", edit.original, why));
+                self.refresh();
+            }
+        }
+    }
+
+    /// Delete, or the Delete key: ask first.
+    pub fn ask_delete(&mut self) {
+        if self.modal() { return; }
+        let paths = self.selected_paths();
+        if paths.is_empty() { return; }
+        if let Some(p) = paths.iter().find(|p| VFS.holds_mount(p)) {
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "DELETE",
+                &alloc::format!("{} holds a disk, so it can't be deleted", p.rsplit('/').next().unwrap_or(p)));
+            return;
+        }
+        self.confirm_delete = Some(paths);
+    }
+
+    /// The answer was Delete.
+    fn delete_paths(&mut self, paths: Vec<String>) {
+        use crate::gui::desktop::{notify, NotifCategory};
+        let (mut done, mut failed) = (0usize, 0usize);
+        for p in &paths {
+            if delete_tree(p, true) { done += 1; } else { failed += 1; }
+        }
+        self.selected = None;
+        self.multi_selected.clear();
+        self.refresh();
+        refresh_file_managers_at(&self.cwd.clone(), None);
+        let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
+        if failed == 0 {
+            let text = if paths.len() == 1 {
+                alloc::format!("Deleted {}", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
+            } else {
+                alloc::format!("Deleted {}", what(done))
+            };
+            notify(NotifCategory::Success, "DELETE", &text);
+        } else {
+            notify(NotifCategory::Warning, "DELETE", &alloc::format!("Deleted {}; {} couldn't be", what(done), what(failed)));
+        }
+    }
+
+    /// New folder / New text file: made with the next free name, then
+    /// renamed in place.
+    fn new_item(&mut self, folder: bool) {
+        use crate::gui::desktop::{notify, NotifCategory::Warning};
+        if self.modal() { return; }
+        let (stem, ext) = if folder { ("New folder", "") } else { ("New text document", ".txt") };
+        let Some(name) = (1..1000)
+            .map(|n| if n == 1 { alloc::format!("{}{}", stem, ext) } else { alloc::format!("{} ({}){}", stem, n, ext) })
+            .find(|n| VFS.stat(&self.join(n)).is_none())
+        else { return };
+        let path = self.join(&name);
+        if !crate::security::mode::user_may_change(&path, false) { return; }
+        let made = if folder { VFS.create_dir(&path) } else { VFS.write_file(&path, &[]) };
+        match made {
+            Ok(()) => {
+                crate::security::access::note_created(crate::security::access::session_uid(), &path);
+                self.refresh();
+                self.multi_selected.clear();
+                self.selected = self.entries.iter().position(|e| e.name == name);
+                if let Some(i) = self.selected {
+                    self.scroll_to(i);
+                    self.rename = Some(NameEdit::new(&name, folder));
+                }
+                refresh_file_managers_at(&self.cwd.clone(), None);
+            }
+            Err(e) => {
+                let why = if e == crate::fs::vfs::VfsError::ReadOnly { ": the disk is read-only" } else { "" };
+                notify(Warning, if folder { "NEW FOLDER" } else { "NEW FILE" },
+                    &alloc::format!("Couldn't make {} here{}", name, why));
+            }
+        }
+    }
+
+    /// Properties: of the selection, or of the folder shown.
+    pub fn show_properties(&mut self) {
+        if self.modal() { return; }
+        let size_text = |b: u64| if b < 1024 { human_size(b) } else { alloc::format!("{} ({} bytes)", human_size(b), grouped(b)) };
+        let count = |n: u64, one: &str, many: &str| if n == 1 { alloc::format!("1 {}", one) } else { alloc::format!("{} {}", n, many) };
+        let parent = |p: &str| match p.rfind('/') {
+            Some(0) | None => String::from("/"),
+            Some(i) => String::from(&p[..i]),
+        };
+        let paths = self.selected_paths();
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let row = |rows: &mut Vec<(String, String)>, k: &str, v: String| rows.push((String::from(k), v));
+        let title;
+        if paths.len() > 1 {
+            title = alloc::format!("{} items", paths.len());
+            let (mut files, mut dirs, mut bytes, mut cut) = (0u64, 0u64, 0u64, false);
+            for p in &paths {
+                match VFS.stat(p) {
+                    Some(s) if s.is_dir => {
+                        let (f, d, b, c) = tally(p);
+                        dirs += 1 + d;
+                        files += f;
+                        bytes += b;
+                        cut |= c;
+                    }
+                    Some(s) => { files += 1; bytes += s.size; }
+                    None => {}
+                }
+            }
+            row(&mut rows, "Location", self.cwd.clone());
+            row(&mut rows, "Contains", alloc::format!("{}, {}", count(files, "file", "files"), count(dirs, "folder", "folders")));
+            row(&mut rows, "Size", alloc::format!("{}{}", size_text(bytes), if cut { " or more" } else { "" }));
+        } else {
+            let path = paths.into_iter().next().unwrap_or_else(|| self.cwd.clone());
+            let name = if path == "/" { String::from("/") } else { String::from(path.rsplit('/').next().unwrap_or(&path)) };
+            title = alloc::format!("{} properties", name);
+            let st = VFS.stat(&path);
+            let is_dir = path == "/" || st.is_some_and(|s| s.is_dir);
+            row(&mut rows, "Name", name.clone());
+            let kind = if is_dir {
+                String::from(if VFS.holds_mount(&path) && path != "/" { "Folder (holds a disk)" } else { "Folder" })
+            } else {
+                match name.rfind('.').filter(|&i| i > 0 && i + 1 < name.len()) {
+                    Some(i) => alloc::format!("{} file", name[i + 1..].to_uppercase()),
+                    None => String::from("File"),
+                }
+            };
+            row(&mut rows, "Type", kind);
+            if path != "/" { row(&mut rows, "Location", parent(&path)); }
+            if is_dir {
+                let (f, d, b, cut) = tally(&path);
+                row(&mut rows, "Size", alloc::format!("{}{}", size_text(b), if cut { " or more" } else { "" }));
+                row(&mut rows, "Contains", alloc::format!("{}, {}{}", count(f, "file", "files"), count(d, "folder", "folders"), if cut { " (or more)" } else { "" }));
+            } else if let Some(s) = st {
+                row(&mut rows, "Size", size_text(s.size));
+            }
+            if let Some(s) = st.filter(|s| s.mtime != 0) {
+                row(&mut rows, "Modified", filetime_text(s.mtime));
+            }
+            let (owner, grants) = crate::security::access::describe(&path);
+            row(&mut rows, "Owner", owner);
+            if !grants.is_empty() {
+                let list: Vec<String> = grants.iter()
+                    .map(|(who, rw)| alloc::format!("{} ({})", who, if *rw { "can change" } else { "can read" }))
+                    .collect();
+                row(&mut rows, "Shared with", list.join(", "));
+            }
+        }
+        self.properties = Some((title, rows));
+    }
+
+    /// A click while a rename, the question or the panel is open. True:
+    /// it was theirs.
+    fn modal_click(&mut self, x: i32, y: i32, win: Rect, list: &ScrollArea) -> bool {
+        if self.properties.is_some() {
+            if Self::panel_button(self.properties_rect(win, list), 0).contains(x, y) {
+                self.properties = None;
+            }
+            return true;
+        }
+        if self.confirm_delete.is_some() {
+            let panel = Self::confirm_rect(win, list);
+            if Self::panel_button(panel, 1).contains(x, y) {
+                let paths = self.confirm_delete.take().unwrap_or_default();
+                self.work = Some(FmWork::Delete(paths));
+            } else if Self::panel_button(panel, 0).contains(x, y) {
+                self.confirm_delete = None;
+            }
+            return true;
+        }
+        if self.rename.is_some() {
+            let field = self.rename_row().and_then(|row| self.rename_rect(win, list, row));
+            match field {
+                Some(f) if f.contains(x, y) => {
+                    // The caret goes to the nearest gap between characters.
+                    let r = Renderer::new(0);
+                    let edit = self.rename.as_mut().unwrap();
+                    let at = x - (f.x + 4) + Self::rename_scroll(edit, f.w as i32);
+                    let mut best = (0usize, i32::MAX);
+                    for i in 0..=edit.chars.len() {
+                        let d = (r.text_width(&edit.chars[..i].iter().collect::<String>()) - at).abs();
+                        if d < best.1 { best = (i, d); }
+                    }
+                    let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+                    edit.move_to(best.0, shift);
+                }
+                _ => self.work = Some(FmWork::CommitRename),
+            }
+            return true;
+        }
+        false
+    }
+
+    /// A typed key (desktop::dispatch_key).
+    pub fn on_key(&mut self, ch: char) {
+        if self.properties.is_some() {
+            if matches!(ch, '\n' | '\r' | '\x1b' | ' ') { self.properties = None; }
+            return;
+        }
+        if self.confirm_delete.is_some() {
+            match ch {
+                '\n' | '\r' | 'y' | 'Y' => {
+                    let paths = self.confirm_delete.take().unwrap_or_default();
+                    self.delete_paths(paths);
+                }
+                '\x1b' | 'n' | 'N' => self.confirm_delete = None,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(edit) = self.rename.as_mut() {
+            match ch {
+                '\n' | '\r' => self.commit_rename(),
+                '\x1b' => self.rename = None,
+                '\x08' => edit.backspace(),
+                // pc-keyboard decodes Delete as DEL (0x7F).
+                '\x7f' => edit.delete(),
+                c if !c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    if !edit.insert_str(c.encode_utf8(&mut buf)) { bad_name_notice(); }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ch == '\x7f' { self.ask_delete(); }
+    }
+
+    /// A key without a character (desktop::dispatch_raw_key): F2 renames;
+    /// in the rename box, the caret keys.
+    pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
+        use pc_keyboard::KeyCode as K;
+        let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        if let Some(edit) = self.rename.as_mut() {
+            match key {
+                K::ArrowLeft => {
+                    let (lo, hi) = edit.selection();
+                    let to = if lo != hi && !shift { lo } else { edit.caret.saturating_sub(1) };
+                    edit.move_to(to, shift);
+                }
+                K::ArrowRight => {
+                    let (lo, hi) = edit.selection();
+                    let to = if lo != hi && !shift { hi } else { edit.caret + 1 };
+                    edit.move_to(to, shift);
+                }
+                K::Home => edit.move_to(0, shift),
+                K::End => edit.move_to(edit.chars.len(), shift),
+                K::Delete => edit.delete(),
+                _ => {}
+            }
+            return;
+        }
+        if self.modal() { return; }
+        match key {
+            K::F2 => self.begin_rename(),
+            K::Delete => self.ask_delete(),
+            _ => {}
+        }
     }
 
     // -----| file viewing |-----
