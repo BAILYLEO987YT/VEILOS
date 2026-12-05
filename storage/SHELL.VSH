@@ -465,6 +465,12 @@ var MenuLock: element.button = {
     on_click: { lock_session(); },
 };
 
+var MenuSleep: element.button = {
+    ...MenuItem,
+    label:    "Sleep",
+    on_click: { MENU_OPEN = false; sleep(); },
+};
+
 var MenuRestart: element.button = {
     ...MenuItem,
     label:    "Restart",
@@ -688,6 +694,7 @@ on_event start {
     add element.button(MenuSettings,   parent: menu_ref);
     add element.divider(MenuDivider,   parent: menu_ref);
     add element.button(MenuLock,       parent: menu_ref);
+    add element.button(MenuSleep,      parent: menu_ref);
     add element.button(MenuRestart,    parent: menu_ref);
     add element.button(MenuShutdown,   parent: menu_ref);
 

@@ -72,6 +72,8 @@ enum OsAction {
     Lock,
     Shutdown,
     Restart,
+    /// ACPI S3 (sys/sleep.rs); a refusal is shown as a notice.
+    Sleep,
     /// A terminal with this line typed in; true: run it (Enter). How
     /// scripts reach the kernel's hidden password prompts.
     Terminal(String, bool),
@@ -348,12 +350,16 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(VValue::None)
         }
         // Power needs system.power (the guest has none).
-        "shutdown" | "restart" => {
+        "shutdown" | "restart" | "sleep" => {
             let me = crate::security::users::SESSION.lock().username.clone();
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
                 .capability_set_for(&me).has(crate::security::capability::Capability::SystemPower);
             if may {
-                PENDING.lock().push(if name == "shutdown" { OsAction::Shutdown } else { OsAction::Restart });
+                PENDING.lock().push(match name {
+                    "shutdown" => OsAction::Shutdown,
+                    "sleep" => OsAction::Sleep,
+                    _ => OsAction::Restart,
+                });
             } else {
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", "This account can't restart or shut down");
             }
@@ -378,7 +384,7 @@ fn cmos(reg: u8) -> u8 {
     }
 }
 
-fn read_rtc() -> DateTime {
+pub(crate) fn read_rtc() -> DateTime {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let raw = || {
             let mut guard = 0;
@@ -632,6 +638,11 @@ fn run_action(a: OsAction) {
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
         OsAction::Shutdown => power_off(),
         OsAction::Restart => crate::sys::power::reboot(crate::sys::power::Method::Any),
+        OsAction::Sleep => {
+            if let Err(e) = crate::sys::sleep::suspend() {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", &format!("Can't sleep: {}", e));
+            }
+        }
     }
 }
 

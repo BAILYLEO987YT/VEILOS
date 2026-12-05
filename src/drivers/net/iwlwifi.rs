@@ -225,6 +225,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.vendor_id == 0x8086 && matches!(d.device_id, 0x095A | 0x095B | 0x3165 | 0x3166),
     probe,
     remove: None,
+    suspend: Some(suspend),
+    resume: None,
 };
 
 /// The one card, once probed.
@@ -2931,6 +2933,18 @@ pub fn mac_text(m: &[u8; 6]) -> String {
 // ---- terminal ---------------------------------------------------------------------
 
 /// The terminal's WIFI command.
+/// Before S3: the firmware dies with the power; the card is down until
+/// WIFI UP starts it again.
+fn suspend(_dev: &crate::hal::pci::PciDevice) {
+    if let Some(iwl) = WIFI.lock().as_mut() {
+        if iwl.running {
+            iwl.disconnect("the PC is going to sleep");
+            iwl.running = false;
+            iwl.state = String::from("off since the PC slept (WIFI UP starts it)");
+        }
+    }
+}
+
 /// Bluetooth audio on or off: while it plays, the antennas the 7265 shares
 /// with its Bluetooth core go to Bluetooth (or are shared, when Wi-Fi is
 /// connected); otherwise Wi-Fi keeps them. Never waits on the Wi-Fi lock.

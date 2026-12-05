@@ -332,6 +332,9 @@ struct Hda {
     ring: *mut i16,
     /// Where the mixer writes next, in bytes into the ring.
     write_pos: usize,
+    /// DMA addresses: the CORB/RIRB/BDL page and the ring (`bring_up`).
+    ctl_phys: u64,
+    ring_phys: u64,
     acc: Box<[i32]>,
 }
 
@@ -635,6 +638,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |dev| dev.class == 0x04 && dev.subclass == 0x03 && !(is_gpu_audio(dev) && other_hda_exists(dev)),
     probe,
     remove: None,
+    suspend: Some(suspend),
+    resume: Some(resume),
 };
 
 /// A graphics card's own sound function (HDMI/DisplayPort audio): another
@@ -687,9 +692,6 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     let ring = crate::mm::memory::DmaRegion::new(RING_BYTES).ok_or_else(|| String::from("no DMA memory"))?;
     let (ctl_phys, ctl_ptr) = ctl.leak();
     let (ring_phys, ring_ptr) = ring.leak();
-    let corb_phys = ctl_phys;
-    let rirb_phys = ctl_phys + 1024;
-    let bdl_phys = ctl_phys + 3072;
 
     let mut h = Hda {
         base,
@@ -701,8 +703,53 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
         codec: 0,
         ring: ring_ptr as *mut i16,
         write_pos: 0,
+        ctl_phys,
+        ring_phys,
         acc: vec![0i32; CHUNK_FRAMES * 2].into_boxed_slice(),
     };
+    let (iss, oss) = bring_up(&mut h)?;
+    crate::serial_println!(
+        "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
+        base, iss, oss
+    );
+    *DEVICE.lock() = Some(h);
+    PRESENT.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Before S3: the output stream stopped (no DMA while powered off).
+fn suspend(_dev: &PciDevice) {
+    without_interrupts(|| {
+        if let Some(h) = DEVICE.lock().as_mut() {
+            let sd = h.sd;
+            h.w8(sd + SD_CTL, 0x00);
+        }
+    });
+}
+
+/// After S3: controller, codec and stream set up again, on the same memory.
+fn resume(_dev: &PciDevice) -> Result<(), alloc::string::String> {
+    without_interrupts(|| {
+        let mut g = DEVICE.lock();
+        let h = g.as_mut().ok_or_else(|| alloc::string::String::from("not set up"))?;
+        h.corb_wp = 0;
+        h.rirb_rp = 0;
+        h.write_pos = 0;
+        OUTPUTS.lock().clear();
+        bring_up(h).map(|_| ())
+    })
+}
+
+/// Reset the controller, set up its command rings, the first codec with an
+/// output and the output stream, and start it. The input and output stream
+/// counts.
+fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
+    use alloc::string::String;
+    let (ctl_phys, ring_phys) = (h.ctl_phys, h.ring_phys);
+    let ctl_ptr = h.corb as *mut u8;
+    let corb_phys = ctl_phys;
+    let rirb_phys = ctl_phys + 1024;
+    let bdl_phys = ctl_phys + 3072;
 
     // Reset the controller.
     h.w32(GCTL, h.r32(GCTL) & !1);
@@ -794,14 +841,7 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     h.w8(sd + 0x02, (STREAM_TAG << 4) as u8);
     h.mix(); // silence ahead before it starts
     h.w8(sd + SD_CTL, 0x02); // run
-
-    crate::serial_println!(
-        "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
-        base, iss, oss
-    );
-    *DEVICE.lock() = Some(h);
-    PRESENT.store(true, Ordering::Relaxed);
-    Ok(())
+    Ok((iss, oss))
 }
 
 /// The output pins the codec set up, for `describe`.

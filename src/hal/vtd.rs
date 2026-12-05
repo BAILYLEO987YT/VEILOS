@@ -293,39 +293,7 @@ pub fn init() {
     }
 
     for u in &units {
-        let gsts = u.r32(0x1C);
-        if gsts & QIE != 0 {
-            // Register-based invalidation only works with queued
-            // invalidation off.
-            u.command(QIE, false, false);
-        }
-        u.w64(0x20, root);
-        if !u.command(SRTP, true, true) {
-            crate::serial_println!("[VT-d] unit at {:#x}: root table not taken (GSTS {:#x})", u.base, u.r32(0x1C));
-        }
-        u.invalidate_contexts();
-        u.invalidate_iotlb(None);
-        if gsts & TE == 0 && !u.command(TE, true, true) {
-            crate::serial_println!("[VT-d] unit at {:#x}: translation didn't switch on (GSTS {:#x})", u.base, u.r32(0x1C));
-        }
-        // Protected memory regions (firmware DMA protection) are covered
-        // by translation now.
-        if u.r32(0x64) & (1 << 31) != 0 {
-            u.w32(0x64, 0);
-            spin_until(|| u.r32(0x64) & 1 == 0);
-        }
-        // Faults are polled, not interrupted on: mask the fault event.
-        u.w32(0x38, 1 << 31);
-        // Faults from before (the firmware's) cleared.
-        clear_faults(u);
-        crate::serial_println!(
-            "[VT-d] unit at {:#x}: translation {} (GSTS {:#x}), cap {:#x} ecap {:#x}",
-            u.base,
-            if u.r32(0x1C) & TE != 0 { "ON" } else { "OFF" },
-            u.r32(0x1C),
-            u.cap,
-            u.ecap
-        );
+        switch_on(u, root);
     }
     let state = State {
         units,
@@ -350,6 +318,44 @@ pub fn init() {
     );
     locked(|| *STATE.lock() = Some(state));
     ON.store(true, Ordering::Release);
+}
+
+/// Root table in, translation on, firmware protection off, faults masked:
+/// at boot, and after S3 (the units forget everything).
+fn switch_on(u: &Unit, root: u64) {
+    let gsts = u.r32(0x1C);
+    if gsts & QIE != 0 {
+        // Register-based invalidation only works with queued
+        // invalidation off.
+        u.command(QIE, false, false);
+    }
+    u.w64(0x20, root);
+    if !u.command(SRTP, true, true) {
+        crate::serial_println!("[VT-d] unit at {:#x}: root table not taken (GSTS {:#x})", u.base, u.r32(0x1C));
+    }
+    u.invalidate_contexts();
+    u.invalidate_iotlb(None);
+    if gsts & TE == 0 && !u.command(TE, true, true) {
+        crate::serial_println!("[VT-d] unit at {:#x}: translation didn't switch on (GSTS {:#x})", u.base, u.r32(0x1C));
+    }
+    // Protected memory regions (firmware DMA protection) are covered
+    // by translation now.
+    if u.r32(0x64) & (1 << 31) != 0 {
+        u.w32(0x64, 0);
+        spin_until(|| u.r32(0x64) & 1 == 0);
+    }
+    // Faults are polled, not interrupted on: mask the fault event.
+    u.w32(0x38, 1 << 31);
+    // Faults from before (the firmware's) cleared.
+    clear_faults(u);
+    crate::serial_println!(
+        "[VT-d] unit at {:#x}: translation {} (GSTS {:#x}), cap {:#x} ecap {:#x}",
+        u.base,
+        if u.r32(0x1C) & TE != 0 { "ON" } else { "OFF" },
+        u.r32(0x1C),
+        u.cap,
+        u.ecap
+    );
 }
 
 /// Tables mapping [0, top) one to one, in 2 MiB pages if `large`: the
@@ -690,4 +696,18 @@ pub fn report() -> Vec<String> {
         }
     }
     out
+}
+
+/// After S3: every unit back on, with the tables it had.
+pub fn resume() {
+    if !ON.load(Ordering::Acquire) {
+        return;
+    }
+    locked(|| {
+        if let Some(st) = STATE.lock().as_ref() {
+            for u in &st.units {
+                switch_on(u, st.root);
+            }
+        }
+    });
 }

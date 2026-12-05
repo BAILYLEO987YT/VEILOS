@@ -16,6 +16,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     probe,
     // Mounted volumes can't be detached yet, so the controller can't be released.
     remove: None,
+    suspend: None,
+    resume: Some(resume),
 };
 
 fn is_ahci(dev: &PciDevice) -> bool {
@@ -68,6 +70,50 @@ Initializing AHCI controller at {}:{}:{}...", dev.bus, dev.device, dev.function)
     take_ownership(hba_mem);
     reinit_ports(hba_mem, crate::mm::memory::get_phys_mem_offset());
     Ok(())
+}
+
+/// Ports started (their controller's ABAR, port number, DMA block), for
+/// `resume`.
+static RUNNING: spin::Mutex<alloc::vec::Vec<(u64, usize, u64)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// After S3: the controller forgot everything. AHCI mode and ownership back,
+/// then each port that ran: link up, its command list and FIS area (the same
+/// memory) back, started. Disks keep their block-layer devices.
+fn resume(dev: &PciDevice) -> Result<(), alloc::string::String> {
+    let abar = dev.bar(5).mem_base().ok_or_else(|| alloc::string::String::from("no ABAR (BAR5)"))?;
+    let hba = unsafe { &mut *(abar as *mut HbaMemory) };
+    take_ownership(hba);
+    let sss = hba.capability.read() & CAP_SSS != 0;
+    let ports: alloc::vec::Vec<(u64, usize, u64)> = RUNNING.lock().iter().copied().filter(|p| p.0 == abar).collect();
+    let mut down = alloc::vec::Vec::new();
+    for (_, i, dma) in ports {
+        let port = &mut hba.ports[i];
+        if bring_up_link(port, sss) != 3 {
+            down.push(i);
+            continue;
+        }
+        if (port.sata_status.read() >> 8) & 0x0F != 1 {
+            let cmd = port.command_and_status.read() & !(0xF << 28);
+            port.command_and_status.write(cmd | PXCMD_ICC_ACTIVE);
+            crate::arch::time::spin_until(10_000, || (port.sata_status.read() >> 8) & 0x0F == 1);
+        }
+        port.stop();
+        port.command_list_base.write(dma as u32);
+        port.command_list_base_upper.write((dma >> 32) as u32);
+        port.fis_base.write((dma + 0x400) as u32);
+        port.fis_base_upper.write(((dma + 0x400) >> 32) as u32);
+        port.interrupt_status.write(0xFFFF_FFFF);
+        port.sata_error.write(0xFFFF_FFFF);
+        crate::arch::time::spin_until(5_000_000, || port.task_file_data.read() & 0x88 == 0);
+        if !port.start() {
+            down.push(i);
+        }
+    }
+    if down.is_empty() {
+        Ok(())
+    } else {
+        Err(alloc::format!("port(s) {:?} didn't come back", down))
+    }
 }
 
 // Capability bits (CAP, CAP2, GHC, BOHC) and port registers used below.
@@ -221,6 +267,8 @@ fn setup_port(
         crate::serial_println!("[AHCI] Port {}: start() failed — skipping port setup.", port_num);
         return;
     }
+    // The ABAR: ports are 0x80 apart from +0x100.
+    RUNNING.lock().push((port as *mut HbaPort as u64 - 0x100 - 0x80 * port_num as u64, port_num, dma_phys));
 
     println!("  -> Port {}: Initialized and Running.", port_num);
     

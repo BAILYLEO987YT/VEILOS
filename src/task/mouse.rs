@@ -2,7 +2,7 @@ use conquer_once::spin::Lazy;
 use crossbeam_queue::ArrayQueue;
 use x86_64::instructions::port::Port;
 use spin::Mutex;
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 static MOUSE_BYTE_QUEUE: Lazy<ArrayQueue<u8>> = Lazy::new(|| ArrayQueue::new(256));
 
@@ -31,6 +31,13 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
 /// Bytes in a packet: 3, or 4 once the mouse says it has a wheel.
 static PACKET_SIZE: AtomicUsize = AtomicUsize::new(3);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// Set after S3: the 8042 and the mouse lost their setup (sys/sleep.rs).
+static REINIT: AtomicBool = AtomicBool::new(false);
+
+/// After waking from sleep: the mouse task sets the PS/2 mouse up again.
+pub fn after_wake() {
+    REINIT.store(true, Ordering::Release);
+}
 
 pub fn add_byte(byte: u8) {
     if let Err(_) = MOUSE_BYTE_QUEUE.push(byte) {
@@ -347,6 +354,11 @@ pub async fn mouse_tick() {
     let mut i = 0;
 
     loop {
+        if REINIT.swap(false, Ordering::AcqRel) {
+            while MOUSE_BYTE_QUEUE.pop().is_some() {}
+            i = 0;
+            hw_init().await;
+        }
         // 1. Drain the entire accumulated packet queue instantly.
         while let Some(byte) = MOUSE_BYTE_QUEUE.pop() {
             // -----| packet synchronisation |-----

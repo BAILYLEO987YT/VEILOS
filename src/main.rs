@@ -253,6 +253,12 @@ pub fn serial_tick() {
     }
 }
 
+/// Send what is queued now, waiting for the port (queueing stays on): for
+/// a stretch without timer ticks, such as waking from sleep.
+pub fn serial_flush() {
+    SERIAL_QUEUE.lock().drain();
+}
+
 /// At a panic: send what is queued and everything after straight away.
 pub fn serial_sync() {
     SERIAL_ASYNC.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -520,6 +526,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
     crate::sys::mce::report_previous();
+    crate::sys::sleep::report_previous();
     if crate::fs::block::root_on_ram_disk() {
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
@@ -1058,6 +1065,9 @@ async fn gui_refresh_task() {
             ui_dirty = true;
         }
 
+        if crate::gui::ui::take_full_repaint() {
+            ui_dirty = true;
+        }
         // Advance animations for focused windows or wallpaper
         if !ui_dirty && (crate::userland::apps::needs_animation_refresh(ms) || crate::gui::desktop::needs_wallpaper_refresh(ms)) {
             ui_dirty = true;

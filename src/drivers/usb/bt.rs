@@ -621,7 +621,12 @@ impl Adapter {
             self.step("checking the adapter");
             if !self.alive() {
                 crate::serial_println!("[BT] adapter gone");
-                x86_64::instructions::interrupts::without_interrupts(|| *INFO.lock() = None);
+                // Sound back to the speakers; the adapter's details go,
+                // unless it is already back (after sleep) and waits to start.
+                crate::drivers::audio::set_bluetooth(false);
+                if PENDING.lock().is_empty() {
+                    x86_64::instructions::interrupts::without_interrupts(|| *INFO.lock() = None);
+                }
                 return;
             }
             let reqs: Vec<Req> = x86_64::instructions::interrupts::without_interrupts(|| core::mem::take(&mut *REQUESTS.lock()));

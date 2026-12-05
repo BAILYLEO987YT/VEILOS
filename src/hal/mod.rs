@@ -91,6 +91,13 @@ pub struct Driver {
     /// Let go of the device (stop DMA, drop it from the logical device) so it
     /// can be removed. None: the driver can't, and hot-removal is refused.
     pub remove: Option<fn(&PciDevice) -> Result<(), String>>,
+    /// Before S3 (sleep.rs): stop DMA and anything that would touch the
+    /// device while it is off. None: nothing to do.
+    pub suspend: Option<fn(&PciDevice)>,
+    /// After S3: the device lost power; its PCI configuration is already
+    /// back. Set it up again so what used it carries on. None: it is left
+    /// as the firmware leaves it (unusable until the next boot).
+    pub resume: Option<fn(&PciDevice) -> Result<(), String>>,
 }
 
 /// Every driver the kernel has, in match priority order.
@@ -332,4 +339,169 @@ pub fn describe() -> Vec<String> {
             )
         })
         .collect()
+}
+
+// -----| S3 sleep (sys/sleep.rs) |-----
+
+/// A device's PCI configuration, kept over S3: everything a device loses
+/// that firmware doesn't put back (BARs, command, bridge windows, MSI).
+pub struct SavedConfig {
+    pci: PciDevice,
+    header: [u32; 16],
+    msi: Option<(u8, [u32; 6])>,
+    msix: Option<(u8, u16)>,
+    pcie: Option<(u8, u16, u16)>,
+}
+
+/// The host and ISA/LPC bridges' chipset registers (config 0x40-0xFF: on
+/// Intel the ACPI I/O base and enable, RCBA, interrupt routing). Firmware
+/// normally sets them again on wake from S3; QEMU's doesn't, and without
+/// them the ACPI power registers vanish.
+pub struct ChipsetConfig {
+    regs: Vec<(PciDevice, [u32; 48])>,
+}
+
+pub fn save_chipset() -> ChipsetConfig {
+    let regs = DEVICES
+        .lock()
+        .iter()
+        .filter(|d| d.state != DeviceState::Removed && d.pci.class == 0x06 && d.pci.subclass <= 0x01)
+        .map(|d| {
+            let a = d.pci.address();
+            let mut v = [0u32; 48];
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = a.read_u32(0x40 + 4 * i as u8);
+            }
+            (d.pci.clone(), v)
+        })
+        .collect();
+    ChipsetConfig { regs }
+}
+
+/// Write back the dwords that changed, in order (the I/O base before its
+/// enable bit). Returns how many.
+pub fn restore_chipset(c: &ChipsetConfig) -> usize {
+    let mut n = 0;
+    for (pci, v) in &c.regs {
+        let a = pci.address();
+        for (i, &x) in v.iter().enumerate() {
+            let off = 0x40 + 4 * i as u8;
+            if a.read_u32(off) != x {
+                a.write_u32(off, x);
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn driver_of(d: &Device) -> Option<&'static Driver> {
+    DRIVERS.iter().find(|drv| Some(drv.name) == d.driver)
+}
+
+/// Before S3: bound devices' drivers stop them (last bound first), then
+/// every device's configuration is read.
+pub fn suspend_devices() -> Vec<SavedConfig> {
+    let devices: Vec<Device> = DEVICES.lock().clone();
+    for d in devices.iter().rev().filter(|d| d.state == DeviceState::Bound) {
+        if let Some(f) = driver_of(d).and_then(|drv| drv.suspend) {
+            crate::serial_println!("[HAL] suspend {} ({})", d.location(), d.driver.unwrap_or("?"));
+            f(&d.pci);
+        }
+    }
+    devices
+        .iter()
+        .filter(|d| d.state != DeviceState::Removed)
+        .map(|d| {
+            let a = d.pci.address();
+            let mut header = [0u32; 16];
+            for (i, h) in header.iter_mut().enumerate() {
+                *h = a.read_u32(i as u8 * 4);
+            }
+            let msi = d.pci.find_capability(crate::hal::pci::CAP_ID_MSI).map(|o| {
+                let mut v = [0u32; 6];
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = a.read_u32(o + 4 * i as u8);
+                }
+                (o, v)
+            });
+            let msix = d.pci.find_capability(crate::hal::pci::CAP_ID_MSIX).map(|o| (o, a.read_u16(o + 2)));
+            let pcie = d.pci.find_capability(crate::hal::pci::CAP_ID_PCIE).map(|o| (o, a.read_u16(o + 8), a.read_u16(o + 0x10)));
+            SavedConfig { pci: d.pci.clone(), header, msi, msix, pcie }
+        })
+        .collect()
+}
+
+/// After S3: configurations back (in bus order, so bridges come before
+/// what's behind them; the command register last), then each bound
+/// driver's `resume`. Lines for the log.
+pub fn resume_devices(saved: &[SavedConfig]) -> Vec<String> {
+    for c in saved {
+        let a = c.pci.address();
+        if a.read_u32(0) != c.header[0] {
+            crate::serial_println!("[HAL] {:02x}:{:02x}.{}: gone after waking", c.pci.bus, c.pci.device, c.pci.function);
+            continue;
+        }
+        let put = |off: u8, v: u32| {
+            if a.read_u32(off) != v {
+                a.write_u32(off, v);
+            }
+        };
+        a.write_u8(0x0C, c.header[3] as u8);
+        a.write_u8(0x0D, (c.header[3] >> 8) as u8);
+        if c.pci.header_type & 0x7F == 1 {
+            put(0x18, c.header[6]); // bus numbers first: they reach what's behind
+            put(0x10, c.header[4]);
+            put(0x14, c.header[5]);
+            a.write_u16(0x1C, c.header[7] as u16); // I/O window (status above is RW1C)
+            for i in 8..=12 {
+                put(i * 4, c.header[i as usize]);
+            }
+            put(0x38, c.header[14]);
+            a.write_u8(0x3C, c.header[15] as u8);
+            a.write_u16(0x3E, (c.header[15] >> 16) as u16);
+        } else {
+            for i in 4..=9 {
+                put(i * 4, c.header[i as usize]);
+            }
+            put(0x30, c.header[12]);
+            a.write_u8(0x3C, c.header[15] as u8);
+        }
+        if let Some((o, devctl, lnkctl)) = c.pcie {
+            a.write_u16(o + 8, devctl);
+            a.write_u16(o + 0x10, lnkctl & !(1 << 5)); // not Retrain Link
+        }
+        if let Some((o, v)) = c.msi {
+            for i in 1..6u8 {
+                a.write_u32(o + 4 * i, v[i as usize]);
+            }
+            a.write_u16(o + 2, (v[0] >> 16) as u16);
+        }
+        if let Some((o, ctl)) = c.msix {
+            a.write_u16(o + 2, ctl);
+        }
+        a.write_u16(0x04, c.header[1] as u16);
+    }
+    let devices: Vec<Device> = DEVICES.lock().clone();
+    let mut lines = Vec::new();
+    for d in devices.iter().filter(|d| d.state == DeviceState::Bound) {
+        let name = d.driver.unwrap_or("?");
+        crate::sys::sleep::mark_device(d.pci.bus, d.pci.device, d.pci.function);
+        let line = match driver_of(d).and_then(|drv| drv.resume) {
+            Some(f) => match f(&d.pci) {
+                Ok(()) => format!("{} ({}): back", d.location(), name),
+                Err(e) => format!("{} ({}): {}", d.location(), name, e),
+            },
+            None if driver_of(d).is_none() => format!("{} ({}): not VEILOS's own driver, left alone", d.location(), name),
+            None => format!("{} ({}): can't be woken yet; unusable until restart", d.location(), name),
+        };
+        crate::serial_println!("[HAL] resume {}", line);
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether `d`'s driver can set it up again after S3.
+pub fn can_resume(d: &Device) -> bool {
+    driver_of(d).is_some_and(|drv| drv.resume.is_some())
 }

@@ -1174,6 +1174,8 @@ pub const VIRTIO_NET_DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: is_virtio_net,
     probe: probe_virtio_net,
     remove: Some(remove_virtio_net),
+    suspend: None,
+    resume: None,
 };
 
 /// Hot-removal: the NIC leaves the logical NIC (dropping it resets the

@@ -421,6 +421,13 @@ fn with_frames<R>(f: impl FnOnce(&mut FrameBitmap) -> R) -> Option<R> {
 
 /// Number of free frames (diagnostics).
 /// Frames there were to start with (0 before the allocator is up).
+/// Whether all of [start, end) is usable RAM in the boot memory map, below
+/// 1 MiB included (those frames are never handed out, but the map still
+/// says whether the firmware or the bootloader keeps something there).
+pub fn is_usable_ram_range(start: u64, end: u64) -> bool {
+    with_frames(|f| f.usable[..f.usable_count].iter().any(|&(s, e)| start >= s && end <= e)).unwrap_or(false)
+}
+
 pub fn total_frame_count() -> usize {
     TOTAL_FRAMES.load(core::sync::atomic::Ordering::Relaxed)
 }

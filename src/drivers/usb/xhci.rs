@@ -216,6 +216,9 @@ pub struct MscFound {
     pub interface: u8,
     pub bulk_in: Endpoint,
     pub bulk_out: Endpoint,
+    /// Where it is plugged in ("3", "3.2"): a disk that comes back there
+    /// after sleep is the same disk.
+    pub path: String,
 }
 
 /// A Bluetooth adapter (HCI over USB: class E0, subclass 1, protocol 1),
@@ -268,6 +271,11 @@ const HUB_C_BH_PORT_RESET: u16 = 29;
 
 pub struct Controller {
     pub name: String,
+    /// Capability registers (BAR0), and where the DCBAA and event ring
+    /// segment table are: set up again after S3 (`restart`).
+    base: u64,
+    dcbaa_phys: u64,
+    erst_phys: u64,
     op: u64,
     rt: u64,
     db: u64,
@@ -385,6 +393,53 @@ pub fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     CONTROLLERS.lock().push(c.clone());
     for m in found {
         super::msc::attach(c.clone(), m);
+    }
+    let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
+    for b in bt {
+        super::bt::attach(c.clone(), b);
+    }
+    Ok(())
+}
+
+/// Before S3: stop the controller (no DMA while it is off).
+pub fn suspend(dev: &crate::hal::pci::PciDevice) {
+    let name = format!("{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
+    let list: Vec<Arc<Mutex<Controller>>> = CONTROLLERS.lock().clone();
+    for c in list {
+        let c = c.lock();
+        if c.name == name {
+            w32(c.op, r32(c.op) & !1);
+            crate::arch::time::spin_until(100_000, || r32(c.op + 4) & 1 != 0);
+        }
+    }
+}
+
+/// After S3: the controller set up again and its devices found again.
+/// Keyboards and mice work as when plugged in; a USB disk goes back to the
+/// disk it was (msc::attach_after_wake), so a root volume on it carries on.
+pub fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
+    let name = format!("{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
+    let list: Vec<Arc<Mutex<Controller>>> = CONTROLLERS.lock().clone();
+    let c = list.into_iter().find(|c| c.lock().name == name).ok_or_else(|| String::from("not set up"))?;
+    let found = {
+        let mut g = c.lock();
+        g.restart()?;
+        if g.irq != "polled" {
+            match route_interrupt(dev, dev.bar(0).size as u64) {
+                Some(how) => {
+                    g.irq = how;
+                    g.enable_interrupter();
+                }
+                None => {
+                    g.irq = "polled";
+                    ALL_IRQ.store(false, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        g.scan_ports()
+    };
+    for m in found {
+        super::msc::attach_after_wake(c.clone(), m);
     }
     let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
     for b in bt {
@@ -559,6 +614,9 @@ impl Controller {
         slots.resize_with(max_slots as usize + 1, || None);
         Ok(Self {
             name,
+            base,
+            dcbaa_phys,
+            erst_phys,
             op,
             rt,
             db,
@@ -579,6 +637,55 @@ impl Controller {
             bt_found: Vec::new(),
             bt_dma: None,
         })
+    }
+
+    /// After S3: the controller reset and set up again on the same memory
+    /// (DCBAA, scratchpad, command and event rings), running, with no
+    /// devices: every slot's generation moves on, so what used them stops,
+    /// and `scan_ports` sets up what is plugged in now.
+    fn restart(&mut self) -> Result<(), String> {
+        let op = self.op;
+        take_from_firmware(self.base, r32(self.base + 0x10));
+        w32(op, r32(op) & !1);
+        if !crate::arch::time::spin_until(100_000, || r32(op + 4) & 1 != 0) {
+            return Err(String::from("didn't halt"));
+        }
+        w32(op, r32(op) | 2);
+        if !crate::arch::time::spin_until(1_000_000, || r32(op) & 2 == 0 && r32(op + 4) & (1 << 11) == 0) {
+            return Err(String::from("reset didn't finish"));
+        }
+        w32(op + 0x38, self.max_slots as u32);
+        for i in 1..=self.max_slots as usize {
+            unsafe { self.dcbaa.add(i).write_volatile(0) };
+        }
+        w64(op + 0x30, self.dcbaa_phys);
+        unsafe { core::ptr::write_bytes(self.cmd.trbs as *mut u8, 0, RING_TRBS * 16) };
+        self.cmd.enqueue = 0;
+        self.cmd.cycle = true;
+        self.cmd.write(RING_TRBS - 1, self.cmd.phys, 0, TRB_LINK << 10 | TRB_TC);
+        w64(op + 0x18, self.cmd.phys | 1);
+        unsafe { core::ptr::write_bytes(self.events.trbs as *mut u8, 0, EVENT_TRBS * 16) };
+        self.events.dequeue = 0;
+        self.events.cycle = true;
+        let ir = self.rt + 0x20;
+        w32(ir + 8, 1);
+        w64(ir + 0x18, self.events.phys);
+        w64(ir + 0x10, self.erst_phys);
+        w32(op, r32(op) | 1);
+        if !crate::arch::time::spin_until(100_000, || r32(op + 4) & 1 == 0) {
+            return Err(String::from("didn't start"));
+        }
+        for s in self.slots.iter_mut() {
+            *s = None;
+        }
+        for g in self.gens.iter_mut() {
+            *g = g.wrapping_add(1);
+        }
+        self.cmd_done = None;
+        self.root_changes.clear();
+        self.hotplug = false;
+        self.bt_found.clear();
+        Ok(())
     }
 
     // -----| events |-----
@@ -915,7 +1022,7 @@ impl Controller {
             if let (Some(bin), Some(bout)) = (bin, bout) {
                 eps.push(*bin);
                 eps.push(*bout);
-                msc = Some(MscFound { slot, generation: self.gens[slot as usize], interface: i.number, bulk_in: *bin, bulk_out: *bout });
+                msc = Some(MscFound { slot, generation: self.gens[slot as usize], interface: i.number, bulk_in: *bin, bulk_out: *bout, path: at.path() });
             }
         }
         self.configure_endpoints(slot, speed, &eps, None)?;

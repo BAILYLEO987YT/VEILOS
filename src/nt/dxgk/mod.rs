@@ -1503,3 +1503,8 @@ pub fn describe() -> Vec<String> {
     }
     out
 }
+
+/// A Windows display driver has an adapter (S3 can't put it to sleep yet).
+pub fn adapters_running() -> bool {
+    ADAPTERS.try_lock().map_or(true, |a| !a.is_empty())
+}

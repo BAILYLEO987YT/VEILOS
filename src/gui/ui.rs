@@ -1833,3 +1833,15 @@ pub fn draw_status_bar() {
     };
     draw_string(label, x + 10, y + 12, mode_color);
 }
+
+/// The whole screen is to be painted again (the display lost its picture:
+/// after S3). The desktop's loop takes it.
+static FULL_REPAINT: AtomicBool = AtomicBool::new(false);
+
+pub fn request_full_repaint() {
+    FULL_REPAINT.store(true, AtomicOrd::Release);
+}
+
+pub fn take_full_repaint() -> bool {
+    FULL_REPAINT.swap(false, AtomicOrd::AcqRel)
+}

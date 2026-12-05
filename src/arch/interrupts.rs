@@ -1184,3 +1184,19 @@ extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFr
 
     end_of_interrupt(InterruptIndex::Mouse);
 }
+
+/// After S3: the 8259s back to VEILOS's vectors, with these masks (all
+/// masked once the I/O APIC delivers interrupts), and the PIT at 1 kHz.
+pub fn restore_legacy(masks: [u8; 2]) {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let mut pics = PICS.lock();
+        pics.initialize();
+        pics.write_masks(masks[0], masks[1]);
+    });
+    init_pit();
+}
+
+/// The 8259 masks, for `restore_legacy`.
+pub fn legacy_masks() -> [u8; 2] {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe { PICS.lock().read_masks() })
+}

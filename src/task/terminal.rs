@@ -854,6 +854,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" UTIL:    ECHO  DATE  UPTIME  CPU  FREE  NET STATUS  PEERS  DMESG [TEXT]"));
             history.push(String::from(" WI-FI:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" POWER:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
+            history.push(String::from(" POWER:   SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
             history.push(String::from(" MESH:    PING [IP]  EXEC [ID/ALIAS] [CMD] [ARGS]  DFSGET [ID/ALIAS] [PATH] [LOCAL]  DFSPUT [LOCAL] [ID/ALIAS] [PATH]  (see PEERS for aliases like peer1)"));
             history.push(String::from(" OFFLOAD: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
@@ -2024,6 +2025,22 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 }
                 for l in lines {
                     history.push(l.chars().take(110).collect());
+                }
+            }
+        }
+        "SLEEP" | "SUSPEND" => {
+            // ACPI S3 (sleep.rs): the power button wakes the PC.
+            // SLEEP STATUS says whether it can, and how the last went.
+            if parts.get(1).copied() == Some("STATUS") {
+                history.push(crate::sys::sleep::summary());
+            } else {
+                match crate::sys::sleep::suspend() {
+                    Ok(text) => {
+                        for l in text.lines() {
+                            history.push(l.chars().take(110).collect());
+                        }
+                    }
+                    Err(e) => history.push(alloc::format!("Can't sleep: {}", e)),
                 }
             }
         }
