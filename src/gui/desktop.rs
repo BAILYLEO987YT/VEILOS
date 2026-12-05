@@ -42,7 +42,7 @@ use alloc::boxed::Box;
 use spin::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicBool, Ordering};
 use crate::println;
-use crate::gui::ui::{screen_w, screen_h};
+use crate::gui::ui::screen_w;
 use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{Widget, Renderer, Rect, ThemeKind, ACTIVE_THEME};
 use crate::net::distributed::NodeId;
@@ -78,6 +78,43 @@ pub fn schedule_close_silent(veilos_id: u32) {
 // drain_deferred_clicks() is called from gui_refresh_task (safe executor
 // context) every frame to actually execute them.
 static DEFERRED_CLICKS: Mutex<Vec<PendingClick>> = Mutex::new(Vec::new());
+
+/// A File Manager's menu action, for the window `window_id` that opened the
+/// menu, or (window 0) copying dropped files to the desktop.
+fn run_menu_action(action: ContextAction, window_id: u32) {
+    // Into the signed-in user's desktop folder, as a paste there (a file of
+    // the same name is kept).
+    match action {
+        // Asking first if names on the desktop are taken; the folders
+        // involved are read again (apps::finish_transfer_to).
+        ContextAction::CopyToDesktop(paths) => {
+            crate::gui::desktop_files::drop_here(paths, false);
+            return;
+        }
+        ContextAction::MoveToDesktop(paths) => {
+            crate::gui::desktop_files::drop_here(paths, true);
+            return;
+        }
+        _ => {}
+    }
+    let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) else { return };
+    match action {
+        // Into that folder, or the one the window shows; if names there are
+        // taken, the window asks first (FileManagerState::transfer).
+        ContextAction::PasteInto(_) | ContextAction::Paste => {
+            let files = crate::gui::clipboard::CLIPBOARD.lock().paste_files(0);
+            if let Some((paths, is_cut)) = files {
+                let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+                let dir = match action {
+                    ContextAction::PasteInto(dir) => dir,
+                    _ => fm.cwd.clone(),
+                };
+                fm.transfer(paths, dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
+            }
+        }
+        other => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().run_action(&other),
+    }
+}
 
 /// Drain and dispatch any deferred desktop-icon / app-launcher clicks.
 /// MUST be called from the executor (gui_refresh_task), never from the ISR.
@@ -188,6 +225,11 @@ impl DesktopWindow {
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> WindowHit {
+        // A minimized window isn't drawn, so it takes no clicks: without
+        // this, clicking where it last stood focused it while hidden.
+        if self.state == WindowState::Minimized {
+            return WindowHit::None;
+        }
         if self.frameless {
             return if self.rect.contains(x, y) { WindowHit::Content } else { WindowHit::None };
         }
@@ -269,8 +311,9 @@ pub enum PendingClick {
     RightClick { window_id: u32, x: i32, y: i32 },
     OpenAppLauncher,
     DesktopIcon(String),
-    DesktopIconRightClick(String),
-    DesktopRightClick,
+    /// A right click on a desktop icon, or on empty desktop, at (x, y).
+    DesktopIconRightClick(String, i32, i32),
+    DesktopRightClick(i32, i32),
 }
 
 // =====================================================================
@@ -479,7 +522,7 @@ impl DesktopWindowManager {
         // duplicate removal is harmless (retain with no match is a no-op).
         self.windows.retain(|w| w.id != id);
         if self.focused_id == Some(id) {
-            self.focused_id = self.windows.last().map(|w| w.id);
+            self.focus_next(id);
         }
         self.z_order_dirty = true;
     }
@@ -490,7 +533,7 @@ impl DesktopWindowManager {
     pub fn close_silent(&mut self, id: u32) {
         self.windows.retain(|w| w.id != id);
         if self.focused_id == Some(id) {
-            self.focused_id = self.windows.last().map(|w| w.id);
+            self.focus_next(id);
         }
         self.z_order_dirty = true;
     }
@@ -518,9 +561,40 @@ impl DesktopWindowManager {
         self.z_order_dirty = true;
     }
 
+    /// No window has the keyboard (a click on the desktop): the desktop
+    /// does (desktop_files).
+    pub fn blur(&mut self) {
+        self.focused_id = None;
+        crate::sched::kthread::FOREGROUND_PID.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn minimize(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
             w.state = WindowState::Minimized;
+        }
+        if self.focused_id == Some(id) {
+            self.focus_next(id);
+        }
+    }
+
+    /// Give the keyboard to the topmost window still showing other than
+    /// `except` (not to a minimized one, where typing would go unseen), or
+    /// to none.
+    fn focus_next(&mut self, except: u32) {
+        let next = self.windows.iter()
+            .filter(|w| w.id != except && w.state != WindowState::Minimized && !w.frameless)
+            .max_by_key(|w| w.z_order)
+            .map(|w| w.id);
+        match next {
+            Some(n) => {
+                // focus() returns early for the focused window.
+                self.focused_id = None;
+                self.focus(n);
+            }
+            None => {
+                self.focused_id = None;
+                crate::sched::kthread::FOREGROUND_PID.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -540,6 +614,11 @@ impl DesktopWindowManager {
                 _ => {}
             }
         }
+    }
+
+    /// Whether any part of a window (frame, title bar, content) is at (x, y).
+    pub fn window_at(&self, x: i32, y: i32) -> bool {
+        self.windows.iter().any(|w| w.hit_test(x, y) != WindowHit::None)
     }
 
     /// The window whose content is at (x, y), if the topmost there is one.
@@ -647,7 +726,15 @@ impl DesktopWindowManager {
             _ => return true,
         }
 
-        if orig_tx == t_x && orig_ty == t_y { return true; }
+        if orig_tx == t_x && orig_ty == t_y {
+            // Already at the grid's edge that way: fill the cell it's in (a
+            // window dragged or resized loose used to stay as it was).
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.rect = Rect::new(old_tx, old_ty, old_tw, old_th);
+                w.dirty = true;
+            }
+            return true;
+        }
 
         let tx = x_lines[t_x];
         let ty = y_lines[t_y];
@@ -693,11 +780,25 @@ impl DesktopWindowManager {
         let (x_lines, y_lines) = if snap_dist > 0 { self.get_grid_lines() } else { (Vec::new(), Vec::new()) };
 
         if let Some(id) = self.dragging_id {
-            let ox = self.drag_offset_x;
+            let mut ox = self.drag_offset_x;
             let oy = self.drag_offset_y;
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                // Dragging a maximized window un-maximizes it, keeping the
+                // pointer at the same fraction of the (narrower) title bar.
+                if w.state == WindowState::Maximized {
+                    // Not for the jitter of a click: wait for a real drag.
+                    let (px, py) = (w.rect.x + ox, w.rect.y + oy);
+                    if (x - px).abs() <= 4 && (y - py).abs() <= 4 {
+                        return;
+                    }
+                    let full_w = w.rect.w.max(1) as i64;
+                    ox = (ox as i64 * w.saved_rect.w as i64 / full_w) as i32;
+                    w.rect = w.saved_rect;
+                    w.state = WindowState::Normal;
+                    self.drag_offset_x = ox;
+                }
                 let mut nx = x - ox;
-                let top = work_area().0;
+                let (top, bottom) = work_area();
                 let mut ny = (y - oy).max(top);
                 
                 if snap_dist > 0 {
@@ -724,8 +825,13 @@ impl DesktopWindowManager {
                     }
                 }
                 
-                w.rect.x = nx;
-                w.rect.y = ny.max(top);
+                // Keep enough of the title bar on screen to grab it again.
+                const GRIP: i32 = 48;
+                let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+                let max_x = (screen_w() as i32 - GRIP).max(0);
+                let min_x = (GRIP - w.rect.w as i32).min(max_x);
+                w.rect.x = nx.clamp(min_x, max_x);
+                w.rect.y = ny.min(bottom - title_h).max(top);
                 w.dirty  = true;
             }
         } else if let Some(id) = self.resizing_id {
@@ -870,6 +976,18 @@ pub struct DesktopBackground {
     /// path fails to load, this one gets its turn instead of being lost.
     pub fallback_wallpaper_path: Option<String>,
     pub wallpaper_position: WallpaperPosition,
+    /// The icon a single click selected; a second click opens it.
+    pub selected: Option<String>,
+    /// When the selected icon was last clicked (TICKS, ms).
+    pub selected_at: u64,
+    /// An icon being renamed: the name typed, under it (desktop_files).
+    pub rename: Option<crate::userland::apps::NameEdit>,
+    /// The delete question, "Replace or skip?" or Properties, over
+    /// everything (desktop_files).
+    pub panel: Option<crate::gui::desktop_files::DeskPanel>,
+    /// The folder `entries` were read from (get_desktop_dir, or /desktop
+    /// if that couldn't be read): where their thumbnails are read.
+    listed_dir: String,
 }
 
 impl DesktopBackground {
@@ -889,6 +1007,11 @@ impl DesktopBackground {
             pending_wallpaper_path: None,
             fallback_wallpaper_path: None,
             wallpaper_position: WallpaperPosition::Stretch,
+            selected: None,
+            selected_at: 0,
+            rename: None,
+            panel: None,
+            listed_dir: String::new(),
         }
     }
 
@@ -986,7 +1109,7 @@ impl DesktopBackground {
                 notify(
                     NotifCategory::Warning,
                     "Wallpaper",
-                    &alloc::format!("could not load {} (8.3 names only, JPG/PNG/GIF)", path),
+                    &alloc::format!("could not load {} (a JPG, PNG or GIF)", path),
                 );
                 // Keep the current wallpaper; with none, try the request this one replaced.
                 if self.wallpaper_path.is_none() {
@@ -1011,15 +1134,21 @@ impl DesktopBackground {
 
         if ms - self.last_refresh < 2000 { return; } // refresh file list every 2 seconds
         self.last_refresh = ms;
-        
+        self.reload();
+    }
+
+    /// Read the desktop's folder again (now: a file made, renamed or
+    /// deleted shows at once). A selection or rename of a file that's gone
+    /// goes too.
+    pub fn reload(&mut self) {
         let vfs = &crate::fs::vfs::VFS;
         self.entries.clear();
-        let target_dir = self.get_desktop_dir();
-        
+        let mut target_dir = self.get_desktop_dir();
         let list = match vfs.list_dir(&target_dir) {
             Ok(l) => l,
             Err(_) => {
                 if target_dir != "/desktop" {
+                    target_dir = String::from("/desktop");
                     vfs.list_dir("/desktop").unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1032,9 +1161,38 @@ impl DesktopBackground {
                 continue;
             }
             self.entries.push(crate::userland::apps::FileEntry {
-                name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory
+                name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory,
+                mtime: e.mtime,
             });
         }
+        // Folders first, then by name: an icon keeps its place by its name
+        // (a renamed one moves to where its new name goes), not by where
+        // FAT put it in the folder.
+        crate::userland::apps::sort_entries(&mut self.entries, crate::userland::apps::SortBy::Name, false);
+        self.listed_dir = target_dir;
+        let has = |n: &str| self.entries.iter().any(|e| e.name == n);
+        if self.selected.as_deref().is_some_and(|n| !has(n)) { self.selected = None; }
+        if self.rename.as_ref().is_some_and(|e| !has(&e.original)) { self.rename = None; }
+    }
+
+    /// Icon `i`'s cell: icons go down a column, then on to the next.
+    fn cell(i: usize) -> Rect {
+        let (top, bottom) = work_area();
+        let per_col = ((bottom - top - 20) / DESK_CELL_H).max(1) as usize;
+        Rect::new(20 + (i / per_col) as i32 * DESK_CELL_W, top + 20 + (i % per_col) as i32 * DESK_CELL_H,
+            DESK_CELL_W as u32, DESK_CELL_H as u32)
+    }
+
+    /// The rename box, under the icon being renamed: wider than its column,
+    /// as names often are, and kept on screen.
+    pub fn rename_rect(&self) -> Option<Rect> {
+        let edit = self.rename.as_ref()?;
+        let i = self.entries.iter().position(|e| e.name == edit.original)?;
+        let c = Self::cell(i);
+        let w = 140;
+        let sw = crate::gui::ui::screen_w() as i32;
+        let x = (c.x + (DESK_CELL_W - w) / 2).clamp(2, (sw - w - 2).max(2));
+        Some(Rect::new(x, c.y + DESK_ICON + 1, w as u32, 20))
     }
 
     pub fn paint(&self) {
@@ -1112,57 +1270,51 @@ impl DesktopBackground {
         let p = t.palette;
         drop(t);
 
-        let icon_size = 48;
-        let spacing_x = 80;
-        let spacing_y = 100;
-        let (top, bottom) = work_area();
-        let mut x = 20;
-        let mut y = top + 20;
-
-        for entry in &self.entries {
-            // Draw icon background/shape
-            let icon_col = if entry.is_dir { p.accent } else { p.surface };
-            r.fill_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), icon_col);
-            if !entry.is_dir {
-                r.stroke_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), p.border);
+        let icon_size = DESK_ICON;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let Rect { x, y, .. } = Self::cell(i);
+            let (spacing_x, spacing_y) = (DESK_CELL_W, DESK_CELL_H);
+            if self.selected.as_deref() == Some(entry.name.as_str()) {
+                r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 8), p.selection);
             }
-            
-            // The name fitted to the icon's column (measured, with an
-            // ellipsis) and centred under the icon.
-            let label = r.fit_text(&entry.name, spacing_x - 4);
-            let lw = r.text_width(&label);
-            r.draw_text(&label, x + (spacing_x - lw) / 2, y + icon_size as i32 + 4, p.text_primary);
-
-            y += spacing_y;
-            if y + spacing_y > bottom {
-                y = top + 20;
-                x += spacing_x;
+            // The icon, or a picture's thumbnail once it's made.
+            let ix = x + (spacing_x - icon_size) / 2;
+            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
+                .then(|| crate::gui::thumbs::get(&crate::userland::apps::join_in(&self.listed_dir, &entry.name), entry.size, entry.mtime))
+                .flatten();
+            match thumb {
+                Some(t) => crate::gui::thumbs::draw(&t, ix, y, icon_size),
+                None => crate::gui::file_icons::draw(&r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, y, icon_size, p),
             }
+            // The name being typed, in place of the label.
+            if self.rename.as_ref().is_some_and(|e| e.original == entry.name) { continue; }
+
+            // The name in up to two lines (measured, the second ending
+            // with an ellipsis if it's still too long), centred under the
+            // icon.
+            let (one, two) = crate::userland::apps::label_lines(&r, &entry.name, spacing_x - 4);
+            let ly = y + icon_size as i32 + 4;
+            r.draw_text(&one, x + (spacing_x - r.text_width(&one)) / 2, ly, p.text_primary);
+            if let Some(two) = two {
+                r.draw_text(&two, x + (spacing_x - r.text_width(&two)) / 2, ly + crate::userland::apps::LABEL_LINE_H, p.text_primary);
+            }
+        }
+        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_rect()) {
+            crate::userland::apps::paint_edit_box(&r, edit, f, p);
         }
     }
 
     pub fn hit_test(&self, mx: i32, my: i32) -> Option<String> {
-        let spacing_x = 80;
-        let spacing_y = 100;
-        let (top, bottom) = work_area();
-        let mut x = 20;
-        let mut y = top + 20;
-
-        for entry in &self.entries {
-            let rect = Rect::new(x, y, spacing_x as u32, spacing_y as u32);
-            if rect.contains(mx, my) {
-                return Some(entry.name.clone());
-            }
-
-            y += spacing_y;
-            if y + spacing_y > bottom {
-                y = top + 20;
-                x += spacing_x;
-            }
-        }
-        None
+        self.entries.iter().enumerate()
+            .find(|&(i, _)| Self::cell(i).contains(mx, my))
+            .map(|(_, e)| e.name.clone())
     }
 }
+
+/// A desktop icon's cell, and its picture's size.
+const DESK_CELL_W: i32 = 80;
+const DESK_CELL_H: i32 = 100;
+const DESK_ICON: i32 = 48;
 pub static DESKTOP_BG: Mutex<DesktopBackground> = Mutex::new(DesktopBackground::new());
 
 // =====================================================================
@@ -1216,7 +1368,8 @@ impl Panel {
         for win in listed {
             self.taskbar_buttons.push(TaskbarButton {
                 window_id: win.id,
-                label:     win.title[..win.title.len().min(14)].to_uppercase(),
+                // Characters, not bytes: slicing a title mid-character panics.
+                label:     win.title.chars().take(14).collect::<String>().to_uppercase(),
                 active:    wm.focused_id == Some(win.id),
             });
         }
@@ -1354,7 +1507,8 @@ impl NotificationSystem {
 
     pub fn paint(&self) {
         let r = Renderer::new(0);
-        let mut y = screen_h() as i32 - TOAST_H as i32 - 8;
+        // Above the shell's taskbar, which is at the bottom (work_area).
+        let mut y = work_area().1 - TOAST_H as i32 - 8;
         let x     = screen_w() as i32 - TOAST_W as i32 - 8;
 
         for toast in self.toasts.iter().rev() {
@@ -1393,6 +1547,30 @@ impl NotificationSystem {
 
 pub static NOTIF_SYS: Mutex<NotificationSystem> = Mutex::new(NotificationSystem::new());
 
+/// The action waiting for its second click (confirm_twice), and when it was
+/// asked for.
+static CONFIRM_ARMED: Mutex<Option<(&'static str, u64)>> = Mutex::new(None);
+const CONFIRM_MS: u64 = 5000;
+
+/// Ask before something that can't be undone (shut down, sign out): the first
+/// call says so in a notification and returns false; the same action again
+/// within 5 s returns true.
+pub fn confirm_twice(action: &'static str, prompt: &str) -> bool {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    {
+        let mut armed = CONFIRM_ARMED.lock();
+        if let Some((a, at)) = *armed {
+            if a == action && now.saturating_sub(at) < CONFIRM_MS {
+                *armed = None;
+                return true;
+            }
+        }
+        *armed = Some((action, now));
+    }
+    notify(NotifCategory::Warning, action, prompt);
+    false
+}
+
 /// Push a notification.
 pub fn notify(cat: NotifCategory, title: &str, body: &str) -> u64 {
     let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
@@ -1410,8 +1588,18 @@ pub enum ContextAction {
     NewFolder, NewFile, Properties,
     ChannelSelect(crate::gui::clipboard::ClipboardChannel),
     PasteFromHistory(usize),
-    CopyToDesktop(alloc::string::String),
-    MoveToDesktop(alloc::string::String),
+    CopyToDesktop(alloc::vec::Vec<alloc::string::String>),
+    MoveToDesktop(alloc::vec::Vec<alloc::string::String>),
+    /// Paste the clipboard's files into this folder (a File Manager's
+    /// menu on a folder).
+    PasteInto(alloc::string::String),
+    /// The desktop's menu: read its folder again; open it in a File Manager.
+    Refresh,
+    OpenFolder,
+    /// A File Manager's menu on empty space: sort by a column (the one
+    /// sorted by already: the other way); the icon view (true) or details.
+    FmSort(crate::userland::apps::SortBy),
+    FmView(bool),
 }
 
 pub struct ContextMenuItem {
@@ -1427,6 +1615,8 @@ pub struct ContextMenu {
     pub visible: bool,
     pub hovered_idx: Option<usize>,
     pub source_window: Option<u32>,
+    /// Wide enough for the longest label (open), and at least 160.
+    pub w: i32,
     pub channel_dropdown_idx: Option<usize>,
     pub history_dropdown_open: bool,
 }
@@ -1439,9 +1629,69 @@ impl ContextMenu {
             visible: false,
             hovered_idx: None,
             source_window: None,
+            w: 160,
             channel_dropdown_idx: None,
             history_dropdown_open: false,
         }
+    }
+
+    /// Show `items` at (x, y), moved left or up as needed to stay on the
+    /// screen; `source` is the window it is for.
+    pub fn open(&mut self, items: Vec<ContextMenuItem>, x: i32, y: i32, source: Option<u32>) {
+        let h = 8 + items.len() as i32 * 24;
+        let (sw, sh) = (crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32);
+        // The label at x+12, and room after it for the ">" of Copy, Cut
+        // and Paste.
+        let r = Renderer::new(0);
+        let widest = items.iter().map(|i| r.text_width(&i.label)).max().unwrap_or(0);
+        self.w = (widest + 12 + 32).max(160);
+        self.items = items;
+        self.x = x.min(sw - self.w - 2).max(0);
+        self.y = y.min(sh - h - 2).max(0);
+        self.visible = true;
+        self.source_window = source;
+        self.channel_dropdown_idx = None;
+        self.history_dropdown_open = false;
+        self.hovered_idx = None;
+    }
+
+    /// Up/Down: highlight the next enabled item that way, wrapping. The
+    /// clipboard sub-menus are the pointer's; from the keyboard, Copy, Cut
+    /// and Paste act as clicking their own row does.
+    pub fn key_move(&mut self, down: bool) {
+        let n = self.items.len();
+        if n == 0 { return; }
+        self.channel_dropdown_idx = None;
+        self.history_dropdown_open = false;
+        let mut i = match self.hovered_idx {
+            Some(i) => i,
+            None if down => n - 1,
+            None => 0,
+        };
+        for _ in 0..n {
+            i = if down { (i + 1) % n } else { (i + n - 1) % n };
+            if self.items[i].enabled {
+                self.hovered_idx = Some(i);
+                return;
+            }
+        }
+    }
+
+    /// Enter: the highlighted item's action, closing the menu; nothing if
+    /// no enabled item is highlighted.
+    pub fn key_activate(&mut self) -> Option<ContextAction> {
+        let item = self.items.get(self.hovered_idx?)?;
+        if !item.enabled { return None; }
+        let action = item.action.clone();
+        self.close();
+        Some(action)
+    }
+
+    pub fn close(&mut self) {
+        self.visible = false;
+        self.hovered_idx = None;
+        self.channel_dropdown_idx = None;
+        self.history_dropdown_open = false;
     }
 
     pub fn paint(&self) {
@@ -1453,7 +1703,7 @@ impl ContextMenu {
 
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Main menu
@@ -1471,7 +1721,7 @@ impl ContextMenu {
             r.draw_text(&item.label, self.x + 12, item_y + 4, color);
 
             // Draw dropdown arrow if it's the Copy, Cut, or Paste item
-            if item.action == ContextAction::Copy || item.action == ContextAction::Cut || item.action == ContextAction::Paste {
+            if item.enabled && (item.action == ContextAction::Copy || item.action == ContextAction::Cut || item.action == ContextAction::Paste) {
                 r.draw_text(">", self.x + menu_w - 20, item_y + 4, color);
             }
         }
@@ -1533,7 +1783,7 @@ impl ContextMenu {
         
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Check channel submenu click
@@ -1622,7 +1872,7 @@ impl ContextMenu {
         if !self.visible { return; }
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         if mx >= self.x && mx < self.x + menu_w && my >= self.y && my < self.y + menu_h {
@@ -1631,7 +1881,11 @@ impl ContextMenu {
             if idx >= 0 && (idx as usize) < self.items.len() {
                 self.hovered_idx = Some(idx as usize);
                 let item = &self.items[idx as usize];
-                if item.action == ContextAction::Copy || item.action == ContextAction::Cut {
+                // A greyed-out item opens no sub-menu.
+                if !item.enabled {
+                    self.channel_dropdown_idx = None;
+                    self.history_dropdown_open = false;
+                } else if item.action == ContextAction::Copy || item.action == ContextAction::Cut {
                     self.channel_dropdown_idx = Some(idx as usize);
                     self.history_dropdown_open = false;
                 } else if item.action == ContextAction::Paste {
@@ -1964,8 +2218,8 @@ fn remove_contents(dir: &str) {
     }
 }
 
-/// Sign the user out: end their programs, close every window and clear the
-/// apps' contents, so the next person to sign in sees nothing of theirs
+/// Sign the user out: end their programs (session_end asked them first),
+/// close every window and clear the apps' contents, so the next person to sign in sees nothing of theirs
 /// (signing out used to leave the last user's terminal, with its history,
 /// on the next user's desktop). Then the login screen.
 ///
@@ -1977,13 +2231,26 @@ pub fn sign_out() {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|w| (w.id, w.owner_pid)).collect()
     };
-    for &(_, pid) in &wins {
-        if pid > 0 {
-            if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                proc.terminate(0);
+    // Their programs: those with windows, and any running as them without
+    // one (a program started in the background, a console program's
+    // children). They were asked to close first (session_end); what's left
+    // ends here, as Windows ends a session's processes.
+    let uid = crate::security::access::session_uid();
+    let mut pids: alloc::vec::Vec<u32> = wins.iter().map(|&(_, pid)| pid).filter(|&pid| pid > 0).collect();
+    if uid != 0 {
+        let procs = crate::sched::process::PROCESSOR.lock().all();
+        for p in procs {
+            let pid = p.pid as u32;
+            if p.is_alive() && p.uid.load(Ordering::Relaxed) == uid && !pids.contains(&pid) {
+                pids.push(pid);
             }
-            crate::exec::loader::request_kill(pid);
         }
+    }
+    for &pid in &pids {
+        if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
+            proc.terminate(0);
+        }
+        crate::exec::loader::request_kill(pid);
     }
     {
         let mut wm = DESKTOP_WM.lock();
@@ -2079,12 +2346,12 @@ pub fn dispatch_pending_click(click: PendingClick) {
             crate::userland::apps::open_file_absolute(&path, &name);
             return;
         }
-        PendingClick::DesktopIconRightClick(_name) => {
-            // Future: File-specific context menu
+        PendingClick::DesktopIconRightClick(name, x, y) => {
+            crate::gui::desktop_files::open_menu(Some(name), x, y);
             return;
         }
-        PendingClick::DesktopRightClick => {
-            // Future: Desktop context menu
+        PendingClick::DesktopRightClick(x, y) => {
+            crate::gui::desktop_files::open_menu(None, x, y);
             return;
         }
         PendingClick::AppContent { window_id, x, y } => (window_id, x, y, false),
@@ -2097,21 +2364,22 @@ pub fn dispatch_pending_click(click: PendingClick) {
     }
 
     if is_right {
-        // Build the basic context menu with Copy, Cut, Paste and channel selection for now.
-        let mut cm = CONTEXT_MENU.lock();
-        cm.items.clear();
-        cm.items.push(ContextMenuItem { label: String::from("Copy"), action: ContextAction::Copy, enabled: true });
-        cm.items.push(ContextMenuItem { label: String::from("Cut"), action: ContextAction::Cut, enabled: true });
-        cm.items.push(ContextMenuItem { label: String::from("Paste"), action: ContextAction::Paste, enabled: true });
-        
-        let state = crate::task::mouse::MOUSE_STATE.lock();
-        cm.x = state.x as i32;
-        cm.y = state.y as i32;
-        cm.visible = true;
-        cm.source_window = Some(window_id);
-        cm.channel_dropdown_idx = None;
-        cm.history_dropdown_open = false;
-        cm.hovered_idx = None;
+        // A File Manager's own menu: for the entries under the pointer, or
+        // the folder.
+        if let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) {
+            let items = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().context_menu(x, y);
+            if let Some(items) = items {
+                CONTEXT_MENU.lock().open(items, x, y, Some(window_id));
+            }
+            return;
+        }
+        // Otherwise Copy, Cut, Paste and channel selection.
+        let items = alloc::vec![
+            ContextMenuItem { label: String::from("Copy"), action: ContextAction::Copy, enabled: true },
+            ContextMenuItem { label: String::from("Cut"), action: ContextAction::Cut, enabled: true },
+            ContextMenuItem { label: String::from("Paste"), action: ContextAction::Paste, enabled: true },
+        ];
+        CONTEXT_MENU.lock().open(items, x, y, Some(window_id));
         return;
     }
 
@@ -2129,6 +2397,9 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().handle_click(x, y);
     } else if let Some(idx) = crate::userland::apps::mesh_manager_slot_for_window(window_id) {
         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
+        // Selecting the output with the mouse.
+        crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -2138,16 +2409,53 @@ pub fn dispatch_pending_click(click: PendingClick) {
             (y as u64) << 16 | (x as u64)
         );
     }
-    // Terminals are keyboard-driven; a content click just transfers focus,
-    // which on_mouse_down already handled before returning the PendingClick.
-    // However, we should also send a message to ensure the app knows it was clicked.
-    if let Some(_idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
-        crate::nt::win32_user::dispatch_veilos_input(window_id, crate::nt::win32_user::WM_LBUTTONDOWN, 0, (y as u64) << 16 | (x as u64));
-    }
 }
 
 /// Polls mouse input and updates the window manager state.
 /// This is called from the timer ISR so it works even when the async executor is blocked.
+/// Do what a context-menu item says, for the window the menu was opened on
+/// (`source`). From a click (poll_input) or from Enter (menu_key), both in
+/// the GUI task.
+fn run_context_action(action: ContextAction, source: Option<u32>) {
+    // The desktop's own menus.
+    if source == Some(crate::gui::desktop_files::DESKTOP_SOURCE) {
+        crate::gui::desktop_files::run(action);
+        return;
+    }
+    match action {
+        // A File Manager's own.
+        ContextAction::Open | ContextAction::Rename | ContextAction::Delete
+        | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
+        | ContextAction::SelectAll | ContextAction::PasteInto(_)
+        | ContextAction::FmSort(_) | ContextAction::FmView(_) => {
+            if let Some(id) = source { run_menu_action(action, id); }
+        }
+        // A File Manager's Paste: files into its folder.
+        ContextAction::Paste if source.is_some_and(|id| crate::userland::apps::fm_slot_for_window(id).is_some()) => {
+            if let Some(id) = source { run_menu_action(action, id); }
+        }
+        ContextAction::ChannelSelect(ch) => {
+            crate::gui::clipboard::CLIPBOARD.lock().active_channel = ch;
+        }
+        ContextAction::Copy => {
+            crate::gui::clipboard::clipboard_copy();
+        }
+        ContextAction::Cut => {
+            crate::gui::clipboard::clipboard_cut();
+        }
+        ContextAction::Paste => {
+            crate::gui::clipboard::clipboard_paste();
+        }
+        ContextAction::PasteFromHistory(idx) => {
+            crate::gui::clipboard::clipboard_paste_at(idx);
+        }
+        ContextAction::CopyToDesktop(_) | ContextAction::MoveToDesktop(_) => {
+            run_menu_action(action, 0);
+        }
+        _ => {}
+    }
+}
+
 pub fn poll_input() {
     // Drain any deferred close_silent requests from destroy_window().
     // These are queued when DESKTOP_WM was busy at the time DestroyWindow fired.
@@ -2181,64 +2489,41 @@ pub fn poll_input() {
     LAST_MX.store(mx as u32, Ordering::Relaxed);
     LAST_MY.store(my as u32, Ordering::Relaxed);
 
+    // The sign-out / shutdown bar's buttons (session_end).
+    if mb && !last_mb && crate::gui::session_end::click(mx as i32, my as i32) {
+        return;
+    }
+
     // Context menu intercept
     {
         let mut cm = CONTEXT_MENU.lock();
         if cm.visible {
-            cm.handle_hover(mx as i32, my as i32);
+            // Only when the pointer moves: every poll would otherwise take
+            // away an item picked with the arrow keys.
+            if mx as u32 != last_mx || my as u32 != last_my {
+                cm.handle_hover(mx as i32, my as i32);
+            }
             if mb && !last_mb {
+                let source = cm.source_window;
                 if let Some(action) = cm.handle_click(mx as i32, my as i32) {
                     drop(cm);
-                    match action {
-                        ContextAction::ChannelSelect(ch) => {
-                            crate::gui::clipboard::CLIPBOARD.lock().active_channel = ch;
-                        }
-                        ContextAction::Copy => {
-                            crate::gui::clipboard::clipboard_copy();
-                        }
-                        ContextAction::Cut => {
-                            crate::gui::clipboard::clipboard_cut();
-                        }
-                        ContextAction::Paste => {
-                            crate::gui::clipboard::clipboard_paste();
-                        }
-                        ContextAction::PasteFromHistory(idx) => {
-                            crate::gui::clipboard::clipboard_paste_at(idx);
-                        }
-                        ContextAction::CopyToDesktop(src) => {
-                            let file_name = src.split('/').last().unwrap_or("file");
-                            let dest = alloc::format!("/Desktop/{}", file_name);
-                            if !crate::security::access::user_may(&src, crate::security::access::Op::Read)
-                                || !crate::security::mode::user_may_change(&dest, false) {
-                                // (told in a notification)
-                            } else if let Ok(data) = crate::fs::vfs::VFS.read_file(&src) {
-                                crate::security::access::note_created(crate::security::access::session_uid(), &dest);
-                                let _ = crate::fs::vfs::VFS.write_file(&dest, &data);
-                            }
-                        }
-                        ContextAction::MoveToDesktop(src) => {
-                            let file_name = src.split('/').last().unwrap_or("file");
-                            let dest = alloc::format!("/Desktop/{}", file_name);
-                            let vfs = &crate::fs::vfs::VFS;
-                            if !crate::security::access::user_may(&src, crate::security::access::Op::Read)
-                                || !crate::security::mode::user_may_change(&dest, false) || !crate::security::mode::user_may_change(&src, true) {
-                                // (told in a notification)
-                            } else if let Ok(data) = vfs.read_file(&src) {
-                                crate::security::access::note_created(crate::security::access::session_uid(), &dest);
-                                if vfs.write_file(&dest, &data).is_ok() {
-                                    let _ = vfs.delete_file(&src);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    run_context_action(action, source);
                 }
                 return; // Swallow left click
             }
             if rmb && !last_rmb {
-                cm.visible = false;
+                cm.close();
                 return; // Swallow right click
             }
+        }
+    }
+
+    // The desktop's question or Properties panel is above the windows, and
+    // takes every press; a press away from an icon's rename box finishes
+    // the rename first (desktop_files).
+    if (mb && !last_mb) || (rmb && !last_rmb) {
+        if crate::gui::desktop_files::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
+            return;
         }
     }
 
@@ -2251,18 +2536,30 @@ pub fn poll_input() {
     // 1. Clicks and window buttons.
     let pending_click = if rmb && !last_rmb {
         if let Some(mut wm) = DESKTOP_WM.try_lock() {
-            let hit = wm.on_mouse_down(mx as i32, my as i32);
+            // A right press only goes to a window's content: through
+            // on_mouse_down it started a title-bar drag that nothing ended
+            // (on_mouse_up is left-button only), and closed on the X.
+            let over_window = wm.window_at(mx as i32, my as i32);
+            let hit = match wm.content_at(mx as i32, my as i32) {
+                Some(id) if over_window => {
+                    wm.focus(id);
+                    PendingClick::AppContent { window_id: id, x: mx as i32, y: my as i32 }
+                }
+                _ => PendingClick::None,
+            };
             match hit {
                 PendingClick::AppContent { window_id, x, y } => PendingClick::RightClick { window_id, x, y },
-                PendingClick::None => {
-                    if let Some(bg) = DESKTOP_BG.try_lock() {
-                        if let Some(name) = bg.hit_test(mx as i32, my as i32) {
-                            PendingClick::DesktopIconRightClick(name)
-                        } else {
-                            PendingClick::DesktopRightClick
-                        }
-                    } else {
-                        PendingClick::DesktopRightClick
+                PendingClick::None if !over_window => {
+                    // The panel strip is the taskbar's, not the desktop's.
+                    let in_panel = !crate::vsh::shell::is_active() && (my as i32) < PANEL_HEIGHT as i32;
+                    let (mx, my) = (mx as i32, my as i32);
+                    match DESKTOP_BG.try_lock() {
+                        _ if in_panel => PendingClick::None,
+                        Some(bg) => match bg.hit_test(mx, my) {
+                            Some(name) => PendingClick::DesktopIconRightClick(name, mx, my),
+                            None => PendingClick::DesktopRightClick(mx, my),
+                        },
+                        None => PendingClick::DesktopRightClick(mx, my),
                     }
                 }
                 _ => PendingClick::None
@@ -2333,14 +2630,35 @@ pub fn poll_input() {
                 PendingClick::None
             }
         } else if let Some(mut wm) = DESKTOP_WM.try_lock() {
+            // on_mouse_down also returns None for a window's title bar,
+            // buttons and borders: only a click on no window is the desktop's.
+            let over_window = wm.window_at(mx as i32, my as i32);
             let hit = wm.on_mouse_down(mx as i32, my as i32);
-            if hit == PendingClick::None {
-                // Clicked on empty desktop background
-                if let Some(bg) = DESKTOP_BG.try_lock() {
-                    if let Some(name) = bg.hit_test(mx as i32, my as i32) {
-                        PendingClick::DesktopIcon(name)
-                    } else {
-                        PendingClick::None
+            if hit == PendingClick::None && !over_window {
+                // Clicked on the desktop: it has the keyboard now (F2,
+                // Delete, Ctrl+C on its icons: desktop_files), not a window.
+                wm.blur();
+                // One click selects an icon, a second on the same icon
+                // within 500 ms opens it.
+                if let Some(mut bg) = DESKTOP_BG.try_lock() {
+                    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+                    match bg.hit_test(mx as i32, my as i32) {
+                        Some(name) => {
+                            if bg.selected.as_deref() == Some(name.as_str())
+                                && now.saturating_sub(bg.selected_at) < 500
+                            {
+                                bg.selected_at = 0;
+                                PendingClick::DesktopIcon(name)
+                            } else {
+                                bg.selected = Some(name);
+                                bg.selected_at = now;
+                                PendingClick::None
+                            }
+                        }
+                        None => {
+                            bg.selected = None;
+                            PendingClick::None
+                        }
                     }
                 } else {
                     PendingClick::None
@@ -2353,10 +2671,16 @@ pub fn poll_input() {
         }
     } else {
         if !mb && last_mb {
-            let mut dd = crate::userland::apps::GLOBAL_DRAG_DROP.lock();
-            if let Some(state) = dd.take() {
+            let taken = crate::userland::apps::GLOBAL_DRAG_DROP.lock().take();
+            if let Some(state) = taken {
                 if state.is_dragging {
-                    handle_drop(state.source_path, mx as i32, my as i32);
+                    handle_drop(state.sources, mx as i32, my as i32);
+                } else if let Some((wid, row)) = state.collapse_to {
+                    if let Some(idx) = crate::userland::apps::fm_slot_for_window(wid) {
+                        if let Some(mut fm) = crate::userland::apps::FILE_MANAGER_POOL[idx].try_lock() {
+                            fm.collapse_selection(row);
+                        }
+                    }
                 }
             }
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
@@ -2412,80 +2736,121 @@ pub fn poll_input() {
     }
 }
 
-pub fn handle_drop(source_path: alloc::string::String, x: i32, y: i32) {
+/// Files dragged from a File Manager were let go at (x, y): onto a File
+/// Manager they are copied into the folder under the pointer, or the one it
+/// shows (FileManagerState::drop_files, which asks before replacing); on the
+/// desktop a menu offers to copy or move them there. Onto another window,
+/// its title bar or the taskbar, nothing happens.
+pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+    let (top, bottom) = work_area();
+    if y < top || y >= bottom {
+        return;
+    }
     let wm = DESKTOP_WM.lock();
-    let target_win_id = wm.windows.iter().rev().find(|w| {
-        x >= w.rect.x && x < w.rect.x + w.rect.w as i32 &&
-        y >= w.rect.y && y < w.rect.y + w.rect.h as i32
-    }).map(|w| w.id);
+    let over_window = wm.window_at(x, y);
+    let target_win_id = wm.content_at(x, y);
     drop(wm);
 
     if let Some(id) = target_win_id {
         if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-            let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-            let target_cwd = fm.cwd.clone();
-            drop(fm);
-            
-            let source_filename = match source_path.rfind('/') {
-                Some(pos) => &source_path[pos + 1..],
-                None => &source_path,
-            };
-            
-            let target_path = if target_cwd == "/" {
-                alloc::format!("/{}", source_filename)
-            } else {
-                alloc::format!("{}/{}", target_cwd, source_filename)
-            };
-            
-            if target_path != source_path
-                && crate::security::access::user_may(&source_path, crate::security::access::Op::Read)
-                && crate::security::mode::user_may_change(&target_path, false) {
-                crate::security::access::note_created(crate::security::access::session_uid(), &target_path);
-                let vfs = &crate::fs::vfs::VFS;
-                if let Ok(data) = vfs.read_file(&source_path) {
-                    if vfs.write_file(&target_path, &data).is_ok() {
-                        notify(NotifCategory::Success, "COPIED", &target_path);
-                        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-                    }
-                }
-            }
+            crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_files(sources, x, y);
         }
-    } else {
+    } else if !over_window {
         // Dropped on the desktop background
-        let mut cm = CONTEXT_MENU.lock();
-        cm.items.clear();
-        cm.items.push(ContextMenuItem { 
-            label: alloc::string::String::from("Copy to Desktop"), 
-            action: ContextAction::CopyToDesktop(source_path.clone()), 
-            enabled: true 
-        });
-        cm.items.push(ContextMenuItem { 
-            label: alloc::string::String::from("Move to Desktop"), 
-            action: ContextAction::MoveToDesktop(source_path), 
-            enabled: true 
-        });
-        cm.x = x;
-        cm.y = y;
-        cm.visible = true;
-        cm.source_window = None;
-        cm.channel_dropdown_idx = None;
-        cm.history_dropdown_open = false;
-        cm.hovered_idx = None;
+        let items = alloc::vec![
+            ContextMenuItem {
+                label: alloc::string::String::from("Copy to Desktop"),
+                action: ContextAction::CopyToDesktop(sources.clone()),
+                enabled: true
+            },
+            ContextMenuItem {
+                label: alloc::string::String::from("Move to Desktop"),
+                action: ContextAction::MoveToDesktop(sources),
+                enabled: true
+            },
+        ];
+        CONTEXT_MENU.lock().open(items, x, y, None);
     }
 }
+/// A context menu is open (it takes the keyboard: menu_key).
+pub fn menu_open() -> bool {
+    CONTEXT_MENU.lock().visible
+}
+
+/// An open context menu has the keyboard, as on Windows: Up/Down pick an
+/// item, Enter or Space does it, Esc closes the menu, and every other key is
+/// swallowed (it would otherwise reach the window under the menu: Delete
+/// asking to delete the file that was right-clicked, say). True if the menu
+/// took the key.
+fn menu_key(ch: Option<char>, raw: Option<pc_keyboard::KeyCode>) -> bool {
+    use pc_keyboard::KeyCode;
+    // The action runs once the menu's lock is let go.
+    let picked = (|| {
+        let mut cm = CONTEXT_MENU.lock();
+        if !cm.visible { return None; }
+        match (ch, raw) {
+            (Some('\x1b'), _) => cm.close(),
+            (Some('\n' | '\r' | ' '), _) => {
+                let source = cm.source_window;
+                if let Some(action) = cm.key_activate() {
+                    return Some(Some((action, source)));
+                }
+            }
+            (_, Some(KeyCode::ArrowDown)) => cm.key_move(true),
+            (_, Some(KeyCode::ArrowUp)) => cm.key_move(false),
+            _ => {}
+        }
+        Some(None)
+    })();
+    match picked {
+        None => false,
+        Some(None) => true,
+        Some(Some((action, source))) => {
+            run_context_action(action, source);
+            true
+        }
+    }
+}
+
 /// Deliver a key character to whichever phase owns the keyboard right now.
 pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
-            let mut wm = DESKTOP_WM.lock();
+            if menu_key(None, Some(key)) { return; }
+            // The desktop's panel, rename box or icons (desktop_files).
+            if crate::gui::desktop_files::on_raw(key) { return; }
+            let Some(id) = DESKTOP_WM.lock().focused_id else { return };
             // A Windows program's window had the key itself (nt_user::key_event).
-            if wm.focused_id.is_some_and(crate::nt::user::owns) {
+            if crate::nt::user::owns(id) {
                 return;
             }
-            let _ = wm.handle_arrow_navigation(key);
+            // The focused app's own keys: arrows, Home/End, Page Up/Down,
+            // Delete. (Moving windows between tiles is Win+arrows.)
+            if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+                crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+                // F2, Delete, and the rename box's caret keys.
+                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_raw(key);
+            }
         }
     }
+}
+
+/// Ctrl+S: save the focused text editor's file.
+pub fn save_focused() {
+    let focused = DESKTOP_WM.lock().focused_id;
+    if let Some(id) = focused {
+        if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+            crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().save();
+        }
+    }
+}
+
+/// Win+arrows: move the focused window to the next tile that way (a Windows
+/// program's window too, as on Windows).
+pub fn tile_focused(key: pc_keyboard::KeyCode) {
+    let _ = DESKTOP_WM.lock().handle_arrow_navigation(key);
 }
 
 pub fn dispatch_key(ch: char) {
@@ -2495,6 +2860,9 @@ pub fn dispatch_key(ch: char) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_char(ch),
         DesktopPhase::Desktop => {
+            if menu_key(Some(ch), None) { return; }
+            // The desktop's panel, rename box or icons (desktop_files).
+            if crate::gui::desktop_files::on_key(ch) { return; }
             let focused_id = DESKTOP_WM.lock().focused_id;
 
             if let Some(id) = focused_id {
@@ -2511,14 +2879,19 @@ pub fn dispatch_key(ch: char) {
                     crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().handle_key(ch);
                     return;
                 }
+                if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+                    // Typing a new name, answering the delete question, Delete.
+                    crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    return;
+                }
                 if crate::nt::user::deliver(id, crate::nt::user::WM_CHAR, ch as u64, 0) {
                     return;
                 }
                 // Check whether this is a live Win32 window before dispatching.
                 // If the EXE has exited and its veilos window ID is stale (the
                 // window was removed from WIN32_USER but focused_id hasn't been
-                // updated yet), find_hwnd_by_veilos_id() returns None and we fall
-                // through to the terminal instead of silently dropping the key.
+                // updated yet), find_hwnd_by_veilos_id() returns None and the
+                // key is dropped below.
                 let is_live_win32 = crate::exec::loader::lock_guard::lock_tracked(&crate::nt::win32_user::WIN32_USER)
                     .find_hwnd_by_veilos_id(id)
                     .is_some();
@@ -2527,13 +2900,16 @@ pub fn dispatch_key(ch: char) {
                     crate::nt::win32_user::dispatch_veilos_input(id, crate::nt::win32_user::WM_CHAR, ch as u64, 0);
                     return;
                 }
-                // focused_id points at a window that no longer exists in any known
-                // pool.  Clear stale focus so the next interaction refocuses naturally,
-                // then route to the boot terminal.
-                DESKTOP_WM.lock().focused_id = None;
+                // A window that takes no typing (a viewer):
+                // the key does nothing. One that's gone: drop the stale focus.
+                let mut wm = DESKTOP_WM.lock();
+                if wm.focused_id == Some(id) && !wm.windows.iter().any(|w| w.id == id) {
+                    wm.focused_id = None;
+                }
             }
-            // Fallback: send to pool slot 0 (the boot terminal).
-            crate::userland::apps::TERMINAL_POOL[0].lock().on_key(ch);
+            // No window has the keyboard: the key goes nowhere. (It used to go
+            // to terminal slot 0, whose window was closed by then, so typing on
+            // an empty desktop ran commands nobody could see.)
         }
     }
 }
@@ -2765,12 +3141,17 @@ pub fn paint_desktop(ms: u64) {
             }
             // Everything else in the shell: above windows, below notifications/menus.
             crate::vsh::shell::paint_overlay_layer();
+            // The desktop's question or Properties panel (desktop_files).
+            crate::gui::desktop_files::paint_panel();
             // Notifications (topmost layer, writes into back buffer).
             {
                 let mut ns = NOTIF_SYS.lock();
                 ns.tick(ms);
                 ns.paint();
             }
+
+            // A sign-out or shutdown waiting for programs (session_end).
+            crate::gui::session_end::paint();
 
             // Context Menu (absolute topmost)
             {
@@ -2793,9 +3174,10 @@ pub fn paint_desktop(ms: u64) {
                         let my = state_mouse.y as i32;
                         drop(state_mouse);
                         let r = crate::gui::gui_toolkit::Renderer::new(0);
-                        let filename = match state.source_path.rfind('/') {
-                            Some(pos) => &state.source_path[pos + 1..],
-                            None => &state.source_path,
+                        let label;
+                        let filename = match state.sources.as_slice() {
+                            [one] => one.rsplit('/').next().unwrap_or(one),
+                            many => { label = alloc::format!("{} items", many.len()); &label }
                         };
                         let w = (r.text_width(filename) + 16) as u32;
                         r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });
@@ -2875,8 +3257,8 @@ pub mod dispatch_key_bug_tests {
 //         terminal `focused_id` values, the char arrives in exactly the
 //         correct pool slot's input_buf — no other slot is affected.
 //
-//   P2b — None fallback: for all printable chars with `focused_id = None`,
-//         the char arrives in TERMINAL_POOL[0].input_buf.
+//   P2b — No focus: for all printable chars with `focused_id = None`,
+//         the char reaches no terminal (TERMINAL_POOL[0] is unchanged).
 //
 //   P2c — Live Win32 routing: for all printable chars with a live Win32
 //         `focused_id`, a WM_CHAR message with the correct w_param is
@@ -3082,19 +3464,16 @@ pub mod dispatch_key_preservation_tests {
     }
 
     // ------------------------------------------------------------------
-    // P2b — None Fallback Preservation
+    // P2b — No focus, no typing
     //
-    // For every printable character with focused_id = None, dispatch_key
-    // must route the character to TERMINAL_POOL[0].input_buf.  This path
-    // was correct before the fix and must remain correct after it.
+    // With focused_id = None no window has the keyboard, so dispatch_key
+    // must not route characters anywhere. (It used to fall back to
+    // TERMINAL_POOL[0], whose window was closed by then: typing on an empty
+    // desktop ran commands in a terminal nobody could see.)
     // ------------------------------------------------------------------
     pub fn test_p2b_none_fallback() {
         setup();
 
-        // Make sure TERMINAL_POOL[0] has no registered window so
-        // terminal_slot_for_window(0) returns None and we truly exercise
-        // the fallback path (focused_id == None → bottom of dispatch_key).
-        // We save and restore window_id in case the boot terminal is set up.
         let saved_win_id = TERMINAL_POOL[0].lock().window_id;
         TERMINAL_POOL[0].lock().window_id = 0;
 
@@ -3109,10 +3488,9 @@ pub mod dispatch_key_preservation_tests {
             let post = TERMINAL_POOL[0].lock().input_buf.len();
 
             assert!(
-                post > pre,
-                "P2b FAIL: dispatch_key({:?}) with focused_id=None did NOT \
-                 route character to TERMINAL_POOL[0].input_buf. \
-                 pre={}, post={}. Fallback path is broken.",
+                post == pre,
+                "P2b FAIL: dispatch_key({:?}) with focused_id=None reached \
+                 TERMINAL_POOL[0].input_buf (pre={}, post={}).",
                 ch, pre, post
             );
         }
@@ -3208,9 +3586,9 @@ pub mod dispatch_key_preservation_tests {
         test_p2a_live_terminal_routing();
         crate::println!("[TEST]   P2a: PASS — chars routed to correct terminal slot only");
 
-        crate::println!("[TEST]   P2b: None fallback preservation ...");
+        crate::println!("[TEST]   P2b: no focus, no typing ...");
         test_p2b_none_fallback();
-        crate::println!("[TEST]   P2b: PASS — chars with focused_id=None reached TERMINAL_POOL[0]");
+        crate::println!("[TEST]   P2b: PASS — chars with focused_id=None went nowhere");
 
         crate::println!("[TEST]   P2c: Live Win32 routing preservation ...");
         test_p2c_live_win32_routing();
@@ -3219,7 +3597,7 @@ pub mod dispatch_key_preservation_tests {
         crate::println!("[TEST] dispatch_key preservation — ALL PASS");
         crate::println!("[TEST] All three preservation properties hold:");
         crate::println!("[TEST]   Terminal routing:  correct slot only, no spillover");
-        crate::println!("[TEST]   None fallback:     always reaches TERMINAL_POOL[0]");
+        crate::println!("[TEST]   No focus:          keys go nowhere");
         crate::println!("[TEST]   Win32 routing:     WM_CHAR queued, no double-route");
     }
 }

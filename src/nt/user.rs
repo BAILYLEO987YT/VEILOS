@@ -154,6 +154,74 @@ fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
     });
 }
 
+// -----| questions the kernel asks (the end of a session) |-----
+//
+// Windows *sends* WM_QUERYENDSESSION and WM_ENDSESSION and reads what the
+// window procedure returns (FALSE to WM_QUERYENDSESSION: don't end the
+// session). Here the message is posted with a token in MSG's `private`
+// field, and user32's DispatchMessage reports the result with
+// VEIL_USER_REPLY; the desktop (gui::session_end) waits for it.
+
+struct Question {
+    token: u32,
+    pid: u32,
+    answer: Option<i64>,
+}
+
+static QUESTIONS: Mutex<Vec<Question>> = Mutex::new(Vec::new());
+static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
+
+/// A top-level window of a Windows program: (hwnd, pid, its desktop window).
+pub fn top_windows() -> Vec<(u32, u32, u32)> {
+    WINDOWS.lock().iter()
+        .filter(|w| w.alive.load(Ordering::Acquire))
+        .map(|w| (w.hwnd, w.pid, w.vid))
+        .collect()
+}
+
+/// Is window `hwnd` still there?
+pub fn window_alive(hwnd: u32) -> bool {
+    by_hwnd(hwnd as u64).is_some_and(|w| w.alive.load(Ordering::Acquire))
+}
+
+/// Post `message` to window `hwnd` as a question: the token to read the
+/// answer with (`answer`), or None if the window is gone.
+pub fn ask(hwnd: u32, message: u32, wparam: u64, lparam: u64) -> Option<u32> {
+    let win = by_hwnd(hwnd as u64).filter(|w| w.alive.load(Ordering::Acquire))?;
+    let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    QUESTIONS.lock().push(Question { token, pid: win.pid, answer: None });
+    let (x, y) = cursor();
+    let msg = Msg { hwnd: hwnd as u64, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: token };
+    with_queue(win.tid, |q| q.messages.push_back(msg));
+    Some(token)
+}
+
+/// The answer to question `token`, once the program has given it.
+pub fn answer(token: u32) -> Option<i64> {
+    QUESTIONS.lock().iter().find(|q| q.token == token).and_then(|q| q.answer)
+}
+
+/// Question `token` no longer matters (answered, or given up on).
+pub fn forget(token: u32) {
+    QUESTIONS.lock().retain(|q| q.token != token);
+}
+
+/// VEIL_USER_REPLY(token, result): from the process the question went to.
+pub fn reply(pid: u32, token: u64, result: u64) -> NtStatus {
+    let mut qs = QUESTIONS.lock();
+    match qs.iter_mut().find(|q| q.token as u64 == token && q.pid == pid) {
+        Some(q) => {
+            q.answer = Some(result as i64);
+            status::SUCCESS
+        }
+        // Given up on already, or not this process's.
+        None => status::INVALID_PARAMETER,
+    }
+}
+
 /// The thread is gone: so is its queue.
 pub fn thread_exited(tid: u32) {
     QUEUES.lock().retain(|q| q.tid != tid);
@@ -171,6 +239,7 @@ pub fn process_exited(pid: u32) {
         w.alive.store(false, Ordering::Release);
         close_desktop_window(w.vid);
     }
+    QUESTIONS.lock().retain(|q| q.pid != pid);
 }
 
 fn close_desktop_window(vid: u32) {

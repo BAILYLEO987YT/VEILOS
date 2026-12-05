@@ -318,15 +318,22 @@ impl Renderer {
 
     /// Fill a rectangle — routes to GPU in Performance Mode, CPU back-buffer otherwise.
     pub fn fill_rect(&self, r: Rect, color: Color) {
-        if r.w == 0 || r.h == 0 { return; }
+        // Trim a part above or left of the screen, rather than shifting the
+        // whole rect onto it (a window dragged partly off the left edge).
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let w = (r.w as i64 - (x0 - r.x) as i64).max(0) as u32;
+        let h = (r.h as i64 - (y0 - r.y) as i64).max(0) as u32;
+        if w == 0 || h == 0 { return; }
+        let r = Rect::new(x0, y0, w, h);
         use crate::security::policy::PolicyMode;
         if crate::security::policy::POLICY.lock().get_mode() == PolicyMode::Performance {
             let c = (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32;
             crate::gfx::gpu_driver::submit(self.pid, crate::gfx::gpu_driver::GpuCommand::FillRect {
-                x: r.x.max(0) as u32, y: r.y.max(0) as u32, w: r.w, h: r.h, color: c,
+                x: r.x as u32, y: r.y as u32, w: r.w, h: r.h, color: c,
             });
         } else {
-            draw_rect_atomic(r.x.max(0) as usize, r.y.max(0) as usize, r.w as usize, r.h as usize, color);
+            draw_rect_atomic(r.x as usize, r.y as usize, r.w as usize, r.h as usize, color);
         }
     }
 
@@ -341,15 +348,15 @@ impl Renderer {
 
     /// Draw text (left-aligned, single line) in the UI font (gui::text),
     /// its capitals centred where an 8-pixel bitmap line at `y` would be.
+    /// Clipped per pixel (gui::text), so a string that starts off screen
+    /// still shows the part that is on it.
     pub fn draw_text(&self, text: &str, x: i32, y: i32, color: Color) {
-        if x < 0 || y < 0 { return; }
         crate::gui::text::draw(crate::gui::text::Face::Ui, text, x, y, color);
     }
 
     /// Draw text in the monospaced face: one character per
     /// `gui::text::MONO_CELL_W` pixels (the terminal, the text editor).
     pub fn draw_mono(&self, text: &str, x: i32, y: i32, color: Color) {
-        if x < 0 || y < 0 { return; }
         crate::gui::text::draw(crate::gui::text::Face::Mono, text, x, y, color);
     }
 

@@ -641,7 +641,13 @@ fn dispatch(m: *const Msg, unicode: bool) -> i64 {
         unsafe { f(m.hwnd, WM_TIMER, m.wparam, m.time) };
         return 0;
     }
-    call(m.hwnd, m.message, m.wparam, m.lparam as i64, unicode)
+    let result = call(m.hwnd, m.message, m.wparam, m.lparam as i64, unicode);
+    // The kernel asked this (WM_QUERYENDSESSION, WM_ENDSESSION) and waits
+    // for the answer, as SendMessage's caller would on Windows.
+    if m.private != 0 {
+        unsafe { crate::VeilUserReply(m.private, result) };
+    }
+    result
 }
 
 #[no_mangle]

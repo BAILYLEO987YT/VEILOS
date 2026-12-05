@@ -328,7 +328,7 @@ var WindowList: element.row = {
 // MENU_OPEN changes without republishing the button.
 var StartButton: element.button = {
     ...BarButton,
-    size:  (60, 24),
+    size:  (72, 24),   // room for "MENU *" (it showed "MENU..." at 60)
     label: "{if(MENU_OPEN, \"MENU *\", \"MENU\")}",
     on_click: handle_start_click,
 };
@@ -591,9 +591,8 @@ on_event window_closed(id) {
 // -- Tray ------------------------------------------------------
 
 function handle_volume_click() {
-    // Placeholder: cycle volume in 25% steps for demonstration.
-    // A real shell would open a mixer popup here.
-    VOLUME_LEVEL = (VOLUME_LEVEL + 25) % 125;
+    // The launcher's volume slider (VOLUME_LEVEL follows it).
+    launch("volume");
 }
 
 function handle_network_click() {

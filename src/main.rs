@@ -663,6 +663,34 @@ pub static CTRL_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 pub static ALT_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Either Windows key (E0 5B / E0 5C) is down. Shortcuts are Win+key; the
+/// Windows key alone does nothing here and reaches programs as on Windows.
+pub static WIN_HELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// The key that finished a Win+key shortcut (its make code, 0xE0xx when
+/// extended): its repeats and release are swallowed too, so programs don't
+/// see a release with no press.
+static SHORTCUT_KEY: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+/// Ctrl+Shift+C (1) or V (2) went to the clipboard, not a console program:
+/// its release is kept from the program too.
+static CLIP_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
+/// False if it isn't one, and the key goes on as usual.
+fn win_shortcut(code: u16) -> bool {
+    use pc_keyboard::KeyCode;
+    match code {
+        // Win+L: lock the desktop.
+        0x26 => crate::gui::desktop::lock_desktop(),
+        // Win+arrows: move the focused window between tiles.
+        0xE048 => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
+        0xE050 => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
+        0xE04B => crate::gui::desktop::tile_focused(KeyCode::ArrowLeft),
+        0xE04D => crate::gui::desktop::tile_focused(KeyCode::ArrowRight),
+        _ => return false,
+    }
+    true
+}
 
 /// True when pointer motion ALONE must trigger a full-scene repaint.
 ///
@@ -725,10 +753,14 @@ async fn gui_refresh_task() {
         // The power button: shut down, saving what power-off saves.
         if crate::sys::power::take_button_press() {
             crate::serial_println!("[POWER] power button pressed");
-            crate::vsh::shell::power_off();
+            crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
         }
         diag_iters += 1;
         let mut ui_dirty = false;
+        // A sign-out, shutdown or restart asking programs first.
+        if crate::gui::session_end::tick() {
+            ui_dirty = true;
+        }
         // Separate flag: only the panel clock needs repainting, not the whole scene.
         let mut clock_dirty = false;
 
@@ -808,8 +840,12 @@ async fn gui_refresh_task() {
 
                 // -----| Track modifier key state from raw scancodes |-----
                 if pause_event.is_none() { match sc {
-                    0x2A | 0x36 => { SHIFT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift down
-                    0xAA | 0xB6 => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
+                    // E0 2A / E0 AA are not Shift: a keyboard sends them
+                    // around the extended keys (arrows, Home, ...) as "fake
+                    // shifts", E0 AA before one while Shift is held. Taking
+                    // them as Shift up lost Shift for Shift+arrow selection.
+                    0x2A | 0x36 if !extended => { SHIFT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift down
+                    0xAA | 0xB6 if !extended => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
                     0x1D        => { CTRL_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }  // LCtrl down (also RCtrl via 0xE0 prefix)
                     0x9D        => { CTRL_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LCtrl/RCtrl up
                     0x38        => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // LAlt down
@@ -819,10 +855,41 @@ async fn gui_refresh_task() {
                     _ => {}
                 } }
 
-                // Super+L (0xE0 0x5B) — lock the desktop.
-                if extended && sc == 0x5B {
-                    crate::gui::desktop::lock_desktop();
-                    continue;
+                // The Windows keys (E0 5B left, E0 5C right; E0 DB / E0 DC
+                // released). They go on to the decoder and programs.
+                if extended {
+                    match sc {
+                        0x5B | 0x5C => WIN_HELD.store(true, core::sync::atomic::Ordering::Relaxed),
+                        0xDB | 0xDC => WIN_HELD.store(false, core::sync::atomic::Ordering::Relaxed),
+                        _ => {}
+                    }
+                }
+                // Win+key shortcuts: the key's press, repeats and release are
+                // the shell's, not the focused program's. The byte still goes
+                // through the decoder (not process_keyevent), which after an
+                // E0 is waiting for it and would misread the next key.
+                if pause_event.is_none() {
+                    use core::sync::atomic::Ordering::Relaxed;
+                    let code = if extended { 0xE000 | sc as u16 } else { sc as u16 };
+                    let held = SHORTCUT_KEY.load(Relaxed);
+                    let swallow = if held != 0 && code == (held | 0x80) {
+                        SHORTCUT_KEY.store(0, Relaxed);
+                        true
+                    } else if held != 0 && code == held {
+                        // The key repeating while held: the shortcut ran once.
+                        true
+                    } else if WIN_HELD.load(Relaxed) && sc < 0x80 && win_shortcut(code) {
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else {
+                        false
+                    };
+                    if swallow {
+                        if let Some(kb) = KB.lock().as_mut() {
+                            let _ = kb.add_byte(sc);
+                        }
+                        continue;
+                    }
                 }
                 // Decode and dispatch.
                 let mut maybe_event = pause_event.take();
@@ -868,9 +935,44 @@ async fn gui_refresh_task() {
                         kb_guard.as_mut().unwrap().process_keyevent(ev.clone())
                     };
 
+                    // Ctrl+Shift+C / Ctrl+Shift+V copy and paste in a
+                    // terminal running a console program, which otherwise
+                    // has every key (its Ctrl+C is a break, as on Windows).
+                    // The key's release is kept from the program too.
+                    if !program_key && on_desktop {
+                        use core::sync::atomic::Ordering::Relaxed;
+                        let code = match ev.code {
+                            pc_keyboard::KeyCode::C => 1,
+                            pc_keyboard::KeyCode::V => 2,
+                            _ => 0,
+                        };
+                        if code != 0 {
+                            if ev.state == pc_keyboard::KeyState::Up {
+                                if CLIP_KEY.load(Relaxed) == code {
+                                    CLIP_KEY.store(0, Relaxed);
+                                    continue;
+                                }
+                            } else if CTRL_HELD.load(Relaxed) && SHIFT_HELD.load(Relaxed)
+                                && crate::userland::apps::console_has_keyboard()
+                            {
+                                CLIP_KEY.store(code, Relaxed);
+                                crate::security::users::SESSION.lock().touch();
+                                if code == 1 {
+                                    crate::gui::clipboard::clipboard_copy();
+                                } else {
+                                    crate::gui::clipboard::clipboard_paste();
+                                }
+                                ui_dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     // A terminal running a console program takes keys whole:
                     // key events with VK codes and modifiers, down and up.
-                    if !program_key && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
+                    // Not while a context menu or the desktop's question is open: those
+                    // have the keys.
+                    if !program_key && !crate::gui::desktop::menu_open() && !crate::gui::desktop_files::panel_open() && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
                         let decoded = match maybe_key { Some(DecodedKey::Unicode(c)) => Some(c), _ => None };
                         if crate::userland::apps::console_key(ev.code, ev.state, decoded) {
                             crate::security::users::SESSION.lock().touch();
@@ -892,6 +994,10 @@ async fn gui_refresh_task() {
                                         'v' => { crate::gui::clipboard::clipboard_paste(); continue; }
                                         'x' => { crate::gui::clipboard::clipboard_cut(); continue; }
                                         'a' => { crate::gui::clipboard::clipboard_select_all(); continue; }
+                                        's' => { crate::gui::desktop::save_focused(); continue; }
+                                        // Any other Ctrl+letter has no meaning to the
+                                        // built-in apps: it used to type the bare letter.
+                                        c if c.is_ascii_alphabetic() => continue,
                                         _ => {} // Fall through to normal dispatch
                                     }
                                 }
@@ -1039,6 +1145,11 @@ async fn gui_refresh_task() {
         // which also made the lightweight cursor branch below unreachable.)
         let cursor_moved = mx != last_mx || my != last_my;
         if mb != last_mb || (cursor_moved && motion_needs_repaint()) {
+            ui_dirty = true;
+        }
+
+        // A thumbnail made (gui/thumbs.rs): drawn in place of its icon.
+        if crate::gui::thumbs::take_updated() {
             ui_dirty = true;
         }
 

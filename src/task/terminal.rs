@@ -1331,8 +1331,9 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "LOGOUT" => {
-            // Ends this user's programs and closes their windows too.
-            crate::gui::desktop::sign_out();
+            // Asks this user's programs to close, then ends them and closes
+            // their windows (gui::session_end).
+            crate::gui::session_end::request(crate::gui::session_end::Action::SignOut);
         }
         // Account commands are checked by users::authorize (the signed-in
         // user's rights), before USER_DB is locked: authorize locks it itself.
@@ -1977,6 +1978,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some(_) => None,
             };
             match method {
+                // A plain REBOOT asks programs first, as Restart does; one
+                // naming a method is for checking that reset, and doesn't.
+                Some(crate::sys::power::Method::Any) => {
+                    crate::gui::session_end::request(crate::gui::session_end::Action::Restart);
+                }
                 Some(m) => crate::sys::power::reboot(m),
                 None => history.push(String::from("Usage: REBOOT [ACPI|CF9|KBD|TRIPLE]")),
             }
