@@ -316,7 +316,14 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(pid: u32) -> Self { Self { pid } }
 
-    /// Fill a rectangle — routes to GPU in Performance Mode, CPU back-buffer otherwise.
+    /// Fill a rectangle in the back buffer, inside the clip rectangle
+    /// (draw_rect_atomic, which bands large fills over every CPU through
+    /// the logical GPU).
+    ///
+    /// In Performance Mode this used to go to the GPU command queue, whose
+    /// FillRect draws straight on the visible framebuffer, outside the back
+    /// buffer and the clip: the next present of the back buffer covered it,
+    /// so every window lost its backgrounds and only its text was left.
     pub fn fill_rect(&self, r: Rect, color: Color) {
         // Trim a part above or left of the screen, rather than shifting the
         // whole rect onto it (a window dragged partly off the left edge).
@@ -325,16 +332,7 @@ impl Renderer {
         let w = (r.w as i64 - (x0 - r.x) as i64).max(0) as u32;
         let h = (r.h as i64 - (y0 - r.y) as i64).max(0) as u32;
         if w == 0 || h == 0 { return; }
-        let r = Rect::new(x0, y0, w, h);
-        use crate::security::policy::PolicyMode;
-        if crate::security::policy::POLICY.lock().get_mode() == PolicyMode::Performance {
-            let c = (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32;
-            crate::gfx::gpu_driver::submit(self.pid, crate::gfx::gpu_driver::GpuCommand::FillRect {
-                x: r.x as u32, y: r.y as u32, w: r.w, h: r.h, color: c,
-            });
-        } else {
-            draw_rect_atomic(r.x as usize, r.y as usize, r.w as usize, r.h as usize, color);
-        }
+        draw_rect_atomic(x0 as usize, y0 as usize, w as usize, h as usize, color);
     }
 
     /// Draw a 1-pixel border around a rect.
