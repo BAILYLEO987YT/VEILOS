@@ -4462,24 +4462,21 @@ impl TerminalEmulator {
                     self.input_buf.clear();
                     return;
                 }
-                let mut cmd = self.input_buf.trim().to_uppercase();
-                // Passwords and user names keep their case, and the passwords
-                // are hidden in the echoed line.
+                // The line as typed: the shell capitalises the command word
+                // and keywords itself, and paths, names and text keep their
+                // case. Passwords are hidden in the echoed line.
+                let cmd = String::from(self.input_buf.trim());
+                let first = cmd.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
                 let mut echo = self.input_buf.clone();
-                if let Some((kept, masked)) = account_command(&self.input_buf) {
-                    cmd = kept;
+                if let Some(masked) = account_command(&self.input_buf) {
                     echo = masked;
                 }
-                // WIFI CONNECT: the network name and password as typed, and
-                // the password hidden in the echoed line.
-                if cmd.starts_with("WIFI ") {
-                    cmd = alloc::format!("WIFI {}", self.input_buf.trim()[5..].trim());
-                    if cmd[5..].trim_start().to_ascii_uppercase().starts_with("CONNECT ") {
-                        echo = mask_wifi_password(&self.input_buf);
-                    }
+                // WIFI CONNECT: the password hidden in the echoed line.
+                if first == "WIFI" && cmd.split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("CONNECT")) {
+                    echo = mask_wifi_password(&self.input_buf);
                 }
                 self.history.push(alloc::format!("> {}", echo));
-                if cmd.starts_with("RUN ") {
+                if first == "RUN" && cmd.len() > 4 {
                     // As typed: arguments keep their case.
                     let rest = String::from(self.input_buf.trim()[4..].trim());
                     let (path, args) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
@@ -5588,11 +5585,8 @@ fn console_colours(attr: u16) -> (Color, Color) {
     if attr & 0x4000 != 0 { (bg, fg) } else { (fg, bg) }
 }
 
-/// "WIFI CONNECT <ssid> <password>" with the password as asterisks (the
-/// SSID may be "quoted" and contain spaces).
-/// The account commands, whose arguments are user names: the command to
-/// run (command word upper-case, arguments as typed) and the line to echo.
-/// None for any other command, which is upper-cased whole as before.
+/// The line to echo for an account command, with any password typed on
+/// it hidden; None for any other command, which is echoed as typed.
 /// Passwords are asked for with hidden input (secret_prompt_for), not typed
 /// on the command line; if one is typed there anyway (an old habit) it is
 /// still hidden in the echo:
@@ -5600,7 +5594,7 @@ fn console_colours(attr: u16) -> (Color, Color) {
 ///   USERADD <name> <password> <role>      password hidden
 ///   PASSWD <a> <b>                        both hidden
 ///   KEYS RELINK <old> <current>           both hidden
-fn account_command(line: &str) -> Option<(String, String)> {
+fn account_command(line: &str) -> Option<String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let first = words.first()?.to_ascii_uppercase();
     // How many leading words are the command, and which arguments to hide.
@@ -5611,14 +5605,12 @@ fn account_command(line: &str) -> Option<(String, String)> {
         "KEYS" if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("RELINK")) => (2, &[2, 3]),
         _ => return None,
     };
-    let mut cmd = Vec::new();
     let mut echo = Vec::new();
     for (i, w) in words.iter().enumerate() {
         let word = if i < head { w.to_ascii_uppercase() } else { String::from(*w) };
-        echo.push(if hidden.contains(&i) { "*".repeat(w.chars().count()) } else { word.clone() });
-        cmd.push(word);
+        echo.push(if hidden.contains(&i) { "*".repeat(w.chars().count()) } else { word });
     }
-    Some((cmd.join(" "), echo.join(" ")))
+    Some(echo.join(" "))
 }
 
 /// Overwrite a secret's bytes before it is dropped (zero bytes are valid
@@ -5768,6 +5760,8 @@ fn secret_prompt_for(line: &str) -> Option<Result<SecretPrompt, String>> {
     }
 }
 
+/// "WIFI CONNECT <ssid> <password>" with the password as asterisks (the
+/// SSID may be "quoted" and contain spaces).
 fn mask_wifi_password(line: &str) -> String {
     let t = line.trim_start();
     let mut i = 0;

@@ -832,8 +832,15 @@ pub fn execute_remote_command(cmd: &str, history: &mut Vec<String>) {
 }
 
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    // `parts`: the words in capitals, for the command word and keywords
+    // (LIST, ON, SAVE...). `typed`: the same words as typed, for what keeps
+    // its case: paths, names, text. (Upper-casing never adds or removes
+    // whitespace, so the two line up word for word.)
+    let upper = cmd.to_uppercase();
+    let parts: Vec<&str> = upper.split_whitespace().collect();
     if parts.is_empty() { return; }
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let typed: &[&str] = if words.len() == parts.len() { &words } else { &parts };
 
     match parts[0] {
         // -----| help |-----
@@ -863,7 +870,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
 
         // -----| filesystem |-----
         "LS" => {
-            let raw_path = if parts.len() > 1 { parts[1] } else { "/" };
+            let raw_path = if typed.len() > 1 { typed[1] } else { "/" };
             let path = normalize_path(raw_path);
             if !may(&path, Op::Read, history) { return; }
             let vfs = &VFS;
@@ -884,7 +891,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "CAT" => {
             if parts.len() < 2 { history.push(String::from("USAGE: CAT [FILE]")); return; }
-            let path = normalize_path(parts[1]);
+            let path = normalize_path(typed[1]);
             if !may(&path, Op::Read, history) { return; }
             match VFS.read_file(&path) {
                 Ok(bytes) => {
@@ -916,7 +923,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "HEAD" => {
             if parts.len() < 2 { history.push(String::from("USAGE: HEAD [FILE] [LINES]")); return; }
-            let path = normalize_path(parts[1]);
+            let path = normalize_path(typed[1]);
             if !may(&path, Op::Read, history) { return; }
             let max_lines = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(10);
             match VFS.read_file(&path) {
@@ -932,7 +939,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "PWD" => history.push(String::from("/")),
         "MKDIR" => {
             if parts.len() < 2 { history.push(String::from("USAGE: MKDIR [DIR]")); return; }
-            let path = normalize_path(parts[1]);
+            let path = normalize_path(typed[1]);
             if !may(&path, Op::Write, history) { return; }
             match VFS.create_dir(&path) {
                 Ok(_)  => {
@@ -947,7 +954,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "RM" => {
             if parts.len() < 2 { history.push(String::from("USAGE: RM [FILE]")); return; }
-            let path = normalize_path(parts[1]);
+            let path = normalize_path(typed[1]);
             if !may(&path, Op::Delete, history) { return; }
             match VFS.delete_file(&path) {
                 Ok(_)  => history.push(alloc::format!("rm: removed '{}'", path)),
@@ -1000,7 +1007,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         // -----| policy |-----
         "POLICY" => {
             if parts.len() >= 3 && parts[1] == "SET" {
-                let profile = parts[2];
+                let profile = typed[2];
                 let pid = parts.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
                 match crate::security::sandbox::POLICY_ENGINE.lock().apply_profile(pid, profile) {
                     Ok(_)  => history.push(alloc::format!("APPLIED '{}' TO PID {}", profile, pid)),
@@ -1034,7 +1041,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     }
                 }
                 "INSTALL" => {
-                    let name = parts.get(2).copied().unwrap_or("");
+                    let name = typed.get(2).copied().unwrap_or("");
                     if name.is_empty() { history.push(String::from("USAGE: PKG INSTALL [NAME]")); return; }
                     match crate::userland::pkgmgr::PACKAGE_REGISTRY.lock().install(name) {
                         Ok(_)  => history.push(alloc::format!("INSTALLED: {}", name)),
@@ -1042,7 +1049,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     }
                 }
                 "REMOVE" => {
-                    let name = parts.get(2).copied().unwrap_or("");
+                    let name = typed.get(2).copied().unwrap_or("");
                     if name.is_empty() { history.push(String::from("USAGE: PKG REMOVE [NAME]")); return; }
                     crate::userland::pkgmgr::PACKAGE_REGISTRY.lock().remove(name);
                     history.push(alloc::format!("REMOVED: {}", name));
@@ -1251,7 +1258,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     }
                 }
                 "READ" => {
-                    let path = parts.get(2).copied().unwrap_or("");
+                    let path = typed.get(2).copied().unwrap_or("");
                     if path.is_empty() { history.push(String::from("USAGE: DOCS READ [path]")); return; }
                     match crate::userland::distribution::get_doc(path) {
                         Some(doc) => {
@@ -1275,13 +1282,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             if parts.len() < 2 {
                 history.push(String::from("USAGE: VSH [FILE_PATH | -c \"SCRIPT_LINE\"]"));
             } else if parts[1] == "-C" || parts[1] == "-c" {
-                let script_line = parts[2..].join(" ");
+                let script_line = typed[2..].join(" ");
                 let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
                 for out in eng.execute(&script_line) {
                     history.push(out);
                 }
             } else {
-                let path = normalize_path(parts[1]);
+                let path = normalize_path(typed[1]);
                 if !may(&path, Op::Read, history) { return; }
                 match VFS.read_file(&path) {
                     Ok(bytes) => {
@@ -1354,14 +1361,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 history.push(String::from("USAGE: USERDEL <username>"));
                 return;
             }
-            if let Err(e) = users::authorize(Action::DeleteUser(parts[1])) {
+            if let Err(e) = users::authorize(Action::DeleteUser(typed[1])) {
                 history.push(alloc::format!("userdel: {}", e));
                 return;
             }
-            match users::USER_DB.lock().remove(parts[1]) {
+            match users::USER_DB.lock().remove(typed[1]) {
                 Ok(_)  => {
-                    crate::security::access::seclog(&alloc::format!("deleted account '{}'", parts[1]));
-                    history.push(alloc::format!("userdel: removed '{}'", parts[1]));
+                    crate::security::access::seclog(&alloc::format!("deleted account '{}'", typed[1]));
+                    history.push(alloc::format!("userdel: removed '{}'", typed[1]));
                 }
                 Err(e) => history.push(alloc::format!("userdel: {}", e)),
             }
@@ -1372,12 +1379,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 history.push(String::from("USAGE: UNLOCK <username>"));
                 return;
             }
-            if let Err(e) = users::authorize(Action::UnlockUser(parts[1])) {
+            if let Err(e) = users::authorize(Action::UnlockUser(typed[1])) {
                 history.push(alloc::format!("unlock: {}", e));
                 return;
             }
             let mut db = users::USER_DB.lock();
-            if let Some(u) = db.find_mut(parts[1]) {
+            if let Some(u) = db.find_mut(typed[1]) {
                 u.unlock();
                 let name = u.username.clone();
                 db.save();
@@ -1385,16 +1392,16 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 crate::security::access::seclog(&alloc::format!("cleared the sign-in delay of '{}'", name));
                 history.push(alloc::format!("unlock: '{}' can sign in again without waiting", name));
             } else {
-                history.push(alloc::format!("unlock: user '{}' not found", parts[1]));
+                history.push(alloc::format!("unlock: user '{}' not found", typed[1]));
             }
         }
-        "USERMOD" => history.extend(usermod(&parts[1..])),
+        "USERMOD" => history.extend(usermod(&typed[1..])),
         "ELEVATE" => {
             // The password is asked for, hidden, by the terminal app.
             history.push(String::from("USAGE: ELEVATE   (your password is asked for, hidden; admin actions then go ahead for 10 minutes)"));
         }
-        "OWNER" | "CHOWN" | "GRANT" => history.extend(ownership_command(parts[0], &parts[1..])),
-        "SIGNIN" => history.extend(signin_command(&parts[1..])),
+        "OWNER" | "CHOWN" | "GRANT" => history.extend(ownership_command(parts[0], &typed[1..])),
+        "SIGNIN" => history.extend(signin_command(&typed[1..])),
         "GUEST" => {
             // GUEST ON|OFF: the built-in guest account (admins).
             let on = match parts.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
@@ -1427,7 +1434,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
 
         // -----| utility commands |-----
         "ECHO" => {
-            history.push(parts[1..].join(" "));
+            history.push(typed[1..].join(" "));
         }
         "DATE" => {
             let ms  = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
@@ -1668,7 +1675,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     let code = parts.get(3).and_then(|c| u32::from_str_radix(c.trim_start_matches("0X").trim_start_matches("0x"), 16).ok());
                     match (dev, code) {
                         (Some(dev), Some(code)) => {
-                            let text = parts.get(4..).map(|p| p.join(" ")).unwrap_or_default();
+                            let text = typed.get(4..).map(|p| p.join(" ")).unwrap_or_default();
                             let (st, out) = crate::nt::ntos::io::device_control(dev, code, text.as_bytes(), 256);
                             let shown: String = out.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
                             let hex: String = out.iter().take(16).map(|b| alloc::format!("{:02X} ", b)).collect();
@@ -1842,8 +1849,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some(id) => id,
                 None => { history.push(String::from("ERROR: Unknown node (expected a hex ID or peerN alias, see PEERS)")); return; }
             };
-            let command = String::from(parts[2]);
-            let args = if parts.len() > 3 { parts[3..].join(" ") } else { String::new() };
+            let command = String::from(typed[2]);
+            let args = if typed.len() > 3 { typed[3..].join(" ") } else { String::new() };
             let task = crate::net::distributed::RemoteTask::new(&command, &args);
             history.push(alloc::format!("  Sending to {}: {} {}", node_id.to_hex(), command, args));
             match crate::net::distributed::remote_exec(&node_id, task) {
@@ -1868,11 +1875,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Some(id) => id,
                 None => { history.push(String::from("ERROR: Unknown node (expected a hex ID or peerN alias, see PEERS)")); return; }
             };
-            let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), parts[2].trim_start_matches('/'));
+            let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), typed[2].trim_start_matches('/'));
             match crate::net::distributed::DistributedFs::read_file(&net_path) {
                 Ok(data) => {
                     if parts.len() > 3 {
-                        let local_path = normalize_path(parts[3]);
+                        let local_path = normalize_path(typed[3]);
                         if !may(&local_path, Op::Write, history) { return; }
                         crate::security::access::note_created(crate::security::access::session_uid(), &local_path);
                         match VFS.write_file(&local_path, &data) {
@@ -1897,7 +1904,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 history.push(String::from("  NODE_ID_OR_ALIAS can be the full hex ID or a short alias like peer1 — see PEERS."));
                 return;
             }
-            let local_path = normalize_path(parts[1]);
+            let local_path = normalize_path(typed[1]);
             let node_id = match crate::net::distributed::NODE_MESH.lock().resolve_target(parts[2]) {
                 Some(id) => id,
                 None => { history.push(String::from("ERROR: Unknown node (expected a hex ID or peerN alias, see PEERS)")); return; }
@@ -1907,7 +1914,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 Ok(d) => d,
                 Err(e) => { history.push(alloc::format!("ERROR reading local file: {:?}", e)); return; }
             };
-            let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), parts[3].trim_start_matches('/'));
+            let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), typed[3].trim_start_matches('/'));
             match crate::net::distributed::DistributedFs::write_file(&net_path, &data) {
                 Ok(()) => history.push(alloc::format!("  Sent {} bytes to {}", data.len(), net_path)),
                 Err(e) => history.push(alloc::format!("ERROR: {:?}", e)),
@@ -1942,21 +1949,21 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "WIFI" => {
             // The Intel 7265 Wi-Fi card (iwlwifi.rs).
-            history.extend(crate::drivers::net::iwlwifi::command(&parts[1..]));
+            history.extend(crate::drivers::net::iwlwifi::command(&typed[1..]));
         }
         "DMESG" => {
             // The kernel log, for machines with no serial port (klog.rs):
             // the last 30 lines, or those containing the text given.
             // DMESG SAVE <path>: all of it to a file, to take off the machine.
             if parts.get(1).copied() == Some("SAVE") {
-                let path = parts.get(2).map(|p| p.to_ascii_lowercase()).unwrap_or_else(|| String::from("/dmesg.txt"));
+                let path = typed.get(2).map(|p| normalize_path(p)).unwrap_or_else(|| String::from("/dmesg.txt"));
                 let text = crate::sys::klog::text();
                 match crate::fs::vfs::VFS.write_file(&path, text.as_bytes()) {
                     Ok(()) => history.push(alloc::format!("DMESG: {} bytes saved to {}", text.len(), path)),
                     Err(e) => history.push(alloc::format!("DMESG SAVE: {:?}", e)),
                 }
             } else {
-                let filter = parts[1..].join(" ");
+                let filter = typed[1..].join(" ");
                 let lines = crate::sys::klog::lines(&filter, 30);
                 if lines.is_empty() {
                     history.push(alloc::format!("DMESG: nothing containing '{}'", filter));
@@ -2231,7 +2238,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 return;
             }
             let target_str = parts[1];
-            let cmd_str: alloc::string::String = parts[2..].join(" ");
+            let cmd_str: alloc::string::String = typed[2..].join(" ");
 
             let node_id = crate::net::distributed::NODE_MESH.lock().resolve_target(target_str);
             match node_id {
@@ -2320,7 +2327,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "SHELL" => {
             match parts.get(1).map(|s| s.to_uppercase()).as_deref() {
                 Some("ON") => {
-                    let path = parts.get(2).copied().unwrap_or(crate::vsh::shell::DEFAULT_PATH);
+                    let path = typed.get(2).copied().unwrap_or(crate::vsh::shell::DEFAULT_PATH);
                     match crate::vsh::shell::start(path) {
                         Ok(m) => history.push(m),
                         Err(e) => history.push(alloc::format!("SHELL: {}", e)),
@@ -2341,7 +2348,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
 
-        _ => { history.push(String::from("UNKNOWN COMMAND: ") + parts[0] + "  (TYPE HELP)"); }
+        _ => { history.push(String::from("UNKNOWN COMMAND: ") + typed[0] + "  (TYPE HELP)"); }
     }
     
 }
