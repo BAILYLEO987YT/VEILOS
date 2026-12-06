@@ -736,6 +736,7 @@ async fn gui_refresh_task() {
     let mut last_blink = false;
     let mut last_sec = 0;
     let mut last_mesh_debug_sec: u64 = 0;
+    let mut last_mesh_peers: Option<usize> = None;
 
     // Frame-time diagnostics, printed to serial every 5 s of kernel time.
     let mut diag_sec: u64 = 0;
@@ -1034,15 +1035,15 @@ async fn gui_refresh_task() {
         // polls the discovery UDP socket, and processes incoming packets.
         let tick_ms = ms / 1000;
         crate::net::distributed::tick();
-        // Periodic debug: log peer count every few seconds.
-        // (Previously compared against a copy of `last_sec` taken *after*
-        // `last_sec` had already been synced to the current second above,
-        // so the inequality below was always false and this never fired.
-        // Uses its own tracker now.)
+        // The mesh's peer count, logged when it changes (checked every
+        // few seconds) rather than every 5 s whatever it is.
         if tick_ms % 5 == 0 && tick_ms != last_mesh_debug_sec {
             last_mesh_debug_sec = tick_ms;
             let peer_count = crate::net::distributed::NODE_MESH.lock().peer_count();
-            crate::serial_println!("[MESH] Active peers: {}", peer_count);
+            if last_mesh_peers != Some(peer_count) {
+                last_mesh_peers = Some(peer_count);
+                crate::serial_println!("[MESH] Active peers: {}", peer_count);
+            }
         }
 
         // Tick all live terminal pool slots (cursor blink, etc.).

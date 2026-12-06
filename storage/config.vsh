@@ -10,12 +10,12 @@ on_event start {
     // { } is used to define the scope of the function.
     // The theme is set by the shell (SHELL.VSH imports /THEMES/DARK.VSH),
     // so this file only holds system settings.
-    set WALLPAPER_PATH = "/WALLPAPR.JPG"; // path variable reletive from the root directory of the file system. UNIX STILE NOT WINDOWS (NO \)
+    set WALLPAPER_PATH = "/WALLPAPR.JPG"; // a path from the root of the file system, Unix style: / not \
     // sets the default wallpaper.
-    // wallpaper_path is the system variable for setting the wallpaper, if not set it will default to the default blank colour it is already set to.
+    // WALLPAPER_PATH is the system variable for setting the wallpaper; if it isn't set, the desktop is a plain colour.
     set WALLPAPER_POSITION = "WINDOW_FIT";
-    // sets the wallpaper position, STRETCH is the default value.
-    // other values include CENTER, TILE, CROP, BASIC, WINDOW_FIT, WINDOW_CENTER, where they are essentially self explanitory;
+    // sets the wallpaper position; STRETCH is the default value.
+    // the other values are CENTER, TILE, CROP, BASIC, WINDOW_FIT and WINDOW_CENTER:
     // CENTER places the wallpaper in the center of the screen without resizing the image.
     // TILE places the wallpaper in a tiled pattern across the screen, tile pattern repeats so it covers the entire screen.
     // CROP crops the wallpaper to the center of the screen while maintaining the aspect ratio.
@@ -23,28 +23,26 @@ on_event start {
     // WINDOW_FIT fits the wallpaper to the size of the window while maintaining the aspect ratio.
     // WINDOW_CENTER fits the wallpaper to the center of the window without resizing the image.
     
-    set WINDOW_TILES = (2,1); // 4 tiles horizontally, 4 tiles vertically.
-    set WINDOW_TILE_SIZE_RATIO = ([1,1], [1,1]); // the first array is for the horizontal tile size ratio, the second array is for the vertical tile size ratio. the tile sizes affect the dimensions of the window enplaced in them.
-    set WINDOW_SNAP = "MAGNETIC"; // the snap distance to the nearest tile
-    // MAGNETIC, the highest snap distance, feels like the window is being magnetically pulled to the nearest tile.
-    // STICKY, the medium snap distance,  feels like the window is gently nudged into place.
-    // SLIPPERY, the lowest snap distance, feels like the window is very slightly nudged into place.
-    // OFF, the snap distance is off, no snap distance.
-    set WINDOW_STACK = False; // if true, windows will stack on top of each other, if false they will be pushed to the next tile over.
+    set WINDOW_TILES = (2,1); // (columns, rows): 2 tiles across, 1 down. The default is (1,1).
+    set WINDOW_TILE_SIZE_RATIO = ([1,1], [1,1]); // the first array is the tiles' width ratios, the second their height ratios. A tile's size is the size of a window placed in it.
+    set WINDOW_SNAP = "MAGNETIC"; // how far from a tile's edge a dragged window snaps to it. The default is OFF.
+    // MAGNETIC, 40 pixels: the window feels pulled to the nearest tile.
+    // STICKY, 20 pixels: the window is gently nudged into place.
+    // SLIPPERY, 10 pixels: the window is very slightly nudged into place.
+    // OFF, no snapping.
+    set WINDOW_STACK = False; // if true (the default), new windows stack on top of each other; if false, each goes into the next free tile.
 
     set CLIPBOARD_CHANNELS_DEFAULT = "PRIVATE";
-    // CLIPBOARD_CHANNELS_DEFAULT is a system variable for setting the clipboard channels, if not set it will default to the default value "PUBLIC".
-    // the clipboard channels are used to define the type of clipboard data, if the data is sensitive it will be stored in the sensitive clipboard.
-    // public is unencrypted, stored wherever the user tells it to be stored (in the VSH script).
-    // private is encrypted with a key derived from the time and date copied in nanoseconds, stored wherever the user tells it to be stored (in the VSH script).
-    // sensitive is encrypted with a key derived from the time and date copied in nanoseconds, stored only in memory.
-    // app_restricted is encrypted with a key derived from the time and date copied in nanoseconds, stored only in memory but is only accessible by the app that created it.
-    set CLIPBOARD_LOG_SIZE = 50; // the amount of previous clipboard data to be stored. defaults to 20.
-    set CLIPBOARD_LOCATION = "/System/clipboard.dat"; // the location where the clipboard data will be stored. defaults to "/system/clipboard.dat"
-    set CLIPBOARD_FILE_SIZE_LIMIT = 2048; // the maximum size of the clipboard data file in bytes. defaults to 2048.
-    set CLIPBOARD_MAX_SIZE = 2048; // the maximum amount of clipboard data to be stored. defaults to 2048.
-    set CLIPBOARD_STORAGE_DEFAULT = "PERMINANT"; // the default clipboard storage. 
-    // PERMINANT, stored in the dat file. allows for a single copy and multiple pasting across sessions.
+    // CLIPBOARD_CHANNELS_DEFAULT sets the channel copied text goes into; if it isn't set, it is "PUBLIC".
+    // PUBLIC: kept as plain text, and saved to the clipboard file when its storage is PERMANENT.
+    // PRIVATE and SENSITIVE: encrypted with a newly generated key, and kept only in memory.
+    // APP_RESTRICTED: like PRIVATE, and only the program that copied it can paste it.
+    set CLIPBOARD_LOG_SIZE = 50; // how many earlier copies are kept. The default is 20.
+    set CLIPBOARD_LOCATION = "/System/clipboard.dat"; // the clipboard file used while nobody is signed in (a signed-in user's is clipboard.dat in their home folder). The default is none.
+    set CLIPBOARD_FILE_SIZE_LIMIT = 2048; // the most the clipboard file holds, in bytes: copies that don't fit aren't saved. The default is 2048.
+    set CLIPBOARD_MAX_SIZE = 2048; // meant as the largest single copy kept, in bytes; read but not used yet. The default is 2048.
+    set CLIPBOARD_STORAGE_DEFAULT = "PERMANENT"; // how long a copy lasts. The default is PERMANENT.
+    // PERMANENT, saved in the clipboard file: copy once, paste many times, across sessions.
     // TRANSIENT, stored in memory. allows for a single copy and multiple pasting within a session.
     // CLEAR, cleared after pasting. allows for a single copy and single pasting.
 

@@ -448,7 +448,9 @@ pub struct NodeMesh {
     exec_listen_handle: Option<smoltcp::iface::SocketHandle>,
     dfs_listen_warned:  bool,
     exec_listen_warned: bool,
-    last_listener_state_log: u64,
+    /// What each listener's state line (DFS, EXEC) last said: a line is
+    /// logged when its state or remote end changes, not on a timer.
+    listener_logged: [Option<(smoltcp::socket::tcp::State, Option<IpEndpoint>)>; 2],
     /// Tick at which the *current connection* on this listener left the
     /// Listen state, if any — None while it's just sitting idle waiting
     /// for a connection. Used to detect a connection that's genuinely
@@ -490,7 +492,7 @@ impl NodeMesh {
             exec_listen_handle: None,
             dfs_listen_warned: false,
             exec_listen_warned: false,
-            last_listener_state_log: 0,
+            listener_logged: [None; 2],
             dfs_conn_started_at: None,
             exec_conn_started_at: None,
             dfs_awaiting_close: false,
@@ -875,21 +877,20 @@ impl NodeMesh {
                 }
             }
 
-            // Periodic raw-state snapshot (rate-limited — this function can
-            // be called extremely often from inside the client wait loops,
-            // not just once per tick) so we can see whether an incoming
-            // connection ever actually reaches/progresses either listener,
-            // even if it never produces a full request.
-            let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-            if now.saturating_sub(self.last_listener_state_log) > 500 {
-                self.last_listener_state_log = now;
-                if let Some(h) = self.dfs_listen_handle {
-                    crate::serial_println!("[DIST/DFS] listener (handle={:?}) state: {:?} remote: {:?}", h, stack.tcp_state(h), stack.tcp_remote_endpoint(h));
-                }
-                if let Some(h) = self.exec_listen_handle {
-                    crate::serial_println!("[DIST/EXEC] listener (handle={:?}) state: {:?} remote: {:?}", h, stack.tcp_state(h), stack.tcp_remote_endpoint(h));
+            // Each listener's state, logged when it changes, so we can see
+            // whether an incoming connection ever actually reaches/progresses
+            // either listener, even if it never produces a full request.
+            // (It was logged every 5 s whatever it was: two lines that said
+            // "Listen" over and over, most of the serial log.)
+            for (i, (tag, handle)) in [("DFS", self.dfs_listen_handle), ("EXEC", self.exec_listen_handle)].into_iter().enumerate() {
+                let Some(h) = handle else { continue };
+                let seen = (stack.tcp_state(h), stack.tcp_remote_endpoint(h));
+                if self.listener_logged[i] != Some(seen) {
+                    self.listener_logged[i] = Some(seen);
+                    crate::serial_println!("[DIST/{}] listener (handle={:?}) state: {:?} remote: {:?}", tag, h, seen.0, seen.1);
                 }
             }
+            let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
 
             // If a connection has been sitting non-Listen (i.e. it was
             // accepted) for too long without us successfully servicing a
