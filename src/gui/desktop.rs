@@ -457,6 +457,42 @@ impl DesktopWindowManager {
         val
     }
 
+    /// Open a window at an app's usual place (x, y), cascaded: moved down
+    /// and right by a step while another window shown already stands
+    /// there, back to the top left when the next step would leave the
+    /// screen, and kept on screen, shrunk if it's larger. For the built-in
+    /// apps, whose usual places are fixed: every editor opened at 100,80,
+    /// right on top of the one before. (Windows programs that ask for a
+    /// default place are cascaded by user32; one that asks for a place
+    /// gets it, through open.)
+    pub fn open_cascaded(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+        const STEP: i32 = 28;
+        let (top, bottom) = work_area();
+        let sw = crate::gui::ui::screen_w() as i32;
+        let w = w.min(sw.max(1) as u32);
+        let h = h.min((bottom - top).max(1) as u32);
+        let fits = |cx: i32, cy: i32| cx + w as i32 <= sw && cy + h as i32 <= bottom;
+        let (mut cx, mut cy) = (x, y.max(top));
+        let mut wraps = 0;
+        for _ in 0..64 {
+            let taken = self.windows.iter().any(|o| o.state != WindowState::Minimized && !o.frameless
+                && (o.rect.x - cx).abs() < STEP / 2 && (o.rect.y - cy).abs() < STEP / 2);
+            if !taken {
+                break;
+            }
+            cx += STEP;
+            cy += STEP;
+            if !fits(cx, cy) {
+                wraps += 1;
+                cx = 16 + STEP * (wraps % 8);
+                cy = top + 16;
+            }
+        }
+        let cx = cx.min(sw - w as i32).max(0);
+        let cy = cy.min(bottom - h as i32).max(top);
+        self.open(title, cx, cy, w, h, pid)
+    }
+
     pub fn open(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32) -> u32 {
         if !self.window_stack && self.window_tiles != (1, 1) {
             let (x_lines, y_lines) = self.get_grid_lines();
