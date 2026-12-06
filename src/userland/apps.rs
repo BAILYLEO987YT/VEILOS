@@ -233,6 +233,17 @@ pub struct TextEditorState {
     selecting: bool,
     /// When a drag past the top or bottom of the text last scrolled a row.
     auto_scroll_ms: u64,
+    /// The text has changed since it was opened or last saved: the title
+    /// has a `*`, and closing asks first.
+    pub modified: bool,
+    /// "Save changes to X?" is showing: closing the window, or a sign-out
+    /// or shutdown, asked (session_end).
+    ask_close: bool,
+    /// Close the window once a save succeeds (Save chosen in the question;
+    /// a file with no path is saved as first).
+    close_after_save: bool,
+    /// The window is to close, but the window list was busy: paint closes it.
+    close_pending: bool,
 }
 
 const EDITOR_ROW_H: i32 = 16;
@@ -269,11 +280,40 @@ impl Scrollable for TextEditorState {
 
 impl TextEditorState {
     pub const fn new_const() -> Self {
-        Self { window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0, selection_start: None, selection_end: None, thumb_grab: None, path_edit: None, selecting: false, auto_scroll_ms: 0 }
+        Self {
+            window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0,
+            selection_start: None, selection_end: None, thumb_grab: None, path_edit: None, selecting: false,
+            auto_scroll_ms: 0, modified: false, ask_close: false, close_after_save: false, close_pending: false,
+        }
     }
 
-    pub fn paint(&self) {
-        let wm  = DESKTOP_WM.lock();
+    /// A window title for `path`: the file's name (Untitled with no path),
+    /// with a `*` first for unsaved changes, as in Notepad. The name comes
+    /// first so the taskbar, which shortens titles, still shows it.
+    fn title_of(path: &str, modified: bool) -> String {
+        let name = match path.rsplit('/').next() {
+            Some(n) if !n.is_empty() => n,
+            _ => "Untitled",
+        };
+        alloc::format!("{}{} - Text Editor", if modified { "*" } else { "" }, name)
+    }
+
+    pub fn paint(&mut self) {
+        let mut wm = DESKTOP_WM.lock();
+        if self.close_pending {
+            self.close_pending = false;
+            wm.close_silent(self.window_id);
+            return;
+        }
+        // The title follows the file's name and the `*` (the frame is drawn
+        // before this, so the new title shows from the next frame).
+        let title = Self::title_of(&self.path, self.modified);
+        if let Some(w) = wm.windows.iter_mut().find(|w| w.id == self.window_id) {
+            if w.title != title {
+                w.title = title;
+                w.dirty = true;
+            }
+        }
         let win = match wm.windows.iter().find(|w| w.id == self.window_id) {
             Some(w) => w, None => return,
         };
@@ -358,6 +398,86 @@ impl TextEditorState {
             r.fill_rect(Rect::new(cx_pos, cy_pos, 2, 14), p.cursor);
         }
         self.draw_bar(&r, area, p.surface, p.border, p.accent);
+
+        if self.ask_close {
+            let (panel, b) = self.ask_layout(win.rect);
+            r.fill_rect(panel, p.surface);
+            r.stroke_rect(panel, p.accent);
+            let inner = panel.w as i32 - 32;
+            let name = Self::title_of(&self.path, false);
+            let name = name.trim_end_matches(" - Text Editor");
+            r.draw_text(&r.fit_text(&alloc::format!("Save changes to {}?", name), inner), panel.x + 16, panel.y + 16, p.text_primary);
+            r.draw_text(&r.fit_text("Changes you don't save are lost.", inner), panel.x + 16, panel.y + 40, p.text_secondary);
+            panel_button_paint(&r, b[0], "Save", p.accent, p.titlebar_text, p);
+            panel_button_paint(&r, b[1], "Don't save", p.background, p.text_primary, p);
+            panel_button_paint(&r, b[2], "Cancel", p.background, p.text_primary, p);
+        }
+    }
+
+    /// "Save changes?": its panel, over the middle of the text, and its
+    /// buttons Save, Don't save, Cancel.
+    fn ask_layout(&self, win: Rect) -> (Rect, [Rect; 3]) {
+        let area = self.area(win);
+        buttons_layout_with::<3>(|h| {
+            let cw = win.w.saturating_sub(2);
+            let w = cw.saturating_sub(24).clamp(200, 440);
+            let x = win.x + 1 + (cw as i32 - w as i32) / 2;
+            let y = area.y + ((area.h as i32 - h as i32) / 2).max(4);
+            Rect::new(x, y, w, h)
+        })
+    }
+
+    /// Closing the window was asked for (its X, or a sign-out or shutdown):
+    /// true if it can close now. With unsaved changes the question shows
+    /// instead, and nothing closes until it's answered.
+    pub fn may_close(&mut self) -> bool {
+        if !self.modified {
+            return true;
+        }
+        if !self.ask_close {
+            self.ask_close = true;
+            self.path_edit = None;
+            self.close_after_save = false;
+            self.selecting = false;
+        }
+        false
+    }
+
+    /// Is the user answering already: the question, or a path being typed
+    /// to save to before closing?
+    fn answering(&self) -> bool {
+        self.ask_close || self.close_after_save
+    }
+
+    /// The question's answer: 0 Save, 1 Don't save, 2 Cancel.
+    fn answer_close(&mut self, choice: usize) {
+        self.ask_close = false;
+        match choice {
+            0 => {
+                self.close_after_save = true;
+                self.save();
+            }
+            1 => {
+                self.modified = false;
+                self.close_window();
+            }
+            _ => {
+                self.close_after_save = false;
+                // A sign-out or shutdown waiting on this window stops.
+                crate::gui::session_end::declined(self.window_id);
+            }
+        }
+    }
+
+    /// Close this editor's window (it has nothing unsaved, or the user said
+    /// so).
+    fn close_window(&mut self) {
+        self.close_after_save = false;
+        let id = self.window_id;
+        match DESKTOP_WM.try_lock() {
+            Some(mut wm) => wm.close_silent(id),
+            None => self.close_pending = true,
+        }
     }
 
     /// The selection as (low, high) character indices, if there is one.
@@ -376,7 +496,9 @@ impl TextEditorState {
 
     /// Take the selected text out and return it (Ctrl+X).
     pub fn cut_selection(&mut self) -> Option<String> {
+        if self.path_edit.is_some() || self.ask_close { return None; }
         let text = self.selected_text()?;
+        self.modified = true;
         let mut chars: Vec<char> = self.content.chars().collect();
         self.delete_selection(&mut chars);
         self.content = chars.into_iter().collect();
@@ -386,9 +508,11 @@ impl TextEditorState {
 
     /// Put `text` in place of the selection, or at the cursor (Ctrl+V).
     pub fn insert_text(&mut self, text: &str) {
-        if self.path_edit.is_some() { return; }
+        if self.path_edit.is_some() || self.ask_close { return; }
         let mut chars: Vec<char> = self.content.chars().collect();
-        self.delete_selection(&mut chars);
+        if self.delete_selection(&mut chars) || !text.is_empty() {
+            self.modified = true;
+        }
         let pos = self.cursor_pos.min(chars.len());
         let n = text.chars().count();
         chars.splice(pos..pos, text.chars());
@@ -429,6 +553,17 @@ impl TextEditorState {
     }
 
     pub fn on_key(&mut self, ch: char) {
+        // The question has the keyboard: Enter or S saves, N doesn't, Esc
+        // cancels.
+        if self.ask_close {
+            match ch {
+                '\n' | '\r' | 's' | 'S' => self.answer_close(0),
+                'n' | 'N' => self.answer_close(1),
+                '\x1b' => self.answer_close(2),
+                _ => {}
+            }
+            return;
+        }
         // pc-keyboard decodes Delete as the character DEL (0x7F).
         if ch == '\x7f' {
             if self.path_edit.is_none() {
@@ -439,7 +574,14 @@ impl TextEditorState {
         if let Some(edit) = self.path_edit.as_mut() {
             match ch {
                 '\x08' => { edit.pop(); }
-                '\x1b' => self.path_edit = None,
+                '\x1b' => {
+                    self.path_edit = None;
+                    // Not closing after all: Save as was for the question.
+                    if self.close_after_save {
+                        self.close_after_save = false;
+                        crate::gui::session_end::declined(self.window_id);
+                    }
+                }
                 '\n' | '\r' => self.finish_save_as(),
                 c if !c.is_control() => edit.push(c),
                 _ => {}
@@ -451,11 +593,14 @@ impl TextEditorState {
             '\x08' => {
                 // Backspace takes the selection, or the character before the
                 // cursor (a CRLF line end whole).
-                if !self.delete_selection(&mut chars) && self.cursor_pos > 0 && self.cursor_pos <= chars.len() {
+                if self.delete_selection(&mut chars) {
+                    self.modified = true;
+                } else if self.cursor_pos > 0 && self.cursor_pos <= chars.len() {
                     let mut from = self.cursor_pos - 1;
                     if chars[from] == '\n' && from > 0 && chars[from - 1] == '\r' { from -= 1; }
                     chars.drain(from..self.cursor_pos);
                     self.cursor_pos = from;
+                    self.modified = true;
                 }
                 self.content = chars.into_iter().collect();
             }
@@ -467,6 +612,7 @@ impl TextEditorState {
                     chars.insert(self.cursor_pos, to_insert);
                     self.cursor_pos += 1;
                 }
+                self.modified = true;
                 self.content = chars.into_iter().collect();
             }
             _ => {}
@@ -477,7 +623,7 @@ impl TextEditorState {
     /// Keys with no character: the arrows, Home/End, Page Up/Down and Delete.
     pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
         use pc_keyboard::KeyCode as K;
-        if self.path_edit.is_some() { return; }
+        if self.path_edit.is_some() || self.ask_close { return; }
         let mut chars: Vec<char> = self.content.chars().collect();
         let len = chars.len();
         let pos = self.cursor_pos.min(len);
@@ -536,9 +682,12 @@ impl TextEditorState {
             K::PageUp => by_lines(pos, -page),
             K::PageDown => by_lines(pos, page),
             K::Delete => {
-                if !self.delete_selection(&mut chars) && pos < len {
+                if self.delete_selection(&mut chars) {
+                    self.modified = true;
+                } else if pos < len {
                     let to = if chars[pos] == '\r' && chars.get(pos + 1) == Some(&'\n') { pos + 2 } else { pos + 1 };
                     chars.drain(pos..to);
+                    self.modified = true;
                 }
                 self.content = chars.into_iter().collect();
                 self.follow_cursor();
@@ -659,6 +808,15 @@ impl TextEditorState {
         let rect = win.rect;
         drop(wm);
 
+        // The question takes every click in the window.
+        if self.ask_close {
+            let (_, b) = self.ask_layout(rect);
+            if let Some(i) = b.iter().position(|r| r.contains(x, y)) {
+                self.answer_close(i);
+            }
+            return;
+        }
+
         let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
         let path_rect = Rect::new(cx, cy, (save_rect.x - cx).max(0) as u32, EDITOR_HEADER_H);
         if y >= self.area(rect).y {
@@ -681,20 +839,31 @@ impl TextEditorState {
         }
     }
 
-    /// Save to the file's path, or ask for one if it has none (Ctrl+S, SAVE).
+    /// Save to the file's path, or ask for one if it has none (Ctrl+S,
+    /// Save). Saved, it closes if the question asked it to.
     pub fn save(&mut self) {
+        if self.ask_close { return; }
         if self.path.is_empty() {
             self.begin_save_as();
             return;
         }
         // Only where the signed-in user may write (security::access).
-        if !crate::security::access::user_may(&self.path, crate::security::access::Op::Write) {
-            return;
-        }
-        crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
-        match crate::fs::vfs::VFS.write_file(&self.path, self.content.as_bytes()) {
-            Ok(_) => { notify(NotifCategory::Success, "Saved", &self.path); },
-            Err(_) => { notify(NotifCategory::Warning, "Not saved", &alloc::format!("Could not save {}", self.path)); },
+        let saved = crate::security::access::user_may(&self.path, crate::security::access::Op::Write) && {
+            crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
+            match crate::fs::vfs::VFS.write_file(&self.path, self.content.as_bytes()) {
+                Ok(_) => { notify(NotifCategory::Success, "Saved", &self.path); true },
+                Err(_) => { notify(NotifCategory::Warning, "Not saved", &alloc::format!("Could not save {}", self.path)); false },
+            }
+        };
+        if saved {
+            self.modified = false;
+            if self.close_after_save {
+                self.close_window();
+            }
+        } else if self.close_after_save {
+            // Not saved: the window stays, with its changes, and a sign-out
+            // or shutdown waiting on it asks again.
+            self.close_after_save = false;
         }
     }
 
@@ -722,13 +891,7 @@ impl TextEditorState {
         }
         self.path_edit = None;
         self.path = typed;
-        let id = self.window_id;
-        if let Some(mut wm) = DESKTOP_WM.try_lock() {
-            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-                w.title = alloc::format!("Text Editor - {}", self.path);
-                w.dirty = true;
-            }
-        }
+        // The title follows (paint).
         self.save();
     }
 }
@@ -751,7 +914,7 @@ pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] = [
 ];
 
 pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&alloc::format!("Text Editor - {}", path), x, y, w, h, z);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&TextEditorState::title_of(path, false), x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
     };
@@ -762,11 +925,62 @@ pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> O
                 *ed = TextEditorState::new_const();
                 ed.window_id = id;
                 ed.path = String::from(path);
+                EDITOR_WINDOWS[idx].store(id, core::sync::atomic::Ordering::Release);
                 return Some((id, idx));
             }
         }
     }
     pool_full(id, "Text editors")
+}
+
+/// Each editor slot's window, readable without its lock (DesktopWindowManager
+/// ::close runs from the pointer, maybe in the timer interrupt, while an
+/// editor is being drawn).
+static EDITOR_WINDOWS: [core::sync::atomic::AtomicU32; MAX_TEXT_EDITORS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_TEXT_EDITORS];
+
+/// Window `id` is to close (its X): true unless it's a Text Editor with
+/// unsaved changes, which asks first and closes itself once answered, or
+/// one busy right now (the click can be tried again; its text isn't lost).
+pub fn text_editor_may_close(id: u32) -> bool {
+    use core::sync::atomic::Ordering;
+    let Some(idx) = EDITOR_WINDOWS.iter().position(|w| id != 0 && w.load(Ordering::Acquire) == id) else { return true };
+    match TEXT_EDITOR_POOL[idx].try_lock() {
+        Some(mut ed) if ed.window_id == id => ed.may_close(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The Text Editors with unsaved changes, as (window id, title), for a
+/// sign-out or shutdown (session_end).
+pub fn unsaved_editors() -> Vec<(u32, String)> {
+    let live: Vec<u32> = DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect();
+    TEXT_EDITOR_POOL.iter()
+        .map(|slot| slot.lock())
+        .filter(|ed| ed.modified && ed.window_id != 0 && live.contains(&ed.window_id))
+        .map(|ed| (ed.window_id, TextEditorState::title_of(&ed.path, true)))
+        .collect()
+}
+
+/// A sign-out or shutdown asks editor window `id` about its unsaved
+/// changes: the question shows (unless it's being answered) and the window
+/// comes to the front.
+pub fn ask_editor_to_save(id: u32) {
+    let Some(idx) = EDITOR_WINDOWS.iter().position(|w| w.load(core::sync::atomic::Ordering::Acquire) == id) else { return };
+    let asked_now = {
+        let mut ed = TEXT_EDITOR_POOL[idx].lock();
+        ed.window_id == id && !ed.answering() && !ed.may_close()
+    };
+    if asked_now {
+        let mut wm = DESKTOP_WM.lock();
+        if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+            if w.state == crate::gui::desktop::WindowState::Minimized {
+                w.state = crate::gui::desktop::WindowState::Normal;
+            }
+            w.dirty = true;
+        }
+        wm.focus(id);
+    }
 }
 
 pub fn text_editor_slot_for_window(id: u32) -> Option<usize> {
@@ -1258,14 +1472,21 @@ pub fn panel_button(panel: Rect, from_right: i32) -> Rect {
 /// buttons in the order Replace, Keep both, Skip, Cancel, on as many rows
 /// as the panel's width needs.
 pub fn replace_layout_with(place: impl Fn(u32) -> Rect) -> (Rect, [Rect; 4]) {
+    buttons_layout_with::<4>(place)
+}
+
+/// A question with two lines of text and N buttons: its panel, `place(h)`
+/// giving it at height h, and the buttons in reading order, right-aligned
+/// on as many rows as the panel's width needs.
+pub fn buttons_layout_with<const N: usize>(place: impl Fn(u32) -> Rect) -> (Rect, [Rect; N]) {
     let probe = place(0);
-    let per_row = (((probe.w as i32 - 16) / 92).max(1) as usize).min(4);
-    let rows = (4 + per_row - 1) / per_row;
+    let per_row = (((probe.w as i32 - 16) / 92).max(1) as usize).min(N);
+    let rows = (N + per_row - 1) / per_row;
     let panel = place(86 + rows as u32 * 34);
-    let mut b = [Rect::new(0, 0, 0, 0); 4];
+    let mut b = [Rect::new(0, 0, 0, 0); N];
     for (i, r) in b.iter_mut().enumerate() {
         let (row, col) = (i / per_row, i % per_row);
-        let in_row = (4 - row * per_row).min(per_row);
+        let in_row = (N - row * per_row).min(per_row);
         // Right-aligned, in reading order.
         let x = panel.x + panel.w as i32 - 12 - (in_row - col) as i32 * 92 + 4;
         let y = panel.y + 80 + row as i32 * 34;

@@ -19,6 +19,10 @@
 //   4. Then the session ends: sign_out() ends what is still running, or the
 //      machine powers off or restarts (both save first).
 //
+// Then each Text Editor with unsaved changes asks "Save changes to X?" in
+// its window, one at a time, while the bar waits for it: Save or Don't save
+// closes it and the session goes on; Cancel there cancels the session.
+//
 // A file copy or move under way (gui::file_ops) holds it up too, after the
 // programs have answered: "Waiting for a file copy to finish", with
 // "<Sign out> anyway", which cancels the copy (the file half written is
@@ -35,7 +39,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use spin::Mutex;
 
 use crate::gui::gui_toolkit::{Rect, Renderer};
@@ -106,6 +110,8 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 /// its buttons.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static BUTTONS: AtomicBool = AtomicBool::new(false);
+/// A Text Editor window whose question was answered Cancel (declined()).
+static DECLINED: AtomicU32 = AtomicU32::new(0);
 
 struct Asked {
     hwnd: u32,
@@ -138,6 +144,8 @@ struct Ending {
     consoles: Vec<u32>,
     /// Who is being waited for (shown once it's taken HUNG_MS).
     waiting_for: Option<String>,
+    /// The Text Editor window asked about its unsaved changes.
+    editor: Option<u32>,
 }
 
 static STATE: Mutex<Option<Ending>> = Mutex::new(None);
@@ -169,6 +177,7 @@ pub fn tick() -> bool {
     if guard.is_none() {
         let Some(action) = Action::from_u8(REQUEST.load(Ordering::Acquire)) else { return false };
         *guard = Some(start(action, REQUEST_INTERACTIVE.load(Ordering::Acquire)));
+        DECLINED.store(0, Ordering::Release);
         ANYWAY.store(false, Ordering::Release);
         CANCEL.store(false, Ordering::Release);
         SHOWN.store(guard.as_ref().is_some_and(|e| e.interactive), Ordering::Release);
@@ -210,7 +219,17 @@ pub fn tick() -> bool {
     }
 }
 
+/// The user answered Cancel to a Text Editor's "Save changes?" (or Esc
+/// while typing where to save it): a sign-out or shutdown waiting on that
+/// window is cancelled. Nothing happens if none is.
+pub fn declined(window: u32) {
+    if in_progress() {
+        DECLINED.store(window, Ordering::Release);
+    }
+}
+
 fn finish_flags() {
+    DECLINED.store(0, Ordering::Release);
     SHOWN.store(false, Ordering::Release);
     BUTTONS.store(false, Ordering::Release);
     ANYWAY.store(false, Ordering::Release);
@@ -247,6 +266,7 @@ fn start(action: Action, interactive: bool) -> Ending {
         ending: Vec::new(),
         consoles: Vec::new(),
         waiting_for: None,
+        editor: None,
     }
 }
 
@@ -284,8 +304,27 @@ fn step(e: &mut Ending) -> Next {
             }
             loop {
                 let Some(w) = e.windows.get(e.at) else {
-                    // Every program has answered; a copy still going holds
-                    // it up until it ends, or "anyway" cancels it.
+                    // Every program has answered. The Text Editors with
+                    // unsaved changes are asked, one at a time; nobody can
+                    // answer from the lock screen, so then they aren't.
+                    if e.interactive {
+                        if let Some((id, title)) = crate::userland::apps::unsaved_editors().into_iter().next() {
+                            if DECLINED.swap(0, Ordering::AcqRel) == id {
+                                cancel(e);
+                                return Next::Cancelled(alloc::format!("{} has unsaved changes", title));
+                            }
+                            if e.editor != Some(id) {
+                                crate::serial_println!("[SESSION] asking a Text Editor about unsaved changes");
+                                e.editor = Some(id);
+                            }
+                            crate::userland::apps::ask_editor_to_save(id);
+                            e.waiting_for = Some(title);
+                            return Next::Wait;
+                        }
+                        e.editor = None;
+                    }
+                    // A copy still going holds it up until it ends, or
+                    // "anyway" cancels it.
                     if crate::gui::file_ops::busy() {
                         if !e.interactive {
                             crate::serial_println!("[SESSION] a file copy is cancelled");

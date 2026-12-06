@@ -548,6 +548,15 @@ impl DesktopWindowManager {
             }
             return;
         }
+        // A Text Editor with unsaved changes asks first (Save, Don't save,
+        // Cancel) and closes itself once answered: it stays, in front.
+        if !crate::userland::apps::text_editor_may_close(id) {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.dirty = true;
+            }
+            self.focus(id);
+            return;
+        }
         if let Some(win) = self.windows.iter().find(|w| w.id == id) {
             let pid = win.owner_pid;
 
