@@ -222,6 +222,80 @@ pub fn reply(pid: u32, token: u64, result: u64) -> NtStatus {
     }
 }
 
+// -----| files dropped on a window (WM_DROPFILES) |-----
+//
+// The desktop posts VEIL_DROP with a token to the window the files were
+// dropped on; user32 takes the files with VEIL_USER_DROP, finds the window
+// under the point that accepts files (WS_EX_ACCEPTFILES, DragAcceptFiles)
+// and gives it WM_DROPFILES with a DROPFILES block of its own, as Windows'
+// shell does. user32 has the windows' styles, so it decides; the kernel
+// keeps a drop only until it's taken.
+
+/// Files dropped on a window (wParam: the token; lParam: where, in the
+/// window's pixels, as a mouse message's).
+const VEIL_DROP: u32 = 0x7FFF_0004;
+
+struct Dropped {
+    token: u32,
+    pid: u32,
+    /// When, to forget one a program never takes.
+    at: u64,
+    /// The paths (C:\...), each ended by a NUL, then another NUL.
+    files: Vec<u16>,
+}
+
+static DROPS: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
+static NEXT_DROP: AtomicU32 = AtomicU32::new(1);
+/// A drop not taken in this long (ms) is forgotten: its program isn't
+/// reading its messages.
+const DROP_KEPT_MS: u64 = 60_000;
+
+/// The desktop dropped the files at `paths` (VEILOS paths) on desktop window
+/// `vid`, at (x, y) on the screen. False if it isn't a Windows program's.
+pub fn drop_files(vid: u32, x: i32, y: i32, paths: &[String]) -> bool {
+    let Some(win) = by_vid(vid) else { return false };
+    let mut files: Vec<u16> = Vec::new();
+    for p in paths {
+        files.extend(alloc::format!("C:{}", p.replace('/', "\\")).encode_utf16());
+        files.push(0);
+    }
+    files.push(0);
+    let token = NEXT_DROP.fetch_add(1, Ordering::Relaxed).max(1);
+    {
+        let mut drops = DROPS.lock();
+        let t = now();
+        drops.retain(|d| t.saturating_sub(d.at) < DROP_KEPT_MS);
+        drops.push(Dropped { token, pid: win.pid, at: t, files });
+    }
+    post_to(win.tid, win.hwnd as u64, VEIL_DROP, token as u64, client_lparam(&win, x, y));
+    true
+}
+
+/// VEIL_USER_DROP(token, buf, cap, chars_out*): from the process the files
+/// were dropped on.
+pub fn take_drop(pid: u32, token: u64, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
+    let mut drops = DROPS.lock();
+    let Some(i) = drops.iter().position(|d| d.token as u64 == token && d.pid == pid) else {
+        return status::INVALID_PARAMETER;
+    };
+    let n = drops[i].files.len();
+    if ptr_ok(chars_out, 4) {
+        unsafe { *(chars_out as *mut u32) = n as u32 };
+    }
+    if buf == 0 {
+        return status::SUCCESS;
+    }
+    if (cap as usize) < n {
+        return status::BUFFER_TOO_SMALL;
+    }
+    if !ptr_ok(buf, n * 2) {
+        return status::ACCESS_VIOLATION;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(drops[i].files.as_ptr(), buf as *mut u16, n) };
+    drops.remove(i);
+    status::SUCCESS
+}
+
 /// The thread is gone: so is its queue.
 pub fn thread_exited(tid: u32) {
     QUEUES.lock().retain(|q| q.tid != tid);
@@ -229,6 +303,7 @@ pub fn thread_exited(tid: u32) {
 
 /// The process is gone: close its windows.
 pub fn process_exited(pid: u32) {
+    DROPS.lock().retain(|d| d.pid != pid);
     let gone: Vec<Arc<UserWindow>> = {
         let mut windows = WINDOWS.lock();
         let (gone, keep) = core::mem::take(&mut *windows).into_iter().partition(|w| w.pid == pid);

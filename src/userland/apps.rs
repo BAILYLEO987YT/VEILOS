@@ -1003,8 +1003,8 @@ pub struct FileManagerState {
     pub notice: Option<&'static str>,
     /// An entry being renamed in place (F2, or Rename in its menu).
     pub rename: Option<NameEdit>,
-    /// "Delete these?", waiting for an answer: the paths to delete.
-    pub confirm_delete: Option<Vec<String>>,
+    /// "Delete these?", waiting for an answer.
+    pub confirm_delete: Option<DeleteAsk>,
     /// The Properties panel: its title and (label, value) rows.
     pub properties: Option<(String, Vec<(String, String)>)>,
     /// A path being typed in the address bar (a click on it, Alt+D, F4).
@@ -1281,21 +1281,161 @@ fn panel_button_paint(r: &Renderer, b: Rect, label: &str, fill: crate::gfx::grap
     r.draw_text(label, b.x + (b.w as i32 - w) / 2, b.y + 9, text);
 }
 
-/// "Delete X?" with Delete and Cancel.
-pub fn paint_delete_panel(r: &Renderer, panel: Rect, paths: &[String], p: crate::gui::gui_toolkit::ColorPalette) {
+/// Can't `paths` be deleted at all (a folder holding a disk, or on a
+/// read-only disk)? Then says why, and true: there's nothing to ask.
+pub fn refuse_delete(paths: &[String]) -> bool {
+    use crate::gui::desktop::{notify, NotifCategory::Warning};
+    let name = |p: &str| String::from(p.rsplit('/').next().unwrap_or(p));
+    if let Some(p) = paths.iter().find(|p| VFS.holds_mount(p)) {
+        notify(Warning, "DELETE", &alloc::format!("{} holds a disk, so it can't be deleted", name(p)));
+        return true;
+    }
+    if let Some(p) = paths.iter().find(|p| VFS.is_read_only(p)) {
+        notify(Warning, "DELETE", &alloc::format!("{} is on a read-only disk, so it can't be deleted", name(p)));
+        return true;
+    }
+    false
+}
+
+/// How a Delete goes (DeleteAsk).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeleteHow {
+    /// Delete: into the Recycle Bin, what can go there (recycle::can_recycle);
+    /// the rest for good.
+    Recycle,
+    /// Shift+Delete: for good.
+    Permanent,
+    /// Delete in the Recycle Bin: out of it, for good.
+    FromBin,
+    /// Empty Recycle Bin.
+    EmptyBin,
+}
+
+/// "Delete these?", waiting for an answer.
+pub struct DeleteAsk {
+    /// What goes (in the bin: where it's kept there).
+    pub paths: Vec<String>,
+    /// Their names, as the question says them (in the bin: the names they had).
+    pub names: Vec<String>,
+    pub how: DeleteHow,
+    /// With Recycle: how many of `paths` would go into the bin (asked when
+    /// the question was, not each time it's drawn).
+    pub to_bin: usize,
+    /// Any of them is a folder.
+    pub any_dir: bool,
+    /// With Recycle, why the first that can't go into the bin can't.
+    pub why_not: Option<&'static str>,
+}
+
+impl DeleteAsk {
+    /// Delete (or with `permanent`, Shift+Delete) `paths`.
+    pub fn new(paths: Vec<String>, permanent: bool) -> Self {
+        let names = paths.iter().map(|p| String::from(p.rsplit('/').next().unwrap_or(p))).collect();
+        let how = if permanent { DeleteHow::Permanent } else { DeleteHow::Recycle };
+        let why: Vec<Option<&'static str>> = if permanent { Vec::new() } else { paths.iter().map(|p| crate::userland::recycle::why_not(p)).collect() };
+        let to_bin = why.iter().filter(|w| w.is_none()).count();
+        let why_not = why.iter().find_map(|w| *w);
+        let any_dir = paths.iter().any(|p| VFS.stat(p).is_some_and(|s| s.is_dir));
+        DeleteAsk { paths, names, how, to_bin, any_dir, why_not }
+    }
+
+    /// Out of the Recycle Bin: `items`, or with `empty`, everything.
+    pub fn from_bin(items: &[crate::userland::recycle::Item], empty: bool) -> Self {
+        DeleteAsk {
+            paths: items.iter().filter_map(|i| crate::userland::recycle::stored_path(&i.id)).collect(),
+            names: items.iter().map(|i| String::from(i.name())).collect(),
+            how: if empty { DeleteHow::EmptyBin } else { DeleteHow::FromBin },
+            to_bin: 0,
+            any_dir: items.iter().any(|i| i.is_dir),
+            why_not: None,
+        }
+    }
+
+    /// The question and the line under it.
+    fn text(&self) -> (String, String) {
+        let n = self.names.len();
+        let one = self.names.first().map(String::as_str).unwrap_or("");
+        let gone = if self.any_dir { "Folders go with everything in them. This can't be undone." } else { "This can't be undone." };
+        match self.how {
+            DeleteHow::Recycle if self.to_bin == n => (
+                if n == 1 { alloc::format!("Move {} to the Recycle Bin?", one) } else { alloc::format!("Move these {} items to the Recycle Bin?", n) },
+                String::from(if n == 1 { "You can restore it from there." } else { "You can restore them from there." }),
+            ),
+            DeleteHow::Recycle if self.to_bin == 0 => (
+                if n == 1 { alloc::format!("Permanently delete {}?", one) } else { alloc::format!("Permanently delete these {} items?", n) },
+                if n == 1 {
+                    // "It's on another disk, so it can't go ..."
+                    let why = self.why_not.unwrap_or("it can't be moved");
+                    let mut w = String::from(why);
+                    if let Some(c) = w.get(0..1) { let up = c.to_uppercase(); w.replace_range(0..1, &up); }
+                    alloc::format!("{}, so it can't go in the Recycle Bin. This can't be undone.", w)
+                } else {
+                    String::from("They can't go in the Recycle Bin. This can't be undone.")
+                },
+            ),
+            DeleteHow::Recycle => {
+                let left = n - self.to_bin;
+                (
+                    alloc::format!("Delete these {} items?", n),
+                    alloc::format!("{} to the Recycle Bin; {} can't go there and will be deleted permanently.",
+                        if self.to_bin == 1 { String::from("1 goes") } else { alloc::format!("{} go", self.to_bin) },
+                        if left == 1 { String::from("1") } else { alloc::format!("{}", left) }),
+                )
+            }
+            DeleteHow::Permanent | DeleteHow::FromBin => (
+                if n == 1 { alloc::format!("Permanently delete {}?", one) } else { alloc::format!("Permanently delete these {} items?", n) },
+                String::from(gone),
+            ),
+            DeleteHow::EmptyBin => (
+                String::from("Empty the Recycle Bin?"),
+                alloc::format!("{} will be deleted permanently. This can't be undone.",
+                    if n == 1 { String::from("1 item") } else { alloc::format!("All {} items", n) }),
+            ),
+        }
+    }
+
+    /// The answer was Delete (or Empty).
+    pub fn run(self) {
+        use crate::userland::recycle;
+        match self.how {
+            DeleteHow::Recycle | DeleteHow::Permanent => delete_and_report(&self.paths, self.how == DeleteHow::Permanent),
+            DeleteHow::FromBin | DeleteHow::EmptyBin => {
+                let items: Vec<recycle::Item> = self.paths.iter().filter_map(|p| recycle::item_at(p)).collect();
+                let kept = items.iter().filter(|i| !recycle::purge(i)).count();
+                if self.how == DeleteHow::EmptyBin && kept == 0 {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "RECYCLE BIN", "Emptied the Recycle Bin");
+                } else {
+                    report_deleted(self.names.first().map(String::as_str).unwrap_or(""), 0, items.len() - kept, kept);
+                }
+            }
+        }
+        recycle::refresh_views();
+    }
+}
+
+/// "Delete X?" (or "Move X to the Recycle Bin?") with Delete and Cancel.
+pub fn paint_delete_panel(r: &Renderer, panel: Rect, ask: &DeleteAsk, p: crate::gui::gui_toolkit::ColorPalette) {
     r.fill_rect(panel, p.surface);
     r.stroke_rect(panel, p.danger);
     let inner = panel.w as i32 - 32;
-    let question = if paths.len() == 1 {
-        alloc::format!("Delete {}?", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
-    } else {
-        alloc::format!("Delete these {} items?", paths.len())
-    };
+    let (question, detail) = ask.text();
     r.draw_text(&r.fit_text(&question, inner), panel.x + 16, panel.y + 16, p.text_primary);
-    let any_dir = paths.iter().any(|p| VFS.stat(p).is_some_and(|s| s.is_dir));
-    let detail = if any_dir { "Folders go with everything in them. This can't be undone." } else { "This can't be undone." };
-    r.draw_text(&r.fit_text(detail, inner), panel.x + 16, panel.y + 40, p.text_secondary);
-    panel_button_paint(r, panel_button(panel, 1), "Delete", p.danger, p.titlebar_text, p);
+    // The detail on two lines if it needs them (there's room above the
+    // buttons), broken between words.
+    let mut first = String::new();
+    let mut rest = "";
+    for (i, _) in detail.match_indices(' ').chain(core::iter::once((detail.len(), ""))) {
+        if r.text_width(&detail[..i]) > inner { break; }
+        first = String::from(&detail[..i]);
+        rest = detail[i..].trim_start();
+    }
+    if first.is_empty() { first = r.fit_text(&detail, inner); rest = ""; }
+    r.draw_text(&first, panel.x + 16, panel.y + 40, p.text_secondary);
+    if !rest.is_empty() {
+        r.draw_text(&r.fit_text(rest, inner), panel.x + 16, panel.y + 58, p.text_secondary);
+    }
+    let label = if ask.how == DeleteHow::EmptyBin { "Empty" } else { "Delete" };
+    panel_button_paint(r, panel_button(panel, 1), label, p.danger, p.titlebar_text, p);
     panel_button_paint(r, panel_button(panel, 0), "Cancel", p.background, p.text_primary, p);
 }
 
@@ -1374,7 +1514,7 @@ fn grouped(n: u64) -> String {
 
 /// A FILETIME (100 ns since 1601, as the clock keeps it) as
 /// "2026-12-05 13:02".
-fn filetime_text(ft: i64) -> String {
+pub(crate) fn filetime_text(ft: i64) -> String {
     let secs = ft / 10_000_000 - 11_644_473_600;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -1395,7 +1535,7 @@ fn filetime_text(ft: i64) -> String {
 /// entry needs the signed-in user's leave to delete (security::access): the
 /// top one says why not in a notification, the rest are counted quietly.
 /// False if anything stayed (so the folder did too).
-fn delete_tree(path: &str, top: bool) -> bool {
+pub(crate) fn delete_tree(path: &str, top: bool) -> bool {
     use crate::security::access::{user_may, user_may_quiet, Op};
     let allowed = if top { user_may(path, Op::Delete) } else { user_may_quiet(path, Op::Delete) };
     if !allowed { return false; }
@@ -1468,23 +1608,120 @@ pub fn join_in(dir: &str, name: &str) -> String {
     if dir == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", dir.trim_end_matches('/'), name) }
 }
 
-/// Delete `paths` (folders with everything in them), saying how it went.
-pub fn delete_and_report(paths: &[String]) {
+/// Delete `paths` (folders with everything in them): into the Recycle Bin
+/// what can go there, unless `permanent`; the rest for good. Says how it
+/// went, and every window on the folders involved reads them again.
+pub fn delete_and_report(paths: &[String], permanent: bool) {
     use crate::gui::desktop::{notify, NotifCategory};
-    let (mut done, mut failed) = (0usize, 0usize);
+    use crate::userland::recycle::{self, Refused};
+    let (mut binned, mut deleted, mut failed) = (0usize, 0usize, 0usize);
+    let mut folders: Vec<String> = Vec::new();
     for p in paths {
-        if delete_tree(p, true) { done += 1; } else { failed += 1; }
+        let ok = if !permanent && recycle::can_recycle(p) {
+            match recycle::recycle(p) {
+                Ok(()) => { binned += 1; true }
+                Err(Refused::Said) => false,
+                Err(Refused::Because(why)) => {
+                    // One alone says why; several are counted below.
+                    if paths.len() == 1 {
+                        notify(NotifCategory::Warning, "DELETE", &alloc::format!(
+                            "{} couldn't be moved to the Recycle Bin{}{}", p.rsplit('/').next().unwrap_or(p),
+                            if why.is_empty() { "" } else { ": " }, why));
+                        return;
+                    }
+                    false
+                }
+            }
+        } else if delete_tree(p, true) {
+            deleted += 1;
+            true
+        } else {
+            false
+        };
+        if !ok { failed += 1; }
+        let dir = parent_dir(p);
+        if !folders.iter().any(|f| f.eq_ignore_ascii_case(&dir)) { folders.push(dir); }
+    }
+    let one = paths.first().map(|p| p.rsplit('/').next().unwrap_or(p)).unwrap_or("");
+    report_deleted(one, binned, deleted, failed);
+    for f in folders { refresh_file_managers_in(&f); }
+    recycle::refresh_views();
+}
+
+/// Put `items` from the Recycle Bin back where they were, saying how it
+/// went; the folders they go back to, and the bin, are read again.
+pub fn restore_and_report(items: &[crate::userland::recycle::Item]) {
+    use crate::gui::desktop::{notify, NotifCategory};
+    use crate::userland::recycle::{self, Refused};
+    let (mut done, mut failed, mut renames) = (0usize, 0usize, 0usize);
+    let mut renamed: Option<String> = None;
+    let mut folders: Vec<String> = Vec::new();
+    for item in items {
+        match recycle::restore(item) {
+            Ok(to) => {
+                done += 1;
+                if !to.eq_ignore_ascii_case(&item.origin) {
+                    renames += 1;
+                    renamed = Some(String::from(to.rsplit('/').next().unwrap_or(&to)));
+                }
+                let dir = parent_dir(&to);
+                if !folders.iter().any(|f| f.eq_ignore_ascii_case(&dir)) { folders.push(dir); }
+            }
+            Err(Refused::Said) => failed += 1,
+            Err(Refused::Because(why)) => {
+                failed += 1;
+                if items.len() == 1 {
+                    notify(NotifCategory::Warning, "RECYCLE BIN", &alloc::format!(
+                        "{} couldn't be restored{}{}", item.name(), if why.is_empty() { "" } else { ": " }, why));
+                }
+            }
+        }
     }
     let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
+    if failed == 0 && done == 1 {
+        let item = &items[0];
+        let text = match renamed {
+            Some(n) => alloc::format!("Restored {} to {} as {}, as its name was taken", item.name(), item.folder(), n),
+            None => alloc::format!("Restored {} to {}", item.name(), item.folder()),
+        };
+        notify(NotifCategory::Success, "RECYCLE BIN", &text);
+    } else if failed == 0 {
+        // Those whose names were taken came back as "name (2)".
+        let note = match renames {
+            0 => String::new(),
+            1 => String::from("; 1 was renamed, as its name was taken"),
+            n => alloc::format!("; {} were renamed, as their names were taken", n),
+        };
+        notify(NotifCategory::Success, "RECYCLE BIN", &alloc::format!("Restored {}{}", what(done), note));
+    } else if items.len() > 1 {
+        notify(NotifCategory::Warning, "RECYCLE BIN", &alloc::format!("Restored {}; {} couldn't be", what(done), what(failed)));
+    }
+    for f in folders { refresh_file_managers_in(&f); }
+    recycle::refresh_views();
+}
+
+/// The notification after a delete: `binned` moved to the Recycle Bin,
+/// `deleted` for good, `failed` that stayed (`one`: the name, if just one
+/// was asked for).
+fn report_deleted(one: &str, binned: usize, deleted: usize, failed: usize) {
+    use crate::gui::desktop::{notify, NotifCategory};
+    let what = |n: usize| if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) };
+    let total = binned + deleted + failed;
+    if total == 0 { return; }
     if failed == 0 {
-        let text = if paths.len() == 1 {
-            alloc::format!("Deleted {}", paths[0].rsplit('/').next().unwrap_or(&paths[0]))
-        } else {
-            alloc::format!("Deleted {}", what(done))
+        let text = match (binned, deleted) {
+            (1, 0) if total == 1 => alloc::format!("Moved {} to the Recycle Bin", one),
+            (0, 1) if total == 1 => alloc::format!("Deleted {}", one),
+            (b, 0) => alloc::format!("Moved {} to the Recycle Bin", what(b)),
+            (0, d) => alloc::format!("Deleted {}", what(d)),
+            (b, d) => alloc::format!("Moved {} to the Recycle Bin and deleted {}", what(b), what(d)),
         };
         notify(NotifCategory::Success, "DELETE", &text);
+    } else if total == 1 {
+        // Said why already (security::access), or it just wouldn't go.
+        notify(NotifCategory::Warning, "DELETE", &alloc::format!("{} couldn't be deleted", one));
     } else {
-        notify(NotifCategory::Warning, "DELETE", &alloc::format!("Deleted {}; {} couldn't be", what(done), what(failed)));
+        notify(NotifCategory::Warning, "DELETE", &alloc::format!("Deleted {}; {} couldn't be", what(binned + deleted), what(failed)));
     }
 }
 
@@ -1595,7 +1832,7 @@ pub fn finish_transfer_to(t: &Transfer, clash: crate::gui::clipboard::Clash) {
 /// What's in a folder, counted for Properties: (files, folders, bytes,
 /// stopped early). Only so many entries are counted, so a huge tree can't
 /// hold up the desktop.
-fn tally(root: &str) -> (u64, u64, u64, bool) {
+pub(crate) fn tally(root: &str) -> (u64, u64, u64, bool) {
     const LIMIT: usize = 5000;
     let (mut files, mut dirs, mut bytes, mut seen) = (0u64, 0u64, 0u64, 0usize);
     let mut stack = alloc::vec![String::from(root)];
@@ -1650,6 +1887,12 @@ const FM_CELL_H: i32 = 104;
 const FM_BIG_ICON: i32 = 64;
 /// The address bar's view button (Icons / Details).
 const FM_VIEW_W: i32 = 72;
+/// The Quick Access sidebar: its width, shown in windows at least
+/// FM_SIDE_MIN wide (a narrower one keeps its room for the list), and a
+/// place's line.
+const FM_SIDE_W: i32 = 148;
+const FM_SIDE_MIN: u32 = 460;
+const FM_PLACE_H: i32 = 24;
 
 /// Where a File Manager's list columns are: the name from `name_x`,
 /// `name_w` wide; the date and type where there's room for them; the size
@@ -1702,7 +1945,8 @@ impl Scrollable for FileManagerState {
     fn window_id(&self) -> u32 { self.window_id }
     /// In the icon view a "row" is a line of cells.
     fn area(&self, win: Rect) -> ScrollArea {
-        self.view_w.set(win.w);
+        // The list's width: the window's, less the sidebar.
+        self.view_w.set(FileManagerState::list_win(win).w);
         let header = if self.icons_view { 0 } else { FM_HEADER_H };
         let h = win.h.saturating_sub(38 + FM_ADDRESS_H + header + FM_STATUS_H);
         let line_h = if self.icons_view { FM_CELL_H } else { FM_ROW_H };
@@ -1723,8 +1967,11 @@ pub struct FileEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
-    /// Last write, as a FILETIME (0: not known).
+    /// Last write, as a FILETIME (0: not known); in the Recycle Bin, when
+    /// it was deleted.
     pub mtime: i64,
+    /// In the Recycle Bin: what it is there (`name` is the name it had).
+    pub bin: Option<crate::userland::recycle::Item>,
 }
 
 /// What a File Manager's list is sorted by (a click on a column's heading).
@@ -1813,8 +2060,12 @@ pub fn sort_entries(entries: &mut [FileEntry], by: SortBy, desc: bool) {
             SortBy::Name => core::cmp::Ordering::Equal,
             SortBy::Date => a.mtime.cmp(&b.mtime),
             SortBy::Size => a.size.cmp(&b.size),
-            SortBy::Type => crate::gui::file_icons::type_label(&a.name, a.is_dir)
-                .to_lowercase().cmp(&crate::gui::file_icons::type_label(&b.name, b.is_dir).to_lowercase()),
+            // In the Recycle Bin, that column is where it came from.
+            SortBy::Type => match (&a.bin, &b.bin) {
+                (Some(x), Some(y)) => x.folder().to_lowercase().cmp(&y.folder().to_lowercase()),
+                _ => crate::gui::file_icons::type_label(&a.name, a.is_dir)
+                    .to_lowercase().cmp(&crate::gui::file_icons::type_label(&b.name, b.is_dir).to_lowercase()),
+            },
         };
         let within = key.then_with(|| natural_cmp(&a.name, &b.name));
         b.is_dir.cmp(&a.is_dir).then(if desc { within.reverse() } else { within })
@@ -1920,9 +2171,32 @@ impl FileManagerState {
             .collect()
     }
 
+    /// Entry `i`'s path (in the Recycle Bin, where it's kept there).
     fn entry_path(&self, i: usize) -> String {
+        if let Some(item) = self.entries[i].bin.as_ref() {
+            return crate::userland::recycle::stored_path(&item.id).unwrap_or_default();
+        }
         let name = &self.entries[i].name;
         if self.cwd == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", self.cwd, name) }
+    }
+
+    /// Is this window showing the Recycle Bin?
+    pub fn in_bin(&self) -> bool {
+        crate::userland::recycle::is_bin(&self.cwd)
+    }
+
+    /// The selected entries of the Recycle Bin.
+    fn selected_bin_items(&self) -> Vec<crate::userland::recycle::Item> {
+        (0..self.entries.len())
+            .filter(|&i| self.is_selected(i))
+            .filter_map(|i| self.entries[i].bin.clone())
+            .collect()
+    }
+
+    /// Show the Recycle Bin.
+    pub fn open_bin(&mut self) {
+        if self.modal() { return; }
+        self.go_to(String::from(crate::userland::recycle::BIN), true);
     }
 
     /// Ctrl+A: every entry but "..".
@@ -1952,8 +2226,22 @@ impl FileManagerState {
     /// refresh: read the folder into `entries` (and the notice).
     fn list_entries(&mut self) {
         self.notice = None;
+        if crate::userland::recycle::is_bin(&self.cwd) {
+            for item in crate::userland::recycle::list() {
+                self.entries.push(FileEntry {
+                    name: String::from(item.name()),
+                    size: item.size,
+                    is_dir: item.is_dir,
+                    mtime: item.deleted,
+                    bin: Some(item),
+                });
+            }
+            if self.entries.is_empty() { self.notice = Some("The Recycle Bin is empty"); }
+            sort_entries(&mut self.entries, self.sort, self.sort_desc);
+            return;
+        }
         if self.cwd != "/" {
-            self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true, mtime: 0 });
+            self.entries.push(FileEntry { name: String::from(".."), size: 0, is_dir: true, mtime: 0, bin: None });
         }
         // Another user's folder (security::access): shown as no access.
         if !crate::security::access::user_may_quiet(&self.cwd, crate::security::access::Op::Read) {
@@ -1962,6 +2250,10 @@ impl FileManagerState {
         }
         match VFS.list_dir(&self.cwd) {
             Ok(list) => {
+                // The Recycle Bin's folder is shown as the bin, not here.
+                let list: Vec<_> = list.into_iter()
+                    .filter(|e| !(e.name.eq_ignore_ascii_case(".recycle") && crate::userland::recycle::in_bin_folder(&self.join(&e.name))))
+                    .collect();
                 if list.is_empty() { self.notice = Some("This folder is empty"); }
                 for e in list {
                     self.entries.push(FileEntry {
@@ -1969,6 +2261,7 @@ impl FileManagerState {
                         size:   e.size,
                         is_dir: e.file_type == crate::fs::vfs::FileType::Directory,
                         mtime:  e.mtime,
+                        bin:    None,
                     });
                 }
                 sort_entries(&mut self.entries, self.sort, self.sort_desc);
@@ -2034,7 +2327,7 @@ impl FileManagerState {
 
     /// Up to the parent folder (Alt+Up, the ^ button).
     pub fn go_up(&mut self) {
-        if self.cwd != "/" {
+        if self.cwd != "/" && !self.in_bin() {
             let to = parent_dir(&self.cwd);
             self.go_to(to, true);
         }
@@ -2066,7 +2359,13 @@ impl FileManagerState {
             self.path_edit = None;
             return;
         }
-        match resolve_path(&self.cwd, typed) {
+        if typed.eq_ignore_ascii_case(crate::userland::recycle::BIN) {
+            self.go_to(String::from(crate::userland::recycle::BIN), true);
+            return;
+        }
+        // A path typed in the bin starts from the top.
+        let base = if self.in_bin() { String::from("/") } else { self.cwd.clone() };
+        match resolve_path(&base, typed) {
             Some((path, true)) => {
                 // user_may says why not, and the box stays.
                 if crate::security::access::user_may(&path, crate::security::access::Op::Read) {
@@ -2092,21 +2391,26 @@ impl FileManagerState {
         };
         let rect = win.rect;
         let list = self.area(rect);
+        // The list's part of the window (right of the sidebar).
+        let lw = Self::list_win(rect);
         // Files being dragged over this window: the folder they'd go into
-        // is outlined (drop_files).
-        let drop_row = {
-            let (mx, my) = {
-                let m = crate::task::mouse::MOUSE_STATE.lock();
-                (m.x as i32, m.y as i32)
-            };
-            let sources = if wm.content_at(mx, my) == Some(self.window_id) {
-                GLOBAL_DRAG_DROP.try_lock().and_then(|d| d.as_ref().filter(|s| s.is_dragging).map(|s| s.sources.clone()))
-            } else {
-                None
-            };
-            sources.and_then(|src| self.drop_row(rect, &list, mx, my, &src))
+        // is outlined (drop_files), in the list or the sidebar.
+        let (mx, my) = {
+            let m = crate::task::mouse::MOUSE_STATE.lock();
+            (m.x as i32, m.y as i32)
         };
+        let over = wm.content_at(mx, my) == Some(self.window_id);
         drop(wm);
+        let sources = if over {
+            GLOBAL_DRAG_DROP.try_lock().and_then(|d| d.as_ref().filter(|s| s.is_dragging).map(|s| s.sources.clone()))
+        } else {
+            None
+        };
+        let (drop_row, drop_place) = match sources {
+            Some(src) if mx < lw.x => (None, self.place_at(rect, &list, mx, my).filter(|pl| Self::place_takes(pl, &src))),
+            Some(src) => (self.drop_row(lw, &list, mx, my, &src), None),
+            None => (None, None),
+        };
         let r  = Renderer::new(0);
         let t  = ACTIVE_THEME.lock();
         let p  = t.palette;
@@ -2120,7 +2424,7 @@ impl FileManagerState {
         // paint_edit while path_edit is open), and the view button.
         r.fill_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, FM_ADDRESS_H), p.border);
-        let can = [!self.back.is_empty(), !self.forward.is_empty(), self.cwd != "/"];
+        let can = [!self.back.is_empty(), !self.forward.is_empty(), self.cwd != "/" && !self.in_bin()];
         for (i, label) in ["<", ">", "^"].iter().enumerate() {
             let b = Self::nav_button(rect, i as i32);
             r.fill_rect(b, p.background);
@@ -2156,11 +2460,15 @@ impl FileManagerState {
         }
 
         r.fill_rect(Rect::new(cx, list.y, cw, list.h), p.background);
+        self.paint_side(&r, rect, &list, drop_place.as_ref(), p);
         let rename_row = self.rename_row();
         if self.icons_view {
-            self.paint_icons(&r, rect, &list, drop_row, rename_row, p);
+            self.paint_icons(&r, lw, &list, drop_row, rename_row, p);
+            // Back to the window's content area (desktop::clip_to_window).
+            let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+            crate::gui::ui::clip_set(rect.x + 1, rect.y + title_h, rect.w.saturating_sub(2), rect.h.saturating_sub(title_h as u32));
         } else {
-            self.paint_details(&r, rect, &list, drop_row, rename_row, p);
+            self.paint_details(&r, lw, &list, drop_row, rename_row, p);
         }
 
         if let Some(notice) = self.notice {
@@ -2170,7 +2478,7 @@ impl FileManagerState {
             } else {
                 list.y + (self.entries.len().saturating_sub(self.top(list.rows))) as i32 * FM_ROW_H + 10
             };
-            r.draw_text(notice, cx + 16, ny, p.text_secondary);
+            r.draw_text(notice, lw.x + 17, ny, p.text_secondary);
         }
 
         // Scrollbar
@@ -2187,13 +2495,13 @@ impl FileManagerState {
         r.fill_rect(Rect::new(cx, sb_y, cw, FM_STATUS_H), p.surface);
         r.draw_text(&status, cx + 4, sb_y + 4, p.text_secondary);
 
-        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_row().and_then(|row| self.rename_rect(rect, &list, row))) {
+        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_row().and_then(|row| self.rename_rect(lw, &list, row))) {
             Self::paint_edit(&r, edit, f, rect, p);
         }
         if let Some(edit) = self.path_edit.as_ref() {
             Self::paint_edit(&r, edit, Self::path_rect(rect), rect, p);
         }
-        self.paint_panels(&r, rect, &list, p);
+        self.paint_panels(&r, lw, &list, p);
     }
 
     /// The list's columns, for a window at `win`.
@@ -2218,8 +2526,10 @@ impl FileManagerState {
         let size_label = "Size";
         let size_lx = cols.size_r - r.text_width(size_label);
         let mut heads = alloc::vec![(SortBy::Name, "Name", cx + 8)];
-        if let Some(x) = cols.date_x { heads.push((SortBy::Date, "Date modified", x)); }
-        if let Some(x) = cols.type_x { heads.push((SortBy::Type, "Type", x)); }
+        // In the Recycle Bin: when each was deleted, and where from.
+        let bin = self.in_bin();
+        if let Some(x) = cols.date_x { heads.push((SortBy::Date, if bin { "Date deleted" } else { "Date modified" }, x)); }
+        if let Some(x) = cols.type_x { heads.push((SortBy::Type, if bin { "Original location" } else { "Type" }, x)); }
         heads.push((SortBy::Size, size_label, size_lx));
         for &(by, label, x) in heads.iter() {
             if by != SortBy::Name {
@@ -2263,10 +2573,15 @@ impl FileManagerState {
                 }
             }
             if let Some(x) = cols.type_x {
-                let ty = r.fit_text(&crate::gui::file_icons::type_label(&entry.name, entry.is_dir), cols.size_x - x - 8);
+                let label = match entry.bin.as_ref() {
+                    Some(item) => item.folder(),
+                    None => crate::gui::file_icons::type_label(&entry.name, entry.is_dir),
+                };
+                let ty = r.fit_text(&label, cols.size_x - x - 8);
                 r.draw_text(&ty, x, ey + 6, p.text_secondary);
             }
-            if !entry.is_dir {
+            // A folder's size is known in the bin (counted when deleted).
+            if !entry.is_dir || entry.bin.is_some() {
                 let size = list_size(entry.size);
                 r.draw_text(&size, cols.size_r - r.text_width(&size), ey + 6, p.text_secondary);
             }
@@ -2278,8 +2593,8 @@ impl FileManagerState {
     /// off at the bottom shows as far as it fits.
     fn paint_icons(&self, r: &Renderer, win: Rect, list: &ScrollArea, drop_row: Option<usize>,
                    rename_row: Option<usize>, p: crate::gui::gui_toolkit::ColorPalette) {
-        // Drawing is kept to the list (the part-shown line), then the
-        // window's content area again (desktop::clip_to_window).
+        // Drawing is kept to the list (the part-shown line); paint sets
+        // the window's content area again (desktop::clip_to_window).
         crate::gui::ui::clip_set(win.x + 1, list.y, win.w.saturating_sub(2), list.h);
         let per = self.per_line();
         let first = self.top(list.rows) * per;
@@ -2305,8 +2620,7 @@ impl FileManagerState {
                 r.draw_text(&two, c.x + (FM_CELL_W - r.text_width(&two)) / 2, ly + LABEL_LINE_H, p.text_primary);
             }
         }
-        let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
-        crate::gui::ui::clip_set(win.x + 1, win.y + title_h, win.w.saturating_sub(2), win.h.saturating_sub(title_h as u32));
+        // paint sets the clip back to the whole window.
     }
 
     /// Icons on a line of the icon view (1 in the details view): as many
@@ -2318,14 +2632,15 @@ impl FileManagerState {
     }
 
     /// The entry under (x, y) in the list: Some(i) with i past the last
-    /// entry (FM_EMPTY in the icon view's margin) for empty space in it,
-    /// None outside it.
+    /// entry (FM_EMPTY in the icon view's margin, and in the strip under
+    /// the details view's last whole row) for empty space in it, None
+    /// outside it.
     fn index_at(&self, win: Rect, list: &ScrollArea, x: i32, y: i32) -> Option<usize> {
         if y < list.y || y >= list.y + list.h as i32 { return None; }
         let top = self.top(list.rows);
         if !self.icons_view {
             let line = ((y - list.y) / FM_ROW_H) as usize;
-            return (line < list.rows).then_some(top + line);
+            return Some(if line < list.rows { top + line } else { FM_EMPTY });
         }
         let per = self.per_line();
         let gx = win.x + 1 + 4;
@@ -2402,8 +2717,8 @@ impl FileManagerState {
 
     /// The delete question and the Properties panel, over the list.
     fn paint_panels(&self, r: &Renderer, win: Rect, list: &ScrollArea, p: crate::gui::gui_toolkit::ColorPalette) {
-        if let Some(paths) = self.confirm_delete.as_ref() {
-            paint_delete_panel(r, Self::confirm_rect(win, list), paths, p);
+        if let Some(ask) = self.confirm_delete.as_ref() {
+            paint_delete_panel(r, Self::confirm_rect(win, list), ask, p);
         }
         if let Some(t) = self.confirm_replace.as_ref() {
             let (panel, b) = Self::replace_layout(win, list);
@@ -2421,9 +2736,10 @@ impl FileManagerState {
         };
         let rect = win.rect;
         let list = self.area(rect);
+        let lw = Self::list_win(rect);
         drop(wm);
         // A rename, the delete question or Properties takes the click.
-        if self.modal_click(x, y, rect, &list) {
+        if self.modal_click(x, y, lw, &list) {
             *GLOBAL_DRAG_DROP.lock() = None;
             return;
         }
@@ -2436,16 +2752,22 @@ impl FileManagerState {
         }
         // A click anywhere else leaves the path typed unused, as in Explorer.
         self.path_edit = None;
+        if x < lw.x {
+            // The sidebar: go to the place clicked.
+            *GLOBAL_DRAG_DROP.lock() = None;
+            if let Some(place) = self.place_at(rect, &list, x, y) { self.go_place(&place.path); }
+            return;
+        }
         if y >= address_end && y < list.y {
             // A column's heading: sort by it.
             *GLOBAL_DRAG_DROP.lock() = None;
             if !self.icons_view {
-                let by = self.cols(rect, &list).at(x);
+                let by = self.cols(lw, &list).at(x);
                 self.set_sort(by);
             }
             return;
         }
-        let Some(row) = self.index_at(rect, &list, x, y) else { return };
+        let Some(row) = self.index_at(lw, &list, x, y) else { return };
         let ctrl = crate::CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed);
         let shift = crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
         let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -2505,6 +2827,9 @@ impl FileManagerState {
             *GLOBAL_DRAG_DROP.lock() = None;
             self.last_click_row = None;
             self.multi_selected.clear();
+            // In the Recycle Bin, as in Explorer's: its Properties (where it
+            // came from, when it was deleted).
+            if self.in_bin() { self.show_properties(); return; }
             if is_dir { self.navigate(&name); } else { self.open_file(&name); }
             return;
         }
@@ -2514,7 +2839,10 @@ impl FileManagerState {
         let in_multi = self.multi_selected.len() > 1 && self.multi_selected.contains(&row);
         if !in_multi { self.multi_selected.clear(); }
         self.selected = Some(row);
-        let sources = if in_multi {
+        // What's in the Recycle Bin isn't dragged out: Restore puts it back.
+        let sources = if self.in_bin() {
+            Vec::new()
+        } else if in_multi {
             self.selected_paths()
         } else if self.entries[row].name != ".." {
             alloc::vec![self.entry_path(row)]
@@ -2529,6 +2857,8 @@ impl FileManagerState {
                 drag_start_y: state.y as i32,
                 is_dragging: false,
                 collapse_to: if in_multi { Some((self.window_id, row)) } else { None },
+                hint: None,
+                hint_for: None,
             })
         };
         drop(state);
@@ -2585,11 +2915,116 @@ impl FileManagerState {
 
     // -----| Open, Rename, Delete, New folder, Properties |-----
 
+    // -----| The Quick Access sidebar |-----
+
+    /// The part of a window at `win` that the list (and its headings and
+    /// panels) has: right of the sidebar, if the window shows one.
+    pub fn list_win(win: Rect) -> Rect {
+        let side = if win.w >= FM_SIDE_MIN { FM_SIDE_W } else { 0 };
+        Rect::new(win.x + side, win.y, win.w - side as u32, win.h)
+    }
+
+    /// The sidebar's places and where each is drawn (those that fit), for
+    /// a window at `win` with list `list`.
+    fn place_rects(&self, win: Rect, list: &ScrollArea) -> Vec<(crate::userland::quick_access::Place, Rect)> {
+        use crate::userland::quick_access::{self, Kind};
+        let lw = Self::list_win(win);
+        if lw.x == win.x { return Vec::new(); }
+        let desktop = crate::gui::desktop::DESKTOP_BG.try_lock()
+            .map(|bg| bg.get_desktop_dir())
+            .unwrap_or_else(|| String::from("/desktop"));
+        let bottom = list.y + list.h as i32;
+        let mut y = win.y + 36 + FM_ADDRESS_H as i32 + 6;
+        let mut out = Vec::new();
+        let mut last = None;
+        for place in quick_access::places(&desktop) {
+            // A gap before the Recycle Bin and before the disks.
+            if last.is_some_and(|k| k != place.kind) && matches!(place.kind, Kind::Bin | Kind::Disk) { y += 8; }
+            if y + FM_PLACE_H > bottom { break; }
+            last = Some(place.kind);
+            out.push((place, Rect::new(win.x + 4, y, (lw.x - win.x - 8) as u32, FM_PLACE_H as u32)));
+            y += FM_PLACE_H;
+        }
+        out
+    }
+
+    /// The place at (x, y) in the sidebar, if any.
+    fn place_at(&self, win: Rect, list: &ScrollArea, x: i32, y: i32) -> Option<crate::userland::quick_access::Place> {
+        self.place_rects(win, list).into_iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| p)
+    }
+
+    /// Can files being dragged (`sources`) be dropped on `place`? Into the
+    /// Recycle Bin only what can go there; into a folder, unless it's one
+    /// of them.
+    fn place_takes(place: &crate::userland::quick_access::Place, sources: &[String]) -> bool {
+        use crate::userland::recycle;
+        if recycle::is_bin(&place.path) {
+            use crate::security::access::{user_may_quiet, Op};
+            return sources.iter().all(|p| recycle::can_recycle(p) && user_may_quiet(p, Op::Delete));
+        }
+        !sources.iter().any(|s| s.eq_ignore_ascii_case(&place.path))
+    }
+
+    /// Go to place `path` (a click in the sidebar): a folder, or the bin.
+    fn go_place(&mut self, path: &str) {
+        use crate::gui::desktop::{notify, NotifCategory};
+        if self.modal() { return; }
+        if crate::userland::recycle::is_bin(path) { self.open_bin(); return; }
+        if !VFS.stat(path).is_some_and(|s| s.is_dir) {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+            let pinned = crate::userland::quick_access::is_pinned(path);
+            notify(NotifCategory::Warning, "QUICK ACCESS", &alloc::format!("{} isn't there any more{}", name,
+                if pinned { ". You can unpin it from its menu." } else { "" }));
+            return;
+        }
+        if crate::security::access::user_may(path, crate::security::access::Op::Read) {
+            self.go_to(String::from(path), true);
+        }
+    }
+
+    /// The sidebar: each place (the one shown highlighted, the one files
+    /// dragged would go into outlined: `drop`).
+    fn paint_side(&self, r: &Renderer, win: Rect, list: &ScrollArea, drop: Option<&crate::userland::quick_access::Place>,
+                  p: crate::gui::gui_toolkit::ColorPalette) {
+        use crate::userland::quick_access::Kind;
+        use crate::gui::file_icons::{self, Kind as Icon};
+        let lw = Self::list_win(win);
+        if lw.x == win.x { return; }
+        let top = win.y + 36 + FM_ADDRESS_H as i32;
+        let h = (list.y + list.h as i32 - top).max(0) as u32;
+        r.fill_rect(Rect::new(win.x + 1, top, (lw.x - win.x - 1) as u32, h), p.surface);
+        r.fill_rect(Rect::new(lw.x - 1, top, 1, h), p.border);
+        for (place, rect) in self.place_rects(win, list) {
+            if place.path.eq_ignore_ascii_case(&self.cwd) { r.fill_rect(rect, p.selection); }
+            if drop.is_some_and(|d| d.path == place.path) { r.stroke_rect(rect, p.accent); }
+            let (ix, iy) = (rect.x + 4, rect.y + 4);
+            match place.kind {
+                Kind::Bin => {
+                    // A bin: a lid with a handle, over a body.
+                    r.fill_rect(Rect::new(ix + 6, iy, 4, 2), p.text_secondary);
+                    r.fill_rect(Rect::new(ix + 1, iy + 2, 14, 2), p.text_secondary);
+                    r.stroke_rect(Rect::new(ix + 3, iy + 5, 10, 11), p.text_secondary);
+                    for k in 0..2 { r.fill_rect(Rect::new(ix + 6 + k * 3, iy + 7, 1, 7), p.text_secondary); }
+                }
+                Kind::Disk => file_icons::draw(r, Icon::Disk, ix, iy, 16, p),
+                _ => file_icons::draw(r, Icon::Folder, ix, iy, 16, p),
+            }
+            let label = r.fit_text(&place.label, rect.w as i32 - 30);
+            r.draw_text(&label, rect.x + 26, rect.y + 7, p.text_primary);
+        }
+    }
+
+    /// The window's whole rectangle.
+    fn win_rect(&self) -> Option<Rect> {
+        DESKTOP_WM.lock().windows.iter().find(|w| w.id == self.window_id).map(|w| w.rect)
+    }
+
     /// The window's rectangle and its list.
     fn geometry(&self) -> Option<(Rect, ScrollArea)> {
         let wm = DESKTOP_WM.lock();
         let win = wm.windows.iter().find(|w| w.id == self.window_id)?;
-        Some((win.rect, self.area(win.rect)))
+        // The list's part of the window, right of the sidebar.
+        Some((Self::list_win(win.rect), self.area(win.rect)))
     }
 
     /// `name` in the folder shown.
@@ -2616,6 +3051,14 @@ impl FileManagerState {
     /// no name there is taken, otherwise once Replace, Keep both or Skip is
     /// chosen (Cancel: nothing happens).
     pub fn transfer(&mut self, paths: Vec<String>, dest: String, is_cut: bool, title: &'static str, verb: &'static str) {
+        // Nothing is pasted into the Recycle Bin (as in Explorer): Delete
+        // puts things there. A cut stays to be pasted somewhere else.
+        if crate::userland::recycle::is_bin(&dest) {
+            if is_cut { crate::gui::clipboard::CLIPBOARD.lock().restore_cut(&paths); }
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, title,
+                "Files can't be pasted into the Recycle Bin. Delete them to put them there.");
+            return;
+        }
         let clashes = crate::gui::clipboard::clashes(&paths, &dest);
         let t = Transfer { paths, dest, is_cut, title, verb, clashes };
         if t.clashes.is_empty() || self.modal() {
@@ -2641,22 +3084,17 @@ impl FileManagerState {
         }
     }
 
-    /// Files dropped at (x, y) (desktop::handle_drop): onto a
-    /// folder, into it ("..": the one above); elsewhere, into the folder
-    /// shown. A file dropped where it already is stays.
-    pub fn drop_files(&mut self, sources: Vec<String>, x: i32, y: i32) {
-        let Some(dest) = self.drop_folder(x, y, &sources) else { return };
-        let to_copy: Vec<String> = sources.into_iter()
-            .filter(|p| !parent_dir(p).eq_ignore_ascii_case(&dest))
-            .collect();
-        if !to_copy.is_empty() {
-            self.transfer(to_copy, dest, false, "FILE MANAGER", "Copied");
-        }
+    /// Files dropped on this window, into folder `dest` (drop_folder):
+    /// moved (`is_cut`) or copied, as desktop::handle_drop decided.
+    pub fn drop_into(&mut self, paths: Vec<String>, dest: String, is_cut: bool) {
+        self.transfer(paths, dest, is_cut, "FILE MANAGER", if is_cut { "Moved" } else { "Copied" });
     }
 
     /// The entry a drop at (x, y) would go into: a folder (not one of the
     /// files dragged), if the pointer is over one. None: no such entry.
     fn drop_row(&self, win: Rect, list: &ScrollArea, x: i32, y: i32, sources: &[String]) -> Option<usize> {
+        // A folder in the Recycle Bin isn't one to drop into.
+        if self.in_bin() { return None; }
         let row = self.index_at(win, list, x, y)?;
         let e = self.entries.get(row)?;
         if !e.is_dir { return None; }
@@ -2666,8 +3104,13 @@ impl FileManagerState {
     }
 
     /// The folder a drop at (x, y) goes into.
-    fn drop_folder(&self, x: i32, y: i32, sources: &[String]) -> Option<String> {
+    pub fn drop_folder(&self, x: i32, y: i32, sources: &[String]) -> Option<String> {
         let (win, list) = self.geometry()?;
+        if x < win.x {
+            // A place in the sidebar (recycle::BIN for the Recycle Bin).
+            let full = self.win_rect()?;
+            return self.place_at(full, &list, x, y).filter(|pl| Self::place_takes(pl, sources)).map(|pl| pl.path);
+        }
         Some(match self.drop_row(win, &list, x, y, sources) {
             Some(row) if self.entries[row].name == ".." => parent_dir(&self.cwd),
             Some(row) => self.entry_path(row),
@@ -2750,6 +3193,24 @@ impl FileManagerState {
             if self.rename.is_some() { return None; }
         }
         let (win, list) = self.geometry()?;
+        let item = |label: &str, action: A, enabled: bool| ContextMenuItem { label: String::from(label), action, enabled };
+        if x < win.x {
+            // A place in the sidebar.
+            use crate::userland::quick_access::Kind;
+            let full = self.win_rect()?;
+            let place = self.place_at(full, &list, x, y)?;
+            *GLOBAL_DRAG_DROP.lock() = None;
+            let mut items = alloc::vec![
+                item("Open", A::GoTo(place.path.clone()), true),
+                item("Open in new window", A::OpenNewWindow(place.path.clone()), true),
+            ];
+            match place.kind {
+                Kind::Pinned => items.push(item("Unpin from Quick Access", A::Unpin(place.path.clone()), true)),
+                Kind::Bin => items.push(item("Empty Recycle Bin", A::EmptyBin, !crate::userland::recycle::list().is_empty())),
+                _ => {}
+            }
+            return Some(items);
+        }
         let row = self.index_at(win, &list, x, y)?;
         let over = (row < self.entries.len() && self.entries[row].name != "..").then_some(row);
         match over {
@@ -2766,9 +3227,45 @@ impl FileManagerState {
         *GLOBAL_DRAG_DROP.lock() = None;
         self.last_click_row = None;
 
-        let item = |label: &str, action: A, enabled: bool| ContextMenuItem { label: String::from(label), action, enabled };
         let has_files = crate::gui::clipboard::CLIPBOARD.lock().has_files(0);
         let mut items = Vec::new();
+        // Pin or unpin folder `dir` (none for one the sidebar always lists).
+        let pin_item = |dir: String| {
+            if crate::userland::quick_access::always_listed(&dir) {
+                None
+            } else if crate::userland::quick_access::is_pinned(&dir) {
+                Some(ContextMenuItem { label: String::from("Unpin from Quick Access"), action: A::Unpin(dir), enabled: true })
+            } else {
+                Some(ContextMenuItem { label: String::from("Pin to Quick Access"), action: A::Pin(dir), enabled: true })
+            }
+        };
+        if self.in_bin() {
+            if over.is_some() {
+                let known = self.selected_bin_items().iter().all(|i| !i.origin.is_empty());
+                items.push(item("Restore", A::Restore, known));
+                items.push(item("Delete permanently", A::Delete, true));
+                items.push(item("Properties", A::Properties, true));
+            } else {
+                let any = !self.entries.is_empty();
+                items.push(item("Empty Recycle Bin", A::EmptyBin, any));
+                items.push(item("Select all", A::SelectAll, any));
+                items.push(item(if self.icons_view { "View as details" } else { "View as icons" }, A::FmView(!self.icons_view), true));
+                for (by, label, up, down) in [
+                    (SortBy::Name, "Sort by name", "A to Z", "Z to A"),
+                    (SortBy::Date, "Sort by date deleted", "oldest first", "newest first"),
+                    (SortBy::Type, "Sort by original location", "A to Z", "Z to A"),
+                    (SortBy::Size, "Sort by size", "smallest first", "largest first"),
+                ] {
+                    let text = if by == self.sort {
+                        alloc::format!("{} ({})", label, if self.sort_desc { down } else { up })
+                    } else {
+                        String::from(label)
+                    };
+                    items.push(ContextMenuItem { label: text, action: A::FmSort(by), enabled: true });
+                }
+            }
+            return Some(items);
+        }
         if over.is_some() {
             let paths = self.selected_paths();
             let single = self.single_selected();
@@ -2782,7 +3279,8 @@ impl FileManagerState {
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
                 let dir = self.entry_path(i);
                 let may = has_files && user_may_quiet(&dir, Op::Write);
-                items.push(item("Paste into folder", A::PasteInto(dir), may));
+                items.push(item("Paste into folder", A::PasteInto(dir.clone()), may));
+                items.extend(pin_item(dir));
             }
             items.push(item("Rename", A::Rename, single.is_some() && may_delete));
             items.push(item("Delete", A::Delete, may_delete));
@@ -2793,6 +3291,7 @@ impl FileManagerState {
             items.push(item("New folder", A::NewFolder, may_write));
             items.push(item("New text file", A::NewFile, may_write));
             items.push(item("Select all", A::SelectAll, self.entries.iter().any(|e| e.name != "..")));
+            items.extend(pin_item(self.cwd.clone()));
             items.push(item(if self.icons_view { "View as details" } else { "View as icons" }, A::FmView(!self.icons_view), true));
             // The order sorted by now, and which way a click on it would go.
             for (by, label, up, down) in [
@@ -2824,7 +3323,14 @@ impl FileManagerState {
                 }
             }
             A::Rename => self.begin_rename(),
-            A::Delete => self.ask_delete(),
+            A::Delete => self.ask_delete(false),
+            A::Restore => self.restore_selected(),
+            A::GoTo(path) => self.go_place(path),
+            A::OpenNewWindow(path) => open_folder(path),
+            A::Pin(path) => crate::userland::quick_access::pin(path),
+            A::Unpin(path) => crate::userland::quick_access::unpin(path),
+            A::EmptyBin => self.ask_empty_bin(),
+            A::OpenBin => self.open_bin(),
             A::NewFolder => self.new_item(true),
             A::NewFile => self.new_item(false),
             A::Properties => self.show_properties(),
@@ -2836,6 +3342,7 @@ impl FileManagerState {
     }
 
     fn open_selected(&mut self) {
+        if self.in_bin() { self.show_properties(); return; }
         let Some(i) = self.single_selected() else { return };
         let (name, is_dir) = (self.entries[i].name.clone(), self.entries[i].is_dir);
         if is_dir { self.navigate(&name); } else { self.open_file(&name); }
@@ -2843,7 +3350,7 @@ impl FileManagerState {
 
     /// F2, or Rename: type a new name over the selected entry's.
     pub fn begin_rename(&mut self) {
-        if self.modal() { return; }
+        if self.modal() || self.in_bin() { return; }
         let Some(i) = self.single_selected() else { return };
         let path = self.entry_path(i);
         if VFS.holds_mount(&path) {
@@ -2874,32 +3381,52 @@ impl FileManagerState {
         }
     }
 
-    /// Delete, or the Delete key: ask first.
-    pub fn ask_delete(&mut self) {
+    /// Delete, or the Delete key (with `permanent`, Shift+Delete): ask
+    /// first. In the Recycle Bin, out of it for good.
+    pub fn ask_delete(&mut self, permanent: bool) {
         if self.modal() { return; }
-        let paths = self.selected_paths();
-        if paths.is_empty() { return; }
-        if let Some(p) = paths.iter().find(|p| VFS.holds_mount(p)) {
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "DELETE",
-                &alloc::format!("{} holds a disk, so it can't be deleted", p.rsplit('/').next().unwrap_or(p)));
+        if self.in_bin() {
+            let items = self.selected_bin_items();
+            if !items.is_empty() { self.confirm_delete = Some(DeleteAsk::from_bin(&items, false)); }
             return;
         }
-        self.confirm_delete = Some(paths);
+        let paths = self.selected_paths();
+        if paths.is_empty() { return; }
+        if refuse_delete(&paths) { return; }
+        self.confirm_delete = Some(DeleteAsk::new(paths, permanent));
     }
 
-    /// The answer was Delete.
-    fn delete_paths(&mut self, paths: Vec<String>) {
+    /// Empty Recycle Bin: ask first.
+    pub fn ask_empty_bin(&mut self) {
+        if self.modal() { return; }
+        let items = crate::userland::recycle::list();
+        if !items.is_empty() { self.confirm_delete = Some(DeleteAsk::from_bin(&items, true)); }
+    }
+
+    /// The answer was Delete. This window's slot is locked here, so the
+    /// windows read again by DeleteAsk::run pass it: it reads itself again.
+    fn delete_paths(&mut self, ask: DeleteAsk) {
         self.selected = None;
         self.multi_selected.clear();
-        delete_and_report(&paths);
+        ask.run();
         self.refresh();
-        refresh_file_managers_at(&self.cwd.clone(), None);
+    }
+
+    /// Restore: what's selected in the Recycle Bin goes back where it was.
+    pub fn restore_selected(&mut self) {
+        if self.modal() { return; }
+        let items = self.selected_bin_items();
+        if items.is_empty() { return; }
+        self.selected = None;
+        self.multi_selected.clear();
+        restore_and_report(&items);
+        self.refresh();
     }
 
     /// New folder / New text file: made with the next free name, then
     /// renamed in place.
     fn new_item(&mut self, folder: bool) {
-        if self.modal() { return; }
+        if self.modal() || self.in_bin() { return; }
         let Some(name) = new_item_in(&self.cwd.clone(), folder) else { return };
         self.refresh();
         self.multi_selected.clear();
@@ -2914,6 +3441,12 @@ impl FileManagerState {
     /// Properties: of the selection, or of the folder shown.
     pub fn show_properties(&mut self) {
         if self.modal() { return; }
+        if self.in_bin() {
+            let items = self.selected_bin_items();
+            let items = if items.is_empty() { crate::userland::recycle::list() } else { items };
+            self.properties = Some(crate::userland::recycle::properties(&items));
+            return;
+        }
         self.properties = Some(properties_of(self.selected_paths(), &self.cwd.clone()));
     }
 
@@ -2943,8 +3476,7 @@ impl FileManagerState {
         if self.confirm_delete.is_some() {
             let panel = Self::confirm_rect(win, list);
             if Self::panel_button(panel, 1).contains(x, y) {
-                let paths = self.confirm_delete.take().unwrap_or_default();
-                self.delete_paths(paths);
+                if let Some(ask) = self.confirm_delete.take() { self.delete_paths(ask); }
             } else if Self::panel_button(panel, 0).contains(x, y) {
                 self.confirm_delete = None;
             }
@@ -2986,8 +3518,7 @@ impl FileManagerState {
         if self.confirm_delete.is_some() {
             match ch {
                 '\n' | '\r' | 'y' | 'Y' => {
-                    let paths = self.confirm_delete.take().unwrap_or_default();
-                    self.delete_paths(paths);
+                    if let Some(ask) = self.confirm_delete.take() { self.delete_paths(ask); }
                 }
                 '\x1b' | 'n' | 'N' => self.confirm_delete = None,
                 _ => {}
@@ -3009,7 +3540,8 @@ impl FileManagerState {
             '\n' | '\r' => self.open_selection(),
             // Backspace is Back, as in Explorer.
             '\x08' => self.go_back(),
-            '\x7f' => self.ask_delete(),
+            // Shift+Delete: for good (in the bin, Delete always is).
+            '\x7f' => self.ask_delete(crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed)),
             'd' | 'D' if alt => self.begin_path_edit(),
             c if !alt && !c.is_control() => self.find_typed(c),
             _ => {}
@@ -3048,7 +3580,7 @@ impl FileManagerState {
             K::F2 => self.begin_rename(),
             K::F4 => self.begin_path_edit(),
             K::F5 => self.refresh(),
-            K::Delete => self.ask_delete(),
+            K::Delete => self.ask_delete(shift),
             _ => {}
         }
     }
@@ -3056,6 +3588,10 @@ impl FileManagerState {
     /// Enter: open what's selected. One entry opens (a folder is gone
     /// into); several open each of their files, as Explorer does.
     fn open_selection(&mut self) {
+        if self.in_bin() {
+            if !self.selected_bin_items().is_empty() { self.show_properties(); }
+            return;
+        }
         if self.single_selected().is_some() {
             self.open_selected();
             return;
@@ -3179,6 +3715,10 @@ pub struct DragDropState {
     /// the drag; released without dragging, the selection becomes just that
     /// entry (window id, row), as in Explorer.
     pub collapse_to: Option<(u32, usize)>,
+    /// What letting go here would do ("Move to Desktop"), and the pointer
+    /// and Ctrl/Shift it was worked out for (desktop::poll_input).
+    pub hint: Option<String>,
+    pub hint_for: Option<(i32, i32, bool, bool)>,
 }
 
 pub static GLOBAL_DRAG_DROP: Mutex<Option<DragDropState>> = Mutex::new(None);

@@ -79,6 +79,7 @@ unsafe extern "system" {
     pub(crate) fn VeilUserTimer(hwnd: u64, id: u64, interval: u32) -> i32;
     pub(crate) fn VeilUserQuery(what: u32, out: *mut [i32; 2]) -> i32;
     pub(crate) fn VeilUserReply(token: u32, result: i64) -> i32;
+    pub(crate) fn VeilUserDrop(token: u64, buf: *mut u16, cap: u64, chars: *mut u32) -> i32;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]

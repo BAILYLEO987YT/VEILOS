@@ -277,6 +277,11 @@ impl VfsManager {
         self.mounts.lock().len()
     }
 
+    /// Where each volume is mounted, in the order they were.
+    pub fn mount_points(&self) -> Vec<String> {
+        self.mounts.lock().iter().map(|m| m.path.clone()).collect()
+    }
+
     /// Returns true if `path` falls under `mount_point`.
     /// Handles three cases:
     ///   1. Root mount ("/") — matches every absolute path.
@@ -405,6 +410,12 @@ impl VfsManager {
         let (dir, name) = trimmed.rsplit_once('/')?;
         let dir = if dir.is_empty() { "/" } else { dir };
         self.mount_children(dir).iter().any(|c| c.eq_ignore_ascii_case(name)).then_some(Stat { is_dir: true, size: 0, mtime: 0 })
+    }
+
+    /// Is `path` on a volume mounted read-only (another disk's, or a
+    /// read-only root)?
+    pub fn is_read_only(&self, path: &str) -> bool {
+        self.resolve(path).is_some_and(|(m, _)| m.read_only)
     }
 
     /// Are `a` and `b` on the same volume?

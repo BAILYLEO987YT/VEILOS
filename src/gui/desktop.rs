@@ -124,23 +124,8 @@ pub fn schedule_close_silent(veilos_id: u32) {
 static DEFERRED_CLICKS: Mutex<Vec<PendingClick>> = Mutex::new(Vec::new());
 
 /// A File Manager's menu action, for the window `window_id` that opened the
-/// menu, or (window 0) copying dropped files to the desktop.
+/// menu.
 fn run_menu_action(action: ContextAction, window_id: u32) {
-    // Into the signed-in user's desktop folder, as a paste there (a file of
-    // the same name is kept).
-    match action {
-        // Asking first if names on the desktop are taken; the folders
-        // involved are read again (apps::finish_transfer_to).
-        ContextAction::CopyToDesktop(paths) => {
-            crate::gui::desktop_files::drop_here(paths, false);
-            return;
-        }
-        ContextAction::MoveToDesktop(paths) => {
-            crate::gui::desktop_files::drop_here(paths, true);
-            return;
-        }
-        _ => {}
-    }
     let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) else { return };
     match action {
         // Into that folder, or the one the window shows; if names there are
@@ -1204,9 +1189,16 @@ impl DesktopBackground {
             if e.name == "." || e.name == ".." {
                 continue;
             }
+            // A Recycle Bin folder (a desktop set to a home folder) is the
+            // bin's, not an icon.
+            if e.name.eq_ignore_ascii_case(".recycle")
+                && crate::userland::recycle::in_bin_folder(&crate::userland::apps::join_in(&target_dir, &e.name))
+            {
+                continue;
+            }
             self.entries.push(crate::userland::apps::FileEntry {
                 name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory,
-                mtime: e.mtime,
+                mtime: e.mtime, bin: None,
             });
         }
         // Folders first, then by name: an icon keeps its place by its name
@@ -1673,8 +1665,6 @@ pub enum ContextAction {
     NewFolder, NewFile, Properties,
     ChannelSelect(crate::gui::clipboard::ClipboardChannel),
     PasteFromHistory(usize),
-    CopyToDesktop(alloc::vec::Vec<alloc::string::String>),
-    MoveToDesktop(alloc::vec::Vec<alloc::string::String>),
     /// Paste the clipboard's files into this folder (a File Manager's
     /// menu on a folder).
     PasteInto(alloc::string::String),
@@ -1685,6 +1675,17 @@ pub enum ContextAction {
     /// sorted by already: the other way); the icon view (true) or details.
     FmSort(crate::userland::apps::SortBy),
     FmView(bool),
+    /// The Recycle Bin: put what's selected back; delete everything in it
+    /// (asked first); show it (in a File Manager).
+    Restore,
+    EmptyBin,
+    OpenBin,
+    /// Quick Access (a File Manager's sidebar): go to a place, open it in
+    /// another window; pin a folder there, or unpin it.
+    GoTo(alloc::string::String),
+    OpenNewWindow(alloc::string::String),
+    Pin(alloc::string::String),
+    Unpin(alloc::string::String),
 }
 
 pub struct ContextMenuItem {
@@ -2516,7 +2517,10 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::Open | ContextAction::OpenWith | ContextAction::Rename | ContextAction::Delete
         | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
         | ContextAction::SelectAll | ContextAction::PasteInto(_)
-        | ContextAction::FmSort(_) | ContextAction::FmView(_) => {
+        | ContextAction::FmSort(_) | ContextAction::FmView(_)
+        | ContextAction::Restore | ContextAction::EmptyBin | ContextAction::OpenBin
+        | ContextAction::GoTo(_) | ContextAction::OpenNewWindow(_)
+        | ContextAction::Pin(_) | ContextAction::Unpin(_) => {
             if let Some(id) = source { run_menu_action(action, id); }
         }
         // A File Manager's Paste: files into its folder.
@@ -2537,9 +2541,6 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         }
         ContextAction::PasteFromHistory(idx) => {
             crate::gui::clipboard::clipboard_paste_at(idx);
-        }
-        ContextAction::CopyToDesktop(_) | ContextAction::MoveToDesktop(_) => {
-            run_menu_action(action, 0);
         }
         _ => {}
     }
@@ -2751,6 +2752,19 @@ pub fn poll_input() {
                                 bg.selected_at = 0;
                                 PendingClick::DesktopIcon(name)
                             } else {
+                                // Held and moved, the icon's file is
+                                // dragged (handle_drop), as a File
+                                // Manager's entries are.
+                                let path = crate::userland::apps::join_in(&bg.get_desktop_dir(), &name);
+                                *crate::userland::apps::GLOBAL_DRAG_DROP.lock() = Some(crate::userland::apps::DragDropState {
+                                    sources: alloc::vec![path],
+                                    drag_start_x: mx as i32,
+                                    drag_start_y: my as i32,
+                                    is_dragging: false,
+                                    collapse_to: None,
+                                    hint: None,
+                                    hint_for: None,
+                                });
                                 bg.selected = Some(name);
                                 bg.selected_at = now;
                                 PendingClick::None
@@ -2794,6 +2808,23 @@ pub fn poll_input() {
         }
         PendingClick::None
     };
+
+    // What letting go would do, for the dragged label: worked out again
+    // when the pointer or Ctrl/Shift changes. (Not with the drag's lock
+    // held: drop_at takes a File Manager's, which is taken before it.)
+    {
+        let keys = (mx as i32, my as i32, crate::CTRL_HELD.load(Ordering::Relaxed), crate::SHIFT_HELD.load(Ordering::Relaxed));
+        let due = crate::userland::apps::GLOBAL_DRAG_DROP
+            .try_lock()
+            .and_then(|dd| dd.as_ref().filter(|s| s.is_dragging && s.hint_for != Some(keys)).map(|s| s.sources.clone()));
+        if let Some(sources) = due {
+            let hint = drop_hint(&sources, keys.0, keys.1);
+            if let Some(s) = crate::userland::apps::GLOBAL_DRAG_DROP.lock().as_mut() {
+                s.hint = hint;
+                s.hint_for = Some(keys);
+            }
+        }
+    }
 
     // 2. Drag movement
     if mx as u32 != last_mx || my as u32 != last_my {
@@ -2841,40 +2872,142 @@ pub fn poll_input() {
     }
 }
 
-/// Files dragged from a File Manager were let go at (x, y): onto a File
-/// Manager they are copied into the folder under the pointer, or the one it
-/// shows (FileManagerState::drop_files, which asks before replacing); on the
-/// desktop a menu offers to copy or move them there. Onto another window,
-/// its title bar or the taskbar, nothing happens.
-pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+/// Where files dragged to (x, y) would go: into the folder under the
+/// pointer in a File Manager, or the one it shows; into a folder icon on the
+/// desktop, or the desktop; to a Windows program's window. Onto another
+/// window, its title bar or the taskbar, or where they all are already:
+/// nowhere.
+enum DropAt {
+    Nothing,
+    /// Into folder `dest`: one a File Manager shows (its slot), or the
+    /// desktop's or a folder on it.
+    Folder { dest: alloc::string::String, fm: Option<usize> },
+    /// A Windows program's window (WM_DROPFILES, if it takes files).
+    Program(u32),
+    /// The Recycle Bin (a File Manager showing it): moved into it.
+    Bin,
+}
+
+fn drop_at(sources: &[alloc::string::String], x: i32, y: i32) -> DropAt {
+    use crate::userland::apps;
     let (top, bottom) = work_area();
     if y < top || y >= bottom {
-        return;
+        return DropAt::Nothing;
     }
-    let wm = DESKTOP_WM.lock();
+    let Some(wm) = DESKTOP_WM.try_lock() else { return DropAt::Nothing };
     let over_window = wm.window_at(x, y);
-    let target_win_id = wm.content_at(x, y);
+    let content = wm.content_at(x, y);
     drop(wm);
-
-    if let Some(id) = target_win_id {
-        if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-            crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_files(sources, x, y);
+    let folder = |dest: alloc::string::String, fm| {
+        // The bin isn't a folder (recycle::BIN): only what can go into it,
+        // and that the user may delete, is moved there.
+        if crate::userland::recycle::is_bin(&dest) {
+            use crate::security::access::{user_may_quiet, Op};
+            let ok = sources.iter().all(|p| crate::userland::recycle::can_recycle(p) && user_may_quiet(p, Op::Delete));
+            return if ok { DropAt::Bin } else { DropAt::Nothing };
         }
-    } else if !over_window {
-        // Dropped on the desktop background
-        let items = alloc::vec![
-            ContextMenuItem {
-                label: alloc::string::String::from("Copy to Desktop"),
-                action: ContextAction::CopyToDesktop(sources.clone()),
-                enabled: true
-            },
-            ContextMenuItem {
-                label: alloc::string::String::from("Move to Desktop"),
-                action: ContextAction::MoveToDesktop(sources),
-                enabled: true
-            },
-        ];
-        CONTEXT_MENU.lock().open(items, x, y, None);
+        // Not where they all are already.
+        let all_there = sources.iter().all(|p| {
+            apps::parent_dir(p).trim_end_matches('/').eq_ignore_ascii_case(dest.trim_end_matches('/'))
+        });
+        if all_there { DropAt::Nothing } else { DropAt::Folder { dest, fm } }
+    };
+    if let Some(id) = content {
+        if let Some(idx) = apps::fm_slot_for_window(id) {
+            let dest = apps::FILE_MANAGER_POOL[idx].try_lock().and_then(|fm| fm.drop_folder(x, y, sources));
+            return dest.map_or(DropAt::Nothing, |d| folder(d, Some(idx)));
+        }
+        if crate::nt::user::owns(id) {
+            return DropAt::Program(id);
+        }
+        return DropAt::Nothing;
+    }
+    if over_window {
+        return DropAt::Nothing;
+    }
+    // The desktop: into a folder icon under the pointer (not one of those
+    // dragged), or the desktop's own folder.
+    let Some((dir, icon)) = DESKTOP_BG.try_lock().map(|bg| (bg.get_desktop_dir(), bg.hit_test(x, y))) else {
+        return DropAt::Nothing;
+    };
+    let dest = icon
+        .map(|name| apps::join_in(&dir, &name))
+        .filter(|p| !sources.iter().any(|s| s.eq_ignore_ascii_case(p)) && crate::fs::vfs::VFS.stat(p).is_some_and(|s| s.is_dir))
+        .unwrap_or(dir);
+    folder(dest, None)
+}
+
+/// Dropped files move, as in Explorer, when they stay on the same disk and
+/// copy to another; Ctrl copies, Shift moves. A file the user may not
+/// delete (or a folder holding a disk) is copied.
+fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
+    use crate::security::access::{user_may_quiet, Op};
+    use crate::fs::vfs::VFS;
+    if crate::CTRL_HELD.load(Ordering::Relaxed) {
+        return false;
+    }
+    let may_move = sources.iter().all(|s| user_may_quiet(s, Op::Delete) && !VFS.holds_mount(s));
+    if crate::SHIFT_HELD.load(Ordering::Relaxed) {
+        return may_move;
+    }
+    may_move && sources.iter().all(|s| VFS.same_volume(s, dest))
+}
+
+/// The files not already in `dest`.
+fn not_in(sources: alloc::vec::Vec<alloc::string::String>, dest: &str) -> alloc::vec::Vec<alloc::string::String> {
+    sources
+        .into_iter()
+        .filter(|p| !crate::userland::apps::parent_dir(p).trim_end_matches('/').eq_ignore_ascii_case(dest.trim_end_matches('/')))
+        .collect()
+}
+
+/// What letting go at (x, y) would do, for the dragged label: "Move to
+/// Desktop", "Copy to tests". None: nothing, or a program's window.
+fn drop_hint(sources: &[alloc::string::String], x: i32, y: i32) -> Option<alloc::string::String> {
+    let dest = match drop_at(sources, x, y) {
+        DropAt::Folder { dest, .. } => dest,
+        DropAt::Bin => return Some(alloc::string::String::from("Move to Recycle Bin")),
+        _ => return None,
+    };
+    let todo = not_in(sources.to_vec(), &dest);
+    let verb = if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
+    let desktop = DESKTOP_BG.try_lock().map(|bg| bg.get_desktop_dir()).unwrap_or_default();
+    let home = crate::userland::recycle::home().unwrap_or_default();
+    let place = if dest.trim_end_matches('/').eq_ignore_ascii_case(desktop.trim_end_matches('/')) {
+        alloc::string::String::from("Desktop")
+    } else if !home.is_empty() && dest.trim_end_matches('/').eq_ignore_ascii_case(home.trim_end_matches('/')) {
+        alloc::string::String::from("Home")
+    } else {
+        match dest.trim_end_matches('/').rsplit('/').next() {
+            Some(n) if !n.is_empty() => alloc::string::String::from(n),
+            _ => alloc::string::String::from("/"),
+        }
+    };
+    Some(alloc::format!("{} to {}", verb, place))
+}
+
+/// Files dragged (from a File Manager or the desktop) let go at (x, y).
+pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+    match drop_at(&sources, x, y) {
+        DropAt::Nothing => {}
+        DropAt::Folder { dest, fm } => {
+            let todo = not_in(sources, &dest);
+            if todo.is_empty() {
+                return;
+            }
+            let is_cut = drop_moves(&todo, &dest);
+            match fm {
+                Some(idx) => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_into(todo, dest, is_cut),
+                None => crate::gui::desktop_files::drop_into(todo, dest, is_cut),
+            }
+        }
+        // WM_DROPFILES, if the window there takes files (user32 decides:
+        // nt::user::drop_files).
+        DropAt::Program(id) => {
+            crate::nt::user::drop_files(id, x, y, &sources);
+        }
+        // Not asked first, as in Explorer: it can be restored.
+        DropAt::Bin => crate::userland::apps::delete_and_report(&sources, false),
     }
 }
 /// A context menu is open (it takes the keyboard: menu_key).
@@ -3296,11 +3429,16 @@ pub fn paint_desktop(ms: u64) {
                         let my = state_mouse.y as i32;
                         drop(state_mouse);
                         let r = crate::gui::gui_toolkit::Renderer::new(0);
-                        let label;
-                        let filename = match state.sources.as_slice() {
-                            [one] => one.rsplit('/').next().unwrap_or(one),
-                            many => { label = alloc::format!("{} items", many.len()); &label }
+                        let what = match state.sources.as_slice() {
+                            [one] => alloc::string::String::from(one.rsplit('/').next().unwrap_or(one)),
+                            many => alloc::format!("{} items", many.len()),
                         };
+                        // With what letting go here would do.
+                        let label = match &state.hint {
+                            Some(h) => alloc::format!("{}: {}", h, what),
+                            None => what,
+                        };
+                        let filename = label.as_str();
                         let w = (r.text_width(filename) + 16) as u32;
                         r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });
                         r.stroke_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });

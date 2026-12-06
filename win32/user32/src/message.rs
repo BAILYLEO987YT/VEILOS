@@ -53,6 +53,12 @@ const VEIL_WAKE: u32 = 0x7FFF_0001;
 const VEIL_GEOMETRY: u32 = 0x7FFF_0002;
 /// The pointer left this top-level window.
 const VEIL_MOUSE_LEFT: u32 = 0x7FFF_0003;
+/// Files dropped on this top-level window (wParam: the kernel's token for
+/// them; lParam: where, in its pixels): WM_DROPFILES, for the window there
+/// that accepts files.
+const VEIL_DROP: u32 = 0x7FFF_0004;
+const WM_DROPFILES: u32 = 0x0233;
+const WS_EX_ACCEPTFILES: u32 = 0x10;
 
 const PM_REMOVE: u32 = 1;
 
@@ -465,6 +471,135 @@ fn route(m: &mut Msg) {
     }
 }
 
+// -----| files dropped (WM_DROPFILES) |-----
+
+/// Drops looked at but not yet taken from the queue (PeekMessage without
+/// PM_REMOVE): (the kernel's token, the HDROP made for it), so each drop
+/// is made once and goes to the program once.
+static DROPS: crate::dllrt::Lock<Vec<(u64, u64)>> = crate::dllrt::Lock::new(Vec::new());
+
+/// The window at the drop's point that accepts files (it or the nearest of
+/// its parents with WS_EX_ACCEPTFILES), and the point in its client area.
+fn drop_target(m: &Msg) -> Option<(Hwnd, i32, i32)> {
+    let (sx, sy) = ((m.lparam & 0xFFFF) as i16 as i32, ((m.lparam >> 16) & 0xFFFF) as i16 as i32);
+    let s = state();
+    let root = s.get(m.hwnd)?;
+    let i = root.inset();
+    let (rx, ry) = (sx - i[0], sy - i[1]);
+    let mut h = if rx >= 0 && ry >= 0 && rx < root.client_w() && ry < root.client_h() {
+        crate::window::child_at(&s, m.hwnd, rx, ry)
+    } else {
+        m.hwnd
+    };
+    loop {
+        let w = s.get(h)?;
+        if w.ex_style & WS_EX_ACCEPTFILES != 0 {
+            let (ox, oy) = s.client_origin(h);
+            return Some((h, sx - ox, sy - oy));
+        }
+        if w.parent == 0 {
+            return None;
+        }
+        h = w.parent;
+    }
+}
+
+/// The dropped files, from the kernel: paths each ended by a NUL, then one
+/// more NUL. None if they're gone (taken already, or too old).
+fn take_drop(token: u64) -> Option<Vec<u16>> {
+    let mut n = 0u32;
+    if unsafe { crate::VeilUserDrop(token, core::ptr::null_mut(), 0, &mut n) } != 0 {
+        return None;
+    }
+    let mut files = alloc::vec![0u16; n as usize];
+    if unsafe { crate::VeilUserDrop(token, files.as_mut_ptr(), n as u64, &mut n) } != 0 {
+        return None;
+    }
+    Some(files)
+}
+
+/// A DROPFILES block in moveable global memory, as DragQueryFile reads and
+/// DragFinish frees: the header, then the wide paths.
+fn make_hdrop(files: &[u16], x: i32, y: i32) -> u64 {
+    const HEADER: usize = 20;
+    let h = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, HEADER + files.len() * 2) };
+    if h.is_null() {
+        return 0;
+    }
+    let p = unsafe { GlobalLock(h) };
+    if p.is_null() {
+        unsafe { GlobalFree(h) };
+        return 0;
+    }
+    // pFiles, pt, fNC (dropped on the client area), fWide.
+    let header: [u32; 5] = [HEADER as u32, x as u32, y as u32, 0, 1];
+    unsafe {
+        core::ptr::copy_nonoverlapping(header.as_ptr() as *const u8, p, HEADER);
+        core::ptr::copy_nonoverlapping(files.as_ptr() as *const u8, p.add(HEADER), files.len() * 2);
+        GlobalUnlock(h);
+    }
+    h as u64
+}
+
+/// A VEIL_DROP from the queue, as the WM_DROPFILES it is for the window
+/// that accepts files. False if no window there does (as on Windows,
+/// nothing happens), or the files are gone: it's not a message then, and
+/// is taken from the queue if it was only looked at.
+fn dropped(m: &mut Msg, remove: bool) -> bool {
+    let token = m.wparam;
+    let Some((target, x, y)) = drop_target(m) else {
+        // Forget the kernel's copy.
+        if DROPS.lock().iter().all(|d| d.0 != token) {
+            let _ = take_drop(token);
+        }
+        forget_drop(token, m.hwnd, remove);
+        return false;
+    };
+    let known = DROPS.lock().iter().find(|d| d.0 == token).map(|d| d.1);
+    let hdrop = match known {
+        Some(h) => h,
+        None => match take_drop(token) {
+            Some(files) => make_hdrop(&files, x, y),
+            None => 0,
+        },
+    };
+    if hdrop == 0 {
+        forget_drop(token, m.hwnd, remove);
+        return false;
+    }
+    {
+        let mut drops = DROPS.lock();
+        drops.retain(|d| d.0 != token);
+        // Looked at: the same HDROP when it's taken.
+        if !remove {
+            drops.push((token, hdrop));
+        }
+    }
+    m.hwnd = target;
+    m.message = WM_DROPFILES;
+    m.wparam = hdrop;
+    m.lparam = 0;
+    true
+}
+
+/// A drop that isn't going to a window: off the queue, and its HDROP (if
+/// one was made for a look at it) freed.
+fn forget_drop(token: u64, top: Hwnd, removed: bool) {
+    let made = {
+        let mut drops = DROPS.lock();
+        let h = drops.iter().find(|d| d.0 == token).map(|d| d.1);
+        drops.retain(|d| d.0 != token);
+        h
+    };
+    if let Some(h) = made {
+        unsafe { GlobalFree(h as *mut u8) };
+    }
+    if !removed {
+        let mut gone = Msg::default();
+        kernel_get(&mut gone, 0, 1 | 2, top, VEIL_DROP, VEIL_DROP);
+    }
+}
+
 /// The next window of this thread that needs painting (parents first).
 fn paint_due(hwnd: Hwnd) -> Option<Hwnd> {
     let tid = unsafe { crate::GetCurrentThreadId() };
@@ -497,6 +632,9 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
         // Posted messages and input.
         if kernel_get(&mut m, 0, flags | 2, hwnd, min, max) {
             if private(&m) {
+                continue;
+            }
+            if m.message == VEIL_DROP && !dropped(&mut m, remove) {
                 continue;
             }
             if !typed(&mut m, remove) {
@@ -694,7 +832,14 @@ unsafe extern "system" {
     fn GetTickCount() -> u32;
     fn Sleep(ms: u32);
     fn WaitForMultipleObjects(n: u32, handles: *const u64, all: Bool, ms: u32) -> u32;
+    fn GlobalAlloc(flags: u32, size: usize) -> *mut u8;
+    fn GlobalLock(h: *mut u8) -> *mut u8;
+    fn GlobalUnlock(h: *mut u8) -> Bool;
+    fn GlobalFree(h: *mut u8) -> *mut u8;
 }
+
+const GMEM_MOVEABLE: u32 = 0x2;
+const GMEM_ZEROINIT: u32 = 0x40;
 
 // -----| WinEvent hooks |-----
 

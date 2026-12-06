@@ -263,7 +263,7 @@ fn name_of(path: &str) -> &str {
 
 /// A name not taken in `path`'s folder: "name (2).ext", "name (3).ext"...
 /// (a folder's whole name gets the number).
-fn free_name(path: &str, is_dir: bool) -> Option<String> {
+pub(crate) fn free_name(path: &str, is_dir: bool) -> Option<String> {
     let dir = parent_dir(path);
     let name = name_of(path);
     let (stem, ext) = match name.rfind('.') {

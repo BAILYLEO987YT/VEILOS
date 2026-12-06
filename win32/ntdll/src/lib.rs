@@ -118,6 +118,7 @@ syscall_stubs! {
     VeilUserTimer, ZwVeilUserTimer => sys::VEIL_USER_TIMER;
     VeilUserQuery, ZwVeilUserQuery => sys::VEIL_USER_QUERY;
     VeilUserReply, ZwVeilUserReply => sys::VEIL_USER_REPLY;
+    VeilUserDrop, ZwVeilUserDrop => sys::VEIL_USER_DROP;
     VeilGpu3d, ZwVeilGpu3d => sys::VEIL_GPU3D;
     VeilSound, ZwVeilSound => sys::VEIL_SOUND;
     VeilCred, ZwVeilCred => sys::VEIL_CRED;

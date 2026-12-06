@@ -246,7 +246,13 @@ pub mod sys {
     /// WM_ENDSESSION). The kernel marks such a message with a token in
     /// MSG's `private` field; DispatchMessage reports the result with it.
     pub const VEIL_USER_REPLY: u32 = BASE + 91;
-    pub const END: u32 = BASE + 92;
+    /// VEIL_USER_DROP(token, buf: *mut u16, cap, chars_out*): the files of a
+    /// drop on one of this process's windows (the desktop posts the token
+    /// with its private VEIL_DROP message), as paths each ended by a NUL and
+    /// then one more NUL. buf null: just the length, in UTF-16 units; given
+    /// a buffer, the drop is copied and forgotten.
+    pub const VEIL_USER_DROP: u32 = BASE + 92;
+    pub const END: u32 = BASE + 93;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

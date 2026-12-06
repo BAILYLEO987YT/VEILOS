@@ -28,8 +28,8 @@ pub const DESKTOP_SOURCE: u32 = u32::MAX;
 /// A question or panel the desktop shows over everything, in the middle of
 /// the screen.
 pub enum DeskPanel {
-    /// "Delete X?": these paths.
-    Delete(Vec<String>),
+    /// "Delete X?" (or "Move X to the Recycle Bin?").
+    Delete(apps::DeleteAsk),
     /// Names taken where files are pasted or dropped.
     Replace(Transfer),
     /// Properties: a title and (label, value) rows.
@@ -114,6 +114,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             items.push(item("New text file", A::NewFile, may_write));
             items.push(item("Refresh", A::Refresh, true));
             items.push(item("Open in File Manager", A::OpenFolder, true));
+            items.push(item("Open Recycle Bin", A::OpenBin, crate::userland::recycle::folder().is_some()));
             items.push(item("Properties", A::Properties, true));
         }
     }
@@ -133,12 +134,13 @@ pub fn run(action: A) {
         A::Paste => paste_into(desktop_dir()),
         A::PasteInto(dir) => paste_into(dir),
         A::Rename => begin_rename(),
-        A::Delete => ask_delete(),
+        A::Delete => ask_delete(false),
         A::Properties => show_properties(),
         A::NewFolder => new_item(true),
         A::NewFile => new_item(false),
         A::Refresh => DESKTOP_BG.lock().reload(),
         A::OpenFolder => apps::open_folder(&desktop_dir()),
+        A::OpenBin => apps::open_folder(crate::userland::recycle::BIN),
         _ => {}
     }
 }
@@ -184,16 +186,10 @@ pub fn transfer(paths: Vec<String>, dest: String, is_cut: bool, title: &'static 
     }
 }
 
-/// Files dropped on the desktop from a File Manager: Copy to Desktop or
-/// Move to Desktop in the drop's menu (desktop::handle_drop).
-pub fn drop_here(paths: Vec<String>, is_cut: bool) {
-    let dir = desktop_dir();
-    // Files already on the desktop stay where they are.
-    let paths: Vec<String> = paths.into_iter()
-        .filter(|p| !apps::parent_dir(p).trim_end_matches('/').eq_ignore_ascii_case(dir.trim_end_matches('/')))
-        .collect();
-    if paths.is_empty() { return; }
-    transfer(paths, dir, is_cut, "DESKTOP", if is_cut { "Moved" } else { "Copied" });
+/// Files dragged onto the desktop or a folder on it, into folder `dest`:
+/// moved (`is_cut`) or copied, as desktop::handle_drop decided.
+pub fn drop_into(paths: Vec<String>, dest: String, is_cut: bool) {
+    transfer(paths, dest, is_cut, "DESKTOP", if is_cut { "Moved" } else { "Copied" });
 }
 
 // -----| Rename, Delete, New, Properties |-----
@@ -236,26 +232,22 @@ pub fn finish_rename() -> bool {
     true
 }
 
-/// Delete, or the Delete key: ask first.
-fn ask_delete() {
+/// Delete, or the Delete key (with `permanent`, Shift+Delete): ask first.
+fn ask_delete(permanent: bool) {
     if busy() { return; }
-    let Some((path, name)) = selected() else { return };
-    if VFS.holds_mount(&path) {
-        notify(NotifCategory::Warning, "DELETE", &alloc::format!("{} holds a disk, so it can't be deleted", name));
-        return;
-    }
-    DESKTOP_BG.lock().panel = Some(DeskPanel::Delete(alloc::vec![path]));
+    let Some((path, _)) = selected() else { return };
+    let paths = alloc::vec![path];
+    if apps::refuse_delete(&paths) { return; }
+    let ask = apps::DeleteAsk::new(paths, permanent);
+    DESKTOP_BG.lock().panel = Some(DeskPanel::Delete(ask));
 }
 
-/// The answer was Delete.
-fn delete_paths(paths: Vec<String>) {
-    apps::delete_and_report(&paths);
-    {
-        let mut bg = DESKTOP_BG.lock();
-        bg.selected = None;
-        bg.reload();
-    }
-    apps::refresh_file_managers_in(&desktop_dir());
+/// The answer was Delete. DeleteAsk::run reads the folders involved again
+/// (the desktop's, and File Managers on it).
+fn delete_paths(ask: apps::DeleteAsk) {
+    DESKTOP_BG.lock().selected = None;
+    ask.run();
+    DESKTOP_BG.lock().reload();
 }
 
 /// New folder / New text file on the desktop: made with the next free
@@ -306,7 +298,7 @@ pub fn paint_panel() {
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
     match panel {
-        DeskPanel::Delete(paths) => apps::paint_delete_panel(&r, delete_rect(), paths, p),
+        DeskPanel::Delete(ask) => apps::paint_delete_panel(&r, delete_rect(), ask, p),
         DeskPanel::Replace(t) => {
             let (rect, b) = replace_layout();
             apps::paint_replace_panel(&r, rect, &b, t, p);
@@ -324,14 +316,14 @@ pub fn pointer_press(x: i32, y: i32, right: bool) -> bool {
     if let Some(panel) = panel {
         let keep = |panel: DeskPanel| DESKTOP_BG.lock().panel = Some(panel);
         match panel {
-            DeskPanel::Delete(paths) => {
+            DeskPanel::Delete(ask) => {
                 let rect = delete_rect();
                 if !rect.contains(x, y) {
                     // Cancel.
                 } else if !right && apps::panel_button(rect, 1).contains(x, y) {
-                    delete_paths(paths);
+                    delete_paths(ask);
                 } else if right || !apps::panel_button(rect, 0).contains(x, y) {
-                    keep(DeskPanel::Delete(paths));
+                    keep(DeskPanel::Delete(ask));
                 }
             }
             DeskPanel::Replace(t) => {
@@ -385,10 +377,10 @@ pub fn on_key(ch: char) -> bool {
     if let Some(panel) = panel {
         let keep = |panel: DeskPanel| DESKTOP_BG.lock().panel = Some(panel);
         match panel {
-            DeskPanel::Delete(paths) => match ch {
-                '\n' | '\r' | 'y' | 'Y' => delete_paths(paths),
+            DeskPanel::Delete(ask) => match ch {
+                '\n' | '\r' | 'y' | 'Y' => delete_paths(ask),
                 '\x1b' | 'n' | 'N' => {}
-                _ => keep(DeskPanel::Delete(paths)),
+                _ => keep(DeskPanel::Delete(ask)),
             },
             DeskPanel::Replace(t) => match ch {
                 'r' | 'R' => apps::finish_transfer_to(&t, Clash::Replace),
@@ -416,7 +408,7 @@ pub fn on_key(ch: char) -> bool {
     match ch {
         '\n' | '\r' => open_selected(),
         // pc-keyboard decodes Delete as DEL (0x7F).
-        '\x7f' => ask_delete(),
+        '\x7f' => ask_delete(crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed)),
         '\x1b' => DESKTOP_BG.lock().selected = None,
         _ => return false,
     }
@@ -437,7 +429,7 @@ pub fn on_raw(key: pc_keyboard::KeyCode) -> bool {
     }
     match key {
         K::F2 => begin_rename(),
-        K::Delete => ask_delete(),
+        K::Delete => ask_delete(crate::SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed)),
         K::F5 => DESKTOP_BG.lock().reload(),
         _ => return false,
     }

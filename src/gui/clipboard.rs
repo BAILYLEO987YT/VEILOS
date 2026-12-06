@@ -484,7 +484,8 @@ pub fn clipboard_copy() {
             if !text.is_empty() { CLIPBOARD.lock().copy_text(text, 0, false); }
             return;
         }
-        if fm.modal() { return; }
+        // What's in the Recycle Bin is restored, not copied out.
+        if fm.modal() || fm.in_bin() { return; }
         let paths = fm.selected_paths();
         if !paths.is_empty() { drop(fm); CLIPBOARD.lock().copy_files(paths, 0, false); }
         return;
@@ -521,7 +522,7 @@ pub fn clipboard_cut() {
             }
             return;
         }
-        if fm.modal() { return; }
+        if fm.modal() || fm.in_bin() { return; }
         let paths = fm.selected_paths();
         if !paths.is_empty() { drop(fm); CLIPBOARD.lock().copy_files(paths, 0, true); }
         return;
