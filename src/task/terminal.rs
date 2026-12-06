@@ -686,6 +686,11 @@ fn log_sampled_stack() {
     if SHOWN.fetch_add(1, Ordering::Relaxed) >= 4 {
         return;
     }
+    log_stack_words();
+}
+
+/// The words of the stack the watchdog's last sample saw.
+fn log_stack_words() {
     let (rsp, words) = crate::sys::watchdog::sampled_stack();
     for (row, chunk) in words.chunks(4).enumerate() {
         let mut line = alloc::format!("[NTOS] trace: stack {:#x}:", rsp + row as u64 * 32);
@@ -725,7 +730,17 @@ fn save_driver_log() -> String {
     crate::nt::ntos::ke::log_long_waits(5_000);
     // The display driver's memory objects, at the second and fourth saves
     // (30 s and 60 s in): what it gave its GPU to read and write.
-    if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() {
+    let unloading = DRIVER_UNLOADING.load(core::sync::atomic::Ordering::Acquire);
+    if unloading {
+        // The first two saves: what NVIDIA's display engine is doing while
+        // its stop hasn't returned.
+        static SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2 {
+            crate::nt::dxgk::note_stopping_displays("while the unload hasn't finished");
+            crate::nt::ntos::calltrace::dump("DRIVER UNLOAD so far", 40);
+        }
+    }
+    if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) && crate::nt::ntos::tracing() && !unloading {
         static SAVES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         let n = SAVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n == 1 || n == 3 {
@@ -751,7 +766,11 @@ fn save_driver_log() -> String {
                     let _ = crate::nt::ntos::seh::write_address(&mut line, f);
                 }
                 crate::serial_println!("{}", line);
-                log_sampled_stack();
+                if unloading {
+                    log_stack_words();
+                } else {
+                    log_sampled_stack();
+                }
             }
             None => crate::serial_println!("[NTOS] trace: the driver-load CPU {} didn't answer a sample", cpu),
         }
@@ -779,8 +798,38 @@ pub fn save_kernel_log_now(why: &str) {
     }
 }
 
-/// A DRIVER LOAD is running: another load or an unload waits for it.
+/// A DRIVER UNLOAD is running (traced, its saves sampling its CPU).
+static DRIVER_UNLOADING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// A DRIVER LOAD or UNLOAD is running: another one waits for it.
 static DRIVER_LOADING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Run a DRIVER LOAD or UNLOAD on a kernel thread of its own on the driver
+/// CPU, the desktop staying usable; its lines come back through
+/// DRIVER_OUTPUT. While it runs the log is saved every 15 s too: a driver
+/// can take minutes, or never finish, with the screen black (the desktop's
+/// CPU still saves it). The returned line is for the terminal now.
+fn driver_job(verb: &str, what: String, thread: &'static str, job: impl FnOnce() -> Vec<String> + Send + 'static) -> String {
+    let cpu = load_cpu();
+    DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
+    crate::serial_println!("[NTOS] {} {} on CPU {}", verb, what, cpu);
+    crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async {
+        loop {
+            crate::arch::interrupts::SleepFuture::new(15_000).await;
+            if !DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            save_driver_log();
+        }
+    }));
+    crate::sched::kthread::spawn_on(cpu, thread, move || {
+        let mut out = job();
+        DRIVER_LOADING.store(false, core::sync::atomic::Ordering::Release);
+        out.push(save_driver_log());
+        x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(out));
+        crate::sched::kthread::exit_current()
+    });
+    alloc::format!("  {} {} on CPU {}: the desktop stays usable; the result comes here", verb, what, cpu)
+}
 /// Its result lines, not yet shown.
 static DRIVER_OUTPUT: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 
@@ -1649,7 +1698,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(String::from("DRIVER: administrators only"));
                 }
                 Some("LOAD") | Some("UNLOAD") if DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) => {
-                    history.push(String::from("  DRIVER: a driver is still loading; its result comes here when it's done"));
+                    history.push(String::from("  DRIVER: a driver is still loading or unloading; its result comes here when it's done"));
                 }
                 Some("LOAD") => match parts.get(2) {
                     // Any further words are PCI hardware IDs (PCI\VEN_xxxx&DEV_xxxx)
@@ -1657,26 +1706,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     Some(p) => {
                         let ids: Vec<String> = parts.iter().skip(3).map(|s| s.to_ascii_uppercase()).collect();
                         let path = p.to_ascii_lowercase();
-                        let cpu = load_cpu();
-                        history.push(alloc::format!("  loading {} on CPU {}: the desktop stays usable; the result comes here", path, cpu));
-                        DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
                         // Whether the IOMMU can get in a device's way (hal/vtd.rs).
                         for l in crate::hal::vtd::report() {
                             crate::serial_println!("{}", l);
                         }
-                        // While it runs, the log is saved every 15 s too: a
-                        // driver can take minutes, or never finish, with the
-                        // screen black (the desktop's CPU still saves it).
-                        crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async {
-                            loop {
-                                crate::arch::interrupts::SleepFuture::new(15_000).await;
-                                if !DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) {
-                                    break;
-                                }
-                                save_driver_log();
-                            }
-                        }));
-                        crate::sched::kthread::spawn_on(cpu, "driver load", move || {
+                        history.push(driver_job("loading", path.clone(), "driver load", move || {
                             let mut out = Vec::new();
                             match crate::nt::ntos::image::load_with(&path, &ids) {
                                 Ok((name, st, devices)) => {
@@ -1687,19 +1721,33 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                                 }
                                 Err(e) => out.push(alloc::format!("  DRIVER LOAD: {}", e)),
                             }
-                            DRIVER_LOADING.store(false, core::sync::atomic::Ordering::Release);
-                            out.push(save_driver_log());
-                            x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(out));
-                            crate::sched::kthread::exit_current()
-                        });
+                            out
+                        }));
                     }
                     None => history.push(String::from("USAGE: DRIVER LOAD <path.sys> [PCI IDs]")),
                 },
                 Some("UNLOAD") => match parts.get(2) {
-                    Some(n) => match crate::nt::ntos::image::unload(&n.to_ascii_lowercase()) {
-                        Ok(()) => history.push(alloc::format!("  {} unloaded", n)),
-                        Err(e) => history.push(alloc::format!("  DRIVER UNLOAD: {}", e)),
-                    },
+                    // On its own thread too: stopping a display driver waits
+                    // on its interrupts, DPCs and work items like starting
+                    // it does, and the desktop may be the one it presents.
+                    Some(n) if crate::nt::ntos::image::is_loaded(&n.to_ascii_lowercase()) => {
+                        let name = n.to_ascii_lowercase();
+                        // Traced while it runs: the 15 s saves then sample its
+                        // CPU and list its long waits (NVIDIA's stop never
+                        // returned on the PC, with nothing to say where).
+                        DRIVER_UNLOADING.store(true, core::sync::atomic::Ordering::Release);
+                        let was = crate::nt::ntos::TRACE.swap(true, core::sync::atomic::Ordering::Relaxed);
+                        history.push(driver_job("unloading", name.clone(), "driver unload", move || {
+                            let line = match crate::nt::ntos::image::unload(&name) {
+                                Ok(()) => alloc::format!("  {} unloaded", name),
+                                Err(e) => alloc::format!("  DRIVER UNLOAD: {}", e),
+                            };
+                            crate::nt::ntos::TRACE.store(was, core::sync::atomic::Ordering::Relaxed);
+                            DRIVER_UNLOADING.store(false, core::sync::atomic::Ordering::Release);
+                            alloc::vec![line]
+                        }));
+                    }
+                    Some(n) => history.push(alloc::format!("  DRIVER UNLOAD: {} isn't loaded", n)),
                     None => history.push(String::from("USAGE: DRIVER UNLOAD <name>")),
                 },
                 Some("TRACE") => {

@@ -855,6 +855,26 @@ fn watch_mode_set() {
 /// 0x800 each, the VGA control 0x619f00, and the core channel's armed
 /// state 0x640000 (SOR control 0x640200, heads 0x640400 + 0x300 each) and
 /// assembly state 0x660000. Reads only.
+fn is_nvidia(id: usize) -> bool {
+    with_adapter(id, |a| a.pdo).map_or(false, |pdo| {
+        ntos::pnp::with_device(pdo as *mut u8, |d| d.pci.vendor_id == 0x10DE).unwrap_or(false)
+    })
+}
+
+/// While an unload is stuck: the display engine of each NVIDIA adapter
+/// still stopping (from the 15 s log saves).
+pub fn note_stopping_displays(when: &str) {
+    let ids: Vec<usize> = match ADAPTERS.try_lock() {
+        Some(list) => list.iter().filter(|a| a.started).map(|a| a.id).collect(),
+        None => return,
+    };
+    for id in ids {
+        if is_nvidia(id) {
+            note_nvidia_display(id, when);
+        }
+    }
+}
+
 fn note_nvidia_display(id: usize, when: &str) {
     let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
     note(id, format!("display engine {}:", when));
@@ -1412,6 +1432,7 @@ fn stop(id: usize) {
         // The present engine first (its staging surface), then the primary
         // surface: the driver shows its own POST display again once it's
         // released.
+        note(id, String::from("stopping: the present engine first"));
         gpu::stop(id);
         gpummu::stop(id);
         if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
@@ -1426,6 +1447,12 @@ fn stop(id: usize) {
         let (f, ctx) = ddi(id, DDI_STOP_AND_RELEASE_POST);
         let mut back: Option<Display> = None;
         if f != 0 {
+            // Saved first: a driver that hangs here takes the screen with it.
+            note(id, String::from("calling DxgkDdiStopDeviceAndReleasePostDisplayOwnership"));
+            if is_nvidia(id) && ntos::tracing() {
+                note_nvidia_display(id, "before the display is handed back");
+            }
+            crate::task::terminal::save_kernel_log_now("before the display is handed back");
             let mut info = [0u8; 0x20];
             let f: extern "win64" fn(u64, u32, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
             let st = f(ctx, 0, info.as_mut_ptr());
@@ -1440,6 +1467,8 @@ fn stop(id: usize) {
     if !display_only {
         let (f, ctx) = ddi(id, DDI_STOP_DEVICE);
         if f != 0 {
+            note(id, String::from("calling DxgkDdiStopDevice"));
+            crate::task::terminal::save_kernel_log_now("before DxgkDdiStopDevice");
             let f: extern "win64" fn(u64) -> NtStatus = unsafe { core::mem::transmute(f) };
             let st = f(ctx);
             ke::set_irql(0);
@@ -1456,9 +1485,11 @@ fn stop(id: usize) {
 fn remove(id: usize) {
     let (f, ctx) = ddi(id, DDI_REMOVE_DEVICE);
     if f != 0 {
+        note(id, String::from("calling DxgkDdiRemoveDevice"));
         let f: extern "win64" fn(u64) -> NtStatus = unsafe { core::mem::transmute(f) };
-        let _ = f(ctx);
+        let st = f(ctx);
         ke::set_irql(0);
+        note(id, format!("DxgkDdiRemoveDevice -> {:#010x}", st as u32));
     }
     let a = {
         let mut list = ADAPTERS.lock();

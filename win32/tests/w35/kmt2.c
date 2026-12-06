@@ -5,6 +5,7 @@
 // CloseAdapter. Each callback the driver makes is printed.
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <d3dkmthk.h>
 #include <d3d10umddi.h>
 
@@ -138,13 +139,19 @@ int wmain(int argc, wchar_t **argv) {
     printf("kmt2: OpenAdapter10_2 -> %#lx after %d callback(s), adapter %s\n", hr, g_calls, open.hAdapter.pDrvPrivate ? "made" : "none");
     if (FAILED(hr)) return 1;
     if (funcs.pfnGetSupportedVersions) {
+        // Each version: the DDI interface version (major << 16 | minor) in
+        // the top 32 bits, its build version in bits 16-31.
         UINT32 n = 0;
-        UINT64 v[64];
+        UINT64 *v = NULL;
         hr = funcs.pfnGetSupportedVersions(open.hAdapter, &n, NULL);
-        if (SUCCEEDED(hr) && n <= 64) hr = funcs.pfnGetSupportedVersions(open.hAdapter, &n, v);
+        if (SUCCEEDED(hr) && n) {
+            v = (UINT64 *)calloc(n, sizeof *v);
+            hr = v ? funcs.pfnGetSupportedVersions(open.hAdapter, &n, v) : E_OUTOFMEMORY;
+        }
         printf("kmt2: GetSupportedVersions -> %#lx, %u version(s):", hr, n);
-        for (i = 0; SUCCEEDED(hr) && i < n && i < 64; i++) printf(" %u.%u", (UINT)(v[i] >> 48), (UINT)(v[i] >> 32) & 0xFFFF);
+        for (i = 0; SUCCEEDED(hr) && v && i < n; i++) printf(" %u.%u/%u", (UINT)(v[i] >> 48), (UINT)(v[i] >> 32) & 0xFFFF, (UINT)(v[i] >> 16) & 0xFFFF);
         printf("\n");
+        free(v);
     }
     if (funcs.pfnCloseAdapter) {
         hr = funcs.pfnCloseAdapter(open.hAdapter);

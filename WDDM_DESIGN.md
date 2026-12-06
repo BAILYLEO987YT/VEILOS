@@ -575,6 +575,21 @@ loaded, opens the adapter and sends its first private request
 answer it, so `OpenAdapter10_2` returns `E_NOTIMPL`, as expected there. On
 the test PC, `nvlddmkm.sys` answers it.
 
+**On the test PC (2026-12-06):** `OpenAdapter10_2` succeeds on the GTX 745
+after its one `QueryAdapterInfo` callback (49393 bytes back), and
+`GetSupportedVersions` lists 67 DDIs: D3D10.1 to 11.45 and D3D12 up to
+12.80. `CloseAdapter` returns 0.
+
+**Unloading the display driver.** `DRIVER UNLOAD` now runs on a kernel
+thread on the driver CPU, as `DRIVER LOAD` does, with the 15 s log saves.
+Each stop step is logged, and the log is saved before the driver is asked
+to hand the display back and before `DxgkDdiStopDevice`. An unload is
+traced, so the saves sample the stuck CPU, list long waits and dump
+NVIDIA's display engine. On the PC, NVIDIA's
+`DxgkDdiStopDeviceAndReleasePostDisplayOwnership` doesn't return. The
+system keeps running but the screen stays black (nothing scans out the
+desktop). Not yet fixed.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

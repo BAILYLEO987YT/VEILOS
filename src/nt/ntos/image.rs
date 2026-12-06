@@ -372,6 +372,7 @@ pub fn unload(name: &str) -> Result<(), String> {
     if removed > 0 {
         crate::serial_println!("[NTOS] {}: {} device(s) removed", name, removed);
     }
+    crate::serial_println!("[NTOS] {}: calling its DriverUnload", name);
     let f: extern "win64" fn(*mut u8) = unsafe { core::mem::transmute(unload) };
     f(drv);
     super::ke::set_irql(0);
