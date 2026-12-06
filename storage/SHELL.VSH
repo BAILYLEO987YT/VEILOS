@@ -111,14 +111,15 @@ var MESH_OFFLOAD_POLICY: string = "ask";
 
 // --- Shell state ----------------------------------------------
 // These are read by element definitions as live expressions.
-// The kernel updates CPU_USAGE and MEM_USAGE; the shell only
-// reads them.
+// The kernel updates CPU_USAGE, MEM_USAGE, NETWORK_UP and
+// PERFORMANCE_MODE; the shell only reads them.
 var MENU_OPEN:      bool  = false;   // start menu visibility
 var NOTIFY_COUNT:   int   = 0;       // unread notifications
 var CPU_USAGE:      float = 0.0;     // 0.0 - 100.0
 var MEM_USAGE:      float = 0.0;     // 0.0 - 100.0
 var VOLUME_LEVEL:   int   = 65;      // 0 - 100
 var NETWORK_UP:     bool  = true;
+var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the kernel updates it
 
 // Transient: holds references to open-window taskbar buttons.
 // Populated and drained by handlers in Section 7.
@@ -374,6 +375,17 @@ var NetworkLabel: element.label = {
     ...TrayLabel,
     text: "{if(NETWORK_UP, \"NET\", \"NO NET\")}",
     on_click: handle_network_click,
+};
+
+// -- Tray: Security / Performance Mode --------------------------
+// PERFORMANCE_MODE is kept up to date by the kernel. Performance
+// Mode relaxes protections, so it shows in the danger colour.
+// Clicking opens the launcher, whose POLICY TOGGLE switches mode.
+var ModeLabel: element.label = {
+    ...TrayLabel,
+    text:     "{if(PERFORMANCE_MODE, \"PERF\", \"SEC\")}",
+    color:    if(PERFORMANCE_MODE, THEME[danger], THEME[foreground_dim]),
+    on_click: { launch("launcher"); },
 };
 
 // -- Tray: CPU readout -----------------------------------------

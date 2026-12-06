@@ -584,6 +584,13 @@ pub fn pump(ms: u64) -> bool {
             eng.set_global("MEM_USAGE", VValue::Float(pct));
         }
         eng.set_global("NETWORK_UP", VValue::Boolean(crate::net::network::is_ready()));
+        // Security or Performance Mode, for the tray (kept as it was if the
+        // policy is being changed right now).
+        if let Some(policy) = crate::security::policy::POLICY.try_lock() {
+            let perf = policy.get_mode() == crate::security::policy::PolicyMode::Performance;
+            drop(policy);
+            eng.set_global("PERFORMANCE_MODE", VValue::Boolean(perf));
+        }
         eng.set_global("FOCUSED_WINDOW", VValue::Integer(focused));
         // Script -> kernel: volume.
         // Kernel -> script: a change made elsewhere (the launcher's volume
