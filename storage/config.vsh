@@ -23,7 +23,7 @@ on_event start {
     // WINDOW_FIT fits the wallpaper to the size of the window while maintaining the aspect ratio.
     // WINDOW_CENTER fits the wallpaper to the center of the window without resizing the image.
     
-    set WINDOW_TILES = (2,1); // (columns, rows): 2 tiles across, 1 down. The default is (1,1).
+    set WINDOW_TILES = (2,2); // (columns, rows): 2 tiles across, 2 down. The default is (1,1).
     set WINDOW_TILE_SIZE_RATIO = ([1,1], [1,1]); // the first array is the tiles' width ratios, the second their height ratios. A tile's size is the size of a window placed in it.
     set WINDOW_SNAP = "MAGNETIC"; // how far from a tile's edge a dragged window snaps to it. The default is OFF.
     // MAGNETIC, 40 pixels: the window feels pulled to the nearest tile.

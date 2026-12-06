@@ -87,21 +87,11 @@ import "/THEMES/DARK.VSH";
 // Valid positions: STRETCH (default), CENTER, TILE, CROP,
 //                  BASIC, WINDOW_FIT, WINDOW_CENTER
 
-// --- Window tiling --------------------------------------------
-// These drive the window manager's snap grid. The shell does
-// not need to know about them; they are read by the WM.
-set WINDOW_TILES           = (2, 2);      // cols, rows
-set WINDOW_TILE_SIZE_RATIO = ([1,1], [1,1]);
-set WINDOW_SNAP            = "MAGNETIC";  // OFF | SLIPPERY | STICKY | MAGNETIC
-set WINDOW_STACK           = false;       // stack on top vs push to next tile
-
-// --- Clipboard ------------------------------------------------
-set CLIPBOARD_CHANNELS_DEFAULT = "PRIVATE";
-set CLIPBOARD_LOG_SIZE         = 50;
-set CLIPBOARD_LOCATION         = "/System/clipboard.dat";
-set CLIPBOARD_FILE_SIZE_LIMIT  = 2048;
-set CLIPBOARD_MAX_SIZE         = 2048;
-set CLIPBOARD_STORAGE_DEFAULT  = "PERMINANT";
+// --- Window tiling and the clipboard ---------------------------
+// CHANGED: set in /config.vsh (WINDOW_TILES, WINDOW_SNAP,
+// CLIPBOARD_..., with what each means). They were set here too,
+// and as the shell runs after config.vsh, its values replaced
+// config's: config's WINDOW_TILES of (2,1) was never used.
 
 // --- Mesh offload ---------------------------------------------
 // Controls whether worker threads may be offloaded to remote
@@ -686,6 +676,7 @@ on_event start {
     //    to right in the order added.
     add element.label(VolumeLabel,    parent: taskbar_right_ref);
     add element.label(NetworkLabel,   parent: taskbar_right_ref);
+    add element.label(ModeLabel,      parent: taskbar_right_ref);
     add element.label(CpuLabel,       parent: taskbar_right_ref);
     add element.divider(TrayDivider,  parent: taskbar_right_ref);
     add element.label(ClockLabel,     parent: taskbar_right_ref);
