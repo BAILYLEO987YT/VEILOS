@@ -539,7 +539,9 @@ function handle_window_click(self) {
     // `self` is a reference to the button instance that fired.
     // Every window button carries its window's id as a
     // published property, so we can look it up directly.
-    focus_window(self[window_id]);
+    // The active window's button minimizes it; any other brings
+    // its window to the front.
+    toggle_window(self[window_id]);
 }
 
 on_event window_opened(id, title) {

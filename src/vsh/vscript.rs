@@ -15,7 +15,7 @@
 //   * `set` values are stored, so scripts can read them back (THEME[accent]).
 //
 // Element functions (add, destroy, ref[...], time, launch, focus_window,
-// lock_session, shutdown, restart) are implemented in shell.rs.
+// toggle_window, lock_session, shutdown, restart) are implemented in shell.rs.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -133,7 +133,8 @@ impl Host for KernelHost {
                 Some(Ok(VValue::None))
             }
             // Accounts, policy, file owners (accounts_api.rs), then time,
-            // launch, focus_window, lock_session, shutdown, restart, destroy.
+            // launch, focus_window, toggle_window, lock_session, shutdown,
+            // restart, destroy.
             _ => crate::vsh::accounts_api::host_call(name, args)
                 .or_else(|| crate::vsh::shell::host_call(name, args)),
         }

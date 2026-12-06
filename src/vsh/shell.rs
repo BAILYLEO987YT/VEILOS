@@ -69,6 +69,9 @@ pub const DEFAULT_PATH: &str = "/SHELL.VSH";
 enum OsAction {
     Launch(String),
     Focus(u32),
+    /// A taskbar button: focus the window, or minimize it if it's the
+    /// active one already.
+    Toggle(u32),
     Lock,
     /// Power, from shutdown() / restart() (which asked first if they had to).
     Shutdown,
@@ -340,12 +343,13 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("launch(name): expected a string, got {}", other.type_name())),
             Err(e) => Err(e),
         },
-        "focus_window" => match one("focus_window") {
+        "focus_window" | "toggle_window" => match one(name) {
             Ok(VValue::Integer(id)) if *id >= 0 && *id <= u32::MAX as i64 => {
-                PENDING.lock().push(OsAction::Focus(*id as u32));
+                let id = *id as u32;
+                PENDING.lock().push(if name == "focus_window" { OsAction::Focus(id) } else { OsAction::Toggle(id) });
                 Ok(VValue::None)
             }
-            Ok(other) => Err(format!("focus_window(id): expected a window id, got {}", other.to_display())),
+            Ok(other) => Err(format!("{}(id): expected a window id, got {}", name, other.to_display())),
             Err(e) => Err(e),
         },
         "lock_session" => {
@@ -684,6 +688,17 @@ fn run_action(a: OsAction) {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
                 }
                 _ => {}
+            }
+        }
+        OsAction::Toggle(id) => {
+            use crate::gui::desktop::WindowState;
+            let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+            let showing = wm.windows.iter().any(|w| w.id == id && w.state != WindowState::Minimized);
+            if showing && wm.focused_id == Some(id) {
+                wm.minimize(id);
+            } else {
+                drop(wm);
+                run_action(OsAction::Focus(id));
             }
         }
         OsAction::Focus(id) => {
