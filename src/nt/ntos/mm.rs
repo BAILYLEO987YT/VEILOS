@@ -110,7 +110,14 @@ fn unmap(va: u64, pages: u64) {
 // -----| physical addresses, validity |-----
 
 pub extern "win64" fn MmGetPhysicalAddress(va: u64) -> u64 {
-    phys_of(va).unwrap_or(0)
+    match phys_of(va) {
+        // A driver asks for a physical address to give its device.
+        Some(pa) => {
+            crate::hal::vtd::grant(pa >> 12, 1);
+            pa
+        }
+        None => 0,
+    }
 }
 
 pub extern "win64" fn MmIsAddressValid(va: u64) -> u8 {
@@ -191,6 +198,7 @@ pub extern "win64" fn MmBuildMdlForNonPagedPool(mdl: *mut u8) {
         for i in 0..mdl_pages(mdl) {
             pfn_array(mdl).add(i as usize).write(phys_of(start + i * 4096).unwrap_or(0) >> 12);
         }
+        crate::hal::vtd::grant_frames(core::slice::from_raw_parts(pfn_array(mdl), mdl_pages(mdl) as usize));
         wr::<u64>(mdl, MDL_MAPPED_VA, start + rd::<u32>(mdl, MDL_BYTE_OFFSET) as u64);
         wr::<u16>(mdl, MDL_FLAGS, rd::<u16>(mdl, MDL_FLAGS) | MDL_SOURCE_IS_NONPAGED_POOL);
     }
@@ -218,6 +226,7 @@ fn probe_and_lock(args: *const u64, c: *mut seh::Context) {
                 None => seh::raise_access_violation(va, c),
             }
         }
+        crate::hal::vtd::grant_frames(core::slice::from_raw_parts(pfn_array(mdl), mdl_pages(mdl) as usize));
         if start < seh::MM_USER_PROBE_ADDRESS {
             wr::<u64>(mdl, MDL_PROCESS, super::io::IoGetCurrentProcess() as u64);
         }
@@ -247,6 +256,7 @@ pub fn lock_user_buffer(va: u64, len: usize) -> Result<*mut u8, super::NtStatus>
                 }
             }
         }
+        crate::hal::vtd::grant_frames(core::slice::from_raw_parts(pfn_array(mdl), mdl_pages(mdl) as usize));
         wr::<u64>(mdl, MDL_PROCESS, super::io::IoGetCurrentProcess() as u64);
         wr::<u16>(mdl, MDL_FLAGS, MDL_PAGES_LOCKED);
     }
@@ -407,7 +417,10 @@ pub extern "win64" fn MmAllocatePagesForMdlEx(_low: u64, high: u64, _skip: u64, 
             pfn_array(mdl).add(i as usize).write(pa >> 12);
         }
     }
-    unsafe { wr::<u16>(mdl, MDL_FLAGS, MDL_PAGES_LOCKED) };
+    unsafe {
+        crate::hal::vtd::grant_frames(core::slice::from_raw_parts(pfn_array(mdl), pages as usize));
+        wr::<u16>(mdl, MDL_FLAGS, MDL_PAGES_LOCKED);
+    }
     mdl
 }
 
@@ -421,6 +434,7 @@ pub extern "win64" fn MmFreePagesFromMdl(mdl: *mut u8) {
     for i in 0..mdl_pages(mdl) {
         let pfn = unsafe { pfn_array(mdl).add(i as usize).read() };
         if pfn != 0 {
+            crate::hal::vtd::revoke(pfn, 1);
             crate::mm::memory::deallocate_frame(PhysFrame::containing_address(PhysAddr::new(pfn * 4096)));
             unsafe { pfn_array(mdl).add(i as usize).write(0) };
         }
@@ -459,6 +473,7 @@ pub extern "win64" fn MmAllocateContiguousMemorySpecifyCache(bytes: usize, _low:
         return 0;
     };
     locked(|| RANGES.lock().insert(va, (pa >> 12, pages, true)));
+    crate::hal::vtd::grant(pa >> 12, pages);
     va
 }
 
@@ -474,6 +489,7 @@ fn release(va: u64) {
     if let Some((pfn, pages, owned)) = locked(|| RANGES.lock().remove(&va)) {
         unmap(va, pages);
         if owned {
+            crate::hal::vtd::revoke(pfn, pages);
             crate::mm::memory::deallocate_contiguous(PhysFrame::containing_address(PhysAddr::new(pfn * 4096)), pages as usize);
         }
     }

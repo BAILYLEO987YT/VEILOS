@@ -225,6 +225,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.vendor_id == 0x8086 && matches!(d.device_id, 0x095A | 0x095B | 0x3165 | 0x3166),
     probe,
     remove: None,
+    suspend: Some(suspend),
+    resume: None,
 };
 
 /// The one card, once probed.
@@ -1561,11 +1563,26 @@ impl Iwl {
         } else {
             (3, 1 << 4)
         };
+        self.send_coex(mode, modules)
+    }
+
+    fn send_coex(&mut self, mode: u32, modules: u32) -> Result<(), String> {
         let mut c = Vec::new();
         c.extend_from_slice(&mode.to_le_bytes());
         c.extend_from_slice(&modules.to_le_bytes());
         self.send_cmd(BT_CONFIG, 0, &c)?;
         Ok(())
+    }
+
+    /// Who gets the shared antennas: 1 arbitrates with the Bluetooth core
+    /// (BT_COEX_NW), 2 gives them to Bluetooth, 3 to Wi-Fi (the default).
+    pub fn set_coex(&mut self, mode: u32) -> Result<(), String> {
+        if !self.running {
+            return Err(String::from("Wi-Fi firmware not running"));
+        }
+        let mplut = self.fw.as_ref().is_some_and(|f| f.capa(67));
+        let modules = if mode == 1 { (if mplut { 1 } else { 0 }) | 1 << 2 | 1 << 4 } else { 1 << 4 };
+        self.send_coex(mode, modules)
     }
 
     fn send_phy_cfg(&mut self, flow: u32, event: u32) -> Result<(), String> {
@@ -2916,6 +2933,34 @@ pub fn mac_text(m: &[u8; 6]) -> String {
 // ---- terminal ---------------------------------------------------------------------
 
 /// The terminal's WIFI command.
+/// Before S3: the firmware dies with the power; the card is down until
+/// WIFI UP starts it again.
+fn suspend(_dev: &crate::hal::pci::PciDevice) {
+    if let Some(iwl) = WIFI.lock().as_mut() {
+        if iwl.running {
+            iwl.disconnect("the PC is going to sleep");
+            iwl.running = false;
+            iwl.state = String::from("off since the PC slept (WIFI UP starts it)");
+        }
+    }
+}
+
+/// Bluetooth audio on or off: while it plays, the antennas the 7265 shares
+/// with its Bluetooth core go to Bluetooth (or are shared, when Wi-Fi is
+/// connected); otherwise Wi-Fi keeps them. Never waits on the Wi-Fi lock.
+pub fn bluetooth_audio(on: bool) -> Option<String> {
+    let mut guard = WIFI.try_lock()?;
+    let iwl = guard.as_mut()?;
+    if !iwl.running {
+        return None;
+    }
+    let mode = if !on { 3 } else if iwl.link_up() { 1 } else { 2 };
+    Some(match iwl.set_coex(mode) {
+        Ok(()) => format!("antennas: coexistence mode {}", mode),
+        Err(e) => format!("antennas: coexistence mode {} failed: {}", mode, e),
+    })
+}
+
 pub fn command(args: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let sub = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| String::from("STATUS"));
@@ -2960,6 +3005,21 @@ pub fn command(args: &[&str]) -> Vec<String> {
                     attach_to_network(mac, base);
                 }
                 Err(e) => out.push(format!("  Connect failed: {}", e)),
+            }
+        }
+        "COEX" => {
+            let mode = match args.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
+                Some("SHARED") => 1,
+                Some("BT") => 2,
+                Some("WIFI") => 3,
+                _ => {
+                    out.push(String::from("Usage: WIFI COEX SHARED|BT|WIFI   (who gets the antennas shared with Bluetooth)"));
+                    return out;
+                }
+            };
+            match iwl.set_coex(mode) {
+                Ok(()) => out.push(format!("  Coexistence mode {} set.", mode)),
+                Err(e) => out.push(format!("  Coexistence failed: {}", e)),
             }
         }
         "DISCONNECT" => {

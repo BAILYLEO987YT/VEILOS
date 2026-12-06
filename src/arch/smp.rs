@@ -98,7 +98,7 @@ fn x2apic_supported() -> bool {
 
 /// Put this CPU's APIC in x2APIC mode if the system runs in it (APs the
 /// firmware left in xAPIC mode, when VEILOS switched the BSP itself).
-fn enter_x2apic_if_needed() {
+pub(crate) fn enter_x2apic_if_needed() {
     if !x2apic() {
         return;
     }
@@ -997,7 +997,13 @@ fn find_rsdp() -> Option<u64> {
 /// The physical address of the ACPI table with signature `sig` ("APIC",
 /// "FACP", ...), found through the RSDP's XSDT or RSDT.
 pub fn acpi_table(sig: &[u8; 4]) -> Option<u64> {
-    let rsdp_addr = find_rsdp()?;
+    acpi_tables().into_iter().find(|&t| unsafe { read_phys_bytes(t, 4) } == sig)
+}
+
+/// The physical addresses of every table the XSDT (or RSDT) lists.
+pub fn acpi_tables() -> alloc::vec::Vec<u64> {
+    let mut out = alloc::vec::Vec::new();
+    let Some(rsdp_addr) = find_rsdp() else { return out };
 
     let revision: u8 = unsafe { read_phys(rsdp_addr + 15) };
 
@@ -1013,15 +1019,14 @@ pub fn acpi_table(sig: &[u8; 4]) -> Option<u64> {
         let rsdt_addr: u32 = unsafe { read_phys(rsdp_addr + 16) };
         (rsdt_addr as u64, 4, false)
     };
-    if sdt_addr == 0 { return None; }
+    if sdt_addr == 0 { return out; }
 
     // Standard ACPI SDT header: sig[4] len[4] rev[1] checksum[1] oem_id[6]
     // oem_table_id[8] oem_rev[4] creator_id[4] creator_rev[4] = 36 bytes.
     let sdt_len: u32 = unsafe { read_phys(sdt_addr + 4) };
-    if (sdt_len as usize) < 36 { return None; }
+    if (sdt_len as usize) < 36 { return out; }
     let entry_count = (sdt_len as usize - 36) / entry_size;
 
-    let mut found: Option<u64> = None;
     for i in 0..entry_count {
         let ptr_addr = sdt_addr + 36 + (i * entry_size) as u64;
         let table_addr: u64 = if is_xsdt {
@@ -1029,13 +1034,11 @@ pub fn acpi_table(sig: &[u8; 4]) -> Option<u64> {
         } else {
             unsafe { read_phys::<u32>(ptr_addr) as u64 }
         };
-        if table_addr == 0 { continue; }
-        if unsafe { read_phys_bytes(table_addr, 4) } == sig {
-            found = Some(table_addr);
-            break;
+        if table_addr != 0 {
+            out.push(table_addr);
         }
     }
-    found
+    out
 }
 
 /// Parse the MADT (signature "APIC") reachable from the RSDP: the APIC ID of
@@ -1140,6 +1143,11 @@ fn least_loaded_ap(cpu: usize) -> bool {
 pub fn park_and_wait_for_work() -> ! {
     let cpu = cpu_index();
     loop {
+        // S3 sleep: stop here, where this CPU holds nothing (sleep.rs).
+        if crate::sys::sleep::freeze_requested() {
+            crate::sys::sleep::freeze_here(cpu);
+            continue;
+        }
         if crate::sched::workers::help() {
             continue;
         }
@@ -1155,15 +1163,14 @@ pub fn park_and_wait_for_work() -> ! {
                 continue;
             }
         }
-        if crate::sched::kthread::others_ready() {
-            crate::sched::kthread::yield_now();
+        if crate::sched::kthread::idle_yield() {
             continue;
         }
         x86_64::instructions::interrupts::disable();
         if crate::sched::workers::pending() || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
             x86_64::instructions::interrupts::enable();
         } else {
-            x86_64::instructions::interrupts::enable_and_hlt();
+            crate::arch::cpupower::idle();
         }
     }
 }
@@ -1247,6 +1254,7 @@ pub extern "C" fn ap_entry(cpu_index: u32) -> ! {
     //     instruction (the first syscall it handles, or the app itself).
     enable_sse();
     init_pat();
+    crate::arch::cpupower::init_cpu(false);
     crate::sys::mce::enable();
 
     // 3. Enable the LAPIC and configure the timer on this core.
@@ -1510,4 +1518,95 @@ pub fn lapic_eoi() {
     if LAPIC_BASE.load(Ordering::Relaxed) != 0 {
         unsafe { lapic_write(LAPIC_EOI, 0); }
     }
+}
+
+// ── S3 sleep support (sys/sleep.rs) ───────────────────────────────────
+
+/// LAPIC registers this CPU's own setup wrote; all lost in S3. The SVR is
+/// first (it enables the APIC), the timer's initial count last (it starts
+/// the timer).
+const LAPIC_KEPT: [usize; 10] = [
+    LAPIC_SVR, 0x080, LAPIC_TIMER_DIVIDE, LAPIC_TIMER_LVT, 0x330, 0x340, 0x350, 0x360, 0x370, LAPIC_TIMER_INITIAL,
+];
+
+/// This CPU's LAPIC setup, for `lapic_restore` after S3.
+pub fn lapic_save() -> [u32; 10] {
+    let mut v = [0u32; 10];
+    if LAPIC_BASE.load(Ordering::Relaxed) == 0 {
+        return v;
+    }
+    for (i, &r) in LAPIC_KEPT.iter().enumerate() {
+        v[i] = unsafe { lapic_read(r) };
+    }
+    v
+}
+
+pub fn lapic_restore(v: &[u32; 10]) {
+    if LAPIC_BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    for (i, &r) in LAPIC_KEPT.iter().enumerate() {
+        unsafe { lapic_write(r, v[i]) };
+    }
+}
+
+/// Where the firmware enters on wake from S3 (the FACS waking vector): a far
+/// jump to the trampoline at 0x0800:0000, so the trampoline sees CS = 0x800
+/// whether the firmware enters as 0x81F:0 or 0:0x81F0.
+pub const WAKE_VECTOR: u64 = AP_TRAMPOLINE_PHYS + 0x1F0;
+
+/// Put the trampoline back at 0x8000 (low memory the firmware may have
+/// used meanwhile), with the wake stub at `WAKE_VECTOR`, and its
+/// parameters: this CR3 (below 4 GiB), `entry(cpu)` on `stack_top`.
+/// False if CR3 is above 4 GiB (the trampoline's 32-bit stage can't load it).
+pub fn prepare_trampoline(cpu: u32, entry: u64, stack_top: u64) -> bool {
+    use x86_64::registers::control::Cr3;
+    let cr3 = Cr3::read().0.start_address().as_u64();
+    if cr3 >= 1 << 32 {
+        return false;
+    }
+    let copy = (crate::mm::memory::get_phys_mem_offset().as_u64() + AP_TRAMPOLINE_PHYS) as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(AP_TRAMPOLINE_BYTES.as_ptr(), copy, AP_TRAMPOLINE_BYTES.len());
+        // CMOS 0x01 (the RTC's seconds alarm) <- 1: the wake progress mark
+        // "the firmware ran the wake address" (see sys::sleep::mark); then
+        // ljmp 0x0800:0x0000.
+        let stub = [0xB0u8, 0x01, 0xE6, 0x70, 0xB0, 0x01, 0xE6, 0x71, 0xEA, 0x00, 0x00, 0x00, 0x08];
+        core::ptr::copy_nonoverlapping(stub.as_ptr(), copy.add((WAKE_VECTOR - AP_TRAMPOLINE_PHYS) as usize), stub.len());
+        let base = copy.add(AP_TR_PARAMS_OFF as usize);
+        core::ptr::write_unaligned(base.add(0x00) as *mut u64, cr3);
+        core::ptr::write_unaligned(base.add(0x08) as *mut u64, entry);
+        core::ptr::write_unaligned(base.add(0x10) as *mut u64, stack_top);
+        core::ptr::write_unaligned(base.add(0x18) as *mut u32, cpu);
+    }
+    true
+}
+
+/// Where the wake stub's far jump goes in segment 0x0800: 0 (the
+/// trampoline) or a routine elsewhere in the page (sys::wakevga at 0x400).
+/// After `prepare_trampoline`, which puts 0 back.
+pub fn set_wake_jump(offset: u16) {
+    let at = crate::mm::memory::get_phys_mem_offset().as_u64() + WAKE_VECTOR + 9;
+    unsafe { core::ptr::write_unaligned(at as *mut u16, offset) };
+}
+
+/// The trampoline page's physical address.
+pub const TRAMPOLINE_PAGE: u64 = AP_TRAMPOLINE_PHYS;
+
+/// INIT, SIPI, SIPI to CPU `cpu` (its APIC ID from boot): it runs the
+/// trampoline as `prepare_trampoline` left it. Doesn't wait for it.
+pub fn start_cpu(cpu: usize) {
+    let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+    unsafe {
+        lapic_send_ipi(id, 0x0000_4500);
+        crate::arch::time::delay_ms(10);
+        lapic_send_ipi(id, 0x0000_4608);
+        crate::arch::time::delay_us(200);
+        lapic_send_ipi(id, 0x0000_4608);
+    }
+}
+
+/// Real mode is out under Hyper-V/WHPX: no S3 wake there (and no APs).
+pub fn real_mode_unavailable() -> bool {
+    running_under_hyper_v()
 }

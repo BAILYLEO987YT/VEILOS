@@ -418,3 +418,15 @@ pub fn on_hang(rip: u64, rsp: u64, flags: u64) -> ! {
     }
     panic!("hang: CPU 0 took no timer interrupt for {} s; it was at {} at IRQL {}", HANG_MS / 1000, at.as_str(), irql);
 }
+
+/// After S3: the clock jumped by the time asleep and the BSP's timer
+/// stopped meanwhile; neither is a hang. Before CPU 1 runs again.
+pub fn reset() {
+    let now = crate::arch::time::now_ms();
+    SEEN.store(crate::arch::interrupts::bsp_timer_irqs(), Ordering::Relaxed);
+    CHANGED.store(now, Ordering::Relaxed);
+    BEAT_SEEN.store(BEATS.load(Ordering::Relaxed), Ordering::Relaxed);
+    BEAT_CHANGED.store(now, Ordering::Relaxed);
+    ASKED_AT.store(0, Ordering::Relaxed);
+    SAMPLED_AT.store(now, Ordering::Relaxed);
+}

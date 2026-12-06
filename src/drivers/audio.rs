@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -199,9 +199,35 @@ static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 
 /// Is there a device to play on?
 pub fn present() -> bool {
-    PRESENT.load(Ordering::Relaxed)
+    PRESENT.load(Ordering::Relaxed) || BLUETOOTH.load(Ordering::Relaxed)
 }
 static PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// While Bluetooth headphones play (usb/a2dp.rs), the mix goes to them:
+/// their thread pulls it (`pull`) at their pace, and the sound card plays
+/// silence.
+static BLUETOOTH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_bluetooth(on: bool) {
+    BLUETOOTH.store(on, Ordering::Relaxed);
+}
+
+/// The next `out.len() / 2` stereo frames of the mix at 48 kHz, master
+/// volume applied (for Bluetooth audio).
+pub fn pull(out: &mut [i16]) {
+    let mut acc = vec![0i32; out.len() & !1];
+    without_interrupts(|| {
+        let streams = STREAMS.lock();
+        for s in streams.iter() {
+            s.state.lock().mix_into(&mut acc);
+        }
+        mix_tone(&mut acc);
+    });
+    let master = master_gain();
+    for (o, v) in out.iter_mut().zip(acc) {
+        *o = ((v as i64 * master) >> 16).clamp(-32768, 32767) as i16;
+    }
+}
 
 /// Lock a stream's state with interrupts off (the mixer may want it).
 pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
@@ -306,6 +332,9 @@ struct Hda {
     ring: *mut i16,
     /// Where the mixer writes next, in bytes into the ring.
     write_pos: usize,
+    /// DMA addresses: the CORB/RIRB/BDL page and the ring (`bring_up`).
+    ctl_phys: u64,
+    ring_phys: u64,
     acc: Box<[i32]>,
 }
 
@@ -476,6 +505,18 @@ impl Hda {
             }
             let dac = path.last().unwrap().0;
             crate::serial_println!("[AUDIO] output pin {} (device {}) <- converter {}", nid, device, dac);
+            {
+                let mut o = OUTPUTS.lock();
+                if o.len() < 8 {
+                    let place = match (config >> 24) & 0x3F {
+                        0x02 => " (front)",
+                        0x01 | 0x11 | 0x19 => " (rear)",
+                        _ => "",
+                    };
+                    let kind = ["line out", "speaker", "headphones", "CD", "S/PDIF", "digital out"].get(device as usize).copied().unwrap_or("output");
+                    o.push(alloc::format!("{}{} pin {}", kind, place, nid));
+                }
+            }
             if !dacs.contains(&dac) {
                 dacs.push(dac);
             }
@@ -510,8 +551,11 @@ impl Hda {
             let frames = need.min(CHUNK_FRAMES);
             let acc = &mut self.acc[..frames * 2];
             acc.fill(0);
-            for s in streams.iter() {
-                s.state.lock().mix_into(acc);
+            if !BLUETOOTH.load(Ordering::Relaxed) {
+                for s in streams.iter() {
+                    s.state.lock().mix_into(acc);
+                }
+                mix_tone(acc);
             }
             let mut pos = self.write_pos / 2; // in samples
             for &v in acc.iter() {
@@ -527,9 +571,46 @@ impl Hda {
 
 static LAST_MIX_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The test tone (`test_tone`): frames still to play, left then right, and
+/// its phase (1/2^32 of a cycle).
+static TONE_FRAMES: AtomicU32 = AtomicU32::new(0);
+static TONE_PHASE: AtomicU32 = AtomicU32::new(0);
+const TONE_SIDE_FRAMES: u32 = OUT_RATE;
+
+/// A 440 Hz tone, one second in the left channel, then one in the right:
+/// which outputs (and which side of the headphones) play.
+pub fn test_tone() {
+    TONE_PHASE.store(0, Ordering::Relaxed);
+    TONE_FRAMES.store(2 * TONE_SIDE_FRAMES, Ordering::Relaxed);
+}
+
+/// Add the test tone to `acc` (interleaved stereo), if one is playing.
+fn mix_tone(acc: &mut [i32]) {
+    let mut left = TONE_FRAMES.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    // 440 Hz at 48 kHz, as a phase step; a triangle wave a quarter of full
+    // scale.
+    const STEP: u32 = (440u64 * (1u64 << 32) / OUT_RATE as u64) as u32;
+    let mut phase = TONE_PHASE.load(Ordering::Relaxed);
+    for frame in acc.chunks_exact_mut(2) {
+        if left == 0 {
+            break;
+        }
+        let p = (phase >> 16) as i32; // 0..65535
+        let tri = if p < 32768 { p * 2 - 32768 } else { (65535 - p) * 2 - 32768 } / 4;
+        frame[if left > TONE_SIDE_FRAMES { 0 } else { 1 }] += tri;
+        phase = phase.wrapping_add(STEP);
+        left -= 1;
+    }
+    TONE_PHASE.store(phase, Ordering::Relaxed);
+    TONE_FRAMES.store(left, Ordering::Relaxed);
+}
+
 /// From the timer interrupt: top the ring up every 4 ms or so.
 pub fn tick(now_ms: u64) {
-    if !present() {
+    if !PRESENT.load(Ordering::Relaxed) {
         return;
     }
     let last = LAST_MIX_MS.load(Ordering::Relaxed);
@@ -557,6 +638,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |dev| dev.class == 0x04 && dev.subclass == 0x03 && !(is_gpu_audio(dev) && other_hda_exists(dev)),
     probe,
     remove: None,
+    suspend: Some(suspend),
+    resume: Some(resume),
 };
 
 /// A graphics card's own sound function (HDMI/DisplayPort audio): another
@@ -609,9 +692,6 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     let ring = crate::mm::memory::DmaRegion::new(RING_BYTES).ok_or_else(|| String::from("no DMA memory"))?;
     let (ctl_phys, ctl_ptr) = ctl.leak();
     let (ring_phys, ring_ptr) = ring.leak();
-    let corb_phys = ctl_phys;
-    let rirb_phys = ctl_phys + 1024;
-    let bdl_phys = ctl_phys + 3072;
 
     let mut h = Hda {
         base,
@@ -623,8 +703,53 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
         codec: 0,
         ring: ring_ptr as *mut i16,
         write_pos: 0,
+        ctl_phys,
+        ring_phys,
         acc: vec![0i32; CHUNK_FRAMES * 2].into_boxed_slice(),
     };
+    let (iss, oss) = bring_up(&mut h)?;
+    crate::serial_println!(
+        "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
+        base, iss, oss
+    );
+    *DEVICE.lock() = Some(h);
+    PRESENT.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Before S3: the output stream stopped (no DMA while powered off).
+fn suspend(_dev: &PciDevice) {
+    without_interrupts(|| {
+        if let Some(h) = DEVICE.lock().as_mut() {
+            let sd = h.sd;
+            h.w8(sd + SD_CTL, 0x00);
+        }
+    });
+}
+
+/// After S3: controller, codec and stream set up again, on the same memory.
+fn resume(_dev: &PciDevice) -> Result<(), alloc::string::String> {
+    without_interrupts(|| {
+        let mut g = DEVICE.lock();
+        let h = g.as_mut().ok_or_else(|| alloc::string::String::from("not set up"))?;
+        h.corb_wp = 0;
+        h.rirb_rp = 0;
+        h.write_pos = 0;
+        OUTPUTS.lock().clear();
+        bring_up(h).map(|_| ())
+    })
+}
+
+/// Reset the controller, set up its command rings, the first codec with an
+/// output and the output stream, and start it. The input and output stream
+/// counts.
+fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
+    use alloc::string::String;
+    let (ctl_phys, ring_phys) = (h.ctl_phys, h.ring_phys);
+    let ctl_ptr = h.corb as *mut u8;
+    let corb_phys = ctl_phys;
+    let rirb_phys = ctl_phys + 1024;
+    let bdl_phys = ctl_phys + 3072;
 
     // Reset the controller.
     h.w32(GCTL, h.r32(GCTL) & !1);
@@ -716,15 +841,11 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     h.w8(sd + 0x02, (STREAM_TAG << 4) as u8);
     h.mix(); // silence ahead before it starts
     h.w8(sd + SD_CTL, 0x02); // run
-
-    crate::serial_println!(
-        "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
-        base, iss, oss
-    );
-    *DEVICE.lock() = Some(h);
-    PRESENT.store(true, Ordering::Relaxed);
-    Ok(())
+    Ok((iss, oss))
 }
+
+/// The output pins the codec set up, for `describe`.
+static OUTPUTS: Mutex<Vec<alloc::string::String>> = Mutex::new(Vec::new());
 
 /// For the SOUND shell command: device state and what's playing.
 pub fn describe() -> alloc::string::String {
@@ -734,5 +855,6 @@ pub fn describe() -> alloc::string::String {
     }
     let lpib = without_interrupts(|| DEVICE.lock().as_ref().map(|h| h.r32(h.sd + SD_LPIB)).unwrap_or(0));
     let n = without_interrupts(|| STREAMS.lock().len());
-    format!("HD Audio, volume {}%, {} stream(s), position {}", get_volume(), n, lpib)
+    let outputs = without_interrupts(|| OUTPUTS.lock().join(", "));
+    format!("HD Audio, volume {}%, {} stream(s), position {}; outputs: {}", get_volume(), n, lpib, outputs)
 }

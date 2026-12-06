@@ -160,6 +160,10 @@ pub enum HidKind {
     Mouse,
     /// Not HID: a hub's status-change endpoint (a bitmap of ports that changed).
     Hub,
+    /// Not HID: a Bluetooth adapter's HCI event endpoint (bt.rs).
+    Bluetooth,
+    /// Not HID: a Bluetooth adapter's bulk-IN endpoint, ACL data (bt.rs).
+    BluetoothAcl,
 }
 
 /// An interrupt-IN endpoint delivering boot-protocol reports.
@@ -171,6 +175,9 @@ struct HidEndpoint {
     len: usize,
     /// The keyboard's previous report (for key-up/key-down).
     last: [u8; 8],
+    /// Its interface, and the lock lights last sent to it (0xFF: none yet).
+    iface: u8,
+    lights: u8,
     /// Non-zero: the last transfer failed with this completion code and the
     /// endpoint waits for `service` to reset it.
     failed: u8,
@@ -209,6 +216,21 @@ pub struct MscFound {
     pub interface: u8,
     pub bulk_in: Endpoint,
     pub bulk_out: Endpoint,
+    /// Where it is plugged in ("3", "3.2"): a disk that comes back there
+    /// after sleep is the same disk.
+    pub path: String,
+}
+
+/// A Bluetooth adapter (HCI over USB: class E0, subclass 1, protocol 1),
+/// its event endpoint already running; handed to bt.rs.
+pub struct BtFound {
+    pub slot: u8,
+    pub generation: u32,
+    pub interface: u8,
+    pub vendor: u16,
+    pub product: u16,
+    /// Its bulk-OUT endpoint (DCI) for ACL data, if it has one.
+    pub acl_out: Option<u8>,
 }
 
 /// Where a device hangs: which root port, through which hubs, at what speed.
@@ -249,6 +271,11 @@ const HUB_C_BH_PORT_RESET: u16 = 29;
 
 pub struct Controller {
     pub name: String,
+    /// Capability registers (BAR0), and where the DCBAA and event ring
+    /// segment table are: set up again after S3 (`restart`).
+    base: u64,
+    dcbaa_phys: u64,
+    erst_phys: u64,
     op: u64,
     rt: u64,
     db: u64,
@@ -271,6 +298,10 @@ pub struct Controller {
     gens: Vec<u32>,
     /// How its events arrive: "MSI", "MSI-X" or "polled".
     irq: &'static str,
+    /// Bluetooth adapters set up since the last look (for bt.rs).
+    bt_found: Vec<BtFound>,
+    /// A page for ACL data going out to a Bluetooth adapter (`acl_send`).
+    bt_dma: Option<(u64, *mut u8)>,
 }
 
 // Its raw pointers are DMA memory and MMIO owned by this controller, used
@@ -294,6 +325,7 @@ pub fn service_hotplug() {
         let found = {
             let mut g = c.lock();
             g.process_events();
+            g.send_lock_lights();
             if !g.hotplug {
                 continue;
             }
@@ -302,7 +334,12 @@ pub fn service_hotplug() {
         for m in found {
             super::msc::attach(c.clone(), m);
         }
+        let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
+        for b in bt {
+            super::bt::attach(c.clone(), b);
+        }
     }
+    super::bt::start_pending();
 }
 
 fn r32(a: u64) -> u32 {
@@ -356,6 +393,57 @@ pub fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     CONTROLLERS.lock().push(c.clone());
     for m in found {
         super::msc::attach(c.clone(), m);
+    }
+    let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
+    for b in bt {
+        super::bt::attach(c.clone(), b);
+    }
+    Ok(())
+}
+
+/// Before S3: stop the controller (no DMA while it is off).
+pub fn suspend(dev: &crate::hal::pci::PciDevice) {
+    let name = format!("{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
+    let list: Vec<Arc<Mutex<Controller>>> = CONTROLLERS.lock().clone();
+    for c in list {
+        let c = c.lock();
+        if c.name == name {
+            w32(c.op, r32(c.op) & !1);
+            crate::arch::time::spin_until(100_000, || r32(c.op + 4) & 1 != 0);
+        }
+    }
+}
+
+/// After S3: the controller set up again and its devices found again.
+/// Keyboards and mice work as when plugged in; a USB disk goes back to the
+/// disk it was (msc::attach_after_wake), so a root volume on it carries on.
+pub fn resume(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
+    let name = format!("{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
+    let list: Vec<Arc<Mutex<Controller>>> = CONTROLLERS.lock().clone();
+    let c = list.into_iter().find(|c| c.lock().name == name).ok_or_else(|| String::from("not set up"))?;
+    let found = {
+        let mut g = c.lock();
+        g.restart()?;
+        if g.irq != "polled" {
+            match route_interrupt(dev, dev.bar(0).size as u64) {
+                Some(how) => {
+                    g.irq = how;
+                    g.enable_interrupter();
+                }
+                None => {
+                    g.irq = "polled";
+                    ALL_IRQ.store(false, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        g.scan_ports()
+    };
+    for m in found {
+        super::msc::attach_after_wake(c.clone(), m);
+    }
+    let bt: Vec<BtFound> = core::mem::take(&mut c.lock().bt_found);
+    for b in bt {
+        super::bt::attach(c.clone(), b);
     }
     Ok(())
 }
@@ -420,6 +508,8 @@ pub fn status() -> Vec<String> {
                     HidKind::Keyboard => "keyboard",
                     HidKind::Mouse => "mouse",
                     HidKind::Hub => "hub",
+                    HidKind::Bluetooth => "Bluetooth",
+                    HidKind::BluetoothAcl => "Bluetooth data",
                 }).collect();
                 kinds.join(" + ")
             } else {
@@ -524,6 +614,9 @@ impl Controller {
         slots.resize_with(max_slots as usize + 1, || None);
         Ok(Self {
             name,
+            base,
+            dcbaa_phys,
+            erst_phys,
             op,
             rt,
             db,
@@ -541,7 +634,58 @@ impl Controller {
             hotplug: false,
             gens: vec![0; max_slots as usize + 1],
             irq: "polled",
+            bt_found: Vec::new(),
+            bt_dma: None,
         })
+    }
+
+    /// After S3: the controller reset and set up again on the same memory
+    /// (DCBAA, scratchpad, command and event rings), running, with no
+    /// devices: every slot's generation moves on, so what used them stops,
+    /// and `scan_ports` sets up what is plugged in now.
+    fn restart(&mut self) -> Result<(), String> {
+        let op = self.op;
+        take_from_firmware(self.base, r32(self.base + 0x10));
+        w32(op, r32(op) & !1);
+        if !crate::arch::time::spin_until(100_000, || r32(op + 4) & 1 != 0) {
+            return Err(String::from("didn't halt"));
+        }
+        w32(op, r32(op) | 2);
+        if !crate::arch::time::spin_until(1_000_000, || r32(op) & 2 == 0 && r32(op + 4) & (1 << 11) == 0) {
+            return Err(String::from("reset didn't finish"));
+        }
+        w32(op + 0x38, self.max_slots as u32);
+        for i in 1..=self.max_slots as usize {
+            unsafe { self.dcbaa.add(i).write_volatile(0) };
+        }
+        w64(op + 0x30, self.dcbaa_phys);
+        unsafe { core::ptr::write_bytes(self.cmd.trbs as *mut u8, 0, RING_TRBS * 16) };
+        self.cmd.enqueue = 0;
+        self.cmd.cycle = true;
+        self.cmd.write(RING_TRBS - 1, self.cmd.phys, 0, TRB_LINK << 10 | TRB_TC);
+        w64(op + 0x18, self.cmd.phys | 1);
+        unsafe { core::ptr::write_bytes(self.events.trbs as *mut u8, 0, EVENT_TRBS * 16) };
+        self.events.dequeue = 0;
+        self.events.cycle = true;
+        let ir = self.rt + 0x20;
+        w32(ir + 8, 1);
+        w64(ir + 0x18, self.events.phys);
+        w64(ir + 0x10, self.erst_phys);
+        w32(op, r32(op) | 1);
+        if !crate::arch::time::spin_until(100_000, || r32(op + 4) & 1 == 0) {
+            return Err(String::from("didn't start"));
+        }
+        for s in self.slots.iter_mut() {
+            *s = None;
+        }
+        for g in self.gens.iter_mut() {
+            *g = g.wrapping_add(1);
+        }
+        self.cmd_done = None;
+        self.root_changes.clear();
+        self.hotplug = false;
+        self.bt_found.clear();
+        Ok(())
     }
 
     // -----| events |-----
@@ -621,6 +765,8 @@ impl Controller {
             match h.kind {
                 HidKind::Keyboard => super::hid::keyboard_report(report, &mut h.last),
                 HidKind::Mouse => super::hid::mouse_report(report),
+                HidKind::Bluetooth => super::bt::event_bytes(slot as u8, report),
+                HidKind::BluetoothAcl => super::bt::acl_bytes(slot as u8, report),
                 HidKind::Hub => {
                     let mut bits = 0u32;
                     for (i, b) in report.iter().take(4).enumerate() {
@@ -838,7 +984,9 @@ impl Controller {
         let keyboard = interfaces.iter().find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 1).cloned();
         let mouse = interfaces.iter().find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 2).cloned();
         let storage = interfaces.iter().find(|i| i.class == 8 && i.subclass == 6 && i.protocol == 0x50).cloned();
-        if keyboard.is_none() && mouse.is_none() && storage.is_none() {
+        // Its first interface (alternate setting 0): events and ACL data.
+        let bluetooth = interfaces.iter().find(|i| i.class == 0xE0 && i.subclass == 1 && i.protocol == 1).cloned();
+        if keyboard.is_none() && mouse.is_none() && storage.is_none() && bluetooth.is_none() {
             crate::serial_println!("[XHCI]   nothing VEILOS drives on it");
             return Ok(());
         }
@@ -846,12 +994,25 @@ impl Controller {
 
         let mut eps: Vec<Endpoint> = Vec::new();
         let mut hid: Vec<(Interface, HidKind, Endpoint)> = Vec::new();
-        for (iface, kind) in [(keyboard, HidKind::Keyboard), (mouse, HidKind::Mouse)] {
+        for (iface, kind) in [(keyboard, HidKind::Keyboard), (mouse, HidKind::Mouse), (bluetooth.clone(), HidKind::Bluetooth)] {
             if let Some(i) = iface {
                 if let Some(e) = i.endpoints.iter().find(|e| e.kind == 3 && e.is_in()) {
                     eps.push(*e);
                     hid.push((i.clone(), kind, *e));
                 }
+            }
+        }
+        // The adapter's ACL data: bulk IN (run like the event endpoint, one
+        // packet at a time) and bulk OUT (`acl_send`).
+        let mut acl_out = None;
+        if let Some(i) = &bluetooth {
+            let bin = i.endpoints.iter().find(|e| e.kind == 2 && e.is_in());
+            let bout = i.endpoints.iter().find(|e| e.kind == 2 && !e.is_in());
+            if let (Some(bin), Some(bout)) = (bin, bout) {
+                eps.push(*bin);
+                eps.push(*bout);
+                hid.push((i.clone(), HidKind::BluetoothAcl, *bin));
+                acl_out = Some(bout.dci());
             }
         }
         let mut msc = None;
@@ -861,19 +1022,21 @@ impl Controller {
             if let (Some(bin), Some(bout)) = (bin, bout) {
                 eps.push(*bin);
                 eps.push(*bout);
-                msc = Some(MscFound { slot, generation: self.gens[slot as usize], interface: i.number, bulk_in: *bin, bulk_out: *bout });
+                msc = Some(MscFound { slot, generation: self.gens[slot as usize], interface: i.number, bulk_in: *bin, bulk_out: *bout, path: at.path() });
             }
         }
         self.configure_endpoints(slot, speed, &eps, None)?;
 
         for (iface, kind, e) in hid {
-            // Boot protocol (fixed report formats), and reports only on change.
-            let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
-            let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
-            let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
-            let len = (e.max_packet as usize).clamp(3, 64);
+            if !matches!(kind, HidKind::Bluetooth | HidKind::BluetoothAcl) {
+                // Boot protocol (fixed report formats), and reports only on change.
+                let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0B, value: 0, index: iface.number as u16, length: 0 });
+                let _ = self.control_out(slot, Setup { request_type: 0x21, request: 0x0A, value: 0, index: iface.number as u16, length: 0 });
+            }
+            let (buf_phys, buf) = dma(1024).ok_or("no DMA memory")?;
+            let len = (e.max_packet as usize).clamp(3, if kind == HidKind::BluetoothAcl { 1024 } else { 64 });
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], failed: 0 });
+            s.hid.push(HidEndpoint { dci: e.dci(), kind, buf_phys, buf, len, last: [0; 8], iface: iface.number, lights: 0xFF, failed: 0 });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -883,6 +1046,9 @@ impl Controller {
         if let Some(m) = msc {
             crate::serial_println!("[XHCI]   mass storage (bulk-only SCSI)");
             found.push(m);
+        }
+        if let Some(i) = bluetooth {
+            self.bt_found.push(BtFound { slot, generation: self.gens[slot as usize], interface: i.number, vendor: vid, product: pid, acl_out });
         }
         Ok(())
     }
@@ -935,7 +1101,7 @@ impl Controller {
             let (buf_phys, buf) = dma(64).ok_or("no DMA memory")?;
             let len = (ports as usize / 8 + 1).min(e.max_packet.max(1) as usize);
             let s = self.slots[slot as usize].as_mut().unwrap();
-            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], failed: 0 });
+            s.hid.push(HidEndpoint { dci: e.dci(), kind: HidKind::Hub, buf_phys, buf, len, last: [0; 8], iface: 0, lights: 0xFF, failed: 0 });
             if let Some(ring) = s.rings[e.dci() as usize].as_mut() {
                 ring.push(buf_phys, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
             }
@@ -1246,6 +1412,57 @@ impl Controller {
 
     pub fn control_out(&mut self, slot: u8, setup: Setup) -> Result<(), String> {
         self.control(slot, setup, false).map(|_| ())
+    }
+
+    /// A Bluetooth HCI command: a class request to the adapter's interface
+    /// carrying the command packet.
+    pub fn hci_command(&mut self, slot: u8, interface: u8, packet: &[u8]) -> Result<(), String> {
+        self.control_out_data(slot, Setup { request_type: 0x20, request: 0, value: 0, index: interface as u16, length: 0 }, packet)
+    }
+
+    /// ACL data for a Bluetooth adapter: one packet (header and data, at
+    /// most a page) on its bulk-OUT endpoint `dci`.
+    pub fn acl_send(&mut self, slot: u8, dci: u8, packet: &[u8]) -> Result<(), String> {
+        if self.bt_dma.is_none() {
+            self.bt_dma = Some(dma(4096).ok_or("no DMA memory")?);
+        }
+        let (phys, virt) = self.bt_dma.unwrap();
+        let n = packet.len().min(4096);
+        unsafe { core::ptr::copy_nonoverlapping(packet.as_ptr(), virt, n) };
+        match self.bulk(slot, dci, phys, n, 200_000) {
+            Ok(_) => Ok(()),
+            Err(cc) => Err(format!("ACL out failed: code {}", cc)),
+        }
+    }
+
+    /// A control request with `data` for the device (at most a page).
+    fn control_out_data(&mut self, slot: u8, mut setup: Setup, data: &[u8]) -> Result<(), String> {
+        let n = data.len().min(4096);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.ctl, n) };
+        setup.length = n as u16;
+        self.control(slot, setup, false).map(|_| ())
+    }
+
+    /// Every keyboard whose lock lights differ from LOCK_LIGHTS gets them:
+    /// HID SET_REPORT, an output report of one byte. A keyboard that refuses
+    /// isn't asked again until the lights change.
+    fn send_lock_lights(&mut self) {
+        let want = super::hid::LOCK_LIGHTS.load(core::sync::atomic::Ordering::Relaxed);
+        let mut todo: Vec<(u8, u8)> = Vec::new();
+        for (slot, s) in self.slots.iter_mut().enumerate() {
+            let Some(s) = s.as_mut() else { continue };
+            for h in s.hid.iter_mut().filter(|h| h.kind == HidKind::Keyboard && h.lights != want) {
+                h.lights = want;
+                todo.push((slot as u8, h.iface));
+            }
+        }
+        for (slot, iface) in todo {
+            let setup = Setup { request_type: 0x21, request: 0x09, value: 0x0200, index: iface as u16, length: 1 };
+            match self.control_out_data(slot, setup, &[want]) {
+                Ok(()) => crate::serial_println!("[XHCI] slot {}: keyboard lights {:#x}", slot, want),
+                Err(why) => crate::serial_println!("[XHCI] slot {}: keyboard lights not set: {}", slot, why),
+            }
+        }
     }
 
     /// A bulk transfer of `len` bytes at physical `phys` (contiguous) on

@@ -227,3 +227,28 @@ pub fn set_isa_masked(irq: u8, masked: bool) {
         }
     });
 }
+
+/// Every redirection entry, for `restore_routes` after S3 (the I/O APIC
+/// loses them).
+pub fn save_routes() -> alloc::vec::Vec<u64> {
+    let state = STATE.lock();
+    let mut v = alloc::vec::Vec::new();
+    for apic in state.ioapics.iter().flatten() {
+        for i in 0..apic.entries {
+            v.push(apic.read_rte(i));
+        }
+    }
+    v
+}
+
+pub fn restore_routes(saved: &[u64]) {
+    let state = STATE.lock();
+    let mut it = saved.iter();
+    for apic in state.ioapics.iter().flatten() {
+        for i in 0..apic.entries {
+            if let Some(&rte) = it.next() {
+                apic.write_rte(i, rte);
+            }
+        }
+    }
+}

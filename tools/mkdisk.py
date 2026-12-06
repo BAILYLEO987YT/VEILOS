@@ -287,6 +287,13 @@ def copy_boot_image(boot, out, size):
         last = max(s + n - 1 for s, n in parts)
         if len(parts) > 3:
             sys.exit("%s: no free MBR slot" % boot)
+        # bootloader 0.11 marks both its partitions active; PC firmware
+        # (AMI's among them) won't boot a disk with more than one. Its stages
+        # find their partitions by type and position, not by this flag, so
+        # only the first (the second stage, which the MBR code loads) keeps it.
+        active = [i for i in range(4) if img[446 + i * 16] == 0x80]
+        for i in active[1:]:
+            img[446 + i * 16] = 0x00
     start = (last + 1 + 2047) // 2048 * 2048
     sectors = size // SECTOR
     total = start + sectors + (2048 if gpt else 0)

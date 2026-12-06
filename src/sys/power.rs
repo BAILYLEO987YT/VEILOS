@@ -40,6 +40,18 @@ struct Pm {
     evt_len: u8,
     /// \_S5's SLP_TYPa and SLP_TYPb, if the DSDT has it.
     s5: Option<(u8, u8)>,
+    /// \_S3's (sleep), if the DSDT has it.
+    s3: Option<(u8, u8)>,
+    /// The FACS (its physical address), where the wake address goes.
+    facs: u64,
+    /// The FADT's other FACS pointer if it names a different table: some
+    /// firmware fills FIRMWARE_CTRL and X_FIRMWARE_CTRL with different
+    /// copies and reads the 32-bit one on wake (ACPICA and Windows use
+    /// that one), so the wake address goes in both.
+    facs_other: u64,
+    /// SMI_CMD and its ACPI_ENABLE value: asks the firmware for ACPI mode.
+    smi_cmd: u16,
+    acpi_enable: u8,
 }
 
 static PM: Mutex<Option<Pm>> = Mutex::new(None);
@@ -49,6 +61,7 @@ static BUTTON_POLL: AtomicU32 = AtomicU32::new(0);
 const PWRBTN: u16 = 1 << 8;
 const SCI_EN: u16 = 1 << 0;
 const SLP_EN: u16 = 1 << 13;
+const WAK_STS: u16 = 1 << 15;
 
 /// Read the FADT and the DSDT's \_S5, put the firmware in ACPI mode, and
 /// leave the power button's event disabled (it is polled). Call once after
@@ -87,13 +100,17 @@ pub fn init() {
         return;
     }
     let dsdt = if len >= 148 && u64_at(fadt + 140) != 0 { u64_at(fadt + 140) } else { u32_at(fadt + 40) as u64 };
-    let s5 = if dsdt != 0 {
+    let (s5, s3) = if dsdt != 0 {
         let dlen = u32_at(dsdt + 4) as usize;
         let bytes = unsafe { core::slice::from_raw_parts((off + dsdt) as *const u8, dlen) };
-        find_s5(bytes)
+        (find_sleep_type(bytes, b"_S5_"), find_sleep_type(bytes, b"_S3_"))
     } else {
-        None
+        (None, None)
     };
+    let facs32 = u32_at(fadt + 36) as u64;
+    let facs64 = if len >= 140 { u64_at(fadt + 132) } else { 0 };
+    let facs = if facs32 != 0 { facs32 } else { facs64 };
+    let facs_other = if facs64 != 0 && facs64 != facs { facs64 } else { 0 };
 
     // ACPI mode: SCI_EN set. Firmware that starts in legacy mode switches
     // when asked through SMI_CMD.
@@ -119,16 +136,16 @@ pub fn init() {
         }
     }
     crate::serial_println!(
-        "[POWER] ACPI: PM1a_CNT {:#x}, PM1b_CNT {:#x}, PM1a_EVT {:#x}, S5 {:?}",
-        pm1a_cnt, pm1b_cnt, pm1a_evt, s5
+        "[POWER] ACPI: PM1a_CNT {:#x}, PM1b_CNT {:#x}, PM1a_EVT {:#x}, S5 {:?}, S3 {:?}, FACS {:#x} (FIRMWARE_CTRL {:#x}, X_FIRMWARE_CTRL {:#x})",
+        pm1a_cnt, pm1b_cnt, pm1a_evt, s5, s3, facs, facs32, facs64
     );
-    *PM.lock() = Some(Pm { pm1a_cnt, pm1b_cnt, pm1a_evt, pm1b_evt, evt_len, s5 });
+    *PM.lock() = Some(Pm { pm1a_cnt, pm1b_cnt, pm1a_evt, pm1b_evt, evt_len, s5, s3, facs, facs_other, smi_cmd, acpi_enable });
 }
 
-/// Find `Name(\_S5, Package(n) { SLP_TYPa, SLP_TYPb, ... })` in AML.
-fn find_s5(aml: &[u8]) -> Option<(u8, u8)> {
+/// Find `Name(\_Sx, Package(n) { SLP_TYPa, SLP_TYPb, ... })` in AML.
+fn find_sleep_type(aml: &[u8], name: &[u8; 4]) -> Option<(u8, u8)> {
     for i in 1..aml.len().saturating_sub(8) {
-        if &aml[i..i + 4] != b"_S5_" {
+        if &aml[i..i + 4] != name {
             continue;
         }
         let named = aml[i - 1] == 0x08 || (i >= 2 && aml[i - 1] == b'\\' && aml[i - 2] == 0x08);
@@ -408,6 +425,241 @@ pub fn wait_key_then_reset() -> ! {
         if s & 0x20 == 0 && b != 0 && b < 0x80 {
             crate::serial_println!("[POWER] key {:#04x}: restarting", b);
             reset(Method::Any);
+        }
+    }
+}
+
+// -----| S3 (sleep.rs) |-----
+
+/// Why S3 can't be entered here, if it can't.
+pub fn s3_unavailable() -> Option<&'static str> {
+    let Some(pm) = *PM.lock() else { return Some("no ACPI power management (FADT)") };
+    if pm.s3.is_none() {
+        return Some("the firmware offers no S3 (no \\_S3 in the DSDT)");
+    }
+    if pm.facs == 0 {
+        return Some("no FACS for the wake address");
+    }
+    None
+}
+
+/// Enter S3: the wake address in the FACS, the wake and power-button
+/// status cleared, caches written back, then SLP_TYP and SLP_EN. Interrupts
+/// must be off. Returns only if the machine didn't sleep (within 2 s).
+pub fn enter_s3(waking_vector: u32) {
+    let Some(pm) = *PM.lock() else { return };
+    let Some((a, b)) = pm.s3 else { return };
+    let off = crate::mm::memory::get_phys_mem_offset().as_u64();
+    // SAFETY: the FACS tables the FADT names; firmware reads the 32-bit
+    // waking vector at +12 (real mode) unless the 64-bit one at +24 is set,
+    // which is cleared (FACS version 1+, 32 bytes or more).
+    unsafe {
+        for facs in [pm.facs, pm.facs_other] {
+            if facs == 0 {
+                continue;
+            }
+            let base = off + facs;
+            if core::ptr::read_volatile(base as *const [u8; 4]) != *b"FACS" {
+                continue;
+            }
+            let len = core::ptr::read_volatile((base + 4) as *const u32);
+            core::ptr::write_volatile((base + 12) as *mut u32, waking_vector);
+            if len >= 32 {
+                core::ptr::write_volatile((base + 24) as *mut u64, 0);
+            }
+        }
+        for evt in [pm.pm1a_evt, pm.pm1b_evt] {
+            if evt != 0 {
+                Port::<u16>::new(evt).write(WAK_STS | PWRBTN);
+            }
+        }
+        core::arch::asm!("wbinvd", options(nostack));
+        // SLP_TYP first, then SLP_EN with it (as Linux does).
+        let ports = [(pm.pm1b_cnt, b), (pm.pm1a_cnt, a)];
+        for &(cnt, typ) in &ports {
+            if cnt != 0 {
+                let mut c: Port<u16> = Port::new(cnt);
+                let v = c.read() & !(0x7 << 10 | SLP_EN);
+                c.write(v | (typ as u16 & 7) << 10);
+            }
+        }
+        for &(cnt, typ) in &ports {
+            if cnt != 0 {
+                let mut c: Port<u16> = Port::new(cnt);
+                let v = c.read() & !(0x7 << 10 | SLP_EN);
+                c.write(v | (typ as u16 & 7) << 10 | SLP_EN);
+            }
+        }
+    }
+    crate::arch::time::delay_ms(2_000);
+}
+
+/// After waking: ACPI mode (SCI_EN) back on if the firmware left it off,
+/// SLP_TYP cleared, and the wake and power-button status cleared (the press
+/// that woke the PC must not shut it down), the button's event enabled.
+pub fn after_s3() {
+    let Some(pm) = *PM.lock() else { return };
+    unsafe {
+        for cnt in [pm.pm1a_cnt, pm.pm1b_cnt] {
+            if cnt != 0 {
+                let mut c: Port<u16> = Port::new(cnt);
+                let v = c.read() & !(0x7 << 10 | SLP_EN);
+                c.write(v);
+            }
+        }
+        for evt in [pm.pm1a_evt, pm.pm1b_evt] {
+            if evt != 0 && pm.evt_len >= 4 {
+                Port::<u16>::new(evt).write(WAK_STS | PWRBTN);
+                let mut en: Port<u16> = Port::new(evt + pm.evt_len as u16 / 2);
+                let v = en.read();
+                en.write(v | PWRBTN);
+            }
+        }
+    }
+    BUTTON_PRESSED.store(false, Ordering::Release);
+    // Firmware that wakes in legacy mode is asked for ACPI mode again, as
+    // at boot (init).
+    let mut cnt: Port<u16> = Port::new(pm.pm1a_cnt);
+    if unsafe { cnt.read() } & SCI_EN == 0 {
+        if pm.smi_cmd != 0 && pm.acpi_enable != 0 {
+            unsafe { Port::<u8>::new(pm.smi_cmd).write(pm.acpi_enable) };
+        }
+        if !crate::arch::time::spin_until(3_000_000, || unsafe { cnt.read() } & SCI_EN != 0) {
+            crate::serial_println!("[POWER] WARN: ACPI mode (SCI_EN) is off after waking");
+        }
+    }
+}
+
+/// For the sleep log: each FACS the FADT names, with its header and wake
+/// fields as the firmware left them.
+pub fn facs_report() -> alloc::string::String {
+    use alloc::string::String;
+    let Some(pm) = *PM.lock() else { return String::from("no ACPI") };
+    let off = crate::mm::memory::get_phys_mem_offset().as_u64();
+    let mut out = String::new();
+    for facs in [pm.facs, pm.facs_other] {
+        if facs == 0 {
+            continue;
+        }
+        let base = off + facs;
+        // SAFETY: the FACS the FADT names, mapped with all physical memory.
+        let (sig, len, hw, vec32, flags, vec64, version, ospm) = unsafe {
+            (
+                core::ptr::read_volatile(base as *const [u8; 4]),
+                core::ptr::read_volatile((base + 4) as *const u32),
+                core::ptr::read_volatile((base + 8) as *const u32),
+                core::ptr::read_volatile((base + 12) as *const u32),
+                core::ptr::read_volatile((base + 20) as *const u32),
+                core::ptr::read_volatile((base + 24) as *const u64),
+                core::ptr::read_volatile((base + 32) as *const u8),
+                core::ptr::read_volatile((base + 36) as *const u32),
+            )
+        };
+        out += &alloc::format!(
+            "FACS at {:#x}: {} len {} version {} hw signature {:#x} flags {:#x} OSPM flags {:#x} waking vector {:#x} / {:#x}; ",
+            facs, core::str::from_utf8(&sig).unwrap_or("????"), len, version, hw, flags, ospm, vec32, vec64
+        );
+    }
+    out
+}
+
+// -----| the firmware's sleep SMI (Intel chipsets) |-----
+//
+// Intel's reference ACPI code has \_PTS turn on SLP_SMI_EN, so that the
+// write of SLP_EN traps into the firmware's SMM handler, which saves what
+// the firmware's S3 resume needs and then enters S3 itself. VEILOS runs no
+// AML, so without this the chipset sleeps straight away and the firmware's
+// resume, finding nothing saved, may never reach the wake address.
+
+/// SMI_EN and SMI_STS in the PM I/O block (ICH and PCH alike), and their
+/// SLP_SMI bit.
+const SMI_EN: u16 = 0x30;
+const SMI_STS: u16 = 0x34;
+const SLP_SMI: u32 = 1 << 4;
+
+/// The PM I/O base if the ISA bridge at 00:1f.0 is Intel's (so SMI_EN is
+/// where the code above expects it).
+fn intel_pmbase() -> Option<u16> {
+    let pm = (*PM.lock())?;
+    let lpc = crate::hal::pci::PciAddress::new(0, 0x1F, 0);
+    let id = lpc.read_u32(0);
+    let class = lpc.read_u32(8) >> 16;
+    (id & 0xFFFF == 0x8086 && class == 0x0601 && pm.pm1a_evt != 0).then_some(pm.pm1a_evt)
+}
+
+/// Before S3: SLP_SMI_EN on (its status cleared first), as \_PTS would on
+/// Intel boards. Says what it found and did, for the sleep log.
+pub fn arm_sleep_smi() -> alloc::string::String {
+    let Some(base) = intel_pmbase() else {
+        return alloc::string::String::from("not an Intel chipset: SLP_SMI left alone");
+    };
+    // SAFETY: SMI_EN/SMI_STS of the chipset's PM block; SLP_SMI_STS is RW1C,
+    // and only SLP_SMI_EN is changed in SMI_EN.
+    unsafe {
+        let mut en: Port<u32> = Port::new(base + SMI_EN);
+        let mut sts: Port<u32> = Port::new(base + SMI_STS);
+        let (before, status) = (en.read(), sts.read());
+        if before & SLP_SMI != 0 {
+            return alloc::format!("SMI_EN {:#x} (SLP_SMI already on), SMI_STS {:#x}", before, status);
+        }
+        sts.write(SLP_SMI);
+        en.write(before | SLP_SMI);
+        alloc::format!("SMI_EN {:#x} -> {:#x} (SLP_SMI on), SMI_STS {:#x}", before, en.read(), status)
+    }
+}
+
+/// SLP_SMI off again (a sleep that didn't happen, or after waking if the
+/// firmware left it on).
+pub fn disarm_sleep_smi() {
+    if let Some(base) = intel_pmbase() {
+        // SAFETY: as arm_sleep_smi.
+        unsafe {
+            let mut en: Port<u32> = Port::new(base + SMI_EN);
+            let v = en.read();
+            if v & SLP_SMI != 0 {
+                en.write(v & !SLP_SMI);
+            }
+        }
+    }
+}
+
+/// Every ACPI table (and the DSDT) to /var/log/acpi-SIG[n].aml, to read
+/// this PC's \_PTS and \_WAK.
+pub fn dump_tables() {
+    let mut tables = crate::arch::smp::acpi_tables();
+    if let Some(fadt) = crate::arch::smp::acpi_table(b"FACP") {
+        let off = crate::mm::memory::get_phys_mem_offset().as_u64();
+        // SAFETY: the FADT's DSDT pointers, mapped with all physical memory.
+        let (d32, d64, len) = unsafe {
+            (
+                core::ptr::read_volatile((off + fadt + 40) as *const u32) as u64,
+                core::ptr::read_unaligned((off + fadt + 140) as *const u64),
+                core::ptr::read_volatile((off + fadt + 4) as *const u32),
+            )
+        };
+        let dsdt = if len >= 148 && d64 != 0 { d64 } else { d32 };
+        if dsdt != 0 {
+            tables.push(dsdt);
+        }
+    }
+    let off = crate::mm::memory::get_phys_mem_offset().as_u64();
+    let mut seen: alloc::vec::Vec<[u8; 4]> = alloc::vec::Vec::new();
+    for t in tables {
+        // SAFETY: tables the RSDP leads to, mapped with all physical memory.
+        let (sig, len) = unsafe { (core::ptr::read_volatile((off + t) as *const [u8; 4]), core::ptr::read_volatile((off + t + 4) as *const u32)) };
+        if len < 36 || len > 4 << 20 || !sig.iter().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let n = seen.iter().filter(|s| **s == sig).count();
+        seen.push(sig);
+        let name = alloc::format!(
+            "/var/log/acpi-{}{}.aml",
+            core::str::from_utf8(&sig).unwrap_or("XXXX"),
+            if n == 0 { alloc::string::String::new() } else { alloc::format!("{}", n) }
+        );
+        let bytes = unsafe { core::slice::from_raw_parts((off + t) as *const u8, len as usize) };
+        if let Err(e) = crate::fs::vfs::VFS.write_file(&name, bytes) {
+            crate::serial_println!("[POWER] {} not saved: {:?}", name, e);
         }
     }
 }

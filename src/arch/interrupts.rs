@@ -1020,6 +1020,7 @@ impl core::future::Future for SleepFuture {
 extern "x86-interrupt" fn ap_timer_interrupt_handler(stack_frame: InterruptStackFrame) {
     crate::arch::smp::lapic_eoi();
     crate::sys::watchdog::ap_tick();
+    crate::arch::cpupower::sample();
     if stack_frame.code_segment & 0x3 == 3 {
         crate::exec::loader::kill_if_requested();
         crate::sched::kthread::preempt_from_timer();
@@ -1092,6 +1093,7 @@ extern "x86-interrupt" fn timer_interrupt_handler(
     TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::serial_tick();
     crate::sys::sampler::sample(stack_frame.instruction_pointer.as_u64());
+    crate::arch::cpupower::sample();
     
     let tick = if crate::arch::time::is_calibrated() {
         let now = crate::arch::time::now_ms();
@@ -1181,4 +1183,20 @@ extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFr
     crate::task::mouse::add_byte_and_process(packet);
 
     end_of_interrupt(InterruptIndex::Mouse);
+}
+
+/// After S3: the 8259s back to VEILOS's vectors, with these masks (all
+/// masked once the I/O APIC delivers interrupts), and the PIT at 1 kHz.
+pub fn restore_legacy(masks: [u8; 2]) {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let mut pics = PICS.lock();
+        pics.initialize();
+        pics.write_masks(masks[0], masks[1]);
+    });
+    init_pit();
+}
+
+/// The 8259 masks, for `restore_legacy`.
+pub fn legacy_masks() -> [u8; 2] {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe { PICS.lock().read_masks() })
 }

@@ -29,8 +29,10 @@
 // (MSI or MSI-X to the BSP), or from the BSP's timer tick on a controller
 // without one. Not yet: isochronous transfers, USB 2 EHCI controllers.
 
+pub mod bt;
 pub mod hid;
 pub mod msc;
+pub mod sbc;
 pub mod xhci;
 
 /// xHCI controllers (class 0C, subclass 03, interface 30). Bound by
@@ -42,6 +44,8 @@ pub const XHCI_DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30,
     probe: xhci::probe,
     remove: None,
+    suspend: Some(xhci::suspend),
+    resume: Some(xhci::resume),
 };
 
 /// Collect keyboard and mouse reports now (the power code's key wait, with

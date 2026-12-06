@@ -8,6 +8,8 @@ pub mod install;
 pub mod klog;
 pub mod mce;
 pub mod power;
+pub mod sleep;
+pub mod wakevga;
 pub mod sampler;
 pub mod stability;
 pub mod watchdog;
