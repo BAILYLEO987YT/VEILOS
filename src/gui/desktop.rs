@@ -369,6 +369,12 @@ pub struct DesktopWindowManager {
     pub resize_start_rect: Rect,
     pub resize_start_mx: i32,
     pub resize_start_my: i32,
+    /// A caption button (close, maximize, minimize) pressed and not yet
+    /// let go: it acts on release, over the same button.
+    pub pressed_button: Option<(u32, WindowHit)>,
+    /// The last press on a title bar (window, tick, x, y): a second one
+    /// soon after, at the same spot, is a double-click.
+    pub last_title_press: Option<(u32, u64, i32, i32)>,
 }
 
 impl DesktopWindowManager {
@@ -391,6 +397,8 @@ impl DesktopWindowManager {
             resize_start_rect: Rect::new(0, 0, 0, 0),
             resize_start_mx: 0,
             resize_start_my: 0,
+            pressed_button: None,
+            last_title_press: None,
         }
     }
 
@@ -669,10 +677,27 @@ impl DesktopWindowManager {
             let id  = self.windows[i].id;
             match hit {
                 WindowHit::None => continue,
-                WindowHit::Close             => { self.close(id); return PendingClick::None; }
-                WindowHit::Minimize          => { self.minimize(id); return PendingClick::None; }
-                WindowHit::MaximizeRestore   => { self.maximize_restore(id); return PendingClick::None; }
+                // A caption button acts when it's let go over it
+                // (on_mouse_up): moving off it first cancels, as on Windows.
+                WindowHit::Close | WindowHit::Minimize | WindowHit::MaximizeRestore => {
+                    self.focus(id);
+                    self.pressed_button = Some((id, hit));
+                    return PendingClick::None;
+                }
                 WindowHit::TitleBar => {
+                    // A second press on the title bar within 500 ms, at the
+                    // same spot (as desktop icons count a double-click):
+                    // maximize or restore, as the button does.
+                    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+                    let double = self.last_title_press.is_some_and(|(wid, at, px, py)|
+                        wid == id && now.saturating_sub(at) < 500 && (x - px).abs() <= 4 && (y - py).abs() <= 4);
+                    if double {
+                        self.last_title_press = None;
+                        self.focus(id);
+                        self.maximize_restore(id);
+                        return PendingClick::None;
+                    }
+                    self.last_title_press = Some((id, now, x, y));
                     // Read drag offsets BEFORE calling self.focus() which mutates z_order.
                     let rect_x = self.windows[i].rect.x;
                     let rect_y = self.windows[i].rect.y;
@@ -704,9 +729,26 @@ impl DesktopWindowManager {
         PendingClick::None
     }
 
-    pub fn on_mouse_up(&mut self) {
+    /// The left button let go at (x, y): ends a drag or resize, and carries
+    /// out a caption button pressed if it's let go over that same button of
+    /// the same window, with no other window on top of it there.
+    pub fn on_mouse_up(&mut self, x: i32, y: i32) {
         self.dragging_id = None;
         self.resizing_id = None;
+        let Some((id, hit)) = self.pressed_button.take() else { return };
+        let top = self.windows.iter().rev().find_map(|w| match w.hit_test(x, y) {
+            WindowHit::None => None,
+            h => Some((w.id, h)),
+        });
+        if top != Some((id, hit)) {
+            return;
+        }
+        match hit {
+            WindowHit::Close => self.close(id),
+            WindowHit::Minimize => self.minimize(id),
+            WindowHit::MaximizeRestore => self.maximize_restore(id),
+            _ => {}
+        }
     }
 
     pub fn handle_arrow_navigation(&mut self, key: pc_keyboard::KeyCode) -> bool {
@@ -2803,7 +2845,7 @@ pub fn poll_input() {
                 }
             }
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
-                wm.on_mouse_up();
+                wm.on_mouse_up(mx as i32, my as i32);
             }
         }
         PendingClick::None
