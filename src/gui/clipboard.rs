@@ -236,9 +236,9 @@ impl ClipboardManager {
         // Persist if PERMANENT storage.
         if storage == ClipboardStorage::Permanent { self.persist(); }
 
-        let label = if is_cut { "CUT" } else { "COPIED" };
+        let label = if is_cut { "Cut" } else { "Copied" };
         crate::gui::desktop::notify(
-            crate::gui::desktop::NotifCategory::Info, "CLIPBOARD",
+            crate::gui::desktop::NotifCategory::Info, "Clipboard",
             &format!("{} to {} channel", label, channel.as_str()),
         );
     }
@@ -256,9 +256,9 @@ impl ClipboardManager {
             compressed_manifest: None,
         });
         if self.default_storage == ClipboardStorage::Permanent { self.persist(); }
-        let label = if is_cut { "CUT" } else { "COPIED" };
+        let label = if is_cut { "Cut" } else { "Copied" };
         crate::gui::desktop::notify(
-            crate::gui::desktop::NotifCategory::Info, "CLIPBOARD",
+            crate::gui::desktop::NotifCategory::Info, "Clipboard",
             &format!("{} {} file(s)", label, count),
         );
     }
@@ -596,7 +596,7 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
             // Into the folder shown; if names there are taken, it asks.
             let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
             let dest_dir = fm.cwd.clone();
-            fm.transfer(paths, dest_dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
+            fm.transfer(paths, dest_dir, is_cut, "Clipboard", if is_cut { "Moved" } else { "Pasted" });
         }
         return;
     }

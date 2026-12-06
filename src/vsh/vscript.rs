@@ -129,7 +129,7 @@ impl Host for KernelHost {
                     if i > 0 { out.push(' '); }
                     out.push_str(&a.value.to_display());
                 }
-                notify(NotifCategory::Info, "VSCRIPT", &out);
+                notify(NotifCategory::Info, "VScript", &out);
                 Some(Ok(VValue::None))
             }
             // Accounts, policy, file owners (accounts_api.rs), then time,

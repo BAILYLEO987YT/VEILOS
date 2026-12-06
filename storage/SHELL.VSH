@@ -319,8 +319,8 @@ var WindowList: element.row = {
 // MENU_OPEN changes without republishing the button.
 var StartButton: element.button = {
     ...BarButton,
-    size:  (72, 24),   // room for "MENU *" (it showed "MENU..." at 60)
-    label: "{if(MENU_OPEN, \"MENU *\", \"MENU\")}",
+    size:  (72, 24),   // room for "Menu *" (it showed "MENU..." at 60)
+    label: "{if(MENU_OPEN, \"Menu *\", \"Menu\")}",
     on_click: handle_start_click,
 };
 
@@ -356,24 +356,24 @@ var WindowButton: element.button = {
 // expression.
 var VolumeLabel: element.label = {
     ...TrayLabel,
-    text: "VOL {format(int, VOLUME_LEVEL)}",
+    text: "Vol {format(int, VOLUME_LEVEL)}",
     on_click: handle_volume_click,
 };
 
 // -- Tray: network indicator -----------------------------------
 var NetworkLabel: element.label = {
     ...TrayLabel,
-    text: "{if(NETWORK_UP, \"NET\", \"NO NET\")}",
+    text: "{if(NETWORK_UP, \"Net\", \"No net\")}",
     on_click: handle_network_click,
 };
 
 // -- Tray: Security / Performance Mode --------------------------
 // PERFORMANCE_MODE is kept up to date by the kernel. Performance
 // Mode relaxes protections, so it shows in the danger colour.
-// Clicking opens the launcher, whose POLICY TOGGLE switches mode.
+// Clicking opens the launcher, whose Policy Toggle switches mode.
 var ModeLabel: element.label = {
     ...TrayLabel,
-    text:     "{if(PERFORMANCE_MODE, \"PERF\", \"SEC\")}",
+    text:     "{if(PERFORMANCE_MODE, \"Perf\", \"Sec\")}",
     color:    if(PERFORMANCE_MODE, THEME[danger], THEME[foreground_dim]),
     on_click: { launch("launcher"); },
 };

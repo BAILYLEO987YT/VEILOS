@@ -210,7 +210,7 @@ fn log_errors(errs: &[String]) {
     if !errs.is_empty() {
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
-            "SHELL",
+            "Shell",
             &format!("{} problem(s) in the shell script, see the serial log", errs.len()),
         );
     }
@@ -336,7 +336,7 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                     Ok(VValue::Boolean(true))
                 } else {
                     // Not a script bug: the app just is not installed. Tell the user, return false.
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "SHELL", &format!("No app called '{}' is installed", app));
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Shell", &format!("No app called '{}' is installed", app));
                     Ok(VValue::Boolean(false))
                 }
             }
@@ -371,7 +371,7 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
                 .capability_set_for(&me).has(crate::security::capability::Capability::SystemPower);
             if !may {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", "This account can't restart or shut down");
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", "This account can't restart or shut down");
                 return Some(Ok(VValue::Boolean(false)));
             }
             let go = !ask
@@ -748,7 +748,7 @@ pub fn power_off() {
         Port::<u16>::new(0xB004).write(0x2000);
         Port::<u16>::new(0x4004).write(0x3400);
     }
-    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "SHUTDOWN", "Power-off is not supported on this machine yet");
+    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Shut down", "Power-off is not supported on this machine yet");
 }
 
 // =====================================================================

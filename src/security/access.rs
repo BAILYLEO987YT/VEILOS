@@ -447,7 +447,7 @@ pub fn user_may(path: &str, op: Op) -> bool {
         let what = match op { Op::Read => "open", Op::Write => "change", Op::Delete => "delete" };
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
-            "ACCESS",
+            "Access",
             &format!("You can't {} {}", what, path),
         );
     }

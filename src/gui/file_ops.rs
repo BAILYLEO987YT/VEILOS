@@ -245,7 +245,7 @@ enum Fail {
 }
 
 fn access(text: String) -> Fail {
-    Fail::Problem("ACCESS", text)
+    Fail::Problem("Access", text)
 }
 
 /// Writing `path` failed with `e`: a full disk says so.
@@ -544,7 +544,7 @@ fn copy_folder(job: &Job, item: &Item, buf: &mut Vec<u8>, o: &mut Outcome) -> Re
                     None => {
                         if !p.may(&src, Op::Read) || !p.may(&dest, Op::Write) {
                             o.inside_failed += 1;
-                            o.note("ACCESS", format!("You can't copy {}", src));
+                            o.note("Access", format!("You can't copy {}", src));
                             continue;
                         }
                         if let Err(e) = VFS.create_dir(&dest) {

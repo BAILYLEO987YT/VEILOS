@@ -294,14 +294,14 @@ impl TextEditorState {
         r.stroke_rect(Rect::new(cx, cy, cw, 28), p.border);
         match &self.path_edit {
             // Typing a path: Enter saves there, Esc cancels.
-            Some(edit) => r.draw_text(&alloc::format!("  SAVE AS: {}_", edit), cx + 4, cy + 8, p.text_primary),
-            None if self.path.is_empty() => r.draw_text("  PATH: (not saved yet: click here or SAVE)", cx + 4, cy + 8, p.text_secondary),
-            None => r.draw_text(&alloc::format!("  PATH: {}", self.path), cx + 4, cy + 8, p.text_secondary),
+            Some(edit) => r.draw_text(&alloc::format!("  Save as: {}_", edit), cx + 4, cy + 8, p.text_primary),
+            None if self.path.is_empty() => r.draw_text("  Path: (not saved yet: click here or Save)", cx + 4, cy + 8, p.text_secondary),
+            None => r.draw_text(&alloc::format!("  Path: {}", self.path), cx + 4, cy + 8, p.text_secondary),
         }
 
         let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
         r.fill_rect(save_rect, p.accent);
-        r.draw_text(" SAVE ", cx + cw as i32 - 62, cy + 6, p.text_primary);
+        r.draw_text("Save", save_rect.x + (save_rect.w as i32 - r.text_width("Save")) / 2, cy + 6, p.text_primary);
 
         // Compute selection range (normalised: lo <= hi).
         let (sel_lo, sel_hi) = match (self.selection_start, self.selection_end) {
@@ -693,8 +693,8 @@ impl TextEditorState {
         }
         crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
         match crate::fs::vfs::VFS.write_file(&self.path, self.content.as_bytes()) {
-            Ok(_) => { notify(NotifCategory::Success, "SAVED", &self.path); },
-            Err(_) => { notify(NotifCategory::Warning, "ERROR", &alloc::format!("Could not save {}", self.path)); },
+            Ok(_) => { notify(NotifCategory::Success, "Saved", &self.path); },
+            Err(_) => { notify(NotifCategory::Warning, "Not saved", &alloc::format!("Could not save {}", self.path)); },
         }
     }
 
@@ -725,7 +725,7 @@ impl TextEditorState {
         let id = self.window_id;
         if let Some(mut wm) = DESKTOP_WM.try_lock() {
             if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-                w.title = alloc::format!("TEXT EDITOR - {}", self.path);
+                w.title = alloc::format!("Text Editor - {}", self.path);
                 w.dirty = true;
             }
         }
@@ -751,7 +751,7 @@ pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] = [
 ];
 
 pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&alloc::format!("TEXT EDITOR - {}", path), x, y, w, h, z);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&alloc::format!("Text Editor - {}", path), x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
     };
@@ -920,7 +920,7 @@ pub static MEDIA_VIEWER_POOL: [Mutex<MediaViewer>; 4] = [
 ];
 
 pub fn open_media_viewer(path: &str, data: Vec<u8>) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&alloc::format!("MEDIA: {}", path.split('/').last().unwrap_or("FILE")), 120, 120, 600, 480, 0);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&alloc::format!("Media Viewer - {}", path.split('/').last().unwrap_or("file")), 120, 120, 600, 480, 0);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
     };
@@ -1067,14 +1067,14 @@ const BAD_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
 /// A character a name can't hold was typed or pasted: say which can't.
 pub fn bad_name_notice() {
-    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "RENAME",
+    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Rename",
         "A name can't contain any of these characters: \\ / : * ? \" < > |");
 }
 
 /// The same for a path typed in the address bar (path: true) or a name.
 pub fn refused_notice(path: bool) {
     if path {
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "FILE MANAGER",
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "File Manager",
             "A path can't contain any of these characters: : * ? \" < > |");
     } else {
         bad_name_notice();
@@ -1287,11 +1287,11 @@ pub fn refuse_delete(paths: &[String]) -> bool {
     use crate::gui::desktop::{notify, NotifCategory::Warning};
     let name = |p: &str| String::from(p.rsplit('/').next().unwrap_or(p));
     if let Some(p) = paths.iter().find(|p| VFS.holds_mount(p)) {
-        notify(Warning, "DELETE", &alloc::format!("{} holds a disk, so it can't be deleted", name(p)));
+        notify(Warning, "Delete", &alloc::format!("{} holds a disk, so it can't be deleted", name(p)));
         return true;
     }
     if let Some(p) = paths.iter().find(|p| VFS.is_read_only(p)) {
-        notify(Warning, "DELETE", &alloc::format!("{} is on a read-only disk, so it can't be deleted", name(p)));
+        notify(Warning, "Delete", &alloc::format!("{} is on a read-only disk, so it can't be deleted", name(p)));
         return true;
     }
     false
@@ -1403,7 +1403,7 @@ impl DeleteAsk {
                 let items: Vec<recycle::Item> = self.paths.iter().filter_map(|p| recycle::item_at(p)).collect();
                 let kept = items.iter().filter(|i| !recycle::purge(i)).count();
                 if self.how == DeleteHow::EmptyBin && kept == 0 {
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "RECYCLE BIN", "Emptied the Recycle Bin");
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Recycle Bin", "Emptied the Recycle Bin");
                 } else {
                     report_deleted(self.names.first().map(String::as_str).unwrap_or(""), 0, items.len() - kept, kept);
                 }
@@ -1577,13 +1577,13 @@ pub fn rename_entry(dir: &str, edit: &NameEdit) -> Renamed {
     let name = String::from(typed.trim().trim_end_matches('.').trim_end());
     if name == edit.original { return Renamed::Same; }
     if name.is_empty() {
-        notify(Warning, "RENAME", "A name can't be empty");
+        notify(Warning, "Rename", "A name can't be empty");
         return Renamed::Refused;
     }
     let (from, to) = (join_in(dir, &edit.original), join_in(dir, &name));
     // Only a change of case may find the entry itself.
     if !name.eq_ignore_ascii_case(&edit.original) && VFS.stat(&to).is_some() {
-        notify(Warning, "RENAME", &alloc::format!("There's already something named {} here", name));
+        notify(Warning, "Rename", &alloc::format!("There's already something named {} here", name));
         return Renamed::Refused;
     }
     if !crate::security::mode::user_may_change(&from, true) || !crate::security::mode::user_may_change(&to, false) {
@@ -1597,7 +1597,7 @@ pub fn rename_entry(dir: &str, edit: &NameEdit) -> Renamed {
                 crate::fs::vfs::VfsError::FileNotFound => ": it isn't there any more",
                 _ => "",
             };
-            notify(Warning, "RENAME", &alloc::format!("{} couldn't be renamed{}", edit.original, why));
+            notify(Warning, "Rename", &alloc::format!("{} couldn't be renamed{}", edit.original, why));
             Renamed::Failed
         }
     }
@@ -1624,7 +1624,7 @@ pub fn delete_and_report(paths: &[String], permanent: bool) {
                 Err(Refused::Because(why)) => {
                     // One alone says why; several are counted below.
                     if paths.len() == 1 {
-                        notify(NotifCategory::Warning, "DELETE", &alloc::format!(
+                        notify(NotifCategory::Warning, "Delete", &alloc::format!(
                             "{} couldn't be moved to the Recycle Bin{}{}", p.rsplit('/').next().unwrap_or(p),
                             if why.is_empty() { "" } else { ": " }, why));
                         return;
@@ -1671,7 +1671,7 @@ pub fn restore_and_report(items: &[crate::userland::recycle::Item]) {
             Err(Refused::Because(why)) => {
                 failed += 1;
                 if items.len() == 1 {
-                    notify(NotifCategory::Warning, "RECYCLE BIN", &alloc::format!(
+                    notify(NotifCategory::Warning, "Recycle Bin", &alloc::format!(
                         "{} couldn't be restored{}{}", item.name(), if why.is_empty() { "" } else { ": " }, why));
                 }
             }
@@ -1684,7 +1684,7 @@ pub fn restore_and_report(items: &[crate::userland::recycle::Item]) {
             Some(n) => alloc::format!("Restored {} to {} as {}, as its name was taken", item.name(), item.folder(), n),
             None => alloc::format!("Restored {} to {}", item.name(), item.folder()),
         };
-        notify(NotifCategory::Success, "RECYCLE BIN", &text);
+        notify(NotifCategory::Success, "Recycle Bin", &text);
     } else if failed == 0 {
         // Those whose names were taken came back as "name (2)".
         let note = match renames {
@@ -1692,9 +1692,9 @@ pub fn restore_and_report(items: &[crate::userland::recycle::Item]) {
             1 => String::from("; 1 was renamed, as its name was taken"),
             n => alloc::format!("; {} were renamed, as their names were taken", n),
         };
-        notify(NotifCategory::Success, "RECYCLE BIN", &alloc::format!("Restored {}{}", what(done), note));
+        notify(NotifCategory::Success, "Recycle Bin", &alloc::format!("Restored {}{}", what(done), note));
     } else if items.len() > 1 {
-        notify(NotifCategory::Warning, "RECYCLE BIN", &alloc::format!("Restored {}; {} couldn't be", what(done), what(failed)));
+        notify(NotifCategory::Warning, "Recycle Bin", &alloc::format!("Restored {}; {} couldn't be", what(done), what(failed)));
     }
     for f in folders { refresh_file_managers_in(&f); }
     recycle::refresh_views();
@@ -1716,12 +1716,12 @@ fn report_deleted(one: &str, binned: usize, deleted: usize, failed: usize) {
             (0, d) => alloc::format!("Deleted {}", what(d)),
             (b, d) => alloc::format!("Moved {} to the Recycle Bin and deleted {}", what(b), what(d)),
         };
-        notify(NotifCategory::Success, "DELETE", &text);
+        notify(NotifCategory::Success, "Delete", &text);
     } else if total == 1 {
         // Said why already (security::access), or it just wouldn't go.
-        notify(NotifCategory::Warning, "DELETE", &alloc::format!("{} couldn't be deleted", one));
+        notify(NotifCategory::Warning, "Delete", &alloc::format!("{} couldn't be deleted", one));
     } else {
-        notify(NotifCategory::Warning, "DELETE", &alloc::format!("Deleted {}; {} couldn't be", what(binned + deleted), what(failed)));
+        notify(NotifCategory::Warning, "Delete", &alloc::format!("Deleted {}; {} couldn't be", what(binned + deleted), what(failed)));
     }
 }
 
@@ -1743,7 +1743,7 @@ pub fn new_item_in(dir: &str, folder: bool) -> Option<String> {
         }
         Err(e) => {
             let why = if e == crate::fs::vfs::VfsError::ReadOnly { ": the disk is read-only" } else { "" };
-            notify(Warning, if folder { "NEW FOLDER" } else { "NEW FILE" },
+            notify(Warning, if folder { "New folder" } else { "New file" },
                 &alloc::format!("Couldn't make {} here{}", name, why));
             None
         }
@@ -2378,7 +2378,7 @@ impl FileManagerState {
                 open_file_absolute(&path, &name);
             }
             None => {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "FILE MANAGER",
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "File Manager",
                     &alloc::format!("Can't find \"{}\". Check the spelling and try again.", typed));
             }
         }
@@ -2973,7 +2973,7 @@ impl FileManagerState {
         if !VFS.stat(path).is_some_and(|s| s.is_dir) {
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
             let pinned = crate::userland::quick_access::is_pinned(path);
-            notify(NotifCategory::Warning, "QUICK ACCESS", &alloc::format!("{} isn't there any more{}", name,
+            notify(NotifCategory::Warning, "Quick Access", &alloc::format!("{} isn't there any more{}", name,
                 if pinned { ". You can unpin it from its menu." } else { "" }));
             return;
         }
@@ -3087,7 +3087,7 @@ impl FileManagerState {
     /// Files dropped on this window, into folder `dest` (drop_folder):
     /// moved (`is_cut`) or copied, as desktop::handle_drop decided.
     pub fn drop_into(&mut self, paths: Vec<String>, dest: String, is_cut: bool) {
-        self.transfer(paths, dest, is_cut, "FILE MANAGER", if is_cut { "Moved" } else { "Copied" });
+        self.transfer(paths, dest, is_cut, "File Manager", if is_cut { "Moved" } else { "Copied" });
     }
 
     /// The entry a drop at (x, y) would go into: a folder (not one of the
@@ -3354,7 +3354,7 @@ impl FileManagerState {
         let Some(i) = self.single_selected() else { return };
         let path = self.entry_path(i);
         if VFS.holds_mount(&path) {
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "RENAME",
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Rename",
                 &alloc::format!("{} holds a disk, so it can't be renamed", self.entries[i].name));
             return;
         }
@@ -3767,7 +3767,7 @@ pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
     let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
     match crate::exec::loader::load_and_spawn_pe_with_args(exe, args, &mut frame_allocator) {
         Ok(process) => {
-            notify(NotifCategory::Success, "LAUNCHED", label);
+            notify(NotifCategory::Success, "Started", label);
             // A console program's window: its output appears here. The
             // program hasn't run yet (it's queued on the executor this
             // code runs on), so nothing it writes is missed.
@@ -3790,7 +3790,7 @@ pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
             true
         }
         Err(e) => {
-            notify(NotifCategory::Warning, "EXECUTION FAILED", &alloc::format!("{}: {}", label, e));
+            notify(NotifCategory::Warning, "Couldn't start", &alloc::format!("{}: {}", label, e));
             false
         }
     }
@@ -3813,7 +3813,7 @@ pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] = [
 
 /// Open a new File Manager window and bind it to a free pool slot.
 pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("FILE MANAGER", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open_cascaded("File Manager", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()
@@ -4012,8 +4012,8 @@ impl TerminalEmulator {
     /// Populate the welcome message (called from init(), after heap is ready).
     pub fn populate_welcome(&mut self) {
         if self.history.is_empty() {
-            self.history.push(String::from("VEILOS TERMINAL v2.0"));
-            self.history.push(String::from("TYPE 'HELP' FOR COMMANDS"));
+            self.history.push(String::from("VEILOS Terminal v2.0"));
+            self.history.push(String::from("Type HELP for commands"));
             self.history.push(String::from(""));
         }
     }
@@ -4591,7 +4591,7 @@ pub fn open_terminal_with(line: &str, run: bool) {
 }
 
 pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("TERMINAL", x, y, w, h, z);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("Terminal", x, y, w, h, z);
 
     // Try to find a slot that has no live window (window_id == 0 or window no
     // longer exists in the WM).
@@ -4716,14 +4716,20 @@ pub struct AppEntry {
     pub icon_color:  Color,
 }
 
+/// Whether an app's name holds what's typed in the search box, in any case
+/// (an empty search shows every app).
+fn app_matches(name: &str, search: &str) -> bool {
+    search.is_empty() || name.to_ascii_uppercase().contains(&search.to_ascii_uppercase())
+}
+
 const APP_ENTRIES: &[AppEntry] = &[
-    AppEntry { name: "FILE MANAGER",  description: "Browse and manage files",     icon_color: Color { r: 88,  g: 130, b: 220 } },
-    AppEntry { name: "TERMINAL",      description: "Command line shell",           icon_color: Color { r: 55,  g: 185, b: 95  } },
-    AppEntry { name: "POLICY TOGGLE", description: "Switch Security/Performance",  icon_color: Color { r: 220, g: 170, b: 40  } },
-    AppEntry { name: "PROFILE",       description: "Performance profiler",         icon_color: Color { r: 210, g: 55,  b: 55  } },
-    AppEntry { name: "PACKAGES",      description: "Package manager",              icon_color: Color { r: 140, g: 90,  b: 210 } },
-    AppEntry { name: "CLIPBOARD",     description: "Clipboard History Viewer",     icon_color: Color { r: 210, g: 140, b: 30  } },
-    AppEntry { name: "MESH MANAGER",  description: "VEIL-MESH Cluster Management", icon_color: Color { r: 100, g: 200, b: 250 } },
+    AppEntry { name: "File Manager",  description: "Browse and manage files",     icon_color: Color { r: 88,  g: 130, b: 220 } },
+    AppEntry { name: "Terminal",      description: "Command line shell",           icon_color: Color { r: 55,  g: 185, b: 95  } },
+    AppEntry { name: "Policy Toggle", description: "Switch Security/Performance",  icon_color: Color { r: 220, g: 170, b: 40  } },
+    AppEntry { name: "Profile",       description: "Performance profiler",         icon_color: Color { r: 210, g: 55,  b: 55  } },
+    AppEntry { name: "Packages",      description: "Package manager",              icon_color: Color { r: 140, g: 90,  b: 210 } },
+    AppEntry { name: "Clipboard",     description: "Clipboard History Viewer",     icon_color: Color { r: 210, g: 140, b: 30  } },
+    AppEntry { name: "Mesh Manager",  description: "VEIL-MESH Cluster Management", icon_color: Color { r: 100, g: 200, b: 250 } },
 ];
 
 #[derive(PartialEq, Clone, Copy)]
@@ -4768,12 +4774,12 @@ impl AppLauncher {
         r.fill_rect(Rect::new(cx, qs_y, cw, 44), p.surface);
         r.stroke_rect(Rect::new(cx, qs_y, cw, 44), p.border);
         let qs_buttons = [
-            ("POWER", p.danger),
-            ("VOLUME", p.accent),
-            ("BRIGHTNESS", p.warning),
-            ("NETWORK", p.success),
-            ("LOCK", p.text_secondary),
-            ("LOGOUT", p.text_secondary),
+            ("Power", p.danger),
+            ("Volume", p.accent),
+            ("Brightness", p.warning),
+            ("Network", p.success),
+            ("Lock", p.text_secondary),
+            ("Sign out", p.text_secondary),
         ];
         let qs_btn_w = cw / qs_buttons.len() as u32;
         for (i, (lbl, col)) in qs_buttons.iter().enumerate() {
@@ -4785,7 +4791,7 @@ impl AppLauncher {
         // Search box
         r.fill_rect(Rect::new(cx + 16, cy + 12, 280, 30), p.surface);
         r.stroke_rect(Rect::new(cx + 16, cy + 12, 280, 30), p.accent);
-        r.draw_text(&alloc::format!("SEARCH: {}", self.search), cx + 24, cy + 20, p.text_secondary);
+        r.draw_text(&alloc::format!("Search: {}", self.search), cx + 24, cy + 20, p.text_secondary);
 
         // App grid (2 columns)
         let icon_size: u32 = 48;
@@ -4795,7 +4801,7 @@ impl AppLauncher {
 
         let filter_str = self.search.as_str();
         let filtered: Vec<&AppEntry> = APP_ENTRIES.iter()
-            .filter(|a| filter_str.is_empty() || a.name.contains(filter_str))
+            .filter(|a| app_matches(a.name, filter_str))
             .collect();
 
         // Only the rows that fit above Quick Settings (a tiled launcher is
@@ -4829,7 +4835,7 @@ impl AppLauncher {
 
         match self.overlay {
             QuickSettingOverlay::None => {
-                r.draw_text("FREQUENT FILES", rx, ry, p.accent);
+                r.draw_text("Frequent files", rx, ry, p.accent);
                 r.fill_rect(Rect::new(rx, ry + 20, cw.saturating_sub(336), 2), p.border);
 
                 let freq = FREQUENT_FILES.lock();
@@ -4841,7 +4847,7 @@ impl AppLauncher {
                 }
             }
             QuickSettingOverlay::Volume => {
-                r.draw_text("VOLUME", rx, ry, p.accent);
+                r.draw_text("Volume", rx, ry, p.accent);
                 let vol = crate::drivers::audio::get_volume() as u32;
                 let slider_w = cw.saturating_sub(352);
                 r.fill_rect(Rect::new(rx, ry + 30, slider_w, 20), p.surface);
@@ -4849,7 +4855,7 @@ impl AppLauncher {
                 r.draw_text(&alloc::format!("{}%", vol), rx, ry + 54, p.text_primary);
             }
             QuickSettingOverlay::Brightness => {
-                r.draw_text("BRIGHTNESS", rx, ry, p.warning);
+                r.draw_text("Brightness", rx, ry, p.warning);
                 let bri = crate::gui::desktop::BRIGHTNESS.load(core::sync::atomic::Ordering::Relaxed) as u32;
                 let slider_w = cw.saturating_sub(352);
                 r.fill_rect(Rect::new(rx, ry + 30, slider_w, 20), p.surface);
@@ -4859,7 +4865,7 @@ impl AppLauncher {
             QuickSettingOverlay::Network => {
                 // What's really there: the wired connection and its
                 // adapters (the list used to be made-up Wi-Fi names).
-                r.draw_text("NETWORK", rx, ry, p.success);
+                r.draw_text("Network", rx, ry, p.success);
                 r.fill_rect(Rect::new(rx, ry + 20, cw.saturating_sub(336), 2), p.border);
                 let mut lines: alloc::vec::Vec<(String, crate::gfx::graphics::Color)> = alloc::vec::Vec::new();
                 if crate::net::network::is_ready() {
@@ -4904,7 +4910,7 @@ impl AppLauncher {
             let idx = (x - cx) / qs_btn_w as i32;
             match idx {
                 0 => {
-                    if crate::gui::desktop::confirm_twice("Shut down", "Click POWER again to shut down") {
+                    if crate::gui::desktop::confirm_twice("Shut down", "Click Power again to shut down") {
                         crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
                     }
                 }
@@ -4924,7 +4930,7 @@ impl AppLauncher {
                     crate::gui::desktop::lock_desktop();
                 }
                 5 => {
-                    if crate::gui::desktop::confirm_twice("Sign out", "Click LOGOUT again to sign out") {
+                    if crate::gui::desktop::confirm_twice("Sign out", "Click Sign out again to sign out") {
                         crate::gui::session_end::request(crate::gui::session_end::Action::SignOut);
                     }
                 }
@@ -4991,27 +4997,27 @@ impl AppLauncher {
             
             let filter_str = self.search.as_str();
             let filtered: Vec<&AppEntry> = APP_ENTRIES.iter()
-                .filter(|a| filter_str.is_empty() || a.name.contains(filter_str))
+                .filter(|a| app_matches(a.name, filter_str))
                 .collect();
                 
             let slots = Self::grid_slots(cy, qs_y);
             let shown = if filtered.len() > slots { slots - 1 } else { filtered.len() };
             if idx < shown {
                 match filtered[idx].name {
-                    "FILE MANAGER" => {
+                    "File Manager" => {
                         open_file_manager(100, 60, 520, 400, 0);
                     }
-                    "TERMINAL" => {
+                    "Terminal" => {
                         open_terminal(80, 80, 550, 380, 0);
                     }
-                    "POLICY TOGGLE" => {
+                    "Policy Toggle" => {
                         let mode = crate::security::policy::POLICY.lock().get_mode();
                         // Performance relaxes protections: policy.switch only
                         // (users::authorize locks SESSION and USER_DB, so
                         // POLICY is not held across it).
                         if mode == crate::security::policy::PolicyMode::Security {
                             if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
-                                notify(NotifCategory::Warning, "Mode Not Changed", e);
+                                notify(NotifCategory::Warning, "Mode not changed", e);
                                 return;
                             }
                         }
@@ -5021,33 +5027,33 @@ impl AppLauncher {
                                 pol.set_mode(crate::security::policy::PolicyMode::Performance);
                                 drop(pol);
                                 crate::security::access::seclog("switched to Performance Mode");
-                                notify(NotifCategory::Warning, "Mode Changed", "Switched to Performance");
+                                notify(NotifCategory::Warning, "Mode changed", "Switched to Performance");
                             }
                             crate::security::policy::PolicyMode::Performance => {
                                 pol.set_mode(crate::security::policy::PolicyMode::Security);
                                 drop(pol);
                                 crate::security::access::seclog("switched to Security Mode");
-                                notify(NotifCategory::Success, "Mode Changed", "Switched to Security");
+                                notify(NotifCategory::Success, "Mode changed", "Switched to Security");
                             }
                         }
                     }
-                    "PROFILE" => {
+                    "Profile" => {
                         let mut prof = crate::sys::debugger::PROFILER.lock();
                         prof.enabled = !prof.enabled;
                         let state = prof.enabled;
                         drop(prof);
                         notify(NotifCategory::Info, "Profiler", if state { "Started" } else { "Stopped" });
                     }
-                    "PACKAGES" => {
+                    "Packages" => {
                         let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
                         let n   = reg.list_installed().len();
                         drop(reg);
                         notify(NotifCategory::Info, "Packages", &alloc::format!("{} installed", n));
                     }
-                    "CLIPBOARD" => {
+                    "Clipboard" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);
                     }
-                    "MESH MANAGER" => {
+                    "Mesh Manager" => {
                         open_mesh_manager(150, 100, 600, 450, 0);
                     }
                     _ => {}
@@ -5066,7 +5072,7 @@ impl AppLauncher {
     pub fn handle_key(&mut self, ch: char) {
         match ch {
             '\x08' => { self.search.pop(); }
-            c if !c.is_control() => { self.search.push(c.to_ascii_uppercase()); }
+            c if !c.is_control() => { self.search.push(c); }
             _ => {}
         }
     }
@@ -5097,7 +5103,7 @@ pub fn live_launcher() -> Option<(u32, usize)> {
 }
 
 pub fn open_app_launcher(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open("APP LAUNCHER", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open("App Launcher", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()
@@ -5188,7 +5194,7 @@ impl ClipboardViewerApp {
         let clip = crate::gui::clipboard::CLIPBOARD.lock();
         let mut y = cy + 4 - (top as i32 * CLIP_ROW_H);
 
-        r.draw_text("CLIPBOARD HISTORY", cx + 8, y, p.text_secondary);
+        r.draw_text("Clipboard history", cx + 8, y, p.text_secondary);
         y += 24;
 
         if clip.history.is_empty() {
@@ -5227,7 +5233,7 @@ pub static CLIPBOARD_VIEWER_POOL: [Mutex<ClipboardViewerApp>; MAX_CLIPBOARD_VIEW
 ];
 
 pub fn open_clipboard_viewer(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("CLIPBOARD", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open_cascaded("Clipboard", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()
@@ -5290,41 +5296,41 @@ impl MeshManagerState {
         // Buttons
         let btn_scan = Rect::new(cx + 10, cy + 10, 100, 24);
         r.fill_rect(btn_scan, p.accent);
-        r.draw_text("SCAN", btn_scan.x + 30, btn_scan.y + 8, p.text_primary);
+        r.draw_text("Scan", btn_scan.x + (btn_scan.w as i32 - r.text_width("Scan")) / 2, btn_scan.y + 8, p.text_primary);
 
         let btn_disc = Rect::new(cx + 10, cy + 44, 100, 24);
         r.fill_rect(btn_disc, p.accent);
-        r.draw_text("DISCONNECT", btn_disc.x + 10, btn_disc.y + 8, p.text_primary);
+        r.draw_text("Disconnect", btn_disc.x + (btn_disc.w as i32 - r.text_width("Disconnect")) / 2, btn_disc.y + 8, p.text_primary);
 
         let btn_type_c = Rect::new(cx + 10, cy + 78, 100, 24);
         r.fill_rect(btn_type_c, p.accent);
-        r.draw_text("SET COMPUTE", btn_type_c.x + 5, btn_type_c.y + 8, p.text_primary);
+        r.draw_text("Set Compute", btn_type_c.x + (btn_type_c.w as i32 - r.text_width("Set Compute")) / 2, btn_type_c.y + 8, p.text_primary);
 
         let btn_type_s = Rect::new(cx + 10, cy + 112, 100, 24);
         r.fill_rect(btn_type_s, p.accent);
-        r.draw_text("SET STORAGE", btn_type_s.x + 5, btn_type_s.y + 8, p.text_primary);
+        r.draw_text("Set Storage", btn_type_s.x + (btn_type_s.w as i32 - r.text_width("Set Storage")) / 2, btn_type_s.y + 8, p.text_primary);
 
         let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
         r.fill_rect(btn_type_d, p.accent);
-        r.draw_text("SET DELEGATE", btn_type_d.x + 2, btn_type_d.y + 8, p.text_primary);
+        r.draw_text("Set Delegate", btn_type_d.x + (btn_type_d.w as i32 - r.text_width("Set Delegate")) / 2, btn_type_d.y + 8, p.text_primary);
 
         let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
         r.fill_rect(btn_type_ctrl, p.accent);
-        r.draw_text("REQUEST PROMO", btn_type_ctrl.x + 2, btn_type_ctrl.y + 8, p.text_primary);
+        r.draw_text("Promote me", btn_type_ctrl.x + (btn_type_ctrl.w as i32 - r.text_width("Promote me")) / 2, btn_type_ctrl.y + 8, p.text_primary);
 
         let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
         r.fill_rect(btn_type_t, p.accent);
-        r.draw_text("SET TENANT", btn_type_t.x + 5, btn_type_t.y + 8, p.text_primary);
+        r.draw_text("Set Tenant", btn_type_t.x + (btn_type_t.w as i32 - r.text_width("Set Tenant")) / 2, btn_type_t.y + 8, p.text_primary);
 
         let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
-        let mode_str = if is_controller { "MODE: TARGET PEER" } else { "MODE: SELF ONLY" };
+        let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
         r.draw_text(mode_str, cx + 10, cy + 244, p.text_secondary);
 
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
         let mc_y = cy;
 
-        r.draw_text("VEIL-MESH NETWORK", mc_x + 10, mc_y + 10, p.text_primary);
+        r.draw_text("VEIL-MESH network", mc_x + 10, mc_y + 10, p.text_primary);
 
         let mesh = crate::net::distributed::NODE_MESH.lock();
         
@@ -5342,7 +5348,7 @@ impl MeshManagerState {
         };
         r.fill_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.surface);
         r.stroke_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.border);
-        r.draw_text(&alloc::format!("LOCAL: {}", local_type_str), mc_x + 15, mc_y + 45, p.text_primary);
+        r.draw_text(&alloc::format!("Local: {}", local_type_str), mc_x + 15, mc_y + 45, p.text_primary);
         r.draw_text(&l_id, mc_x + 15, mc_y + 60, p.text_secondary);
 
         // Draw Peers
@@ -5371,7 +5377,7 @@ impl MeshManagerState {
 
             r.draw_text(type_str, pr.x + 5, pr.y + 5, p.text_primary);
             r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 20, p.text_secondary);
-            r.draw_text(&alloc::format!("CAPS: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
+            r.draw_text(&alloc::format!("Caps: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
             
             py += 60;
         }
@@ -5395,16 +5401,16 @@ impl MeshManagerState {
         if btn_scan.contains(mx, my) {
             let count = crate::net::distributed::NODE_MESH.lock().peer_count();
             crate::net::distributed::NODE_MESH.lock().search_cluster();
-            notify(NotifCategory::Info, "MESH", &alloc::format!("Scanning... {} peers known", count));
+            notify(NotifCategory::Info, "Mesh", &alloc::format!("Scanning... {} peers known", count));
             return;
         }
 
         if btn_disc.contains(mx, my) {
             if let Some(target) = self.selected_node {
                 crate::net::distributed::NODE_MESH.lock().send_cluster_disconnect(&target);
-                notify(NotifCategory::Info, "MESH", "Disconnect sent.");
+                notify(NotifCategory::Info, "Mesh", "Disconnect sent.");
             } else {
-                notify(NotifCategory::Warning, "MESH", "No node selected.");
+                notify(NotifCategory::Warning, "Mesh", "No node selected.");
             }
             return;
         }
@@ -5423,11 +5429,11 @@ impl MeshManagerState {
             if is_controller {
                 if let Some(target) = self.selected_node {
                     crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Compute);
-                    notify(NotifCategory::Info, "MESH", "Sent role request: Compute");
-                } else { notify(NotifCategory::Warning, "MESH", "No node selected."); }
+                    notify(NotifCategory::Info, "Mesh", "Sent role request: Compute");
+                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
             } else {
                 crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Compute);
-                notify(NotifCategory::Success, "MESH", "You are now Compute");
+                notify(NotifCategory::Success, "Mesh", "You are now Compute");
             }
             return;
         }
@@ -5435,11 +5441,11 @@ impl MeshManagerState {
             if is_controller {
                 if let Some(target) = self.selected_node {
                     crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Storage);
-                    notify(NotifCategory::Info, "MESH", "Sent role request: Storage");
-                } else { notify(NotifCategory::Warning, "MESH", "No node selected."); }
+                    notify(NotifCategory::Info, "Mesh", "Sent role request: Storage");
+                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
             } else {
                 crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Storage);
-                notify(NotifCategory::Success, "MESH", "You are now Storage");
+                notify(NotifCategory::Success, "Mesh", "You are now Storage");
             }
             return;
         }
@@ -5447,11 +5453,11 @@ impl MeshManagerState {
             if is_controller {
                 if let Some(target) = self.selected_node {
                     crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Delegate);
-                    notify(NotifCategory::Info, "MESH", "Sent role request: Delegate");
-                } else { notify(NotifCategory::Warning, "MESH", "No node selected."); }
+                    notify(NotifCategory::Info, "Mesh", "Sent role request: Delegate");
+                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
             } else {
                 crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Delegate);
-                notify(NotifCategory::Success, "MESH", "You are now Delegate");
+                notify(NotifCategory::Success, "Mesh", "You are now Delegate");
             }
             return;
         }
@@ -5470,11 +5476,11 @@ impl MeshManagerState {
             if is_controller {
                 if let Some(target) = self.selected_node {
                     crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Tenant);
-                    notify(NotifCategory::Info, "MESH", "Sent role request: Tenant");
-                } else { notify(NotifCategory::Warning, "MESH", "No node selected."); }
+                    notify(NotifCategory::Info, "Mesh", "Sent role request: Tenant");
+                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
             } else {
                 crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Tenant);
-                notify(NotifCategory::Success, "MESH", "You are now Tenant");
+                notify(NotifCategory::Success, "Mesh", "You are now Tenant");
             }
             return;
         }
@@ -5504,7 +5510,7 @@ pub static MESH_MANAGER_POOL: [Mutex<MeshManagerState>; MAX_MESH_MANAGERS] = [
 ];
 
 pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("MESH MANAGER", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open_cascaded("Mesh Manager", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()

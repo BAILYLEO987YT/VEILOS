@@ -489,7 +489,7 @@ fn start_session(user: &str, proof: &KeyProof, how: &str) {
         // password or PIN.
         let Some(with) = with else {
             crate::serial_println!("[CEN] {}: signed in by a method with no secret; saved keys stay closed", user);
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "SAVED KEYS", "Closed: KEYS OPEN with your password");
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Saved keys", "Closed: KEYS OPEN with your password");
             crate::gui::desktop::session_started(user, how);
             return;
         };
@@ -501,7 +501,7 @@ fn start_session(user: &str, proof: &KeyProof, how: &str) {
                 cen::CenError::DecryptionFailed => "Kept, not opened: terminal KEYS RELINK",
                 _ => "Not opened (serial log); kept",
             };
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "SAVED KEYS", msg);
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Saved keys", msg);
         }
     }
     crate::gui::desktop::session_started(user, how);

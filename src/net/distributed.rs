@@ -571,19 +571,19 @@ impl NodeMesh {
     /// before ceding, so a stale/duplicate request can't create two).
     pub fn send_promotion_request(&mut self) {
         if self.local_type == NodeType::Controller {
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "MESH", "You are already the Controller.");
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "You are already the Controller.");
             return;
         }
         let controller_id = match self.find_controller_peer() {
             Some(id) => id,
             None => {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "MESH", "No Controller found on the mesh to request promotion from.");
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "No Controller found on the mesh to request promotion from.");
                 return;
             }
         };
         self.pending_promotion = true;
         self.send_cluster_role_request(&controller_id, NodeType::Controller);
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "MESH", "Requested promotion to Controller.");
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "Requested promotion to Controller.");
     }
 
     /// Resolve a Controller/Controller collision.
@@ -644,7 +644,7 @@ impl NodeMesh {
             );
             crate::gui::desktop::notify(
                 crate::gui::desktop::NotifCategory::Warning,
-                "MESH",
+                "Mesh",
                 "Controller conflict — this node demoted to Tenant. Promote it manually if you want it in charge.",
             );
             // Let peers know about the new role immediately instead of
@@ -1111,7 +1111,7 @@ impl NodeMesh {
                 if let Some(node) = decode_announcement(payload, src) {
                     if node.id != self.local_id {
                         self.peers.insert(node.id, node.clone());
-                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "MESH", "New peer discovered!");
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", "New peer discovered!");
                         crate::serial_println!("[DIST] New peer discovered! {:?}", node);
                         self.resolve_controller_conflict(node.id, node.node_type, node.mesh_size);
                     }
@@ -1136,7 +1136,7 @@ impl NodeMesh {
                     let new_type = NodeType::from_u8(payload[0]);
                     println!("[DIST] Received cluster type update from {}: {:?}", src, new_type);
                     self.local_type = new_type;
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "MESH", "Node type updated remotely");
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "Node type updated remotely");
                     // Send an announcement to broadcast new type
                     self.send_lan_announcement();
                 }
@@ -1192,10 +1192,10 @@ impl NodeMesh {
                             self.local_type = NodeType::Controller;
                             self.update_capabilities_for_type();
                             self.send_lan_announcement();
-                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "MESH", "You are now the Controller.");
+                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", "You are now the Controller.");
                         } else {
                             println!("[DIST] Promotion denied by {}", src);
-                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "MESH", "Promotion request denied.");
+                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "Promotion request denied.");
                         }
                         return;
                     }

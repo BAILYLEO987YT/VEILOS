@@ -101,7 +101,7 @@ pub fn require(proc: &Process, cap: Capability, what: &str) -> Result<(), NtStat
         crate::serial_println!("[SECURITY] pid {}: {} denied (needs {})", proc.pid, what, cap.name());
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
-            "SECURITY",
+            "Security",
             &alloc::format!("A program was denied {} ({})", what, cap.name()),
         );
     }
@@ -232,7 +232,7 @@ pub fn require_access(proc: &Process, path: &str, op: crate::security::access::O
         crate::serial_println!("[SECURITY] pid {}: {} {} denied (not its user's)", proc.pid, what, path);
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
-            "SECURITY",
+            "Security",
             &alloc::format!("A program was denied {} {}", what, path),
         );
     }

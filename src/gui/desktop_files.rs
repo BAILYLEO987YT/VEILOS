@@ -167,7 +167,7 @@ fn paste_into(dest: String) {
     if DESKTOP_BG.lock().panel.is_some() { return; }
     let files = CLIPBOARD.lock().paste_files(0);
     if let Some((paths, is_cut)) = files {
-        transfer(paths, dest, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
+        transfer(paths, dest, is_cut, "Clipboard", if is_cut { "Moved" } else { "Pasted" });
     }
 }
 
@@ -189,7 +189,7 @@ pub fn transfer(paths: Vec<String>, dest: String, is_cut: bool, title: &'static 
 /// Files dragged onto the desktop or a folder on it, into folder `dest`:
 /// moved (`is_cut`) or copied, as desktop::handle_drop decided.
 pub fn drop_into(paths: Vec<String>, dest: String, is_cut: bool) {
-    transfer(paths, dest, is_cut, "DESKTOP", if is_cut { "Moved" } else { "Copied" });
+    transfer(paths, dest, is_cut, "Desktop", if is_cut { "Moved" } else { "Copied" });
 }
 
 // -----| Rename, Delete, New, Properties |-----
@@ -199,7 +199,7 @@ fn begin_rename() {
     if busy() { return; }
     let Some((path, name)) = selected() else { return };
     if VFS.holds_mount(&path) {
-        notify(NotifCategory::Warning, "RENAME", &alloc::format!("{} holds a disk, so it can't be renamed", name));
+        notify(NotifCategory::Warning, "Rename", &alloc::format!("{} holds a disk, so it can't be renamed", name));
         return;
     }
     if !user_may(&path, Op::Delete) { return; }

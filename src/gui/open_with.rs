@@ -309,7 +309,7 @@ fn set_choice(ext: &str, h: &Handler) {
             }
         }
         Some((false, _, path)) => {
-            notify(NotifCategory::Warning, "OPEN WITH", &format!("The choice couldn't be saved in {}", path));
+            notify(NotifCategory::Warning, "Open with", &format!("The choice couldn't be saved in {}", path));
         }
         None => {}
     }
@@ -358,12 +358,12 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
     let too_big = |app: &str, max: u64| {
         notify(
             NotifCategory::Warning,
-            "OPEN",
+            "Open",
             &format!("{} is too large for {} ({}; it opens files up to {})", name, app, apps::human_size(size), apps::human_size(max)),
         );
     };
     let unreadable = || {
-        notify(NotifCategory::Warning, "FILE ERROR", &format!("Cannot read: {}", name));
+        notify(NotifCategory::Warning, "Couldn't open", &format!("Cannot read: {}", name));
     };
     match h {
         Handler::Editor => {
@@ -375,7 +375,7 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
             let Ok(text) = String::from_utf8(data) else {
                 notify(
                     NotifCategory::Warning,
-                    "OPEN",
+                    "Open",
                     &format!("{} isn't UTF-8 text, so the Text Editor can't open it. Open with... can choose another program", name),
                 );
                 return;
@@ -725,14 +725,14 @@ fn confirm(always: bool) {
         let mut g = ASK.lock();
         let Some(a) = g.as_mut() else { return };
         if always && a.ext.is_empty() {
-            notify(NotifCategory::Info, "OPEN WITH", "Files with no extension can only be opened just once");
+            notify(NotifCategory::Info, "Open with", "Files with no extension can only be opened just once");
             return;
         }
         match a.picked() {
             Ok(h) => g.take().map(|a| (a, h)),
             Err(why) => {
                 drop(g);
-                notify(NotifCategory::Warning, "OPEN WITH", &why);
+                notify(NotifCategory::Warning, "Open with", &why);
                 return;
             }
         }

@@ -5,7 +5,7 @@ as icons.
 
 - Double-click an icon to open it. Right-click it,
   or the desktop, for more.
-- MENU, at the bottom left, opens your apps and
+- Menu, at the bottom left, opens your apps and
   settings.
 - Delete moves files to the Recycle Bin, where you
   can restore them. Shift+Delete deletes them for

@@ -138,7 +138,7 @@ fn run_menu_action(action: ContextAction, window_id: u32) {
                     ContextAction::PasteInto(dir) => dir,
                     _ => fm.cwd.clone(),
                 };
-                fm.transfer(paths, dir, is_cut, "CLIPBOARD", if is_cut { "Moved" } else { "Pasted" });
+                fm.transfer(paths, dir, is_cut, "Clipboard", if is_cut { "Moved" } else { "Pasted" });
             }
         }
         other => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().run_action(&other),
@@ -1533,8 +1533,8 @@ impl Panel {
 
         // Policy mode indicator (far right)
         let (mode_str, mode_col) = match mode {
-            crate::security::policy::PolicyMode::Security    => ("SEC", Color { r: 55, g: 185, b: 95  }),
-            crate::security::policy::PolicyMode::Performance => ("PRF", Color { r: 220, g: 55, b: 55 }),
+            crate::security::policy::PolicyMode::Security    => ("Sec", Color { r: 55, g: 185, b: 95  }),
+            crate::security::policy::PolicyMode::Performance => ("Perf", Color { r: 220, g: 55, b: 55 }),
         };
         r.fill_rect(Rect::new(screen_w() as i32 - 120, 6, 36, PANEL_HEIGHT as u32 - 12), mode_col);
         r.draw_text(mode_str, screen_w() as i32 - 114, 14, text_primary_c);
@@ -2146,7 +2146,7 @@ impl PendingRoleDialog {
             if mesh.local_type != crate::net::distributed::NodeType::Controller {
                 drop(mesh);
                 crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, false);
-                crate::gui::desktop::notify(NotifCategory::Warning, "MESH", "Can't concede — you're not the Controller anymore.");
+                crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Can't concede — you're not the Controller anymore.");
                 return;
             }
             mesh.local_type = crate::net::distributed::NodeType::Tenant;
@@ -2154,7 +2154,7 @@ impl PendingRoleDialog {
             drop(mesh);
             crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, true);
             crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
-            crate::gui::desktop::notify(NotifCategory::Info, "MESH", "Ceded Controller role — demoted to Tenant.");
+            crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Ceded Controller role — demoted to Tenant.");
             return;
         }
 
@@ -2167,7 +2167,7 @@ impl PendingRoleDialog {
         crate::net::distributed::NODE_MESH.lock().local_type = self.proposed_type;
         crate::net::distributed::NODE_MESH.lock().update_capabilities_for_type();
         crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
-        crate::gui::desktop::notify(NotifCategory::Success, "MESH", "Role accepted");
+        crate::gui::desktop::notify(NotifCategory::Success, "Mesh", "Role accepted");
     }
 
     pub fn deny(&mut self) {
@@ -2179,7 +2179,7 @@ impl PendingRoleDialog {
             &self.requestor_id,
             false,
         );
-        crate::gui::desktop::notify(NotifCategory::Info, "MESH", "Role request denied");
+        crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Role request denied");
     }
 
     /// Kept for symmetry/cleanup of any stray visible dialog matching this
@@ -2196,14 +2196,14 @@ impl PendingRoleDialog {
     pub fn deny_by_peer(&mut self, requestor: &crate::net::distributed::NodeId) {
         if !self.visible || &self.requestor_id != requestor { return; }
         self.visible = false;
-        crate::gui::desktop::notify(NotifCategory::Warning, "MESH", "Peer denied role change");
+        crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Peer denied role change");
     }
 
     pub fn check_timeout(&mut self) {
         let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
         if self.visible && now > self.expires {
             self.visible = false;
-            crate::gui::desktop::notify(NotifCategory::Warning, "MESH", "Role request timed out");
+            crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Role request timed out");
         }
     }
 
@@ -2247,7 +2247,7 @@ impl PendingRoleDialog {
             crate::net::distributed::NodeType::Tenant => "Tenant",
             crate::net::distributed::NodeType::Unknown => "Unknown",
         };
-        ui_text("ROLE REQUEST", cx + 12, cy + 12, p.accent);
+        ui_text("Role request", cx + 12, cy + 12, p.accent);
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
             ui_text("Wants to become Controller", cx + 16, cy + 32, p.text_primary);
             ui_text("(you would become Tenant)", cx + 16, cy + 48, p.text_secondary);
@@ -2270,8 +2270,8 @@ impl PendingRoleDialog {
         draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y, btn_w, 1, p.text_primary);
         draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y + btn_h - 1, btn_w, 1, p.text_primary);
         
-        ui_text("ACCEPT", cx + dlg_w - btn_w - 10, cy + dlg_h - 30, p.text_primary);
-        ui_text("DENY", cx + dlg_w - btn_w * 2 - 24, cy + dlg_h - 30, p.text_primary);
+        ui_text_centred("Accept", cx + dlg_w - btn_w - 30 + btn_w / 2, cy + dlg_h - 30, p.text_primary);
+        ui_text_centred("Deny", cx + dlg_w - btn_w * 2 - 40 + btn_w / 2, cy + dlg_h - 30, p.text_primary);
         
         commit_dirty_rect(0, 0, sw, sh);
     }

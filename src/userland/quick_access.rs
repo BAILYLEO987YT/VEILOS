@@ -80,7 +80,7 @@ fn save(list: Vec<String>) -> bool {
     if ok {
         *PINS.lock() = Some((home, list));
     } else {
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "QUICK ACCESS",
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Quick Access",
             "Quick Access couldn't be saved: your home folder can't be written");
     }
     ok
@@ -93,7 +93,7 @@ pub fn pin(path: &str) {
         return;
     }
     if list.len() >= MAX_PINS {
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "QUICK ACCESS",
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Quick Access",
             &alloc::format!("Quick Access holds {} folders. Unpin one first.", MAX_PINS));
         return;
     }
