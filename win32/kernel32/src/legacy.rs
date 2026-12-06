@@ -539,6 +539,11 @@ pub extern "system" fn LookupPrivilegeValueW(_system: *const u16, _name: *const 
 }
 
 #[no_mangle]
+pub extern "system" fn LookupPrivilegeValueA(system: *const u8, _name: *const u8, luid: *mut u64) -> Bool {
+    LookupPrivilegeValueW(system as *const u16, core::ptr::null(), luid)
+}
+
+#[no_mangle]
 pub extern "system" fn LookupAccountSidW(_system: *const u16, _sid: *const u8, _name: *mut u16, _n: *mut u32, _dom: *mut u16, _d: *mut u32, _use: *mut u32) -> Bool {
     crate::SetLastError(ERROR_NONE_MAPPED);
     0

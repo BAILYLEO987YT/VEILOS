@@ -527,6 +527,54 @@ each one, passes K4's escape and checks that a closed handle is refused:
   (`STATUS_INVALID_PARAMETER`): its user-mode driver fills in a request
   first, which is seen once `nvldumdx.dll` runs.
 
+### W5a, second slice: NVIDIA's user-mode driver opens (2026-12-06)
+
+`kmt2.exe` (`win32/tests/w35`, C against the WDK's D3D DDI headers)
+loads the adapter's D3D11 user-mode driver as the D3D runtime does: it calls
+`OpenAdapter10_2`, answers the adapter callbacks through D3DKMT, then calls
+`GetSupportedVersions` and `CloseAdapter`.
+
+Getting NVIDIA's loader (`nvldumdx.dll`) to hand over to its driver took
+the following:
+
+- **Missing imports.** Added the ones `nvldumdx.dll`, `nvwgf2umx.dll` and
+  `nvgpucomp64.dll` need: power queries (a new `powrprof.dll`), ETW trace
+  registration, boundary descriptors and private namespaces, processor
+  topology, `GetCursorInfo` and friends, display-config queries (which
+  answer `ERROR_NOT_SUPPORTED`), `GetCurrentPackageId` (no package) and
+  `IsValidLocaleName`.
+- **Signature checks.** The loader checks that the shader compiler,
+  `nvgpucomp64.dll`, is signed by NVIDIA. It does this with crypt32:
+  `CryptQueryObject` on the file's embedded signature, the signer info,
+  `CertFindCertificateInStore`, and a test that the signer's name starts
+  "NVIDIA ". It resolves `WinVerifyTrust` but doesn't call it.
+  - Both are real now, in secur32 (`certs.rs`, `trust.rs`); crypt32.dll and
+    a new `wintrust.dll` forward there.
+  - `WinVerifyTrust` checks the Authenticode image hash, the signer's
+    signature over its attributes, and the chain to a code-signing root, for
+    code signing. The roots are two DigiCert roots shipped in
+    `win32/secur32/src/roots`, plus a few from Mozilla's list.
+  - Not yet: timestamps (a certificate that expired after signing fails),
+    revocation, catalogs, and Microsoft's roots.
+  - `trust1.exe` compares the two implementations. For NVIDIA's DLLs, a
+    tampered copy and unsigned files, every crypt32 answer and every
+    `WinVerifyTrust` result matches Windows'. Windows' reported chain is one
+    certificate longer: it goes through a cross-signed DigiCert root.
+- **TLS for forwarder targets.** A DLL reached only through another DLL's
+  forwarders was loaded without a TLS index or a DllMain: secur32, reached
+  through crypt32. Its TLS then shared slot 0 with `nvgpucomp64.dll`, whose
+  C++ runtime read the wrong per-thread epoch, skipped a static mutex's
+  constructor and crashed on it. A module's forwarder targets are now
+  loaded as its dependencies (`load_forward_targets`). `tls1.exe` checks a
+  LoadLibrary'd DLL's TLS slot and a thread-safe static, on Windows and
+  VEILOS.
+
+In QEMU (the K4 test driver standing in for the GPU), `nvwgf2umx.dll` is
+loaded, opens the adapter and sends its first private request
+(`NVDA`-tagged, 49429 bytes) through `pfnQueryAdapterInfoCb`. K4 can't
+answer it, so `OpenAdapter10_2` returns `E_NOTIMPL`, as expected there. On
+the test PC, `nvlddmkm.sys` answers it.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

@@ -10,6 +10,9 @@ crate-type = ["cdylib"]
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+# Authenticode (wintrust): signatures, digests and certificate chains.
+ring = "0.17"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 
 [profile.release]
 opt-level = "s"
