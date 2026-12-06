@@ -241,7 +241,23 @@ pub mod sys {
     /// in*, in_length, out*, out_length): an IRP_MJ_DEVICE_CONTROL to the
     /// Windows driver behind a device handle (src/nt/ntos/io.rs).
     pub const NT_DEVICE_IO_CONTROL_FILE: u32 = BASE + 90;
-    pub const END: u32 = BASE + 91;
+    /// VEIL_D3DKMT(op, args*): gdi32's D3DKMT* calls, `args` being the
+    /// Windows structure of that call, layout unchanged (src/nt/dxgk/kmt.rs).
+    /// Ops: `kmt::*`.
+    pub const VEIL_D3DKMT: u32 = BASE + 91;
+    pub const END: u32 = BASE + 92;
+}
+
+/// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.
+pub mod kmt {
+    pub const ENUM_ADAPTERS2: u64 = 0;
+    pub const ENUM_ADAPTERS3: u64 = 1;
+    pub const OPEN_ADAPTER_FROM_LUID: u64 = 2;
+    pub const CLOSE_ADAPTER: u64 = 3;
+    pub const QUERY_ADAPTER_INFO: u64 = 4;
+    pub const ESCAPE: u64 = 5;
+    pub const OPEN_ADAPTER_FROM_GDI_DISPLAY_NAME: u64 = 6;
+    pub const OPEN_ADAPTER_FROM_DEVICE_NAME: u64 = 7;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

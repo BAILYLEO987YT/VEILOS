@@ -483,6 +483,50 @@ the order the PC showed it (commits on `claude/wddm-w4`):
 Runtime mode changes still need the desktop to change size after boot,
 which it can't yet (`src/gui/ui.rs` fixes it at boot).
 
+## W5 progress
+
+### W5a, first slice: D3DKMT adapter calls (2026-12-06)
+
+Programs reach dxgkrnl the way a user-mode display driver does on
+Windows: gdi32's `D3DKMT*` exports pass their Windows structure, layout
+unchanged, to one system call, `VEIL_D3DKMT(op, args*)` (`win32/nt_abi`,
+`kmt::*` ops). The kernel side is `src/nt/dxgk/kmt.rs`. It copies the
+structure and any private data into kernel buffers before the driver sees
+them, and keeps adapter handles per process, dropped when the process ends.
+
+- Done: `EnumAdapters`, `EnumAdapters2` and `EnumAdapters3` (each adapter
+  listed is opened, as on Windows); `OpenAdapterFromLuid`,
+  `OpenAdapterFromGdiDisplayName` and `OpenAdapterFromDeviceName`;
+  `CloseAdapter`; driver-private `Escape` (to `DxgkDdiEscape`, no device yet).
+- `QueryAdapterInfo` types done:
+  - `UMDRIVERPRIVATE`, passed to the driver's `DxgkDdiQueryAdapterInfo`;
+  - `UMDRIVERNAME`, from the driver key's `UserModeDriverName`, one entry
+    per D3D version; the package directory (`%13%`) is given as a
+    `C:\` path;
+  - `UMOPENGLINFO`, `GETSEGMENTSIZE`, `ADAPTERADDRESS`,
+    `ADAPTERREGISTRYINFO`, `DRIVERVERSION`, `ADAPTERTYPE`,
+    `PHYSICALADAPTERCOUNT` and `WDDM_2_7_CAPS`.
+  - Other types are logged as "not done".
+- The rest of what NVIDIA's `nvwgf2umx.dll` looks up (devices,
+  allocations, synchronization objects, keyed mutexes) is exported but
+  logs "isn't done yet" and fails: that is the next slice.
+- K4 answers `UMDRIVERPRIVATE` and a test escape, and its .inf names a
+  user-mode driver.
+
+Tested with `kmt1.exe` (`win32/tests/w34`), which lists the adapters, queries
+each one, passes K4's escape and checks that a closed handle is refused:
+
+- **Windows:** passes against Windows' own dxgkrnl, which checks the
+  layouts.
+- **QEMU, K4:** the user-mode driver is `C:\tests\k4umd11.dll`, and the
+  private data and the escape go through the driver.
+- **Test PC, NVIDIA 581.80 on the GTX 745 (UEFI):** one adapter with
+  2 sources, render and display, WDDM 3.2, PCI 01:00.0, 4044 MiB of video
+  memory, and the user-mode driver `C:\tests\nvldumdx.dll`. NVIDIA
+  refuses `UMDRIVERPRIVATE` with an all-zero buffer
+  (`STATUS_INVALID_PARAMETER`): its user-mode driver fills in a request
+  first, which is seen once `nvldumdx.dll` runs.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

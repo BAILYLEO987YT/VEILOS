@@ -6,3 +6,6 @@ description = "VEILOS gdi32.dll: device contexts and drawing into 32bpp pixels"
 
 [lib]
 crate-type = ["cdylib"]
+
+[dependencies]
+nt_abi = { path = "../nt_abi" }

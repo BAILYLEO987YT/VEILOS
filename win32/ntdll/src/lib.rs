@@ -120,6 +120,7 @@ syscall_stubs! {
     VeilGpu3d, ZwVeilGpu3d => sys::VEIL_GPU3D;
     VeilSound, ZwVeilSound => sys::VEIL_SOUND;
     VeilCred, ZwVeilCred => sys::VEIL_CRED;
+    VeilD3dkmt, ZwVeilD3dkmt => sys::VEIL_D3DKMT;
 }
 
 #[unsafe(naked)]

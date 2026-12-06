@@ -392,6 +392,14 @@ static NTSTATUS QueryAdapterInfo(HANDLE ctx, const DXGKARG_QUERYADAPTERINFO *qai
         out->PagingBufferPrivateDataSize = 16 << 10;
         return STATUS_SUCCESS;
     }
+    // For its user-mode half (W5a's D3DKMTQueryAdapterInfo test): a
+    // signature and how much the caller sent.
+    if (qai->Type == DXGKQAITYPE_UMDRIVERPRIVATE && qai->OutputDataSize >= 8) {
+        ULONG *out = (ULONG *)qai->pOutputData;
+        out[0] = 'K4UM';
+        out[1] = qai->InputDataSize;
+        return STATUS_SUCCESS;
+    }
     return STATUS_NOT_SUPPORTED;
 }
 
@@ -690,9 +698,15 @@ static NTSTATUS ControlInterrupt(HANDLE ctx, const DXGK_INTERRUPT_TYPE type, BOO
     return STATUS_SUCCESS;
 }
 
+// A private escape (W5a's D3DKMTEscape test): { in, out } -> out = in
+// with its bytes reversed, from a driver that saw no device.
 static NTSTATUS Escape(HANDLE ctx, const DXGKARG_ESCAPE *a) {
-    UNREFERENCED_PARAMETER(ctx); UNREFERENCED_PARAMETER(a);
-    return STATUS_NOT_SUPPORTED;
+    ULONG *d = (ULONG *)a->pPrivateDriverData;
+    UNREFERENCED_PARAMETER(ctx);
+    if (!d || a->PrivateDriverDataSize < 8 || a->hDevice) return STATUS_INVALID_PARAMETER;
+    d[1] = RtlUlongByteSwap(d[0]);
+    LOG("escape %08x -> %08x", d[0], d[1]);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS CollectDbgInfo(HANDLE ctx, const DXGKARG_COLLECTDBGINFO *a) {

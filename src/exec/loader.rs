@@ -847,6 +847,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
 
     crate::nt::user::process_exited(process.pid);
     crate::nt::registry::process_exited(process.pid as u32);
+    crate::nt::dxgk::kmt::process_exited(process.pid as u32);
 
     // The adaptive scheduler learns from the session that started at launch
     // (scheduler.rs); the profiles are saved every 30 s (flush_if_due).

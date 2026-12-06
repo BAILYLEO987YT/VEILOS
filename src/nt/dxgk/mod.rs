@@ -32,6 +32,7 @@ pub mod device;
 pub mod gpu;
 pub mod gpummu;
 pub mod gpuva;
+pub mod kmt;
 pub mod pmo;
 pub mod vidmm;
 pub mod vidpn;
@@ -991,7 +992,7 @@ const SEGDESC3_SIZE: usize = 0x48;
 /// QUERYSEGMENT3 (DXGKDDI_WDDMv2).
 const WDDM_2_0: u32 = 0x2000;
 
-fn query_adapter_info(id: usize, kind: u32, input: &mut [u8], output: &mut [u8]) -> NtStatus {
+pub(crate) fn query_adapter_info(id: usize, kind: u32, input: &mut [u8], output: &mut [u8]) -> NtStatus {
     let (f, ctx) = ddi(id, DDI_QUERY_ADAPTER_INFO);
     if f == 0 {
         return STATUS_NOT_SUPPORTED;
