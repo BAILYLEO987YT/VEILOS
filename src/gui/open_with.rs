@@ -404,7 +404,6 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
             return;
         }
     }
-    notify(NotifCategory::Info, "OPENED", name);
 }
 
 /// The first SNIFF bytes of the file in a terminal window, in hex and as

@@ -4925,7 +4925,6 @@ impl AppLauncher {
                 }
                 4 => {
                     crate::gui::desktop::lock_desktop();
-                    notify(NotifCategory::Info, "LOCKED", "Desktop locked");
                 }
                 5 => {
                     if crate::gui::desktop::confirm_twice("Sign out", "Click LOGOUT again to sign out") {
@@ -5004,11 +5003,9 @@ impl AppLauncher {
                 match filtered[idx].name {
                     "FILE MANAGER" => {
                         open_file_manager(100, 60, 520, 400, 0);
-                        notify(NotifCategory::Info, "File Manager", "Opened");
                     }
                     "TERMINAL" => {
                         open_terminal(80, 80, 550, 380, 0);
-                        notify(NotifCategory::Info, "Terminal", "Opened");
                     }
                     "POLICY TOGGLE" => {
                         let mode = crate::security::policy::POLICY.lock().get_mode();
@@ -5052,11 +5049,9 @@ impl AppLauncher {
                     }
                     "CLIPBOARD" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);
-                        notify(NotifCategory::Info, "Clipboard", "Opened Viewer");
                     }
                     "MESH MANAGER" => {
                         open_mesh_manager(150, 100, 600, 450, 0);
-                        notify(NotifCategory::Info, "Mesh Manager", "Opened");
                     }
                     _ => {}
                 }
