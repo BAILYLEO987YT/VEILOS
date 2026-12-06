@@ -455,7 +455,14 @@ pub static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 // -----| Public API — keyboard shortcuts |-----
 // =====================================================================
 
+/// A question above the windows has the keyboard: its own Ctrl+C, X, V or
+/// A (open_with), or none (desktop_files' panel), not the focused window's.
+fn dialog_takes(key: char) -> bool {
+    crate::gui::open_with::clipboard_key(key) || crate::gui::desktop_files::panel_open()
+}
+
 pub fn clipboard_copy() {
+    if dialog_takes('c') { return; }
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     // No window focused: the desktop's (its icons, or the rename box).
     let Some(id) = focused_id else { return crate::gui::desktop_files::clipboard_key('c') };
@@ -492,6 +499,7 @@ pub fn clipboard_copy() {
 }
 
 pub fn clipboard_cut() {
+    if dialog_takes('x') { return; }
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     let Some(id) = focused_id else { return crate::gui::desktop_files::clipboard_key('x') };
 
@@ -529,6 +537,7 @@ pub fn clipboard_paste_at(idx: usize) {
 }
 
 fn clipboard_paste_idx(opt_idx: Option<usize>) {
+    if dialog_takes('v') { return; }
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     let Some(id) = focused_id else {
         // Ctrl+V on the desktop (a menu's "paste from history" has a window).
@@ -622,6 +631,7 @@ pub fn clashes(paths: &[String], dest_dir: &str) -> Vec<String> {
 }
 
 pub fn clipboard_select_all() {
+    if dialog_takes('a') { return; }
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     let Some(id) = focused_id else { return crate::gui::desktop_files::clipboard_key('a') };
     if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {

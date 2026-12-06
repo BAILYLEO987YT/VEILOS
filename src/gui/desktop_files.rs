@@ -94,6 +94,9 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             let is_dir = VFS.stat(&path).is_some_and(|s| s.is_dir);
             let may_delete = user_may_quiet(&path, Op::Delete) && !VFS.holds_mount(&path);
             items.push(item("Open", A::Open, true));
+            if crate::gui::open_with::can_choose(&path) {
+                items.push(item("Open with...", A::OpenWith, true));
+            }
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if is_dir {
@@ -121,6 +124,10 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
 pub fn run(action: A) {
     match action {
         A::Open => open_selected(),
+        A::OpenWith => {
+            if busy() { return; }
+            if let Some((path, name)) = selected() { crate::gui::open_with::open_with(&path, &name); }
+        }
         A::Copy => copy_selected(false),
         A::Cut => copy_selected(true),
         A::Paste => paste_into(desktop_dir()),

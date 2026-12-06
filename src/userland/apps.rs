@@ -1091,12 +1091,12 @@ impl NameEdit {
     }
 
     /// The address bar's path, all of it selected (typing replaces it).
-    fn for_path(path: &str) -> Self {
+    pub fn for_path(path: &str) -> Self {
         let chars: Vec<char> = path.chars().collect();
         NameEdit { original: String::from(path), caret: chars.len(), chars, anchor: 0, path: true }
     }
 
-    fn text(&self) -> String { self.chars.iter().collect() }
+    pub fn text(&self) -> String { self.chars.iter().collect() }
 
     fn selection(&self) -> (usize, usize) { (self.anchor.min(self.caret), self.anchor.max(self.caret)) }
 
@@ -2774,6 +2774,9 @@ impl FileManagerState {
             let single = self.single_selected();
             let may_delete = paths.iter().all(|p| user_may_quiet(p, Op::Delete) && !VFS.holds_mount(p));
             items.push(item("Open", A::Open, single.is_some()));
+            if single.is_some_and(|i| crate::gui::open_with::can_choose(&self.entry_path(i))) {
+                items.push(item("Open with...", A::OpenWith, true));
+            }
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
@@ -2815,6 +2818,11 @@ impl FileManagerState {
         use crate::gui::desktop::ContextAction as A;
         match action {
             A::Open => self.open_selected(),
+            A::OpenWith => {
+                if let Some(i) = self.single_selected() {
+                    crate::gui::open_with::open_with(&self.entry_path(i), &self.entries[i].name);
+                }
+            }
             A::Rename => self.begin_rename(),
             A::Delete => self.ask_delete(),
             A::NewFolder => self.new_item(true),
@@ -3194,6 +3202,9 @@ impl FrequentFiles {
 }
 pub static FREQUENT_FILES: Mutex<FrequentFiles> = Mutex::new(FrequentFiles::new());
 
+/// Open the file or folder at `path` (`name` is its name): a folder in a
+/// File Manager, a program runs, and anything else in the app its kind of
+/// file opens with, asking which when nothing does (gui::open_with).
 pub fn open_file_absolute(path: &str, name: &str) {
     // Opening or running it needs read access (security::access).
     if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
@@ -3205,104 +3216,44 @@ pub fn open_file_absolute(path: &str, name: &str) {
         open_folder(path);
         return;
     }
-        FREQUENT_FILES.lock().record(path);
-        if name.ends_with(".exe") || name.ends_with(".EXE") {
-            // It's an executable, so attempt to load and spawn it.
-            let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-            match crate::exec::loader::load_and_spawn_pe(path, &mut frame_allocator) {
-                Ok(process) => {
-                    notify(NotifCategory::Success, "LAUNCHED", name);
-                    // A console program's window: its output appears here. The
-                    // program hasn't run yet (it's queued on the executor this
-                    // code runs on), so nothing it writes is missed.
-                    if let Some(console) = &process.console {
-                        let Some((_id, idx)) = open_terminal(120, 100, 560, 400, 0) else {
-                            // No terminal for its output: end it, as closing
-                            // its window would (STATUS_CONTROL_C_EXIT).
-                            process.terminate(0xC000_013Au32 as i32);
-                            crate::exec::loader::request_kill(process.pid);
-                            return;
-                        };
-                        let mut term = TERMINAL_POOL[idx].lock();
-                        term.history.clear();
-                        term.history.push(alloc::format!("=== {} ===", name));
-                        term.console = Some(console.clone());
-                        let (cols, rows) = term.grid_size();
-                        drop(term);
-                        console.attach(idx, cols, rows);
-                    }
-                }
-                Err(e) => {
-                    notify(
-                        NotifCategory::Warning,
-                        "EXECUTION FAILED",
-                        &alloc::format!("{}: {}", name, e),
-                    );
-                }
-            }
-            return;
-        }
+    FREQUENT_FILES.lock().record(path);
+    crate::gui::open_with::open(path, name);
+}
 
-        // Read the file contents.
-        let data = match crate::fs::vfs::VFS.read_file(path) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                notify(
-                    NotifCategory::Warning,
-                    "FILE ERROR",
-                    &alloc::format!("Cannot read: {}", name),
-                );
-                return;
-            }
-        };
-
-        // Check for known media formats BEFORE the UTF-8 test.
-        // PNG and some JPEG files may contain valid UTF-8 sequences in their
-        // headers, so extension-based routing must happen first.
-        let name_upper = name.to_uppercase();
-        if name_upper.ends_with(".BMP") || name_upper.ends_with(".TGA")
-        || name_upper.ends_with(".PNG") || name_upper.ends_with(".JPG")
-        || name_upper.ends_with(".JPEG") || name_upper.ends_with(".GIF")
-        || name_upper.ends_with(".VMV") {
-            open_media_viewer(path, data);
-            return;
-        }
-
-        match core::str::from_utf8(&data) {
-            Ok(text) => {
-                // Text file — open in native text editor.
-                let Some((_id, idx)) = open_text_editor(100, 80, 560, 400, 0, path) else { return };
-                let mut editor = TEXT_EDITOR_POOL[idx].lock();
-                editor.content = String::from(text);
-                // Start at the top, with the view: it used to put the cursor
-                // at the end while showing the first page.
-                editor.cursor_pos = 0;
-            }
-            Err(_) => {
-
-                // Show hex dump falling back to terminal.
-                let Some((_id, idx)) = open_terminal(100, 80, 560, 400, 0) else { return };
+/// Start the Windows program at `exe` with `args` after its name on the
+/// command line; `label` names it in the notifications. A console program
+/// gets a terminal window for its output. False if it couldn't start.
+pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
+    let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
+    match crate::exec::loader::load_and_spawn_pe_with_args(exe, args, &mut frame_allocator) {
+        Ok(process) => {
+            notify(NotifCategory::Success, "LAUNCHED", label);
+            // A console program's window: its output appears here. The
+            // program hasn't run yet (it's queued on the executor this
+            // code runs on), so nothing it writes is missed.
+            if let Some(console) = &process.console {
+                let Some((_id, idx)) = open_terminal(120, 100, 560, 400, 0) else {
+                    // No terminal for its output: end it, as closing
+                    // its window would (STATUS_CONTROL_C_EXIT).
+                    process.terminate(0xC000_013Au32 as i32);
+                    crate::exec::loader::request_kill(process.pid);
+                    return false;
+                };
                 let mut term = TERMINAL_POOL[idx].lock();
                 term.history.clear();
-                term.history.push(alloc::format!("=== {} ===", path));
-                term.history.push(alloc::format!("SIZE: {} BYTES", data.len()));
-                term.history.push(String::from("[BINARY FILE - HEX DUMP]"));
-                term.history.push(String::new());
-                for (i, chunk) in data.chunks(16).enumerate() {
-                    if i >= 16 {
-                        term.history.push(String::from("... (SHOWING FIRST 256 BYTES)"));
-                        break;
-                    }
-                    let mut hex = String::new();
-                    for b in chunk {
-                        hex.push_str(&alloc::format!("{:02X} ", b));
-                    }
-                    term.history.push(alloc::format!("  {:04X}: {}", i * 16, hex));
-                }
+                term.history.push(alloc::format!("=== {} ===", label));
+                term.console = Some(console.clone());
+                let (cols, rows) = term.grid_size();
+                drop(term);
+                console.attach(idx, cols, rows);
             }
+            true
         }
-
-        notify(NotifCategory::Info, "OPENED", name);
+        Err(e) => {
+            notify(NotifCategory::Warning, "EXECUTION FAILED", &alloc::format!("{}: {}", label, e));
+            false
+        }
+    }
 }
 
 pub static FILE_MANAGER: Mutex<FileManagerState> = Mutex::new(FileManagerState::new_const());

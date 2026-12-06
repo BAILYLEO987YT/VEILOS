@@ -534,6 +534,11 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
         KeyState::SingleShot => &[true, false],
     };
     let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    // A context menu or a question above the windows has the keyboard: what
+    // is pressed there isn't typed into the program behind it too. A release
+    // still goes, for a key pressed before the menu opened.
+    let dialog = target.is_some() && crate::gui::desktop::dialog_has_keys();
+    let mut sent = false;
     for &down in presses {
         let was = key_down(vk);
         for v in core::iter::once(vk).chain(side) {
@@ -543,6 +548,10 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
             k.store((toggled & 2) | down as u8, Ordering::Relaxed);
         }
         let Some(win) = target.as_ref() else { continue };
+        if dialog && down {
+            continue;
+        }
+        sent = true;
         let alt = key_down(VK_MENU);
         let sys = (alt && !key_down(VK_CONTROL)) || vk == VK_F10 || vk == VK_MENU;
         let message = match (down, sys) {
@@ -557,7 +566,8 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
             | ((was || !down) as u64) << 30 | (!down as u64) << 31;
         post_to(win.tid, win.hwnd as u64, message, vk as u64, lp);
     }
-    target.is_some()
+    // A key the program had: the desktop doesn't also use it as a shortcut.
+    sent && !dialog
 }
 
 // -----| the desktop's view: drawing a window's pixels |-----

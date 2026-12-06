@@ -972,7 +972,7 @@ async fn gui_refresh_task() {
                     // key events with VK codes and modifiers, down and up.
                     // Not while a context menu or the desktop's question is open: those
                     // have the keys.
-                    if !program_key && !crate::gui::desktop::menu_open() && !crate::gui::desktop_files::panel_open() && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
+                    if !program_key && !crate::gui::desktop::dialog_has_keys() && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
                         let decoded = match maybe_key { Some(DecodedKey::Unicode(c)) => Some(c), _ => None };
                         if crate::userland::apps::console_key(ev.code, ev.state, decoded) {
                             crate::security::users::SESSION.lock().touch();

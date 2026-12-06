@@ -2313,6 +2313,8 @@ fn remove_contents(dir: &str) {
 pub fn sign_out() {
     // A copy still going was asked about (session_end); stop what's left.
     crate::gui::file_ops::cancel_all();
+    // An Open with question is about this user's file.
+    crate::gui::open_with::close();
     // Every window and the program behind it (pid 0: the kernel's own apps).
     let wins: alloc::vec::Vec<(u32, u32)> = {
         let wm = DESKTOP_WM.lock();
@@ -2511,7 +2513,7 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
     }
     match action {
         // A File Manager's own.
-        ContextAction::Open | ContextAction::Rename | ContextAction::Delete
+        ContextAction::Open | ContextAction::OpenWith | ContextAction::Rename | ContextAction::Delete
         | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
         | ContextAction::SelectAll | ContextAction::PasteInto(_)
         | ContextAction::FmSort(_) | ContextAction::FmView(_) => {
@@ -2615,6 +2617,10 @@ pub fn poll_input() {
     if (mb && !last_mb) || (rmb && !last_rmb) {
         // A copy's progress card (its X cancels it).
         if crate::gui::file_ops::pointer_press(mx as i32, my as i32) {
+            return;
+        }
+        // "How do you want to open this file?" (open_with).
+        if crate::gui::open_with::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
             return;
         }
         if crate::gui::desktop_files::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
@@ -2876,6 +2882,12 @@ pub fn menu_open() -> bool {
     CONTEXT_MENU.lock().visible
 }
 
+/// A context menu, or a question above the windows, has the keyboard: keys
+/// go to it, not to the focused window (a Windows program's included).
+pub fn dialog_has_keys() -> bool {
+    menu_open() || crate::gui::desktop_files::panel_open() || crate::gui::open_with::is_open()
+}
+
 /// An open context menu has the keyboard, as on Windows: Up/Down pick an
 /// item, Enter or Space does it, Esc closes the menu, and every other key is
 /// swallowed (it would otherwise reach the window under the menu: Delete
@@ -2917,6 +2929,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
             if menu_key(None, Some(key)) { return; }
+            // "How do you want to open this file?" (open_with).
+            if crate::gui::open_with::on_raw(key) { return; }
             // The desktop's panel, rename box or icons (desktop_files).
             if crate::gui::desktop_files::on_raw(key) { return; }
             let Some(id) = DESKTOP_WM.lock().focused_id else { return };
@@ -2938,6 +2952,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
 
 /// Ctrl+S: save the focused text editor's file.
 pub fn save_focused() {
+    // Not the window behind a question.
+    if dialog_has_keys() { return; }
     let focused = DESKTOP_WM.lock().focused_id;
     if let Some(id) = focused {
         if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
@@ -2960,6 +2976,8 @@ pub fn dispatch_key(ch: char) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_char(ch),
         DesktopPhase::Desktop => {
             if menu_key(Some(ch), None) { return; }
+            // "How do you want to open this file?" (open_with).
+            if crate::gui::open_with::on_key(ch) { return; }
             // The desktop's panel, rename box or icons (desktop_files).
             if crate::gui::desktop_files::on_key(ch) { return; }
             let focused_id = DESKTOP_WM.lock().focused_id;
@@ -3242,6 +3260,8 @@ pub fn paint_desktop(ms: u64) {
             crate::vsh::shell::paint_overlay_layer();
             // The desktop's question or Properties panel (desktop_files).
             crate::gui::desktop_files::paint_panel();
+            // "How do you want to open this file?" (open_with).
+            crate::gui::open_with::paint();
             // Copies and moves under way (file_ops), with notifications
             // above them.
             crate::gui::file_ops::paint();
