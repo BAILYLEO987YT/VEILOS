@@ -19,8 +19,17 @@ A native VEILOS app calls a fixed, named, versioned set of system calls (the
    writes) controls the app's theme, fonts, window shape and the elements
    inside the app's window, the same way `SHELL.VSH` controls the desktop.
 
-Windows programs keep the NT personality unchanged. These abilities are for
-native apps only.
+Windows programs keep the NT personality unchanged. They can opt in to the
+native abilities through a bridge (§8), at some extra cost; the native format
+is the recommended way to use them.
+
+**Native means native, not translated.** A native app never goes through the
+Windows layer. Where the native ABI offers something Windows also does (files,
+windows, input, threads), it offers the fastest way VEILOS can do it, not a
+copy of the Win32 call: for example events delivered through a shared-memory
+ring instead of a message pump, file reads that map or batch instead of one
+syscall per buffer, and UI described once in VSH instead of repainted by the
+app.
 
 ## What exists today (checked in the code)
 
@@ -60,12 +69,17 @@ fixed forever once released.
   and is used by both the kernel and the user library, exactly as `nt_abi` is
   shared by the kernel and `ntdll.dll` today. Changing one side without the
   other then fails to compile.
-- Numbers are grouped by area, so a number tells you what it is:
+- Every number is `VEIL_BASE + n`, where `VEIL_BASE` is a block no Windows
+  process uses (checked in N0 against `nt_abi::sys::BASE..END`,
+  `exec::modules::UNRESOLVED_SYSCALL_BASE` = `0x0100_0000`, the console range
+  `0x4001..0x401F` and the anti-cheat ids). One numbering for both kinds of
+  process means the same `veil.dll` works in a native app and, through the
+  bridge, in a Windows one (§8). The old `0x5000` stub range is not reused,
+  so nothing half-built is reachable by accident.
+- Within the block, `n` is grouped by area, so a number tells you what it is:
   `0x01xx` process/memory, `0x02xx` files, `0x03xx` threads and crews,
   `0x04xx` sync (wait/wake), `0x05xx` windows/UI/VSH, `0x06xx` mesh,
-  `0x07xx` system info. (A native process has its own dispatcher, so these
-  never collide with NT numbers; we still avoid reusing the old `0x5000`
-  stub range so nothing half-built is reachable by accident.)
+  `0x07xx` system info, `0x08xx` abilities and the activity log.
 - **Rules**: a number is never reused or changed in meaning; new behaviour
   gets a new call; argument structs start with a `size: u32` field so a struct
   can grow without breaking old apps; `veil_sys_version()` and
@@ -73,26 +87,43 @@ fixed forever once released.
 - Every call returns a `VeilStatus` (0 = ok, negative = error), same idea as
   NTSTATUS. Results go out through pointers the kernel validates with
   `user_ptr_ok` before every read or write.
-- Apps don't issue `syscall` themselves: they link **`veil`** (a Rust crate,
-  plus a small C header generated from `veil_abi`) which gives the named
-  functions: `veil::crew::run(...)`, `veil::ui::open_window(...)`, etc.
+- Apps don't issue `syscall` themselves. The named functions live in
+  **`veil.dll`**, a PE DLL with plain C-ABI exports (`veil_crew_for_each`,
+  `veil_ui_open_window`, ...), written in Rust like the Win32 DLLs. Because
+  the DLL is the interface, the app's language doesn't matter:
+  - **C/C++**: `veil.h` and the import library `veil.lib`, both generated
+    from `veil_abi` so they can't drift from the kernel. Built with any
+    compiler and linker that produce x86-64 PE (clang-cl/lld-link, MSVC,
+    MinGW).
+  - **Rust**: the `veil` crate, a safe wrapper over the same exports
+    (`veil::crew::for_each(...)`, `veil::ui::open_window(...)`). A native app
+    is `#![no_std]` + `alloc` (the crate provides the allocator and panic
+    handler): Rust's `std` for the Windows target calls `kernel32`, which a
+    native process doesn't have. A `std` port is later work.
+  - Anything that does real work (the crew scheduler, event rings) is in
+    `veil.dll`, so C and Rust apps get the same behaviour.
 
 ### 2. Native executable format
 
-Recommended: **PE, marked as native**. A native app is a normal PE file with
+**Decided: PE, marked as native.** A native app is a normal PE file with
 a new `Subsystem` value (a number Windows doesn't use) and a `.veil` section
-holding the app manifest (name, ABI version needed, requested abilities, VSH
+holding the app manifest (name, ABI version needed, declared abilities, VSH
 files). Reasons:
 
 - The PE loader already does relocation, ASLR, W^X and DLL imports; an ELF
   loader is all new code to reach the same place.
 - The toolchain that builds the Win32 DLLs (`lld-link`) already produces PE.
 - The loader checks the subsystem field and creates the process with the
-  native personality instead of `WindowsSubsystem`. A native app can't call
-  NT services and a Windows exe can't call native ones: each process has
-  exactly one dispatcher.
+  native personality instead of `WindowsSubsystem`. **A native app is
+  native-only**: it can't call NT services or load the Windows DLLs, so there
+  is never a translation step in its path.
 
-(ELF is the alternative; see Open questions.)
+**Packaging is language-neutral.** Whatever compiled the program, one tool,
+`veilpack` (host tool, runs on Linux and Windows like `tools/mkimage`), turns
+a linked PE into a native app: it sets the subsystem value, writes the
+manifest from a `veil.toml` into the `.veil` section, and checks that the
+program imports nothing but `veil.dll` (and its own DLLs). The same tool adds
+a manifest to a Windows exe that uses the bridge (§8).
 
 ### 3. Native personality (kernel)
 
@@ -184,8 +215,12 @@ kernel*: a function in a native module with a fixed shape,
 ### 6. VSH-driven apps
 
 Each native app that opts in gets **its own VSH interpreter**, not the shell's
-`GLOBAL_ENGINE`. Its host (`AppHost`, implementing `vsh_lang::Host`) only
-reaches that app's window, so a script can't touch other apps or the desktop.
+`GLOBAL_ENGINE`. Its host (`AppHost`, implementing `vsh_lang::Host`) reaches
+that app's own windows freely. Anything beyond them (a notification, launching
+another app, the clipboard, opening a file) is a host function the script can
+call **only if the app declared the matching ability** (§7), and every such
+call is written to the activity log (§7). The desktop and other apps' windows
+stay out of reach.
 
 - **Where scripts come from**: `ui.vsh` shipped in the app package (the app's
   default look and layout), then the user's override
@@ -222,7 +257,13 @@ reaches that app's window, so a script can't touch other apps or the desktop.
 
 ### 7. Abilities and security
 
-Each ability the app wants is listed in its manifest and granted per app:
+**Abilities are declared up front.** Every ability an app may use is listed
+in its manifest (§2). The kernel reads the list when the process starts,
+shows it to the user on first launch (and again if an update adds one), and
+fixes it for the life of the process: a call needing an ability that wasn't
+declared is refused, in Performance Mode too, and logged. An app can drop
+abilities at run time but never gain one. So what an app *could* do is known
+before it runs, which is what makes unwanted behaviour easy to spot.
 
 | Ability | Lets the app | Default |
 |---|---|---|
@@ -233,10 +274,39 @@ Each ability the app wants is listed in its manifest and granted per app:
 | `ui.user_script` | let the user's override script apply | granted (the user owns their machine) |
 | `files.*`, `net.*` | as the existing `Capability` bits | as today |
 
+| `ui.notify`, `ui.launch`, `ui.clipboard` | script or app actions outside its own windows | asked |
+
 These become new `Capability` bits in `security/capability.rs`, checked in the
-native dispatcher, logged in the security log like other denials. The syscall
-filter in `Process::handle_syscall` already runs first, so sandbox policy
-applies to native calls with no extra work.
+native dispatcher. The syscall filter in `Process::handle_syscall` already
+runs first, so sandbox policy applies to native calls with no extra work.
+
+**Activity log.** Every action outside the app's own windows and memory
+(abilities used: files outside the app's folder, network, mesh submissions,
+notifications, launches, clipboard), whether the app's code or its VSH script
+did it, gets a line in `/etc/log/apps.log`: time, user, app, ability, target
+(the file, host or app), allowed or refused. Repeats of the same action are
+counted on one line rather than flooding the log. Refusals also go to the
+security log through `security::access::seclog`, next to sign-in and
+permission events. A terminal command (`APPLOG <app>`) and a VSH call let the
+user read an app's history.
+
+### 8. Windows programs: the bridge
+
+**Decided: Windows programs can opt in**, at more overhead than native apps.
+
+- A Windows exe links `veil.dll` like any other DLL and gets a manifest from
+  `veilpack` (the PE format is the same, only the subsystem value stays
+  Windows). Without a manifest it can't use any native call.
+- `WindowsSubsystem::handle_syscall` sends the `VEIL_BASE` block to the native
+  dispatcher, with the same ability checks and logging.
+- What it can use: crews, mesh, system info, and native windows it opens
+  through `veil_ui_*`. Its Win32 windows (HWNDs) stay Win32: VSH doesn't
+  reach into them.
+- The overhead, and why native is recommended: the program still runs on the
+  Win32 layer for everything else (its files, its message loop, its
+  graphics), its crew workers coexist with threads the Windows CRT and
+  thread pool create, and data passed between Win32 and native calls has to
+  be converted by the program.
 
 ## Proposed order
 
@@ -245,32 +315,35 @@ Win32 plans.
 
 | Step | Work | Done when |
 |---|---|---|
-| **N0** | Decide the open questions below. Create `veil_abi` (numbers, structs, status codes) and the `veil` user crate skeleton. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and both crates. |
-| **N1** | Loader recognises a native PE and creates the process with `VeilSubsystem`. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. A `hello_native` test app in `storage/tests`. | `hello_native` prints and exits from the terminal; a bad pointer returns an error instead of faulting the kernel; boot test passes. |
+| **N0** | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
+| **N1** | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
 | **N2** | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
 | **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
-| **N7** | SDK and docs: the `veil` crate documented, a template app, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app from the docs alone. |
+| **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
+| **N8** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
+| **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
 N2 and N3 are independent once N1 is done; either can go first. N5 must come
-before N6.
+before N6. N7 can come any time after N2.
 
-## Open questions (decided before or as each step starts)
+## Decisions
 
-1. **Executable format**: PE with a native subsystem value (recommended:
-   reuses the loader and toolchain) or ELF (familiar to Rust's own targets,
-   but a new loader)?
-2. **Hybrid apps**: may a native app also load Win32 DLLs (for example to
-   reuse `opengl32`), or is it strictly native-only? Native-only is simpler
-   and keeps one dispatcher per process.
-3. **Can Windows programs opt in** to any of this (for example a VEILOS-aware
-   game using crews through a `veil32.dll`)? The current plan says no.
-4. **Language**: Rust-only at first, with the C header generated later, or C
-   from day one?
-5. **App scripts' reach**: should an app's VSH be allowed any calls beyond
-   its own window (notifications, launching other apps), and under which
-   ability?
-6. **Mesh scope**: LAN-only pairing first, or WAN relay included from the
-   start (the relay client exists but has the same trust gap)?
+Answered on 2026-12-07:
+
+1. **Executable format**: PE with a native subsystem value and a `.veil`
+   manifest section.
+2. **Native apps are native-only**: no Win32 DLLs. The native ABI provides
+   faster or more efficient ways to do what Windows programs do, instead of
+   going through the translation layer.
+3. **Windows programs can opt in** through the bridge (§8), with more
+   overhead; native is recommended.
+4. **C and Rust from the start.** The language doesn't matter once the
+   program is linked to `veil.dll` and packaged by `veilpack`.
+5. **App scripts can act outside their own window**, but only with abilities
+   declared before the app runs, and every such action is logged.
+6. **Mesh scope**: local network first (machines on the same network,
+   found by broadcast). The WAN relay (machines in other places, through a
+   relay server) comes later, after pairing works on the LAN.
