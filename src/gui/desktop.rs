@@ -1773,6 +1773,10 @@ pub enum ContextAction {
     OpenNewWindow(alloc::string::String),
     Pin(alloc::string::String),
     Unpin(alloc::string::String),
+    /// A file, program or folder, pinned to the Start menu or unpinned
+    /// (userland::start_pins).
+    PinStart(alloc::string::String),
+    UnpinStart(alloc::string::String),
 }
 
 pub struct ContextMenuItem {
@@ -2594,6 +2598,12 @@ pub fn dispatch_pending_click(click: PendingClick) {
 /// (`source`). From a click (poll_input) or from Enter (menu_key), both in
 /// the GUI task.
 fn run_context_action(action: ContextAction, source: Option<u32>) {
+    // The Start menu's pins: the same from any menu.
+    match &action {
+        ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
+        ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
+        _ => {}
+    }
     // The desktop's own menus.
     if source == Some(crate::gui::desktop_files::DESKTOP_SOURCE) {
         crate::gui::desktop_files::run(action);

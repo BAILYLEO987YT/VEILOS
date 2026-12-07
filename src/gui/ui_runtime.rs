@@ -51,7 +51,9 @@ pub const LIVE_KEYS: &[&str] = &[
 /// Packaged live style overrides for interaction states.
 pub const STATE_KEYS: &[&str] = &["hover", "pressed"];
 
-pub const HANDLER_KEYS: &[&str] = &["on_click", "on_hover_enter", "on_hover_leave"];
+/// `on_dismiss`: a press outside the element while it shows, or Esc (a
+/// menu closing itself, as the Start menu does).
+pub const HANDLER_KEYS: &[&str] = &["on_click", "on_hover_enter", "on_hover_leave", "on_dismiss"];
 
 pub fn is_snapshot_key(k: &str) -> bool {
     SNAPSHOT_KEYS.contains(&k)
@@ -690,6 +692,7 @@ pub enum EventKind {
     Click,
     HoverEnter,
     HoverLeave,
+    Dismiss,
 }
 
 pub struct Elem {
@@ -711,6 +714,7 @@ pub struct Elem {
     on_click: Option<Handler>,
     on_hover_enter: Option<Handler>,
     on_hover_leave: Option<Handler>,
+    on_dismiss: Option<Handler>,
     pub rect: IRect,
     pub hovered: bool,
     pub pressed: bool,
@@ -903,7 +907,7 @@ impl Shell {
 
         // Snapshot: definition values (already evaluated), then named arguments.
         let mut snap = Snap::defaults(kind);
-        let mut handlers: [Option<Handler>; 3] = [None, None, None];
+        let mut handlers: [Option<Handler>; 4] = [None, None, None, None];
         for (k, r) in snapshot {
             match r {
                 Ok(v) => {
@@ -914,7 +918,7 @@ impl Shell {
                             other => errors.push(format!("{}: expected a function or {{ ... }} block, got {}", label(k), other.type_name())),
                         }
                     } else if k.starts_with("on_") {
-                        errors.push(format!("{}: unknown event (use on_click, on_hover_enter, on_hover_leave)", label(k)));
+                        errors.push(format!("{}: unknown event (use on_click, on_hover_enter, on_hover_leave, on_dismiss)", label(k)));
                     } else if let Err(e) = snap.apply(k, v) {
                         errors.push(format!("{}: {}", label(k), e));
                     }
@@ -987,6 +991,7 @@ impl Shell {
             on_click: handlers[0].take(),
             on_hover_enter: handlers[1].take(),
             on_hover_leave: handlers[2].take(),
+            on_dismiss: handlers[3].take(),
             rect: IRect::EMPTY,
             hovered: false,
             pressed: false,
@@ -1602,30 +1607,69 @@ impl Shell {
             }
         }
         if down_edge {
-            if let Some(h) = hit {
-                // The click goes to the nearest element (self or ancestor) with on_click.
-                let mut node = Some(h);
-                let mut target = h;
-                let mut guard = 0;
-                while let Some(n) = node {
-                    guard += 1;
-                    if guard > 65 {
-                        break;
-                    }
-                    if self.elems.get(&n).map_or(false, |e| e.on_click.is_some()) {
-                        target = n;
-                        self.push_event(n, EventKind::Click);
-                        break;
-                    }
-                    node = self.elems.get(&n).and_then(|e| e.parent);
-                }
-                if let Some(e) = self.elems.get_mut(&target) {
-                    e.pressed = true;
-                }
-                self.press_target = Some(target);
-                self.state_changed = true;
-                return true;
+            // A press outside a showing element with on_dismiss (the Start
+            // menu) tells it, after any click the press is: a toggle (the
+            // Start button) has run first, so the menu ends up closed.
+            let took = self.press(hit);
+            self.dismiss_outside(Some((x, y)));
+            return took;
+        }
+        false
+    }
+
+    /// Esc: every showing element with on_dismiss is told. True if any was.
+    pub fn dismiss(&mut self) -> bool {
+        self.dismiss_outside(None)
+    }
+
+    /// Queue on_dismiss for the showing elements with one that `at` is
+    /// outside of (all of them for None). Allocation-free.
+    fn dismiss_outside(&mut self, at: Option<(i32, i32)>) -> bool {
+        let mut any = false;
+        for (id, e) in self.elems.iter() {
+            if e.on_dismiss.is_none() || !e.live.visible || e.rect.w <= 0 || e.rect.h <= 0 {
+                continue;
             }
+            let r = e.rect;
+            let inside = at.is_some_and(|(x, y)| x >= r.x && y >= r.y && x < r.right() && y < r.bottom());
+            if !inside && self.n_events < MAX_EVENTS {
+                self.events[self.n_events] = (*id, EventKind::Dismiss);
+                self.n_events += 1;
+                any = true;
+            }
+        }
+        if any {
+            self.state_changed = true;
+        }
+        any
+    }
+
+    /// A left press on `hit`: the click goes to it or its nearest ancestor
+    /// with on_click. True if the shell took it (it was on an element).
+    fn press(&mut self, hit: Option<u32>) -> bool {
+        if let Some(h) = hit {
+            // The click goes to the nearest element (self or ancestor) with on_click.
+            let mut node = Some(h);
+            let mut target = h;
+            let mut guard = 0;
+            while let Some(n) = node {
+                guard += 1;
+                if guard > 65 {
+                    break;
+                }
+                if self.elems.get(&n).map_or(false, |e| e.on_click.is_some()) {
+                    target = n;
+                    self.push_event(n, EventKind::Click);
+                    break;
+                }
+                node = self.elems.get(&n).and_then(|e| e.parent);
+            }
+            if let Some(e) = self.elems.get_mut(&target) {
+                e.pressed = true;
+            }
+            self.press_target = Some(target);
+            self.state_changed = true;
+            return true;
         }
         false
     }
@@ -1640,6 +1684,7 @@ impl Shell {
                     EventKind::Click => &e.on_click,
                     EventKind::HoverEnter => &e.on_hover_enter,
                     EventKind::HoverLeave => &e.on_hover_leave,
+                    EventKind::Dismiss => &e.on_dismiss,
                 };
                 if let Some(h) = h {
                     out.push((h.clone(), VValue::Ref(id)));

@@ -71,6 +71,8 @@ pub const DEFAULT_PATH: &str = "/SHELL.VSH";
 #[derive(Clone, Debug)]
 enum OsAction {
     Launch(String),
+    /// open(path): a file, folder or program, as a double-click opens it.
+    Open(String),
     Focus(u32),
     /// A taskbar button: focus the window, or minimize it if it's the
     /// active one already.
@@ -144,6 +146,19 @@ pub fn start_key() {
     }
 }
 
+/// Esc: a showing element with `on_dismiss` (the Start menu) closes. True
+/// if one was showing: the key is the shell's then, not the window's.
+pub fn escape() -> bool {
+    if !is_active() {
+        return false;
+    }
+    let took = SHELL.lock().dismiss();
+    if took {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
 /// Open one of `APPS` as the shell's `launch()` does (keyboard shortcuts:
 /// Win+E). GUI task only, with no lock held.
 pub fn open_app(name: &str) {
@@ -177,6 +192,8 @@ pub fn drain_session_events() {
                     log_errors(&errs);
                 }
                 fire("login", &user);
+                // Their Start pins (the shell lists them).
+                crate::userland::start_pins::mark_changed();
             }
             SessionEvent::Logout(user) => {
                 fire("logout", &user);
@@ -365,6 +382,30 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("launch(name): expected a string, got {}", other.type_name())),
             Err(e) => Err(e),
         },
+        // open("/notepad.exe"): open a file, folder or program as a
+        // double-click does (the Start menu's programs and pins).
+        "open" => match one("open") {
+            Ok(VValue::String(path)) if path.starts_with('/') => {
+                PENDING.lock().push(OsAction::Open(path.clone()));
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("open(path): expected a path from / (\"/notepad.exe\"), got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // pins(): what the user pinned to Start, each { "title": label,
+        // "target": path }, in their order (userland::start_pins).
+        "pins" => {
+            if !args.is_empty() {
+                return Some(Err(String::from("pins() takes no arguments")));
+            }
+            let list = crate::userland::start_pins::pinned().into_iter().map(|p| {
+                let mut o = BTreeMap::new();
+                o.insert(String::from("title"), VValue::String(crate::userland::start_pins::label_of(&p)));
+                o.insert(String::from("target"), VValue::String(p));
+                VValue::Object(o)
+            }).collect();
+            Ok(VValue::Array(list))
+        }
         "focus_window" | "toggle_window" => match one(name) {
             Ok(VValue::Integer(id)) if *id >= 0 && *id <= u32::MAX as i64 => {
                 let id = *id as u32;
@@ -574,6 +615,11 @@ pub fn pump(ms: u64) -> bool {
                 errs.push(format!("handler: {}", e));
             }
         }
+        // Pinned to Start, or unpinned, or someone else signed in: the
+        // shell rebuilds its list.
+        if crate::userland::start_pins::take_changed() {
+            errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
+        }
         // The Windows key: the Start menu.
         if START_KEY.swap(false, Ordering::AcqRel) {
             if eng.has_event("start_key") {
@@ -747,6 +793,10 @@ fn run_action(a: OsAction) {
                 }
                 wm.focus(id);
             }
+        }
+        OsAction::Open(path) => {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            crate::userland::apps::open_file_absolute(&path, &name);
         }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),

@@ -3503,6 +3503,9 @@ impl FileManagerState {
                 items.push(item("Paste into folder", A::PasteInto(dir.clone()), may));
                 items.extend(pin_item(dir));
             }
+            if let Some(i) = single {
+                items.extend(crate::userland::start_pins::menu_item(self.entry_path(i)));
+            }
             items.push(item("Rename", A::Rename, single.is_some() && may_delete));
             items.push(item("Delete", A::Delete, may_delete));
             items.push(item("Properties", A::Properties, true));

@@ -101,8 +101,9 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             items.push(item("Copy", A::Copy, true));
             if is_dir {
                 let may = has_files && user_may_quiet(&path, Op::Write);
-                items.push(item("Paste into folder", A::PasteInto(path), may));
+                items.push(item("Paste into folder", A::PasteInto(path.clone()), may));
             }
+            items.extend(crate::userland::start_pins::menu_item(path));
             items.push(item("Rename", A::Rename, may_delete));
             items.push(item("Delete", A::Delete, may_delete));
             items.push(item("Properties", A::Properties, true));

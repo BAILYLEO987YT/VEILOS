@@ -937,6 +937,12 @@ async fn gui_refresh_task() {
                         // program's own DefWindowProc does it for its own).
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if !ctrl && !alt && code == 0x01 && !crate::gui::desktop::dialog_has_keys()
+                        && crate::vsh::shell::escape()
+                    {
+                        // Esc: the Start menu closes (its on_dismiss).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
                     } else if ctrl && !alt && code == 0x01 {
                         // Ctrl+Esc: the Start menu, as the Windows key.
                         crate::vsh::shell::start_key();

@@ -6,6 +6,7 @@ pub mod distribution;
 pub mod game_sdk;
 pub mod pkgmgr;
 pub mod quick_access;
+pub mod start_pins;
 pub mod recycle;
 pub mod toolchain;
 pub mod vnr;
