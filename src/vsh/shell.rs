@@ -86,6 +86,27 @@ static LAST_RTC_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 static IDLE_CYCLES: AtomicU64 = AtomicU64::new(0);
 static CPU_SAMPLE: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, u64::MAX)); // (tsc, idle, second)
 static LAST_VOLUME: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_NET_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The network's address (and where it came from) and DNS servers, as
+/// Settings shows them.
+fn net_texts() -> (String, String) {
+    let Some(cfg) = crate::net::network::NETWORK_CONFIG.try_lock().map(|c| c.clone()) else {
+        return (String::from("..."), String::from("..."));
+    };
+    let set = crate::net::netconfig::settings();
+    let addr = if crate::net::network::is_ready() {
+        format!("{}/{} ({})", cfg.ip.address(), cfg.ip.prefix_len(), cfg.source.name())
+    } else if matches!(set.mode, crate::net::netconfig::Mode::Dhcp) {
+        String::from("asking DHCP...")
+    } else {
+        String::from("none")
+    };
+    let dns: Vec<String> = cfg.dns.iter().map(|d| format!("{}", d)).collect();
+    let dns = format!("{}{}", if dns.is_empty() { String::from("none") } else { dns.join(", ") },
+        crate::net::network::dns_origin(&set));
+    (addr, dns)
+}
 
 pub const DEFAULT_PATH: &str = "/SHELL.VSH";
 
@@ -471,6 +492,37 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(other) => Err(format!("time_rtc_local(local): expected true or false, got {}", other.to_display())),
             Err(e) => Err(e),
         },
+        // The network (net::netconfig): how it's set up and what's in force;
+        // DHCP; an address or DNS servers to give (in the terminal: NET SET
+        // STATIC, NET DNS, prefilled).
+        "net_status" => {
+            let (address, dns) = net_texts();
+            let mut o = BTreeMap::new();
+            o.insert(String::from("dhcp"), VValue::Boolean(matches!(crate::net::netconfig::settings().mode, crate::net::netconfig::Mode::Dhcp)));
+            o.insert(String::from("address"), VValue::String(address));
+            o.insert(String::from("dns"), VValue::String(dns));
+            Ok(VValue::Object(o))
+        }
+        "net_use_dhcp" => {
+            let mut s = crate::net::netconfig::settings();
+            s.mode = crate::net::netconfig::Mode::Dhcp;
+            s.dns.clear();
+            match crate::net::netconfig::set(s) {
+                Ok(()) => Ok(VValue::Boolean(true)),
+                Err(e) => {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Network", e);
+                    Ok(VValue::Boolean(false))
+                }
+            }
+        }
+        "net_dialog" => match one(name) {
+            Ok(VValue::String(kind)) => {
+                request_terminal(if kind == "dns" { "net dns " } else { "net set static " }, false);
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("net_dialog(kind): expected \"address\" or \"dns\", got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
         "time_set_dialog" => {
             request_terminal("date set ", false);
             Ok(VValue::None)
@@ -795,6 +847,13 @@ pub fn pump(ms: u64) -> bool {
         let unread = crate::gui::desktop::NOTIF_SYS.lock().unread;
         eng.set_global("NOTIFY_COUNT", VValue::Integer(unread as i64));
         eng.set_global("VOLUME_MUTED", VValue::Boolean(crate::drivers::audio::muted()));
+        // The network as it is (Settings' labels read these, so they follow
+        // DHCP and changes), once a second.
+        if now_sec != LAST_NET_SEC.swap(now_sec, Ordering::Relaxed) {
+            let (addr, dns) = net_texts();
+            eng.set_global("NET_ADDRESS", VValue::String(addr));
+            eng.set_global("NET_DNS", VValue::String(dns));
+        }
         // Security or Performance Mode, for the tray (kept as it was if the
         // policy is being changed right now).
         if let Some(policy) = crate::security::policy::POLICY.try_lock() {

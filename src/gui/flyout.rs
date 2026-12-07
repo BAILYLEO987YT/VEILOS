@@ -259,9 +259,13 @@ fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
     if crate::net::network::is_ready() {
         lines.push((String::from("Wired: connected"), p.success));
         if let Some(cfg) = crate::net::network::NETWORK_CONFIG.try_lock() {
-            lines.push((format!("Address {}/{}", cfg.ip.address(), cfg.ip.prefix_len()), p.text_primary));
+            lines.push((format!("Address {}/{} ({})", cfg.ip.address(), cfg.ip.prefix_len(), cfg.source.name()), p.text_primary));
             if let Some(gw) = cfg.gateway {
                 lines.push((format!("Gateway {}", gw), p.text_secondary));
+            }
+            if !cfg.dns.is_empty() {
+                let dns: Vec<String> = cfg.dns.iter().map(|d| format!("{}", d)).collect();
+                lines.push((format!("DNS {}", dns.join(", ")), p.text_secondary));
             }
         }
         for l in crate::net::network::nic_status() {
@@ -280,5 +284,5 @@ fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette
     for (i, (text, colour)) in lines.iter().take(max_lines).enumerate() {
         r.draw_text(&r.fit_text(text, room), b.x + 14, b.y + 40 + i as i32 * 20, *colour);
     }
-    r.draw_text(&r.fit_text("More: NET STATUS, WIFI (Terminal)", room), b.x + 14, b.y + b.h as i32 - 22, p.text_disabled);
+    r.draw_text(&r.fit_text("Change it in Settings (Network)", room), b.x + 14, b.y + b.h as i32 - 22, p.text_disabled);
 }

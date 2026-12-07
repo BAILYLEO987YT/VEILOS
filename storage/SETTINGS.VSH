@@ -37,6 +37,9 @@ var S_STEPS_ADMIN: string = "";
 var S_STEPS_STD:   string = "";
 var S_TZ:          string = "";
 var S_RTC:         string = "";
+// NET_ADDRESS and NET_DNS: the kernel keeps them current.
+var NET_ADDRESS:   string = "";
+var NET_DNS:       string = "";
 var S_POLICY = {};
 
 var settings_ref:      element_ref;
@@ -51,9 +54,9 @@ var settings_method_btns: list = [];
 var SettingsPanel: element.panel = {
     ...Surface,
     visible:          SETTINGS_OPEN,
-    position:         (240, 40, 0),
+    position:         (240, 24, 0),
     anchor:           ("left", "top"),
-    size:             (560, 670),
+    size:             (560, 708),
     background:       THEME[surface_raised],
     border_thickness: 1,
     border_radius:    8,
@@ -131,6 +134,8 @@ var StepsAdmText: element.label = { ...SettingsText, text: "Admins need a passwo
 var StepsStdText: element.label = { ...SettingsText, text: "Standard users need a password: {S_STEPS_STD}" };
 var TzText:       element.label = { ...SettingsText, text: "Time zone: {S_TZ}" };
 var RtcText:      element.label = { ...SettingsText, text: "The PC's clock keeps {S_RTC}" };
+var NetText:      element.label = { ...SettingsText, text: "Network: {NET_ADDRESS}" };
+var DnsText:      element.label = { ...SettingsText, text: "  DNS: {NET_DNS}" };
 
 var AccountList: element.column = {
     visible: S_ADMIN,
@@ -160,6 +165,9 @@ var MethodBtn:        element.button = { ...SettingsButton, on_click: settings_m
 var TzBtn:            element.button = { ...SettingsSmall, on_click: settings_tz_click };
 var RtcBtn:           element.button = { ...SettingsButton, label: "Change", on_click: settings_rtc_toggle };
 var TimeSetBtn:       element.button = { ...SettingsButton, label: "Set the time...", on_click: settings_time_set };
+var NetDhcpBtn:       element.button = { ...SettingsButton, label: "Use DHCP", on_click: settings_net_dhcp };
+var NetAddrBtn:       element.button = { ...SettingsButton, label: "Set address...", on_click: settings_net_address };
+var NetDnsBtn:        element.button = { ...SettingsButton, label: "Set DNS...", on_click: settings_net_dns };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
 
 // One account in the list: its name is published on each button
@@ -310,6 +318,24 @@ function settings_rtc_toggle() {
     settings_refresh();
 }
 
+// The network (administrators): DHCP; an address or DNS servers to give,
+// in a terminal (NET SET STATIC, NET DNS), as there's no box to type them
+// in here.
+function settings_net_dhcp() {
+    net_use_dhcp();
+    settings_refresh();
+}
+
+function settings_net_address() {
+    SETTINGS_OPEN = false;
+    net_dialog("address");
+}
+
+function settings_net_dns() {
+    SETTINGS_OPEN = false;
+    net_dialog("dns");
+}
+
 function settings_time_set() {
     SETTINGS_OPEN = false;
     time_set_dialog();
@@ -415,6 +441,13 @@ function settings_build(parent) {
     var gr: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(GuestText, parent: gr);
     add element.button(GuestBtn, parent: gr);
+    var nr: element_ref = add element.row(AdminRow, parent: settings_ref);
+    add element.label(NetText, parent: nr);
+    add element.button(NetDhcpBtn, parent: nr);
+    var nr2: element_ref = add element.row(AdminRow, parent: settings_ref);
+    add element.label(DnsText, parent: nr2);
+    add element.button(NetAddrBtn, parent: nr2);
+    add element.button(NetDnsBtn, parent: nr2);
     var bo: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(BackoffText, parent: bo);
     var bo2: element_ref = add element.row(AdminRow, parent: settings_ref);

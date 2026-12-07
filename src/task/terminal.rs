@@ -872,7 +872,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
-            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  UPTIME  FREE  NET STATUS  PEERS  DMESG [text]"));
+            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  UPTIME  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
@@ -1834,29 +1834,69 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("  (per-allocation tracking not yet implemented)"));
         }
         "NET" => {
+            // NET [STATUS]; NET SET DHCP; NET SET STATIC <ip/prefix>
+            // [gateway]; NET DNS AUTO | <server> [server...] (netconfig).
+            use crate::net::netconfig::{self, Mode, Settings};
             let sub = parts.get(1).copied().unwrap_or("STATUS");
+            let change = |history: &mut Vec<String>, new: Settings| match netconfig::set(new) {
+                Ok(()) => history.push(String::from("  Set: it applies in a moment (NET STATUS).")),
+                Err(e) => history.push(alloc::format!("  Not set: {}", e)),
+            };
             match sub {
                 "STATUS" => {
-                    if crate::net::network::is_ready() {
-                        history.push(String::from(if crate::net::network::on_fallback_address() {
-                            "  Network: NO DHCP ANSWER (fallback address; still asking)"
-                        } else {
-                            "  Network: ONLINE"
-                        }));
-                        let cfg = crate::net::network::NETWORK_CONFIG.lock();
-                        history.push(alloc::format!("  IP:      {}/{}", cfg.ip.address(), cfg.ip.prefix_len()));
-                        if let Some(gw) = cfg.gateway { history.push(alloc::format!("  Gateway: {}", gw)); }
-                        if let Some(dns) = cfg.dns     { history.push(alloc::format!("  DNS:     {}", dns)); }
-                        drop(cfg);
-                        // The NICs behind the one logical interface (HAL 7E).
-                        history.extend(crate::net::network::nic_status());
-                    } else {
-                        history.push(String::from("  Network: OFFLINE (no NIC or DHCP pending)"));
-                        // Still show the NICs: "no link" and "no DHCP answer" differ.
-                        history.extend(crate::net::network::nic_status());
-                    }
+                    let cfg = crate::net::network::NETWORK_CONFIG.lock().clone();
+                    let set = netconfig::settings();
+                    history.push(alloc::format!("  Network: {}", if crate::net::network::is_ready() { "ONLINE" } else { "OFFLINE (no link, or no address yet)" }));
+                    history.push(alloc::format!("  Address: {}/{} ({}; set to {})", cfg.ip.address(), cfg.ip.prefix_len(), cfg.source.name(),
+                        match set.mode { Mode::Dhcp => "DHCP", Mode::Static { .. } => "static" }));
+                    if let Some(gw) = cfg.gateway { history.push(alloc::format!("  Gateway: {}", gw)); }
+                    let dns: Vec<String> = cfg.dns.iter().map(|d| alloc::format!("{}", d)).collect();
+                    history.push(alloc::format!("  DNS:     {}{}", if dns.is_empty() { String::from("none") } else { dns.join(", ") },
+                        crate::net::network::dns_origin(&set)));
+                    // The NICs behind the one logical interface (HAL 7E).
+                    history.extend(crate::net::network::nic_status());
                 }
-                _ => history.push(String::from("Usage: NET STATUS")),
+                "SET" => {
+                    let mut new = netconfig::settings();
+                    match parts.get(2).copied() {
+                        Some("DHCP") => new.mode = Mode::Dhcp,
+                        Some("STATIC") => {
+                            let Some(ip) = typed.get(3).and_then(|v| netconfig::parse_cidr(v)) else {
+                                history.push(String::from("Usage: NET SET STATIC <ip>/<prefix> [gateway]   e.g. NET SET STATIC 192.168.1.20/24 192.168.1.1"));
+                                return;
+                            };
+                            let gateway = match typed.get(4) {
+                                Some(g) => match netconfig::parse_ip(g) {
+                                    Some(g) => Some(g),
+                                    None => { history.push(alloc::format!("  Not an address: {}", g)); return; }
+                                },
+                                None => None,
+                            };
+                            new.mode = Mode::Static { ip, gateway };
+                        }
+                        _ => { history.push(String::from("Usage: NET SET DHCP | NET SET STATIC <ip>/<prefix> [gateway]")); return; }
+                    }
+                    change(history, new);
+                }
+                "DNS" => {
+                    let mut new = netconfig::settings();
+                    match parts.get(2).copied() {
+                        Some("AUTO") => new.dns.clear(),
+                        Some(_) => {
+                            let mut list = Vec::new();
+                            for v in &typed[2..] {
+                                match netconfig::parse_ip(v) {
+                                    Some(a) => list.push(a),
+                                    None => { history.push(alloc::format!("  Not an address: {}", v)); return; }
+                                }
+                            }
+                            new.dns = list.into_iter().take(4).collect();
+                        }
+                        None => { history.push(String::from("Usage: NET DNS AUTO | NET DNS <server> [server...]")); return; }
+                    }
+                    change(history, new);
+                }
+                _ => history.push(String::from("Usage: NET [STATUS] | NET SET DHCP | NET SET STATIC <ip/prefix> [gw] | NET DNS AUTO|<servers>")),
             }
         }
         "PEERS" => {

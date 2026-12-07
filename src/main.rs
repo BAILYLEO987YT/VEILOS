@@ -520,6 +520,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sys::timezone::load();
     // The volume, mute and output kept (audio.rs).
     crate::drivers::audio::load_settings();
+    // The network's settings kept: DHCP or an address given, DNS.
+    crate::net::netconfig::load();
     crate::sys::mce::report_previous();
     if crate::fs::block::root_on_ram_disk() {
         crate::gui::desktop::notify(
