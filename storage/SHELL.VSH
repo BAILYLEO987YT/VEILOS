@@ -111,6 +111,8 @@ var VOLUME_LEVEL:   int   = 65;      // 0 - 100
 var VOLUME_MUTED:   bool  = false;   // the kernel updates it
 var NETWORK_UP:     bool  = true;
 var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the kernel updates it
+var KBD_SHORT:      string = "US";  // the keyboard layout in use; the kernel updates it
+var KBD_COUNT:      int   = 1;       // how many layouts the user has
 
 // Transient: holds references to open-window taskbar buttons.
 // Populated and drained by handlers in Section 7.
@@ -359,6 +361,16 @@ var VolumeLabel: element.label = {
     ...TrayLabel,
     text: "{if(VOLUME_MUTED, \"Muted\", \"Vol\")} {if(VOLUME_MUTED, \"\", format(int, VOLUME_LEVEL))}",
     on_click: handle_volume_click,
+};
+
+// -- Tray: keyboard layout -------------------------------------
+// The layout in use (KBD_SHORT, kept by the kernel), shown when the
+// user has more than one; clicking goes to the next, as Win+Space.
+var KeyboardLabel: element.label = {
+    ...TrayLabel,
+    text:     "{KBD_SHORT}",
+    visible:  KBD_COUNT > 1,
+    on_click: { launch("keyboard"); },
 };
 
 // -- Tray: network indicator -----------------------------------
@@ -808,6 +820,7 @@ on_event start {
     // 5. Right group: tray indicators, divider, clock.
     //    Order within the group matters - flow places them left
     //    to right in the order added.
+    add element.label(KeyboardLabel,  parent: taskbar_right_ref);
     add element.label(VolumeLabel,    parent: taskbar_right_ref);
     add element.label(NetworkLabel,   parent: taskbar_right_ref);
     add element.label(ModeLabel,      parent: taskbar_right_ref);

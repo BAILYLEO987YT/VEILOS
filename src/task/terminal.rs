@@ -838,7 +838,7 @@ pub const COMMANDS: &[&str] = &[
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
     "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
-    "UPTIME", "TZ", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
+    "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
@@ -872,7 +872,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
-            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  UPTIME  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
+            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
@@ -1600,6 +1600,51 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             for l in out {
                 crate::serial_println!("[KEYS] {}", l);
                 history.push(l);
+            }
+        }
+        "KEYBOARD" => {
+            // KEYBOARD: the layouts (the first in use at sign-in) and the
+            // one in use; KEYBOARD LIST: those there are; KEYBOARD SET de,us:
+            // this user's; KEYBOARD NEXT: as Win+Space; KEYBOARD SIGNIN
+            // (administrators): mine for the sign-in screen too.
+            use crate::sys::keyboard_layout as kl;
+            use nt_abi::kbd::LAYOUTS;
+            match parts.get(1).copied() {
+                Some("LIST") => {
+                    for l in LAYOUTS.iter() {
+                        history.push(alloc::format!("  {:8} {}", l.id, l.name));
+                    }
+                }
+                Some("SET") => {
+                    let want = typed[2..].join(" ");
+                    let mut list = Vec::new();
+                    for id in want.split([',', ' ']).filter(|s| !s.is_empty()) {
+                        match nt_abi::kbd::by_id(id) {
+                            Some(i) => list.push(i),
+                            None => {
+                                history.push(alloc::format!("  No layout {}: KEYBOARD LIST shows them", id));
+                                return;
+                            }
+                        }
+                    }
+                    match kl::set_list(&list) {
+                        Ok(()) => history.push(alloc::format!("  Keyboard: {}", kl::list_text(&kl::list()))),
+                        Err(e) => history.push(alloc::format!("  Not changed: {}", e)),
+                    }
+                }
+                Some("NEXT") => match kl::next() {
+                    Some(i) => history.push(alloc::format!("  Now: {}", LAYOUTS[i].name)),
+                    None => history.push(String::from("  There's only the one layout (KEYBOARD SET adds others).")),
+                },
+                Some("SIGNIN") => match kl::copy_to_signin() {
+                    Ok(()) => history.push(alloc::format!("  The sign-in screen's: {}", kl::list_text(&kl::signin_layouts()))),
+                    Err(e) => history.push(alloc::format!("  Not changed: {}", e)),
+                },
+                _ => {
+                    history.push(alloc::format!("  {} (in use: {})", kl::list_text(&kl::list()), kl::info().name));
+                    history.push(alloc::format!("  The sign-in screen's: {}", kl::list_text(&kl::signin_layouts())));
+                    history.push(String::from("  KEYBOARD LIST, KEYBOARD SET <ids, first in use>, KEYBOARD NEXT (Win+Space), KEYBOARD SIGNIN"));
+                }
             }
         }
         "SOUND" => {

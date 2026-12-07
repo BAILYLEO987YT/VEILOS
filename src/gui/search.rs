@@ -92,6 +92,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel, "Settings", "Accounts, sign-in, lock timeout, policies", "settings options preferences accounts users policy guest lock timeout pin"),
     (Setting::Password, "Change your password", "In the Terminal (PASSWD)", "password passwd change sign-in security"),
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
+    (Setting::Panel, "Keyboard layout", "Settings: your layouts (Win+Space switches)", "keyboard layout language input azerty qwertz dvorak colemak german french uk japanese"),
     (Setting::Network, "Network", "Wired and Wi-Fi connections", "network internet wifi wi-fi ethernet ip address"),
     (Setting::Notifications, "Notifications", "History and Do not disturb", "notifications do not disturb dnd calendar date"),
     (Setting::Lock, "Lock the screen", "Win+L", "lock screen away"),

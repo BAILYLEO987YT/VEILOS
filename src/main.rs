@@ -29,12 +29,13 @@ use core::panic::PanicInfo;
 use core::fmt::{self, Write};
 use spin::Mutex;
 use uart_16550::SerialPort;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
+use pc_keyboard::{DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 use bootloader_api::{BootInfo, BootloaderConfig, entry_point};
 
 /// Persistent keyboard decoder state — shared across all frames of the
 /// gui_refresh_task so that modifier keys (Shift, Caps-Lock) are remembered.
-static KB: spin::Mutex<Option<Keyboard<layouts::Us104Key, ScancodeSet1>>> =
+/// The layout is the one in use (sys::keyboard_layout), read at each key.
+static KB: spin::Mutex<Option<Keyboard<crate::sys::keyboard_layout::Active, ScancodeSet1>>> =
     spin::Mutex::new(None);
 
 // -----| serial port |-----
@@ -522,6 +523,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::drivers::audio::load_settings();
     // The network's settings kept: DHCP or an address given, DNS.
     crate::net::netconfig::load();
+    // The sign-in screen's keyboard layouts (each user's come at sign-in).
+    crate::sys::keyboard_layout::load();
     crate::sys::mce::report_previous();
     if crate::fs::block::root_on_ram_disk() {
         crate::gui::desktop::notify(
@@ -689,22 +692,26 @@ static CLIP_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::ne
 /// False if it isn't one, and the key goes on as usual.
 fn win_shortcut(code: u16) -> bool {
     use pc_keyboard::KeyCode;
-    match code {
+    // The letter shortcuts go by the key that types the letter in the
+    // layout in use (Win+L on AZERTY or Dvorak is the key marked L), as on
+    // Windows.
+    let letter = if code < 0x80 { crate::sys::keyboard_layout::letter_of_scan(code as u8) } else { None };
+    match (code, letter) {
         // Win+L: lock the desktop.
-        0x26 => crate::gui::desktop::lock_desktop(),
+        (_, Some('l')) => crate::gui::desktop::lock_desktop(),
         // Win+D: show the desktop, or bring the windows back.
-        0x20 => crate::gui::desktop::show_desktop(),
+        (_, Some('d')) => crate::gui::desktop::show_desktop(),
         // Win+E: a File Manager.
-        0x12 => crate::vsh::shell::open_app("files"),
+        (_, Some('e')) => crate::vsh::shell::open_app("files"),
         // Win+N: the notification centre.
-        0x31 => crate::gui::notif_center::toggle(),
+        (_, Some('n')) => crate::gui::notif_center::toggle(),
         // Win+S: Search.
-        0x1F => crate::gui::search::toggle(),
+        (_, Some('s')) => crate::gui::search::toggle(),
         // Win+arrows: move the focused window between tiles.
-        0xE048 => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
-        0xE050 => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
-        0xE04B => crate::gui::desktop::tile_focused(KeyCode::ArrowLeft),
-        0xE04D => crate::gui::desktop::tile_focused(KeyCode::ArrowRight),
+        (0xE048, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
+        (0xE050, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
+        (0xE04B, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowLeft),
+        (0xE04D, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowRight),
         _ => return false,
     }
     true
@@ -812,7 +819,7 @@ async fn gui_refresh_task() {
                 if kb_guard.is_none() {
                     *kb_guard = Some(Keyboard::new(
                         ScancodeSet1::new(),
-                        layouts::Us104Key,
+                        crate::sys::keyboard_layout::Active,
                         HandleControl::Ignore,
                     ));
                 }
@@ -870,10 +877,13 @@ async fn gui_refresh_task() {
                     0xAA | 0xB6 if !extended => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
                     0x1D        => { CTRL_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }  // LCtrl down (also RCtrl via 0xE0 prefix)
                     0x9D        => { CTRL_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LCtrl/RCtrl up
-                    0x38        => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // LAlt down
+                    // Right Alt (E0 38) is Alt too, but not on a layout
+                    // where it's AltGr: AltGr+Q types @ on German, it's no
+                    // Alt shortcut.
+                    0x38 if !(extended && crate::sys::keyboard_layout::info().altgr) => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // Alt down
                     // Caps Lock pressed: the login screen warns while it's on.
                     0x3A        => { crate::gui::login::CAPS_LOCK.fetch_xor(true, core::sync::atomic::Ordering::Relaxed); }
-                    0xB8        => { ALT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); }  // LAlt up
+                    0xB8 if !(extended && crate::sys::keyboard_layout::info().altgr) => { ALT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); }  // Alt up
                     _ => {}
                 } }
 
@@ -935,6 +945,14 @@ async fn gui_refresh_task() {
                         true
                     } else if held != 0 && code == held {
                         // The key repeating while held: the shortcut ran once.
+                        true
+                    } else if sc == 0x39 && WIN_HELD.load(Relaxed) {
+                        // Win+Space: the next keyboard layout (on the
+                        // sign-in and lock screens too).
+                        if crate::sys::keyboard_layout::next().is_some() {
+                            crate::gui::login::mark_dirty();
+                        }
+                        SHORTCUT_KEY.store(code, Relaxed);
                         true
                     } else if sc >= 0x80 || !on_desktop {
                         false
@@ -1038,6 +1056,19 @@ async fn gui_refresh_task() {
                         let mut kb_guard = KB.lock();
                         kb_guard.as_mut().unwrap().process_keyevent(ev.clone())
                     };
+                    // Dead keys (^ then e is ê): a dead key types nothing
+                    // yet; the key after it types the letter they make, or
+                    // the dead key's own character first (`before`). Not
+                    // with Ctrl, whose keys are shortcuts.
+                    let mut before = None;
+                    let maybe_key = match maybe_key {
+                        Some(DecodedKey::Unicode(ch)) if !CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed) => {
+                            let (b, c) = crate::sys::keyboard_layout::typed(ev.code, ch);
+                            before = b;
+                            c.map(DecodedKey::Unicode)
+                        }
+                        other => other,
+                    };
 
                     // Ctrl+Shift+C / Ctrl+Shift+V copy and paste in a
                     // terminal running a console program, which otherwise
@@ -1045,9 +1076,10 @@ async fn gui_refresh_task() {
                     // The key's release is kept from the program too.
                     if !program_key && on_desktop {
                         use core::sync::atomic::Ordering::Relaxed;
-                        let code = match ev.code {
-                            pc_keyboard::KeyCode::C => 1,
-                            pc_keyboard::KeyCode::V => 2,
+                        // The keys that type C and V in the layout in use.
+                        let code = match crate::sys::keyboard_layout::letter(ev.code) {
+                            Some('c') => 1,
+                            Some('v') => 2,
                             _ => 0,
                         };
                         if code != 0 {
@@ -1078,7 +1110,14 @@ async fn gui_refresh_task() {
                     // have the keys.
                     if !program_key && !crate::gui::desktop::dialog_has_keys() && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
                         let decoded = match maybe_key { Some(DecodedKey::Unicode(c)) => Some(c), _ => None };
-                        if crate::userland::apps::console_key(ev.code, ev.state, decoded) {
+                        // AltGr comes with left Ctrl, as on Windows (nt::user
+                        // key_event has it for window programs).
+                        if matches!(ev.code, pc_keyboard::KeyCode::RAltGr | pc_keyboard::KeyCode::RAlt2)
+                            && crate::sys::keyboard_layout::info().altgr
+                        {
+                            crate::userland::apps::console_key(pc_keyboard::KeyCode::LControl, ev.state, None, None);
+                        }
+                        if crate::userland::apps::console_key(ev.code, ev.state, decoded, before) {
                             crate::security::users::SESSION.lock().touch();
                             ui_dirty = true;
                             continue;
@@ -1107,15 +1146,10 @@ async fn gui_refresh_task() {
                                         _ => {} // Fall through to normal dispatch
                                     }
                                 }
+                                if let Some(b) = before {
+                                    crate::gui::desktop::dispatch_key(b);
+                                }
                                 crate::gui::desktop::dispatch_key(ch);
-                            }
-                            // pc-keyboard 0.7 decodes the US backslash key
-                            // (scancode 0x2B) as Oem7, which its Us104 layout
-                            // doesn't map: it is '\' (or '|' with Shift).
-                            DecodedKey::RawKey(pc_keyboard::KeyCode::Oem7) => {
-                                crate::security::users::SESSION.lock().touch();
-                                let shift = SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-                                crate::gui::desktop::dispatch_key(if shift { '|' } else { '\\' });
                             }
                             DecodedKey::RawKey(key) => {
                                 crate::security::users::SESSION.lock().touch();

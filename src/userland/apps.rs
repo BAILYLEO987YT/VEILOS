@@ -4512,7 +4512,11 @@ static KEY_CHARS: [core::sync::atomic::AtomicU16; 256] = [const { core::sync::at
 /// keyboard: it becomes key events for that console, with the key's VK,
 /// scan code, character and the modifiers held, as a Windows keyboard makes
 /// them. False if no such terminal has the keyboard.
-pub fn console_key(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState, decoded: Option<char>) -> bool {
+///
+/// `decoded` is the character the key types (none for a dead key, which
+/// waits for the next); `before`, a dead key's own character to come
+/// first, when the key after it didn't go with it (sys::keyboard_layout).
+pub fn console_key(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState, decoded: Option<char>, before: Option<char>) -> bool {
     // These wait rather than try: a program drawing holds the terminal's lock
     // often, and a key that doesn't get through here is lost.
     let Some(id) = crate::gui::desktop::DESKTOP_WM.lock().focused_id else { return false };
@@ -4530,19 +4534,25 @@ pub fn console_key(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState, deco
         0x2E => 0, // Delete makes no character
         // Ctrl with a letter: the control character (Ctrl+C is 3).
         0x41..=0x5A if ctrl && !alt => vk - 0x40,
+        // Ctrl+Alt: AltGr's character where the layout has AltGr (below);
+        // nothing where it hasn't, as on Windows.
+        _ if ctrl && alt && !crate::sys::keyboard_layout::info().altgr => 0,
         // Ctrl+Space, Ctrl+[, ], backslash: NUL, ESC, GS, FS.
         0x20 if ctrl => 0,
         0xDB if ctrl => 0x1B,
         0xDD if ctrl => 0x1D,
         0xDC if ctrl => 0x1C,
-        // pc-keyboard leaves this key undecoded (see main.rs).
-        0xDC if decoded.is_none() => if mods & 0x10 != 0 { b'|' as u16 } else { b'\\' as u16 },
         _ => match decoded {
             Some(c) if (c as u32) < 0x10000 && c as u32 != 0x7F => c as u16,
             _ => 0,
         },
     };
     let mut records = alloc::vec::Vec::new();
+    // The dead key's character, as a press and release of the key, first.
+    if let Some(b) = before.filter(|&b| (b as u32) < 0x10000) {
+        records.push(crate::nt::console::key_record_scan(true, vk, scan, b as u16, mods));
+        records.push(crate::nt::console::key_record_scan(false, vk, scan, b as u16, mods));
+    }
     let mut push = |down: bool| {
         let c = if down {
             KEY_CHARS[vk as usize & 0xFF].store(ch, core::sync::atomic::Ordering::Relaxed);

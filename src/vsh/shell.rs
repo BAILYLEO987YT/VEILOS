@@ -274,6 +274,8 @@ pub const APPS: &[&str] = &[
     "notifications",
     // Logs (userland::log_viewer).
     "logs",
+    // The tray's keyboard layout (the next one).
+    "keyboard",
 ];
 
 pub fn is_active() -> bool {
@@ -491,6 +493,79 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             },
             Ok(other) => Err(format!("time_rtc_local(local): expected true or false, got {}", other.to_display())),
             Err(e) => Err(e),
+        },
+        // Keyboard layouts (sys::keyboard_layout): this user's list (the first
+        // in use at sign-in), the one in use, and the sign-in screen's.
+        "keyboard" => {
+            use crate::sys::keyboard_layout as kl;
+            let list = kl::list();
+            let mut o = BTreeMap::new();
+            o.insert(String::from("name"), VValue::String(String::from(kl::info().name)));
+            o.insert(String::from("first"), VValue::String(String::from(nt_abi::kbd::LAYOUTS[list[0]].name)));
+            let others: Vec<usize> = list[1..].to_vec();
+            o.insert(String::from("others"), VValue::String(if others.is_empty() {
+                String::from("none")
+            } else {
+                kl::list_text(&others)
+            }));
+            o.insert(String::from("count"), VValue::Integer(list.len() as i64));
+            let signin = kl::signin_layouts();
+            o.insert(String::from("signin"), VValue::String(kl::list_text(&signin)));
+            o.insert(String::from("signin_first"), VValue::String(String::from(nt_abi::kbd::LAYOUTS[signin[0]].name)));
+            o.insert(String::from("signin_count"), VValue::Integer(signin.len() as i64));
+            Ok(VValue::Object(o))
+        }
+        // keyboard_step(slot, delta): the layout in the list's `slot` (0 the
+        // first) to the next or previous one not already in it; past the
+        // last, a slot after the first is taken out ("none").
+        "keyboard_step" => match args {
+            [CallArg { value: VValue::Integer(slot), .. }, CallArg { value: VValue::Integer(d), .. }] => {
+                use crate::sys::keyboard_layout as kl;
+                let n = nt_abi::kbd::LAYOUTS.len() as i64;
+                let mut list = kl::list();
+                let slot = (*slot).clamp(0, list.len().min(nt_abi::kbd::MAX_LIST - 1) as i64) as usize;
+                // The choices: the layouts not elsewhere in the list, and
+                // for a slot after the first, none (`n`).
+                let now = list.get(slot).map_or(n, |&i| i as i64);
+                let mut to = now;
+                let pick = loop {
+                    to = (to + d.signum()).rem_euclid(n + 1);
+                    if to == now {
+                        break None;
+                    }
+                    if to == n {
+                        if slot > 0 {
+                            break Some(None);
+                        }
+                        continue;
+                    }
+                    if !list.iter().enumerate().any(|(j, &i)| j != slot && i as i64 == to) {
+                        break Some(Some(to as usize));
+                    }
+                };
+                match pick {
+                    Some(Some(i)) if slot < list.len() => list[slot] = i,
+                    Some(Some(i)) => list.push(i),
+                    Some(None) if slot < list.len() => { list.remove(slot); }
+                    _ => return Some(Ok(VValue::Boolean(false))),
+                }
+                match kl::set_list(&list) {
+                    Ok(()) => Ok(VValue::Boolean(true)),
+                    Err(e) => {
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Keyboard", e);
+                        Ok(VValue::Boolean(false))
+                    }
+                }
+            }
+            _ => Err(String::from("keyboard_step(slot, delta): expected two numbers")),
+        },
+        // An administrator's layouts for the sign-in screen too.
+        "keyboard_signin" => match crate::sys::keyboard_layout::copy_to_signin() {
+            Ok(()) => Ok(VValue::Boolean(true)),
+            Err(e) => {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Keyboard", e);
+                Ok(VValue::Boolean(false))
+            }
         },
         // The network (net::netconfig): how it's set up and what's in force;
         // DHCP; an address or DNS servers to give (in the terminal: NET SET
@@ -847,6 +922,9 @@ pub fn pump(ms: u64) -> bool {
         let unread = crate::gui::desktop::NOTIF_SYS.lock().unread;
         eng.set_global("NOTIFY_COUNT", VValue::Integer(unread as i64));
         eng.set_global("VOLUME_MUTED", VValue::Boolean(crate::drivers::audio::muted()));
+        // The keyboard layout in use, for the tray (shown with more than one).
+        eng.set_global("KBD_SHORT", VValue::String(String::from(crate::sys::keyboard_layout::info().short)));
+        eng.set_global("KBD_COUNT", VValue::Integer(crate::sys::keyboard_layout::list().len() as i64));
         // The network as it is (Settings' labels read these, so they follow
         // DHCP and changes), once a second.
         if now_sec != LAST_NET_SEC.swap(now_sec, Ordering::Relaxed) {
@@ -934,6 +1012,8 @@ fn run_action(a: OsAction) {
                 // The tray's flyouts (gui::flyout).
                 "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
                 "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
+                // The tray's keyboard layout: the next one, as Win+Space.
+                "keyboard" => { let _ = crate::sys::keyboard_layout::next(); }
                 // The launcher: an open one is reused.
                 // Search (gui::search): apps, settings, files, commands.
                 "search" => crate::gui::search::toggle(),

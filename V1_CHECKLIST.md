@@ -80,7 +80,7 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 | ✅ | Text editor (own + Windows Notepad), image viewer | ✅ | |
 | **1.0** | File manager that can copy, move, rename, delete, make folders, and drag-and-drop | ⚠️ | Browses and opens files only. Everything else is done in the terminal. |
 | **1.0** | Settings app with working controls (display, network, sound, users, date/time) | ⚠️ | Mostly `config.vsh` edits. Since 2026-11-17 the network panel shows the real wired connection (no made-up Wi-Fi list); the power button powers off since 2026-11-11. |
-| **1.0** | Keyboard layouts other than US | ❌ | Hard-coded `Us104Key`. (Matters if you're in the UK.) |
+| **1.0** | Keyboard layouts other than US | ✅ | US, UK, German, French AZERTY, Japanese, Dvorak, Programmer Dvorak, Colemak (`sys/keyboard_layout.rs`): a list per user and one for the sign-in screen, Win+Space and the tray switch, dead keys, AltGr, and Windows programs get each layout's virtual keys, HKL and KLID. |
 | **1.0** | Time zone / local time | ⚠️ | The CMOS clock is treated as UTC. |
 | **1.0** | Unicode text: box drawing, symbols, accents, emoji fallback | ⚠️ | Bitmap font gaps (`√`, `╌`). No CJK or emoji. |
 | | Screenshots | ❌ | |

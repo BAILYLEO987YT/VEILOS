@@ -355,6 +355,11 @@ static UI: Mutex<Option<Ui>> = Mutex::new(None);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static LAST_HALF_SECOND: AtomicU64 = AtomicU64::new(0);
 
+/// Something it shows changed (the keyboard layout, from Win+Space).
+pub fn mark_dirty() {
+    DIRTY.store(true, Ordering::Release);
+}
+
 fn set_screen(screen: Screen, look_for_account: Option<&str>) {
     let look = look_for(look_for_account);
     let mut g = UI.lock();
@@ -1241,6 +1246,19 @@ pub fn paint(ms: u64) {
     let look = ui.look.clone();
 
     rect(0, 0, sw, sh, look.bg);
+
+    // The keyboard layout a password would be typed in, in the corner
+    // (the other has the power buttons), with how to change it if there
+    // are others.
+    {
+        let kl = crate::sys::keyboard_layout::info();
+        let s = if crate::sys::keyboard_layout::list().len() > 1 {
+            format!("Keyboard: {} (Win+Space to change)", kl.name)
+        } else {
+            format!("Keyboard: {}", kl.name)
+        };
+        text::draw(Face::Ui, &s, 16, sh - 40, look.dim);
+    }
 
     // Clock and the look's welcome message (in its own fixed frame).
     let cx = if look.left { 80 + CARD_W / 2 } else { sw / 2 };

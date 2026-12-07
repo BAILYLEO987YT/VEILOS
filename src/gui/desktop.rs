@@ -2591,6 +2591,8 @@ pub fn session_started(name: &str, how: &str) {
         db.find(name).map_or((None, false), |u| (Some(u.home_dir.clone()), u.role == crate::security::users::UserRole::Guest))
     };
     crate::gui::window_places::start_session(home.clone());
+    // Their keyboard layouts, the first in use.
+    crate::sys::keyboard_layout::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
@@ -2674,6 +2676,8 @@ pub fn sign_out() {
     crate::gui::search::close();
     NOTIF_SYS.lock().end_session();
     crate::gui::window_places::end_session();
+    // The sign-in screen's keyboard layouts again.
+    crate::sys::keyboard_layout::end_session();
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);

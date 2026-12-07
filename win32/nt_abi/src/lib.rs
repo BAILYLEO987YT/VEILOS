@@ -9,6 +9,7 @@
 #![no_std]
 
 pub mod tz;
+pub mod kbd;
 
 /// NTSTATUS values used on both sides.
 pub type NtStatus = i32;
@@ -137,7 +138,8 @@ pub mod sys {
     /// VEIL_USER_TIMER(hwnd, id, interval_ms (0: kill)).
     pub const VEIL_USER_TIMER: u32 = BASE + 45;
     /// VEIL_USER_QUERY(what: 0 screen size, 1 cursor position, 2 | vk << 8 key
-    /// state [down, toggled], out: *mut [i32; 2]).
+    /// state [down, toggled], 3-6 the keyboard layout (kbd::query), out:
+    /// *mut [i32; 2]).
     pub const VEIL_USER_QUERY: u32 = BASE + 46;
     /// NtCreateSemaphore(handle_out*, access, attributes*, initial, maximum).
     pub const NT_CREATE_SEMAPHORE: u32 = BASE + 47;

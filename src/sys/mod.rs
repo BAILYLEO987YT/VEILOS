@@ -3,6 +3,7 @@
 pub mod compression;
 pub mod crash;
 pub mod timezone;
+pub mod keyboard_layout;
 pub mod debugger;
 pub mod hypervisor;
 pub mod install;

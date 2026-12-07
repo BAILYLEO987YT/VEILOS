@@ -37,6 +37,9 @@ var S_STEPS_ADMIN: string = "";
 var S_STEPS_STD:   string = "";
 var S_TZ:          string = "";
 var S_RTC:         string = "";
+var S_KBD:         string = "";
+var S_KBD_ALSO:    string = "";
+var S_KBD_SIGNIN:  string = "";
 // NET_ADDRESS and NET_DNS: the kernel keeps them current.
 var NET_ADDRESS:   string = "";
 var NET_DNS:       string = "";
@@ -130,10 +133,13 @@ var SysLockText:  element.label = { ...SettingsText, text: "Lock everyone after 
 var GuestText:    element.label = { ...SettingsText, text: "Guest account: {S_GUEST}" };
 var BackoffText:  element.label = { ...SettingsText, text: "Sign-in delay {S_BACKOFF}" };
 var LengthsText:  element.label = { ...SettingsText, text: "Shortest: {S_LENGTHS}" };
-var StepsAdmText: element.label = { ...SettingsText, text: "Admins need a password: {S_STEPS_ADMIN}" };
-var StepsStdText: element.label = { ...SettingsText, text: "Standard users need a password: {S_STEPS_STD}" };
+var StepsAdmText: element.label = { ...SettingsText, text: "Password needed: admins {S_STEPS_ADMIN}" };
+var StepsStdText: element.label = { ...SettingsText, text: "  standard users {S_STEPS_STD}" };
 var TzText:       element.label = { ...SettingsText, text: "Time zone: {S_TZ}" };
 var RtcText:      element.label = { ...SettingsText, text: "The PC's clock keeps {S_RTC}" };
+var KbdText:      element.label = { ...SettingsText, text: "Keyboard: {S_KBD}" };
+var KbdAlsoText:  element.label = { ...SettingsText, text: "  also: {S_KBD_ALSO}" };
+var KbdSigninText: element.label = { ...SettingsText, text: "  Sign-in keyboard: {S_KBD_SIGNIN}" };
 var NetText:      element.label = { ...SettingsText, text: "Network: {NET_ADDRESS}" };
 var DnsText:      element.label = { ...SettingsText, text: "  DNS: {NET_DNS}" };
 
@@ -164,6 +170,8 @@ var AccountRoleBtn:   element.button = { ...SettingsButton, on_click: settings_t
 var MethodBtn:        element.button = { ...SettingsButton, on_click: settings_method_click };
 var TzBtn:            element.button = { ...SettingsSmall, on_click: settings_tz_click };
 var RtcBtn:           element.button = { ...SettingsButton, label: "Change", on_click: settings_rtc_toggle };
+var KbdBtn:           element.button = { ...SettingsSmall, on_click: settings_kbd_click };
+var KbdSigninBtn:     element.button = { ...SettingsButton, label: "Use mine", on_click: settings_kbd_signin };
 var TimeSetBtn:       element.button = { ...SettingsButton, label: "Set the time...", on_click: settings_time_set };
 var NetDhcpBtn:       element.button = { ...SettingsButton, label: "Use DHCP", on_click: settings_net_dhcp };
 var NetAddrBtn:       element.button = { ...SettingsButton, label: "Set address...", on_click: settings_net_address };
@@ -211,6 +219,10 @@ function settings_refresh() {
     var z = time_zone();
     S_TZ          = z.name;
     S_RTC         = if(z.rtc_local, "local time (as Windows)", "UTC");
+    var k = keyboard();
+    S_KBD         = k.first;
+    S_KBD_ALSO    = k.others;
+    S_KBD_SIGNIN  = k.signin_first + if(k.signin_count > 1, " +" + format(int, k.signin_count - 1), "");
     settings_rebuild_methods();
     settings_rebuild_accounts();
 }
@@ -310,6 +322,19 @@ function settings_steps_click(self) {
 // the time itself (administrators; DATE SET in a terminal).
 function settings_tz_click(self) {
     time_zone_step(self[delta]);
+    settings_refresh();
+}
+
+// Keyboard layouts (anyone, their own): the first, in use at sign-in,
+// and another for Win+Space (more in a terminal: KEYBOARD SET). An
+// administrator's go to the sign-in screen with Use mine.
+function settings_kbd_click(self) {
+    keyboard_step(self[slot], self[delta]);
+    settings_refresh();
+}
+
+function settings_kbd_signin() {
+    keyboard_signin();
     settings_refresh();
 }
 
@@ -430,6 +455,15 @@ function settings_build(parent) {
     add element.button(RtcBtn, parent: rtc);
     add element.button(TimeSetBtn, parent: rtc);
 
+    // Keyboard layouts.
+    var kb: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    add element.label(KbdText, parent: kb);
+    add element.button(KbdBtn, parent: kb, label: "<", slot: 0, delta: -1);
+    add element.button(KbdBtn, parent: kb, label: ">", slot: 0, delta: 1);
+    add element.label(KbdAlsoText, parent: kb);
+    add element.button(KbdBtn, parent: kb, label: "<", slot: 1, delta: -1);
+    add element.button(KbdBtn, parent: kb, label: ">", slot: 1, delta: 1);
+
     // System: admins (the buttons would be refused for anyone else).
     var sys_head: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(AdminTitle, parent: sys_head, size: (300, 24));
@@ -441,6 +475,8 @@ function settings_build(parent) {
     var gr: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(GuestText, parent: gr);
     add element.button(GuestBtn, parent: gr);
+    add element.label(KbdSigninText, parent: gr);
+    add element.button(KbdSigninBtn, parent: gr);
     var nr: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(NetText, parent: nr);
     add element.button(NetDhcpBtn, parent: nr);
@@ -469,9 +505,8 @@ function settings_build(parent) {
     var st: element_ref = add element.row(AdminRow, parent: settings_ref);
     add element.label(StepsAdmText, parent: st);
     add element.button(StepsBtn, parent: st, setting: "MIN_STEPS_ADMIN");
-    var st2: element_ref = add element.row(AdminRow, parent: settings_ref);
-    add element.label(StepsStdText, parent: st2);
-    add element.button(StepsBtn, parent: st2, setting: "MIN_STEPS_STANDARD");
+    add element.label(StepsStdText, parent: st);
+    add element.button(StepsBtn, parent: st, setting: "MIN_STEPS_STANDARD");
 
     // Accounts: admins.
     var ah: element_ref = add element.row(AdminRow, parent: settings_ref);
