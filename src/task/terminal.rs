@@ -831,6 +831,20 @@ pub fn execute_remote_command(cmd: &str, history: &mut Vec<String>) {
     crate::security::access::REMOTE.store(false, Ordering::Release);
 }
 
+/// Every command word execute_command knows, for Tab completion in the
+/// terminal (userland::apps). Keep it in step with the match below.
+pub const COMMANDS: &[&str] = &[
+    "HELP", "LS", "CAT", "HEAD", "PWD", "MKDIR", "RM", "PS", "KILL", "CAPS", "POLICY", "PKG",
+    "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
+    "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
+    "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
+    "UPTIME", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
+    "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
+    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
+    "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL",
+];
+
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
     // `parts`: the words in capitals, for the command word and keywords
     // (LIST, ON, SAVE...). `typed`: the same words as typed, for what keeps
@@ -866,6 +880,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
             history.push(String::from(" UI:      OPEN [TERMINAL|EXPLORER|LAUNCHER]  CLEAR"));
+            history.push(String::from(" Editing: Up/Down earlier commands  Tab completes  Left/Right, Home/End, Ctrl+arrows  Esc clears"));
         }
 
         // -----| filesystem |-----

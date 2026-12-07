@@ -4080,6 +4080,13 @@ pub struct TerminalEmulator {
     pub window_id:    u32,
     pub history:      Vec<String>,
     pub input_buf:    String,
+    /// Where typing goes in `input_buf`, in characters.
+    cursor:           usize,
+    /// Lines run here, oldest first (Up and Down bring them back), and while
+    /// going through them, which one shows and the line being typed before.
+    commands:         Vec<String>,
+    recall:           Option<usize>,
+    draft:            String,
     /// The first line on show when scrolled back; None follows the output.
     /// `history` only grows at the end, so a line number keeps its place.
     pub scroll_anchor: Option<usize>,
@@ -4187,6 +4194,10 @@ impl TerminalEmulator {
             window_id:    0,
             history:      Vec::new(),
             input_buf:    String::new(),
+            cursor:       0,
+            commands:     Vec::new(),
+            recall:       None,
+            draft:        String::new(),
             scroll_anchor: None,
             thumb_grab:   None,
             cursor_blink: true,
@@ -4613,11 +4624,18 @@ impl TerminalEmulator {
         };
         let input_x = cx + 8 + label.chars().count() as i32 * TERM_CELL_W;
         r.draw_mono(&label, cx + 8, prompt_y + 2, text_c);
-        r.draw_mono(&shown, input_x, prompt_y + 2, Color { r: 255, g: 255, b: 255 });
+        // A line wider than the window scrolls so the cursor stays in view
+        // (one cell kept for the cursor at the end).
+        let room = ((cx + cw as i32 - 8 - input_x) / TERM_CELL_W).max(1) as usize;
+        let cursor = self.cursor.min(shown.chars().count());
+        let first = (cursor + 1).saturating_sub(room);
+        let visible: String = shown.chars().skip(first).take(room).collect();
+        r.draw_mono(&visible, input_x, prompt_y + 2, Color { r: 255, g: 255, b: 255 });
 
         if self.cursor_blink {
-            let cursor_x = input_x + shown.chars().count() as i32 * TERM_CELL_W;
-            r.fill_rect(Rect::new(cursor_x, prompt_y + 2, 6, 12), text_c);
+            let cursor_x = input_x + (cursor - first) as i32 * TERM_CELL_W;
+            // A bar under the character, so the character stays readable.
+            r.fill_rect(Rect::new(cursor_x, prompt_y + 13, TERM_CELL_W as u32, 2), text_c);
         }
         let _ = p; // suppress unused warning
     }
@@ -4634,7 +4652,9 @@ impl TerminalEmulator {
                     if chars.peek() == Some(&'\n') { chars.next(); }
                     self.on_key('\n');
                 }
-                '\n' | '\t' => self.on_key(c),
+                '\n' => self.on_key(c),
+                // Not Tab completion: a pasted tab is a space.
+                '\t' => self.on_key(' '),
                 c if c.is_control() => {}
                 c => self.on_key(c),
             }
@@ -4675,6 +4695,8 @@ impl TerminalEmulator {
                 // PASSWD, USERADD <name> [role], KEYS RELINK: ask for the
                 // passwords instead of taking them on the command line.
                 if let Some(start) = secret_prompt_for(&self.input_buf) {
+                    // The command (no password is on its line).
+                    self.remember();
                     self.history.push(alloc::format!("> {}", self.input_buf.trim()));
                     match start {
                         Ok(sp) => {
@@ -4684,6 +4706,7 @@ impl TerminalEmulator {
                         Err(msg) => self.history.push(msg),
                     }
                     self.input_buf.clear();
+                    self.cursor = 0;
                     return;
                 }
                 // The line as typed: the shell capitalises the command word
@@ -4699,6 +4722,13 @@ impl TerminalEmulator {
                 if first == "WIFI" && cmd.split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("CONNECT")) {
                     echo = mask_wifi_password(&self.input_buf);
                 }
+                // Kept for Up and Down unless it holds a password (shown
+                // masked, so it can't be run again as recalled).
+                if echo == self.input_buf {
+                    self.remember();
+                } else {
+                    self.recall = None;
+                }
                 self.history.push(alloc::format!("> {}", echo));
                 if first == "RUN" && cmd.len() > 4 {
                     // As typed: arguments keep their case.
@@ -4709,6 +4739,7 @@ impl TerminalEmulator {
                     crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
                 }
                 self.input_buf.clear();
+                self.cursor = 0;
                 // LOGOUT ran here: desktop::sign_out couldn't clear this
                 // terminal (its lock is held while it runs), so it clears
                 // itself; its window is already closed.
@@ -4716,9 +4747,231 @@ impl TerminalEmulator {
                     *self = TerminalEmulator::new_const();
                 }
             }
-            '\x08' => { self.input_buf.pop(); }
-            c if !c.is_control() => { self.input_buf.push(c); }
+            '\x08' => self.backspace(),
+            // Delete, as some layouts decode it.
+            '\x7f' => self.delete_forward(),
+            // Esc clears the line, as in cmd.
+            '\x1b' => {
+                self.set_line(String::new());
+                self.recall = None;
+            }
+            '\t' => self.complete(),
+            c if !c.is_control() => self.insert(c),
             _ => {}
+        }
+    }
+
+    /// The line's byte offset of character `n`.
+    fn byte_at(&self, n: usize) -> usize {
+        self.input_buf.char_indices().nth(n).map_or(self.input_buf.len(), |(b, _)| b)
+    }
+
+    fn line_len(&self) -> usize {
+        self.input_buf.chars().count()
+    }
+
+    /// Replace the line, the cursor at its end.
+    fn set_line(&mut self, line: String) {
+        self.input_buf = line;
+        self.cursor = self.line_len();
+    }
+
+    // An edit ends going through the lines run before: the line is the
+    // user's own now, and the next Up starts again from the latest, keeping
+    // it for Down.
+    fn insert(&mut self, c: char) {
+        self.recall = None;
+        let at = self.byte_at(self.cursor.min(self.line_len()));
+        self.input_buf.insert(at, c);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        let n = self.cursor.min(self.line_len());
+        if n == 0 { return; }
+        self.recall = None;
+        let at = self.byte_at(n - 1);
+        self.input_buf.remove(at);
+        self.cursor = n - 1;
+    }
+
+    fn delete_forward(&mut self) {
+        let n = self.cursor.min(self.line_len());
+        if n < self.line_len() {
+            self.recall = None;
+            let at = self.byte_at(n);
+            self.input_buf.remove(at);
+        }
+    }
+
+    /// The line just run, kept for Up and Down (not twice in a row; the
+    /// latest 100).
+    fn remember(&mut self) {
+        self.recall = None;
+        let line = self.input_buf.trim();
+        if line.is_empty() || self.commands.last().is_some_and(|l| l == line) {
+            return;
+        }
+        if self.commands.len() >= 100 {
+            self.commands.remove(0);
+        }
+        self.commands.push(String::from(line));
+    }
+
+    /// Up (`older`) or Down: the line run before, or after, in place of the
+    /// one typed; Down past the latest brings back what was being typed.
+    fn recall_step(&mut self, older: bool) {
+        if self.commands.is_empty() { return; }
+        let next = match (self.recall, older) {
+            (None, true) => {
+                self.draft = self.input_buf.clone();
+                Some(self.commands.len() - 1)
+            }
+            (None, false) => return,
+            (Some(0), true) => Some(0),
+            (Some(i), true) => Some(i - 1),
+            (Some(i), false) if i + 1 < self.commands.len() => Some(i + 1),
+            (Some(_), false) => None,
+        };
+        self.recall = next;
+        let line = match next {
+            Some(i) => self.commands[i].clone(),
+            None => core::mem::take(&mut self.draft),
+        };
+        self.set_line(line);
+    }
+
+    /// Ctrl+Left or Ctrl+Right: to the start of the word before, or after.
+    fn word_step(&mut self, back: bool) {
+        let chars: Vec<char> = self.input_buf.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        if back {
+            while i > 0 && chars[i - 1].is_whitespace() { i -= 1; }
+            while i > 0 && !chars[i - 1].is_whitespace() { i -= 1; }
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() { i += 1; }
+            while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+        }
+        self.cursor = i;
+    }
+
+    /// The command line's own keys: the arrows, Home, End and Delete edit
+    /// the line, Up and Down bring back lines run before. (A console
+    /// program running here has its keys from main.rs's console_key.)
+    pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
+        use pc_keyboard::KeyCode as K;
+        if self.console.as_ref().is_some_and(|c| c.is_live()) { return; }
+        self.scroll_anchor = None;
+        let ctrl = crate::CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let len = self.line_len();
+        self.cursor = self.cursor.min(len);
+        match key {
+            K::ArrowLeft if ctrl => self.word_step(true),
+            K::ArrowRight if ctrl => self.word_step(false),
+            K::ArrowLeft => self.cursor = self.cursor.saturating_sub(1),
+            K::ArrowRight => self.cursor = (self.cursor + 1).min(len),
+            K::Home => self.cursor = 0,
+            K::End => self.cursor = len,
+            K::Delete => self.delete_forward(),
+            // Not while a password is asked for: it would put a command
+            // line in its place.
+            K::ArrowUp if self.secret.is_none() => self.recall_step(true),
+            K::ArrowDown if self.secret.is_none() => self.recall_step(false),
+            _ => {}
+        }
+    }
+
+    /// Tab: complete the word before the cursor. The first word is a
+    /// command; any other a path (from `/` if it has none, as the commands
+    /// read it). One match is filled in; several fill in what they share,
+    /// and if that adds nothing they are listed.
+    fn complete(&mut self) {
+        let chars: Vec<char> = self.input_buf.chars().collect();
+        let end = self.cursor.min(chars.len());
+        let mut start = end;
+        while start > 0 && !chars[start - 1].is_whitespace() { start -= 1; }
+        let word: String = chars[start..end].iter().collect();
+        let first_word = chars[..start].iter().all(|c| c.is_whitespace());
+
+        // (completion, is a folder)
+        let mut found: Vec<(String, bool)> = Vec::new();
+        if first_word {
+            if word.is_empty() { return; }
+            // In the case typed: "ls" completes to lower case.
+            let lower = word.chars().all(|c| !c.is_ascii_uppercase());
+            for c in crate::task::terminal::COMMANDS {
+                if c.len() >= word.len() && c[..word.len()].eq_ignore_ascii_case(&word) {
+                    found.push((if lower { c.to_ascii_lowercase() } else { String::from(*c) }, false));
+                }
+            }
+        } else {
+            // The folder part as typed, and the name begun in it.
+            let (dir_typed, name) = match word.rfind('/') {
+                Some(i) => (&word[..=i], &word[i + 1..]),
+                None => ("", word.as_str()),
+            };
+            let dir = if dir_typed.is_empty() { String::from("/") }
+                else if dir_typed.starts_with('/') { String::from(dir_typed) }
+                else { alloc::format!("/{}", dir_typed) };
+            let dir_path = if dir.len() > 1 { dir.trim_end_matches('/') } else { "/" };
+            if !crate::security::access::user_may_quiet(dir_path, crate::security::access::Op::Read) { return; }
+            let Ok(entries) = VFS.list_dir(dir_path) else { return };
+            for e in entries {
+                if e.name == "." || e.name == ".." || e.name.contains(char::is_whitespace) { continue; }
+                if e.name.len() >= name.len() && e.name.is_char_boundary(name.len())
+                    && e.name[..name.len()].eq_ignore_ascii_case(name)
+                {
+                    let is_dir = matches!(e.file_type, crate::fs::vfs::FileType::Directory);
+                    found.push((alloc::format!("{}{}", dir_typed, e.name), is_dir));
+                }
+            }
+            found.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        }
+        if found.is_empty() { return; }
+
+        let replace = |me: &mut Self, with: String| {
+            me.recall = None;
+            let tail: String = chars[end..].iter().collect();
+            let head: String = chars[..start].iter().collect();
+            me.cursor = head.chars().count() + with.chars().count();
+            me.input_buf = alloc::format!("{}{}{}", head, with, tail);
+        };
+        if found.len() == 1 {
+            let (text, is_dir) = found.remove(0);
+            // A folder goes on with its contents; anything else is done.
+            let with = if is_dir { alloc::format!("{}/", text) } else { alloc::format!("{} ", text) };
+            replace(self, with);
+            return;
+        }
+        // What every match starts with (letter case aside).
+        let mut common: Vec<char> = found[0].0.chars().collect();
+        for (f, _) in &found[1..] {
+            let n = common.iter().zip(f.chars())
+                .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                .count();
+            common.truncate(n);
+        }
+        if common.len() > word.chars().count() {
+            replace(self, common.into_iter().collect());
+            return;
+        }
+        // Nothing more to fill in: list them.
+        self.history.push(alloc::format!("> {}", self.input_buf));
+        let names: Vec<String> = found.iter().map(|(f, d)| {
+            let short = f.rsplit('/').next().unwrap_or(f);
+            if *d { alloc::format!("{}/", short) } else { String::from(short) }
+        }).collect();
+        let mut line = String::from(" ");
+        for n in names.iter().take(60) {
+            if line.chars().count() + n.chars().count() + 2 > 64 {
+                self.history.push(core::mem::replace(&mut line, String::from(" ")));
+            }
+            line.push(' ');
+            line.push_str(n);
+        }
+        if line.trim().len() > 0 { self.history.push(line); }
+        if names.len() > 60 {
+            self.history.push(alloc::format!("  ({} more)", names.len() - 60));
         }
     }
 
@@ -4727,6 +4980,7 @@ impl TerminalEmulator {
         match ch {
             '\n' | '\r' => {
                 let answer = core::mem::take(&mut self.input_buf);
+                self.cursor = 0;
                 let Some(sp) = self.secret.as_mut() else { return };
                 self.history.push(alloc::format!("  {}: (hidden)", sp.question()));
                 sp.answers.push(answer);
@@ -4742,12 +4996,14 @@ impl TerminalEmulator {
                     sp.wipe();
                 }
                 wipe(&mut self.input_buf);
+                self.cursor = 0;
                 self.history.push(String::from("  cancelled; nothing changed"));
             }
-            '\x08' => { self.input_buf.pop(); }
+            '\x08' => self.backspace(),
+            '\x7f' => self.delete_forward(),
             c if !c.is_control() => {
                 if self.input_buf.chars().count() < crate::security::users::PASSWORD_MAX {
-                    self.input_buf.push(c);
+                    self.insert(c);
                 }
             }
             _ => {}
@@ -4808,7 +5064,7 @@ pub static TERMINAL_EMU: Mutex<TerminalEmulator> = Mutex::new(TerminalEmulator::
 pub fn open_terminal_with(line: &str, run: bool) {
     let Some((_id, idx)) = open_terminal(80, 80, 550, 380, 0) else { return };
     let mut term = TERMINAL_POOL[idx].lock();
-    term.input_buf = String::from(line);
+    term.set_line(String::from(line));
     if run {
         term.on_key('\n');
     }

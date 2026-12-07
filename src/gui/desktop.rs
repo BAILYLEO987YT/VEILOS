@@ -3175,6 +3175,9 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
             } else if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                 // F2, Delete, and the rename box's caret keys.
                 crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
+                // The command line's arrows, Home/End, Delete and history.
+                crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
             }
         }
     }

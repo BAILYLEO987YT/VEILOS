@@ -18,5 +18,7 @@ as icons.
   keys move a window between tiles.
 - Print Screen saves a screenshot in Pictures/
   Screenshots (Alt+Print Screen: the window).
+- In the Terminal, Up and Down bring back commands
+  run before, and Tab completes a command or path.
 
 You can delete this file.
