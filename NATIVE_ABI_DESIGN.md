@@ -387,25 +387,29 @@ management for bound devices (HAL 7G covers only unbound ones) and WDDM's GPU
 power calls. Efficiency cores need the CPU's hybrid information, which no
 VM in QEMU exposes, so that part is tested on a real hybrid CPU.
 
-**The one open problem: vendor APIs in a native-only app.** CUDA, OptiX and
-ROCm are vendor libraries (`nvcuda.dll` etc.) built for Windows: they call
-`kernel32` and the D3DKMT interface. A native-only app can't load them. The
-options, recommendation first:
+**GPU programming in a native app: VEILOS's own compute API (decided).**
+Vendor APIs such as CUDA, OptiX and ROCm are Windows libraries
+(`nvcuda.dll` etc.) that call `kernel32` and the D3DKMT interface, so a
+native-only app can't load them, and each only ever reaches one vendor's
+cards. Instead VEILOS provides **a native compute and ray-tracing API that
+works on every vendor's hardware**:
 
-1. **A native compute and ray-tracing API**, vendor-neutral, that VEILOS runs
-   on each vendor's driver itself (through the driver's Vulkan or D3D12 path,
-   which VEILOS hosts). The app asks for NVIDIA hardware and gets all of it,
-   but writes its kernels for VEILOS's API, not in CUDA.
-2. **A vendor host process** for code that must be CUDA: the app's CUDA part
-   runs in a separate Windows-personality process VEILOS starts for it, and
-   the native app talks to it through shared memory. The native app stays
-   native; only that path pays the Windows-layer cost.
-3. **An exception**: let native apps load vendor runtime DLLs, with enough of
-   the Windows layer in the process to run them. Simplest for app authors,
-   but it breaks the native-only rule (decision 2).
+- The app writes its GPU kernels and ray-tracing work once, for VEILOS's API.
+  VEILOS runs them on each vendor's driver itself, through the driver's
+  Vulkan or D3D12 path, which VEILOS hosts (WDDM W6–W7), and on CPU cores
+  through `lgpu` where that helps (HAL MG2).
+- Placement (above) decides where: one GPU, every NVIDIA card, or every GPU
+  of any make plus the CPUs. "Give me NVIDIA" is a preference about speed or
+  features, never the only way the app can run.
+- This follows the OS's principle of using all the hardware the user has
+  rather than limiting a program to one vendor's devices.
 
-1 and 2 can coexist (1 as the normal path, 2 for existing CUDA code). Not
-decided yet, see Decisions.
+Not chosen: a separate Windows-mode helper process for CUDA code, and an
+exception letting native apps load vendor libraries (which would break
+decision 2). Existing CUDA programs still run as Windows programs.
+
+The API's design (kernel language or intermediate format, memory model,
+ray-tracing scene format) gets its own plan when the GPU work reaches it.
 
 ## Proposed order
 
@@ -424,7 +428,7 @@ Win32 plans.
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
-| **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
+| **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
 N2 and N3 are independent once N1 is done; either can go first. N5 must come
 before N6. N7 can come any time after N2. N8's CPU part needs only N2; its
@@ -452,8 +456,7 @@ Answered on 2026-12-07:
    ask for the best match by vendor, feature or objective (performance,
    efficiency), using one device or all that match (§9). Windows programs
    keep seeing one logical device per class.
-
-Still open:
-
-- **Vendor APIs (CUDA, OptiX, ROCm) in native apps**: native compute API,
-  vendor host process, or an exception to native-only (§9, end).
+8. **GPU programming in native apps goes through VEILOS's own compute and
+   ray-tracing API**, which runs on every vendor's hardware, not through
+   vendor APIs like CUDA (§9). It follows the principle of using all the
+   hardware the user has.
