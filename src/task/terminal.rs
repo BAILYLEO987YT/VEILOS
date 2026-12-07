@@ -862,7 +862,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  RM [file]  PWD"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume]  RUN"));
+            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  RUN"));
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
@@ -1603,11 +1603,40 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "SOUND" => {
-            // SOUND [0-100]: the sound device, and the master volume (audio.rs).
-            if let Some(v) = parts.get(1).and_then(|v| v.parse::<u8>().ok()) {
-                crate::drivers::audio::set_volume(v);
+            // SOUND [0-100]: the sound device, and the master volume;
+            // SOUND TEST: a tone; SOUND OUTPUT [n|AUTO]: the outputs, and
+            // which one sound goes to (audio.rs).
+            use crate::drivers::audio;
+            match parts.get(1).copied() {
+                Some("TEST") => {
+                    if !audio::test_tone() {
+                        history.push(String::from("  No sound device."));
+                        return;
+                    }
+                    history.push(String::from("  Playing a 440 Hz tone."));
+                }
+                Some("OUTPUT") => {
+                    match parts.get(2).copied() {
+                        Some("AUTO") => audio::set_output(0),
+                        Some(n) => match n.parse::<usize>() {
+                            Ok(n) if n >= 1 && n <= audio::outputs().len() => audio::set_output(n),
+                            _ => { history.push(String::from("Usage: SOUND OUTPUT [n|AUTO]")); return; }
+                        },
+                        None => {}
+                    }
+                    for (i, (name, on)) in audio::outputs().iter().enumerate() {
+                        history.push(alloc::format!("  {}  {}{}", i + 1, name, if *on { "  (on)" } else { "" }));
+                    }
+                    history.push(alloc::format!("  Chosen: {}", audio::output_choice_name()));
+                }
+                Some(v) => {
+                    if let Ok(v) = v.parse::<u8>() {
+                        audio::set_volume(v);
+                    }
+                }
+                None => {}
             }
-            history.push(alloc::format!("  {}", crate::drivers::audio::describe()));
+            history.push(alloc::format!("  {}", audio::describe()));
         }
         "RUN" => {
             // RUN <path>: start a Windows program (as double-clicking it does).

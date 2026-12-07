@@ -312,7 +312,10 @@ pub fn start(path: &str) -> Result<String, String> {
         log_errors(&all);
     }
     *SOURCE.lock() = String::from(path);
-    LAST_VOLUME.store(u64::MAX, Ordering::Relaxed);
+    // The taskbar starts from the volume kept, not the script's own number.
+    let vol = crate::drivers::audio::get_volume() as u64;
+    crate::vsh::vscript::GLOBAL_ENGINE.lock().set_global("VOLUME_LEVEL", VValue::Integer(vol as i64));
+    LAST_VOLUME.store(vol, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     DIRTY.store(true, Ordering::Release);
     let n = SHELL.lock().len();

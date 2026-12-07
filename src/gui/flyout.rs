@@ -36,7 +36,7 @@ static CLOSED_BY_PRESS: AtomicU64 = AtomicU64::new(0);
 const REOPEN_GUARD_MS: u64 = 1000;
 
 const VOLUME_W: u32 = 320;
-const VOLUME_H: u32 = 112;
+const VOLUME_H: u32 = 150;
 const NETWORK_W: u32 = 340;
 const NETWORK_H: u32 = 210;
 /// A step of the wheel or an arrow key.
@@ -99,6 +99,14 @@ fn volume_parts(r: Rect) -> (Rect, Rect) {
     (mute, track)
 }
 
+/// The volume flyout's second row: the output (a click: the next one),
+/// and Test.
+fn output_parts(r: Rect) -> (Rect, Rect) {
+    let test = Rect::new(r.x + r.w as i32 - 14 - 64, r.y + 104, 64, 26);
+    let output = Rect::new(r.x + 14 + 56, r.y + 104, (test.x - 8 - (r.x + 14 + 56)) as u32, 26);
+    (output, test)
+}
+
 /// The volume for the pointer at `x` over the track.
 fn volume_at(track: Rect, x: i32) -> u8 {
     let f = (x - track.x).clamp(0, track.w as i32) as i64 * 100 / track.w.max(1) as i64;
@@ -126,7 +134,14 @@ pub fn pointer_press(x: i32, y: i32) -> bool {
     }
     if f == Flyout::Volume {
         let (mute, track) = volume_parts(r);
-        if mute.contains(x, y) {
+        let (output, test) = output_parts(r);
+        if output.contains(x, y) {
+            // Automatic, then each output in turn.
+            let n = crate::drivers::audio::outputs().len();
+            crate::drivers::audio::set_output((crate::drivers::audio::output_choice() + 1) % (n + 1));
+        } else if test.contains(x, y) {
+            crate::drivers::audio::test_tone();
+        } else if mute.contains(x, y) {
             crate::drivers::audio::set_muted(!crate::drivers::audio::muted());
         } else if Rect::new(track.x - 8, track.y - 10, track.w + 16, track.h + 20).contains(x, y) {
             set_volume(volume_at(track, x) as i32);
@@ -194,7 +209,16 @@ pub fn paint() {
 fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
     use crate::drivers::audio;
     r.draw_text("Volume", b.x + 14, b.y + 14, p.text_primary);
-    let device = if audio::present() { "Speakers (HD Audio)" } else { "No sound device found" };
+    // What it plays on now (or that there's nothing to play on).
+    let on: Vec<String> = audio::outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
+    let device = if !audio::present() {
+        String::from("No sound device found")
+    } else if on.is_empty() {
+        String::from("HD Audio: no output on")
+    } else {
+        format!("HD Audio: {}", on.join(", "))
+    };
+    let device = device.as_str();
     r.draw_text(&r.fit_text(device, b.w as i32 - 28), b.x + 14, b.y + 34, p.text_secondary);
 
     let (mute, track) = volume_parts(b);
@@ -213,6 +237,20 @@ fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette)
     r.fill_rect(Rect::new(tx, track.y - 5, 10, track.h + 10), p.text_primary);
     let value = if muted { String::from("-") } else { format!("{}", v) };
     r.draw_text(&value, track.x + track.w as i32 + 14, track.y + 2, p.text_primary);
+
+    // The output (Automatic: headphones when plugged in, else the rest),
+    // and the test tone.
+    if audio::present() {
+        let (output, test) = output_parts(b);
+        r.draw_text("Output", b.x + 14, output.y + 9, p.text_secondary);
+        r.fill_rect(output, p.surface);
+        r.stroke_rect(output, p.border);
+        let name = format!("{}  >", audio::output_choice_name());
+        r.draw_text(&r.fit_text(&name, output.w as i32 - 12), output.x + 8, output.y + 9, p.text_primary);
+        r.fill_rect(test, p.surface);
+        r.stroke_rect(test, p.border);
+        r.draw_text("Test", test.x + (test.w as i32 - r.text_width("Test")) / 2, test.y + 9, p.text_primary);
+    }
 }
 
 fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {

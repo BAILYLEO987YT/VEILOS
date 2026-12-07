@@ -518,6 +518,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sys::crash::prepare();
     // The time zone kept (local time, and what Windows programs are told).
     crate::sys::timezone::load();
+    // The volume, mute and output kept (audio.rs).
+    crate::drivers::audio::load_settings();
     crate::sys::mce::report_previous();
     if crate::fs::block::root_on_ram_disk() {
         crate::gui::desktop::notify(
@@ -1245,6 +1247,9 @@ async fn gui_refresh_task() {
         }
         // Where the apps' windows are, for the next to open there.
         crate::gui::window_places::tick(ms);
+        // Sound: headphones plugged in or out, the test tone, the settings
+        // kept.
+        crate::drivers::audio::poll(ms);
 
         // Repaint if anything changed. Plain pointer motion only moves the hardware cursor:
         // it must NOT force a full clear + paint_desktop + flush, otherwise the cursor can only
