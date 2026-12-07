@@ -42,6 +42,9 @@ static PENDING: Mutex<Vec<OsAction>> = Mutex::new(Vec::new());
 /// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
 /// the Start menu.
 static START_KEY: AtomicBool = AtomicBool::new(false);
+/// Settings asked for from outside the shell (Search): pump() fires
+/// `open_settings`, which SHELL.VSH answers by opening its panel.
+static SETTINGS_REQUEST: AtomicBool = AtomicBool::new(false);
 /// Windows the shell has been told about: (id, title).
 static KNOWN_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
@@ -172,6 +175,11 @@ pub fn escape() -> bool {
 
 /// Open one of `APPS` as the shell's `launch()` does (keyboard shortcuts:
 /// Win+E). GUI task only, with no lock held.
+/// Open the shell's Settings panel (its `open_settings` event).
+pub fn open_settings() {
+    SETTINGS_REQUEST.store(true, Ordering::Release);
+}
+
 pub fn open_app(name: &str) {
     run_action(OsAction::Launch(String::from(name)));
 }
@@ -635,6 +643,15 @@ pub fn pump(ms: u64) -> bool {
         if crate::userland::start_pins::take_changed() {
             errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
         }
+        // Settings, asked for by Search.
+        if SETTINGS_REQUEST.swap(false, Ordering::AcqRel) {
+            if eng.has_event("open_settings") {
+                errs.extend(eng.trigger_event_with("open_settings", None, &BTreeMap::new()));
+            } else {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Settings",
+                    "This shell has no Settings panel (no open_settings event)");
+            }
+        }
         // The Windows key: the Start menu.
         if START_KEY.swap(false, Ordering::AcqRel) {
             if eng.has_event("start_key") {
@@ -761,9 +778,10 @@ fn run_action(a: OsAction) {
                 // The tray's flyouts (gui::flyout).
                 "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
                 "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
-                // Search: the launcher filters its apps as you type. An
-                // open launcher is reused.
-                "launcher" | "apps" | "search" => {
+                // The launcher: an open one is reused.
+                // Search (gui::search): apps, settings, files, commands.
+                "search" => crate::gui::search::toggle(),
+                "launcher" | "apps" => {
                     use crate::userland::apps::QuickSettingOverlay as O;
                     let panel = O::None;
                     let slot = match crate::userland::apps::live_launcher() {

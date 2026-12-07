@@ -546,6 +546,13 @@ pub fn clipboard_paste_at(idx: usize) {
 
 fn clipboard_paste_idx(opt_idx: Option<usize>) {
     if dialog_takes('v') { return; }
+    // Search has the keys: into its box.
+    if crate::gui::search::is_open() {
+        if let Some(text) = CLIPBOARD.lock().paste_text(0) {
+            crate::gui::search::paste(&text);
+        }
+        return;
+    }
     let focused_id = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
     let Some(id) = focused_id else {
         // Ctrl+V on the desktop (a menu's "paste from history" has a window).

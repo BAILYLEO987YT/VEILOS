@@ -620,6 +620,11 @@ on_event start_key {
     handle_start_click();
 }
 
+// Search's "Settings" result.
+on_event open_settings {
+    handle_settings();
+}
+
 // -- Search ----------------------------------------------------
 
 function handle_search_click() {

@@ -76,6 +76,7 @@ pub fn toggle() {
     } else if now_ms().saturating_sub(CLOSED_BY_PRESS.load(Ordering::Relaxed)) >= REOPEN_GUARD_MS {
         // One thing over the tray at a time.
         crate::gui::flyout::close();
+        crate::gui::search::close();
         open();
     }
 }

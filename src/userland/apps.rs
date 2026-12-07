@@ -224,6 +224,37 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
 
 pub use crate::userland::text_editor::TextEditorState;
 
+/// Security Mode to Performance Mode (asked for: it relaxes protections) or
+/// back (the launcher's Policy Toggle, and search).
+pub fn toggle_policy_mode() {
+    let mode = crate::security::policy::POLICY.lock().get_mode();
+    // Performance relaxes protections: policy.switch only
+    // (users::authorize locks SESSION and USER_DB, so
+    // POLICY is not held across it).
+    if mode == crate::security::policy::PolicyMode::Security {
+        if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+            notify(NotifCategory::Warning, "Mode not changed", e);
+            return;
+        }
+    }
+    let mut pol = crate::security::policy::POLICY.lock();
+    match pol.get_mode() {
+        crate::security::policy::PolicyMode::Security => {
+            pol.set_mode(crate::security::policy::PolicyMode::Performance);
+            drop(pol);
+            crate::security::access::seclog("switched to Performance Mode");
+            notify(NotifCategory::Warning, "Mode changed", "Switched to Performance");
+        }
+        crate::security::policy::PolicyMode::Performance => {
+            pol.set_mode(crate::security::policy::PolicyMode::Security);
+            drop(pol);
+            crate::security::access::seclog("switched to Security Mode");
+            notify(NotifCategory::Success, "Mode changed", "Switched to Security");
+        }
+    }
+}
+
+
 /// Every slot of an app's pool is in use: close the window just opened for
 /// it and say so. (Taking over slot 0 instead used to put the new window's
 /// contents in an open one: an unsaved file, a running console program.)
@@ -4867,33 +4898,7 @@ impl AppLauncher {
                     "Terminal" => {
                         open_terminal(80, 80, 550, 380, 0);
                     }
-                    "Policy Toggle" => {
-                        let mode = crate::security::policy::POLICY.lock().get_mode();
-                        // Performance relaxes protections: policy.switch only
-                        // (users::authorize locks SESSION and USER_DB, so
-                        // POLICY is not held across it).
-                        if mode == crate::security::policy::PolicyMode::Security {
-                            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
-                                notify(NotifCategory::Warning, "Mode not changed", e);
-                                return;
-                            }
-                        }
-                        let mut pol = crate::security::policy::POLICY.lock();
-                        match pol.get_mode() {
-                            crate::security::policy::PolicyMode::Security => {
-                                pol.set_mode(crate::security::policy::PolicyMode::Performance);
-                                drop(pol);
-                                crate::security::access::seclog("switched to Performance Mode");
-                                notify(NotifCategory::Warning, "Mode changed", "Switched to Performance");
-                            }
-                            crate::security::policy::PolicyMode::Performance => {
-                                pol.set_mode(crate::security::policy::PolicyMode::Security);
-                                drop(pol);
-                                crate::security::access::seclog("switched to Security Mode");
-                                notify(NotifCategory::Success, "Mode changed", "Switched to Security");
-                            }
-                        }
-                    }
+                    "Policy Toggle" => toggle_policy_mode(),
                     "Profile" => {
                         let mut prof = crate::sys::debugger::PROFILER.lock();
                         prof.enabled = !prof.enabled;

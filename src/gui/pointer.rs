@@ -257,6 +257,7 @@ fn shape_at(x: i32, y: i32) -> Option<Shape> {
         || crate::gui::switcher::is_open()
         || crate::gui::notif_center::contains(x, y)
         || crate::gui::flyout::contains(x, y)
+        || crate::gui::search::contains(x, y)
         || crate::vsh::shell::over(x, y)?
     {
         return Some(Shape::Arrow);

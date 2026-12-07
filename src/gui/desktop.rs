@@ -2671,6 +2671,7 @@ pub fn sign_out() {
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Logout(name.clone()));
     crate::gui::notif_center::close();
     crate::gui::flyout::close();
+    crate::gui::search::close();
     NOTIF_SYS.lock().end_session();
     crate::gui::window_places::end_session();
     crate::security::users::SESSION.lock().logout();
@@ -2688,6 +2689,7 @@ pub fn lock_desktop() {
         crate::security::users::SESSION.lock().lock();
         crate::gui::notif_center::close();
         crate::gui::flyout::close();
+        crate::gui::search::close();
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
@@ -2946,7 +2948,8 @@ pub fn poll_input() {
     if (mb && !last_mb) || (rmb && !last_rmb) {
         // The notification centre (a press away from it closes it, and goes
         // on to what is there); a toast (dismissed).
-        if crate::gui::notif_center::pointer_press(mx as i32, my as i32)
+        if crate::gui::search::pointer_press(mx as i32, my as i32)
+            || crate::gui::notif_center::pointer_press(mx as i32, my as i32)
             || crate::gui::flyout::pointer_press(mx as i32, my as i32)
         {
             return;
@@ -3399,6 +3402,10 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
+            if crate::gui::search::is_open() {
+                crate::gui::search::on_raw(key);
+                return;
+            }
             if menu_key(None, Some(key)) { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_raw(key) { return; }
@@ -3525,6 +3532,11 @@ pub fn dispatch_key(ch: char) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_char(ch),
         DesktopPhase::Desktop => {
+            // Search has the keys while it's open.
+            if crate::gui::search::is_open() {
+                crate::gui::search::on_key(ch);
+                return;
+            }
             if menu_key(Some(ch), None) { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_key(ch) { return; }
@@ -3838,8 +3850,9 @@ pub fn paint_desktop(ms: u64) {
                 }
             }
             crate::gui::notif_center::paint();
-            // The tray's flyouts (volume, network).
+            // The tray's flyouts (volume, network); Search.
             crate::gui::flyout::paint();
+            crate::gui::search::paint();
 
             // A sign-out or shutdown waiting for programs (session_end).
             crate::gui::session_end::paint();

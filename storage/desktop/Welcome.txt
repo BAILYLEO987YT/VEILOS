@@ -16,6 +16,8 @@ as icons.
   Win+D shows the desktop, Win+E opens the File
   Manager and Win+L locks the screen. Win+Arrow
   keys move a window between tiles.
+- Search, or Win+S, finds apps, settings, files
+  and commands.
 - Print Screen saves a screenshot in Pictures/
   Screenshots (Alt+Print Screen: the window).
 - The clock, or Win+N, shows notifications you

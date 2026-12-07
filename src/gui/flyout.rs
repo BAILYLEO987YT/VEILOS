@@ -74,6 +74,7 @@ pub fn toggle(f: Flyout) {
     }
     // One thing over the tray at a time.
     crate::gui::notif_center::close();
+    crate::gui::search::close();
     OPEN.store(f as u8, Ordering::Release);
 }
 
