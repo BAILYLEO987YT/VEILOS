@@ -925,6 +925,13 @@ async fn gui_refresh_task() {
                         true
                     } else if sc >= 0x80 || !on_desktop {
                         false
+                    } else if code == 0xE037 || code == 0x54 {
+                        // Print Screen (E0 37; with Alt the keyboard sends
+                        // SysRq, 54): a screenshot of the screen, or with
+                        // Alt of the active window (gui::screenshot).
+                        crate::gui::screenshot::take(code == 0x54);
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
                     } else if WIN_HELD.load(Relaxed) && win_shortcut(code) {
                         SHORTCUT_KEY.store(code, Relaxed);
                         true

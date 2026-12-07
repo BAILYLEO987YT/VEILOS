@@ -16,5 +16,7 @@ as icons.
   Win+D shows the desktop, Win+E opens the File
   Manager and Win+L locks the screen. Win+Arrow
   keys move a window between tiles.
+- Print Screen saves a screenshot in Pictures/
+  Screenshots (Alt+Print Screen: the window).
 
 You can delete this file.
