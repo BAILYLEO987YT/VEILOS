@@ -20,7 +20,11 @@ A native VEILOS app calls a fixed, named, versioned set of system calls (the
    look behind that and ask for the hardware that suits it best: for example
    "every NVIDIA GPU, for CUDA and ray tracing", or "the most power-efficient
    hardware" for a background app.
-4. **VSH-driven apps.** A VSH script that ships with the app (and one the user
+4. **Taking part in the modes.** When the user switches between Security
+   and Performance Mode, a native app is told, and changes how it runs
+   itself, with extra grants in each mode that Windows programs don't get
+   (§10).
+5. **VSH-driven apps.** A VSH script that ships with the app (and one the user
    writes) controls the app's theme, fonts, window shape and the elements
    inside the app's window, the same way `SHELL.VSH` controls the desktop.
 
@@ -411,6 +415,97 @@ decision 2). Existing CUDA programs still run as Windows programs.
 The API's design (kernel language or intermediate format, memory model,
 ray-tracing scene format) gets its own plan when the GPU work reaches it.
 
+### 10. Taking part in Security and Performance Mode
+
+**What the modes do today (checked in the code).** The mode is one global
+switch (`security/policy.rs`, `PERFORMANCE`), and programs don't know it
+exists. Everything it changes is applied *to* programs from outside:
+
+| Checked in | Security Mode | Performance Mode |
+|---|---|---|
+| `fs/block.rs` | write-through, 1 MiB disk cache | write-back, 64 MiB, flushed within 1 s |
+| `sched/kthread.rs` | 10 ms slices | the focused program's threads get 30 ms |
+| `security/mode.rs` | role limits, cross-process checks, `/var/log/audit.log`, W^X, `/system` and `/etc` root-only | role limits kept; cross-process checks, audit log and W^X off |
+| `mm/aslr.rs` | randomised stacks and heap bases | not randomised |
+| `arch/interrupts.rs` | a SMAP fault ends the program | logged and allowed |
+| `security/capability.rs` `gate` | checks | **skips every check** (used by VNR, network, TLS) |
+| `net/network.rs` firewall | rules apply | **bypassed entirely** |
+| `gfx/gpu_driver.rs` | commands queued and checked | submitted directly; VRAM mapping allowed (model only, no real GPU yet) |
+| `security/sandbox.rs` | the *active* process gets its saved profile back | the *active* process (only that one) gets the "performance" profile |
+
+Ring 0 for programs (`policy::run_task`) was ruled out and is unused, even
+though `VEILOS_DESIGN.md` still describes it. So a Windows program is
+handled in bulk: the whole system flips, the foreground process is moved
+from one profile to the other, and some protections switch off for
+everything at once (the firewall and `gate` bypasses) because a Windows
+program can't say what it actually needs.
+
+**What changes for a native app.** The app is told about the mode and
+changes how it runs, inside limits it declared in advance:
+
+1. **Two declared profiles.** The manifest lists the abilities and grants the
+   app wants in each mode (`[mode.security]` and `[mode.performance]` in
+   `veil.toml`). On a switch the kernel applies the app's own profile for
+   the new mode, not a generic one. Neither profile can exceed what the
+   user approved (§7), and the global bypasses above never apply to native
+   apps: their abilities are checked in both modes.
+2. **A switch the app takes part in.** The kernel sends `ModeChanging { to,
+   deadline }` through the app's event ring. The app gets ready (flushes
+   what must be durable, wipes secrets it won't keep, drops or builds
+   caches, resizes its crew) and answers `veil_mode_ready()`. At the
+   deadline (a fraction of a second, user-settable) the kernel applies the
+   new profile whether or not the app answered, then sends `ModeChanged`.
+   Anything that must not survive into Security Mode (the grants below) is
+   taken away by the kernel regardless of the app, so a slow or hostile app
+   can't keep it.
+3. **`veil_mode_get()`** and the `ModeChanged` event let an app read the mode
+   any time, for example a game switching its own quality settings.
+
+**Grants a native app can get in Performance Mode.** Each one removes
+overhead from the app's *own* work and never gives it a way into other
+programs or the kernel. Each must be declared, and the user can refuse any.
+
+| Grant | What it does | Builds on |
+|---|---|---|
+| `perf.rings` | Submission and completion rings shared with the kernel (file I/O, UI updates, crew wake-ups) so many requests cost one system call or none; in Performance Mode a kernel thread can poll the ring so the app makes no system calls at all | the event rings of §6, `vnr.rs`'s ring buffer idea |
+| `perf.cores` | Reserved CPUs: the app's crew gets cores no other user thread is scheduled on, with device interrupts routed elsewhere | per-CPU thread lists in `kthread.rs`; MSI/MSI-X targets in `hal/pci.rs` (`enable_msi(vector, apic_id)`) and the I/O APIC routes |
+| `perf.slice` | Longer slices or none on reserved cores | `FOREGROUND_SLICE_MS` today applies to one process; this makes it per crew |
+| `perf.memory` | Memory committed and mapped up front (no demand-zero faults while running), and 2 MiB pages | the demand-zero path in `nt/demand.rs`; 2 MiB user pages are new (the mapper doesn't make them today) |
+| `perf.writeback` | The app's files written back instead of through, with `veil_file_sync` for the moments it needs durability. In Security Mode an app may still mark its own scratch and cache folders write-back, because it knows they're disposable | the write-back cache in `fs/block.rs`, made per file instead of global |
+| `perf.flows` | Network connections to endpoints the app declared are approved once, then skip per-packet rule checks. This replaces the global firewall bypass for native apps | `net/network.rs` firewall |
+| `perf.gpu` | Direct submission to the GPU queues of its device set (§9), without going through the kernel per command | WDDM W5 (contexts, fences); later, with the native compute API |
+| `perf.prefetch` | The app tells the kernel what it will read next (`veil_hint`) so it's read ahead | the block cache; the adaptive scheduler's profiles (`sched/scheduler.rs`) |
+
+**Grants a native app can get for security (in either mode).** These are
+things a Windows program can't ask for, because they need the program's
+cooperation:
+
+| Grant | What it does | Builds on |
+|---|---|---|
+| `sec.drop` | Drop abilities for good at run time, or after a phase (for example after loading its files, give up `files.*`) | §7 (abilities can only shrink) |
+| `sec.cells` | Run part of itself (a file parser, a plugin) as a *cell*: a separate process with fewer abilities or none, talking to the app through a ring. The same mechanism as mesh kernels (§5), run locally | the native process model, §5 |
+| `sec.secret` | Mark memory as secret: never written to the crash log or a dump, not readable by debugging or cross-process access even in Performance Mode, wiped on free and on a switch to Security Mode | frames are already zeroed when freed (`mm/memory.rs` `deallocate_frame`); exclusion from `sys/crash.rs` and `ProcTrace` is new |
+| `sec.seal` | Seal regions of its own memory so their protection can't change again (code stays read-only and executable, data never executable), even in Performance Mode where W^X is off | the VAD (`nt/memory.rs`) |
+| `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which has to be fixed first |
+| `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process |
+| `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop | the desktop's input routing; `distributed.rs`'s remote desktop |
+| `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified | package signing (needs the native package format, N10) |
+
+Where the CPU supports it, native apps also run with **shadow stacks**
+(Intel CET / AMD shadow stack) in Security Mode, which protects return
+addresses from being overwritten. VEILOS doesn't enable CET today, and
+Windows programs would need their own opt-in, so this is native-first.
+
+**What this needs, beyond the grants themselves:**
+- a per-process mode profile in the kernel, applied on a switch to every
+  native process (today only the active process is touched,
+  `sandbox::on_performance_mode`);
+- the switch protocol (events, deadline, forced revocation);
+- for native processes, the abilities checked in both modes instead of
+  `capability::gate`'s Performance Mode bypass. (That bypass, and the
+  firewall's, also affect the kernel's own VNR, network and TLS callers;
+  worth revisiting separately.)
+
 ## Proposed order
 
 Each step ends with something that boots and can be checked, like the HAL and
@@ -427,9 +522,11 @@ Win32 plans.
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
+| **N9** | Modes (§10): the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | A test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
+N9 needs N1 and the event rings of N3; its grants can land one at a time.
 N2 and N3 are independent once N1 is done; either can go first. N5 must come
 before N6. N7 can come any time after N2. N8's CPU part needs only N2; its
 GPU part waits on WDDM and the HAL's MG steps.
@@ -460,3 +557,15 @@ Answered on 2026-12-07:
    ray-tracing API**, which runs on every vendor's hardware, not through
    vendor APIs like CUDA (§9). It follows the principle of using all the
    hardware the user has.
+9. **Native apps take part in the modes**: told about a switch, given time
+   to adapt, and run under their own declared profile for each mode, with
+   Performance and security grants Windows programs don't get (§10).
+
+Still open:
+
+- **Per-app mode**: may the user put one native app in Performance Mode
+  while the system stays in Security Mode (or the reverse)? The profiles in
+  §10 make this possible, since the kernel already applies them per app.
+- **Approving Performance grants**: does the user approve them once per app
+  (at first launch, with the other abilities) or each time Performance Mode
+  starts?
