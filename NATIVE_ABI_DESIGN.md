@@ -15,7 +15,12 @@ A native VEILOS app calls a fixed, named, versioned set of system calls (the
    them balanced.
 2. **Mesh offload.** Pieces of a job marked as safe to ship can run on other
    trusted VEILOS machines (Cluster Mode, `VEILOS_DESIGN.md` §5).
-3. **VSH-driven apps.** A VSH script that ships with the app (and one the user
+3. **Seeing the real hardware.** Windows programs see one logical CPU, GPU
+   and memory made of every device in the machine (§9). A native app can
+   look behind that and ask for the hardware that suits it best: for example
+   "every NVIDIA GPU, for CUDA and ray tracing", or "the most power-efficient
+   hardware" for a background app.
+4. **VSH-driven apps.** A VSH script that ships with the app (and one the user
    writes) controls the app's theme, fonts, window shape and the elements
    inside the app's window, the same way `SHELL.VSH` controls the desktop.
 
@@ -79,7 +84,8 @@ fixed forever once released.
 - Within the block, `n` is grouped by area, so a number tells you what it is:
   `0x01xx` process/memory, `0x02xx` files, `0x03xx` threads and crews,
   `0x04xx` sync (wait/wake), `0x05xx` windows/UI/VSH, `0x06xx` mesh,
-  `0x07xx` system info, `0x08xx` abilities and the activity log.
+  `0x07xx` system info and hardware view (§9), `0x08xx` abilities and the
+  activity log.
 - **Rules**: a number is never reused or changed in meaning; new behaviour
   gets a new call; argument structs start with a `size: u32` field so a struct
   can grow without breaking old apps; `veil_sys_version()` and
@@ -274,6 +280,7 @@ before it runs, which is what makes unwanted behaviour easy to spot.
 | `ui.user_script` | let the user's override script apply | granted (the user owns their machine) |
 | `files.*`, `net.*` | as the existing `Capability` bits | as today |
 
+| `hw.inspect` | list the individual devices behind the logical ones, with vendor and model (§9) | granted, logged (a detailed device list can identify a machine) |
 | `ui.notify`, `ui.launch`, `ui.clipboard` | script or app actions outside its own windows | asked |
 
 These become new `Capability` bits in `security/capability.rs`, checked in the
@@ -308,6 +315,98 @@ user read an app's history.
   thread pool create, and data passed between Win32 and native calls has to
   be converted by the program.
 
+### 9. Seeing the real hardware ("peering through the smoke")
+
+**What Windows programs see.** The HAL's rule (`HAL_DESIGN.md`, Proposed
+architecture) is that software sees **one device per class**: one logical
+GPU, one CPU, one block of memory, built from every device in the machine,
+so a Windows program written for "the GPU" can't restrict itself to one card
+and leave the others idle. Where that stands today:
+
+- *CPU*: already one. Windows programs get `NumberOfProcessors` = every
+  online CPU (`exec/loader.rs`), and their threads are spread over all of
+  them.
+- *Memory*: already one block. VEILOS has no NUMA nodes and reports none.
+- *GPU*: `lgpu` is the logical GPU, with CPU cores as its only backends so
+  far. Real GPUs of different makes as backends are the HAL's
+  [several-GPU plan](HAL_DESIGN.md#several-gpus-of-different-makes-planned)
+  (MG1–MG4), on top of WDDM W5–W7, none of it built yet. One limit carries
+  over to here: a vendor's driver produces commands only its own GPU can run,
+  so work is split **above** the vendor drivers, in VEILOS's own runtimes and
+  job formats. A program that calls a vendor's own API (CUDA on Windows)
+  talks to that vendor's devices directly; the single logical GPU covers the
+  APIs VEILOS implements (D3D, OpenGL, Vulkan loader, `lgpu` jobs).
+- The logical devices are made of **local** hardware. Mesh nodes add
+  compute only through mesh kernels (§5), never as memory or a GPU inside a
+  Windows program: a network can't stand in for RAM or a PCIe bus.
+
+**What a native app can do instead.** Ask what is behind the logical
+devices, and say what it wants:
+
+- **`veil_hw_list(class, &mut out)`** (ability `hw.inspect`): every device
+  behind a logical one, each with: class (CPU core, GPU, memory),
+  vendor and model, generation, features (compute APIs such as CUDA, ROCm,
+  oneAPI, Vulkan compute; hardware ray tracing; video encode/decode), memory
+  size, measured speed (the per-backend shares `lgpu` already has to learn,
+  HAL MG2), and power class (efficient / balanced / performance). For CPUs:
+  which cores are performance or efficiency cores (CPUID leaf 0x1A) and which
+  share a core (SMT) or a cache. Without the ability an app can still place
+  itself (below), it just can't read the list.
+- **`veil_hw_place(&request) -> device set`**: a request has
+  - an **objective**: `performance`, `efficiency`, `balanced` or `default`;
+  - **requirements** (the request fails if nothing matches): e.g.
+    `vendor = nvidia`, `feature = raytracing`;
+  - **preferences** (used if possible, ignored if not): the same filters, in
+    order;
+  - a **spread**: `all` (every matching device, work split between them) or
+    `one` (the single best match).
+
+  "Every NVIDIA GPU, CUDA and ray tracing, all of them" is
+  `require vendor=nvidia, feature=cuda+raytracing, spread=all`. A background
+  app is `objective=efficiency`: efficiency cores, the low-power GPU.
+- **Using a device set.** Crews (§4) take a CPU set (pin workers only to the
+  cores in it); GPU jobs and native graphics submitted to a GPU set are split
+  across its devices by `lgpu` with shares by measured speed (HAL MG2); a set
+  with one device is just that device.
+- **Placement in the manifest.** An app can state its default placement in
+  `veil.toml` (`placement = "efficiency"`) so it starts in the right place
+  before running any code.
+- **The user wins.** The user's VSH policy can override any app's placement
+  (per app, like Windows' per-app graphics preference, `WDDM_DESIGN.md`
+  "Choosing a program's GPU"), and Performance Mode can reserve the fastest
+  hardware for the focused app. A placement request is a request: the kernel
+  answers with the set it actually granted, which may be smaller.
+- **Changes while running.** A GPU hot-plugged in or out (HAL 7F), or a
+  device put to sleep, changes what a set holds. The app gets an event
+  (`veil_hw_next_event`) and its next job uses the new set; `lgpu` already
+  has to move work off a backend that disappears.
+
+**What "efficient" needs to be real.** Sending light work to a low-power GPU
+only saves power if the others sleep while idle: that's runtime power
+management for bound devices (HAL 7G covers only unbound ones) and WDDM's GPU
+power calls. Efficiency cores need the CPU's hybrid information, which no
+VM in QEMU exposes, so that part is tested on a real hybrid CPU.
+
+**The one open problem: vendor APIs in a native-only app.** CUDA, OptiX and
+ROCm are vendor libraries (`nvcuda.dll` etc.) built for Windows: they call
+`kernel32` and the D3DKMT interface. A native-only app can't load them. The
+options, recommendation first:
+
+1. **A native compute and ray-tracing API**, vendor-neutral, that VEILOS runs
+   on each vendor's driver itself (through the driver's Vulkan or D3D12 path,
+   which VEILOS hosts). The app asks for NVIDIA hardware and gets all of it,
+   but writes its kernels for VEILOS's API, not in CUDA.
+2. **A vendor host process** for code that must be CUDA: the app's CUDA part
+   runs in a separate Windows-personality process VEILOS starts for it, and
+   the native app talks to it through shared memory. The native app stays
+   native; only that path pays the Windows-layer cost.
+3. **An exception**: let native apps load vendor runtime DLLs, with enough of
+   the Windows layer in the process to run them. Simplest for app authors,
+   but it breaks the native-only rule (decision 2).
+
+1 and 2 can coexist (1 as the normal path, 2 for existing CUDA code). Not
+decided yet, see Decisions.
+
 ## Proposed order
 
 Each step ends with something that boots and can be checked, like the HAL and
@@ -323,11 +422,13 @@ Win32 plans.
 | **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
-| **N8** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
+| **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
+| **N9** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
 N2 and N3 are independent once N1 is done; either can go first. N5 must come
-before N6. N7 can come any time after N2.
+before N6. N7 can come any time after N2. N8's CPU part needs only N2; its
+GPU part waits on WDDM and the HAL's MG steps.
 
 ## Decisions
 
@@ -347,3 +448,12 @@ Answered on 2026-12-07:
 6. **Mesh scope**: local network first (machines on the same network,
    found by broadcast). The WAN relay (machines in other places, through a
    relay server) comes later, after pairing works on the LAN.
+7. **Native apps see the real hardware** behind the logical devices and can
+   ask for the best match by vendor, feature or objective (performance,
+   efficiency), using one device or all that match (§9). Windows programs
+   keep seeing one logical device per class.
+
+Still open:
+
+- **Vendor APIs (CUDA, OptiX, ROCm) in native apps**: native compute API,
+  vendor host process, or an exception to native-only (§9, end).
