@@ -27,6 +27,12 @@ static SCROLL: AtomicUsize = AtomicUsize::new(0);
 /// the clock, whose click then asks to toggle it (shell::run_action), and
 /// must not open it again.
 static CLOSED_BY_PRESS: AtomicU64 = AtomicU64::new(0);
+/// The calendar's month, as months from this one (its arrows).
+static MONTH_SHIFT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+/// The calendar's height, at the panel's foot (when the panel is tall
+/// enough for it and a few notifications).
+const CAL_H: i32 = 236;
+const CAL_MIN_PANEL_H: u32 = 470;
 const REOPEN_GUARD_MS: u64 = 1000;
 
 const PANEL_W: u32 = 360;
@@ -49,6 +55,7 @@ pub fn is_open() -> bool {
 
 pub fn open() {
     SCROLL.store(0, Ordering::Relaxed);
+    MONTH_SHIFT.store(0, Ordering::Relaxed);
     {
         let mut ns = NOTIF_SYS.lock();
         ns.unread = 0;
@@ -67,6 +74,8 @@ pub fn toggle() {
     if is_open() {
         close();
     } else if now_ms().saturating_sub(CLOSED_BY_PRESS.load(Ordering::Relaxed)) >= REOPEN_GUARD_MS {
+        // One thing over the tray at a time.
+        crate::gui::flyout::close();
         open();
     }
 }
@@ -83,6 +92,8 @@ struct Layout {
     more_below: bool,
     more_above: bool,
     empty: bool,
+    /// The calendar, and its previous and next month arrows.
+    cal: Option<(Rect, Rect, Rect)>,
 }
 
 fn clock_text(when: &crate::gui::ui_runtime::DateTime, today: &crate::gui::ui_runtime::DateTime) -> String {
@@ -106,8 +117,14 @@ fn layout() -> Layout {
     let ns = NOTIF_SYS.lock();
     let total = ns.history.len();
     let skip = SCROLL.load(Ordering::Relaxed).min(total.saturating_sub(1));
-    // Room left at the bottom for "older below".
-    let list_bottom = panel.y + panel.h as i32 - 26;
+    // The calendar at the foot, and room above it for "older below".
+    let cal = (panel.h >= CAL_MIN_PANEL_H).then(|| {
+        let c = Rect::new(px + MARGIN, panel.y + panel.h as i32 - CAL_H - MARGIN, PANEL_W - 2 * MARGIN as u32, CAL_H as u32);
+        let next = Rect::new(c.x + c.w as i32 - 30, c.y + 8, 26, 22);
+        let prev = Rect::new(next.x - 30, c.y + 8, 26, 22);
+        (c, prev, next)
+    });
+    let list_bottom = cal.map_or(panel.y + panel.h as i32, |(c, _, _)| c.y) - 26;
     let mut y = top + LIST_TOP;
     let mut cards = Vec::new();
     let mut shown = 0;
@@ -133,6 +150,7 @@ fn layout() -> Layout {
         more_above: skip > 0,
         empty: total == 0,
         cards,
+        cal,
     }
 }
 
@@ -152,6 +170,21 @@ pub fn pointer_press(x: i32, y: i32) -> bool {
         close();
         CLOSED_BY_PRESS.store(now_ms(), Ordering::Relaxed);
         return false;
+    }
+    // The calendar's arrows; its month name back to this month.
+    if let Some((c, prev, next)) = l.cal {
+        if prev.contains(x, y) {
+            MONTH_SHIFT.fetch_sub(1, Ordering::Relaxed);
+            return true;
+        }
+        if next.contains(x, y) {
+            MONTH_SHIFT.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if Rect::new(c.x, c.y, c.w, 36).contains(x, y) {
+            MONTH_SHIFT.store(0, Ordering::Relaxed);
+            return true;
+        }
     }
     let mut ns = NOTIF_SYS.lock();
     if l.clear.contains(x, y) {
@@ -220,6 +253,9 @@ pub fn paint() {
     button(l.dnd, if dnd { "On" } else { "Off" }, dnd);
     r.fill_rect(Rect::new(px + MARGIN, top + LIST_TOP - 8, PANEL_W - 2 * MARGIN as u32, 1), p.border);
 
+    if let Some((c, prev, next)) = l.cal {
+        paint_calendar(&r, c, prev, next, p);
+    }
     if l.empty {
         let msg = "No notifications";
         let w = r.text_width(msg);
@@ -257,6 +293,79 @@ pub fn paint() {
     if l.more_below {
         let hint = "older below: scroll";
         let w = r.text_width(hint);
-        r.draw_text(hint, px + (PANEL_W as i32 - w) / 2, panel.y + panel.h as i32 - 18, p.text_secondary);
+        let y = l.cal.map_or(panel.y + panel.h as i32, |(c, _, _)| c.y) - 18;
+        r.draw_text(hint, px + (PANEL_W as i32 - w) / 2, y, p.text_secondary);
+    }
+}
+
+fn leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in(y: i32, m: i32) -> i32 {
+    match m {
+        2 => if leap(y) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The day of the week of y-m-d, 0 for Sunday (Sakamoto's method).
+fn weekday(y: i32, m: i32, d: i32) -> i32 {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d).rem_euclid(7)
+}
+
+/// The month calendar: the month shown (this one, or as the arrows moved
+/// it), weeks from Sunday, today marked; the days of the months around it
+/// dimmed.
+fn paint_calendar(r: &Renderer, c: Rect, prev: Rect, next: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December"];
+    let today = crate::vsh::shell::wall_clock();
+    let index = today.year as i32 * 12 + today.month.clamp(1, 12) as i32 - 1 + MONTH_SHIFT.load(Ordering::Relaxed);
+    let (y, m) = (index.div_euclid(12), index.rem_euclid(12) + 1);
+
+    r.fill_rect(c, p.surface);
+    r.stroke_rect(c, p.border);
+    r.draw_text(&format!("{} {}", MONTHS[(m - 1) as usize], y), c.x + 12, c.y + 15, p.text_primary);
+    for (b, label) in [(prev, "<"), (next, ">")] {
+        r.stroke_rect(b, p.border);
+        r.draw_text(label, b.x + (b.w as i32 - r.text_width(label)) / 2, b.y + 7, p.text_primary);
+    }
+    let cell_w = c.w as i32 / 7;
+    let cell_h = 26;
+    let grid_x = c.x + (c.w as i32 - cell_w * 7) / 2;
+    let head_y = c.y + 40;
+    for (i, d) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].iter().enumerate() {
+        let x = grid_x + i as i32 * cell_w + (cell_w - r.text_width(d)) / 2;
+        r.draw_text(d, x, head_y, p.text_secondary);
+    }
+    // Six weeks from the Sunday on or before the 1st.
+    let first = weekday(y, m, 1);
+    let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+    let prev_days = days_in(py, pm);
+    let days = days_in(y, m);
+    for cell in 0..42 {
+        let n = cell - first + 1;
+        let (day, this_month) = if n < 1 {
+            (prev_days + n, false)
+        } else if n > days {
+            (n - days, false)
+        } else {
+            (n, true)
+        };
+        let col = cell % 7;
+        let row = cell / 7;
+        let bx = grid_x + col * cell_w;
+        let by = head_y + 18 + row * cell_h;
+        let is_today = this_month && y == today.year as i32 && m == today.month as i32 && day == today.day as i32;
+        if is_today {
+            r.fill_rect(Rect::new(bx + 4, by - 2, (cell_w - 8) as u32, (cell_h - 4) as u32), p.accent);
+        }
+        let t = format!("{}", day);
+        let colour = if is_today { p.text_primary } else if this_month { p.text_primary } else { p.text_disabled };
+        r.draw_text(&t, bx + (cell_w - r.text_width(&t)) / 2, by + 5, colour);
     }
 }

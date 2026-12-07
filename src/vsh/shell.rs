@@ -680,6 +680,7 @@ pub fn pump(ms: u64) -> bool {
         // count).
         let unread = crate::gui::desktop::NOTIF_SYS.lock().unread;
         eng.set_global("NOTIFY_COUNT", VValue::Integer(unread as i64));
+        eng.set_global("VOLUME_MUTED", VValue::Boolean(crate::drivers::audio::muted()));
         // Security or Performance Mode, for the tray (kept as it was if the
         // policy is being changed right now).
         if let Some(policy) = crate::security::policy::POLICY.try_lock() {
@@ -757,15 +758,14 @@ fn run_action(a: OsAction) {
                 "mesh" => {
                     crate::userland::apps::open_mesh_manager(150, 100, 600, 450, 0);
                 }
-                // Search: the launcher filters its apps as you type. Volume
-                // and network: its panels. An open launcher is reused.
-                "launcher" | "apps" | "search" | "volume" | "network_settings" => {
+                // The tray's flyouts (gui::flyout).
+                "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
+                "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
+                // Search: the launcher filters its apps as you type. An
+                // open launcher is reused.
+                "launcher" | "apps" | "search" => {
                     use crate::userland::apps::QuickSettingOverlay as O;
-                    let panel = match app.as_str() {
-                        "volume" => O::Volume,
-                        "network_settings" => O::Network,
-                        _ => O::None,
-                    };
+                    let panel = O::None;
                     let slot = match crate::userland::apps::live_launcher() {
                         Some((id, idx)) => {
                             let mut wm = crate::gui::desktop::DESKTOP_WM.lock();

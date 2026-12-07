@@ -44,9 +44,23 @@ pub fn set_volume(vol: u8) {
     VOLUME.store(vol.min(100), Ordering::Relaxed);
 }
 
+/// Muted: nothing is heard, and the volume is kept for when it's not.
+static MUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn muted() -> bool {
+    MUTED.load(Ordering::Relaxed)
+}
+
+pub fn set_muted(m: bool) {
+    MUTED.store(m, Ordering::Relaxed);
+}
+
 /// The master volume as a Q16 gain: the square of the slider's fraction, so
-/// the slider's middle sounds about half as loud.
+/// the slider's middle sounds about half as loud. Muted, none.
 fn master_gain() -> i64 {
+    if muted() {
+        return 0;
+    }
     let v = get_volume() as i64;
     v * v * 65536 / 10_000
 }

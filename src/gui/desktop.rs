@@ -2670,6 +2670,7 @@ pub fn sign_out() {
     crate::security::users::drop_elevation();
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Logout(name.clone()));
     crate::gui::notif_center::close();
+    crate::gui::flyout::close();
     NOTIF_SYS.lock().end_session();
     crate::gui::window_places::end_session();
     crate::security::users::SESSION.lock().logout();
@@ -2686,6 +2687,7 @@ pub fn lock_desktop() {
     if logged_in {
         crate::security::users::SESSION.lock().lock();
         crate::gui::notif_center::close();
+        crate::gui::flyout::close();
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
@@ -2889,8 +2891,10 @@ pub fn poll_input() {
     let (mb, last_mb) = button_this_poll(true, held_l, LAST_MB.load(Ordering::Relaxed));
     let (rmb, last_rmb) = button_this_poll(false, held_r, LAST_RMB.load(Ordering::Relaxed));
     // Windows programs' windows follow the pointer themselves.
-    // The notification centre's list, if the pointer is over it.
-    let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
+    // The notification centre's list, or the volume flyout, if the pointer
+    // is over it.
+    let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
+        || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
@@ -2905,6 +2909,10 @@ pub fn poll_input() {
 
     // The sign-out / shutdown bar's buttons (session_end).
     if mb && !last_mb && crate::gui::session_end::click(mx as i32, my as i32) {
+        return;
+    }
+    // The volume slider's thumb, held.
+    if crate::gui::flyout::pointer_drag(mx as i32, mb) {
         return;
     }
 
@@ -2938,7 +2946,9 @@ pub fn poll_input() {
     if (mb && !last_mb) || (rmb && !last_rmb) {
         // The notification centre (a press away from it closes it, and goes
         // on to what is there); a toast (dismissed).
-        if crate::gui::notif_center::pointer_press(mx as i32, my as i32) {
+        if crate::gui::notif_center::pointer_press(mx as i32, my as i32)
+            || crate::gui::flyout::pointer_press(mx as i32, my as i32)
+        {
             return;
         }
         if !crate::gui::notif_center::is_open() && NOTIF_SYS.lock().press(mx as i32, my as i32) {
@@ -3828,6 +3838,8 @@ pub fn paint_desktop(ms: u64) {
                 }
             }
             crate::gui::notif_center::paint();
+            // The tray's flyouts (volume, network).
+            crate::gui::flyout::paint();
 
             // A sign-out or shutdown waiting for programs (session_end).
             crate::gui::session_end::paint();

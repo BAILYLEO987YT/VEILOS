@@ -2916,6 +2916,19 @@ pub fn mac_text(m: &[u8; 6]) -> String {
 // ---- terminal ---------------------------------------------------------------------
 
 /// The terminal's WIFI command.
+/// The Wi-Fi card in a few words, for the network flyout: None with no
+/// card; Some((connected, text)). None also if it's busy right now.
+pub fn summary() -> Option<Option<(bool, String)>> {
+    let guard = WIFI.try_lock()?;
+    let Some(iwl) = guard.as_ref() else { return Some(None) };
+    Some(Some(match &iwl.link {
+        Some(l) if l.authorized => (true, format!("Connected to {}", l.bss.ssid_text())),
+        Some(l) => (false, format!("Joining {}", l.bss.ssid_text())),
+        None if iwl.rf_kill() => (false, String::from("Off (the wireless switch)")),
+        None => (false, format!("{}: not connected", iwl.model())),
+    }))
+}
+
 pub fn command(args: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let sub = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| String::from("STATUS"));

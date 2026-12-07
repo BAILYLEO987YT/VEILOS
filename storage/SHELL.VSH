@@ -108,6 +108,7 @@ var NOTIFY_COUNT:   int   = 0;       // unread notifications
 var CPU_USAGE:      float = 0.0;     // 0.0 - 100.0
 var MEM_USAGE:      float = 0.0;     // 0.0 - 100.0
 var VOLUME_LEVEL:   int   = 65;      // 0 - 100
+var VOLUME_MUTED:   bool  = false;   // the kernel updates it
 var NETWORK_UP:     bool  = true;
 var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the kernel updates it
 
@@ -356,7 +357,7 @@ var WindowButton: element.button = {
 // expression.
 var VolumeLabel: element.label = {
     ...TrayLabel,
-    text: "Vol {format(int, VOLUME_LEVEL)}",
+    text: "{if(VOLUME_MUTED, \"Muted\", \"Vol\")} {if(VOLUME_MUTED, \"\", format(int, VOLUME_LEVEL))}",
     on_click: handle_volume_click,
 };
 
@@ -689,11 +690,13 @@ on_event window_closed(id) {
 // -- Tray ------------------------------------------------------
 
 function handle_volume_click() {
-    // The launcher's volume slider (VOLUME_LEVEL follows it).
+    // The volume flyout: its slider and Mute (VOLUME_LEVEL and
+    // VOLUME_MUTED follow them).
     launch("volume");
 }
 
 function handle_network_click() {
+    // The network flyout.
     launch("network_settings");
 }
 

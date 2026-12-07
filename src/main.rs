@@ -720,7 +720,7 @@ fn motion_needs_repaint() -> bool {
     if CONTEXT_MENU.try_lock().map(|m| m.visible).unwrap_or(true) { return true; }
     // The notification centre's toasts held under the pointer, and its own
     // panel.
-    if crate::gui::notif_center::is_open() { return true; }
+    if crate::gui::notif_center::is_open() || crate::gui::flyout::is_open() { return true; }
     // The role-confirmation dialog repaints (countdown / hit areas).
     if PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(true) { return true; }
     // Defensive: a window drag/resize still active (e.g. a missed button-release).
@@ -947,6 +947,11 @@ async fn gui_refresh_task() {
                     } else if alt && !ctrl && code == 0x3E && crate::gui::desktop::close_focused() {
                         // Alt+F4: close the active window (a Windows
                         // program's own DefWindowProc does it for its own).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && crate::gui::flyout::key(code) {
+                        // A tray flyout: Esc closes it, the arrows move the
+                        // volume.
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
                     } else if !ctrl && !alt && code == 0x01 && crate::gui::notif_center::is_open() {
