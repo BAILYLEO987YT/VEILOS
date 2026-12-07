@@ -17,11 +17,22 @@
 //            open the kernel's hidden prompts: no script ever sees
 //            a password.
 //
+//    look    personal() personal_theme() personal_step(what, delta)
+//    system  mode() mode_switch() about() storage()
+//            default_apps() default_app_reset(ext) default_app_text(ext)
+//
 //  Every change returns true, or false with the reason shown as a
 //  notification. The panel then re-reads everything.
+//
+//  It has pages, as Windows' Settings has: a row of tabs, and one
+//  column per page that's shown while SETTINGS_PAGE names it (a hidden
+//  element takes no room). open_settings(page) in SHELL.VSH opens it
+//  at one ("personalise" from the desktop's menu, Search's results).
 // =============================================================
 
 var SETTINGS_OPEN: bool = false;
+// The page shown: account, personalise, time, apps, system, admin.
+var SETTINGS_PAGE: string = "account";
 
 // What the panel shows. settings_refresh() fills these; the labels
 // read them, so they re-render when it does.
@@ -40,6 +51,17 @@ var S_RTC:         string = "";
 var S_KBD:         string = "";
 var S_KBD_ALSO:    string = "";
 var S_KBD_SIGNIN:  string = "";
+var S_THEME:       string = "";
+var S_ACCENT:      string = "";
+var S_WALL:        string = "";
+var S_WALLPOS:     string = "";
+var S_MODE:        string = "";
+var S_VERSION:     string = "";
+var S_CPU:         string = "";
+var S_RAM:         string = "";
+var S_DISPLAY:     string = "";
+var S_UPTIME:      string = "";
+var S_APPS_NONE:   bool   = true;
 // NET_ADDRESS and NET_DNS: the kernel keeps them current.
 var NET_ADDRESS:   string = "";
 var NET_DNS:       string = "";
@@ -48,6 +70,11 @@ var S_POLICY = {};
 var settings_ref:      element_ref;
 var settings_list_ref: element_ref;
 var settings_rows: list = [];
+// The Apps page's choices and the System page's volumes, rebuilt.
+var settings_apps_ref:    element_ref;
+var settings_app_rows: list = [];
+var settings_storage_ref: element_ref;
+var settings_storage_rows: list = [];
 // The password row, and the sign-in method buttons rebuilt in it.
 var settings_pw_ref:    element_ref;
 var settings_method_btns: list = [];
@@ -110,6 +137,32 @@ var SettingsSmall: element.button = {
     size: (28, 24),
 };
 
+// A page of Settings, its tab, and a list rebuilt on it.
+var SettingsPage: element.column = {
+    size: ("100%", 600),
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     4,
+    },
+};
+
+var SettingsTab: element.button = {
+    ...SettingsButton,
+    on_click: settings_tab_click,
+};
+
+var ChoiceList: element.column = {
+    size: ("100%", 300),
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     2,
+    },
+};
+
 // Live text and admin-only parts. Live properties (text, visible)
 // must be in a definition: `add` arguments are evaluated once.
 var AdminRow: element.row = {
@@ -120,7 +173,7 @@ var AdminRow: element.row = {
 var AdminTitle: element.label = {
     ...SettingsTitle,
     visible: S_ADMIN,
-    text:    "System (admins)",
+    text:    "For everyone on this computer",
 };
 
 var AccountTitle: element.label = {
@@ -133,13 +186,49 @@ var SysLockText:  element.label = { ...SettingsText, text: "Lock everyone after 
 var GuestText:    element.label = { ...SettingsText, text: "Guest account: {S_GUEST}" };
 var BackoffText:  element.label = { ...SettingsText, text: "Sign-in delay {S_BACKOFF}" };
 var LengthsText:  element.label = { ...SettingsText, text: "Shortest: {S_LENGTHS}" };
-var StepsAdmText: element.label = { ...SettingsText, text: "Password needed: admins {S_STEPS_ADMIN}" };
-var StepsStdText: element.label = { ...SettingsText, text: "  standard users {S_STEPS_STD}" };
+var StepsAdmText: element.label = { ...SettingsText, text: "Admins need a password: {S_STEPS_ADMIN}" };
+var StepsStdText: element.label = { ...SettingsText, text: "Standard users need a password: {S_STEPS_STD}" };
 var TzText:       element.label = { ...SettingsText, text: "Time zone: {S_TZ}" };
 var RtcText:      element.label = { ...SettingsText, text: "The PC's clock keeps {S_RTC}" };
 var KbdText:      element.label = { ...SettingsText, text: "Keyboard: {S_KBD}" };
 var KbdAlsoText:  element.label = { ...SettingsText, text: "  also: {S_KBD_ALSO}" };
-var KbdSigninText: element.label = { ...SettingsText, text: "  Sign-in keyboard: {S_KBD_SIGNIN}" };
+var KbdSigninText: element.label = { ...SettingsText, visible: S_ADMIN, text: "Sign-in screen keyboard: {S_KBD_SIGNIN}" };
+var ThemeText:    element.label = { ...SettingsText, text: "Theme: {S_THEME}" };
+var AccentText:   element.label = { ...SettingsText, text: "Accent colour: {S_ACCENT}" };
+var WallText:     element.label = { ...SettingsText, text: "Wallpaper: {S_WALL}" };
+var WallPosText:  element.label = { ...SettingsText, text: "Fit: {S_WALLPOS}" };
+var ModeText:     element.label = { ...SettingsText, text: "Mode: {S_MODE}" };
+var VersionText:  element.label = { ...SettingsText, text: "Version: {S_VERSION}" };
+var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" };
+var RamText:      element.label = { ...SettingsText, text: "Memory: {S_RAM}" };
+var DisplayText:  element.label = { ...SettingsText, text: "Display: {S_DISPLAY}" };
+var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
+var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
+
+// The accent colour itself, beside its name.
+var AccentSwatch: element.label = {
+    ...SettingsText,
+    size:          (40, 20),
+    background:    THEME[accent],
+    border_radius: 4,
+    text:          "",
+};
+
+// A page: shown while SETTINGS_PAGE names it.
+var PageAccount:  element.column = { ...SettingsPage, visible: SETTINGS_PAGE == "account" };
+var PagePersonal: element.column = { ...SettingsPage, visible: SETTINGS_PAGE == "personalise" };
+var PageTime:     element.column = { ...SettingsPage, visible: SETTINGS_PAGE == "time" };
+var PageApps:     element.column = { ...SettingsPage, visible: SETTINGS_PAGE == "apps" };
+var PageSystem:   element.column = { ...SettingsPage, visible: SETTINGS_PAGE == "system" };
+var PageAdmin:    element.column = { ...SettingsPage, visible: SETTINGS_PAGE == "admin" and S_ADMIN };
+
+// The tabs: the page shown in the accent colour.
+var TabAccount:  element.button = { ...SettingsTab, label: "Account",     background: if(SETTINGS_PAGE == "account", THEME[accent], THEME[surface_sunken]), color: if(SETTINGS_PAGE == "account", THEME[on_accent], THEME[foreground]) };
+var TabPersonal: element.button = { ...SettingsTab, label: "Personalise", background: if(SETTINGS_PAGE == "personalise", THEME[accent], THEME[surface_sunken]), color: if(SETTINGS_PAGE == "personalise", THEME[on_accent], THEME[foreground]) };
+var TabTime:     element.button = { ...SettingsTab, label: "Time & keys", background: if(SETTINGS_PAGE == "time", THEME[accent], THEME[surface_sunken]), color: if(SETTINGS_PAGE == "time", THEME[on_accent], THEME[foreground]) };
+var TabApps:     element.button = { ...SettingsTab, label: "Apps",        background: if(SETTINGS_PAGE == "apps", THEME[accent], THEME[surface_sunken]), color: if(SETTINGS_PAGE == "apps", THEME[on_accent], THEME[foreground]) };
+var TabSystem:   element.button = { ...SettingsTab, label: "System",      background: if(SETTINGS_PAGE == "system", THEME[accent], THEME[surface_sunken]), color: if(SETTINGS_PAGE == "system", THEME[on_accent], THEME[foreground]) };
+var TabAdmin:    element.button = { ...SettingsTab, label: "Admin",       visible: S_ADMIN, background: if(SETTINGS_PAGE == "admin", THEME[accent], THEME[surface_sunken]), color: if(SETTINGS_PAGE == "admin", THEME[on_accent], THEME[foreground]) };
 var NetText:      element.label = { ...SettingsText, text: "Network: {NET_ADDRESS}" };
 var DnsText:      element.label = { ...SettingsText, text: "  DNS: {NET_DNS}" };
 
@@ -176,7 +265,17 @@ var TimeSetBtn:       element.button = { ...SettingsButton, label: "Set the time
 var NetDhcpBtn:       element.button = { ...SettingsButton, label: "Use DHCP", on_click: settings_net_dhcp };
 var NetAddrBtn:       element.button = { ...SettingsButton, label: "Set address...", on_click: settings_net_address };
 var NetDnsBtn:        element.button = { ...SettingsButton, label: "Set DNS...", on_click: settings_net_dns };
+var PersonalBtn:      element.button = { ...SettingsSmall, on_click: settings_personal_click };
+var ModeBtn:          element.button = { ...SettingsButton, label: if(S_MODE == "Security", "Switch to Performance...", "Switch to Security"), on_click: settings_mode_switch };
+var AppResetBtn:      element.button = { ...SettingsButton, label: "Reset", on_click: settings_app_reset };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
+
+// A line of a rebuilt list (a default app, a volume): its text is
+// published on it.
+var RowText: element.label = {
+    ...SettingsText,
+    text: "{row_text}",
+};
 
 // One account in the list: its name is published on each button
 // (`account`), so the handlers know which one was clicked.
@@ -222,9 +321,61 @@ function settings_refresh() {
     var k = keyboard();
     S_KBD         = k.first;
     S_KBD_ALSO    = k.others;
-    S_KBD_SIGNIN  = k.signin_first + if(k.signin_count > 1, " +" + format(int, k.signin_count - 1), "");
+    S_KBD_SIGNIN  = k.signin;
+    var look = personal();
+    S_THEME       = look.theme;
+    S_ACCENT      = look.accent;
+    S_WALL        = look.wallpaper;
+    S_WALLPOS     = look.position;
+    S_MODE        = mode();
+    var a = about();
+    S_VERSION     = a.version;
+    S_CPU         = a.processor;
+    S_RAM         = a.memory;
+    S_DISPLAY     = a.display;
+    S_UPTIME      = a.uptime;
+    if (SETTINGS_PAGE == "admin" and not S_ADMIN) {
+        SETTINGS_PAGE = "account";
+    }
     settings_rebuild_methods();
     settings_rebuild_accounts();
+    settings_rebuild_apps();
+    settings_rebuild_storage();
+}
+
+// Default apps: the user's choices (Open with..., Always), each with
+// Reset (what opens the kind otherwise does again).
+function settings_rebuild_apps() {
+    for ref in settings_app_rows {
+        destroy(ref);
+    }
+    settings_app_rows = [];
+    var list = default_apps();
+    S_APPS_NONE = len(list) == 0;
+    for c in list {
+        var row: element_ref = add element.row(SettingsRow, parent: settings_apps_ref);
+        settings_app_rows.append(row);
+        add element.label(RowText, parent: row, size: (300, 24),
+            row_text: "." + c.ext + " files: " + c.app);
+        add element.button(AppResetBtn, parent: row, ext: c.ext,
+            label: "Reset (" + default_app_text(c.ext) + ")");
+    }
+}
+
+// Storage: a line per volume.
+function settings_rebuild_storage() {
+    for ref in settings_storage_rows {
+        destroy(ref);
+    }
+    settings_storage_rows = [];
+    for v in storage() {
+        var text = v.text;
+        if (v.used_pct >= 0) {
+            text = text + " (" + format(int, v.used_pct) + "% used)";
+        }
+        var l: element_ref = add element.label(RowText, parent: settings_storage_ref, row_text: text);
+        settings_storage_rows.append(l);
+    }
 }
 
 // Installed sign-in methods (security keys and the like), for this
@@ -280,8 +431,43 @@ function handle_settings() {
     SETTINGS_OPEN = true;
 }
 
+// Opened at a page (SHELL.VSH's open_settings; "" keeps the last).
+function handle_settings_page(page) {
+    if (page != "") {
+        SETTINGS_PAGE = page;
+    }
+    handle_settings();
+}
+
 function settings_close() {
     SETTINGS_OPEN = false;
+}
+
+function settings_tab_click(self) {
+    SETTINGS_PAGE = self[page];
+    settings_refresh();
+}
+
+// Personalise: the theme and accent are the shell's THEME
+// (apply_personal in SHELL.VSH); the wallpaper the kernel puts up.
+function settings_personal_click(self) {
+    personal_step(self[what], self[delta]);
+    if (self[what] == "theme" or self[what] == "accent") {
+        apply_personal();
+    }
+    settings_refresh();
+}
+
+// Security or Performance Mode (Performance asks an administrator to
+// confirm it's them).
+function settings_mode_switch() {
+    mode_switch();
+    settings_refresh();
+}
+
+function settings_app_reset(self) {
+    default_app_reset(self[ext]);
+    settings_refresh();
 }
 
 // The dialogs are terminal windows: close the panel so it doesn't cover them.
@@ -435,82 +621,138 @@ function settings_build(parent) {
     add element.label(SettingsTitle, parent: top, size: (460, 24), text: "Settings");
     add element.button(CloseBtn, parent: top);
 
-    // This account: everyone.
-    add element.label(AccountTitle, parent: settings_ref);
-    settings_pw_ref = add element.row(SettingsRow, parent: settings_ref);
+    var tabs: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    add element.button(TabAccount,  parent: tabs, page: "account");
+    add element.button(TabPersonal, parent: tabs, page: "personalise");
+    add element.button(TabTime,     parent: tabs, page: "time");
+    add element.button(TabApps,     parent: tabs, page: "apps");
+    add element.button(TabSystem,   parent: tabs, page: "system");
+    add element.button(TabAdmin,    parent: tabs, page: "admin");
+
+    // Account: everyone, for themselves.
+    var acc: element_ref = add element.column(PageAccount, parent: settings_ref);
+    add element.label(AccountTitle, parent: acc);
+    settings_pw_ref = add element.row(SettingsRow, parent: acc);
     add element.button(PasswordBtn, parent: settings_pw_ref);
-    var lock: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    var lock: element_ref = add element.row(SettingsRow, parent: acc);
     add element.label(MyLockText, parent: lock);
     add element.button(MyLockBtn, parent: lock, label: "-", delta: -60);
     add element.button(MyLockBtn, parent: lock, label: "+", delta: 60);
     add element.button(MyLockDefaultBtn, parent: lock);
 
-    // Date and time.
-    var tzr: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    // Personalise: this user's look.
+    var per: element_ref = add element.column(PagePersonal, parent: settings_ref);
+    add element.label(SettingsTitle, parent: per, text: "Your look");
+    var th: element_ref = add element.row(SettingsRow, parent: per);
+    add element.label(ThemeText, parent: th);
+    add element.button(PersonalBtn, parent: th, label: "<", what: "theme", delta: -1);
+    add element.button(PersonalBtn, parent: th, label: ">", what: "theme", delta: 1);
+    var ac: element_ref = add element.row(SettingsRow, parent: per);
+    add element.label(AccentText, parent: ac);
+    add element.label(AccentSwatch, parent: ac);
+    add element.button(PersonalBtn, parent: ac, label: "<", what: "accent", delta: -1);
+    add element.button(PersonalBtn, parent: ac, label: ">", what: "accent", delta: 1);
+    var wl: element_ref = add element.row(SettingsRow, parent: per);
+    add element.label(WallText, parent: wl);
+    add element.button(PersonalBtn, parent: wl, label: "<", what: "wallpaper", delta: -1);
+    add element.button(PersonalBtn, parent: wl, label: ">", what: "wallpaper", delta: 1);
+    var wp: element_ref = add element.row(SettingsRow, parent: per);
+    add element.label(WallPosText, parent: wp);
+    add element.button(PersonalBtn, parent: wp, label: "<", what: "position", delta: -1);
+    add element.button(PersonalBtn, parent: wp, label: ">", what: "position", delta: 1);
+    add element.label(SettingsText, parent: per,
+        text: "Any picture: right-click it, Set as wallpaper. Themes are /THEMES/*.VSH.");
+
+    // Time and keyboard.
+    var tim: element_ref = add element.column(PageTime, parent: settings_ref);
+    var tzr: element_ref = add element.row(SettingsRow, parent: tim);
     add element.label(TzText, parent: tzr);
     add element.button(TzBtn, parent: tzr, label: "<", delta: -1);
     add element.button(TzBtn, parent: tzr, label: ">", delta: 1);
-    var rtc: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    var rtc: element_ref = add element.row(SettingsRow, parent: tim);
     add element.label(RtcText, parent: rtc);
     add element.button(RtcBtn, parent: rtc);
     add element.button(TimeSetBtn, parent: rtc);
-
-    // Keyboard layouts.
-    var kb: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    var kb: element_ref = add element.row(SettingsRow, parent: tim);
     add element.label(KbdText, parent: kb);
     add element.button(KbdBtn, parent: kb, label: "<", slot: 0, delta: -1);
     add element.button(KbdBtn, parent: kb, label: ">", slot: 0, delta: 1);
     add element.label(KbdAlsoText, parent: kb);
     add element.button(KbdBtn, parent: kb, label: "<", slot: 1, delta: -1);
     add element.button(KbdBtn, parent: kb, label: ">", slot: 1, delta: 1);
+    var ks: element_ref = add element.row(AdminRow, parent: tim);
+    add element.label(KbdSigninText, parent: ks);
+    add element.button(KbdSigninBtn, parent: ks);
 
-    // System: admins (the buttons would be refused for anyone else).
-    var sys_head: element_ref = add element.row(AdminRow, parent: settings_ref);
+    // Apps: what opens each kind of file.
+    var app: element_ref = add element.column(PageApps, parent: settings_ref);
+    add element.label(SettingsTitle, parent: app, text: "Default apps");
+    add element.label(SettingsText, parent: app,
+        text: "Programs open as installed, text in the Text Editor, pictures");
+    add element.label(SettingsText, parent: app,
+        text: "in Pictures, .bat in cmd.exe; anything else asks. Your choices:");
+    add element.label(AppsNoneText, parent: app);
+    settings_apps_ref = add element.column(ChoiceList, parent: app);
+
+    // System: the mode, About, Storage.
+    var sys: element_ref = add element.column(PageSystem, parent: settings_ref);
+    var md: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(ModeText, parent: md);
+    add element.button(ModeBtn, parent: md);
+    add element.label(SettingsTitle, parent: sys, text: "About");
+    add element.label(VersionText, parent: sys);
+    add element.label(CpuText, parent: sys);
+    add element.label(RamText, parent: sys);
+    add element.label(DisplayText, parent: sys);
+    add element.label(UptimeText, parent: sys);
+    add element.label(SettingsTitle, parent: sys, text: "Storage");
+    settings_storage_ref = add element.column(ChoiceList, parent: sys);
+
+    // Admin: the system's rules, the network, the accounts.
+    var adm: element_ref = add element.column(PageAdmin, parent: settings_ref);
+    var sys_head: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(AdminTitle, parent: sys_head, size: (300, 24));
     add element.button(ElevateBtn, parent: sys_head);
-    var sl: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var sl: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(SysLockText, parent: sl);
     add element.button(PolicyBtn, parent: sl, label: "-", setting: "LOCK_IDLE_TIMEOUT", delta: -60, lowest: 0);
     add element.button(PolicyBtn, parent: sl, label: "+", setting: "LOCK_IDLE_TIMEOUT", delta: 60, lowest: 0);
-    var gr: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var gr: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(GuestText, parent: gr);
     add element.button(GuestBtn, parent: gr);
-    add element.label(KbdSigninText, parent: gr);
-    add element.button(KbdSigninBtn, parent: gr);
-    var nr: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var nr: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(NetText, parent: nr);
     add element.button(NetDhcpBtn, parent: nr);
-    var nr2: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var nr2: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(DnsText, parent: nr2);
     add element.button(NetAddrBtn, parent: nr2);
     add element.button(NetDnsBtn, parent: nr2);
-    var bo: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var bo: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(BackoffText, parent: bo);
-    var bo2: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var bo2: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(SettingsText, parent: bo2, text: "  tries");
     add element.button(PolicyBtn, parent: bo2, label: "-", setting: "LOGIN_BACKOFF_AFTER", delta: -1, lowest: 1);
     add element.button(PolicyBtn, parent: bo2, label: "+", setting: "LOGIN_BACKOFF_AFTER", delta: 1, lowest: 1);
     add element.label(SettingsText, parent: bo2, text: "  longest");
     add element.button(PolicyBtn, parent: bo2, label: "-", setting: "LOGIN_BACKOFF_MAX", delta: -30, lowest: 1);
     add element.button(PolicyBtn, parent: bo2, label: "+", setting: "LOGIN_BACKOFF_MAX", delta: 30, lowest: 1);
-    var ln: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var ln: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(LengthsText, parent: ln);
-    var ln2: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var ln2: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(SettingsText, parent: ln2, text: "  PIN");
     add element.button(PolicyBtn, parent: ln2, label: "-", setting: "PIN_MIN_LENGTH", delta: -1, lowest: 4);
     add element.button(PolicyBtn, parent: ln2, label: "+", setting: "PIN_MIN_LENGTH", delta: 1, lowest: 4);
     add element.label(SettingsText, parent: ln2, text: "  password");
     add element.button(PolicyBtn, parent: ln2, label: "-", setting: "PASSWORD_MIN_LENGTH", delta: -1, lowest: 4);
     add element.button(PolicyBtn, parent: ln2, label: "+", setting: "PASSWORD_MIN_LENGTH", delta: 1, lowest: 4);
-    var st: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var st: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(StepsAdmText, parent: st);
     add element.button(StepsBtn, parent: st, setting: "MIN_STEPS_ADMIN");
-    add element.label(StepsStdText, parent: st);
-    add element.button(StepsBtn, parent: st, setting: "MIN_STEPS_STANDARD");
-
-    // Accounts: admins.
-    var ah: element_ref = add element.row(AdminRow, parent: settings_ref);
+    var st2: element_ref = add element.row(AdminRow, parent: adm);
+    add element.label(StepsStdText, parent: st2);
+    add element.button(StepsBtn, parent: st2, setting: "MIN_STEPS_STANDARD");
+    var ah: element_ref = add element.row(AdminRow, parent: adm);
     add element.label(SettingsTitle, parent: ah, size: (300, 24), text: "Accounts");
     add element.button(NewAccountBtn, parent: ah);
-    settings_list_ref = add element.column(AccountList, parent: settings_ref);
+    settings_list_ref = add element.column(AccountList, parent: adm);
 }

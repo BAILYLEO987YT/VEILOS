@@ -383,12 +383,12 @@ var NetworkLabel: element.label = {
 // -- Tray: Security / Performance Mode --------------------------
 // PERFORMANCE_MODE is kept up to date by the kernel. Performance
 // Mode relaxes protections, so it shows in the danger colour.
-// Clicking opens the launcher, whose Policy Toggle switches mode.
+// Clicking opens Settings' System page, which switches it.
 var ModeLabel: element.label = {
     ...TrayLabel,
     text:     "{if(PERFORMANCE_MODE, \"Perf\", \"Sec\")}",
     color:    if(PERFORMANCE_MODE, THEME[danger], THEME[foreground_dim]),
-    on_click: { launch("launcher"); },
+    on_click: { handle_settings_page("system"); },
 };
 
 // -- Tray: CPU readout -----------------------------------------
@@ -632,9 +632,25 @@ on_event start_key {
     handle_start_click();
 }
 
-// Search's "Settings" result.
-on_event open_settings {
-    handle_settings();
+// Settings asked for by the kernel: Search's results, the desktop's
+// Personalise; `page` is the page to show ("" for the last one).
+on_event open_settings(page) {
+    handle_settings_page(page);
+}
+
+// The signed-in user's theme and accent (Settings, Personalise): the
+// kernel reads their theme file and puts their accent in. Nothing to do
+// with nobody signed in, or if it couldn't be read (said in a
+// notification): the theme stays as it is.
+function apply_personal() {
+    var t = personal_theme();
+    if (len(t) > 0) {
+        set THEME = t;
+    }
+}
+
+on_event login(user) {
+    apply_personal();
 }
 
 // -- Search ----------------------------------------------------
@@ -785,8 +801,10 @@ var taskbar_right_ref: element_ref;
 var window_list_ref: element_ref;
 
 on_event start {
-    // 1. Theme first. Every element below references THEME.
+    // 1. Theme first. Every element below references THEME. A user
+    //    signed in already (the shell restarted) gets their own.
     set THEME = DARK;
+    apply_personal();
 
     // 2. Desktop root. Everything hangs off this.
     desktop_ref = add element.panel(

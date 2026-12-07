@@ -2902,6 +2902,9 @@ impl FileManagerState {
             if single.is_some_and(|i| crate::gui::open_with::can_choose(&self.entry_path(i))) {
                 items.push(item("Open with...", A::OpenWith, true));
             }
+            if let Some(i) = single.filter(|&i| !self.entries[i].is_dir && crate::gui::personal::is_wallpaper(&self.entries[i].name)) {
+                items.push(item("Set as wallpaper", A::SetWallpaper(self.entry_path(i)), true));
+            }
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
@@ -5424,6 +5427,8 @@ pub fn load_config_vsh() {
         Ok(bytes) => {
             match core::str::from_utf8(&bytes) {
                 Ok(script) => {
+                    // What it sets is the system's look (gui::personal).
+                    crate::gui::personal::config_starting();
                     let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
                     let errs = eng.execute_named("/config.vsh", script);
                     for e in &errs {
@@ -5436,6 +5441,7 @@ pub fn load_config_vsh() {
                         crate::serial_println!("[VSCRIPT] start: {}", e);
                     }
                     drop(eng);
+                    crate::gui::personal::config_done();
                     // The shell it chose is the system's (sign-out returns to it).
                     crate::vsh::shell::mark_system_shell();
                     crate::serial_println!("[VSCRIPT] /config.vsh loaded and 'start' event fired.");

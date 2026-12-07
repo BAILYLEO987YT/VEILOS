@@ -311,6 +311,50 @@ fn set_choice(ext: &str, h: &Handler) {
     }
 }
 
+/// Settings' Default apps: the user's choices, (extension, what opens it).
+pub fn choices() -> Vec<(String, String)> {
+    let mut list: Vec<(String, String)> = with_choices(|_, list| {
+        list.iter().map(|(e, h)| (e.clone(), handler_label(h))).collect()
+    });
+    list.sort();
+    list
+}
+
+/// Forget the user's choice for `.ext`: VEILOS's own (or a registered
+/// program, or the question) opens it again. False if there was none, or
+/// it couldn't be kept.
+pub fn forget_choice(ext: &str) -> bool {
+    let ext = ext.trim_start_matches('.').to_ascii_uppercase();
+    let saved = with_choices(|me, list| {
+        let before = list.len();
+        list.retain(|(e, _)| *e != ext);
+        if list.len() == before || me.is_empty() {
+            return None;
+        }
+        let mut text = String::from("# What opens each kind of file: Open with, then Always.\n");
+        for (e, h) in list.iter() {
+            text.push_str(&format_line(e, h));
+            text.push('\n');
+        }
+        Some(VFS.write_file(&choices_file(me), text.as_bytes()).is_ok())
+    });
+    match saved {
+        Some(true) => true,
+        Some(false) => {
+            notify(NotifCategory::Warning, "Default apps", "The change couldn't be saved");
+            false
+        }
+        None => false,
+    }
+}
+
+/// What opens `.ext` with no choice of the user's: a registered program,
+/// or VEILOS's own; None: the question.
+pub fn default_for(ext: &str) -> Option<String> {
+    let ext = ext.trim_start_matches('.').to_ascii_uppercase();
+    registered(&ext).into_iter().next().or_else(|| builtin(&ext)).map(|h| handler_label(&h))
+}
+
 /// The programs chosen before, for any extension.
 fn chosen_programs() -> Vec<Handler> {
     with_choices(|_, list| {

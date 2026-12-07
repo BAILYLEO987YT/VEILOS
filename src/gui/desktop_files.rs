@@ -97,6 +97,9 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             if crate::gui::open_with::can_choose(&path) {
                 items.push(item("Open with...", A::OpenWith, true));
             }
+            if !is_dir && crate::gui::personal::is_wallpaper(&name) {
+                items.push(item("Set as wallpaper", A::SetWallpaper(path.clone()), true));
+            }
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if is_dir {
@@ -116,6 +119,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             items.push(item("Refresh", A::Refresh, true));
             items.push(item("Open in File Manager", A::OpenFolder, true));
             items.push(item("Open Recycle Bin", A::OpenBin, crate::userland::recycle::folder().is_some()));
+            items.push(item("Personalise", A::Personalise, true));
             items.push(item("Properties", A::Properties, true));
         }
     }

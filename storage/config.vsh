@@ -11,7 +11,7 @@ on_event start {
     // The theme is set by the shell (SHELL.VSH imports /THEMES/DARK.VSH),
     // so this file only holds system settings.
     set WALLPAPER_PATH = "/WALLPAPR.JPG"; // a path from the root of the file system, Unix style: / not \
-    // sets the default wallpaper.
+    // sets the default wallpaper: the system's, which each user can replace with their own (Settings, Personalise) and which comes back at sign-out.
     // WALLPAPER_PATH is the system variable for setting the wallpaper; if it isn't set, the desktop is a plain colour.
     set WALLPAPER_POSITION = "WINDOW_FIT";
     // sets the wallpaper position; STRETCH is the default value.

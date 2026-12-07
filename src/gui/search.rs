@@ -37,7 +37,8 @@ enum Action {
 
 #[derive(Clone, Copy)]
 enum Setting {
-    Panel,
+    /// Settings, at a page of SETTINGS.VSH ("" for the one shown last).
+    Panel(&'static str),
     Password,
     Volume,
     Network,
@@ -89,10 +90,17 @@ const APPS: &[(&str, &str, &str)] = &[
 
 /// Settings: title, what it does, words it's found by.
 const SETTINGS: &[(Setting, &str, &str, &str)] = &[
-    (Setting::Panel, "Settings", "Accounts, sign-in, lock timeout, policies", "settings options preferences accounts users policy guest lock timeout pin"),
+    (Setting::Panel(""), "Settings", "Accounts, sign-in, look, time, apps, system", "settings options preferences control panel"),
+    (Setting::Panel("account"), "Your account", "Password, sign-in, locking your screen", "account password sign-in lock timeout pin security key"),
+    (Setting::Panel("personalise"), "Personalise", "Theme, accent colour, wallpaper", "personalise personalize theme dark light mode colour color accent wallpaper background picture desktop"),
+    (Setting::Panel("system"), "About this computer", "Version, processor, memory, display", "about version system info processor cpu memory ram display build"),
+    (Setting::Panel("system"), "Storage", "Disks and free space", "storage disk drive space free volume"),
+    (Setting::Panel("apps"), "Default apps", "What opens each kind of file", "default apps programs open with file types associations"),
+    (Setting::Panel("admin"), "Accounts and policies", "Other accounts, guest, sign-in rules (admins)", "accounts users policy guest backoff network dns"),
     (Setting::Password, "Change your password", "In the Terminal (PASSWD)", "password passwd change sign-in security"),
     (Setting::Volume, "Volume", "Sound level and mute", "volume sound audio mute speakers"),
-    (Setting::Panel, "Keyboard layout", "Settings: your layouts (Win+Space switches)", "keyboard layout language input azerty qwertz dvorak colemak german french uk japanese"),
+    (Setting::Panel("time"), "Date and time", "Time zone, the clock", "date time clock time zone timezone rtc"),
+    (Setting::Panel("time"), "Keyboard layout", "Settings: your layouts (Win+Space switches)", "keyboard layout language input azerty qwertz dvorak colemak german french uk japanese"),
     (Setting::Network, "Network", "Wired and Wi-Fi connections", "network internet wifi wi-fi ethernet ip address"),
     (Setting::Notifications, "Notifications", "History and Do not disturb", "notifications do not disturb dnd calendar date"),
     (Setting::Lock, "Lock the screen", "Win+L", "lock screen away"),
@@ -311,7 +319,7 @@ fn run(h: Hit) {
         }
         Action::Command(line) => crate::userland::apps::open_terminal_with(&line, true),
         Action::Setting(s) => match s {
-            Setting::Panel => crate::vsh::shell::open_settings(),
+            Setting::Panel(page) => crate::vsh::shell::open_settings_page(page),
             Setting::Password => crate::userland::apps::open_terminal_with("passwd", true),
             Setting::Volume => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
             Setting::Network => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),

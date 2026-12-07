@@ -17,6 +17,7 @@ pub mod flyout;
 pub mod search;
 pub mod pointer;
 pub mod window_places;
+pub mod personal;
 pub mod session_end;
 pub mod text;
 pub mod ui;

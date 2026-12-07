@@ -42,9 +42,10 @@ static PENDING: Mutex<Vec<OsAction>> = Mutex::new(Vec::new());
 /// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
 /// the Start menu.
 static START_KEY: AtomicBool = AtomicBool::new(false);
-/// Settings asked for from outside the shell (Search): pump() fires
-/// `open_settings`, which SHELL.VSH answers by opening its panel.
-static SETTINGS_REQUEST: AtomicBool = AtomicBool::new(false);
+/// Settings asked for from outside the shell (Search, the desktop's menu),
+/// with the page to show ("" for the one shown last): pump() fires
+/// `open_settings(page)`, which SHELL.VSH answers by opening its panel.
+static SETTINGS_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 /// Windows the shell has been told about: (id, title).
 static KNOWN_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
@@ -205,7 +206,12 @@ pub fn escape() -> bool {
 /// Win+E). GUI task only, with no lock held.
 /// Open the shell's Settings panel (its `open_settings` event).
 pub fn open_settings() {
-    SETTINGS_REQUEST.store(true, Ordering::Release);
+    open_settings_page("");
+}
+
+/// Open Settings at a page ("personalise", "system", ...; SETTINGS.VSH's).
+pub fn open_settings_page(page: &str) {
+    *SETTINGS_REQUEST.lock() = Some(String::from(page));
 }
 
 pub fn open_app(name: &str) {
@@ -868,9 +874,12 @@ pub fn pump(ms: u64) -> bool {
             errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
         }
         // Settings, asked for by Search.
-        if SETTINGS_REQUEST.swap(false, Ordering::AcqRel) {
+        let settings_page = SETTINGS_REQUEST.lock().take();
+        if let Some(page) = settings_page {
             if eng.has_event("open_settings") {
-                errs.extend(eng.trigger_event_with("open_settings", None, &BTreeMap::new()));
+                let mut p = BTreeMap::new();
+                p.insert(String::from("page"), VValue::String(page));
+                errs.extend(eng.trigger_event_with("open_settings", None, &p));
             } else {
                 crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Settings",
                     "This shell has no Settings panel (no open_settings event)");

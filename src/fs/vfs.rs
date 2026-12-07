@@ -106,6 +106,14 @@ pub trait FileSystem: Send + Sync {
         let _ = device;
         None
     }
+    /// The volume's size (the space for files). None where it can't say.
+    fn total_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What kind of filesystem it is ("FAT32", "NTFS"), for people.
+    fn fs_name(&self) -> &'static str {
+        "unknown"
+    }
     /// What's at `path`. The default looks through its parent's listing.
     fn stat(&self, device: &dyn BlockDevice, path: &str) -> Option<Stat> {
         let trimmed = path.trim_end_matches('/');
@@ -181,6 +189,15 @@ pub trait FileSystem: Send + Sync {
 }
 
 // -----| vfs manager |-----
+
+/// A volume, as Settings' Storage shows it (VfsManager::volumes).
+pub struct VolumeInfo {
+    pub path: String,
+    pub fs: &'static str,
+    pub total: Option<u64>,
+    pub free: Option<u64>,
+    pub read_only: bool,
+}
 
 pub struct MountedFileSystem {
     pub path: String,
@@ -424,6 +441,19 @@ impl VfsManager {
             (Some((m, _)), Some((n, _))) => Arc::ptr_eq(&m, &n),
             _ => false,
         }
+    }
+
+    /// Every volume mounted, for Settings' Storage: where, what, its size
+    /// and how much is free (None where the filesystem can't say).
+    pub fn volumes(&self) -> Vec<VolumeInfo> {
+        let mounts: Vec<Arc<MountedFileSystem>> = self.mounts.lock().clone();
+        mounts.iter().map(|m| VolumeInfo {
+            path: m.path.clone(),
+            fs: m.fs.fs_name(),
+            total: m.fs.total_bytes(),
+            free: if m.read_only { None } else { m.fs.free_bytes(&*m.device) },
+            read_only: m.read_only,
+        }).collect()
     }
 
     /// Bytes free on the volume holding `path`. None where it can't say

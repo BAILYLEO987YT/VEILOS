@@ -136,6 +136,7 @@ impl Host for KernelHost {
             // launch, focus_window, toggle_window, lock_session, shutdown,
             // restart, destroy.
             _ => crate::vsh::accounts_api::host_call(name, args)
+                .or_else(|| crate::vsh::system_api::host_call(name, args))
                 .or_else(|| crate::vsh::shell::host_call(name, args)),
         }
     }
@@ -252,7 +253,15 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
         }
         "WALLPAPER_PATH" => {
             let s = want_str(name, v)?;
-            crate::gui::desktop::DESKTOP_BG.lock().set_wallpaper(s);
+            let shown = {
+                let mut bg = crate::gui::desktop::DESKTOP_BG.lock();
+                bg.set_wallpaper(s);
+                bg.current_wallpaper()
+            };
+            // Set while nobody is signed in: the system's (gui::personal).
+            if let Some(path) = shown {
+                crate::gui::personal::note_wallpaper(&path);
+            }
             Ok(())
         }
         "WALLPAPER_POSITION" => {
@@ -264,6 +273,7 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
                 )),
             }
             crate::gui::desktop::DESKTOP_BG.lock().set_wallpaper_position(s);
+            crate::gui::personal::note_position(&s.to_uppercase());
             Ok(())
         }
         "WINDOW_TILES" => {
@@ -413,6 +423,8 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
             // Accepted for the theme contract; consumed by the element runtime
             // / font engine when those land, not by the palette.
             "surface_sunken" => { theme_color(k, v)?; }
+            // Text on the accent colour (a selected tab): the shell's.
+            "on_accent" => { theme_color(k, v)?; }
             "font_family" => { family = String::from(want_str("THEME[font_family]", v)?); }
             "font_size" => { size_px = want_int("THEME[font_size]", v, 4, 128)?; }
             _ => unknown.push(k.clone()),

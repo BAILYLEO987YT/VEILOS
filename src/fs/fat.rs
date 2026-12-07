@@ -902,6 +902,18 @@ fn filetime_to_fat(ft: i64) -> (u16, u16) {
 }
 
 impl FileSystem for FatFileSystem {
+    fn total_bytes(&self) -> Option<u64> {
+        Some(self.cluster_count as u64 * self.cluster_bytes() as u64)
+    }
+
+    fn fs_name(&self) -> &'static str {
+        match self.fat_type {
+            FatType::Fat12 => "FAT12",
+            FatType::Fat16 => "FAT16",
+            FatType::Fat32 => "FAT32",
+        }
+    }
+
     fn free_bytes(&self, dev: &dyn BlockDevice) -> Option<u64> {
         let _guard = self.state.lock();
         let mut n = self.free.load(Ordering::Relaxed);

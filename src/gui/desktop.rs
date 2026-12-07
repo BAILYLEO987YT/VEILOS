@@ -1242,6 +1242,23 @@ impl DesktopBackground {
         }
     }
 
+    /// The wallpaper shown, or the one about to be.
+    pub fn current_wallpaper(&self) -> Option<String> {
+        self.pending_wallpaper_path.clone().or_else(|| self.wallpaper_path.clone())
+    }
+
+    /// No wallpaper: the shell's background colour shows.
+    pub fn clear_wallpaper(&mut self) {
+        self.wallpaper_path = None;
+        self.pending_wallpaper_path = None;
+        self.fallback_wallpaper_path = None;
+        self.gif_frames = None;
+        self.static_pixels = None;
+        self.is_animated = false;
+        self.frame_count = 0;
+        self.current_frame = 0;
+    }
+
     pub fn set_wallpaper_position(&mut self, pos: &str) {
         self.wallpaper_position = match pos.to_uppercase().as_str() {
             "CENTER" => WallpaperPosition::Center,
@@ -1727,14 +1744,20 @@ pub fn wrap_text(text: &str, room: i32, max_lines: usize) -> Vec<String> {
 pub enum NotifCategory { Info, Warning, Error, Success }
 
 impl NotifCategory {
-    /// The card's colour and its stripe's.
+    /// The card's colour and its stripe's. The card is the theme's surface
+    /// tinted with the stripe's colour, so its text (the theme's) reads on
+    /// it with a light theme as with a dark one.
     pub fn colours(self) -> (Color, Color) {
-        let t = ACTIVE_THEME.lock();
+        let p = ACTIVE_THEME.lock().palette;
+        let tint = |c: Color| {
+            let m = |s: u8, x: u8| ((s as u32 * 78 + x as u32 * 22) / 100) as u8;
+            Color { r: m(p.surface.r, c.r), g: m(p.surface.g, c.g), b: m(p.surface.b, c.b) }
+        };
         match self {
-            NotifCategory::Info    => (t.palette.surface, t.palette.accent),
-            NotifCategory::Warning => (Color { r: 70, g: 55, b: 10 }, t.palette.warning),
-            NotifCategory::Error   => (Color { r: 70, g: 15, b: 15 }, t.palette.danger),
-            NotifCategory::Success => (Color { r: 15, g: 60, b: 30 }, t.palette.success),
+            NotifCategory::Info    => (p.surface, p.accent),
+            NotifCategory::Warning => (tint(p.warning), p.warning),
+            NotifCategory::Error   => (tint(p.danger), p.danger),
+            NotifCategory::Success => (tint(p.success), p.success),
         }
     }
 }
@@ -1991,6 +2014,10 @@ pub enum ContextAction {
     /// (userland::start_pins).
     PinStart(alloc::string::String),
     UnpinStart(alloc::string::String),
+    /// A picture's menu: the wallpaper (gui::personal); the desktop's:
+    /// Settings' Personalise page.
+    SetWallpaper(alloc::string::String),
+    Personalise,
 }
 
 pub struct ContextMenuItem {
@@ -2593,6 +2620,8 @@ pub fn session_started(name: &str, how: &str) {
     crate::gui::window_places::start_session(home.clone());
     // Their keyboard layouts, the first in use.
     crate::sys::keyboard_layout::start_session(home.clone());
+    // Their wallpaper (their theme: the shell's login handler).
+    crate::gui::personal::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
@@ -2678,6 +2707,8 @@ pub fn sign_out() {
     crate::gui::window_places::end_session();
     // The sign-in screen's keyboard layouts again.
     crate::sys::keyboard_layout::end_session();
+    // The system's wallpaper again.
+    crate::gui::personal::end_session();
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
@@ -2831,6 +2862,8 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
     match &action {
         ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
+        ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
+        ContextAction::Personalise => return crate::vsh::shell::open_settings_page("personalise"),
         _ => {}
     }
     // The desktop's own menus.
