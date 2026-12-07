@@ -244,6 +244,9 @@ pub struct TextEditorState {
     close_after_save: bool,
     /// The window is to close, but the window list was busy: paint closes it.
     close_pending: bool,
+    /// How the file is written (read from it when opened; its header label
+    /// switches it), so saving keeps it as it was.
+    pub encoding: crate::userland::text_encoding::Encoding,
 }
 
 const EDITOR_ROW_H: i32 = 16;
@@ -284,6 +287,7 @@ impl TextEditorState {
             window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0,
             selection_start: None, selection_end: None, thumb_grab: None, path_edit: None, selecting: false,
             auto_scroll_ms: 0, modified: false, ask_close: false, close_after_save: false, close_pending: false,
+            encoding: crate::userland::text_encoding::Encoding::Utf8,
         }
     }
 
@@ -332,14 +336,20 @@ impl TextEditorState {
         // Header / Save button
         r.fill_rect(Rect::new(cx, cy, cw, 28), p.surface);
         r.stroke_rect(Rect::new(cx, cy, cw, 28), p.border);
+        let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
+        let enc_rect = Self::encoding_rect(save_rect);
+        let room = enc_rect.x - 8 - (cx + 4);
         match &self.path_edit {
             // Typing a path: Enter saves there, Esc cancels.
-            Some(edit) => r.draw_text(&alloc::format!("  Save as: {}_", edit), cx + 4, cy + 8, p.text_primary),
-            None if self.path.is_empty() => r.draw_text("  Path: (not saved yet: click here or Save)", cx + 4, cy + 8, p.text_secondary),
-            None => r.draw_text(&alloc::format!("  Path: {}", self.path), cx + 4, cy + 8, p.text_secondary),
+            Some(edit) => r.draw_text(&r.fit_text(&alloc::format!("  Save as: {}_", edit), room), cx + 4, cy + 8, p.text_primary),
+            None if self.path.is_empty() => r.draw_text(&r.fit_text("  Path: (not saved yet: click here or Save)", room), cx + 4, cy + 8, p.text_secondary),
+            None => r.draw_text(&r.fit_text(&alloc::format!("  Path: {}", self.path), room), cx + 4, cy + 8, p.text_secondary),
         }
+        // The encoding, which a click switches.
+        r.stroke_rect(enc_rect, p.border);
+        let name = self.encoding.name();
+        r.draw_text(name, enc_rect.x + (enc_rect.w as i32 - r.text_width(name)) / 2, cy + 8, p.text_secondary);
 
-        let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
         r.fill_rect(save_rect, p.accent);
         r.draw_text("Save", save_rect.x + (save_rect.w as i32 - r.text_width("Save")) / 2, cy + 6, p.text_primary);
 
@@ -412,6 +422,11 @@ impl TextEditorState {
             panel_button_paint(&r, b[1], "Don't save", p.background, p.text_primary, p);
             panel_button_paint(&r, b[2], "Cancel", p.background, p.text_primary, p);
         }
+    }
+
+    /// The encoding's label, left of Save.
+    fn encoding_rect(save: Rect) -> Rect {
+        Rect::new(save.x - 116, save.y, 108, save.h)
     }
 
     /// "Save changes?": its panel, over the middle of the text, and its
@@ -818,7 +833,8 @@ impl TextEditorState {
         }
 
         let save_rect = Rect::new(cx + cw as i32 - 70, cy + 4, 60, 20);
-        let path_rect = Rect::new(cx, cy, (save_rect.x - cx).max(0) as u32, EDITOR_HEADER_H);
+        let enc_rect = Self::encoding_rect(save_rect);
+        let path_rect = Rect::new(cx, cy, (enc_rect.x - cx).max(0) as u32, EDITOR_HEADER_H);
         if y >= self.area(rect).y {
             // In the text: the cursor goes where the click is and a
             // selection starts there (Shift: the selection runs on from its
@@ -834,6 +850,10 @@ impl TextEditorState {
             self.selecting = true;
         } else if save_rect.contains(x, y) {
             if self.path_edit.is_some() { self.finish_save_as(); } else { self.save(); }
+        } else if enc_rect.contains(x, y) {
+            // Saved in the next encoding from now on (a change to save).
+            self.encoding = self.encoding.next();
+            self.modified = true;
         } else if path_rect.contains(x, y) && self.path_edit.is_none() {
             self.begin_save_as();
         }
@@ -850,7 +870,19 @@ impl TextEditorState {
         // Only where the signed-in user may write (security::access).
         let saved = crate::security::access::user_may(&self.path, crate::security::access::Op::Write) && {
             crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
-            match crate::fs::vfs::VFS.write_file(&self.path, self.content.as_bytes()) {
+            use crate::userland::text_encoding::{encode, Encoding};
+            let bytes = match encode(&self.content, self.encoding) {
+                Ok(b) => b,
+                // ANSI has no byte for it: rather than lose it, the file
+                // is UTF-8 from now on.
+                Err(c) => {
+                    notify(NotifCategory::Warning, "Saved as UTF-8",
+                        &alloc::format!("ANSI can't hold '{}' ({}), so the file is saved as UTF-8", c, self.path));
+                    self.encoding = Encoding::Utf8;
+                    alloc::vec::Vec::from(self.content.as_bytes())
+                }
+            };
+            match crate::fs::vfs::VFS.write_file(&self.path, &bytes) {
                 Ok(_) => { notify(NotifCategory::Success, "Saved", &self.path); true },
                 Err(_) => { notify(NotifCategory::Warning, "Not saved", &alloc::format!("Could not save {}", self.path)); false },
             }

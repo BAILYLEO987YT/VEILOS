@@ -139,18 +139,14 @@ fn builtin(ext: &str) -> Option<Handler> {
     }
 }
 
-/// Does the file start like text: UTF-8 (a character cut off at the end of
-/// what's read is fine) with no NUL? An empty file is text.
+/// Does the file start like text, in an encoding the Text Editor reads
+/// (UTF-8, UTF-16 or ANSI: text_encoding)? An empty file is text.
 fn looks_like_text(path: &str) -> bool {
     let Ok(f) = VFS.open(path) else { return false };
     let mut buf = alloc::vec![0u8; SNIFF];
     let Ok(n) = f.read_at(0, &mut buf) else { return false };
-    let head = &buf[..n];
-    !head.contains(&0)
-        && match core::str::from_utf8(head) {
-            Ok(_) => true,
-            Err(e) => e.error_len().is_none(),
-        }
+    // Only the start: a character may be cut off where it ends.
+    crate::userland::text_encoding::decode_part(&buf[..n], n == SNIFF).is_some()
 }
 
 // -----| The registry |-----
@@ -371,18 +367,19 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
                 return too_big("the Text Editor", TEXT_MAX);
             }
             let Ok(data) = VFS.read_file(path) else { return unreadable() };
-            // Opened as something else, it would be written back changed.
-            let Ok(text) = String::from_utf8(data) else {
+            // In its encoding, which saving keeps (text_encoding).
+            let Some((text, encoding)) = crate::userland::text_encoding::decode(&data) else {
                 notify(
                     NotifCategory::Warning,
                     "Open",
-                    &format!("{} isn't UTF-8 text, so the Text Editor can't open it. Open with... can choose another program", name),
+                    &format!("{} isn't text, so the Text Editor can't open it. Open with... can choose another program", name),
                 );
                 return;
             };
             let Some((_id, idx)) = apps::open_text_editor(100, 80, 560, 400, 0, path) else { return };
             let mut editor = apps::TEXT_EDITOR_POOL[idx].lock();
             editor.content = text;
+            editor.encoding = encoding;
             // Start at the top, with the view.
             editor.cursor_pos = 0;
         }

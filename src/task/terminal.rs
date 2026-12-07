@@ -910,13 +910,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             if !may(&path, Op::Read, history) { return; }
             match VFS.read_file(&path) {
                 Ok(bytes) => {
-                    match core::str::from_utf8(&bytes) {
-                        Ok(s) => {
+                    // In its encoding (UTF-8, UTF-16 or ANSI).
+                    match crate::userland::text_encoding::decode(&bytes) {
+                        Some((s, _)) => {
                             for line in s.lines() {
                                 history.push(String::from(line));
                             }
                         }
-                        Err(_) => {
+                        None => {
                             history.push(alloc::format!("[binary file: {} bytes]", bytes.len()));
                             // Show hex dump of first 128 bytes.
                             for (i, chunk) in bytes.chunks(16).enumerate() {
@@ -943,9 +944,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             let max_lines = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(10);
             match VFS.read_file(&path) {
                 Ok(bytes) => {
-                    let s = core::str::from_utf8(&bytes).unwrap_or("<binary>");
-                    for line in s.lines().take(max_lines) {
-                        history.push(String::from(line));
+                    match crate::userland::text_encoding::decode(&bytes) {
+                        Some((s, _)) => {
+                            for line in s.lines().take(max_lines) {
+                                history.push(String::from(line));
+                            }
+                        }
+                        None => history.push(alloc::format!("[binary file: {} bytes]", bytes.len())),
                     }
                 }
                 Err(_) => history.push(alloc::format!("Error: can't read '{}'", path)),
