@@ -1081,6 +1081,8 @@ async fn gui_refresh_task() {
                                         'x' => { crate::gui::clipboard::clipboard_cut(); continue; }
                                         'a' => { crate::gui::clipboard::clipboard_select_all(); continue; }
                                         's' => { crate::gui::desktop::save_focused(); continue; }
+                                        // The Text Editor's undo, redo, find and replace.
+                                        'z' | 'y' | 'f' | 'h' => { crate::gui::desktop::editor_ctrl(lower); continue; }
                                         // Any other Ctrl+letter has no meaning to the
                                         // built-in apps: it used to type the bare letter.
                                         c if c.is_ascii_alphabetic() => continue,

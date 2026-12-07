@@ -3416,6 +3416,17 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     }
 }
 
+/// Ctrl+Z, Y, F, H: the focused Text Editor's undo, redo, find, replace.
+pub fn editor_ctrl(c: char) {
+    if dialog_has_keys() { return; }
+    let focused = DESKTOP_WM.lock().focused_id;
+    if let Some(id) = focused {
+        if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+            crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
+        }
+    }
+}
+
 /// Ctrl+S: save the focused text editor's file.
 pub fn save_focused() {
     // Not the window behind a question.
