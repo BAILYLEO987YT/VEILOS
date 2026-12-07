@@ -14,6 +14,7 @@ pub mod screenshot;
 pub mod switcher;
 pub mod notif_center;
 pub mod pointer;
+pub mod window_places;
 pub mod session_end;
 pub mod text;
 pub mod ui;

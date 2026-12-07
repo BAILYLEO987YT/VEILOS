@@ -1227,6 +1227,8 @@ async fn gui_refresh_task() {
         if crate::vsh::shell::pump(ms) {
             ui_dirty = true;
         }
+        // Where the apps' windows are, for the next to open there.
+        crate::gui::window_places::tick(ms);
 
         // Repaint if anything changed. Plain pointer motion only moves the hardware cursor:
         // it must NOT force a full clear + paint_desktop + flush, otherwise the cursor can only

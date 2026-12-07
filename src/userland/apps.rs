@@ -946,7 +946,7 @@ pub static TEXT_EDITOR_POOL: [Mutex<TextEditorState>; MAX_TEXT_EDITORS] = [
 ];
 
 pub fn open_text_editor(x: i32, y: i32, w: u32, h: u32, z: u32, path: &str) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&TextEditorState::title_of(path, false), x, y, w, h, z);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("editor", &TextEditorState::title_of(path, false), x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
     };
@@ -1212,7 +1212,7 @@ pub static MEDIA_VIEWER_POOL: [Mutex<MediaViewer>; 4] = [
 ];
 
 pub fn open_media_viewer(path: &str, data: Vec<u8>) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded(&alloc::format!("Media Viewer - {}", path.split('/').last().unwrap_or("file")), 120, 120, 600, 480, 0);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("media", &alloc::format!("Media Viewer - {}", path.split('/').last().unwrap_or("file")), 120, 120, 600, 480, 0);
     let live_ids: alloc::vec::Vec<u32> = {
         crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect()
     };
@@ -4115,7 +4115,7 @@ pub static FILE_MANAGER_POOL: [Mutex<FileManagerState>; MAX_FILE_MANAGERS] = [
 
 /// Open a new File Manager window and bind it to a free pool slot.
 pub fn open_file_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("File Manager", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open_cascaded("files", "File Manager", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()
@@ -5149,7 +5149,7 @@ pub fn open_terminal_with(line: &str, run: bool) {
 }
 
 pub fn open_terminal(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("Terminal", x, y, w, h, z);
+    let id = crate::gui::desktop::DESKTOP_WM.lock().open_cascaded("terminal", "Terminal", x, y, w, h, z);
 
     // Try to find a slot that has no live window (window_id == 0 or window no
     // longer exists in the WM).
@@ -5791,7 +5791,7 @@ pub static CLIPBOARD_VIEWER_POOL: [Mutex<ClipboardViewerApp>; MAX_CLIPBOARD_VIEW
 ];
 
 pub fn open_clipboard_viewer(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("Clipboard", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open_cascaded("clipboard", "Clipboard", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()
@@ -6068,7 +6068,7 @@ pub static MESH_MANAGER_POOL: [Mutex<MeshManagerState>; MAX_MESH_MANAGERS] = [
 ];
 
 pub fn open_mesh_manager(x: i32, y: i32, w: u32, h: u32, z: u32) -> Option<(u32, usize)> {
-    let id = DESKTOP_WM.lock().open_cascaded("Mesh Manager", x, y, w, h, z);
+    let id = DESKTOP_WM.lock().open_cascaded("mesh", "Mesh Manager", x, y, w, h, z);
     let live_ids: alloc::vec::Vec<u32> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|win| win.id).collect()

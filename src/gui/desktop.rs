@@ -182,6 +182,9 @@ pub struct DesktopWindow {
     pub frameless: bool,
     /// A taskbar button (not for frameless or owned windows).
     pub taskbar: bool,
+    /// The built-in app it's a window of ("terminal"), whose last place
+    /// the next one opens at (gui::window_places); empty for others.
+    pub app: &'static str,
 }
 
 impl DesktopWindow {
@@ -190,7 +193,7 @@ impl DesktopWindow {
         Self {
             id, title: String::from(title), rect, saved_rect: rect,
             state: WindowState::Normal, z_order: 0, resizable: true,
-            owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true,
+            owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true, app: "",
         }
     }
 
@@ -349,6 +352,63 @@ pub enum PendingClick {
 // -----| Desktop Window Manager |-----
 // =====================================================================
 
+// -----| the displays |-----
+
+/// The displays, side by side (gfx::graphics::HEADS): left edge, width and
+/// height of each, packed in one word each, for code that may run in the
+/// timer interrupt (a press or a close from poll_input), which can't wait
+/// on HEADS. Kept up to date by the GUI task (refresh_displays).
+const MAX_DISPLAYS: usize = 8;
+static DISPLAYS: [core::sync::atomic::AtomicU64; MAX_DISPLAYS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_DISPLAYS];
+static DISPLAY_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Read the displays again (the GUI task, each frame; a display added or
+/// taken away shows from the next).
+pub fn refresh_displays() {
+    let Some(heads) = crate::gfx::graphics::HEADS.try_lock() else { return };
+    let n = heads.len().min(MAX_DISPLAYS);
+    for (i, h) in heads.iter().take(n).enumerate() {
+        let v = (h.x as u64 & 0xFFFF_FFFF) << 32 | (h.fb.width as u64 & 0xFFFF) << 16 | (h.fb.height as u64 & 0xFFFF);
+        DISPLAYS[i].store(v, Ordering::Relaxed);
+    }
+    DISPLAY_COUNT.store(n, Ordering::Release);
+}
+
+/// The displays as (left, width, height), left to right; the whole screen
+/// as one before they are known.
+pub fn displays() -> Vec<(i32, u32, u32)> {
+    let n = DISPLAY_COUNT.load(Ordering::Acquire);
+    let mut out: Vec<(i32, u32, u32)> = (0..n).map(|i| {
+        let v = DISPLAYS[i].load(Ordering::Relaxed);
+        ((v >> 32) as u32 as i32, ((v >> 16) & 0xFFFF) as u32, (v & 0xFFFF) as u32)
+    }).filter(|d| d.1 > 0 && d.2 > 0).collect();
+    if out.is_empty() {
+        out.push((0, screen_w() as u32, crate::gui::ui::screen_h() as u32));
+    }
+    out.sort_by_key(|d| d.0);
+    out
+}
+
+/// The display a window at `r` is on: the one under its middle, or else
+/// the nearest.
+pub fn display_of(r: &Rect) -> (i32, u32, u32) {
+    let cx = r.x + r.w as i32 / 2;
+    let ds = displays();
+    ds.iter().copied().find(|d| cx >= d.0 && cx < d.0 + d.1 as i32)
+        .or_else(|| ds.iter().copied().min_by_key(|d| {
+            if cx < d.0 { d.0 - cx } else { cx - (d.0 + d.1 as i32) + 1 }
+        }))
+        .unwrap_or((0, screen_w() as u32, crate::gui::ui::screen_h() as u32))
+}
+
+/// Where a window maximized on display `d` goes: all of it but the
+/// taskbar (work_area), as tall as that display is.
+pub fn maximized_rect(d: (i32, u32, u32)) -> Rect {
+    let (top, bottom) = work_area();
+    let bottom = bottom.min(d.2 as i32).max(top + 1);
+    Rect::new(d.0, top, d.1, (bottom - top) as u32)
+}
+
 pub struct DesktopWindowManager {
     pub windows:       Vec<DesktopWindow>,
     pub focused_id:    Option<u32>,
@@ -406,23 +466,26 @@ impl DesktopWindowManager {
         let mut x_lines = Vec::new();
         let mut y_lines = Vec::new();
         
-        let screen_w = crate::gui::ui::screen_w() as i32;
         let (top, bottom) = work_area();
 
-        x_lines.push(0);
-        
+        // The tiles across each display, left to right: a tile never spans
+        // two.
         let tiles_x = self.window_tiles.0.max(1) as i32;
         let tiles_y = self.window_tiles.1.max(1) as i32;
-        
         let mut sum_x: u32 = self.window_tile_size_ratio_x.iter().sum();
         if sum_x == 0 { sum_x = tiles_x as u32; }
-        let mut cur_x = 0;
-        for i in 0..tiles_x {
-            let ratio = *self.window_tile_size_ratio_x.get(i as usize).unwrap_or(&1);
-            cur_x += (screen_w * ratio as i32) / sum_x as i32;
-            if i < tiles_x - 1 { x_lines.push(cur_x); }
+        for (dx, dw, _) in displays() {
+            if x_lines.last() != Some(&dx) {
+                x_lines.push(dx);
+            }
+            let mut cur_x = dx;
+            for i in 0..tiles_x {
+                let ratio = *self.window_tile_size_ratio_x.get(i as usize).unwrap_or(&1);
+                cur_x += (dw as i32 * ratio as i32) / sum_x as i32;
+                if i < tiles_x - 1 { x_lines.push(cur_x); }
+            }
+            x_lines.push(dx + dw as i32);
         }
-        x_lines.push(screen_w);
         
         y_lines.push(top);
 
@@ -465,7 +528,28 @@ impl DesktopWindowManager {
     /// right on top of the one before. (Windows programs that ask for a
     /// default place are cascaded by user32; one that asks for a place
     /// gets it, through open.)
-    pub fn open_cascaded(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+    ///
+    /// `app`: the built-in app it's for, which opens where its last window
+    /// was, maximized if that was (gui::window_places), on a display that
+    /// is still there.
+    pub fn open_cascaded(&mut self, app: &'static str, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+        let recalled = crate::gui::window_places::recall(app);
+        let (x, y, w, h, maximized) = match recalled {
+            Some((r, m)) => (r.x, r.y, r.w, r.h, m),
+            None => (x, y, w, h, false),
+        };
+        // A place the user gave it is kept: not moved to a free tile.
+        let id = self.open_cascaded_at(title, x, y, w, h, pid, recalled.is_none());
+        if let Some(win) = self.windows.iter_mut().find(|win| win.id == id) {
+            win.app = app;
+        }
+        if maximized {
+            self.maximize_restore(id);
+        }
+        id
+    }
+
+    fn open_cascaded_at(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32, auto_tile: bool) -> u32 {
         const STEP: i32 = 28;
         let (top, bottom) = work_area();
         let sw = crate::gui::ui::screen_w() as i32;
@@ -490,11 +574,16 @@ impl DesktopWindowManager {
         }
         let cx = cx.min(sw - w as i32).max(0);
         let cy = cy.min(bottom - h as i32).max(top);
-        self.open(title, cx, cy, w, h, pid)
+        self.open_tiled(title, cx, cy, w, h, pid, auto_tile)
     }
 
-    pub fn open(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32) -> u32 {
-        if !self.window_stack && self.window_tiles != (1, 1) {
+    pub fn open(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+        self.open_tiled(title, x, y, w, h, pid, true)
+    }
+
+    /// `auto_tile`: with tiling on, put it in the first free tile.
+    fn open_tiled(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32, auto_tile: bool) -> u32 {
+        if auto_tile && !self.window_stack && self.window_tiles != (1, 1) {
             let (x_lines, y_lines) = self.get_grid_lines();
             let mut found = false;
             for iy in 0..self.window_tiles.1 as usize {
@@ -689,8 +778,8 @@ impl DesktopWindowManager {
                 }
                 WindowState::Normal => {
                     w.saved_rect = w.rect;
-                    let (top, bottom) = work_area();
-                    w.rect  = Rect::new(0, top, screen_w() as u32, (bottom - top) as u32);
+                    // The display it's on, not all of them.
+                    w.rect  = maximized_rect(display_of(&w.rect));
                     w.state = WindowState::Maximized;
                 }
                 _ => {}
@@ -2501,6 +2590,7 @@ pub fn session_started(name: &str, how: &str) {
         let db = crate::security::users::USER_DB.lock();
         db.find(name).map_or((None, false), |u| (Some(u.home_dir.clone()), u.role == crate::security::users::UserRole::Guest))
     };
+    crate::gui::window_places::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
@@ -2581,6 +2671,7 @@ pub fn sign_out() {
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Logout(name.clone()));
     crate::gui::notif_center::close();
     NOTIF_SYS.lock().end_session();
+    crate::gui::window_places::end_session();
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
@@ -3554,6 +3645,8 @@ pub fn needs_wallpaper_refresh(ms: u64) -> bool {
 }
 
 pub fn paint_desktop(ms: u64) {
+    // A display added or taken away (maximize and the tiles go by them).
+    refresh_displays();
     let phase = DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire));
 
     // Check idle timeout — may transition Desktop → Locked.
