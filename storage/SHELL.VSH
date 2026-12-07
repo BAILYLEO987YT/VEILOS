@@ -526,6 +526,13 @@ function handle_start_click() {
     MENU_OPEN = not MENU_OPEN;
 }
 
+// The Windows key pressed alone, or Ctrl+Esc: the same as the
+// Start button. (A shell without this handler has MENU_OPEN
+// flipped by the kernel instead.)
+on_event start_key {
+    handle_start_click();
+}
+
 // -- Search ----------------------------------------------------
 
 function handle_search_click() {

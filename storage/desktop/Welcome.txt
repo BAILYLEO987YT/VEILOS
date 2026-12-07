@@ -5,14 +5,16 @@ as icons.
 
 - Double-click an icon to open it. Right-click it,
   or the desktop, for more.
-- Menu, at the bottom left, opens your apps and
-  settings.
+- Menu, at the bottom left, or the Windows key,
+  opens your apps and settings.
 - Delete moves files to the Recycle Bin, where you
   can restore them. Shift+Delete deletes them for
   good.
 - Windows programs (.exe) run with a double-click,
   like notepad.exe on the System disk.
-- Win+L locks the screen. Win+Arrow keys move a
-  window between tiles.
+- Alt+Tab switches windows and Alt+F4 closes one.
+  Win+D shows the desktop, Win+E opens the File
+  Manager and Win+L locks the screen. Win+Arrow
+  keys move a window between tiles.
 
 You can delete this file.

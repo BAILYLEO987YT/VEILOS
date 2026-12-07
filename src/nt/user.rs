@@ -645,6 +645,20 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
     sent && !dialog
 }
 
+/// Alt+Tab is over and Alt is being let go: the window now active gets a
+/// key press of VK 0xFF (no key) with Alt first, as Windows sends, so that
+/// to DefWindowProc the Alt release that follows isn't Alt pressed alone,
+/// which opens the menu bar.
+pub fn mask_alt() {
+    if !key_down(VK_MENU) {
+        return;
+    }
+    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    let Some(win) = target else { return };
+    post_to(win.tid, win.hwnd as u64, WM_SYSKEYDOWN, 0xFF, 1 | 1 << 29);
+    post_to(win.tid, win.hwnd as u64, WM_SYSKEYUP, 0xFF, 1 | 1 << 29 | 1 << 30 | 1 << 31);
+}
+
 // -----| the desktop's view: drawing a window's pixels |-----
 
 /// A desktop window's content: a Windows program's surface.

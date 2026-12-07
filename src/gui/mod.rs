@@ -10,6 +10,7 @@ pub mod thumbs;
 pub mod gui_toolkit;
 pub mod login;
 pub mod open_with;
+pub mod switcher;
 pub mod session_end;
 pub mod text;
 pub mod ui;

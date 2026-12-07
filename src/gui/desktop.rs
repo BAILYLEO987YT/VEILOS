@@ -3188,6 +3188,69 @@ pub fn tile_focused(key: pc_keyboard::KeyCode) {
     let _ = DESKTOP_WM.lock().handle_arrow_navigation(key);
 }
 
+/// The windows Win+D minimized, and the one that was active: Win+D again
+/// brings them back while none is showing.
+static SHOWN_DESKTOP: Mutex<(Vec<u32>, Option<u32>)> = Mutex::new((Vec::new(), None));
+
+/// Win+D: show the desktop (minimize every window), or, pressed again with
+/// none showing, bring back the windows it minimized, the active one in
+/// front, as on Windows.
+pub fn show_desktop() {
+    let mut wm = DESKTOP_WM.lock();
+    let mut saved = SHOWN_DESKTOP.lock();
+    let showing: Vec<u32> = wm.windows.iter()
+        .filter(|w| !w.frameless && w.taskbar && w.state != WindowState::Minimized)
+        .map(|w| w.id)
+        .collect();
+    if showing.is_empty() {
+        let (ids, active) = core::mem::take(&mut *saved);
+        // Back in the order they were stacked, the active one last (front).
+        let mut back: Vec<(i32, u32)> = wm.windows.iter()
+            .filter(|w| ids.contains(&w.id) && w.state == WindowState::Minimized)
+            .map(|w| (w.z_order, w.id))
+            .collect();
+        back.sort();
+        for &(_, id) in &back {
+            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                w.state = WindowState::Normal;
+                w.dirty = true;
+            }
+        }
+        let front = active.filter(|a| back.iter().any(|&(_, id)| id == *a))
+            .or_else(|| back.last().map(|&(_, id)| id));
+        if let Some(id) = front {
+            wm.focused_id = None;
+            wm.focus(id);
+        }
+    } else {
+        *saved = (showing.clone(), wm.focused_id);
+        for id in showing {
+            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                w.state = WindowState::Minimized;
+            }
+        }
+        // The desktop has the keyboard.
+        wm.blur();
+    }
+    wm.z_order_dirty = true;
+}
+
+/// Alt+F4: close the active window, as its X does (a program is asked; an
+/// editor with unsaved changes asks first). A Windows program's window is
+/// left the key, which its DefWindowProc turns into SC_CLOSE, so a program
+/// that handles Alt+F4 itself still can. False if Alt+F4 isn't the
+/// desktop's to act on.
+pub fn close_focused() -> bool {
+    if dialog_has_keys() { return false; }
+    let mut wm = DESKTOP_WM.lock();
+    let Some(id) = wm.focused_id else { return false };
+    if crate::nt::user::owns(id) || !wm.windows.iter().any(|w| w.id == id && !w.frameless) {
+        return false;
+    }
+    wm.close(id);
+    true
+}
+
 pub fn dispatch_key(ch: char) {
     // Record activity for idle timeout regardless.
     crate::security::users::SESSION.lock().touch();
@@ -3499,6 +3562,8 @@ pub fn paint_desktop(ms: u64) {
             {
                 CONTEXT_MENU.lock().paint();
             }
+            // Alt+Tab's window list.
+            crate::gui::switcher::paint();
 
             // Pending Role Dialog (mesh confirmation, above drag indicator)
             {

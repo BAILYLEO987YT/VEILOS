@@ -39,6 +39,9 @@ static SOURCE: Mutex<String> = Mutex::new(String::new());
 /// A start requested from inside a script (`set SHELL = ...`), done by pump().
 static START_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 static PENDING: Mutex<Vec<OsAction>> = Mutex::new(Vec::new());
+/// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
+/// the Start menu.
+static START_KEY: AtomicBool = AtomicBool::new(false);
 /// Windows the shell has been told about: (id, title).
 static KNOWN_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
@@ -126,6 +129,25 @@ pub fn mark_system_shell() {
     if let Some(path) = START_REQUEST.lock().clone() {
         *SYSTEM_SHELL.lock() = path;
     }
+}
+
+/// The Windows key alone, or Ctrl+Esc: open the Start menu, or close it.
+/// The shell's `on_event start_key` handler does it; a shell with none has
+/// MENU_OPEN flipped, the variable SHELL.VSH's menu shows by. With no shell
+/// running, the desktop's own panel's Menu: the App Launcher.
+pub fn start_key() {
+    if is_active() {
+        START_KEY.store(true, Ordering::Release);
+        DIRTY.store(true, Ordering::Release);
+    } else {
+        open_app("launcher");
+    }
+}
+
+/// Open one of `APPS` as the shell's `launch()` does (keyboard shortcuts:
+/// Win+E). GUI task only, with no lock held.
+pub fn open_app(name: &str) {
+    run_action(OsAction::Launch(String::from(name)));
 }
 
 pub fn queue_session_event(e: SessionEvent) {
@@ -550,6 +572,15 @@ pub fn pump(ms: u64) -> bool {
         for (h, me) in handlers {
             if let Err(e) = eng.run_handler(&h, alloc::vec![me]) {
                 errs.push(format!("handler: {}", e));
+            }
+        }
+        // The Windows key: the Start menu.
+        if START_KEY.swap(false, Ordering::AcqRel) {
+            if eng.has_event("start_key") {
+                errs.extend(eng.trigger_event_with("start_key", None, &BTreeMap::new()));
+            } else if let Some(VValue::Boolean(open)) = eng.get_global("MENU_OPEN") {
+                let open = *open;
+                eng.set_global("MENU_OPEN", VValue::Boolean(!open));
             }
         }
         // 2. Window events.

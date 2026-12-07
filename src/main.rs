@@ -664,9 +664,13 @@ pub static CTRL_HELD: core::sync::atomic::AtomicBool =
 pub static ALT_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 /// Either Windows key (E0 5B / E0 5C) is down. Shortcuts are Win+key; the
-/// Windows key alone does nothing here and reaches programs as on Windows.
+/// Windows key alone opens the Start menu, and reaches programs too, as on
+/// Windows.
 pub static WIN_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// The Windows key is down and no other key has been pressed with it: let
+/// go, it opens the Start menu.
+static WIN_ALONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The key that finished a Win+key shortcut (its make code, 0xE0xx when
 /// extended): its repeats and release are swallowed too, so programs don't
 /// see a release with no press.
@@ -682,6 +686,10 @@ fn win_shortcut(code: u16) -> bool {
     match code {
         // Win+L: lock the desktop.
         0x26 => crate::gui::desktop::lock_desktop(),
+        // Win+D: show the desktop, or bring the windows back.
+        0x20 => crate::gui::desktop::show_desktop(),
+        // Win+E: a File Manager.
+        0x12 => crate::vsh::shell::open_app("files"),
         // Win+arrows: move the focused window between tiles.
         0xE048 => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
         0xE050 => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
@@ -856,12 +864,31 @@ async fn gui_refresh_task() {
                     _ => {}
                 } }
 
+                let on_desktop = crate::gui::desktop::DesktopPhase::from_u8(
+                    crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire),
+                ) == crate::gui::desktop::DesktopPhase::Desktop;
                 // The Windows keys (E0 5B left, E0 5C right; E0 DB / E0 DC
-                // released). They go on to the decoder and programs.
-                if extended {
+                // released). They go on to the decoder and programs, as on
+                // Windows. Pressed and let go with no other key between,
+                // the Start menu opens (or closes).
+                {
+                    use core::sync::atomic::Ordering::Relaxed;
                     match sc {
-                        0x5B | 0x5C => WIN_HELD.store(true, core::sync::atomic::Ordering::Relaxed),
-                        0xDB | 0xDC => WIN_HELD.store(false, core::sync::atomic::Ordering::Relaxed),
+                        0x5B | 0x5C if extended => {
+                            // Its repeats while held don't make it alone again.
+                            if !WIN_HELD.swap(true, Relaxed) {
+                                WIN_ALONE.store(true, Relaxed);
+                            }
+                        }
+                        0xDB | 0xDC if extended => {
+                            WIN_HELD.store(false, Relaxed);
+                            if WIN_ALONE.swap(false, Relaxed) && on_desktop && pause_event.is_none() {
+                                crate::vsh::shell::start_key();
+                                ui_dirty = true;
+                            }
+                        }
+                        // Any other key pressed with it: a Win+key, not the menu.
+                        s if s < 0x80 => WIN_ALONE.store(false, Relaxed),
                         _ => {}
                     }
                 }
@@ -873,19 +900,54 @@ async fn gui_refresh_task() {
                     use core::sync::atomic::Ordering::Relaxed;
                     let code = if extended { 0xE000 | sc as u16 } else { sc as u16 };
                     let held = SHORTCUT_KEY.load(Relaxed);
-                    let swallow = if held != 0 && code == (held | 0x80) {
+                    let (alt, ctrl, shift) = (ALT_HELD.load(Relaxed), CTRL_HELD.load(Relaxed), SHIFT_HELD.load(Relaxed));
+                    let swallow = if crate::gui::switcher::is_open() {
+                        // Alt+Tab's switcher has every key until Alt is let
+                        // go, which switches; that release goes on to the
+                        // program, to keep its Alt state right.
+                        if sc == 0xB8 {
+                            crate::gui::switcher::commit();
+                            false
+                        } else {
+                            if held != 0 && code == (held | 0x80) {
+                                SHORTCUT_KEY.store(0, Relaxed);
+                            }
+                            if sc < 0x80 && sc != 0x38 {
+                                crate::gui::switcher::on_key(code, shift);
+                            }
+                            true
+                        }
+                    } else if held != 0 && code == (held | 0x80) {
                         SHORTCUT_KEY.store(0, Relaxed);
                         true
                     } else if held != 0 && code == held {
                         // The key repeating while held: the shortcut ran once.
                         true
-                    } else if WIN_HELD.load(Relaxed) && sc < 0x80 && win_shortcut(code) {
+                    } else if sc >= 0x80 || !on_desktop {
+                        false
+                    } else if WIN_HELD.load(Relaxed) && win_shortcut(code) {
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if alt && !ctrl && code == 0x0F && crate::gui::switcher::tab(shift) {
+                        // Alt+Tab, Alt+Shift+Tab: the window switcher.
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if alt && !ctrl && code == 0x3E && crate::gui::desktop::close_focused() {
+                        // Alt+F4: close the active window (a Windows
+                        // program's own DefWindowProc does it for its own).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if ctrl && !alt && code == 0x01 {
+                        // Ctrl+Esc: the Start menu, as the Windows key.
+                        crate::vsh::shell::start_key();
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
                     } else {
                         false
                     };
                     if swallow {
+                        ui_dirty = true;
+                        crate::security::users::SESSION.lock().touch();
                         if let Some(kb) = KB.lock().as_mut() {
                             let _ = kb.add_byte(sc);
                         }
