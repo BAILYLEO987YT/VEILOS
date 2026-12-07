@@ -838,7 +838,7 @@ pub const COMMANDS: &[&str] = &[
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
     "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
-    "UPTIME", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
+    "UPTIME", "TZ", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
@@ -872,7 +872,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
-            history.push(String::from(" Util:    ECHO  DATE  UPTIME  FREE  NET STATUS  PEERS  DMESG [text]"));
+            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  UPTIME  FREE  NET STATUS  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
@@ -1457,12 +1457,77 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(typed[1..].join(" "));
         }
         "DATE" => {
-            let ms  = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-            let sec = ms / 1_000;
-            let hh  = (sec / 3_600) % 24;
-            let mm  = (sec / 60) % 60;
-            let ss  = sec % 60;
-            history.push(alloc::format!("  {:02}:{:02}:{:02} (ticks: {})", hh, mm, ss, ms));
+            // The local date and time; DATE SET 2026-12-07 15:30[:00] sets
+            // the clock (administrators).
+            use crate::sys::timezone as tz;
+            if parts.get(1).copied() == Some("SET") {
+                let date = typed.get(2).copied().unwrap_or("");
+                let time = typed.get(3).copied().unwrap_or("");
+                let d: Vec<u32> = date.split('-').filter_map(|v| v.parse().ok()).collect();
+                let t: Vec<u32> = time.split(':').filter_map(|v| v.parse().ok()).collect();
+                if d.len() != 3 || !(2..=3).contains(&t.len()) {
+                    history.push(String::from("Usage: DATE SET YYYY-MM-DD HH:MM[:SS]   (local time)"));
+                    return;
+                }
+                let want = crate::gui::ui_runtime::DateTime {
+                    year: d[0] as u16, month: d[1] as u8, day: d[2] as u8,
+                    hour: t[0] as u8, minute: t[1] as u8, second: t.get(2).copied().unwrap_or(0) as u8,
+                };
+                match tz::set_clock(&want) {
+                    Ok(()) => history.push(String::from("  The clock is set.")),
+                    Err(e) => { history.push(alloc::format!("  Not set: {}", e)); return; }
+                }
+            }
+            let now = crate::vsh::shell::wall_clock();
+            let (bias, dst) = tz::bias_now(tz::utc_from_rtc(&crate::vsh::shell::rtc_now()));
+            let z = tz::zone();
+            history.push(alloc::format!("  {:04}-{:02}-{:02} {:02}:{:02}:{:02}  {} ({}{})",
+                now.year, now.month, now.day, now.hour, now.minute, now.second,
+                if dst { z.daylight_name } else { z.standard_name }, tz::offset_text(bias),
+                if dst { ", daylight saving time" } else { "" }));
+        }
+        "TZ" => {
+            // TZ: the time zone; TZ LIST; TZ SET <number or name>; TZ RTC
+            // UTC|LOCAL (what the PC's clock chip keeps: LOCAL if it has
+            // Windows too).
+            use crate::sys::timezone as tz;
+            match parts.get(1).copied() {
+                Some("LIST") => {
+                    for (i, z) in tz::ZONES.iter().enumerate() {
+                        history.push(alloc::format!("  {:2}  {}", i + 1, z.display));
+                    }
+                }
+                Some("SET") => {
+                    let want = typed[2..].join(" ");
+                    let pick = want.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+                        .or_else(|| tz::ZONES.iter().position(|z| z.key.eq_ignore_ascii_case(&want)))
+                        .or_else(|| {
+                            let w = want.to_ascii_lowercase();
+                            tz::ZONES.iter().position(|z| !w.is_empty() && z.display.to_ascii_lowercase().contains(&w))
+                        });
+                    match pick.map(tz::set_zone) {
+                        Some(Ok(())) => history.push(alloc::format!("  Time zone: {}", tz::zone().display)),
+                        Some(Err(e)) => history.push(alloc::format!("  {}", e)),
+                        None => history.push(String::from("  No such time zone: TZ LIST shows them")),
+                    }
+                }
+                Some("RTC") => {
+                    let local = match parts.get(2).copied() {
+                        Some("LOCAL") => true,
+                        Some("UTC") => false,
+                        _ => { history.push(String::from("Usage: TZ RTC UTC|LOCAL")); return; }
+                    };
+                    match tz::set_rtc_local(local) {
+                        Ok(()) => history.push(alloc::format!("  The clock chip keeps {}.", if local { "local time" } else { "UTC" })),
+                        Err(e) => history.push(alloc::format!("  Not changed: {}", e)),
+                    }
+                }
+                _ => {
+                    history.push(alloc::format!("  {}", tz::zone().display));
+                    history.push(alloc::format!("  The clock chip keeps {}. TZ LIST, TZ SET <n>, TZ RTC UTC|LOCAL",
+                        if tz::rtc_local() { "local time" } else { "UTC" }));
+                }
+            }
         }
         "UPTIME" => {
             let ms   = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);

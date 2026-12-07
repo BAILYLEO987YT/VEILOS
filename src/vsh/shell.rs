@@ -52,8 +52,7 @@ static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1
 /// NTP-corrected clock later).
 static CLOCK: Mutex<fn() -> DateTime> = Mutex::new(read_rtc);
 
-/// The current wall-clock time (RTC unless replaced by `set_clock_source`).
-/// The time as the shell last read it (each quarter second, from the GUI
+/// The local time as the shell last read it (each quarter second, from the GUI
 /// loop): for code that can't read the clock chip itself, as two CPUs
 /// reading it at once would garble it. None before the first reading, or
 /// if it's being updated right now.
@@ -64,7 +63,15 @@ pub fn wall_clock_cached() -> Option<DateTime> {
     NOW.try_lock().map(|t| *t)
 }
 
+/// The local time now: the clock chip's reading (or `set_clock_source`'s),
+/// in the time zone chosen (sys::timezone).
 pub fn wall_clock() -> DateTime {
+    crate::sys::timezone::local_from_rtc(&rtc_now())
+}
+
+/// What the clock chip says, as it says it (UTC or local time:
+/// sys::timezone knows which).
+pub fn rtc_now() -> DateTime {
     let f = *CLOCK.lock();
     f()
 }
@@ -417,6 +424,54 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
         },
         // pins(): what the user pinned to Start, each { "title": label,
         // "target": path }, in their order (userland::start_pins).
+        // Date and time (sys::timezone): the zone, as an object; step
+        // through the zones; what the clock chip keeps; set the time (in
+        // the terminal: DATE SET).
+        "time_zone" => {
+            use crate::sys::timezone as tz;
+            let z = tz::zone();
+            let mut o = BTreeMap::new();
+            let short: String = if z.display.chars().count() > 46 {
+                z.display.chars().take(45).chain(core::iter::once('.')).collect()
+            } else {
+                String::from(z.display)
+            };
+            o.insert(String::from("name"), VValue::String(short));
+            o.insert(String::from("key"), VValue::String(String::from(z.key)));
+            o.insert(String::from("rtc_local"), VValue::Boolean(tz::rtc_local()));
+            Ok(VValue::Object(o))
+        }
+        "time_zone_step" => match one(name) {
+            Ok(VValue::Integer(d)) => {
+                use crate::sys::timezone as tz;
+                let n = tz::ZONES.len() as i64;
+                let to = (tz::zone_index() as i64 + d).rem_euclid(n) as usize;
+                match tz::set_zone(to) {
+                    Ok(()) => Ok(VValue::Boolean(true)),
+                    Err(e) => {
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Time zone", e);
+                        Ok(VValue::Boolean(false))
+                    }
+                }
+            }
+            Ok(other) => Err(format!("time_zone_step(n): expected a number, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        "time_rtc_local" => match one(name) {
+            Ok(VValue::Boolean(local)) => match crate::sys::timezone::set_rtc_local(*local) {
+                Ok(()) => Ok(VValue::Boolean(true)),
+                Err(e) => {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Clock", e);
+                    Ok(VValue::Boolean(false))
+                }
+            },
+            Ok(other) => Err(format!("time_rtc_local(local): expected true or false, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        "time_set_dialog" => {
+            request_terminal("date set ", false);
+            Ok(VValue::None)
+        }
         "pins" => {
             if !args.is_empty() {
                 return Some(Err(String::from("pins() takes no arguments")));
@@ -531,6 +586,46 @@ fn read_rtc() -> DateTime {
     })
 }
 
+fn cmos_write(reg: u8, v: u8) {
+    use x86_64::instructions::port::Port;
+    let mut addr: Port<u8> = Port::new(0x70);
+    let mut data: Port<u8> = Port::new(0x71);
+    // SAFETY: standard CMOS index/data ports; NMI disable bit left clear.
+    unsafe {
+        addr.write(reg & 0x7F);
+        data.write(v);
+    }
+}
+
+/// Set the clock chip to `t` (in what it keeps: sys::timezone::set_clock
+/// works that out), in its own format (BCD or binary, 12 or 24 hours),
+/// with its updates held off while it's written. Years 2000-2099.
+pub fn write_rtc(t: &DateTime) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let reg_b = cmos(0x0B);
+        let bcd = reg_b & 0x04 == 0;
+        let h24 = reg_b & 0x02 != 0;
+        let enc = |v: u8| if bcd { (v / 10) << 4 | (v % 10) } else { v };
+        let hour = if h24 {
+            enc(t.hour)
+        } else {
+            let h12 = match t.hour % 12 { 0 => 12, h => h };
+            enc(h12) | if t.hour >= 12 { 0x80 } else { 0 }
+        };
+        // SET: the chip stops updating while it's written.
+        cmos_write(0x0B, reg_b | 0x80);
+        cmos_write(0x00, enc(t.second));
+        cmos_write(0x02, enc(t.minute));
+        cmos_write(0x04, hour);
+        cmos_write(0x07, enc(t.day));
+        cmos_write(0x08, enc(t.month));
+        cmos_write(0x09, enc((t.year % 100) as u8));
+        cmos_write(0x0B, reg_b & !0x80);
+    });
+    // The next reading is fresh.
+    LAST_RTC_MS.store(u64::MAX, Ordering::Relaxed);
+}
+
 // =====================================================================
 // -----| CPU usage (executor hook) |-----
 // =====================================================================
@@ -589,8 +684,7 @@ pub fn pump(ms: u64) -> bool {
 
     // Clock: the RTC is read at most 4 times a second; time() is stable within a frame.
     if LAST_RTC_MS.load(Ordering::Relaxed) == u64::MAX || ms.wrapping_sub(LAST_RTC_MS.load(Ordering::Relaxed)) >= 250 {
-        let clock = *CLOCK.lock();
-        *NOW.lock() = clock();
+        *NOW.lock() = wall_clock();
         LAST_RTC_MS.store(ms, Ordering::Relaxed);
     }
     let now = *NOW.lock();

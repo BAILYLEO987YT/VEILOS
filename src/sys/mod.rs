@@ -2,6 +2,7 @@
 
 pub mod compression;
 pub mod crash;
+pub mod timezone;
 pub mod debugger;
 pub mod hypervisor;
 pub mod install;

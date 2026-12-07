@@ -1141,10 +1141,9 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// A FILETIME (100 ns since 1601, as the clock keeps it) as
-/// "2026-12-05 13:02".
+/// A FILETIME (100 ns since 1601, UTC) as "2026-12-05 13:02", local time.
 pub(crate) fn filetime_text(ft: i64) -> String {
-    let secs = ft / 10_000_000 - 11_644_473_600;
+    let secs = crate::sys::timezone::utc_to_local(ft / 10_000_000) - 11_644_473_600;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     // civil_from_days (Howard Hinnant).

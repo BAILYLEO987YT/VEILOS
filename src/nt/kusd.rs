@@ -73,11 +73,9 @@ fn ensure() -> Result<(), &'static str> {
     let frame = crate::mm::memory::allocate_frame().ok_or("no frame for KUSER_SHARED_DATA")?;
     let phys = frame.start_address().as_u64();
     let p = (crate::mm::memory::get_phys_mem_offset().as_u64() + phys) as *mut u8;
-    let now = crate::vsh::shell::wall_clock();
-    let days = days_since_1601(now.year as i64, now.month as i64, now.day as i64);
-    let secs = days * 86_400 + now.hour as i64 * 3600 + now.minute as i64 * 60 + now.second as i64;
     let ms = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-    BOOT_FILETIME.store((secs as u64 * 10_000_000).saturating_sub(ms * 10_000), Ordering::Release);
+    set_boot_time(ms);
+    let now = crate::sys::timezone::date_of((BOOT_FILETIME.load(Ordering::Relaxed) / 10_000_000) as i64 + ms as i64 / 1000);
     unsafe {
         core::ptr::write_bytes(p, 0, 4096);
         let w32 = |o: usize, v: u32| core::ptr::write_unaligned(p.add(o) as *mut u32, v);
@@ -97,6 +95,26 @@ fn ensure() -> Result<(), &'static str> {
         now.year, now.month, now.day, now.hour, now.minute, now.second);
     Ok(())
 }
+
+/// System time at kernel time 0, from the clock chip now (UTC, whatever
+/// it keeps: sys::timezone).
+fn set_boot_time(now_ms: u64) {
+    let secs = crate::sys::timezone::utc_from_rtc(&crate::vsh::shell::rtc_now());
+    BOOT_FILETIME.store((secs as u64 * 10_000_000).saturating_sub(now_ms * 10_000), Ordering::Release);
+}
+
+/// The clock was set, or the time zone (or what the clock chip keeps)
+/// changed: the system time again from the clock chip, and the bias.
+pub fn resync() {
+    let Some(_) = page() else { return };
+    let ms = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    set_boot_time(ms);
+    LAST_BIAS_SEC.store(u64::MAX, Ordering::Relaxed);
+    tick(ms);
+}
+
+/// When the bias was last worked out (seconds of kernel time).
+static LAST_BIAS_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Map the page read-only at 0x7FFE0000 in the address space `mapper` edits.
 pub fn map_into(mapper: &mut impl Mapper<Size4KiB>, fa: &mut impl FrameAllocator<Size4KiB>) -> Result<(), &'static str> {
@@ -129,7 +147,17 @@ pub fn tick(now_ms: u64) {
     let Some(p) = page() else { return };
     let interrupt_time = now_ms * 10_000;
     write_ksystem_time(p, off::INTERRUPT_TIME, interrupt_time);
-    write_ksystem_time(p, off::SYSTEM_TIME, BOOT_FILETIME.load(Ordering::Relaxed) + interrupt_time);
+    let system = BOOT_FILETIME.load(Ordering::Relaxed) + interrupt_time;
+    write_ksystem_time(p, off::SYSTEM_TIME, system);
+    // The time zone's bias in force (daylight saving time starts and ends
+    // as time goes on): worked out once a second.
+    let sec = now_ms / 1000;
+    if LAST_BIAS_SEC.swap(sec, Ordering::Relaxed) != sec {
+        let (bias, dst) = crate::sys::timezone::bias_now((system / 10_000_000) as i64);
+        write_ksystem_time(p, off::TIME_ZONE_BIAS, (bias as i64 * 60 * 10_000_000) as u64);
+        let id: u32 = if !crate::sys::timezone::zone().rule.has_daylight() { 0 } else if dst { 2 } else { 1 };
+        unsafe { core::ptr::write_volatile(p.add(off::TIME_ZONE_ID) as *mut u32, id) };
+    }
     write_ksystem_time(p, off::TICK_COUNT, now_ms);
     unsafe { core::ptr::write_volatile(p.add(off::TICK_COUNT_LOW_DEPRECATED) as *mut u32, now_ms as u32) };
 }

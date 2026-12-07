@@ -35,6 +35,8 @@ var S_BACKOFF:     string = "";
 var S_LENGTHS:     string = "";
 var S_STEPS_ADMIN: string = "";
 var S_STEPS_STD:   string = "";
+var S_TZ:          string = "";
+var S_RTC:         string = "";
 var S_POLICY = {};
 
 var settings_ref:      element_ref;
@@ -51,7 +53,7 @@ var SettingsPanel: element.panel = {
     visible:          SETTINGS_OPEN,
     position:         (240, 40, 0),
     anchor:           ("left", "top"),
-    size:             (560, 600),
+    size:             (560, 670),
     background:       THEME[surface_raised],
     border_thickness: 1,
     border_radius:    8,
@@ -127,6 +129,8 @@ var BackoffText:  element.label = { ...SettingsText, text: "Sign-in delay {S_BAC
 var LengthsText:  element.label = { ...SettingsText, text: "Shortest: {S_LENGTHS}" };
 var StepsAdmText: element.label = { ...SettingsText, text: "Admins need a password: {S_STEPS_ADMIN}" };
 var StepsStdText: element.label = { ...SettingsText, text: "Standard users need a password: {S_STEPS_STD}" };
+var TzText:       element.label = { ...SettingsText, text: "Time zone: {S_TZ}" };
+var RtcText:      element.label = { ...SettingsText, text: "The PC's clock keeps {S_RTC}" };
 
 var AccountList: element.column = {
     visible: S_ADMIN,
@@ -153,6 +157,9 @@ var ElevateBtn:       element.button = { ...SettingsButton, label: "Confirm it's
 var AccountToggleBtn: element.button = { ...SettingsButton, on_click: settings_toggle_account };
 var AccountRoleBtn:   element.button = { ...SettingsButton, on_click: settings_toggle_role };
 var MethodBtn:        element.button = { ...SettingsButton, on_click: settings_method_click };
+var TzBtn:            element.button = { ...SettingsSmall, on_click: settings_tz_click };
+var RtcBtn:           element.button = { ...SettingsButton, label: "Change", on_click: settings_rtc_toggle };
+var TimeSetBtn:       element.button = { ...SettingsButton, label: "Set the time...", on_click: settings_time_set };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
 
 // One account in the list: its name is published on each button
@@ -193,6 +200,9 @@ function settings_refresh() {
     S_LENGTHS     = "PIN " + format(int, p.PIN_MIN_LENGTH) + "+ digits, password " + format(int, p.PASSWORD_MIN_LENGTH) + "+";
     S_STEPS_ADMIN = yes_no(p.MIN_STEPS_ADMIN > 0);
     S_STEPS_STD   = yes_no(p.MIN_STEPS_STANDARD > 0);
+    var z = time_zone();
+    S_TZ          = z.name;
+    S_RTC         = if(z.rtc_local, "local time (as Windows)", "UTC");
     settings_rebuild_methods();
     settings_rebuild_accounts();
 }
@@ -288,6 +298,23 @@ function settings_steps_click(self) {
     settings_toggle_steps(self[setting]);
 }
 
+// Date and time: the time zone (anyone), what the PC's clock keeps and
+// the time itself (administrators; DATE SET in a terminal).
+function settings_tz_click(self) {
+    time_zone_step(self[delta]);
+    settings_refresh();
+}
+
+function settings_rtc_toggle() {
+    time_rtc_local(not time_zone().rtc_local);
+    settings_refresh();
+}
+
+function settings_time_set() {
+    SETTINGS_OPEN = false;
+    time_set_dialog();
+}
+
 function settings_my_lock_default() {
     my_lock_timeout(0);
     settings_refresh();
@@ -366,6 +393,16 @@ function settings_build(parent) {
     add element.button(MyLockBtn, parent: lock, label: "-", delta: -60);
     add element.button(MyLockBtn, parent: lock, label: "+", delta: 60);
     add element.button(MyLockDefaultBtn, parent: lock);
+
+    // Date and time.
+    var tzr: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    add element.label(TzText, parent: tzr);
+    add element.button(TzBtn, parent: tzr, label: "<", delta: -1);
+    add element.button(TzBtn, parent: tzr, label: ">", delta: 1);
+    var rtc: element_ref = add element.row(SettingsRow, parent: settings_ref);
+    add element.label(RtcText, parent: rtc);
+    add element.button(RtcBtn, parent: rtc);
+    add element.button(TimeSetBtn, parent: rtc);
 
     // System: admins (the buttons would be refused for anyone else).
     var sys_head: element_ref = add element.row(AdminRow, parent: settings_ref);

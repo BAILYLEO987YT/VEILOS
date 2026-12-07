@@ -873,11 +873,13 @@ fn fat_to_filetime(date: u16, time: u16) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     let secs = days * 86400 + ((time >> 11) as i64) * 3600 + (((time >> 5) & 63) as i64) * 60 + ((time & 31) as i64) * 2;
-    (secs + 11_644_473_600) * 10_000_000
+    // FAT keeps local time (as Windows writes it); a FILETIME is UTC.
+    crate::sys::timezone::local_to_utc(secs + 11_644_473_600) * 10_000_000
 }
 
 fn filetime_to_fat(ft: i64) -> (u16, u16) {
-    let secs = ft / 10_000_000 - 11_644_473_600;
+    // UTC, to the local time FAT keeps.
+    let secs = crate::sys::timezone::utc_to_local(ft / 10_000_000) - 11_644_473_600;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     // civil_from_days.

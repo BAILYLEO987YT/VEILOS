@@ -8,6 +8,8 @@
 
 #![no_std]
 
+pub mod tz;
+
 /// NTSTATUS values used on both sides.
 pub type NtStatus = i32;
 
@@ -547,6 +549,9 @@ pub mod kusd {
     /// FILETIME (100 ns since 1601-01-01), UTC.
     pub const SYSTEM_TIME: usize = 0x014;
     pub const TIME_ZONE_BIAS: usize = 0x020;
+    /// TIME_ZONE_ID_UNKNOWN (0, no daylight saving), _STANDARD (1) or
+    /// _DAYLIGHT (2): which is in force now.
+    pub const TIME_ZONE_ID: usize = 0x240;
     pub const NT_BUILD_NUMBER: usize = 0x260;
     pub const NT_PRODUCT_TYPE: usize = 0x264;
     pub const PRODUCT_TYPE_IS_VALID: usize = 0x268;

@@ -82,6 +82,7 @@ name = "ucrtbase"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "nt_abi",
 ]
 
 [[package]]
