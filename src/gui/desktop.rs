@@ -1584,17 +1584,35 @@ const TOAST_H:    u32   = 60;
 const TOAST_LINE_H: u32 = 17;
 /// Lines of text a toast shows at most; the last is cut with an ellipsis.
 const TOAST_MAX_LINES: usize = 3;
-const TOAST_TTL_MS: u64 = 4000; // 4 seconds
-/// More time to read each line after the first.
-const TOAST_LINE_MS: u64 = 1500;
+/// How long a toast shows: long enough to read it, at about 200 words a
+/// minute (300 ms a word) after a moment to notice it, within these.
+const TOAST_MIN_MS: u64 = 4000;
+const TOAST_MAX_MS: u64 = 15000;
+const TOAST_NOTICE_MS: u64 = 1500;
+const TOAST_WORD_MS: u64 = 300;
+/// The pointer left a toast it was holding: it stays this much longer.
+const TOAST_LINGER_MS: u64 = 1500;
+/// Notifications kept for the notification centre (the oldest go first).
+const MAX_HISTORY: usize = 50;
+
+/// How long a toast with this title and text stays up.
+fn toast_ms(title: &str, body: &str) -> u64 {
+    let words = (title.split_whitespace().count() + body.split_whitespace().count()) as u64;
+    (TOAST_NOTICE_MS + words * TOAST_WORD_MS).clamp(TOAST_MIN_MS, TOAST_MAX_MS)
+}
 
 /// `body` broken into lines that fit a toast, at spaces where it can.
 fn toast_lines(body: &str) -> Vec<String> {
+    wrap_text(body, TOAST_W as i32 - 20, TOAST_MAX_LINES)
+}
+
+/// `text` broken into lines `room` pixels wide, at spaces where it can, at
+/// most `max_lines` (the last cut with an ellipsis).
+pub fn wrap_text(text: &str, room: i32, max_lines: usize) -> Vec<String> {
     let r = Renderer::new(0);
-    let room = TOAST_W as i32 - 20;
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
-    for word in body.split(' ') {
+    for word in text.split(' ') {
         let tried = if line.is_empty() { String::from(word) } else { alloc::format!("{} {}", line, word) };
         if line.is_empty() || r.text_width(&tried) <= room {
             line = tried;
@@ -1603,8 +1621,8 @@ fn toast_lines(body: &str) -> Vec<String> {
         lines.push(core::mem::replace(&mut line, String::from(word)));
     }
     lines.push(line);
-    if lines.len() > TOAST_MAX_LINES {
-        let rest = lines.split_off(TOAST_MAX_LINES - 1).join(" ");
+    if lines.len() > max_lines.max(1) {
+        let rest = lines.split_off(max_lines.max(1) - 1).join(" ");
         lines.push(rest);
     }
     // A line still too wide (one long word, or the rest) ends in "...".
@@ -1619,6 +1637,19 @@ fn toast_lines(body: &str) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifCategory { Info, Warning, Error, Success }
 
+impl NotifCategory {
+    /// The card's colour and its stripe's.
+    pub fn colours(self) -> (Color, Color) {
+        let t = ACTIVE_THEME.lock();
+        match self {
+            NotifCategory::Info    => (t.palette.surface, t.palette.accent),
+            NotifCategory::Warning => (Color { r: 70, g: 55, b: 10 }, t.palette.warning),
+            NotifCategory::Error   => (Color { r: 70, g: 15, b: 15 }, t.palette.danger),
+            NotifCategory::Success => (Color { r: 15, g: 60, b: 30 }, t.palette.success),
+        }
+    }
+}
+
 pub struct Notification {
     pub id:       u64,
     pub category: NotifCategory,
@@ -1628,26 +1659,82 @@ pub struct Notification {
     pub dismissed: bool,
 }
 
+/// A notification kept for the notification centre (gui::notif_center).
+pub struct NotifEntry {
+    pub id:       u64,
+    pub category: NotifCategory,
+    pub title:    String,
+    pub body:     String,
+    /// When it came (the last time, if it came more than once).
+    pub when:     crate::gui::ui_runtime::DateTime,
+    /// How many times in a row it came.
+    pub count:    u32,
+}
+
 pub struct NotificationSystem {
     toasts:   Vec<Notification>,
     next_id:  u64,
+    /// Oldest first.
+    pub history: Vec<NotifEntry>,
+    /// Kept since the notification centre was last opened.
+    pub unread:  u32,
+    /// Do not disturb: information and success notifications only go to
+    /// the notification centre; warnings and errors still show, as they
+    /// say what went wrong with something the user did.
+    pub dnd:     bool,
 }
 
 impl NotificationSystem {
-    pub const fn new() -> Self { Self { toasts: Vec::new(), next_id: 1 } }
+    pub const fn new() -> Self {
+        Self { toasts: Vec::new(), next_id: 1, history: Vec::new(), unread: 0, dnd: false }
+    }
 
     pub fn push(&mut self, cat: NotifCategory, title: &str, body: &str, now_ms: u64) -> u64 {
+        self.push_with(cat, title, body, now_ms, true)
+    }
+
+    /// `keep`: also keep it in the notification centre (not a passing
+    /// prompt, such as "click again to shut down").
+    pub fn push_with(&mut self, cat: NotifCategory, title: &str, body: &str, now_ms: u64, keep: bool) -> u64 {
         let id = self.next_id; self.next_id += 1;
+
+        if keep {
+            let when = crate::vsh::shell::wall_clock();
+            match self.history.last_mut() {
+                // The same again: counted, not listed twice.
+                Some(e) if e.title == title && e.body == body && e.category == cat => {
+                    e.count += 1;
+                    e.when = when;
+                    e.id = id;
+                }
+                _ => {
+                    if self.history.len() >= MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                    self.history.push(NotifEntry {
+                        id, category: cat, title: String::from(title), body: String::from(body), when, count: 1,
+                    });
+                }
+            }
+        }
+        // The centre is open: it shows there, not as a toast too.
+        if crate::gui::notif_center::is_open() && keep {
+            return id;
+        }
+        if keep {
+            self.unread = self.unread.saturating_add(1);
+        }
+        if self.dnd && matches!(cat, NotifCategory::Info | NotifCategory::Success) {
+            return id;
+        }
 
         // Discard oldest if at capacity.
         if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
-
-        let extra = toast_lines(body).len().saturating_sub(1) as u64;
         self.toasts.push(Notification {
             id, category: cat, title: String::from(title), body: String::from(body),
-            expires: now_ms + TOAST_TTL_MS + extra * TOAST_LINE_MS, dismissed: false,
+            expires: now_ms + toast_ms(title, body), dismissed: false,
         });
         id
     }
@@ -1658,53 +1745,83 @@ impl NotificationSystem {
         }
     }
 
-    /// Remove expired and dismissed notifications.
-    pub fn tick(&mut self, now_ms: u64) {
+    /// The toasts up now go (the notification centre opened: it lists them).
+    pub fn hide_toasts(&mut self) {
+        self.toasts.clear();
+    }
+
+    /// Someone signed out: what they were told isn't for the next user.
+    pub fn end_session(&mut self) {
+        self.toasts.clear();
+        self.history.clear();
+        self.unread = 0;
+        self.dnd = false;
+    }
+
+    /// Remove expired and dismissed notifications. One under the pointer
+    /// stays while it is there, so it can be read.
+    pub fn tick(&mut self, now_ms: u64, pointer: (i32, i32)) {
+        let held = self.toast_at(pointer.0, pointer.1);
+        for t in self.toasts.iter_mut() {
+            if Some(t.id) == held {
+                t.expires = t.expires.max(now_ms + TOAST_LINGER_MS);
+            }
+        }
         self.toasts.retain(|n| !n.dismissed && n.expires > now_ms);
+    }
+
+    /// Where each toast is drawn, newest at the bottom: (index, rect, lines).
+    fn layout(&self) -> Vec<(usize, Rect, Vec<String>)> {
+        // Above the shell's taskbar, which is at the bottom (work_area),
+        // and any copy's progress card (file_ops).
+        let mut bottom = work_area().1 - crate::gui::file_ops::stack_height() - 8;
+        let x = screen_w() as i32 - TOAST_W as i32 - 8;
+        let mut out = Vec::new();
+        for (i, toast) in self.toasts.iter().enumerate().rev() {
+            let lines = toast_lines(&toast.body);
+            let h = TOAST_H + (lines.len() as u32 - 1) * TOAST_LINE_H;
+            let y = bottom - h as i32;
+            out.push((i, Rect::new(x, y, TOAST_W, h), lines));
+            bottom = y - 6;
+        }
+        out
+    }
+
+    fn toast_at(&self, x: i32, y: i32) -> Option<u64> {
+        self.layout().into_iter()
+            .find(|(_, r, _)| r.contains(x, y))
+            .map(|(i, _, _)| self.toasts[i].id)
+    }
+
+    /// A press on a toast dismisses it. True if one was hit.
+    pub fn press(&mut self, x: i32, y: i32) -> bool {
+        match self.toast_at(x, y) {
+            Some(id) => { self.dismiss(id); true }
+            None => false,
+        }
     }
 
     pub fn paint(&self) {
         let r = Renderer::new(0);
-        // Above the shell's taskbar, which is at the bottom (work_area),
-        // and any copy's progress card (file_ops).
-        let mut bottom = work_area().1 - crate::gui::file_ops::stack_height() - 8;
-        let x     = screen_w() as i32 - TOAST_W as i32 - 8;
-
-        for toast in self.toasts.iter().rev() {
-            let lines = toast_lines(&toast.body);
-            let h = TOAST_H + (lines.len() as u32 - 1) * TOAST_LINE_H;
-            let y = bottom - h as i32;
-            let t  = ACTIVE_THEME.lock();
-            let bg = match toast.category {
-                NotifCategory::Info    => t.palette.surface,
-                NotifCategory::Warning => Color { r: 70, g: 55, b: 10 },
-                NotifCategory::Error   => Color { r: 70, g: 15, b: 15 },
-                NotifCategory::Success => Color { r: 15, g: 60, b: 30 },
-            };
-            let accent = match toast.category {
-                NotifCategory::Info    => t.palette.accent,
-                NotifCategory::Warning => t.palette.warning,
-                NotifCategory::Error   => t.palette.danger,
-                NotifCategory::Success => t.palette.success,
-            };
-            let tp  = t.palette.text_primary;
-            let ts  = t.palette.text_secondary;
-            let bd  = t.palette.border;
-            drop(t);
-
+        let (tp, ts, bd) = {
+            let t = ACTIVE_THEME.lock();
+            (t.palette.text_primary, t.palette.text_secondary, t.palette.border)
+        };
+        for (i, rect, lines) in self.layout() {
+            let toast = &self.toasts[i];
+            let (bg, accent) = toast.category.colours();
+            let (x, y) = (rect.x, rect.y);
             // Toast background
-            r.fill_rect(Rect::new(x, y, TOAST_W, h), bg);
-            r.stroke_rect(Rect::new(x, y, TOAST_W, h), bd);
+            r.fill_rect(rect, bg);
+            r.stroke_rect(rect, bd);
             // Left accent stripe
-            r.fill_rect(Rect::new(x, y, 4, h), accent);
+            r.fill_rect(Rect::new(x, y, 4, rect.h), accent);
             // Text
             let room = TOAST_W as i32 - 20;
             r.draw_text(&r.fit_text(&toast.title, room), x + 12, y + 10, tp);
             for (i, line) in lines.iter().enumerate() {
                 r.draw_text(line, x + 12, y + 28 + i as i32 * TOAST_LINE_H as i32, ts);
             }
-
-            bottom = y - 6;
         }
     }
 }
@@ -1731,7 +1848,10 @@ pub fn confirm_twice(action: &'static str, prompt: &str) -> bool {
         }
         *armed = Some((action, now));
     }
-    notify(NotifCategory::Warning, action, prompt);
+    // A passing prompt: shown even with Do not disturb on (a warning), and
+    // not kept in the notification centre.
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    NOTIF_SYS.lock().push_with(NotifCategory::Warning, action, prompt, now, false);
     false
 }
 
@@ -2454,6 +2574,8 @@ pub fn sign_out() {
     crate::security::access::end_session();
     crate::security::users::drop_elevation();
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Logout(name.clone()));
+    crate::gui::notif_center::close();
+    NOTIF_SYS.lock().end_session();
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
@@ -2467,6 +2589,7 @@ pub fn lock_desktop() {
     };
     if logged_in {
         crate::security::users::SESSION.lock().lock();
+        crate::gui::notif_center::close();
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
@@ -2668,6 +2791,8 @@ pub fn poll_input() {
     let (mb, last_mb) = button_this_poll(true, held_l, LAST_MB.load(Ordering::Relaxed));
     let (rmb, last_rmb) = button_this_poll(false, held_r, LAST_RMB.load(Ordering::Relaxed));
     // Windows programs' windows follow the pointer themselves.
+    // The notification centre's list, if the pointer is over it.
+    let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
@@ -2713,6 +2838,14 @@ pub fn poll_input() {
     // takes every press; a press away from an icon's rename box finishes
     // the rename first (desktop_files).
     if (mb && !last_mb) || (rmb && !last_rmb) {
+        // The notification centre (a press away from it closes it, and goes
+        // on to what is there); a toast (dismissed).
+        if crate::gui::notif_center::pointer_press(mx as i32, my as i32) {
+            return;
+        }
+        if !crate::gui::notif_center::is_open() && NOTIF_SYS.lock().press(mx as i32, my as i32) {
+            return;
+        }
         // A copy's progress card (its X cancels it).
         if crate::gui::file_ops::pointer_press(mx as i32, my as i32) {
             return;
@@ -3360,7 +3493,7 @@ pub fn init() {
     println!("[DE]   Boot phase: {}", if on_desktop { "Desktop (auto-login)" } else { "LoginScreen" });
     println!("[DE]   Window manager: drag, resize, minimize, maximize, Z-order");
     println!("[DE]   Panel: clock, taskbar, policy toggle, launcher");
-    println!("[DE]   Notifications: {} toast slots, {}ms TTL", MAX_TOASTS, TOAST_TTL_MS);
+    println!("[DE]   Notifications: {} toast slots, {}-{}ms by length", MAX_TOASTS, TOAST_MIN_MS, TOAST_MAX_MS);
     println!("[DE]   Settings UI: Appearance / Display / Security / About tabs");
 }
 
@@ -3423,6 +3556,7 @@ pub fn paint_desktop(ms: u64) {
         let should_lock = crate::security::users::SESSION.lock().tick();
         if should_lock {
             let name = crate::security::users::SESSION.lock().username.clone();
+            crate::gui::notif_center::close();
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
@@ -3561,12 +3695,20 @@ pub fn paint_desktop(ms: u64) {
             // Copies and moves under way (file_ops), with notifications
             // above them.
             crate::gui::file_ops::paint();
-            // Notifications (topmost layer, writes into back buffer).
+            // Notifications (topmost layer, writes into back buffer): the
+            // notification centre if open, the toasts otherwise.
             {
+                let pointer = {
+                    let m = crate::task::mouse::MOUSE_STATE.lock();
+                    (m.x as i32, m.y as i32)
+                };
                 let mut ns = NOTIF_SYS.lock();
-                ns.tick(ms);
-                ns.paint();
+                ns.tick(ms, pointer);
+                if !crate::gui::notif_center::is_open() {
+                    ns.paint();
+                }
             }
+            crate::gui::notif_center::paint();
 
             // A sign-out or shutdown waiting for programs (session_end).
             crate::gui::session_end::paint();

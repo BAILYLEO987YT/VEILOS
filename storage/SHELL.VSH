@@ -386,6 +386,18 @@ var CpuLabel: element.label = {
     text: "CPU {format(float, CPU_USAGE, 1)}%",
 };
 
+// -- Tray: notifications ---------------------------------------
+// How many came since the notification centre was last opened
+// (NOTIFY_COUNT, kept by the kernel); hidden at none. Clicking
+// opens the notification centre, as the clock does.
+var NotifyLabel: element.label = {
+    ...TrayLabel,
+    text:     "{format(int, NOTIFY_COUNT)} new",
+    color:    THEME[accent],
+    visible:  NOTIFY_COUNT > 0,
+    on_click: { launch("notifications"); },
+};
+
 // -- Tray: clock -----------------------------------------------
 // %H:%M - 24-hour time without seconds. Add :%S if you want
 // ticking seconds; it forces a re-render every second.
@@ -678,7 +690,8 @@ function handle_network_click() {
 }
 
 function handle_clock_click() {
-    launch("calendar");
+    // The notification centre, with the date at its top.
+    launch("notifications");
 }
 
 // -- App launching ---------------------------------------------
@@ -784,6 +797,7 @@ on_event start {
     add element.label(ModeLabel,      parent: taskbar_right_ref);
     add element.label(CpuLabel,       parent: taskbar_right_ref);
     add element.divider(TrayDivider,  parent: taskbar_right_ref);
+    add element.label(NotifyLabel,    parent: taskbar_right_ref);
     add element.label(ClockLabel,     parent: taskbar_right_ref);
 
     // 6. Start menu, published last so it sits above the

@@ -690,6 +690,8 @@ fn win_shortcut(code: u16) -> bool {
         0x20 => crate::gui::desktop::show_desktop(),
         // Win+E: a File Manager.
         0x12 => crate::vsh::shell::open_app("files"),
+        // Win+N: the notification centre.
+        0x31 => crate::gui::notif_center::toggle(),
         // Win+arrows: move the focused window between tiles.
         0xE048 => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
         0xE050 => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
@@ -716,6 +718,9 @@ fn motion_needs_repaint() -> bool {
     }
     // The context menu highlights the hovered row.
     if CONTEXT_MENU.try_lock().map(|m| m.visible).unwrap_or(true) { return true; }
+    // The notification centre's toasts held under the pointer, and its own
+    // panel.
+    if crate::gui::notif_center::is_open() { return true; }
     // The role-confirmation dialog repaints (countdown / hit areas).
     if PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(true) { return true; }
     // Defensive: a window drag/resize still active (e.g. a missed button-release).
@@ -942,6 +947,11 @@ async fn gui_refresh_task() {
                     } else if alt && !ctrl && code == 0x3E && crate::gui::desktop::close_focused() {
                         // Alt+F4: close the active window (a Windows
                         // program's own DefWindowProc does it for its own).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && code == 0x01 && crate::gui::notif_center::is_open() {
+                        // Esc: the notification centre closes.
+                        crate::gui::notif_center::close();
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
                     } else if !ctrl && !alt && code == 0x01 && !crate::gui::desktop::dialog_has_keys()

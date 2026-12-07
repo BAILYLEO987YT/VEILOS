@@ -12,6 +12,7 @@ pub mod login;
 pub mod open_with;
 pub mod screenshot;
 pub mod switcher;
+pub mod notif_center;
 pub mod session_end;
 pub mod text;
 pub mod ui;

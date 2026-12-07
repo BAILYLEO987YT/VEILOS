@@ -223,6 +223,8 @@ pub const APPS: &[&str] = &[
     "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
     // The taskbar's Search, volume, network and clock (SHELL.VSH).
     "search", "volume", "network_settings", "calendar",
+    // The notification centre (the clock and the tray's count open it).
+    "notifications",
 ];
 
 pub fn is_active() -> bool {
@@ -661,6 +663,10 @@ pub fn pump(ms: u64) -> bool {
             eng.set_global("MEM_USAGE", VValue::Float(pct));
         }
         eng.set_global("NETWORK_UP", VValue::Boolean(crate::net::network::is_ready()));
+        // Notifications not yet seen in the notification centre (the tray's
+        // count).
+        let unread = crate::gui::desktop::NOTIF_SYS.lock().unread;
+        eng.set_global("NOTIFY_COUNT", VValue::Integer(unread as i64));
         // Security or Performance Mode, for the tray (kept as it was if the
         // policy is being changed right now).
         if let Some(policy) = crate::security::policy::POLICY.try_lock() {
@@ -709,7 +715,7 @@ pub fn pump(ms: u64) -> bool {
 }
 
 /// "Saturday 5 December 2026".
-fn long_date(d: &DateTime) -> String {
+pub fn long_date(d: &DateTime) -> String {
     const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July",
         "August", "September", "October", "November", "December"];
@@ -764,10 +770,9 @@ fn run_action(a: OsAction) {
                         crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().overlay = panel;
                     }
                 }
-                "calendar" => {
-                    let now = wall_clock();
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Today", &long_date(&now));
-                }
+                // The clock: the notification centre, which shows the date
+                // at its top (as the clock's flyout does on Windows).
+                "calendar" | "notifications" => crate::gui::notif_center::toggle(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
                 }
