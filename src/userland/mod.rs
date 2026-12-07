@@ -8,6 +8,7 @@ pub mod pkgmgr;
 pub mod quick_access;
 pub mod log_viewer;
 pub mod start_pins;
+pub mod text_buffer;
 pub mod text_encoding;
 pub mod recycle;
 pub mod toolchain;

@@ -378,10 +378,9 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
             };
             let Some((_id, idx)) = apps::open_text_editor(100, 80, 560, 400, 0, path) else { return };
             let mut editor = apps::TEXT_EDITOR_POOL[idx].lock();
-            editor.content = text;
+            // At the top, with the view.
+            editor.set_text(&text);
             editor.encoding = encoding;
-            // Start at the top, with the view.
-            editor.cursor_pos = 0;
         }
         Handler::Viewer => {
             if size > VIEW_MAX {

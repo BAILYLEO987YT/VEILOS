@@ -225,7 +225,8 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
 pub struct TextEditorState {
     pub window_id: u32,
     pub path: String,
-    pub content: String,
+    /// The text (set_text, text_string).
+    text: crate::userland::text_buffer::TextBuffer,
     pub cursor_pos: usize,
     pub scroll_y: usize,
     /// Character index where the selection starts (None = no selection).
@@ -260,18 +261,34 @@ const EDITOR_ROW_H: i32 = 16;
 /// A tab advances to the next multiple of this many columns.
 const EDITOR_TAB_W: usize = 4;
 
-/// The screen column `chars[start..p]` ends at, tabs expanded (`start` is a
-/// line start; a CR takes no room).
-fn editor_col(chars: &[char], start: usize, p: usize) -> usize {
-    let mut col = 0;
-    for &c in &chars[start..p] {
-        match c {
-            '\t' => col = (col / EDITOR_TAB_W + 1) * EDITOR_TAB_W,
-            '\r' => {}
-            _ => col += 1,
-        }
+/// The screen column after `c`, at column `col`: a tab goes on to the next
+/// stop, a CR takes no room.
+fn col_step(col: usize, c: char) -> usize {
+    match c {
+        '\t' => (col / EDITOR_TAB_W + 1) * EDITOR_TAB_W,
+        '\r' => col,
+        _ => col + 1,
     }
-    col
+}
+
+/// The screen column the characters from a line's start end at.
+fn editor_col(chars: impl Iterator<Item = char>) -> usize {
+    chars.fold(0, col_step)
+}
+
+/// The place on line `l` at or just before screen column `col` (its end if
+/// it's shorter).
+fn place_at_col(t: &crate::userland::text_buffer::TextBuffer, l: usize, col: usize) -> usize {
+    let (s, end) = (t.line_start(l), t.line_end(l));
+    let mut q = s;
+    let mut c = 0;
+    for ch in t.chars(s, end) {
+        let next = col_step(c, ch);
+        if next > col { break; }
+        c = next;
+        q += 1;
+    }
+    q
 }
 const EDITOR_HEADER_H: u32 = 28;
 
@@ -281,7 +298,7 @@ impl Scrollable for TextEditorState {
         let h = win.h.saturating_sub(38 + EDITOR_HEADER_H);
         ScrollArea { right: win.x + win.w as i32 - 1, y: win.y + 36 + EDITOR_HEADER_H as i32, h, rows: ((h as i32 / EDITOR_ROW_H) as usize).max(1) }
     }
-    fn total(&self) -> usize { self.content.bytes().filter(|&b| b == b'\n').count() + 1 }
+    fn total(&self) -> usize { self.text.line_count() }
     fn raw_top(&self) -> usize { self.scroll_y }
     fn set_top(&mut self, top: usize, _max: usize) { self.scroll_y = top; }
     fn grab(&self) -> Option<i32> { self.thumb_grab }
@@ -291,7 +308,7 @@ impl Scrollable for TextEditorState {
 impl TextEditorState {
     pub const fn new_const() -> Self {
         Self {
-            window_id: 0, path: String::new(), content: String::new(), cursor_pos: 0, scroll_y: 0,
+            window_id: 0, path: String::new(), text: crate::userland::text_buffer::TextBuffer::new(), cursor_pos: 0, scroll_y: 0,
             selection_start: None, selection_end: None, thumb_grab: None, path_edit: None, selecting: false,
             auto_scroll_ms: 0, modified: false, ask_close: false, close_after_save: false, close_pending: false,
             encoding: crate::userland::text_encoding::Encoding::Utf8,
@@ -360,59 +377,56 @@ impl TextEditorState {
         r.fill_rect(save_rect, p.accent);
         r.draw_text("Save", save_rect.x + (save_rect.w as i32 - r.text_width("Save")) / 2, cy + 6, p.text_primary);
 
-        // Compute selection range (normalised: lo <= hi).
-        let (sel_lo, sel_hi) = match (self.selection_start, self.selection_end) {
-            (Some(a), Some(b)) if a != b => {
-                if a <= b { (a, b) } else { (b, a) }
-            }
-            _ => (usize::MAX, usize::MAX), // No active selection
-        };
-
-        // Content
+        // Only the lines on show are drawn, each as one string, only as far
+        // as the window is wide.
+        let sel = self.selection();
         let area = self.area(win.rect);
         let text_y = area.y;
         let row_h = EDITOR_ROW_H;
-        let max_rows = area.rows as i32;
-        let top = self.top(area.rows) as i32;
-
-        let mut row = 0;
-        let mut col = 0;
-        let mut cursor_r = 0;
-        let mut cursor_c = 0;
-
-        for (i, c) in self.content.chars().enumerate() {
-            if i == self.cursor_pos { cursor_r = row; cursor_c = col; }
-            if c == '\n' { row += 1; col = 0; continue; }
-            if c == '\r' { continue; }
-            // A tab is blank up to the next tab stop.
-            let cells = if c == '\t' { EDITOR_TAB_W as i32 - col % EDITOR_TAB_W as i32 } else { 1 };
-
-            if row >= top && row < top + max_rows {
-                let sy = text_y + (row - top) * row_h;
-                // A character grid: the monospaced face, one cell each.
-                let sx = cx + 8 + col * crate::gui::text::MONO_CELL_W;
-
-                // Draw selection highlight behind the character.
-                if i >= sel_lo && i < sel_hi {
-                    r.fill_rect(Rect::new(sx, sy, (crate::gui::text::MONO_CELL_W * cells) as u32, row_h as u32), p.selection);
+        let top = self.top(area.rows);
+        let cell = crate::gui::text::MONO_CELL_W;
+        let x0 = cx + 8;
+        let max_cols = ((cw as i32 - 8 - BAR_W) / cell).max(1) as usize + 1;
+        let t = &self.text;
+        for row in top..(top + area.rows).min(t.line_count()) {
+            let (s, e) = (t.line_start(row), t.line_end(row));
+            let sy = text_y + (row - top) as i32 * row_h;
+            // The line as shown (a tab as spaces to its stop, a CR as
+            // nothing), and the columns the selection covers on it.
+            let mut shown = String::new();
+            let mut col = 0usize;
+            let mut sel_cols: Option<(usize, usize)> = None;
+            let mut mark = |from: usize, to: usize| {
+                sel_cols = Some(match sel_cols { Some((a, _)) => (a, to), None => (from, to) });
+            };
+            for (i, c) in (s..e).zip(t.chars(s, e)) {
+                if col >= max_cols { break; }
+                let next = col_step(col, c);
+                if sel.is_some_and(|(lo, hi)| i >= lo && i < hi) && next > col {
+                    mark(col, next);
                 }
-
-                if c != '\t' {
-                    let mut tmp = String::new();
-                    tmp.push(c);
-                    r.draw_mono(&tmp, sx, sy + 4, p.text_primary);
+                match c {
+                    '\t' => shown.extend(core::iter::repeat(' ').take(next - col)),
+                    '\r' => {}
+                    c => shown.push(c),
                 }
+                col = next;
             }
-            col += cells;
+            // A selected line break: a cell after the line.
+            if e < t.len() && col < max_cols && sel.is_some_and(|(lo, hi)| lo <= e && hi > e) {
+                mark(col, col + 1);
+            }
+            if let Some((a, b)) = sel_cols {
+                r.fill_rect(Rect::new(x0 + a as i32 * cell, sy, ((b - a) as i32 * cell) as u32, row_h as u32), p.selection);
+            }
+            r.draw_mono(&shown, x0, sy + 4, p.text_primary);
         }
-        if self.cursor_pos == self.content.chars().count() {
-            cursor_r = row; cursor_c = col;
-        }
-
-        if cursor_r >= top && cursor_r < top + max_rows {
-            let cy_pos = text_y + (cursor_r - top) * row_h;
-            let cx_pos = cx + 8 + cursor_c * crate::gui::text::MONO_CELL_W;
-            r.fill_rect(Rect::new(cx_pos, cy_pos, 2, 14), p.cursor);
+        // The cursor.
+        let cur = self.cursor_pos.min(t.len());
+        let cl = t.line_of(cur);
+        if cl >= top && cl < top + area.rows {
+            let ccol = editor_col(t.chars(t.line_start(cl), cur));
+            r.fill_rect(Rect::new(x0 + ccol as i32 * cell, text_y + (cl - top) as i32 * row_h, 2, 14), p.cursor);
         }
         self.draw_bar(&r, area, p.surface, p.border, p.accent);
 
@@ -510,10 +524,24 @@ impl TextEditorState {
         }
     }
 
+    /// Put `text` in the editor (a file opened), the cursor at its start.
+    pub fn set_text(&mut self, text: &str) {
+        self.text = crate::userland::text_buffer::TextBuffer::from_str(text);
+        self.cursor_pos = 0;
+        self.scroll_y = 0;
+        self.selection_start = None;
+        self.selection_end = None;
+    }
+
+    /// The text, all of it.
+    pub fn text_string(&self) -> String {
+        self.text.to_string()
+    }
+
     /// The selected text, if any (Ctrl+C).
     pub fn selected_text(&self) -> Option<String> {
         let (lo, hi) = self.selection()?;
-        Some(self.content.chars().skip(lo).take(hi - lo).collect())
+        Some(self.text.slice(lo, hi))
     }
 
     /// Take the selected text out and return it (Ctrl+X).
@@ -521,9 +549,7 @@ impl TextEditorState {
         if self.path_edit.is_some() || self.ask_close { return None; }
         let text = self.selected_text()?;
         self.modified = true;
-        let mut chars: Vec<char> = self.content.chars().collect();
-        self.delete_selection(&mut chars);
-        self.content = chars.into_iter().collect();
+        self.delete_selection();
         self.follow_cursor();
         Some(text)
     }
@@ -531,21 +557,18 @@ impl TextEditorState {
     /// Put `text` in place of the selection, or at the cursor (Ctrl+V).
     pub fn insert_text(&mut self, text: &str) {
         if self.path_edit.is_some() || self.ask_close { return; }
-        let mut chars: Vec<char> = self.content.chars().collect();
-        if self.delete_selection(&mut chars) || !text.is_empty() {
+        if self.delete_selection() || !text.is_empty() {
             self.modified = true;
         }
-        let pos = self.cursor_pos.min(chars.len());
-        let n = text.chars().count();
-        chars.splice(pos..pos, text.chars());
-        self.content = chars.into_iter().collect();
+        let pos = self.cursor_pos.min(self.text.len());
+        let n = self.text.insert(pos, text);
         self.cursor_pos = pos + n;
         self.follow_cursor();
     }
 
     /// Select the whole text, the cursor at its end (Ctrl+A).
     pub fn select_all(&mut self) {
-        let len = self.content.chars().count();
+        let len = self.text.len();
         self.selection_start = Some(0);
         self.selection_end = Some(len);
         self.cursor_pos = len;
@@ -562,14 +585,14 @@ impl TextEditorState {
     }
 
     /// Remove the selected text, if any; the cursor goes where it was.
-    fn delete_selection(&mut self, chars: &mut Vec<char>) -> bool {
+    fn delete_selection(&mut self) -> bool {
         let sel = self.selection();
         self.selection_start = None;
         self.selection_end = None;
         let Some((lo, hi)) = sel else { return false };
-        let hi = hi.min(chars.len());
+        let hi = hi.min(self.text.len());
         let lo = lo.min(hi);
-        chars.drain(lo..hi);
+        self.text.remove(lo, hi);
         self.cursor_pos = lo;
         true
     }
@@ -610,32 +633,30 @@ impl TextEditorState {
             }
             return;
         }
-        let mut chars: Vec<char> = self.content.chars().collect();
         match ch {
             '\x08' => {
                 // Backspace takes the selection, or the character before the
                 // cursor (a CRLF line end whole).
-                if self.delete_selection(&mut chars) {
+                if self.delete_selection() {
                     self.modified = true;
-                } else if self.cursor_pos > 0 && self.cursor_pos <= chars.len() {
+                } else if self.cursor_pos > 0 && self.cursor_pos <= self.text.len() {
                     let mut from = self.cursor_pos - 1;
-                    if chars[from] == '\n' && from > 0 && chars[from - 1] == '\r' { from -= 1; }
-                    chars.drain(from..self.cursor_pos);
+                    if self.text.char_at(from) == '\n' && from > 0 && self.text.char_at(from - 1) == '\r' { from -= 1; }
+                    self.text.remove(from, self.cursor_pos);
                     self.cursor_pos = from;
                     self.modified = true;
                 }
-                self.content = chars.into_iter().collect();
             }
             c if (!c.is_control() || c == '\n' || c == '\r' || c == '\t') => {
                 // Typing replaces the selection.
-                self.delete_selection(&mut chars);
+                self.delete_selection();
                 let to_insert = if c == '\r' { '\n' } else { c };
-                if self.cursor_pos <= chars.len() {
-                    chars.insert(self.cursor_pos, to_insert);
+                if self.cursor_pos <= self.text.len() {
+                    let mut b = [0u8; 4];
+                    self.text.insert(self.cursor_pos, to_insert.encode_utf8(&mut b));
                     self.cursor_pos += 1;
                 }
                 self.modified = true;
-                self.content = chars.into_iter().collect();
             }
             _ => {}
         }
@@ -646,55 +667,57 @@ impl TextEditorState {
     pub fn on_raw(&mut self, key: pc_keyboard::KeyCode) {
         use pc_keyboard::KeyCode as K;
         if self.path_edit.is_some() || self.ask_close { return; }
-        let mut chars: Vec<char> = self.content.chars().collect();
-        let len = chars.len();
+        let len = self.text.len();
         let pos = self.cursor_pos.min(len);
-        // A CRLF line end is one place: the cursor never sits between them.
-        let line_start = |p: usize| chars[..p].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
-        let line_end = |p: usize| {
-            let e = chars[p..].iter().position(|&c| c == '\n').map_or(len, |i| p + i);
-            if e > p && chars[e - 1] == '\r' { e - 1 } else { e }
-        };
-        // Move `n` lines up (negative) or down, keeping the column if the
-        // line is long enough.
-        let by_lines = |p: usize, n: i32| {
-            let col = editor_col(&chars, line_start(p), p);
-            let mut s = line_start(p);
-            if n < 0 {
-                for _ in 0..(-n) {
-                    if s == 0 { return 0; }
-                    s = line_start(s - 1);
-                }
-            } else {
-                for _ in 0..n {
-                    match chars[s..].iter().position(|&c| c == '\n') {
-                        Some(i) => s = s + i + 1,
-                        None => return line_end(s),
-                    }
-                }
+        if key == K::Delete {
+            // The selection, or the character after the cursor (a CRLF line
+            // end whole).
+            if self.delete_selection() {
+                self.modified = true;
+            } else if pos < len {
+                let to = if self.text.char_at(pos) == '\r' && self.text.get(pos + 1) == Some('\n') { pos + 2 } else { pos + 1 };
+                self.text.remove(pos, to);
+                self.modified = true;
             }
-            // The place on the new line at or just before the same screen
-            // column (tabs make that differ from the character count).
-            let end = line_end(s);
-            let mut q = s;
-            while q < end && editor_col(&chars, s, q + 1) <= col { q += 1; }
-            q
-        };
+            self.follow_cursor();
+            return;
+        }
         let page = {
             let id = self.window_id;
             DESKTOP_WM.try_lock()
                 .and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.rect))
                 .map_or(10, |rect| self.area(rect).rows.saturating_sub(1).max(1) as i32)
         };
+        let t = &self.text;
+        // A CRLF line end is one place: the cursor never sits between them.
+        let line_start = |p: usize| t.line_start(t.line_of(p));
+        let line_end = |p: usize| t.line_end(t.line_of(p));
+        // Move `n` lines up (negative) or down, keeping the screen column if
+        // the line is long enough (tabs make it differ from the count of
+        // characters): past the first line, its start; past the last, its
+        // end.
+        let by_lines = |p: usize, n: i32| {
+            let l = t.line_of(p);
+            let col = editor_col(t.chars(t.line_start(l), p));
+            let to = l as i64 + n as i64;
+            if to < 0 {
+                return 0;
+            }
+            let last = t.line_count() - 1;
+            if to as usize > last {
+                return t.line_end(last);
+            }
+            place_at_col(t, to as usize, col)
+        };
         let new_pos = match key {
             K::ArrowLeft => {
                 let mut p = pos.saturating_sub(1);
-                if p > 0 && chars.get(p) == Some(&'\n') && chars[p - 1] == '\r' { p -= 1; }
+                if p > 0 && t.get(p) == Some('\n') && t.char_at(p - 1) == '\r' { p -= 1; }
                 p
             }
             K::ArrowRight => {
                 let mut p = (pos + 1).min(len);
-                if chars.get(pos) == Some(&'\r') && chars.get(pos + 1) == Some(&'\n') { p = pos + 2; }
+                if t.get(pos) == Some('\r') && t.get(pos + 1) == Some('\n') { p = pos + 2; }
                 p
             }
             K::ArrowUp => by_lines(pos, -1),
@@ -703,18 +726,6 @@ impl TextEditorState {
             K::End => line_end(pos),
             K::PageUp => by_lines(pos, -page),
             K::PageDown => by_lines(pos, page),
-            K::Delete => {
-                if self.delete_selection(&mut chars) {
-                    self.modified = true;
-                } else if pos < len {
-                    let to = if chars[pos] == '\r' && chars.get(pos + 1) == Some(&'\n') { pos + 2 } else { pos + 1 };
-                    chars.drain(pos..to);
-                    self.modified = true;
-                }
-                self.content = chars.into_iter().collect();
-                self.follow_cursor();
-                return;
-            }
             _ => return,
         };
         let sel = self.selection();
@@ -740,7 +751,6 @@ impl TextEditorState {
     /// window at `rect`. Above or below the text it is on the line just out
     /// of view, so a drag there selects on into it.
     fn pos_at(&self, rect: Rect, x: i32, y: i32) -> usize {
-        let chars: Vec<char> = self.content.chars().collect();
         let a = self.area(rect);
         let top = self.top(a.rows);
         let row = if y < a.y {
@@ -750,24 +760,15 @@ impl TextEditorState {
         } else {
             top + ((y - a.y) / EDITOR_ROW_H) as usize
         };
-        // The line's start: past `row` newlines; beyond the last line, the
-        // end of the text.
-        let mut s = 0;
-        for _ in 0..row {
-            match chars[s..].iter().position(|&c| c == '\n') {
-                Some(i) => s += i + 1,
-                None => return chars.len(),
-            }
+        // Beyond the last line: the end of the text.
+        if row >= self.text.line_count() {
+            return self.text.len();
         }
-        let mut end = chars[s..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| s + i);
-        if end > s && chars[end - 1] == '\r' { end -= 1; }
         // The column boundary nearest the pointer (half a cell rounds up).
         let cell = crate::gui::text::MONO_CELL_W;
         let dx = x - (rect.x + 1 + 8);
         let col = if dx <= 0 { 0 } else { ((dx + cell / 2) / cell) as usize };
-        let mut q = s;
-        while q < end && editor_col(&chars, s, q + 1) <= col { q += 1; }
-        q
+        place_at_col(&self.text, row, col)
     }
 
     /// The pointer moved with the left button held after a click in the
@@ -808,11 +809,7 @@ impl TextEditorState {
     fn follow_cursor(&mut self) {
         // The view follows the cursor. Key handlers may hold the window list,
         // so with no answer from it the view stays as it is.
-        let mut row = 0;
-        for (i, c) in self.content.chars().enumerate() {
-            if i == self.cursor_pos { break; }
-            if c == '\n' { row += 1; }
-        }
+        let row = self.text.line_of(self.cursor_pos.min(self.text.len()));
         let id = self.window_id;
         if let Some(rect) = DESKTOP_WM.try_lock().and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.rect)) {
             let rows = self.area(rect).rows;
@@ -878,7 +875,8 @@ impl TextEditorState {
         let saved = crate::security::access::user_may(&self.path, crate::security::access::Op::Write) && {
             crate::security::access::note_created(crate::security::access::session_uid(), &self.path);
             use crate::userland::text_encoding::{encode, Encoding};
-            let bytes = match encode(&self.content, self.encoding) {
+            let content = self.text.to_string();
+            let bytes = match encode(&content, self.encoding) {
                 Ok(b) => b,
                 // ANSI has no byte for it: rather than lose it, the file
                 // is UTF-8 from now on.
@@ -886,7 +884,7 @@ impl TextEditorState {
                     notify(NotifCategory::Warning, "Saved as UTF-8",
                         &alloc::format!("ANSI can't hold '{}' ({}), so the file is saved as UTF-8", c, self.path));
                     self.encoding = Encoding::Utf8;
-                    alloc::vec::Vec::from(self.content.as_bytes())
+                    alloc::vec::Vec::from(content.as_bytes())
                 }
             };
             match crate::fs::vfs::VFS.write_file(&self.path, &bytes) {
