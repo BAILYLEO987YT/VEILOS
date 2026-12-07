@@ -858,6 +858,15 @@ pub fn pointer_hook(mx: i32, my: i32, mb: bool, last_mb: bool) -> bool {
     took
 }
 
+/// Is the shell's taskbar, menu or another of its elements at (x, y)? None
+/// if the shell is busy right now.
+pub fn over(x: i32, y: i32) -> Option<bool> {
+    if !is_active() {
+        return Some(false);
+    }
+    Some(SHELL.try_lock()?.over(x, y))
+}
+
 /// TSC cycles spent in `paint` since the last `take_paint_cycles` (the
 /// `[GUI] perf` line's "shell" figure).
 static PAINT_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

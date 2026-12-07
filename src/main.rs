@@ -1178,11 +1178,12 @@ async fn gui_refresh_task() {
             if crate::gui::login::needs_repaint(ms) {
                 ui_dirty = true;
             }
-            let cursor_moved = mx != last_mx || my != last_my;
+            // The arrow here (gui::pointer).
+            let cursor_moved = (mx != last_mx || my != last_my) | crate::gui::pointer::update(mx as i32, my as i32);
             if ui_dirty {
                 crate::gui::desktop::paint_desktop(ms);
             } else if cursor_moved {
-                crate::gui::ui::commit_dirty_rect(last_mx, last_my, 16, 16);
+                crate::gui::pointer::erase();
             }
             if ui_dirty || cursor_moved {
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
@@ -1250,6 +1251,15 @@ async fn gui_refresh_task() {
             ui_dirty = true;
         }
 
+        // The pointer's shape for what is under it (gui::pointer): worked
+        // out again when it moves or something was drawn under it; a new
+        // shape is drawn as a move would be.
+        let cursor_moved = if cursor_moved || ui_dirty {
+            crate::gui::pointer::update(mx as i32, my as i32) | cursor_moved
+        } else {
+            cursor_moved
+        };
+
         let frame_t0 = unsafe { core::arch::x86_64::_rdtsc() };
 
         if ui_dirty {
@@ -1311,7 +1321,7 @@ async fn gui_refresh_task() {
             // and independently of it, so motion during a clock-update frame is never dropped
             // (that would leave a ghost cursor behind).
             if cursor_moved {
-                crate::gui::ui::commit_dirty_rect(last_mx, last_my, 16, 16);
+                crate::gui::pointer::erase();
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
                 wm.cursor_x = mx;
                 wm.cursor_y = my;

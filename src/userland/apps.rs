@@ -1015,6 +1015,52 @@ pub fn ask_editor_to_save(id: u32) {
     }
 }
 
+/// Is (x, y), in window `id` (its frame `rect`), on text that can be typed
+/// in or selected, for the pointer's I-beam (gui::pointer)? None if the
+/// app is busy right now.
+pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
+    use core::sync::atomic::Ordering;
+    // Over the scroll bar, if the content has one.
+    fn on_bar<T: Scrollable>(app: &T, a: ScrollArea, x: i32, y: i32) -> bool {
+        app.thumb(a).is_some() && x >= a.right - BAR_W && y >= a.y && y < a.y + a.h as i32
+    }
+    if let Some(idx) = EDITOR_WINDOWS.iter().position(|w| w.load(Ordering::Acquire) == id) {
+        let ed = TEXT_EDITOR_POOL[idx].try_lock()?;
+        if ed.window_id != id || ed.ask_close {
+            return Some(false);
+        }
+        let a = ed.area(rect);
+        if y >= a.y {
+            return Some(y < a.y + a.h as i32 && !on_bar(&*ed, a, x, y));
+        }
+        // The header's path, while a path is typed there (Save as).
+        let header_y = rect.y + 36;
+        let save = Rect::new(rect.x + 1 + rect.w.saturating_sub(2) as i32 - 70, header_y + 4, 60, 20);
+        return Some(ed.path_edit.is_some() && y >= header_y && x < TextEditorState::encoding_rect(save).x);
+    }
+    for slot in TERMINAL_POOL.iter() {
+        let Some(term) = slot.try_lock() else { continue };
+        if term.window_id != id {
+            continue;
+        }
+        // The output (selectable) and the command line.
+        let a = term.area(rect);
+        return Some(y >= a.y && !on_bar(&*term, a, x, y));
+    }
+    if let Some(idx) = fm_slot_for_window(id) {
+        let fm = FILE_MANAGER_POOL[idx].try_lock()?;
+        if FileManagerState::path_rect(rect).contains(x, y) {
+            return Some(true);
+        }
+        let list = fm.area(rect);
+        let lw = FileManagerState::list_win(rect);
+        let renaming = fm.rename.is_some()
+            && fm.rename_row().and_then(|row| fm.rename_rect(lw, &list, row)).is_some_and(|f| f.contains(x, y));
+        return Some(renaming);
+    }
+    Some(false)
+}
+
 pub fn text_editor_slot_for_window(id: u32) -> Option<usize> {
     for (idx, slot) in TEXT_EDITOR_POOL.iter().enumerate() {
         if let Some(ed) = slot.try_lock() {

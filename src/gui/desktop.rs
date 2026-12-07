@@ -1787,6 +1787,11 @@ impl NotificationSystem {
         out
     }
 
+    /// Is a toast at (x, y)?
+    pub fn over_toast(&self, x: i32, y: i32) -> bool {
+        self.toast_at(x, y).is_some()
+    }
+
     fn toast_at(&self, x: i32, y: i32) -> Option<u64> {
         self.layout().into_iter()
             .find(|(_, r, _)| r.contains(x, y))

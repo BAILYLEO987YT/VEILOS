@@ -136,6 +136,11 @@ fn layout() -> Layout {
     }
 }
 
+/// Is (x, y) on the panel (open)?
+pub fn contains(x: i32, y: i32) -> bool {
+    is_open() && layout().panel.contains(x, y)
+}
+
 /// A press. Inside the panel: its buttons; true (the press is the
 /// panel's). Away from it: closes it; false (the press goes on).
 pub fn pointer_press(x: i32, y: i32) -> bool {

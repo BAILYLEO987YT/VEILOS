@@ -526,11 +526,8 @@ pub fn commit_dirty_rect_and_cursor(x: usize, y: usize, w: usize, h: usize) {
 
     // Check whether the cursor overlaps the committed region and needs redrawing.
     let wm = WINDOW_MANAGER.lock();
-    let cx = wm.cursor_x;
-    let cy = wm.cursor_y;
-    const CW: usize = 8;
-    const CH: usize = 8;
-    let overlaps = !(cx >= x + w || cx + CW <= x || cy >= y + h || cy + CH <= y);
+    let (cx, cy, cw, ch) = crate::gui::pointer::drawn_area();
+    let overlaps = !(cx >= x + w || cx + cw <= x || cy >= y + h || cy + ch <= y);
     if overlaps {
         wm.draw_cursor_hw();
     }
@@ -1536,10 +1533,8 @@ impl WindowManager {
     /// thing written to hardware after every commit, so it always sits on top
     /// of everything without corrupting the composited scene.
     pub fn draw_cursor_hw(&self) {
-        let white = Color { r: 255, g: 255, b: 255 };
-        let black = Color { r: 0,   g: 0,   b: 0   };
-        plot_pixels_hw(self.cursor_x, self.cursor_y, 8, 8, white);
-        plot_pixels_hw(self.cursor_x + 2, self.cursor_y + 2, 4, 4, black);
+        // In the shape the pointer has there (gui::pointer).
+        crate::gui::pointer::draw(self.cursor_x, self.cursor_y);
     }
 }
 

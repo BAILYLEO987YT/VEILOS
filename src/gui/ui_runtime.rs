@@ -1515,6 +1515,11 @@ impl Shell {
 
     // ---------------- input (no allocation: safe from the timer ISR) ----------------
 
+    /// Is one of the shell's elements (shown) at (x, y)?
+    pub fn over(&self, x: i32, y: i32) -> bool {
+        self.hit(x, y).is_some()
+    }
+
     fn hit(&self, x: i32, y: i32) -> Option<u32> {
         for id in self.overlay_order.iter().rev() {
             if let Some(e) = self.elems.get(id) {
