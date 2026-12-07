@@ -497,6 +497,13 @@ pub fn clipboard_copy() {
         }
         return;
     }
+    // Logs: the entry picked, in full.
+    if crate::userland::log_viewer::owns(id) {
+        let selected = crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().selected_text();
+        if let Some(selected) = selected {
+            CLIPBOARD.lock().copy_text(selected, 0, false);
+        }
+    }
 }
 
 pub fn clipboard_cut() {

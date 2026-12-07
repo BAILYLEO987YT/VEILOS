@@ -50,6 +50,17 @@ static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1
 static CLOCK: Mutex<fn() -> DateTime> = Mutex::new(read_rtc);
 
 /// The current wall-clock time (RTC unless replaced by `set_clock_source`).
+/// The time as the shell last read it (each quarter second, from the GUI
+/// loop): for code that can't read the clock chip itself, as two CPUs
+/// reading it at once would garble it. None before the first reading, or
+/// if it's being updated right now.
+pub fn wall_clock_cached() -> Option<DateTime> {
+    if LAST_RTC_MS.load(Ordering::Relaxed) == u64::MAX {
+        return None;
+    }
+    NOW.try_lock().map(|t| *t)
+}
+
 pub fn wall_clock() -> DateTime {
     let f = *CLOCK.lock();
     f()
@@ -225,6 +236,8 @@ pub const APPS: &[&str] = &[
     "search", "volume", "network_settings", "calendar",
     // The notification centre (the clock and the tray's count open it).
     "notifications",
+    // Logs (userland::log_viewer).
+    "logs",
 ];
 
 pub fn is_active() -> bool {
@@ -773,6 +786,7 @@ fn run_action(a: OsAction) {
                 // The clock: the notification centre, which shows the date
                 // at its top (as the clock's flyout does on Windows).
                 "calendar" | "notifications" => crate::gui::notif_center::toggle(),
+                "logs" => crate::userland::log_viewer::open(None),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
                 }

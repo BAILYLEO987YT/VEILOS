@@ -168,7 +168,14 @@ pub fn audit(pid: u32, what: &str) {
     if crate::security::policy::performance() {
         return;
     }
-    let line = alloc::format!("{} pid {}: {}\n", crate::arch::time::now_ms(), pid, what);
+    // The date and time (the shell's reading: the clock chip isn't read
+    // here, where any CPU may be), or before there is one, the
+    // milliseconds since this start (Logs shows them as uptime).
+    let line = match crate::vsh::shell::wall_clock_cached() {
+        Some(t) => alloc::format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} pid {}: {}\n",
+            t.year, t.month, t.day, t.hour, t.minute, t.second, pid, what),
+        None => alloc::format!("{} pid {}: {}\n", crate::arch::time::now_ms(), pid, what),
+    };
     let mut a = AUDIT.lock();
     if a.len() < 1 << 20 {
         a.extend_from_slice(line.as_bytes());

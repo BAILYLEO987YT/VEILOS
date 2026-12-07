@@ -485,6 +485,14 @@ var MenuCmd: element.button = {
     on_click: { handle_open("/cmd.exe"); },
 };
 
+// Logs: the security and audit logs, crash reports and hardware
+// errors.
+var MenuLogs: element.button = {
+    ...MenuItem,
+    label:    "Logs",
+    on_click: { handle_launch("logs"); },
+};
+
 // -- Menu: pinned ----------------------------------------------
 // What the user pinned with "Pin to Start" (a File Manager's or
 // the desktop's menu on a file, program or folder). pins() lists
@@ -812,6 +820,7 @@ on_event start {
     add element.button(MenuClipboard,  parent: menu_ref);
     add element.button(MenuNotepad,    parent: menu_ref);
     add element.button(MenuCmd,        parent: menu_ref);
+    add element.button(MenuLogs,       parent: menu_ref);
     add element.button(MenuSettings,   parent: menu_ref);
     add element.divider(PinDivider,    parent: menu_ref);
     pin_list_ref = add element.column(PinList, parent: menu_ref);

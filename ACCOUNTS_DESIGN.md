@@ -275,8 +275,10 @@ password change loses nothing. But:
 ### Audit log (`src/security/mode.rs:152–205`)
 
 `/var/log/audit.log`: off in Performance Mode, not protected (anyone who can
-write files can edit it), entries carry uptime ms and a pid, not a date or
-a user.
+write files can edit it), entries carry the date and time (the shell's
+cached clock reading; uptime ms before the first one) and a pid, not a
+user. Logs (`src/userland/log_viewer.rs`) shows it, with the security log,
+crash reports and hardware errors.
 
 ### VSH
 

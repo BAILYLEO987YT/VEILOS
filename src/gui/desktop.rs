@@ -2800,6 +2800,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
     } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
         // Selecting the output with the mouse.
         crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
+    } else if crate::userland::log_viewer::owns(window_id) {
+        crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -3407,6 +3409,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
             } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
                 // The command line's arrows, Home/End, Delete and history.
                 crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
+            } else if crate::userland::log_viewer::owns(id) {
+                crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
             }
         }
     }
@@ -3509,6 +3513,10 @@ pub fn dispatch_key(ch: char) {
 
             if let Some(id) = focused_id {
                 // Pool lookup order: terminal → text editor → launcher → settings → Win32.
+                if crate::userland::log_viewer::owns(id) {
+                    crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
+                    return;
+                }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
                     crate::userland::apps::TERMINAL_POOL[idx].lock().on_key(ch);
                     return;
@@ -3780,6 +3788,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::CLIPBOARD_VIEWER_POOL[idx].lock().paint();
                     } else if let Some(&(_, idx)) = mesh_slots.iter().find(|(id, _)| *id == win_id) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
+                    } else if crate::userland::log_viewer::owns(win_id) {
+                        crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
                     }
                     crate::gui::ui::clip_reset();
                 }

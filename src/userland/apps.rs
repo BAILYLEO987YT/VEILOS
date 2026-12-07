@@ -24,25 +24,25 @@ use crate::gui::gui_toolkit::{Renderer, Rect, ACTIVE_THEME};
 
 // -----| Scrolling |-----
 
-const BAR_W: i32 = 12;
+pub(crate) const BAR_W: i32 = 12;
 const MIN_THUMB: i32 = 20;
 const WHEEL_ROWS: i32 = 3;
 
 /// The part of a window that scrolls, and the track beside it.
 #[derive(Clone, Copy)]
-struct ScrollArea {
-    right: i32,
-    y: i32,
-    h: u32,
+pub(crate) struct ScrollArea {
+    pub right: i32,
+    pub y: i32,
+    pub h: u32,
     /// Whole rows that fit, at least one.
-    rows: usize,
+    pub rows: usize,
 }
 
 /// An app whose content is longer than its window: the wheel, and a scroll bar
 /// that can be dragged and clicked. Scrolling is in whole rows; `top` is the
 /// first on show, kept in range there as the window can grow and the content
 /// can shrink after scrolling.
-trait Scrollable {
+pub(crate) trait Scrollable {
     fn window_id(&self) -> u32;
     fn area(&self, win: Rect) -> ScrollArea;
     fn total(&self) -> usize;
@@ -163,10 +163,15 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
         });
         if let Some((id, rect)) = under {
             let by = wheel * WHEEL_ROWS;
-            let _ = wheel_in(&FILE_MANAGER_POOL, id, rect, by)
+            // Logs' details pane scrolls by itself.
+            let details = crate::userland::log_viewer::owns(id)
+                && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
+            let _ = details
+                || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
-                || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by);
+                || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by);
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -204,6 +209,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
         }
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
 }
 
 /// A click in a window's content: true if a scroll bar took it.
@@ -213,6 +219,7 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TEXT_EDITOR_POOL, id, rect, x, y)
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
 }
 
 pub struct TextEditorState {
@@ -1046,6 +1053,9 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
         // The output (selectable) and the command line.
         let a = term.area(rect);
         return Some(y >= a.y && !on_bar(&*term, a, x, y));
+    }
+    if crate::userland::log_viewer::owns(id) {
+        return Some(crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock()?.over_text(rect, x, y));
     }
     if let Some(idx) = fm_slot_for_window(id) {
         let fm = FILE_MANAGER_POOL[idx].try_lock()?;

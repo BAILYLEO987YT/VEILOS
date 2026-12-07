@@ -63,7 +63,7 @@ pub fn prepare() {
                 crate::gui::desktop::notify(
                     crate::gui::desktop::NotifCategory::Warning,
                     "VEILOS",
-                    &alloc::format!("VEILOS stopped unexpectedly last time. The report is in {}", kept),
+                    &alloc::format!("VEILOS stopped unexpectedly last time. The report is in Logs, under Crash reports ({})", kept),
                 );
             }
         }
