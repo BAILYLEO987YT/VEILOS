@@ -931,6 +931,8 @@ pub fn pump(ms: u64) -> bool {
         let unread = crate::gui::desktop::NOTIF_SYS.lock().unread;
         eng.set_global("NOTIFY_COUNT", VValue::Integer(unread as i64));
         eng.set_global("VOLUME_MUTED", VValue::Boolean(crate::drivers::audio::muted()));
+        // The displays and a change's countdown (Settings' Display page).
+        crate::vsh::system_api::display_globals(&mut eng, ms);
         // The keyboard layout in use, for the tray (shown with more than one).
         eng.set_global("KBD_SHORT", VValue::String(String::from(crate::sys::keyboard_layout::info().short)));
         eng.set_global("KBD_COUNT", VValue::Integer(crate::sys::keyboard_layout::list().len() as i64));
@@ -971,7 +973,9 @@ pub fn pump(ms: u64) -> bool {
         let scopes = sh.scopes();
         let mut ev = Eval { interp: &mut **eng, scopes, now };
         changed = sh.refresh(&mut ev, now_sec);
-        changed |= sh.layout((crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32), fonts);
+        // On the main display: the taskbar, Start and the panels go there.
+        let (mx, mw, mh) = crate::gui::desktop::main_display();
+        changed |= sh.layout((mx, 0, mw as i32, mh as i32), fonts);
         changed |= core::mem::replace(&mut sh.state_changed, false);
         errs.extend(sh.take_errors());
     }

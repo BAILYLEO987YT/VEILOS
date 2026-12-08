@@ -735,7 +735,9 @@ fn report(job: &Job) {
 fn cards() -> Vec<(Arc<Job>, Rect)> {
     let now = now_ms();
     let jobs = JOBS.lock();
-    let x = crate::gui::ui::screen_w() as i32 - CARD_W as i32 - 8;
+    // At the main display's right, above its taskbar.
+    let (mx, mw, _) = crate::gui::desktop::main_display();
+    let x = mx + mw as i32 - CARD_W as i32 - 8;
     let mut y = crate::gui::desktop::work_area().1 - 8;
     let mut out = Vec::new();
     for j in jobs.iter() {

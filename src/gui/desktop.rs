@@ -361,6 +361,9 @@ pub enum PendingClick {
 const MAX_DISPLAYS: usize = 8;
 static DISPLAYS: [core::sync::atomic::AtomicU64; MAX_DISPLAYS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_DISPLAYS];
 static DISPLAY_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The main display's left edge (the taskbar, Start, the sign-in screen
+/// and the desktop's own panels are on it).
+static MAIN_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 /// Read the displays again (the GUI task, each frame; a display added or
 /// taken away shows from the next).
@@ -371,7 +374,108 @@ pub fn refresh_displays() {
         let v = (h.x as u64 & 0xFFFF_FFFF) << 32 | (h.fb.width as u64 & 0xFFFF) << 16 | (h.fb.height as u64 & 0xFFFF);
         DISPLAYS[i].store(v, Ordering::Relaxed);
     }
+    if let Some(m) = heads.get(crate::gfx::graphics::main_index()) {
+        MAIN_X.store(m.x as i32, Ordering::Relaxed);
+    }
     DISPLAY_COUNT.store(n, Ordering::Release);
+}
+
+/// The main display: (left, width, height).
+pub fn main_display() -> (i32, u32, u32) {
+    let x = MAIN_X.load(Ordering::Relaxed);
+    let ds = displays();
+    ds.iter().copied().find(|d| d.0 == x).unwrap_or(ds[0])
+}
+
+/// (x, y) moved onto a display: below a shorter display there's no
+/// screen, and the pointer doesn't go there. Atomics only: the mouse
+/// interrupt calls it.
+pub fn clamp_to_displays(x: i32, y: i32) -> (i32, i32) {
+    let n = DISPLAY_COUNT.load(Ordering::Acquire);
+    if n < 2 {
+        return (x, y);
+    }
+    let mut best = (x, y);
+    let mut best_d = i64::MAX;
+    for i in 0..n {
+        let v = DISPLAYS[i].load(Ordering::Relaxed);
+        let (dx, dw, dh) = ((v >> 32) as u32 as i32, ((v >> 16) & 0xFFFF) as i32, (v & 0xFFFF) as i32);
+        if dw <= 0 || dh <= 0 {
+            continue;
+        }
+        let cx = x.clamp(dx, dx + dw - 1);
+        let cy = y.clamp(0, dh - 1);
+        if cx == x && cy == y {
+            return (x, y);
+        }
+        let d = (cx - x) as i64 * (cx - x) as i64 + (cy - y) as i64 * (cy - y) as i64;
+        if d < best_d {
+            best_d = d;
+            best = (cx, cy);
+        }
+    }
+    best
+}
+
+/// The displays changed (Settings, gfx::graphics::apply): maximized windows
+/// fill their display again, and a window no longer on a display comes back
+/// onto the nearest, no bigger than it.
+pub fn displays_changed() {
+    refresh_displays();
+    // The pointer on the displays as they are now.
+    {
+        let mut m = crate::task::mouse::MOUSE_STATE.lock();
+        let x = m.x.clamp(0, screen_w() as i32 - 1);
+        let y = m.y.clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+        (m.x, m.y) = clamp_to_displays(x, y);
+    }
+    let mut wm = DESKTOP_WM.lock();
+    for w in wm.windows.iter_mut() {
+        if w.frameless {
+            continue;
+        }
+        let d = display_of(&w.rect);
+        match w.state {
+            WindowState::Maximized => {
+                w.rect = maximized_rect(d);
+                // Its normal place on that display too.
+                w.saved_rect = fit_on(w.saved_rect, display_of(&w.saved_rect), w.resizable);
+            }
+            WindowState::Minimized | WindowState::Normal => {
+                w.rect = fit_on(w.rect, d, w.resizable);
+                w.saved_rect = fit_on(w.saved_rect, display_of(&w.saved_rect), w.resizable);
+            }
+            WindowState::Closing => {}
+        }
+        w.dirty = true;
+    }
+    wm.z_order_dirty = true;
+}
+
+/// `r` on display `d`: smaller if it's bigger (when it may be resized),
+/// moved in if any of its title bar is off it.
+fn fit_on(r: Rect, d: (i32, u32, u32), resizable: bool) -> Rect {
+    let (top, bottom) = work_of(d);
+    let avail_h = (bottom - top).max(1) as u32;
+    let (mut w, mut h) = (r.w, r.h);
+    if resizable {
+        w = w.min(d.1);
+        h = h.min(avail_h);
+    }
+    let x = r.x.clamp(d.0, (d.0 + d.1 as i32 - w as i32).max(d.0));
+    let y = r.y.clamp(top, (bottom - h as i32).max(top));
+    Rect::new(x, y, w, h)
+}
+
+/// The part of display `d` windows use: all of it, but the taskbar on the
+/// main display.
+pub fn work_of(d: (i32, u32, u32)) -> (i32, i32) {
+    let (top, bottom) = work_area();
+    if d.0 == main_display().0 {
+        (top, bottom.min(d.2 as i32))
+    } else {
+        (top, d.2 as i32)
+    }
 }
 
 /// The displays as (left, width, height), left to right; the whole screen
@@ -404,8 +508,8 @@ pub fn display_of(r: &Rect) -> (i32, u32, u32) {
 /// Where a window maximized on display `d` goes: all of it but the
 /// taskbar (work_area), as tall as that display is.
 pub fn maximized_rect(d: (i32, u32, u32)) -> Rect {
-    let (top, bottom) = work_area();
-    let bottom = bottom.min(d.2 as i32).max(top + 1);
+    let (top, bottom) = work_of(d);
+    let bottom = bottom.max(top + 1);
     Rect::new(d.0, top, d.1, (bottom - top) as u32)
 }
 
@@ -551,11 +655,15 @@ impl DesktopWindowManager {
 
     fn open_cascaded_at(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32, auto_tile: bool) -> u32 {
         const STEP: i32 = 28;
-        let (top, bottom) = work_area();
-        let sw = crate::gui::ui::screen_w() as i32;
-        let w = w.min(sw.max(1) as u32);
+        // An app's usual place (auto_tile) is on the main display; a place
+        // the user gave it, on the display it's on.
+        let d = if auto_tile { main_display() } else { display_of(&Rect::new(x, y, w, h)) };
+        let x = if auto_tile { x + d.0 } else { x };
+        let (top, bottom) = work_of(d);
+        let (left, right) = (d.0, d.0 + d.1 as i32);
+        let w = w.min(d.1.max(1));
         let h = h.min((bottom - top).max(1) as u32);
-        let fits = |cx: i32, cy: i32| cx + w as i32 <= sw && cy + h as i32 <= bottom;
+        let fits = |cx: i32, cy: i32| cx + w as i32 <= right && cy + h as i32 <= bottom;
         let (mut cx, mut cy) = (x, y.max(top));
         let mut wraps = 0;
         for _ in 0..64 {
@@ -568,11 +676,11 @@ impl DesktopWindowManager {
             cy += STEP;
             if !fits(cx, cy) {
                 wraps += 1;
-                cx = 16 + STEP * (wraps % 8);
+                cx = left + 16 + STEP * (wraps % 8);
                 cy = top + 16;
             }
         }
-        let cx = cx.min(sw - w as i32).max(0);
+        let cx = cx.min(right - w as i32).max(left);
         let cy = cy.min(bottom - h as i32).max(top);
         self.open_tiled(title, cx, cy, w, h, pid, auto_tile)
     }
@@ -1003,7 +1111,9 @@ impl DesktopWindowManager {
                     self.drag_offset_x = ox;
                 }
                 let mut nx = x - ox;
-                let (top, bottom) = work_area();
+                // The display the pointer is on: its own bottom (and the
+                // taskbar only on the main one).
+                let (top, bottom) = work_of(display_of(&Rect::new(x, y, 1, 1)));
                 let mut ny = (y - oy).max(top);
                 
                 if snap_dist > 0 {
@@ -1406,9 +1516,10 @@ impl DesktopBackground {
 
     /// Icon `i`'s cell: icons go down a column, then on to the next.
     fn cell(i: usize) -> Rect {
+        // On the main display, as on Windows.
         let (top, bottom) = work_area();
         let per_col = ((bottom - top - 20) / DESK_CELL_H).max(1) as usize;
-        Rect::new(20 + (i / per_col) as i32 * DESK_CELL_W, top + 20 + (i % per_col) as i32 * DESK_CELL_H,
+        Rect::new(main_display().0 + 20 + (i / per_col) as i32 * DESK_CELL_W, top + 20 + (i % per_col) as i32 * DESK_CELL_H,
             DESK_CELL_W as u32, DESK_CELL_H as u32)
     }
 
@@ -1438,9 +1549,6 @@ impl DesktopBackground {
             };
 
             if img_w > 0 && img_h > 0 {
-                let sw = crate::gui::ui::screen_w() as i32;
-                let sh = crate::gui::ui::screen_h() as i32;
-                
                 let draw = |x: i32, y: i32, tw: i32, th: i32| {
                     if let Some(ref frames) = self.gif_frames {
                         let idx = self.current_frame as usize;
@@ -1452,46 +1560,61 @@ impl DesktopBackground {
                     }
                 };
 
-                match self.wallpaper_position {
-                    WallpaperPosition::Stretch => {
-                        draw(0, 0, sw, sh);
+                // On each display, fitted to it as Windows does (not one
+                // picture across them all), kept to it by the clip.
+                use crate::gui::ui::{CLIP_X, CLIP_X2, CLIP_Y, CLIP_Y2};
+                let saved = [CLIP_X.load(Ordering::Relaxed), CLIP_Y.load(Ordering::Relaxed), CLIP_X2.load(Ordering::Relaxed), CLIP_Y2.load(Ordering::Relaxed)];
+                for (dx, dw, dh) in displays() {
+                    let (sw, sh) = (dw as i32, dh as i32);
+                    let l = dx.max(saved[0]);
+                    let r2 = (dx + sw).min(saved[2]);
+                    let b = sh.min(saved[3]);
+                    if r2 <= l || b <= saved[1] {
+                        continue;
                     }
-                    WallpaperPosition::Center | WallpaperPosition::WindowCenter => {
-                        draw((sw - img_w) / 2, (sh - img_h) / 2, img_w, img_h);
-                    }
-                    WallpaperPosition::Basic => {
-                        draw(0, 0, img_w, img_h);
-                    }
-                    WallpaperPosition::Tile => {
-                        let mut x = 0;
-                        while x < sw {
-                            let mut y = 0;
-                            while y < sh {
-                                draw(x, y, img_w, img_h);
-                                y += img_h;
+                    crate::gui::ui::clip_set(l, saved[1], (r2 - l) as u32, (b - saved[1]) as u32);
+                    match self.wallpaper_position {
+                        WallpaperPosition::Stretch => {
+                            draw(dx, 0, sw, sh);
+                        }
+                        WallpaperPosition::Center | WallpaperPosition::WindowCenter => {
+                            draw(dx + (sw - img_w) / 2, (sh - img_h) / 2, img_w, img_h);
+                        }
+                        WallpaperPosition::Basic => {
+                            draw(dx, 0, img_w, img_h);
+                        }
+                        WallpaperPosition::Tile => {
+                            let mut x = 0;
+                            while x < sw {
+                                let mut y = 0;
+                                while y < sh {
+                                    draw(dx + x, y, img_w, img_h);
+                                    y += img_h;
+                                }
+                                x += img_w;
                             }
-                            x += img_w;
                         }
-                    }
-                    WallpaperPosition::WindowFit => {
-                        let mut tw = sw;
-                        let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
-                        if th > sh {
-                            th = sh;
-                            tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                        WallpaperPosition::WindowFit => {
+                            let mut tw = sw;
+                            let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
+                            if th > sh {
+                                th = sh;
+                                tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                            }
+                            draw(dx + (sw - tw) / 2, (sh - th) / 2, tw, th);
                         }
-                        draw((sw - tw) / 2, (sh - th) / 2, tw, th);
-                    }
-                    WallpaperPosition::Crop => {
-                        let mut tw = sw;
-                        let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
-                        if th < sh {
-                            th = sh;
-                            tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                        WallpaperPosition::Crop => {
+                            let mut tw = sw;
+                            let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
+                            if th < sh {
+                                th = sh;
+                                tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                            }
+                            draw(dx + (sw - tw) / 2, (sh - th) / 2, tw, th);
                         }
-                        draw((sw - tw) / 2, (sh - th) / 2, tw, th);
                     }
                 }
+                crate::gui::ui::clip_set(saved[0], saved[1], (saved[2] - saved[0]).max(0) as u32, (saved[3] - saved[1]).max(0) as u32);
             }
         }
 
@@ -1556,11 +1679,14 @@ pub const SHELL_TASKBAR_HEIGHT: usize = 32;
 
 /// Screen rows windows may occupy: (top, bottom). The built-in panel owns the
 /// top strip; a running VSH shell replaces it with its own bar at the bottom.
+/// The top and bottom of where windows go on the main display: all of it
+/// but the taskbar.
 pub fn work_area() -> (i32, i32) {
+    let h = main_display().2 as usize;
     if crate::vsh::shell::is_active() {
-        (0, (crate::gui::ui::screen_h() - SHELL_TASKBAR_HEIGHT) as i32)
+        (0, h.saturating_sub(SHELL_TASKBAR_HEIGHT) as i32)
     } else {
-        (PANEL_HEIGHT as i32, crate::gui::ui::screen_h() as i32)
+        (PANEL_HEIGHT as i32, h as i32)
     }
 }
 
@@ -1887,7 +2013,9 @@ impl NotificationSystem {
         // Above the shell's taskbar, which is at the bottom (work_area),
         // and any copy's progress card (file_ops).
         let mut bottom = work_area().1 - crate::gui::file_ops::stack_height() - 8;
-        let x = screen_w() as i32 - TOAST_W as i32 - 8;
+        // At the main display's right.
+        let (mx, mw, _) = main_display();
+        let x = mx + mw as i32 - TOAST_W as i32 - 8;
         let mut out = Vec::new();
         for (i, toast) in self.toasts.iter().enumerate().rev() {
             let lines = toast_lines(&toast.body);
@@ -2057,14 +2185,16 @@ impl ContextMenu {
     /// screen; `source` is the window it is for.
     pub fn open(&mut self, items: Vec<ContextMenuItem>, x: i32, y: i32, source: Option<u32>) {
         let h = 8 + items.len() as i32 * 24;
-        let (sw, sh) = (crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32);
+        // On the display it opens on.
+        let d = display_of(&Rect::new(x, y, 1, 1));
+        let (sw, sh) = (d.0 + d.1 as i32, d.2 as i32);
         // The label at x+12, and room after it for the ">" of Copy, Cut
         // and Paste.
         let r = Renderer::new(0);
         let widest = items.iter().map(|i| r.text_width(&i.label)).max().unwrap_or(0);
         self.w = (widest + 12 + 32).max(160);
         self.items = items;
-        self.x = x.min(sw - self.w - 2).max(0);
+        self.x = x.min(sw - self.w - 2).max(d.0);
         self.y = y.min(sh - h - 2).max(0);
         self.visible = true;
         self.source_window = source;
@@ -2472,11 +2602,12 @@ impl PendingRoleDialog {
         let p = t.palette;
         drop(t);
 
-        // Dialog centered on screen
+        // Dialog centred on the main display
         let dlg_w: usize = 300;
         let dlg_h: usize = 120;
-        let cx = (sw.saturating_sub(dlg_w)) / 2;
-        let cy = (sh.saturating_sub(dlg_h)) / 2;
+        let (mx, mw, mh) = main_display();
+        let cx = mx.max(0) as usize + (mw as usize).saturating_sub(dlg_w) / 2;
+        let cy = (mh as usize).saturating_sub(dlg_h) / 2;
 
         // Background overlay (dark semi-transparent)
         draw_rect_atomic(0, 0, sw, sh, Color { r: 0, g: 0, b: 0 });
@@ -2534,8 +2665,9 @@ impl PendingRoleDialog {
         if !self.visible { return false; }
         let dlg_w: i32 = 300;
         let dlg_h: i32 = 120;
-        let cx = (crate::gui::ui::screen_w() as i32 - dlg_w) / 2;
-        let cy = (crate::gui::ui::screen_h() as i32 - dlg_h) / 2;
+        let (dx0, dw, dh) = main_display();
+        let cx = dx0 + (dw as i32 - dlg_w) / 2;
+        let cy = (dh as i32 - dlg_h) / 2;
 
         let btn_w: i32 = 80;
         let btn_h: i32 = 24;
@@ -3268,7 +3400,7 @@ enum DropAt {
 
 fn drop_at(sources: &[alloc::string::String], x: i32, y: i32) -> DropAt {
     use crate::userland::apps;
-    let (top, bottom) = work_area();
+    let (top, bottom) = work_of(display_of(&Rect::new(x, y, 1, 1)));
     if y < top || y >= bottom {
         return DropAt::Nothing;
     }

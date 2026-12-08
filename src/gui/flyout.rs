@@ -84,8 +84,9 @@ fn rect(f: Flyout) -> Rect {
         Flyout::Volume => (VOLUME_W, VOLUME_H),
         Flyout::Network => (NETWORK_W, NETWORK_H),
     };
-    let sw = crate::gui::ui::screen_w() as i32;
-    Rect::new(sw - w as i32 - 8, work_area().1 - h as i32 - 8, w, h)
+    // Over the tray: the main display's bottom right.
+    let (mx, mw, _) = crate::gui::desktop::main_display();
+    Rect::new(mx + mw as i32 - w as i32 - 8, work_area().1 - h as i32 - 8, w, h)
 }
 
 pub fn contains(x: i32, y: i32) -> bool {

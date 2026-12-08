@@ -129,6 +129,8 @@ pub fn add_byte_and_process(byte: u8) {
             state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
             state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
             state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // PS/2 Y is inverted
+            // Not below a shorter display (desktop::clamp_to_displays).
+            (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
             state.left_button  = left;
             state.right_button = right;
         } else {
@@ -157,6 +159,8 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
         state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
         state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+        // Not below a shorter display (desktop::clamp_to_displays).
+        (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
         state.left_button = left;
         state.right_button = right;
     } else {
@@ -426,6 +430,8 @@ fn process_packet(p: [u8; 3]) {
     let mut state = MOUSE_STATE.lock();
     state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
     state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // Y is inverted in PS/2
+    // Not below a shorter display (desktop::clamp_to_displays).
+    (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
     state.left_button  = left;
     state.right_button = right;
     state.dx = state.dx.saturating_add(dx);

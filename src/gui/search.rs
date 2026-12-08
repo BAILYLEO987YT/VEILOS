@@ -393,7 +393,9 @@ pub fn on_raw(key: pc_keyboard::KeyCode) {
 
 /// Its panel, and each hit's row (with whether a group heading is above it).
 fn layout(hits: &[Hit]) -> (Rect, Vec<(Rect, bool)>) {
-    let sw = crate::gui::ui::screen_w() as i32;
+    // On the main display.
+    let (mx, sw, _) = crate::gui::desktop::main_display();
+    let sw = sw as i32;
     let top = crate::gui::desktop::work_area().0 + 70;
     let mut y = top + BOX_H + 12;
     let mut rows = Vec::new();
@@ -403,12 +405,12 @@ fn layout(hits: &[Hit]) -> (Rect, Vec<(Rect, bool)>) {
         if head {
             y += HEAD_H;
         }
-        rows.push((Rect::new((sw - W as i32) / 2 + 8, y, W - 16, ROW_H as u32), head));
+        rows.push((Rect::new(mx + (sw - W as i32) / 2 + 8, y, W - 16, ROW_H as u32), head));
         y += ROW_H;
         last = Some(h.group);
     }
     let h = (y - top + 10).max(BOX_H + 60);
-    (Rect::new((sw - W as i32) / 2, top, W, h as u32), rows)
+    (Rect::new(mx + (sw - W as i32) / 2, top, W, h as u32), rows)
 }
 
 pub fn contains(x: i32, y: i32) -> bool {

@@ -107,7 +107,9 @@ fn clock_text(when: &crate::gui::ui_runtime::DateTime, today: &crate::gui::ui_ru
 }
 
 fn layout() -> Layout {
-    let (sw, bottom) = (crate::gui::ui::screen_w() as i32, work_area().1);
+    // At the main display's right.
+    let (mx, mw, _) = crate::gui::desktop::main_display();
+    let (sw, bottom) = (mx + mw as i32, work_area().1);
     let top = if crate::vsh::shell::is_active() { 0 } else { work_area().0 } + MARGIN;
     let panel = Rect::new(sw - PANEL_W as i32 - MARGIN, top, PANEL_W, (bottom - MARGIN - top).max(160) as u32);
     let px = panel.x;

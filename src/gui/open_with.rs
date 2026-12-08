@@ -626,11 +626,13 @@ struct Layout {
 }
 
 fn layout(shown: usize) -> Layout {
-    let sw = crate::gui::ui::screen_w() as i32;
+    // On the main display.
+    let (mx, sw, _) = crate::gui::desktop::main_display();
+    let sw = sw as i32;
     let (top, bottom) = work_area();
     let w = (sw - 24).clamp(260, 460);
     let h = (64 + shown as i32 * ROW_H + 12 + 20 + 28 + 14 + 40).min(bottom - top - 8);
-    let panel = Rect::new((sw - w) / 2, top + ((bottom - top - h) / 2).max(4), w as u32, h as u32);
+    let panel = Rect::new(mx + (sw - w) / 2, top + ((bottom - top - h) / 2).max(4), w as u32, h as u32);
     let rows = Rect::new(panel.x + 12, panel.y + 64, (w - 24) as u32, (shown as i32 * ROW_H) as u32);
     let field_y = rows.y + rows.h as i32 + 12 + 20;
     let field = Rect::new(panel.x + 16, field_y, (w - 32) as u32, 28);

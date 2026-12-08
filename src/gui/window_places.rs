@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::fs::vfs::VFS;
-use crate::gui::desktop::{displays, work_area, WindowState, DESKTOP_WM};
+use crate::gui::desktop::{displays, WindowState, DESKTOP_WM};
 use crate::gui::gui_toolkit::Rect;
 use crate::userland::apps::join_in;
 
@@ -95,7 +95,7 @@ fn write(p: &Places) {
 /// Is enough of `r`'s title bar on a display to take hold of it?
 fn reachable(r: &Rect) -> bool {
     const GRIP: i32 = 48;
-    let (top, bottom) = work_area();
+    let (top, bottom) = crate::gui::desktop::work_of(crate::gui::desktop::display_of(r));
     if r.y < top || r.y + 24 > bottom {
         return false;
     }

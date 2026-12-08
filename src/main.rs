@@ -786,6 +786,11 @@ async fn gui_refresh_task() {
         }
         diag_iters += 1;
         let mut ui_dirty = false;
+        // A display change from Settings (or one not kept, undone): made
+        // here, before anything draws (gfx::graphics::apply_pending).
+        if crate::gfx::graphics::apply_pending(ms) {
+            ui_dirty = true;
+        }
         // A sign-out, shutdown or restart asking programs first.
         if crate::gui::session_end::tick() {
             ui_dirty = true;

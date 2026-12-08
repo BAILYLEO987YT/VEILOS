@@ -1705,8 +1705,59 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "DISPLAYS" => {
-            // The heads behind the one logical display (HAL 7D).
-            history.extend(crate::gfx::graphics::describe_heads());
+            // DISPLAYS: the heads behind the one logical display (HAL 7D);
+            // DISPLAYS MODES n; DISPLAYS SET n WIDTHxHEIGHT; DISPLAYS MAIN n;
+            // DISPLAYS MOVE n LEFT|RIGHT; DISPLAYS KEEP / UNDO (a change is
+            // undone in 15 s unless kept). n: 1 is the leftmost.
+            use crate::gfx::graphics as g;
+            let n = parts.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let done = |history: &mut Vec<String>, r: Result<(), &'static str>| match r {
+                Ok(()) => history.push(String::from("  Changed. DISPLAYS KEEP keeps it; it's undone in 15 s otherwise.")),
+                Err(e) => history.push(alloc::format!("  Not changed: {}", e)),
+            };
+            match parts.get(1).copied() {
+                Some("MODES") => match g::heads_info().get(n.wrapping_sub(1)) {
+                    Some(h) => {
+                        let list: Vec<String> = h.modes.iter().map(|(w, hh)| alloc::format!("{}x{}", w, hh)).collect();
+                        history.extend(wrap_lines(&alloc::format!("  Display {}: {}", n, list.join(" "))));
+                        if let Some(why) = h.fixed {
+                            history.push(alloc::format!("  Its mode can't be changed: {}", why));
+                        }
+                    }
+                    None => history.push(String::from("Usage: DISPLAYS MODES <n>")),
+                },
+                Some("SET") => {
+                    let mode = parts.get(3).and_then(|m| {
+                        let (w, h) = m.split_once('X')?;
+                        Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?))
+                    });
+                    match mode {
+                        Some(m) if n > 0 => done(history, g::set_mode_to(n, m)),
+                        _ => history.push(String::from("Usage: DISPLAYS SET <n> <width>x<height>")),
+                    }
+                }
+                Some("MAIN") if n > 0 => done(history, g::make_main(n)),
+                Some("MOVE") if n > 0 => match parts.get(3).copied() {
+                    Some("LEFT") => done(history, g::move_head(n, -1)),
+                    Some("RIGHT") => done(history, g::move_head(n, 1)),
+                    _ => history.push(String::from("Usage: DISPLAYS MOVE <n> LEFT|RIGHT")),
+                },
+                Some("KEEP") => match g::keep() {
+                    Ok(()) => history.push(String::from("  Kept.")),
+                    Err(e) => history.push(alloc::format!("  {}", e)),
+                },
+                Some("UNDO") => {
+                    g::revert();
+                    history.push(String::from("  Undone."));
+                }
+                _ => {
+                    for (i, h) in g::heads_info().iter().enumerate() {
+                        history.push(alloc::format!("  {}  ({}, at x={})", crate::vsh::system_api::display_text(i + 1, h), h.location, h.x));
+                    }
+                    history.extend(crate::gfx::graphics::describe_heads());
+                    history.push(String::from("  DISPLAYS MODES n, SET n WxH, MAIN n, MOVE n LEFT|RIGHT, KEEP, UNDO"));
+                }
+            }
         }
         "GPUTEST" => {
             // A gpu_driver batch through the logical GPU, checked and timed.

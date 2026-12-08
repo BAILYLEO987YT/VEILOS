@@ -96,6 +96,17 @@ fn by_vid(vid: u32) -> Option<Arc<UserWindow>> {
     WINDOWS.lock().iter().find(|w| w.vid == vid).cloned()
 }
 
+/// The displays changed (Settings): every program's windows get
+/// WM_DISPLAYCHANGE, with the bits per pixel and the main display's size,
+/// as Windows sends it.
+pub fn display_changed(w: u32, h: u32) {
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    let wins: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.alive.load(Ordering::Relaxed)).cloned().collect();
+    for win in wins {
+        post_to(win.tid, win.hwnd as u64, WM_DISPLAYCHANGE, 32, ((h as u64 & 0xFFFF) << 16) | (w as u64 & 0xFFFF));
+    }
+}
+
 /// Is desktop window `vid` a Windows program's?
 pub fn owns(vid: u32) -> bool {
     WINDOWS.lock().iter().any(|w| w.vid == vid)
@@ -1161,7 +1172,22 @@ pub fn query(what: u64, out: u64) -> NtStatus {
         w => {
             use crate::sys::keyboard_layout as kl;
             use nt_abi::kbd::query as q;
+            use nt_abi::display_query as dq;
             match w & 0xFF {
+                dq::COUNT | dq::DISPLAY | dq::WORK => {
+                    let ds = crate::gui::desktop::displays();
+                    let main = crate::gui::desktop::main_display();
+                    let n = (w >> 8) as usize;
+                    match (w & 0xFF, ds.get(n)) {
+                        (dq::COUNT, _) => [ds.len() as i32, ds.iter().position(|d| d.0 == main.0).unwrap_or(0) as i32],
+                        (dq::DISPLAY, Some(d)) => [d.0, ((d.1 as i32 & 0xFFFF) << 16) | (d.2 as i32 & 0xFFFF)],
+                        (dq::WORK, Some(d)) => {
+                            let (top, bottom) = crate::gui::desktop::work_of(*d);
+                            [top, bottom]
+                        }
+                        _ => [0, 0],
+                    }
+                }
                 q::ACTIVE => [kl::active() as i32, kl::list().len() as i32],
                 q::LIST => {
                     let list = kl::list();

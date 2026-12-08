@@ -472,8 +472,10 @@ const BTN_W: i32 = 150;
 const BTN_H: i32 = 26;
 
 fn bar_rect() -> Rect {
-    let sw = crate::gui::ui::screen_w() as i32;
-    Rect::new((sw - BAR_W) / 2, 12, BAR_W as u32, BAR_H as u32)
+    // On the main display.
+    let (mx, sw, _) = crate::gui::desktop::main_display();
+    let sw = sw as i32;
+    Rect::new(mx + (sw - BAR_W) / 2, 12, BAR_W as u32, BAR_H as u32)
 }
 
 /// "... anyway" and Cancel.

@@ -130,13 +130,15 @@ pub fn paint() {
     let Some(s) = g.as_ref() else { return };
     let r = Renderer::new(0);
     let p = ACTIVE_THEME.lock().palette;
-    let (sw, sh) = (crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32);
+    // On the main display.
+    let (mx, sw, sh) = crate::gui::desktop::main_display();
+    let (sw, sh) = (sw as i32, sh as i32);
 
     let rows = s.windows.len().min(MAX_ROWS);
     let widest = s.windows.iter().map(|(_, t)| r.text_width(t)).max().unwrap_or(0);
     let w = (widest + 48).clamp(260, (sw - 80).max(260));
     let h = 44 + rows as i32 * ROW_H + 12;
-    let panel = Rect::new((sw - w) / 2, (sh - h) / 2, w as u32, h as u32);
+    let panel = Rect::new(mx + (sw - w) / 2, (sh - h) / 2, w as u32, h as u32);
     r.fill_rect(panel, p.surface);
     r.stroke_rect(panel, p.accent);
     r.draw_text("Switch to", panel.x + 16, panel.y + 16, p.text_secondary);

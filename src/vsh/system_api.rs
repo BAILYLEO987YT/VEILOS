@@ -12,6 +12,16 @@
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
+//!   display_mode(n, delta)     display n's (1 the left) next or previous mode
+//!   display_main(n)            display n becomes the main one
+//!   display_move(n, delta)     display n moves left (-1) or right (1)
+//!   display_keep()             keep the change just made (else undone in 15 s)
+//!   display_revert()           undo it now
+//!
+//! DISPLAY_COUNT, DISPLAY_1 .. DISPLAY_4 (each display, as text),
+//! DISPLAY_SIZES (their sizes, for About) and
+//! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
+//! kept current by the kernel (`display_globals`).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -77,7 +87,14 @@ fn about() -> VValue {
     let ram = crate::mm::memory::total_frame_count() as u64 * 4096;
     let free = crate::mm::memory::free_frame_count() as u64 * 4096;
     o.insert(String::from("memory"), VValue::String(format!("{} ({} free)", size_text(ram), size_text(free))));
-    o.insert(String::from("display"), VValue::String(format!("{} x {}", crate::gui::ui::screen_w(), crate::gui::ui::screen_h())));
+    // Each display (Settings' Display rows have the details).
+    let heads = crate::gfx::graphics::heads_info();
+    let shown: Vec<String> = heads.iter().map(|h| format!("{} x {}", h.width, h.height)).collect();
+    o.insert(String::from("display"), VValue::String(if shown.is_empty() {
+        format!("{} x {}", crate::gui::ui::screen_w(), crate::gui::ui::screen_h())
+    } else {
+        shown.join(" + ")
+    }));
     let secs = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) / 1000;
     let up = if secs >= 86_400 {
         format!("{} d {} h {} min", secs / 86_400, secs / 3600 % 24, secs / 60 % 60)
@@ -167,10 +184,76 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             }).collect();
             Ok(VValue::Array(list))
         }
+        "display_mode" | "display_move" => match args {
+            [CallArg { value: VValue::Integer(n), .. }, CallArg { value: VValue::Integer(d), .. }] => {
+                let r = if name == "display_mode" {
+                    crate::gfx::graphics::step_mode(*n as usize, *d)
+                } else {
+                    crate::gfx::graphics::move_head(*n as usize, *d)
+                };
+                Ok(match r {
+                    Ok(()) => VValue::Boolean(true),
+                    Err(e) => warn("Display", e),
+                })
+            }
+            _ => Err(format!("{}(display, delta): expected two numbers", name)),
+        },
+        "display_main" => match args {
+            [CallArg { value: VValue::Integer(n), .. }] => Ok(match crate::gfx::graphics::make_main(*n as usize) {
+                Ok(()) => VValue::Boolean(true),
+                Err(e) => warn("Display", e),
+            }),
+            _ => Err(String::from("display_main(display): expected a number")),
+        },
+        "display_keep" => Ok(match crate::gfx::graphics::keep() {
+            Ok(()) => VValue::Boolean(true),
+            Err(e) => warn("Display", e),
+        }),
+        "display_revert" => {
+            crate::gfx::graphics::revert();
+            Ok(VValue::Boolean(true))
+        }
         "default_app_reset" => one_str("default_app_reset").map(|ext| VValue::Boolean(crate::gui::open_with::forget_choice(&ext))),
         "default_app_text" => one_str("default_app_text").map(|ext| {
             VValue::String(crate::gui::open_with::default_for(&ext).unwrap_or_else(|| String::from("asks")))
         }),
         _ => return None,
     })
+}
+
+/// How display `h` reads in Settings.
+pub fn display_text(n: usize, h: &crate::gfx::graphics::HeadInfo) -> String {
+    let mut t = format!("Display {}: {} x {}", n, h.width, h.height);
+    if h.main {
+        t.push_str(", main");
+    }
+    if h.fixed.is_some() {
+        t.push_str(" (fixed)");
+    }
+    t
+}
+
+/// The Display page's globals, when the displays changed or a second went
+/// by (the countdown).
+pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64) {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    static SEEN_GEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static SEEN_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
+    let changes = crate::gfx::graphics::generation();
+    let sec = now_ms / 1000;
+    let same_gen = SEEN_GEN.swap(changes, Ordering::Relaxed) == changes;
+    let same_sec = SEEN_SEC.swap(sec, Ordering::Relaxed) == sec;
+    if same_gen && same_sec {
+        return;
+    }
+    let heads = crate::gfx::graphics::heads_info();
+    eng.set_global("DISPLAY_COUNT", VValue::Integer(heads.len() as i64));
+    for n in 1..=4 {
+        let t = heads.get(n - 1).map_or(String::new(), |h| display_text(n, h));
+        eng.set_global(&format!("DISPLAY_{}", n), VValue::String(t));
+    }
+    let sizes: Vec<String> = heads.iter().map(|h| format!("{} x {}", h.width, h.height)).collect();
+    eng.set_global("DISPLAY_SIZES", VValue::String(sizes.join(" + ")));
+    let left = crate::gfx::graphics::confirm_left(now_ms).unwrap_or(0);
+    eng.set_global("DISPLAY_CONFIRM", VValue::Integer(left as i64));
 }

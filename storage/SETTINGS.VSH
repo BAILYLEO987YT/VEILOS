@@ -19,6 +19,8 @@
 //
 //    look    personal() personal_theme() personal_step(what, delta)
 //    system  mode() mode_switch() about() storage()
+//            display_mode(n, delta) display_main(n) display_move(n, delta)
+//            display_keep() display_revert()
 //            default_apps() default_app_reset(ext) default_app_text(ext)
 //
 //  Every change returns true, or false with the reason shown as a
@@ -59,12 +61,20 @@ var S_MODE:        string = "";
 var S_VERSION:     string = "";
 var S_CPU:         string = "";
 var S_RAM:         string = "";
-var S_DISPLAY:     string = "";
 var S_UPTIME:      string = "";
 var S_APPS_NONE:   bool   = true;
 // NET_ADDRESS and NET_DNS: the kernel keeps them current.
 var NET_ADDRESS:   string = "";
 var NET_DNS:       string = "";
+// The displays, left to right, and seconds until a change not kept is
+// undone (0: none): the kernel keeps them current.
+var DISPLAY_COUNT:   int    = 1;
+var DISPLAY_1:       string = "";
+var DISPLAY_2:       string = "";
+var DISPLAY_3:       string = "";
+var DISPLAY_4:       string = "";
+var DISPLAY_CONFIRM: int    = 0;
+var DISPLAY_SIZES:   string = "";
 var S_POLICY = {};
 
 var settings_ref:      element_ref;
@@ -201,9 +211,45 @@ var ModeText:     element.label = { ...SettingsText, text: "Mode: {S_MODE}" };
 var VersionText:  element.label = { ...SettingsText, text: "Version: {S_VERSION}" };
 var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" };
 var RamText:      element.label = { ...SettingsText, text: "Memory: {S_RAM}" };
-var DisplayText:  element.label = { ...SettingsText, text: "Display: {S_DISPLAY}" };
+var DisplayText:  element.label = { ...SettingsText, text: "Display: {DISPLAY_SIZES}" };
 var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
 var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
+
+// A display's row (up to four), and the question after a change.
+var DispRow1:  element.row   = { ...SettingsRow, visible: DISPLAY_COUNT >= 1 };
+var DispRow2:  element.row   = { ...SettingsRow, visible: DISPLAY_COUNT >= 2 };
+var DispRow3:  element.row   = { ...SettingsRow, visible: DISPLAY_COUNT >= 3 };
+var DispRow4:  element.row   = { ...SettingsRow, visible: DISPLAY_COUNT >= 4 };
+var DispText1: element.label = { ...SettingsText, size: (250, 24), text: "{DISPLAY_1}" };
+var DispText2: element.label = { ...SettingsText, size: (250, 24), text: "{DISPLAY_2}" };
+var DispText3: element.label = { ...SettingsText, size: (250, 24), text: "{DISPLAY_3}" };
+var DispText4: element.label = { ...SettingsText, size: (250, 24), text: "{DISPLAY_4}" };
+var DispHint:  element.label = { ...SettingsText, visible: DISPLAY_COUNT >= 2,
+    text: "<< >> move a display left or right; Main puts the taskbar on it." };
+
+var DisplayConfirm: element.panel = {
+    ...Surface,
+    visible:          DISPLAY_CONFIRM > 0,
+    position:         (0, 0, 0),
+    anchor:           ("center", "center"),
+    size:             (420, 92),
+    background:       THEME[surface_raised],
+    border_thickness: 1,
+    border_radius:    8,
+    shadow:           (0, 8, 24, #00000088),
+    z:                10,
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     6,
+        padding: 12,
+    },
+};
+var DisplayConfirmText: element.label = {
+    ...SettingsText,
+    text: "Keep these display settings? Undone in {DISPLAY_CONFIRM} s.",
+};
 
 // The accent colour itself, beside its name.
 var AccentSwatch: element.label = {
@@ -265,6 +311,12 @@ var TimeSetBtn:       element.button = { ...SettingsButton, label: "Set the time
 var NetDhcpBtn:       element.button = { ...SettingsButton, label: "Use DHCP", on_click: settings_net_dhcp };
 var NetAddrBtn:       element.button = { ...SettingsButton, label: "Set address...", on_click: settings_net_address };
 var NetDnsBtn:        element.button = { ...SettingsButton, label: "Set DNS...", on_click: settings_net_dns };
+var DispModeBtn:      element.button = { ...SettingsSmall, on_click: settings_display_mode };
+// Main and moving: with two displays or more.
+var DispMainBtn:      element.button = { ...SettingsButton, label: "Main", visible: DISPLAY_COUNT >= 2, on_click: settings_display_main };
+var DispMoveBtn:      element.button = { ...SettingsSmall, size: (36, 24), visible: DISPLAY_COUNT >= 2, on_click: settings_display_move };
+var DispKeepBtn:      element.button = { ...SettingsButton, label: "Keep changes", on_click: settings_display_keep };
+var DispUndoBtn:      element.button = { ...SettingsButton, label: "Undo", on_click: settings_display_undo };
 var PersonalBtn:      element.button = { ...SettingsSmall, on_click: settings_personal_click };
 var ModeBtn:          element.button = { ...SettingsButton, label: if(S_MODE == "Security", "Switch to Performance...", "Switch to Security"), on_click: settings_mode_switch };
 var AppResetBtn:      element.button = { ...SettingsButton, label: "Reset", on_click: settings_app_reset };
@@ -332,7 +384,6 @@ function settings_refresh() {
     S_VERSION     = a.version;
     S_CPU         = a.processor;
     S_RAM         = a.memory;
-    S_DISPLAY     = a.display;
     S_UPTIME      = a.uptime;
     if (SETTINGS_PAGE == "admin" and not S_ADMIN) {
         SETTINGS_PAGE = "account";
@@ -463,6 +514,29 @@ function settings_personal_click(self) {
 function settings_mode_switch() {
     mode_switch();
     settings_refresh();
+}
+
+// The displays (System page): a change is made at once and undone in
+// 15 s unless kept (DisplayConfirm), so one the screen can't show can't
+// leave it dark.
+function settings_display_mode(self) {
+    display_mode(self[display], self[delta]);
+}
+
+function settings_display_main(self) {
+    display_main(self[display]);
+}
+
+function settings_display_move(self) {
+    display_move(self[display], self[delta]);
+}
+
+function settings_display_keep() {
+    display_keep();
+}
+
+function settings_display_undo() {
+    display_revert();
 }
 
 function settings_app_reset(self) {
@@ -694,8 +768,14 @@ function settings_build(parent) {
     add element.label(AppsNoneText, parent: app);
     settings_apps_ref = add element.column(ChoiceList, parent: app);
 
-    // System: the mode, About, Storage.
+    // System: the displays, the mode, About, Storage.
     var sys: element_ref = add element.column(PageSystem, parent: settings_ref);
+    add element.label(SettingsTitle, parent: sys, text: "Displays (- + resolution)");
+    settings_display_row(sys, DispRow1, DispText1, 1);
+    settings_display_row(sys, DispRow2, DispText2, 2);
+    settings_display_row(sys, DispRow3, DispText3, 3);
+    settings_display_row(sys, DispRow4, DispText4, 4);
+    add element.label(DispHint, parent: sys);
     var md: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(ModeText, parent: md);
     add element.button(ModeBtn, parent: md);
@@ -755,4 +835,22 @@ function settings_build(parent) {
     add element.label(SettingsTitle, parent: ah, size: (300, 24), text: "Accounts");
     add element.button(NewAccountBtn, parent: ah);
     settings_list_ref = add element.column(AccountList, parent: adm);
+
+    // After a display change, from here or DISPLAYS in a terminal.
+    var dc: element_ref = add element.panel(DisplayConfirm, parent: parent);
+    add element.label(DisplayConfirmText, parent: dc);
+    var dcb: element_ref = add element.row(SettingsRow, parent: dc);
+    add element.button(DispKeepBtn, parent: dcb);
+    add element.button(DispUndoBtn, parent: dcb);
+}
+
+// Display n's row: what it shows, then its buttons.
+function settings_display_row(page, row_def, text_def, n) {
+    var row: element_ref = add element.row(row_def, parent: page);
+    add element.label(text_def, parent: row);
+    add element.button(DispModeBtn, parent: row, label: "-", display: n, delta: -1);
+    add element.button(DispModeBtn, parent: row, label: "+", display: n, delta: 1);
+    add element.button(DispMainBtn, parent: row, display: n);
+    add element.button(DispMoveBtn, parent: row, label: "<<", display: n, delta: -1);
+    add element.button(DispMoveBtn, parent: row, label: ">>", display: n, delta: 1);
 }

@@ -11,6 +11,18 @@
 pub mod tz;
 pub mod kbd;
 
+/// VEIL_USER_QUERY's questions about the displays (`what`'s low byte). A
+/// display's place `n` counts from 0, left to right.
+pub mod display_query {
+    /// [how many displays, the main one's n].
+    pub const COUNT: u32 = 7;
+    /// `| n << 8`: [left edge, width << 16 | height].
+    pub const DISPLAY: u32 = 8;
+    /// `| n << 8`: [top, bottom] of where windows go on it (the main one's
+    /// taskbar left out).
+    pub const WORK: u32 = 9;
+}
+
 /// NTSTATUS values used on both sides.
 pub type NtStatus = i32;
 
@@ -138,8 +150,8 @@ pub mod sys {
     /// VEIL_USER_TIMER(hwnd, id, interval_ms (0: kill)).
     pub const VEIL_USER_TIMER: u32 = BASE + 45;
     /// VEIL_USER_QUERY(what: 0 screen size, 1 cursor position, 2 | vk << 8 key
-    /// state [down, toggled], 3-6 the keyboard layout (kbd::query), out:
-    /// *mut [i32; 2]).
+    /// state [down, toggled], 3-6 the keyboard layout (kbd::query), 7-9 the
+    /// displays (display_query), out: *mut [i32; 2]).
     pub const VEIL_USER_QUERY: u32 = BASE + 46;
     /// NtCreateSemaphore(handle_out*, access, attributes*, initial, maximum).
     pub const NT_CREATE_SEMAPHORE: u32 = BASE + 47;

@@ -1433,10 +1433,13 @@ impl Shell {
 
     /// Lay out the whole tree for a screen, rebuild the paint order. Returns
     /// true if any element moved or resized.
-    pub fn layout(&mut self, screen: (i32, i32), fonts: Option<&FontLibrary>) -> bool {
+    /// Lay the elements out in `area` (x, y, width, height): the main
+    /// display, where the shell is (desktop::main_display).
+    pub fn layout(&mut self, area: (i32, i32, i32, i32), fonts: Option<&FontLibrary>) -> bool {
+        let screen = (area.2, area.3);
         self.screen = screen;
         let mut out: Vec<(u32, IRect)> = Vec::new();
-        let screen_rect = IRect::new(0, 0, screen.0, screen.1);
+        let screen_rect = IRect::new(area.0, area.1, area.2, area.3);
         for r in self.roots.clone() {
             let e = match self.elems.get(&r) {
                 Some(e) => e,

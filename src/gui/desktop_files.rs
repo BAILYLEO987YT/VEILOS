@@ -283,11 +283,13 @@ fn show_properties() {
 
 /// A panel `h` high, in the middle of the desktop.
 fn panel_rect(h: u32) -> Rect {
-    let sw = crate::gui::ui::screen_w() as i32;
+    // On the main display.
+    let (mx, sw, _) = crate::gui::desktop::main_display();
+    let sw = sw as i32;
     let (top, bottom) = work_area();
     let w = (sw - 24).clamp(200, 440);
     let h = (h as i32).min((bottom - top - 8).max(60));
-    Rect::new((sw - w) / 2, top + (bottom - top - h) / 2, w as u32, h as u32)
+    Rect::new(mx + (sw - w) / 2, top + (bottom - top - h) / 2, w as u32, h as u32)
 }
 
 fn delete_rect() -> Rect { panel_rect(apps::CONFIRM_H) }
