@@ -486,6 +486,16 @@ pub fn map_direct_hw(
 //   mode 00:03.0=1024x768
 //   order=00:03.0,00:02.0
 //   main=00:02.0
+//   scale=200
+//
+// The scale (DPI scaling) is in whole steps, 100%, 200% or 300%, for every
+// display: the desktop is laid out in logical pixels (each display's pixels
+// over the scale) and each logical pixel is shown as scale x scale of the
+// display's, so everything is as big as on a display of the logical size,
+// and as sharp (no blur from a fractional step). Without a `scale=` line
+// it's chosen from the main display: 200% from 1600 pixels high (a 4K or
+// a high-DPI laptop display), 300% from 3200. Windows programs see the
+// logical size, as programs that don't declare DPI awareness do on Windows.
 //
 // Heads are named by where they are (their PCI location, "firmware" for
 // the firmware's framebuffer). The file's old form, one line "WIDTHxHEIGHT",
@@ -521,6 +531,9 @@ pub struct DisplayConfig {
     pub order: Vec<String>,
     /// The main display, by location (none: the first bound).
     pub main: Option<String>,
+    /// The scale in percent (100, 200, 300); None: chosen from the main
+    /// display (`auto_scale`).
+    pub scale: Option<u32>,
 }
 
 impl DisplayConfig {
@@ -561,6 +574,8 @@ impl DisplayConfig {
             } else if let Some(v) = line.strip_prefix("main=") {
                 let v = v.trim();
                 cfg.main = (!v.is_empty()).then(|| String::from(v));
+            } else if let Some(v) = line.strip_prefix("scale=") {
+                cfg.scale = v.trim().parse::<u32>().ok().filter(|p| SCALES.contains(p));
             }
         }
         cfg
@@ -576,6 +591,9 @@ impl DisplayConfig {
         }
         if let Some(m) = &self.main {
             t.push_str(&alloc::format!("main={}\n", m));
+        }
+        if let Some(sc) = self.scale {
+            t.push_str(&alloc::format!("scale={}\n", sc));
         }
         t
     }
@@ -599,6 +617,42 @@ fn config() -> DisplayConfig {
 
 /// The main display's index in HEADS.
 static MAIN: AtomicUsize = AtomicUsize::new(0);
+
+/// The scales offered, in percent.
+pub const SCALES: &[u32] = &[100, 200, 300];
+/// The scale in use: logical pixel to display pixels, each way (1..=3).
+static SCALE: AtomicUsize = AtomicUsize::new(1);
+/// The scale asked for (percent; 0: automatic).
+static SCALE_ASKED: AtomicUsize = AtomicUsize::new(0);
+
+/// The scale in use (1: 100%). Atomics only: the mouse interrupt reads it.
+pub fn scale() -> usize {
+    SCALE.load(Ordering::Relaxed).max(1)
+}
+
+/// A display's size in logical pixels: its own over the scale.
+pub fn logical_size(h: &Head) -> (usize, usize) {
+    let s = scale();
+    (h.fb.width / s, h.fb.height / s)
+}
+
+/// The scale chosen for a display `height` pixels high: 200% from 1600 (a
+/// 4K or high-DPI laptop display), 300% from 3200.
+fn auto_scale(height: usize) -> usize {
+    match height {
+        0..=1599 => 1,
+        1600..=3199 => 2,
+        _ => 3,
+    }
+}
+
+/// The scale: asked for, or chosen (`auto`); (percent, automatic, the one
+/// chosen for the main display, the most it holds).
+pub fn scale_info() -> (u32, bool, u32, u32) {
+    let heads = HEADS.lock();
+    let h = heads.get(main_index()).map_or(768, |h| h.fb.height);
+    (scale() as u32 * 100, SCALE_ASKED.load(Ordering::Relaxed) == 0, auto_scale(h) as u32 * 100, (h / 480).clamp(1, 3) as u32 * 100)
+}
 /// Bumped at each change made (Settings' labels read the heads again).
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 
@@ -615,18 +669,25 @@ pub fn main_index() -> usize {
 fn arrange(heads: &mut [Head], cfg: &DisplayConfig) -> (usize, usize) {
     let mut idx: Vec<usize> = (0..heads.len()).collect();
     idx.sort_by_key(|&i| cfg.order.iter().position(|l| *l == heads[i].location).unwrap_or(cfg.order.len() + i));
+    let main = cfg.main.as_ref().and_then(|m| heads.iter().position(|h| h.location == *m)).unwrap_or(0);
+    MAIN.store(main, Ordering::Relaxed);
+    // The scale: asked for, or chosen from the main display; never so big
+    // the main display is under 480 logical pixels high.
+    let main_h = heads.get(main).map_or(768, |h| h.fb.height);
+    let asked = cfg.scale.map(|p| (p / 100) as usize);
+    let s = asked.unwrap_or_else(|| auto_scale(main_h)).clamp(1, (main_h / 480).clamp(1, 3));
+    SCALE.store(s, Ordering::Relaxed);
+    SCALE_ASKED.store(cfg.scale.unwrap_or(0) as usize, Ordering::Relaxed);
     let mut x = 0;
     for &i in &idx {
         heads[i].x = x;
-        x += heads[i].fb.width;
+        x += heads[i].fb.width / s;
     }
-    let main = cfg.main.as_ref().and_then(|m| heads.iter().position(|h| h.location == *m)).unwrap_or(0);
-    MAIN.store(main, Ordering::Relaxed);
     // The boot console's and the crash screen's: the main display.
     if let Some(h) = heads.get(main) {
         *FRAMEBUFFER.lock() = Some(h.fb);
     }
-    let h = heads.iter().map(|h| h.fb.height).max().unwrap_or(0);
+    let h = heads.iter().map(|h| h.fb.height / s).max().unwrap_or(0);
     (x, h)
 }
 
@@ -684,7 +745,44 @@ pub fn current() -> DisplayConfig {
         modes: heads.iter().filter(|h| h.regs.is_some()).map(|h| (h.location.clone(), (h.fb.width, h.fb.height))).collect(),
         order: by_x.iter().map(|h| h.location.clone()).collect(),
         main: heads.get(main_index()).map(|h| h.location.clone()),
+        scale: match SCALE_ASKED.load(Ordering::Relaxed) {
+            0 => None,
+            p => Some(p as u32),
+        },
     }
+}
+
+/// Settings' Scale: the next (or previous) of automatic, 100%, 200%, 300%,
+/// as far as the main display holds.
+pub fn step_scale(d: i64) -> Result<(), &'static str> {
+    let (_, _, _, max) = scale_info();
+    let mut cfg = current();
+    // 0 stands for automatic.
+    let choices: Vec<u32> = core::iter::once(0).chain(SCALES.iter().copied().filter(|p| *p <= max)).collect();
+    let now = cfg.scale.unwrap_or(0);
+    let at = choices.iter().position(|c| *c == now).unwrap_or(0) as i64;
+    let to = (at + d).clamp(0, choices.len() as i64 - 1) as usize;
+    if to as i64 == at {
+        return Err(if d < 0 { "that's the first choice" } else { "that's the biggest this display holds" });
+    }
+    cfg.scale = (choices[to] != 0).then_some(choices[to]);
+    request(cfg)
+}
+
+/// DISPLAYS SCALE: `pct` (100, 200, 300), or None for automatic.
+pub fn set_scale(pct: Option<u32>) -> Result<(), &'static str> {
+    let (_, _, _, max) = scale_info();
+    if let Some(p) = pct {
+        if !SCALES.contains(&p) {
+            return Err("the scale is AUTO, 100, 200 or 300");
+        }
+        if p > max {
+            return Err("the main display is too small for that scale");
+        }
+    }
+    let mut cfg = current();
+    cfg.scale = pct;
+    request(cfg)
 }
 
 /// A change for the GUI loop to make, and whether to ask to keep it.
@@ -881,6 +979,7 @@ fn set_mode(h: &mut Head, w: usize, hh: usize) -> Result<(), &'static str> {
 
 fn apply(cfg: &DisplayConfig) -> Result<(), &'static str> {
     let mut result = Ok(());
+    let old_scale = scale() as i32;
     let (tw, th) = {
         let mut heads = HEADS.lock();
         for h in heads.iter_mut() {
@@ -894,13 +993,22 @@ fn apply(cfg: &DisplayConfig) -> Result<(), &'static str> {
         }
         arrange(&mut heads, cfg)
     };
+    // A new scale: the pointer stays over the same place on the display.
+    let new_scale = scale() as i32;
+    if new_scale != old_scale {
+        let mut m = crate::task::mouse::MOUSE_STATE.lock();
+        m.x = m.x * old_scale / new_scale;
+        m.y = m.y * old_scale / new_scale;
+    }
     // The back buffer at the new size, everything drawn again, windows put
     // back on the displays, Windows programs told.
     crate::gui::ui::set_screen_size(tw, th);
     crate::gui::ui::init_back_buffer();
     crate::gui::desktop::displays_changed();
     GENERATION.fetch_add(1, Ordering::Relaxed);
-    let main = heads_info().into_iter().find(|h| h.main).map_or((tw, th), |h| (h.width, h.height));
+    // In logical pixels, as programs see the screen (GetSystemMetrics).
+    let sc = scale();
+    let main = heads_info().into_iter().find(|h| h.main).map_or((tw, th), |h| (h.width / sc, h.height / sc));
     crate::nt::user::display_changed(main.0 as u32, main.1 as u32);
     result
 }

@@ -78,6 +78,7 @@ var DISPLAY_3:       string = "";
 var DISPLAY_4:       string = "";
 var DISPLAY_CONFIRM: int    = 0;
 var DISPLAY_SIZES:   string = "";
+var DISPLAY_SCALE:   string = "";
 var S_POLICY = {};
 
 var settings_ref:      element_ref;
@@ -217,6 +218,7 @@ var VersionText:  element.label = { ...SettingsText, text: "Version: {S_VERSION}
 var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" };
 var RamText:      element.label = { ...SettingsText, text: "Memory: {S_RAM}" };
 var DisplayText:  element.label = { ...SettingsText, text: "Display: {DISPLAY_SIZES}" };
+var ScaleText:    element.label = { ...SettingsText, text: "Scale: {DISPLAY_SCALE}" };
 var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
 var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
 
@@ -317,6 +319,7 @@ var NetDhcpBtn:       element.button = { ...SettingsButton, label: "Use DHCP", o
 var NetAddrBtn:       element.button = { ...SettingsButton, label: "Set address...", on_click: settings_net_address };
 var NetDnsBtn:        element.button = { ...SettingsButton, label: "Set DNS...", on_click: settings_net_dns };
 var DispModeBtn:      element.button = { ...SettingsSmall, on_click: settings_display_mode };
+var ScaleBtn:         element.button = { ...SettingsSmall, on_click: settings_display_scale };
 // Main and moving: with two displays or more.
 var DispMainBtn:      element.button = { ...SettingsButton, label: "Main", visible: DISPLAY_COUNT >= 2, on_click: settings_display_main };
 var DispMoveBtn:      element.button = { ...SettingsSmall, size: (36, 24), visible: DISPLAY_COUNT >= 2, on_click: settings_display_move };
@@ -527,6 +530,12 @@ function settings_mode_switch() {
 // leave it dark.
 function settings_display_mode(self) {
     display_mode(self[display], self[delta]);
+}
+
+// The scale: Automatic, 100%, 200%, 300% (as big as the display allows);
+// undone in 15 s unless kept, as a mode.
+function settings_display_scale(self) {
+    display_scale(self[delta]);
 }
 
 function settings_display_main(self) {
@@ -795,6 +804,10 @@ function settings_build(parent) {
     settings_display_row(sys, DispRow3, DispText3, 3);
     settings_display_row(sys, DispRow4, DispText4, 4);
     add element.label(DispHint, parent: sys);
+    var sc: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(ScaleText, parent: sc);
+    add element.button(ScaleBtn, parent: sc, label: "<", delta: -1);
+    add element.button(ScaleBtn, parent: sc, label: ">", delta: 1);
     var md: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(ModeText, parent: md);
     add element.button(ModeBtn, parent: md);

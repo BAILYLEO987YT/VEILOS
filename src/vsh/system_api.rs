@@ -15,11 +15,13 @@
 //!   display_mode(n, delta)     display n's (1 the left) next or previous mode
 //!   display_main(n)            display n becomes the main one
 //!   display_move(n, delta)     display n moves left (-1) or right (1)
+//!   display_scale(delta)       the scale (DPI scaling): Automatic, 100%, 200%, 300%
 //!   display_keep()             keep the change just made (else undone in 15 s)
 //!   display_revert()           undo it now
 //!
 //! DISPLAY_COUNT, DISPLAY_1 .. DISPLAY_4 (each display, as text),
-//! DISPLAY_SIZES (their sizes, for About) and
+//! DISPLAY_SIZES (their sizes, for About), DISPLAY_SCALE (the scale, as
+//! text) and
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
 //! kept current by the kernel (`display_globals`).
 
@@ -198,6 +200,13 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             }
             _ => Err(format!("{}(display, delta): expected two numbers", name)),
         },
+        "display_scale" => match args {
+            [CallArg { value: VValue::Integer(d), .. }] => Ok(match crate::gfx::graphics::step_scale(*d) {
+                Ok(()) => VValue::Boolean(true),
+                Err(e) => warn("Display", e),
+            }),
+            _ => Err(String::from("display_scale(delta): expected a number")),
+        },
         "display_main" => match args {
             [CallArg { value: VValue::Integer(n), .. }] => Ok(match crate::gfx::graphics::make_main(*n as usize) {
                 Ok(()) => VValue::Boolean(true),
@@ -254,6 +263,16 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
     }
     let sizes: Vec<String> = heads.iter().map(|h| format!("{} x {}", h.width, h.height)).collect();
     eng.set_global("DISPLAY_SIZES", VValue::String(sizes.join(" + ")));
+    let (pct, auto, recommended, max) = crate::gfx::graphics::scale_info();
+    let scale = if auto {
+        format!("{}% (automatic)", pct)
+    } else if pct == recommended {
+        format!("{}% (recommended)", pct)
+    } else {
+        format!("{}% (recommended: {}%)", pct, recommended)
+    };
+    let scale = if max <= 100 { format!("{}; this display is too small for more", scale) } else { scale };
+    eng.set_global("DISPLAY_SCALE", VValue::String(scale));
     let left = crate::gfx::graphics::confirm_left(now_ms).unwrap_or(0);
     eng.set_global("DISPLAY_CONFIRM", VValue::Integer(left as i64));
 }

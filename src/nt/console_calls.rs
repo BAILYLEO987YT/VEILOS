@@ -183,7 +183,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 if a >> 32 == 1 {
                     cell.attr = a as u16;
                 } else {
-                    cell.ch = a as u16;
+                    cell.ch = a as u16 as u32;
                 }
             }
             drop(s);
@@ -208,9 +208,9 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 let p = unsafe { (a as *mut u16).add(i) };
                 let cell = &mut s.cells[start + i];
                 match (op == OP_WRITE_CELLS, attrs) {
-                    (true, false) => cell.ch = unsafe { core::ptr::read_unaligned(p) },
+                    (true, false) => cell.ch = unsafe { core::ptr::read_unaligned(p) } as u32,
                     (true, true) => cell.attr = unsafe { core::ptr::read_unaligned(p) },
-                    (false, false) => unsafe { core::ptr::write_unaligned(p, cell.ch) },
+                    (false, false) => unsafe { core::ptr::write_unaligned(p, cell.utf16()) },
                     (false, true) => unsafe { core::ptr::write_unaligned(p, cell.attr) },
                 }
             }
@@ -525,11 +525,11 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                         let ch = unsafe { core::ptr::read_unaligned(p) };
                         let attr = unsafe { core::ptr::read_unaligned(p.add(1)) };
                         let w = s.width;
-                        s.cells[y * w + x] = Cell { ch, attr, bold: false };
+                        s.cells[y * w + x] = Cell { ch: ch as u32, attr, bold: false };
                     } else {
                         let cell = s.cells[y * s.width + x];
                         unsafe {
-                            core::ptr::write_unaligned(p, cell.ch);
+                            core::ptr::write_unaligned(p, cell.utf16());
                             core::ptr::write_unaligned(p.add(1), cell.attr);
                         }
                     }
@@ -554,7 +554,7 @@ fn scroll(s: &mut crate::nt::conbuf::ScreenBuffer, v: [i16; 13]) {
     let src = clamp([v[0] as i64, v[1] as i64, v[2] as i64, v[3] as i64]);
     let clip = if v[4] != 0 { clamp([v[5] as i64, v[6] as i64, v[7] as i64, v[8] as i64]) } else { [0, 0, w - 1, h - 1] };
     let (dx, dy) = (v[9] as i64, v[10] as i64);
-    let fill = Cell { ch: v[11] as u16, attr: v[12] as u16, bold: false };
+    let fill = Cell { ch: v[11] as u16 as u32, attr: v[12] as u16, bold: false };
     if src[0] > src[2] || src[1] > src[3] {
         return;
     }

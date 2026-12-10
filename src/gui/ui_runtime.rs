@@ -25,7 +25,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::gfx::font::{fit_with_ellipsis, measure, draw_text, FontLibrary, GlyphCache, TextStyle};
+use crate::gfx::font::{fit_with_ellipsis_with, measure_with, draw_text_with, FontLibrary, GlyphCache, TextStyle};
 use crate::gfx::render2d::*;
 use crate::vsh::vsh_lang::{CallArg, ElementDef, Expr, Handler, Host, Interp, InterpPart, ObjEntry, VValue};
 
@@ -1292,7 +1292,8 @@ impl Shell {
                 if e.snap.tabular {
                     st = st.tabular();
                 }
-                let w = (measure(f, &live.text, &st) + 63) / 64;
+                let fb = fonts.map(|l| l.fallbacks()).unwrap_or_default();
+                let w = (measure_with(f, &fb, &live.text, &st) + 63) / 64;
                 let m = f.metrics(st.size_q6);
                 (w, (m.ascent_q6 + m.descent_q6 + 63) / 64)
             }
@@ -2128,8 +2129,9 @@ impl Shell {
                 if e.snap.tabular {
                     st = st.tabular();
                 }
-                let shown = fit_with_ellipsis(f, &l.text, &st, content.w * 64);
-                let tw = (measure(f, &shown, &st) + 63) / 64;
+                let fb = fonts.map(|lib| lib.fallbacks()).unwrap_or_default();
+                let shown = fit_with_ellipsis_with(f, &fb, &l.text, &st, content.w * 64);
+                let tw = (measure_with(f, &fb, &shown, &st) + 63) / 64;
                 let align = e.snap.text_align.unwrap_or(if e.kind == Kind::Button { TextAlign::Center } else { TextAlign::Left });
                 let x = match align {
                     TextAlign::Left => content.x,
@@ -2138,7 +2140,7 @@ impl Shell {
                 };
                 let baseline = f.baseline_for_centre(content.y + content.h / 2, st.size_q6);
                 let prev = c.push_clip(content);
-                draw_text(c, glyphs, f, &shown, x, baseline, l.color, 255, &st);
+                draw_text_with(c, glyphs, f, &fb, &shown, x, baseline, l.color, 255, &st);
                 c.pop_clip(prev);
             }
         }

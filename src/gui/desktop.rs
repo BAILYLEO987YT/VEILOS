@@ -374,7 +374,9 @@ pub fn refresh_displays() {
     let Some(heads) = crate::gfx::graphics::HEADS.try_lock() else { return };
     let n = heads.len().min(MAX_DISPLAYS);
     for (i, h) in heads.iter().take(n).enumerate() {
-        let v = (h.x as u64 & 0xFFFF_FFFF) << 32 | (h.fb.width as u64 & 0xFFFF) << 16 | (h.fb.height as u64 & 0xFFFF);
+        // In logical pixels (the display's over the scale: graphics::scale).
+        let (w, hh) = crate::gfx::graphics::logical_size(h);
+        let v = (h.x as u64 & 0xFFFF_FFFF) << 32 | (w as u64 & 0xFFFF) << 16 | (hh as u64 & 0xFFFF);
         DISPLAYS[i].store(v, Ordering::Relaxed);
     }
     if let Some(m) = heads.get(crate::gfx::graphics::main_index()) {

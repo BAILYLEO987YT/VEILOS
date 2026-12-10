@@ -6,3 +6,7 @@ description = "VEILOS gdi32.dll: device contexts and drawing into 32bpp pixels"
 
 [lib]
 crate-type = ["cdylib"]
+
+[dependencies]
+# Colour emoji (the font engine's CBDT glyphs are PNGs), as the kernel decodes them.
+zune-png = { version = "0.5.2", default-features = false }

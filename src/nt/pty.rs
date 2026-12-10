@@ -50,7 +50,7 @@ impl Sent {
         Sent {
             width,
             height,
-            cells: vec![Cell { ch: b' ' as u16, attr: 0x07, bold: false }; width * height],
+            cells: vec![Cell { ch: b' ' as u32, attr: 0x07, bold: false }; width * height],
             cursor: (0, 0),
             cursor_visible: true,
             attr: (0x07, false),
@@ -83,7 +83,7 @@ impl Pty {
     /// it keeps what it showed, as far as it fits.
     pub fn resized(&self, width: usize, height: usize) {
         let mut s = self.sent.lock();
-        let mut cells = vec![Cell { ch: b' ' as u16, attr: 0x07, bold: false }; width * height];
+        let mut cells = vec![Cell { ch: b' ' as u32, attr: 0x07, bold: false }; width * height];
         for y in 0..height.min(s.height) {
             for x in 0..width.min(s.width) {
                 cells[y * width + x] = s.cells[y * s.width + x];
@@ -191,7 +191,7 @@ fn draw(b: &ScreenBuffer, s: &mut Sent, scrolled: usize, out: &mut String) {
             out.push('\n');
         }
         s.cells.drain(..n * w);
-        s.cells.extend(core::iter::repeat_n(Cell { ch: b' ' as u16, attr: 0x07, bold: false }, n * w));
+        s.cells.extend(core::iter::repeat_n(Cell { ch: b' ' as u32, attr: 0x07, bold: false }, n * w));
         s.cursor = (0, h - 1);
     }
     let default = (b.default_attr, false);
@@ -216,7 +216,7 @@ fn draw(b: &ScreenBuffer, s: &mut Sent, scrolled: usize, out: &mut String) {
         let mut end = w;
         while end > first && {
             let c = b.cell(l + end - 1, y);
-            c.ch == b' ' as u16 && (c.attr, c.bold) == default
+            c.ch == b' ' as u32 && (c.colours(), c.bold) == default
         } {
             end -= 1;
         }
@@ -227,16 +227,23 @@ fn draw(b: &ScreenBuffer, s: &mut Sent, scrolled: usize, out: &mut String) {
         moved = true;
         for x in first..end.max(first).min(last + 1) {
             let c = b.cell(l + x, y);
+            // A wide character's second cell: written with its first (the
+            // terminal moves two columns for it).
+            if c.is_trail() && x > 0 && !b.cell(l + x - 1, y).is_trail() {
+                s.cells[row * w + x] = c;
+                continue;
+            }
+            let c = Cell { attr: c.colours(), ..c };
             // A space shows only its background: no colour change for it
             // alone (as Windows' console host does).
-            let looks_same = c.ch == b' ' as u16 && c.attr & 0xC0F0 == s.attr.0 & 0xC0F0;
+            let looks_same = c.ch == b' ' as u32 && c.attr & 0xC0F0 == s.attr.0 & 0xC0F0;
             if (c.attr, c.bold) != s.attr && !looks_same {
                 sgr(c.attr, c.bold, out);
                 s.attr = (c.attr, c.bold);
             }
-            let ch = char::from_u32(c.ch as u32).filter(|&ch| ch >= ' ').unwrap_or(' ');
+            let ch = char::from_u32(c.ch).filter(|&ch| ch >= ' ').unwrap_or(' ');
             out.push(ch);
-            s.cells[row * w + x] = c;
+            s.cells[row * w + x] = b.cell(l + x, y);
         }
         if end <= last {
             if s.attr != default {

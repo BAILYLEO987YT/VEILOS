@@ -1708,7 +1708,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "DISPLAYS" => {
             // DISPLAYS: the heads behind the one logical display (HAL 7D);
             // DISPLAYS MODES n; DISPLAYS SET n WIDTHxHEIGHT; DISPLAYS MAIN n;
-            // DISPLAYS MOVE n LEFT|RIGHT; DISPLAYS KEEP / UNDO (a change is
+            // DISPLAYS MOVE n LEFT|RIGHT; DISPLAYS SCALE AUTO|100|200|300;
+            // DISPLAYS KEEP / UNDO (a change is
             // undone in 15 s unless kept). n: 1 is the leftmost.
             use crate::gfx::graphics as g;
             let n = parts.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
@@ -1743,6 +1744,17 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     Some("RIGHT") => done(history, g::move_head(n, 1)),
                     _ => history.push(String::from("Usage: DISPLAYS MOVE <n> LEFT|RIGHT")),
                 },
+                Some("SCALE") => match parts.get(2).copied() {
+                    Some("AUTO") => done(history, g::set_scale(None)),
+                    Some(p) => match p.trim_end_matches('%').parse::<u32>() {
+                        Ok(p) => done(history, g::set_scale(Some(p))),
+                        Err(_) => history.push(String::from("Usage: DISPLAYS SCALE AUTO|100|200|300")),
+                    },
+                    None => {
+                        let (pct, auto, rec, _) = g::scale_info();
+                        history.push(alloc::format!("  Scale: {}%{} (recommended {}%)", pct, if auto { ", automatic" } else { "" }, rec));
+                    }
+                },
                 Some("KEEP") => match g::keep() {
                     Ok(()) => history.push(String::from("  Kept.")),
                     Err(e) => history.push(alloc::format!("  {}", e)),
@@ -1756,7 +1768,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         history.push(alloc::format!("  {}  ({}, at x={})", crate::vsh::system_api::display_text(i + 1, h), h.location, h.x));
                     }
                     history.extend(crate::gfx::graphics::describe_heads());
-                    history.push(String::from("  DISPLAYS MODES n, SET n WxH, MAIN n, MOVE n LEFT|RIGHT, KEEP, UNDO"));
+                    history.push(String::from("  DISPLAYS MODES n, SET n WxH, MAIN n, MOVE n LEFT|RIGHT, SCALE, KEEP, UNDO"));
                 }
             }
         }

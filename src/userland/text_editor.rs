@@ -42,12 +42,13 @@ static NUMBERS_DEFAULT: AtomicBool = AtomicBool::new(true);
 static NEXT_STEP: AtomicU64 = AtomicU64::new(1);
 
 /// The screen column after `c`, at column `col`: a tab goes on to the next
-/// stop, a CR takes no room.
+/// stop, a CR takes no room, a wide character (CJK, an emoji) two columns,
+/// a variation selector or joiner none (font::cell_width).
 fn col_step(col: usize, c: char) -> usize {
     match c {
         '\t' => (col / TAB_W + 1) * TAB_W,
         '\r' => col,
-        _ => col + 1,
+        _ => col + crate::gfx::font::cell_width(c),
     }
 }
 

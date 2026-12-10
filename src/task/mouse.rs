@@ -127,8 +127,9 @@ pub fn add_byte_and_process(byte: u8) {
             let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
             let dy = dy + PENDING_DY.swap(0, Ordering::Relaxed);
             state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
+            let (dx, dy) = to_logical(dx, -dy); // PS/2 Y is inverted
             state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-            state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // PS/2 Y is inverted
+            state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
             // Not below a shorter display (desktop::clamp_to_displays).
             (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
             state.left_button  = left;
@@ -157,6 +158,7 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         // PENDING_DY holds PS/2 (upwards) units.
         let dy = dy - PENDING_DY.swap(0, Ordering::Relaxed);
         state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        let (dx, dy) = to_logical(dx, dy);
         state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
         state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
         // Not below a shorter display (desktop::clamp_to_displays).
@@ -168,6 +170,30 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         PENDING_DY.fetch_add(-dy, Ordering::Relaxed);
         PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
+}
+
+/// What's left over of the movement, in the mouse's own counts, below one
+/// logical pixel (screen directions).
+static REM_X: AtomicI32 = AtomicI32::new(0);
+static REM_Y: AtomicI32 = AtomicI32::new(0);
+
+/// Movement (mouse counts, screen directions: y down) to the desktop's
+/// logical pixels. At 200% scaling a logical pixel is 2 of the display's,
+/// so it takes 2 counts, and the pointer crosses the display at the same
+/// speed as at 100% (as Windows has it); the remainder carries over to the
+/// next report. ISR-safe (atomics only).
+fn to_logical(dx: i32, dy: i32) -> (i32, i32) {
+    let s = crate::gfx::graphics::scale() as i32;
+    if s <= 1 {
+        return (dx, dy);
+    }
+    let one = |rem: &AtomicI32, d: i32| {
+        let t = rem.load(Ordering::Relaxed) + d;
+        let q = t.div_euclid(s);
+        rem.store(t - q * s, Ordering::Relaxed);
+        q
+    };
+    (one(&REM_X, dx), one(&REM_Y, dy))
 }
 
 // -----| PS/2 low-level helpers |-----
@@ -428,8 +454,9 @@ fn process_packet(p: [u8; 3]) {
     note_buttons(left, right);
 
     let mut state = MOUSE_STATE.lock();
-    state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-    state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // Y is inverted in PS/2
+    let (mx, my) = to_logical(dx, -dy); // Y is inverted in PS/2
+    state.x = (state.x + mx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
+    state.y = (state.y + my).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
     // Not below a shorter display (desktop::clamp_to_displays).
     (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
     state.left_button  = left;

@@ -3559,6 +3559,23 @@ const TERM_ROW_H: i32 = 16;
 /// A console cell's width: draw_text's pen moves 9 pixels a character.
 /// The terminal's character cell: the mono face's (gui::text).
 const TERM_CELL_W: i32 = crate::gui::text::MONO_CELL_W;
+
+/// The character console cell (x, y) shows, `left` being the first column
+/// on show: None for the second cell of a wide character (its first draws
+/// it across both); `control` for a control character; a space for a second
+/// half whose first was written over or is off to the left.
+fn shown_cell(b: &crate::nt::conbuf::ScreenBuffer, x: usize, y: usize, left: usize, control: char) -> Option<char> {
+    let c = b.cell(x, y);
+    if c.is_trail() {
+        let paired = x > left && {
+            let p = b.cell(x - 1, y);
+            p.attr & crate::nt::conbuf::LEAD != 0 && p.ch == c.ch
+        };
+        // Its first half is on show: it draws it.
+        return if paired { None } else { Some(' ') };
+    }
+    Some(if c.ch < 0x20 { control } else { char::from_u32(c.ch).unwrap_or('?') })
+}
 /// The prompt's line and the margins round the output.
 const TERM_RESERVED_H: u32 = 28;
 
@@ -3694,12 +3711,13 @@ impl TerminalEmulator {
             let py = y0 + row as i32 * TERM_ROW_H;
             let mut x = 0;
             while x < w && l + x < b.width {
-                let attr = b.cell(l + x, y).attr;
+                let attr = b.cell(l + x, y).colours();
                 let mut text = String::new();
                 let mut end = x;
-                while end < w && l + end < b.width && b.cell(l + end, y).attr == attr {
-                    let ch = b.cell(l + end, y).ch as u32;
-                    text.push(if ch < 0x20 { '?' } else { char::from_u32(ch).unwrap_or('?') });
+                while end < w && l + end < b.width && b.cell(l + end, y).colours() == attr {
+                    if let Some(c) = shown_cell(&b, l + end, y, l, '?') {
+                        text.push(c);
+                    }
                     end += 1;
                 }
                 let (fg, bg) = console_colours(attr);
@@ -3723,8 +3741,9 @@ impl TerminalEmulator {
                 if from >= to { continue; }
                 let mut text = String::new();
                 for x in from..to {
-                    let ch = b.cell(x, y).ch as u32;
-                    text.push(if ch < 0x20 { ' ' } else { char::from_u32(ch).unwrap_or('?') });
+                    if let Some(c) = shown_cell(&b, x, y, from, ' ') {
+                        text.push(c);
+                    }
                 }
                 let px = x0 + (from - l) as i32 * TERM_CELL_W;
                 let py = y0 + row as i32 * TERM_ROW_H;
@@ -3782,8 +3801,9 @@ impl TerminalEmulator {
             Some(c) => (row.min(c.height.saturating_sub(1)), (c.left + col).min(c.left + c.cols).min(c.width)),
             None => {
                 let row = row.min(self.history.len().saturating_sub(1));
-                let len = self.history.get(row).map_or(0, |l| l.chars().count());
-                (row, col.min(len))
+                // The column to a character (a wide one takes two).
+                let at = self.history.get(row).map_or(0, |l| crate::gui::text::char_at_col(l, col));
+                (row, at)
             }
         }
     }
@@ -3822,8 +3842,9 @@ impl TerminalEmulator {
                     let mut line = String::new();
                     if let Some((from, to)) = Self::sel_cols(lo, hi, row, b.width) {
                         for x in from..to {
-                            let ch = b.cell(x, row).ch as u32;
-                            line.push(if ch < 0x20 { ' ' } else { char::from_u32(ch).unwrap_or('?') });
+                            if let Some(c) = shown_cell(&b, x, row, from, ' ') {
+                                line.push(c);
+                            }
                         }
                     }
                     out.push_str(line.trim_end_matches(' '));
@@ -4019,8 +4040,10 @@ impl TerminalEmulator {
             r.draw_mono(line, cx + 8, ly + 4, text_c);
             // The selection: inverse video.
             if let Some((from, to)) = sel.and_then(|(lo, hi)| Self::sel_cols(lo, hi, i, line.chars().count())) {
-                let sx = cx + 8 + from as i32 * TERM_CELL_W;
-                r.fill_rect(Rect::new(sx, ly, (to - from) as u32 * TERM_CELL_W as u32, row_h as u32), text_c);
+                // Characters to columns: a wide one takes two (text::cols).
+                let (c0, c1) = (crate::gui::text::col_of_char(line, from), crate::gui::text::col_of_char(line, to));
+                let sx = cx + 8 + c0 as i32 * TERM_CELL_W;
+                r.fill_rect(Rect::new(sx, ly, (c1 - c0) as u32 * TERM_CELL_W as u32, row_h as u32), text_c);
                 let part: String = line.chars().skip(from).take(to - from).collect();
                 r.draw_mono(&part, sx, ly + 4, Color { r: 8, g: 12, b: 8 });
             }
@@ -4046,7 +4069,8 @@ impl TerminalEmulator {
         r.draw_mono(&visible, input_x, prompt_y + 2, Color { r: 255, g: 255, b: 255 });
 
         if self.cursor_blink {
-            let cursor_x = input_x + (cursor - first) as i32 * TERM_CELL_W;
+            let before: String = visible.chars().take(cursor - first).collect();
+            let cursor_x = input_x + crate::gui::text::cols(&before) as i32 * TERM_CELL_W;
             // A bar under the character, so the character stays readable.
             r.fill_rect(Rect::new(cursor_x, prompt_y + 13, TERM_CELL_W as u32, 2), text_c);
         }

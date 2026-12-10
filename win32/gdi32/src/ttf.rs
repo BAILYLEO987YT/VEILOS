@@ -7,6 +7,11 @@
 //! proportional one. "System", "Fixedsys" and "Terminal" stay the built-in
 //! bitmap font. Bold is synthesized (drawn twice, a pixel apart) when the
 //! face isn't bold itself.
+//!
+//! Characters a face lacks come from the fallback faces in C:\FONTS\FALLBACK
+//! (CJK, symbols, colour emoji), as Windows links fonts: they're read the
+//! first time text has such a character, so a program that never shows one
+//! doesn't carry them. They're never matched by name or listed.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -33,9 +38,83 @@ struct Library {
     /// Faces a program added (AddFontResourceEx): their file, upper-cased,
     /// and which face.
     added: Vec<(Vec<u16>, usize)>,
+    /// The fallback faces, and whether they've been looked for.
+    fallback: Vec<Face>,
+    fallback_tried: bool,
 }
 
-static LIB: Lock<Library> = Lock::new(Library { loaded: false, faces: Vec::new(), fixed: Vec::new(), added: Vec::new() });
+static LIB: Lock<Library> = Lock::new(Library { loaded: false, faces: Vec::new(), fixed: Vec::new(), added: Vec::new(), fallback: Vec::new(), fallback_tried: false });
+
+/// A laid-out glyph: its face (FALLBACK | index into the fallback faces,
+/// else an index into the faces) above, its glyph id below.
+pub const FALLBACK: u32 = 0x8000;
+
+fn glyph_ref(face: u32, gid: u16) -> u32 {
+    face << 16 | gid as u32
+}
+
+impl Library {
+    fn face_of(&self, g: u32) -> Option<&Face> {
+        if g == NOTHING {
+            return None;
+        }
+        let f = g >> 16;
+        if f & FALLBACK != 0 { self.fallback.get((f & !FALLBACK) as usize) } else { self.faces.get(f as usize) }
+    }
+
+    /// Read C:\FONTS\FALLBACK's faces (once).
+    fn load_fallbacks(&mut self) {
+        if self.fallback_tried {
+            return;
+        }
+        self.fallback_tried = true;
+        crate::font::set_png_decoder(decode_png);
+        let mut find = [0u8; 592];
+        let h = unsafe { FindFirstFileW(wide("C:\\FONTS\\FALLBACK\\*.TTF").as_ptr(), find.as_mut_ptr()) };
+        if h == u64::MAX {
+            return;
+        }
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        loop {
+            names.push((0..260).map(|i| u16::from_le_bytes([find[44 + 2 * i], find[45 + 2 * i]])).take_while(|&c| c != 0).collect());
+            if unsafe { FindNextFileW(h, find.as_mut_ptr()) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(h) };
+        // In name order, as the kernel tries them.
+        names.sort_by_key(|n| n.iter().map(|&c| if (b'a' as u16..=b'z' as u16).contains(&c) { c - 32 } else { c }).collect::<Vec<u16>>());
+        for name in names {
+            let mut path = wide("C:\\FONTS\\FALLBACK\\");
+            path.pop();
+            path.extend_from_slice(&name);
+            path.push(0);
+            if let Some(face) = read_file(&path).and_then(|d| Face::parse(d).ok()) {
+                self.fallback.push(face);
+            }
+        }
+    }
+}
+
+/// PNG to straight 0xAARRGGBB pixels: colour emoji glyphs.
+fn decode_png(raw: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    use zune_png::zune_core::bytestream::ZCursor;
+    use zune_png::zune_core::colorspace::ColorSpace;
+    let mut d = zune_png::PngDecoder::new(ZCursor::new(raw));
+    d.decode_headers().ok()?;
+    let (w, h) = d.dimensions()?;
+    if w.saturating_mul(h) > 1024 * 1024 {
+        return None;
+    }
+    let px = d.decode_raw().ok()?;
+    let n = w * h;
+    let out: Vec<u32> = match d.colorspace()? {
+        ColorSpace::RGBA => px.chunks_exact(4).take(n).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect(),
+        ColorSpace::RGB => px.chunks_exact(3).take(n).map(|p| 0xFF00_0000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect(),
+        _ => return None,
+    };
+    (out.len() == n).then_some((w as u32, h as u32, out))
+}
 static GLYPHS: Lock<GlyphCache> = Lock::new(GlyphCache::new());
 
 fn wide(s: &str) -> Vec<u16> {
@@ -187,34 +266,93 @@ pub fn realize(log: &[u8; 92]) -> Option<Realized> {
 
 /// Where each character's glyph goes (q6 pixels from the start) and the
 /// total advance, with kerning; or with the caller's advances (pixels).
-pub fn layout(r: &Realized, text: &[u16], advances: Option<&[i32]>) -> (Vec<(u16, i32)>, i32) {
-    let lib = LIB.lock();
-    let f = &lib.faces[r.face];
+/// Each glyph is a `glyph_ref`: a character the face lacks comes from a
+/// fallback face.
+pub fn layout(r: &Realized, text: &[u16], advances: Option<&[i32]>) -> (Vec<(u32, i32)>, i32) {
+    let mut lib = LIB.lock();
     let chars: Vec<char> = char::decode_utf16(text.iter().copied()).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+    // A first character none of the faces has: the fallbacks are read, and
+    // it's laid out again with them.
+    for attempt in 0..2 {
+        let _ = crate::font::take_wants_fallback();
+        let out = layout_in(&lib, r, &chars, advances);
+        if attempt == 0 && crate::font::take_wants_fallback() && !lib.fallback_tried {
+            lib.load_fallbacks();
+            if !lib.fallback.is_empty() {
+                continue;
+            }
+        }
+        return out;
+    }
+    layout_in(&lib, r, &chars, advances)
+}
+
+/// A character that draws nothing and takes no room (a variation
+/// selector, a joiner): its entry keeps the text's characters and glyphs one
+/// to one, as GetTextExtentExPoint and the caller's advances count them.
+pub const NOTHING: u32 = 0x7FFF_0000;
+
+fn layout_in(lib: &Library, r: &Realized, chars: &[char], advances: Option<&[i32]>) -> (Vec<(u32, i32)>, i32) {
+    let f = &lib.faces[r.face];
+    let fb: Vec<&Face> = lib.fallback.iter().collect();
+    let refer = |face: &Face, gid: u16| -> u32 {
+        if core::ptr::eq(face, f) {
+            return glyph_ref(r.face as u32, gid);
+        }
+        match lib.fallback.iter().position(|x| core::ptr::eq(x, face)) {
+            Some(i) => glyph_ref(FALLBACK | i as u32, gid),
+            None => glyph_ref(r.face as u32, 0),
+        }
+    };
+    let size = r.size_q6;
     let mut out = Vec::with_capacity(chars.len());
-    let mut pen_fu: i64 = 0;
+    // The pen: where the current face's run began (q6), and how far it has
+    // gone in that face's units.
+    let (mut run_q6, mut run_fu, mut run_face) = (0i64, 0i64, f);
     let mut extra = 0i32;
     let mut prev: Option<u16> = None;
     let mut given = 0i32;
+    let pen = |run_q6: i64, run_fu: i64, face: &Face, extra: i32| (run_q6 + face.scale_q6(run_fu, size) as i64) as i32 + extra;
     for (i, &ch) in chars.iter().enumerate() {
         let ch = if ch == '\t' { ' ' } else { ch };
-        let gid = f.glyph_index(ch);
+        if crate::font::invisible(ch) {
+            let x = if advances.is_some() { given * 64 } else { pen(run_q6, run_fu, run_face, extra) };
+            out.push((NOTHING, x));
+            if let Some(a) = advances {
+                given += a.get(i).copied().unwrap_or(0);
+            }
+            continue;
+        }
+        // VS16 after it asks for an emoji, VS15 for text.
+        let emoji = match chars.get(i + 1).map(|c| *c as u32) {
+            Some(0xFE0F) => true,
+            Some(0xFE0E) => false,
+            _ => crate::font::emoji_by_default(ch),
+        };
+        let (face, gid) = crate::font::face_for(f, &fb, ch, emoji);
         if let Some(a) = advances {
-            out.push((gid, given * 64));
+            out.push((refer(face, gid), given * 64));
             given += a.get(i).copied().unwrap_or(0);
             continue;
         }
-        if let Some(p) = prev {
-            pen_fu += f.kern(p, gid) as i64;
+        if !core::ptr::eq(face, run_face) {
+            run_q6 += run_face.scale_q6(run_fu, size) as i64;
+            run_fu = 0;
+            run_face = face;
+            prev = None;
         }
-        out.push((gid, f.scale_q6(pen_fu, r.size_q6) + extra));
-        pen_fu += f.advance(gid) as i64;
+        if let Some(p) = prev {
+            run_fu += face.kern(p, gid) as i64;
+        }
+        out.push((refer(face, gid), pen(run_q6, run_fu, face, extra)));
+        run_fu += face.advance(gid) as i64;
+        // Synthesized bold makes every glyph a pixel wider.
         if r.embolden {
             extra += 64;
         }
         prev = Some(gid);
     }
-    let total = if advances.is_some() { given * 64 } else { f.scale_q6(pen_fu, r.size_q6) + extra };
+    let total = if advances.is_some() { given * 64 } else { pen(run_q6, run_fu, run_face, extra) };
     (out, total)
 }
 
@@ -225,13 +363,37 @@ pub fn px(q6: i32) -> i32 {
 
 /// Draw glyph `gid` with its origin at device q6 x `x_q6` on `baseline`,
 /// blending `color` (a pixel) by its coverage.
-pub fn draw_glyph(c: &crate::draw::Canvas, r: &Realized, gid: u16, x_q6: i32, baseline: i32, color: u32) {
+pub fn draw_glyph(c: &crate::draw::Canvas, r: &Realized, glyph: u32, x_q6: i32, baseline: i32, color: u32) {
     let lib = LIB.lock();
-    let f = &lib.faces[r.face];
+    let Some(f) = lib.face_of(glyph) else { return };
+    let gid = glyph as u16;
     let mut cache = GLYPHS.lock();
     let ix = x_q6.div_euclid(64);
     let sub = (x_q6.rem_euclid(64) >> 4) as u8;
     let Some(g) = cache.get(f, gid, r.size_q6, sub) else { return };
+    // A colour glyph (an emoji): its own colours over what's there.
+    if let Some(px) = &g.colour {
+        for gy in 0..g.h {
+            let y = baseline + g.top + gy;
+            for gx in 0..g.w {
+                let p = px[(gy * g.w + gx) as usize];
+                let a = p >> 24;
+                let x = ix + g.left + gx;
+                if a == 0 || !c.contains(x, y) {
+                    continue;
+                }
+                let at = c.at(x, y);
+                let d = unsafe { *at };
+                let mut out = 0u32;
+                for s in [0, 8, 16] {
+                    let (sv, dv) = ((p >> s) & 0xFF, (d >> s) & 0xFF);
+                    out |= (sv + dv * (255 - a) / 255).min(255) << s;
+                }
+                unsafe { *at = out };
+            }
+        }
+        return;
+    }
     let passes = if r.embolden { 2 } else { 1 };
     for pass in 0..passes {
         for gy in 0..g.h {
