@@ -264,6 +264,9 @@ pub mod kmt {
     pub const DESTROY_CONTEXT: u64 = 11;
     pub const CREATE_PAGING_QUEUE: u64 = 12;
     pub const DESTROY_PAGING_QUEUE: u64 = 13;
+    pub const CREATE_SYNC_OBJECT: u64 = 14;
+    pub const CREATE_SYNC_OBJECT2: u64 = 15;
+    pub const DESTROY_SYNC_OBJECT: u64 = 16;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

@@ -44,6 +44,12 @@ const RUNTIME_DEVICE: u64 = 0x5645_494C_0000_0001;
 const RUNTIME_CONTEXT: u64 = 0x5645_494C_0000_0002;
 const RUNTIME_PROCESS: u64 = 0x5645_494C_0000_0003;
 
+/// The system process object (dxgkrnl's handle), if `handle` is dxgkrnl's
+/// system device or context.
+pub fn system_process_of(handle: u64) -> Option<u64> {
+    (handle == RUNTIME_DEVICE || handle == RUNTIME_CONTEXT).then_some(RUNTIME_PROCESS)
+}
+
 /// The driver's handles for the system device and its context on `node`.
 #[derive(Clone, Copy, Debug)]
 pub struct System {

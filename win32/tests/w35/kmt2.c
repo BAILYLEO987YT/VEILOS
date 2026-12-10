@@ -153,6 +153,53 @@ static HRESULT APIENTRY DestroyPagingQueueCb(HANDLE rt, const D3DDDI_DESTROYPAGI
     return st >= 0 ? S_OK : E_FAIL;
 }
 
+static const char *sync_kind(UINT t) {
+    static const char *const k[] = {"?", "mutex", "semaphore", "fence", "CPU notification", "monitored fence", "periodic monitored fence"};
+    return t < 7 ? k[t] : "?";
+}
+
+static HRESULT APIENTRY CreateSynchronizationObjectCb(HANDLE rt, D3DDDICB_CREATESYNCHRONIZATIONOBJECT *c) {
+    D3DKMT_CREATESYNCHRONIZATIONOBJECT k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.Info = c->Info;
+    st = D3DKMTCreateSynchronizationObject(&k);
+    printf("kmt2:   callback CreateSynchronizationObject (%s) -> %#lx\n", sync_kind(c->Info.Type), st);
+    if (st < 0) return E_FAIL;
+    c->hSyncObject = k.hSyncObject;
+    return S_OK;
+}
+
+static HRESULT APIENTRY CreateSynchronizationObject2Cb(HANDLE rt, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *c) {
+    D3DKMT_CREATESYNCHRONIZATIONOBJECT2 k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.Info = c->Info;
+    st = D3DKMTCreateSynchronizationObject2(&k);
+    if (c->Info.Type == D3DDDI_MONITORED_FENCE)
+        printf("kmt2:   callback CreateSynchronizationObject2 (monitored fence from %llu, flags %#x) -> %#lx, CPU address %s, GPU address %s, value %llu\n",
+               c->Info.MonitoredFence.InitialFenceValue, c->Info.Flags.Value, st,
+               k.Info.MonitoredFence.FenceValueCPUVirtualAddress ? "given" : "none",
+               k.Info.MonitoredFence.FenceValueGPUVirtualAddress ? "given" : "none",
+               k.Info.MonitoredFence.FenceValueCPUVirtualAddress ? *(volatile UINT64 *)k.Info.MonitoredFence.FenceValueCPUVirtualAddress : 0);
+    else
+        printf("kmt2:   callback CreateSynchronizationObject2 (%s, flags %#x) -> %#lx\n", sync_kind(c->Info.Type), c->Info.Flags.Value, st);
+    if (st < 0) return E_FAIL;
+    c->Info = k.Info;
+    c->hSyncObject = k.hSyncObject;
+    return S_OK;
+}
+
+static HRESULT APIENTRY DestroySynchronizationObjectCb(HANDLE rt, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *c) {
+    D3DKMT_DESTROYSYNCHRONIZATIONOBJECT k = {c->hSyncObject};
+    NTSTATUS st = D3DKMTDestroySynchronizationObject(&k);
+    g_calls++;
+    printf("kmt2:   callback DestroySynchronizationObject -> %#lx\n", st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
 // The device the driver names is the runtime's: the kernel device here.
 static HRESULT APIENTRY EscapeCb(HANDLE rt, const D3DDDICB_ESCAPE *e) {
     D3DKMT_ESCAPE k = {0};
@@ -208,6 +255,9 @@ static void try_device(D3D10_2DDI_ADAPTERFUNCS *funcs, D3D10DDI_HADAPTER adapter
     kt.t.pfnEscapeCb = EscapeCb;
     kt.t.pfnCreatePagingQueueCb = CreatePagingQueueCb;
     kt.t.pfnDestroyPagingQueueCb = DestroyPagingQueueCb;
+    kt.t.pfnCreateSynchronizationObjectCb = CreateSynchronizationObjectCb;
+    kt.t.pfnCreateSynchronizationObject2Cb = CreateSynchronizationObject2Cb;
+    kt.t.pfnDestroySynchronizationObjectCb = DestroySynchronizationObjectCb;
 
     calc.Interface = (UINT)(version >> 32);
     calc.Version = (UINT)version;

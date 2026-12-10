@@ -648,8 +648,54 @@ next. K4 has a user-mode driver for this, `k4umd11.dll`
     `DxgkCbCreateContextAllocation` (a program context's own GPU memory).
   - Unload is clean after.
 
-Next: context allocations (create, map in the GPU address space, destroy)
-and synchronization objects, then `AllocateCb`.
+### W5b, second slice: context allocations and synchronization objects (2026-12-10)
+
+- **Missing callbacks are named.** Each `DxgkCb` slot VEILOS doesn't fill
+  has a stub of its own, which logs the callback by name the first time
+  (no `DRIVER TRACE` needed).
+- **Context allocations** (`src/nt/dxgk/ctxalloc.rs`):
+  - `DxgkCbCreateContextAllocation` places one in the segment the driver
+    prefers. In video memory that's the first fit clear of the primary and
+    the present engine's page tables; in an aperture segment, cleared
+    contiguous system pages.
+  - `DxgkCbMapContextAllocation` takes a range of the owner's GPU address
+    space. The owner is the process the device or context belongs to,
+    recorded before the driver is asked to make it.
+  - `DxgkCbDestroyContextAllocation` frees one, and so does the adapter
+    stopping.
+  - Not yet: page tables behind the mapping, paging the allocation in
+    (`INIT_CONTEXT_RESOURCE`) and `DxgkCbUpdateContextAllocation`.
+- **Synchronization objects** (`D3DKMTCreateSynchronizationObject`, `...2`
+  and `DestroySynchronizationObject`):
+  - A monitored fence is a fence page mapped read-only in the program,
+    starting at the value asked. Its GPU address is reserved but not
+    mapped for the GPU yet.
+  - Mutexes, semaphores, fences and CPU notifications are recorded only.
+- When a program that made a device ends, the kernel log is saved (a
+  thread of its own), so its run is on disk without a driver unload.
+
+Tests:
+
+- **QEMU, K4:** `k4umd11.dll` makes a monitored fence (read back as 5)
+  and a semaphore. K4 gives each program context a 64 KiB context
+  allocation, mapped in the program's GPU space, and destroys it with the
+  context.
+- **Test PC, NVIDIA:** `CreateDevice` gets much further.
+  - Four monitored fences and eight mutexes are made.
+  - The context is made: `DxgkDdiCreateContext` makes three context
+    allocations (0x17000, 0x11000 and 0x3000 bytes) in video memory,
+    placed after the primary, and doesn't map them. The context's DMA
+    buffers are 0x3000 bytes in segment 1.
+  - Two device escapes (`0x01000090`) are refused by the driver
+    (`STATUS_INVALID_PARAMETER`). Its kernel side also asked
+    `ZwQueryInformationProcess` about another process, which VEILOS
+    doesn't answer yet; the two may be related.
+  - `AllocateCb` isn't answered, so `CreateDevice` fails
+    (`E_NOTIMPL`), and everything it made is destroyed cleanly.
+
+Next: allocations (`D3DKMTCreateAllocation2`, `DxgkDdiCreateAllocation`,
+placement, `MapGpuVirtualAddress`), with the page tables for a program's
+GPU address space.
 
 ## W1 record
 

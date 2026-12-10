@@ -43,21 +43,35 @@ pub extern "win64" fn reserve_gpu_virtual_address_range(_adapter: u64, a: *mut u
     if size == 0 || (align != 0 && !align.is_power_of_two()) {
         return STATUS_INVALID_PARAMETER;
     }
-    let align = (align as u64).max(MIN_ALIGN);
-    let mut list = RANGES.lock();
-    let start = if base != 0 {
-        if overlaps(&list, process, base, size) {
+    let Some(start) = reserve(process, size, align as u64, base, FLOOR, END) else {
+        if base != 0 {
             crate::serial_println!("[DXGK] GPU VA {:#x}+{:#x} for process {:#x}: taken", base, size, process);
             return STATUS_CONFLICTING_ADDRESSES;
         }
+        return STATUS_NO_MEMORY;
+    };
+    unsafe { wr::<u64>(a, 0x18, start) };
+    crate::serial_println!("[DXGK] GPU VA reserved for process {:#x}: {:#x}+{:#x} (base asked {:#x}, alignment {:#x})", process, start, size, base, align);
+    STATUS_SUCCESS
+}
+
+/// Take `size` bytes of `process`'s GPU address space: at `base` if not 0,
+/// else the lowest free place in [`min`, `max`). None if it's taken or full.
+pub fn reserve(process: u64, size: u64, align: u64, base: u64, min: u64, max: u64) -> Option<u64> {
+    let align = align.max(MIN_ALIGN);
+    let mut list = RANGES.lock();
+    let start = if base != 0 {
+        if overlaps(&list, process, base, size) {
+            return None;
+        }
         base
     } else {
-        // The lowest free place at or above FLOOR.
-        let mut at = FLOOR;
+        // The lowest free place at or above `min`.
+        let mut at = min.max(FLOOR);
         loop {
             at = (at + align - 1) & !(align - 1);
-            if at + size > END {
-                return STATUS_NO_MEMORY;
+            if at + size > max.min(END) {
+                return None;
             }
             match list.iter().filter(|&&(p, s, n)| p == process && at < s + n && s < at + size).map(|&(_, s, n)| s + n).max() {
                 Some(after) => at = after,
@@ -66,9 +80,12 @@ pub extern "win64" fn reserve_gpu_virtual_address_range(_adapter: u64, a: *mut u
         }
     };
     list.push((process, start, size));
-    unsafe { wr::<u64>(a, 0x18, start) };
-    crate::serial_println!("[DXGK] GPU VA reserved for process {:#x}: {:#x}+{:#x} (base asked {:#x}, alignment {:#x})", process, start, size, base, align);
-    STATUS_SUCCESS
+    Some(start)
+}
+
+/// Give back the range of `process`'s that starts at `start`.
+pub fn release(process: u64, start: u64) {
+    RANGES.lock().retain(|&(p, s, _)| !(p == process && s == start));
 }
 
 /// A process went: its ranges with it.

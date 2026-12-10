@@ -41,6 +41,9 @@ kmt_calls! {
     D3DKMTDestroyContext => kmt::DESTROY_CONTEXT;
     D3DKMTCreatePagingQueue => kmt::CREATE_PAGING_QUEUE;
     D3DKMTDestroyPagingQueue => kmt::DESTROY_PAGING_QUEUE;
+    D3DKMTCreateSynchronizationObject => kmt::CREATE_SYNC_OBJECT;
+    D3DKMTCreateSynchronizationObject2 => kmt::CREATE_SYNC_OBJECT2;
+    D3DKMTDestroySynchronizationObject => kmt::DESTROY_SYNC_OBJECT;
 }
 
 /// D3DKMTEnumAdapters (the older call): D3DKMT_ENUMADAPTERS { NumAdapters,
@@ -86,7 +89,7 @@ not_yet! {
     D3DKMTLock D3DKMTUnlock D3DKMTLock2 D3DKMTUnlock2 D3DKMTRender D3DKMTPresent
     D3DKMTGetDeviceState D3DKMTQueryResourceInfo D3DKMTOpenResource D3DKMTOpenResource2
     D3DKMTQueryVideoMemoryInfo D3DKMTQueryClockCalibration D3DKMTSetQueuedLimit
-    D3DKMTCreateSynchronizationObject D3DKMTCreateSynchronizationObject2 D3DKMTOpenSynchronizationObject D3DKMTDestroySynchronizationObject
+    D3DKMTOpenSynchronizationObject
     D3DKMTSignalSynchronizationObject D3DKMTSignalSynchronizationObject2 D3DKMTSignalSynchronizationObjectFromGpu D3DKMTSignalSynchronizationObjectFromGpu2
     D3DKMTWaitForSynchronizationObject D3DKMTWaitForSynchronizationObject2 D3DKMTWaitForSynchronizationObjectFromCpu D3DKMTWaitForSynchronizationObjectFromGpu
     D3DKMTCreateKeyedMutex D3DKMTCreateKeyedMutex2 D3DKMTOpenKeyedMutex D3DKMTOpenKeyedMutex2 D3DKMTDestroyKeyedMutex

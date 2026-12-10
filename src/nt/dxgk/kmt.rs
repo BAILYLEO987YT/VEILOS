@@ -78,6 +78,21 @@ pub fn process_exited(pid: u32) {
     if PROCESSES.lock().iter().any(|p| p.pid == pid) {
         destroy_where(|p, _| p != pid);
     }
+    let had_device = {
+        let mut list = MADE_DEVICES.lock();
+        let had = list.contains(&pid);
+        list.retain(|&p| p != pid);
+        had
+    };
+    if had_device {
+        // What the driver said about the program's device is on disk even
+        // if the system goes down before a driver unload saves it. On a
+        // thread of its own: the exit path may hold locks the save needs.
+        crate::sched::kthread::spawn("D3D device log save", || {
+            crate::task::terminal::save_kernel_log_now("after a program with a D3D device ended");
+            crate::sched::kthread::exit_current();
+        });
+    }
     HANDLES.lock().retain(|e| e.0 != pid);
 }
 
@@ -130,6 +145,9 @@ pub fn call(proc: &Process, op: u64, args: u64) -> NtStatus {
         kmt::DESTROY_CONTEXT => destroy_context(pid, args),
         kmt::CREATE_PAGING_QUEUE => create_paging_queue(pid, args),
         kmt::DESTROY_PAGING_QUEUE => destroy_paging_queue(pid, args),
+        kmt::CREATE_SYNC_OBJECT => create_sync_object(pid, args),
+        kmt::CREATE_SYNC_OBJECT2 => create_sync_object2(pid, args),
+        kmt::DESTROY_SYNC_OBJECT => destroy_sync_object(pid, args),
         _ => status::INVALID_PARAMETER,
     };
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) || r < 0 {
@@ -505,6 +523,10 @@ struct Device {
     pid: u32,
     handle: u32,
     adapter: usize,
+    /// dxgkrnl's handle for it (the driver's callbacks name it) and its
+    /// process object's.
+    dxgk: u64,
+    process: u64,
     driver: u64,
 }
 
@@ -513,6 +535,7 @@ struct Context {
     handle: u32,
     device: u32,
     adapter: usize,
+    dxgk: u64,
     driver: u64,
 }
 
@@ -521,6 +544,25 @@ static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 static CONTEXTS: Mutex<Vec<Context>> = Mutex::new(Vec::new());
 /// The driver's handles for dxgkrnl's objects: distinct, never 0.
 static NEXT_DXGK: Mutex<u64> = Mutex::new(0);
+/// dxgkrnl's device and context handles -> their process object's handle,
+/// recorded before the driver is asked to make them (it may call back
+/// about them while it does).
+static OWNERS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Programs that made a device (the log is saved when they end).
+static MADE_DEVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The process object (dxgkrnl's handle) a device or context of dxgkrnl's
+/// belongs to: a program's, or the system process's.
+pub fn process_of(handle: u64) -> Option<u64> {
+    if let Some(p) = super::device::system_process_of(handle) {
+        return Some(p);
+    }
+    OWNERS.lock().iter().find(|o| o.0 == handle).map(|o| o.1)
+}
+
+fn disown(handle: u64) {
+    OWNERS.lock().retain(|o| o.0 != handle);
+}
 
 fn dxgk_handle() -> u64 {
     let mut n = NEXT_DXGK.lock();
@@ -571,19 +613,28 @@ fn release_process(pid: u32, id: usize) {
 fn create_device(pid: u32, p: u64) -> NtStatus {
     let Some(mut a) = read_args(p, 0x40) else { return status::ACCESS_VIOLATION };
     let Some(id) = adapter_of(pid, u32_at(&a, 0)) else { return status::INVALID_HANDLE };
-    let kmd = match driver_process(pid, id) {
-        Ok((_, kmd)) => kmd,
+    let (process, kmd) = match driver_process(pid, id) {
+        Ok(v) => v,
         Err(st) => return st,
     };
-    let driver = match super::device::create_device(id, dxgk_handle(), 0, kmd) {
+    let dxgk = dxgk_handle();
+    OWNERS.lock().push((dxgk, process));
+    let driver = match super::device::create_device(id, dxgk, 0, kmd) {
         Ok(d) => d,
         Err(st) => {
+            disown(dxgk);
             release_process(pid, id);
             return st;
         }
     };
     let handle = new_handle();
-    DEVICES.lock().push(Device { pid, handle, adapter: id, driver });
+    DEVICES.lock().push(Device { pid, handle, adapter: id, dxgk, process, driver });
+    {
+        let mut made = MADE_DEVICES.lock();
+        if !made.contains(&pid) {
+            made.push(pid);
+        }
+    }
     put32(&mut a, 0xC, handle);
     for o in (0x10..0x40).step_by(8) {
         put64(&mut a, o, 0);
@@ -613,8 +664,10 @@ fn destroy_device_handle(pid: u32, handle: u32) -> NtStatus {
     };
     for c in contexts {
         super::device::destroy_context(c.adapter, c.driver);
+        disown(c.dxgk);
     }
     super::device::destroy_device(d.adapter, d.driver);
+    disown(d.dxgk);
     release_process(pid, d.adapter);
     status::SUCCESS
 }
@@ -627,7 +680,7 @@ fn destroy_device(pid: u32, p: u64) -> NtStatus {
 fn create_context_virtual(pid: u32, p: u64) -> NtStatus {
     let Some(mut a) = read_args(p, 0x28) else { return status::ACCESS_VIOLATION };
     let device = u32_at(&a, 0);
-    let Some((id, driver_device)) = DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| (d.adapter, d.driver)) else {
+    let Some((id, driver_device, process)) = DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| (d.adapter, d.driver, d.process)) else {
         return status::INVALID_HANDLE;
     };
     let (node, affinity, flags, data, size, hint) = (u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 0xC), u64_at(&a, 0x10), u32_at(&a, 0x18) as usize, u32_at(&a, 0x1C));
@@ -638,12 +691,17 @@ fn create_context_virtual(pid: u32, p: u64) -> NtStatus {
     // DXGK_CREATECONTEXTFLAGS: VirtualAddressing, and HwQueueSupported
     // (bit 4 in both) if the program asks.
     let dxgk_flags = 4 | (flags & 0x10);
-    let (driver, _info) = match super::device::create_context(id, driver_device, dxgk_handle(), node, affinity, dxgk_flags, &mut private) {
+    let dxgk = dxgk_handle();
+    OWNERS.lock().push((dxgk, process));
+    let (driver, _info) = match super::device::create_context(id, driver_device, dxgk, node, affinity, dxgk_flags, &mut private) {
         Ok(v) => v,
-        Err(st) => return st,
+        Err(st) => {
+            disown(dxgk);
+            return st;
+        }
     };
     let handle = new_handle();
-    CONTEXTS.lock().push(Context { pid, handle, device, adapter: id, driver });
+    CONTEXTS.lock().push(Context { pid, handle, device, adapter: id, dxgk, driver });
     if size != 0 {
         write_user(data, &private);
     }
@@ -663,6 +721,7 @@ fn destroy_context_handle(pid: u32, handle: u32) -> NtStatus {
     };
     let Some(c) = gone else { return status::INVALID_HANDLE };
     super::device::destroy_context(c.adapter, c.driver);
+    disown(c.dxgk);
     status::SUCCESS
 }
 
@@ -683,6 +742,7 @@ fn destroy_where(keep: impl Fn(u32, usize) -> bool) {
     };
     for c in contexts {
         super::device::destroy_context(c.adapter, c.driver);
+        disown(c.dxgk);
     }
     let devices: Vec<Device> = {
         let mut list = DEVICES.lock();
@@ -692,6 +752,7 @@ fn destroy_where(keep: impl Fn(u32, usize) -> bool) {
     };
     for d in devices {
         super::device::destroy_device(d.adapter, d.driver);
+        disown(d.dxgk);
     }
     let processes: Vec<DriverProcess> = {
         let mut list = PROCESSES.lock();
@@ -732,6 +793,9 @@ struct Fence {
     adapter: usize,
     kernel: u64,
     user: u64,
+    /// A monitored fence's GPU address (0: none) in `process`'s space.
+    gpu: u64,
+    process: u64,
 }
 
 struct PagingQueue {
@@ -761,11 +825,15 @@ fn new_fence(pid: u32, device: u32, adapter: usize) -> Option<u32> {
         return None;
     };
     let handle = new_handle();
-    FENCES.lock().push(Fence { pid, handle, device, adapter, kernel, user });
+    let process = device_of(pid, device).map(|d| d.1).unwrap_or(0);
+    FENCES.lock().push(Fence { pid, handle, device, adapter, kernel, user, gpu: 0, process });
     Some(handle)
 }
 
 fn free_fence(f: Fence) {
+    if f.gpu != 0 {
+        super::gpuva::release(f.process, f.gpu);
+    }
     crate::nt::ntos::mm::unmap_from_program(f.user);
     crate::nt::ntos::mm::MmFreeContiguousMemory(f.kernel);
 }
@@ -815,6 +883,7 @@ fn destroy_paging_queue(pid: u32, p: u64) -> NtStatus {
 /// Paging queues and fences `gone` picks (pid, device, adapter) go.
 fn drop_queues_and_fences(gone: impl Fn(u32, u32, usize) -> bool) {
     QUEUES.lock().retain(|q| !gone(q.pid, q.device, q.adapter));
+    SYNC_OBJECTS.lock().retain(|o| !gone(o.pid, o.device, o.adapter));
     let fences: Vec<Fence> = {
         let mut list = FENCES.lock();
         let (out, keep): (Vec<Fence>, Vec<Fence>) = core::mem::take(&mut *list).into_iter().partition(|f| gone(f.pid, f.device, f.adapter));
@@ -824,4 +893,145 @@ fn drop_queues_and_fences(gone: impl Fn(u32, u32, usize) -> bool) {
     for f in fences {
         free_fence(f);
     }
+}
+
+// -----| Synchronization objects (W5b) |-----
+//
+// A monitored fence is a fence page like a paging queue's: its value at a
+// CPU address the program reads (read-only), starting at the value asked.
+// Its GPU address is taken from the program's GPU address space, but the
+// page tables behind it aren't written yet, so the GPU can't signal it.
+// The other kinds (mutex, semaphore, fence, CPU notification) are recorded
+// only: waiting and signalling come with submission.
+//
+// Layouts (d3dkmthk.h / d3dukmdt.h, checked against the WDK):
+//   D3DKMT_CREATESYNCHRONIZATIONOBJECT2 (0x60): hDevice 0, Info 8
+//     (D3DDDI_SYNCHRONIZATIONOBJECTINFO2, 0x50: Type 0, Flags 4, then per
+//     type from 8; MonitoredFence: InitialFenceValue 8,
+//     FenceValueCPUVirtualAddress 0x10 (out), FenceValueGPUVirtualAddress
+//     0x18 (out), EngineAffinity 0x20; SharedHandle 0x48), hSyncObject 0x58.
+//   D3DKMT_CREATESYNCHRONIZATIONOBJECT (0x4C): hDevice 0, Info 4 (Type 4,
+//     then per type from 8), hSyncObject 0x48.
+//   D3DKMT_DESTROYSYNCHRONIZATIONOBJECT (4): hSyncObject.
+
+// D3DDDI_SYNCHRONIZATIONOBJECT_TYPE.
+const SYNC_MONITORED_FENCE: u32 = 5;
+const SYNC_PERIODIC_MONITORED_FENCE: u32 = 6;
+
+/// A synchronization object that isn't a monitored fence.
+struct SyncObject {
+    pid: u32,
+    handle: u32,
+    device: u32,
+    adapter: usize,
+}
+
+static SYNC_OBJECTS: Mutex<Vec<SyncObject>> = Mutex::new(Vec::new());
+
+fn sync_kind(t: u32) -> &'static str {
+    match t {
+        1 => "mutex",
+        2 => "semaphore",
+        3 => "fence",
+        4 => "CPU notification",
+        5 => "monitored fence",
+        6 => "periodic monitored fence",
+        _ => "unknown kind",
+    }
+}
+
+/// The program's device: (adapter, its process object).
+fn device_of(pid: u32, device: u32) -> Option<(usize, u64)> {
+    DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| (d.adapter, d.process))
+}
+
+/// D3DKMTCreateSynchronizationObject2.
+fn create_sync_object2(pid: u32, p: u64) -> NtStatus {
+    let Some(mut a) = read_args(p, 0x60) else { return status::ACCESS_VIOLATION };
+    let device = u32_at(&a, 0);
+    let Some((id, process)) = device_of(pid, device) else { return status::INVALID_HANDLE };
+    let (kind, flags) = (u32_at(&a, 8), u32_at(&a, 0xC));
+    let handle = match kind {
+        SYNC_MONITORED_FENCE => {
+            let initial = u64_at(&a, 0x10);
+            let Some(handle) = new_fence(pid, device, id) else { return status::NO_MEMORY };
+            let (kernel, user) = FENCES.lock().iter().find(|f| f.handle == handle).map(|f| (f.kernel, f.user)).unwrap_or((0, 0));
+            unsafe { (kernel as *mut u64).write_volatile(initial) };
+            let gpu = super::gpuva::reserve(process, 4096, 4096, 0, 0, u64::MAX).unwrap_or(0);
+            FENCES.lock().iter_mut().filter(|f| f.handle == handle).for_each(|f| f.gpu = gpu);
+            put64(&mut a, 0x18, user);
+            put64(&mut a, 0x20, gpu);
+            crate::serial_println!(
+                "[D3DKMT] adapter {}: device {:#x} has monitored fence {:#x} (flags {:#x}, from {}, engines {:#x}) at {:#x}, GPU {:#x} (not mapped for the GPU yet)",
+                id, device, handle, flags, initial, u32_at(&a, 0x28), user, gpu
+            );
+            handle
+        }
+        SYNC_PERIODIC_MONITORED_FENCE | 0 | 7.. => {
+            note(id, format!("program synchronization object type {} ({}): not done", kind, sync_kind(kind)));
+            return STATUS_NOT_SUPPORTED;
+        }
+        _ => {
+            let handle = new_handle();
+            SYNC_OBJECTS.lock().push(SyncObject { pid, handle, device, adapter: id });
+            crate::serial_println!("[D3DKMT] adapter {}: device {:#x} has a {} {:#x} (flags {:#x}; recorded only)", id, device, sync_kind(kind), handle, flags);
+            handle
+        }
+    };
+    put32(&mut a, 0x58, handle);
+    if !write_user(p, &a) {
+        destroy_sync_handle(pid, handle);
+        return status::ACCESS_VIOLATION;
+    }
+    status::SUCCESS
+}
+
+/// D3DKMTCreateSynchronizationObject (the first version: mutexes and
+/// semaphores).
+fn create_sync_object(pid: u32, p: u64) -> NtStatus {
+    let Some(mut a) = read_args(p, 0x4C) else { return status::ACCESS_VIOLATION };
+    let device = u32_at(&a, 0);
+    let Some((id, _)) = device_of(pid, device) else { return status::INVALID_HANDLE };
+    let kind = u32_at(&a, 4);
+    if !(1..=4).contains(&kind) {
+        note(id, format!("program synchronization object (first version) type {} ({}): not done", kind, sync_kind(kind)));
+        return STATUS_NOT_SUPPORTED;
+    }
+    let handle = new_handle();
+    SYNC_OBJECTS.lock().push(SyncObject { pid, handle, device, adapter: id });
+    crate::serial_println!("[D3DKMT] adapter {}: device {:#x} has a {} {:#x} (recorded only)", id, device, sync_kind(kind), handle);
+    put32(&mut a, 0x48, handle);
+    if !write_user(p, &a) {
+        destroy_sync_handle(pid, handle);
+        return status::ACCESS_VIOLATION;
+    }
+    status::SUCCESS
+}
+
+fn destroy_sync_handle(pid: u32, handle: u32) -> NtStatus {
+    // A paging queue's fence goes with its queue.
+    if QUEUES.lock().iter().any(|q| q.pid == pid && q.fence == handle) {
+        return status::INVALID_HANDLE;
+    }
+    let fence = {
+        let mut list = FENCES.lock();
+        list.iter().position(|f| f.pid == pid && f.handle == handle).map(|i| list.remove(i))
+    };
+    if let Some(f) = fence {
+        free_fence(f);
+        return status::SUCCESS;
+    }
+    let mut list = SYNC_OBJECTS.lock();
+    match list.iter().position(|o| o.pid == pid && o.handle == handle) {
+        Some(i) => {
+            list.remove(i);
+            status::SUCCESS
+        }
+        None => status::INVALID_HANDLE,
+    }
+}
+
+fn destroy_sync_object(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 4) else { return status::ACCESS_VIOLATION };
+    destroy_sync_handle(pid, u32_at(&a, 0))
 }

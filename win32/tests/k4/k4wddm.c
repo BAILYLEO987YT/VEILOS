@@ -74,7 +74,9 @@ typedef struct {
 } K4MAP;
 
 typedef struct { struct K4 *k; } K4DEV;
-typedef struct { struct K4 *k; ULONG Node; } K4CTX;
+// A program's context (W5b) has a context allocation: 64 KiB of VRAM,
+// mapped in its GPU address space if it addresses virtually.
+typedef struct { struct K4 *k; ULONG Node; HANDLE Mine; D3DGPU_VIRTUAL_ADDRESS Va; } K4CTX;
 
 typedef struct {
     ULONG Fence;
@@ -515,6 +517,32 @@ static NTSTATUS CreateContext(HANDLE dev, DXGKARG_CREATECONTEXT *a) {
     if (!c) return STATUS_NO_MEMORY;
     c->k = ((K4DEV *)dev)->k;
     c->Node = a->NodeOrdinal;
+    c->Mine = NULL;
+    c->Va = 0;
+    if (!a->Flags.SystemContext) {
+        DXGKARGCB_CREATECONTEXTALLOCATION ca = {0};
+        NTSTATUS st;
+        ca.hAdapter = c->k->Dxgk.DeviceHandle;
+        ca.hContext = a->hContext;  // dxgkrnl's, on the way in
+        ca.hDriverAllocation = c;
+        ca.Size = 64 << 10;
+        ca.Alignment = 4096;
+        ca.SupportedSegmentSet = 1 << (SEG_VRAM - 1);
+        ca.EvictionSegmentSet = 0;
+        ca.PreferredSegment.SegmentId0 = SEG_VRAM;
+        st = c->k->Dxgk.DxgkCbCreateContextAllocation(&ca);
+        LOG("context allocation -> %08x", st);
+        if (!NT_SUCCESS(st)) { ExFreePoolWithTag(c, TAG); return st; }
+        c->Mine = ca.hAllocation;
+        if (a->Flags.VirtualAddressing) {
+            DXGKARGCB_MAPCONTEXTALLOCATION m = {0};
+            m.hAllocation = c->Mine;
+            m.SizeInPages = 16;
+            m.Protection.Value = 0;
+            c->Va = c->k->Dxgk.DxgkCbMapContextAllocation(c->k->Dxgk.DeviceHandle, &m);
+            LOG("context allocation mapped at %llx", c->Va);
+        }
+    }
     a->hContext = c;
     a->ContextInfo.DmaBufferSize = 64 << 10;
     a->ContextInfo.DmaBufferSegmentSet = 0;  // system memory
@@ -527,6 +555,8 @@ static NTSTATUS CreateContext(HANDLE dev, DXGKARG_CREATECONTEXT *a) {
 }
 
 static NTSTATUS DestroyContext(HANDLE ctx) {
+    K4CTX *c = (K4CTX *)ctx;
+    if (c->Mine) LOG("context allocation destroyed -> %08x", c->k->Dxgk.DxgkCbDestroyContextAllocation(c->k->Dxgk.DeviceHandle, c->Mine));
     ExFreePoolWithTag(ctx, TAG);
     return STATUS_SUCCESS;
 }

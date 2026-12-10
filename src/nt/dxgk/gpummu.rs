@@ -224,6 +224,12 @@ pub fn running(id: usize) -> bool {
     ENGINES.lock().contains_key(&id)
 }
 
+/// The video memory the engine's page tables take while it runs: (segment,
+/// start, end).
+pub fn video_in_use(id: usize) -> Option<(u32, u64, u64)> {
+    running(id).then_some((2, ROOT, LEAF + LEAF_ENTRIES as u64 * 8))
+}
+
 /// The desktop changed [x, x+w) x [y, y+h) of the shadow `src` (pitch
 /// `stride` pixels): into the staging surface, and the copy engine moves
 /// those blocks to the primary.

@@ -2,7 +2,8 @@
 // device calls in QEMU: just enough of a WDDM 2.0 user-mode driver to make
 // a device the way a real one starts. CreateDevice makes a paging queue
 // and reads its fence through the read-only mapping it gets, makes a
-// context with private data, and passes an escape on the device;
+// monitored fence and a semaphore, makes a context with private data (K4
+// gives it a context allocation), and passes an escape on the device;
 // DestroyDevice undoes it. Every step is printed (kmt2 is the runtime).
 #include <windows.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@ typedef struct Device {
     const D3DDDI_DEVICECALLBACKS *cb;
     HANDLE rt;
     D3DKMT_HANDLE queue;
+    D3DKMT_HANDLE fence, semaphore;
     HANDLE context;
 } Device;
 
@@ -39,6 +41,16 @@ static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE h) {
         D3DDDICB_DESTROYCONTEXT dc = {d->context};
         hr = d->cb->pfnDestroyContextCb(d->rt, &dc);
         printf("k4umd11: DestroyContext -> %#lx\n", hr);
+    }
+    if (d->fence) {
+        D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT ds = {d->fence};
+        hr = d->cb->pfnDestroySynchronizationObjectCb(d->rt, &ds);
+        printf("k4umd11: DestroySynchronizationObject (monitored fence) -> %#lx\n", hr);
+    }
+    if (d->semaphore) {
+        D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT ds = {d->semaphore};
+        hr = d->cb->pfnDestroySynchronizationObjectCb(d->rt, &ds);
+        printf("k4umd11: DestroySynchronizationObject (semaphore) -> %#lx\n", hr);
     }
     if (d->queue) {
         D3DDDI_DESTROYPAGINGQUEUE dq = {d->queue};
@@ -71,6 +83,27 @@ static HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER a, D3D10DDIARG_CREATEDEVI
         MEMORY_BASIC_INFORMATION m = {0};
         VirtualQuery(q.FenceValueCPUVirtualAddress, &m, sizeof m);
         printf("k4umd11: paging fence value %llu, page protection %#lx\n", v, m.Protect);
+    }
+
+    {
+        // A monitored fence from 5, read back through its mapping, and a
+        // semaphore.
+        D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 f = {0};
+        D3DDDICB_CREATESYNCHRONIZATIONOBJECT sm = {0};
+        f.Info.Type = D3DDDI_MONITORED_FENCE;
+        f.Info.MonitoredFence.InitialFenceValue = 5;
+        hr = d->cb->pfnCreateSynchronizationObject2Cb(d->rt, &f);
+        printf("k4umd11: CreateSynchronizationObject2 (monitored fence) -> %#lx, value %llu\n", hr,
+               SUCCEEDED(hr) && f.Info.MonitoredFence.FenceValueCPUVirtualAddress ? *(volatile UINT64 *)f.Info.MonitoredFence.FenceValueCPUVirtualAddress : 0);
+        if (FAILED(hr)) return hr;
+        d->fence = f.hSyncObject;
+        sm.Info.Type = D3DDDI_SEMAPHORE;
+        sm.Info.Semaphore.MaxCount = 4;
+        sm.Info.Semaphore.InitialCount = 1;
+        hr = d->cb->pfnCreateSynchronizationObjectCb(d->rt, &sm);
+        printf("k4umd11: CreateSynchronizationObject (semaphore) -> %#lx\n", hr);
+        if (FAILED(hr)) return hr;
+        d->semaphore = sm.hSyncObject;
     }
 
     cv.NodeOrdinal = 0;

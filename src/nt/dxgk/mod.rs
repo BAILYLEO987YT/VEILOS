@@ -28,6 +28,7 @@
 // started, but rendering (VidMm, VidSch) is W5.
 
 pub mod cb;
+pub mod ctxalloc;
 pub mod device;
 pub mod gpu;
 pub mod gpummu;
@@ -1432,6 +1433,7 @@ fn stop(id: usize) {
         if let Some(sys) = with_adapter(id, |a| a.system.take()).flatten() {
             device::destroy_system(id, &sys);
         }
+        ctxalloc::adapter_stopped(id);
         // The driver hands the display back: what it shows now. A full WDDM
         // driver (WDDM 1.2 and later) has the same entry, and is stopped
         // after it.
