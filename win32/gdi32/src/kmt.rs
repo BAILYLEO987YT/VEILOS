@@ -35,6 +35,12 @@ kmt_calls! {
     D3DKMTEscape => kmt::ESCAPE;
     D3DKMTOpenAdapterFromGdiDisplayName => kmt::OPEN_ADAPTER_FROM_GDI_DISPLAY_NAME;
     D3DKMTOpenAdapterFromDeviceName => kmt::OPEN_ADAPTER_FROM_DEVICE_NAME;
+    D3DKMTCreateDevice => kmt::CREATE_DEVICE;
+    D3DKMTDestroyDevice => kmt::DESTROY_DEVICE;
+    D3DKMTCreateContextVirtual => kmt::CREATE_CONTEXT_VIRTUAL;
+    D3DKMTDestroyContext => kmt::DESTROY_CONTEXT;
+    D3DKMTCreatePagingQueue => kmt::CREATE_PAGING_QUEUE;
+    D3DKMTDestroyPagingQueue => kmt::DESTROY_PAGING_QUEUE;
 }
 
 /// D3DKMTEnumAdapters (the older call): D3DKMT_ENUMADAPTERS { NumAdapters,
@@ -73,9 +79,9 @@ macro_rules! not_yet {
 }
 
 // What NVIDIA's D3D11 driver looks up (nvwgf2umx.dll), for the next
-// slices: devices and allocations, synchronization, keyed mutexes.
+// slices: allocations, submission, synchronization, keyed mutexes.
 not_yet! {
-    D3DKMTCreateDevice D3DKMTDestroyDevice D3DKMTCreateContext D3DKMTCreateContextVirtual D3DKMTDestroyContext
+    D3DKMTCreateContext
     D3DKMTCreateAllocation D3DKMTCreateAllocation2 D3DKMTDestroyAllocation D3DKMTDestroyAllocation2
     D3DKMTLock D3DKMTUnlock D3DKMTLock2 D3DKMTUnlock2 D3DKMTRender D3DKMTPresent
     D3DKMTGetDeviceState D3DKMTQueryResourceInfo D3DKMTOpenResource D3DKMTOpenResource2
@@ -85,6 +91,6 @@ not_yet! {
     D3DKMTWaitForSynchronizationObject D3DKMTWaitForSynchronizationObject2 D3DKMTWaitForSynchronizationObjectFromCpu D3DKMTWaitForSynchronizationObjectFromGpu
     D3DKMTCreateKeyedMutex D3DKMTCreateKeyedMutex2 D3DKMTOpenKeyedMutex D3DKMTOpenKeyedMutex2 D3DKMTDestroyKeyedMutex
     D3DKMTAcquireKeyedMutex D3DKMTAcquireKeyedMutex2 D3DKMTReleaseKeyedMutex D3DKMTReleaseKeyedMutex2
-    D3DKMTCreatePagingQueue D3DKMTDestroyPagingQueue D3DKMTMakeResident D3DKMTEvict D3DKMTMapGpuVirtualAddress D3DKMTReserveGpuVirtualAddress
+    D3DKMTMakeResident D3DKMTEvict D3DKMTMapGpuVirtualAddress D3DKMTReserveGpuVirtualAddress
     D3DKMTFreeGpuVirtualAddress D3DKMTUpdateGpuVirtualAddress D3DKMTSubmitCommand D3DKMTOpenAdapterFromHdc
 }

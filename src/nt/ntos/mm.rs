@@ -282,30 +282,44 @@ static USER_MAPS: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new())
 /// leaf pages of its tables nor regions recorded as images, so a program
 /// that exits without the driver unmapping them doesn't free them.
 fn map_into_program(mdl: *mut u8, cache: u32) -> u64 {
-    let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else { return 0 };
-    let n = mdl_pages(mdl);
-    let Some(base) = proc.vad.lock().reserve_view((n * 4096) as usize) else { return 0 };
-    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE | cache_flags(cache);
+    let n = mdl_pages(mdl) as usize;
+    let pfns = unsafe { core::slice::from_raw_parts(pfn_array(mdl), n) };
+    match map_pfns_into_program(pfns, true, cache) {
+        Some(base) => base + unsafe { rd::<u32>(mdl, MDL_BYTE_OFFSET) } as u64,
+        None => 0,
+    }
+}
+
+/// Pages `pfns` in the current program's address space, not executable,
+/// writable or read-only: the address. They stay the caller's (see
+/// `map_into_program`); `unmap_from_program` undoes it.
+pub fn map_pfns_into_program(pfns: &[u64], writable: bool, cache: u32) -> Option<u64> {
+    let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
+    let n = pfns.len() as u64;
+    let base = proc.vad.lock().reserve_view((n * 4096) as usize)?;
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE | cache_flags(cache);
+    if writable {
+        flags |= PageTableFlags::WRITABLE;
+    }
     let ok = crate::mm::address_space::with(proc.cr3, || {
         let mut mapper = unsafe { crate::mm::memory::get_mapper() };
         let mut frames = crate::mm::memory::GlobalFrameAllocator;
-        (0..n).all(|i| {
-            let pfn = unsafe { pfn_array(mdl).add(i as usize).read() };
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(base + i * 4096));
+        pfns.iter().enumerate().all(|(i, &pfn)| {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(base + i as u64 * 4096));
             let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(pfn * 4096));
             crate::mm::memory::map_page_checked(page, frame, flags, &mut mapper, &mut frames).is_ok()
         })
     });
     if !ok {
         proc.vad.lock().forget(base);
-        return 0;
+        return None;
     }
     locked(|| USER_MAPS.lock().insert(base, (proc.cr3, n)));
-    base + unsafe { rd::<u32>(mdl, MDL_BYTE_OFFSET) } as u64
+    Some(base)
 }
 
 /// Undo `map_into_program`; false if `va` isn't one of its mappings.
-fn unmap_from_program(va: u64) -> bool {
+pub fn unmap_from_program(va: u64) -> bool {
     let base = va & !0xFFF;
     let Some((cr3, n)) = locked(|| USER_MAPS.lock().remove(&base)) else { return false };
     crate::mm::address_space::with(cr3, || unmap(base, n));

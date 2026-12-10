@@ -1425,6 +1425,7 @@ fn stop(id: usize) {
         note(id, String::from("stopping: the present engine first"));
         gpu::stop(id);
         gpummu::stop(id);
+        kmt::adapter_stopping(id);
         if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
             vidmm::destroy_primary(id, &p.primary);
         }

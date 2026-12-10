@@ -13,8 +13,8 @@
 // caller's structure and the private data in it are copied to kernel
 // buffers before the driver sees them and copied back afterwards.
 //
-// Slice 1 is adapter-level calls; devices, allocations, contexts and
-// submission (D3DKMTCreateDevice onwards) are the next slice.
+// W5a was adapter-level calls; W5b adds programs' devices and contexts
+// (below). Allocations and submission come next.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use spin::Mutex;
@@ -63,9 +63,7 @@ fn adapters() -> Vec<(usize, u32)> {
 }
 
 fn open(pid: u32, id: usize) -> u32 {
-    let mut n = NEXT.lock();
-    *n += 1;
-    let h = 0x4000_0000 | (*n << 6);
+    let h = new_handle();
     HANDLES.lock().push((pid, h, id));
     h
 }
@@ -76,6 +74,10 @@ fn adapter_of(pid: u32, h: u32) -> Option<usize> {
 
 /// A process ended: its adapter handles go.
 pub fn process_exited(pid: u32) {
+    // Quick for the many programs that never made a device.
+    if PROCESSES.lock().iter().any(|p| p.pid == pid) {
+        destroy_where(|p, _| p != pid);
+    }
     HANDLES.lock().retain(|e| e.0 != pid);
 }
 
@@ -122,6 +124,12 @@ pub fn call(proc: &Process, op: u64, args: u64) -> NtStatus {
         kmt::ESCAPE => escape(pid, args),
         kmt::OPEN_ADAPTER_FROM_GDI_DISPLAY_NAME => open_from_display_name(pid, args),
         kmt::OPEN_ADAPTER_FROM_DEVICE_NAME => open_from_device_name(pid, args),
+        kmt::CREATE_DEVICE => create_device(pid, args),
+        kmt::DESTROY_DEVICE => destroy_device(pid, args),
+        kmt::CREATE_CONTEXT_VIRTUAL => create_context_virtual(pid, args),
+        kmt::DESTROY_CONTEXT => destroy_context(pid, args),
+        kmt::CREATE_PAGING_QUEUE => create_paging_queue(pid, args),
+        kmt::DESTROY_PAGING_QUEUE => destroy_paging_queue(pid, args),
         _ => status::INVALID_PARAMETER,
     };
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) || r < 0 {
@@ -420,10 +428,25 @@ fn escape(pid: u32, p: u64) -> NtStatus {
     let Some(a) = read_args(p, 0x20) else { return status::ACCESS_VIOLATION };
     let Some(id) = adapter_of(pid, u32_at(&a, 0)) else { return status::INVALID_HANDLE };
     let (device, kind, flags, data, size, context) = (u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 0xC), u64_at(&a, 0x10), u32_at(&a, 0x18) as usize, u32_at(&a, 0x1C));
-    if kind != D3DKMT_ESCAPE_DRIVERPRIVATE || device != 0 || context != 0 {
+    if kind != D3DKMT_ESCAPE_DRIVERPRIVATE {
         note(id, format!("program escape type {} device {:#x} context {:#x}: not done", kind, device, context));
         return STATUS_NOT_SUPPORTED;
     }
+    // The driver's own device and context, if the escape names them.
+    let driver_device = match device {
+        0 => 0,
+        h => match DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == h && d.adapter == id) {
+            Some(d) => d.driver,
+            None => return status::INVALID_HANDLE,
+        },
+    };
+    let driver_context = match context {
+        0 => 0,
+        h => match CONTEXTS.lock().iter().find(|c| c.pid == pid && c.handle == h && c.adapter == id) {
+            Some(c) => c.driver,
+            None => return status::INVALID_HANDLE,
+        },
+    };
     if size > MAX_PRIVATE {
         return status::INVALID_PARAMETER;
     }
@@ -435,18 +458,370 @@ fn escape(pid: u32, p: u64) -> NtStatus {
     let mut args = [0u8; 0x30];
     unsafe {
         let q = args.as_mut_ptr();
-        wr::<u64>(q, 0, 0);
+        wr::<u64>(q, 0, driver_device);
         wr::<u32>(q, 8, flags);
         wr::<u64>(q, 0x10, if size == 0 { 0 } else { buf.as_mut_ptr() as u64 });
         wr::<u32>(q, 0x18, size as u32);
-        wr::<u64>(q, 0x20, 0);
+        wr::<u64>(q, 0x20, driver_context);
     }
     let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
     let st = f(ctx, args.as_ptr());
     ke::set_irql(0);
-    crate::serial_println!("[D3DKMT] adapter {}: escape ({} bytes, flags {:#x}) -> {:#x}", id, size, flags, st as u32);
+    crate::serial_println!("[D3DKMT] adapter {}: escape ({} bytes, flags {:#x}, device {:#x}, context {:#x}) -> {:#x}", id, size, flags, device, context, st as u32);
     if st >= 0 {
         write_user(data, &buf);
     }
     st
+}
+
+// -----| Devices and contexts (W5b) |-----
+//
+// A program's device belongs to its process's object in the driver
+// (DxgkDdiCreateProcess, WDDM 2), made with its first device on that
+// adapter and destroyed with its last. Contexts belong to a device. All go
+// when the program ends or the adapter stops, contexts first.
+//
+// Layouts (d3dkmthk.h, checked against the WDK):
+//   D3DKMT_CREATEDEVICE (0x40): hAdapter 0, Flags 8, hDevice 0xC (out), then
+//     the WDDM 1 command buffer and lists (out, none for WDDM 2): pointers
+//     at 0x10, 0x20, 0x30 and sizes at 0x18, 0x28, 0x38.
+//   D3DKMT_DESTROYDEVICE / D3DKMT_DESTROYCONTEXT (4): the handle.
+//   D3DKMT_CREATECONTEXTVIRTUAL (0x28): hDevice 0, NodeOrdinal 4,
+//     EngineAffinity 8, Flags 0xC (D3DDDI_CREATECONTEXTFLAGS),
+//     pPrivateDriverData 0x10, PrivateDriverDataSize 0x18, ClientHint 0x1C,
+//     hContext 0x20 (out).
+
+/// A program's process object in a driver.
+struct DriverProcess {
+    pid: u32,
+    adapter: usize,
+    /// dxgkrnl's handle for it, as the driver sees it.
+    dxgk: u64,
+    /// The driver's (0: a driver without DxgkDdiCreateProcess).
+    kmd: u64,
+}
+
+struct Device {
+    pid: u32,
+    handle: u32,
+    adapter: usize,
+    driver: u64,
+}
+
+struct Context {
+    pid: u32,
+    handle: u32,
+    device: u32,
+    adapter: usize,
+    driver: u64,
+}
+
+static PROCESSES: Mutex<Vec<DriverProcess>> = Mutex::new(Vec::new());
+static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+static CONTEXTS: Mutex<Vec<Context>> = Mutex::new(Vec::new());
+/// The driver's handles for dxgkrnl's objects: distinct, never 0.
+static NEXT_DXGK: Mutex<u64> = Mutex::new(0);
+
+fn dxgk_handle() -> u64 {
+    let mut n = NEXT_DXGK.lock();
+    *n += 1;
+    0x5645_494C_0001_0000 + *n
+}
+
+/// A new D3DKMT handle (devices and contexts share adapters' numbering).
+fn new_handle() -> u32 {
+    let mut n = NEXT.lock();
+    *n += 1;
+    0x4000_0000 | (*n << 6)
+}
+
+/// The program's process object in the adapter's driver, made if needed.
+fn driver_process(pid: u32, id: usize) -> Result<(u64, u64), NtStatus> {
+    if let Some(p) = PROCESSES.lock().iter().find(|p| p.pid == pid && p.adapter == id) {
+        return Ok((p.dxgk, p.kmd));
+    }
+    let dxgk = dxgk_handle();
+    let kmd = super::device::create_process(id, dxgk, false)?;
+    let mut list = PROCESSES.lock();
+    // Another thread of the program made one meanwhile: that one is kept.
+    if let Some(p) = list.iter().find(|p| p.pid == pid && p.adapter == id) {
+        let theirs = (p.dxgk, p.kmd);
+        drop(list);
+        super::device::destroy_process(id, dxgk, kmd);
+        return Ok(theirs);
+    }
+    list.push(DriverProcess { pid, adapter: id, dxgk, kmd });
+    Ok((dxgk, kmd))
+}
+
+/// The program's process object goes if it has no devices left there.
+fn release_process(pid: u32, id: usize) {
+    if DEVICES.lock().iter().any(|d| d.pid == pid && d.adapter == id) {
+        return;
+    }
+    let gone = {
+        let mut list = PROCESSES.lock();
+        list.iter().position(|p| p.pid == pid && p.adapter == id).map(|i| list.remove(i))
+    };
+    if let Some(p) = gone {
+        super::device::destroy_process(id, p.dxgk, p.kmd);
+    }
+}
+
+fn create_device(pid: u32, p: u64) -> NtStatus {
+    let Some(mut a) = read_args(p, 0x40) else { return status::ACCESS_VIOLATION };
+    let Some(id) = adapter_of(pid, u32_at(&a, 0)) else { return status::INVALID_HANDLE };
+    let kmd = match driver_process(pid, id) {
+        Ok((_, kmd)) => kmd,
+        Err(st) => return st,
+    };
+    let driver = match super::device::create_device(id, dxgk_handle(), 0, kmd) {
+        Ok(d) => d,
+        Err(st) => {
+            release_process(pid, id);
+            return st;
+        }
+    };
+    let handle = new_handle();
+    DEVICES.lock().push(Device { pid, handle, adapter: id, driver });
+    put32(&mut a, 0xC, handle);
+    for o in (0x10..0x40).step_by(8) {
+        put64(&mut a, o, 0);
+    }
+    if !write_user(p, &a) {
+        destroy_device_handle(pid, handle);
+        return status::ACCESS_VIOLATION;
+    }
+    crate::serial_println!("[D3DKMT] adapter {}: process {} has device {:#x} (flags {:#x})", id, pid, handle, u32_at(&a, 8));
+    status::SUCCESS
+}
+
+/// Destroy a device and its contexts; its process object too if it was
+/// the program's last there.
+fn destroy_device_handle(pid: u32, handle: u32) -> NtStatus {
+    let gone = {
+        let mut list = DEVICES.lock();
+        list.iter().position(|d| d.pid == pid && d.handle == handle).map(|i| list.remove(i))
+    };
+    let Some(d) = gone else { return status::INVALID_HANDLE };
+    drop_queues_and_fences(|p, dev, _| p == pid && dev == handle);
+    let contexts: Vec<Context> = {
+        let mut list = CONTEXTS.lock();
+        let (theirs, rest): (Vec<Context>, Vec<Context>) = core::mem::take(&mut *list).into_iter().partition(|c| c.pid == pid && c.device == handle);
+        *list = rest;
+        theirs
+    };
+    for c in contexts {
+        super::device::destroy_context(c.adapter, c.driver);
+    }
+    super::device::destroy_device(d.adapter, d.driver);
+    release_process(pid, d.adapter);
+    status::SUCCESS
+}
+
+fn destroy_device(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 4) else { return status::ACCESS_VIOLATION };
+    destroy_device_handle(pid, u32_at(&a, 0))
+}
+
+fn create_context_virtual(pid: u32, p: u64) -> NtStatus {
+    let Some(mut a) = read_args(p, 0x28) else { return status::ACCESS_VIOLATION };
+    let device = u32_at(&a, 0);
+    let Some((id, driver_device)) = DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| (d.adapter, d.driver)) else {
+        return status::INVALID_HANDLE;
+    };
+    let (node, affinity, flags, data, size, hint) = (u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 0xC), u64_at(&a, 0x10), u32_at(&a, 0x18) as usize, u32_at(&a, 0x1C));
+    if size > MAX_PRIVATE {
+        return status::INVALID_PARAMETER;
+    }
+    let Some(mut private) = read_args(data, size) else { return status::ACCESS_VIOLATION };
+    // DXGK_CREATECONTEXTFLAGS: VirtualAddressing, and HwQueueSupported
+    // (bit 4 in both) if the program asks.
+    let dxgk_flags = 4 | (flags & 0x10);
+    let (driver, _info) = match super::device::create_context(id, driver_device, dxgk_handle(), node, affinity, dxgk_flags, &mut private) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let handle = new_handle();
+    CONTEXTS.lock().push(Context { pid, handle, device, adapter: id, driver });
+    if size != 0 {
+        write_user(data, &private);
+    }
+    put32(&mut a, 0x20, handle);
+    if !write_user(p, &a) {
+        destroy_context_handle(pid, handle);
+        return status::ACCESS_VIOLATION;
+    }
+    crate::serial_println!("[D3DKMT] adapter {}: device {:#x} has context {:#x} (node {}, engines {:#x}, flags {:#x}, client {}, {} bytes private)", id, device, handle, node, affinity, flags, hint, size);
+    status::SUCCESS
+}
+
+fn destroy_context_handle(pid: u32, handle: u32) -> NtStatus {
+    let gone = {
+        let mut list = CONTEXTS.lock();
+        list.iter().position(|c| c.pid == pid && c.handle == handle).map(|i| list.remove(i))
+    };
+    let Some(c) = gone else { return status::INVALID_HANDLE };
+    super::device::destroy_context(c.adapter, c.driver);
+    status::SUCCESS
+}
+
+fn destroy_context(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 4) else { return status::ACCESS_VIOLATION };
+    destroy_context_handle(pid, u32_at(&a, 0))
+}
+
+/// Destroy what `keep` rejects: paging queues and fences, contexts, then
+/// devices, then process objects, each through its driver.
+fn destroy_where(keep: impl Fn(u32, usize) -> bool) {
+    drop_queues_and_fences(|p, _, a| !keep(p, a));
+    let contexts: Vec<Context> = {
+        let mut list = CONTEXTS.lock();
+        let (gone, rest): (Vec<Context>, Vec<Context>) = core::mem::take(&mut *list).into_iter().partition(|c| !keep(c.pid, c.adapter));
+        *list = rest;
+        gone
+    };
+    for c in contexts {
+        super::device::destroy_context(c.adapter, c.driver);
+    }
+    let devices: Vec<Device> = {
+        let mut list = DEVICES.lock();
+        let (gone, rest): (Vec<Device>, Vec<Device>) = core::mem::take(&mut *list).into_iter().partition(|d| !keep(d.pid, d.adapter));
+        *list = rest;
+        gone
+    };
+    for d in devices {
+        super::device::destroy_device(d.adapter, d.driver);
+    }
+    let processes: Vec<DriverProcess> = {
+        let mut list = PROCESSES.lock();
+        let (gone, rest): (Vec<DriverProcess>, Vec<DriverProcess>) = core::mem::take(&mut *list).into_iter().partition(|p| !keep(p.pid, p.adapter));
+        *list = rest;
+        gone
+    };
+    for p in processes {
+        super::device::destroy_process(p.adapter, p.dxgk, p.kmd);
+    }
+}
+
+/// The adapter is stopping: programs' contexts, devices and process
+/// objects on it go first, while the driver still runs.
+pub fn adapter_stopping(id: usize) {
+    destroy_where(|_, a| a != id);
+}
+
+// -----| Paging queues and their monitored fences (W5b) |-----
+//
+// A WDDM 2 user-mode driver makes a paging queue as it makes its device: a
+// queue for the paging work its residency requests cause, and the
+// monitored fence that work signals. The fence's value is a page of the
+// kernel's, mapped read-only in the program (FenceValueCPUVirtualAddress).
+// VEILOS doesn't page yet, so nothing is queued and the value stays 0.
+//
+// D3DKMT_CREATEPAGINGQUEUE (0x20, checked against the WDK): hDevice 0,
+// Priority 4, hPagingQueue 8 (out), hSyncObject 0xC (out),
+// FenceValueCPUVirtualAddress 0x10 (out), PhysicalAdapterIndex 0x18.
+// D3DDDI_DESTROYPAGINGQUEUE (4): hPagingQueue.
+
+/// A monitored fence: its value lives at `kernel`, the program sees it at
+/// `user`.
+struct Fence {
+    pid: u32,
+    handle: u32,
+    device: u32,
+    adapter: usize,
+    kernel: u64,
+    user: u64,
+}
+
+struct PagingQueue {
+    pid: u32,
+    handle: u32,
+    device: u32,
+    adapter: usize,
+    fence: u32,
+}
+
+static FENCES: Mutex<Vec<Fence>> = Mutex::new(Vec::new());
+static QUEUES: Mutex<Vec<PagingQueue>> = Mutex::new(Vec::new());
+
+/// MEMORY_CACHING_TYPE MmCached.
+const CACHED: u32 = 1;
+
+/// A new monitored fence for the program's device, starting at 0.
+fn new_fence(pid: u32, device: u32, adapter: usize) -> Option<u32> {
+    let kernel = crate::nt::ntos::mm::MmAllocateContiguousMemorySpecifyCache(4096, 0, u64::MAX, 0, CACHED);
+    if kernel == 0 {
+        return None;
+    }
+    unsafe { core::ptr::write_bytes(kernel as *mut u8, 0, 4096) };
+    let pfn = crate::nt::ntos::mm::phys_of(kernel)? >> 12;
+    let Some(user) = crate::nt::ntos::mm::map_pfns_into_program(&[pfn], false, CACHED) else {
+        crate::nt::ntos::mm::MmFreeContiguousMemory(kernel);
+        return None;
+    };
+    let handle = new_handle();
+    FENCES.lock().push(Fence { pid, handle, device, adapter, kernel, user });
+    Some(handle)
+}
+
+fn free_fence(f: Fence) {
+    crate::nt::ntos::mm::unmap_from_program(f.user);
+    crate::nt::ntos::mm::MmFreeContiguousMemory(f.kernel);
+}
+
+fn create_paging_queue(pid: u32, p: u64) -> NtStatus {
+    let Some(mut a) = read_args(p, 0x20) else { return status::ACCESS_VIOLATION };
+    let device = u32_at(&a, 0);
+    let Some(id) = DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| d.adapter) else {
+        return status::INVALID_HANDLE;
+    };
+    let Some(fence) = new_fence(pid, device, id) else { return status::NO_MEMORY };
+    let user = FENCES.lock().iter().find(|f| f.handle == fence).map(|f| f.user).unwrap_or(0);
+    let handle = new_handle();
+    QUEUES.lock().push(PagingQueue { pid, handle, device, adapter: id, fence });
+    put32(&mut a, 8, handle);
+    put32(&mut a, 0xC, fence);
+    put64(&mut a, 0x10, user);
+    if !write_user(p, &a) {
+        destroy_paging_queue_handle(pid, handle);
+        return status::ACCESS_VIOLATION;
+    }
+    crate::serial_println!("[D3DKMT] adapter {}: device {:#x} has paging queue {:#x} (priority {}, adapter {}), fence {:#x} at {:#x}", id, device, handle, u32_at(&a, 4) as i32, u32_at(&a, 0x18), fence, user);
+    status::SUCCESS
+}
+
+fn destroy_paging_queue_handle(pid: u32, handle: u32) -> NtStatus {
+    let gone = {
+        let mut list = QUEUES.lock();
+        list.iter().position(|q| q.pid == pid && q.handle == handle).map(|i| list.remove(i))
+    };
+    let Some(q) = gone else { return status::INVALID_HANDLE };
+    let fence = {
+        let mut list = FENCES.lock();
+        list.iter().position(|f| f.handle == q.fence).map(|i| list.remove(i))
+    };
+    if let Some(f) = fence {
+        free_fence(f);
+    }
+    status::SUCCESS
+}
+
+fn destroy_paging_queue(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 4) else { return status::ACCESS_VIOLATION };
+    destroy_paging_queue_handle(pid, u32_at(&a, 0))
+}
+
+/// Paging queues and fences `gone` picks (pid, device, adapter) go.
+fn drop_queues_and_fences(gone: impl Fn(u32, u32, usize) -> bool) {
+    QUEUES.lock().retain(|q| !gone(q.pid, q.device, q.adapter));
+    let fences: Vec<Fence> = {
+        let mut list = FENCES.lock();
+        let (out, keep): (Vec<Fence>, Vec<Fence>) = core::mem::take(&mut *list).into_iter().partition(|f| gone(f.pid, f.device, f.adapter));
+        *list = keep;
+        out
+    };
+    for f in fences {
+        free_fence(f);
+    }
 }

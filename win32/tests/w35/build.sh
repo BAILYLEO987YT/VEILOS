@@ -6,7 +6,8 @@
 #
 # kmt2 loads the adapter's D3D11 user-mode driver (UMDRIVERNAME), opens it
 # with OpenAdapter10_2 as the D3D runtime does, answering its callbacks
-# through D3DKMT, and asks which DDI versions it supports (WDDM_DESIGN.md,
+# through D3DKMT, asks which DDI versions it supports, and makes a device
+# on the WDDM 2.0 interface (WDDM_DESIGN.md,
 # W5/W6).
 set -e
 export MSYS_NO_PATHCONV=1
@@ -18,8 +19,12 @@ OUT=../../../storage/tests
 mkdir -p build "$OUT"
 export INCLUDE="$VC/include;$KITS/Include/$VER/ucrt;$KITS/Include/$VER/um;$KITS/Include/$VER/shared"
 export LIB="$VC/lib/x64;$KITS/Lib/$VER/ucrt/x64;$KITS/Lib/$VER/um/x64"
-"$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /D_CRT_SECURE_NO_WARNINGS kmt2.c /Fobuild/kmt2.obj /Febuild/kmt2.exe /link gdi32.lib /SUBSYSTEM:CONSOLE
+"$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /std:c11 /D_CRT_SECURE_NO_WARNINGS kmt2.c /Fobuild/kmt2.obj /Febuild/kmt2.exe /link gdi32.lib /SUBSYSTEM:CONSOLE
 cp build/kmt2.exe "$OUT/"
+# k4umd11.dll: K4's user-mode driver (k4wddm.inf names it), so kmt2 tests
+# W5b's device calls in QEMU. Not run here: it's for K4.
+"$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /LD /D_CRT_SECURE_NO_WARNINGS k4umd11.c /Fobuild/k4umd11.obj /Febuild/k4umd11.dll /link /NOIMPLIB /NOEXP
+cp build/k4umd11.dll "$OUT/"
 (timeout 60 ./build/kmt2.exe >build/kmt2.out 2>build/kmt2.err; echo "exit $?" >>build/kmt2.out) || true
 # trust1 checks signatures as programs and NVIDIA's driver loader do, with
 # Windows' crypt32/wintrust or with the secur32.dll named first.
@@ -31,4 +36,4 @@ cp build/trust1.exe "$OUT/"
 "$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD tls1.c /Fobuild/tls1.obj /Febuild/tls1.exe /link /SUBSYSTEM:CONSOLE
 cp build/tls1.exe build/tls1dll.dll "$OUT/"
 (cd build && ./tls1.exe | grep -q "tls1: pass") || { echo "tls1 fails on Windows"; exit 1; }
-echo "built: kmt2.exe trust1.exe tls1.exe tls1dll.dll"
+echo "built: kmt2.exe k4umd11.dll trust1.exe tls1.exe tls1dll.dll"

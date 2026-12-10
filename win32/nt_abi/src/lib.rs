@@ -258,6 +258,12 @@ pub mod kmt {
     pub const ESCAPE: u64 = 5;
     pub const OPEN_ADAPTER_FROM_GDI_DISPLAY_NAME: u64 = 6;
     pub const OPEN_ADAPTER_FROM_DEVICE_NAME: u64 = 7;
+    pub const CREATE_DEVICE: u64 = 8;
+    pub const DESTROY_DEVICE: u64 = 9;
+    pub const CREATE_CONTEXT_VIRTUAL: u64 = 10;
+    pub const DESTROY_CONTEXT: u64 = 11;
+    pub const CREATE_PAGING_QUEUE: u64 = 12;
+    pub const DESTROY_PAGING_QUEUE: u64 = 13;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

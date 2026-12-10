@@ -605,6 +605,52 @@ back. It took two fixes:
 After that `DxgkDdiStopDevice`, `DxgkDdiRemoveDevice` and the PnP remove
 return 0, and the image is freed.
 
+### W5b, first slice: programs' devices, contexts and paging queues (2026-12-10)
+
+`src/nt/dxgk/kmt.rs`, through gdi32's `D3DKMT*`:
+
+- **Devices.** `CreateDevice` and `DestroyDevice`. A program's first
+  device on an adapter makes its process object in the driver
+  (`DxgkDdiCreateProcess`, not the system one); the object goes with its
+  last device. The WDDM 1 command buffer and lists come back empty.
+- **Contexts.** `CreateContextVirtual` and `DestroyContext`
+  (`DxgkDdiCreateContext` with VirtualAddressing; the driver's private data
+  is copied in and back).
+- **Paging queues.** `CreatePagingQueue` and `DestroyPagingQueue`. Each
+  queue's monitored fence is a kernel page mapped read-only in the program
+  (`FenceValueCPUVirtualAddress`). Nothing pages yet, so it stays 0.
+- **Escapes** may name the program's device and context.
+- Everything goes when the program ends or the adapter stops (queues and
+  fences, contexts, devices, process objects, in that order).
+
+`kmt2.exe` now makes a kernel device, then the user-mode driver's own
+device on the WDDM 2.0 interface (11.32): `CalcPrivateDeviceSize`,
+`CreateDevice`, `DestroyDevice`. It answers the context, paging-queue and
+escape callbacks through D3DKMT. Every other slot of the three callback
+tables prints its name when called, so each run shows what a driver needs
+next. K4 has a user-mode driver for this, `k4umd11.dll`
+(`win32/tests/w35`).
+
+- **Windows (Arc, Windows' dxgkrnl):** Intel's driver makes a paging
+  queue, escapes, then asks for allocations (`AllocateCb`).
+- **QEMU, K4:** device, paging queue (fence read through a read-only page),
+  context with private data and a device escape, then teardown. Passes
+  twice in a row, and K4 unloads after.
+- **Test PC, NVIDIA:**
+  - The driver process, device, two device escapes and the paging queue
+    work.
+  - `CreateSynchronizationObject2Cb` (four monitored fences) and
+    `CreateSynchronizationObjectCb` aren't answered yet, which NVIDIA
+    survives.
+  - `CreateContextVirtual` (node 0, 3569 bytes private) fails:
+    `DxgkDdiCreateContext` calls a `DxgkCb` callback VEILOS lacks and
+    returns `STATUS_NO_MEMORY`. That is most likely
+    `DxgkCbCreateContextAllocation` (a program context's own GPU memory).
+  - Unload is clean after.
+
+Next: context allocations (create, map in the GPU address space, destroy)
+and synchronization objects, then `AllocateCb`.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

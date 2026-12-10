@@ -521,7 +521,8 @@ static NTSTATUS CreateContext(HANDLE dev, DXGKARG_CREATECONTEXT *a) {
     a->ContextInfo.DmaBufferPrivateDataSize = 16 << 10;
     a->ContextInfo.AllocationListSize = 16;
     a->ContextInfo.PatchLocationListSize = 16;
-    LOG("context %p on node %u (flags %x)", c, a->NodeOrdinal, a->Flags.Value);
+    LOG("context %p on node %u (flags %x, %u bytes private data, first %08x)", c, a->NodeOrdinal, a->Flags.Value,
+        a->PrivateDriverDataSize, a->pPrivateDriverData && a->PrivateDriverDataSize >= 4 ? *(ULONG *)a->pPrivateDriverData : 0);
     return STATUS_SUCCESS;
 }
 
@@ -702,10 +703,12 @@ static NTSTATUS ControlInterrupt(HANDLE ctx, const DXGK_INTERRUPT_TYPE type, BOO
 // with its bytes reversed, from a driver that saw no device.
 static NTSTATUS Escape(HANDLE ctx, const DXGKARG_ESCAPE *a) {
     ULONG *d = (ULONG *)a->pPrivateDriverData;
-    UNREFERENCED_PARAMETER(ctx);
-    if (!d || a->PrivateDriverDataSize < 8 || a->hDevice) return STATUS_INVALID_PARAMETER;
+    if (!d || a->PrivateDriverDataSize < 8) return STATUS_INVALID_PARAMETER;
+    // A program's device and context (W5b) are K4's own.
+    if (a->hDevice && ((K4DEV *)a->hDevice)->k != (K4 *)ctx) return STATUS_INVALID_PARAMETER;
+    if (a->hContext && ((K4CTX *)a->hContext)->k != (K4 *)ctx) return STATUS_INVALID_PARAMETER;
     d[1] = RtlUlongByteSwap(d[0]);
-    LOG("escape %08x -> %08x", d[0], d[1]);
+    LOG("escape %08x -> %08x (device %p, context %p)", d[0], d[1], a->hDevice, a->hContext);
     return STATUS_SUCCESS;
 }
 

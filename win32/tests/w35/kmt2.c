@@ -1,8 +1,10 @@
 // The D3D11 user-mode driver of the first hardware adapter, opened as the
 // D3D runtime opens it: LoadLibrary the DLL the adapter names
 // (KMTQAITYPE_UMDRIVERNAME), OpenAdapter10_2 with the runtime's adapter
-// callbacks (answered here through D3DKMT), then GetSupportedVersions and
-// CloseAdapter. Each callback the driver makes is printed.
+// callbacks (answered here through D3DKMT), then GetSupportedVersions, a
+// device on the WDDM 2.0 interface (W5b: a kernel device, then the driver's
+// CreateDevice and DestroyDevice), and CloseAdapter. Each callback the
+// driver makes is printed.
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +63,183 @@ static HRESULT APIENTRY QueryAdapterInfoCb2(HANDLE rt, const D3DDDICB_QUERYADAPT
     one.pPrivateDriverData = q->pPrivateDriverData;
     one.PrivateDriverDataSize = q->PrivateDriverDataSize;
     return QueryAdapterInfoCb(rt, &one);
+}
+
+// ---- A device (W5b): the runtime's kernel device, then the driver's ----
+//
+// The runtime makes a kernel device (D3DKMTCreateDevice) and gives the
+// driver callbacks that reach it. The ones answered here go through
+// D3DKMT; every other slot of the three callback tables is a stub that
+// prints its name, so what the driver needs next shows up.
+
+#include "cbnames.h"
+
+static D3DKMT_HANDLE g_device;
+
+static HRESULT unanswered(const char *const *names, UINT n, const char *table, UINT i, void *x0, void *x1) {
+    g_calls++;
+    if (i < n) printf("kmt2:   callback %s (%p, %p): not answered\n", names[i], x0, x1);
+    else printf("kmt2:   %s callback #%u (%p, %p): not answered\n", table, i, x0, x1);
+    return E_NOTIMPL;
+}
+
+#define STUB(t, d, k) static HRESULT APIENTRY t##_##d##_##k(void *x0, void *x1, void *x2, void *x3) { \
+    return unanswered(g_##t##_names, sizeof g_##t##_names / sizeof *g_##t##_names, #t, (d) * 10 + (k), x0, x1); }
+#define TEN(t, d) STUB(t, d, 0) STUB(t, d, 1) STUB(t, d, 2) STUB(t, d, 3) STUB(t, d, 4) \
+    STUB(t, d, 5) STUB(t, d, 6) STUB(t, d, 7) STUB(t, d, 8) STUB(t, d, 9)
+#define LIST(t, d) t##_##d##_0, t##_##d##_1, t##_##d##_2, t##_##d##_3, t##_##d##_4, \
+    t##_##d##_5, t##_##d##_6, t##_##d##_7, t##_##d##_8, t##_##d##_9,
+TEN(kt, 0) TEN(kt, 1) TEN(kt, 2) TEN(kt, 3) TEN(kt, 4) TEN(kt, 5) TEN(kt, 6) TEN(kt, 7)
+TEN(core, 0) TEN(core, 1) TEN(core, 2) TEN(core, 3) TEN(core, 4) TEN(core, 5)
+TEN(dxgi, 0)
+typedef void *Slot;
+static const Slot g_kt_stubs[] = { LIST(kt, 0) LIST(kt, 1) LIST(kt, 2) LIST(kt, 3) LIST(kt, 4) LIST(kt, 5) LIST(kt, 6) LIST(kt, 7) };
+static const Slot g_core_stubs[] = { LIST(core, 0) LIST(core, 1) LIST(core, 2) LIST(core, 3) LIST(core, 4) LIST(core, 5) };
+static const Slot g_dxgi_stubs[] = { LIST(dxgi, 0) };
+_Static_assert(sizeof(D3DDDI_DEVICECALLBACKS) <= sizeof g_kt_stubs, "more device callbacks than stubs");
+_Static_assert(sizeof(D3DWDDM2_6DDI_CORELAYER_DEVICECALLBACKS) <= sizeof g_core_stubs, "more core-layer callbacks than stubs");
+_Static_assert(sizeof(DXGI_DDI_BASE_CALLBACKS) <= sizeof g_dxgi_stubs, "more DXGI callbacks than stubs");
+
+static HRESULT APIENTRY CreateContextVirtualCb(HANDLE rt, D3DDDICB_CREATECONTEXTVIRTUAL *c) {
+    D3DKMT_CREATECONTEXTVIRTUAL k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.NodeOrdinal = c->NodeOrdinal;
+    k.EngineAffinity = c->EngineAffinity;
+    k.Flags = c->Flags;
+    k.pPrivateDriverData = c->pPrivateDriverData;
+    k.PrivateDriverDataSize = c->PrivateDriverDataSize;
+    k.ClientHint = D3DKMT_CLIENTHINT_DX11;
+    st = D3DKMTCreateContextVirtual(&k);
+    printf("kmt2:   callback CreateContextVirtual (node %u, engines %#x, flags %#x, %u bytes private) -> %#lx, context %s\n",
+           c->NodeOrdinal, c->EngineAffinity, c->Flags.Value, c->PrivateDriverDataSize, st, k.hContext ? "made" : "none");
+    if (st < 0) return E_FAIL;
+    c->hContext = (HANDLE)(UINT_PTR)k.hContext;
+    return S_OK;
+}
+
+static HRESULT APIENTRY DestroyContextCb(HANDLE rt, const D3DDDICB_DESTROYCONTEXT *c) {
+    D3DKMT_DESTROYCONTEXT k = {(D3DKMT_HANDLE)(UINT_PTR)c->hContext};
+    NTSTATUS st = D3DKMTDestroyContext(&k);
+    g_calls++;
+    printf("kmt2:   callback DestroyContext -> %#lx\n", st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
+static HRESULT APIENTRY CreatePagingQueueCb(HANDLE rt, D3DDDICB_CREATEPAGINGQUEUE *q) {
+    D3DKMT_CREATEPAGINGQUEUE k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.Priority = q->Priority;
+    k.PhysicalAdapterIndex = q->PhysicalAdapterIndex;
+    st = D3DKMTCreatePagingQueue(&k);
+    printf("kmt2:   callback CreatePagingQueue (priority %d, adapter %u) -> %#lx, queue %s, fence %s, fence value %s\n",
+           q->Priority, q->PhysicalAdapterIndex, st, k.hPagingQueue ? "made" : "none", k.hSyncObject ? "made" : "none",
+           k.FenceValueCPUVirtualAddress ? "mapped" : "none");
+    if (st < 0) return E_FAIL;
+    q->hPagingQueue = k.hPagingQueue;
+    q->hSyncObject = k.hSyncObject;
+    q->FenceValueCPUVirtualAddress = k.FenceValueCPUVirtualAddress;
+    return S_OK;
+}
+
+static HRESULT APIENTRY DestroyPagingQueueCb(HANDLE rt, const D3DDDI_DESTROYPAGINGQUEUE *q) {
+    D3DDDI_DESTROYPAGINGQUEUE k = {q->hPagingQueue};
+    NTSTATUS st = D3DKMTDestroyPagingQueue(&k);
+    g_calls++;
+    printf("kmt2:   callback DestroyPagingQueue -> %#lx\n", st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
+// The device the driver names is the runtime's: the kernel device here.
+static HRESULT APIENTRY EscapeCb(HANDLE rt, const D3DDDICB_ESCAPE *e) {
+    D3DKMT_ESCAPE k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hAdapter = g_adapter;
+    k.hDevice = e->hDevice ? g_device : 0;
+    k.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    k.Flags = e->Flags;
+    k.pPrivateDriverData = e->pPrivateDriverData;
+    k.PrivateDriverDataSize = e->PrivateDriverDataSize;
+    k.hContext = (D3DKMT_HANDLE)(UINT_PTR)e->hContext;
+    printf("kmt2:   callback Escape (%u bytes, device %s, context %#x), driver sends:", e->PrivateDriverDataSize, e->hDevice ? "yes" : "no", k.hContext);
+    dump(e->pPrivateDriverData, e->PrivateDriverDataSize);
+    st = D3DKMTEscape(&k);
+    printf("\nkmt2:     -> %#lx\n", st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
+// The driver's D3D11 device on the WDDM 2.0 interface (11.32), as the D3D
+// runtime of Windows 10 opens one, then destroyed. `version`: the driver's
+// own entry for that interface (from GetSupportedVersions).
+static void try_device(D3D10_2DDI_ADAPTERFUNCS *funcs, D3D10DDI_HADAPTER adapter, UINT64 version) {
+    D3DKMT_CREATEDEVICE kd = {0};
+    D3DKMT_DESTROYDEVICE dd = {0};
+    D3D10DDIARG_CALCPRIVATEDEVICESIZE calc = {0};
+    D3D10DDIARG_CREATEDEVICE cd = {0};
+    static union { D3DDDI_DEVICECALLBACKS t; Slot s[80]; } kt;
+    static union { D3DWDDM2_6DDI_CORELAYER_DEVICECALLBACKS t; Slot s[60]; } core;
+    static union { DXGI_DDI_BASE_CALLBACKS t; Slot s[10]; } dxgi;
+    static union { D3DWDDM2_0DDI_DEVICEFUNCS t; Slot s[1024]; } dev;
+    static Slot dxgi_funcs[256];
+    static PFND3D10DDI_RETRIEVESUBOBJECT retrieve;
+    int rt_device = 0x5678, rt_core = 0x9abc;
+    SIZE_T size;
+    void *mem;
+    NTSTATUS st;
+    HRESULT hr;
+    int before;
+
+    if (!funcs->pfnCalcPrivateDeviceSize || !funcs->pfnCreateDevice) { printf("kmt2: no CreateDevice\n"); return; }
+    kd.hAdapter = g_adapter;
+    st = D3DKMTCreateDevice(&kd);
+    printf("kmt2: D3DKMTCreateDevice -> %#lx, device %s\n", st, kd.hDevice ? "made" : "none");
+    if (st < 0) return;
+    g_device = kd.hDevice;
+
+    memcpy(kt.s, g_kt_stubs, sizeof kt.s);
+    memcpy(core.s, g_core_stubs, sizeof core.s);
+    memcpy(dxgi.s, g_dxgi_stubs, sizeof dxgi.s);
+    kt.t.pfnCreateContextVirtualCb = CreateContextVirtualCb;
+    kt.t.pfnDestroyContextCb = DestroyContextCb;
+    kt.t.pfnEscapeCb = EscapeCb;
+    kt.t.pfnCreatePagingQueueCb = CreatePagingQueueCb;
+    kt.t.pfnDestroyPagingQueueCb = DestroyPagingQueueCb;
+
+    calc.Interface = (UINT)(version >> 32);
+    calc.Version = (UINT)version;
+    size = funcs->pfnCalcPrivateDeviceSize(adapter, &calc);
+    printf("kmt2: CalcPrivateDeviceSize (interface %u.%u, build %u) -> %zu bytes\n", calc.Interface >> 16, calc.Interface & 0xFFFF, calc.Version >> 16, size);
+    mem = size ? calloc(1, size) : NULL;
+    if (!mem) { printf("kmt2: no device memory\n"); goto out; }
+    cd.hRTDevice.handle = &rt_device;
+    cd.Interface = calc.Interface;
+    cd.Version = calc.Version;
+    cd.pKTCallbacks = &kt.t;
+    cd.pWDDM2_0DeviceFuncs = &dev.t;
+    cd.hDrvDevice.pDrvPrivate = mem;
+    cd.DXGIBaseDDI.pDXGIBaseCallbacks = &dxgi.t;
+    cd.DXGIBaseDDI.pDXGIDDIBaseFunctions5 = (DXGI1_4_DDI_BASE_FUNCTIONS *)dxgi_funcs;
+    cd.hRTCoreLayer.handle = &rt_core;
+    cd.pWDDM2_6UMCallbacks = &core.t;
+    cd.ppfnRetrieveSubObject = &retrieve;
+    before = g_calls;
+    hr = funcs->pfnCreateDevice(adapter, &cd);
+    printf("kmt2: CreateDevice -> %#lx after %d callback(s); DestroyDevice %s\n", hr, g_calls - before, dev.t.pfnDestroyDevice ? "given" : "missing");
+    if (SUCCEEDED(hr) && dev.t.pfnDestroyDevice) {
+        before = g_calls;
+        dev.t.pfnDestroyDevice(cd.hDrvDevice);
+        printf("kmt2: DestroyDevice after %d callback(s)\n", g_calls - before);
+    }
+    free(mem);
+out:
+    dd.hDevice = g_device;
+    st = D3DKMTDestroyDevice(&dd);
+    printf("kmt2: D3DKMTDestroyDevice -> %#lx\n", st);
+    g_device = 0;
 }
 
 // kmt2 [DLL] [trace]: DLL is the user-mode driver to load instead of the
@@ -151,6 +330,14 @@ int wmain(int argc, wchar_t **argv) {
         printf("kmt2: GetSupportedVersions -> %#lx, %u version(s):", hr, n);
         for (i = 0; SUCCEEDED(hr) && v && i < n; i++) printf(" %u.%u/%u", (UINT)(v[i] >> 48), (UINT)(v[i] >> 32) & 0xFFFF, (UINT)(v[i] >> 16) & 0xFFFF);
         printf("\n");
+        // A device on the WDDM 2.0 interface, if the driver has it.
+        for (i = 0; SUCCEEDED(hr) && v && i < n; i++) {
+            if ((UINT)(v[i] >> 32) == ((D3D11_DDI_MAJOR_VERSION << 16) | 32)) {
+                try_device(&funcs, open.hAdapter, v[i]);
+                break;
+            }
+        }
+        if (SUCCEEDED(hr) && v && i == n) printf("kmt2: no WDDM 2.0 interface (11.32): no device\n");
         free(v);
     }
     if (funcs.pfnCloseAdapter) {
