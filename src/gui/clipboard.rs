@@ -75,7 +75,113 @@ pub enum ClipboardData {
     Text(String),
     FilePaths(Vec<String>),
     Binary(Vec<u8>),
+    /// A Windows program's copy: its formats, as bytes (encrypted with the
+    /// entry's key outside the PUBLIC channel). Its text and files paste
+    /// in VEILOS's apps too (`format_text`, `format_files`).
+    Formats(Vec<(FormatKey, Vec<u8>)>),
     Empty,
+}
+
+/// A Windows clipboard format: a standard one by number, a registered one
+/// by name (each process numbers those its own way).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatKey {
+    Std(u32),
+    Named(String),
+}
+
+pub const CF_TEXT: u32 = 1;
+pub const CF_DIB: u32 = 8;
+pub const CF_UNICODETEXT: u32 = 13;
+pub const CF_HDROP: u32 = 15;
+/// Explorer's "copy or move" for files on the clipboard: DROPEFFECT_MOVE
+/// (2) for a cut, DROPEFFECT_COPY | DROPEFFECT_LINK (5) for a copy.
+pub const PREFERRED_DROPEFFECT: &str = "Preferred DropEffect";
+
+/// The most a program's copy may hold, all formats together.
+pub const FORMATS_MAX: usize = 64 << 20;
+
+/// Text as CF_UNICODETEXT's bytes (UTF-16LE, NUL-ended).
+pub fn unicode_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain(core::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// A VEILOS path as Windows programs see it.
+fn dos(path: &str) -> String {
+    format!("C:{}", path.replace('/', "\\"))
+}
+
+/// A Windows path (C:\...) as a VEILOS path; None for another drive.
+fn from_dos(p: &str) -> Option<String> {
+    let rest = match p.as_bytes() {
+        [d, b':', ..] if d.eq_ignore_ascii_case(&b'c') => &p[2..],
+        [_, b':', ..] => return None,
+        _ => p,
+    };
+    let v = rest.replace('\\', "/");
+    Some(if v.starts_with('/') { v } else { format!("/{}", v) })
+}
+
+/// Files as CF_HDROP's DROPFILES block: the header (pFiles, pt, fNC,
+/// fWide), then the wide C:\ paths, each NUL-ended, and one more NUL.
+pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::new();
+    for v in [20u32, 0, 0, 0, 1] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for p in paths {
+        for u in dos(p).encode_utf16().chain(core::iter::once(0)) {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    b.extend_from_slice(&[0, 0]);
+    b
+}
+
+/// The paths in a DROPFILES block (VEILOS paths; others left out).
+pub fn hdrop_paths(b: &[u8]) -> Vec<String> {
+    if b.len() < 20 {
+        return Vec::new();
+    }
+    let at = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    let wide = u32::from_le_bytes([b[16], b[17], b[18], b[19]]) != 0;
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = at;
+    loop {
+        let c = if wide {
+            if i + 1 >= b.len() { break; }
+            let u = u16::from_le_bytes([b[i], b[i + 1]]);
+            i += 2;
+            u as u32
+        } else {
+            if i >= b.len() { break; }
+            i += 1;
+            b[i - 1] as u32
+        };
+        if c == 0 {
+            if cur.is_empty() {
+                break;
+            }
+            if let Some(p) = from_dos(&cur) {
+                out.push(p);
+            }
+            cur.clear();
+        } else {
+            cur.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+        }
+    }
+    out
+}
+
+/// CF_UNICODETEXT's (or CF_TEXT's, Latin-1) text, up to its NUL.
+fn text_of(key: u32, b: &[u8]) -> String {
+    if key == CF_UNICODETEXT {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    } else {
+        b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect()
+    }
 }
 
 impl ClipboardData {
@@ -84,6 +190,7 @@ impl ClipboardData {
             Self::Text(s) => s.is_empty(),
             Self::FilePaths(v) => v.is_empty(),
             Self::Binary(b) => b.is_empty(),
+            Self::Formats(f) => f.is_empty(),
             Self::Empty => true,
         }
     }
@@ -97,6 +204,13 @@ impl ClipboardData {
                 if paths.len() == 1 { paths[0].clone() } else { format!("{} files", paths.len()) }
             }
             Self::Binary(b) => format!("[{} bytes]", b.len()),
+            Self::Formats(f) => {
+                if f.iter().any(|e| e.0 == FormatKey::Std(CF_DIB)) {
+                    String::from("[a picture]")
+                } else {
+                    format!("[{} formats]", f.len())
+                }
+            }
             Self::Empty => String::from("(empty)"),
         }
     }
@@ -167,7 +281,7 @@ impl ClipboardManager {
 
     /// At sign-in: this user's clipboard (`home` None for the guest).
     pub fn start_session(&mut self, home: Option<String>) {
-        self.history.clear();
+        self.clear_history();
         self.user_home = home;
         self.load_persisted();
     }
@@ -176,14 +290,61 @@ impl ClipboardManager {
     /// forget everything, so the next user can't paste it.
     pub fn end_session(&mut self) {
         self.persist();
-        self.history.clear();
+        self.clear_history();
         self.user_home = None;
+    }
+
+    /// Every entry gone, with its key.
+    fn clear_history(&mut self) {
+        for e in self.history.drain(..) {
+            if let Some(kh) = e.key_handle {
+                crate::security::encryption::kernel_forget_key(kh);
+            }
+        }
+    }
+
+    /// Entry `idx`'s format `key` only (the others not decrypted).
+    pub fn format_at(&mut self, idx: usize, key: &FormatKey) -> Option<Vec<u8>> {
+        let e = self.history.get(idx)?;
+        if e.consumed { return None; }
+        match &e.data {
+            ClipboardData::Formats(f) => {
+                let d = &f.iter().find(|x| &x.0 == key)?.1;
+                match e.key_handle {
+                    Some(kh) => crate::security::encryption::kernel_decrypt(kh, d).ok(),
+                    None => Some(d.clone()),
+                }
+            }
+            _ => self.formats_at(idx).into_iter().find(|x| &x.0 == key).map(|x| x.1),
+        }
+    }
+
+    /// Entry `idx`'s formats and their sizes, without reading them out
+    /// (a program lists the formats often: EnumClipboardFormats).
+    pub fn format_list_at(&mut self, idx: usize) -> Vec<(FormatKey, usize)> {
+        let Some(e) = self.history.get(idx) else { return Vec::new() };
+        if e.consumed { return Vec::new(); }
+        match &e.data {
+            // Encrypted: the nonce (12 bytes) and tag (16) aren't the data.
+            ClipboardData::Formats(f) => f.iter().map(|(k, d)| {
+                (k.clone(), if e.key_handle.is_some() { d.len().saturating_sub(28) } else { d.len() })
+            }).collect(),
+            // The desktop's text and files: small, made as asked.
+            _ => self.formats_at(idx).into_iter().map(|(k, d)| (k, d.len())).collect(),
+        }
     }
 
     pub fn push(&mut self, entry: ClipboardEntry) {
         SEQUENCE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.history.insert(0, entry);
-        while self.history.len() > self.max_history { self.history.pop(); }
+        while self.history.len() > self.max_history {
+            // Its key goes with it.
+            if let Some(old) = self.history.pop() {
+                if let Some(kh) = old.key_handle {
+                    crate::security::encryption::kernel_forget_key(kh);
+                }
+            }
+        }
     }
 
     /// Get latest non-consumed entry accessible by pid.
@@ -208,15 +369,18 @@ impl ClipboardManager {
 
         // Encrypt for non-PUBLIC channels.
         let (data, key_handle, compressed_manifest) = if channel != ClipboardChannel::Public {
-            match crate::security::encryption::cen_generate_key(
+            // The kernel's own key (whichever program runs right now
+            // doesn't decide: encryption::kernel_*).
+            let kh = crate::security::encryption::kernel_generate_key(
                 crate::security::encryption::FeatureTag::new("clipboard"),
-                crate::security::encryption::SecurityLevel::Standard, None,
-            ) {
-                Ok(kh) => match crate::security::encryption::cen_encrypt(kh, text_bytes, None) {
-                    Ok(enc) => (ClipboardData::Binary(enc), Some(kh), None),
-                    Err(_) => (ClipboardData::Text(text), None, None),
-                },
-                Err(_) => (ClipboardData::Text(text), None, None),
+                crate::security::encryption::SecurityLevel::Standard,
+            );
+            match crate::security::encryption::kernel_encrypt(kh, text_bytes) {
+                Ok(enc) => (ClipboardData::Binary(enc), Some(kh), None),
+                Err(_) => {
+                    crate::security::encryption::kernel_forget_key(kh);
+                    (ClipboardData::Text(text), None, None)
+                }
             }
         } else {
             if use_compression {
@@ -263,6 +427,117 @@ impl ClipboardManager {
         );
     }
 
+    /// A Windows program's copy (user32's CloseClipboard): every format
+    /// it shares. Its text, if any, is the clipboard's text for VEILOS too.
+    pub fn copy_formats(&mut self, formats: Vec<(FormatKey, Vec<u8>)>, pid: u32, tell: bool) {
+        // None: a program emptied the clipboard (only its private formats,
+        // or nothing, on it): nothing to paste, for anyone, until the next
+        // copy. Said only when there's something.
+        let tell = tell && !formats.is_empty();
+        let ms = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let channel = self.active_channel;
+        // Outside the PUBLIC channel, encrypted, as text is (copy_text).
+        let mut key_handle = None;
+        let formats = if channel != ClipboardChannel::Public {
+            let kh = crate::security::encryption::kernel_generate_key(
+                crate::security::encryption::FeatureTag::new("clipboard"),
+                crate::security::encryption::SecurityLevel::Standard,
+            );
+            // Every format, or (one can't be) none, kept as it is, as
+            // copy_text keeps text it can't encrypt.
+            let enc: Option<Vec<(FormatKey, Vec<u8>)>> = formats.iter().map(|(k, d)| {
+                crate::security::encryption::kernel_encrypt(kh, d).ok().map(|e| (k.clone(), e))
+            }).collect();
+            match enc {
+                Some(e) => {
+                    key_handle = Some(kh);
+                    e
+                }
+                None => {
+                    crate::security::encryption::kernel_forget_key(kh);
+                    formats
+                }
+            }
+        } else {
+            formats
+        };
+        let is_cut = formats_cut(&formats, key_handle);
+        self.push(ClipboardEntry {
+            data: ClipboardData::Formats(formats), channel,
+            storage: self.default_storage, timestamp_ms: ms, source_pid: pid,
+            key_handle, is_cut, consumed: false, compressed_manifest: None,
+        });
+        // Its text is kept as text is (persist).
+        if self.default_storage == ClipboardStorage::Permanent { self.persist(); }
+        if tell {
+            crate::gui::desktop::notify(
+                crate::gui::desktop::NotifCategory::Info, "Clipboard",
+                &format!("Copied to {} channel", channel.as_str()),
+            );
+        }
+    }
+
+    /// Entry `idx`'s data as Windows formats: a program's own, or what the
+    /// desktop copied made into them (text as CF_UNICODETEXT; files as
+    /// CF_HDROP, "Preferred DropEffect" and "FileNameW", as Explorer puts
+    /// them). Empty if it can't be read.
+    pub fn formats_at(&mut self, idx: usize) -> Vec<(FormatKey, Vec<u8>)> {
+        let Some(e) = self.history.get(idx) else { return Vec::new() };
+        if e.consumed { return Vec::new(); }
+        match &e.data {
+            ClipboardData::Formats(f) => match e.key_handle {
+                Some(kh) => f.iter().filter_map(|(k, d)| {
+                    crate::security::encryption::kernel_decrypt(kh, d).ok().map(|p| (k.clone(), p))
+                }).collect(),
+                None => f.clone(),
+            },
+            ClipboardData::FilePaths(paths) => {
+                let effect: u32 = if e.is_cut { 2 } else { 5 };
+                let mut first: Vec<u8> = Vec::new();
+                if let Some(p) = paths.first() {
+                    first = unicode_bytes(&dos(p));
+                }
+                alloc::vec![
+                    (FormatKey::Std(CF_HDROP), hdrop_bytes(paths)),
+                    (FormatKey::Named(String::from(PREFERRED_DROPEFFECT)), effect.to_le_bytes().to_vec()),
+                    (FormatKey::Named(String::from("FileNameW")), first),
+                ]
+            }
+            _ => {
+                // Text (plain, compressed or encrypted): as copy_text kept it.
+                let peek = e.storage == ClipboardStorage::Clear;
+                let text = if peek {
+                    // Reading the formats isn't the paste that uses it up.
+                    let was = self.history[idx].storage;
+                    self.history[idx].storage = ClipboardStorage::Transient;
+                    let t = self.paste_text_at(idx);
+                    self.history[idx].storage = was;
+                    t
+                } else {
+                    self.paste_text_at(idx)
+                };
+                match text {
+                    Some(t) => alloc::vec![(FormatKey::Std(CF_UNICODETEXT), unicode_bytes(&t))],
+                    None => Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// The text paste_text would give, without using up an entry kept
+    /// until its first paste (CLEAR storage): GetClipboardSequenceNumber
+    /// and a look at the text's length aren't pastes.
+    pub fn peek_text(&mut self, pid: u32) -> Option<String> {
+        let idx = self.latest_for_pid(pid)?;
+        let was = self.history[idx].storage;
+        if was == ClipboardStorage::Clear {
+            self.history[idx].storage = ClipboardStorage::Transient;
+        }
+        let t = self.paste_text_at(idx);
+        self.history[idx].storage = was;
+        t
+    }
+
     pub fn paste_text(&mut self, pid: u32) -> Option<String> {
         let idx = self.latest_for_pid(pid)?;
         self.paste_text_at(idx)
@@ -283,9 +558,15 @@ impl ClipboardManager {
             }
             ClipboardData::Binary(enc) => {
                 if let Some(kh) = self.history[idx].key_handle {
-                    crate::security::encryption::cen_decrypt(kh, enc, None).ok()
+                    crate::security::encryption::kernel_decrypt(kh, enc).ok()
                         .and_then(|b| core::str::from_utf8(&b).ok().map(String::from))
                 } else { None }
+            }
+            // A program's copy: its text.
+            ClipboardData::Formats(_) => {
+                let f = self.formats_at(idx);
+                f.iter().find(|e| e.0 == FormatKey::Std(CF_UNICODETEXT)).map(|e| text_of(CF_UNICODETEXT, &e.1))
+                    .or_else(|| f.iter().find(|e| e.0 == FormatKey::Std(CF_TEXT)).map(|e| text_of(CF_TEXT, &e.1)))
             }
             _ => None,
         };
@@ -305,8 +586,13 @@ impl ClipboardManager {
         if newest.is_some_and(|i| self.history[i].consumed && self.history[i].is_cut) {
             return false;
         }
-        self.latest_for_pid(pid)
-            .is_some_and(|i| matches!(&self.history[i].data, ClipboardData::FilePaths(p) if !p.is_empty()))
+        let Some(i) = self.latest_for_pid(pid) else { return false };
+        match &self.history[i].data {
+            ClipboardData::FilePaths(p) => !p.is_empty(),
+            // A program's files (CF_HDROP: Explorer's, say).
+            ClipboardData::Formats(f) => f.iter().any(|e| e.0 == FormatKey::Std(CF_HDROP)),
+            _ => false,
+        }
     }
 
     pub fn paste_files(&mut self, pid: u32) -> Option<(Vec<String>, bool)> {
@@ -324,6 +610,13 @@ impl ClipboardManager {
         let idx = self.latest_for_pid(pid)?;
         let result = match &self.history[idx].data {
             ClipboardData::FilePaths(p) => Some((p.clone(), self.history[idx].is_cut)),
+            ClipboardData::Formats(_) => {
+                let f = self.formats_at(idx);
+                f.iter().find(|e| e.0 == FormatKey::Std(CF_HDROP))
+                    .map(|e| hdrop_paths(&e.1))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (p, self.history[idx].is_cut))
+            }
             _ => None,
         };
         // A cut is used up by its paste (the files have moved), as on Windows.
@@ -371,6 +664,17 @@ impl ClipboardManager {
                         if entry.is_cut { "CUT" } else { "COPY" }, joined);
                     if buf.len() + line.len() <= self.file_size_limit {
                         buf.extend_from_slice(line.as_bytes());
+                    }
+                }
+                // A program's copy: its text only (pictures and its other
+                // formats are for this session).
+                ClipboardData::Formats(f) if entry.key_handle.is_none() => {
+                    let text = f.iter().find(|e| e.0 == FormatKey::Std(CF_UNICODETEXT)).map(|e| text_of(CF_UNICODETEXT, &e.1));
+                    if let Some(t) = text.filter(|t| !t.is_empty()) {
+                        let line = format!("T|{}|{}|{}\n", entry.channel.as_str(), entry.timestamp_ms, t.replace('\n', "\\n"));
+                        if buf.len() + line.len() <= self.file_size_limit {
+                            buf.extend_from_slice(line.as_bytes());
+                        }
                     }
                 }
                 ClipboardData::Empty => {
@@ -447,6 +751,17 @@ impl ClipboardManager {
 }
 
 pub static CLIPBOARD: Mutex<ClipboardManager> = Mutex::new(ClipboardManager::new());
+
+/// Is a program's copy of files a cut: "Preferred DropEffect" says
+/// DROPEFFECT_MOVE (Explorer's Cut).
+fn formats_cut(f: &[(FormatKey, Vec<u8>)], key: Option<crate::security::encryption::KeyHandle>) -> bool {
+    let Some(e) = f.iter().find(|e| e.0 == FormatKey::Named(String::from(PREFERRED_DROPEFFECT))) else { return false };
+    let d = match key {
+        Some(kh) => crate::security::encryption::kernel_decrypt(kh, &e.1).unwrap_or_default(),
+        None => e.1.clone(),
+    };
+    d.len() >= 4 && u32::from_le_bytes([d[0], d[1], d[2], d[3]]) & 7 == 2
+}
 
 /// Counts the entries ever copied (GetClipboardSequenceNumber).
 pub static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);

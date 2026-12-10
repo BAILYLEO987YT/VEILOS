@@ -3514,6 +3514,36 @@ fn drop_hint(sources: &[alloc::string::String], x: i32, y: i32) -> Option<alloc:
     Some(alloc::format!("{} to {}", verb, place))
 }
 
+/// What is at (x, y) for a drag a Windows program started (nt::clip):
+/// nt_abi::clip::drag::AT_PROGRAM and the desktop window (a program's;
+/// nt::clip sees whether it's the dragger's own), AT_DESKTOP (a folder
+/// that takes the drag's `files`: the desktop's, one on it, a File
+/// Manager's), or AT_NOTHING. Not the Recycle Bin: a program's files are
+/// copied, never moved or deleted.
+pub fn program_drag_at(files: &[alloc::string::String], x: i32, y: i32) -> (u32, Option<u32>) {
+    use nt_abi::clip::drag;
+    match drop_at(files, x, y) {
+        DropAt::Program(id) => (drag::AT_PROGRAM, Some(id)),
+        DropAt::Folder { .. } if !files.is_empty() => (drag::AT_DESKTOP, None),
+        _ => (drag::AT_NOTHING, None),
+    }
+}
+
+/// A Windows program's files let go at (x, y) on a folder (program_drag_at
+/// said AT_DESKTOP): copied there, as Explorer copies what a program drops.
+pub fn program_drop(files: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+    if let DropAt::Folder { dest, fm } = drop_at(&files, x, y) {
+        let todo = not_in(files, &dest);
+        if todo.is_empty() {
+            return;
+        }
+        match fm {
+            Some(idx) => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_into(todo, dest, false),
+            None => crate::gui::desktop_files::drop_into(todo, dest, false),
+        }
+    }
+}
+
 /// Files dragged (from a File Manager or the desktop) let go at (x, y).
 pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
     match drop_at(&sources, x, y) {

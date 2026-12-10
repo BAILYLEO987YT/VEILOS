@@ -119,6 +119,10 @@ syscall_stubs! {
     VeilUserQuery, ZwVeilUserQuery => sys::VEIL_USER_QUERY;
     VeilUserReply, ZwVeilUserReply => sys::VEIL_USER_REPLY;
     VeilUserDrop, ZwVeilUserDrop => sys::VEIL_USER_DROP;
+    VeilClipPublish, ZwVeilClipPublish => sys::VEIL_CLIP_PUBLISH;
+    VeilClipFormats, ZwVeilClipFormats => sys::VEIL_CLIP_FORMATS;
+    VeilClipRead, ZwVeilClipRead => sys::VEIL_CLIP_READ;
+    VeilDrag, ZwVeilDrag => sys::VEIL_DRAG;
     VeilGpu3d, ZwVeilGpu3d => sys::VEIL_GPU3D;
     VeilSound, ZwVeilSound => sys::VEIL_SOUND;
     VeilCred, ZwVeilCred => sys::VEIL_CRED;

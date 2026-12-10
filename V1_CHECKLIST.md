@@ -196,7 +196,7 @@ Steps 1-4 can be tested in QEMU (OVMF for UEFI, `-device qemu-xhci`, `-device nv
 
 **Clipboard and data safety**
 - [x] Secure clipboard channels: Public, Private, Sensitive, App-restricted
-- [ ] Secure drag-and-drop channels *(checked 2026-11-17: there never was drag-and-drop channel code, in the tree or its history. The channels (PUBLIC, PRIVATE, SENSITIVE, APP_RESTRICTED) are the clipboard's (`clipboard.rs`, encrypted). Drag-and-drop is the desktop copying a file between File Manager windows or to the desktop; since 2026-11-17 it checks the signed-in user may write there (a guest can't, and in Security Mode only root changes /system and /etc), as their programs must. Windows programs' OLE drag-and-drop (`RegisterDragDrop`) is a stub.)*
+- [ ] Secure drag-and-drop channels *(checked 2026-11-17: there never was drag-and-drop channel code, in the tree or its history. The channels (PUBLIC, PRIVATE, SENSITIVE, APP_RESTRICTED) are the clipboard's (`clipboard.rs`, encrypted). Drag-and-drop is the desktop copying a file between File Manager windows or to the desktop; since 2026-11-17 it checks the signed-in user may write there (a guest can't, and in Security Mode only root changes /system and /etc), as their programs must. Since 2026-12-10 Windows programs' OLE drag-and-drop works, between programs and with the desktop (WIN32_DESIGN.md A6); it has no channels of its own.)*
 
 **Smart security UX**
 - [~] Smart error explanations *(missing-import errors name the function; nothing more general)*

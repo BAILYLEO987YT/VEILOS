@@ -833,6 +833,8 @@ pub fn on_process_exit(process: &Arc<Process>) {
     }
     // Its CPU-time slot goes back (the Task Manager's figures).
     crate::sched::kthread::forget_cpu_time(process.pid);
+    // A drag it started is over (nt::clip).
+    crate::nt::clip::process_gone(process.pid as u32);
 
     // 2. Tear down Win32 windows owned by this process so the desktop
     //    doesn't keep rendering stale frames.

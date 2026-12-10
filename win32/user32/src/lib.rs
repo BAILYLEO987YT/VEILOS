@@ -44,6 +44,7 @@ mod keyboard;
 mod listbox;
 mod menu;
 mod message;
+mod ole;
 mod paint;
 mod scroll;
 mod text;
@@ -105,6 +106,8 @@ unsafe extern "system" {
     pub(crate) fn CreateCompatibleDC(hdc: u64) -> u64;
     pub(crate) fn BitBlt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> Bool;
     pub(crate) fn GetObjectW(h: u64, size: i32, out: *mut u8) -> i32;
+    pub(crate) fn GetDIBits(hdc: u64, hbm: u64, start: u32, lines: u32, bits: *mut u8, bmi: *mut u8, usage: u32) -> i32;
+    pub(crate) fn CreateDIBitmap(hdc: u64, bih: *const u8, init: u32, bits: *const u8, bmi: *const u8, usage: u32) -> u64;
     pub(crate) fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32,
                               charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32, face: *const u16) -> u64;
 }

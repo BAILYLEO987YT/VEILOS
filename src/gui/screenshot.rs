@@ -1,6 +1,7 @@
 //! Screenshots: Print Screen saves the screen as a PNG, Alt+Print Screen
 //! the active window, in the user's `Pictures/Screenshots` folder, named as
-//! Windows names them ("Screenshot 2026-12-07 101530.png").
+//! Windows names them ("Screenshot 2026-12-07 101530.png"), and puts it on
+//! the clipboard as a picture (CF_DIB), as Windows does.
 //!
 //! The picture is the frame last drawn (the back buffer), which is what is
 //! on the screen: the pointer is drawn by the hardware cursor, not into the
@@ -43,6 +44,12 @@ pub fn take(window: bool) {
         notify(NotifCategory::Warning, "Screenshot", "The screen couldn't be read");
         return;
     };
+    // On the clipboard too, as Windows' Print Screen puts it: a picture
+    // (CF_DIB) any program pastes.
+    if let Some(dib) = dib_of(&pixels, area.2, area.3) {
+        let key = crate::gui::clipboard::FormatKey::Std(crate::gui::clipboard::CF_DIB);
+        crate::gui::clipboard::CLIPBOARD.lock().copy_formats(alloc::vec![(key, dib)], 0, false);
+    }
     let png = crate::gfx::png_write::encode_rgb(&pixels, area.2, area.3);
     drop(pixels);
 
@@ -86,6 +93,30 @@ fn copy_area((x, y, w, h): (usize, usize, usize, usize)) -> Option<Vec<u32>> {
         Some(())
     })?;
     Some(out)
+}
+
+/// The picture as CF_DIB: a BITMAPINFOHEADER (32 bits a pixel, BI_RGB),
+/// then the rows bottom to top. The back buffer's pixels (0x00RRGGBB) are
+/// already a DIB's blue, green, red, unused bytes.
+fn dib_of(pixels: &[u32], w: usize, h: usize) -> Option<Vec<u8>> {
+    let size = 40 + w * h * 4;
+    let mut b: Vec<u8> = Vec::new();
+    b.try_reserve_exact(size).ok()?;
+    for v in [40u32, w as u32, h as u32] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&1u16.to_le_bytes()); // planes
+    b.extend_from_slice(&32u16.to_le_bytes()); // bits a pixel
+    for v in [0u32, (w * h * 4) as u32, 3780, 3780, 0, 0] {
+        // BI_RGB, its size, 96 dpi both ways, no colour table
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for row in (0..h).rev() {
+        for p in &pixels[row * w..row * w + w] {
+            b.extend_from_slice(&(p & 0x00FF_FFFF).to_le_bytes());
+        }
+    }
+    Some(b)
 }
 
 /// "Screenshot 2026-12-07 101530.png" in `folder`, or with " (2)" and on

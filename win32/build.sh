@@ -162,8 +162,12 @@ EXPORTS
 }
 # oleaut32.dll: imported by number.
 thunk_dll oleaut32.dll kernel32.dll.lib SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 GetErrorInfo:200 SetErrorInfo:201
+# ole32.dll: COM's basics from kernel32; OLE's clipboard and drag-and-drop
+# from user32 (ole.rs), where the windows and the clipboard are.
 EXTRA="$(unsup VeilCngUnsupported CreateStreamOnHGlobal GetHGlobalFromStream)
-" fwd ole32.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemFree CoCreateFreeThreadedMarshaler
+$(for f in RegisterDragDrop RevokeDragDrop DoDragDrop OleSetClipboard OleGetClipboard OleFlushClipboard OleIsCurrentClipboard ReleaseStgMedium; do printf '    %s=user32.%s\n' "$f" "$f"; done)
+" fwd ole32.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemFree CoCreateFreeThreadedMarshaler \
+    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2
 fwd authz.dll AuthzInitializeResourceManager AuthzFreeResourceManager AuthzInitializeContextFromSid AuthzFreeContext AuthzAccessCheck
 fwd version.dll GetFileVersionInfoSizeW GetFileVersionInfoSizeA GetFileVersionInfoW GetFileVersionInfoA VerQueryValueW VerQueryValueA
 fwd propsys.dll PSGetPropertyDescriptionListFromString PropVariantToStringVectorAlloc

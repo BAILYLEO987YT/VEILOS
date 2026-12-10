@@ -285,6 +285,30 @@ pub fn ask(hwnd: u32, message: u32, wparam: u64, lparam: u64) -> Option<u32> {
     Some(token)
 }
 
+/// `ask`, with the message's point at (x, y) (a drag's, not the pointer's
+/// as last seen).
+pub fn ask_at(hwnd: u32, message: u32, wparam: u64, lparam: u64, x: i32, y: i32) -> Option<u32> {
+    let win = by_hwnd(hwnd as u64).filter(|w| w.alive.load(Ordering::Acquire))?;
+    let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    QUESTIONS.lock().push(Question { token, pid: win.pid, answer: None });
+    let msg = Msg { hwnd: hwnd as u64, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: token };
+    with_queue(win.tid, |q| q.messages.push_back(msg));
+    Some(token)
+}
+
+/// Is question `token` still waiting for its answer (not given up on)?
+pub fn question_pending(token: u32) -> bool {
+    QUESTIONS.lock().iter().any(|q| q.token == token && q.answer.is_none())
+}
+
+/// A Windows program's desktop window `vid`: its top-level hwnd and pid.
+pub fn window_of(vid: u32) -> Option<(u32, u32)> {
+    by_vid(vid).filter(|w| w.alive.load(Ordering::Acquire)).map(|w| (w.hwnd, w.pid))
+}
+
 /// The answer to question `token`, once the program has given it.
 pub fn answer(token: u32) -> Option<i64> {
     QUESTIONS.lock().iter().find(|q| q.token == token).and_then(|q| q.answer)
@@ -1204,7 +1228,12 @@ pub fn clip_set(pid: u32, text: u64, chars: u64) -> NtStatus {
 /// VEIL_CLIP_GET(buf*, cap, chars_out*, seq_out*): the latest text.
 pub fn clip_get(pid: u32, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
     let seq_out = stack(4).unwrap_or(0);
-    let text = crate::gui::clipboard::CLIPBOARD.lock().paste_text(pid).unwrap_or_default();
+    // Only the length and sequence (no buffer): a look, not a paste.
+    let text = if buf == 0 {
+        crate::gui::clipboard::CLIPBOARD.lock().peek_text(pid).unwrap_or_default()
+    } else {
+        crate::gui::clipboard::CLIPBOARD.lock().paste_text(pid).unwrap_or_default()
+    };
     let units: Vec<u16> = text.encode_utf16().collect();
     if ptr_ok(chars_out, 4) {
         unsafe { *(chars_out as *mut u32) = units.len() as u32 };

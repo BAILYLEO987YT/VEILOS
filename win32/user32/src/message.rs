@@ -481,15 +481,22 @@ static DROPS: crate::dllrt::Lock<Vec<(u64, u64)>> = crate::dllrt::Lock::new(Vec:
 /// The window at the drop's point that accepts files (it or the nearest of
 /// its parents with WS_EX_ACCEPTFILES), and the point in its client area.
 fn drop_target(m: &Msg) -> Option<(Hwnd, i32, i32)> {
-    let (sx, sy) = ((m.lparam & 0xFFFF) as i16 as i32, ((m.lparam >> 16) & 0xFFFF) as i16 as i32);
+    accepts_files(m.hwnd, m.lparam)
+}
+
+/// The window that takes WM_DROPFILES at `lp` (a point in top-level window
+/// `top`'s pixels, as a mouse message's): it or the nearest of its parents
+/// with WS_EX_ACCEPTFILES, and the point in its client area.
+pub(crate) fn accepts_files(top: Hwnd, lp: u64) -> Option<(Hwnd, i32, i32)> {
+    let (sx, sy) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let s = state();
-    let root = s.get(m.hwnd)?;
+    let root = s.get(top)?;
     let i = root.inset();
     let (rx, ry) = (sx - i[0], sy - i[1]);
     let mut h = if rx >= 0 && ry >= 0 && rx < root.client_w() && ry < root.client_h() {
-        crate::window::child_at(&s, m.hwnd, rx, ry)
+        crate::window::child_at(&s, top, rx, ry)
     } else {
-        m.hwnd
+        top
     };
     loop {
         let w = s.get(h)?;
@@ -547,6 +554,15 @@ fn make_hdrop(files: &[u16], x: i32, y: i32) -> u64 {
 /// is taken from the queue if it was only looked at.
 fn dropped(m: &mut Msg, remove: bool) -> bool {
     let token = m.wparam;
+    // A drop target there (RegisterDragDrop) takes it, as an IDataObject,
+    // before WM_DROPFILES is looked for (as Windows' shell does).
+    if DROPS.lock().iter().all(|d| d.0 != token) && crate::ole::has_target_at(m.hwnd, m.pt_x, m.pt_y) {
+        if let Some(files) = take_drop(token) {
+            crate::ole::desktop_drop(m.hwnd, m.pt_x, m.pt_y, &files);
+        }
+        forget_drop(token, m.hwnd, remove);
+        return false;
+    }
     let Some((target, x, y)) = drop_target(m) else {
         // Forget the kernel's copy.
         if DROPS.lock().iter().all(|d| d.0 != token) {
@@ -628,6 +644,11 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
         while kernel_get(&mut m, 0, 1 | 2, 0, VEIL_WAKE, VEIL_MOUSE_LEFT) {
             private(&m);
         }
+        // A drag from another program over this one (DoDragDrop there):
+        // the kernel's question, answered at once, whatever the filter.
+        while kernel_get(&mut m, 0, 1 | 2, 0, nt_abi::clip::drag::VEIL_OLEDRAG, nt_abi::clip::drag::VEIL_OLEDRAG) {
+            crate::ole::drag_question(&m);
+        }
         let flags = if remove { 1 } else { 0 };
         // Posted messages and input.
         if kernel_get(&mut m, 0, flags | 2, hwnd, min, max) {
@@ -667,6 +688,26 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
         // Wait for anything (or a hover coming due), then look again.
         kernel_get(&mut m, check_hover(), 0, 0, 0, 0);
     }
+}
+
+/// DoDragDrop's: this program's messages while it drags, but not its
+/// mouse and keys (the drag has them, as on Windows). Some(code) when
+/// WM_QUIT came: it's for the program's own loop.
+pub(crate) fn pump_while_dragging() -> Option<i32> {
+    let mut m = Msg::default();
+    for _ in 0..64 {
+        if !next(&mut m, 0, 0, 0, true, false) {
+            break;
+        }
+        if m.message == WM_QUIT {
+            return Some(m.wparam as i32);
+        }
+        if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.message) || (WM_KEYDOWN..=0x0109).contains(&m.message) {
+            continue;
+        }
+        dispatch(&m, true);
+    }
+    None
 }
 
 fn deliver(out: *mut Msg, mut m: Msg) -> bool {
