@@ -630,11 +630,13 @@ pub fn dump_tables() {
     if let Some(fadt) = crate::arch::smp::acpi_table(b"FACP") {
         let off = crate::mm::memory::get_phys_mem_offset().as_u64();
         // SAFETY: the FADT's DSDT pointers, mapped with all physical memory.
+        // ACPI tables needn't be aligned (SeaBIOS packs them: QEMU's FADT
+        // is at an odd address), so unaligned reads.
         let (d32, d64, len) = unsafe {
             (
-                core::ptr::read_volatile((off + fadt + 40) as *const u32) as u64,
+                core::ptr::read_unaligned((off + fadt + 40) as *const u32) as u64,
                 core::ptr::read_unaligned((off + fadt + 140) as *const u64),
-                core::ptr::read_volatile((off + fadt + 4) as *const u32),
+                core::ptr::read_unaligned((off + fadt + 4) as *const u32),
             )
         };
         let dsdt = if len >= 148 && d64 != 0 { d64 } else { d32 };
@@ -645,8 +647,9 @@ pub fn dump_tables() {
     let off = crate::mm::memory::get_phys_mem_offset().as_u64();
     let mut seen: alloc::vec::Vec<[u8; 4]> = alloc::vec::Vec::new();
     for t in tables {
-        // SAFETY: tables the RSDP leads to, mapped with all physical memory.
-        let (sig, len) = unsafe { (core::ptr::read_volatile((off + t) as *const [u8; 4]), core::ptr::read_volatile((off + t + 4) as *const u32)) };
+        // SAFETY: tables the RSDP leads to, mapped with all physical memory
+        // (not necessarily aligned).
+        let (sig, len) = unsafe { (core::ptr::read_unaligned((off + t) as *const [u8; 4]), core::ptr::read_unaligned((off + t + 4) as *const u32)) };
         if len < 36 || len > 4 << 20 || !sig.iter().all(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
