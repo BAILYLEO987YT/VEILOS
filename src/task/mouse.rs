@@ -313,7 +313,13 @@ async fn hw_init() {
         // Enable IRQ1 (keyboard), clear both port-disable bits. The mouse
         // IRQ bit stays OFF until init is finished (step 9) so ACK bytes are
         // left in the output buffer for the polling reads below.
-        let config = (config_raw | 0x01) & !0x32;
+        //
+        // Also set translation (bit 6): the keyboard decoder reads scan code
+        // set 1, which the controller makes from the keyboard's set 2. The
+        // firmware turns it on at boot, but after S3 the controller comes
+        // back reset (QEMU: 0x33 -> no translation) and nothing restores it,
+        // so without this the keyboard sends raw set 2 after a wake.
+        let config = (config_raw | 0x41) & !0x32;
 
         wait_input();
         command_port.write(0x60); // Write config byte
