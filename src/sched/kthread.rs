@@ -80,6 +80,9 @@ unsafe fn save_fpu(area: *mut u8) {
 enum State {
     Ready,
     Running,
+    /// Waiting (a program's thread waiting for a message or an object):
+    /// Ready again at `wake_at` (`nap`).
+    Napping,
     Dead,
 }
 
@@ -121,6 +124,8 @@ struct Thread {
     entry: Option<Box<dyn FnOnce() + Send>>,
     /// Page tables this thread runs on (address_space); 0 = the kernel's.
     cr3: u64,
+    /// TICKS from which a Napping thread may run again.
+    wake_at: u64,
 }
 
 struct CpuThreads {
@@ -129,12 +134,14 @@ struct CpuThreads {
     current: usize,
     /// TICKS when the running thread was switched in.
     slice_start: u64,
+    /// The TSC when it was switched in (its process's CPU time, `cpu_time`).
+    switched_tsc: u64,
     next_id: u64,
 }
 
 impl CpuThreads {
     const fn new() -> Self {
-        Self { threads: Vec::new(), current: 0, slice_start: 0, next_id: 1 }
+        Self { threads: Vec::new(), current: 0, slice_start: 0, switched_tsc: 0, next_id: 1 }
     }
 
     fn ensure_boot_thread(&mut self) {
@@ -150,6 +157,7 @@ impl CpuThreads {
                 stack: None,
                 entry: None,
                 cr3: 0,
+                wake_at: 0,
             }));
             self.current = 0;
         }
@@ -158,11 +166,125 @@ impl CpuThreads {
     /// Next Ready thread after the current one, round-robin.
     fn next_ready(&self) -> Option<usize> {
         let n = self.threads.len();
-        (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].state == State::Ready)
+        let now = now_ms();
+        (1..n).map(|k| (self.current + k) % n).find(|&i| match self.threads[i].state {
+            State::Ready => true,
+            State::Napping => now >= self.threads[i].wake_at,
+            _ => false,
+        })
     }
 }
 
 static CPUS: [Mutex<CpuThreads>; MAX_CPUS] = [const { Mutex::new(CpuThreads::new()) }; MAX_CPUS];
+
+// -----| CPU time (Task Manager) |-----
+//
+// Each process's time on the CPUs, in TSC cycles: a thread's time is added
+// to its process when it's switched away from (`reschedule`), and the
+// running ones' so far when asked (`cpu_time`), so a program alone on a CPU
+// that never switches counts too. Kept lock-free (switches run with
+// interrupts off), in a table a process's slot is claimed in and given back
+// when it ends (`forget_cpu_time`). Idle time (`hlt`) is counted on every
+// CPU (`note_idle`), for the whole machine's figure.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+
+const CPU_TIME_SLOTS: usize = 256;
+static CPU_TIME_PID: [AtomicU32; CPU_TIME_SLOTS] = [const { AtomicU32::new(0) }; CPU_TIME_SLOTS];
+static CPU_TIME: [AtomicU64; CPU_TIME_SLOTS] = [const { AtomicU64::new(0) }; CPU_TIME_SLOTS];
+static IDLE_TSC: AtomicU64 = AtomicU64::new(0);
+
+fn rdtsc() -> u64 {
+    // SAFETY: rdtsc has no preconditions.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+fn add_cpu_time(pid: u32, cycles: u64) {
+    for i in 0..CPU_TIME_SLOTS {
+        let p = CPU_TIME_PID[i].load(AtomicOrdering::Acquire);
+        if p == pid {
+            CPU_TIME[i].fetch_add(cycles, AtomicOrdering::Relaxed);
+            return;
+        }
+        if p == 0 && CPU_TIME_PID[i].compare_exchange(0, pid, AtomicOrdering::AcqRel, AtomicOrdering::Acquire).is_ok() {
+            CPU_TIME[i].store(cycles, AtomicOrdering::Relaxed);
+            return;
+        }
+    }
+    // Full (256 processes at once): its time isn't counted.
+}
+
+/// Process `pid`'s time on the CPUs so far, in TSC cycles.
+pub fn cpu_time(pid: u32) -> u64 {
+    let mut t = (0..CPU_TIME_SLOTS)
+        .find(|&i| CPU_TIME_PID[i].load(AtomicOrdering::Acquire) == pid)
+        .map_or(0, |i| CPU_TIME[i].load(AtomicOrdering::Relaxed));
+    // Its threads running now, up to now.
+    let now = rdtsc();
+    let online = crate::arch::smp::CPU_ONLINE.load(AtomicOrdering::Acquire);
+    for cpu in 0..MAX_CPUS {
+        if online & (1 << cpu) == 0 {
+            continue;
+        }
+        without_interrupts(|| {
+            let ct = CPUS[cpu].lock();
+            if let Some(th) = ct.threads.get(ct.current) {
+                // Switched in after `now` was read (another CPU, or its
+                // TSC a little ahead): nothing yet, not a wrapped difference.
+                if th.user.pid == pid && ct.switched_tsc != 0 {
+                    t = t.saturating_add(now.saturating_sub(ct.switched_tsc));
+                }
+            }
+        });
+    }
+    t
+}
+
+/// The process has ended: its slot is free for another.
+pub fn forget_cpu_time(pid: u32) {
+    for i in 0..CPU_TIME_SLOTS {
+        if CPU_TIME_PID[i].load(AtomicOrdering::Acquire) == pid {
+            CPU_TIME[i].store(0, AtomicOrdering::Relaxed);
+            CPU_TIME_PID[i].store(0, AtomicOrdering::Release);
+        }
+    }
+}
+
+/// Free the slots of every process not in `alive` (one that ended after
+/// its slot was given back can take one again with its last switch).
+pub fn forget_cpu_time_except(alive: &[u32]) {
+    for i in 0..CPU_TIME_SLOTS {
+        let p = CPU_TIME_PID[i].load(AtomicOrdering::Acquire);
+        if p != 0 && !alive.contains(&p) {
+            CPU_TIME[i].store(0, AtomicOrdering::Relaxed);
+            CPU_TIME_PID[i].store(0, AtomicOrdering::Release);
+        }
+    }
+}
+
+/// A CPU spent `cycles` halted with nothing to do.
+pub fn note_idle(cycles: u64) {
+    IDLE_TSC.fetch_add(cycles, AtomicOrdering::Relaxed);
+}
+
+/// The running thread halted for `cycles` waiting (a program's thread
+/// waiting for a message or an object with nothing else to run): idle
+/// time, not the program's.
+pub fn halted(cycles: u64) {
+    note_idle(cycles);
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        if ct.switched_tsc != 0 {
+            ct.switched_tsc = ct.switched_tsc.wrapping_add(cycles);
+        }
+    });
+}
+
+/// Idle cycles on all CPUs so far.
+pub fn idle_time() -> u64 {
+    IDLE_TSC.load(AtomicOrdering::Relaxed)
+}
 
 fn now_ms() -> u64 {
     crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed)
@@ -234,6 +356,13 @@ unsafe fn reschedule(cpu: usize, becomes: State) -> bool {
         ct.ensure_boot_thread();
         let Some(next) = ct.next_ready() else { return false };
         let cur = ct.current;
+        // The time it ran, to its process (`cpu_time`).
+        let tsc = rdtsc();
+        let pid = ct.threads[cur].user.pid;
+        if pid != 0 && ct.switched_tsc != 0 {
+            add_cpu_time(pid, tsc.wrapping_sub(ct.switched_tsc));
+        }
+        ct.switched_tsc = tsc;
         ct.threads[cur].state = becomes;
         ct.threads[next].state = State::Running;
         ct.current = next;
@@ -363,6 +492,7 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         stack: Some(stack),
         entry: Some(Box::new(f)),
         cr3,
+        wake_at: 0,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };
@@ -402,6 +532,31 @@ pub fn yield_now() {
         reschedule(cpu, State::Ready);
     });
     reap(cpu);
+}
+
+/// A thread that is waiting (for a message, an object) lets the others run
+/// until the next tick, without being one of them: false (and nothing
+/// done) if no other thread is ready, for the caller to halt instead.
+///
+/// It used to yield as Ready: on an AP the park loop is always ready too,
+/// and the two handed the CPU back and forth without end, so a program
+/// waiting for a message kept its CPU fully busy and it never halted.
+pub fn nap() -> bool {
+    let cpu = crate::arch::smp::cpu_index();
+    let switched = without_interrupts(|| unsafe {
+        {
+            let mut ct = CPUS[cpu].lock();
+            let cur = ct.current;
+            if let Some(t) = ct.threads.get_mut(cur) {
+                t.wake_at = now_ms() + 1;
+            }
+        }
+        reschedule(cpu, State::Napping)
+    });
+    if switched {
+        reap(cpu);
+    }
+    switched
 }
 
 /// Yield if another thread is waiting and this one has run for `slice_ms`.

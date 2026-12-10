@@ -506,6 +506,14 @@ var MenuLogs: element.button = {
     on_click: { handle_launch("logs"); },
 };
 
+// The Task Manager: programs, their CPU and memory, End task
+// (Ctrl+Shift+Esc).
+var MenuTaskManager: element.button = {
+    ...MenuItem,
+    label:    "Task Manager",
+    on_click: { handle_launch("taskmgr"); },
+};
+
 // -- Menu: pinned ----------------------------------------------
 // What the user pinned with "Pin to Start" (a File Manager's or
 // the desktop's menu on a file, program or folder). pins() lists
@@ -860,6 +868,7 @@ on_event start {
     add element.button(MenuNotepad,    parent: menu_ref);
     add element.button(MenuCmd,        parent: menu_ref);
     add element.button(MenuLogs,       parent: menu_ref);
+    add element.button(MenuTaskManager, parent: menu_ref);
     add element.button(MenuSettings,   parent: menu_ref);
     add element.divider(PinDivider,    parent: menu_ref);
     pin_list_ref = add element.column(PinList, parent: menu_ref);

@@ -1001,11 +1001,12 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "KILL" => {
             if parts.len() < 2 { history.push(String::from("Usage: KILL [pid]")); return; }
             if let Ok(pid) = parts[1].parse::<u32>() {
-                if let Some(p) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                    p.terminate(-9);
-                    history.push(alloc::format!("Killed PID {}", pid));
-                } else {
-                    history.push(alloc::format!("Error: no process with PID {}", pid));
+                // As the Task Manager's End task: the process's threads are
+                // stopped (setting its exit code alone left them running),
+                // and only your own unless you're an administrator.
+                match crate::userland::task_manager::end_task(pid) {
+                    Ok(name) => history.push(alloc::format!("Ended {} (PID {})", name, pid)),
+                    Err(e) => history.push(alloc::format!("Not ended: {}", e)),
                 }
             } else {
                 history.push(String::from("Error: that isn't a PID"));

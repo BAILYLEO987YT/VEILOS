@@ -280,6 +280,8 @@ pub const APPS: &[&str] = &[
     "notifications",
     // Logs (userland::log_viewer).
     "logs",
+    // The Task Manager (userland::task_manager).
+    "taskmgr",
     // The tray's keyboard layout (the next one).
     "keyboard",
 ];
@@ -770,6 +772,8 @@ pub fn write_rtc(t: &DateTime) {
 /// `let t0 = rdtsc(); interrupts::enable_and_hlt(); crate::vsh::shell::note_idle(rdtsc() - t0);`
 pub fn note_idle(cycles: u64) {
     IDLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
+    // The whole machine's (the Task Manager's), with the other CPUs'.
+    crate::sched::kthread::note_idle(cycles);
 }
 
 fn rdtsc() -> u64 {
@@ -1054,6 +1058,7 @@ fn run_action(a: OsAction) {
                 // at its top (as the clock's flyout does on Windows).
                 "calendar" | "notifications" => crate::gui::notif_center::toggle(),
                 "logs" => crate::userland::log_viewer::open(None),
+                "taskmgr" => crate::userland::task_manager::open(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
                 }

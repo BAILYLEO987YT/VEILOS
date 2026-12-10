@@ -722,7 +722,7 @@ impl AdaptiveScheduler {
     fn quantum_mult_for(&self, pid: u32) -> u32 {
         let pm = crate::sched::process::PROCESSOR.lock();
         if let Some(proc) = pm.find(pid) {
-            let name83 = name_to_fixed32(proc.name);
+            let name83 = name_to_fixed32(&proc.name);
             if let Some(profile) = self.profiles.get(&name83) {
                 return profile.suggested_quantum_mult as u32;
             }

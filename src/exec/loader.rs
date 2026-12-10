@@ -276,7 +276,10 @@ fn load_and_spawn_pe_inner(
 
     // 5. Create Process
     let pid = PROCESSOR.lock().alloc_pid();
-    let mut process_inner = Process::new(pid, "WindowsApp", Box::new(WindowsSubsystem));
+    // Named by its file ("notepad.exe"): PS, the Task Manager, and the
+    // scheduler's per-program profiles (all were "WindowsApp").
+    let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
+    let mut process_inner = Process::new(pid, image, Box::new(WindowsSubsystem));
     // The startup routine runs TLS callbacks and DllMains, then jumps to the
     // EXE's own entry point (modules::Linker::link).
     process_inner.entry_point = crate::exec::modules::INIT_ENTRY;
@@ -337,7 +340,9 @@ fn load_and_spawn_pe_inner(
     }
 
     // Notify the scheduler (Adaptive Scheduling)
-    crate::sched::scheduler::SCHEDULER.lock().on_process_launch(pid, path, crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed));
+    // Keyed by its file name, as quantum_mult_for looks it up (by the
+    // process's name): with the path here, its profile was never found.
+    crate::sched::scheduler::SCHEDULER.lock().on_process_launch(pid, image, crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed));
 
     // 7. Allocate a minimal TEB (Thread Environment Block) + fake PEB so that
     //    MSVC CRT startup code using gs:[offset] lands in valid memory instead
@@ -826,6 +831,8 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if process.is_alive() {
         process.terminate(0);
     }
+    // Its CPU-time slot goes back (the Task Manager's figures).
+    crate::sched::kthread::forget_cpu_time(process.pid);
 
     // 2. Tear down Win32 windows owned by this process so the desktop
     //    doesn't keep rendering stale frames.

@@ -7,6 +7,7 @@ pub mod game_sdk;
 pub mod pkgmgr;
 pub mod quick_access;
 pub mod log_viewer;
+pub mod task_manager;
 pub mod start_pins;
 pub mod text_buffer;
 pub mod text_editor;

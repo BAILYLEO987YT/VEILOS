@@ -326,15 +326,18 @@ fn wait_until(mut done: impl FnMut() -> bool, timeout: *const i64, what: u64) ->
 /// DPCs still comes. Elsewhere they're left as they were.
 fn pause() {
     use x86_64::instructions::interrupts;
-    if crate::sched::kthread::others_ready() {
-        crate::sched::kthread::yield_now();
+    if crate::sched::kthread::nap() {
         return;
     }
     let were_on = interrupts::are_enabled();
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     interrupts::enable_and_hlt();
+    let slept = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
     if !were_on {
         interrupts::disable();
     }
+    // Idle time, not the waiting thread's (the Task Manager's CPU).
+    crate::sched::kthread::halted(slept);
 }
 
 pub extern "win64" fn KeWaitForSingleObject(obj: *mut u8, _reason: u32, _mode: u8, _alertable: u8, timeout: *const i64) -> NtStatus {

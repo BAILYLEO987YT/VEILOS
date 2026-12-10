@@ -131,9 +131,58 @@ struct Queue {
     tid: u32,
     messages: VecDeque<Msg>,
     timers: Vec<Timer>,
+    /// When the thread last asked for a message (GetMessage, PeekMessage):
+    /// with messages waiting and none asked for in 5 s, its windows are
+    /// "not responding" (`update_hung`), as Windows has it.
+    fetched: u64,
 }
 
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
+
+/// How long a thread with messages waiting may not ask for one before its
+/// windows aren't responding (Windows' IsHungAppWindow: 5 s).
+const HUNG_MS: u64 = 5000;
+
+/// The windows not responding now: (process, desktop window). Worked out
+/// once a second by the GUI loop (`update_hung`), so drawing a title bar
+/// never waits on the queues.
+static HUNG: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+/// Work out which windows aren't responding. True if that changed.
+pub fn update_hung() -> bool {
+    let t = now();
+    let stuck: Vec<u32> = QUEUES.lock().iter()
+        .filter(|q| !q.messages.is_empty() && t.saturating_sub(q.fetched) >= HUNG_MS)
+        .map(|q| q.tid)
+        .collect();
+    let list: Vec<(u32, u32)> = if stuck.is_empty() {
+        Vec::new()
+    } else {
+        WINDOWS.lock().iter()
+            .filter(|w| w.alive.load(Ordering::Relaxed) && stuck.contains(&w.tid))
+            .map(|w| (w.pid, w.vid))
+            .collect()
+    };
+    let mut h = HUNG.lock();
+    if *h == list {
+        return false;
+    }
+    for &(pid, vid) in list.iter().filter(|x| !h.contains(x)) {
+        crate::serial_println!("[USER] pid {} window {} isn't responding", pid, vid);
+    }
+    *h = list;
+    true
+}
+
+/// Is desktop window `vid` a program's that isn't responding?
+pub fn is_hung_window(vid: u32) -> bool {
+    HUNG.try_lock().is_some_and(|h| h.iter().any(|x| x.1 == vid))
+}
+
+/// Has process `pid` a window that isn't responding?
+pub fn is_hung_process(pid: u32) -> bool {
+    HUNG.try_lock().is_some_and(|h| h.iter().any(|x| x.0 == pid))
+}
 
 fn now() -> u64 {
     crate::arch::interrupts::TICKS.load(Ordering::Relaxed)
@@ -144,7 +193,7 @@ fn with_queue<R>(tid: u32, f: impl FnOnce(&mut Queue) -> R) -> R {
     if let Some(q) = queues.iter_mut().find(|q| q.tid == tid) {
         return f(q);
     }
-    queues.push(Queue { tid, messages: VecDeque::new(), timers: Vec::new() });
+    queues.push(Queue { tid, messages: VecDeque::new(), timers: Vec::new(), fetched: now() });
     let q = queues.last_mut().unwrap();
     f(q)
 }
@@ -1060,6 +1109,8 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
     loop {
         report_changes(tid);
         let found = with_queue(tid, |q| {
+            // Asking (and waiting) for messages: responding.
+            q.fetched = now();
             if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
                 return Some(if remove { q.messages.remove(i).unwrap() } else { q.messages[i] });
             }

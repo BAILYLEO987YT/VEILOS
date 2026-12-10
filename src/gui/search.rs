@@ -84,6 +84,7 @@ const APPS: &[(&str, &str, &str)] = &[
     ("editor", "Text Editor", "notepad edit text write"),
     ("clipboard", "Clipboard", "clipboard history paste copy"),
     ("logs", "Logs", "event viewer log security audit crash"),
+    ("taskmgr", "Task Manager", "task manager processes programs end kill cpu memory not responding hung"),
     ("mesh", "Mesh Manager", "mesh cluster peers network"),
     ("launcher", "App Launcher", "apps launcher start programs"),
 ];

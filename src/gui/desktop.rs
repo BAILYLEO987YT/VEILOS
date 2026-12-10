@@ -225,8 +225,11 @@ impl DesktopWindow {
         // Title bar
         let tb = Rect::new(self.rect.x, self.rect.y, self.rect.w, title_h);
         r.fill_rect(tb, p.titlebar);
-        // Up to the control buttons (three of them, ~90 px).
-        let title = r.fit_text(&self.title, self.rect.w as i32 - 110);
+        // Up to the control buttons (three of them, ~90 px). A program that
+        // isn't responding says so, as Windows does (nt::user::update_hung).
+        let hung = crate::nt::user::is_hung_window(self.id);
+        let full = if hung { alloc::format!("{} (Not responding)", self.title) } else { self.title.clone() };
+        let title = r.fit_text(&full, self.rect.w as i32 - 110);
         r.draw_text(&title, self.rect.x + 10, self.rect.y + (title_h as i32 - 8) / 2, p.titlebar_text);
 
         // Window control buttons
@@ -735,6 +738,14 @@ impl DesktopWindowManager {
     }
 
     pub fn close(&mut self, id: u32) {
+        // A program that isn't responding can't answer WM_CLOSE: ask whether
+        // to end it (Wait, or End now), as Windows does.
+        if crate::nt::user::is_hung_window(id) {
+            if let Some(win) = self.windows.iter().find(|w| w.id == id) {
+                crate::userland::task_manager::ask_hung(win.owner_pid, &win.title);
+            }
+            return;
+        }
         // A Windows program's window (nt_user): WM_CLOSE, and the program
         // decides; DestroyWindow removes it.
         if crate::nt::user::deliver(id, crate::nt::user::WM_CLOSE, 0, 0) {
@@ -2973,6 +2984,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::log_viewer::owns(window_id) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::task_manager::owns(window_id) {
+        crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -3080,6 +3093,11 @@ pub fn poll_input() {
 
     // The sign-out / shutdown bar's buttons (session_end).
     if mb && !last_mb && crate::gui::session_end::click(mx as i32, my as i32) {
+        return;
+    }
+    // "... isn't responding: End now or Wait" (task_manager): every press
+    // is its while it's up.
+    if mb && !last_mb && crate::userland::task_manager::question_click(mx as i32, my as i32) {
         return;
     }
     // The volume slider's thumb, held.
@@ -3529,6 +3547,7 @@ pub fn menu_open() -> bool {
 /// go to it, not to the focused window (a Windows program's included).
 pub fn dialog_has_keys() -> bool {
     menu_open() || crate::gui::desktop_files::panel_open() || crate::gui::open_with::is_open()
+        || crate::userland::task_manager::asking()
 }
 
 /// An open context menu has the keyboard, as on Windows: Up/Down pick an
@@ -3597,6 +3616,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
             } else if crate::userland::log_viewer::owns(id) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::task_manager::owns(id) {
+                crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
             }
         }
     }
@@ -3687,6 +3708,12 @@ pub fn close_focused() -> bool {
     if dialog_has_keys() { return false; }
     let mut wm = DESKTOP_WM.lock();
     let Some(id) = wm.focused_id else { return false };
+    // A program not responding can't take its own Alt+F4: the desktop asks
+    // whether to end it (close).
+    if crate::nt::user::is_hung_window(id) {
+        wm.close(id);
+        return true;
+    }
     if crate::nt::user::owns(id) || !wm.windows.iter().any(|w| w.id == id && !w.frameless) {
         return false;
     }
@@ -3706,6 +3733,8 @@ pub fn dispatch_key(ch: char) {
                 crate::gui::search::on_key(ch);
                 return;
             }
+            // "... isn't responding": Enter ends it, Esc waits.
+            if crate::userland::task_manager::question_key(ch) { return; }
             if menu_key(Some(ch), None) { return; }
             // "How do you want to open this file?" (open_with).
             if crate::gui::open_with::on_key(ch) { return; }
@@ -3717,6 +3746,10 @@ pub fn dispatch_key(ch: char) {
                 // Pool lookup order: terminal → text editor → launcher → settings → Win32.
                 if crate::userland::log_viewer::owns(id) {
                     crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if crate::userland::task_manager::owns(id) {
+                    crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
                     return;
                 }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
@@ -3992,6 +4025,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
                     } else if crate::userland::log_viewer::owns(win_id) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+                    } else if crate::userland::task_manager::owns(win_id) {
+                        crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
                     }
                     crate::gui::ui::clip_reset();
                 }
@@ -4025,6 +4060,8 @@ pub fn paint_desktop(ms: u64) {
 
             // A sign-out or shutdown waiting for programs (session_end).
             crate::gui::session_end::paint();
+            // "... isn't responding" (task_manager).
+            crate::userland::task_manager::paint_question();
 
             // Context Menu (absolute topmost)
             {

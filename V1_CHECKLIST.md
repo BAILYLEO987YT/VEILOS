@@ -83,6 +83,7 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 | **1.0** | Keyboard layouts other than US | ✅ | US, UK, German, French AZERTY, Japanese, Dvorak, Programmer Dvorak, Colemak (`sys/keyboard_layout.rs`): a list per user and one for the sign-in screen, Win+Space and the tray switch, dead keys, AltGr, and Windows programs get each layout's virtual keys, HKL and KLID. |
 | **1.0** | Time zone / local time | ⚠️ | The CMOS clock is treated as UTC. |
 | **1.0** | Unicode text: box drawing, symbols, accents, emoji fallback | ⚠️ | Bitmap font gaps (`√`, `╌`). No CJK or emoji. |
+| | Task manager: CPU and memory per program, end a hung program | ✅ | Since 2026-12-10 (`userland/task_manager.rs`; Ctrl+Shift+Esc, Start, `taskmgr`). CPU from per-process TSC accounting at each switch (`sched/kthread.rs`), memory from resident user pages, sortable columns, End task (your own programs, others need admin; logged). A window whose thread hasn't fetched waiting messages for 5 s shows "(Not responding)", and closing it asks End now / Wait. `KILL` uses the same path. Checked in QEMU with `win32/tests/w39` (hang1.exe). |
 | | Screenshots | ❌ | |
 | | DPI scaling | ❌ | |
 | | Basic accessibility (zoom, high contrast, keyboard-only navigation) | ❌ | |

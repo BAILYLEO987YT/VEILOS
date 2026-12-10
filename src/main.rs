@@ -1001,6 +1001,11 @@ async fn gui_refresh_task() {
                         // Esc: the Start menu closes (its on_dismiss).
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if ctrl && shift && !alt && code == 0x01 {
+                        // Ctrl+Shift+Esc: the Task Manager, as on Windows.
+                        crate::userland::task_manager::open();
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
                     } else if ctrl && !alt && code == 0x01 {
                         // Ctrl+Esc: the Start menu, as the Windows key.
                         crate::vsh::shell::start_key();
@@ -1288,6 +1293,10 @@ async fn gui_refresh_task() {
         }
         // Where the apps' windows are, for the next to open there.
         crate::gui::window_places::tick(ms);
+        // Once a second: windows not responding, the Task Manager's figures.
+        if crate::userland::task_manager::tick(ms) {
+            ui_dirty = true;
+        }
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
         crate::drivers::audio::poll(ms);
