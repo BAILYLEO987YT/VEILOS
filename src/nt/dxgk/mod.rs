@@ -709,8 +709,12 @@ pub fn log_interrupt_counts() {
 /// 0x140 and 0x144, ENABLE 0x200; PBUS 0x1700..0x1714 (BAR windows); PFIFO INTR_0 0x2100,
 /// INTR_EN_0 0x2140, details 0x252C 0x254C 0x256C 0x258C 0x259C, and the
 /// fault records at 0x2800 (16 bytes each).
+/// No GPU register reads from the log saves: a driver is stopping, and may
+/// be powering its GPU down (a read then can stall the CPU making it).
+pub static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn log_nvidia_registers() {
-    if !ntos::tracing() {
+    if !ntos::tracing() || QUIET.load(Ordering::Acquire) {
         return;
     }
     let found: Vec<(usize, u64)> = match ADAPTERS.try_lock() {
@@ -859,20 +863,6 @@ fn is_nvidia(id: usize) -> bool {
     with_adapter(id, |a| a.pdo).map_or(false, |pdo| {
         ntos::pnp::with_device(pdo as *mut u8, |d| d.pci.vendor_id == 0x10DE).unwrap_or(false)
     })
-}
-
-/// While an unload is stuck: the display engine of each NVIDIA adapter
-/// still stopping (from the 15 s log saves).
-pub fn note_stopping_displays(when: &str) {
-    let ids: Vec<usize> = match ADAPTERS.try_lock() {
-        Some(list) => list.iter().filter(|a| a.started).map(|a| a.id).collect(),
-        None => return,
-    };
-    for id in ids {
-        if is_nvidia(id) {
-            note_nvidia_display(id, when);
-        }
-    }
 }
 
 fn note_nvidia_display(id: usize, when: &str) {

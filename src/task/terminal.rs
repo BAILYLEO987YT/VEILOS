@@ -732,11 +732,13 @@ fn save_driver_log() -> String {
     // (30 s and 60 s in): what it gave its GPU to read and write.
     let unloading = DRIVER_UNLOADING.load(core::sync::atomic::Ordering::Acquire);
     if unloading {
-        // The first two saves: what NVIDIA's display engine is doing while
-        // its stop hasn't returned.
+        // No GPU register reads while a driver stops (dxgk::QUIET): it may
+        // be powering the GPU down. Where the desktop's CPU is instead,
+        // and the driver's last calls.
         static SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        crate::serial_println!("[NTOS] trace: save at {} ms", crate::arch::time::now_ms());
+        log_cpu_sample(0, "the desktop's");
         if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 2 {
-            crate::nt::dxgk::note_stopping_displays("while the unload hasn't finished");
             crate::nt::ntos::calltrace::dump("DRIVER UNLOAD so far", 40);
         }
     }
@@ -786,6 +788,23 @@ fn save_driver_log() -> String {
     }
 }
 
+/// One line: where CPU `cpu` is, by the watchdog's sample.
+fn log_cpu_sample(cpu: usize, whose: &str) {
+    match crate::sys::watchdog::sample_cpu(cpu) {
+        Some((rip, irql, flags, frames)) => {
+            let mut line = alloc::format!("[NTOS] trace: {} CPU {} is at ", whose, cpu);
+            let _ = crate::nt::ntos::seh::write_address(&mut line, rip);
+            line.push_str(&alloc::format!(", IRQL {}, interrupts {}; on its stack:", irql, if flags & (1 << 9) != 0 { "on" } else { "off" }));
+            for f in frames {
+                line.push(' ');
+                let _ = crate::nt::ntos::seh::write_address(&mut line, f);
+            }
+            crate::serial_println!("{}", line);
+        }
+        None => crate::serial_println!("[NTOS] trace: {} CPU {} didn't answer a sample", whose, cpu),
+    }
+}
+
 /// The kernel log to the driver-load log now, from the load's own thread:
 /// a step that may hang the desktop's CPU (and so its 15 s saves) leaves
 /// what came before it on disk.
@@ -812,15 +831,20 @@ fn driver_job(verb: &str, what: String, thread: &'static str, job: impl FnOnce()
     let cpu = load_cpu();
     DRIVER_LOADING.store(true, core::sync::atomic::Ordering::Release);
     crate::serial_println!("[NTOS] {} {} on CPU {}", verb, what, cpu);
-    crate::task::PENDING_SPAWNS.lock().push(crate::task::Task::new(async {
+    // The saves run on a CPU of their own, neither the desktop's nor the
+    // driver's: a step that stalls either still leaves its log on disk.
+    let saver = if cpu > 1 { cpu - 1 } else { cpu };
+    crate::sched::kthread::spawn_on(saver, "driver log saves", || {
         loop {
-            crate::arch::interrupts::SleepFuture::new(15_000).await;
+            let quarter = -150_000_000i64; // 15 s, in 100 ns units
+            let _ = crate::nt::ntos::ke::wait_for(|| !DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire), &quarter);
             if !DRIVER_LOADING.load(core::sync::atomic::Ordering::Acquire) {
                 break;
             }
             save_driver_log();
         }
-    }));
+        crate::sched::kthread::exit_current()
+    });
     crate::sched::kthread::spawn_on(cpu, thread, move || {
         let mut out = job();
         DRIVER_LOADING.store(false, core::sync::atomic::Ordering::Release);
@@ -1736,6 +1760,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         // CPU and list its long waits (NVIDIA's stop never
                         // returned on the PC, with nothing to say where).
                         DRIVER_UNLOADING.store(true, core::sync::atomic::Ordering::Release);
+                        crate::nt::dxgk::QUIET.store(true, core::sync::atomic::Ordering::Release);
                         let was = crate::nt::ntos::TRACE.swap(true, core::sync::atomic::Ordering::Relaxed);
                         history.push(driver_job("unloading", name.clone(), "driver unload", move || {
                             let line = match crate::nt::ntos::image::unload(&name) {
@@ -1744,6 +1769,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                             };
                             crate::nt::ntos::TRACE.store(was, core::sync::atomic::Ordering::Relaxed);
                             DRIVER_UNLOADING.store(false, core::sync::atomic::Ordering::Release);
+                            crate::nt::dxgk::QUIET.store(false, core::sync::atomic::Ordering::Release);
                             alloc::vec![line]
                         }));
                     }

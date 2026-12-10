@@ -584,11 +584,26 @@ after its one `QueryAdapterInfo` callback (49393 bytes back), and
 thread on the driver CPU, as `DRIVER LOAD` does, with the 15 s log saves.
 Each stop step is logged, and the log is saved before the driver is asked
 to hand the display back and before `DxgkDdiStopDevice`. An unload is
-traced, so the saves sample the stuck CPU, list long waits and dump
-NVIDIA's display engine. On the PC, NVIDIA's
-`DxgkDdiStopDeviceAndReleasePostDisplayOwnership` doesn't return. The
-system keeps running but the screen stays black (nothing scans out the
-desktop). Not yet fixed.
+traced: the saves run on a kernel thread on a third CPU, sample the
+desktop's and the driver's CPUs and list long waits, and read no GPU
+registers (the GPU may be powering down).
+
+On the PC (2026-12-10) NVIDIA now unloads cleanly and the desktop comes
+back. It took two fixes:
+
+- **Thread objects.** `KeGetCurrentThread` (KPRCB.CurrentThread) pointed
+  at VEILOS's own thread record. NVIDIA's stop waits on its worker
+  threads' `KeGetCurrentThread` to end, so that wait never finished (only
+  when freed memory happened to be reused). Every kernel thread now has a
+  Windows thread object (type 6), signalled when it ends and kept a while
+  after; a system thread's is the object its handle names. K1 tests this.
+- **The framebuffer handed back.** NVIDIA returns its own 1920x1080
+  framebuffer (0xC4000000, pitch 7680), not the firmware's. `give_back`
+  wrote to it unmapped and page-faulted. It's now identity-mapped
+  (write-combining) first, if it lies in a display device's memory BAR.
+
+After that `DxgkDdiStopDevice`, `DxgkDdiRemoveDevice` and the PnP remove
+return 0, and the image is freed.
 
 ## W1 record
 

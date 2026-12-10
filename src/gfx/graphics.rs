@@ -140,6 +140,33 @@ pub fn hand_over(adapter: usize, ranges: &[(u64, u64)], post: Option<u64>) -> Op
     Some((i, fb))
 }
 
+/// Identity-map a framebuffer a display driver handed back (write-combining,
+/// as map_direct_hw does; pages already mapped are left as they are). Only
+/// inside a display device's memory BAR, and as wide as the desktop.
+fn map_display_memory(phys: u64, bytes: u64, stride: usize, width: usize) -> Result<(), &'static str> {
+    if stride < width {
+        return Err("narrower than the desktop");
+    }
+    let inside = |b: &pci::Bar| phys >= b.base && phys + bytes <= b.base + b.size;
+    if !pci::devices().iter().any(|d| d.class == 0x03 && d.bars.iter().any(|b| b.is_mem() && b.base != 0 && inside(b))) {
+        return Err("not in a display device's memory");
+    }
+    let mut mapper = unsafe { crate::mm::memory::get_mapper() };
+    let mut frames = crate::mm::memory::GlobalFrameAllocator;
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::WRITE_THROUGH;
+    let start = phys & !4095;
+    for at in (start..phys + bytes).step_by(4096) {
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+        if mapper.translate_page(page).is_ok() {
+            continue;
+        }
+        let frame = x86_64::structures::paging::PhysFrame::containing_address(x86_64::PhysAddr::new(at));
+        unsafe { mapper.map_to(page, frame, flags, &mut frames) }.map_err(|_| "can't be mapped")?.ignore();
+    }
+    x86_64::instructions::tlb::flush_all();
+    Ok(())
+}
+
 /// The driver gave the display back (unloaded): the head shows `back` (or
 /// the framebuffer it showed before) directly again, with what the desktop
 /// last drew.
@@ -148,8 +175,19 @@ pub fn give_back(adapter: usize, back: Option<crate::nt::dxgk::Display>) {
     let Some(head) = heads.iter_mut().find(|h| h.wddm == Some(adapter)) else { return };
     let mut fb = head.direct;
     if let Some(b) = back.filter(|b| b.width as usize == fb.width && b.height as usize == fb.height && b.phys != 0) {
-        fb.base_addr = b.phys;
-        fb.stride = b.pitch as usize / 4;
+        // A physical address: NVIDIA hands back a framebuffer of its own
+        // (not the firmware's VEILOS drew in before), so it's mapped first.
+        let bytes = b.pitch as u64 * b.height as u64;
+        match map_display_memory(b.phys, bytes, (b.pitch / 4) as usize, fb.width) {
+            Ok(()) => {
+                fb.base_addr = b.phys;
+                fb.stride = b.pitch as usize / 4;
+            }
+            Err(e) => crate::serial_println!(
+                "[GRAPHICS] Windows display adapter {} handed back {:#x} ({} bytes a line): {}; the old framebuffer at {:#x} is shown",
+                adapter, b.phys, b.pitch, e, fb.base_addr
+            ),
+        }
     }
     let shadow = head.fb;
     for y in 0..fb.height {
