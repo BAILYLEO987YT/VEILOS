@@ -1170,7 +1170,9 @@ pub fn park_and_wait_for_work() -> ! {
         if crate::sched::workers::pending() || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
             x86_64::instructions::interrupts::enable();
         } else {
+            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
             crate::arch::cpupower::idle();
+            crate::sched::kthread::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         }
     }
 }

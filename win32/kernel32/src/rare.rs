@@ -387,31 +387,99 @@ pub extern "system" fn RegOpenUserClassesRoot(_token: Handle, _options: u32, _ac
 
 // -----| iphlpapi: what Cygwin asks for |-----
 
-/// FIXED_INFO: the host name (as GetComputerName), no domain, and QEMU's
-/// DNS server. ERROR_BUFFER_OVERFLOW with the size if it doesn't fit.
+/// The DNS servers in use, as the kernel tells them in the registry
+/// (Tcpip\Parameters: the ones given in NameServer, else DHCP's in
+/// DhcpNameServer), each as dotted text (at most 4, 15 bytes each).
+fn dns_servers() -> ([[u8; 16]; 4], usize) {
+    let mut out = [[0u8; 16]; 4];
+    let mut n = 0;
+    let wide = |s: &str, buf: &mut [u16; 80]| {
+        let mut k = 0;
+        for u in s.encode_utf16().take(79) {
+            buf[k] = u;
+            k += 1;
+        }
+        buf[k] = 0;
+    };
+    let mut path = [0u16; 80];
+    wide(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", &mut path);
+    let mut key: u64 = 0;
+    if unsafe { crate::registry::RegOpenKeyExW(0x8000_0002, path.as_ptr(), 0, 0x20019, &mut key) } != 0 {
+        return (out, 0);
+    }
+    for value in ["NameServer", "DhcpNameServer"] {
+        let mut name = [0u16; 80];
+        wide(value, &mut name);
+        let mut data = [0u16; 128];
+        let mut len = 254u32;
+        let ok = unsafe { crate::registry::RegQueryValueExW(key, name.as_ptr(), 0, core::ptr::null_mut(), data.as_mut_ptr() as *mut u8, &mut len) } == 0;
+        if !ok {
+            continue;
+        }
+        // "1.1.1.1,8.8.8.8" or "10.0.2.3 10.0.2.4".
+        let mut cur = [0u8; 16];
+        let mut k = 0;
+        for &u in data.iter().take_while(|&&u| u != 0).chain(core::iter::once(&0u16)) {
+            if u == b',' as u16 || u == b' ' as u16 || u == 0 {
+                if k > 0 && n < 4 {
+                    out[n] = cur;
+                    n += 1;
+                }
+                cur = [0; 16];
+                k = 0;
+            } else if k < 15 && u < 0x80 {
+                cur[k] = u as u8;
+                k += 1;
+            }
+        }
+        if n > 0 {
+            break;
+        }
+    }
+    crate::registry::RegCloseKey(key);
+    (out, n)
+}
+
+/// FIXED_INFO: the host name (as GetComputerName), no domain, and the DNS
+/// servers in use (the first in DnsServerList, the rest as IP_ADDR_STRINGs
+/// after it). ERROR_BUFFER_OVERFLOW with the size if it doesn't fit.
 #[no_mangle]
 pub unsafe extern "system" fn GetNetworkParams(info: *mut u8, len: *mut u32) -> u32 {
-    const SIZE: usize = 600;
+    const BASE: usize = 600;
+    const NODE: usize = 48; // IP_ADDR_STRING
     if len.is_null() {
         return 87;
     }
-    if info.is_null() || (unsafe { *len } as usize) < SIZE {
-        unsafe { *len = SIZE as u32 };
+    let (servers, n) = dns_servers();
+    let size = BASE + NODE * n.saturating_sub(1);
+    if info.is_null() || (unsafe { *len } as usize) < size {
+        unsafe { *len = size as u32 };
         return 111; // ERROR_BUFFER_OVERFLOW
     }
     unsafe {
-        core::ptr::write_bytes(info, 0, SIZE);
+        core::ptr::write_bytes(info, 0, size);
         let mut name = [0u16; 32];
-        let mut n = name.len() as u32;
-        if crate::legacy::GetComputerNameW(name.as_mut_ptr(), &mut n) != 0 {
-            for i in 0..(n as usize).min(131) {
+        let mut nlen = name.len() as u32;
+        if crate::legacy::GetComputerNameW(name.as_mut_ptr(), &mut nlen) != 0 {
+            for i in 0..(nlen as usize).min(131) {
                 *info.add(i) = name[i] as u8;
             }
         }
-        // CurrentDnsServer points at DnsServerList (at 272): IpAddress at +8.
-        core::ptr::write_unaligned(info.add(264) as *mut u64, info.add(272) as u64);
-        let dns = b"10.0.2.3";
-        core::ptr::copy_nonoverlapping(dns.as_ptr(), info.add(280), dns.len());
+        // DnsServerList at 272: Next (8), IpAddress (16), IpMask (16),
+        // Context (4); further nodes after the struct, each linked from the
+        // one before.
+        let node = |i: usize| if i == 0 { info.add(272) } else { info.add(BASE + NODE * (i - 1)) };
+        for i in 0..n {
+            let at = node(i);
+            core::ptr::copy_nonoverlapping(servers[i].as_ptr(), at.add(8), 16);
+            if i + 1 < n {
+                core::ptr::write_unaligned(at as *mut u64, node(i + 1) as u64);
+            }
+        }
+        // CurrentDnsServer: the first.
+        if n > 0 {
+            core::ptr::write_unaligned(info.add(264) as *mut u64, info.add(272) as u64);
+        }
         core::ptr::write_unaligned(info.add(320) as *mut u32, 1); // NodeType: broadcast
     }
     0

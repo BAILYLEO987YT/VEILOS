@@ -1,5 +1,6 @@
 //! The Windows NT personality: system services, objects and consoles.
 
+pub mod clip;
 pub mod conbuf;
 pub mod console;
 pub mod console_calls;

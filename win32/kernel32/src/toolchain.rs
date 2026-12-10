@@ -84,19 +84,6 @@ pub unsafe extern "system" fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, u
     1
 }
 
-/// DYNAMIC_TIME_ZONE_INFORMATION: all zero is UTC with no daylight saving.
-#[no_mangle]
-pub unsafe extern "system" fn GetDynamicTimeZoneInformation(info: *mut u8) -> u32 {
-    unsafe { core::ptr::write_bytes(info, 0, 432) };
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn SystemTimeToTzSpecificLocalTime(_zone: usize, utc: *const [u16; 8], local: *mut [u16; 8]) -> Bool {
-    unsafe { *local = *utc };
-    1
-}
-
 /// Windows 10 passes every version check a program can ask of it.
 #[no_mangle]
 pub extern "system" fn VerSetConditionMask(mask: u64, _type_bit: u32, _condition: u8) -> u64 {

@@ -1,0 +1,289 @@
+//! The taskbar tray's flyouts, as Windows opens them above the tray:
+//!
+//! - Volume (the "Vol" label): a slider to click or drag (or the wheel over
+//!   it, or the arrow keys while it's open), Mute, and the device played on.
+//! - Network (the "Net" label): the wired connection, its address and
+//!   gateway, the adapters, and the Wi-Fi card's state.
+//!
+//! (The clock opens the notification centre, with the calendar.)
+//!
+//! One at a time; a press away from it or Esc closes it, and the press goes
+//! on to what is there. Runs from the GUI task and the input poll (which
+//! may be the timer interrupt: nothing here waits on a lock then, and the
+//! flyout's size doesn't depend on what it shows).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+use crate::gfx::graphics::Color;
+use crate::gui::desktop::work_area;
+use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flyout {
+    Volume = 1,
+    Network = 2,
+}
+
+static OPEN: AtomicU8 = AtomicU8::new(0);
+/// The slider's thumb is held.
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+/// When a press away from it closed it: that press may have been on its
+/// tray label, whose click then asks to toggle it (shell::run_action).
+static CLOSED_BY_PRESS: AtomicU64 = AtomicU64::new(0);
+const REOPEN_GUARD_MS: u64 = 1000;
+
+const VOLUME_W: u32 = 320;
+const VOLUME_H: u32 = 150;
+const NETWORK_W: u32 = 340;
+const NETWORK_H: u32 = 210;
+/// A step of the wheel or an arrow key.
+const STEP: i32 = 2;
+
+fn now_ms() -> u64 {
+    crate::arch::interrupts::TICKS.load(Ordering::Relaxed)
+}
+
+pub fn open_now() -> Option<Flyout> {
+    match OPEN.load(Ordering::Acquire) {
+        1 => Some(Flyout::Volume),
+        2 => Some(Flyout::Network),
+        _ => None,
+    }
+}
+
+pub fn is_open() -> bool {
+    open_now().is_some()
+}
+
+pub fn close() {
+    OPEN.store(0, Ordering::Release);
+    DRAGGING.store(false, Ordering::Relaxed);
+}
+
+/// Its tray label was clicked: open it (the other closes), or close it.
+pub fn toggle(f: Flyout) {
+    if open_now() == Some(f) {
+        close();
+        return;
+    }
+    if open_now().is_none() && now_ms().saturating_sub(CLOSED_BY_PRESS.load(Ordering::Relaxed)) < REOPEN_GUARD_MS {
+        return;
+    }
+    // One thing over the tray at a time.
+    crate::gui::notif_center::close();
+    crate::gui::search::close();
+    OPEN.store(f as u8, Ordering::Release);
+}
+
+/// Where it is: above the tray, at the right.
+fn rect(f: Flyout) -> Rect {
+    let (w, h) = match f {
+        Flyout::Volume => (VOLUME_W, VOLUME_H),
+        Flyout::Network => (NETWORK_W, NETWORK_H),
+    };
+    // Over the tray: the main display's bottom right.
+    let (mx, mw, _) = crate::gui::desktop::main_display();
+    Rect::new(mx + mw as i32 - w as i32 - 8, work_area().1 - h as i32 - 8, w, h)
+}
+
+pub fn contains(x: i32, y: i32) -> bool {
+    open_now().is_some_and(|f| rect(f).contains(x, y))
+}
+
+/// The volume flyout's parts: Mute, the slider's track.
+fn volume_parts(r: Rect) -> (Rect, Rect) {
+    let mute = Rect::new(r.x + 14, r.y + 60, 64, 26);
+    let track = Rect::new(mute.x + mute.w as i32 + 18, r.y + 68, r.w - 14 - 64 - 18 - 60, 10);
+    (mute, track)
+}
+
+/// The volume flyout's second row: the output (a click: the next one),
+/// and Test.
+fn output_parts(r: Rect) -> (Rect, Rect) {
+    let test = Rect::new(r.x + r.w as i32 - 14 - 64, r.y + 104, 64, 26);
+    let output = Rect::new(r.x + 14 + 56, r.y + 104, (test.x - 8 - (r.x + 14 + 56)) as u32, 26);
+    (output, test)
+}
+
+/// The volume for the pointer at `x` over the track.
+fn volume_at(track: Rect, x: i32) -> u8 {
+    let f = (x - track.x).clamp(0, track.w as i32) as i64 * 100 / track.w.max(1) as i64;
+    f as u8
+}
+
+fn set_volume(v: i32) {
+    let v = v.clamp(0, 100) as u8;
+    crate::drivers::audio::set_volume(v);
+    // Turning it up is wanting to hear it.
+    if v > 0 {
+        crate::drivers::audio::set_muted(false);
+    }
+}
+
+/// A press: inside, its controls (true: the press is the flyout's);
+/// away from it, it closes (false: the press goes on).
+pub fn pointer_press(x: i32, y: i32) -> bool {
+    let Some(f) = open_now() else { return false };
+    let r = rect(f);
+    if !r.contains(x, y) {
+        close();
+        CLOSED_BY_PRESS.store(now_ms(), Ordering::Relaxed);
+        return false;
+    }
+    if f == Flyout::Volume {
+        let (mute, track) = volume_parts(r);
+        let (output, test) = output_parts(r);
+        if output.contains(x, y) {
+            // Automatic, then each output in turn.
+            let n = crate::drivers::audio::outputs().len();
+            crate::drivers::audio::set_output((crate::drivers::audio::output_choice() + 1) % (n + 1));
+        } else if test.contains(x, y) {
+            crate::drivers::audio::test_tone();
+        } else if mute.contains(x, y) {
+            crate::drivers::audio::set_muted(!crate::drivers::audio::muted());
+        } else if Rect::new(track.x - 8, track.y - 10, track.w + 16, track.h + 20).contains(x, y) {
+            set_volume(volume_at(track, x) as i32);
+            DRAGGING.store(true, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+/// The pointer moved (button `held` or not): the slider follows while its
+/// thumb is held. True while it is.
+pub fn pointer_drag(x: i32, held: bool) -> bool {
+    if !DRAGGING.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !held || open_now() != Some(Flyout::Volume) {
+        DRAGGING.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let (_, track) = volume_parts(rect(Flyout::Volume));
+    set_volume(volume_at(track, x) as i32);
+    true
+}
+
+/// The wheel over the volume flyout: up louder, down quieter (positive is
+/// down, as apps::scroll_pointer takes it). True if it was over a flyout.
+pub fn wheel(x: i32, y: i32, delta: i32) -> bool {
+    let Some(f) = open_now() else { return false };
+    if delta == 0 || !rect(f).contains(x, y) {
+        return false;
+    }
+    if f == Flyout::Volume {
+        set_volume(crate::drivers::audio::get_volume() as i32 - delta * STEP);
+    }
+    true
+}
+
+/// A key while one is open (main.rs): Esc closes it; the arrows move the
+/// volume. True if it was the flyout's.
+pub fn key(code: u16) -> bool {
+    let Some(f) = open_now() else { return false };
+    match code {
+        0x01 => close(),
+        // Up and Right louder, Down and Left quieter.
+        0xE048 | 0xE04D if f == Flyout::Volume => set_volume(crate::drivers::audio::get_volume() as i32 + STEP),
+        0xE050 | 0xE04B if f == Flyout::Volume => set_volume(crate::drivers::audio::get_volume() as i32 - STEP),
+        _ => return false,
+    }
+    true
+}
+
+pub fn paint() {
+    let Some(f) = open_now() else { return };
+    let r = Renderer::new(0);
+    let p = ACTIVE_THEME.lock().palette;
+    let b = rect(f);
+    r.fill_rect(b, p.background);
+    r.stroke_rect(b, p.border);
+    match f {
+        Flyout::Volume => paint_volume(&r, b, p),
+        Flyout::Network => paint_network(&r, b, p),
+    }
+}
+
+fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+    use crate::drivers::audio;
+    r.draw_text("Volume", b.x + 14, b.y + 14, p.text_primary);
+    // What it plays on now (or that there's nothing to play on).
+    let on: Vec<String> = audio::outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
+    let device = if !audio::present() {
+        String::from("No sound device found")
+    } else if on.is_empty() {
+        String::from("HD Audio: no output on")
+    } else {
+        format!("HD Audio: {}", on.join(", "))
+    };
+    let device = device.as_str();
+    r.draw_text(&r.fit_text(device, b.w as i32 - 28), b.x + 14, b.y + 34, p.text_secondary);
+
+    let (mute, track) = volume_parts(b);
+    let muted = audio::muted();
+    r.fill_rect(mute, if muted { p.accent } else { p.surface });
+    r.stroke_rect(mute, p.border);
+    let label = if muted { "Muted" } else { "Mute" };
+    r.draw_text(label, mute.x + (mute.w as i32 - r.text_width(label)) / 2, mute.y + 9, p.text_primary);
+
+    let v = audio::get_volume() as i32;
+    let filled = (track.w as i32 * v / 100) as u32;
+    r.fill_rect(track, p.surface);
+    r.stroke_rect(track, p.border);
+    r.fill_rect(Rect::new(track.x, track.y, filled, track.h), if muted { p.text_disabled } else { p.accent });
+    let tx = track.x + filled as i32 - 5;
+    r.fill_rect(Rect::new(tx, track.y - 5, 10, track.h + 10), p.text_primary);
+    let value = if muted { String::from("-") } else { format!("{}", v) };
+    r.draw_text(&value, track.x + track.w as i32 + 14, track.y + 2, p.text_primary);
+
+    // The output (Automatic: headphones when plugged in, else the rest),
+    // and the test tone.
+    if audio::present() {
+        let (output, test) = output_parts(b);
+        r.draw_text("Output", b.x + 14, output.y + 9, p.text_secondary);
+        r.fill_rect(output, p.surface);
+        r.stroke_rect(output, p.border);
+        let name = format!("{}  >", audio::output_choice_name());
+        r.draw_text(&r.fit_text(&name, output.w as i32 - 12), output.x + 8, output.y + 9, p.text_primary);
+        r.fill_rect(test, p.surface);
+        r.stroke_rect(test, p.border);
+        r.draw_text("Test", test.x + (test.w as i32 - r.text_width("Test")) / 2, test.y + 9, p.text_primary);
+    }
+}
+
+fn paint_network(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+    r.draw_text("Network", b.x + 14, b.y + 14, p.text_primary);
+    let mut lines: Vec<(String, Color)> = Vec::new();
+    if crate::net::network::is_ready() {
+        lines.push((String::from("Wired: connected"), p.success));
+        if let Some(cfg) = crate::net::network::NETWORK_CONFIG.try_lock() {
+            lines.push((format!("Address {}/{} ({})", cfg.ip.address(), cfg.ip.prefix_len(), cfg.source.name()), p.text_primary));
+            if let Some(gw) = cfg.gateway {
+                lines.push((format!("Gateway {}", gw), p.text_secondary));
+            }
+            if !cfg.dns.is_empty() {
+                let dns: Vec<String> = cfg.dns.iter().map(|d| format!("{}", d)).collect();
+                lines.push((format!("DNS {}", dns.join(", ")), p.text_secondary));
+            }
+        }
+        for l in crate::net::network::nic_status() {
+            lines.push((String::from(l.trim()), p.text_secondary));
+        }
+    } else {
+        lines.push((String::from("Wired: not connected"), p.warning));
+    }
+    match crate::drivers::net::iwlwifi::summary() {
+        Some(None) => lines.push((String::from("Wi-Fi: no adapter"), p.text_secondary)),
+        Some(Some((up, text))) => lines.push((format!("Wi-Fi: {}", text), if up { p.success } else { p.text_secondary })),
+        None => lines.push((String::from("Wi-Fi: busy"), p.text_secondary)),
+    }
+    let room = b.w as i32 - 28;
+    let max_lines = ((b.h as i32 - 44 - 26) / 20).max(1) as usize;
+    for (i, (text, colour)) in lines.iter().take(max_lines).enumerate() {
+        r.draw_text(&r.fit_text(text, room), b.x + 14, b.y + 40 + i as i32 * 20, *colour);
+    }
+    r.draw_text(&r.fit_text("Change it in Settings (Network)", room), b.x + 14, b.y + b.h as i32 - 22, p.text_disabled);
+}

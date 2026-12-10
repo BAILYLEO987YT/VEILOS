@@ -1353,8 +1353,11 @@ fn sleep_ms(ms: u64) {
     let end = crate::arch::time::now_ms() + ms;
     while crate::arch::time::now_ms() < end {
         if !crate::sched::kthread::idle_yield() {
+            // Idle time, for the Task Manager's CPU.
+            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
             x86_64::instructions::interrupts::enable_and_hlt();
             crate::sched::kthread::woke();
+            crate::sched::kthread::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         }
     }
 }

@@ -387,6 +387,42 @@ fn capability_for(op: Op) -> Capability {
     }
 }
 
+/// What the signed-in user may do, taken now, for work that goes on after
+/// this on another thread (a copy: gui::file_ops). Its checks are made as
+/// the person who started it, whoever is signed in by the time they run,
+/// and say nothing: the work reports what it was refused.
+#[derive(Clone, Copy, Debug)]
+pub struct Permit {
+    who: Actor,
+    /// The account's capability for Read, Write and Delete.
+    caps: [bool; 3],
+}
+
+impl Permit {
+    pub fn of_session() -> Permit {
+        let who = Actor::session();
+        let caps = if who.root || who.uid == u32::MAX {
+            [true; 3]
+        } else {
+            let name = users::SESSION.lock().username.clone();
+            let set = users::USER_DB.lock().capability_set_for(&name);
+            [Op::Read, Op::Write, Op::Delete].map(|op| set.has(capability_for(op)))
+        };
+        Permit { who, caps }
+    }
+
+    /// user_may_quiet, as the user this was taken for.
+    pub fn may(&self, path: &str, op: Op) -> bool {
+        let cap = match op { Op::Read => self.caps[0], Op::Write => self.caps[1], Op::Delete => self.caps[2] };
+        cap && may_access(self.who, path, op)
+    }
+
+    /// Their uid (note_created).
+    pub fn uid(&self) -> u32 {
+        self.who.uid
+    }
+}
+
 /// `user_may` without the notification (the file manager asks every refresh).
 pub fn user_may_quiet(path: &str, op: Op) -> bool {
     let who = Actor::session();
@@ -411,7 +447,7 @@ pub fn user_may(path: &str, op: Op) -> bool {
         let what = match op { Op::Read => "open", Op::Write => "change", Op::Delete => "delete" };
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
-            "ACCESS",
+            "Access",
             &format!("You can't {} {}", what, path),
         );
     }

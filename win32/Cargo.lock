@@ -27,6 +27,9 @@ dependencies = [
 [[package]]
 name = "gdi32"
 version = "0.1.0"
+dependencies = [
+ "zune-png",
+]
 
 [[package]]
 name = "gfx3d"
@@ -82,6 +85,7 @@ name = "ucrtbase"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "nt_abi",
 ]
 
 [[package]]

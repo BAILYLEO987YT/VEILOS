@@ -1,5 +1,5 @@
 //! VEILOS `shell32.dll`: the shell basics programs reach for (WIN32_DESIGN.md,
-//! G4): the About box, drag and drop (nothing is dropped yet), known and
+//! G4): the About box, files dropped on a window (WM_DROPFILES), known and
 //! special folders (all under C:\home), ShellExecute for programs,
 //! CommandLineToArgvW, icon extraction, and the shell's COM entry points
 //! (no shell items: they answer E_NOTIMPL, and programs fall back).
@@ -33,6 +33,10 @@ unsafe extern "system" {
     fn LoadLibraryExW(name: *const u16, file: u64, flags: u32) -> u64;
     fn FreeLibrary(module: u64) -> Bool;
     fn CreateDirectoryW(name: *const u16, sa: usize) -> Bool;
+    fn GlobalLock(h: u64) -> *const u8;
+    fn GlobalUnlock(h: u64) -> Bool;
+    fn GlobalFree(h: u64) -> u64;
+    fn WideCharToMultiByte(cp: u32, flags: u32, s: *const u16, n: i32, out: *mut u8, cap: i32, def: usize, used: usize) -> i32;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -40,6 +44,8 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn LoadImageW(inst: u64, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> u64;
     fn LoadIconW(inst: u64, name: *const u16) -> u64;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> i64;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: i64) -> i64;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -96,28 +102,119 @@ pub unsafe extern "system" fn ShellAboutA(hwnd: Hwnd, app: *const u8, other: *co
     about(hwnd, &unsafe { ansi(app) }, &unsafe { ansi(other) })
 }
 
-// -----| drag and drop: nothing is dropped yet |-----
+// -----| files dropped on a window |-----
+//
+// user32 gives WM_DROPFILES to a window that accepts files, with an HDROP:
+// moveable global memory holding a DROPFILES header (pFiles, pt, fNC,
+// fWide) and then the paths, each ended by a NUL, with one more NUL after
+// the last, as on Windows (programs may read it themselves).
 
-#[no_mangle]
-pub extern "system" fn DragAcceptFiles(_hwnd: Hwnd, _accept: Bool) {}
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_ACCEPTFILES: i64 = 0x10;
 
+/// The window takes files dropped on it (WM_DROPFILES), or no longer does.
 #[no_mangle]
-pub extern "system" fn DragQueryFileW(_drop: u64, _i: u32, _out: *mut u16, _cap: u32) -> u32 {
-    0
+pub extern "system" fn DragAcceptFiles(hwnd: Hwnd, accept: Bool) {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let new = if accept != 0 { style | WS_EX_ACCEPTFILES } else { style & !WS_EX_ACCEPTFILES };
+    if new != style {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new) };
+    }
 }
 
-#[no_mangle]
-pub extern "system" fn DragQueryFileA(_drop: u64, _i: u32, _out: *mut u8, _cap: u32) -> u32 {
-    0
+/// A drop's header and its paths: (pt, fNC, the paths). Wide or ANSI, as
+/// its fWide says; None for a handle that isn't a drop.
+fn read_drop(h: u64) -> Option<([i32; 2], i32, Vec<Vec<u16>>)> {
+    if h == 0 {
+        return None;
+    }
+    let p = unsafe { GlobalLock(h) };
+    if p.is_null() {
+        return None;
+    }
+    let field = |i: usize| unsafe { (p.add(i * 4) as *const u32).read_unaligned() };
+    let (offset, pt, nc, wide) = (field(0) as usize, [field(1) as i32, field(2) as i32], field(3) as i32, field(4) != 0);
+    let mut files = Vec::new();
+    let mut at = offset;
+    // At most as many paths as anyone drops at once: a block that isn't a
+    // drop ends there rather than reading on.
+    while files.len() < 65_536 {
+        let mut name: Vec<u16> = Vec::new();
+        loop {
+            let c = unsafe {
+                if wide { (p.add(at) as *const u16).read_unaligned() } else { *p.add(at) as u16 }
+            };
+            at += if wide { 2 } else { 1 };
+            if c == 0 {
+                break;
+            }
+            name.push(c);
+        }
+        if name.is_empty() {
+            break;
+        }
+        files.push(name);
+    }
+    unsafe { GlobalUnlock(h) };
+    Some((pt, nc, files))
 }
 
+/// File `i` of a drop: 0xFFFFFFFF, how many; no buffer, its length (in
+/// characters, no NUL); otherwise copied, cut to fit, with a NUL, and the
+/// characters copied.
 #[no_mangle]
-pub extern "system" fn DragQueryPoint(_drop: u64, _pt: *mut [i32; 2]) -> Bool {
-    0
+pub unsafe extern "system" fn DragQueryFileW(drop: u64, i: u32, out: *mut u16, cap: u32) -> u32 {
+    let Some((_, _, files)) = read_drop(drop) else { return 0 };
+    if i == u32::MAX {
+        return files.len() as u32;
+    }
+    let Some(name) = files.get(i as usize) else { return 0 };
+    if out.is_null() || cap == 0 {
+        return name.len() as u32;
+    }
+    let n = name.len().min(cap as usize - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), out, n);
+        *out.add(n) = 0;
+    }
+    n as u32
 }
 
+/// DragQueryFileW, in the ANSI code page.
 #[no_mangle]
-pub extern "system" fn DragFinish(_drop: u64) {}
+pub unsafe extern "system" fn DragQueryFileA(drop: u64, i: u32, out: *mut u8, cap: u32) -> u32 {
+    let Some((_, _, files)) = read_drop(drop) else { return 0 };
+    if i == u32::MAX {
+        return files.len() as u32;
+    }
+    let Some(name) = files.get(i as usize) else { return 0 };
+    let needed = unsafe { WideCharToMultiByte(0, 0, name.as_ptr(), name.len() as i32, core::ptr::null_mut(), 0, 0, 0) }.max(0) as u32;
+    if out.is_null() || cap == 0 {
+        return needed;
+    }
+    let n = unsafe { WideCharToMultiByte(0, 0, name.as_ptr(), name.len() as i32, out, cap as i32 - 1, 0, 0) }.max(0) as usize;
+    unsafe { *out.add(n) = 0 };
+    n as u32
+}
+
+/// Where the files were dropped, in the window's client coordinates; TRUE
+/// if that's in its client area.
+#[no_mangle]
+pub unsafe extern "system" fn DragQueryPoint(drop: u64, pt: *mut [i32; 2]) -> Bool {
+    let Some((at, nc, _)) = read_drop(drop) else { return 0 };
+    if !pt.is_null() {
+        unsafe { *pt = at };
+    }
+    (nc == 0) as Bool
+}
+
+/// The program is done with the drop: its memory goes.
+#[no_mangle]
+pub extern "system" fn DragFinish(drop: u64) {
+    if drop != 0 {
+        unsafe { GlobalFree(drop) };
+    }
+}
 
 // -----| folders |-----
 

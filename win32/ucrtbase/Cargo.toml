@@ -9,3 +9,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 libm = "0.2"
+nt_abi = { path = "../nt_abi" }

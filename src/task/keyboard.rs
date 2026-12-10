@@ -2,9 +2,8 @@
 use conquer_once::spin::OnceCell;
 use crossbeam_queue::ArrayQueue;
 use core::{pin::Pin, task::{Poll, Context}};
-use futures_util::stream::{Stream, StreamExt};
+use futures_util::stream::Stream;
 use futures_util::task::AtomicWaker;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 
 // Create a globally accessible lock-free queue that the Hardware Interrupt 
 // can stuff keyboard scancodes into without blocking the CPU or causing deadlocks.
@@ -79,30 +78,6 @@ impl Stream for ScancodeStream {
                 Poll::Ready(Some(scancode))
             }
             None => Poll::Pending, // The queue is truly empty. Put this task to sleep.
-        }
-    }
-}
-
-// -----| The Main Keyboard Application Task |-----
-
-pub async fn print_keypresses() {
-    let mut scancodes = ScancodeStream::new();
-    let mut keyboard = Keyboard::new(
-        ScancodeSet1::new(),
-        layouts::Us104Key,
-        HandleControl::Ignore,
-    );
-
-    // This loop essentially runs "forever", but because we are fetching `.next().await`,
-    // it yields the CPU immediately every time the list of pressed keys runs dry!
-    while let Some(scancode) = scancodes.next().await {
-        if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
-            if let Some(key) = keyboard.process_keyevent(key_event) {
-                match key {
-                    DecodedKey::Unicode(character) => crate::print!("{}", character),
-                    DecodedKey::RawKey(key) => crate::print!("{:?}", key),
-                }
-            }
         }
     }
 }

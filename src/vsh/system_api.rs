@@ -1,0 +1,278 @@
+//! What Settings' pages read and change beyond accounts (accounts_api.rs):
+//! the user's look (gui::personal), Security or Performance Mode, About,
+//! Storage and Default apps.
+//!
+//!   personal()                 the look, as text: theme, accent, wallpaper, position
+//!   personal_theme()           the user's theme object, accent in ({} if nobody is signed in)
+//!   personal_step(what, delta) the next or previous theme / accent / wallpaper / position
+//!   mode()                     "Security" or "Performance"
+//!   mode_switch()              to the other (Performance asks an administrator)
+//!   about()                    this computer: name, version, processor, memory, display, uptime
+//!   storage()                  [{ text }] a line per volume
+//!   default_apps()             [{ ext, app }] the user's choices
+//!   default_app_reset(ext)     forget one: what opens it otherwise does again
+//!   default_app_text(ext)      what opens .ext without a choice
+//!   display_mode(n, delta)     display n's (1 the left) next or previous mode
+//!   display_main(n)            display n becomes the main one
+//!   display_move(n, delta)     display n moves left (-1) or right (1)
+//!   display_scale(delta)       the scale (DPI scaling): Automatic, 100%, 200%, 300%
+//!   display_keep()             keep the change just made (else undone in 15 s)
+//!   display_revert()           undo it now
+//!
+//! DISPLAY_COUNT, DISPLAY_1 .. DISPLAY_4 (each display, as text),
+//! DISPLAY_SIZES (their sizes, for About), DISPLAY_SCALE (the scale, as
+//! text) and
+//! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
+//! kept current by the kernel (`display_globals`).
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::vsh::vsh_lang::{CallArg, VValue};
+
+fn s(v: &str) -> VValue {
+    VValue::String(String::from(v))
+}
+
+/// 1.5 GB, 512 MB, 12 KB, as Windows writes sizes (1024s).
+pub fn size_text(b: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{} bytes", b)
+    } else if v < 10.0 {
+        let tenths = (v * 10.0 + 0.5) as u64;
+        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[u])
+    } else {
+        format!("{} {}", (v + 0.5) as u64, UNITS[u])
+    }
+}
+
+/// The processor's own name (CPUID 0x80000002-4), or its vendor.
+fn cpu_name() -> String {
+    use core::arch::x86_64::__cpuid;
+    let max = __cpuid(0x8000_0000).eax;
+    let mut bytes: Vec<u8> = Vec::new();
+    if max >= 0x8000_0004 {
+        for leaf in 0x8000_0002u32..=0x8000_0004 {
+            let r = __cpuid(leaf);
+            for w in [r.eax, r.ebx, r.ecx, r.edx] {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+    let name: String = String::from_utf8_lossy(&bytes).trim_matches(|c: char| c == '\0' || c.is_whitespace()).into();
+    if !name.is_empty() {
+        // Collapse the runs of spaces some processors pad with.
+        return name.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    let r = __cpuid(0);
+    let mut v = Vec::new();
+    for w in [r.ebx, r.edx, r.ecx] {
+        v.extend_from_slice(&w.to_le_bytes());
+    }
+    String::from_utf8_lossy(&v).into()
+}
+
+fn about() -> VValue {
+    let mut o = BTreeMap::new();
+    o.insert(String::from("version"), VValue::String(format!("VEILOS {} ({})", env!("VEILOS_COMMIT"), env!("VEILOS_DATE"))));
+    let cpus = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire).count_ones();
+    o.insert(String::from("processor"), VValue::String(format!("{} ({} CPU{})", cpu_name(), cpus, if cpus == 1 { "" } else { "s" })));
+    let ram = crate::mm::memory::total_frame_count() as u64 * 4096;
+    let free = crate::mm::memory::free_frame_count() as u64 * 4096;
+    o.insert(String::from("memory"), VValue::String(format!("{} ({} free)", size_text(ram), size_text(free))));
+    // Each display (Settings' Display rows have the details).
+    let heads = crate::gfx::graphics::heads_info();
+    let shown: Vec<String> = heads.iter().map(|h| format!("{} x {}", h.width, h.height)).collect();
+    o.insert(String::from("display"), VValue::String(if shown.is_empty() {
+        format!("{} x {}", crate::gui::ui::screen_w(), crate::gui::ui::screen_h())
+    } else {
+        shown.join(" + ")
+    }));
+    let secs = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) / 1000;
+    let up = if secs >= 86_400 {
+        format!("{} d {} h {} min", secs / 86_400, secs / 3600 % 24, secs / 60 % 60)
+    } else {
+        format!("{} h {} min", secs / 3600, secs / 60 % 60)
+    };
+    o.insert(String::from("uptime"), VValue::String(up));
+    VValue::Object(o)
+}
+
+fn storage() -> VValue {
+    let vols = crate::fs::vfs::VFS.volumes();
+    let list = vols.iter().map(|v| {
+        let ro = if v.read_only { ", read-only" } else { "" };
+        let text = match (v.total, v.free) {
+            (Some(t), Some(f)) => format!("{}  {}, {} free of {}{}", v.path, v.fs, size_text(f), size_text(t), ro),
+            (Some(t), None) => format!("{}  {}, {}{}", v.path, v.fs, size_text(t), ro),
+            _ => format!("{}  {}{}", v.path, v.fs, ro),
+        };
+        let mut o = BTreeMap::new();
+        o.insert(String::from("text"), VValue::String(text));
+        // How full, 0-100 (none known: -1).
+        let used = match (v.total, v.free) {
+            (Some(t), Some(f)) if t > 0 => ((t.saturating_sub(f)) * 100 / t) as i64,
+            _ => -1,
+        };
+        o.insert(String::from("used_pct"), VValue::Integer(used));
+        VValue::Object(o)
+    }).collect();
+    VValue::Array(list)
+}
+
+fn mode() -> &'static str {
+    match crate::security::policy::POLICY.lock().get_mode() {
+        crate::security::policy::PolicyMode::Security => "Security",
+        crate::security::policy::PolicyMode::Performance => "Performance",
+    }
+}
+
+fn warn(title: &str, e: &str) -> VValue {
+    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, title, e);
+    VValue::Boolean(false)
+}
+
+pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>> {
+    let one_str = |what: &str| -> Result<String, String> {
+        match args {
+            [CallArg { value: VValue::String(v), .. }] => Ok(v.clone()),
+            _ => Err(format!("{}(text): expected one string", what)),
+        }
+    };
+    Some(match name {
+        "personal" => Ok(VValue::Object(crate::gui::personal::describe())),
+        // An empty object when there's none to apply (nobody signed in, or
+        // the theme couldn't be read: said in a notification).
+        "personal_theme" => match crate::gui::personal::theme_for_user() {
+            None => Ok(VValue::Object(BTreeMap::new())),
+            Some(Ok(o)) => Ok(VValue::Object(o)),
+            Some(Err(e)) => {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Theme", &e);
+                Ok(VValue::Object(BTreeMap::new()))
+            }
+        },
+        "personal_step" => match args {
+            [CallArg { value: VValue::String(what), .. }, CallArg { value: VValue::Integer(d), .. }] => {
+                match crate::gui::personal::step_setting(what, *d) {
+                    Ok(()) => Ok(VValue::Boolean(true)),
+                    Err(e) => Ok(warn("Personalise", e)),
+                }
+            }
+            _ => Err(String::from("personal_step(what, delta): expected a string and a number")),
+        },
+        "mode" => Ok(s(mode())),
+        "mode_switch" => {
+            let before = mode();
+            crate::userland::apps::toggle_policy_mode();
+            Ok(VValue::Boolean(mode() != before))
+        }
+        "about" => Ok(about()),
+        "storage" => Ok(storage()),
+        "default_apps" => {
+            let list = crate::gui::open_with::choices().into_iter().map(|(ext, app)| {
+                let mut o = BTreeMap::new();
+                o.insert(String::from("ext"), VValue::String(ext));
+                o.insert(String::from("app"), VValue::String(app));
+                VValue::Object(o)
+            }).collect();
+            Ok(VValue::Array(list))
+        }
+        "display_mode" | "display_move" => match args {
+            [CallArg { value: VValue::Integer(n), .. }, CallArg { value: VValue::Integer(d), .. }] => {
+                let r = if name == "display_mode" {
+                    crate::gfx::graphics::step_mode(*n as usize, *d)
+                } else {
+                    crate::gfx::graphics::move_head(*n as usize, *d)
+                };
+                Ok(match r {
+                    Ok(()) => VValue::Boolean(true),
+                    Err(e) => warn("Display", e),
+                })
+            }
+            _ => Err(format!("{}(display, delta): expected two numbers", name)),
+        },
+        "display_scale" => match args {
+            [CallArg { value: VValue::Integer(d), .. }] => Ok(match crate::gfx::graphics::step_scale(*d) {
+                Ok(()) => VValue::Boolean(true),
+                Err(e) => warn("Display", e),
+            }),
+            _ => Err(String::from("display_scale(delta): expected a number")),
+        },
+        "display_main" => match args {
+            [CallArg { value: VValue::Integer(n), .. }] => Ok(match crate::gfx::graphics::make_main(*n as usize) {
+                Ok(()) => VValue::Boolean(true),
+                Err(e) => warn("Display", e),
+            }),
+            _ => Err(String::from("display_main(display): expected a number")),
+        },
+        "display_keep" => Ok(match crate::gfx::graphics::keep() {
+            Ok(()) => VValue::Boolean(true),
+            Err(e) => warn("Display", e),
+        }),
+        "display_revert" => {
+            crate::gfx::graphics::revert();
+            Ok(VValue::Boolean(true))
+        }
+        "default_app_reset" => one_str("default_app_reset").map(|ext| VValue::Boolean(crate::gui::open_with::forget_choice(&ext))),
+        "default_app_text" => one_str("default_app_text").map(|ext| {
+            VValue::String(crate::gui::open_with::default_for(&ext).unwrap_or_else(|| String::from("asks")))
+        }),
+        _ => return None,
+    })
+}
+
+/// How display `h` reads in Settings.
+pub fn display_text(n: usize, h: &crate::gfx::graphics::HeadInfo) -> String {
+    let mut t = format!("Display {}: {} x {}", n, h.width, h.height);
+    if h.main {
+        t.push_str(", main");
+    }
+    if h.fixed.is_some() {
+        t.push_str(" (fixed)");
+    }
+    t
+}
+
+/// The Display page's globals, when the displays changed or a second went
+/// by (the countdown).
+pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64) {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    static SEEN_GEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static SEEN_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
+    let changes = crate::gfx::graphics::generation();
+    let sec = now_ms / 1000;
+    let same_gen = SEEN_GEN.swap(changes, Ordering::Relaxed) == changes;
+    let same_sec = SEEN_SEC.swap(sec, Ordering::Relaxed) == sec;
+    if same_gen && same_sec {
+        return;
+    }
+    let heads = crate::gfx::graphics::heads_info();
+    eng.set_global("DISPLAY_COUNT", VValue::Integer(heads.len() as i64));
+    for n in 1..=4 {
+        let t = heads.get(n - 1).map_or(String::new(), |h| display_text(n, h));
+        eng.set_global(&format!("DISPLAY_{}", n), VValue::String(t));
+    }
+    let sizes: Vec<String> = heads.iter().map(|h| format!("{} x {}", h.width, h.height)).collect();
+    eng.set_global("DISPLAY_SIZES", VValue::String(sizes.join(" + ")));
+    let (pct, auto, recommended, max) = crate::gfx::graphics::scale_info();
+    let scale = if auto {
+        format!("{}% (automatic)", pct)
+    } else if pct == recommended {
+        format!("{}% (recommended)", pct)
+    } else {
+        format!("{}% (recommended: {}%)", pct, recommended)
+    };
+    let scale = if max <= 100 { format!("{}; this display is too small for more", scale) } else { scale };
+    eng.set_global("DISPLAY_SCALE", VValue::String(scale));
+    let left = crate::gfx::graphics::confirm_left(now_ms).unwrap_or(0);
+    eng.set_global("DISPLAY_CONFIRM", VValue::Integer(left as i64));
+}

@@ -15,7 +15,7 @@
 //   * `set` values are stored, so scripts can read them back (THEME[accent]).
 //
 // Element functions (add, destroy, ref[...], time, launch, focus_window,
-// lock_session, shutdown, restart) are implemented in shell.rs.
+// toggle_window, lock_session, shutdown, restart) are implemented in shell.rs.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -129,12 +129,14 @@ impl Host for KernelHost {
                     if i > 0 { out.push(' '); }
                     out.push_str(&a.value.to_display());
                 }
-                notify(NotifCategory::Info, "VSCRIPT", &out);
+                notify(NotifCategory::Info, "VScript", &out);
                 Some(Ok(VValue::None))
             }
             // Accounts, policy, file owners (accounts_api.rs), then time,
-            // launch, focus_window, lock_session, shutdown, restart, destroy.
+            // launch, focus_window, toggle_window, lock_session, shutdown,
+            // restart, destroy.
             _ => crate::vsh::accounts_api::host_call(name, args)
+                .or_else(|| crate::vsh::system_api::host_call(name, args))
                 .or_else(|| crate::vsh::shell::host_call(name, args)),
         }
     }
@@ -251,7 +253,15 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
         }
         "WALLPAPER_PATH" => {
             let s = want_str(name, v)?;
-            crate::gui::desktop::DESKTOP_BG.lock().set_wallpaper(s);
+            let shown = {
+                let mut bg = crate::gui::desktop::DESKTOP_BG.lock();
+                bg.set_wallpaper(s);
+                bg.current_wallpaper()
+            };
+            // Set while nobody is signed in: the system's (gui::personal).
+            if let Some(path) = shown {
+                crate::gui::personal::note_wallpaper(&path);
+            }
             Ok(())
         }
         "WALLPAPER_POSITION" => {
@@ -263,6 +273,7 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
                 )),
             }
             crate::gui::desktop::DESKTOP_BG.lock().set_wallpaper_position(s);
+            crate::gui::personal::note_position(&s.to_uppercase());
             Ok(())
         }
         "WINDOW_TILES" => {
@@ -401,6 +412,8 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
     // The kernel's own screens follow the theme's font (gui::text).
     let mut family = String::from("default");
     let mut size_px: i64 = 13;
+    // A high-contrast theme: Windows programs get its colours too.
+    let mut high_contrast = false;
 
     for (k, v) in obj {
         if let Some(slot) = palette_slot(&mut p, k) {
@@ -412,8 +425,16 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
             // Accepted for the theme contract; consumed by the element runtime
             // / font engine when those land, not by the palette.
             "surface_sunken" => { theme_color(k, v)?; }
+            // Text on the accent colour (a selected tab): the shell's.
+            "on_accent" => { theme_color(k, v)?; }
             "font_family" => { family = String::from(want_str("THEME[font_family]", v)?); }
             "font_size" => { size_px = want_int("THEME[font_size]", v, 4, 128)?; }
+            "high_contrast" => {
+                high_contrast = match v {
+                    VValue::Boolean(b) => *b,
+                    _ => return Err(String::from("THEME[high_contrast] must be true or false")),
+                };
+            }
             _ => unknown.push(k.clone()),
         }
     }
@@ -427,6 +448,7 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
         t.corner_radius = radius;
     }
     crate::gui::text::set_ui_font(&family, size_px as u32);
+    crate::gui::gui_toolkit::set_high_contrast(if high_contrast { Some(&p) } else { None });
     crate::gui::desktop::DESKTOP_WM.lock().z_order_dirty = true;
     Ok(())
 }

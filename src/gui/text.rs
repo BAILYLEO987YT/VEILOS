@@ -91,7 +91,9 @@ fn pick<'a>(lib: &'a crate::gfx::font::FontLibrary, face: Face) -> Option<(&'a F
                 return None;
             }
             let size_q6 = (MONO_CELL_W as u32 * 64 * f.units_per_em as u32) / adv;
-            Some((f, TextStyle::q6(size_q6)))
+            // One cell a character, whichever face draws it (a fallback
+            // face's wider glyph mustn't push the grid out of line).
+            Some((f, TextStyle::q6(size_q6).cells(MONO_CELL_W * 64)))
         }),
     }
 }
@@ -106,7 +108,8 @@ pub fn draw(face: Face, s: &str, x: i32, y: i32, color: Color) -> i32 {
         let (f, style) = pick(lib, face)?;
         let baseline = f.baseline_for_centre(y + 4, style.size_q6);
         let c = crate::gfx::render2d::Color32::rgb(color.r, color.g, color.b);
-        let adv = font::draw_text(canvas, glyphs, f, s, x, baseline, c, 255, &style);
+        let fb = lib.fallbacks();
+        let adv = font::draw_text_with(canvas, glyphs, f, &fb, s, x, baseline, c, 255, &style);
         Some((adv + 63) / 64)
     }).flatten();
     match drawn {
@@ -120,14 +123,38 @@ pub fn draw(face: Face, s: &str, x: i32, y: i32, color: Color) -> i32 {
     }
 }
 
+/// How many grid cells `s` takes (a wide character two: font::cell_width).
+pub fn cols(s: &str) -> usize {
+    s.chars().map(font::cell_width).sum()
+}
+
+/// The character index in `s` at grid column `col` (the one that column
+/// falls in; the length past the end).
+pub fn char_at_col(s: &str, col: usize) -> usize {
+    let mut c = 0;
+    for (i, ch) in s.chars().enumerate() {
+        let w = font::cell_width(ch);
+        if col < c + w.max(1) && w > 0 {
+            return i;
+        }
+        c += w;
+    }
+    s.chars().count()
+}
+
+/// The grid column character `i` of `s` starts at.
+pub fn col_of_char(s: &str, i: usize) -> usize {
+    s.chars().take(i).map(font::cell_width).sum()
+}
+
 /// The width `draw` would give `s`, in pixels.
 pub fn measure(face: Face, s: &str) -> i32 {
     if face == Face::Mono {
-        return s.chars().count() as i32 * MONO_CELL_W;
+        return cols(s) as i32 * MONO_CELL_W;
     }
     let measured = FONTS.try_lock().and_then(|lib| {
         let (f, style) = pick(&lib, face)?;
-        Some((font::measure(f, s, &style) + 63) / 64)
+        Some((font::measure_with(f, &lib.fallbacks(), s, &style) + 63) / 64)
     });
     measured.unwrap_or(s.chars().count() as i32 * BITMAP_PITCH)
 }
@@ -139,7 +166,7 @@ pub fn fit(face: Face, s: &str, max_w: i32) -> String {
     }
     let fitted = FONTS.try_lock().and_then(|lib| {
         let (f, style) = pick(&lib, face)?;
-        Some(font::fit_with_ellipsis(f, s, &style, max_w * 64))
+        Some(font::fit_with_ellipsis_with(f, &lib.fallbacks(), s, &style, max_w * 64))
     });
     fitted.unwrap_or_else(|| {
         let n = (max_w / BITMAP_PITCH).max(0) as usize;
@@ -164,7 +191,7 @@ pub fn draw_px(s: &str, x: i32, centre_y: i32, size_px: u32, color: Color) -> i3
         let style = TextStyle::px(size_px);
         let baseline = f.baseline_for_centre(centre_y, style.size_q6);
         let c = crate::gfx::render2d::Color32::rgb(color.r, color.g, color.b);
-        Some((font::draw_text(canvas, glyphs, f, s, x, baseline, c, 255, &style) + 63) / 64)
+        Some((font::draw_text_with(canvas, glyphs, f, &lib.fallbacks(), s, x, baseline, c, 255, &style) + 63) / 64)
     }).flatten();
     match drawn {
         Some(w) => w,
@@ -176,6 +203,6 @@ pub fn draw_px(s: &str, x: i32, centre_y: i32, size_px: u32, color: Color) -> i3
 pub fn measure_px(s: &str, size_px: u32) -> i32 {
     FONTS.try_lock().and_then(|lib| {
         let f = ui_font(&lib)?;
-        Some((font::measure(f, s, &TextStyle::px(size_px)) + 63) / 64)
+        Some((font::measure_with(f, &lib.fallbacks(), s, &TextStyle::px(size_px)) + 63) / 64)
     }).unwrap_or(s.chars().count() as i32 * BITMAP_PITCH)
 }

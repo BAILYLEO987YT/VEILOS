@@ -114,6 +114,19 @@ static DHCP_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 pub fn on_fallback_address() -> bool { DHCP_FALLBACK.load(Ordering::Acquire) }
 
+/// Where the DNS servers in use come from, for showing them: " (set)",
+/// " (from DHCP)", or, with a static address and none given, QEMU's
+/// " (default)".
+pub fn dns_origin(set: &crate::net::netconfig::Settings) -> &'static str {
+    if !set.dns.is_empty() {
+        " (set)"
+    } else if matches!(set.mode, crate::net::netconfig::Mode::Dhcp) {
+        " (from DHCP)"
+    } else {
+        " (default; none set)"
+    }
+}
+
 pub fn is_ready() -> bool { NETWORK_READY.load(Ordering::Acquire) }
 
 /// Current network configuration (filled in by DHCP).
@@ -121,8 +134,33 @@ pub fn is_ready() -> bool { NETWORK_READY.load(Ordering::Acquire) }
 pub struct NetworkConfig {
     pub ip:      Ipv4Cidr,
     pub gateway: Option<Ipv4Address>,
-    pub dns:     Option<Ipv4Address>,
+    /// The DNS servers in use (given ones, else DHCP's, else QEMU's).
+    pub dns:     Vec<Ipv4Address>,
     pub lease_ms: u32,
+    /// Where the address came from.
+    pub source:  AddrSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddrSource {
+    /// None yet.
+    None,
+    Dhcp,
+    /// No DHCP answer: made up from the MAC (DHCP keeps asking).
+    Fallback,
+    /// Given (netconfig).
+    Static,
+}
+
+impl AddrSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            AddrSource::None => "none yet",
+            AddrSource::Dhcp => "DHCP",
+            AddrSource::Fallback => "no DHCP answer (fallback)",
+            AddrSource::Static => "static",
+        }
+    }
 }
 
 impl NetworkConfig {
@@ -130,8 +168,9 @@ impl NetworkConfig {
         Self {
             ip:      Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0),
             gateway: None,
-            dns:     None,
+            dns:     Vec::new(),
             lease_ms: 0,
+            source:  AddrSource::None,
         }
     }
 }
@@ -422,6 +461,8 @@ pub struct NetworkStack {
     dns_handle:  Option<SocketHandle>,
     /// Active DNS query handle (returned by start_query).
     dns_query:   Option<dns::QueryHandle>,
+    /// The DNS servers DHCP gave (used unless netconfig gives some).
+    dhcp_dns:        Vec<Ipv4Address>,
     /// DHCP state machine phase.
     dhcp_done:       bool,
     dhcp_start_tick: Option<u64>,
@@ -462,6 +503,7 @@ impl NetworkStack {
             dhcp_handle: None,
             dns_handle:  None,
             dns_query:       None,
+            dhcp_dns:        Vec::new(),
             dhcp_done:       false,
             dhcp_start_tick: None,
             next_ephemeral: *EPHEMERAL_PORTS.start(),
@@ -479,6 +521,10 @@ impl NetworkStack {
         if self.device.relink {
             self.device.relink = false;
             self.relink();
+        }
+        // Settings changed (or read at boot): DHCP or a given address, DNS.
+        if crate::net::netconfig::take_dirty() {
+            self.apply_settings();
         }
         let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.process_dhcp();
@@ -509,15 +555,83 @@ impl NetworkStack {
         }
     }
 
-    /// The resolver's socket, made on first use (the server DHCP gave, or QEMU's).
+    /// The DNS servers to use: those given (netconfig), else DHCP's, else
+    /// QEMU's.
+    fn dns_servers(&self) -> Vec<Ipv4Address> {
+        let given = crate::net::netconfig::settings().dns;
+        if !given.is_empty() {
+            given
+        } else if !self.dhcp_dns.is_empty() {
+            self.dhcp_dns.clone()
+        } else {
+            vec![QEMU_DNS]
+        }
+    }
+
+    /// The servers changed (DHCP, or the settings): the resolver asks the
+    /// new ones (it used to keep the first it was made with), and Windows
+    /// programs are told (the registry).
+    fn refresh_dns(&mut self) {
+        let servers = self.dns_servers();
+        if let Some(h) = self.dns_handle {
+            let list: Vec<IpAddress> = servers.iter().map(|&a| IpAddress::Ipv4(a)).collect();
+            self.sockets.get_mut::<dns::Socket>(h).update_servers(&list);
+        }
+        let (ip, gw) = {
+            let mut cfg = NETWORK_CONFIG.lock();
+            cfg.dns = servers;
+            (if cfg.source == AddrSource::None { None } else { Some(cfg.ip) }, cfg.gateway)
+        };
+        crate::net::netconfig::publish(ip, gw, &self.dhcp_dns);
+    }
+
+    /// The settings: a given address replaces DHCP's (DHCP stops); DHCP
+    /// starts again in place of a given one.
+    fn apply_settings(&mut self) {
+        use crate::net::netconfig::Mode;
+        match crate::net::netconfig::settings().mode {
+            Mode::Static { ip, gateway } => {
+                if let Some(h) = self.dhcp_handle.take() {
+                    self.sockets.remove(h);
+                }
+                self.dhcp_done = true;
+                DHCP_FALLBACK.store(false, Ordering::Release);
+                self.dhcp_dns.clear();
+                self.iface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                    addrs.push(IpCidr::Ipv4(ip)).ok();
+                });
+                self.iface.routes_mut().remove_default_ipv4_route();
+                if let Some(g) = gateway {
+                    self.iface.routes_mut().add_default_ipv4_route(g).ok();
+                }
+                *NETWORK_CONFIG.lock() = NetworkConfig {
+                    ip, gateway, dns: Vec::new(), lease_ms: 0, source: AddrSource::Static,
+                };
+                NETWORK_READY.store(true, Ordering::Release);
+                crate::serial_println!("[NET] static address {}/{}, gateway {:?}", ip.address(), ip.prefix_len(), gateway);
+            }
+            Mode::Dhcp => {
+                // From a given address (or nothing yet): ask DHCP.
+                if NETWORK_CONFIG.lock().source == AddrSource::Static || self.dhcp_handle.is_none() {
+                    self.iface.update_ip_addrs(|addrs| addrs.clear());
+                    self.iface.routes_mut().remove_default_ipv4_route();
+                    *NETWORK_CONFIG.lock() = NetworkConfig::default();
+                    NETWORK_READY.store(false, Ordering::Release);
+                    self.dhcp_done = false;
+                    self.start_dhcp();
+                }
+            }
+        }
+        self.refresh_dns();
+    }
+
+    /// The resolver's socket, made on first use (with the servers in use).
     pub fn dns_socket(&mut self) -> SocketHandle {
         if let Some(h) = self.dns_handle {
             return h;
         }
-        let servers = match NETWORK_CONFIG.lock().dns {
-            Some(ip) => vec![IpAddress::Ipv4(ip)],
-            None => vec![IpAddress::Ipv4(QEMU_DNS)],
-        };
+        let servers: Vec<IpAddress> = self.dns_servers().into_iter().map(IpAddress::Ipv4).collect();
         let h = self.sockets.add(dns::Socket::new(&servers, Vec::new()));
         self.dns_handle = Some(h);
         h
@@ -530,6 +644,13 @@ impl NetworkStack {
     /// DHCP exchange (the old address may belong to another network).
     fn relink(&mut self) {
         let mac = self.device.mac;
+        // A given address stays (the link came back, or another NIC took
+        // over): only DHCP asks again.
+        if !matches!(crate::net::netconfig::settings().mode, crate::net::netconfig::Mode::Dhcp) {
+            crate::serial_println!("[NET] interface MAC {}; the static address stays", mac);
+            self.iface.set_hardware_addr(smoltcp::wire::HardwareAddress::Ethernet(mac));
+            return;
+        }
         crate::serial_println!("[NET] interface MAC {}; asking DHCP again", mac);
         self.iface.set_hardware_addr(smoltcp::wire::HardwareAddress::Ethernet(mac));
         self.iface.update_ip_addrs(|addrs| addrs.clear());
@@ -595,9 +716,11 @@ impl NetworkStack {
                         *NETWORK_CONFIG.lock() = NetworkConfig {
                             ip: Ipv4Cidr::new(fallback_ip, 24),
                             gateway: Some(fallback_ip),
-                            dns: None,
+                            dns: Vec::new(),
                             lease_ms: 3600 * 1000,
+                            source: AddrSource::Fallback,
                         };
+                        self.refresh_dns();
                         // DHCP keeps trying: a lease that comes later (a link
                         // that came up late, a slow server) replaces this.
                         DHCP_FALLBACK.store(true, Ordering::Release);
@@ -637,13 +760,15 @@ impl NetworkStack {
 
                 // smoltcp 0.13 Config doesn't expose lease duration directly.
                 // Default to 1 hour; a full implementation would parse cfg.packet.
-                let dns_ip = cfg.dns_servers.first().cloned().unwrap_or(QEMU_DNS);
+                self.dhcp_dns = cfg.dns_servers.iter().copied().collect();
                 *NETWORK_CONFIG.lock() = NetworkConfig {
                     ip:      cfg.address,
                     gateway: cfg.router,
-                    dns:     Some(dns_ip),
+                    dns:     Vec::new(),
                     lease_ms: 3600 * 1000,
+                    source:  AddrSource::Dhcp,
                 };
+                self.refresh_dns();
 
                 self.dhcp_done = true;
                 NETWORK_READY.store(true, Ordering::Release);
@@ -663,21 +788,7 @@ impl NetworkStack {
     /// Call check_dns(handle) on subsequent poll() ticks to get the result.
     pub fn resolve_dns(&mut self, hostname: &str) -> Option<SocketHandle> {
         // Ensure we have a DNS socket.
-        let dns_handle = match self.dns_handle {
-            Some(h) => h,
-            None => {
-                let dns_cfg = NETWORK_CONFIG.lock();
-                let servers = match dns_cfg.dns {
-                    Some(ip) => vec![IpAddress::Ipv4(ip)],
-                    None     => vec![IpAddress::Ipv4(QEMU_DNS)],
-                };
-                drop(dns_cfg);
-                let sock = dns::Socket::new(&servers, Vec::new());
-                let h = self.sockets.add(sock);
-                self.dns_handle = Some(h);
-                h
-            }
-        };
+        let dns_handle = self.dns_socket();
 
         let _now = Instant::from_millis(
             crate::arch::interrupts::TICKS.load(Ordering::Relaxed) as i64

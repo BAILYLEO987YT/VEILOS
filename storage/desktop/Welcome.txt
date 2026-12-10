@@ -1,0 +1,30 @@
+Welcome to VEILOS
+
+This is your desktop. Files you put here show up
+as icons.
+
+- Double-click an icon to open it. Right-click it,
+  or the desktop, for more.
+- Menu, at the bottom left, or the Windows key,
+  opens your apps and settings.
+- Delete moves files to the Recycle Bin, where you
+  can restore them. Shift+Delete deletes them for
+  good.
+- Windows programs (.exe) run with a double-click,
+  like notepad.exe on the System disk.
+- Alt+Tab switches windows and Alt+F4 closes one.
+  Win+D shows the desktop, Win+E opens the File
+  Manager and Win+L locks the screen. Win+Arrow
+  keys move a window between tiles.
+- Search, or Win+S, finds apps, settings, files
+  and commands.
+- Print Screen saves a screenshot in Pictures/
+  Screenshots (Alt+Print Screen: the window).
+- The clock, or Win+N, shows notifications you
+  missed. Click a notification to dismiss it.
+- In the Terminal, Up and Down bring back commands
+  run before, and Tab completes a command or path.
+- In the Text Editor, Ctrl+Z undoes, Ctrl+F finds
+  and Ctrl+H replaces.
+
+You can delete this file.

@@ -203,6 +203,16 @@ fn read_u16_le(data: &[u8], off: usize) -> u16 {
 
 /// Decode a GIF file into one or more RGBA frames.
 pub fn decode_gif(data: &[u8]) -> Option<DecodedGif> {
+    decode_gif_frames(data, usize::MAX)
+}
+
+/// Just the first frame (a thumbnail): an animation's other frames are a
+/// canvas-sized copy each.
+pub fn decode_gif_first(data: &[u8]) -> Option<DecodedGif> {
+    decode_gif_frames(data, 1)
+}
+
+fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
     if data.len() < 13 { return None; }
 
     // -----| header |-----
@@ -334,6 +344,8 @@ pub fn decode_gif(data: &[u8]) -> Option<DecodedGif> {
                     x: 0,
                     y: 0,
                 });
+
+                if frames.len() >= max_frames { break; }
 
                 // Reset per-frame state
                 delay_ms = 0;

@@ -1,7 +1,10 @@
-//! Time: time_t, clock, struct tm, strftime. VEILOS keeps UTC, so local
-//! time is UTC and there's no daylight saving.
+//! Time: time_t, clock, struct tm, strftime. Local time is the system's
+//! time zone (kernel32's GetTimeZoneInformation, from the registry), with
+//! daylight saving time by its rules (nt_abi::tz, as the kernel and
+//! kernel32 work it out).
 
-use crate::{GetSystemTimeAsFileTime, GetTickCount64};
+use crate::{GetSystemTimeAsFileTime, GetTickCount64, GetTimeZoneInformation};
+use nt_abi::tz;
 use core::fmt::Write;
 
 /// FILETIME of 1970-01-01, in 100 ns units since 1601.
@@ -174,19 +177,89 @@ pub unsafe extern "C" fn gmtime(t: *const i64) -> *mut Tm {
     unsafe { into_static(*t) }
 }
 
+// -----| local time |-----
+
+/// Seconds from 1601 to 1970.
+const SECS_1601_TO_1970: i64 = 11_644_473_600;
+
+/// The system's time zone: its rules, and its standard and daylight names.
+fn zone() -> (tz::Rule, [u16; 32], [u16; 32]) {
+    let mut b = [0u8; 172];
+    unsafe { GetTimeZoneInformation(b.as_mut_ptr()) };
+    let i32_at = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let st_at = |o: usize| {
+        let u = |k: usize| u16::from_le_bytes([b[o + 2 * k], b[o + 2 * k + 1]]);
+        tz::SystemTime { year: u(0), month: u(1), day_of_week: u(2), day: u(3), hour: u(4), minute: u(5), second: u(6), milliseconds: u(7) }
+    };
+    let name_at = |o: usize| {
+        let mut n = [0u16; 32];
+        for (k, v) in n.iter_mut().enumerate() {
+            *v = u16::from_le_bytes([b[o + 2 * k], b[o + 2 * k + 1]]);
+        }
+        n
+    };
+    let rule = tz::Rule {
+        bias: i32_at(0),
+        standard_date: st_at(68),
+        standard_bias: i32_at(84),
+        daylight_date: st_at(152),
+        daylight_bias: i32_at(168),
+    };
+    (rule, name_at(4), name_at(88))
+}
+
+/// `t` (UTC) in local time, with tm_isdst.
+fn local(t: i64) -> Option<Tm> {
+    let (rule, _, _) = zone();
+    let (bias, dst) = tz::bias_at(&rule, t + SECS_1601_TO_1970);
+    let mut tm = broken_down(t - bias as i64 * 60)?;
+    tm.isdst = dst as i32;
+    Some(tm)
+}
+
+unsafe fn local_into_static(t: i64) -> *mut Tm {
+    match local(t) {
+        Some(tm) => {
+            unsafe { TM = tm };
+            &raw mut TM
+        }
+        None => {
+            crate::set_errno(crate::errno::EINVAL);
+            core::ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn local_into(out: *mut Tm, t: i64) -> i32 {
+    if out.is_null() {
+        crate::invalid_parameter();
+        return crate::errno::EINVAL;
+    }
+    match local(t) {
+        Some(tm) => {
+            unsafe { *out = tm };
+            0
+        }
+        None => {
+            unsafe { *out = Tm { mday: -1, mon: -1, year: -1, ..Tm::default() } };
+            crate::errno::EINVAL
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn _localtime64(t: *const i64) -> *mut Tm {
-    unsafe { into_static(*t) }
+    unsafe { local_into_static(*t) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _localtime32(t: *const i32) -> *mut Tm {
-    unsafe { into_static(*t as i64) }
+    unsafe { local_into_static(*t as i64) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn localtime(t: *const i64) -> *mut Tm {
-    unsafe { into_static(*t) }
+    unsafe { local_into_static(*t) }
 }
 
 #[no_mangle]
@@ -201,23 +274,30 @@ pub unsafe extern "C" fn _gmtime32_s(out: *mut Tm, t: *const i32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn _localtime64_s(out: *mut Tm, t: *const i64) -> i32 {
-    unsafe { into(out, *t) }
+    unsafe { local_into(out, *t) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _localtime32_s(out: *mut Tm, t: *const i32) -> i32 {
-    unsafe { into(out, *t as i64) }
+    unsafe { local_into(out, *t as i64) }
 }
 
-/// struct tm (normalising out-of-range fields) to time_t.
-unsafe fn make_time(tm: *mut Tm) -> i64 {
-    let t = unsafe { &mut *tm };
+/// The seconds a struct tm stands for (out-of-range fields carried over),
+/// as if it were UTC.
+fn tm_seconds(t: &Tm) -> i64 {
     let mut year = t.year as i64 + 1900;
     let mut mon = t.mon as i64;
     year += mon.div_euclid(12);
     mon = mon.rem_euclid(12);
     let days = days_from_civil(year, mon + 1, 1) + t.mday as i64 - 1;
-    let secs = days * 86_400 + t.hour as i64 * 3600 + t.min as i64 * 60 + t.sec as i64;
+    days * 86_400 + t.hour as i64 * 3600 + t.min as i64 * 60 + t.sec as i64
+}
+
+/// struct tm in UTC (normalising out-of-range fields) to time_t
+/// (_mkgmtime).
+unsafe fn make_time(tm: *mut Tm) -> i64 {
+    let t = unsafe { &mut *tm };
+    let secs = tm_seconds(t);
     match broken_down(secs) {
         Some(n) => {
             *t = n;
@@ -227,19 +307,40 @@ unsafe fn make_time(tm: *mut Tm) -> i64 {
     }
 }
 
+/// struct tm in local time to time_t (mktime): tm_isdst > 0 says it's
+/// daylight time, 0 standard time, < 0 to work it out.
+unsafe fn make_local_time(tm: *mut Tm) -> i64 {
+    let t = unsafe { &mut *tm };
+    let local_secs = tm_seconds(t);
+    let (rule, _, _) = zone();
+    let utc = if t.isdst < 0 || !rule.has_daylight() {
+        tz::local_to_utc(&rule, local_secs + SECS_1601_TO_1970) - SECS_1601_TO_1970
+    } else {
+        let bias = rule.bias + if t.isdst > 0 { rule.daylight_bias } else { rule.standard_bias };
+        local_secs + bias as i64 * 60
+    };
+    match local(utc) {
+        Some(n) => {
+            *t = n;
+            utc
+        }
+        None => -1,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn _mktime64(tm: *mut Tm) -> i64 {
-    unsafe { make_time(tm) }
+    unsafe { make_local_time(tm) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mktime(tm: *mut Tm) -> i64 {
-    unsafe { make_time(tm) }
+    unsafe { make_local_time(tm) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _mktime32(tm: *mut Tm) -> i32 {
-    unsafe { make_time(tm) as i32 }
+    unsafe { make_local_time(tm) as i32 }
 }
 
 #[no_mangle]
@@ -257,7 +358,11 @@ pub unsafe extern "C" fn _mkgmtime32(tm: *mut Tm) -> i32 {
     unsafe { make_time(tm) as i32 }
 }
 
-// -----| time zones: UTC |-----
+// -----| time zones |-----
+//
+// _tzset fills these from the system's time zone (the CRT reads TZ, an
+// environment variable, first; VEILOS's programs have none, so the
+// system's).
 
 #[no_mangle]
 pub static mut _timezone: i32 = 0;
@@ -265,57 +370,93 @@ pub static mut _timezone: i32 = 0;
 pub static mut _daylight: i32 = 0;
 #[no_mangle]
 pub static mut _dstbias: i32 = 0;
-static mut UTC: [u8; 4] = *b"UTC\0";
+static mut STD_NAME: [u8; 64] = *b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+static mut DLT_NAME: [u8; 64] = *b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 #[no_mangle]
-pub static mut _tzname: [*mut u8; 2] = [&raw mut UTC as *mut u8, &raw mut UTC as *mut u8];
+pub static mut _tzname: [*mut u8; 2] = [&raw mut STD_NAME as *mut u8, &raw mut DLT_NAME as *mut u8];
+
+/// A wide name as ASCII ('?' for the rest), NUL-ended.
+fn narrow(w: &[u16; 32], out: &mut [u8; 64]) {
+    let mut n = 0;
+    for &u in w.iter().take_while(|&&u| u != 0) {
+        if n >= 63 {
+            break;
+        }
+        out[n] = if u < 0x80 { u as u8 } else { b'?' };
+        n += 1;
+    }
+    out[n..].fill(0);
+}
 
 #[no_mangle]
-pub extern "C" fn _tzset() {}
+pub extern "C" fn _tzset() {
+    let (rule, std_name, dlt_name) = zone();
+    unsafe {
+        _timezone = (rule.bias + rule.standard_bias) * 60;
+        _daylight = rule.has_daylight() as i32;
+        _dstbias = if rule.has_daylight() { (rule.daylight_bias - rule.standard_bias) * 60 } else { 0 };
+        narrow(&std_name, &mut *(&raw mut STD_NAME));
+        narrow(if rule.has_daylight() { &dlt_name } else { &std_name }, &mut *(&raw mut DLT_NAME));
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn __timezone() -> *mut i32 {
+    _tzset();
     &raw mut _timezone
 }
 
 #[no_mangle]
 pub extern "C" fn __daylight() -> *mut i32 {
+    _tzset();
     &raw mut _daylight
 }
 
 #[no_mangle]
 pub extern "C" fn __dstbias() -> *mut i32 {
+    _tzset();
     &raw mut _dstbias
 }
 
 #[no_mangle]
 pub extern "C" fn __tzname() -> *mut [*mut u8; 2] {
+    _tzset();
     &raw mut _tzname
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _get_timezone(v: *mut i32) -> i32 {
-    unsafe { *v = 0 };
+    _tzset();
+    unsafe { *v = _timezone };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _get_daylight(v: *mut i32) -> i32 {
-    unsafe { *v = 0 };
+    _tzset();
+    unsafe { *v = _daylight };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _get_dstbias(v: *mut i32) -> i32 {
-    unsafe { *v = 0 };
+    _tzset();
+    unsafe { *v = _dstbias };
     0
 }
 
+/// The standard (index 0) or daylight (1) name.
 #[no_mangle]
-pub unsafe extern "C" fn _get_tzname(n: *mut usize, buf: *mut u8, size: usize, _index: i32) -> i32 {
+pub unsafe extern "C" fn _get_tzname(n: *mut usize, buf: *mut u8, size: usize, index: i32) -> i32 {
+    _tzset();
+    let name: &[u8; 64] = unsafe { if index == 1 { &*(&raw const DLT_NAME) } else { &*(&raw const STD_NAME) } };
+    let len = name.iter().position(|&b| b == 0).unwrap_or(63) + 1;
     unsafe {
-        *n = 4;
-        if !buf.is_null() && size >= 4 {
-            core::ptr::copy_nonoverlapping(b"UTC\0".as_ptr(), buf, 4);
+        if !n.is_null() {
+            *n = len;
+        }
+        if !buf.is_null() && size >= len {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), buf, len);
         }
     }
     0
@@ -473,8 +614,19 @@ fn directive(out: &mut Buf<64>, c: u8, tm: &Tm) {
         }
         b'y' => write!(out, "{:02}", y % 100),
         b'Y' => write!(out, "{}", y),
-        b'z' => write!(out, "+0000"),
-        b'Z' => write!(out, "UTC"),
+        // The zone's offset and name, for the tm's daylight saving time.
+        b'z' => {
+            let (rule, _, _) = zone();
+            let bias = rule.bias + if tm.isdst > 0 { rule.daylight_bias } else { rule.standard_bias };
+            let east = -bias;
+            write!(out, "{}{:02}{:02}", if east < 0 { '-' } else { '+' }, east.abs() / 60, east.abs() % 60)
+        }
+        b'Z' => {
+            _tzset();
+            let name: &[u8; 64] = unsafe { if tm.isdst > 0 { &*(&raw const DLT_NAME) } else { &*(&raw const STD_NAME) } };
+            let len = name.iter().position(|&b| b == 0).unwrap_or(0);
+            write!(out, "{}", core::str::from_utf8(&name[..len]).unwrap_or(""))
+        }
         b'%' => write!(out, "%"),
         _ => Ok(()),
     };
@@ -564,17 +716,17 @@ pub unsafe extern "C" fn _Strftime(out: *mut u8, max: usize, fmt: *const u8, tm:
     unsafe { format_time(out, max, fmt, tm) }
 }
 
-/// "MM/DD/YY" and "HH:MM:SS".
+/// "MM/DD/YY" and "HH:MM:SS", local time.
 #[no_mangle]
 pub unsafe extern "C" fn _strdate(buf: *mut u8) -> *mut u8 {
-    let tm = broken_down(now()).unwrap_or_default();
+    let tm = local(now()).unwrap_or_default();
     unsafe { format_time(buf, 9, b"%m/%d/%y\0".as_ptr(), &tm) };
     buf
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn _strtime(buf: *mut u8) -> *mut u8 {
-    let tm = broken_down(now()).unwrap_or_default();
+    let tm = local(now()).unwrap_or_default();
     unsafe { format_time(buf, 9, b"%H:%M:%S\0".as_ptr(), &tm) };
     buf
 }

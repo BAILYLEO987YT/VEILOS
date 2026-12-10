@@ -42,11 +42,27 @@ pub fn get_volume() -> u8 {
 
 pub fn set_volume(vol: u8) {
     VOLUME.store(vol.min(100), Ordering::Relaxed);
+    note_change();
+}
+
+/// Muted: nothing is heard, and the volume is kept for when it's not.
+static MUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn muted() -> bool {
+    MUTED.load(Ordering::Relaxed)
+}
+
+pub fn set_muted(m: bool) {
+    MUTED.store(m, Ordering::Relaxed);
+    note_change();
 }
 
 /// The master volume as a Q16 gain: the square of the slider's fraction, so
-/// the slider's middle sounds about half as loud.
+/// the slider's middle sounds about half as loud. Muted, none.
 fn master_gain() -> i64 {
+    if muted() {
+        return 0;
+    }
     let v = get_volume() as i64;
     v * v * 65536 / 10_000
 }
@@ -319,8 +335,36 @@ const LEAD_BYTES: usize = 80 * (OUT_RATE as usize / 1000) * 4;
 /// Frames mixed per pass at most.
 const CHUNK_FRAMES: usize = 1024;
 
+/// What an output pin is (its configuration default's device type).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutKind {
+    LineOut,
+    Speaker,
+    Headphones,
+    Digital,
+    Other,
+}
+
+/// An output pin the codec has, with the way to it opened.
+#[derive(Clone, Debug)]
+struct Output {
+    nid: u32,
+    kind: OutKind,
+    /// "Speakers", "Headphones (front)".
+    name: alloc::string::String,
+    /// Its pin control's other bits (the headphone amplifier).
+    ctl: u32,
+    /// A jack that says whether something is plugged in.
+    senses: bool,
+    /// Something is plugged in (last asked).
+    plugged: bool,
+    /// Sound goes to it now.
+    on: bool,
+}
+
 struct Hda {
     base: u64,
+    outputs: Vec<Output>,
     /// The output stream descriptor's registers.
     sd: u64,
     corb: *mut u32,
@@ -505,18 +549,35 @@ impl Hda {
             }
             let dac = path.last().unwrap().0;
             crate::serial_println!("[AUDIO] output pin {} (device {}) <- converter {}", nid, device, dac);
-            {
-                let mut o = OUTPUTS.lock();
-                if o.len() < 8 {
-                    let place = match (config >> 24) & 0x3F {
-                        0x02 => " (front)",
-                        0x01 | 0x11 | 0x19 => " (rear)",
-                        _ => "",
-                    };
-                    let kind = ["line out", "speaker", "headphones", "CD", "S/PDIF", "digital out"].get(device as usize).copied().unwrap_or("output");
-                    o.push(alloc::format!("{}{} pin {}", kind, place, nid));
-                }
-            }
+            // What it is, for choosing it: the device type, and for a jack
+            // where it is (front or rear), if it can tell when something's
+            // plugged in (presence detect, and not "no detection" in its
+            // configuration).
+            let kind = match device {
+                0 => OutKind::LineOut,
+                1 => OutKind::Speaker,
+                2 => OutKind::Headphones,
+                4 | 5 => OutKind::Digital,
+                _ => OutKind::Other,
+            };
+            let jack = config >> 30 == 0;
+            let place = match (config >> 24) & 0xF {
+                1 if jack => " (rear)",
+                2 if jack => " (front)",
+                _ => "",
+            };
+            let base = match kind {
+                OutKind::LineOut => "Line out",
+                OutKind::Speaker => "Speakers",
+                OutKind::Headphones => "Headphones",
+                OutKind::Digital => "Digital out",
+                OutKind::Other => "Output",
+            };
+            let senses = jack && pincaps & (1 << 2) != 0 && (config >> 8) & 1 == 0;
+            self.outputs.push(Output {
+                nid, kind, name: alloc::format!("{}{}", base, place), ctl: hp,
+                senses, plugged: false, on: true,
+            });
             if !dacs.contains(&dac) {
                 dacs.push(dac);
             }
@@ -578,10 +639,15 @@ static TONE_PHASE: AtomicU32 = AtomicU32::new(0);
 const TONE_SIDE_FRAMES: u32 = OUT_RATE;
 
 /// A 440 Hz tone, one second in the left channel, then one in the right:
-/// which outputs (and which side of the headphones) play.
-pub fn test_tone() {
+/// which outputs (and which side of the headphones) play, at the volume
+/// set. False with no sound device.
+pub fn test_tone() -> bool {
+    if !present() {
+        return false;
+    }
     TONE_PHASE.store(0, Ordering::Relaxed);
     TONE_FRAMES.store(2 * TONE_SIDE_FRAMES, Ordering::Relaxed);
+    true
 }
 
 /// Add the test tone to `acc` (interleaved stereo), if one is playing.
@@ -695,6 +761,7 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
 
     let mut h = Hda {
         base,
+        outputs: Vec::new(),
         sd: 0,
         corb: ctl_ptr as *mut u32,
         rirb: unsafe { ctl_ptr.add(1024) } as *mut u64,
@@ -712,6 +779,7 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
         "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
         base, iss, oss
     );
+    h.route();
     *DEVICE.lock() = Some(h);
     PRESENT.store(true, Ordering::Relaxed);
     Ok(())
@@ -735,8 +803,12 @@ fn resume(_dev: &PciDevice) -> Result<(), alloc::string::String> {
         h.corb_wp = 0;
         h.rirb_rp = 0;
         h.write_pos = 0;
-        OUTPUTS.lock().clear();
-        bring_up(h).map(|_| ())
+        // The codec forgot its pins: found and set up again by `bring_up`
+        // (all on), then routed as chosen (headphones, speakers).
+        h.outputs.clear();
+        bring_up(h)?;
+        h.route();
+        Ok(())
     })
 }
 
@@ -844,8 +916,163 @@ fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
     Ok((iss, oss))
 }
 
-/// The output pins the codec set up, for `describe`.
-static OUTPUTS: Mutex<Vec<alloc::string::String>> = Mutex::new(Vec::new());
+// =====================================================================
+// -----| outputs: which pins sound goes to |-----
+// =====================================================================
+//
+// Automatic, as Windows does it: headphones when a pair is plugged in (the
+// speakers go quiet), otherwise every other output. Or one output, chosen
+// (`set_output`). Jacks that sense a plug are asked twice a second, from
+// the GUI loop (`poll`): codec commands wait for their answers, which the
+// timer interrupt mustn't.
+
+/// 0: automatic; n: the output n - 1.
+static OUTPUT_CHOICE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl Hda {
+    /// Ask the jacks that can tell whether something is plugged in.
+    fn sense(&mut self) -> bool {
+        let mut changed = false;
+        for i in 0..self.outputs.len() {
+            if !self.outputs[i].senses {
+                continue;
+            }
+            let nid = self.outputs[i].nid;
+            let plugged = self.verb(nid, 0xF09, 0) & (1 << 31) != 0;
+            if plugged != self.outputs[i].plugged {
+                self.outputs[i].plugged = plugged;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Turn each output on or off as the choice says.
+    fn route(&mut self) {
+        self.sense();
+        let choice = OUTPUT_CHOICE.load(Ordering::Relaxed);
+        let headphones_in = self.outputs.iter().any(|o| o.kind == OutKind::Headphones && o.senses && o.plugged);
+        for i in 0..self.outputs.len() {
+            let o = &self.outputs[i];
+            let on = match choice {
+                0 if headphones_in => o.kind == OutKind::Headphones && o.plugged,
+                0 => o.kind != OutKind::Headphones || !o.senses,
+                n => n - 1 == i,
+            };
+            if on != o.on {
+                let (nid, ctl) = (o.nid, o.ctl);
+                self.verb(nid, 0x707, if on { 0x40 | ctl } else { 0 });
+                self.outputs[i].on = on;
+                crate::serial_println!("[AUDIO] {} {}", self.outputs[i].name, if on { "on" } else { "off" });
+            }
+        }
+    }
+}
+
+/// The outputs: (name, sound goes there now).
+pub fn outputs() -> Vec<(alloc::string::String, bool)> {
+    without_interrupts(|| DEVICE.lock().as_ref().map(|h| h.outputs.iter().map(|o| (o.name.clone(), o.on)).collect()))
+        .unwrap_or_default()
+}
+
+/// 0 for automatic, or 1 + the output's index.
+pub fn output_choice() -> usize {
+    OUTPUT_CHOICE.load(Ordering::Relaxed)
+}
+
+/// The choice's name.
+pub fn output_choice_name() -> alloc::string::String {
+    match output_choice() {
+        0 => alloc::string::String::from("Automatic"),
+        n => outputs().get(n - 1).map(|o| o.0.clone()).unwrap_or_else(|| alloc::string::String::from("Automatic")),
+    }
+}
+
+/// Choose: 0 automatic, n the output n - 1 (past the last: automatic).
+pub fn set_output(n: usize) {
+    let count = without_interrupts(|| DEVICE.lock().as_ref().map_or(0, |h| h.outputs.len()));
+    OUTPUT_CHOICE.store(if n > count { 0 } else { n }, Ordering::Relaxed);
+    without_interrupts(|| {
+        if let Some(h) = DEVICE.lock().as_mut() {
+            h.route();
+        }
+    });
+    note_change();
+}
+
+// =====================================================================
+// -----| keeping the settings |-----
+// =====================================================================
+
+const CFG: &str = "/etc/sound.cfg";
+/// The volume, mute and output last kept, and when they last changed.
+static SAVED: Mutex<Option<(u8, bool, alloc::string::String)>> = Mutex::new(None);
+static CHANGED_MS: AtomicU64 = AtomicU64::new(0);
+
+fn note_change() {
+    CHANGED_MS.store(crate::arch::interrupts::TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// After the disks mount: the volume, mute and output kept.
+pub fn load_settings() {
+    let mut out_name = alloc::string::String::from("Automatic");
+    if let Some(text) = crate::fs::vfs::VFS.read_file(CFG).ok().and_then(|b| alloc::string::String::from_utf8(b).ok()) {
+        let mut lines = text.lines();
+        if lines.next() == Some("VSN1") {
+            for line in lines {
+                match line.split_once('=') {
+                    Some(("volume", v)) => {
+                        if let Ok(v) = v.parse::<u8>() {
+                            set_volume(v);
+                        }
+                    }
+                    Some(("muted", v)) => set_muted(v == "1"),
+                    Some(("output", v)) => out_name = alloc::string::String::from(v),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // The output by its name (the device may have changed since).
+    let n = outputs().iter().position(|o| o.0 == out_name).map_or(0, |i| i + 1);
+    OUTPUT_CHOICE.store(n, Ordering::Relaxed);
+    without_interrupts(|| {
+        if let Some(h) = DEVICE.lock().as_mut() {
+            h.route();
+        }
+    });
+    *SAVED.lock() = Some((get_volume(), muted(), output_choice_name()));
+}
+
+/// From the GUI loop: the jacks twice a second (headphones plugged in or
+/// out), and the settings kept a second after they last changed.
+pub fn poll(now_ms: u64) {
+    static LAST_SENSE: AtomicU64 = AtomicU64::new(0);
+    if present() && now_ms.wrapping_sub(LAST_SENSE.load(Ordering::Relaxed)) >= 500 {
+        LAST_SENSE.store(now_ms, Ordering::Relaxed);
+        without_interrupts(|| {
+            if let Some(h) = DEVICE.lock().as_mut() {
+                if h.outputs.iter().any(|o| o.senses) && h.sense() {
+                    h.route();
+                }
+            }
+        });
+    }
+    let now = (get_volume(), muted(), output_choice_name());
+    let mut saved = SAVED.lock();
+    let Some(was) = saved.as_ref() else { return };
+    if *was == now {
+        return;
+    }
+    if now_ms.wrapping_sub(CHANGED_MS.load(Ordering::Relaxed)) < 1000 && CHANGED_MS.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let text = alloc::format!("VSN1\nvolume={}\nmuted={}\noutput={}\n", now.0, now.1 as u8, now.2);
+    let _ = crate::fs::vfs::VFS.create_dir("/etc");
+    if crate::fs::vfs::VFS.write_file(CFG, text.as_bytes()).is_ok() {
+        *saved = Some(now);
+    }
+}
 
 /// For the SOUND shell command: device state and what's playing.
 pub fn describe() -> alloc::string::String {
@@ -855,6 +1082,8 @@ pub fn describe() -> alloc::string::String {
     }
     let lpib = without_interrupts(|| DEVICE.lock().as_ref().map(|h| h.r32(h.sd + SD_LPIB)).unwrap_or(0));
     let n = without_interrupts(|| STREAMS.lock().len());
-    let outputs = without_interrupts(|| OUTPUTS.lock().join(", "));
-    format!("HD Audio, volume {}%, {} stream(s), position {}; outputs: {}", get_volume(), n, lpib, outputs)
+    let on: Vec<alloc::string::String> = outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
+    format!("HD Audio, volume {}%{}, output {} (now: {}), {} stream(s), position {}",
+        get_volume(), if muted() { " (muted)" } else { "" }, output_choice_name(),
+        if on.is_empty() { alloc::string::String::from("none") } else { on.join(", ") }, n, lpib)
 }

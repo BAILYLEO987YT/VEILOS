@@ -746,30 +746,52 @@ const SYS_COLORS: [u32; 31] = [
     0xF0F0F0,
 ];
 
-static SYS_BRUSHES: crate::dllrt::Lock<[u64; 31]> = crate::dllrt::Lock::new([0; 31]);
+/// The brushes GetSysColorBrush gave out, with the colour each was made
+/// in: a high-contrast theme changes the colours, and a new brush is made
+/// then (the old one stays valid for programs still holding it).
+static SYS_BRUSHES: crate::dllrt::Lock<[(u32, u64); 31]> = crate::dllrt::Lock::new([(0, 0); 31]);
 
 #[no_mangle]
 pub extern "system" fn GetSysColor(index: i32) -> u32 {
-    SYS_COLORS.get(index as usize).copied().unwrap_or(0)
+    let Some(&default) = SYS_COLORS.get(index as usize) else { return 0 };
+    // A high-contrast theme's colour, while one is on (Settings,
+    // Personalise); Windows' own otherwise.
+    match ask(nt_abi::colour_query::SYS_COLOR | (index as u32) << 8) {
+        [1, c] => c as u32,
+        _ => default,
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn GetSysColorBrush(index: i32) -> u64 {
-    let Some(&color) = SYS_COLORS.get(index as usize) else { return 0 };
-    let mut b = SYS_BRUSHES.lock();
-    if b[index as usize] == 0 {
-        b[index as usize] = unsafe { crate::CreateSolidBrush(color) };
+    if SYS_COLORS.get(index as usize).is_none() {
+        return 0;
     }
-    b[index as usize]
+    let color = GetSysColor(index);
+    let mut b = SYS_BRUSHES.lock();
+    let (made_in, brush) = b[index as usize];
+    if brush == 0 || made_in != color {
+        b[index as usize] = (color, unsafe { crate::CreateSolidBrush(color) });
+    }
+    b[index as usize].1
 }
 
 #[no_mangle]
 pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
-    let (sw, sh) = crate::screen_size();
+    // The screen is the primary monitor; the virtual screen, all of them.
+    let (vw, vh) = crate::screen_size();
+    let p = primary();
+    let (sw, sh) = (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]);
+    let (ww, wh) = (p.work[2] - p.work[0], p.work[3] - p.work[1]);
     match index {
-        0 | 16 | 61 | 78 => sw, // SM_CXSCREEN, CXFULLSCREEN, CXMAXIMIZED, CXVIRTUALSCREEN
-        1 | 62 | 79 => sh,
-        17 => sh - 23,          // SM_CYFULLSCREEN
+        0 => sw,                // SM_CXSCREEN
+        1 => sh,
+        16 | 61 => ww,          // SM_CXFULLSCREEN, CXMAXIMIZED: its work area
+        62 => wh,
+        17 => wh - 23,          // SM_CYFULLSCREEN: below a caption
+        76 | 77 => 0,           // SM_XVIRTUALSCREEN, YVIRTUALSCREEN
+        78 => vw,               // SM_CXVIRTUALSCREEN
+        79 => vh,
         2 | 3 | 9 | 10 | 20 | 21 => 17, // scroll bars and thumbs
         4 => 23,                // SM_CYCAPTION
         5 | 6 => 1,             // SM_CXBORDER, CYBORDER
@@ -788,9 +810,9 @@ pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         45 | 46 => 2,           // SM_CXEDGE
         49 | 50 => 16,          // small icons
         51 => 23,               // SM_CYSMCAPTION
-        59 => sw + 12,          // SM_CXMAXTRACK
-        60 => sh + 12,
-        80 => 1,                // SM_CMONITORS
+        59 => vw + 12,          // SM_CXMAXTRACK
+        60 => vh + 12,
+        80 => monitors().len() as i32, // SM_CMONITORS
         81 => 1,                // SM_SAMEDISPLAYFORMAT
         92 => 4,                // SM_CXPADDEDBORDER
         _ => 0,
@@ -804,6 +826,13 @@ pub extern "system" fn GetSystemMetricsForDpi(index: i32, _dpi: u32) -> i32 {
 
 /// A LOGFONTW of Segoe UI (Windows' interface font), `height` pixels.
 fn ui_font(out: *mut u8, height: i32, weight: i32) {
+    // At the text size (Settings, accessibility), as Windows' Text size
+    // makes these fonts bigger.
+    let pct = match ask(nt_abi::colour_query::TEXT_SIZE)[0] {
+        p @ 50..=400 => p,
+        _ => 100,
+    };
+    let height = (height * pct - 50) / 100;
     unsafe {
         core::ptr::write_bytes(out, 0, 92);
         *(out as *mut i32) = height;
@@ -826,9 +855,11 @@ pub extern "system" fn SystemParametersInfoW(action: u32, p: u32, out: *mut u8, 
     };
     match action {
         0x30 => {
-            // SPI_GETWORKAREA: below the desktop's panel.
-            let (w, h) = crate::screen_size();
-            unsafe { *(out as *mut [i32; 4]) = [0, 0, w, h] };
+            // SPI_GETWORKAREA: the primary monitor's, the taskbar left out.
+            if out.is_null() {
+                return 0;
+            }
+            unsafe { *(out as *mut [i32; 4]) = primary().work };
             1
         }
         // SPI_GETNONCLIENTMETRICS: Windows 10's sizes and fonts.
@@ -872,11 +903,13 @@ pub extern "system" fn SystemParametersInfoW(action: u32, p: u32, out: *mut u8, 
         // SPI_GETFLATMENU, SPI_GETSCREENREADER, SPI_GETMENUANIMATION,
         // SPI_GETCLIENTAREAANIMATION, SPI_GETCLEARTYPE
         0x1022 | 0x46 | 0x1002 | 0x1042 | 0x1048 => put32(0),
-        // SPI_GETHIGHCONTRAST: off.
+        // SPI_GETHIGHCONTRAST: HCF_HIGHCONTRASTON | HCF_AVAILABLE while a
+        // high-contrast theme is on (its colours are the system colours).
         0x42 => {
             if !out.is_null() {
+                let on = ask(nt_abi::colour_query::HIGH_CONTRAST)[0] == 1;
                 unsafe {
-                    *(out.add(4) as *mut u32) = 0;
+                    *(out.add(4) as *mut u32) = if on { 0x1 | 0x2 } else { 0x2 };
                     *(out.add(8) as *mut u64) = 0;
                 }
             }
@@ -900,39 +933,135 @@ pub extern "system" fn SystemParametersInfoForDpi(action: u32, p: u32, out: *mut
     SystemParametersInfoW(action, p, out, ini)
 }
 
-// -----| the monitor: one, the screen |-----
+// -----| the monitors: the kernel's displays |-----
+//
+// One HMONITOR per display, left to right (MONITOR + n). The primary is the
+// main display (the taskbar's). Its coordinates are the desktop's: the
+// displays side by side from x = 0, so the primary is at (0, 0) only when
+// it's the leftmost (Windows always puts it there).
 
 const MONITOR: u64 = 0x0001_0001;
+const MONITOR_DEFAULTTONULL: u32 = 0;
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 
-#[no_mangle]
-pub extern "system" fn MonitorFromWindow(_hwnd: Hwnd, _flags: u32) -> u64 {
-    MONITOR
+pub(crate) struct Mon {
+    pub rect: [i32; 4],
+    pub work: [i32; 4],
+    pub primary: bool,
+}
+
+fn ask(what: u32) -> [i32; 2] {
+    let mut v = [0i32; 2];
+    unsafe { crate::VeilUserQuery(what, &mut v) };
+    v
+}
+
+/// The displays, left to right.
+pub(crate) fn monitors() -> Vec<Mon> {
+    use nt_abi::display_query as q;
+    let [count, main] = ask(q::COUNT);
+    if count <= 0 {
+        let (w, h) = crate::screen_size();
+        return alloc::vec![Mon { rect: [0, 0, w, h], work: [0, 0, w, h], primary: true }];
+    }
+    (0..count).map(|n| {
+        let [x, wh] = ask(q::DISPLAY | (n as u32) << 8);
+        let (w, h) = ((wh >> 16) & 0xFFFF, wh & 0xFFFF);
+        let [top, bottom] = ask(q::WORK | (n as u32) << 8);
+        Mon { rect: [x, 0, x + w, h], work: [x, top, x + w, bottom], primary: n == main }
+    }).collect()
+}
+
+/// The primary monitor (the main display).
+pub(crate) fn primary() -> Mon {
+    let mut ms = monitors();
+    let i = ms.iter().position(|m| m.primary).unwrap_or(0);
+    ms.swap_remove(i)
+}
+
+fn handle(n: usize) -> u64 {
+    MONITOR + n as u64
+}
+
+fn nearest(ms: &[Mon], x: i32, y: i32) -> usize {
+    let dist = |m: &Mon| {
+        let dx = if x < m.rect[0] { m.rect[0] - x } else if x >= m.rect[2] { x - m.rect[2] + 1 } else { 0 };
+        let dy = if y < m.rect[1] { m.rect[1] - y } else if y >= m.rect[3] { y - m.rect[3] + 1 } else { 0 };
+        dx as i64 * dx as i64 + dy as i64 * dy as i64
+    };
+    (0..ms.len()).min_by_key(|&i| dist(&ms[i])).unwrap_or(0)
+}
+
+fn none_found(ms: &[Mon], flags: u32, x: i32, y: i32) -> u64 {
+    match flags {
+        MONITOR_DEFAULTTONULL => 0,
+        MONITOR_DEFAULTTOPRIMARY => handle(ms.iter().position(|m| m.primary).unwrap_or(0)),
+        _ => handle(nearest(ms, x, y)),
+    }
+}
+
+fn from_rect(r: [i32; 4], flags: u32) -> u64 {
+    let ms = monitors();
+    let area = |m: &Mon| {
+        let w = (r[2].min(m.rect[2]) - r[0].max(m.rect[0])).max(0) as i64;
+        let h = (r[3].min(m.rect[3]) - r[1].max(m.rect[1])).max(0) as i64;
+        w * h
+    };
+    match (0..ms.len()).max_by_key(|&i| area(&ms[i])) {
+        Some(i) if area(&ms[i]) > 0 => handle(i),
+        _ => none_found(&ms, flags, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2),
+    }
 }
 
 #[no_mangle]
-pub extern "system" fn MonitorFromPoint(_x: i64, _flags: u32) -> u64 {
-    MONITOR
+pub extern "system" fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> u64 {
+    let mut r = [0i32; 4];
+    if crate::window::GetWindowRect(hwnd, &mut r) == 0 {
+        return if flags == MONITOR_DEFAULTTONULL { 0 } else { handle(monitors().iter().position(|m| m.primary).unwrap_or(0)) };
+    }
+    // An empty window (not sized yet): its corner.
+    if r[2] <= r[0] || r[3] <= r[1] {
+        r[2] = r[0] + 1;
+        r[3] = r[1] + 1;
+    }
+    from_rect(r, flags)
+}
+
+/// The POINT comes by value: x in the low 32 bits, y in the high.
+#[no_mangle]
+pub extern "system" fn MonitorFromPoint(pt: i64, flags: u32) -> u64 {
+    let (x, y) = (pt as i32, (pt >> 32) as i32);
+    let ms = monitors();
+    match ms.iter().position(|m| x >= m.rect[0] && x < m.rect[2] && y >= m.rect[1] && y < m.rect[3]) {
+        Some(i) => handle(i),
+        None => none_found(&ms, flags, x, y),
+    }
 }
 
 #[no_mangle]
-pub extern "system" fn MonitorFromRect(_r: *const [i32; 4], _flags: u32) -> u64 {
-    MONITOR
+pub extern "system" fn MonitorFromRect(r: *const [i32; 4], flags: u32) -> u64 {
+    if r.is_null() {
+        return 0;
+    }
+    from_rect(unsafe { *r }, flags)
 }
 
 /// MONITORINFO(EX): size, monitor and work rectangles, flags, (device).
-fn monitor_info(out: *mut u8, wide: bool) -> Bool {
-    if out.is_null() {
+fn monitor_info(mon: u64, out: *mut u8, wide: bool) -> Bool {
+    if out.is_null() || mon < MONITOR {
         return 0;
     }
+    let ms = monitors();
+    let n = (mon - MONITOR) as usize;
+    let Some(m) = ms.get(n) else { return 0 };
     let size = unsafe { *(out as *const u32) };
-    let (w, h) = crate::screen_size();
     unsafe {
-        *(out.add(4) as *mut [i32; 4]) = [0, 0, w, h];
-        *(out.add(20) as *mut [i32; 4]) = [0, 0, w, h];
-        *(out.add(36) as *mut u32) = 1; // MONITORINFOF_PRIMARY
+        *(out.add(4) as *mut [i32; 4]) = m.rect;
+        *(out.add(20) as *mut [i32; 4]) = m.work;
+        *(out.add(36) as *mut u32) = m.primary as u32; // MONITORINFOF_PRIMARY
     }
     if size > 40 {
-        let name = "\\\\.\\DISPLAY1";
+        let name = alloc::format!("\\\\.\\DISPLAY{}", n + 1);
         for (i, c) in name.encode_utf16().chain(core::iter::once(0)).enumerate() {
             unsafe {
                 if wide {
@@ -947,24 +1076,36 @@ fn monitor_info(out: *mut u8, wide: bool) -> Bool {
 }
 
 #[no_mangle]
-pub extern "system" fn GetMonitorInfoW(_mon: u64, out: *mut u8) -> Bool {
-    monitor_info(out, true)
+pub extern "system" fn GetMonitorInfoW(mon: u64, out: *mut u8) -> Bool {
+    monitor_info(mon, out, true)
 }
 
 #[no_mangle]
-pub extern "system" fn GetMonitorInfoA(_mon: u64, out: *mut u8) -> Bool {
-    monitor_info(out, false)
+pub extern "system" fn GetMonitorInfoA(mon: u64, out: *mut u8) -> Bool {
+    monitor_info(mon, out, false)
 }
 
+/// Each monitor (the part of it in `clip`, if one is given), until the
+/// callback returns FALSE.
 #[no_mangle]
-pub extern "system" fn EnumDisplayMonitors(_hdc: u64, _clip: *const [i32; 4], proc: usize, lp: i64) -> Bool {
+pub extern "system" fn EnumDisplayMonitors(_hdc: u64, clip: *const [i32; 4], proc: usize, lp: i64) -> Bool {
     if proc == 0 {
         return 0;
     }
-    let (w, h) = crate::screen_size();
-    let r = [0, 0, w, h];
     let f: unsafe extern "system" fn(u64, u64, *const [i32; 4], i64) -> Bool = unsafe { core::mem::transmute(proc) };
-    unsafe { f(MONITOR, 0, &r, lp) };
+    for (n, m) in monitors().iter().enumerate() {
+        let mut r = m.rect;
+        if !clip.is_null() {
+            let c = unsafe { *clip };
+            r = [r[0].max(c[0]), r[1].max(c[1]), r[2].min(c[2]), r[3].min(c[3])];
+            if r[2] <= r[0] || r[3] <= r[1] {
+                continue;
+            }
+        }
+        if unsafe { f(handle(n), 0, &r, lp) } == 0 {
+            break;
+        }
+    }
     1
 }
 
@@ -1165,7 +1306,9 @@ fn enum_settings(mode: u32, dm: *mut u8, wide: bool) -> Bool {
     if dm.is_null() || !(mode == 0 || mode >= 0xFFFF_FFFE) {
         return 0;
     }
-    let (sw, sh) = crate::screen_size();
+    // The primary monitor's mode.
+    let p = primary();
+    let (sw, sh) = (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]);
     let (bpp, freq) = mode_fields(wide);
     let fields_at = if wide { 72 } else { 40 };
     unsafe {
@@ -1200,7 +1343,8 @@ fn change_settings(dm: *const u8, wide: bool) -> i32 {
     if dm.is_null() {
         return 0;
     }
-    let (sw, sh) = crate::screen_size();
+    let p = primary();
+    let (sw, sh) = (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]);
     let (bpp, _) = mode_fields(wide);
     let fields = unsafe { *(dm.add(if wide { 72 } else { 40 }) as *const u32) };
     let w = unsafe { *(dm.add(bpp + 4) as *const u32) };

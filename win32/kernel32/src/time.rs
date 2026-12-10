@@ -136,29 +136,181 @@ pub unsafe extern "system" fn GetSystemTime(st: *mut SystemTime) {
     unsafe { FileTimeToSystemTime(&ft, st) };
 }
 
-/// The time zone is UTC: local time is system time.
+// -----| the time zone |-----
+//
+// The kernel keeps the zone as Windows does, in the registry
+// (HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation), and the
+// bias in force now in KUSER_SHARED_DATA (TimeZoneBias, TimeZoneId); the
+// rules for when daylight saving time starts and ends are nt_abi::tz's,
+// the kernel's too. UTC = local + bias.
+
+use nt_abi::tz::{self, Rule};
+
+/// The bias in force now, in 100 ns units.
+fn bias_now() -> i64 {
+    ksystem_time(kusd::TIME_ZONE_BIAS) as i64
+}
+
+/// TIME_ZONE_ID_UNKNOWN (no daylight saving), _STANDARD or _DAYLIGHT, now.
+fn zone_id_now() -> u32 {
+    unsafe { core::ptr::read_volatile((kusd::ADDRESS + kusd::TIME_ZONE_ID) as *const u32) }
+}
+
+/// TIME_ZONE_INFORMATION: bias, names and transition dates, laid out as
+/// Windows has it (172 bytes); and the zone's registry name.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TimeZoneInformation {
+    bias: i32,
+    standard_name: [u16; 32],
+    standard_date: tz::SystemTime,
+    standard_bias: i32,
+    daylight_name: [u16; 32],
+    daylight_date: tz::SystemTime,
+    daylight_bias: i32,
+}
+
+impl TimeZoneInformation {
+    fn utc() -> Self {
+        TimeZoneInformation {
+            bias: 0, standard_name: [0; 32], standard_date: tz::SystemTime::default(), standard_bias: 0,
+            daylight_name: [0; 32], daylight_date: tz::SystemTime::default(), daylight_bias: 0,
+        }
+    }
+
+    fn rule(&self) -> Rule {
+        Rule {
+            bias: self.bias, standard_bias: self.standard_bias, daylight_bias: self.daylight_bias,
+            standard_date: self.standard_date, daylight_date: self.daylight_date,
+        }
+    }
+}
+
+/// `s` as a NUL-ended wide string in `buf`.
+fn wide<'a>(s: &str, buf: &'a mut [u16; 96]) -> *const u16 {
+    let mut n = 0;
+    for u in s.encode_utf16().take(95) {
+        buf[n] = u;
+        n += 1;
+    }
+    buf[n] = 0;
+    buf.as_ptr()
+}
+
+/// A value of the time zone's key into `out` (its size in bytes): false if
+/// it isn't there.
+fn reg_value(key: u64, name: &str, out: *mut u8, size: u32) -> bool {
+    let mut b = [0u16; 96];
+    let mut len = size;
+    unsafe { crate::registry::RegQueryValueExW(key, wide(name, &mut b), 0, core::ptr::null_mut(), out, &mut len) == 0 }
+}
+
+/// The zone as the registry has it, and its key name (UTC if it isn't
+/// there).
+fn zone_info() -> (TimeZoneInformation, [u16; 128]) {
+    let mut info = TimeZoneInformation::utc();
+    let mut key_name = [0u16; 128];
+    let mut b = [0u16; 96];
+    let mut key: u64 = 0;
+    let path = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
+    if unsafe { crate::registry::RegOpenKeyExW(0x8000_0002, wide(path, &mut b), 0, 0x20019, &mut key) } != 0 {
+        return (info, key_name);
+    }
+    let i = &mut info;
+    reg_value(key, "Bias", &mut i.bias as *mut i32 as *mut u8, 4);
+    reg_value(key, "StandardName", i.standard_name.as_mut_ptr() as *mut u8, 62);
+    reg_value(key, "StandardStart", &mut i.standard_date as *mut tz::SystemTime as *mut u8, 16);
+    reg_value(key, "StandardBias", &mut i.standard_bias as *mut i32 as *mut u8, 4);
+    reg_value(key, "DaylightName", i.daylight_name.as_mut_ptr() as *mut u8, 62);
+    reg_value(key, "DaylightStart", &mut i.daylight_date as *mut tz::SystemTime as *mut u8, 16);
+    reg_value(key, "DaylightBias", &mut i.daylight_bias as *mut i32 as *mut u8, 4);
+    reg_value(key, "TimeZoneKeyName", key_name.as_mut_ptr() as *mut u8, 254);
+    crate::registry::RegCloseKey(key);
+    (info, key_name)
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn GetLocalTime(st: *mut SystemTime) {
-    unsafe { GetSystemTime(st) };
+    let local = ksystem_time(kusd::SYSTEM_TIME) as i64 - bias_now();
+    unsafe { FileTimeToSystemTime(&(local as u64), st) };
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn FileTimeToLocalFileTime(ft: *const u64, local: *mut u64) -> Bool {
-    unsafe { core::ptr::write_unaligned(local, core::ptr::read_unaligned(ft)) };
+    let t = unsafe { core::ptr::read_unaligned(ft) } as i64;
+    unsafe { core::ptr::write_unaligned(local, (t - bias_now()) as u64) };
     1
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn LocalFileTimeToFileTime(local: *const u64, ft: *mut u64) -> Bool {
-    unsafe { core::ptr::write_unaligned(ft, core::ptr::read_unaligned(local)) };
+    let t = unsafe { core::ptr::read_unaligned(local) } as i64;
+    unsafe { core::ptr::write_unaligned(ft, (t + bias_now()) as u64) };
     1
 }
 
-/// TIME_ZONE_INFORMATION (172 bytes), all zero: UTC, no daylight time.
+/// TIME_ZONE_INFORMATION (172 bytes); TIME_ZONE_ID_UNKNOWN, _STANDARD or
+/// _DAYLIGHT for now.
 #[no_mangle]
 pub unsafe extern "system" fn GetTimeZoneInformation(info: *mut u8) -> u32 {
-    unsafe { core::ptr::write_bytes(info, 0, 172) };
-    0 // TIME_ZONE_ID_UNKNOWN
+    if info.is_null() {
+        return u32::MAX;
+    }
+    let (z, _) = zone_info();
+    unsafe { core::ptr::write_unaligned(info as *mut TimeZoneInformation, z) };
+    zone_id_now()
+}
+
+/// DYNAMIC_TIME_ZONE_INFORMATION (432 bytes): the same, the key name, and
+/// DynamicDaylightTimeDisabled.
+#[no_mangle]
+pub unsafe extern "system" fn GetDynamicTimeZoneInformation(info: *mut u8) -> u32 {
+    if info.is_null() {
+        return u32::MAX;
+    }
+    let (z, key) = zone_info();
+    unsafe {
+        core::ptr::write_bytes(info, 0, 432);
+        core::ptr::write_unaligned(info as *mut TimeZoneInformation, z);
+        core::ptr::copy_nonoverlapping(key.as_ptr() as *const u8, info.add(172), 256);
+    }
+    zone_id_now()
+}
+
+/// The rules of zone `zone` (a TIME_ZONE_INFORMATION), or the system's
+/// with null.
+fn rule_of(zone: *const u8) -> Rule {
+    if zone.is_null() {
+        zone_info().0.rule()
+    } else {
+        unsafe { core::ptr::read_unaligned(zone as *const TimeZoneInformation) }.rule()
+    }
+}
+
+fn seconds_of(st: *const SystemTime) -> Option<(i64, u64)> {
+    let mut ft = 0u64;
+    if unsafe { SystemTimeToFileTime(st, &mut ft) } == 0 {
+        return None;
+    }
+    Some(((ft / 10_000_000) as i64, ft % 10_000_000))
+}
+
+/// UTC to local time in `zone` (null: the system's), by its rules for that
+/// date (not the bias in force today).
+#[no_mangle]
+pub unsafe extern "system" fn SystemTimeToTzSpecificLocalTime(zone: *const u8, utc: *const SystemTime, local: *mut SystemTime) -> Bool {
+    let Some((secs, rest)) = seconds_of(utc) else { return 0 };
+    let l = tz::utc_to_local(&rule_of(zone), secs);
+    let ft = l as u64 * 10_000_000 + rest;
+    unsafe { FileTimeToSystemTime(&ft, local) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn TzSpecificLocalTimeToSystemTime(zone: *const u8, local: *const SystemTime, utc: *mut SystemTime) -> Bool {
+    let Some((secs, rest)) = seconds_of(local) else { return 0 };
+    let u = tz::local_to_utc(&rule_of(zone), secs);
+    let ft = u as u64 * 10_000_000 + rest;
+    unsafe { FileTimeToSystemTime(&ft, utc) }
 }
 
 #[no_mangle]

@@ -448,7 +448,9 @@ pub struct NodeMesh {
     exec_listen_handle: Option<smoltcp::iface::SocketHandle>,
     dfs_listen_warned:  bool,
     exec_listen_warned: bool,
-    last_listener_state_log: u64,
+    /// What each listener's state line (DFS, EXEC) last said: a line is
+    /// logged when its state or remote end changes, not on a timer.
+    listener_logged: [Option<(smoltcp::socket::tcp::State, Option<IpEndpoint>)>; 2],
     /// Tick at which the *current connection* on this listener left the
     /// Listen state, if any — None while it's just sitting idle waiting
     /// for a connection. Used to detect a connection that's genuinely
@@ -490,7 +492,7 @@ impl NodeMesh {
             exec_listen_handle: None,
             dfs_listen_warned: false,
             exec_listen_warned: false,
-            last_listener_state_log: 0,
+            listener_logged: [None; 2],
             dfs_conn_started_at: None,
             exec_conn_started_at: None,
             dfs_awaiting_close: false,
@@ -569,19 +571,19 @@ impl NodeMesh {
     /// before ceding, so a stale/duplicate request can't create two).
     pub fn send_promotion_request(&mut self) {
         if self.local_type == NodeType::Controller {
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "MESH", "You are already the Controller.");
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "You are already the Controller.");
             return;
         }
         let controller_id = match self.find_controller_peer() {
             Some(id) => id,
             None => {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "MESH", "No Controller found on the mesh to request promotion from.");
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "No Controller found on the mesh to request promotion from.");
                 return;
             }
         };
         self.pending_promotion = true;
         self.send_cluster_role_request(&controller_id, NodeType::Controller);
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "MESH", "Requested promotion to Controller.");
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "Requested promotion to Controller.");
     }
 
     /// Resolve a Controller/Controller collision.
@@ -642,7 +644,7 @@ impl NodeMesh {
             );
             crate::gui::desktop::notify(
                 crate::gui::desktop::NotifCategory::Warning,
-                "MESH",
+                "Mesh",
                 "Controller conflict — this node demoted to Tenant. Promote it manually if you want it in charge.",
             );
             // Let peers know about the new role immediately instead of
@@ -875,21 +877,20 @@ impl NodeMesh {
                 }
             }
 
-            // Periodic raw-state snapshot (rate-limited — this function can
-            // be called extremely often from inside the client wait loops,
-            // not just once per tick) so we can see whether an incoming
-            // connection ever actually reaches/progresses either listener,
-            // even if it never produces a full request.
-            let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-            if now.saturating_sub(self.last_listener_state_log) > 500 {
-                self.last_listener_state_log = now;
-                if let Some(h) = self.dfs_listen_handle {
-                    crate::serial_println!("[DIST/DFS] listener (handle={:?}) state: {:?} remote: {:?}", h, stack.tcp_state(h), stack.tcp_remote_endpoint(h));
-                }
-                if let Some(h) = self.exec_listen_handle {
-                    crate::serial_println!("[DIST/EXEC] listener (handle={:?}) state: {:?} remote: {:?}", h, stack.tcp_state(h), stack.tcp_remote_endpoint(h));
+            // Each listener's state, logged when it changes, so we can see
+            // whether an incoming connection ever actually reaches/progresses
+            // either listener, even if it never produces a full request.
+            // (It was logged every 5 s whatever it was: two lines that said
+            // "Listen" over and over, most of the serial log.)
+            for (i, (tag, handle)) in [("DFS", self.dfs_listen_handle), ("EXEC", self.exec_listen_handle)].into_iter().enumerate() {
+                let Some(h) = handle else { continue };
+                let seen = (stack.tcp_state(h), stack.tcp_remote_endpoint(h));
+                if self.listener_logged[i] != Some(seen) {
+                    self.listener_logged[i] = Some(seen);
+                    crate::serial_println!("[DIST/{}] listener (handle={:?}) state: {:?} remote: {:?}", tag, h, seen.0, seen.1);
                 }
             }
+            let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
 
             // If a connection has been sitting non-Listen (i.e. it was
             // accepted) for too long without us successfully servicing a
@@ -1110,7 +1111,7 @@ impl NodeMesh {
                 if let Some(node) = decode_announcement(payload, src) {
                     if node.id != self.local_id {
                         self.peers.insert(node.id, node.clone());
-                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "MESH", "New peer discovered!");
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", "New peer discovered!");
                         crate::serial_println!("[DIST] New peer discovered! {:?}", node);
                         self.resolve_controller_conflict(node.id, node.node_type, node.mesh_size);
                     }
@@ -1135,7 +1136,7 @@ impl NodeMesh {
                     let new_type = NodeType::from_u8(payload[0]);
                     println!("[DIST] Received cluster type update from {}: {:?}", src, new_type);
                     self.local_type = new_type;
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "MESH", "Node type updated remotely");
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "Node type updated remotely");
                     // Send an announcement to broadcast new type
                     self.send_lan_announcement();
                 }
@@ -1191,10 +1192,10 @@ impl NodeMesh {
                             self.local_type = NodeType::Controller;
                             self.update_capabilities_for_type();
                             self.send_lan_announcement();
-                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "MESH", "You are now the Controller.");
+                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", "You are now the Controller.");
                         } else {
                             println!("[DIST] Promotion denied by {}", src);
-                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "MESH", "Promotion request denied.");
+                            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "Promotion request denied.");
                         }
                         return;
                     }
@@ -2347,7 +2348,7 @@ pub fn rdp_handle_input(data: &[u8]) {
                 let x       = i32::from_le_bytes(payload[0..4].try_into().unwrap_or([0;4]));
                 let y       = i32::from_le_bytes(payload[4..8].try_into().unwrap_or([0;4]));
                 let buttons = payload[8];
-                
+                crate::task::mouse::note_buttons(buttons & 1 != 0, buttons & 2 != 0);
                 if let Some(mut state) = crate::task::mouse::MOUSE_STATE.try_lock() {
                     state.x = x.clamp(0, crate::gui::ui::screen_w() as i32 - 1);
                     state.y = y.clamp(0, crate::gui::ui::screen_h() as i32 - 1);

@@ -205,6 +205,12 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_USER_GET_MESSAGE => crate::nt::user::get_message(a0, a1, a2, a3),
         sys::VEIL_USER_TIMER => crate::nt::user::timer(a0, a1, a2),
         sys::VEIL_USER_QUERY => crate::nt::user::query(a0, a1),
+        sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_CLIP_FORMATS => crate::nt::clip::formats(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_CLIP_READ => crate::nt::clip::read(proc.pid as u32, a0),
+        sys::VEIL_DRAG => crate::nt::clip::drag(proc.pid as u32, a0),
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
         sys::VEIL_REG => crate::nt::registry::call(proc.pid as u32, a0),
@@ -499,12 +505,17 @@ impl WaitNote {
 }
 
 pub fn wait_a_little() {
+    // Another thread with work runs, or a polling one that hasn't looked
+    // since the CPU last woke (kthread::idle_yield); with none, the CPU halts.
     if !crate::sched::kthread::idle_yield() {
         // A timer interrupt in ring 0 never switches threads, so this only
-        // pauses until it (or a keystroke) arrives.
+        // pauses until it (or a keystroke) arrives. The pause is idle time,
+        // not the waiting program's (the Task Manager's CPU).
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         x86_64::instructions::interrupts::enable_and_hlt();
         crate::sched::kthread::woke();
         x86_64::instructions::interrupts::disable();
+        crate::sched::kthread::halted(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
     }
 }
 

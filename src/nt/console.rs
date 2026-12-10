@@ -237,6 +237,11 @@ impl Console {
         self.active.lock().clone()
     }
 
+    /// active, without waiting (callers that may run in an interrupt).
+    pub fn try_active(&self) -> Option<Arc<BufferObj>> {
+        self.active.try_lock().map(|a| a.clone())
+    }
+
     pub fn is_active(&self, b: &Arc<BufferObj>) -> bool {
         Arc::ptr_eq(&self.active.lock(), b)
     }
@@ -519,8 +524,9 @@ impl Console {
         let a = self.active();
         let b = a.buf.lock();
         let text = |y: usize| -> String {
-            let units: Vec<u16> = (0..b.width).map(|x| b.cell(x, y).ch).collect();
-            String::from_utf16_lossy(&units).trim_end().into()
+            let s: String = (0..b.width).map(|x| b.cell(x, y)).filter(|c| !c.is_trail())
+                .map(|c| char::from_u32(c.ch).unwrap_or('\u{FFFD}')).collect();
+            s.trim_end().into()
         };
         let mut last = b.cursor.1;
         for y in (0..b.height).rev() {

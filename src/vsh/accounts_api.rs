@@ -61,7 +61,7 @@ fn outcome(r: Result<String, String>) -> Result<VValue, String> {
             Ok(VValue::Boolean(true))
         }
         Err(e) => {
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "ACCOUNTS", &e);
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Accounts", &e);
             Ok(VValue::Boolean(false))
         }
     }

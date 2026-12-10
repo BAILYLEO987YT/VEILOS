@@ -6,6 +6,7 @@ pub mod gif_decoder;
 pub mod gpu_driver;
 pub mod graphics;
 pub mod lgpu;
+pub mod png_write;
 pub mod raster3d;
 pub mod render2d;
 pub mod render2d_kernel;
