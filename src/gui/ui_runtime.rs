@@ -488,7 +488,70 @@ pub struct Snap {
     pub tabular: bool,
 }
 
+/// The text size (accessibility), in percent: the shell is laid out and
+/// drawn this much bigger, its lengths and its text alike, so larger text
+/// still fits where it goes. Set before the shell is built (`set_scale`):
+/// lengths are scaled as an element is added, text as it's measured and
+/// drawn.
+static SCALE_PCT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
+
+/// Set the text size (100: as written); the shell is to be built again.
+pub fn set_scale(pct: u32) {
+    SCALE_PCT.store(pct.clamp(50, 400), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn scale() -> u32 {
+    SCALE_PCT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `px` at the text size, rounded; a length that isn't 0 stays at least 1.
+fn sc(px: i32) -> i32 {
+    let pct = scale() as i64;
+    if pct == 100 || px == 0 {
+        return px;
+    }
+    let v = ((px as i64 * pct + if px > 0 { 50 } else { -50 }) / 100) as i32;
+    if v == 0 { px.signum() } else { v }
+}
+
+fn sc_dim(d: Dim) -> Dim {
+    match d {
+        Dim::Auto => Dim::Auto,
+        Dim::Rel { pct_bp, px } => Dim::Rel { pct_bp, px: sc(px) },
+    }
+}
+
+/// A font size at the text size.
+fn sc_font(px: u32) -> u32 {
+    (sc(px as i32).max(1)) as u32
+}
+
 impl Snap {
+    /// Every length at the text size (`scale`).
+    fn scale(&mut self) {
+        if scale() == 100 {
+            return;
+        }
+        self.size = (sc_dim(self.size.0), sc_dim(self.size.1));
+        self.min = (sc(self.min.0), sc(self.min.1));
+        let big = |m: i32| if m == i32::MAX { m } else { sc(m) };
+        self.max = (big(self.max.0), big(self.max.1));
+        self.position = self.position.map(|(x, y)| (sc_dim(x), sc_dim(y)));
+        self.padding = self.padding.map(sc);
+        self.radius = sc(self.radius as i32).max(0) as u16;
+        self.border_thickness = self.border_thickness.map(sc);
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.dx = sc(sh.dx);
+            sh.dy = sc(sh.dy);
+            sh.blur = sc(sh.blur as i32).max(0) as u16;
+            sh.spread = sc(sh.spread);
+        }
+        if let Some(f) = self.flow.as_mut() {
+            f.gap = sc(f.gap);
+            f.padding = f.padding.map(sc);
+        }
+    }
+
     fn defaults(kind: Kind) -> Snap {
         let flow = match kind {
             Kind::Row => Some(Flow { horizontal: true, justify: Justify::Start, align: Align::Center, gap: 0, padding: [0; 4] }),
@@ -785,6 +848,42 @@ pub struct Shell {
     pub state_changed: bool,
     structure_changed: bool,
     screen: (i32, i32),
+    /// Keyboard focus (accessibility): the element Tab, the arrows, Enter
+    /// and Space act on. Only while `kb_engaged`: the shell has the
+    /// keyboard then (the Start menu opened, a shell element clicked, a
+    /// panel opened from the keyboard), until a window gets it back.
+    focus: Option<u32>,
+    /// Draw the focus ring: the keyboard moved the focus (a click sets the
+    /// focus too, without a ring, as browsers' :focus-visible).
+    focus_visible: bool,
+    kb_engaged: bool,
+    /// Put the focus in the newest group at the next layout (Start opened
+    /// from the keyboard, Settings asked for by the kernel).
+    want_pick: bool,
+    /// The focus was put there by `settle_focus`, not by a key or a click:
+    /// the first arrow or Tab only shows the ring on it.
+    focus_picked: bool,
+    /// The group the focus was in, and where in it, for when its element
+    /// goes (a row deleted): the focus stays in that group, near there.
+    focus_group: Option<u32>,
+    focus_index: usize,
+    /// The groups (an element under a root: the taskbar, the Start menu, a
+    /// panel) shown at the last layout, to see which one just appeared.
+    shown_groups: Vec<u32>,
+    /// The ring's colours: outer (the theme's text colour) and the line
+    /// inside it (its background), so it shows on any fill.
+    pub focus_ring: (Color32, Color32),
+}
+
+/// A keyboard action on the shell's elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    Next,
+    Prev,
+    First,
+    Last,
+    /// Enter or Space: the focused element's on_click.
+    Activate,
 }
 
 impl Shell {
@@ -807,6 +906,15 @@ impl Shell {
             state_changed: false,
             structure_changed: false,
             screen: (1024, 768),
+            focus: None,
+            focus_visible: false,
+            kb_engaged: false,
+            want_pick: false,
+            focus_picked: false,
+            focus_group: None,
+            focus_index: 0,
+            shown_groups: Vec::new(),
+            focus_ring: (Color32::rgb(255, 255, 255), Color32::rgb(0, 0, 0)),
         }
     }
 
@@ -862,6 +970,10 @@ impl Shell {
         self.gen_seen = u64::MAX;
         self.structure_changed = true;
         self.reported.clear();
+        self.focus = None;
+        self.kb_engaged = false;
+        self.want_pick = false;
+        self.shown_groups.clear();
     }
 
     // ---------------- add / destroy / read ----------------
@@ -933,6 +1045,7 @@ impl Shell {
                 }
             }
         }
+        snap.scale();
 
         // Live expressions (named arguments become constant expressions).
         let mut live_exprs: Vec<(String, Expr)> = Vec::new();
@@ -1175,7 +1288,7 @@ impl Shell {
         }
         match fonts.and_then(|l| l.pick(&live.font_family, live.font_weight, false)) {
             Some(f) => {
-                let mut st = TextStyle::px(live.font_size);
+                let mut st = TextStyle::px(sc_font(live.font_size));
                 if e.snap.tabular {
                     st = st.tabular();
                 }
@@ -1235,7 +1348,7 @@ impl Shell {
             return (tw + px, th + py);
         }
         if e.kind == Kind::Divider && e.children.is_empty() {
-            return (1, 1);
+            return (sc(1), sc(1));
         }
         let inner = ((avail.0 - px).max(0), (avail.1 - py).max(0));
         let kids: Vec<(i32, i32)> = e
@@ -1486,6 +1599,7 @@ impl Shell {
         }
         self.overlay_order = overlay;
         self.desktop_order = desktop;
+        self.settle_focus();
         moved
     }
 
@@ -1668,6 +1782,13 @@ impl Shell {
                 if self.elems.get(&n).map_or(false, |e| e.on_click.is_some()) {
                     target = n;
                     self.push_event(n, EventKind::Click);
+                    // The keyboard follows the click (no ring until a key
+                    // moves it).
+                    self.focus = Some(n);
+                    self.focus_visible = false;
+                    self.focus_picked = false;
+                    self.focus_group = self.group_of(n);
+                    self.kb_engaged = true;
                     break;
                 }
                 node = self.elems.get(&n).and_then(|e| e.parent);
@@ -1678,6 +1799,13 @@ impl Shell {
             self.press_target = Some(target);
             self.state_changed = true;
             return true;
+        }
+        // A press on a window or the desktop: the keyboard is theirs again.
+        if self.kb_engaged {
+            self.kb_engaged = false;
+            self.focus = None;
+            self.want_pick = false;
+            self.state_changed = true;
         }
         false
     }
@@ -1701,6 +1829,205 @@ impl Shell {
         }
         self.n_events = 0;
         out
+    }
+
+    // ---------------- keyboard focus (accessibility) ----------------
+    //
+    // The shell's elements can be used without a mouse, as Windows' Start
+    // and Settings can: while the shell has the keyboard (kb_engaged), Tab
+    // and the arrows move a focus ring over the elements that take a click,
+    // within one group (the Start menu, the Settings panel, the taskbar: an
+    // element right under a root), and Enter or Space clicks.
+
+    /// The group `id` is in: its ancestor (or itself) right under a root.
+    fn group_of(&self, id: u32) -> Option<u32> {
+        let mut node = id;
+        for _ in 0..65 {
+            let parent = self.elems.get(&node)?.parent?;
+            match self.elems.get(&parent)?.parent {
+                None => return Some(node),
+                Some(_) => node = parent,
+            }
+        }
+        None
+    }
+
+    /// Can the keyboard stop on `id`: shown, laid out, and it takes a click.
+    fn focusable(&self, id: u32) -> bool {
+        match self.elems.get(&id) {
+            Some(e) => e.on_click.is_some() && !e.rect.is_empty() && e.live.visible && e.live.opacity > 0
+                && self.overlay_order.contains(&id),
+            None => false,
+        }
+    }
+
+    /// The elements of `group` the keyboard stops on, in paint order (the
+    /// order they were added in: reading order).
+    fn stops(&self, group: u32) -> Vec<u32> {
+        self.overlay_order.iter().copied()
+            .filter(|id| self.focusable(*id) && self.group_of(*id) == Some(group))
+            .collect()
+    }
+
+    /// The groups shown, bottom to top.
+    fn groups_shown(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for id in &self.overlay_order {
+            if let Some(e) = self.elems.get(id) {
+                if e.parent.map_or(false, |p| self.roots.contains(&p)) && !e.rect.is_empty() && !out.contains(id) {
+                    out.push(*id);
+                }
+            }
+        }
+        out
+    }
+
+    /// A group that closes on a click outside it or Esc (the Start menu).
+    fn is_popup(&self, g: u32) -> bool {
+        self.elems.get(&g).map_or(false, |e| e.on_dismiss.is_some())
+    }
+
+    fn set_focus(&mut self, id: u32) {
+        self.focus = Some(id);
+        self.focus_group = self.group_of(id);
+        if let Some(g) = self.focus_group {
+            self.focus_index = self.stops(g).iter().position(|x| *x == id).unwrap_or(0);
+        }
+        self.state_changed = true;
+    }
+
+    /// After each layout: keep the focus on something that can have it. A
+    /// popup that just opened (Start) takes it, then a group that just
+    /// appeared (Settings, opened from Start); an element that went (a row
+    /// deleted) leaves it near where it was in its group. With nowhere to
+    /// be, the keyboard goes back to the windows.
+    fn settle_focus(&mut self) {
+        let shown = self.groups_shown();
+        let fresh: Vec<u32> = shown.iter().copied().filter(|g| !self.shown_groups.contains(g)).collect();
+        self.shown_groups = shown.clone();
+        if !self.kb_engaged {
+            self.want_pick = false;
+            return;
+        }
+        let valid = self.focus.map_or(false, |f| self.focusable(f));
+        let fresh_popup = fresh.iter().any(|g| self.is_popup(*g) && !self.stops(*g).is_empty());
+        if valid && !self.want_pick && !fresh_popup {
+            if let Some(f) = self.focus {
+                // Kept current for when it goes.
+                if let Some(g) = self.focus_group {
+                    if let Some(i) = self.stops(g).iter().position(|x| *x == f) {
+                        self.focus_index = i;
+                    }
+                }
+            }
+            return;
+        }
+        self.want_pick = false;
+        let mut choice = None;
+        let popups: Vec<u32> = shown.iter().rev().copied().filter(|g| self.is_popup(*g)).collect();
+        for g in popups.iter().chain(fresh.iter().rev()) {
+            if let Some(first) = self.stops(*g).first() {
+                choice = Some(*first);
+                break;
+            }
+        }
+        if choice.is_none() && !valid {
+            if let Some(g) = self.focus_group.filter(|g| shown.contains(g)) {
+                let st = self.stops(g);
+                if !st.is_empty() {
+                    choice = Some(st[self.focus_index.min(st.len() - 1)]);
+                }
+            }
+        }
+        match choice {
+            Some(c) => {
+                if self.focus != Some(c) {
+                    self.focus_picked = true;
+                }
+                self.set_focus(c);
+            }
+            None if valid => {}
+            None => self.disengage(),
+        }
+    }
+
+    /// The keyboard comes to the shell (the Start key, a panel opened from
+    /// the keyboard): the focus goes to what opens, with its ring.
+    pub fn engage(&mut self) {
+        self.kb_engaged = true;
+        self.want_pick = true;
+        self.focus_visible = true;
+        self.state_changed = true;
+    }
+
+    /// The keyboard goes back to the windows.
+    pub fn disengage(&mut self) {
+        if self.kb_engaged || self.focus.is_some() {
+            self.state_changed = true;
+        }
+        self.kb_engaged = false;
+        self.focus = None;
+        self.want_pick = false;
+        self.focus_picked = false;
+    }
+
+    /// Does the shell have the keyboard?
+    pub fn engaged(&self) -> bool {
+        self.kb_engaged
+    }
+
+    /// A key while the shell has the keyboard. True if it was taken.
+    pub fn nav(&mut self, k: Nav) -> bool {
+        if !self.kb_engaged {
+            return false;
+        }
+        let Some(f) = self.focus.filter(|f| self.focusable(*f)) else {
+            // Something is opening (the next layout puts the focus there).
+            return self.want_pick;
+        };
+        let reveal_only = !self.focus_visible && self.focus_picked && k != Nav::Activate;
+        self.focus_visible = true;
+        self.focus_picked = false;
+        self.state_changed = true;
+        if k == Nav::Activate {
+            self.push_event(f, EventKind::Click);
+            return true;
+        }
+        if reveal_only {
+            return true;
+        }
+        let Some(g) = self.group_of(f) else { return true };
+        let stops = self.stops(g);
+        let n = stops.len();
+        if n == 0 {
+            return true;
+        }
+        let at = stops.iter().position(|x| *x == f).unwrap_or(0);
+        let to = match k {
+            Nav::Next => (at + 1) % n,
+            Nav::Prev => (at + n - 1) % n,
+            Nav::First => 0,
+            Nav::Last => n - 1,
+            Nav::Activate => at,
+        };
+        self.set_focus(stops[to]);
+        true
+    }
+
+    fn paint_focus_ring(&self, c: &mut Canvas, cache: &mut Cache) {
+        if !self.kb_engaged || !self.focus_visible {
+            return;
+        }
+        let Some(e) = self.focus.and_then(|f| self.elems.get(&f)) else { return };
+        let r = e.rect;
+        if r.is_empty() {
+            return;
+        }
+        let rad = e.snap.radius;
+        let outer = Shape { rect: IRect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), radii: Radii::uniform(rad + 3), rotation: Angle::ZERO };
+        c.stroke_shape(&outer, &Borders { top: 2, right: 2, bottom: 2, left: 2 }, &Paint::Solid(self.focus_ring.0), 255, cache);
+        let inner = Shape { rect: IRect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), radii: Radii::uniform(rad + 1), rotation: Angle::ZERO };
+        c.stroke_shape(&inner, &Borders { top: 1, right: 1, bottom: 1, left: 1 }, &Paint::Solid(self.focus_ring.1), 255, cache);
     }
 
     // ---------------- painting ----------------
@@ -1763,7 +2090,7 @@ impl Shell {
         }
         hsh.color(l.color);
         hsh.color(l.border);
-        hsh.u32(l.font_size);
+        hsh.u32(sc_font(l.font_size));
         hsh.u32(l.font_weight as u32);
         hsh.bytes(l.font_family.as_bytes());
         hsh.bytes(l.text.as_bytes());
@@ -1797,7 +2124,7 @@ impl Shell {
             if let Some(f) = fonts.and_then(|lib| lib.pick(&l.font_family, l.font_weight, false)) {
                 let p = e.snap.padding;
                 let content = IRect::new(at.x + p[3], at.y + p[0], (at.w - p[1] - p[3]).max(0), (at.h - p[0] - p[2]).max(0));
-                let mut st = TextStyle::px(l.font_size);
+                let mut st = TextStyle::px(sc_font(l.font_size));
                 if e.snap.tabular {
                     st = st.tabular();
                 }
@@ -1872,6 +2199,7 @@ impl Shell {
         for id in order {
             self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
         }
+        self.paint_focus_ring(c, cache);
     }
 
     /// Union of all overlay element boxes (for dirty-rect commits).

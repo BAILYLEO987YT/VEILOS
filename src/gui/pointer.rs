@@ -191,6 +191,12 @@ pub fn drawn_area() -> (usize, usize, usize, usize) {
 pub fn erase() {
     let (x, y, w, h) = drawn_area();
     if w > 0 && h > 0 {
+        // Enlarged (gui::magnifier): the desktop under where it showed.
+        if let Some(v) = crate::gui::magnifier::view().filter(|v| v.on_display(x as i32)) {
+            let (lx, ly, lw, lh) = v.to_desktop_rect(x as i32, y as i32, w as i32, h as i32);
+            crate::gui::ui::commit_dirty_rect(lx.max(0) as usize, ly.max(0) as usize, lw as usize, lh as usize);
+            return;
+        }
         crate::gui::ui::commit_dirty_rect(x, y, w, h);
     }
 }
@@ -198,8 +204,18 @@ pub fn erase() {
 /// Draw the pointer, its hot spot at (x, y), straight on the screen.
 pub fn draw(x: usize, y: usize) {
     let pic = Picture::of(shape());
+    // Where it shows, and how big: enlarged with the rest under the
+    // magnifier (gui::magnifier).
+    let (sx, sy, k) = match crate::gui::magnifier::view() {
+        Some(v) if v.on_display(x as i32) => {
+            let (sx, sy) = v.to_screen(x as i32, y as i32);
+            (sx, sy, v.z)
+        }
+        _ => (x as i32, y as i32, 1),
+    };
     let (w, h) = pic.size();
-    let (ox, oy) = (x as i32 - pic.hot.0, y as i32 - pic.hot.1);
+    let (w, h) = (w * k, h * k);
+    let (ox, oy) = (sx - pic.hot.0 * k, sy - pic.hot.1 * k);
     for (i, v) in [ox, oy, w, h].into_iter().enumerate() {
         DRAWN[i].store(v, Ordering::Relaxed);
     }
@@ -215,7 +231,7 @@ pub fn draw(x: usize, y: usize) {
         }
         for py in y0..y1 {
             for px in x0..x1 {
-                if let Some(c) = pic.at(px - ox, py - oy) {
+                if let Some(c) = pic.at((px - ox) / k, (py - oy) / k) {
                     let off = py as usize * fb.stride + (px - hx0) as usize;
                     unsafe { *((fb.base_addr + off as u64 * 4) as *mut u32) = c; }
                 }

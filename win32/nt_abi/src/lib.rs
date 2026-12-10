@@ -23,6 +23,24 @@ pub mod display_query {
     pub const WORK: u32 = 9;
 }
 
+/// VEIL_USER_QUERY's questions about the colours and text (`what`'s low
+/// byte): a high-contrast theme (Settings, Personalise) gives Windows
+/// programs its colours as the system colours, as Windows' contrast themes
+/// do, and the text size makes their system fonts bigger.
+pub mod colour_query {
+    /// [1 while a high-contrast theme is on, else 0; a number that changes
+    /// whenever the colours do].
+    pub const HIGH_CONTRAST: u32 = 10;
+    /// `| index << 8` (COLOR_SCROLLBAR 0 .. COLOR_MENUBAR 30): [1 and the
+    /// colour (COLORREF) while a high-contrast theme is on, else 0, 0].
+    pub const SYS_COLOR: u32 = 11;
+    /// How many system colours there are.
+    pub const COUNT: usize = 31;
+    /// [the text size in percent (Settings, accessibility: 100 to 200), 0]:
+    /// the fonts SystemParametersInfo gives are this much bigger.
+    pub const TEXT_SIZE: u32 = 12;
+}
+
 /// NTSTATUS values used on both sides.
 pub type NtStatus = i32;
 
@@ -151,7 +169,8 @@ pub mod sys {
     pub const VEIL_USER_TIMER: u32 = BASE + 45;
     /// VEIL_USER_QUERY(what: 0 screen size, 1 cursor position, 2 | vk << 8 key
     /// state [down, toggled], 3-6 the keyboard layout (kbd::query), 7-9 the
-    /// displays (display_query), out: *mut [i32; 2]).
+    /// displays (display_query), 10-12 the colours and text size (colour_query), out:
+    /// *mut [i32; 2]).
     pub const VEIL_USER_QUERY: u32 = BASE + 46;
     /// NtCreateSemaphore(handle_out*, access, attributes*, initial, maximum).
     pub const NT_CREATE_SEMAPHORE: u32 = BASE + 47;

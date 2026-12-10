@@ -412,6 +412,8 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
     // The kernel's own screens follow the theme's font (gui::text).
     let mut family = String::from("default");
     let mut size_px: i64 = 13;
+    // A high-contrast theme: Windows programs get its colours too.
+    let mut high_contrast = false;
 
     for (k, v) in obj {
         if let Some(slot) = palette_slot(&mut p, k) {
@@ -427,6 +429,12 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
             "on_accent" => { theme_color(k, v)?; }
             "font_family" => { family = String::from(want_str("THEME[font_family]", v)?); }
             "font_size" => { size_px = want_int("THEME[font_size]", v, 4, 128)?; }
+            "high_contrast" => {
+                high_contrast = match v {
+                    VValue::Boolean(b) => *b,
+                    _ => return Err(String::from("THEME[high_contrast] must be true or false")),
+                };
+            }
             _ => unknown.push(k.clone()),
         }
     }
@@ -440,6 +448,7 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
         t.corner_radius = radius;
     }
     crate::gui::text::set_ui_font(&family, size_px as u32);
+    crate::gui::gui_toolkit::set_high_contrast(if high_contrast { Some(&p) } else { None });
     crate::gui::desktop::DESKTOP_WM.lock().z_order_dirty = true;
     Ok(())
 }

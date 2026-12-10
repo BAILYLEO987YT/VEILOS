@@ -244,6 +244,90 @@ pub static ACTIVE_THEME: Mutex<Theme> = Mutex::new(Theme {
     button_padding:   EdgeInsets::sym(6, 14),
 });
 
+/// The system colours Windows programs get while a high-contrast theme is
+/// on (COLORREFs, COLOR_SCROLLBAR .. COLOR_MENUBAR), and a number that
+/// changes with them (nt::user::query, nt_abi::colour_query).
+static HIGH_CONTRAST: Mutex<Option<[u32; 31]>> = Mutex::new(None);
+static COLOURS_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn colorref(c: Color) -> u32 {
+    c.r as u32 | (c.g as u32) << 8 | (c.b as u32) << 16
+}
+
+/// Black or white, whichever reads on `c`.
+fn text_on(c: Color) -> Color {
+    let luma = (c.r as u32 * 299 + c.g as u32 * 587 + c.b as u32 * 114) / 1000;
+    if luma > 140 { Color { r: 0, g: 0, b: 0 } } else { Color { r: 255, g: 255, b: 255 } }
+}
+
+/// A theme was applied (vscript): with `Some(palette)` it's a high-contrast
+/// one, and Windows programs' system colours become its colours, as
+/// Windows' contrast themes make them; with None they're Windows' own
+/// again. Programs are told (WM_SYSCOLORCHANGE, WM_SETTINGCHANGE) when
+/// that changes anything.
+pub fn set_high_contrast(p: Option<&ColorPalette>) {
+    let table = p.map(|p| {
+        let (bg, fg) = (colorref(p.background), colorref(p.text_primary));
+        let border = colorref(p.border);
+        let sel = colorref(p.selection);
+        let sel_text = colorref(text_on(p.selection));
+        [
+            bg,                         // 0  COLOR_SCROLLBAR
+            bg,                         // 1  COLOR_BACKGROUND (desktop)
+            colorref(p.titlebar),       // 2  COLOR_ACTIVECAPTION
+            bg,                         // 3  COLOR_INACTIVECAPTION
+            bg,                         // 4  COLOR_MENU
+            bg,                         // 5  COLOR_WINDOW
+            fg,                         // 6  COLOR_WINDOWFRAME
+            fg,                         // 7  COLOR_MENUTEXT
+            fg,                         // 8  COLOR_WINDOWTEXT
+            colorref(p.titlebar_text),  // 9  COLOR_CAPTIONTEXT
+            border,                     // 10 COLOR_ACTIVEBORDER
+            border,                     // 11 COLOR_INACTIVEBORDER
+            bg,                         // 12 COLOR_APPWORKSPACE
+            sel,                        // 13 COLOR_HIGHLIGHT
+            sel_text,                   // 14 COLOR_HIGHLIGHTTEXT
+            bg,                         // 15 COLOR_BTNFACE
+            border,                     // 16 COLOR_BTNSHADOW
+            colorref(p.text_disabled),  // 17 COLOR_GRAYTEXT
+            fg,                         // 18 COLOR_BTNTEXT
+            colorref(p.text_secondary), // 19 COLOR_INACTIVECAPTIONTEXT
+            fg,                         // 20 COLOR_BTNHIGHLIGHT
+            border,                     // 21 COLOR_3DDKSHADOW
+            border,                     // 22 COLOR_3DLIGHT
+            fg,                         // 23 COLOR_INFOTEXT
+            bg,                         // 24 COLOR_INFOBK
+            0,                          // 25 (none)
+            colorref(p.accent),         // 26 COLOR_HOTLIGHT (links)
+            colorref(p.titlebar),       // 27 COLOR_GRADIENTACTIVECAPTION
+            bg,                         // 28 COLOR_GRADIENTINACTIVECAPTION
+            sel,                        // 29 COLOR_MENUHILIGHT
+            bg,                         // 30 COLOR_MENUBAR
+        ]
+    });
+    let changed = {
+        let mut hc = HIGH_CONTRAST.lock();
+        let changed = *hc != table;
+        *hc = table;
+        changed
+    };
+    if changed {
+        COLOURS_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::nt::user::colours_changed();
+    }
+}
+
+/// Is a high-contrast theme on, and the colours' generation.
+pub fn high_contrast() -> (bool, u32) {
+    let on = HIGH_CONTRAST.try_lock().map_or(false, |h| h.is_some());
+    (on, COLOURS_GEN.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// System colour `index` while a high-contrast theme is on.
+pub fn high_contrast_colour(index: usize) -> Option<u32> {
+    HIGH_CONTRAST.try_lock()?.as_ref()?.get(index).copied()
+}
+
 pub fn set_theme(kind: ThemeKind) {
     let mut t = ACTIVE_THEME.lock();
     let palette = match kind {

@@ -107,6 +107,32 @@ pub fn display_changed(w: u32, h: u32) {
     }
 }
 
+/// The system colours changed (a high-contrast theme put on or taken
+/// off): every window is told, as Windows tells top-level windows.
+pub fn colours_changed() {
+    const WM_SYSCOLORCHANGE: u32 = 0x0015;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SPI_SETHIGHCONTRAST: u64 = 0x0043;
+    let wins: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.alive.load(Ordering::Relaxed)).cloned().collect();
+    for win in wins {
+        post_to(win.tid, win.hwnd as u64, WM_SYSCOLORCHANGE, 0, 0);
+        post_to(win.tid, win.hwnd as u64, WM_SETTINGCHANGE, SPI_SETHIGHCONTRAST, 0);
+    }
+}
+
+/// The text size changed (Settings, accessibility): the fonts
+/// SystemParametersInfo gives (SPI_GETNONCLIENTMETRICS,
+/// SPI_GETICONTITLELOGFONT) follow it, and every window is told, as
+/// Windows does.
+pub fn metrics_changed() {
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SPI_SETNONCLIENTMETRICS: u64 = 0x002A;
+    let wins: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.alive.load(Ordering::Relaxed)).cloned().collect();
+    for win in wins {
+        post_to(win.tid, win.hwnd as u64, WM_SETTINGCHANGE, SPI_SETNONCLIENTMETRICS, 0);
+    }
+}
+
 /// Is desktop window `vid` a Windows program's?
 pub fn owns(vid: u32) -> bool {
     WINDOWS.lock().iter().any(|w| w.vid == vid)
@@ -1224,6 +1250,7 @@ pub fn query(what: u64, out: u64) -> NtStatus {
             use crate::sys::keyboard_layout as kl;
             use nt_abi::kbd::query as q;
             use nt_abi::display_query as dq;
+            use nt_abi::colour_query as cq;
             match w & 0xFF {
                 dq::COUNT | dq::DISPLAY | dq::WORK => {
                     let ds = crate::gui::desktop::displays();
@@ -1239,6 +1266,15 @@ pub fn query(what: u64, out: u64) -> NtStatus {
                         _ => [0, 0],
                     }
                 }
+                cq::TEXT_SIZE => [crate::gui::personal::text_size() as i32, 0],
+                cq::HIGH_CONTRAST => {
+                    let (on, generation) = crate::gui::gui_toolkit::high_contrast();
+                    [on as i32, generation as i32]
+                }
+                cq::SYS_COLOR => match crate::gui::gui_toolkit::high_contrast_colour((w >> 8) as usize) {
+                    Some(c) => [1, c as i32],
+                    None => [0, 0],
+                },
                 q::ACTIVE => [kl::active() as i32, kl::list().len() as i32],
                 q::LIST => {
                     let list = kl::list();

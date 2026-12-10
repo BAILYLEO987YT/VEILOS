@@ -57,6 +57,9 @@ var S_THEME:       string = "";
 var S_ACCENT:      string = "";
 var S_WALL:        string = "";
 var S_WALLPOS:     string = "";
+var S_TEXT_SIZE:   string = "";
+// MAGNIFIER: the kernel keeps it current.
+var MAGNIFIER:     string = "";
 var S_MODE:        string = "";
 var S_VERSION:     string = "";
 var S_CPU:         string = "";
@@ -207,6 +210,8 @@ var ThemeText:    element.label = { ...SettingsText, text: "Theme: {S_THEME}" };
 var AccentText:   element.label = { ...SettingsText, text: "Accent colour: {S_ACCENT}" };
 var WallText:     element.label = { ...SettingsText, text: "Wallpaper: {S_WALL}" };
 var WallPosText:  element.label = { ...SettingsText, text: "Fit: {S_WALLPOS}" };
+var TextSizeText: element.label = { ...SettingsText, text: "Text size: {S_TEXT_SIZE}" };
+var MagnifierText: element.label = { ...SettingsText, text: "Magnifier: {MAGNIFIER}" };
 var ModeText:     element.label = { ...SettingsText, text: "Mode: {S_MODE}" };
 var VersionText:  element.label = { ...SettingsText, text: "Version: {S_VERSION}" };
 var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" };
@@ -379,6 +384,7 @@ function settings_refresh() {
     S_ACCENT      = look.accent;
     S_WALL        = look.wallpaper;
     S_WALLPOS     = look.position;
+    S_TEXT_SIZE   = look.text_size;
     S_MODE        = mode();
     var a = about();
     S_VERSION     = a.version;
@@ -736,6 +742,19 @@ function settings_build(parent) {
     add element.button(PersonalBtn, parent: wp, label: ">", what: "position", delta: 1);
     add element.label(SettingsText, parent: per,
         text: "Any picture: right-click it, Set as wallpaper. Themes are /THEMES/*.VSH.");
+    // Accessibility: bigger text, the magnifier; the High contrast theme
+    // is a theme above.
+    add element.label(SettingsTitle, parent: per, text: "Accessibility");
+    var ts: element_ref = add element.row(SettingsRow, parent: per);
+    add element.label(TextSizeText, parent: ts);
+    add element.button(PersonalBtn, parent: ts, label: "<", what: "text_size", delta: -1);
+    add element.button(PersonalBtn, parent: ts, label: ">", what: "text_size", delta: 1);
+    var mg: element_ref = add element.row(SettingsRow, parent: per);
+    add element.label(MagnifierText, parent: mg);
+    add element.button(PersonalBtn, parent: mg, label: "<", what: "magnifier", delta: -1);
+    add element.button(PersonalBtn, parent: mg, label: ">", what: "magnifier", delta: 1);
+    add element.label(SettingsText, parent: per,
+        text: "High contrast is a theme. Start and Settings: Tab, arrows, Enter.");
 
     // Time and keyboard.
     var tim: element_ref = add element.column(PageTime, parent: settings_ref);

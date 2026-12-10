@@ -71,12 +71,35 @@ pub struct Personal {
     pub wallpaper: Wall,
     /// An index into POSITIONS; None: the system's.
     pub position: Option<usize>,
+    /// Text size (accessibility), in percent: one of TEXT_SIZES.
+    pub text_size: u32,
 }
 
 impl Personal {
     const fn default() -> Personal {
-        Personal { theme: String::new(), accent: 0, wallpaper: Wall::System, position: None }
+        Personal { theme: String::new(), accent: 0, wallpaper: Wall::System, position: None, text_size: 100 }
     }
+}
+
+/// The text sizes offered (Windows' Text size goes from 100% to 225%).
+pub const TEXT_SIZES: &[u32] = &[100, 125, 150, 175, 200];
+
+/// The signed-in user's text size (100 with nobody signed in): the shell
+/// is built at it (vsh::shell), Windows programs get their system fonts at
+/// it (nt::user::query).
+/// The shell is drawn for 1024x768 at 100%: a text size is offered only
+/// where the main display holds the shell at it, as Windows offers only
+/// the scales a display holds (a smaller one has the magnifier).
+pub fn max_text_size() -> u32 {
+    let (_, w, h) = crate::gui::desktop::main_display();
+    let fits = (w * 100 / 1024).min(h * 100 / 768);
+    TEXT_SIZES.iter().copied().filter(|t| *t <= fits).max().unwrap_or(100)
+}
+
+/// The text size in use: the user's, as far as the main display holds it.
+pub fn text_size() -> u32 {
+    let chosen = SESSION.try_lock().and_then(|s| s.as_ref().map(|s| s.p.text_size)).unwrap_or(100);
+    chosen.min(max_text_size())
 }
 
 struct Session {
@@ -210,7 +233,10 @@ pub fn theme_for_user() -> Option<Result<BTreeMap<String, VValue>, String>> {
         }
         Err(e) => return Some(Err(e)),
     };
-    if let Some(Some(c)) = ACCENTS.get(p.accent).map(|a| a.1) {
+    // A high-contrast theme keeps its own colours: an accent picked for
+    // another theme could make text unreadable on it.
+    let high_contrast = matches!(obj.get("high_contrast"), Some(VValue::Boolean(true)));
+    if let Some(Some(c)) = ACCENTS.get(p.accent).map(|a| a.1).filter(|_| !high_contrast) {
         let bg = match obj.get("background") {
             Some(VValue::Color(b)) => (b.r, b.g, b.b),
             _ => (0, 0, 0),
@@ -325,6 +351,13 @@ fn parse(text: &str) -> Personal {
                 _ => Wall::System,
             },
             Some(("position", v)) => p.position = POSITIONS.iter().position(|x| x.0.eq_ignore_ascii_case(v.trim())),
+            Some(("text_size", v)) => {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    if TEXT_SIZES.contains(&n) {
+                        p.text_size = n;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -344,6 +377,9 @@ fn save(home: &str, p: &Personal) -> bool {
     }));
     if let Some(i) = p.position {
         text.push_str(&format!("position={}\n", POSITIONS[i].0));
+    }
+    if p.text_size != 100 {
+        text.push_str(&format!("text_size={}\n", p.text_size));
     }
     VFS.write_file(&crate::userland::apps::join_in(home, FILE), text.as_bytes()).is_ok()
 }
@@ -421,6 +457,33 @@ pub fn step_setting(what: &str, d: i64) -> Result<(), &'static str> {
             let to = step(at, POSITIONS.len() + 1, d);
             p.position = to.checked_sub(1);
         }),
+        // Accessibility (Settings, Personalise): the text size, which the
+        // shell is built again at, and Windows programs are told of.
+        "text_size" => {
+            let max = max_text_size();
+            if d > 0 && text_size() >= max {
+                return Err(if max == 100 {
+                    "this display is too small for bigger text (1280x960 or more is needed): the magnifier works on any"
+                } else {
+                    "that's the biggest this display holds"
+                });
+            }
+            let r = change(|p| {
+                let now = p.text_size.min(max);
+                let at = TEXT_SIZES.iter().position(|t| *t == now).unwrap_or(0);
+                // Not round: from 200% > doesn't go to 100%.
+                let to = (at as i64 + d).clamp(0, TEXT_SIZES.len() as i64 - 1) as usize;
+                p.text_size = TEXT_SIZES[to].min(max);
+            });
+            crate::vsh::shell::text_size_changed(text_size(), "personalise");
+            r
+        }
+        // The magnifier (gui::magnifier): for this session, not kept.
+        "magnifier" => {
+            crate::gui::magnifier::set_zoom((crate::gui::magnifier::zoom() as i64 + d)
+                .clamp(1, crate::gui::magnifier::MAX_ZOOM as i64) as u32);
+            Ok(())
+        }
         _ => Err("no such setting"),
     }
 }
@@ -463,7 +526,16 @@ pub fn describe() -> BTreeMap<String, VValue> {
     }
     let mut o = BTreeMap::new();
     o.insert(String::from("theme"), VValue::String(title.replace('_', " ")));
-    o.insert(String::from("accent"), VValue::String(String::from(ACCENTS[p.accent.min(ACCENTS.len() - 1)].0)));
+    // A high-contrast theme keeps its own (theme_for_user).
+    let hc = matches!(theme_object(&theme).ok().and_then(|o| o.get("high_contrast").cloned()), Some(VValue::Boolean(true)));
+    let accent = String::from(ACCENTS[p.accent.min(ACCENTS.len() - 1)].0);
+    o.insert(String::from("accent"), VValue::String(if hc { format!("{} (not with this theme)", accent) } else { accent }));
+    let max = max_text_size();
+    o.insert(String::from("text_size"), VValue::String(if max == 100 {
+        String::from("100% (bigger needs a bigger display)")
+    } else {
+        format!("{}% (up to {}% on this display)", p.text_size.min(max), max)
+    }));
     o.insert(String::from("wallpaper"), VValue::String(wall));
     o.insert(String::from("position"), VValue::String(pos));
     o

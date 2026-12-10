@@ -780,6 +780,14 @@ fn dispatch(m: *const Msg, unicode: bool) -> i64 {
         return 0;
     }
     let result = call(m.hwnd, m.message, m.wparam, m.lparam as i64, unicode);
+    // The system colours changed (a high-contrast theme put on or taken
+    // off): the window and its children are painted again in them, frame
+    // and menu bar too, as Windows repaints every window after SetSysColors.
+    const WM_SYSCOLORCHANGE: u32 = 0x0015;
+    if m.message == WM_SYSCOLORCHANGE && crate::state().get(m.hwnd).is_some_and(|w| w.parent == 0) {
+        crate::paint::invalidate(m.hwnd, None, true);
+        crate::paint::paint_frame(m.hwnd);
+    }
     // The kernel asked this (WM_QUERYENDSESSION, WM_ENDSESSION) and waits
     // for the answer, as SendMessage's caller would on Windows.
     if m.private != 0 {

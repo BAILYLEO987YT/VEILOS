@@ -16,6 +16,7 @@ pub mod notif_center;
 pub mod flyout;
 pub mod search;
 pub mod pointer;
+pub mod magnifier;
 pub mod window_places;
 pub mod personal;
 pub mod session_end;

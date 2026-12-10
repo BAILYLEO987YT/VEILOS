@@ -746,21 +746,34 @@ const SYS_COLORS: [u32; 31] = [
     0xF0F0F0,
 ];
 
-static SYS_BRUSHES: crate::dllrt::Lock<[u64; 31]> = crate::dllrt::Lock::new([0; 31]);
+/// The brushes GetSysColorBrush gave out, with the colour each was made
+/// in: a high-contrast theme changes the colours, and a new brush is made
+/// then (the old one stays valid for programs still holding it).
+static SYS_BRUSHES: crate::dllrt::Lock<[(u32, u64); 31]> = crate::dllrt::Lock::new([(0, 0); 31]);
 
 #[no_mangle]
 pub extern "system" fn GetSysColor(index: i32) -> u32 {
-    SYS_COLORS.get(index as usize).copied().unwrap_or(0)
+    let Some(&default) = SYS_COLORS.get(index as usize) else { return 0 };
+    // A high-contrast theme's colour, while one is on (Settings,
+    // Personalise); Windows' own otherwise.
+    match ask(nt_abi::colour_query::SYS_COLOR | (index as u32) << 8) {
+        [1, c] => c as u32,
+        _ => default,
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn GetSysColorBrush(index: i32) -> u64 {
-    let Some(&color) = SYS_COLORS.get(index as usize) else { return 0 };
-    let mut b = SYS_BRUSHES.lock();
-    if b[index as usize] == 0 {
-        b[index as usize] = unsafe { crate::CreateSolidBrush(color) };
+    if SYS_COLORS.get(index as usize).is_none() {
+        return 0;
     }
-    b[index as usize]
+    let color = GetSysColor(index);
+    let mut b = SYS_BRUSHES.lock();
+    let (made_in, brush) = b[index as usize];
+    if brush == 0 || made_in != color {
+        b[index as usize] = (color, unsafe { crate::CreateSolidBrush(color) });
+    }
+    b[index as usize].1
 }
 
 #[no_mangle]
@@ -813,6 +826,13 @@ pub extern "system" fn GetSystemMetricsForDpi(index: i32, _dpi: u32) -> i32 {
 
 /// A LOGFONTW of Segoe UI (Windows' interface font), `height` pixels.
 fn ui_font(out: *mut u8, height: i32, weight: i32) {
+    // At the text size (Settings, accessibility), as Windows' Text size
+    // makes these fonts bigger.
+    let pct = match ask(nt_abi::colour_query::TEXT_SIZE)[0] {
+        p @ 50..=400 => p,
+        _ => 100,
+    };
+    let height = (height * pct - 50) / 100;
     unsafe {
         core::ptr::write_bytes(out, 0, 92);
         *(out as *mut i32) = height;
@@ -883,11 +903,13 @@ pub extern "system" fn SystemParametersInfoW(action: u32, p: u32, out: *mut u8, 
         // SPI_GETFLATMENU, SPI_GETSCREENREADER, SPI_GETMENUANIMATION,
         // SPI_GETCLIENTAREAANIMATION, SPI_GETCLEARTYPE
         0x1022 | 0x46 | 0x1002 | 0x1042 | 0x1048 => put32(0),
-        // SPI_GETHIGHCONTRAST: off.
+        // SPI_GETHIGHCONTRAST: HCF_HIGHCONTRASTON | HCF_AVAILABLE while a
+        // high-contrast theme is on (its colours are the system colours).
         0x42 => {
             if !out.is_null() {
+                let on = ask(nt_abi::colour_query::HIGH_CONTRAST)[0] == 1;
                 unsafe {
-                    *(out.add(4) as *mut u32) = 0;
+                    *(out.add(4) as *mut u32) = if on { 0x1 | 0x2 } else { 0x2 };
                     *(out.add(8) as *mut u64) = 0;
                 }
             }

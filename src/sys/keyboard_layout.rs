@@ -318,6 +318,14 @@ pub fn letter_of_scan(scan: u8) -> Option<char> {
     key_of_scan(scan, false).and_then(letter)
 }
 
+/// The virtual key the layout in use gives a key (a make code, 0xE0xx when
+/// extended): Win+Plus is VK_OEM_PLUS wherever the layout puts it.
+pub fn vk_of_scan(code: u16) -> Option<u32> {
+    let key = key_of_scan((code & 0xFF) as u8, code & 0xFF00 == 0xE000)?;
+    let physical = crate::nt::user::physical_vk(key)?;
+    Some(vk(active(), key, physical))
+}
+
 // -----| for user32 (VEIL_USER_QUERY) |-----
 
 /// MapVirtualKey(code, kind) with the layout in use.

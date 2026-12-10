@@ -184,6 +184,10 @@ var Button: element.button = {
     ...Surface,
     padding: (4, 10),
     cursor:  "pointer",
+    // A high-contrast theme outlines everything that takes a click, as
+    // Windows' contrast themes do; otherwise the edge isn't drawn.
+    border_thickness: 1,
+    border:  if(THEME[high_contrast] == true, THEME[foreground], TRANSPARENT),
     // text_align defaults to "center" for buttons.
     // Every button inherits the same interaction behaviour:
     //   on_hover_enter raises the element by 1 visual level
@@ -192,11 +196,10 @@ var Button: element.button = {
 };
 
 // -- BarButton: compact button for the taskbar -----------------
-// Narrower padding, no border, tighter radius. Used everywhere
+// Narrower padding, no fill, tighter radius. Used everywhere
 // on the bar so the whole row feels coherent.
 var BarButton: element.button = {
     ...Button,
-    border_thickness: 0,
     border_radius:    4,
     padding:          (4, 8),
     background:       TRANSPARENT,
@@ -219,6 +222,8 @@ var MenuItem: element.button = {
     ...Surface,
     size:         ("100%", 30),
     padding:      (0, 10),
+    border_thickness: 1,
+    border:       if(THEME[high_contrast] == true, THEME[foreground], TRANSPARENT),
     border_radius: 4,
     text_align:   "left",
     background:   TRANSPARENT,

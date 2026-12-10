@@ -94,6 +94,7 @@ const SETTINGS: &[(Setting, &str, &str, &str)] = &[
     (Setting::Panel(""), "Settings", "Accounts, sign-in, look, time, apps, system", "settings options preferences control panel"),
     (Setting::Panel("account"), "Your account", "Password, sign-in, locking your screen", "account password sign-in lock timeout pin security key"),
     (Setting::Panel("personalise"), "Personalise", "Theme, accent colour, wallpaper", "personalise personalize theme dark light mode colour color accent wallpaper background picture desktop"),
+    (Setting::Panel("personalise"), "Accessibility", "Text size, magnifier, high contrast", "accessibility ease of access text size bigger larger font zoom magnifier magnify high contrast vision keyboard"),
     (Setting::Panel("system"), "About this computer", "Version, processor, memory, display", "about version system info processor cpu memory ram display build"),
     (Setting::Panel("system"), "Storage", "Disks and free space", "storage disk drive space free volume"),
     (Setting::Panel("apps"), "Default apps", "What opens each kind of file", "default apps programs open with file types associations"),

@@ -465,6 +465,10 @@ pub fn commit_dirty_rect(x: usize, y: usize, w: usize, h: usize) {
 /// split into bands and copied on every CPU (lgpu, HAL step 7C).
 fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
     let bright = crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32;
+    // The magnifier's display (gui::magnifier) shows its view enlarged.
+    if crate::gui::magnifier::zoom() > 1 {
+        commit_magnified(bb_ptr, x, y, w, h, bright * 256 / 100);
+    }
     if bright < 100 {
         commit_dimmed(bb_ptr, x, y, w, h, bright * 256 / 100);
         return;
@@ -473,6 +477,9 @@ fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
     let (x1, y1) = ((x + w).min(screen_w()), (y + h).min(screen_h()));
     for head in crate::gfx::graphics::HEADS.lock().iter() {
         let fb = &head.fb;
+        if crate::gui::magnifier::view_on(head.x as i32, fb.width as i32, fb.height as i32).is_some() {
+            continue;
+        }
         let (hx0, hx1) = (x.max(head.x), x1.min(head.x + fb.width));
         let hy1 = y1.min(fb.height);
         if hx0 >= hx1 || y >= hy1 {
@@ -493,6 +500,9 @@ fn commit_dimmed(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize, k: u3
     let bb = bb_ptr as usize;
     for head in crate::gfx::graphics::HEADS.lock().iter() {
         let fb = &head.fb;
+        if crate::gui::magnifier::view_on(head.x as i32, fb.width as i32, fb.height as i32).is_some() {
+            continue;
+        }
         let (hx0, hx1) = (x.max(head.x), x1.min(head.x + fb.width));
         let hy1 = y1.min(fb.height);
         if hx0 >= hx1 || y >= hy1 {
@@ -517,6 +527,59 @@ fn commit_dimmed(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize, k: u3
     }
 }
 
+/// The part of back-buffer rectangle (x, y, w, h) in the magnifier's view,
+/// enlarged onto its display: each screen pixel takes the back buffer's
+/// pixel under it (scaled by `k`/256 for the brightness slider, 256 is
+/// full). Rows in bands of 16, on every CPU.
+fn commit_magnified(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize, k: u32) {
+    let sw = screen_w();
+    let bb = bb_ptr as usize;
+    for head in crate::gfx::graphics::HEADS.lock().iter() {
+        let fb = &head.fb;
+        let Some(v) = crate::gui::magnifier::view_on(head.x as i32, fb.width as i32, fb.height as i32) else { continue };
+        let (vw, vh) = v.size();
+        // The rectangle within the view, on the desktop...
+        let lx0 = (x as i32).max(v.vx);
+        let ly0 = (y as i32).max(v.vy);
+        let lx1 = ((x + w) as i32).min(v.vx + vw).min(sw as i32);
+        let ly1 = ((y + h) as i32).min(v.vy + vh).min(screen_h() as i32);
+        if lx0 >= lx1 || ly0 >= ly1 {
+            continue;
+        }
+        // ... and on the screen.
+        let dx0 = ((lx0 - v.vx) * v.z) as usize;
+        let dy0 = ((ly0 - v.vy) * v.z) as usize;
+        let dx1 = (((lx1 - v.vx) * v.z) as usize).min(fb.width);
+        let dy1 = (((ly1 - v.vy) * v.z) as usize).min(fb.height);
+        if dx0 >= dx1 || dy0 >= dy1 {
+            continue;
+        }
+        let (base, stride) = (fb.base_addr as usize, fb.stride);
+        let (vx, vy, z) = (v.vx as usize, v.vy as usize, v.z as usize);
+        let bands = (dy1 - dy0).div_ceil(16);
+        crate::sched::workers::for_each(bands, &|b| {
+            for row in dy0 + b * 16..(dy0 + b * 16 + 16).min(dy1) {
+                let src_row = (vy + row / z) * sw;
+                for col in dx0..dx1 {
+                    // SAFETY: the source is inside the back buffer (the view
+                    // lies on it) and the destination inside this head's
+                    // framebuffer.
+                    unsafe {
+                        let p = *((bb as *const u32).add(src_row + vx + col / z));
+                        let p = if k >= 256 {
+                            p
+                        } else {
+                            (((p & 0x00FF_00FF) * k >> 8) & 0x00FF_00FF) | (((p & 0x0000_FF00) * k >> 8) & 0x0000_FF00)
+                        };
+                        core::ptr::write_volatile((base as *mut u32).add(row * stride + col), p);
+                    }
+                }
+            }
+        });
+        crate::gfx::graphics::presented(head, dx0, dy0, dx1 - dx0, dy1 - dy0);
+    }
+}
+
 /// Commits a dirty rect AND redraws the cursor on hardware if it overlaps the region.
 ///
 /// App tasks should use this instead of bare `commit_dirty_rect` so that
@@ -527,7 +590,10 @@ pub fn commit_dirty_rect_and_cursor(x: usize, y: usize, w: usize, h: usize) {
     // Check whether the cursor overlaps the committed region and needs redrawing.
     let wm = WINDOW_MANAGER.lock();
     let (cx, cy, cw, ch) = crate::gui::pointer::drawn_area();
-    let overlaps = !(cx >= x + w || cx + cw <= x || cy >= y + h || cy + ch <= y);
+    // (Enlarged, the pointer is drawn where the screen shows it, not where
+    // the rectangle is: drawn again whatever.)
+    let overlaps = crate::gui::magnifier::zoom() > 1
+        || !(cx >= x + w || cx + cw <= x || cy >= y + h || cy + ch <= y);
     if overlaps {
         wm.draw_cursor_hw();
     }

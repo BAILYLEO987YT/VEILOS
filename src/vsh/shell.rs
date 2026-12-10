@@ -42,6 +42,15 @@ static PENDING: Mutex<Vec<OsAction>> = Mutex::new(Vec::new());
 /// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
 /// the Start menu.
 static START_KEY: AtomicBool = AtomicBool::new(false);
+/// The keyboard goes to the shell at the next pump (start_key, Settings
+/// asked for from outside).
+static KB_ENGAGE: AtomicBool = AtomicBool::new(false);
+/// The window that had the keyboard at the last pump: when another gets
+/// it, the shell gives the keyboard up.
+static LAST_FOCUSED: AtomicU64 = AtomicU64::new(0);
+/// A text size chosen in Settings (accessibility), and the Settings page to
+/// open again once the shell is built at it: done by pump().
+static TEXT_SIZE_REQUEST: Mutex<Option<(u32, String)>> = Mutex::new(None);
 /// Settings asked for from outside the shell (Search, the desktop's menu),
 /// with the page to show ("" for the one shown last): pump() fires
 /// `open_settings(page)`, which SHELL.VSH answers by opening its panel.
@@ -183,6 +192,9 @@ pub fn mark_system_shell() {
 pub fn start_key() {
     if is_active() {
         START_KEY.store(true, Ordering::Release);
+        // Opened from the keyboard: the keyboard goes into it (pump's
+        // layout puts the focus on its first item).
+        KB_ENGAGE.store(true, Ordering::Release);
         DIRTY.store(true, Ordering::Release);
     } else {
         open_app("launcher");
@@ -195,11 +207,55 @@ pub fn escape() -> bool {
     if !is_active() {
         return false;
     }
-    let took = SHELL.lock().dismiss();
+    let mut sh = SHELL.lock();
+    let mut took = sh.dismiss();
+    // Nothing to close: the keyboard goes back to the windows.
+    if !took && sh.engaged() {
+        sh.disengage();
+        took = true;
+    }
     if took {
         DIRTY.store(true, Ordering::Release);
     }
     took
+}
+
+/// The shell's elements without a mouse (accessibility): while the shell
+/// has the keyboard (Start opened, a shell element clicked, Settings
+/// opened from Search), Tab / Shift+Tab and the arrows move the focus ring,
+/// Home and End go to the first and last, Enter and Space click. `code` is
+/// the key's make code (0xE0xx extended). True if the shell took it; other
+/// keys go on to the window, as before.
+pub fn nav_key(code: u16, shift: bool) -> bool {
+    use crate::gui::ui_runtime::Nav;
+    if !is_active() {
+        return false;
+    }
+    let k = match code {
+        0x0F => if shift { Nav::Prev } else { Nav::Next },
+        0xE048 | 0xE04B => Nav::Prev,
+        0xE050 | 0xE04D => Nav::Next,
+        0xE047 => Nav::First,
+        0xE04F => Nav::Last,
+        0x1C | 0xE01C | 0x39 => Nav::Activate,
+        _ => return false,
+    };
+    let Some(mut sh) = SHELL.try_lock() else { return false };
+    let took = sh.nav(k);
+    if took {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
+/// The keyboard is the windows' again: a window was activated (by the
+/// shell, Alt+Tab, or a program).
+fn keyboard_to_windows() {
+    let mut sh = SHELL.lock();
+    if sh.engaged() {
+        sh.disengage();
+        DIRTY.store(true, Ordering::Release);
+    }
 }
 
 /// Open one of `APPS` as the shell's `launch()` does (keyboard shortcuts:
@@ -212,6 +268,48 @@ pub fn open_settings() {
 /// Open Settings at a page ("personalise", "system", ...; SETTINGS.VSH's).
 pub fn open_settings_page(page: &str) {
     *SETTINGS_REQUEST.lock() = Some(String::from(page));
+    // As a window that opens gets the keyboard.
+    KB_ENGAGE.store(true, Ordering::Release);
+}
+
+/// Settings changed the text size (gui::personal): the shell is built
+/// again at it, and Settings opened again at `page`. From a script's
+/// handler (the engine is locked): done by pump().
+pub fn text_size_changed(pct: u32, page: &str) {
+    *TEXT_SIZE_REQUEST.lock() = Some((pct, String::from(page)));
+}
+
+/// Build the shell at text size `pct` (ui_runtime::set_scale) if it isn't
+/// already, telling Windows programs (their system fonts follow it), and
+/// open Settings at `reopen` afterwards. No lock held.
+fn rebuild_at(pct: u32, reopen: Option<String>) {
+    if pct == crate::gui::ui_runtime::scale() {
+        return;
+    }
+    crate::gui::ui_runtime::set_scale(pct);
+    crate::nt::user::metrics_changed();
+    let path = SOURCE.lock().clone();
+    if !is_active() || path.is_empty() {
+        return;
+    }
+    let engaged = SHELL.lock().engaged();
+    // What `start` asks of the desktop (SHELL.VSH opens a File Manager on
+    // first boot) was done when the shell first started: building it again
+    // at another size doesn't do it again.
+    let queued = PENDING.lock().len();
+    let result = start(&path);
+    PENDING.lock().truncate(queued);
+    match result {
+        Ok(m) => crate::serial_println!("[SHELL] text size {}%: {}", pct, m),
+        Err(e) => crate::serial_println!("[SHELL] text size {}%: {}", pct, e),
+    }
+    if let Some(page) = reopen {
+        *SETTINGS_REQUEST.lock() = Some(page);
+        // The keyboard stays where it was (Settings, if it had it).
+        if engaged {
+            KB_ENGAGE.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub fn open_app(name: &str) {
@@ -235,6 +333,8 @@ pub fn drain_session_events() {
     for e in events {
         match e {
             SessionEvent::Login(user) => {
+                // Their text size: the shell is built at it.
+                rebuild_at(crate::gui::personal::text_size(), None);
                 let path = user_script_path(&user);
                 if let Ok(text) = read_text(&path) {
                     let errs = crate::vsh::vscript::GLOBAL_ENGINE.lock().execute_named(&path, &text);
@@ -258,6 +358,11 @@ pub fn drain_session_events() {
                 // The system's shell again, rebuilt: nothing the user's
                 // script added or changed carries over.
                 let system = SYSTEM_SHELL.lock().clone();
+                // The sign-in screen's text size (the system's).
+                if crate::gui::ui_runtime::scale() != 100 {
+                    crate::gui::ui_runtime::set_scale(100);
+                    crate::nt::user::metrics_changed();
+                }
                 if is_active() && !system.is_empty() {
                     match start(&system) {
                         Ok(m) => crate::serial_println!("[SHELL] after sign-out: {}", m),
@@ -807,6 +912,17 @@ fn cpu_usage(sec: u64) -> Option<f64> {
 /// Run once per GUI loop iteration from gui_refresh_task (task context, never
 /// the ISR). Returns true when the screen needs repainting.
 pub fn pump(ms: u64) -> bool {
+    let size_request = TEXT_SIZE_REQUEST.lock().take();
+    if let Some((pct, page)) = size_request {
+        rebuild_at(pct, Some(page));
+    } else if is_active() && SESSION_EVENTS.lock().is_empty() {
+        // The main display changed to one that holds less (or more of the
+        // size chosen): the shell is built again at what it holds.
+        let want = crate::gui::personal::text_size();
+        if want != crate::gui::ui_runtime::scale() {
+            rebuild_at(want, None);
+        }
+    }
     if let Some(path) = START_REQUEST.lock().take() {
         // Asked for with no user script loaded (the terminal's SHELL ON, a
         // system script): the shell sign-out returns to.
@@ -835,8 +951,10 @@ pub fn pump(ms: u64) -> bool {
     let mut closed: Vec<u32> = Vec::new();
     let mut retitled: Vec<(u32, String)> = Vec::new();
     let mut focused: i64 = 0;
+    let mut focus_read = false;
     if let Some(wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
         focused = wm.focused_id.map(|f| f as i64).unwrap_or(0);
+        focus_read = true;
         let mut known = KNOWN_WINDOWS.lock();
         for w in wm.windows.iter().filter(|w| !w.frameless && w.taskbar) {
             match known.iter_mut().find(|(id, _)| *id == w.id) {
@@ -861,6 +979,14 @@ pub fn pump(ms: u64) -> bool {
         }
     }
 
+    // Another window got the keyboard (Alt+Tab, a program, a click):
+    // the shell's focus ring goes.
+    if focus_read && LAST_FOCUSED.swap(focused as u64, Ordering::Relaxed) != focused as u64 {
+        keyboard_to_windows();
+    }
+    if KB_ENGAGE.swap(false, Ordering::AcqRel) {
+        SHELL.lock().engage();
+    }
     let handlers = SHELL.lock().take_handlers();
     let mut errs: Vec<String> = Vec::new();
     let mut changed;
@@ -937,6 +1063,8 @@ pub fn pump(ms: u64) -> bool {
         eng.set_global("VOLUME_MUTED", VValue::Boolean(crate::drivers::audio::muted()));
         // The displays and a change's countdown (Settings' Display page).
         crate::vsh::system_api::display_globals(&mut eng, ms);
+        // The magnifier (Settings shows it; Win+Plus/Minus/Esc change it).
+        eng.set_global("MAGNIFIER", VValue::String(crate::gui::magnifier::describe()));
         // The keyboard layout in use, for the tray (shown with more than one).
         eng.set_global("KBD_SHORT", VValue::String(String::from(crate::sys::keyboard_layout::info().short)));
         eng.set_global("KBD_COUNT", VValue::Integer(crate::sys::keyboard_layout::list().len() as i64));
@@ -989,6 +1117,18 @@ pub fn pump(ms: u64) -> bool {
 
     // 5. OS actions, with no lock held.
     let actions: Vec<OsAction> = core::mem::take(&mut *PENDING.lock());
+    // Opening or showing a window gives it the keyboard (not the tray's
+    // flyouts, Search or the notification centre, which have their own).
+    let to_window = actions.iter().any(|a| match a {
+        OsAction::Launch(app) => !matches!(app.as_str(),
+            "volume" | "network_settings" | "keyboard" | "search" | "calendar" | "notifications"),
+        OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
+            | OsAction::Lock => true,
+        OsAction::Shutdown | OsAction::Restart => false,
+    });
+    if to_window {
+        keyboard_to_windows();
+    }
     for a in actions {
         run_action(a);
         changed = true;
@@ -1170,6 +1310,11 @@ fn paint(desktop: bool) {
     let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
     let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
     let mut sh = SHELL.lock();
+    // The focus ring in the theme's text colour, edged with its background.
+    if let Some(t) = crate::gui::gui_toolkit::ACTIVE_THEME.try_lock() {
+        let (f, b) = (t.palette.text_primary, t.palette.background);
+        sh.focus_ring = (crate::gfx::render2d::Color32::rgb(f.r, f.g, f.b), crate::gfx::render2d::Color32::rgb(b.r, b.g, b.b));
+    }
     let ver = crate::gfx::render2d_kernel::FONTS_GEN.load(Ordering::Relaxed);
     let mut shared = crate::gfx::render2d_kernel::GLYPHS.try_lock();
     let mut temp = crate::gfx::font::GlyphCache::new();

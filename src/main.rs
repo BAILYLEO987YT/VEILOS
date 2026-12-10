@@ -688,6 +688,21 @@ static SHORTCUT_KEY: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU
 /// its release is kept from the program too.
 static CLIP_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// The magnifier's keys (gui::magnifier), on the sign-in and lock screens
+/// too: Win+Plus on and nearer, Win+Minus further, Win+Esc off; by the
+/// layout's virtual key, as on Windows. False if `code` isn't one.
+fn magnifier_key(code: u16) -> bool {
+    if code == 0x01 {
+        return crate::gui::magnifier::off();
+    }
+    match crate::sys::keyboard_layout::vk_of_scan(code) {
+        Some(0xBB | 0x6B) => crate::gui::magnifier::zoom_in(),
+        Some(0xBD | 0x6D) => crate::gui::magnifier::zoom_out(),
+        _ => return false,
+    }
+    true
+}
+
 /// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
 /// False if it isn't one, and the key goes on as usual.
 fn win_shortcut(code: u16) -> bool {
@@ -959,6 +974,9 @@ async fn gui_refresh_task() {
                         }
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if sc < 0x80 && WIN_HELD.load(Relaxed) && magnifier_key(code) {
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
                     } else if sc >= 0x80 || !on_desktop {
                         false
                     } else if code == 0xE037 || code == 0x54 {
@@ -993,6 +1011,13 @@ async fn gui_refresh_task() {
                     } else if !ctrl && !alt && code == 0x01 && crate::gui::notif_center::is_open() {
                         // Esc: the notification centre closes.
                         crate::gui::notif_center::close();
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && !crate::gui::desktop::dialog_has_keys()
+                        && !crate::gui::search::is_open() && crate::vsh::shell::nav_key(code, shift)
+                    {
+                        // The shell has the keyboard (Start, Settings, the
+                        // taskbar): Tab, the arrows, Home/End, Enter, Space.
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
                     } else if !ctrl && !alt && code == 0x01 && !crate::gui::desktop::dialog_has_keys()
@@ -1244,10 +1269,17 @@ async fn gui_refresh_task() {
             }
             // The arrow here (gui::pointer).
             let cursor_moved = (mx != last_mx || my != last_my) | crate::gui::pointer::update(mx as i32, my as i32);
+            // The magnifier's view follows the pointer (gui::magnifier):
+            // when it moves, the whole display shows the new part.
+            let view_moved = (mx != last_mx || my != last_my)
+                && crate::gui::magnifier::follow(mx as i32, my as i32, false);
             if ui_dirty {
                 crate::gui::desktop::paint_desktop(ms);
-            } else if cursor_moved {
+            } else if cursor_moved && !view_moved {
                 crate::gui::pointer::erase();
+            }
+            if view_moved {
+                crate::gui::ui::commit_back_buffer();
             }
             if ui_dirty || cursor_moved {
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
@@ -1332,6 +1364,9 @@ async fn gui_refresh_task() {
         } else {
             cursor_moved
         };
+        // The magnifier's view follows the pointer (gui::magnifier): when it
+        // moves, the whole display shows the new part.
+        let view_moved = cursor_moved && crate::gui::magnifier::follow(mx as i32, my as i32, false);
 
         let frame_t0 = unsafe { core::arch::x86_64::_rdtsc() };
 
@@ -1393,8 +1428,12 @@ async fn gui_refresh_task() {
             // the panel repaint (which re-stamps the cursor at its previously stored position)
             // and independently of it, so motion during a clock-update frame is never dropped
             // (that would leave a ghost cursor behind).
-            if cursor_moved {
+            if view_moved {
+                crate::gui::ui::commit_back_buffer();
+            } else if cursor_moved {
                 crate::gui::pointer::erase();
+            }
+            if cursor_moved {
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
                 wm.cursor_x = mx;
                 wm.cursor_y = my;
