@@ -28,6 +28,10 @@ pub struct UsbMsc {
     generation: u32,
     bulk_in: Endpoint,
     bulk_out: Endpoint,
+    /// Where it is plugged in, and its size: after sleep, the device found
+    /// there with this size is this disk again (`attach_after_wake`).
+    path: String,
+    sectors: u64,
     tag: u32,
     /// CBW at +0, CSW at +512.
     cmd_phys: u64,
@@ -41,11 +45,55 @@ unsafe impl Send for UsbMsc {}
 
 static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// Disks mounted: where each is plugged in, and its size.
+static KNOWN: Mutex<alloc::vec::Vec<(String, u64)>> = Mutex::new(alloc::vec::Vec::new());
+
+/// A disk found again after sleep: its new slot, for the `UsbMsc` that was
+/// it to take on its next command.
+struct Again {
+    path: String,
+    sectors: u64,
+    ctrl: Arc<Mutex<Controller>>,
+    slot: u8,
+    generation: u32,
+    bulk_in: Endpoint,
+    bulk_out: Endpoint,
+}
+static AGAIN: Mutex<alloc::vec::Vec<Again>> = Mutex::new(alloc::vec::Vec::new());
+
+/// After sleep (xhci::resume): a disk where one of ours was, of its size,
+/// is that disk again; anything else is a new one.
+pub fn attach_after_wake(ctrl: Arc<Mutex<Controller>>, found: MscFound) {
+    let path = found.path.clone();
+    let (slot, generation, interface, bulk_in, bulk_out) = (found.slot, found.generation, found.interface, found.bulk_in, found.bulk_out);
+    let sectors = match UsbMsc::new(ctrl.clone(), found) {
+        Ok((_, sectors)) => sectors,
+        Err(e) => {
+            crate::serial_println!("[USB] disk at port {} after waking: {}", path, e);
+            return;
+        }
+    };
+    if KNOWN.lock().iter().any(|(p, s)| *p == path && *s == sectors) {
+        crate::serial_println!("[USB] disk at port {} is back (slot {})", path, slot);
+        AGAIN.lock().push(Again { path, sectors, ctrl, slot, generation, bulk_in, bulk_out });
+        return;
+    }
+    let name = format!("usb{}", NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
+    crate::serial_println!("[USB] a different disk at port {} after waking: mounted as {}", path, name);
+    let found = MscFound { slot, generation, interface, bulk_in, bulk_out, path };
+    attach_named(ctrl, found, name);
+}
+
 /// Start a mass-storage device found by xhci::enumerate and mount it.
 pub fn attach(ctrl: Arc<Mutex<Controller>>, found: MscFound) {
     let name = format!("usb{}", NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
+    attach_named(ctrl, found, name);
+}
+
+fn attach_named(ctrl: Arc<Mutex<Controller>>, found: MscFound, name: String) {
     match UsbMsc::new(ctrl, found) {
         Ok((dev, sectors)) => {
+            KNOWN.lock().push((dev.path.clone(), sectors));
             crate::println!("     - USB disk {}: {} MiB", name, sectors / 2048);
             crate::fs::block::mount_disk(crate::fs::block::Disk::new(Box::new(dev), name, sectors));
         }
@@ -57,7 +105,7 @@ impl UsbMsc {
     fn new(ctrl: Arc<Mutex<Controller>>, f: MscFound) -> Result<(Self, u64), String> {
         let (cmd_phys, cmd) = crate::mm::memory::DmaRegion::new(1024).ok_or("no DMA memory")?.leak();
         let (buf_phys, buf) = crate::mm::memory::DmaRegion::new(CHUNK).ok_or("no DMA memory")?.leak();
-        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, tag: 1, cmd_phys, cmd, buf_phys, buf };
+        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf };
 
         let inq = dev.scsi_in(&[0x12, 0, 0, 0, 36, 0], 36)?;
         let text = |r: core::ops::Range<usize>| String::from_utf8_lossy(&inq[r.start.min(inq.len())..r.end.min(inq.len())]).trim().into();
@@ -99,7 +147,22 @@ impl UsbMsc {
         if block as usize != SECTOR {
             return Err(format!("{}-byte sectors aren't supported yet", block));
         }
+        dev.sectors = last + 1;
         Ok((dev, last + 1))
+    }
+
+    /// Gone from its slot: if it was found again after sleep, take its new
+    /// one. True if it did.
+    fn find_again(&mut self) -> bool {
+        let mut again = AGAIN.lock();
+        let Some(i) = again.iter().position(|a| a.path == self.path && a.sectors == self.sectors) else { return false };
+        let a = again.swap_remove(i);
+        self.ctrl = a.ctrl;
+        self.slot = a.slot;
+        self.generation = a.generation;
+        self.bulk_in = a.bulk_in;
+        self.bulk_out = a.bulk_out;
+        true
     }
 
     /// One SCSI command: CBW, data (IN into `buf`, or OUT from `out`), CSW.
@@ -119,11 +182,12 @@ impl UsbMsc {
             unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), self.buf, len) };
         }
 
-        let ctrl = self.ctrl.clone();
-        let mut c = ctrl.lock();
-        if !c.slot_alive(self.slot, self.generation) {
+        let alive = self.ctrl.lock().slot_alive(self.slot, self.generation);
+        if !alive && !self.find_again() {
             return Err(String::from("the device was unplugged"));
         }
+        let ctrl = self.ctrl.clone();
+        let mut c = ctrl.lock();
         let (slot, bin, bout) = (self.slot, self.bulk_in, self.bulk_out);
         c.bulk(slot, bout.dci(), self.cmd_phys, 31, 1_000_000).map_err(|cc| format!("CBW failed: code {}", cc))?;
         let mut moved = 0;

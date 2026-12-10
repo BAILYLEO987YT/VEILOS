@@ -505,14 +505,15 @@ impl WaitNote {
 }
 
 pub fn wait_a_little() {
-    // The others run till the next tick (this thread isn't one of them
-    // meanwhile: kthread::nap); with none to run, the CPU halts.
-    if !crate::sched::kthread::nap() {
+    // Another thread with work runs, or a polling one that hasn't looked
+    // since the CPU last woke (kthread::idle_yield); with none, the CPU halts.
+    if !crate::sched::kthread::idle_yield() {
         // A timer interrupt in ring 0 never switches threads, so this only
         // pauses until it (or a keystroke) arrives. The pause is idle time,
         // not the waiting program's (the Task Manager's CPU).
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         x86_64::instructions::interrupts::enable_and_hlt();
+        crate::sched::kthread::woke();
         x86_64::instructions::interrupts::disable();
         crate::sched::kthread::halted(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
     }

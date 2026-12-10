@@ -862,7 +862,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  RM [file]  PWD"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
-            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  RUN"));
+            history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
@@ -872,9 +872,10 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
-            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
+            history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
+            history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
@@ -1540,6 +1541,19 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     s.duration_secs()/60, s.duration_secs()%60));
             }
         }
+        "CPU" => {
+            // Speed, idle state and temperatures (arch/cpupower.rs).
+            for part in crate::arch::cpupower::summary().split("; ") {
+                history.push(alloc::format!("  {}", part));
+            }
+            match crate::arch::cpupower::package_temp() {
+                Some(t) => history.push(alloc::format!("  Package {} C", t)),
+                None => history.push(String::from("  No temperature sensor")),
+            }
+            for (cpu, t, mhz, busy) in crate::arch::cpupower::cores() {
+                history.push(alloc::format!("  CPU {}: {} C, {}% busy, {} MHz while running", cpu, t, busy, mhz));
+            }
+        }
         "WORKERS" => {
             // Worker-pool benchmark: 64 chunks of busy work, run on this CPU
             // alone and then spread over every CPU (workers::for_each).
@@ -1650,7 +1664,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "SOUND" => {
             // SOUND [0-100]: the sound device, and the master volume;
-            // SOUND TEST: a tone; SOUND OUTPUT [n|AUTO]: the outputs, and
+            // SOUND TEST: a tone, one second left, then one second right; SOUND OUTPUT [n|AUTO]: the outputs, and
             // which one sound goes to (audio.rs).
             use crate::drivers::audio;
             match parts.get(1).copied() {
@@ -1659,7 +1673,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         history.push(String::from("  No sound device."));
                         return;
                     }
-                    history.push(String::from("  Playing a 440 Hz tone."));
+                    history.push(String::from("  Test tone: left for 1 s, then right"));
                 }
                 Some("OUTPUT") => {
                     match parts.get(2).copied() {
@@ -1695,12 +1709,56 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(alloc::format!("  starting {}", path));
             crate::userland::apps::open_file_absolute(&path, &name);
         }
+        "BT" | "BLUETOOTH" => {
+            // BT: the Bluetooth adapter, connections, paired devices and
+            // what the last scan found. BT SCAN | PAIR <n> | YES | NO |
+            // VISIBLE | DISCONNECT | FORGET <n> (bt.rs).
+            use crate::drivers::usb::bt;
+            let word = parts.get(1).map(|w| w.to_ascii_uppercase());
+            let arg = parts.get(2).copied().unwrap_or("");
+            let done = match word.as_deref() {
+                Some("SCAN") => Some(bt::scan().map(|_| "Scanning for 10 s; type BT afterwards to see what was found")),
+                Some("PAIR") => Some(bt::pair(arg).map(|_| "Pairing; type BT to follow it (the other device may ask too)")),
+                Some("YES") => Some(bt::answer(true).map(|_| "Accepted")),
+                Some("NO") => Some(bt::answer(false).map(|_| "Refused")),
+                Some("VISIBLE") => Some(bt::visible().map(|_| "Visible as VEILOS for 2 minutes: pair from the other device now")),
+                Some("DISCONNECT") => Some(bt::disconnect().map(|_| "Disconnecting")),
+                Some("FORGET") => Some(bt::forget(arg).map(|_| "Forgotten")),
+                Some("PLAY") => Some(bt::play(arg, parts.get(3).copied().unwrap_or("")).map(|_| "Connecting; type BT to follow it")),
+                Some("STOP") => Some(bt::stop().map(|_| "Stopping; sound goes back to the PC")),
+                Some("ALL") => None,
+                Some(_) => Some(Err(String::from("USAGE: BT [SCAN | ALL | PAIR <n> | YES | NO | VISIBLE | PLAY <n> [bitpool] | STOP | DISCONNECT | FORGET <n>]"))),
+                None => None,
+            };
+            match done {
+                Some(Ok(msg)) => history.push(alloc::format!("  {}", msg)),
+                Some(Err(why)) => history.push(alloc::format!("  {}", why)),
+                None => {}
+            }
+            history.extend(bt::describe(word.as_deref() == Some("ALL")));
+        }
         "SLOTS" => {
             // PCIe hot-plug slots (hotplug.rs).
             history.extend(crate::hal::hotplug::describe());
         }
         "IOMMU" => {
-            // The VT-d units the firmware describes and what it left on.
+            // The VT-d units, what's isolated, what DMA was blocked.
+            // IOMMU ISOLATE bb:dd.f [ALL]: a test, put a device in the
+            // isolated domain (ALL: first grant every page below 4 GiB).
+            if parts.get(1).is_some_and(|w| w.eq_ignore_ascii_case("ISOLATE")) {
+                let loc = parts.get(2).copied().unwrap_or("");
+                let mut it = loc.split(|c| c == ':' || c == '.').map(|x| u8::from_str_radix(x, 16).ok());
+                match (it.next().flatten(), it.next().flatten(), it.next().flatten()) {
+                    (Some(b), Some(d), Some(f)) if crate::hal::vtd::active() => {
+                        if parts.get(3).is_some_and(|w| w.eq_ignore_ascii_case("ALL")) {
+                            crate::hal::vtd::grant(0, 1 << 20);
+                        }
+                        crate::hal::vtd::isolate(b, d, f);
+                    }
+                    (Some(_), Some(_), Some(_)) => history.push(String::from("  DMA remapping is off")),
+                    _ => history.push(String::from("USAGE: IOMMU ISOLATE BB:DD.F [ALL]")),
+                }
+            }
             for l in crate::hal::vtd::report() {
                 history.push(alloc::format!("  {}", l.trim_start_matches("[VT-d] ")));
             }
@@ -2233,6 +2291,22 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 }
                 for l in lines {
                     history.push(l.chars().take(110).collect());
+                }
+            }
+        }
+        "SLEEP" | "SUSPEND" => {
+            // ACPI S3 (sleep.rs): the power button wakes the PC.
+            // SLEEP STATUS says whether it can, and how the last went.
+            if parts.get(1).copied() == Some("STATUS") {
+                history.push(crate::sys::sleep::summary());
+            } else {
+                match crate::sys::sleep::suspend() {
+                    Ok(text) => {
+                        for l in text.lines() {
+                            history.push(l.chars().take(110).collect());
+                        }
+                    }
+                    Err(e) => history.push(alloc::format!("Can't sleep: {}", e)),
                 }
             }
         }

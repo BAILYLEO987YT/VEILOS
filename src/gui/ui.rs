@@ -493,9 +493,25 @@ fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
         }
         if v.z == 1 && k >= 256 {
             // One to one: through the logical GPU, banded over every CPU.
+            // A head a Windows driver presents keeps its copy in ordinary
+            // memory: send the driver only what differs from it (a full
+            // repaint for a blinking caret changes a few pixels, and each
+            // present copies through the GPU). Display pixel (dx, dy) is
+            // logical (hx + dx, dy) here.
+            let hx = v.hx as usize;
+            let (dx0, dy0, dx1, dy1) = if head.wddm.is_some() {
+                match changed(bb_ptr, sw, fb.base_addr as *const u32, fb.stride, hx, hx + dx0, dy0, hx + dx1, dy1) {
+                    Some((x0, y0, x1, y1)) => (x0 - hx, y0, x1 - hx, y1),
+                    None => continue,
+                }
+            } else {
+                (dx0, dy0, dx1, dy1)
+            };
             let target = crate::gfx::lgpu::Surface { ptr: fb.base_addr as *mut u32, width: fb.width, height: fb.height, stride: fb.stride };
             let dst = crate::gfx::lgpu::Rect::new(dx0, dy0, dx1, dy1);
-            crate::gfx::lgpu::execute(&[crate::gfx::lgpu::Op::Copy { src, src_x: lx0 as usize, src_y: ly0 as usize, dst, transparent: None }], &target);
+            crate::gfx::lgpu::execute(&[crate::gfx::lgpu::Op::Copy { src, src_x: hx + dx0, src_y: dy0, dst, transparent: None }], &target);
+            crate::gfx::graphics::presented(head, dx0, dy0, dx1 - dx0, dy1 - dy0);
+            continue;
         } else {
             // Each display pixel takes the logical pixel under it (scaled by
             // `k`/256 for the brightness slider): rows in bands of 16, on
@@ -525,6 +541,34 @@ fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
         }
         crate::gfx::graphics::presented(head, dx0, dy0, dx1 - dx0, dy1 - dy0);
     }
+}
+
+/// The part of [x0, x1) x [y0, y1) (logical coordinates) where the back
+/// buffer differs from a head's copy (`head` holds logical column `hx`
+/// at its column 0): the bounding box, None if nothing changed. Only for a
+/// head shown one to one (no scaling, no magnifier).
+#[allow(clippy::too_many_arguments)]
+fn changed(bb: *mut u32, bb_stride: usize, head: *const u32, head_stride: usize, hx: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<(usize, usize, usize, usize)> {
+    let row = |y: usize| unsafe {
+        (
+            core::slice::from_raw_parts(bb.add(y * bb_stride + x0) as *const u32, x1 - x0),
+            core::slice::from_raw_parts(head.add(y * head_stride + x0 - hx), x1 - x0),
+        )
+    };
+    let (mut lo, mut hi, mut top, mut bottom) = (x1, x0, None, 0);
+    for y in y0..y1 {
+        let (a, b) = row(y);
+        if a == b {
+            continue;
+        }
+        let first = a.iter().zip(b).position(|(p, q)| p != q).unwrap_or(0);
+        let last = a.len() - a.iter().rev().zip(b.iter().rev()).position(|(p, q)| p != q).unwrap_or(0);
+        lo = lo.min(x0 + first);
+        hi = hi.max(x0 + last);
+        top.get_or_insert(y);
+        bottom = y + 1;
+    }
+    top.map(|t| (lo, t, hi, bottom))
 }
 
 /// Commits a dirty rect AND redraws the cursor on hardware if it overlaps the region.
@@ -1816,4 +1860,16 @@ pub fn draw_status_bar() {
         crate::security::policy::PolicyMode::Performance => "POLICY: PERFORMANCE",
     };
     draw_string(label, x + 10, y + 12, mode_color);
+}
+
+/// The whole screen is to be painted again (the display lost its picture:
+/// after S3). The desktop's loop takes it.
+static FULL_REPAINT: AtomicBool = AtomicBool::new(false);
+
+pub fn request_full_repaint() {
+    FULL_REPAINT.store(true, AtomicOrd::Release);
+}
+
+pub fn take_full_repaint() -> bool {
+    FULL_REPAINT.swap(false, AtomicOrd::AcqRel)
 }

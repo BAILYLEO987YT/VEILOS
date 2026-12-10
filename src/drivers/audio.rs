@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -215,9 +215,35 @@ static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 
 /// Is there a device to play on?
 pub fn present() -> bool {
-    PRESENT.load(Ordering::Relaxed)
+    PRESENT.load(Ordering::Relaxed) || BLUETOOTH.load(Ordering::Relaxed)
 }
 static PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// While Bluetooth headphones play (usb/a2dp.rs), the mix goes to them:
+/// their thread pulls it (`pull`) at their pace, and the sound card plays
+/// silence.
+static BLUETOOTH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_bluetooth(on: bool) {
+    BLUETOOTH.store(on, Ordering::Relaxed);
+}
+
+/// The next `out.len() / 2` stereo frames of the mix at 48 kHz, master
+/// volume applied (for Bluetooth audio).
+pub fn pull(out: &mut [i16]) {
+    let mut acc = vec![0i32; out.len() & !1];
+    without_interrupts(|| {
+        let streams = STREAMS.lock();
+        for s in streams.iter() {
+            s.state.lock().mix_into(&mut acc);
+        }
+        mix_tone(&mut acc);
+    });
+    let master = master_gain();
+    for (o, v) in out.iter_mut().zip(acc) {
+        *o = ((v as i64 * master) >> 16).clamp(-32768, 32767) as i16;
+    }
+}
 
 /// Lock a stream's state with interrupts off (the mixer may want it).
 pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
@@ -350,6 +376,9 @@ struct Hda {
     ring: *mut i16,
     /// Where the mixer writes next, in bytes into the ring.
     write_pos: usize,
+    /// DMA addresses: the CORB/RIRB/BDL page and the ring (`bring_up`).
+    ctl_phys: u64,
+    ring_phys: u64,
     acc: Box<[i32]>,
 }
 
@@ -583,8 +612,11 @@ impl Hda {
             let frames = need.min(CHUNK_FRAMES);
             let acc = &mut self.acc[..frames * 2];
             acc.fill(0);
-            for s in streams.iter() {
-                s.state.lock().mix_into(acc);
+            if !BLUETOOTH.load(Ordering::Relaxed) {
+                for s in streams.iter() {
+                    s.state.lock().mix_into(acc);
+                }
+                mix_tone(acc);
             }
             let mut pos = self.write_pos / 2; // in samples
             for &v in acc.iter() {
@@ -600,9 +632,51 @@ impl Hda {
 
 static LAST_MIX_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The test tone (`test_tone`): frames still to play, left then right, and
+/// its phase (1/2^32 of a cycle).
+static TONE_FRAMES: AtomicU32 = AtomicU32::new(0);
+static TONE_PHASE: AtomicU32 = AtomicU32::new(0);
+const TONE_SIDE_FRAMES: u32 = OUT_RATE;
+
+/// A 440 Hz tone, one second in the left channel, then one in the right:
+/// which outputs (and which side of the headphones) play, at the volume
+/// set. False with no sound device.
+pub fn test_tone() -> bool {
+    if !present() {
+        return false;
+    }
+    TONE_PHASE.store(0, Ordering::Relaxed);
+    TONE_FRAMES.store(2 * TONE_SIDE_FRAMES, Ordering::Relaxed);
+    true
+}
+
+/// Add the test tone to `acc` (interleaved stereo), if one is playing.
+fn mix_tone(acc: &mut [i32]) {
+    let mut left = TONE_FRAMES.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    // 440 Hz at 48 kHz, as a phase step; a triangle wave a quarter of full
+    // scale.
+    const STEP: u32 = (440u64 * (1u64 << 32) / OUT_RATE as u64) as u32;
+    let mut phase = TONE_PHASE.load(Ordering::Relaxed);
+    for frame in acc.chunks_exact_mut(2) {
+        if left == 0 {
+            break;
+        }
+        let p = (phase >> 16) as i32; // 0..65535
+        let tri = if p < 32768 { p * 2 - 32768 } else { (65535 - p) * 2 - 32768 } / 4;
+        frame[if left > TONE_SIDE_FRAMES { 0 } else { 1 }] += tri;
+        phase = phase.wrapping_add(STEP);
+        left -= 1;
+    }
+    TONE_PHASE.store(phase, Ordering::Relaxed);
+    TONE_FRAMES.store(left, Ordering::Relaxed);
+}
+
 /// From the timer interrupt: top the ring up every 4 ms or so.
 pub fn tick(now_ms: u64) {
-    if !present() {
+    if !PRESENT.load(Ordering::Relaxed) {
         return;
     }
     let last = LAST_MIX_MS.load(Ordering::Relaxed);
@@ -630,6 +704,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |dev| dev.class == 0x04 && dev.subclass == 0x03 && !(is_gpu_audio(dev) && other_hda_exists(dev)),
     probe,
     remove: None,
+    suspend: Some(suspend),
+    resume: Some(resume),
 };
 
 /// A graphics card's own sound function (HDMI/DisplayPort audio): another
@@ -682,9 +758,6 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     let ring = crate::mm::memory::DmaRegion::new(RING_BYTES).ok_or_else(|| String::from("no DMA memory"))?;
     let (ctl_phys, ctl_ptr) = ctl.leak();
     let (ring_phys, ring_ptr) = ring.leak();
-    let corb_phys = ctl_phys;
-    let rirb_phys = ctl_phys + 1024;
-    let bdl_phys = ctl_phys + 3072;
 
     let mut h = Hda {
         base,
@@ -697,8 +770,58 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
         codec: 0,
         ring: ring_ptr as *mut i16,
         write_pos: 0,
+        ctl_phys,
+        ring_phys,
         acc: vec![0i32; CHUNK_FRAMES * 2].into_boxed_slice(),
     };
+    let (iss, oss) = bring_up(&mut h)?;
+    crate::serial_println!(
+        "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
+        base, iss, oss
+    );
+    h.route();
+    *DEVICE.lock() = Some(h);
+    PRESENT.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Before S3: the output stream stopped (no DMA while powered off).
+fn suspend(_dev: &PciDevice) {
+    without_interrupts(|| {
+        if let Some(h) = DEVICE.lock().as_mut() {
+            let sd = h.sd;
+            h.w8(sd + SD_CTL, 0x00);
+        }
+    });
+}
+
+/// After S3: controller, codec and stream set up again, on the same memory.
+fn resume(_dev: &PciDevice) -> Result<(), alloc::string::String> {
+    without_interrupts(|| {
+        let mut g = DEVICE.lock();
+        let h = g.as_mut().ok_or_else(|| alloc::string::String::from("not set up"))?;
+        h.corb_wp = 0;
+        h.rirb_rp = 0;
+        h.write_pos = 0;
+        // The codec forgot its pins: found and set up again by `bring_up`
+        // (all on), then routed as chosen (headphones, speakers).
+        h.outputs.clear();
+        bring_up(h)?;
+        h.route();
+        Ok(())
+    })
+}
+
+/// Reset the controller, set up its command rings, the first codec with an
+/// output and the output stream, and start it. The input and output stream
+/// counts.
+fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
+    use alloc::string::String;
+    let (ctl_phys, ring_phys) = (h.ctl_phys, h.ring_phys);
+    let ctl_ptr = h.corb as *mut u8;
+    let corb_phys = ctl_phys;
+    let rirb_phys = ctl_phys + 1024;
+    let bdl_phys = ctl_phys + 3072;
 
     // Reset the controller.
     h.w32(GCTL, h.r32(GCTL) & !1);
@@ -790,15 +913,7 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     h.w8(sd + 0x02, (STREAM_TAG << 4) as u8);
     h.mix(); // silence ahead before it starts
     h.w8(sd + SD_CTL, 0x02); // run
-
-    crate::serial_println!(
-        "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
-        base, iss, oss
-    );
-    h.route();
-    *DEVICE.lock() = Some(h);
-    PRESENT.store(true, Ordering::Relaxed);
-    Ok(())
+    Ok((iss, oss))
 }
 
 // =====================================================================
@@ -886,78 +1001,6 @@ pub fn set_output(n: usize) {
 }
 
 // =====================================================================
-// -----| a test tone |-----
-// =====================================================================
-
-/// The tone: 440 Hz (A4), 0.6 s, eased in and out (10 ms) so it doesn't
-/// click.
-const TONE_HZ: u64 = 440;
-const TONE_FRAMES: usize = OUT_RATE as usize * 6 / 10;
-const TONE_FADE: usize = OUT_RATE as usize / 100;
-
-/// The tone playing: its stream, and frames made so far.
-static TONE: Mutex<Option<(Arc<Stream>, usize)>> = Mutex::new(None);
-
-/// sin(2 pi * phase / 2^32), as Q15, in integers (the kernel uses no
-/// floating point): Bhaskara I's approximation on each half wave (within
-/// 0.2 %).
-fn sine_q15(phase: u32) -> i32 {
-    // Degrees x 1000 into the half wave, and its sign.
-    let half = phase >> 31;
-    let d = ((phase & 0x7FFF_FFFF) as u64 * 180_000 >> 31) as i64; // 0..180000
-    let p = d * (180_000 - d); // up to 8.1e9
-    let num = 4 * p;
-    let den = 40_500 * 1_000_000 - p;
-    let v = (num * 32767 / den.max(1)) as i32;
-    if half == 1 { -v } else { v }
-}
-
-/// Play the test tone (on whatever the choice of outputs is, at the
-/// volume set). False with no sound device.
-pub fn test_tone() -> bool {
-    if !present() {
-        return false;
-    }
-    let mut t = TONE.lock();
-    if let Some((s, _)) = t.take() {
-        close_stream(&s);
-    }
-    let Some(s) = open_stream(OUT_RATE, 2, 16) else { return false };
-    *t = Some((s, 0));
-    drop(t);
-    feed_tone();
-    true
-}
-
-/// Queue as much of the tone as there's room for; close its stream once
-/// it has played.
-fn feed_tone() {
-    let mut t = TONE.lock();
-    let Some((s, made)) = t.as_mut() else { return };
-    let (free, queued) = with_stream(s, |st| (st.free(), st.queued()));
-    if *made >= TONE_FRAMES {
-        if queued == 0 {
-            let (s, _) = t.take().unwrap();
-            close_stream(&s);
-        }
-        return;
-    }
-    let n = (free / 4).min(TONE_FRAMES - *made);
-    let mut bytes = Vec::with_capacity(n * 4);
-    let step = ((TONE_HZ << 32) / OUT_RATE as u64) as u32;
-    for k in *made..*made + n {
-        let phase = (step as u64 * k as u64) as u32;
-        let fade = k.min(TONE_FRAMES - 1 - k).min(TONE_FADE) as i32;
-        // Half of full scale, eased in and out.
-        let v = (sine_q15(phase) / 2 * fade / TONE_FADE as i32) as i16;
-        let b = v.to_le_bytes();
-        bytes.extend_from_slice(&[b[0], b[1], b[0], b[1]]);
-    }
-    let pushed = with_stream(s, |st| st.push(&bytes));
-    *made += pushed / 4;
-}
-
-// =====================================================================
 // -----| keeping the settings |-----
 // =====================================================================
 
@@ -1002,10 +1045,8 @@ pub fn load_settings() {
 }
 
 /// From the GUI loop: the jacks twice a second (headphones plugged in or
-/// out), the test tone fed, and the settings kept a second after they
-/// last changed.
+/// out), and the settings kept a second after they last changed.
 pub fn poll(now_ms: u64) {
-    feed_tone();
     static LAST_SENSE: AtomicU64 = AtomicU64::new(0);
     if present() && now_ms.wrapping_sub(LAST_SENSE.load(Ordering::Relaxed)) >= 500 {
         LAST_SENSE.store(now_ms, Ordering::Relaxed);

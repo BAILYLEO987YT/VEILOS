@@ -309,6 +309,8 @@ pub const LFB_DISPLAY_DRIVER: crate::hal::Driver = crate::hal::Driver {
     probe: probe_display,
     // The logical display's size is fixed once the back buffer exists.
     remove: None,
+    suspend: None,
+    resume: Some(resume_display),
 };
 
 fn is_bochs_display(dev: &pci::PciDevice) -> bool {
@@ -385,6 +387,25 @@ fn probe_display(dev: &pci::PciDevice) -> Result<(), alloc::string::String> {
     Ok(())
 }
 
+/// After S3: the adapter forgot its mode; set the head's again. The
+/// picture comes back with the next full frame.
+fn resume_display(dev: &pci::PciDevice) -> Result<(), alloc::string::String> {
+    let location = alloc::format!("{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
+    let Some(fb) = HEADS.lock().iter().find(|h| h.location == location).map(|h| h.fb) else {
+        return Err(alloc::string::String::from("no head for it"));
+    };
+    let regs = Dispi::for_device(dev).map_err(alloc::string::String::from)?;
+    regs.write(DISPI_ENABLE, 0);
+    regs.write(DISPI_XRES, fb.width as u16);
+    regs.write(DISPI_YRES, fb.height as u16);
+    regs.write(DISPI_BPP, 32);
+    regs.write(DISPI_ENABLE, DISPI_ENABLED | DISPI_LFB_ENABLED);
+    if regs.read(DISPI_XRES) as usize != fb.width || regs.read(DISPI_YRES) as usize != fb.height {
+        return Err(alloc::format!("mode {}x{} not taken", fb.width, fb.height));
+    }
+    Ok(())
+}
+
 // -----| the firmware's framebuffer |-----
 
 /// Make the framebuffer the firmware (UEFI GOP, or VBE on BIOS) set up the
@@ -428,6 +449,103 @@ pub fn bind_firmware_framebuffer() {
     drop(heads);
     crate::gui::ui::set_screen_size(tw, th);
     crate::serial_println!("[GRAPHICS] firmware framebuffer {}x{} stride {} at {:#x} (fixed mode)", fw.width, fw.height, fw.stride, phys);
+}
+
+/// After a wake that set the firmware framebuffer's mode again (the video
+/// BIOS, sys::wakevga): the same framebuffer with `pitch` bytes a line. Says
+/// what it did; the framebuffer is left alone if it moved or wouldn't fit.
+pub fn firmware_mode_again(phys: u64, pitch: usize) -> alloc::string::String {
+    use alloc::format;
+    let mut heads = HEADS.lock();
+    let Some(h) = heads.iter_mut().find(|h| h.wddm.is_none() && h.location == "firmware") else {
+        return alloc::string::String::from("no firmware framebuffer head");
+    };
+    let stride = pitch / 4;
+    if stride < h.fb.width {
+        return format!("{} bytes a line is narrower than the desktop: left as it was", pitch);
+    }
+    let old = h.vram_base;
+    if phys == old && stride == h.fb.stride {
+        return format!("same {} bytes a line", pitch);
+    }
+    let bytes = (stride * h.fb.height * 4) as u64;
+    if phys == old {
+        if bytes as usize > h.vram_size {
+            return format!("{} bytes a line doesn't fit the framebuffer: left as it was", pitch);
+        }
+    } else {
+        // The video BIOS may put its framebuffer elsewhere in the card's
+        // memory than the UEFI driver did (another BAR, even: NVIDIA's
+        // legacy BIOS uses its second VRAM window): follow it if it's in a
+        // memory BAR of the display device the old one is on.
+        let inside = |b: &pci::Bar, a: u64, n: u64| a >= b.base && a + n <= b.base + b.size;
+        let devices = pci::devices();
+        let Some(card) = devices
+            .iter()
+            .filter(|d| d.class == 0x03)
+            .find(|d| d.bars.iter().any(|b| b.is_mem() && b.base != 0 && inside(b, old, 1)))
+        else {
+            return format!("no display device's memory holds the old framebuffer at {:#x}: left as it was", old);
+        };
+        if !card.bars.iter().any(|b| b.is_mem() && b.base != 0 && inside(b, phys, bytes)) {
+            let bars: alloc::vec::Vec<alloc::string::String> = card
+                .bars
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.is_mem())
+                .map(|(i, b)| format!("BAR{} {:#x}+{:#x}", i, b.base, b.size))
+                .collect();
+            return format!(
+                "the mode's framebuffer at {:#x} isn't in the card's memory ({}): left as it was",
+                phys,
+                bars.join(", ")
+            );
+        }
+        let size = (bytes + 4095) & !4095;
+        let mut mapper = unsafe { crate::mm::memory::get_mapper() };
+        let mut frames = crate::mm::memory::GlobalFrameAllocator;
+        if let Err(e) = map_direct_hw(phys, size, phys, &mut mapper, &mut frames) {
+            return format!("the mode's framebuffer at {:#x} can't be mapped: {}", phys, e);
+        }
+        h.vram_base = phys;
+        h.vram_size = size as usize;
+    }
+    let (was_at, was) = (h.fb.base_addr, h.fb.stride);
+    h.fb.stride = stride;
+    h.direct.base_addr = phys;
+    h.direct.stride = stride;
+    if h.fb.base_addr == old {
+        h.fb.base_addr = phys;
+    }
+    let fb_now = h.fb;
+    if let Some(fb) = FRAMEBUFFER.lock().as_mut().filter(|fb| fb.base_addr == was_at) {
+        *fb = fb_now;
+    }
+    format!("the desktop draws at {:#x}, {} pixels a line now (was {:#x}, {})", phys, stride, old, was)
+}
+
+/// After a wake that left the firmware framebuffer's card unset-up (no
+/// VEILOS driver for it, and its video BIOS not run again): the desktop
+/// draws into a copy in system memory from now on. The card's memory may
+/// no longer answer, and a CPU writing to it can stall for good -- taking
+/// the desktop, and the USB interrupts on the same CPU, with it. Says what
+/// it did.
+pub fn park_firmware_head() -> alloc::string::String {
+    let mut heads = HEADS.lock();
+    let Some(h) = heads.iter_mut().find(|h| h.wddm.is_none() && h.location == "firmware") else {
+        return alloc::string::String::from("no firmware framebuffer head");
+    };
+    if h.fb.base_addr != h.direct.base_addr {
+        return alloc::string::String::from("already drawn in system memory");
+    }
+    let dead = h.fb.base_addr;
+    let copy = alloc::vec![0u32; h.fb.stride * h.fb.height];
+    h.fb.base_addr = copy.leak().as_mut_ptr() as u64;
+    let mut first = FRAMEBUFFER.lock();
+    if first.is_some_and(|f| f.base_addr == dead) {
+        *first = Some(h.fb);
+    }
+    alloc::format!("the card's framebuffer at {:#x} isn't drawn any more (its card wasn't set up again): the desktop draws in system memory", dead)
 }
 
 // -----| hardware security (DirectHW) |-----

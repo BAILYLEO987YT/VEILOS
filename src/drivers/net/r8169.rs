@@ -108,6 +108,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     ),
     probe,
     remove: None,
+    suspend: None,
+    resume: None,
 };
 
 fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {

@@ -107,6 +107,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.vendor_id == 0x8086 && family(d.device_id).is_some(),
     probe,
     remove: None,
+    suspend: None,
+    resume: None,
 };
 
 fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {

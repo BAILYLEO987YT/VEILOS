@@ -130,9 +130,12 @@ enum OsAction {
     /// active one already.
     Toggle(u32),
     Lock,
-    /// Power, from shutdown() / restart() (which asked first if they had to).
+    /// Power, from shutdown() / restart() (which asked first if they had to)
+    /// and sleep().
     Shutdown,
     Restart,
+    /// ACPI S3 (sys/sleep.rs); a refusal is shown as a notice.
+    Sleep,
     /// A terminal with this line typed in; true: run it (Enter). How
     /// scripts reach the kernel's hidden password prompts.
     Terminal(String, bool),
@@ -742,12 +745,13 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
         }
         // Power needs system.power (the guest has none).
         // shutdown() / restart() ask first (a second call within 5 s goes
-        // ahead), as a menu click should; shutdown("now") doesn't ask.
+        // ahead), as a menu click should; shutdown("now") doesn't ask, and
+        // sleep() never does (nothing is lost: the power button wakes it).
         // True if it goes ahead (the menu closes then), false if it only
         // asked or the account may not.
-        "shutdown" | "restart" => {
+        "shutdown" | "restart" | "sleep" => {
             let ask = match args.first().map(|a| &a.value) {
-                None => true,
+                None => name != "sleep",
                 Some(VValue::String(s)) if s.eq_ignore_ascii_case("now") => false,
                 Some(other) => return Some(Err(format!("{}(): expected no argument or \"now\", got {}", name, other.to_display()))),
             };
@@ -755,7 +759,7 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
                 .capability_set_for(&me).has(crate::security::capability::Capability::SystemPower);
             if !may {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", "This account can't restart or shut down");
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", "This account can't restart, shut down or sleep");
                 return Some(Ok(VValue::Boolean(false)));
             }
             let go = !ask
@@ -765,7 +769,11 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                     crate::gui::desktop::confirm_twice("Restart", "Choose Restart again to restart")
                 };
             if go {
-                PENDING.lock().push(if name == "shutdown" { OsAction::Shutdown } else { OsAction::Restart });
+                PENDING.lock().push(match name {
+                    "shutdown" => OsAction::Shutdown,
+                    "sleep" => OsAction::Sleep,
+                    _ => OsAction::Restart,
+                });
             }
             Ok(VValue::Boolean(go))
         }
@@ -788,7 +796,7 @@ fn cmos(reg: u8) -> u8 {
     }
 }
 
-fn read_rtc() -> DateTime {
+pub(crate) fn read_rtc() -> DateTime {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let raw = || {
             let mut guard = 0;
@@ -1047,6 +1055,9 @@ pub fn pump(ms: u64) -> bool {
         // 3. Kernel-owned variables (a write only happens when the value changes).
         if let Some(cpu) = cpu_usage(now_sec) {
             eng.set_global("CPU_USAGE", VValue::Float(cpu));
+            // The package temperature beside it, when the CPU has a sensor.
+            let temp = crate::arch::cpupower::package_temp().map(|t| alloc::format!(" {}C", t)).unwrap_or_default();
+            eng.set_global("CPU_TEMP", VValue::String(temp));
         }
         // heap_usage() locks the allocator: interrupts are off inside it so an ISR
         // that allocates cannot spin on a lock this task holds.
@@ -1124,7 +1135,7 @@ pub fn pump(ms: u64) -> bool {
             "volume" | "network_settings" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
             | OsAction::Lock => true,
-        OsAction::Shutdown | OsAction::Restart => false,
+        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep => false,
     });
     if to_window {
         keyboard_to_windows();
@@ -1233,6 +1244,11 @@ fn run_action(a: OsAction) {
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
         OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),
         OsAction::Restart => crate::gui::session_end::request(crate::gui::session_end::Action::Restart),
+        OsAction::Sleep => {
+            if let Err(e) = crate::sys::sleep::suspend() {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", &format!("Can't sleep: {}", e));
+            }
+        }
     }
 }
 

@@ -94,14 +94,13 @@ impl Executor {
         // If we didn't disable interrupts first, an interrupt could sneak in right
         // after `is_empty()`, wake a task, and then we'd halt indefinitely!
         interrupts::disable();
-        if self.task_queue.is_empty() && crate::sched::kthread::others_ready() {
-            // Nothing to poll but another thread (a user process) can run:
-            // hand it the CPU instead of halting.
+        if self.task_queue.is_empty() && crate::sched::kthread::idle_yield() {
+            // Nothing to poll but another thread (a user process) could
+            // run: it had the CPU instead of halting.
             interrupts::enable();
-            crate::sched::kthread::yield_now();
         } else if self.task_queue.is_empty() {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            interrupts::enable_and_hlt();
+            crate::arch::cpupower::idle();
             crate::vsh::shell::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         } else {
             interrupts::enable();

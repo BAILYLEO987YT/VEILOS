@@ -39,6 +39,8 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02,
     probe,
     remove: None,
+    suspend: None,
+    resume: None,
 };
 
 static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
