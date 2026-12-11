@@ -11,7 +11,11 @@
 //   FontLibrary                   pick a face by family / weight / italic
 //
 // Supported: TrueType outlines (.ttf, TrueType collections use the first font),
-// cmap formats 4/6/12, composite glyphs, `kern` table and GPOS pair kerning.
+// cmap formats 4/6/12, composite glyphs, `kern` table and GPOS pair kerning,
+// colour bitmap glyphs (CBDT/CBLC, Noto Color Emoji's: PNGs, decoded by the
+// host's `set_png_decoder`), and font fallback: a character the face lacks
+// comes from the first of the fallback faces that has it (`layout_with`),
+// an emoji from a colour face first, as Windows' font linking does.
 // Not supported (reported, never drawn wrongly): CFF outlines (.otf "OTTO") and
 // variable fonts' variation data (the default instance is used). TrueType
 // hinting instructions are ignored: glyphs are rendered unhinted.
@@ -25,7 +29,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::render2d::{Canvas, Color32};
 
@@ -40,6 +44,36 @@ const MAX_COMPOSITE_DEPTH: u32 = 8;
 const MAX_COMPONENTS: u32 = 256;
 
 static NEXT_FONT_ID: AtomicU32 = AtomicU32::new(1);
+
+// =====================================================================
+// -----| what the host provides, and what it's told |-----
+// =====================================================================
+
+/// Decodes a PNG to (width, height, straight 0xAARRGGBB pixels). The engine
+/// has no image decoder of its own: the host gives one (the kernel's
+/// zune-png, gdi32's).
+pub type PngDecoder = fn(&[u8]) -> Option<(u32, u32, Vec<u32>)>;
+
+static PNG_DECODER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_png_decoder(f: PngDecoder) {
+    PNG_DECODER.store(f as usize, Ordering::Release);
+}
+
+fn png_decoder() -> Option<PngDecoder> {
+    let p = PNG_DECODER.load(Ordering::Acquire);
+    // SAFETY: only `set_png_decoder` stores here, a PngDecoder.
+    (p != 0).then(|| unsafe { core::mem::transmute::<usize, PngDecoder>(p) })
+}
+
+/// Set when text had a character none of the faces given has: the host
+/// loads its fallback fonts (once) and draws again.
+static WANTS_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// Did text lack a character since the last call?
+pub fn take_wants_fallback() -> bool {
+    WANTS_FALLBACK.swap(false, Ordering::AcqRel)
+}
 
 // =====================================================================
 // -----| bounds-checked big-endian readers |-----
@@ -129,6 +163,32 @@ pub struct Font {
     pub cap_height: i16,
     pub x_height: i16,
     digit_adv: u16,
+    /// Colour bitmap glyphs (CBDT/CBLC), if the font has them.
+    colour: Option<Colour>,
+}
+
+/// A font's colour bitmaps: the CBDT table, and CBLC's strikes (sizes).
+struct Colour {
+    cbdt: (usize, usize),
+    strikes: Vec<Strike>,
+}
+
+struct Strike {
+    ppem: u16,
+    start: u16,
+    end: u16,
+    /// The IndexSubTableArray (absolute offset), and its entries.
+    array: usize,
+    count: usize,
+}
+
+/// One colour glyph's bitmap: the PNG (absolute range), its bearings in
+/// pixels at `ppem`.
+struct Bitmap {
+    ppem: u16,
+    png: (usize, usize),
+    bearing_x: i32,
+    bearing_y: i32,
 }
 
 /// Raw outline in font units: points as (x, y, on_curve) plus contour end indices.
@@ -219,8 +279,17 @@ impl Font {
         if find_table(d, base, num, b"CFF ").is_some() && find_table(d, base, num, b"glyf").is_none() {
             return Err(FontError::CffOutlines);
         }
-        let loca = tab(b"loca", "loca")?;
-        let glyf = tab(b"glyf", "glyf")?;
+        // A colour bitmap font (Noto Color Emoji) needn't have outlines.
+        let colour = match (find_table(d, base, num, b"CBDT"), find_table(d, base, num, b"CBLC")) {
+            (Some(cbdt), Some(cblc)) => parse_cblc(d, cbdt, cblc),
+            _ => None,
+        };
+        let (loca, glyf) = match (find_table(d, base, num, b"loca"), find_table(d, base, num, b"glyf")) {
+            (Some(l), Some(g)) => (l, g),
+            _ if colour.is_some() => ((0, 0), (0, 0)),
+            (None, _) => return Err(FontError::MissingTable("loca")),
+            (_, None) => return Err(FontError::MissingTable("glyf")),
+        };
 
         if head.1 < 54 || maxp.1 < 6 || hhea.1 < 36 {
             return Err(FontError::Corrupt);
@@ -236,7 +305,7 @@ impl Font {
             return Err(FontError::Corrupt);
         }
         let need_loca = (num_glyphs as usize + 1) * if loca_long { 4 } else { 2 };
-        if loca.1 < need_loca {
+        if loca.1 < need_loca && !(loca.1 == 0 && colour.is_some()) {
             return Err(FontError::Corrupt);
         }
         let num_hmetrics = rd16(d, hhea.0 + 34).ok_or(FontError::Corrupt)?;
@@ -310,6 +379,7 @@ impl Font {
             cap_height,
             x_height,
             digit_adv: 0,
+            colour,
         };
         // Move the bytes in last: everything above borrowed `d` from them.
         font.data = data;
@@ -455,6 +525,92 @@ impl Font {
                 let sg = rd32(d, g + 8)?;
                 return Some((sg.wrapping_add(cp - s)) as u16);
             }
+        }
+        None
+    }
+
+    /// Has the font colour glyphs (an emoji font)?
+    pub fn is_colour(&self) -> bool {
+        self.colour.is_some()
+    }
+
+    /// Glyph `gid`'s colour bitmap from the strike nearest `size_px` (the
+    /// smallest at least that big, else the biggest).
+    fn bitmap(&self, gid: u16, size_px: u32) -> Option<Bitmap> {
+        let c = self.colour.as_ref()?;
+        let d = &self.data[..];
+        let fits: Vec<&Strike> = c.strikes.iter().filter(|s| gid >= s.start && gid <= s.end).collect();
+        let s = fits.iter().filter(|s| s.ppem as u32 >= size_px).min_by_key(|s| s.ppem)
+            .or_else(|| fits.iter().max_by_key(|s| s.ppem))?;
+        for j in 0..s.count {
+            let e = s.array + j * 8;
+            let (first, last) = (rd16(d, e)?, rd16(d, e + 2)?);
+            if gid < first || gid > last {
+                continue;
+            }
+            let sub = s.array + rd32(d, e + 4)? as usize;
+            let (index_format, image_format) = (rd16(d, sub)?, rd16(d, sub + 2)?);
+            let data_at = c.cbdt.0 + rd32(d, sub + 4)? as usize;
+            let k = (gid - first) as usize;
+            // Where its data is, and (formats 2 and 5) the metrics all share.
+            let (img, len, big) = match index_format {
+                1 => {
+                    let (a, b) = (rd32(d, sub + 8 + k * 4)? as usize, rd32(d, sub + 12 + k * 4)? as usize);
+                    (data_at + a, b.checked_sub(a)?, None)
+                }
+                2 => {
+                    let size = rd32(d, sub + 8)? as usize;
+                    (data_at + k * size, size, Some(sub + 12))
+                }
+                3 => {
+                    let (a, b) = (rd16(d, sub + 8 + k * 2)? as usize, rd16(d, sub + 10 + k * 2)? as usize);
+                    (data_at + a, b.checked_sub(a)?, None)
+                }
+                4 => {
+                    let n = (rd32(d, sub + 8)? as usize).min(65536);
+                    let mut found = None;
+                    for i in 0..n {
+                        let p = sub + 12 + i * 4;
+                        if rd16(d, p)? == gid {
+                            let (a, b) = (rd16(d, p + 2)? as usize, rd16(d, p + 6)? as usize);
+                            found = Some((data_at + a, b.checked_sub(a)?, None));
+                            break;
+                        }
+                    }
+                    found?
+                }
+                5 => {
+                    let size = rd32(d, sub + 8)? as usize;
+                    let n = (rd32(d, sub + 20)? as usize).min(65536);
+                    let i = (0..n).find(|&i| rd16(d, sub + 24 + i * 2) == Some(gid))?;
+                    (data_at + i * size, size, Some(sub + 12))
+                }
+                _ => return None,
+            };
+            if len == 0 || img.checked_add(len)? > c.cbdt.0 + c.cbdt.1 {
+                return None;
+            }
+            // Big metrics: height, width, bearing x, bearing y, ...
+            let big_bearings = |m: usize| -> Option<(i32, i32)> { Some((rd8(d, m + 2)? as i8 as i32, rd8(d, m + 3)? as i8 as i32)) };
+            let (bx, by, png) = match image_format {
+                // Small metrics (5 bytes), length, PNG.
+                17 => (rd8(d, img + 2)? as i8 as i32, rd8(d, img + 3)? as i8 as i32, (img + 9, rd32(d, img + 5)? as usize)),
+                // Big metrics (8 bytes), length, PNG.
+                18 => {
+                    let (bx, by) = big_bearings(img)?;
+                    (bx, by, (img + 12, rd32(d, img + 8)? as usize))
+                }
+                // Length, PNG; the metrics are the index subtable's.
+                19 => {
+                    let (bx, by) = big_bearings(big?)?;
+                    (bx, by, (img + 4, rd32(d, img)? as usize))
+                }
+                _ => return None,
+            };
+            if png.0.checked_add(png.1)? > img + len {
+                return None;
+            }
+            return Some(Bitmap { ppem: s.ppem, png, bearing_x: bx, bearing_y: by });
         }
         None
     }
@@ -715,7 +871,7 @@ fn kern_table_value(d: &[u8], off: usize, len: usize, left: u16, right: u16) -> 
 impl Font {
     /// Absolute byte range of a glyph's data; None for empty / invalid glyphs.
     fn glyph_range(&self, gid: u16) -> Option<(usize, usize)> {
-        if gid >= self.num_glyphs {
+        if gid >= self.num_glyphs || self.loca.1 == 0 {
             return None;
         }
         let d = &self.data[..];
@@ -908,12 +1064,16 @@ pub struct Glyph {
     pub h: i32,
     pub left: i32,
     pub top: i32,
+    /// Coverage (0..=255); for a colour glyph, its alpha.
     pub data: Vec<u8>,
+    /// A colour glyph's pixels, premultiplied 0xAARRGGBB (drawn as they
+    /// are, not in the text's colour).
+    pub colour: Option<Vec<u32>>,
 }
 
 impl Glyph {
     fn empty() -> Glyph {
-        Glyph { w: 0, h: 0, left: 0, top: 0, data: Vec::new() }
+        Glyph { w: 0, h: 0, left: 0, top: 0, data: Vec::new(), colour: None }
     }
 }
 
@@ -1105,7 +1265,84 @@ pub fn rasterize(font: &Font, gid: u16, size_q6: u32, sub_q8: i32) -> Option<Gly
             data[row * w as usize + x] = ((v * 255 + 32768) >> 16) as u8;
         }
     }
-    Some(Glyph { w, h, left: x0, top: y0, data })
+    Some(Glyph { w, h, left: x0, top: y0, data, colour: None })
+}
+
+/// A colour glyph at `size_q6`: its bitmap decoded and resampled to the
+/// size (each target pixel the average of the source pixels it covers,
+/// premultiplied, so edges don't darken). None if it has none, or no PNG
+/// decoder was given.
+fn colour_glyph(font: &Font, gid: u16, size_q6: u32) -> Option<Glyph> {
+    let size_px = (size_q6 + 63) / 64;
+    let bm = font.bitmap(gid, size_px)?;
+    let decode = png_decoder()?;
+    let (pw, ph, src) = decode(font.data.get(bm.png.0..bm.png.0 + bm.png.1)?)?;
+    let (pw, ph) = (pw as i64, ph as i64);
+    if pw <= 0 || ph <= 0 || src.len() < (pw * ph) as usize {
+        return None;
+    }
+    let ppem_q6 = bm.ppem.max(1) as i64 * 64;
+    let w = ((pw * size_q6 as i64 + ppem_q6 - 1) / ppem_q6).clamp(1, MAX_BITMAP_SIDE as i64);
+    let h = ((ph * size_q6 as i64 + ppem_q6 - 1) / ppem_q6).clamp(1, MAX_BITMAP_SIDE as i64);
+    // Source pixels per target pixel, in q16.
+    let step_x = (pw << 16) / w;
+    let step_y = (ph << 16) / h;
+    let mut px = vec![0u32; (w * h) as usize];
+    let mut alpha = vec![0u8; (w * h) as usize];
+    for ty in 0..h {
+        let sy0 = (ty * step_y) >> 16;
+        let sy1 = (((ty + 1) * step_y + 0xFFFF) >> 16).min(ph).max(sy0 + 1);
+        for tx in 0..w {
+            let sx0 = (tx * step_x) >> 16;
+            let sx1 = (((tx + 1) * step_x + 0xFFFF) >> 16).min(pw).max(sx0 + 1);
+            let (mut a, mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let p = src[(sy * pw + sx) as usize];
+                    let pa = (p >> 24) as u64;
+                    a += pa;
+                    r += ((p >> 16) & 0xFF) as u64 * pa / 255;
+                    g += ((p >> 8) & 0xFF) as u64 * pa / 255;
+                    b += (p & 0xFF) as u64 * pa / 255;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let (a, r, g, b) = ((a / n) as u32, (r / n) as u32, (g / n) as u32, (b / n) as u32);
+            let i = (ty * w + tx) as usize;
+            px[i] = a << 24 | r << 16 | g << 8 | b;
+            alpha[i] = a as u8;
+        }
+    }
+    let scale = |v: i32| ((v as i64 * size_q6 as i64) / ppem_q6) as i32;
+    Some(Glyph { w: w as i32, h: h as i32, left: scale(bm.bearing_x), top: -scale(bm.bearing_y), data: alpha, colour: Some(px) })
+}
+
+/// The glyph at `size_q6`: its colour bitmap if it has one, else its outline.
+pub fn render_glyph(font: &Font, gid: u16, size_q6: u32, sub_q8: i32) -> Option<Glyph> {
+    if font.colour.is_some() {
+        if let Some(g) = colour_glyph(font, gid, size_q6) {
+            return Some(g);
+        }
+    }
+    rasterize(font, gid, size_q6, sub_q8)
+}
+
+/// CBLC's strikes (the sizes colour glyphs come in).
+fn parse_cblc(d: &[u8], cbdt: (usize, usize), cblc: (usize, usize)) -> Option<Colour> {
+    let o = cblc.0;
+    let n = (rd32(d, o + 4)? as usize).min(64);
+    let mut strikes = Vec::new();
+    for i in 0..n {
+        let r = o + 8 + i * 48;
+        let array = o + rd32(d, r)? as usize;
+        let count = (rd32(d, r + 8)? as usize).min(4096);
+        if array.checked_add(count * 8)? > o + cblc.1 {
+            continue;
+        }
+        strikes.push(Strike { ppem: rd8(d, r + 45)? as u16, start: rd16(d, r + 40)?, end: rd16(d, r + 42)?, array, count });
+    }
+    (!strikes.is_empty()).then_some(Colour { cbdt, strikes })
 }
 
 // =====================================================================
@@ -1113,6 +1350,10 @@ pub fn rasterize(font: &Font, gid: u16, size_q6: u32, sub_q8: i32) -> Option<Gly
 // =====================================================================
 
 const GLYPH_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+fn glyph_bytes(g: &Glyph) -> usize {
+    g.data.len() + g.colour.as_ref().map_or(0, |c| c.len() * 4) + 64
+}
 
 type GKey = (u32, u16, u32, u8);
 
@@ -1159,14 +1400,14 @@ impl GlyphCache {
             self.hits += 1;
         } else {
             self.misses += 1;
-            let g = rasterize(font, gid, size_q6, sub as i32 * 64)?;
-            self.bytes += g.data.len() + 64;
+            let g = render_glyph(font, gid, size_q6, sub as i32 * 64)?;
+            self.bytes += glyph_bytes(&g);
             while self.bytes > GLYPH_CACHE_BYTES && self.map.len() > 1 {
                 let victim = self.map.iter().min_by_key(|(_, e)| e.last).map(|(k, _)| *k);
                 match victim {
                     Some(k) => {
                         if let Some(e) = self.map.remove(&k) {
-                            self.bytes -= e.glyph.data.len() + 64;
+                            self.bytes -= glyph_bytes(&e.glyph);
                         }
                     }
                     None => break,
@@ -1192,14 +1433,22 @@ pub struct TextStyle {
     pub tabular_digits: bool,
     /// Extra space after every glyph, in 1/64 px.
     pub letter_spacing_q6: i32,
+    /// Every character advances exactly this (q6; 0: its own advance), its
+    /// glyph centred in the cell if narrower: a grid (terminal, editor),
+    /// which a fallback face's wider glyph mustn't push out of line.
+    pub cell_q6: i32,
 }
 
 impl TextStyle {
     pub const fn px(px: u32) -> TextStyle {
-        TextStyle { size_q6: px * 64, tabular_digits: false, letter_spacing_q6: 0 }
+        TextStyle { size_q6: px * 64, tabular_digits: false, letter_spacing_q6: 0, cell_q6: 0 }
     }
     pub const fn q6(size_q6: u32) -> TextStyle {
-        TextStyle { size_q6, tabular_digits: false, letter_spacing_q6: 0 }
+        TextStyle { size_q6, tabular_digits: false, letter_spacing_q6: 0, cell_q6: 0 }
+    }
+    pub const fn cells(mut self, cell_q6: i32) -> TextStyle {
+        self.cell_q6 = cell_q6;
+        self
     }
     pub const fn tabular(mut self) -> TextStyle {
         self.tabular_digits = true;
@@ -1246,37 +1495,138 @@ impl Font {
 /// Newlines are skipped and tabs become spaces; there is no shaping beyond
 /// kerning (no ligatures, no right-to-left).
 pub fn layout<F: FnMut(u16, i32)>(font: &Font, text: &str, style: &TextStyle, mut emit: F) -> i32 {
-    let mut pen_fu: i64 = 0;
+    layout_with(font, &[], text, style, |_, gid, x| emit(gid, x))
+}
+
+/// Characters that take no room and draw nothing: variation selectors (which
+/// only choose emoji or text presentation), joiners, soft hyphen, tags.
+pub fn invisible(c: char) -> bool {
+    matches!(c as u32, 0x00AD | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF | 0xE0001 | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+}
+
+/// How many cells of a grid (terminal, editor, console) `c` takes: 0 for
+/// what draws nothing, 2 for East Asian wide and fullwidth characters and
+/// emoji (as terminals and Windows' console give them), else 1.
+pub fn cell_width(c: char) -> usize {
+    if invisible(c) {
+        return 0;
+    }
+    match c as u32 {
+        0x1100..=0x115F | 0x231A..=0x231B | 0x2329..=0x232A | 0x23E9..=0x23EC | 0x23F0 | 0x23F3
+        | 0x25FD..=0x25FE | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1
+        | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA
+        | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B | 0x2728 | 0x274C
+        | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C
+        | 0x2B50 | 0x2B55 | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x16FE0..=0x18AFF | 0x1B000..=0x1B2FF
+        | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F200..=0x1F251 | 0x1F300..=0x1F64F
+        | 0x1F680..=0x1F6FF | 0x1F7E0..=0x1F7EB | 0x1F90C..=0x1F9FF | 0x1FA70..=0x1FAFF
+        | 0x20000..=0x2FFFD | 0x30000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// Shown as an emoji (from a colour face) unless asked otherwise: the
+/// pictographs from U+1F000 on, and regional indicator flags.
+pub fn emoji_by_default(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF)
+}
+
+/// The face `ch` is drawn with, and its glyph: `font` if it has it, else
+/// the first of `fallbacks` that does (colour faces first for an emoji, last
+/// otherwise), else `font`'s missing-glyph box.
+pub fn face_for<'a>(font: &'a Font, fallbacks: &[&'a Font], ch: char, emoji: bool) -> (&'a Font, u16) {
+    if emoji {
+        for f in fallbacks.iter().filter(|f| f.is_colour()) {
+            let g = f.glyph_index(ch);
+            if g != 0 {
+                return (f, g);
+            }
+        }
+    }
+    let g = font.glyph_index(ch);
+    if g != 0 {
+        return (font, g);
+    }
+    for f in fallbacks.iter().filter(|f| !f.is_colour()).chain(fallbacks.iter().filter(|f| f.is_colour())) {
+        let g = f.glyph_index(ch);
+        if g != 0 {
+            return (f, g);
+        }
+    }
+    if !ch.is_control() && ch != ' ' {
+        WANTS_FALLBACK.store(true, Ordering::Release);
+    }
+    (font, 0)
+}
+
+/// `layout`, with characters `font` lacks from `fallbacks` (font
+/// fallback): `emit(face, glyph, pen_x_q6)`.
+pub fn layout_with<'a, F: FnMut(&'a Font, u16, i32)>(font: &'a Font, fallbacks: &[&'a Font], text: &str, style: &TextStyle, mut emit: F) -> i32 {
+    // The pen: where the current face's run began (q6), and how far it has
+    // gone in that face's units (scaled once, as one face's text always was).
+    let mut run_q6: i64 = 0;
+    let mut run_fu: i64 = 0;
+    let mut run_face: &Font = font;
     let mut spacing: i64 = 0;
     let mut prev: Option<u16> = None;
-    for ch in text.chars() {
-        if ch == '\n' || ch == '\r' {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' || ch == '\r' || invisible(ch) {
             continue;
         }
         let ch = if ch == '\t' { ' ' } else { ch };
-        let gid = font.glyph_index(ch);
-        let mut adv = font.advance(gid) as i64;
+        // VS16 after it asks for an emoji, VS15 for text.
+        let emoji = match chars.peek().map(|c| *c as u32) {
+            Some(0xFE0F) => true,
+            Some(0xFE0E) => false,
+            _ => emoji_by_default(ch),
+        };
+        let (face, gid) = if fallbacks.is_empty() { (font, font.glyph_index(ch)) } else { face_for(font, fallbacks, ch, emoji) };
+        if !core::ptr::eq(face, run_face) {
+            run_q6 += run_face.scale_q6(run_fu, style.size_q6) as i64;
+            run_fu = 0;
+            run_face = face;
+            prev = None;
+        }
+        let mut adv = face.advance(gid) as i64;
         let mut centre = 0i64;
         if style.tabular_digits && ch.is_ascii_digit() {
-            let m = font.digit_adv as i64;
+            let m = face.digit_adv as i64;
             centre = (m - adv) / 2;
             adv = m;
         }
         if let Some(p) = prev {
-            pen_fu += font.kern(p, gid) as i64;
+            run_fu += face.kern(p, gid) as i64;
         }
-        let x = font.scale_q6(pen_fu + centre, style.size_q6) as i64 + spacing;
-        emit(gid, x as i32);
-        pen_fu += adv;
+        if style.cell_q6 > 0 {
+            // A grid: a character takes its cells (two for a wide one), its
+            // glyph centred in them.
+            let cells = style.cell_q6 as i64 * cell_width(ch).max(1) as i64;
+            let w = face.scale_q6(adv, style.size_q6) as i64;
+            let x = run_q6 + ((cells - w) / 2).max(0) + spacing;
+            emit(face, gid, x as i32);
+            run_q6 += cells;
+        } else {
+            let x = run_q6 + face.scale_q6(run_fu + centre, style.size_q6) as i64 + spacing;
+            emit(face, gid, x as i32);
+            run_fu += adv;
+        }
         spacing += style.letter_spacing_q6 as i64;
         prev = Some(gid);
     }
-    (font.scale_q6(pen_fu, style.size_q6) as i64 + spacing) as i32
+    (run_q6 + run_face.scale_q6(run_fu, style.size_q6) as i64 + spacing) as i32
 }
 
 /// Width of `text` in q6 pixels.
 pub fn measure(font: &Font, text: &str, style: &TextStyle) -> i32 {
     layout(font, text, style, |_, _| {})
+}
+
+/// `measure` with fallback faces.
+pub fn measure_with(font: &Font, fallbacks: &[&Font], text: &str, style: &TextStyle) -> i32 {
+    layout_with(font, fallbacks, text, style, |_, _, _| {})
 }
 
 /// Draw one line of text with its baseline at `baseline_y` and its origin at
@@ -1293,22 +1643,43 @@ pub fn draw_text(
     opacity: u8,
     style: &TextStyle,
 ) -> i32 {
+    draw_text_with(canvas, cache, font, &[], text, x, baseline_y, color, opacity, style)
+}
+
+/// `draw_text` with fallback faces: a colour glyph (an emoji) is drawn in
+/// its own colours.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_with(
+    canvas: &mut Canvas,
+    cache: &mut GlyphCache,
+    font: &Font,
+    fallbacks: &[&Font],
+    text: &str,
+    x: i32,
+    baseline_y: i32,
+    color: Color32,
+    opacity: u8,
+    style: &TextStyle,
+) -> i32 {
     let st = TextStyle { size_q6: style.size_q6.clamp(MIN_SIZE_Q6, MAX_SIZE_Q6), ..*style };
-    layout(font, text, &st, |gid, pen_q6| {
+    layout_with(font, fallbacks, text, &st, |face, gid, pen_q6| {
         let xq = x as i64 * 64 + pen_q6 as i64;
         let ix = xq.div_euclid(64) as i32;
         let sub = (xq.rem_euclid(64) >> 4) as u8;
-        if let Some(g) = cache.get(font, gid, st.size_q6, sub) {
+        if let Some(g) = cache.get(face, gid, st.size_q6, sub) {
             if g.w > 0 {
-                canvas.blit_mask(&g.data, g.w, g.h, ix + g.left, baseline_y + g.top, color, opacity);
+                match &g.colour {
+                    Some(px) => canvas.blit_premul(px, g.w, g.h, ix + g.left, baseline_y + g.top, opacity),
+                    None => canvas.blit_mask(&g.data, g.w, g.h, ix + g.left, baseline_y + g.top, color, opacity),
+                }
             }
         }
     })
 }
 
-/// `text` shortened with an ellipsis so it fits in `max_q6`. Unchanged if it already fits.
-pub fn fit_with_ellipsis(font: &Font, text: &str, style: &TextStyle, max_q6: i32) -> String {
-    if measure(font, text, style) <= max_q6 {
+/// `fit_with_ellipsis` with fallback faces.
+pub fn fit_with_ellipsis_with(font: &Font, fallbacks: &[&Font], text: &str, style: &TextStyle, max_q6: i32) -> String {
+    if measure_with(font, fallbacks, text, style) <= max_q6 {
         return String::from(text);
     }
     let ell = if font.has_glyph('\u{2026}') { "\u{2026}" } else { "..." };
@@ -1319,20 +1690,25 @@ pub fn fit_with_ellipsis(font: &Font, text: &str, style: &TextStyle, max_q6: i32
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
-        let mut s: String = chars[..mid].iter().collect();
-        s.push_str(ell);
-        if measure(font, &s, style) <= max_q6 {
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push_str(ell);
+        if measure_with(font, fallbacks, &cand, style) <= max_q6 {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let mut s: String = chars[..lo].iter().collect();
-    while s.ends_with(' ') {
-        s.pop();
+    let mut out: String = chars[..lo].iter().collect();
+    while out.ends_with(' ') {
+        out.pop();
     }
-    s.push_str(ell);
-    s
+    out.push_str(ell);
+    out
+}
+
+/// `text` shortened with an ellipsis so it fits in `max_q6`. Unchanged if it already fits.
+pub fn fit_with_ellipsis(font: &Font, text: &str, style: &TextStyle, max_q6: i32) -> String {
+    fit_with_ellipsis_with(font, &[], text, style, max_q6)
 }
 
 // =====================================================================
@@ -1343,11 +1719,29 @@ pub fn fit_with_ellipsis(font: &Font, text: &str, style: &TextStyle, max_q6: i32
 pub struct FontLibrary {
     faces: Vec<Font>,
     default_family: String,
+    /// Faces only for characters the others lack (CJK, symbols, emoji):
+    /// never picked by name, tried in order by `fallbacks`.
+    fallback: Vec<Font>,
 }
 
 impl FontLibrary {
     pub const fn new() -> FontLibrary {
-        FontLibrary { faces: Vec::new(), default_family: String::new() }
+        FontLibrary { faces: Vec::new(), default_family: String::new(), fallback: Vec::new() }
+    }
+
+    /// A face for characters the others lack.
+    pub fn add_fallback(&mut self, font: Font) {
+        self.fallback.push(font);
+    }
+
+    /// The faces text falls back to: the fallback faces, then the other
+    /// faces (another family may have a character the one asked for lacks).
+    pub fn fallbacks(&self) -> Vec<&Font> {
+        self.fallback.iter().chain(self.faces.iter()).collect()
+    }
+
+    pub fn has_fallbacks(&self) -> bool {
+        !self.fallback.is_empty()
     }
 
     pub fn add(&mut self, font: Font) -> usize {
@@ -1372,6 +1766,7 @@ impl FontLibrary {
 
     pub fn clear(&mut self) {
         self.faces.clear();
+        self.fallback.clear();
     }
 
     /// The family used for "", "default", "system" and "sans" and as the fallback.

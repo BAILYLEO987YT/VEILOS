@@ -1,5 +1,5 @@
 [package]
-name = "kmt1"
+name = "drop1"
 version = "0.1.0"
 edition = "2021"
 
@@ -7,4 +7,8 @@ edition = "2021"
 [workspace]
 
 [profile.release]
-opt-level = 2
+panic = "abort"
+opt-level = "s"
+
+[profile.dev]
+panic = "abort"

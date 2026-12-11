@@ -381,6 +381,7 @@ pub fn init_frame_allocator(memory_map: &'static [bootloader_api::info::MemoryRe
         usable_count += 1;
     }
     let max_phys = usable[..usable_count].iter().map(|&(_, e)| e).max().unwrap_or(0);
+    MAX_PHYS.store(max_phys, Ordering::Relaxed);
     let frames = (max_phys / 4096) as usize;
     let words_len = (frames + 63) / 64;
     let bitmap_bytes = ((words_len * 8 + 4095) & !4095) as u64;
@@ -417,6 +418,50 @@ pub fn init_frame_allocator(memory_map: &'static [bootloader_api::info::MemoryRe
 
 fn with_frames<R>(f: impl FnOnce(&mut FrameBitmap) -> R) -> Option<R> {
     x86_64::instructions::interrupts::without_interrupts(|| FRAMES.lock().as_mut().map(f))
+}
+
+/// The top of RAM (one past its last byte).
+static MAX_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of memory an address space's user half has in it (the Task
+/// Manager's "memory", as Windows' working set): its user pages present
+/// (2 MiB and 1 GiB pages counted whole). `cr3` is its top table. Another
+/// process's tables can be in the middle of being freed: a table pointer
+/// outside RAM isn't followed, so the worst that happens is a wrong count.
+pub fn resident_user_bytes(cr3: u64) -> u64 {
+    use x86_64::structures::paging::PageTableFlags as F;
+    let Some(offset) = phys_mem_offset() else { return 0 };
+    let top = MAX_PHYS.load(Ordering::Relaxed);
+    let table = |phys: u64| -> Option<&'static PageTable> {
+        let phys = phys & 0x000F_FFFF_FFFF_F000;
+        if phys == 0 || phys + 4096 > top {
+            return None;
+        }
+        Some(unsafe { &*(offset + phys).as_ptr::<PageTable>() })
+    };
+    let user = |f: F| f.contains(F::PRESENT | F::USER_ACCESSIBLE);
+    let mut bytes = 0u64;
+    let Some(l4) = table(cr3) else { return 0 };
+    // The user half only (the kernel's is shared by every process).
+    for e4 in l4.iter().take(256).filter(|e| user(e.flags())) {
+        let Some(l3) = table(e4.addr().as_u64()) else { continue };
+        for e3 in l3.iter().filter(|e| user(e.flags())) {
+            if e3.flags().contains(F::HUGE_PAGE) {
+                bytes += 1 << 30;
+                continue;
+            }
+            let Some(l2) = table(e3.addr().as_u64()) else { continue };
+            for e2 in l2.iter().filter(|e| user(e.flags())) {
+                if e2.flags().contains(F::HUGE_PAGE) {
+                    bytes += 2 << 20;
+                    continue;
+                }
+                let Some(l1) = table(e2.addr().as_u64()) else { continue };
+                bytes += l1.iter().filter(|e| user(e.flags())).count() as u64 * 4096;
+            }
+        }
+    }
+    bytes
 }
 
 /// Number of free frames (diagnostics).

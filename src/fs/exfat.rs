@@ -327,6 +327,14 @@ fn utf16_to_string(chars: &[u16]) -> String {
 // =====================================================================
 
 impl FileSystem for ExFatFileSystem {
+    fn total_bytes(&self) -> Option<u64> {
+        Some(self.cluster_count as u64 * self.bytes_per_cluster as u64)
+    }
+
+    fn fs_name(&self) -> &'static str {
+        "exFAT"
+    }
+
 
     fn list_dir(
         &self, device: &dyn BlockDevice, path: &str,

@@ -29,12 +29,13 @@ use core::panic::PanicInfo;
 use core::fmt::{self, Write};
 use spin::Mutex;
 use uart_16550::SerialPort;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
+use pc_keyboard::{DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 use bootloader_api::{BootInfo, BootloaderConfig, entry_point};
 
 /// Persistent keyboard decoder state — shared across all frames of the
 /// gui_refresh_task so that modifier keys (Shift, Caps-Lock) are remembered.
-static KB: spin::Mutex<Option<Keyboard<layouts::Us104Key, ScancodeSet1>>> =
+/// The layout is the one in use (sys::keyboard_layout), read at each key.
+static KB: spin::Mutex<Option<Keyboard<crate::sys::keyboard_layout::Active, ScancodeSet1>>> =
     spin::Mutex::new(None);
 
 // -----| serial port |-----
@@ -525,6 +526,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
+    // The time zone kept (local time, and what Windows programs are told).
+    crate::sys::timezone::load();
+    // The volume, mute and output kept (audio.rs).
+    crate::drivers::audio::load_settings();
+    // The network's settings kept: DHCP or an address given, DNS.
+    crate::net::netconfig::load();
+    // The sign-in screen's keyboard layouts (each user's come at sign-in).
+    crate::sys::keyboard_layout::load();
     crate::sys::mce::report_previous();
     crate::sys::sleep::report_previous();
     if crate::fs::block::root_on_ram_disk() {
@@ -675,6 +684,65 @@ pub static CTRL_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 pub static ALT_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Either Windows key (E0 5B / E0 5C) is down. Shortcuts are Win+key; the
+/// Windows key alone opens the Start menu, and reaches programs too, as on
+/// Windows.
+pub static WIN_HELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// The Windows key is down and no other key has been pressed with it: let
+/// go, it opens the Start menu.
+static WIN_ALONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The key that finished a Win+key shortcut (its make code, 0xE0xx when
+/// extended): its repeats and release are swallowed too, so programs don't
+/// see a release with no press.
+static SHORTCUT_KEY: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+/// Ctrl+Shift+C (1) or V (2) went to the clipboard, not a console program:
+/// its release is kept from the program too.
+static CLIP_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The magnifier's keys (gui::magnifier), on the sign-in and lock screens
+/// too: Win+Plus on and nearer, Win+Minus further, Win+Esc off; by the
+/// layout's virtual key, as on Windows. False if `code` isn't one.
+fn magnifier_key(code: u16) -> bool {
+    if code == 0x01 {
+        return crate::gui::magnifier::off();
+    }
+    match crate::sys::keyboard_layout::vk_of_scan(code) {
+        Some(0xBB | 0x6B) => crate::gui::magnifier::zoom_in(),
+        Some(0xBD | 0x6D) => crate::gui::magnifier::zoom_out(),
+        _ => return false,
+    }
+    true
+}
+
+/// Run the Win+key shortcut for `code` (a make code, 0xE0xx when extended).
+/// False if it isn't one, and the key goes on as usual.
+fn win_shortcut(code: u16) -> bool {
+    use pc_keyboard::KeyCode;
+    // The letter shortcuts go by the key that types the letter in the
+    // layout in use (Win+L on AZERTY or Dvorak is the key marked L), as on
+    // Windows.
+    let letter = if code < 0x80 { crate::sys::keyboard_layout::letter_of_scan(code as u8) } else { None };
+    match (code, letter) {
+        // Win+L: lock the desktop.
+        (_, Some('l')) => crate::gui::desktop::lock_desktop(),
+        // Win+D: show the desktop, or bring the windows back.
+        (_, Some('d')) => crate::gui::desktop::show_desktop(),
+        // Win+E: a File Manager.
+        (_, Some('e')) => crate::vsh::shell::open_app("files"),
+        // Win+N: the notification centre.
+        (_, Some('n')) => crate::gui::notif_center::toggle(),
+        // Win+S: Search.
+        (_, Some('s')) => crate::gui::search::toggle(),
+        // Win+arrows: move the focused window between tiles.
+        (0xE048, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowUp),
+        (0xE050, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowDown),
+        (0xE04B, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowLeft),
+        (0xE04D, _) => crate::gui::desktop::tile_focused(KeyCode::ArrowRight),
+        _ => return false,
+    }
+    true
+}
 
 /// True when pointer motion ALONE must trigger a full-scene repaint.
 ///
@@ -692,6 +760,9 @@ fn motion_needs_repaint() -> bool {
     }
     // The context menu highlights the hovered row.
     if CONTEXT_MENU.try_lock().map(|m| m.visible).unwrap_or(true) { return true; }
+    // The notification centre's toasts held under the pointer, and its own
+    // panel.
+    if crate::gui::notif_center::is_open() || crate::gui::flyout::is_open() || crate::gui::search::is_open() { return true; }
     // The role-confirmation dialog repaints (countdown / hit areas).
     if PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(true) { return true; }
     // Defensive: a window drag/resize still active (e.g. a missed button-release).
@@ -720,6 +791,7 @@ async fn gui_refresh_task() {
     let mut last_blink = false;
     let mut last_sec = 0;
     let mut last_mesh_debug_sec: u64 = 0;
+    let mut last_mesh_peers: Option<usize> = None;
 
     // Frame-time diagnostics, printed to serial every 5 s of kernel time.
     let mut diag_sec: u64 = 0;
@@ -737,10 +809,19 @@ async fn gui_refresh_task() {
         // The power button: shut down, saving what power-off saves.
         if crate::sys::power::take_button_press() {
             crate::serial_println!("[POWER] power button pressed");
-            crate::vsh::shell::power_off();
+            crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
         }
         diag_iters += 1;
         let mut ui_dirty = false;
+        // A display change from Settings (or one not kept, undone): made
+        // here, before anything draws (gfx::graphics::apply_pending).
+        if crate::gfx::graphics::apply_pending(ms) {
+            ui_dirty = true;
+        }
+        // A sign-out, shutdown or restart asking programs first.
+        if crate::gui::session_end::tick() {
+            ui_dirty = true;
+        }
         // Separate flag: only the panel clock needs repainting, not the whole scene.
         let mut clock_dirty = false;
 
@@ -770,7 +851,7 @@ async fn gui_refresh_task() {
                 if kb_guard.is_none() {
                     *kb_guard = Some(Keyboard::new(
                         ScancodeSet1::new(),
-                        layouts::Us104Key,
+                        crate::sys::keyboard_layout::Active,
                         HandleControl::Ignore,
                     ));
                 }
@@ -820,21 +901,164 @@ async fn gui_refresh_task() {
 
                 // -----| Track modifier key state from raw scancodes |-----
                 if pause_event.is_none() { match sc {
-                    0x2A | 0x36 => { SHIFT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift down
-                    0xAA | 0xB6 => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
+                    // E0 2A / E0 AA are not Shift: a keyboard sends them
+                    // around the extended keys (arrows, Home, ...) as "fake
+                    // shifts", E0 AA before one while Shift is held. Taking
+                    // them as Shift up lost Shift for Shift+arrow selection.
+                    0x2A | 0x36 if !extended => { SHIFT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift down
+                    0xAA | 0xB6 if !extended => { SHIFT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LShift/RShift up
                     0x1D        => { CTRL_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }  // LCtrl down (also RCtrl via 0xE0 prefix)
                     0x9D        => { CTRL_HELD.store(false, core::sync::atomic::Ordering::Relaxed); } // LCtrl/RCtrl up
-                    0x38        => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // LAlt down
+                    // Right Alt (E0 38) is Alt too, but not on a layout
+                    // where it's AltGr: AltGr+Q types @ on German, it's no
+                    // Alt shortcut.
+                    0x38 if !(extended && crate::sys::keyboard_layout::info().altgr) => { ALT_HELD.store(true, core::sync::atomic::Ordering::Relaxed); }   // Alt down
                     // Caps Lock pressed: the login screen warns while it's on.
                     0x3A        => { crate::gui::login::CAPS_LOCK.fetch_xor(true, core::sync::atomic::Ordering::Relaxed); }
-                    0xB8        => { ALT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); }  // LAlt up
+                    0xB8 if !(extended && crate::sys::keyboard_layout::info().altgr) => { ALT_HELD.store(false, core::sync::atomic::Ordering::Relaxed); }  // Alt up
                     _ => {}
                 } }
 
-                // Super+L (0xE0 0x5B) — lock the desktop.
-                if extended && sc == 0x5B {
-                    crate::gui::desktop::lock_desktop();
-                    continue;
+                let on_desktop = crate::gui::desktop::DesktopPhase::from_u8(
+                    crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire),
+                ) == crate::gui::desktop::DesktopPhase::Desktop;
+                // The Windows keys (E0 5B left, E0 5C right; E0 DB / E0 DC
+                // released). They go on to the decoder and programs, as on
+                // Windows. Pressed and let go with no other key between,
+                // the Start menu opens (or closes).
+                {
+                    use core::sync::atomic::Ordering::Relaxed;
+                    match sc {
+                        0x5B | 0x5C if extended => {
+                            // Its repeats while held don't make it alone again.
+                            if !WIN_HELD.swap(true, Relaxed) {
+                                WIN_ALONE.store(true, Relaxed);
+                            }
+                        }
+                        0xDB | 0xDC if extended => {
+                            WIN_HELD.store(false, Relaxed);
+                            if WIN_ALONE.swap(false, Relaxed) && on_desktop && pause_event.is_none() {
+                                crate::vsh::shell::start_key();
+                                ui_dirty = true;
+                            }
+                        }
+                        // Any other key pressed with it: a Win+key, not the menu.
+                        s if s < 0x80 => WIN_ALONE.store(false, Relaxed),
+                        _ => {}
+                    }
+                }
+                // Win+key shortcuts: the key's press, repeats and release are
+                // the shell's, not the focused program's. The byte still goes
+                // through the decoder (not process_keyevent), which after an
+                // E0 is waiting for it and would misread the next key.
+                if pause_event.is_none() {
+                    use core::sync::atomic::Ordering::Relaxed;
+                    let code = if extended { 0xE000 | sc as u16 } else { sc as u16 };
+                    let held = SHORTCUT_KEY.load(Relaxed);
+                    let (alt, ctrl, shift) = (ALT_HELD.load(Relaxed), CTRL_HELD.load(Relaxed), SHIFT_HELD.load(Relaxed));
+                    let swallow = if crate::gui::switcher::is_open() {
+                        // Alt+Tab's switcher has every key until Alt is let
+                        // go, which switches; that release goes on to the
+                        // program, to keep its Alt state right.
+                        if sc == 0xB8 {
+                            crate::gui::switcher::commit();
+                            false
+                        } else {
+                            if held != 0 && code == (held | 0x80) {
+                                SHORTCUT_KEY.store(0, Relaxed);
+                            }
+                            if sc < 0x80 && sc != 0x38 {
+                                crate::gui::switcher::on_key(code, shift);
+                            }
+                            true
+                        }
+                    } else if held != 0 && code == (held | 0x80) {
+                        SHORTCUT_KEY.store(0, Relaxed);
+                        true
+                    } else if held != 0 && code == held {
+                        // The key repeating while held: the shortcut ran once.
+                        true
+                    } else if sc == 0x39 && WIN_HELD.load(Relaxed) {
+                        // Win+Space: the next keyboard layout (on the
+                        // sign-in and lock screens too).
+                        if crate::sys::keyboard_layout::next().is_some() {
+                            crate::gui::login::mark_dirty();
+                        }
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if sc < 0x80 && WIN_HELD.load(Relaxed) && magnifier_key(code) {
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if sc >= 0x80 || !on_desktop {
+                        false
+                    } else if code == 0xE037 || code == 0x54 {
+                        // Print Screen (E0 37; with Alt the keyboard sends
+                        // SysRq, 54): a screenshot of the screen, or with
+                        // Alt of the active window (gui::screenshot).
+                        crate::gui::screenshot::take(code == 0x54);
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if WIN_HELD.load(Relaxed) && win_shortcut(code) {
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if alt && !ctrl && code == 0x0F && crate::gui::switcher::tab(shift) {
+                        // Alt+Tab, Alt+Shift+Tab: the window switcher.
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if alt && !ctrl && code == 0x3E && crate::gui::desktop::close_focused() {
+                        // Alt+F4: close the active window (a Windows
+                        // program's own DefWindowProc does it for its own).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && code == 0x01 && crate::gui::search::is_open() {
+                        // Esc: Search closes.
+                        crate::gui::search::close();
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && crate::gui::flyout::key(code) {
+                        // A tray flyout: Esc closes it, the arrows move the
+                        // volume.
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && code == 0x01 && crate::gui::notif_center::is_open() {
+                        // Esc: the notification centre closes.
+                        crate::gui::notif_center::close();
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && !crate::gui::desktop::dialog_has_keys()
+                        && !crate::gui::search::is_open() && crate::vsh::shell::nav_key(code, shift)
+                    {
+                        // The shell has the keyboard (Start, Settings, the
+                        // taskbar): Tab, the arrows, Home/End, Enter, Space.
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if !ctrl && !alt && code == 0x01 && !crate::gui::desktop::dialog_has_keys()
+                        && crate::vsh::shell::escape()
+                    {
+                        // Esc: the Start menu closes (its on_dismiss).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if ctrl && shift && !alt && code == 0x01 {
+                        // Ctrl+Shift+Esc: the Task Manager, as on Windows.
+                        crate::userland::task_manager::open();
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else if ctrl && !alt && code == 0x01 {
+                        // Ctrl+Esc: the Start menu, as the Windows key.
+                        crate::vsh::shell::start_key();
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
+                    } else {
+                        false
+                    };
+                    if swallow {
+                        ui_dirty = true;
+                        crate::security::users::SESSION.lock().touch();
+                        if let Some(kb) = KB.lock().as_mut() {
+                            let _ = kb.add_byte(sc);
+                        }
+                        continue;
+                    }
                 }
                 // Decode and dispatch.
                 let mut maybe_event = pause_event.take();
@@ -890,12 +1114,68 @@ async fn gui_refresh_task() {
                         let mut kb_guard = KB.lock();
                         kb_guard.as_mut().unwrap().process_keyevent(ev.clone())
                     };
+                    // Dead keys (^ then e is ê): a dead key types nothing
+                    // yet; the key after it types the letter they make, or
+                    // the dead key's own character first (`before`). Not
+                    // with Ctrl, whose keys are shortcuts.
+                    let mut before = None;
+                    let maybe_key = match maybe_key {
+                        Some(DecodedKey::Unicode(ch)) if !CTRL_HELD.load(core::sync::atomic::Ordering::Relaxed) => {
+                            let (b, c) = crate::sys::keyboard_layout::typed(ev.code, ch);
+                            before = b;
+                            c.map(DecodedKey::Unicode)
+                        }
+                        other => other,
+                    };
+
+                    // Ctrl+Shift+C / Ctrl+Shift+V copy and paste in a
+                    // terminal running a console program, which otherwise
+                    // has every key (its Ctrl+C is a break, as on Windows).
+                    // The key's release is kept from the program too.
+                    if !program_key && on_desktop {
+                        use core::sync::atomic::Ordering::Relaxed;
+                        // The keys that type C and V in the layout in use.
+                        let code = match crate::sys::keyboard_layout::letter(ev.code) {
+                            Some('c') => 1,
+                            Some('v') => 2,
+                            _ => 0,
+                        };
+                        if code != 0 {
+                            if ev.state == pc_keyboard::KeyState::Up {
+                                if CLIP_KEY.load(Relaxed) == code {
+                                    CLIP_KEY.store(0, Relaxed);
+                                    continue;
+                                }
+                            } else if CTRL_HELD.load(Relaxed) && SHIFT_HELD.load(Relaxed)
+                                && crate::userland::apps::console_has_keyboard()
+                            {
+                                CLIP_KEY.store(code, Relaxed);
+                                crate::security::users::SESSION.lock().touch();
+                                if code == 1 {
+                                    crate::gui::clipboard::clipboard_copy();
+                                } else {
+                                    crate::gui::clipboard::clipboard_paste();
+                                }
+                                ui_dirty = true;
+                                continue;
+                            }
+                        }
+                    }
 
                     // A terminal running a console program takes keys whole:
                     // key events with VK codes and modifiers, down and up.
-                    if !program_key && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
+                    // Not while a context menu or the desktop's question is open: those
+                    // have the keys.
+                    if !program_key && !crate::gui::desktop::dialog_has_keys() && crate::gui::desktop::DesktopPhase::from_u8(crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)) == crate::gui::desktop::DesktopPhase::Desktop {
                         let decoded = match maybe_key { Some(DecodedKey::Unicode(c)) => Some(c), _ => None };
-                        if crate::userland::apps::console_key(ev.code, ev.state, decoded) {
+                        // AltGr comes with left Ctrl, as on Windows (nt::user
+                        // key_event has it for window programs).
+                        if matches!(ev.code, pc_keyboard::KeyCode::RAltGr | pc_keyboard::KeyCode::RAlt2)
+                            && crate::sys::keyboard_layout::info().altgr
+                        {
+                            crate::userland::apps::console_key(pc_keyboard::KeyCode::LControl, ev.state, None, None);
+                        }
+                        if crate::userland::apps::console_key(ev.code, ev.state, decoded, before) {
                             crate::security::users::SESSION.lock().touch();
                             ui_dirty = true;
                             continue;
@@ -915,18 +1195,19 @@ async fn gui_refresh_task() {
                                         'v' => { crate::gui::clipboard::clipboard_paste(); continue; }
                                         'x' => { crate::gui::clipboard::clipboard_cut(); continue; }
                                         'a' => { crate::gui::clipboard::clipboard_select_all(); continue; }
+                                        's' => { crate::gui::desktop::save_focused(); continue; }
+                                        // The Text Editor's undo, redo, find and replace.
+                                        'z' | 'y' | 'f' | 'h' => { crate::gui::desktop::editor_ctrl(lower); continue; }
+                                        // Any other Ctrl+letter has no meaning to the
+                                        // built-in apps: it used to type the bare letter.
+                                        c if c.is_ascii_alphabetic() => continue,
                                         _ => {} // Fall through to normal dispatch
                                     }
                                 }
+                                if let Some(b) = before {
+                                    crate::gui::desktop::dispatch_key(b);
+                                }
                                 crate::gui::desktop::dispatch_key(ch);
-                            }
-                            // pc-keyboard 0.7 decodes the US backslash key
-                            // (scancode 0x2B) as Oem7, which its Us104 layout
-                            // doesn't map: it is '\' (or '|' with Shift).
-                            DecodedKey::RawKey(pc_keyboard::KeyCode::Oem7) => {
-                                crate::security::users::SESSION.lock().touch();
-                                let shift = SHIFT_HELD.load(core::sync::atomic::Ordering::Relaxed);
-                                crate::gui::desktop::dispatch_key(if shift { '|' } else { '\\' });
                             }
                             DecodedKey::RawKey(key) => {
                                 crate::security::users::SESSION.lock().touch();
@@ -951,15 +1232,15 @@ async fn gui_refresh_task() {
         // polls the discovery UDP socket, and processes incoming packets.
         let tick_ms = ms / 1000;
         crate::net::distributed::tick();
-        // Periodic debug: log peer count every few seconds.
-        // (Previously compared against a copy of `last_sec` taken *after*
-        // `last_sec` had already been synced to the current second above,
-        // so the inequality below was always false and this never fired.
-        // Uses its own tracker now.)
+        // The mesh's peer count, logged when it changes (checked every
+        // few seconds) rather than every 5 s whatever it is.
         if tick_ms % 5 == 0 && tick_ms != last_mesh_debug_sec {
             last_mesh_debug_sec = tick_ms;
             let peer_count = crate::net::distributed::NODE_MESH.lock().peer_count();
-            crate::serial_println!("[MESH] Active peers: {}", peer_count);
+            if last_mesh_peers != Some(peer_count) {
+                last_mesh_peers = Some(peer_count);
+                crate::serial_println!("[MESH] Active peers: {}", peer_count);
+            }
         }
 
         // Tick all live terminal pool slots (cursor blink, etc.).
@@ -985,6 +1266,12 @@ async fn gui_refresh_task() {
         };
 
         if mb != last_mb { ui_dirty = true; }
+        // Text lacked a character (Chinese, an emoji...): the fallback fonts
+        // are read now, once, and everything is drawn again with them.
+        if crate::gfx::render2d_kernel::fallbacks_if_wanted() {
+            ui_dirty = true;
+            crate::gui::desktop::DESKTOP_WM.lock().z_order_dirty = true;
+        }
 
         // ----------------------------------------------------------------
         // LOGIN / LOCK phases — full-screen takeover.
@@ -994,12 +1281,14 @@ async fn gui_refresh_task() {
         if phase != crate::gui::desktop::DesktopPhase::Desktop {
             // Handle dialog clicks during login/lock phases
             use crate::gui::desktop::PENDING_ROLE_DIALOG;
+            // Presses here are this screen's (not replayed on the desktop).
+            let pressed = crate::gui::desktop::take_press(true) | (mb && !last_mb);
             if mb && PENDING_ROLE_DIALOG.try_lock().map(|d| d.visible).unwrap_or(false) {
                 let mut d = PENDING_ROLE_DIALOG.lock();
                 if d.handle_click(mx as i32, my as i32) {
                     ui_dirty = true; // Repaint to remove dialog
                 }
-            } else if crate::gui::login::pointer(mx as i32, my as i32, mb && !last_mb) {
+            } else if crate::gui::login::pointer(mx as i32, my as i32, pressed) {
                 // The login and lock screens use the mouse (gui::login).
                 ui_dirty = true;
             }
@@ -1007,11 +1296,19 @@ async fn gui_refresh_task() {
             if crate::gui::login::needs_repaint(ms) {
                 ui_dirty = true;
             }
-            let cursor_moved = mx != last_mx || my != last_my;
+            // The arrow here (gui::pointer).
+            let cursor_moved = (mx != last_mx || my != last_my) | crate::gui::pointer::update(mx as i32, my as i32);
+            // The magnifier's view follows the pointer (gui::magnifier):
+            // when it moves, the whole display shows the new part.
+            let view_moved = (mx != last_mx || my != last_my)
+                && crate::gui::magnifier::follow(mx as i32, my as i32, false);
             if ui_dirty {
                 crate::gui::desktop::paint_desktop(ms);
-            } else if cursor_moved {
-                crate::gui::ui::commit_dirty_rect(last_mx, last_my, 16, 16);
+            } else if cursor_moved && !view_moved {
+                crate::gui::pointer::erase();
+            }
+            if view_moved {
+                crate::gui::ui::commit_back_buffer();
             }
             if ui_dirty || cursor_moved {
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
@@ -1055,6 +1352,15 @@ async fn gui_refresh_task() {
         if crate::vsh::shell::pump(ms) {
             ui_dirty = true;
         }
+        // Where the apps' windows are, for the next to open there.
+        crate::gui::window_places::tick(ms);
+        // Once a second: windows not responding, the Task Manager's figures.
+        if crate::userland::task_manager::tick(ms) {
+            ui_dirty = true;
+        }
+        // Sound: headphones plugged in or out, the test tone, the settings
+        // kept.
+        crate::drivers::audio::poll(ms);
 
         // Repaint if anything changed. Plain pointer motion only moves the hardware cursor:
         // it must NOT force a full clear + paint_desktop + flush, otherwise the cursor can only
@@ -1065,6 +1371,15 @@ async fn gui_refresh_task() {
             ui_dirty = true;
         }
 
+        // A thumbnail made (gui/thumbs.rs): drawn in place of its icon.
+        if crate::gui::thumbs::take_updated() {
+            ui_dirty = true;
+        }
+        // A copy's progress card, or a copy ended (gui/file_ops.rs).
+        if crate::gui::file_ops::poll(ms) {
+            ui_dirty = true;
+        }
+
         if crate::gui::ui::take_full_repaint() {
             ui_dirty = true;
         }
@@ -1072,6 +1387,18 @@ async fn gui_refresh_task() {
         if !ui_dirty && (crate::userland::apps::needs_animation_refresh(ms) || crate::gui::desktop::needs_wallpaper_refresh(ms)) {
             ui_dirty = true;
         }
+
+        // The pointer's shape for what is under it (gui::pointer): worked
+        // out again when it moves or something was drawn under it; a new
+        // shape is drawn as a move would be.
+        let cursor_moved = if cursor_moved || ui_dirty {
+            crate::gui::pointer::update(mx as i32, my as i32) | cursor_moved
+        } else {
+            cursor_moved
+        };
+        // The magnifier's view follows the pointer (gui::magnifier): when it
+        // moves, the whole display shows the new part.
+        let view_moved = cursor_moved && crate::gui::magnifier::follow(mx as i32, my as i32, false);
 
         let frame_t0 = unsafe { core::arch::x86_64::_rdtsc() };
 
@@ -1133,8 +1460,12 @@ async fn gui_refresh_task() {
             // the panel repaint (which re-stamps the cursor at its previously stored position)
             // and independently of it, so motion during a clock-update frame is never dropped
             // (that would leave a ghost cursor behind).
+            if view_moved {
+                crate::gui::ui::commit_back_buffer();
+            } else if cursor_moved {
+                crate::gui::pointer::erase();
+            }
             if cursor_moved {
-                crate::gui::ui::commit_dirty_rect(last_mx, last_my, 16, 16);
                 let mut wm = crate::gui::ui::WINDOW_MANAGER.lock();
                 wm.cursor_x = mx;
                 wm.cursor_y = my;

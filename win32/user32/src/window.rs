@@ -176,7 +176,6 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
         if c.menu_name != 0 { crate::menu::LoadMenuW(c.instance, c.menu_name as *const u16) } else { 0 }
     };
     let margins = nc_margins(style, ex, !child, menu_bar != 0);
-    let (sw, sh) = crate::screen_size();
     let (mut x, mut y, mut w, mut h) = (x, y, w, h);
     if child {
         if x == CW_USEDEFAULT {
@@ -188,15 +187,18 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
             h = 0;
         }
     } else {
+        // Default places and sizes are on the primary monitor, as on
+        // Windows.
+        let p = crate::paint::primary();
         if x == CW_USEDEFAULT {
             let mut n = CASCADE.lock();
-            x = 40 + 26 * *n;
-            y = 60 + 26 * *n;
+            x = p.work[0] + 40 + 26 * *n;
+            y = p.work[1] + 60 + 26 * *n;
             *n = (*n + 1) % 8;
         }
         if w == CW_USEDEFAULT {
-            w = sw * 3 / 4;
-            h = sh * 3 / 4;
+            w = (p.work[2] - p.work[0]) * 3 / 4;
+            h = (p.work[3] - p.work[1]) * 3 / 4;
         }
     }
     let class_rec = &s.classes[ci];

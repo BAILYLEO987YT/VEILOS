@@ -1,6 +1,6 @@
 //! Dynamic pointer arrays (DPA) and structure arrays (DSA), which programs
 //! import from comctl32 by ordinal, and a few small helpers: `Str_SetPtrW`,
-//! `MenuHelp`, `GetEffectiveClientRect`, and `TaskDialog` as a message box.
+//! `MenuHelp` and `GetEffectiveClientRect`.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -405,68 +405,5 @@ pub unsafe extern "system" fn GetEffectiveClientRect(hwnd: Hwnd, r: *mut [i32; 4
                 }
             }
         }
-    }
-}
-
-// -----| TaskDialog: a message box |-----
-
-/// `TaskDialog(hwnd, inst, title, main, content, buttons, icon, *button)`.
-/// Common buttons: OK 1, Yes 2, No 4, Cancel 8, Retry 0x10, Close 0x20.
-#[no_mangle]
-pub unsafe extern "system" fn TaskDialog(hwnd: Hwnd, _inst: u64, title: *const u16, main: *const u16, content: *const u16, buttons: u32,
-                                         icon: *const u16, out: *mut i32) -> i32 {
-    let safe = |p: *const u16| if (p as usize) >> 16 == 0 { Vec::new() } else { crate::wstr(p) };
-    let mut text = safe(main);
-    let body = safe(content);
-    if !text.is_empty() && !body.is_empty() {
-        text.extend_from_slice(&[13, 10, 13, 10]);
-    }
-    text.extend_from_slice(&body);
-    text.push(0);
-    let mut caption = safe(title);
-    caption.push(0);
-    // TD_WARNING_ICON, TD_ERROR_ICON, TD_INFORMATION_ICON, TD_SHIELD_ICON.
-    let mark = match icon as u64 as u16 as i16 {
-        -1 => 0x30,
-        -2 => 0x10,
-        -3 => 0x40,
-        _ => 0,
-    };
-    let kind = match buttons & 0x3F {
-        b if b & 6 == 6 && b & 8 != 0 => 3, // Yes, No, Cancel
-        b if b & 6 == 6 => 4,               // Yes, No
-        b if b & 0x18 == 0x18 => 5,         // Retry, Cancel
-        b if b & 9 == 9 => 1,               // OK, Cancel
-        _ => 0,
-    };
-    let r = unsafe { crate::MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), kind | mark) };
-    if !out.is_null() {
-        unsafe { *out = r };
-    }
-    0
-}
-
-/// TASKDIALOGCONFIG: size, hwndParent, hInstance, flags, buttons, title,
-/// main icon, main instruction, content, ... (the common parts).
-#[no_mangle]
-pub unsafe extern "system" fn TaskDialogIndirect(config: *const u8, out: *mut i32, radio: *mut i32, verify: *mut Bool) -> i32 {
-    if config.is_null() {
-        return 0x8007_0057u32 as i32;
-    }
-    let (hwnd, buttons, title, icon, main, content) = unsafe {
-        let q = |off: usize| core::ptr::read_unaligned(config.add(off) as *const u64);
-        // cbSize@0, hwndParent@4, hInstance@12, dwFlags@20, dwCommonButtons@24,
-        // pszWindowTitle@28, pszMainIcon@36, pszMainInstruction@44, pszContent@52
-        // (the structure is packed).
-        (q(4), core::ptr::read_unaligned(config.add(24) as *const u32), q(28), q(36), q(44), q(52))
-    };
-    unsafe {
-        if !radio.is_null() {
-            *radio = 0;
-        }
-        if !verify.is_null() {
-            *verify = 0;
-        }
-        TaskDialog(hwnd, 0, title as *const u16, main as *const u16, content as *const u16, buttons, icon as *const u16, out)
     }
 }

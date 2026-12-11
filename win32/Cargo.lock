@@ -29,6 +29,7 @@ name = "gdi32"
 version = "0.1.0"
 dependencies = [
  "nt_abi",
+ "zune-png",
 ]
 
 [[package]]
@@ -85,6 +86,7 @@ name = "ucrtbase"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "nt_abi",
 ]
 
 [[package]]

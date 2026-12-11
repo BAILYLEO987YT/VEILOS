@@ -60,6 +60,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   - accounts, sign-in, permissions, security log → `ACCOUNTS_DESIGN.md`
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
+  - native app ABI (planned) → `NATIVE_ABI_DESIGN.md`
   - what's left for v1 → `V1_CHECKLIST.md`
 - Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in
   `win32/nt_abi`. Change both sides together.

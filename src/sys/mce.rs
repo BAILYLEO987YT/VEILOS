@@ -130,7 +130,7 @@ pub fn report_previous() {
     crate::gui::desktop::notify(
         crate::gui::desktop::NotifCategory::Warning,
         "VEILOS",
-        "The CPU recorded a hardware error before this start: see /var/log/mce.log",
+        "The CPU recorded a hardware error before this start: see Logs, under Hardware errors (/var/log/mce.log)",
     );
     for i in 0..banks() {
         if rd(MC0_STATUS + 4 * i) >> 63 != 0 {

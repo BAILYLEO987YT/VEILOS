@@ -34,6 +34,11 @@ pub const HEAP_START: usize = 0x4444_4444_0000;
 const MIN_HEAP_SIZE: usize = 64 * 1024 * 1024;
 const MAX_HEAP_SIZE: usize = 512 * 1024 * 1024;
 
+/// The kernel heap's size, in bytes.
+pub fn heap_size() -> usize {
+    chosen_heap_size()
+}
+
 fn chosen_heap_size() -> usize {
     (crate::mm::memory::total_frame_count() * 4096 / 8).clamp(MIN_HEAP_SIZE, MAX_HEAP_SIZE)
 }

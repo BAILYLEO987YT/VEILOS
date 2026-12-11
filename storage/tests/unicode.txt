@@ -1,0 +1,6 @@
+Unicode test: fallback fonts
+Chinese: 你好，世界
+Japanese: こんにちは カタカナ 日本語
+Korean: 안녕하세요
+Symbols: √ ∑ → ★ ♫ ☂ ✓
+Emoji: 😀 🎉 👍 🚀 🍕 ❤️ ☕

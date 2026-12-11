@@ -1930,6 +1930,30 @@ impl<'a> Canvas<'a> {
 
     // ----- layers -----
 
+    /// Composite premultiplied 0xAARRGGBB pixels (`pw` x `ph`, a colour
+    /// glyph) 1:1 with their top-left at (x, y).
+    pub fn blit_premul(&mut self, px: &[u32], pw: i32, ph: i32, x: i32, y: i32, opacity: u8) {
+        if pw <= 0 || ph <= 0 || opacity == 0 || px.len() < pw as usize * ph as usize {
+            return;
+        }
+        self.sync();
+        let dst = IRect::new(x, y, pw, ph).intersect(&self.clip);
+        if dst.is_empty() {
+            return;
+        }
+        let amask = self.amask;
+        let n = dst.w as usize;
+        for yy in dst.y..dst.bottom() {
+            let start = ((yy - y) as usize) * pw as usize + (dst.x - x) as usize;
+            let src = &px[start..start + n];
+            let row = self.row_mut(yy, dst.x, n);
+            for i in 0..n {
+                row[i] = over_px(row[i], src[i], opacity as u32, amask);
+            }
+        }
+        self.mark_dirty(dst);
+    }
+
     /// Composite a layer 1:1 with its top-left at (x, y).
     pub fn draw_layer(&mut self, layer: &Layer, x: i32, y: i32, opacity: u8) {
         self.sync();

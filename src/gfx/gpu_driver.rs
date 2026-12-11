@@ -186,27 +186,44 @@ impl VramAllocator {
     }
 
     /// Allocate `size` bytes from VRAM. Returns the GPU-physical offset.
+    /// Surfaces come from the top of the aperture, so the framebuffer at
+    /// its start (`alloc_scanout`) can grow into the space between when the
+    /// display's mode gets larger (resize_scanout).
     pub fn alloc(&mut self, size: usize, tag: &str) -> Option<u64> {
         let size = (size + 4095) & !4095; // Round up to 4 KiB
-        let idx  = self.blocks.iter().position(|b| !b.in_use && b.size >= size)?;
+        let idx  = self.blocks.iter().rposition(|b| !b.in_use && b.size >= size)?;
 
         let block_size = self.blocks[idx].size;
         let block_base = self.blocks[idx].gpu_phys;
+        let at = block_base + (block_size - size) as u64;
 
-        self.blocks[idx].in_use    = true;
-        self.blocks[idx].size      = size;
-        self.blocks[idx].debug_tag = String::from(tag);
-
-        // Split remainder
+        // The free remainder stays below it.
         if block_size > size {
-            self.blocks.insert(idx + 1, VramBlock {
-                gpu_phys: block_base + size as u64,
-                size:     block_size - size,
-                in_use:   false,
-                debug_tag: String::new(),
-            });
+            self.blocks[idx].size = block_size - size;
+            self.blocks.insert(idx + 1, VramBlock { gpu_phys: at, size, in_use: true, debug_tag: String::from(tag) });
+        } else {
+            self.blocks[idx].in_use    = true;
+            self.blocks[idx].debug_tag = String::from(tag);
         }
-        Some(block_base)
+        Some(at)
+    }
+
+    /// The visible framebuffer: `size` bytes at the aperture's start (where
+    /// the display shows from). None if that's taken.
+    pub fn alloc_scanout(&mut self, size: usize) -> Option<u64> {
+        let size = (size + 4095) & !4095;
+        let first = self.blocks.first()?;
+        if first.in_use || first.gpu_phys != 0 || first.size < size {
+            return None;
+        }
+        let rest = first.size - size;
+        self.blocks[0].in_use = true;
+        self.blocks[0].size = size;
+        self.blocks[0].debug_tag = String::from("scanout");
+        if rest > 0 {
+            self.blocks.insert(1, VramBlock { gpu_phys: size as u64, size: rest, in_use: false, debug_tag: String::new() });
+        }
+        Some(0)
     }
 
     /// Free a previously allocated GPU-physical region.
@@ -234,6 +251,42 @@ impl VramAllocator {
 
     pub fn free_bytes(&self) -> usize {
         self.blocks.iter().filter(|b| !b.in_use).map(|b| b.size).sum()
+    }
+
+    /// The visible framebuffer (the "scanout" block at the aperture's start)
+    /// becomes `size` bytes: smaller always; larger only if what follows it
+    /// is free, so no surface is drawn over. False if it can't.
+    pub fn resize_scanout(&mut self, size: usize) -> bool {
+        let size = (size + 4095) & !4095;
+        let Some(first) = self.blocks.first() else { return false };
+        if !first.in_use || first.gpu_phys != 0 || first.debug_tag != "scanout" {
+            return false;
+        }
+        let now = first.size;
+        if size == now {
+            return true;
+        }
+        if size < now {
+            self.blocks[0].size = size;
+            self.blocks.insert(1, VramBlock { gpu_phys: size as u64, size: now - size, in_use: false, debug_tag: String::new() });
+            self.coalesce();
+            return true;
+        }
+        let more = size - now;
+        let next = self.blocks.get(1).map(|b| (b.in_use, b.size));
+        match next {
+            Some((false, next_size)) if next_size >= more => {
+                self.blocks[0].size = size;
+                if next_size == more {
+                    self.blocks.remove(1);
+                } else {
+                    self.blocks[1].gpu_phys += more as u64;
+                    self.blocks[1].size -= more;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -552,6 +605,18 @@ impl GpuScheduler {
 // =====================================================================
 
 pub static GPU_DEVICES:  Mutex<Vec<Arc<GpuDevice>>>  = Mutex::new(Vec::new());
+
+/// A display head at `vram_base` changes mode: its framebuffer takes
+/// `bytes` of the aperture. False if surfaces are in the way (the mode
+/// isn't set then). True where no GPU device keeps that aperture (before
+/// they're made, or the software one).
+pub fn resize_scanout(vram_base: u64, bytes: usize) -> bool {
+    let gpus = GPU_DEVICES.lock();
+    match gpus.iter().find(|g| g.vram.lock().bar1_base == vram_base) {
+        Some(g) => g.vram.lock().resize_scanout(bytes),
+        None => true,
+    }
+}
 pub static GPU_SCHEDULER: Mutex<GpuScheduler>        = Mutex::new(GpuScheduler::new());
 
 /// The visible framebuffer as a logical-GPU target.
@@ -639,7 +704,7 @@ pub fn init() {
         // The aperture starts with the visible framebuffer: never hand it out.
         let scanout_bytes = crate::gfx::graphics::scanout_bytes(vram_bar.base);
         if scanout_bytes > 0 {
-            gpu.vram.lock().alloc(scanout_bytes, "scanout");
+            gpu.vram.lock().alloc_scanout(scanout_bytes);
         }
 
         println!("[GPU] {:?} display adapter {:#06x}: no driver, used as a framebuffer only ({} MiB window at {:#X})",

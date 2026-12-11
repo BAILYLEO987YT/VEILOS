@@ -87,21 +87,11 @@ import "/THEMES/DARK.VSH";
 // Valid positions: STRETCH (default), CENTER, TILE, CROP,
 //                  BASIC, WINDOW_FIT, WINDOW_CENTER
 
-// --- Window tiling --------------------------------------------
-// These drive the window manager's snap grid. The shell does
-// not need to know about them; they are read by the WM.
-set WINDOW_TILES           = (2, 2);      // cols, rows
-set WINDOW_TILE_SIZE_RATIO = ([1,1], [1,1]);
-set WINDOW_SNAP            = "MAGNETIC";  // OFF | SLIPPERY | STICKY | MAGNETIC
-set WINDOW_STACK           = false;       // stack on top vs push to next tile
-
-// --- Clipboard ------------------------------------------------
-set CLIPBOARD_CHANNELS_DEFAULT = "PRIVATE";
-set CLIPBOARD_LOG_SIZE         = 50;
-set CLIPBOARD_LOCATION         = "/System/clipboard.dat";
-set CLIPBOARD_FILE_SIZE_LIMIT  = 2048;
-set CLIPBOARD_MAX_SIZE         = 2048;
-set CLIPBOARD_STORAGE_DEFAULT  = "PERMINANT";
+// --- Window tiling and the clipboard ---------------------------
+// CHANGED: set in /config.vsh (WINDOW_TILES, WINDOW_SNAP,
+// CLIPBOARD_..., with what each means). They were set here too,
+// and as the shell runs after config.vsh, its values replaced
+// config's: config's WINDOW_TILES of (2,1) was never used.
 
 // --- Mesh offload ---------------------------------------------
 // Controls whether worker threads may be offloaded to remote
@@ -111,15 +101,19 @@ var MESH_OFFLOAD_POLICY: string = "ask";
 
 // --- Shell state ----------------------------------------------
 // These are read by element definitions as live expressions.
-// The kernel updates CPU_USAGE and MEM_USAGE; the shell only
-// reads them.
+// The kernel updates CPU_USAGE, MEM_USAGE, NETWORK_UP and
+// PERFORMANCE_MODE; the shell only reads them.
 var MENU_OPEN:      bool  = false;   // start menu visibility
 var NOTIFY_COUNT:   int   = 0;       // unread notifications
 var CPU_USAGE:      float = 0.0;     // 0.0 - 100.0
 var MEM_USAGE:      float = 0.0;     // 0.0 - 100.0
 var CPU_TEMP:       string = "";     // " 45C", or "" with no sensor
 var VOLUME_LEVEL:   int   = 65;      // 0 - 100
+var VOLUME_MUTED:   bool  = false;   // the kernel updates it
 var NETWORK_UP:     bool  = true;
+var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the kernel updates it
+var KBD_SHORT:      string = "US";  // the keyboard layout in use; the kernel updates it
+var KBD_COUNT:      int   = 1;       // how many layouts the user has
 
 // Transient: holds references to open-window taskbar buttons.
 // Populated and drained by handlers in Section 7.
@@ -191,6 +185,10 @@ var Button: element.button = {
     ...Surface,
     padding: (4, 10),
     cursor:  "pointer",
+    // A high-contrast theme outlines everything that takes a click, as
+    // Windows' contrast themes do; otherwise the edge isn't drawn.
+    border_thickness: 1,
+    border:  if(THEME[high_contrast] == true, THEME[foreground], TRANSPARENT),
     // text_align defaults to "center" for buttons.
     // Every button inherits the same interaction behaviour:
     //   on_hover_enter raises the element by 1 visual level
@@ -199,11 +197,10 @@ var Button: element.button = {
 };
 
 // -- BarButton: compact button for the taskbar -----------------
-// Narrower padding, no border, tighter radius. Used everywhere
+// Narrower padding, no fill, tighter radius. Used everywhere
 // on the bar so the whole row feels coherent.
 var BarButton: element.button = {
     ...Button,
-    border_thickness: 0,
     border_radius:    4,
     padding:          (4, 8),
     background:       TRANSPARENT,
@@ -226,6 +223,8 @@ var MenuItem: element.button = {
     ...Surface,
     size:         ("100%", 30),
     padding:      (0, 10),
+    border_thickness: 1,
+    border:       if(THEME[high_contrast] == true, THEME[foreground], TRANSPARENT),
     border_radius: 4,
     text_align:   "left",
     background:   TRANSPARENT,
@@ -329,8 +328,8 @@ var WindowList: element.row = {
 // MENU_OPEN changes without republishing the button.
 var StartButton: element.button = {
     ...BarButton,
-    size:  (60, 24),
-    label: "{if(MENU_OPEN, \"MENU *\", \"MENU\")}",
+    size:  (72, 24),   // room for "Menu *" (it showed "MENU..." at 60)
+    label: "{if(MENU_OPEN, \"Menu *\", \"Menu\")}",
     on_click: handle_start_click,
 };
 
@@ -366,15 +365,36 @@ var WindowButton: element.button = {
 // expression.
 var VolumeLabel: element.label = {
     ...TrayLabel,
-    text: "VOL {format(int, VOLUME_LEVEL)}",
+    text: "{if(VOLUME_MUTED, \"Muted\", \"Vol\")} {if(VOLUME_MUTED, \"\", format(int, VOLUME_LEVEL))}",
     on_click: handle_volume_click,
+};
+
+// -- Tray: keyboard layout -------------------------------------
+// The layout in use (KBD_SHORT, kept by the kernel), shown when the
+// user has more than one; clicking goes to the next, as Win+Space.
+var KeyboardLabel: element.label = {
+    ...TrayLabel,
+    text:     "{KBD_SHORT}",
+    visible:  KBD_COUNT > 1,
+    on_click: { launch("keyboard"); },
 };
 
 // -- Tray: network indicator -----------------------------------
 var NetworkLabel: element.label = {
     ...TrayLabel,
-    text: "{if(NETWORK_UP, \"NET\", \"NO NET\")}",
+    text: "{if(NETWORK_UP, \"Net\", \"No net\")}",
     on_click: handle_network_click,
+};
+
+// -- Tray: Security / Performance Mode --------------------------
+// PERFORMANCE_MODE is kept up to date by the kernel. Performance
+// Mode relaxes protections, so it shows in the danger colour.
+// Clicking opens Settings' System page, which switches it.
+var ModeLabel: element.label = {
+    ...TrayLabel,
+    text:     "{if(PERFORMANCE_MODE, \"Perf\", \"Sec\")}",
+    color:    if(PERFORMANCE_MODE, THEME[danger], THEME[foreground_dim]),
+    on_click: { handle_settings_page("system"); },
 };
 
 // -- Tray: CPU readout -----------------------------------------
@@ -383,6 +403,18 @@ var NetworkLabel: element.label = {
 var CpuLabel: element.label = {
     ...TrayLabel,
     text: "CPU {format(float, CPU_USAGE, 1)}%{format(string, CPU_TEMP)}",
+};
+
+// -- Tray: notifications ---------------------------------------
+// How many came since the notification centre was last opened
+// (NOTIFY_COUNT, kept by the kernel); hidden at none. Clicking
+// opens the notification centre, as the clock does.
+var NotifyLabel: element.label = {
+    ...TrayLabel,
+    text:     "{format(int, NOTIFY_COUNT)} new",
+    color:    THEME[accent],
+    visible:  NOTIFY_COUNT > 0,
+    on_click: { launch("notifications"); },
 };
 
 // -- Tray: clock -----------------------------------------------
@@ -415,7 +447,9 @@ var StartMenu: element.menu = {
     visible:          MENU_OPEN,        // live expression
     position:         (8, 40, 0),       // 8 from left, 40 from bottom
     anchor:           ("left", "bottom"),
-    size:             (240, 340),
+    size:             (240, "auto"),    // as tall as its items
+    // A click outside the menu, or Esc, closes it.
+    on_dismiss:       handle_menu_dismiss,
     background:       THEME[surface_raised],
     border_thickness: 1,
     border_radius:    8,
@@ -434,7 +468,7 @@ var StartMenu: element.menu = {
 // They get added to StartMenu in the boot sequence.
 var MenuFiles: element.button = {
     ...MenuItem,
-    label:    "Files",
+    label:    "File Manager",
     on_click: { handle_launch("files"); },
 };
 
@@ -442,6 +476,81 @@ var MenuTerminal: element.button = {
     ...MenuItem,
     label:    "Terminal",
     on_click: { handle_launch("terminal"); },
+};
+
+var MenuEditor: element.button = {
+    ...MenuItem,
+    label:    "Text Editor",
+    on_click: { handle_launch("editor"); },
+};
+
+var MenuClipboard: element.button = {
+    ...MenuItem,
+    label:    "Clipboard",
+    on_click: { handle_launch("clipboard"); },
+};
+
+// Windows programs on the System disk: open() runs a program as
+// a double-click on it does.
+var MenuNotepad: element.button = {
+    ...MenuItem,
+    label:    "Notepad",
+    on_click: { handle_open("/notepad.exe"); },
+};
+
+var MenuCmd: element.button = {
+    ...MenuItem,
+    label:    "Command Prompt",
+    on_click: { handle_open("/cmd.exe"); },
+};
+
+// Logs: the security and audit logs, crash reports and hardware
+// errors.
+var MenuLogs: element.button = {
+    ...MenuItem,
+    label:    "Logs",
+    on_click: { handle_launch("logs"); },
+};
+
+// The Task Manager: programs, their CPU and memory, End task
+// (Ctrl+Shift+Esc).
+var MenuTaskManager: element.button = {
+    ...MenuItem,
+    label:    "Task Manager",
+    on_click: { handle_launch("taskmgr"); },
+};
+
+// -- Menu: pinned ----------------------------------------------
+// What the user pinned with "Pin to Start" (a File Manager's or
+// the desktop's menu on a file, program or folder). pins() lists
+// them; the list is rebuilt on `pins_changed` (Section 7). The
+// divider and the list show only when something is pinned.
+var pin_count: int = 0;
+var pin_refs:  list = [];
+var pin_list_ref: element_ref;
+
+var PinDivider: element.divider = {
+    visible:    pin_count > 0,
+    size:       ("100%", 1),
+    background: THEME[border],
+};
+
+var PinList: element.column = {
+    visible: pin_count > 0,
+    size:    ("100%", "auto"),
+    flow: {
+        axis:    "vertical",
+        justify: "start",
+        align:   "stretch",
+        gap:     2,
+    },
+};
+
+// One per pin; `pin_target` (its path) and `label` are given
+// when it is added.
+var PinButton: element.button = {
+    ...MenuItem,
+    on_click: handle_pin_click,
 };
 
 var MenuSettings: element.button = {
@@ -474,14 +583,15 @@ var MenuSleep: element.button = {
 var MenuRestart: element.button = {
     ...MenuItem,
     label:    "Restart",
-    on_click: { restart(); },
+    // Closes once it goes ahead (the first click only asks).
+    on_click: { if (restart()) { MENU_OPEN = false; } },
 };
 
 var MenuShutdown: element.button = {
     ...MenuItem,
     label:    "Shut down",
     color:    THEME[danger],
-    on_click: { shutdown(); },
+    on_click: { if (shutdown()) { MENU_OPEN = false; } },
 };
 
 
@@ -530,6 +640,39 @@ function handle_start_click() {
     MENU_OPEN = not MENU_OPEN;
 }
 
+// A click outside the open menu, or Esc.
+function handle_menu_dismiss() {
+    MENU_OPEN = false;
+}
+
+// The Windows key pressed alone, or Ctrl+Esc: the same as the
+// Start button. (A shell without this handler has MENU_OPEN
+// flipped by the kernel instead.)
+on_event start_key {
+    handle_start_click();
+}
+
+// Settings asked for by the kernel: Search's results, the desktop's
+// Personalise; `page` is the page to show ("" for the last one).
+on_event open_settings(page) {
+    handle_settings_page(page);
+}
+
+// The signed-in user's theme and accent (Settings, Personalise): the
+// kernel reads their theme file and puts their accent in. Nothing to do
+// with nobody signed in, or if it couldn't be read (said in a
+// notification): the theme stays as it is.
+function apply_personal() {
+    var t = personal_theme();
+    if (len(t) > 0) {
+        set THEME = t;
+    }
+}
+
+on_event login(user) {
+    apply_personal();
+}
+
 // -- Search ----------------------------------------------------
 
 function handle_search_click() {
@@ -545,7 +688,9 @@ function handle_window_click(self) {
     // `self` is a reference to the button instance that fired.
     // Every window button carries its window's id as a
     // published property, so we can look it up directly.
-    focus_window(self[window_id]);
+    // The active window's button minimizes it; any other brings
+    // its window to the front.
+    toggle_window(self[window_id]);
 }
 
 on_event window_opened(id, title) {
@@ -598,17 +743,19 @@ on_event window_closed(id) {
 // -- Tray ------------------------------------------------------
 
 function handle_volume_click() {
-    // Placeholder: cycle volume in 25% steps for demonstration.
-    // A real shell would open a mixer popup here.
-    VOLUME_LEVEL = (VOLUME_LEVEL + 25) % 125;
+    // The volume flyout: its slider and Mute (VOLUME_LEVEL and
+    // VOLUME_MUTED follow them).
+    launch("volume");
 }
 
 function handle_network_click() {
+    // The network flyout.
     launch("network_settings");
 }
 
 function handle_clock_click() {
-    launch("calendar");
+    // The notification centre, with the date at its top.
+    launch("notifications");
 }
 
 // -- App launching ---------------------------------------------
@@ -616,6 +763,38 @@ function handle_clock_click() {
 function handle_launch(app_name) {
     MENU_OPEN = false;
     launch(app_name);
+}
+
+function handle_open(path) {
+    MENU_OPEN = false;
+    open(path);
+}
+
+// -- Start menu pins -------------------------------------------
+
+function handle_pin_click(self) {
+    handle_open(self[pin_target]);
+}
+
+// The pinned list: destroy and add again (structural change).
+function refresh_pins() {
+    for ref in pin_refs {
+        destroy(ref);
+    }
+    pin_refs = [];
+    var n: int = 0;
+    for p in pins() {
+        var b: element_ref = add element.button(PinButton, parent: pin_list_ref,
+            pin_target: p.target, label: p.title);
+        pin_refs.append(b);
+        n = n + 1;
+    }
+    pin_count = n;
+}
+
+// Pinned or unpinned, or someone signed in.
+on_event pins_changed {
+    refresh_pins();
 }
 
 // -- Notifications ---------------------------------------------
@@ -642,8 +821,10 @@ var taskbar_right_ref: element_ref;
 var window_list_ref: element_ref;
 
 on_event start {
-    // 1. Theme first. Every element below references THEME.
+    // 1. Theme first. Every element below references THEME. A user
+    //    signed in already (the shell restarted) gets their own.
     set THEME = DARK;
+    apply_personal();
 
     // 2. Desktop root. Everything hangs off this.
     desktop_ref = add element.panel(
@@ -677,10 +858,13 @@ on_event start {
     // 5. Right group: tray indicators, divider, clock.
     //    Order within the group matters - flow places them left
     //    to right in the order added.
+    add element.label(KeyboardLabel,  parent: taskbar_right_ref);
     add element.label(VolumeLabel,    parent: taskbar_right_ref);
     add element.label(NetworkLabel,   parent: taskbar_right_ref);
+    add element.label(ModeLabel,      parent: taskbar_right_ref);
     add element.label(CpuLabel,       parent: taskbar_right_ref);
     add element.divider(TrayDivider,  parent: taskbar_right_ref);
+    add element.label(NotifyLabel,    parent: taskbar_right_ref);
     add element.label(ClockLabel,     parent: taskbar_right_ref);
 
     // 6. Start menu, published last so it sits above the
@@ -691,7 +875,16 @@ on_event start {
 
     add element.button(MenuFiles,      parent: menu_ref);
     add element.button(MenuTerminal,   parent: menu_ref);
+    add element.button(MenuEditor,     parent: menu_ref);
+    add element.button(MenuClipboard,  parent: menu_ref);
+    add element.button(MenuNotepad,    parent: menu_ref);
+    add element.button(MenuCmd,        parent: menu_ref);
+    add element.button(MenuLogs,       parent: menu_ref);
+    add element.button(MenuTaskManager, parent: menu_ref);
     add element.button(MenuSettings,   parent: menu_ref);
+    add element.divider(PinDivider,    parent: menu_ref);
+    pin_list_ref = add element.column(PinList, parent: menu_ref);
+    refresh_pins();
     add element.divider(MenuDivider,   parent: menu_ref);
     add element.button(MenuLock,       parent: menu_ref);
     add element.button(MenuSleep,      parent: menu_ref);

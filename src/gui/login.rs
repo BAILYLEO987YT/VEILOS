@@ -355,6 +355,11 @@ static UI: Mutex<Option<Ui>> = Mutex::new(None);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static LAST_HALF_SECOND: AtomicU64 = AtomicU64::new(0);
 
+/// Something it shows changed (the keyboard layout, from Win+Space).
+pub fn mark_dirty() {
+    DIRTY.store(true, Ordering::Release);
+}
+
 fn set_screen(screen: Screen, look_for_account: Option<&str>) {
     let look = look_for(look_for_account);
     let mut g = UI.lock();
@@ -489,7 +494,7 @@ fn start_session(user: &str, proof: &KeyProof, how: &str) {
         // password or PIN.
         let Some(with) = with else {
             crate::serial_println!("[CEN] {}: signed in by a method with no secret; saved keys stay closed", user);
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "SAVED KEYS", "Closed: KEYS OPEN with your password");
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Saved keys", "Closed: KEYS OPEN with your password");
             crate::gui::desktop::session_started(user, how);
             return;
         };
@@ -501,7 +506,7 @@ fn start_session(user: &str, proof: &KeyProof, how: &str) {
                 cen::CenError::DecryptionFailed => "Kept, not opened: terminal KEYS RELINK",
                 _ => "Not opened (serial log); kept",
             };
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "SAVED KEYS", msg);
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Saved keys", msg);
         }
     }
     crate::gui::desktop::session_started(user, how);
@@ -1109,19 +1114,21 @@ pub fn pointer(mx: i32, my: i32, down_edge: bool) -> bool {
                 Btn::Back => back(ui),
                 Btn::Primary => primary(ui),
                 Btn::Toggle(t) => toggle(ui, t),
+                // Programs are asked first (session_end); from here nobody
+                // can answer their prompts, so they can't stop it.
                 Btn::SignOut => {
                     drop(g);
-                    crate::gui::desktop::sign_out();
+                    crate::gui::session_end::request(crate::gui::session_end::Action::SignOut);
                     return true;
                 }
                 Btn::Restart => {
                     drop(g);
-                    crate::vsh::shell::save_for_power_off();
-                    crate::sys::power::reboot(crate::sys::power::Method::Any);
+                    crate::gui::session_end::request(crate::gui::session_end::Action::Restart);
+                    return true;
                 }
                 Btn::Shutdown => {
                     drop(g);
-                    crate::vsh::shell::power_off();
+                    crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
                     return true;
                 }
             }
@@ -1234,14 +1241,29 @@ pub fn paint(ms: u64) {
     let Some(ui) = g.as_mut() else { return };
     ui.buttons.clear();
     ui.painted_tick = ms;
-    let sw = screen_w() as i32;
-    let sh = screen_h() as i32;
+    let (full_w, full_h) = (screen_w() as i32, screen_h() as i32);
     let look = ui.look.clone();
 
-    rect(0, 0, sw, sh, look.bg);
+    // The background on every display; the rest on the main one.
+    rect(0, 0, full_w, full_h, look.bg);
+    let (ox, sw, sh) = crate::gui::desktop::main_display();
+    let (sw, sh) = (sw as i32, sh as i32);
+
+    // The keyboard layout a password would be typed in, in the corner
+    // (the other has the power buttons), with how to change it if there
+    // are others.
+    {
+        let kl = crate::sys::keyboard_layout::info();
+        let s = if crate::sys::keyboard_layout::list().len() > 1 {
+            format!("Keyboard: {} (Win+Space to change)", kl.name)
+        } else {
+            format!("Keyboard: {}", kl.name)
+        };
+        text::draw(Face::Ui, &s, ox + 16, sh - 40, look.dim);
+    }
 
     // Clock and the look's welcome message (in its own fixed frame).
-    let cx = if look.left { 80 + CARD_W / 2 } else { sw / 2 };
+    let cx = ox + if look.left { 80 + CARD_W / 2 } else { sw / 2 };
     let mut top = 90;
     if look.clock != ClockMode::Off {
         let t = crate::vsh::shell::wall_clock();
@@ -1550,19 +1572,19 @@ pub fn paint(ms: u64) {
     }
 
     // Power: always there.
-    ui.button(sw - 230, sh - 50, 100, 32, "Restart", false, Btn::Restart);
-    ui.button(sw - 120, sh - 50, 100, 32, "Shut down", false, Btn::Shutdown);
+    ui.button(ox + sw - 230, sh - 50, 100, 32, "Restart", false, Btn::Restart);
+    ui.button(ox + sw - 120, sh - 50, 100, 32, "Shut down", false, Btn::Shutdown);
 
     // The kernel's strip: on top of every look, not part of it.
     let strip = rgb(4, 6, 14);
-    rect(0, 0, sw, 30, strip);
-    rect(0, 30, sw, 1, rgb(60, 90, 170));
-    text::draw(Face::Ui, "VEILOS sign-in", 14, 11, rgb(150, 175, 230));
+    rect(ox, 0, sw, 30, strip);
+    rect(ox, 30, sw, 1, rgb(60, 90, 170));
+    text::draw(Face::Ui, "VEILOS sign-in", ox + 14, 11, rgb(150, 175, 230));
     if let Some(a) = account_on_strip {
         let s = format!("Account: {}", a);
         let aw = text::measure(Face::Ui, &s);
-        text::draw(Face::Ui, &s, sw - aw - 14, 11, rgb(230, 236, 255));
+        text::draw(Face::Ui, &s, ox + sw - aw - 14, 11, rgb(230, 236, 255));
     }
 
-    commit_dirty_rect(0, 0, sw as usize, sh as usize);
+    commit_dirty_rect(0, 0, full_w as usize, full_h as usize);
 }

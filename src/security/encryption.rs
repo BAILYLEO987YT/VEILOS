@@ -272,7 +272,37 @@ pub fn cen_encrypt(handle: KeyHandle, plaintext: &[u8], aad: Option<&[u8]>) -> R
             return Err(CenError::CapabilityDenied);
         }
     }
+    seal_with(handle, plaintext, aad)
+}
 
+// -----| the kernel's own use |-----
+//
+// The cen_* calls above are a program's (its capabilities checked: the one
+// running asked). The kernel protecting what it keeps for the user (the
+// clipboard's channels) isn't any program's call: whichever happens to be
+// running doesn't decide whether a copy is encrypted or can be read back.
+
+/// A fresh key for the kernel's own data (in memory only).
+pub fn kernel_generate_key(feature: FeatureTag, level: SecurityLevel) -> KeyHandle {
+    generate(feature, level, None)
+}
+
+pub fn kernel_encrypt(handle: KeyHandle, plaintext: &[u8]) -> Result<Vec<u8>, CenError> {
+    seal_with(handle, plaintext, None)
+}
+
+pub fn kernel_decrypt(handle: KeyHandle, ciphertext: &[u8]) -> Result<Vec<u8>, CenError> {
+    unseal(handle, ciphertext, None)
+}
+
+/// A key the kernel made for its own data is no longer needed (the data
+/// is gone): zeroed and forgotten.
+pub fn kernel_forget_key(handle: KeyHandle) {
+    let gone = KEY_REGISTRY.lock().remove(&handle);
+    drop(gone);
+}
+
+fn seal_with(handle: KeyHandle, plaintext: &[u8], aad: Option<&[u8]>) -> Result<Vec<u8>, CenError> {
     let registry = KEY_REGISTRY.lock();
     let entry = registry.get(&handle).ok_or(CenError::KeyNotFound(handle))?;
 
@@ -312,6 +342,10 @@ pub fn cen_decrypt(handle: KeyHandle, ciphertext: &[u8], aad: Option<&[u8]>) -> 
         }
     }
 
+    unseal(handle, ciphertext, aad)
+}
+
+fn unseal(handle: KeyHandle, ciphertext: &[u8], aad: Option<&[u8]>) -> Result<Vec<u8>, CenError> {
     if ciphertext.len() < 12 { return Err(CenError::DecryptionFailed); }
 
     let registry = KEY_REGISTRY.lock();

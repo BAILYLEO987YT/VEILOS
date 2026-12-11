@@ -82,11 +82,11 @@ pub struct Surface {
     pub alpha:    u8,          // 0=transparent, 255=opaque
     pub title:    String,
 
-    /// VRAM offset of the BACK buffer (app renders here).
-    pub back_vram:  u64,
-    /// VRAM offset of the FRONT buffer (compositor reads here).
-    pub front_vram: u64,
-    pub stride:     u32, // bytes per row in VRAM
+    // No VRAM: nothing reads a surface's pixels from it (DrawContext
+    // draws by surface id), and the two screen-sized buffers it used to
+    // reserve took most of a 16 MiB adapter, so its framebuffer couldn't
+    // grow for a larger mode (gfx::graphics::set_mode).
+    pub stride:     u32, // bytes per row
 
     /// Dirty rectangle — the region that has changed since last composite.
     pub dirty:      AtomicBool,
@@ -104,16 +104,12 @@ impl Surface {
                x: i32, y: i32, w: u32, h: u32, z: i32, title: &str) -> Self
     {
         let stride   = w * 4; // RGBA8
-        let buf_size = (h * stride) as usize;
-
-        let back_vram  = crate::gfx::gpu_driver::vram_alloc(buf_size,  "surf_back").unwrap_or(0);
-        let front_vram = crate::gfx::gpu_driver::vram_alloc(buf_size, "surf_front").unwrap_or(0);
 
         Surface {
             id, kind, owner_pid, x, y, width: w, height: h,
             z_order: z, visible: true, alpha: 255,
             title: String::from(title),
-            back_vram, front_vram, stride,
+            stride,
             dirty:   AtomicBool::new(true), // Newly created = dirty
             dirty_x: AtomicU32::new(0),
             dirty_y: AtomicU32::new(0),
@@ -158,7 +154,7 @@ impl Surface {
     pub fn is_dirty(&self) -> bool { self.dirty.load(Ordering::Acquire) }
 
     /// Flip back→front (atomic present).
-    /// The compositor reads from front_vram; the app writes to back_vram.
+    /// The compositor reads the front buffer; the app writes the back one.
     /// After a flip, back and front are swapped so the app can start
     /// rendering the next frame immediately.
     pub fn present(&self, pid: u32) {
@@ -510,12 +506,6 @@ impl Compositor {
 
     pub fn resize_surface(&mut self, id: SurfaceId, w: u32, h: u32) {
         if let Some(s) = self.surface_mut(id) {
-            // Free old VRAM, re-allocate.
-            if s.back_vram  != 0 { crate::gfx::gpu_driver::vram_free(s.back_vram); }
-            if s.front_vram != 0 { crate::gfx::gpu_driver::vram_free(s.front_vram); }
-            let buf = (w * h * 4) as usize;
-            s.back_vram  = crate::gfx::gpu_driver::vram_alloc(buf, "surf_back").unwrap_or(0);
-            s.front_vram = crate::gfx::gpu_driver::vram_alloc(buf, "surf_front").unwrap_or(0);
             s.width  = w; s.height = h; s.stride = w * 4;
             s.mark_fully_dirty();
         }

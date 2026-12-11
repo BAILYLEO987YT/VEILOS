@@ -2,7 +2,6 @@
 //! messages it has read), the live state (GetAsyncKeyState, the kernel's),
 //! virtual-key translations, and the caret.
 
-use alloc::vec::Vec;
 use nt_abi::Msg;
 
 use crate::dllrt::Lock;
@@ -82,40 +81,36 @@ pub extern "system" fn GetAsyncKeyState(vk: i32) -> i16 {
     if v[0] != 0 { 0x8000u16 as i16 } else { 0 }
 }
 
-/// Virtual key and scan code of each letter key (set 1), for MapVirtualKey.
-const SCANS: [(u8, u8); 47] = [
-    (b'A', 0x1E), (b'B', 0x30), (b'C', 0x2E), (b'D', 0x20), (b'E', 0x12), (b'F', 0x21), (b'G', 0x22), (b'H', 0x23),
-    (b'I', 0x17), (b'J', 0x24), (b'K', 0x25), (b'L', 0x26), (b'M', 0x32), (b'N', 0x31), (b'O', 0x18), (b'P', 0x19),
-    (b'Q', 0x10), (b'R', 0x13), (b'S', 0x1F), (b'T', 0x14), (b'U', 0x16), (b'V', 0x2F), (b'W', 0x11), (b'X', 0x2D),
-    (b'Y', 0x15), (b'Z', 0x2C), (b'1', 0x02), (b'2', 0x03), (b'3', 0x04), (b'4', 0x05), (b'5', 0x06), (b'6', 0x07),
-    (b'7', 0x08), (b'8', 0x09), (b'9', 0x0A), (b'0', 0x0B), (0x0D, 0x1C), (0x1B, 0x01), (0x08, 0x0E), (0x09, 0x0F),
-    (0x20, 0x39), (0x10, 0x2A), (0x11, 0x1D), (0x12, 0x38), (0x25, 0x4B), (0x26, 0x48), (0x27, 0x4D),
-];
+// -----| the keyboard layout (the kernel's: sys::keyboard_layout) |-----
+
+use nt_abi::kbd::{query, LAYOUTS};
+
+fn ask(what: u32) -> [i32; 2] {
+    let mut v = [0i32; 2];
+    unsafe { crate::VeilUserQuery(what, &mut v) };
+    v
+}
+
+/// An HKL as programs get it: a handle, sign-extended as Windows does
+/// (Dvorak's F0020409 is FFFFFFFFF0020409 to a 64-bit program).
+fn hkl(i: usize) -> u64 {
+    LAYOUTS[i.min(LAYOUTS.len() - 1)].hkl as i32 as i64 as u64
+}
+
+/// The layout in use (an index into LAYOUTS).
+fn active() -> usize {
+    ask(query::ACTIVE)[0].max(0) as usize
+}
 
 /// MAPVK_VK_TO_VSC (0), MAPVK_VSC_TO_VK (1), MAPVK_VK_TO_CHAR (2),
-/// MAPVK_VSC_TO_VK_EX (3).
+/// MAPVK_VSC_TO_VK_EX (3), MAPVK_VK_TO_VSC_EX (4), with the layout in use
+/// (on AZERTY, VK_A is the key left of Z).
 #[no_mangle]
 pub extern "system" fn MapVirtualKeyW(code: u32, kind: u32) -> u32 {
-    match kind {
-        0 => SCANS.iter().find(|e| e.0 as u32 == code).map_or(0, |e| e.1 as u32),
-        1 | 3 => SCANS.iter().find(|e| e.1 as u32 == code).map_or(0, |e| e.0 as u32),
-        2 => match code {
-            0x30..=0x39 | 0x41..=0x5A | 0x20 | 0x08 | 0x09 | 0x0D | 0x1B => code,
-            0xBA => ';' as u32,
-            0xBB => '=' as u32,
-            0xBC => ',' as u32,
-            0xBD => '-' as u32,
-            0xBE => '.' as u32,
-            0xBF => '/' as u32,
-            0xC0 => '`' as u32,
-            0xDB => '[' as u32,
-            0xDC => '\\' as u32,
-            0xDD => ']' as u32,
-            0xDE => '\'' as u32,
-            _ => 0,
-        },
-        _ => 0,
+    if kind > 4 || code > 0xFFFF {
+        return 0;
     }
+    ask(query::MAP_VK | kind << 8 | code << 16)[0] as u32
 }
 
 #[no_mangle]
@@ -123,77 +118,80 @@ pub extern "system" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
     MapVirtualKeyW(code, kind)
 }
 
-/// The key and shift state that type `ch` (US layout): low byte the
-/// virtual key, high byte 1 for Shift. -1 if none does.
+/// The key and shift state that type `ch` in the layout in use: low byte
+/// the virtual key, high byte 1 Shift, 2 Ctrl, 4 Alt (AltGr is 6). -1 if
+/// no key does.
 #[no_mangle]
 pub extern "system" fn VkKeyScanW(ch: u16) -> i16 {
-    let c = ch as u8 as char;
+    ask(query::VK_SCAN | (ch as u32) << 8)[0] as i16
+}
+
+/// `ch` in the ANSI code page, which is UTF-8 (kernel32's GetACP): a byte
+/// past 7F is part of a character, not one.
+#[no_mangle]
+pub extern "system" fn VkKeyScanA(ch: u8) -> i16 {
     if ch > 0x7F {
         return -1;
     }
-    let shifted = "~!@#$%^&*()_+{}|:\"<>?";
-    let plain = "`1234567890-=[]\\;',./";
-    let vk = |c: char| -> i16 {
-        match c {
-            'a'..='z' => (c as u8 - 32) as i16,
-            '0'..='9' => c as i16,
-            ' ' => 0x20,
-            '\r' | '\n' => 0x0D,
-            '\t' => 0x09,
-            '\u{8}' => 0x08,
-            '\u{1b}' => 0x1B,
-            '`' => 0xC0,
-            '-' => 0xBD,
-            '=' => 0xBB,
-            '[' => 0xDB,
-            ']' => 0xDD,
-            '\\' => 0xDC,
-            ';' => 0xBA,
-            '\'' => 0xDE,
-            ',' => 0xBC,
-            '.' => 0xBE,
-            '/' => 0xBF,
-            _ => -1,
-        }
-    };
-    if c.is_ascii_uppercase() {
-        return 0x100 | (c as u8) as i16;
-    }
-    if let Some(i) = shifted.find(c) {
-        return 0x100 | vk(plain.as_bytes()[i] as char);
-    }
-    vk(c)
-}
-
-#[no_mangle]
-pub extern "system" fn VkKeyScanA(ch: u8) -> i16 {
     VkKeyScanW(ch as u16)
 }
 
-/// US English.
 #[no_mangle]
 pub extern "system" fn GetKeyboardLayout(_tid: u32) -> u64 {
-    0x0409_0409
+    hkl(active())
 }
 
+/// The user's layouts (Win+Space goes round them), as their HKLs.
 #[no_mangle]
 pub unsafe extern "system" fn GetKeyboardLayoutList(n: i32, out: *mut u64) -> i32 {
-    if n > 0 && !out.is_null() {
-        unsafe { *out = 0x0409_0409 };
+    let count = ask(query::LIST)[1].max(0);
+    if n <= 0 || out.is_null() {
+        return count;
+    }
+    let mut put = 0;
+    for at in 0..count.min(n) {
+        let i = ask(query::LIST | (at as u32) << 8)[0];
+        if i < 0 {
+            break;
+        }
+        unsafe { *out.add(put as usize) = hkl(i as usize) };
+        put += 1;
+    }
+    put
+}
+
+/// The layout in use's KLID ("00000407").
+#[no_mangle]
+pub unsafe extern "system" fn GetKeyboardLayoutNameW(out: *mut u16) -> Bool {
+    if out.is_null() {
+        return 0;
+    }
+    let klid = LAYOUTS[active().min(LAYOUTS.len() - 1)].klid;
+    for (j, b) in klid.bytes().chain(core::iter::once(0)).enumerate() {
+        unsafe { *out.add(j) = b as u16 };
     }
     1
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn GetKeyboardLayoutNameW(out: *mut u16) -> Bool {
-    let name: Vec<u16> = "00000409\0".encode_utf16().collect();
-    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), out, 9) };
+pub unsafe extern "system" fn GetKeyboardLayoutNameA(out: *mut u8) -> Bool {
+    if out.is_null() {
+        return 0;
+    }
+    let klid = LAYOUTS[active().min(LAYOUTS.len() - 1)].klid;
+    for (j, b) in klid.bytes().chain(core::iter::once(0)).enumerate() {
+        unsafe { *out.add(j) = b };
+    }
     1
 }
 
+/// On Windows a thread can use a layout of its own; VEILOS has one for
+/// the whole session, chosen by the user (Win+Space, Settings), which a
+/// program doesn't change for everyone: the one in use stays, and is
+/// what this answers (Windows answers the one that was in use).
 #[no_mangle]
 pub extern "system" fn ActivateKeyboardLayout(_hkl: u64, _flags: u32) -> u64 {
-    0x0409_0409
+    hkl(active())
 }
 
 #[no_mangle]

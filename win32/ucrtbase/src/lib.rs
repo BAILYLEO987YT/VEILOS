@@ -74,6 +74,7 @@ unsafe extern "system" {
     fn FreeEnvironmentStringsW(p: *mut u16) -> i32;
     fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
     fn GetSystemTimeAsFileTime(ft: *mut u64);
+    fn GetTimeZoneInformation(info: *mut u8) -> u32;
     fn GetTickCount64() -> u64;
     fn GetLastError() -> u32;
     fn DeleteFileW(name: *const u16) -> i32;

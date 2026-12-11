@@ -1,19 +1,26 @@
 #!/bin/sh
-# Build the W34 D3DKMT test (Rust, x86_64-pc-windows-msvc), copy it to
-# storage/tests/kmt1.exe, and run it on Windows (into build/, not kept:
-# it describes this machine's GPUs).
+# Build the W34 drag-and-drop test (no_std Rust, x86_64-pc-windows-msvc, as
+# the system DLLs are) and copy it to storage/tests/drop1.exe.
 #
-# kmt1 lists the display adapters through gdi32's D3DKMT* calls (as a
-# user-mode display driver starts), asks each what it is and which
-# user-mode driver it has, and passes K4's test escape (WDDM_DESIGN.md,
-# W5a). On VEILOS it needs a full WDDM driver running: K4 in QEMU
-# (`driver load /tests/k4wddm.sys`) or NVIDIA's on the test PC.
-# Run from anywhere: sh win32/tests/w34/build.sh
+# A window that takes files dropped on it (DragAcceptFiles) and shows what
+# DragQueryFileW/A and DragQueryPoint say about each drop. Part of it is a
+# child control: a drop there goes to the window too (the nearest parent
+# that accepts files). N stops it accepting files (a drop then does nothing),
+# Y starts again.
+#
+# Interactive: drag files onto it from the File Manager or the desktop.
+# Runs on Windows too, where the same drops show the same lines.
+# Run from anywhere: sh win32/tests/w34/build.sh (Git Bash on Windows with
+# LLVM, or Linux with lld-link).
 set -e
 cd "$(dirname "$0")"
 OUT=../../../storage/tests
 mkdir -p "$OUT"
-CARGO_TARGET_DIR=build cargo build --release --target x86_64-pc-windows-msvc
-cp build/x86_64-pc-windows-msvc/release/kmt1.exe "$OUT/"
-(timeout 60 ./build/x86_64-pc-windows-msvc/release/kmt1.exe >build/kmt1.out 2>build/kmt1.err; echo "exit $?" >>build/kmt1.out) || true
-echo "built: kmt1.exe"
+if command -v lld-link >/dev/null 2>&1; then
+    LINKER=lld-link
+else
+    LINKER="C:/Program Files/LLVM/bin/lld-link.exe"
+fi
+CARGO_TARGET_DIR=build cargo build --release --config "target.x86_64-pc-windows-msvc.linker=\"$LINKER\""
+cp build/x86_64-pc-windows-msvc/release/drop1.exe "$OUT/"
+echo "built: drop1.exe"

@@ -21,6 +21,8 @@ pub enum VfsError {
     GenericError,
     /// The volume is mounted read-only (it isn't VEILOS's; see block.rs).
     ReadOnly,
+    /// The volume has no free space left.
+    NoSpace,
 }
 
 pub struct DirEntry {
@@ -99,6 +101,19 @@ pub trait FileSystem: Send + Sync {
         let _ = (device, path);
         Err(VfsError::WriteError)
     }
+    /// Bytes free on the volume. None where it can't say.
+    fn free_bytes(&self, device: &dyn BlockDevice) -> Option<u64> {
+        let _ = device;
+        None
+    }
+    /// The volume's size (the space for files). None where it can't say.
+    fn total_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What kind of filesystem it is ("FAT32", "NTFS"), for people.
+    fn fs_name(&self) -> &'static str {
+        "unknown"
+    }
     /// What's at `path`. The default looks through its parent's listing.
     fn stat(&self, device: &dyn BlockDevice, path: &str) -> Option<Stat> {
         let trimmed = path.trim_end_matches('/');
@@ -174,6 +189,15 @@ pub trait FileSystem: Send + Sync {
 }
 
 // -----| vfs manager |-----
+
+/// A volume, as Settings' Storage shows it (VfsManager::volumes).
+pub struct VolumeInfo {
+    pub path: String,
+    pub fs: &'static str,
+    pub total: Option<u64>,
+    pub free: Option<u64>,
+    pub read_only: bool,
+}
 
 pub struct MountedFileSystem {
     pub path: String,
@@ -270,6 +294,11 @@ impl VfsManager {
         self.mounts.lock().len()
     }
 
+    /// Where each volume is mounted, in the order they were.
+    pub fn mount_points(&self) -> Vec<String> {
+        self.mounts.lock().iter().map(|m| m.path.clone()).collect()
+    }
+
     /// Returns true if `path` falls under `mount_point`.
     /// Handles three cases:
     ///   1. Root mount ("/") — matches every absolute path.
@@ -357,6 +386,20 @@ impl VfsManager {
         }
     }
 
+    /// Is `path` a mount point, or a folder with one somewhere under it?
+    /// Deleting or renaming it would reach into another volume.
+    pub fn holds_mount(&self, path: &str) -> bool {
+        let p = path.trim_end_matches('/');
+        if p.is_empty() {
+            return true;
+        }
+        self.mounts.lock().iter().any(|m| {
+            m.path.len() >= p.len()
+                && m.path.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+                && (m.path.len() == p.len() || m.path.as_bytes()[p.len()] == b'/')
+        })
+    }
+
     /// Names of the next path component of every mount point below `dir`.
     fn mount_children(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.ends_with('/') { String::from(dir) } else { alloc::format!("{}/", dir) };
@@ -384,6 +427,43 @@ impl VfsManager {
         let (dir, name) = trimmed.rsplit_once('/')?;
         let dir = if dir.is_empty() { "/" } else { dir };
         self.mount_children(dir).iter().any(|c| c.eq_ignore_ascii_case(name)).then_some(Stat { is_dir: true, size: 0, mtime: 0 })
+    }
+
+    /// Is `path` on a volume mounted read-only (another disk's, or a
+    /// read-only root)?
+    pub fn is_read_only(&self, path: &str) -> bool {
+        self.resolve(path).is_some_and(|(m, _)| m.read_only)
+    }
+
+    /// Are `a` and `b` on the same volume?
+    pub fn same_volume(&self, a: &str, b: &str) -> bool {
+        match (self.resolve(a), self.resolve(b)) {
+            (Some((m, _)), Some((n, _))) => Arc::ptr_eq(&m, &n),
+            _ => false,
+        }
+    }
+
+    /// Every volume mounted, for Settings' Storage: where, what, its size
+    /// and how much is free (None where the filesystem can't say).
+    pub fn volumes(&self) -> Vec<VolumeInfo> {
+        let mounts: Vec<Arc<MountedFileSystem>> = self.mounts.lock().clone();
+        mounts.iter().map(|m| VolumeInfo {
+            path: m.path.clone(),
+            fs: m.fs.fs_name(),
+            total: m.fs.total_bytes(),
+            free: if m.read_only { None } else { m.fs.free_bytes(&*m.device) },
+            read_only: m.read_only,
+        }).collect()
+    }
+
+    /// Bytes free on the volume holding `path`. None where it can't say
+    /// (no such volume, or its filesystem doesn't know); 0 if read-only.
+    pub fn free_bytes(&self, path: &str) -> Option<u64> {
+        let (m, _) = self.resolve(path)?;
+        if m.read_only {
+            return Some(0);
+        }
+        m.fs.free_bytes(&*m.device)
     }
 
     pub fn open(&self, path: &str) -> Result<VfsFile, VfsError> {

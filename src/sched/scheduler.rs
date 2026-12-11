@@ -722,7 +722,7 @@ impl AdaptiveScheduler {
     fn quantum_mult_for(&self, pid: u32) -> u32 {
         let pm = crate::sched::process::PROCESSOR.lock();
         if let Some(proc) = pm.find(pid) {
-            let name83 = name_to_fixed32(proc.name);
+            let name83 = name_to_fixed32(&proc.name);
             if let Some(profile) = self.profiles.get(&name83) {
                 return profile.suggested_quantum_mult as u32;
             }
@@ -984,7 +984,7 @@ impl OffloadBroker {
                     None => {
                         crate::gui::desktop::notify(
                             crate::gui::desktop::NotifCategory::Warning,
-                            "MESH OFFLOAD",
+                            "Mesh offload",
                             "No capable peer available — running locally",
                         );
                         self.run_locally(capsule);
@@ -1004,7 +1004,7 @@ impl OffloadBroker {
 
                         crate::gui::desktop::notify(
                             crate::gui::desktop::NotifCategory::Info,
-                            "MESH OFFLOAD",
+                            "Mesh offload",
                             &alloc::format!(
                                 "Offload '{}' to {}?  MESH_OFFLOAD_APPROVE {:#x} / DENY",
                                 thread_name, node.to_hex(), capsule.job_id
@@ -1018,7 +1018,7 @@ impl OffloadBroker {
                     None => {
                         crate::gui::desktop::notify(
                             crate::gui::desktop::NotifCategory::Warning,
-                            "MESH OFFLOAD",
+                            "Mesh offload",
                             "No capable peer — running locally",
                         );
                         self.run_locally(capsule);
@@ -1182,7 +1182,7 @@ impl OffloadBroker {
         if !is_native {
             crate::gui::desktop::notify(
                 crate::gui::desktop::NotifCategory::Warning,
-                "MESH OFFLOAD",
+                "Mesh offload",
                 &alloc::format!(
                     "Win32 offload failed (job {:#x}) — thread not retried",
                     job_id
@@ -1234,7 +1234,7 @@ impl OffloadBroker {
     fn notify_failure(&mut self, job_id: u64, step: u32, reason: &str) {
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Error,
-            "MESH OFFLOAD FAILED",
+            "Mesh offload failed",
             &alloc::format!("job={:#x} step={}: {}", job_id, step, reason),
         );
         self.pending_results.insert(
