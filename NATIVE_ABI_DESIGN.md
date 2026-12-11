@@ -1,0 +1,571 @@
+# VEILOS Native App ABI: design plan
+
+Status: **plan, nothing built yet.** This document is the plan for VEILOS's own
+application interface, the one native apps use instead of the Windows NT
+personality. It is written against the code as it stands on 2026-12-07; every
+"exists today" claim below names the file it was checked in.
+
+## Goal
+
+A native VEILOS app calls a fixed, named, versioned set of system calls (the
+"native ABI") that gives it things a Windows `.exe` on VEILOS can't have:
+
+1. **Crews ("super threading").** The app hands the system a job split into
+   many small pieces; VEILOS runs those pieces on every CPU it has, and keeps
+   them balanced.
+2. **Mesh offload.** Pieces of a job marked as safe to ship can run on other
+   trusted VEILOS machines (Cluster Mode, `VEILOS_DESIGN.md` §5).
+3. **Seeing the real hardware.** Windows programs see one logical CPU, GPU
+   and memory made of every device in the machine (§9). A native app can
+   look behind that and ask for the hardware that suits it best: for example
+   "every NVIDIA GPU, for CUDA and ray tracing", or "the most power-efficient
+   hardware" for a background app.
+4. **Taking part in the modes.** When the user switches between Security
+   and Performance Mode, a native app is told, and changes how it runs
+   itself, with extra grants in each mode that Windows programs don't get
+   (§10).
+5. **VSH-driven apps.** A VSH script that ships with the app (and one the user
+   writes) controls the app's theme, fonts, window shape and the elements
+   inside the app's window, the same way `SHELL.VSH` controls the desktop.
+
+Windows programs keep the NT personality unchanged. They can opt in to the
+native abilities through a bridge (§8), at some extra cost; the native format
+is the recommended way to use them.
+
+**Native means native, not translated.** A native app never goes through the
+Windows layer. Where the native ABI offers something Windows also does (files,
+windows, input, threads), it offers the fastest way VEILOS can do it, not a
+copy of the Win32 call: for example events delivered through a shared-memory
+ring instead of a message pump, file reads that map or batch instead of one
+syscall per buffer, and UI described once in VSH instead of repainted by the
+app.
+
+## What exists today (checked in the code)
+
+| Piece | Where | State |
+|---|---|---|
+| Syscall entry | `arch/interrupts.rs` `syscall_entry` → `syscall_dispatch(id, a0..a3)` | Works for every process. 4 register arguments, more on the user stack (`interrupts::syscall_stack_arg`). |
+| Per-process personality | `sched/process.rs` `Process.subsystem: Box<dyn Subsystem>`, `handle_syscall` runs the process's syscall filter first | Works. This is the hook a native personality plugs into. |
+| `NativeSubsystem` | `nt/subsystem.rs` | Exists, routes `0x5000..=0x5FFF` to `userland/toolchain.rs::dispatch_native_syscall`. **No process is ever created with it**: the loader always uses `WindowsSubsystem` (`exec/loader.rs:279`). |
+| `dispatch_native_syscall` | `userland/toolchain.rs` | A stub. `SYS_WRITE` reads the user buffer with `from_raw_parts` and no `user_ptr_ok` check, `SYS_OPEN` always returns 3, `SYS_READ` returns 0. **Not safe to build on**; replace it, don't extend it. |
+| Executable loading | `exec/loader.rs`, `exec/executable.rs` | PE only (relocation, ASLR, W^X, DLL imports). `ElfFile::parse` exists but only prints. |
+| User threads | `nt/process.rs` `start_thread` / `run_thread_here` | A new thread goes on `smp::AP_WORK_QUEUE`, the least-loaded AP takes it, and it **never moves CPU again** (`sched/kthread.rs` header). No way to ask for a CPU. |
+| Kernel worker pool | `sched/workers.rs` `for_each(n, f)` | Spreads *kernel* closures over every CPU (3.7× on 4 CPUs, `HAL_DESIGN.md` 7B). Runs kernel code only; can't run user code. |
+| CPU topology | `arch/smp.rs` | CPU count and APIC IDs only. No core / SMT-sibling / package information. |
+| Mesh | `net/distributed.rs`, `net/task_capsule.rs` | Discovery, DFS, capsules, an offload broker (`sched/scheduler.rs`, `MESH_OFFLOAD_POLICY`). A capsule's "work" is the first line of its input run as a **terminal command** (`handle_task_capsule` → `execute_remote_command`). **No peer authentication**: nothing in `distributed.rs` verifies who a node is. |
+| VNR | `userland/vnr.rs` | Kernel-side ring-buffer IPC and fibers, initialised and never used (October audit, `V1_CHECKLIST.md`). |
+| VSH language | `vsh/vsh_lang.rs` | Pure interpreter with a `Host` trait (`set_system`, `call`, `add_element`, `element_prop`, `read_file`). Bounded steps and recursion. |
+| VSH kernel host | `vsh/vscript.rs` | One global interpreter, `GLOBAL_ENGINE`, for the shell. |
+| Element tree | `gui/ui_runtime.rs` | `panel row column menu button label divider icon`, live/snapshot properties, `border_radius`, gradients, shadows, cached layers. Draws the shell, not app windows. |
+| Windows | `gui/desktop.rs` `DesktopWindow` | Rectangles only (`rect`, `frameless`). Frame painted with `fill_rect`/`stroke_rect` from the global `ACTIVE_THEME`. |
+| Capabilities | `security/capability.rs` | A bitmask (`FsRead`, `IpcSend`, `GpuSubmit`, `NetConnect`, `ProcFork`, ...). No capability for threads, mesh or UI scripting yet. |
+
+So the plumbing that matters (syscall entry, per-process personality, PE
+loader, user threads, the element renderer, the VSH interpreter, mesh
+transport) exists. The native personality itself, CPU-directed threads, safe
+remote code and app-owned VSH don't.
+
+## Design
+
+### 1. The ABI: named, numbered, versioned
+
+"Static named commands" = every call has a **name** (what app code and docs
+use) and a **number** (what crosses the `syscall` instruction). The pairing is
+fixed forever once released.
+
+- A new crate next to `win32/nt_abi`: **`veil_abi`**.
+  It holds the call numbers, argument structs (`#[repr(C)]`) and status codes,
+  and is used by both the kernel and the user library, exactly as `nt_abi` is
+  shared by the kernel and `ntdll.dll` today. Changing one side without the
+  other then fails to compile.
+- Every number is `VEIL_BASE + n`, where `VEIL_BASE` is a block no Windows
+  process uses (checked in N0 against `nt_abi::sys::BASE..END`,
+  `exec::modules::UNRESOLVED_SYSCALL_BASE` = `0x0100_0000`, the console range
+  `0x4001..0x401F` and the anti-cheat ids). One numbering for both kinds of
+  process means the same `veil.dll` works in a native app and, through the
+  bridge, in a Windows one (§8). The old `0x5000` stub range is not reused,
+  so nothing half-built is reachable by accident.
+- Within the block, `n` is grouped by area, so a number tells you what it is:
+  `0x01xx` process/memory, `0x02xx` files, `0x03xx` threads and crews,
+  `0x04xx` sync (wait/wake), `0x05xx` windows/UI/VSH, `0x06xx` mesh,
+  `0x07xx` system info and hardware view (§9), `0x08xx` abilities and the
+  activity log.
+- **Rules**: a number is never reused or changed in meaning; new behaviour
+  gets a new call; argument structs start with a `size: u32` field so a struct
+  can grow without breaking old apps; `veil_sys_version()` and
+  `veil_sys_has(feature)` let an app check before calling something new.
+- Every call returns a `VeilStatus` (0 = ok, negative = error), same idea as
+  NTSTATUS. Results go out through pointers the kernel validates with
+  `user_ptr_ok` before every read or write.
+- Apps don't issue `syscall` themselves. The named functions live in
+  **`veil.dll`**, a PE DLL with plain C-ABI exports (`veil_crew_for_each`,
+  `veil_ui_open_window`, ...), written in Rust like the Win32 DLLs. Because
+  the DLL is the interface, the app's language doesn't matter:
+  - **C/C++**: `veil.h` and the import library `veil.lib`, both generated
+    from `veil_abi` so they can't drift from the kernel. Built with any
+    compiler and linker that produce x86-64 PE (clang-cl/lld-link, MSVC,
+    MinGW).
+  - **Rust**: the `veil` crate, a safe wrapper over the same exports
+    (`veil::crew::for_each(...)`, `veil::ui::open_window(...)`). A native app
+    is `#![no_std]` + `alloc` (the crate provides the allocator and panic
+    handler): Rust's `std` for the Windows target calls `kernel32`, which a
+    native process doesn't have. A `std` port is later work.
+  - Anything that does real work (the crew scheduler, event rings) is in
+    `veil.dll`, so C and Rust apps get the same behaviour.
+
+### 2. Native executable format
+
+**Decided: PE, marked as native.** A native app is a normal PE file with
+a new `Subsystem` value (a number Windows doesn't use) and a `.veil` section
+holding the app manifest (name, ABI version needed, declared abilities, VSH
+files). Reasons:
+
+- The PE loader already does relocation, ASLR, W^X and DLL imports; an ELF
+  loader is all new code to reach the same place.
+- The toolchain that builds the Win32 DLLs (`lld-link`) already produces PE.
+- The loader checks the subsystem field and creates the process with the
+  native personality instead of `WindowsSubsystem`. **A native app is
+  native-only**: it can't call NT services or load the Windows DLLs, so there
+  is never a translation step in its path.
+
+**Packaging is language-neutral.** Whatever compiled the program, one tool,
+`veilpack` (host tool, runs on Linux and Windows like `tools/mkimage`), turns
+a linked PE into a native app: it sets the subsystem value, writes the
+manifest from a `veil.toml` into the `.veil` section, and checks that the
+program imports nothing but `veil.dll` (and its own DLLs). The same tool adds
+a manifest to a Windows exe that uses the bridge (§8).
+
+### 3. Native personality (kernel)
+
+New module `src/native/` (not `userland/`, which holds the unused stubs):
+
+- `native/subsystem.rs`: `VeilSubsystem: Subsystem`, dispatching on
+  `veil_abi` numbers. Replaces the `NativeSubsystem` stub, which is deleted
+  together with `toolchain::dispatch_native_syscall`.
+- One file per area (`proc.rs`, `file.rs`, `crew.rs`, `ui.rs`, `mesh.rs`),
+  each call checked against the process's granted abilities (§7) before doing
+  anything.
+- Reuses what's there underneath: the VAD for memory, the VFS for files, the
+  handle table for objects, `kthread` for threads, `ui_runtime` for elements.
+
+### 4. Crews ("super threading")
+
+**What the ability actually is.** Splitting an app into *more threads than
+there are CPUs* makes it slower, not faster: the extra threads just take turns
+and cost switches, and on VEILOS a thread never changes CPU, so a pile-up on
+one CPU stays there. What makes an app use all the hardware is: **one worker
+per CPU, and the job cut into many more pieces than workers**, with idle
+workers taking pieces from busy ones. That's the design:
+
+- **`veil_crew_create(opts) -> crew`**: the kernel starts one user thread
+  **pinned to each online CPU** (or to a subset the app or the user's VSH
+  policy allows). Needs a new kernel path: start a user thread on a *named*
+  CPU (today `start_thread` only queues for "least loaded"). `kthread::spawn_for`
+  already takes a CPU, so this is a small change in `nt/process.rs`-style code
+  for the native side.
+- **The pieces are scheduled in user mode** by the `veil` library: each worker
+  has a deque, takes from its own end, steals from others' ends when empty.
+  No syscall per piece, which is what makes small pieces cheap. Rust API shape:
+
+  ```rust
+  veil::crew::for_each(0..1_000_000, |i| work(i));      // data-parallel
+  veil::crew::scope(|s| { s.spawn(a); s.spawn(b); });   // fork/join
+  ```
+
+- **`veil_wait(addr, expected, timeout)` / `veil_wake(addr, n)`**: a futex-style
+  pair so idle workers sleep instead of spinning, and wake when work arrives.
+  This is the one piece of new kernel synchronisation the crew needs.
+- **`veil_sys_topology()`**: CPU count, and once `smp.rs` reads it from CPUID
+  leaf 0x0B/0x1F, which CPUs are SMT siblings and which share a package. The
+  library uses it to steal from a sibling first (shared cache).
+- **Mode interaction**: in Performance Mode the focused app's crew gets the
+  existing longer slice (`FOREGROUND_SLICE_MS`); in Security Mode a crew is
+  limited to the CPUs the ability grant allows. The kernel's own worker pool
+  and the desktop keep CPU 0 responsive: a crew on CPU 0 is preempted every
+  10 ms like any user thread today.
+
+Measured target, like the `WORKERS` benchmark: a CPU-bound `for_each` close to
+N× on N CPUs in QEMU (4 CPUs: ≥3.5×), and no desktop stutter while it runs.
+
+### 5. Mesh offload
+
+Builds on crews: a piece of work can go to another machine **only if the app
+says so** for that job (explicit opt-in, as `VEILOS_DESIGN.md` §5 requires)
+and the user's `MESH_OFFLOAD_POLICY` allows it.
+
+**Prerequisite: node trust.** Today any machine that answers on port 7702 can
+be sent work and can send work, unauthenticated. Running an app's code and
+data on another machine needs, before anything else:
+
+- user-initiated pairing (both machines show a code, the user confirms),
+- a per-node key pair, stored like the account saved keys,
+- every mesh connection authenticated and encrypted with it (the TLS code in
+  `net/tls.rs` or a Noise-style handshake), and unpaired nodes refused.
+
+**What gets shipped.** Not a terminal command (today's capsule) and not a
+thread (shared memory over a network is out of scope by design). A *mesh
+kernel*: a function in a native module with a fixed shape,
+`fn(input: &[u8]) -> Vec<u8>`, named by **module hash + export name**.
+
+- `veil_mesh_submit(module_hash, export, input, flags) -> job`;
+  `veil_mesh_wait(job)`. The `veil` library wraps this as
+  `veil::crew::for_each_mesh(pieces, kernel)`: pieces run locally by default
+  and spill to paired nodes when the broker decides it's worth the network
+  cost.
+- The remote node fetches the module by hash (from DFS, cached, hash checked
+  before load), runs it in a **fresh native process with no abilities at all**
+  (no files, no network, no UI: input in, output out), with a time and memory
+  limit, then returns the output. The `TaskCapsule` wire format gets a new
+  capsule kind for this; the terminal-command path stays for the `REMOTE`
+  shell command only.
+- If a node drops or times out, the piece reruns locally. The app sees the
+  same result either way, so pieces must be pure (same input → same output);
+  the docs say so and the library can't enforce it.
+
+### 6. VSH-driven apps
+
+Each native app that opts in gets **its own VSH interpreter**, not the shell's
+`GLOBAL_ENGINE`. Its host (`AppHost`, implementing `vsh_lang::Host`) reaches
+that app's own windows freely. Anything beyond them (a notification, launching
+another app, the clipboard, opening a file) is a host function the script can
+call **only if the app declared the matching ability** (§7), and every such
+call is written to the activity log (§7). The desktop and other apps' windows
+stay out of reach.
+
+- **Where scripts come from**: `ui.vsh` shipped in the app package (the app's
+  default look and layout), then the user's override
+  (a per-user file such as `/USER/<name>/APPS/<app>.vsh`; path to be decided) if present, loaded after it, so the user wins.
+  Same limits as the shell: bounded steps, bounded recursion.
+- **What a script controls**:
+  - *Theme and fonts*: the app inherits the system `THEME` object; the script
+    can `set APP_THEME = {...}` with any subset of the theme contract keys
+    (`background`, `accent`, `font_family`, `font_size`, `border_radius`, ...).
+  - *Window shape*: `set WINDOW_SHAPE = { radius: 12 }` (rounded),
+    `{ radii: [12, 12, 0, 0] }`, or `{ mask: "shape.png" }`; plus
+    `WINDOW_FRAME = "system" | "none" | "script"` (with `"script"` the title
+    bar and buttons are elements the script adds).
+  - *Elements inside the app*: the same `element.panel/row/button/label/...`
+    model the shell uses, rendered by `ui_runtime` into the app's window
+    instead of onto the desktop.
+- **Talking between app and script** (both directions, through the kernel):
+  - app → script: `veil_ui_set(window, "name", value)` writes a script
+    variable; live properties that read it update on their own (this is how
+    `ui_runtime` already works: variable writes trigger re-evaluation).
+  - script → app: handlers call `emit("event_name", payload)`; the app reads
+    events with `veil_ui_next_event(window, &mut ev)` (blocking or polled).
+  - an app can also draw into a `canvas` element itself (a shared pixel
+    buffer), for content VSH can't describe (a game view, an image editor).
+- **Kernel work needed**:
+  - `DesktopWindow` gains a shape (per-corner radii or a mask) used for
+    painting, the shadow, hit-testing (clicks outside the shape fall through)
+    and the compositor's damage tracking.
+  - The frame painter reads a per-window theme override instead of only the
+    global `ACTIVE_THEME`.
+  - `ui_runtime` instances get a target: desktop (today) or a window's
+    content area.
+  - A `canvas` element kind.
+
+### 7. Abilities and security
+
+**Abilities are declared up front.** Every ability an app may use is listed
+in its manifest (§2). The kernel reads the list when the process starts,
+shows it to the user on first launch (and again if an update adds one), and
+fixes it for the life of the process: a call needing an ability that wasn't
+declared is refused, in Performance Mode too, and logged. An app can drop
+abilities at run time but never gain one. So what an app *could* do is known
+before it runs, which is what makes unwanted behaviour easy to spot.
+
+| Ability | Lets the app | Default |
+|---|---|---|
+| `crew` | create crews, pin threads | granted |
+| `crew.all_cpus` | use CPU 0 / every CPU | granted in Performance Mode, asked in Security Mode |
+| `mesh` | submit mesh kernels | asked, and only with paired nodes and `MESH_OFFLOAD_POLICY` ≠ `Disabled` |
+| `ui.script` | load `ui.vsh` | granted |
+| `ui.user_script` | let the user's override script apply | granted (the user owns their machine) |
+| `files.*`, `net.*` | as the existing `Capability` bits | as today |
+
+| `hw.inspect` | list the individual devices behind the logical ones, with vendor and model (§9) | granted, logged (a detailed device list can identify a machine) |
+| `ui.notify`, `ui.launch`, `ui.clipboard` | script or app actions outside its own windows | asked |
+
+These become new `Capability` bits in `security/capability.rs`, checked in the
+native dispatcher. The syscall filter in `Process::handle_syscall` already
+runs first, so sandbox policy applies to native calls with no extra work.
+
+**Activity log.** Every action outside the app's own windows and memory
+(abilities used: files outside the app's folder, network, mesh submissions,
+notifications, launches, clipboard), whether the app's code or its VSH script
+did it, gets a line in `/etc/log/apps.log`: time, user, app, ability, target
+(the file, host or app), allowed or refused. Repeats of the same action are
+counted on one line rather than flooding the log. Refusals also go to the
+security log through `security::access::seclog`, next to sign-in and
+permission events. A terminal command (`APPLOG <app>`) and a VSH call let the
+user read an app's history.
+
+### 8. Windows programs: the bridge
+
+**Decided: Windows programs can opt in**, at more overhead than native apps.
+
+- A Windows exe links `veil.dll` like any other DLL and gets a manifest from
+  `veilpack` (the PE format is the same, only the subsystem value stays
+  Windows). Without a manifest it can't use any native call.
+- `WindowsSubsystem::handle_syscall` sends the `VEIL_BASE` block to the native
+  dispatcher, with the same ability checks and logging.
+- What it can use: crews, mesh, system info, and native windows it opens
+  through `veil_ui_*`. Its Win32 windows (HWNDs) stay Win32: VSH doesn't
+  reach into them.
+- The overhead, and why native is recommended: the program still runs on the
+  Win32 layer for everything else (its files, its message loop, its
+  graphics), its crew workers coexist with threads the Windows CRT and
+  thread pool create, and data passed between Win32 and native calls has to
+  be converted by the program.
+
+### 9. Seeing the real hardware ("peering through the smoke")
+
+**What Windows programs see.** The HAL's rule (`HAL_DESIGN.md`, Proposed
+architecture) is that software sees **one device per class**: one logical
+GPU, one CPU, one block of memory, built from every device in the machine,
+so a Windows program written for "the GPU" can't restrict itself to one card
+and leave the others idle. Where that stands today:
+
+- *CPU*: already one. Windows programs get `NumberOfProcessors` = every
+  online CPU (`exec/loader.rs`), and their threads are spread over all of
+  them.
+- *Memory*: already one block. VEILOS has no NUMA nodes and reports none.
+- *GPU*: `lgpu` is the logical GPU, with CPU cores as its only backends so
+  far. Real GPUs of different makes as backends are the HAL's
+  [several-GPU plan](HAL_DESIGN.md#several-gpus-of-different-makes-planned)
+  (MG1–MG4), on top of WDDM W5–W7, none of it built yet. One limit carries
+  over to here: a vendor's driver produces commands only its own GPU can run,
+  so work is split **above** the vendor drivers, in VEILOS's own runtimes and
+  job formats. A program that calls a vendor's own API (CUDA on Windows)
+  talks to that vendor's devices directly; the single logical GPU covers the
+  APIs VEILOS implements (D3D, OpenGL, Vulkan loader, `lgpu` jobs).
+- The logical devices are made of **local** hardware. Mesh nodes add
+  compute only through mesh kernels (§5), never as memory or a GPU inside a
+  Windows program: a network can't stand in for RAM or a PCIe bus.
+
+**What a native app can do instead.** Ask what is behind the logical
+devices, and say what it wants:
+
+- **`veil_hw_list(class, &mut out)`** (ability `hw.inspect`): every device
+  behind a logical one, each with: class (CPU core, GPU, memory),
+  vendor and model, generation, features (compute APIs such as CUDA, ROCm,
+  oneAPI, Vulkan compute; hardware ray tracing; video encode/decode), memory
+  size, measured speed (the per-backend shares `lgpu` already has to learn,
+  HAL MG2), and power class (efficient / balanced / performance). For CPUs:
+  which cores are performance or efficiency cores (CPUID leaf 0x1A) and which
+  share a core (SMT) or a cache. Without the ability an app can still place
+  itself (below), it just can't read the list.
+- **`veil_hw_place(&request) -> device set`**: a request has
+  - an **objective**: `performance`, `efficiency`, `balanced` or `default`;
+  - **requirements** (the request fails if nothing matches): e.g.
+    `vendor = nvidia`, `feature = raytracing`;
+  - **preferences** (used if possible, ignored if not): the same filters, in
+    order;
+  - a **spread**: `all` (every matching device, work split between them) or
+    `one` (the single best match).
+
+  "Every NVIDIA GPU, CUDA and ray tracing, all of them" is
+  `require vendor=nvidia, feature=cuda+raytracing, spread=all`. A background
+  app is `objective=efficiency`: efficiency cores, the low-power GPU.
+- **Using a device set.** Crews (§4) take a CPU set (pin workers only to the
+  cores in it); GPU jobs and native graphics submitted to a GPU set are split
+  across its devices by `lgpu` with shares by measured speed (HAL MG2); a set
+  with one device is just that device.
+- **Placement in the manifest.** An app can state its default placement in
+  `veil.toml` (`placement = "efficiency"`) so it starts in the right place
+  before running any code.
+- **The user wins.** The user's VSH policy can override any app's placement
+  (per app, like Windows' per-app graphics preference, `WDDM_DESIGN.md`
+  "Choosing a program's GPU"), and Performance Mode can reserve the fastest
+  hardware for the focused app. A placement request is a request: the kernel
+  answers with the set it actually granted, which may be smaller.
+- **Changes while running.** A GPU hot-plugged in or out (HAL 7F), or a
+  device put to sleep, changes what a set holds. The app gets an event
+  (`veil_hw_next_event`) and its next job uses the new set; `lgpu` already
+  has to move work off a backend that disappears.
+
+**What "efficient" needs to be real.** Sending light work to a low-power GPU
+only saves power if the others sleep while idle: that's runtime power
+management for bound devices (HAL 7G covers only unbound ones) and WDDM's GPU
+power calls. Efficiency cores need the CPU's hybrid information, which no
+VM in QEMU exposes, so that part is tested on a real hybrid CPU.
+
+**GPU programming in a native app: VEILOS's own compute API (decided).**
+Vendor APIs such as CUDA, OptiX and ROCm are Windows libraries
+(`nvcuda.dll` etc.) that call `kernel32` and the D3DKMT interface, so a
+native-only app can't load them, and each only ever reaches one vendor's
+cards. Instead VEILOS provides **a native compute and ray-tracing API that
+works on every vendor's hardware**:
+
+- The app writes its GPU kernels and ray-tracing work once, for VEILOS's API.
+  VEILOS runs them on each vendor's driver itself, through the driver's
+  Vulkan or D3D12 path, which VEILOS hosts (WDDM W6–W7), and on CPU cores
+  through `lgpu` where that helps (HAL MG2).
+- Placement (above) decides where: one GPU, every NVIDIA card, or every GPU
+  of any make plus the CPUs. "Give me NVIDIA" is a preference about speed or
+  features, never the only way the app can run.
+- This follows the OS's principle of using all the hardware the user has
+  rather than limiting a program to one vendor's devices.
+
+Not chosen: a separate Windows-mode helper process for CUDA code, and an
+exception letting native apps load vendor libraries (which would break
+decision 2). Existing CUDA programs still run as Windows programs.
+
+The API's design (kernel language or intermediate format, memory model,
+ray-tracing scene format) gets its own plan when the GPU work reaches it.
+
+### 10. Taking part in Security and Performance Mode
+
+**What the modes do today (checked in the code).** The mode is one global
+switch (`security/policy.rs`, `PERFORMANCE`), and programs don't know it
+exists. Everything it changes is applied *to* programs from outside:
+
+| Checked in | Security Mode | Performance Mode |
+|---|---|---|
+| `fs/block.rs` | write-through, 1 MiB disk cache | write-back, 64 MiB, flushed within 1 s |
+| `sched/kthread.rs` | 10 ms slices | the focused program's threads get 30 ms |
+| `security/mode.rs` | role limits, cross-process checks, `/var/log/audit.log`, W^X, `/system` and `/etc` root-only | role limits kept; cross-process checks, audit log and W^X off |
+| `mm/aslr.rs` | randomised stacks and heap bases | not randomised |
+| `arch/interrupts.rs` | a SMAP fault ends the program | logged and allowed |
+| `security/capability.rs` `gate` | checks | **skips every check** (used by VNR, network, TLS) |
+| `net/network.rs` firewall | rules apply | **bypassed entirely** |
+| `gfx/gpu_driver.rs` | commands queued and checked | submitted directly; VRAM mapping allowed (model only, no real GPU yet) |
+| `security/sandbox.rs` | the *active* process gets its saved profile back | the *active* process (only that one) gets the "performance" profile |
+
+Ring 0 for programs (`policy::run_task`) was ruled out and is unused, even
+though `VEILOS_DESIGN.md` still describes it. So a Windows program is
+handled in bulk: the whole system flips, the foreground process is moved
+from one profile to the other, and some protections switch off for
+everything at once (the firewall and `gate` bypasses) because a Windows
+program can't say what it actually needs.
+
+**What changes for a native app.** The app is told about the mode and
+changes how it runs, inside limits it declared in advance:
+
+1. **Two declared profiles.** The manifest lists the abilities and grants the
+   app wants in each mode (`[mode.security]` and `[mode.performance]` in
+   `veil.toml`). On a switch the kernel applies the app's own profile for
+   the new mode, not a generic one. Neither profile can exceed what the
+   user approved (§7), and the global bypasses above never apply to native
+   apps: their abilities are checked in both modes.
+2. **A switch the app takes part in.** The kernel sends `ModeChanging { to,
+   deadline }` through the app's event ring. The app gets ready (flushes
+   what must be durable, wipes secrets it won't keep, drops or builds
+   caches, resizes its crew) and answers `veil_mode_ready()`. At the
+   deadline (a fraction of a second, user-settable) the kernel applies the
+   new profile whether or not the app answered, then sends `ModeChanged`.
+   Anything that must not survive into Security Mode (the grants below) is
+   taken away by the kernel regardless of the app, so a slow or hostile app
+   can't keep it.
+3. **`veil_mode_get()`** and the `ModeChanged` event let an app read the mode
+   any time, for example a game switching its own quality settings.
+
+**Grants a native app can get in Performance Mode.** Each one removes
+overhead from the app's *own* work and never gives it a way into other
+programs or the kernel. Each must be declared, and the user can refuse any.
+
+| Grant | What it does | Builds on |
+|---|---|---|
+| `perf.rings` | Submission and completion rings shared with the kernel (file I/O, UI updates, crew wake-ups) so many requests cost one system call or none; in Performance Mode a kernel thread can poll the ring so the app makes no system calls at all | the event rings of §6, `vnr.rs`'s ring buffer idea |
+| `perf.cores` | Reserved CPUs: the app's crew gets cores no other user thread is scheduled on, with device interrupts routed elsewhere | per-CPU thread lists in `kthread.rs`; MSI/MSI-X targets in `hal/pci.rs` (`enable_msi(vector, apic_id)`) and the I/O APIC routes |
+| `perf.slice` | Longer slices or none on reserved cores | `FOREGROUND_SLICE_MS` today applies to one process; this makes it per crew |
+| `perf.memory` | Memory committed and mapped up front (no demand-zero faults while running), and 2 MiB pages | the demand-zero path in `nt/demand.rs`; 2 MiB user pages are new (the mapper doesn't make them today) |
+| `perf.writeback` | The app's files written back instead of through, with `veil_file_sync` for the moments it needs durability. In Security Mode an app may still mark its own scratch and cache folders write-back, because it knows they're disposable | the write-back cache in `fs/block.rs`, made per file instead of global |
+| `perf.flows` | Network connections to endpoints the app declared are approved once, then skip per-packet rule checks. This replaces the global firewall bypass for native apps | `net/network.rs` firewall |
+| `perf.gpu` | Direct submission to the GPU queues of its device set (§9), without going through the kernel per command | WDDM W5 (contexts, fences); later, with the native compute API |
+| `perf.prefetch` | The app tells the kernel what it will read next (`veil_hint`) so it's read ahead | the block cache; the adaptive scheduler's profiles (`sched/scheduler.rs`) |
+
+**Grants a native app can get for security (in either mode).** These are
+things a Windows program can't ask for, because they need the program's
+cooperation:
+
+| Grant | What it does | Builds on |
+|---|---|---|
+| `sec.drop` | Drop abilities for good at run time, or after a phase (for example after loading its files, give up `files.*`) | §7 (abilities can only shrink) |
+| `sec.cells` | Run part of itself (a file parser, a plugin) as a *cell*: a separate process with fewer abilities or none, talking to the app through a ring. The same mechanism as mesh kernels (§5), run locally | the native process model, §5 |
+| `sec.secret` | Mark memory as secret: never written to the crash log or a dump, not readable by debugging or cross-process access even in Performance Mode, wiped on free and on a switch to Security Mode | frames are already zeroed when freed (`mm/memory.rs` `deallocate_frame`); exclusion from `sys/crash.rs` and `ProcTrace` is new |
+| `sec.seal` | Seal regions of its own memory so their protection can't change again (code stays read-only and executable, data never executable), even in Performance Mode where W^X is off | the VAD (`nt/memory.rs`) |
+| `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which has to be fixed first |
+| `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process |
+| `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop | the desktop's input routing; `distributed.rs`'s remote desktop |
+| `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified | package signing (needs the native package format, N10) |
+
+Where the CPU supports it, native apps also run with **shadow stacks**
+(Intel CET / AMD shadow stack) in Security Mode, which protects return
+addresses from being overwritten. VEILOS doesn't enable CET today, and
+Windows programs would need their own opt-in, so this is native-first.
+
+**What this needs, beyond the grants themselves:**
+- a per-process mode profile in the kernel, applied on a switch to every
+  native process (today only the active process is touched,
+  `sandbox::on_performance_mode`);
+- the switch protocol (events, deadline, forced revocation);
+- for native processes, the abilities checked in both modes instead of
+  `capability::gate`'s Performance Mode bypass. (That bypass, and the
+  firewall's, also affect the kernel's own VNR, network and TLS callers;
+  worth revisiting separately.)
+
+## Proposed order
+
+Each step ends with something that boots and can be checked, like the HAL and
+Win32 plans.
+
+| Step | Work | Done when |
+|---|---|---|
+| **N0** | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
+| **N1** | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
+| **N2** | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
+| **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
+| **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
+| **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
+| **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
+| **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
+| **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
+| **N9** | Modes (§10): the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | A test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
+| **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
+
+N9 needs N1 and the event rings of N3; its grants can land one at a time.
+N2 and N3 are independent once N1 is done; either can go first. N5 must come
+before N6. N7 can come any time after N2. N8's CPU part needs only N2; its
+GPU part waits on WDDM and the HAL's MG steps.
+
+## Decisions
+
+Answered on 2026-12-07:
+
+1. **Executable format**: PE with a native subsystem value and a `.veil`
+   manifest section.
+2. **Native apps are native-only**: no Win32 DLLs. The native ABI provides
+   faster or more efficient ways to do what Windows programs do, instead of
+   going through the translation layer.
+3. **Windows programs can opt in** through the bridge (§8), with more
+   overhead; native is recommended.
+4. **C and Rust from the start.** The language doesn't matter once the
+   program is linked to `veil.dll` and packaged by `veilpack`.
+5. **App scripts can act outside their own window**, but only with abilities
+   declared before the app runs, and every such action is logged.
+6. **Mesh scope**: local network first (machines on the same network,
+   found by broadcast). The WAN relay (machines in other places, through a
+   relay server) comes later, after pairing works on the LAN.
+7. **Native apps see the real hardware** behind the logical devices and can
+   ask for the best match by vendor, feature or objective (performance,
+   efficiency), using one device or all that match (§9). Windows programs
+   keep seeing one logical device per class.
+8. **GPU programming in native apps goes through VEILOS's own compute and
+   ray-tracing API**, which runs on every vendor's hardware, not through
+   vendor APIs like CUDA (§9). It follows the principle of using all the
+   hardware the user has.
+9. **Native apps take part in the modes**: told about a switch, given time
+   to adapt, and run under their own declared profile for each mode, with
+   Performance and security grants Windows programs don't get (§10).
+
+Still open:
+
+- **Per-app mode**: may the user put one native app in Performance Mode
+  while the system stays in Security Mode (or the reverse)? The profiles in
+  §10 make this possible, since the kernel already applies them per app.
+- **Approving Performance grants**: does the user approve them once per app
+  (at first launch, with the other abilities) or each time Performance Mode
+  starts?

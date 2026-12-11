@@ -128,6 +128,8 @@ pub struct NtfsFileSystem {
     pub bytes_per_cluster:   u32,
     pub mft_lcn:             u64,
     pub mft_record_size:     u32,   // bytes per MFT record (typically 1024)
+    /// The volume's size in sectors (the boot sector's).
+    pub total_sectors:       u64,
 }
 
 // =====================================================================
@@ -739,6 +741,13 @@ impl NtfsFileSystem {
 // =====================================================================
 
 impl FileSystem for NtfsFileSystem {
+    fn total_bytes(&self) -> Option<u64> {
+        Some(self.total_sectors * self.bytes_per_sector as u64)
+    }
+
+    fn fs_name(&self) -> &'static str {
+        "NTFS"
+    }
 
     fn list_dir(&self, device: &dyn BlockDevice, path: &str) -> Result<Vec<DirEntry>, VfsError> {
         let dir_num = if path.is_empty() || path == "/" {
@@ -832,5 +841,6 @@ pub fn detect(device: &dyn BlockDevice) -> Option<alloc::boxed::Box<dyn FileSyst
         bytes_per_cluster,
         mft_lcn: { bpb.mft_lcn },
         mft_record_size,
+        total_sectors: { bpb.total_sectors },
     }))
 }

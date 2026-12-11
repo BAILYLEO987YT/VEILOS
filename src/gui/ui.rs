@@ -465,41 +465,88 @@ pub fn commit_dirty_rect(x: usize, y: usize, w: usize, h: usize) {
 /// split into bands and copied on every CPU (lgpu, HAL step 7C).
 fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
     let bright = crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32;
-    if bright < 100 {
-        commit_dimmed(bb_ptr, x, y, w, h, bright * 256 / 100);
-        return;
-    }
-    let src = crate::gfx::lgpu::Surface { ptr: bb_ptr, width: screen_w(), height: screen_h(), stride: screen_w() };
-    let (x1, y1) = ((x + w).min(screen_w()), (y + h).min(screen_h()));
+    let k = bright * 256 / 100;
+    let (sw, sh) = (screen_w(), screen_h());
+    let src = crate::gfx::lgpu::Surface { ptr: bb_ptr, width: sw, height: sh, stride: sw };
+    let bb = bb_ptr as usize;
     for head in crate::gfx::graphics::HEADS.lock().iter() {
         let fb = &head.fb;
-        let (hx0, hx1) = (x.max(head.x), x1.min(head.x + fb.width));
-        let hy1 = y1.min(fb.height);
-        if hx0 >= hx1 || y >= hy1 {
+        // How this display shows the back buffer: at the scale, and
+        // enlarged further under the magnifier (gui::magnifier).
+        let v = crate::gui::magnifier::show_of(head);
+        let (vw, vh) = v.view_size();
+        // The part of the rectangle it shows, on the desktop...
+        let lx0 = (x as i32).max(v.vx).max(v.hx);
+        let ly0 = (y as i32).max(v.vy);
+        let lx1 = ((x + w) as i32).min(v.vx + vw).min(v.hx + v.lw).min(sw as i32);
+        let ly1 = ((y + h) as i32).min(v.vy + vh).min(v.lh).min(sh as i32);
+        if lx0 >= lx1 || ly0 >= ly1 {
             continue;
         }
-        let target = crate::gfx::lgpu::Surface { ptr: fb.base_addr as *mut u32, width: fb.width, height: fb.height, stride: fb.stride };
-        // A head a Windows driver presents keeps its copy in ordinary
-        // memory: send the driver only what differs from it (a full
-        // repaint for a blinking caret changes a few pixels, and each
-        // present copies through the GPU).
-        let (hx0, y, hx1, hy1) = if head.wddm.is_some() {
-            match changed(bb_ptr, screen_w(), fb.base_addr as *const u32, fb.stride, head.x, hx0, y, hx1, hy1) {
-                Some(r) => r,
-                None => continue,
-            }
+        // ... and on the display.
+        let (dx0, dy0) = v.to_display(lx0, ly0);
+        let (dx1, dy1) = v.to_display(lx1, ly1);
+        let (dx0, dy0) = (dx0.max(0) as usize, dy0.max(0) as usize);
+        let (dx1, dy1) = ((dx1.max(0) as usize).min(fb.width), (dy1.max(0) as usize).min(fb.height));
+        if dx0 >= dx1 || dy0 >= dy1 {
+            continue;
+        }
+        if v.z == 1 && k >= 256 {
+            // One to one: through the logical GPU, banded over every CPU.
+            // A head a Windows driver presents keeps its copy in ordinary
+            // memory: send the driver only what differs from it (a full
+            // repaint for a blinking caret changes a few pixels, and each
+            // present copies through the GPU). Display pixel (dx, dy) is
+            // logical (hx + dx, dy) here.
+            let hx = v.hx as usize;
+            let (dx0, dy0, dx1, dy1) = if head.wddm.is_some() {
+                match changed(bb_ptr, sw, fb.base_addr as *const u32, fb.stride, hx, hx + dx0, dy0, hx + dx1, dy1) {
+                    Some((x0, y0, x1, y1)) => (x0 - hx, y0, x1 - hx, y1),
+                    None => continue,
+                }
+            } else {
+                (dx0, dy0, dx1, dy1)
+            };
+            let target = crate::gfx::lgpu::Surface { ptr: fb.base_addr as *mut u32, width: fb.width, height: fb.height, stride: fb.stride };
+            let dst = crate::gfx::lgpu::Rect::new(dx0, dy0, dx1, dy1);
+            crate::gfx::lgpu::execute(&[crate::gfx::lgpu::Op::Copy { src, src_x: hx + dx0, src_y: dy0, dst, transparent: None }], &target);
+            crate::gfx::graphics::presented(head, dx0, dy0, dx1 - dx0, dy1 - dy0);
+            continue;
         } else {
-            (hx0, y, hx1, hy1)
-        };
-        let dst = crate::gfx::lgpu::Rect::new(hx0 - head.x, y, hx1 - head.x, hy1);
-        crate::gfx::lgpu::execute(&[crate::gfx::lgpu::Op::Copy { src, src_x: hx0, src_y: y, dst, transparent: None }], &target);
-        crate::gfx::graphics::presented(head, hx0 - head.x, y, hx1 - hx0, hy1 - y);
+            // Each display pixel takes the logical pixel under it (scaled by
+            // `k`/256 for the brightness slider): rows in bands of 16, on
+            // every CPU.
+            let (base, stride) = (fb.base_addr as usize, fb.stride);
+            let (vx, vy, z) = (v.vx as usize, v.vy as usize, v.z as usize);
+            let bands = (dy1 - dy0).div_ceil(16);
+            crate::sched::workers::for_each(bands, &|b| {
+                for row in dy0 + b * 16..(dy0 + b * 16 + 16).min(dy1) {
+                    let src_row = (vy + row / z) * sw;
+                    for col in dx0..dx1 {
+                        // SAFETY: the source is inside the back buffer (the
+                        // part shown lies on it) and the destination inside
+                        // this display's framebuffer.
+                        unsafe {
+                            let p = *((bb as *const u32).add(src_row + vx + col / z));
+                            let p = if k >= 256 {
+                                p
+                            } else {
+                                (((p & 0x00FF_00FF) * k >> 8) & 0x00FF_00FF) | (((p & 0x0000_FF00) * k >> 8) & 0x0000_FF00)
+                            };
+                            core::ptr::write_volatile((base as *mut u32).add(row * stride + col), p);
+                        }
+                    }
+                }
+            });
+        }
+        crate::gfx::graphics::presented(head, dx0, dy0, dx1 - dx0, dy1 - dy0);
     }
 }
 
 /// The part of [x0, x1) x [y0, y1) (logical coordinates) where the back
 /// buffer differs from a head's copy (`head` holds logical column `hx`
-/// at its column 0): the bounding box, None if nothing changed.
+/// at its column 0): the bounding box, None if nothing changed. Only for a
+/// head shown one to one (no scaling, no magnifier).
 #[allow(clippy::too_many_arguments)]
 fn changed(bb: *mut u32, bb_stride: usize, head: *const u32, head_stride: usize, hx: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<(usize, usize, usize, usize)> {
     let row = |y: usize| unsafe {
@@ -524,38 +571,6 @@ fn changed(bb: *mut u32, bb_stride: usize, head: *const u32, head_stride: usize,
     top.map(|t| (lo, t, hi, bottom))
 }
 
-/// `commit_from` with every pixel scaled by `k`/256 (the brightness slider):
-/// rows in bands of 16, on every CPU.
-fn commit_dimmed(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize, k: u32) {
-    let (x1, y1) = ((x + w).min(screen_w()), (y + h).min(screen_h()));
-    let sw = screen_w();
-    let bb = bb_ptr as usize;
-    for head in crate::gfx::graphics::HEADS.lock().iter() {
-        let fb = &head.fb;
-        let (hx0, hx1) = (x.max(head.x), x1.min(head.x + fb.width));
-        let hy1 = y1.min(fb.height);
-        if hx0 >= hx1 || y >= hy1 {
-            continue;
-        }
-        let (base, stride, hx) = (fb.base_addr as usize, fb.stride, head.x);
-        let bands = (hy1 - y).div_ceil(16);
-        crate::sched::workers::for_each(bands, &|b| {
-            for row in y + b * 16..(y + b * 16 + 16).min(hy1) {
-                for col in hx0..hx1 {
-                    // SAFETY: inside the back buffer and this head's framebuffer.
-                    unsafe {
-                        let p = *((bb as *const u32).add(row * sw + col));
-                        let rb = ((p & 0x00FF_00FF) * k >> 8) & 0x00FF_00FF;
-                        let g = ((p & 0x0000_FF00) * k >> 8) & 0x0000_FF00;
-                        core::ptr::write_volatile((base as *mut u32).add(row * stride + col - hx), rb | g);
-                    }
-                }
-            }
-        });
-        crate::gfx::graphics::presented(head, hx0 - head.x, y, hx1 - hx0, hy1 - y);
-    }
-}
-
 /// Commits a dirty rect AND redraws the cursor on hardware if it overlaps the region.
 ///
 /// App tasks should use this instead of bare `commit_dirty_rect` so that
@@ -565,11 +580,8 @@ pub fn commit_dirty_rect_and_cursor(x: usize, y: usize, w: usize, h: usize) {
 
     // Check whether the cursor overlaps the committed region and needs redrawing.
     let wm = WINDOW_MANAGER.lock();
-    let cx = wm.cursor_x;
-    let cy = wm.cursor_y;
-    const CW: usize = 8;
-    const CH: usize = 8;
-    let overlaps = !(cx >= x + w || cx + CW <= x || cy >= y + h || cy + CH <= y);
+    let (cx, cy, cw, ch) = crate::gui::pointer::drawn_area();
+    let overlaps = !(cx >= x + w || cx + cw <= x || cy >= y + h || cy + ch <= y);
     if overlaps {
         wm.draw_cursor_hw();
     }
@@ -1272,11 +1284,20 @@ pub fn draw_decoded_rgb_ext(pixels: &[u8], width: i32, height: i32, channels: us
 // -----| JPEG decoder (zune-jpeg, no_std) |-----
 
 pub fn decode_jpeg(raw: &[u8]) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
+    decode_jpeg_within(raw, usize::MAX)
+}
+
+/// decode_jpeg, but None for an image of more than `max_pixels` (read from
+/// its header first, so nothing big is allocated for it).
+pub fn decode_jpeg_within(raw: &[u8], max_pixels: usize) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
 
     let cursor = ZCursor::new(raw);
     let mut decoder = JpegDecoder::new(cursor);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    if w.saturating_mul(h) > max_pixels { return None; }
     let pixels = decoder.decode().ok()?;
     let (w, h) = decoder.dimensions()?;
     
@@ -1294,12 +1315,21 @@ pub fn draw_jpeg_atomic(raw: &[u8], x: i32, y: i32, target_w: Option<i32>, targe
 // -----| PNG decoder (zune-png, no_std) |-----
 
 pub fn decode_png(raw: &[u8]) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
+    decode_png_within(raw, usize::MAX)
+}
+
+/// decode_png, but None for an image of more than `max_pixels` (read from
+/// its header first).
+pub fn decode_png_within(raw: &[u8], max_pixels: usize) -> Option<(i32, i32, usize, alloc::vec::Vec<u8>)> {
     use zune_png::PngDecoder;
     use zune_png::zune_core::bytestream::ZCursor;
     use zune_png::zune_core::colorspace::ColorSpace;
 
     let cursor = ZCursor::new(raw);
     let mut decoder = PngDecoder::new(cursor);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    if w.saturating_mul(h) > max_pixels { return None; }
     let pixels = decoder.decode_raw().ok()?;
     let (w, h) = decoder.dimensions()?;
     let cs = decoder.colorspace()?;
@@ -1557,10 +1587,8 @@ impl WindowManager {
     /// thing written to hardware after every commit, so it always sits on top
     /// of everything without corrupting the composited scene.
     pub fn draw_cursor_hw(&self) {
-        let white = Color { r: 255, g: 255, b: 255 };
-        let black = Color { r: 0,   g: 0,   b: 0   };
-        plot_pixels_hw(self.cursor_x, self.cursor_y, 8, 8, white);
-        plot_pixels_hw(self.cursor_x + 2, self.cursor_y + 2, 4, 4, black);
+        // In the shape the pointer has there (gui::pointer).
+        crate::gui::pointer::draw(self.cursor_x, self.cursor_y);
     }
 }
 

@@ -2,7 +2,7 @@ use conquer_once::spin::Lazy;
 use crossbeam_queue::ArrayQueue;
 use x86_64::instructions::port::Port;
 use spin::Mutex;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 static MOUSE_BYTE_QUEUE: Lazy<ArrayQueue<u8>> = Lazy::new(|| ArrayQueue::new(256));
 
@@ -27,6 +27,38 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
     dy: 0,
     wheel: 0,
 });
+
+/// The buttons as the last report had them (bit 0 left, bit 1 right), and
+/// the presses of each so far. Kept here, not only in MOUSE_STATE, so that
+/// a report that finds MOUSE_STATE locked still counts: the desktop compares
+/// the presses with the ones it has seen, and a click that came and went
+/// between two of its polls isn't lost (desktop::poll_input).
+static BUTTONS: AtomicU8 = AtomicU8::new(0);
+static LEFT_PRESSES: AtomicU32 = AtomicU32::new(0);
+static RIGHT_PRESSES: AtomicU32 = AtomicU32::new(0);
+
+/// A report's buttons: count the presses. ISR-safe (atomics only).
+pub fn note_buttons(left: bool, right: bool) {
+    let now = left as u8 | (right as u8) << 1;
+    let was = BUTTONS.swap(now, Ordering::AcqRel);
+    if now & 1 != 0 && was & 1 == 0 {
+        LEFT_PRESSES.fetch_add(1, Ordering::AcqRel);
+    }
+    if now & 2 != 0 && was & 2 == 0 {
+        RIGHT_PRESSES.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The buttons now (left, right), from the latest report.
+pub fn buttons() -> (bool, bool) {
+    let b = BUTTONS.load(Ordering::Acquire);
+    (b & 1 != 0, b & 2 != 0)
+}
+
+/// Presses so far (left, right).
+pub fn presses() -> (u32, u32) {
+    (LEFT_PRESSES.load(Ordering::Acquire), RIGHT_PRESSES.load(Ordering::Acquire))
+}
 
 /// Bytes in a packet: 3, or 4 once the mouse says it has a wheel.
 static PACKET_SIZE: AtomicUsize = AtomicUsize::new(3);
@@ -90,18 +122,25 @@ pub fn add_byte_and_process(byte: u8) {
         if (flags & 0x10) != 0 { dx -= 256; }
         if (flags & 0x20) != 0 { dy -= 256; }
 
+        let (left, right) = ((flags & 0x01) != 0, (flags & 0x02) != 0);
+        note_buttons(left, right);
+
         // try_lock: non-blocking. If the async task holds the lock right now
         // we skip this packet rather than spinning inside an ISR. The next
-        // packet (a few milliseconds later) will catch up on position.
+        // packet (a few milliseconds later) will catch up on position; the
+        // buttons are in BUTTONS already.
         if let Some(mut state) = MOUSE_STATE.try_lock() {
             // Fold in movement from any packets that arrived while the lock was busy.
             let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
             let dy = dy + PENDING_DY.swap(0, Ordering::Relaxed);
             state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
+            let (dx, dy) = to_logical(dx, -dy); // PS/2 Y is inverted
             state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-            state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // PS/2 Y is inverted
-            state.left_button  = (flags & 0x01) != 0;
-            state.right_button = (flags & 0x02) != 0;
+            state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+            // Not below a shorter display (desktop::clamp_to_displays).
+            (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
+            state.left_button  = left;
+            state.right_button = right;
         } else {
             // Lock busy: remember the movement instead of dropping it.
             PENDING_DX.fetch_add(dx, Ordering::Relaxed);
@@ -120,13 +159,17 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
     if dx != 0 || dy != 0 || wheel != 0 || left || right {
         crate::security::users::note_input();
     }
+    note_buttons(left, right);
     if let Some(mut state) = MOUSE_STATE.try_lock() {
         let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
         // PENDING_DY holds PS/2 (upwards) units.
         let dy = dy - PENDING_DY.swap(0, Ordering::Relaxed);
         state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        let (dx, dy) = to_logical(dx, dy);
         state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
         state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+        // Not below a shorter display (desktop::clamp_to_displays).
+        (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
         state.left_button = left;
         state.right_button = right;
     } else {
@@ -134,6 +177,30 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         PENDING_DY.fetch_add(-dy, Ordering::Relaxed);
         PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
+}
+
+/// What's left over of the movement, in the mouse's own counts, below one
+/// logical pixel (screen directions).
+static REM_X: AtomicI32 = AtomicI32::new(0);
+static REM_Y: AtomicI32 = AtomicI32::new(0);
+
+/// Movement (mouse counts, screen directions: y down) to the desktop's
+/// logical pixels. At 200% scaling a logical pixel is 2 of the display's,
+/// so it takes 2 counts, and the pointer crosses the display at the same
+/// speed as at 100% (as Windows has it); the remainder carries over to the
+/// next report. ISR-safe (atomics only).
+fn to_logical(dx: i32, dy: i32) -> (i32, i32) {
+    let s = crate::gfx::graphics::scale() as i32;
+    if s <= 1 {
+        return (dx, dy);
+    }
+    let one = |rem: &AtomicI32, d: i32| {
+        let t = rem.load(Ordering::Relaxed) + d;
+        let q = t.div_euclid(s);
+        rem.store(t - q * s, Ordering::Relaxed);
+        q
+    };
+    (one(&REM_X, dx), one(&REM_Y, dy))
 }
 
 // -----| PS/2 low-level helpers |-----
@@ -246,7 +313,13 @@ async fn hw_init() {
         // Enable IRQ1 (keyboard), clear both port-disable bits. The mouse
         // IRQ bit stays OFF until init is finished (step 9) so ACK bytes are
         // left in the output buffer for the polling reads below.
-        let config = (config_raw | 0x01) & !0x32;
+        //
+        // Also set translation (bit 6): the keyboard decoder reads scan code
+        // set 1, which the controller makes from the keyboard's set 2. The
+        // firmware turns it on at boot, but after S3 the controller comes
+        // back reset (QEMU: 0x33 -> no translation) and nothing restores it,
+        // so without this the keyboard sends raw set 2 after a wake.
+        let config = (config_raw | 0x41) & !0x32;
 
         wait_input();
         command_port.write(0x60); // Write config byte
@@ -396,10 +469,14 @@ fn process_packet(p: [u8; 3]) {
 
     let left  = (flags & 0x01) != 0;
     let right = (flags & 0x02) != 0;
+    note_buttons(left, right);
 
     let mut state = MOUSE_STATE.lock();
-    state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-    state.y = (state.y - dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1); // Y is inverted in PS/2
+    let (mx, my) = to_logical(dx, -dy); // Y is inverted in PS/2
+    state.x = (state.x + mx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
+    state.y = (state.y + my).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+    // Not below a shorter display (desktop::clamp_to_displays).
+    (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
     state.left_button  = left;
     state.right_button = right;
     state.dx = state.dx.saturating_add(dx);

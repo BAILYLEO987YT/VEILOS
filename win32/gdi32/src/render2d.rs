@@ -40,4 +40,5 @@ pub struct Canvas<'a>(core::marker::PhantomData<&'a mut [u32]>);
 impl Canvas<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn blit_mask(&mut self, _mask: &[u8], _w: i32, _h: i32, _x: i32, _y: i32, _color: Color32, _opacity: u8) {}
+    pub fn blit_premul(&mut self, _px: &[u32], _w: i32, _h: i32, _x: i32, _y: i32, _opacity: u8) {}
 }

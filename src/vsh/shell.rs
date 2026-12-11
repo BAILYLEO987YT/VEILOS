@@ -39,6 +39,22 @@ static SOURCE: Mutex<String> = Mutex::new(String::new());
 /// A start requested from inside a script (`set SHELL = ...`), done by pump().
 static START_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 static PENDING: Mutex<Vec<OsAction>> = Mutex::new(Vec::new());
+/// The Windows key was pressed alone (or Ctrl+Esc): pump() opens or closes
+/// the Start menu.
+static START_KEY: AtomicBool = AtomicBool::new(false);
+/// The keyboard goes to the shell at the next pump (start_key, Settings
+/// asked for from outside).
+static KB_ENGAGE: AtomicBool = AtomicBool::new(false);
+/// The window that had the keyboard at the last pump: when another gets
+/// it, the shell gives the keyboard up.
+static LAST_FOCUSED: AtomicU64 = AtomicU64::new(0);
+/// A text size chosen in Settings (accessibility), and the Settings page to
+/// open again once the shell is built at it: done by pump().
+static TEXT_SIZE_REQUEST: Mutex<Option<(u32, String)>> = Mutex::new(None);
+/// Settings asked for from outside the shell (Search, the desktop's menu),
+/// with the page to show ("" for the one shown last): pump() fires
+/// `open_settings(page)`, which SHELL.VSH answers by opening its panel.
+static SETTINGS_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 /// Windows the shell has been told about: (id, title).
 static KNOWN_WINDOWS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
@@ -46,8 +62,26 @@ static NOW: Mutex<DateTime> = Mutex::new(DateTime { year: 2000, month: 1, day: 1
 /// NTP-corrected clock later).
 static CLOCK: Mutex<fn() -> DateTime> = Mutex::new(read_rtc);
 
-/// The current wall-clock time (RTC unless replaced by `set_clock_source`).
+/// The local time as the shell last read it (each quarter second, from the GUI
+/// loop): for code that can't read the clock chip itself, as two CPUs
+/// reading it at once would garble it. None before the first reading, or
+/// if it's being updated right now.
+pub fn wall_clock_cached() -> Option<DateTime> {
+    if LAST_RTC_MS.load(Ordering::Relaxed) == u64::MAX {
+        return None;
+    }
+    NOW.try_lock().map(|t| *t)
+}
+
+/// The local time now: the clock chip's reading (or `set_clock_source`'s),
+/// in the time zone chosen (sys::timezone).
 pub fn wall_clock() -> DateTime {
+    crate::sys::timezone::local_from_rtc(&rtc_now())
+}
+
+/// What the clock chip says, as it says it (UTC or local time:
+/// sys::timezone knows which).
+pub fn rtc_now() -> DateTime {
     let f = *CLOCK.lock();
     f()
 }
@@ -62,14 +96,42 @@ static LAST_RTC_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 static IDLE_CYCLES: AtomicU64 = AtomicU64::new(0);
 static CPU_SAMPLE: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, u64::MAX)); // (tsc, idle, second)
 static LAST_VOLUME: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_NET_SEC: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The network's address (and where it came from) and DNS servers, as
+/// Settings shows them.
+fn net_texts() -> (String, String) {
+    let Some(cfg) = crate::net::network::NETWORK_CONFIG.try_lock().map(|c| c.clone()) else {
+        return (String::from("..."), String::from("..."));
+    };
+    let set = crate::net::netconfig::settings();
+    let addr = if crate::net::network::is_ready() {
+        format!("{}/{} ({})", cfg.ip.address(), cfg.ip.prefix_len(), cfg.source.name())
+    } else if matches!(set.mode, crate::net::netconfig::Mode::Dhcp) {
+        String::from("asking DHCP...")
+    } else {
+        String::from("none")
+    };
+    let dns: Vec<String> = cfg.dns.iter().map(|d| format!("{}", d)).collect();
+    let dns = format!("{}{}", if dns.is_empty() { String::from("none") } else { dns.join(", ") },
+        crate::net::network::dns_origin(&set));
+    (addr, dns)
+}
 
 pub const DEFAULT_PATH: &str = "/SHELL.VSH";
 
 #[derive(Clone, Debug)]
 enum OsAction {
     Launch(String),
+    /// open(path): a file, folder or program, as a double-click opens it.
+    Open(String),
     Focus(u32),
+    /// A taskbar button: focus the window, or minimize it if it's the
+    /// active one already.
+    Toggle(u32),
     Lock,
+    /// Power, from shutdown() / restart() (which asked first if they had to)
+    /// and sleep().
     Shutdown,
     Restart,
     /// ACPI S3 (sys/sleep.rs); a refusal is shown as a notice.
@@ -126,6 +188,137 @@ pub fn mark_system_shell() {
     }
 }
 
+/// The Windows key alone, or Ctrl+Esc: open the Start menu, or close it.
+/// The shell's `on_event start_key` handler does it; a shell with none has
+/// MENU_OPEN flipped, the variable SHELL.VSH's menu shows by. With no shell
+/// running, the desktop's own panel's Menu: the App Launcher.
+pub fn start_key() {
+    if is_active() {
+        START_KEY.store(true, Ordering::Release);
+        // Opened from the keyboard: the keyboard goes into it (pump's
+        // layout puts the focus on its first item).
+        KB_ENGAGE.store(true, Ordering::Release);
+        DIRTY.store(true, Ordering::Release);
+    } else {
+        open_app("launcher");
+    }
+}
+
+/// Esc: a showing element with `on_dismiss` (the Start menu) closes. True
+/// if one was showing: the key is the shell's then, not the window's.
+pub fn escape() -> bool {
+    if !is_active() {
+        return false;
+    }
+    let mut sh = SHELL.lock();
+    let mut took = sh.dismiss();
+    // Nothing to close: the keyboard goes back to the windows.
+    if !took && sh.engaged() {
+        sh.disengage();
+        took = true;
+    }
+    if took {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
+/// The shell's elements without a mouse (accessibility): while the shell
+/// has the keyboard (Start opened, a shell element clicked, Settings
+/// opened from Search), Tab / Shift+Tab and the arrows move the focus ring,
+/// Home and End go to the first and last, Enter and Space click. `code` is
+/// the key's make code (0xE0xx extended). True if the shell took it; other
+/// keys go on to the window, as before.
+pub fn nav_key(code: u16, shift: bool) -> bool {
+    use crate::gui::ui_runtime::Nav;
+    if !is_active() {
+        return false;
+    }
+    let k = match code {
+        0x0F => if shift { Nav::Prev } else { Nav::Next },
+        0xE048 | 0xE04B => Nav::Prev,
+        0xE050 | 0xE04D => Nav::Next,
+        0xE047 => Nav::First,
+        0xE04F => Nav::Last,
+        0x1C | 0xE01C | 0x39 => Nav::Activate,
+        _ => return false,
+    };
+    let Some(mut sh) = SHELL.try_lock() else { return false };
+    let took = sh.nav(k);
+    if took {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
+/// The keyboard is the windows' again: a window was activated (by the
+/// shell, Alt+Tab, or a program).
+fn keyboard_to_windows() {
+    let mut sh = SHELL.lock();
+    if sh.engaged() {
+        sh.disengage();
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
+/// Open one of `APPS` as the shell's `launch()` does (keyboard shortcuts:
+/// Win+E). GUI task only, with no lock held.
+/// Open the shell's Settings panel (its `open_settings` event).
+pub fn open_settings() {
+    open_settings_page("");
+}
+
+/// Open Settings at a page ("personalise", "system", ...; SETTINGS.VSH's).
+pub fn open_settings_page(page: &str) {
+    *SETTINGS_REQUEST.lock() = Some(String::from(page));
+    // As a window that opens gets the keyboard.
+    KB_ENGAGE.store(true, Ordering::Release);
+}
+
+/// Settings changed the text size (gui::personal): the shell is built
+/// again at it, and Settings opened again at `page`. From a script's
+/// handler (the engine is locked): done by pump().
+pub fn text_size_changed(pct: u32, page: &str) {
+    *TEXT_SIZE_REQUEST.lock() = Some((pct, String::from(page)));
+}
+
+/// Build the shell at text size `pct` (ui_runtime::set_scale) if it isn't
+/// already, telling Windows programs (their system fonts follow it), and
+/// open Settings at `reopen` afterwards. No lock held.
+fn rebuild_at(pct: u32, reopen: Option<String>) {
+    if pct == crate::gui::ui_runtime::scale() {
+        return;
+    }
+    crate::gui::ui_runtime::set_scale(pct);
+    crate::nt::user::metrics_changed();
+    let path = SOURCE.lock().clone();
+    if !is_active() || path.is_empty() {
+        return;
+    }
+    let engaged = SHELL.lock().engaged();
+    // What `start` asks of the desktop (SHELL.VSH opens a File Manager on
+    // first boot) was done when the shell first started: building it again
+    // at another size doesn't do it again.
+    let queued = PENDING.lock().len();
+    let result = start(&path);
+    PENDING.lock().truncate(queued);
+    match result {
+        Ok(m) => crate::serial_println!("[SHELL] text size {}%: {}", pct, m),
+        Err(e) => crate::serial_println!("[SHELL] text size {}%: {}", pct, e),
+    }
+    if let Some(page) = reopen {
+        *SETTINGS_REQUEST.lock() = Some(page);
+        // The keyboard stays where it was (Settings, if it had it).
+        if engaged {
+            KB_ENGAGE.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub fn open_app(name: &str) {
+    run_action(OsAction::Launch(String::from(name)));
+}
+
 pub fn queue_session_event(e: SessionEvent) {
     SESSION_EVENTS.lock().push(e);
 }
@@ -143,6 +336,8 @@ pub fn drain_session_events() {
     for e in events {
         match e {
             SessionEvent::Login(user) => {
+                // Their text size: the shell is built at it.
+                rebuild_at(crate::gui::personal::text_size(), None);
                 let path = user_script_path(&user);
                 if let Ok(text) = read_text(&path) {
                     let errs = crate::vsh::vscript::GLOBAL_ENGINE.lock().execute_named(&path, &text);
@@ -153,6 +348,8 @@ pub fn drain_session_events() {
                     log_errors(&errs);
                 }
                 fire("login", &user);
+                // Their Start pins (the shell lists them).
+                crate::userland::start_pins::mark_changed();
             }
             SessionEvent::Logout(user) => {
                 fire("logout", &user);
@@ -164,6 +361,11 @@ pub fn drain_session_events() {
                 // The system's shell again, rebuilt: nothing the user's
                 // script added or changed carries over.
                 let system = SYSTEM_SHELL.lock().clone();
+                // The sign-in screen's text size (the system's).
+                if crate::gui::ui_runtime::scale() != 100 {
+                    crate::gui::ui_runtime::set_scale(100);
+                    crate::nt::user::metrics_changed();
+                }
                 if is_active() && !system.is_empty() {
                     match start(&system) {
                         Ok(m) => crate::serial_println!("[SHELL] after sign-out: {}", m),
@@ -178,7 +380,19 @@ pub fn drain_session_events() {
 }
 
 /// App names `launch()` understands.
-pub const APPS: &[&str] = &["files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor"];
+pub const APPS: &[&str] = &[
+    "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
+    // The taskbar's Search, volume, network and clock (SHELL.VSH).
+    "search", "volume", "network_settings", "calendar",
+    // The notification centre (the clock and the tray's count open it).
+    "notifications",
+    // Logs (userland::log_viewer).
+    "logs",
+    // The Task Manager (userland::task_manager).
+    "taskmgr",
+    // The tray's keyboard layout (the next one).
+    "keyboard",
+];
 
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -193,7 +407,7 @@ fn read_text(path: &str) -> Result<String, String> {
         let vfs = &crate::fs::vfs::VFS;
         vfs.read_file(path)
     };
-    let bytes = bytes.map_err(|_| format!("cannot read {} (8.3 names only: e.g. /SHELL.VSH)", path))?;
+    let bytes = bytes.map_err(|_| format!("cannot read {}", path))?;
     core::str::from_utf8(&bytes).map(|s| s.to_string()).map_err(|_| format!("{} is not valid UTF-8", path))
 }
 
@@ -204,7 +418,7 @@ fn log_errors(errs: &[String]) {
     if !errs.is_empty() {
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
-            "SHELL",
+            "Shell",
             &format!("{} problem(s) in the shell script, see the serial log", errs.len()),
         );
     }
@@ -237,7 +451,10 @@ pub fn start(path: &str) -> Result<String, String> {
         log_errors(&all);
     }
     *SOURCE.lock() = String::from(path);
-    LAST_VOLUME.store(u64::MAX, Ordering::Relaxed);
+    // The taskbar starts from the volume kept, not the script's own number.
+    let vol = crate::drivers::audio::get_volume() as u64;
+    crate::vsh::vscript::GLOBAL_ENGINE.lock().set_global("VOLUME_LEVEL", VValue::Integer(vol as i64));
+    LAST_VOLUME.store(vol, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     DIRTY.store(true, Ordering::Release);
     let n = SHELL.lock().len();
@@ -330,19 +547,196 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                     Ok(VValue::Boolean(true))
                 } else {
                     // Not a script bug: the app just is not installed. Tell the user, return false.
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "SHELL", &format!("No app called '{}' is installed", app));
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Shell", &format!("No app called '{}' is installed", app));
                     Ok(VValue::Boolean(false))
                 }
             }
             Ok(other) => Err(format!("launch(name): expected a string, got {}", other.type_name())),
             Err(e) => Err(e),
         },
-        "focus_window" => match one("focus_window") {
-            Ok(VValue::Integer(id)) if *id >= 0 && *id <= u32::MAX as i64 => {
-                PENDING.lock().push(OsAction::Focus(*id as u32));
+        // open("/notepad.exe"): open a file, folder or program as a
+        // double-click does (the Start menu's programs and pins).
+        "open" => match one("open") {
+            Ok(VValue::String(path)) if path.starts_with('/') => {
+                PENDING.lock().push(OsAction::Open(path.clone()));
                 Ok(VValue::None)
             }
-            Ok(other) => Err(format!("focus_window(id): expected a window id, got {}", other.to_display())),
+            Ok(other) => Err(format!("open(path): expected a path from / (\"/notepad.exe\"), got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // pins(): what the user pinned to Start, each { "title": label,
+        // "target": path }, in their order (userland::start_pins).
+        // Date and time (sys::timezone): the zone, as an object; step
+        // through the zones; what the clock chip keeps; set the time (in
+        // the terminal: DATE SET).
+        "time_zone" => {
+            use crate::sys::timezone as tz;
+            let z = tz::zone();
+            let mut o = BTreeMap::new();
+            let short: String = if z.display.chars().count() > 46 {
+                z.display.chars().take(45).chain(core::iter::once('.')).collect()
+            } else {
+                String::from(z.display)
+            };
+            o.insert(String::from("name"), VValue::String(short));
+            o.insert(String::from("key"), VValue::String(String::from(z.key)));
+            o.insert(String::from("rtc_local"), VValue::Boolean(tz::rtc_local()));
+            Ok(VValue::Object(o))
+        }
+        "time_zone_step" => match one(name) {
+            Ok(VValue::Integer(d)) => {
+                use crate::sys::timezone as tz;
+                let n = tz::ZONES.len() as i64;
+                let to = (tz::zone_index() as i64 + d).rem_euclid(n) as usize;
+                match tz::set_zone(to) {
+                    Ok(()) => Ok(VValue::Boolean(true)),
+                    Err(e) => {
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Time zone", e);
+                        Ok(VValue::Boolean(false))
+                    }
+                }
+            }
+            Ok(other) => Err(format!("time_zone_step(n): expected a number, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        "time_rtc_local" => match one(name) {
+            Ok(VValue::Boolean(local)) => match crate::sys::timezone::set_rtc_local(*local) {
+                Ok(()) => Ok(VValue::Boolean(true)),
+                Err(e) => {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Clock", e);
+                    Ok(VValue::Boolean(false))
+                }
+            },
+            Ok(other) => Err(format!("time_rtc_local(local): expected true or false, got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // Keyboard layouts (sys::keyboard_layout): this user's list (the first
+        // in use at sign-in), the one in use, and the sign-in screen's.
+        "keyboard" => {
+            use crate::sys::keyboard_layout as kl;
+            let list = kl::list();
+            let mut o = BTreeMap::new();
+            o.insert(String::from("name"), VValue::String(String::from(kl::info().name)));
+            o.insert(String::from("first"), VValue::String(String::from(nt_abi::kbd::LAYOUTS[list[0]].name)));
+            let others: Vec<usize> = list[1..].to_vec();
+            o.insert(String::from("others"), VValue::String(if others.is_empty() {
+                String::from("none")
+            } else {
+                kl::list_text(&others)
+            }));
+            o.insert(String::from("count"), VValue::Integer(list.len() as i64));
+            let signin = kl::signin_layouts();
+            o.insert(String::from("signin"), VValue::String(kl::list_text(&signin)));
+            o.insert(String::from("signin_first"), VValue::String(String::from(nt_abi::kbd::LAYOUTS[signin[0]].name)));
+            o.insert(String::from("signin_count"), VValue::Integer(signin.len() as i64));
+            Ok(VValue::Object(o))
+        }
+        // keyboard_step(slot, delta): the layout in the list's `slot` (0 the
+        // first) to the next or previous one not already in it; past the
+        // last, a slot after the first is taken out ("none").
+        "keyboard_step" => match args {
+            [CallArg { value: VValue::Integer(slot), .. }, CallArg { value: VValue::Integer(d), .. }] => {
+                use crate::sys::keyboard_layout as kl;
+                let n = nt_abi::kbd::LAYOUTS.len() as i64;
+                let mut list = kl::list();
+                let slot = (*slot).clamp(0, list.len().min(nt_abi::kbd::MAX_LIST - 1) as i64) as usize;
+                // The choices: the layouts not elsewhere in the list, and
+                // for a slot after the first, none (`n`).
+                let now = list.get(slot).map_or(n, |&i| i as i64);
+                let mut to = now;
+                let pick = loop {
+                    to = (to + d.signum()).rem_euclid(n + 1);
+                    if to == now {
+                        break None;
+                    }
+                    if to == n {
+                        if slot > 0 {
+                            break Some(None);
+                        }
+                        continue;
+                    }
+                    if !list.iter().enumerate().any(|(j, &i)| j != slot && i as i64 == to) {
+                        break Some(Some(to as usize));
+                    }
+                };
+                match pick {
+                    Some(Some(i)) if slot < list.len() => list[slot] = i,
+                    Some(Some(i)) => list.push(i),
+                    Some(None) if slot < list.len() => { list.remove(slot); }
+                    _ => return Some(Ok(VValue::Boolean(false))),
+                }
+                match kl::set_list(&list) {
+                    Ok(()) => Ok(VValue::Boolean(true)),
+                    Err(e) => {
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Keyboard", e);
+                        Ok(VValue::Boolean(false))
+                    }
+                }
+            }
+            _ => Err(String::from("keyboard_step(slot, delta): expected two numbers")),
+        },
+        // An administrator's layouts for the sign-in screen too.
+        "keyboard_signin" => match crate::sys::keyboard_layout::copy_to_signin() {
+            Ok(()) => Ok(VValue::Boolean(true)),
+            Err(e) => {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Keyboard", e);
+                Ok(VValue::Boolean(false))
+            }
+        },
+        // The network (net::netconfig): how it's set up and what's in force;
+        // DHCP; an address or DNS servers to give (in the terminal: NET SET
+        // STATIC, NET DNS, prefilled).
+        "net_status" => {
+            let (address, dns) = net_texts();
+            let mut o = BTreeMap::new();
+            o.insert(String::from("dhcp"), VValue::Boolean(matches!(crate::net::netconfig::settings().mode, crate::net::netconfig::Mode::Dhcp)));
+            o.insert(String::from("address"), VValue::String(address));
+            o.insert(String::from("dns"), VValue::String(dns));
+            Ok(VValue::Object(o))
+        }
+        "net_use_dhcp" => {
+            let mut s = crate::net::netconfig::settings();
+            s.mode = crate::net::netconfig::Mode::Dhcp;
+            s.dns.clear();
+            match crate::net::netconfig::set(s) {
+                Ok(()) => Ok(VValue::Boolean(true)),
+                Err(e) => {
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Network", e);
+                    Ok(VValue::Boolean(false))
+                }
+            }
+        }
+        "net_dialog" => match one(name) {
+            Ok(VValue::String(kind)) => {
+                request_terminal(if kind == "dns" { "net dns " } else { "net set static " }, false);
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("net_dialog(kind): expected \"address\" or \"dns\", got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        "time_set_dialog" => {
+            request_terminal("date set ", false);
+            Ok(VValue::None)
+        }
+        "pins" => {
+            if !args.is_empty() {
+                return Some(Err(String::from("pins() takes no arguments")));
+            }
+            let list = crate::userland::start_pins::pinned().into_iter().map(|p| {
+                let mut o = BTreeMap::new();
+                o.insert(String::from("title"), VValue::String(crate::userland::start_pins::label_of(&p)));
+                o.insert(String::from("target"), VValue::String(p));
+                VValue::Object(o)
+            }).collect();
+            Ok(VValue::Array(list))
+        }
+        "focus_window" | "toggle_window" => match one(name) {
+            Ok(VValue::Integer(id)) if *id >= 0 && *id <= u32::MAX as i64 => {
+                let id = *id as u32;
+                PENDING.lock().push(if name == "focus_window" { OsAction::Focus(id) } else { OsAction::Toggle(id) });
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("{}(id): expected a window id, got {}", name, other.to_display())),
             Err(e) => Err(e),
         },
         "lock_session" => {
@@ -350,20 +744,38 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             Ok(VValue::None)
         }
         // Power needs system.power (the guest has none).
+        // shutdown() / restart() ask first (a second call within 5 s goes
+        // ahead), as a menu click should; shutdown("now") doesn't ask, and
+        // sleep() never does (nothing is lost: the power button wakes it).
+        // True if it goes ahead (the menu closes then), false if it only
+        // asked or the account may not.
         "shutdown" | "restart" | "sleep" => {
+            let ask = match args.first().map(|a| &a.value) {
+                None => name != "sleep",
+                Some(VValue::String(s)) if s.eq_ignore_ascii_case("now") => false,
+                Some(other) => return Some(Err(format!("{}(): expected no argument or \"now\", got {}", name, other.to_display()))),
+            };
             let me = crate::security::users::SESSION.lock().username.clone();
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
                 .capability_set_for(&me).has(crate::security::capability::Capability::SystemPower);
-            if may {
+            if !may {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", "This account can't restart, shut down or sleep");
+                return Some(Ok(VValue::Boolean(false)));
+            }
+            let go = !ask
+                || if name == "shutdown" {
+                    crate::gui::desktop::confirm_twice("Shut down", "Choose Shut down again to turn off")
+                } else {
+                    crate::gui::desktop::confirm_twice("Restart", "Choose Restart again to restart")
+                };
+            if go {
                 PENDING.lock().push(match name {
                     "shutdown" => OsAction::Shutdown,
                     "sleep" => OsAction::Sleep,
                     _ => OsAction::Restart,
                 });
-            } else {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", "This account can't restart or shut down");
             }
-            Ok(VValue::Boolean(may))
+            Ok(VValue::Boolean(go))
         }
         _ => return None,
     })
@@ -425,6 +837,46 @@ pub(crate) fn read_rtc() -> DateTime {
     })
 }
 
+fn cmos_write(reg: u8, v: u8) {
+    use x86_64::instructions::port::Port;
+    let mut addr: Port<u8> = Port::new(0x70);
+    let mut data: Port<u8> = Port::new(0x71);
+    // SAFETY: standard CMOS index/data ports; NMI disable bit left clear.
+    unsafe {
+        addr.write(reg & 0x7F);
+        data.write(v);
+    }
+}
+
+/// Set the clock chip to `t` (in what it keeps: sys::timezone::set_clock
+/// works that out), in its own format (BCD or binary, 12 or 24 hours),
+/// with its updates held off while it's written. Years 2000-2099.
+pub fn write_rtc(t: &DateTime) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let reg_b = cmos(0x0B);
+        let bcd = reg_b & 0x04 == 0;
+        let h24 = reg_b & 0x02 != 0;
+        let enc = |v: u8| if bcd { (v / 10) << 4 | (v % 10) } else { v };
+        let hour = if h24 {
+            enc(t.hour)
+        } else {
+            let h12 = match t.hour % 12 { 0 => 12, h => h };
+            enc(h12) | if t.hour >= 12 { 0x80 } else { 0 }
+        };
+        // SET: the chip stops updating while it's written.
+        cmos_write(0x0B, reg_b | 0x80);
+        cmos_write(0x00, enc(t.second));
+        cmos_write(0x02, enc(t.minute));
+        cmos_write(0x04, hour);
+        cmos_write(0x07, enc(t.day));
+        cmos_write(0x08, enc(t.month));
+        cmos_write(0x09, enc((t.year % 100) as u8));
+        cmos_write(0x0B, reg_b & !0x80);
+    });
+    // The next reading is fresh.
+    LAST_RTC_MS.store(u64::MAX, Ordering::Relaxed);
+}
+
 // =====================================================================
 // -----| CPU usage (executor hook) |-----
 // =====================================================================
@@ -433,6 +885,8 @@ pub(crate) fn read_rtc() -> DateTime {
 /// `let t0 = rdtsc(); interrupts::enable_and_hlt(); crate::vsh::shell::note_idle(rdtsc() - t0);`
 pub fn note_idle(cycles: u64) {
     IDLE_CYCLES.fetch_add(cycles, Ordering::Relaxed);
+    // The whole machine's (the Task Manager's), with the other CPUs'.
+    crate::sched::kthread::note_idle(cycles);
 }
 
 fn rdtsc() -> u64 {
@@ -466,6 +920,17 @@ fn cpu_usage(sec: u64) -> Option<f64> {
 /// Run once per GUI loop iteration from gui_refresh_task (task context, never
 /// the ISR). Returns true when the screen needs repainting.
 pub fn pump(ms: u64) -> bool {
+    let size_request = TEXT_SIZE_REQUEST.lock().take();
+    if let Some((pct, page)) = size_request {
+        rebuild_at(pct, Some(page));
+    } else if is_active() && SESSION_EVENTS.lock().is_empty() {
+        // The main display changed to one that holds less (or more of the
+        // size chosen): the shell is built again at what it holds.
+        let want = crate::gui::personal::text_size();
+        if want != crate::gui::ui_runtime::scale() {
+            rebuild_at(want, None);
+        }
+    }
     if let Some(path) = START_REQUEST.lock().take() {
         // Asked for with no user script loaded (the terminal's SHELL ON, a
         // system script): the shell sign-out returns to.
@@ -483,8 +948,7 @@ pub fn pump(ms: u64) -> bool {
 
     // Clock: the RTC is read at most 4 times a second; time() is stable within a frame.
     if LAST_RTC_MS.load(Ordering::Relaxed) == u64::MAX || ms.wrapping_sub(LAST_RTC_MS.load(Ordering::Relaxed)) >= 250 {
-        let clock = *CLOCK.lock();
-        *NOW.lock() = clock();
+        *NOW.lock() = wall_clock();
         LAST_RTC_MS.store(ms, Ordering::Relaxed);
     }
     let now = *NOW.lock();
@@ -495,8 +959,10 @@ pub fn pump(ms: u64) -> bool {
     let mut closed: Vec<u32> = Vec::new();
     let mut retitled: Vec<(u32, String)> = Vec::new();
     let mut focused: i64 = 0;
+    let mut focus_read = false;
     if let Some(wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
         focused = wm.focused_id.map(|f| f as i64).unwrap_or(0);
+        focus_read = true;
         let mut known = KNOWN_WINDOWS.lock();
         for w in wm.windows.iter().filter(|w| !w.frameless && w.taskbar) {
             match known.iter_mut().find(|(id, _)| *id == w.id) {
@@ -521,6 +987,14 @@ pub fn pump(ms: u64) -> bool {
         }
     }
 
+    // Another window got the keyboard (Alt+Tab, a program, a click):
+    // the shell's focus ring goes.
+    if focus_read && LAST_FOCUSED.swap(focused as u64, Ordering::Relaxed) != focused as u64 {
+        keyboard_to_windows();
+    }
+    if KB_ENGAGE.swap(false, Ordering::AcqRel) {
+        SHELL.lock().engage();
+    }
     let handlers = SHELL.lock().take_handlers();
     let mut errs: Vec<String> = Vec::new();
     let mut changed;
@@ -530,6 +1004,32 @@ pub fn pump(ms: u64) -> bool {
         for (h, me) in handlers {
             if let Err(e) = eng.run_handler(&h, alloc::vec![me]) {
                 errs.push(format!("handler: {}", e));
+            }
+        }
+        // Pinned to Start, or unpinned, or someone else signed in: the
+        // shell rebuilds its list.
+        if crate::userland::start_pins::take_changed() {
+            errs.extend(eng.trigger_event_with("pins_changed", None, &BTreeMap::new()));
+        }
+        // Settings, asked for by Search.
+        let settings_page = SETTINGS_REQUEST.lock().take();
+        if let Some(page) = settings_page {
+            if eng.has_event("open_settings") {
+                let mut p = BTreeMap::new();
+                p.insert(String::from("page"), VValue::String(page));
+                errs.extend(eng.trigger_event_with("open_settings", None, &p));
+            } else {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Settings",
+                    "This shell has no Settings panel (no open_settings event)");
+            }
+        }
+        // The Windows key: the Start menu.
+        if START_KEY.swap(false, Ordering::AcqRel) {
+            if eng.has_event("start_key") {
+                errs.extend(eng.trigger_event_with("start_key", None, &BTreeMap::new()));
+            } else if let Some(VValue::Boolean(open)) = eng.get_global("MENU_OPEN") {
+                let open = *open;
+                eng.set_global("MENU_OPEN", VValue::Boolean(!open));
             }
         }
         // 2. Window events.
@@ -567,12 +1067,46 @@ pub fn pump(ms: u64) -> bool {
             eng.set_global("MEM_USAGE", VValue::Float(pct));
         }
         eng.set_global("NETWORK_UP", VValue::Boolean(crate::net::network::is_ready()));
+        // Notifications not yet seen in the notification centre (the tray's
+        // count).
+        let unread = crate::gui::desktop::NOTIF_SYS.lock().unread;
+        eng.set_global("NOTIFY_COUNT", VValue::Integer(unread as i64));
+        eng.set_global("VOLUME_MUTED", VValue::Boolean(crate::drivers::audio::muted()));
+        // The displays and a change's countdown (Settings' Display page).
+        crate::vsh::system_api::display_globals(&mut eng, ms);
+        // The magnifier (Settings shows it; Win+Plus/Minus/Esc change it).
+        eng.set_global("MAGNIFIER", VValue::String(crate::gui::magnifier::describe()));
+        // The keyboard layout in use, for the tray (shown with more than one).
+        eng.set_global("KBD_SHORT", VValue::String(String::from(crate::sys::keyboard_layout::info().short)));
+        eng.set_global("KBD_COUNT", VValue::Integer(crate::sys::keyboard_layout::list().len() as i64));
+        // The network as it is (Settings' labels read these, so they follow
+        // DHCP and changes), once a second.
+        if now_sec != LAST_NET_SEC.swap(now_sec, Ordering::Relaxed) {
+            let (addr, dns) = net_texts();
+            eng.set_global("NET_ADDRESS", VValue::String(addr));
+            eng.set_global("NET_DNS", VValue::String(dns));
+        }
+        // Security or Performance Mode, for the tray (kept as it was if the
+        // policy is being changed right now).
+        if let Some(policy) = crate::security::policy::POLICY.try_lock() {
+            let perf = policy.get_mode() == crate::security::policy::PolicyMode::Performance;
+            drop(policy);
+            eng.set_global("PERFORMANCE_MODE", VValue::Boolean(perf));
+        }
         eng.set_global("FOCUSED_WINDOW", VValue::Integer(focused));
         // Script -> kernel: volume.
+        // Kernel -> script: a change made elsewhere (the launcher's volume
+        // slider) shows on the taskbar instead of leaving it stale.
         if let Some(VValue::Integer(v)) = eng.get_global("VOLUME_LEVEL") {
             let v = (*v).clamp(0, 100) as u64;
             if LAST_VOLUME.swap(v, Ordering::Relaxed) != v {
                 crate::drivers::audio::set_volume(v as u8);
+            } else {
+                let actual = crate::drivers::audio::get_volume() as u64;
+                if actual != v {
+                    LAST_VOLUME.store(actual, Ordering::Relaxed);
+                    eng.set_global("VOLUME_LEVEL", VValue::Integer(actual as i64));
+                }
             }
         }
         // 4. Live refresh + layout.
@@ -582,7 +1116,9 @@ pub fn pump(ms: u64) -> bool {
         let scopes = sh.scopes();
         let mut ev = Eval { interp: &mut **eng, scopes, now };
         changed = sh.refresh(&mut ev, now_sec);
-        changed |= sh.layout((crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32), fonts);
+        // On the main display: the taskbar, Start and the panels go there.
+        let (mx, mw, mh) = crate::gui::desktop::main_display();
+        changed |= sh.layout((mx, 0, mw as i32, mh as i32), fonts);
         changed |= core::mem::replace(&mut sh.state_changed, false);
         errs.extend(sh.take_errors());
     }
@@ -592,11 +1128,36 @@ pub fn pump(ms: u64) -> bool {
 
     // 5. OS actions, with no lock held.
     let actions: Vec<OsAction> = core::mem::take(&mut *PENDING.lock());
+    // Opening or showing a window gives it the keyboard (not the tray's
+    // flyouts, Search or the notification centre, which have their own).
+    let to_window = actions.iter().any(|a| match a {
+        OsAction::Launch(app) => !matches!(app.as_str(),
+            "volume" | "network_settings" | "keyboard" | "search" | "calendar" | "notifications"),
+        OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
+            | OsAction::Lock => true,
+        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep => false,
+    });
+    if to_window {
+        keyboard_to_windows();
+    }
     for a in actions {
         run_action(a);
         changed = true;
     }
     changed | DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// "Saturday 5 December 2026".
+pub fn long_date(d: &DateTime) -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December"];
+    let m = d.month.clamp(1, 12) as usize;
+    // Sakamoto's day-of-week method (0 = Sunday).
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = d.year as i32 - if m < 3 { 1 } else { 0 };
+    let dow = (y + y / 4 - y / 100 + y / 400 + T[m - 1] + d.day as i32).rem_euclid(7) as usize;
+    format!("{} {} {} {}", DAYS[dow], d.day, MONTHS[m - 1], d.year)
 }
 
 fn run_action(a: OsAction) {
@@ -616,13 +1177,54 @@ fn run_action(a: OsAction) {
                 "mesh" => {
                     crate::userland::apps::open_mesh_manager(150, 100, 600, 450, 0);
                 }
+                // The tray's flyouts (gui::flyout).
+                "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
+                "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
+                // The tray's keyboard layout: the next one, as Win+Space.
+                "keyboard" => { let _ = crate::sys::keyboard_layout::next(); }
+                // The launcher: an open one is reused.
+                // Search (gui::search): apps, settings, files, commands.
+                "search" => crate::gui::search::toggle(),
                 "launcher" | "apps" => {
-                    crate::userland::apps::open_app_launcher(0, p, 600, 480, 0);
+                    use crate::userland::apps::QuickSettingOverlay as O;
+                    let panel = O::None;
+                    let slot = match crate::userland::apps::live_launcher() {
+                        Some((id, idx)) => {
+                            let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+                            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                                if w.state == crate::gui::desktop::WindowState::Minimized {
+                                    w.state = crate::gui::desktop::WindowState::Normal;
+                                }
+                            }
+                            wm.focus(id);
+                            Some(idx)
+                        }
+                        None => crate::userland::apps::open_app_launcher(0, p, 600, 480, 0).map(|(_, idx)| idx),
+                    };
+                    if let Some(idx) = slot {
+                        crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().overlay = panel;
+                    }
                 }
+                // The clock: the notification centre, which shows the date
+                // at its top (as the clock's flyout does on Windows).
+                "calendar" | "notifications" => crate::gui::notif_center::toggle(),
+                "logs" => crate::userland::log_viewer::open(None),
+                "taskmgr" => crate::userland::task_manager::open(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
                 }
                 _ => {}
+            }
+        }
+        OsAction::Toggle(id) => {
+            use crate::gui::desktop::WindowState;
+            let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+            let showing = wm.windows.iter().any(|w| w.id == id && w.state != WindowState::Minimized);
+            if showing && wm.focused_id == Some(id) {
+                wm.minimize(id);
+            } else {
+                drop(wm);
+                run_action(OsAction::Focus(id));
             }
         }
         OsAction::Focus(id) => {
@@ -634,13 +1236,17 @@ fn run_action(a: OsAction) {
                 wm.focus(id);
             }
         }
+        OsAction::Open(path) => {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            crate::userland::apps::open_file_absolute(&path, &name);
+        }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
-        OsAction::Shutdown => power_off(),
-        OsAction::Restart => crate::sys::power::reboot(crate::sys::power::Method::Any),
+        OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),
+        OsAction::Restart => crate::gui::session_end::request(crate::gui::session_end::Action::Restart),
         OsAction::Sleep => {
             if let Err(e) = crate::sys::sleep::suspend() {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "POWER", &format!("Can't sleep: {}", e));
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Power", &format!("Can't sleep: {}", e));
             }
         }
     }
@@ -670,7 +1276,7 @@ pub fn power_off() {
         Port::<u16>::new(0xB004).write(0x2000);
         Port::<u16>::new(0x4004).write(0x3400);
     }
-    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "SHUTDOWN", "Power-off is not supported on this machine yet");
+    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Shut down", "Power-off is not supported on this machine yet");
 }
 
 // =====================================================================
@@ -694,6 +1300,15 @@ pub fn pointer_hook(mx: i32, my: i32, mb: bool, last_mb: bool) -> bool {
     took
 }
 
+/// Is the shell's taskbar, menu or another of its elements at (x, y)? None
+/// if the shell is busy right now.
+pub fn over(x: i32, y: i32) -> Option<bool> {
+    if !is_active() {
+        return Some(false);
+    }
+    Some(SHELL.try_lock()?.over(x, y))
+}
+
 /// TSC cycles spent in `paint` since the last `take_paint_cycles` (the
 /// `[GUI] perf` line's "shell" figure).
 static PAINT_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -711,6 +1326,11 @@ fn paint(desktop: bool) {
     let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
     let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
     let mut sh = SHELL.lock();
+    // The focus ring in the theme's text colour, edged with its background.
+    if let Some(t) = crate::gui::gui_toolkit::ACTIVE_THEME.try_lock() {
+        let (f, b) = (t.palette.text_primary, t.palette.background);
+        sh.focus_ring = (crate::gfx::render2d::Color32::rgb(f.r, f.g, f.b), crate::gfx::render2d::Color32::rgb(b.r, b.g, b.b));
+    }
     let ver = crate::gfx::render2d_kernel::FONTS_GEN.load(Ordering::Relaxed);
     let mut shared = crate::gfx::render2d_kernel::GLYPHS.try_lock();
     let mut temp = crate::gfx::font::GlyphCache::new();

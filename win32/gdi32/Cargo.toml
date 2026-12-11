@@ -9,3 +9,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 nt_abi = { path = "../nt_abi" }
+# Colour emoji (the font engine's CBDT glyphs are PNGs), as the kernel decodes them.
+zune-png = { version = "0.5.2", default-features = false }

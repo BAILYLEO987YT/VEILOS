@@ -513,7 +513,7 @@ them, and keeps adapter handles per process, dropped when the process ends.
 - K4 answers `UMDRIVERPRIVATE` and a test escape, and its .inf names a
   user-mode driver.
 
-Tested with `kmt1.exe` (`win32/tests/w34`), which lists the adapters, queries
+Tested with `kmt1.exe` (`win32/tests/w41`), which lists the adapters, queries
 each one, passes K4's escape and checks that a closed handle is refused:
 
 - **Windows:** passes against Windows' own dxgkrnl, which checks the
@@ -529,7 +529,7 @@ each one, passes K4's escape and checks that a closed handle is refused:
 
 ### W5a, second slice: NVIDIA's user-mode driver opens (2026-12-06)
 
-`kmt2.exe` (`win32/tests/w35`, C against the WDK's D3D DDI headers)
+`kmt2.exe` (`win32/tests/w42`, C against the WDK's D3D DDI headers)
 loads the adapter's D3D11 user-mode driver as the D3D runtime does: it calls
 `OpenAdapter10_2`, answers the adapter callbacks through D3DKMT, then calls
 `GetSupportedVersions` and `CloseAdapter`.

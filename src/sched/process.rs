@@ -36,7 +36,8 @@ impl Registers {
 
 pub struct Process {
     pub pid:         u32,
-    pub name:        &'static str,
+    /// Its program's file name ("notepad.exe"), "kernel" for PID 0.
+    pub name:        alloc::string::String,
     pub subsystem:   Box<dyn Subsystem>,
     pub policy_mode: PolicyMode,
 
@@ -116,7 +117,7 @@ impl Process {
         }
     }
 
-    pub fn new(pid: u32, name: &'static str, subsystem: Box<dyn Subsystem>) -> Self {
+    pub fn new(pid: u32, name: &str, subsystem: Box<dyn Subsystem>) -> Self {
         // The loader builds every process with its new address space active
         // (address_space::with), so the active CR3 is the process's own.
         use x86_64::registers::control::Cr3;
@@ -128,7 +129,7 @@ impl Process {
 
         Process {
             pid,
-            name,
+            name: alloc::string::String::from(name),
             subsystem,
             policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles:        Mutex::new(HandleTable::new()),
@@ -211,7 +212,7 @@ impl ProcessManager {
         
         let kernel_process = Arc::new(Process {
             pid: 0,
-            name: "kernel",
+            name: alloc::string::String::from("kernel"),
             subsystem: Box::new(NoopSubsystem),
             policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles: Mutex::new(HandleTable::new()),

@@ -42,7 +42,7 @@ use alloc::boxed::Box;
 use spin::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicBool, Ordering};
 use crate::println;
-use crate::gui::ui::{screen_w, screen_h};
+use crate::gui::ui::screen_w;
 use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{Widget, Renderer, Rect, ThemeKind, ACTIVE_THEME};
 use crate::net::distributed::NodeId;
@@ -50,6 +50,50 @@ use smoltcp::wire::Ipv4Address;
 
 // Tracking for input state when the executor is frozen.
 static LAST_MB: AtomicBool = AtomicBool::new(false);
+/// The presses seen so far (task::mouse::presses).
+static SEEN_LEFT_PRESSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SEEN_RIGHT_PRESSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Is a press of the left (or right) button waiting? Counted by the mouse
+/// driver, so a click that came and went between two polls, or whose report
+/// found MOUSE_STATE locked, still counts.
+fn press_waiting(left: bool) -> bool {
+    let (l, r) = crate::task::mouse::presses();
+    let (seen, now) = if left { (&SEEN_LEFT_PRESSES, l) } else { (&SEEN_RIGHT_PRESSES, r) };
+    seen.load(Ordering::Relaxed) != now
+}
+
+/// Take one waiting press of the left (or right) button: true if there was
+/// one. One at a time, so two clicks between polls are still two. Whoever
+/// has the mouse takes them (poll_input; the sign-in and lock screens), so
+/// a press there isn't replayed on the desktop later.
+pub fn take_press(left: bool) -> bool {
+    let seen = if left { &SEEN_LEFT_PRESSES } else { &SEEN_RIGHT_PRESSES };
+    if !press_waiting(left) {
+        return false;
+    }
+    seen.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// A button as this poll sees it: `held` now, `last` as the last poll saw
+/// it. A press that came and went since is down now and up the next poll;
+/// a press waiting while the last poll had it down waits for a poll that
+/// sees it up first, so each click is a press and a release.
+fn button_this_poll(left: bool, held: bool, last: bool) -> (bool, bool) {
+    if last {
+        if press_waiting(left) {
+            // Let go and pressed again since: up now, down the next poll.
+            (false, true)
+        } else {
+            (held, true)
+        }
+    } else if take_press(left) {
+        (true, false)
+    } else {
+        (held, false)
+    }
+}
 static LAST_RMB: AtomicBool = AtomicBool::new(false);
 
 /// Screen brightness, 0-100 (the Quick Settings slider). With no backlight to
@@ -78,6 +122,28 @@ pub fn schedule_close_silent(veilos_id: u32) {
 // drain_deferred_clicks() is called from gui_refresh_task (safe executor
 // context) every frame to actually execute them.
 static DEFERRED_CLICKS: Mutex<Vec<PendingClick>> = Mutex::new(Vec::new());
+
+/// A File Manager's menu action, for the window `window_id` that opened the
+/// menu.
+fn run_menu_action(action: ContextAction, window_id: u32) {
+    let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) else { return };
+    match action {
+        // Into that folder, or the one the window shows; if names there are
+        // taken, the window asks first (FileManagerState::transfer).
+        ContextAction::PasteInto(_) | ContextAction::Paste => {
+            let files = crate::gui::clipboard::CLIPBOARD.lock().paste_files(0);
+            if let Some((paths, is_cut)) = files {
+                let mut fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
+                let dir = match action {
+                    ContextAction::PasteInto(dir) => dir,
+                    _ => fm.cwd.clone(),
+                };
+                fm.transfer(paths, dir, is_cut, "Clipboard", if is_cut { "Moved" } else { "Pasted" });
+            }
+        }
+        other => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().run_action(&other),
+    }
+}
 
 /// Drain and dispatch any deferred desktop-icon / app-launcher clicks.
 /// MUST be called from the executor (gui_refresh_task), never from the ISR.
@@ -116,6 +182,9 @@ pub struct DesktopWindow {
     pub frameless: bool,
     /// A taskbar button (not for frameless or owned windows).
     pub taskbar: bool,
+    /// The built-in app it's a window of ("terminal"), whose last place
+    /// the next one opens at (gui::window_places); empty for others.
+    pub app: &'static str,
 }
 
 impl DesktopWindow {
@@ -124,7 +193,7 @@ impl DesktopWindow {
         Self {
             id, title: String::from(title), rect, saved_rect: rect,
             state: WindowState::Normal, z_order: 0, resizable: true,
-            owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true,
+            owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true, app: "",
         }
     }
 
@@ -156,8 +225,11 @@ impl DesktopWindow {
         // Title bar
         let tb = Rect::new(self.rect.x, self.rect.y, self.rect.w, title_h);
         r.fill_rect(tb, p.titlebar);
-        // Up to the control buttons (three of them, ~90 px).
-        let title = r.fit_text(&self.title, self.rect.w as i32 - 110);
+        // Up to the control buttons (three of them, ~90 px). A program that
+        // isn't responding says so, as Windows does (nt::user::update_hung).
+        let hung = crate::nt::user::is_hung_window(self.id);
+        let full = if hung { alloc::format!("{} (Not responding)", self.title) } else { self.title.clone() };
+        let title = r.fit_text(&full, self.rect.w as i32 - 110);
         r.draw_text(&title, self.rect.x + 10, self.rect.y + (title_h as i32 - 8) / 2, p.titlebar_text);
 
         // Window control buttons
@@ -188,6 +260,11 @@ impl DesktopWindow {
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> WindowHit {
+        // A minimized window isn't drawn, so it takes no clicks: without
+        // this, clicking where it last stood focused it while hidden.
+        if self.state == WindowState::Minimized {
+            return WindowHit::None;
+        }
         if self.frameless {
             return if self.rect.contains(x, y) { WindowHit::Content } else { WindowHit::None };
         }
@@ -269,13 +346,177 @@ pub enum PendingClick {
     RightClick { window_id: u32, x: i32, y: i32 },
     OpenAppLauncher,
     DesktopIcon(String),
-    DesktopIconRightClick(String),
-    DesktopRightClick,
+    /// A right click on a desktop icon, or on empty desktop, at (x, y).
+    DesktopIconRightClick(String, i32, i32),
+    DesktopRightClick(i32, i32),
 }
 
 // =====================================================================
 // -----| Desktop Window Manager |-----
 // =====================================================================
+
+// -----| the displays |-----
+
+/// The displays, side by side (gfx::graphics::HEADS): left edge, width and
+/// height of each, packed in one word each, for code that may run in the
+/// timer interrupt (a press or a close from poll_input), which can't wait
+/// on HEADS. Kept up to date by the GUI task (refresh_displays).
+const MAX_DISPLAYS: usize = 8;
+static DISPLAYS: [core::sync::atomic::AtomicU64; MAX_DISPLAYS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_DISPLAYS];
+static DISPLAY_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The main display's left edge (the taskbar, Start, the sign-in screen
+/// and the desktop's own panels are on it).
+static MAIN_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Read the displays again (the GUI task, each frame; a display added or
+/// taken away shows from the next).
+pub fn refresh_displays() {
+    let Some(heads) = crate::gfx::graphics::HEADS.try_lock() else { return };
+    let n = heads.len().min(MAX_DISPLAYS);
+    for (i, h) in heads.iter().take(n).enumerate() {
+        // In logical pixels (the display's over the scale: graphics::scale).
+        let (w, hh) = crate::gfx::graphics::logical_size(h);
+        let v = (h.x as u64 & 0xFFFF_FFFF) << 32 | (w as u64 & 0xFFFF) << 16 | (hh as u64 & 0xFFFF);
+        DISPLAYS[i].store(v, Ordering::Relaxed);
+    }
+    if let Some(m) = heads.get(crate::gfx::graphics::main_index()) {
+        MAIN_X.store(m.x as i32, Ordering::Relaxed);
+    }
+    DISPLAY_COUNT.store(n, Ordering::Release);
+}
+
+/// The main display: (left, width, height).
+pub fn main_display() -> (i32, u32, u32) {
+    let x = MAIN_X.load(Ordering::Relaxed);
+    let ds = displays();
+    ds.iter().copied().find(|d| d.0 == x).unwrap_or(ds[0])
+}
+
+/// (x, y) moved onto a display: below a shorter display there's no
+/// screen, and the pointer doesn't go there. Atomics only: the mouse
+/// interrupt calls it.
+pub fn clamp_to_displays(x: i32, y: i32) -> (i32, i32) {
+    let n = DISPLAY_COUNT.load(Ordering::Acquire);
+    if n < 2 {
+        return (x, y);
+    }
+    let mut best = (x, y);
+    let mut best_d = i64::MAX;
+    for i in 0..n {
+        let v = DISPLAYS[i].load(Ordering::Relaxed);
+        let (dx, dw, dh) = ((v >> 32) as u32 as i32, ((v >> 16) & 0xFFFF) as i32, (v & 0xFFFF) as i32);
+        if dw <= 0 || dh <= 0 {
+            continue;
+        }
+        let cx = x.clamp(dx, dx + dw - 1);
+        let cy = y.clamp(0, dh - 1);
+        if cx == x && cy == y {
+            return (x, y);
+        }
+        let d = (cx - x) as i64 * (cx - x) as i64 + (cy - y) as i64 * (cy - y) as i64;
+        if d < best_d {
+            best_d = d;
+            best = (cx, cy);
+        }
+    }
+    best
+}
+
+/// The displays changed (Settings, gfx::graphics::apply): maximized windows
+/// fill their display again, and a window no longer on a display comes back
+/// onto the nearest, no bigger than it.
+pub fn displays_changed() {
+    refresh_displays();
+    // The pointer on the displays as they are now.
+    {
+        let mut m = crate::task::mouse::MOUSE_STATE.lock();
+        let x = m.x.clamp(0, screen_w() as i32 - 1);
+        let y = m.y.clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+        (m.x, m.y) = clamp_to_displays(x, y);
+    }
+    let mut wm = DESKTOP_WM.lock();
+    for w in wm.windows.iter_mut() {
+        if w.frameless {
+            continue;
+        }
+        let d = display_of(&w.rect);
+        match w.state {
+            WindowState::Maximized => {
+                w.rect = maximized_rect(d);
+                // Its normal place on that display too.
+                w.saved_rect = fit_on(w.saved_rect, display_of(&w.saved_rect), w.resizable);
+            }
+            WindowState::Minimized | WindowState::Normal => {
+                w.rect = fit_on(w.rect, d, w.resizable);
+                w.saved_rect = fit_on(w.saved_rect, display_of(&w.saved_rect), w.resizable);
+            }
+            WindowState::Closing => {}
+        }
+        w.dirty = true;
+    }
+    wm.z_order_dirty = true;
+}
+
+/// `r` on display `d`: smaller if it's bigger (when it may be resized),
+/// moved in if any of its title bar is off it.
+fn fit_on(r: Rect, d: (i32, u32, u32), resizable: bool) -> Rect {
+    let (top, bottom) = work_of(d);
+    let avail_h = (bottom - top).max(1) as u32;
+    let (mut w, mut h) = (r.w, r.h);
+    if resizable {
+        w = w.min(d.1);
+        h = h.min(avail_h);
+    }
+    let x = r.x.clamp(d.0, (d.0 + d.1 as i32 - w as i32).max(d.0));
+    let y = r.y.clamp(top, (bottom - h as i32).max(top));
+    Rect::new(x, y, w, h)
+}
+
+/// The part of display `d` windows use: all of it, but the taskbar on the
+/// main display.
+pub fn work_of(d: (i32, u32, u32)) -> (i32, i32) {
+    let (top, bottom) = work_area();
+    if d.0 == main_display().0 {
+        (top, bottom.min(d.2 as i32))
+    } else {
+        (top, d.2 as i32)
+    }
+}
+
+/// The displays as (left, width, height), left to right; the whole screen
+/// as one before they are known.
+pub fn displays() -> Vec<(i32, u32, u32)> {
+    let n = DISPLAY_COUNT.load(Ordering::Acquire);
+    let mut out: Vec<(i32, u32, u32)> = (0..n).map(|i| {
+        let v = DISPLAYS[i].load(Ordering::Relaxed);
+        ((v >> 32) as u32 as i32, ((v >> 16) & 0xFFFF) as u32, (v & 0xFFFF) as u32)
+    }).filter(|d| d.1 > 0 && d.2 > 0).collect();
+    if out.is_empty() {
+        out.push((0, screen_w() as u32, crate::gui::ui::screen_h() as u32));
+    }
+    out.sort_by_key(|d| d.0);
+    out
+}
+
+/// The display a window at `r` is on: the one under its middle, or else
+/// the nearest.
+pub fn display_of(r: &Rect) -> (i32, u32, u32) {
+    let cx = r.x + r.w as i32 / 2;
+    let ds = displays();
+    ds.iter().copied().find(|d| cx >= d.0 && cx < d.0 + d.1 as i32)
+        .or_else(|| ds.iter().copied().min_by_key(|d| {
+            if cx < d.0 { d.0 - cx } else { cx - (d.0 + d.1 as i32) + 1 }
+        }))
+        .unwrap_or((0, screen_w() as u32, crate::gui::ui::screen_h() as u32))
+}
+
+/// Where a window maximized on display `d` goes: all of it but the
+/// taskbar (work_area), as tall as that display is.
+pub fn maximized_rect(d: (i32, u32, u32)) -> Rect {
+    let (top, bottom) = work_of(d);
+    let bottom = bottom.max(top + 1);
+    Rect::new(d.0, top, d.1, (bottom - top) as u32)
+}
 
 pub struct DesktopWindowManager {
     pub windows:       Vec<DesktopWindow>,
@@ -297,6 +538,12 @@ pub struct DesktopWindowManager {
     pub resize_start_rect: Rect,
     pub resize_start_mx: i32,
     pub resize_start_my: i32,
+    /// A caption button (close, maximize, minimize) pressed and not yet
+    /// let go: it acts on release, over the same button.
+    pub pressed_button: Option<(u32, WindowHit)>,
+    /// The last press on a title bar (window, tick, x, y): a second one
+    /// soon after, at the same spot, is a double-click.
+    pub last_title_press: Option<(u32, u64, i32, i32)>,
 }
 
 impl DesktopWindowManager {
@@ -319,6 +566,8 @@ impl DesktopWindowManager {
             resize_start_rect: Rect::new(0, 0, 0, 0),
             resize_start_mx: 0,
             resize_start_my: 0,
+            pressed_button: None,
+            last_title_press: None,
         }
     }
 
@@ -326,23 +575,26 @@ impl DesktopWindowManager {
         let mut x_lines = Vec::new();
         let mut y_lines = Vec::new();
         
-        let screen_w = crate::gui::ui::screen_w() as i32;
         let (top, bottom) = work_area();
 
-        x_lines.push(0);
-        
+        // The tiles across each display, left to right: a tile never spans
+        // two.
         let tiles_x = self.window_tiles.0.max(1) as i32;
         let tiles_y = self.window_tiles.1.max(1) as i32;
-        
         let mut sum_x: u32 = self.window_tile_size_ratio_x.iter().sum();
         if sum_x == 0 { sum_x = tiles_x as u32; }
-        let mut cur_x = 0;
-        for i in 0..tiles_x {
-            let ratio = *self.window_tile_size_ratio_x.get(i as usize).unwrap_or(&1);
-            cur_x += (screen_w * ratio as i32) / sum_x as i32;
-            if i < tiles_x - 1 { x_lines.push(cur_x); }
+        for (dx, dw, _) in displays() {
+            if x_lines.last() != Some(&dx) {
+                x_lines.push(dx);
+            }
+            let mut cur_x = dx;
+            for i in 0..tiles_x {
+                let ratio = *self.window_tile_size_ratio_x.get(i as usize).unwrap_or(&1);
+                cur_x += (dw as i32 * ratio as i32) / sum_x as i32;
+                if i < tiles_x - 1 { x_lines.push(cur_x); }
+            }
+            x_lines.push(dx + dw as i32);
         }
-        x_lines.push(screen_w);
         
         y_lines.push(top);
 
@@ -377,8 +629,74 @@ impl DesktopWindowManager {
         val
     }
 
-    pub fn open(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32) -> u32 {
-        if !self.window_stack && self.window_tiles != (1, 1) {
+    /// Open a window at an app's usual place (x, y), cascaded: moved down
+    /// and right by a step while another window shown already stands
+    /// there, back to the top left when the next step would leave the
+    /// screen, and kept on screen, shrunk if it's larger. For the built-in
+    /// apps, whose usual places are fixed: every editor opened at 100,80,
+    /// right on top of the one before. (Windows programs that ask for a
+    /// default place are cascaded by user32; one that asks for a place
+    /// gets it, through open.)
+    ///
+    /// `app`: the built-in app it's for, which opens where its last window
+    /// was, maximized if that was (gui::window_places), on a display that
+    /// is still there.
+    pub fn open_cascaded(&mut self, app: &'static str, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+        let recalled = crate::gui::window_places::recall(app);
+        let (x, y, w, h, maximized) = match recalled {
+            Some((r, m)) => (r.x, r.y, r.w, r.h, m),
+            None => (x, y, w, h, false),
+        };
+        // A place the user gave it is kept: not moved to a free tile.
+        let id = self.open_cascaded_at(title, x, y, w, h, pid, recalled.is_none());
+        if let Some(win) = self.windows.iter_mut().find(|win| win.id == id) {
+            win.app = app;
+        }
+        if maximized {
+            self.maximize_restore(id);
+        }
+        id
+    }
+
+    fn open_cascaded_at(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32, auto_tile: bool) -> u32 {
+        const STEP: i32 = 28;
+        // An app's usual place (auto_tile) is on the main display; a place
+        // the user gave it, on the display it's on.
+        let d = if auto_tile { main_display() } else { display_of(&Rect::new(x, y, w, h)) };
+        let x = if auto_tile { x + d.0 } else { x };
+        let (top, bottom) = work_of(d);
+        let (left, right) = (d.0, d.0 + d.1 as i32);
+        let w = w.min(d.1.max(1));
+        let h = h.min((bottom - top).max(1) as u32);
+        let fits = |cx: i32, cy: i32| cx + w as i32 <= right && cy + h as i32 <= bottom;
+        let (mut cx, mut cy) = (x, y.max(top));
+        let mut wraps = 0;
+        for _ in 0..64 {
+            let taken = self.windows.iter().any(|o| o.state != WindowState::Minimized && !o.frameless
+                && (o.rect.x - cx).abs() < STEP / 2 && (o.rect.y - cy).abs() < STEP / 2);
+            if !taken {
+                break;
+            }
+            cx += STEP;
+            cy += STEP;
+            if !fits(cx, cy) {
+                wraps += 1;
+                cx = left + 16 + STEP * (wraps % 8);
+                cy = top + 16;
+            }
+        }
+        let cx = cx.min(right - w as i32).max(left);
+        let cy = cy.min(bottom - h as i32).max(top);
+        self.open_tiled(title, cx, cy, w, h, pid, auto_tile)
+    }
+
+    pub fn open(&mut self, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> u32 {
+        self.open_tiled(title, x, y, w, h, pid, true)
+    }
+
+    /// `auto_tile`: with tiling on, put it in the first free tile.
+    fn open_tiled(&mut self, title: &str, mut x: i32, mut y: i32, mut w: u32, mut h: u32, pid: u32, auto_tile: bool) -> u32 {
+        if auto_tile && !self.window_stack && self.window_tiles != (1, 1) {
             let (x_lines, y_lines) = self.get_grid_lines();
             let mut found = false;
             for iy in 0..self.window_tiles.1 as usize {
@@ -422,6 +740,14 @@ impl DesktopWindowManager {
     }
 
     pub fn close(&mut self, id: u32) {
+        // A program that isn't responding can't answer WM_CLOSE: ask whether
+        // to end it (Wait, or End now), as Windows does.
+        if crate::nt::user::is_hung_window(id) {
+            if let Some(win) = self.windows.iter().find(|w| w.id == id) {
+                crate::userland::task_manager::ask_hung(win.owner_pid, &win.title);
+            }
+            return;
+        }
         // A Windows program's window (nt_user): WM_CLOSE, and the program
         // decides; DestroyWindow removes it.
         if crate::nt::user::deliver(id, crate::nt::user::WM_CLOSE, 0, 0) {
@@ -430,6 +756,15 @@ impl DesktopWindowManager {
             if let Some(win) = self.windows.iter().find(|w| w.id == id) {
                 crate::nt::win32_user::watch_close(win.owner_pid);
             }
+            return;
+        }
+        // A Text Editor with unsaved changes asks first (Save, Don't save,
+        // Cancel) and closes itself once answered: it stays, in front.
+        if !crate::userland::apps::text_editor_may_close(id) {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.dirty = true;
+            }
+            self.focus(id);
             return;
         }
         if let Some(win) = self.windows.iter().find(|w| w.id == id) {
@@ -479,7 +814,7 @@ impl DesktopWindowManager {
         // duplicate removal is harmless (retain with no match is a no-op).
         self.windows.retain(|w| w.id != id);
         if self.focused_id == Some(id) {
-            self.focused_id = self.windows.last().map(|w| w.id);
+            self.focus_next(id);
         }
         self.z_order_dirty = true;
     }
@@ -490,7 +825,7 @@ impl DesktopWindowManager {
     pub fn close_silent(&mut self, id: u32) {
         self.windows.retain(|w| w.id != id);
         if self.focused_id == Some(id) {
-            self.focused_id = self.windows.last().map(|w| w.id);
+            self.focus_next(id);
         }
         self.z_order_dirty = true;
     }
@@ -518,9 +853,40 @@ impl DesktopWindowManager {
         self.z_order_dirty = true;
     }
 
+    /// No window has the keyboard (a click on the desktop): the desktop
+    /// does (desktop_files).
+    pub fn blur(&mut self) {
+        self.focused_id = None;
+        crate::sched::kthread::FOREGROUND_PID.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn minimize(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
             w.state = WindowState::Minimized;
+        }
+        if self.focused_id == Some(id) {
+            self.focus_next(id);
+        }
+    }
+
+    /// Give the keyboard to the topmost window still showing other than
+    /// `except` (not to a minimized one, where typing would go unseen), or
+    /// to none.
+    fn focus_next(&mut self, except: u32) {
+        let next = self.windows.iter()
+            .filter(|w| w.id != except && w.state != WindowState::Minimized && !w.frameless)
+            .max_by_key(|w| w.z_order)
+            .map(|w| w.id);
+        match next {
+            Some(n) => {
+                // focus() returns early for the focused window.
+                self.focused_id = None;
+                self.focus(n);
+            }
+            None => {
+                self.focused_id = None;
+                crate::sched::kthread::FOREGROUND_PID.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -533,13 +899,18 @@ impl DesktopWindowManager {
                 }
                 WindowState::Normal => {
                     w.saved_rect = w.rect;
-                    let (top, bottom) = work_area();
-                    w.rect  = Rect::new(0, top, screen_w() as u32, (bottom - top) as u32);
+                    // The display it's on, not all of them.
+                    w.rect  = maximized_rect(display_of(&w.rect));
                     w.state = WindowState::Maximized;
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Whether any part of a window (frame, title bar, content) is at (x, y).
+    pub fn window_at(&self, x: i32, y: i32) -> bool {
+        self.windows.iter().any(|w| w.hit_test(x, y) != WindowHit::None)
     }
 
     /// The window whose content is at (x, y), if the topmost there is one.
@@ -561,10 +932,27 @@ impl DesktopWindowManager {
             let id  = self.windows[i].id;
             match hit {
                 WindowHit::None => continue,
-                WindowHit::Close             => { self.close(id); return PendingClick::None; }
-                WindowHit::Minimize          => { self.minimize(id); return PendingClick::None; }
-                WindowHit::MaximizeRestore   => { self.maximize_restore(id); return PendingClick::None; }
+                // A caption button acts when it's let go over it
+                // (on_mouse_up): moving off it first cancels, as on Windows.
+                WindowHit::Close | WindowHit::Minimize | WindowHit::MaximizeRestore => {
+                    self.focus(id);
+                    self.pressed_button = Some((id, hit));
+                    return PendingClick::None;
+                }
                 WindowHit::TitleBar => {
+                    // A second press on the title bar within 500 ms, at the
+                    // same spot (as desktop icons count a double-click):
+                    // maximize or restore, as the button does.
+                    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+                    let double = self.last_title_press.is_some_and(|(wid, at, px, py)|
+                        wid == id && now.saturating_sub(at) < 500 && (x - px).abs() <= 4 && (y - py).abs() <= 4);
+                    if double {
+                        self.last_title_press = None;
+                        self.focus(id);
+                        self.maximize_restore(id);
+                        return PendingClick::None;
+                    }
+                    self.last_title_press = Some((id, now, x, y));
                     // Read drag offsets BEFORE calling self.focus() which mutates z_order.
                     let rect_x = self.windows[i].rect.x;
                     let rect_y = self.windows[i].rect.y;
@@ -596,9 +984,26 @@ impl DesktopWindowManager {
         PendingClick::None
     }
 
-    pub fn on_mouse_up(&mut self) {
+    /// The left button let go at (x, y): ends a drag or resize, and carries
+    /// out a caption button pressed if it's let go over that same button of
+    /// the same window, with no other window on top of it there.
+    pub fn on_mouse_up(&mut self, x: i32, y: i32) {
         self.dragging_id = None;
         self.resizing_id = None;
+        let Some((id, hit)) = self.pressed_button.take() else { return };
+        let top = self.windows.iter().rev().find_map(|w| match w.hit_test(x, y) {
+            WindowHit::None => None,
+            h => Some((w.id, h)),
+        });
+        if top != Some((id, hit)) {
+            return;
+        }
+        match hit {
+            WindowHit::Close => self.close(id),
+            WindowHit::Minimize => self.minimize(id),
+            WindowHit::MaximizeRestore => self.maximize_restore(id),
+            _ => {}
+        }
     }
 
     pub fn handle_arrow_navigation(&mut self, key: pc_keyboard::KeyCode) -> bool {
@@ -647,7 +1052,15 @@ impl DesktopWindowManager {
             _ => return true,
         }
 
-        if orig_tx == t_x && orig_ty == t_y { return true; }
+        if orig_tx == t_x && orig_ty == t_y {
+            // Already at the grid's edge that way: fill the cell it's in (a
+            // window dragged or resized loose used to stay as it was).
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.rect = Rect::new(old_tx, old_ty, old_tw, old_th);
+                w.dirty = true;
+            }
+            return true;
+        }
 
         let tx = x_lines[t_x];
         let ty = y_lines[t_y];
@@ -693,11 +1106,27 @@ impl DesktopWindowManager {
         let (x_lines, y_lines) = if snap_dist > 0 { self.get_grid_lines() } else { (Vec::new(), Vec::new()) };
 
         if let Some(id) = self.dragging_id {
-            let ox = self.drag_offset_x;
+            let mut ox = self.drag_offset_x;
             let oy = self.drag_offset_y;
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                // Dragging a maximized window un-maximizes it, keeping the
+                // pointer at the same fraction of the (narrower) title bar.
+                if w.state == WindowState::Maximized {
+                    // Not for the jitter of a click: wait for a real drag.
+                    let (px, py) = (w.rect.x + ox, w.rect.y + oy);
+                    if (x - px).abs() <= 4 && (y - py).abs() <= 4 {
+                        return;
+                    }
+                    let full_w = w.rect.w.max(1) as i64;
+                    ox = (ox as i64 * w.saved_rect.w as i64 / full_w) as i32;
+                    w.rect = w.saved_rect;
+                    w.state = WindowState::Normal;
+                    self.drag_offset_x = ox;
+                }
                 let mut nx = x - ox;
-                let top = work_area().0;
+                // The display the pointer is on: its own bottom (and the
+                // taskbar only on the main one).
+                let (top, bottom) = work_of(display_of(&Rect::new(x, y, 1, 1)));
                 let mut ny = (y - oy).max(top);
                 
                 if snap_dist > 0 {
@@ -724,8 +1153,13 @@ impl DesktopWindowManager {
                     }
                 }
                 
-                w.rect.x = nx;
-                w.rect.y = ny.max(top);
+                // Keep enough of the title bar on screen to grab it again.
+                const GRIP: i32 = 48;
+                let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+                let max_x = (screen_w() as i32 - GRIP).max(0);
+                let min_x = (GRIP - w.rect.w as i32).min(max_x);
+                w.rect.x = nx.clamp(min_x, max_x);
+                w.rect.y = ny.min(bottom - title_h).max(top);
                 w.dirty  = true;
             }
         } else if let Some(id) = self.resizing_id {
@@ -870,6 +1304,18 @@ pub struct DesktopBackground {
     /// path fails to load, this one gets its turn instead of being lost.
     pub fallback_wallpaper_path: Option<String>,
     pub wallpaper_position: WallpaperPosition,
+    /// The icon a single click selected; a second click opens it.
+    pub selected: Option<String>,
+    /// When the selected icon was last clicked (TICKS, ms).
+    pub selected_at: u64,
+    /// An icon being renamed: the name typed, under it (desktop_files).
+    pub rename: Option<crate::userland::apps::NameEdit>,
+    /// The delete question, "Replace or skip?" or Properties, over
+    /// everything (desktop_files).
+    pub panel: Option<crate::gui::desktop_files::DeskPanel>,
+    /// The folder `entries` were read from (get_desktop_dir, or /desktop
+    /// if that couldn't be read): where their thumbnails are read.
+    listed_dir: String,
 }
 
 impl DesktopBackground {
@@ -889,6 +1335,11 @@ impl DesktopBackground {
             pending_wallpaper_path: None,
             fallback_wallpaper_path: None,
             wallpaper_position: WallpaperPosition::Stretch,
+            selected: None,
+            selected_at: 0,
+            rename: None,
+            panel: None,
+            listed_dir: String::new(),
         }
     }
 
@@ -912,6 +1363,23 @@ impl DesktopBackground {
         if let Some(old) = self.pending_wallpaper_path.replace(p) {
             self.fallback_wallpaper_path = Some(old);
         }
+    }
+
+    /// The wallpaper shown, or the one about to be.
+    pub fn current_wallpaper(&self) -> Option<String> {
+        self.pending_wallpaper_path.clone().or_else(|| self.wallpaper_path.clone())
+    }
+
+    /// No wallpaper: the shell's background colour shows.
+    pub fn clear_wallpaper(&mut self) {
+        self.wallpaper_path = None;
+        self.pending_wallpaper_path = None;
+        self.fallback_wallpaper_path = None;
+        self.gif_frames = None;
+        self.static_pixels = None;
+        self.is_animated = false;
+        self.frame_count = 0;
+        self.current_frame = 0;
     }
 
     pub fn set_wallpaper_position(&mut self, pos: &str) {
@@ -986,7 +1454,7 @@ impl DesktopBackground {
                 notify(
                     NotifCategory::Warning,
                     "Wallpaper",
-                    &alloc::format!("could not load {} (8.3 names only, JPG/PNG/GIF)", path),
+                    &alloc::format!("could not load {} (a JPG, PNG or GIF)", path),
                 );
                 // Keep the current wallpaper; with none, try the request this one replaced.
                 if self.wallpaper_path.is_none() {
@@ -1011,15 +1479,21 @@ impl DesktopBackground {
 
         if ms - self.last_refresh < 2000 { return; } // refresh file list every 2 seconds
         self.last_refresh = ms;
-        
+        self.reload();
+    }
+
+    /// Read the desktop's folder again (now: a file made, renamed or
+    /// deleted shows at once). A selection or rename of a file that's gone
+    /// goes too.
+    pub fn reload(&mut self) {
         let vfs = &crate::fs::vfs::VFS;
         self.entries.clear();
-        let target_dir = self.get_desktop_dir();
-        
+        let mut target_dir = self.get_desktop_dir();
         let list = match vfs.list_dir(&target_dir) {
             Ok(l) => l,
             Err(_) => {
                 if target_dir != "/desktop" {
+                    target_dir = String::from("/desktop");
                     vfs.list_dir("/desktop").unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1031,10 +1505,47 @@ impl DesktopBackground {
             if e.name == "." || e.name == ".." {
                 continue;
             }
+            // A Recycle Bin folder (a desktop set to a home folder) is the
+            // bin's, not an icon.
+            if e.name.eq_ignore_ascii_case(".recycle")
+                && crate::userland::recycle::in_bin_folder(&crate::userland::apps::join_in(&target_dir, &e.name))
+            {
+                continue;
+            }
             self.entries.push(crate::userland::apps::FileEntry {
-                name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory
+                name: e.name, size: e.size, is_dir: e.file_type == crate::fs::vfs::FileType::Directory,
+                mtime: e.mtime, bin: None,
             });
         }
+        // Folders first, then by name: an icon keeps its place by its name
+        // (a renamed one moves to where its new name goes), not by where
+        // FAT put it in the folder.
+        crate::userland::apps::sort_entries(&mut self.entries, crate::userland::apps::SortBy::Name, false);
+        self.listed_dir = target_dir;
+        let has = |n: &str| self.entries.iter().any(|e| e.name == n);
+        if self.selected.as_deref().is_some_and(|n| !has(n)) { self.selected = None; }
+        if self.rename.as_ref().is_some_and(|e| !has(&e.original)) { self.rename = None; }
+    }
+
+    /// Icon `i`'s cell: icons go down a column, then on to the next.
+    fn cell(i: usize) -> Rect {
+        // On the main display, as on Windows.
+        let (top, bottom) = work_area();
+        let per_col = ((bottom - top - 20) / DESK_CELL_H).max(1) as usize;
+        Rect::new(main_display().0 + 20 + (i / per_col) as i32 * DESK_CELL_W, top + 20 + (i % per_col) as i32 * DESK_CELL_H,
+            DESK_CELL_W as u32, DESK_CELL_H as u32)
+    }
+
+    /// The rename box, under the icon being renamed: wider than its column,
+    /// as names often are, and kept on screen.
+    pub fn rename_rect(&self) -> Option<Rect> {
+        let edit = self.rename.as_ref()?;
+        let i = self.entries.iter().position(|e| e.name == edit.original)?;
+        let c = Self::cell(i);
+        let w = 140;
+        let sw = crate::gui::ui::screen_w() as i32;
+        let x = (c.x + (DESK_CELL_W - w) / 2).clamp(2, (sw - w - 2).max(2));
+        Some(Rect::new(x, c.y + DESK_ICON + 1, w as u32, 20))
     }
 
     pub fn paint(&self) {
@@ -1051,9 +1562,6 @@ impl DesktopBackground {
             };
 
             if img_w > 0 && img_h > 0 {
-                let sw = crate::gui::ui::screen_w() as i32;
-                let sh = crate::gui::ui::screen_h() as i32;
-                
                 let draw = |x: i32, y: i32, tw: i32, th: i32| {
                     if let Some(ref frames) = self.gif_frames {
                         let idx = self.current_frame as usize;
@@ -1065,46 +1573,61 @@ impl DesktopBackground {
                     }
                 };
 
-                match self.wallpaper_position {
-                    WallpaperPosition::Stretch => {
-                        draw(0, 0, sw, sh);
+                // On each display, fitted to it as Windows does (not one
+                // picture across them all), kept to it by the clip.
+                use crate::gui::ui::{CLIP_X, CLIP_X2, CLIP_Y, CLIP_Y2};
+                let saved = [CLIP_X.load(Ordering::Relaxed), CLIP_Y.load(Ordering::Relaxed), CLIP_X2.load(Ordering::Relaxed), CLIP_Y2.load(Ordering::Relaxed)];
+                for (dx, dw, dh) in displays() {
+                    let (sw, sh) = (dw as i32, dh as i32);
+                    let l = dx.max(saved[0]);
+                    let r2 = (dx + sw).min(saved[2]);
+                    let b = sh.min(saved[3]);
+                    if r2 <= l || b <= saved[1] {
+                        continue;
                     }
-                    WallpaperPosition::Center | WallpaperPosition::WindowCenter => {
-                        draw((sw - img_w) / 2, (sh - img_h) / 2, img_w, img_h);
-                    }
-                    WallpaperPosition::Basic => {
-                        draw(0, 0, img_w, img_h);
-                    }
-                    WallpaperPosition::Tile => {
-                        let mut x = 0;
-                        while x < sw {
-                            let mut y = 0;
-                            while y < sh {
-                                draw(x, y, img_w, img_h);
-                                y += img_h;
+                    crate::gui::ui::clip_set(l, saved[1], (r2 - l) as u32, (b - saved[1]) as u32);
+                    match self.wallpaper_position {
+                        WallpaperPosition::Stretch => {
+                            draw(dx, 0, sw, sh);
+                        }
+                        WallpaperPosition::Center | WallpaperPosition::WindowCenter => {
+                            draw(dx + (sw - img_w) / 2, (sh - img_h) / 2, img_w, img_h);
+                        }
+                        WallpaperPosition::Basic => {
+                            draw(dx, 0, img_w, img_h);
+                        }
+                        WallpaperPosition::Tile => {
+                            let mut x = 0;
+                            while x < sw {
+                                let mut y = 0;
+                                while y < sh {
+                                    draw(dx + x, y, img_w, img_h);
+                                    y += img_h;
+                                }
+                                x += img_w;
                             }
-                            x += img_w;
                         }
-                    }
-                    WallpaperPosition::WindowFit => {
-                        let mut tw = sw;
-                        let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
-                        if th > sh {
-                            th = sh;
-                            tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                        WallpaperPosition::WindowFit => {
+                            let mut tw = sw;
+                            let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
+                            if th > sh {
+                                th = sh;
+                                tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                            }
+                            draw(dx + (sw - tw) / 2, (sh - th) / 2, tw, th);
                         }
-                        draw((sw - tw) / 2, (sh - th) / 2, tw, th);
-                    }
-                    WallpaperPosition::Crop => {
-                        let mut tw = sw;
-                        let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
-                        if th < sh {
-                            th = sh;
-                            tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                        WallpaperPosition::Crop => {
+                            let mut tw = sw;
+                            let mut th = (sw as i64 * img_h as i64 / img_w as i64) as i32;
+                            if th < sh {
+                                th = sh;
+                                tw = (sh as i64 * img_w as i64 / img_h as i64) as i32;
+                            }
+                            draw(dx + (sw - tw) / 2, (sh - th) / 2, tw, th);
                         }
-                        draw((sw - tw) / 2, (sh - th) / 2, tw, th);
                     }
                 }
+                crate::gui::ui::clip_set(saved[0], saved[1], (saved[2] - saved[0]).max(0) as u32, (saved[3] - saved[1]).max(0) as u32);
             }
         }
 
@@ -1112,57 +1635,51 @@ impl DesktopBackground {
         let p = t.palette;
         drop(t);
 
-        let icon_size = 48;
-        let spacing_x = 80;
-        let spacing_y = 100;
-        let (top, bottom) = work_area();
-        let mut x = 20;
-        let mut y = top + 20;
-
-        for entry in &self.entries {
-            // Draw icon background/shape
-            let icon_col = if entry.is_dir { p.accent } else { p.surface };
-            r.fill_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), icon_col);
-            if !entry.is_dir {
-                r.stroke_rect(Rect::new(x + (spacing_x - icon_size) / 2, y, icon_size as u32, icon_size as u32), p.border);
+        let icon_size = DESK_ICON;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let Rect { x, y, .. } = Self::cell(i);
+            let (spacing_x, spacing_y) = (DESK_CELL_W, DESK_CELL_H);
+            if self.selected.as_deref() == Some(entry.name.as_str()) {
+                r.fill_rect(Rect::new(x + 2, y - 4, spacing_x as u32 - 4, spacing_y as u32 - 8), p.selection);
             }
-            
-            // The name fitted to the icon's column (measured, with an
-            // ellipsis) and centred under the icon.
-            let label = r.fit_text(&entry.name, spacing_x - 4);
-            let lw = r.text_width(&label);
-            r.draw_text(&label, x + (spacing_x - lw) / 2, y + icon_size as i32 + 4, p.text_primary);
-
-            y += spacing_y;
-            if y + spacing_y > bottom {
-                y = top + 20;
-                x += spacing_x;
+            // The icon, or a picture's thumbnail once it's made.
+            let ix = x + (spacing_x - icon_size) / 2;
+            let thumb = (!entry.is_dir && crate::gui::thumbs::is_picture(&entry.name))
+                .then(|| crate::gui::thumbs::get(&crate::userland::apps::join_in(&self.listed_dir, &entry.name), entry.size, entry.mtime))
+                .flatten();
+            match thumb {
+                Some(t) => crate::gui::thumbs::draw(&t, ix, y, icon_size),
+                None => crate::gui::file_icons::draw(&r, crate::gui::file_icons::kind_of(&entry.name, entry.is_dir), ix, y, icon_size, p),
             }
+            // The name being typed, in place of the label.
+            if self.rename.as_ref().is_some_and(|e| e.original == entry.name) { continue; }
+
+            // The name in up to two lines (measured, the second ending
+            // with an ellipsis if it's still too long), centred under the
+            // icon.
+            let (one, two) = crate::userland::apps::label_lines(&r, &entry.name, spacing_x - 4);
+            let ly = y + icon_size as i32 + 4;
+            r.draw_text(&one, x + (spacing_x - r.text_width(&one)) / 2, ly, p.text_primary);
+            if let Some(two) = two {
+                r.draw_text(&two, x + (spacing_x - r.text_width(&two)) / 2, ly + crate::userland::apps::LABEL_LINE_H, p.text_primary);
+            }
+        }
+        if let (Some(edit), Some(f)) = (self.rename.as_ref(), self.rename_rect()) {
+            crate::userland::apps::paint_edit_box(&r, edit, f, p);
         }
     }
 
     pub fn hit_test(&self, mx: i32, my: i32) -> Option<String> {
-        let spacing_x = 80;
-        let spacing_y = 100;
-        let (top, bottom) = work_area();
-        let mut x = 20;
-        let mut y = top + 20;
-
-        for entry in &self.entries {
-            let rect = Rect::new(x, y, spacing_x as u32, spacing_y as u32);
-            if rect.contains(mx, my) {
-                return Some(entry.name.clone());
-            }
-
-            y += spacing_y;
-            if y + spacing_y > bottom {
-                y = top + 20;
-                x += spacing_x;
-            }
-        }
-        None
+        self.entries.iter().enumerate()
+            .find(|&(i, _)| Self::cell(i).contains(mx, my))
+            .map(|(_, e)| e.name.clone())
     }
 }
+
+/// A desktop icon's cell, and its picture's size.
+const DESK_CELL_W: i32 = 80;
+const DESK_CELL_H: i32 = 100;
+const DESK_ICON: i32 = 48;
 pub static DESKTOP_BG: Mutex<DesktopBackground> = Mutex::new(DesktopBackground::new());
 
 // =====================================================================
@@ -1175,11 +1692,14 @@ pub const SHELL_TASKBAR_HEIGHT: usize = 32;
 
 /// Screen rows windows may occupy: (top, bottom). The built-in panel owns the
 /// top strip; a running VSH shell replaces it with its own bar at the bottom.
+/// The top and bottom of where windows go on the main display: all of it
+/// but the taskbar.
 pub fn work_area() -> (i32, i32) {
+    let h = main_display().2 as usize;
     if crate::vsh::shell::is_active() {
-        (0, (crate::gui::ui::screen_h() - SHELL_TASKBAR_HEIGHT) as i32)
+        (0, h.saturating_sub(SHELL_TASKBAR_HEIGHT) as i32)
     } else {
-        (PANEL_HEIGHT as i32, crate::gui::ui::screen_h() as i32)
+        (PANEL_HEIGHT as i32, h as i32)
     }
 }
 
@@ -1216,7 +1736,8 @@ impl Panel {
         for win in listed {
             self.taskbar_buttons.push(TaskbarButton {
                 window_id: win.id,
-                label:     win.title[..win.title.len().min(14)].to_uppercase(),
+                // Characters, not bytes: slicing a title mid-character panics.
+                label:     win.title.chars().take(14).collect::<String>().to_uppercase(),
                 active:    wm.focused_id == Some(win.id),
             });
         }
@@ -1266,8 +1787,8 @@ impl Panel {
 
         // Policy mode indicator (far right)
         let (mode_str, mode_col) = match mode {
-            crate::security::policy::PolicyMode::Security    => ("SEC", Color { r: 55, g: 185, b: 95  }),
-            crate::security::policy::PolicyMode::Performance => ("PRF", Color { r: 220, g: 55, b: 55 }),
+            crate::security::policy::PolicyMode::Security    => ("Sec", Color { r: 55, g: 185, b: 95  }),
+            crate::security::policy::PolicyMode::Performance => ("Perf", Color { r: 220, g: 55, b: 55 }),
         };
         r.fill_rect(Rect::new(screen_w() as i32 - 120, 6, 36, PANEL_HEIGHT as u32 - 12), mode_col);
         r.draw_text(mode_str, screen_w() as i32 - 114, 14, text_primary_c);
@@ -1303,11 +1824,82 @@ pub static PANEL: Mutex<Panel> = Mutex::new(Panel::new());
 
 const MAX_TOASTS: usize = 5;
 const TOAST_W:    u32   = 320;
+/// A toast with one line of text; each more line adds TOAST_LINE_H.
 const TOAST_H:    u32   = 60;
-const TOAST_TTL_MS: u64 = 4000; // 4 seconds
+const TOAST_LINE_H: u32 = 17;
+/// Lines of text a toast shows at most; the last is cut with an ellipsis.
+const TOAST_MAX_LINES: usize = 3;
+/// How long a toast shows: long enough to read it, at about 200 words a
+/// minute (300 ms a word) after a moment to notice it, within these.
+const TOAST_MIN_MS: u64 = 4000;
+const TOAST_MAX_MS: u64 = 15000;
+const TOAST_NOTICE_MS: u64 = 1500;
+const TOAST_WORD_MS: u64 = 300;
+/// The pointer left a toast it was holding: it stays this much longer.
+const TOAST_LINGER_MS: u64 = 1500;
+/// Notifications kept for the notification centre (the oldest go first).
+const MAX_HISTORY: usize = 50;
+
+/// How long a toast with this title and text stays up.
+fn toast_ms(title: &str, body: &str) -> u64 {
+    let words = (title.split_whitespace().count() + body.split_whitespace().count()) as u64;
+    (TOAST_NOTICE_MS + words * TOAST_WORD_MS).clamp(TOAST_MIN_MS, TOAST_MAX_MS)
+}
+
+/// `body` broken into lines that fit a toast, at spaces where it can.
+fn toast_lines(body: &str) -> Vec<String> {
+    wrap_text(body, TOAST_W as i32 - 20, TOAST_MAX_LINES)
+}
+
+/// `text` broken into lines `room` pixels wide, at spaces where it can, at
+/// most `max_lines` (the last cut with an ellipsis).
+pub fn wrap_text(text: &str, room: i32, max_lines: usize) -> Vec<String> {
+    let r = Renderer::new(0);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let tried = if line.is_empty() { String::from(word) } else { alloc::format!("{} {}", line, word) };
+        if line.is_empty() || r.text_width(&tried) <= room {
+            line = tried;
+            continue;
+        }
+        lines.push(core::mem::replace(&mut line, String::from(word)));
+    }
+    lines.push(line);
+    if lines.len() > max_lines.max(1) {
+        let rest = lines.split_off(max_lines.max(1) - 1).join(" ");
+        lines.push(rest);
+    }
+    // A line still too wide (one long word, or the rest) ends in "...".
+    for l in lines.iter_mut() {
+        if r.text_width(l) > room {
+            *l = r.fit_text(l, room);
+        }
+    }
+    lines
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifCategory { Info, Warning, Error, Success }
+
+impl NotifCategory {
+    /// The card's colour and its stripe's. The card is the theme's surface
+    /// tinted with the stripe's colour, so its text (the theme's) reads on
+    /// it with a light theme as with a dark one.
+    pub fn colours(self) -> (Color, Color) {
+        let p = ACTIVE_THEME.lock().palette;
+        let tint = |c: Color| {
+            let m = |s: u8, x: u8| ((s as u32 * 78 + x as u32 * 22) / 100) as u8;
+            Color { r: m(p.surface.r, c.r), g: m(p.surface.g, c.g), b: m(p.surface.b, c.b) }
+        };
+        match self {
+            NotifCategory::Info    => (p.surface, p.accent),
+            NotifCategory::Warning => (tint(p.warning), p.warning),
+            NotifCategory::Error   => (tint(p.danger), p.danger),
+            NotifCategory::Success => (tint(p.success), p.success),
+        }
+    }
+}
 
 pub struct Notification {
     pub id:       u64,
@@ -1318,25 +1910,82 @@ pub struct Notification {
     pub dismissed: bool,
 }
 
+/// A notification kept for the notification centre (gui::notif_center).
+pub struct NotifEntry {
+    pub id:       u64,
+    pub category: NotifCategory,
+    pub title:    String,
+    pub body:     String,
+    /// When it came (the last time, if it came more than once).
+    pub when:     crate::gui::ui_runtime::DateTime,
+    /// How many times in a row it came.
+    pub count:    u32,
+}
+
 pub struct NotificationSystem {
     toasts:   Vec<Notification>,
     next_id:  u64,
+    /// Oldest first.
+    pub history: Vec<NotifEntry>,
+    /// Kept since the notification centre was last opened.
+    pub unread:  u32,
+    /// Do not disturb: information and success notifications only go to
+    /// the notification centre; warnings and errors still show, as they
+    /// say what went wrong with something the user did.
+    pub dnd:     bool,
 }
 
 impl NotificationSystem {
-    pub const fn new() -> Self { Self { toasts: Vec::new(), next_id: 1 } }
+    pub const fn new() -> Self {
+        Self { toasts: Vec::new(), next_id: 1, history: Vec::new(), unread: 0, dnd: false }
+    }
 
     pub fn push(&mut self, cat: NotifCategory, title: &str, body: &str, now_ms: u64) -> u64 {
+        self.push_with(cat, title, body, now_ms, true)
+    }
+
+    /// `keep`: also keep it in the notification centre (not a passing
+    /// prompt, such as "click again to shut down").
+    pub fn push_with(&mut self, cat: NotifCategory, title: &str, body: &str, now_ms: u64, keep: bool) -> u64 {
         let id = self.next_id; self.next_id += 1;
+
+        if keep {
+            let when = crate::vsh::shell::wall_clock();
+            match self.history.last_mut() {
+                // The same again: counted, not listed twice.
+                Some(e) if e.title == title && e.body == body && e.category == cat => {
+                    e.count += 1;
+                    e.when = when;
+                    e.id = id;
+                }
+                _ => {
+                    if self.history.len() >= MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                    self.history.push(NotifEntry {
+                        id, category: cat, title: String::from(title), body: String::from(body), when, count: 1,
+                    });
+                }
+            }
+        }
+        // The centre is open: it shows there, not as a toast too.
+        if crate::gui::notif_center::is_open() && keep {
+            return id;
+        }
+        if keep {
+            self.unread = self.unread.saturating_add(1);
+        }
+        if self.dnd && matches!(cat, NotifCategory::Info | NotifCategory::Success) {
+            return id;
+        }
 
         // Discard oldest if at capacity.
         if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
-
         self.toasts.push(Notification {
             id, category: cat, title: String::from(title), body: String::from(body),
-            expires: now_ms + TOAST_TTL_MS, dismissed: false,
+            expires: now_ms + toast_ms(title, body), dismissed: false,
         });
         id
     }
@@ -1347,51 +1996,122 @@ impl NotificationSystem {
         }
     }
 
-    /// Remove expired and dismissed notifications.
-    pub fn tick(&mut self, now_ms: u64) {
+    /// The toasts up now go (the notification centre opened: it lists them).
+    pub fn hide_toasts(&mut self) {
+        self.toasts.clear();
+    }
+
+    /// Someone signed out: what they were told isn't for the next user.
+    pub fn end_session(&mut self) {
+        self.toasts.clear();
+        self.history.clear();
+        self.unread = 0;
+        self.dnd = false;
+    }
+
+    /// Remove expired and dismissed notifications. One under the pointer
+    /// stays while it is there, so it can be read.
+    pub fn tick(&mut self, now_ms: u64, pointer: (i32, i32)) {
+        let held = self.toast_at(pointer.0, pointer.1);
+        for t in self.toasts.iter_mut() {
+            if Some(t.id) == held {
+                t.expires = t.expires.max(now_ms + TOAST_LINGER_MS);
+            }
+        }
         self.toasts.retain(|n| !n.dismissed && n.expires > now_ms);
+    }
+
+    /// Where each toast is drawn, newest at the bottom: (index, rect, lines).
+    fn layout(&self) -> Vec<(usize, Rect, Vec<String>)> {
+        // Above the shell's taskbar, which is at the bottom (work_area),
+        // and any copy's progress card (file_ops).
+        let mut bottom = work_area().1 - crate::gui::file_ops::stack_height() - 8;
+        // At the main display's right.
+        let (mx, mw, _) = main_display();
+        let x = mx + mw as i32 - TOAST_W as i32 - 8;
+        let mut out = Vec::new();
+        for (i, toast) in self.toasts.iter().enumerate().rev() {
+            let lines = toast_lines(&toast.body);
+            let h = TOAST_H + (lines.len() as u32 - 1) * TOAST_LINE_H;
+            let y = bottom - h as i32;
+            out.push((i, Rect::new(x, y, TOAST_W, h), lines));
+            bottom = y - 6;
+        }
+        out
+    }
+
+    /// Is a toast at (x, y)?
+    pub fn over_toast(&self, x: i32, y: i32) -> bool {
+        self.toast_at(x, y).is_some()
+    }
+
+    fn toast_at(&self, x: i32, y: i32) -> Option<u64> {
+        self.layout().into_iter()
+            .find(|(_, r, _)| r.contains(x, y))
+            .map(|(i, _, _)| self.toasts[i].id)
+    }
+
+    /// A press on a toast dismisses it. True if one was hit.
+    pub fn press(&mut self, x: i32, y: i32) -> bool {
+        match self.toast_at(x, y) {
+            Some(id) => { self.dismiss(id); true }
+            None => false,
+        }
     }
 
     pub fn paint(&self) {
         let r = Renderer::new(0);
-        let mut y = screen_h() as i32 - TOAST_H as i32 - 8;
-        let x     = screen_w() as i32 - TOAST_W as i32 - 8;
-
-        for toast in self.toasts.iter().rev() {
-            let t  = ACTIVE_THEME.lock();
-            let bg = match toast.category {
-                NotifCategory::Info    => t.palette.surface,
-                NotifCategory::Warning => Color { r: 70, g: 55, b: 10 },
-                NotifCategory::Error   => Color { r: 70, g: 15, b: 15 },
-                NotifCategory::Success => Color { r: 15, g: 60, b: 30 },
-            };
-            let accent = match toast.category {
-                NotifCategory::Info    => t.palette.accent,
-                NotifCategory::Warning => t.palette.warning,
-                NotifCategory::Error   => t.palette.danger,
-                NotifCategory::Success => t.palette.success,
-            };
-            let tp  = t.palette.text_primary;
-            let ts  = t.palette.text_secondary;
-            let bd  = t.palette.border;
-            drop(t);
-
+        let (tp, ts, bd) = {
+            let t = ACTIVE_THEME.lock();
+            (t.palette.text_primary, t.palette.text_secondary, t.palette.border)
+        };
+        for (i, rect, lines) in self.layout() {
+            let toast = &self.toasts[i];
+            let (bg, accent) = toast.category.colours();
+            let (x, y) = (rect.x, rect.y);
             // Toast background
-            r.fill_rect(Rect::new(x, y, TOAST_W, TOAST_H), bg);
-            r.stroke_rect(Rect::new(x, y, TOAST_W, TOAST_H), bd);
+            r.fill_rect(rect, bg);
+            r.stroke_rect(rect, bd);
             // Left accent stripe
-            r.fill_rect(Rect::new(x, y, 4, TOAST_H), accent);
+            r.fill_rect(Rect::new(x, y, 4, rect.h), accent);
             // Text
             let room = TOAST_W as i32 - 20;
             r.draw_text(&r.fit_text(&toast.title, room), x + 12, y + 10, tp);
-            r.draw_text(&r.fit_text(&toast.body, room),  x + 12, y + 28, ts);
-
-            y -= TOAST_H as i32 + 6;
+            for (i, line) in lines.iter().enumerate() {
+                r.draw_text(line, x + 12, y + 28 + i as i32 * TOAST_LINE_H as i32, ts);
+            }
         }
     }
 }
 
 pub static NOTIF_SYS: Mutex<NotificationSystem> = Mutex::new(NotificationSystem::new());
+
+/// The action waiting for its second click (confirm_twice), and when it was
+/// asked for.
+static CONFIRM_ARMED: Mutex<Option<(&'static str, u64)>> = Mutex::new(None);
+const CONFIRM_MS: u64 = 5000;
+
+/// Ask before something that can't be undone (shut down, sign out): the first
+/// call says so in a notification and returns false; the same action again
+/// within 5 s returns true.
+pub fn confirm_twice(action: &'static str, prompt: &str) -> bool {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    {
+        let mut armed = CONFIRM_ARMED.lock();
+        if let Some((a, at)) = *armed {
+            if a == action && now.saturating_sub(at) < CONFIRM_MS {
+                *armed = None;
+                return true;
+            }
+        }
+        *armed = Some((action, now));
+    }
+    // A passing prompt: shown even with Do not disturb on (a warning), and
+    // not kept in the notification centre.
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    NOTIF_SYS.lock().push_with(NotifCategory::Warning, action, prompt, now, false);
+    false
+}
 
 /// Push a notification.
 pub fn notify(cat: NotifCategory, title: &str, body: &str) -> u64 {
@@ -1410,8 +2130,35 @@ pub enum ContextAction {
     NewFolder, NewFile, Properties,
     ChannelSelect(crate::gui::clipboard::ClipboardChannel),
     PasteFromHistory(usize),
-    CopyToDesktop(alloc::string::String),
-    MoveToDesktop(alloc::string::String),
+    /// Paste the clipboard's files into this folder (a File Manager's
+    /// menu on a folder).
+    PasteInto(alloc::string::String),
+    /// The desktop's menu: read its folder again; open it in a File Manager.
+    Refresh,
+    OpenFolder,
+    /// A File Manager's menu on empty space: sort by a column (the one
+    /// sorted by already: the other way); the icon view (true) or details.
+    FmSort(crate::userland::apps::SortBy),
+    FmView(bool),
+    /// The Recycle Bin: put what's selected back; delete everything in it
+    /// (asked first); show it (in a File Manager).
+    Restore,
+    EmptyBin,
+    OpenBin,
+    /// Quick Access (a File Manager's sidebar): go to a place, open it in
+    /// another window; pin a folder there, or unpin it.
+    GoTo(alloc::string::String),
+    OpenNewWindow(alloc::string::String),
+    Pin(alloc::string::String),
+    Unpin(alloc::string::String),
+    /// A file, program or folder, pinned to the Start menu or unpinned
+    /// (userland::start_pins).
+    PinStart(alloc::string::String),
+    UnpinStart(alloc::string::String),
+    /// A picture's menu: the wallpaper (gui::personal); the desktop's:
+    /// Settings' Personalise page.
+    SetWallpaper(alloc::string::String),
+    Personalise,
 }
 
 pub struct ContextMenuItem {
@@ -1427,6 +2174,8 @@ pub struct ContextMenu {
     pub visible: bool,
     pub hovered_idx: Option<usize>,
     pub source_window: Option<u32>,
+    /// Wide enough for the longest label (open), and at least 160.
+    pub w: i32,
     pub channel_dropdown_idx: Option<usize>,
     pub history_dropdown_open: bool,
 }
@@ -1439,9 +2188,71 @@ impl ContextMenu {
             visible: false,
             hovered_idx: None,
             source_window: None,
+            w: 160,
             channel_dropdown_idx: None,
             history_dropdown_open: false,
         }
+    }
+
+    /// Show `items` at (x, y), moved left or up as needed to stay on the
+    /// screen; `source` is the window it is for.
+    pub fn open(&mut self, items: Vec<ContextMenuItem>, x: i32, y: i32, source: Option<u32>) {
+        let h = 8 + items.len() as i32 * 24;
+        // On the display it opens on.
+        let d = display_of(&Rect::new(x, y, 1, 1));
+        let (sw, sh) = (d.0 + d.1 as i32, d.2 as i32);
+        // The label at x+12, and room after it for the ">" of Copy, Cut
+        // and Paste.
+        let r = Renderer::new(0);
+        let widest = items.iter().map(|i| r.text_width(&i.label)).max().unwrap_or(0);
+        self.w = (widest + 12 + 32).max(160);
+        self.items = items;
+        self.x = x.min(sw - self.w - 2).max(d.0);
+        self.y = y.min(sh - h - 2).max(0);
+        self.visible = true;
+        self.source_window = source;
+        self.channel_dropdown_idx = None;
+        self.history_dropdown_open = false;
+        self.hovered_idx = None;
+    }
+
+    /// Up/Down: highlight the next enabled item that way, wrapping. The
+    /// clipboard sub-menus are the pointer's; from the keyboard, Copy, Cut
+    /// and Paste act as clicking their own row does.
+    pub fn key_move(&mut self, down: bool) {
+        let n = self.items.len();
+        if n == 0 { return; }
+        self.channel_dropdown_idx = None;
+        self.history_dropdown_open = false;
+        let mut i = match self.hovered_idx {
+            Some(i) => i,
+            None if down => n - 1,
+            None => 0,
+        };
+        for _ in 0..n {
+            i = if down { (i + 1) % n } else { (i + n - 1) % n };
+            if self.items[i].enabled {
+                self.hovered_idx = Some(i);
+                return;
+            }
+        }
+    }
+
+    /// Enter: the highlighted item's action, closing the menu; nothing if
+    /// no enabled item is highlighted.
+    pub fn key_activate(&mut self) -> Option<ContextAction> {
+        let item = self.items.get(self.hovered_idx?)?;
+        if !item.enabled { return None; }
+        let action = item.action.clone();
+        self.close();
+        Some(action)
+    }
+
+    pub fn close(&mut self) {
+        self.visible = false;
+        self.hovered_idx = None;
+        self.channel_dropdown_idx = None;
+        self.history_dropdown_open = false;
     }
 
     pub fn paint(&self) {
@@ -1453,7 +2264,7 @@ impl ContextMenu {
 
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Main menu
@@ -1471,7 +2282,7 @@ impl ContextMenu {
             r.draw_text(&item.label, self.x + 12, item_y + 4, color);
 
             // Draw dropdown arrow if it's the Copy, Cut, or Paste item
-            if item.action == ContextAction::Copy || item.action == ContextAction::Cut || item.action == ContextAction::Paste {
+            if item.enabled && (item.action == ContextAction::Copy || item.action == ContextAction::Cut || item.action == ContextAction::Paste) {
                 r.draw_text(">", self.x + menu_w - 20, item_y + 4, color);
             }
         }
@@ -1533,7 +2344,7 @@ impl ContextMenu {
         
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         // Check channel submenu click
@@ -1622,7 +2433,7 @@ impl ContextMenu {
         if !self.visible { return; }
         let item_h = 24i32;
         let padding = 4i32;
-        let menu_w = 160i32;
+        let menu_w = self.w;
         let menu_h = padding * 2 + (self.items.len() as i32 * item_h);
 
         if mx >= self.x && mx < self.x + menu_w && my >= self.y && my < self.y + menu_h {
@@ -1631,7 +2442,11 @@ impl ContextMenu {
             if idx >= 0 && (idx as usize) < self.items.len() {
                 self.hovered_idx = Some(idx as usize);
                 let item = &self.items[idx as usize];
-                if item.action == ContextAction::Copy || item.action == ContextAction::Cut {
+                // A greyed-out item opens no sub-menu.
+                if !item.enabled {
+                    self.channel_dropdown_idx = None;
+                    self.history_dropdown_open = false;
+                } else if item.action == ContextAction::Copy || item.action == ContextAction::Cut {
                     self.channel_dropdown_idx = Some(idx as usize);
                     self.history_dropdown_open = false;
                 } else if item.action == ContextAction::Paste {
@@ -1728,7 +2543,7 @@ impl PendingRoleDialog {
             if mesh.local_type != crate::net::distributed::NodeType::Controller {
                 drop(mesh);
                 crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, false);
-                crate::gui::desktop::notify(NotifCategory::Warning, "MESH", "Can't concede — you're not the Controller anymore.");
+                crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Can't concede — you're not the Controller anymore.");
                 return;
             }
             mesh.local_type = crate::net::distributed::NodeType::Tenant;
@@ -1736,7 +2551,7 @@ impl PendingRoleDialog {
             drop(mesh);
             crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, true);
             crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
-            crate::gui::desktop::notify(NotifCategory::Info, "MESH", "Ceded Controller role — demoted to Tenant.");
+            crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Ceded Controller role — demoted to Tenant.");
             return;
         }
 
@@ -1749,7 +2564,7 @@ impl PendingRoleDialog {
         crate::net::distributed::NODE_MESH.lock().local_type = self.proposed_type;
         crate::net::distributed::NODE_MESH.lock().update_capabilities_for_type();
         crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
-        crate::gui::desktop::notify(NotifCategory::Success, "MESH", "Role accepted");
+        crate::gui::desktop::notify(NotifCategory::Success, "Mesh", "Role accepted");
     }
 
     pub fn deny(&mut self) {
@@ -1761,7 +2576,7 @@ impl PendingRoleDialog {
             &self.requestor_id,
             false,
         );
-        crate::gui::desktop::notify(NotifCategory::Info, "MESH", "Role request denied");
+        crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Role request denied");
     }
 
     /// Kept for symmetry/cleanup of any stray visible dialog matching this
@@ -1778,14 +2593,14 @@ impl PendingRoleDialog {
     pub fn deny_by_peer(&mut self, requestor: &crate::net::distributed::NodeId) {
         if !self.visible || &self.requestor_id != requestor { return; }
         self.visible = false;
-        crate::gui::desktop::notify(NotifCategory::Warning, "MESH", "Peer denied role change");
+        crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Peer denied role change");
     }
 
     pub fn check_timeout(&mut self) {
         let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
         if self.visible && now > self.expires {
             self.visible = false;
-            crate::gui::desktop::notify(NotifCategory::Warning, "MESH", "Role request timed out");
+            crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Role request timed out");
         }
     }
 
@@ -1800,11 +2615,12 @@ impl PendingRoleDialog {
         let p = t.palette;
         drop(t);
 
-        // Dialog centered on screen
+        // Dialog centred on the main display
         let dlg_w: usize = 300;
         let dlg_h: usize = 120;
-        let cx = (sw.saturating_sub(dlg_w)) / 2;
-        let cy = (sh.saturating_sub(dlg_h)) / 2;
+        let (mx, mw, mh) = main_display();
+        let cx = mx.max(0) as usize + (mw as usize).saturating_sub(dlg_w) / 2;
+        let cy = (mh as usize).saturating_sub(dlg_h) / 2;
 
         // Background overlay (dark semi-transparent)
         draw_rect_atomic(0, 0, sw, sh, Color { r: 0, g: 0, b: 0 });
@@ -1829,7 +2645,7 @@ impl PendingRoleDialog {
             crate::net::distributed::NodeType::Tenant => "Tenant",
             crate::net::distributed::NodeType::Unknown => "Unknown",
         };
-        ui_text("ROLE REQUEST", cx + 12, cy + 12, p.accent);
+        ui_text("Role request", cx + 12, cy + 12, p.accent);
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
             ui_text("Wants to become Controller", cx + 16, cy + 32, p.text_primary);
             ui_text("(you would become Tenant)", cx + 16, cy + 48, p.text_secondary);
@@ -1852,8 +2668,8 @@ impl PendingRoleDialog {
         draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y, btn_w, 1, p.text_primary);
         draw_rect_atomic(cx + dlg_w - btn_w * 2 - 40, deny_y + btn_h - 1, btn_w, 1, p.text_primary);
         
-        ui_text("ACCEPT", cx + dlg_w - btn_w - 10, cy + dlg_h - 30, p.text_primary);
-        ui_text("DENY", cx + dlg_w - btn_w * 2 - 24, cy + dlg_h - 30, p.text_primary);
+        ui_text_centred("Accept", cx + dlg_w - btn_w - 30 + btn_w / 2, cy + dlg_h - 30, p.text_primary);
+        ui_text_centred("Deny", cx + dlg_w - btn_w * 2 - 40 + btn_w / 2, cy + dlg_h - 30, p.text_primary);
         
         commit_dirty_rect(0, 0, sw, sh);
     }
@@ -1862,8 +2678,9 @@ impl PendingRoleDialog {
         if !self.visible { return false; }
         let dlg_w: i32 = 300;
         let dlg_h: i32 = 120;
-        let cx = (crate::gui::ui::screen_w() as i32 - dlg_w) / 2;
-        let cy = (crate::gui::ui::screen_h() as i32 - dlg_h) / 2;
+        let (dx0, dw, dh) = main_display();
+        let cx = dx0 + (dw as i32 - dlg_w) / 2;
+        let cy = (dh as i32 - dlg_h) / 2;
 
         let btn_w: i32 = 80;
         let btn_h: i32 = 24;
@@ -1945,6 +2762,11 @@ pub fn session_started(name: &str, how: &str) {
         let db = crate::security::users::USER_DB.lock();
         db.find(name).map_or((None, false), |u| (Some(u.home_dir.clone()), u.role == crate::security::users::UserRole::Guest))
     };
+    crate::gui::window_places::start_session(home.clone());
+    // Their keyboard layouts, the first in use.
+    crate::sys::keyboard_layout::start_session(home.clone());
+    // Their wallpaper (their theme: the shell's login handler).
+    crate::gui::personal::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
@@ -1964,26 +2786,43 @@ fn remove_contents(dir: &str) {
     }
 }
 
-/// Sign the user out: end their programs, close every window and clear the
-/// apps' contents, so the next person to sign in sees nothing of theirs
+/// Sign the user out: end their programs (session_end asked them first),
+/// close every window and clear the apps' contents, so the next person to sign in sees nothing of theirs
 /// (signing out used to leave the last user's terminal, with its history,
 /// on the next user's desktop). Then the login screen.
 ///
 /// Must not be called with DESKTOP_WM held. Safe from inside a terminal's
 /// key handling (its own slot is skipped there and clears itself).
 pub fn sign_out() {
+    // A copy still going was asked about (session_end); stop what's left.
+    crate::gui::file_ops::cancel_all();
+    // An Open with question is about this user's file.
+    crate::gui::open_with::close();
     // Every window and the program behind it (pid 0: the kernel's own apps).
     let wins: alloc::vec::Vec<(u32, u32)> = {
         let wm = DESKTOP_WM.lock();
         wm.windows.iter().map(|w| (w.id, w.owner_pid)).collect()
     };
-    for &(_, pid) in &wins {
-        if pid > 0 {
-            if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                proc.terminate(0);
+    // Their programs: those with windows, and any running as them without
+    // one (a program started in the background, a console program's
+    // children). They were asked to close first (session_end); what's left
+    // ends here, as Windows ends a session's processes.
+    let uid = crate::security::access::session_uid();
+    let mut pids: alloc::vec::Vec<u32> = wins.iter().map(|&(_, pid)| pid).filter(|&pid| pid > 0).collect();
+    if uid != 0 {
+        let procs = crate::sched::process::PROCESSOR.lock().all();
+        for p in procs {
+            let pid = p.pid as u32;
+            if p.is_alive() && p.uid.load(Ordering::Relaxed) == uid && !pids.contains(&pid) {
+                pids.push(pid);
             }
-            crate::exec::loader::request_kill(pid);
         }
+    }
+    for &pid in &pids {
+        if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
+            proc.terminate(0);
+        }
+        crate::exec::loader::request_kill(pid);
     }
     {
         let mut wm = DESKTOP_WM.lock();
@@ -2006,6 +2845,15 @@ pub fn sign_out() {
     crate::security::access::end_session();
     crate::security::users::drop_elevation();
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Logout(name.clone()));
+    crate::gui::notif_center::close();
+    crate::gui::flyout::close();
+    crate::gui::search::close();
+    NOTIF_SYS.lock().end_session();
+    crate::gui::window_places::end_session();
+    // The sign-in screen's keyboard layouts again.
+    crate::sys::keyboard_layout::end_session();
+    // The system's wallpaper again.
+    crate::gui::personal::end_session();
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
@@ -2019,6 +2867,9 @@ pub fn lock_desktop() {
     };
     if logged_in {
         crate::security::users::SESSION.lock().lock();
+        crate::gui::notif_center::close();
+        crate::gui::flyout::close();
+        crate::gui::search::close();
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
@@ -2079,12 +2930,12 @@ pub fn dispatch_pending_click(click: PendingClick) {
             crate::userland::apps::open_file_absolute(&path, &name);
             return;
         }
-        PendingClick::DesktopIconRightClick(_name) => {
-            // Future: File-specific context menu
+        PendingClick::DesktopIconRightClick(name, x, y) => {
+            crate::gui::desktop_files::open_menu(Some(name), x, y);
             return;
         }
-        PendingClick::DesktopRightClick => {
-            // Future: Desktop context menu
+        PendingClick::DesktopRightClick(x, y) => {
+            crate::gui::desktop_files::open_menu(None, x, y);
             return;
         }
         PendingClick::AppContent { window_id, x, y } => (window_id, x, y, false),
@@ -2097,21 +2948,22 @@ pub fn dispatch_pending_click(click: PendingClick) {
     }
 
     if is_right {
-        // Build the basic context menu with Copy, Cut, Paste and channel selection for now.
-        let mut cm = CONTEXT_MENU.lock();
-        cm.items.clear();
-        cm.items.push(ContextMenuItem { label: String::from("Copy"), action: ContextAction::Copy, enabled: true });
-        cm.items.push(ContextMenuItem { label: String::from("Cut"), action: ContextAction::Cut, enabled: true });
-        cm.items.push(ContextMenuItem { label: String::from("Paste"), action: ContextAction::Paste, enabled: true });
-        
-        let state = crate::task::mouse::MOUSE_STATE.lock();
-        cm.x = state.x as i32;
-        cm.y = state.y as i32;
-        cm.visible = true;
-        cm.source_window = Some(window_id);
-        cm.channel_dropdown_idx = None;
-        cm.history_dropdown_open = false;
-        cm.hovered_idx = None;
+        // A File Manager's own menu: for the entries under the pointer, or
+        // the folder.
+        if let Some(idx) = crate::userland::apps::fm_slot_for_window(window_id) {
+            let items = crate::userland::apps::FILE_MANAGER_POOL[idx].lock().context_menu(x, y);
+            if let Some(items) = items {
+                CONTEXT_MENU.lock().open(items, x, y, Some(window_id));
+            }
+            return;
+        }
+        // Otherwise Copy, Cut, Paste and channel selection.
+        let items = alloc::vec![
+            ContextMenuItem { label: String::from("Copy"), action: ContextAction::Copy, enabled: true },
+            ContextMenuItem { label: String::from("Cut"), action: ContextAction::Cut, enabled: true },
+            ContextMenuItem { label: String::from("Paste"), action: ContextAction::Paste, enabled: true },
+        ];
+        CONTEXT_MENU.lock().open(items, x, y, Some(window_id));
         return;
     }
 
@@ -2129,6 +2981,13 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().handle_click(x, y);
     } else if let Some(idx) = crate::userland::apps::mesh_manager_slot_for_window(window_id) {
         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
+        // Selecting the output with the mouse.
+        crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
+    } else if crate::userland::log_viewer::owns(window_id) {
+        crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::task_manager::owns(window_id) {
+        crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -2138,16 +2997,61 @@ pub fn dispatch_pending_click(click: PendingClick) {
             (y as u64) << 16 | (x as u64)
         );
     }
-    // Terminals are keyboard-driven; a content click just transfers focus,
-    // which on_mouse_down already handled before returning the PendingClick.
-    // However, we should also send a message to ensure the app knows it was clicked.
-    if let Some(_idx) = crate::userland::apps::terminal_slot_for_window(window_id) {
-        crate::nt::win32_user::dispatch_veilos_input(window_id, crate::nt::win32_user::WM_LBUTTONDOWN, 0, (y as u64) << 16 | (x as u64));
-    }
 }
 
 /// Polls mouse input and updates the window manager state.
 /// This is called from the timer ISR so it works even when the async executor is blocked.
+/// Do what a context-menu item says, for the window the menu was opened on
+/// (`source`). From a click (poll_input) or from Enter (menu_key), both in
+/// the GUI task.
+fn run_context_action(action: ContextAction, source: Option<u32>) {
+    // The Start menu's pins: the same from any menu.
+    match &action {
+        ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
+        ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
+        ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
+        ContextAction::Personalise => return crate::vsh::shell::open_settings_page("personalise"),
+        _ => {}
+    }
+    // The desktop's own menus.
+    if source == Some(crate::gui::desktop_files::DESKTOP_SOURCE) {
+        crate::gui::desktop_files::run(action);
+        return;
+    }
+    match action {
+        // A File Manager's own.
+        ContextAction::Open | ContextAction::OpenWith | ContextAction::Rename | ContextAction::Delete
+        | ContextAction::NewFolder | ContextAction::NewFile | ContextAction::Properties
+        | ContextAction::SelectAll | ContextAction::PasteInto(_)
+        | ContextAction::FmSort(_) | ContextAction::FmView(_)
+        | ContextAction::Restore | ContextAction::EmptyBin | ContextAction::OpenBin
+        | ContextAction::GoTo(_) | ContextAction::OpenNewWindow(_)
+        | ContextAction::Pin(_) | ContextAction::Unpin(_) => {
+            if let Some(id) = source { run_menu_action(action, id); }
+        }
+        // A File Manager's Paste: files into its folder.
+        ContextAction::Paste if source.is_some_and(|id| crate::userland::apps::fm_slot_for_window(id).is_some()) => {
+            if let Some(id) = source { run_menu_action(action, id); }
+        }
+        ContextAction::ChannelSelect(ch) => {
+            crate::gui::clipboard::CLIPBOARD.lock().active_channel = ch;
+        }
+        ContextAction::Copy => {
+            crate::gui::clipboard::clipboard_copy();
+        }
+        ContextAction::Cut => {
+            crate::gui::clipboard::clipboard_cut();
+        }
+        ContextAction::Paste => {
+            crate::gui::clipboard::clipboard_paste();
+        }
+        ContextAction::PasteFromHistory(idx) => {
+            crate::gui::clipboard::clipboard_paste_at(idx);
+        }
+        _ => {}
+    }
+}
+
 pub fn poll_input() {
     // Drain any deferred close_silent requests from destroy_window().
     // These are queued when DESKTOP_WM was busy at the time DestroyWindow fired.
@@ -2162,16 +3066,24 @@ pub fn poll_input() {
         }
     }
 
-    let (mx, my, mb, rmb, wheel) = {
+    let (mx, my, wheel) = {
         let mut state = crate::task::mouse::MOUSE_STATE.lock();
-        (state.x as usize, state.y as usize, state.left_button, state.right_button, core::mem::replace(&mut state.wheel, 0))
+        (state.x as usize, state.y as usize, core::mem::replace(&mut state.wheel, 0))
     };
+    // A press since the last poll is a press now, even if the button is up
+    // again already (a click shorter than one turn of the loop) or the
+    // report found MOUSE_STATE locked (button_this_poll).
+    let (held_l, held_r) = crate::task::mouse::buttons();
+    let (mb, last_mb) = button_this_poll(true, held_l, LAST_MB.load(Ordering::Relaxed));
+    let (rmb, last_rmb) = button_this_poll(false, held_r, LAST_RMB.load(Ordering::Relaxed));
     // Windows programs' windows follow the pointer themselves.
+    // The notification centre's list, or the volume flyout, if the pointer
+    // is over it.
+    let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
+        || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
-    let last_mb = LAST_MB.load(Ordering::Relaxed);
-    let last_rmb = LAST_RMB.load(Ordering::Relaxed);
     let last_mx = LAST_MX.load(Ordering::Relaxed);
     let last_my = LAST_MY.load(Ordering::Relaxed);
 
@@ -2181,64 +3093,69 @@ pub fn poll_input() {
     LAST_MX.store(mx as u32, Ordering::Relaxed);
     LAST_MY.store(my as u32, Ordering::Relaxed);
 
+    // The sign-out / shutdown bar's buttons (session_end).
+    if mb && !last_mb && crate::gui::session_end::click(mx as i32, my as i32) {
+        return;
+    }
+    // "... isn't responding: End now or Wait" (task_manager): every press
+    // is its while it's up.
+    if mb && !last_mb && crate::userland::task_manager::question_click(mx as i32, my as i32) {
+        return;
+    }
+    // The volume slider's thumb, held.
+    if crate::gui::flyout::pointer_drag(mx as i32, mb) {
+        return;
+    }
+
     // Context menu intercept
     {
         let mut cm = CONTEXT_MENU.lock();
         if cm.visible {
-            cm.handle_hover(mx as i32, my as i32);
+            // Only when the pointer moves: every poll would otherwise take
+            // away an item picked with the arrow keys.
+            if mx as u32 != last_mx || my as u32 != last_my {
+                cm.handle_hover(mx as i32, my as i32);
+            }
             if mb && !last_mb {
+                let source = cm.source_window;
                 if let Some(action) = cm.handle_click(mx as i32, my as i32) {
                     drop(cm);
-                    match action {
-                        ContextAction::ChannelSelect(ch) => {
-                            crate::gui::clipboard::CLIPBOARD.lock().active_channel = ch;
-                        }
-                        ContextAction::Copy => {
-                            crate::gui::clipboard::clipboard_copy();
-                        }
-                        ContextAction::Cut => {
-                            crate::gui::clipboard::clipboard_cut();
-                        }
-                        ContextAction::Paste => {
-                            crate::gui::clipboard::clipboard_paste();
-                        }
-                        ContextAction::PasteFromHistory(idx) => {
-                            crate::gui::clipboard::clipboard_paste_at(idx);
-                        }
-                        ContextAction::CopyToDesktop(src) => {
-                            let file_name = src.split('/').last().unwrap_or("file");
-                            let dest = alloc::format!("/Desktop/{}", file_name);
-                            if !crate::security::access::user_may(&src, crate::security::access::Op::Read)
-                                || !crate::security::mode::user_may_change(&dest, false) {
-                                // (told in a notification)
-                            } else if let Ok(data) = crate::fs::vfs::VFS.read_file(&src) {
-                                crate::security::access::note_created(crate::security::access::session_uid(), &dest);
-                                let _ = crate::fs::vfs::VFS.write_file(&dest, &data);
-                            }
-                        }
-                        ContextAction::MoveToDesktop(src) => {
-                            let file_name = src.split('/').last().unwrap_or("file");
-                            let dest = alloc::format!("/Desktop/{}", file_name);
-                            let vfs = &crate::fs::vfs::VFS;
-                            if !crate::security::access::user_may(&src, crate::security::access::Op::Read)
-                                || !crate::security::mode::user_may_change(&dest, false) || !crate::security::mode::user_may_change(&src, true) {
-                                // (told in a notification)
-                            } else if let Ok(data) = vfs.read_file(&src) {
-                                crate::security::access::note_created(crate::security::access::session_uid(), &dest);
-                                if vfs.write_file(&dest, &data).is_ok() {
-                                    let _ = vfs.delete_file(&src);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    run_context_action(action, source);
                 }
                 return; // Swallow left click
             }
             if rmb && !last_rmb {
-                cm.visible = false;
+                cm.close();
                 return; // Swallow right click
             }
+        }
+    }
+
+    // The desktop's question or Properties panel is above the windows, and
+    // takes every press; a press away from an icon's rename box finishes
+    // the rename first (desktop_files).
+    if (mb && !last_mb) || (rmb && !last_rmb) {
+        // The notification centre (a press away from it closes it, and goes
+        // on to what is there); a toast (dismissed).
+        if crate::gui::search::pointer_press(mx as i32, my as i32)
+            || crate::gui::notif_center::pointer_press(mx as i32, my as i32)
+            || crate::gui::flyout::pointer_press(mx as i32, my as i32)
+        {
+            return;
+        }
+        if !crate::gui::notif_center::is_open() && NOTIF_SYS.lock().press(mx as i32, my as i32) {
+            return;
+        }
+        // A copy's progress card (its X cancels it).
+        if crate::gui::file_ops::pointer_press(mx as i32, my as i32) {
+            return;
+        }
+        // "How do you want to open this file?" (open_with).
+        if crate::gui::open_with::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
+            return;
+        }
+        if crate::gui::desktop_files::pointer_press(mx as i32, my as i32, rmb && !last_rmb) {
+            return;
         }
     }
 
@@ -2251,18 +3168,30 @@ pub fn poll_input() {
     // 1. Clicks and window buttons.
     let pending_click = if rmb && !last_rmb {
         if let Some(mut wm) = DESKTOP_WM.try_lock() {
-            let hit = wm.on_mouse_down(mx as i32, my as i32);
+            // A right press only goes to a window's content: through
+            // on_mouse_down it started a title-bar drag that nothing ended
+            // (on_mouse_up is left-button only), and closed on the X.
+            let over_window = wm.window_at(mx as i32, my as i32);
+            let hit = match wm.content_at(mx as i32, my as i32) {
+                Some(id) if over_window => {
+                    wm.focus(id);
+                    PendingClick::AppContent { window_id: id, x: mx as i32, y: my as i32 }
+                }
+                _ => PendingClick::None,
+            };
             match hit {
                 PendingClick::AppContent { window_id, x, y } => PendingClick::RightClick { window_id, x, y },
-                PendingClick::None => {
-                    if let Some(bg) = DESKTOP_BG.try_lock() {
-                        if let Some(name) = bg.hit_test(mx as i32, my as i32) {
-                            PendingClick::DesktopIconRightClick(name)
-                        } else {
-                            PendingClick::DesktopRightClick
-                        }
-                    } else {
-                        PendingClick::DesktopRightClick
+                PendingClick::None if !over_window => {
+                    // The panel strip is the taskbar's, not the desktop's.
+                    let in_panel = !crate::vsh::shell::is_active() && (my as i32) < PANEL_HEIGHT as i32;
+                    let (mx, my) = (mx as i32, my as i32);
+                    match DESKTOP_BG.try_lock() {
+                        _ if in_panel => PendingClick::None,
+                        Some(bg) => match bg.hit_test(mx, my) {
+                            Some(name) => PendingClick::DesktopIconRightClick(name, mx, my),
+                            None => PendingClick::DesktopRightClick(mx, my),
+                        },
+                        None => PendingClick::DesktopRightClick(mx, my),
                     }
                 }
                 _ => PendingClick::None
@@ -2333,14 +3262,48 @@ pub fn poll_input() {
                 PendingClick::None
             }
         } else if let Some(mut wm) = DESKTOP_WM.try_lock() {
+            // on_mouse_down also returns None for a window's title bar,
+            // buttons and borders: only a click on no window is the desktop's.
+            let over_window = wm.window_at(mx as i32, my as i32);
             let hit = wm.on_mouse_down(mx as i32, my as i32);
-            if hit == PendingClick::None {
-                // Clicked on empty desktop background
-                if let Some(bg) = DESKTOP_BG.try_lock() {
-                    if let Some(name) = bg.hit_test(mx as i32, my as i32) {
-                        PendingClick::DesktopIcon(name)
-                    } else {
-                        PendingClick::None
+            if hit == PendingClick::None && !over_window {
+                // Clicked on the desktop: it has the keyboard now (F2,
+                // Delete, Ctrl+C on its icons: desktop_files), not a window.
+                wm.blur();
+                // One click selects an icon, a second on the same icon
+                // within 500 ms opens it.
+                if let Some(mut bg) = DESKTOP_BG.try_lock() {
+                    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+                    match bg.hit_test(mx as i32, my as i32) {
+                        Some(name) => {
+                            if bg.selected.as_deref() == Some(name.as_str())
+                                && now.saturating_sub(bg.selected_at) < 500
+                            {
+                                bg.selected_at = 0;
+                                PendingClick::DesktopIcon(name)
+                            } else {
+                                // Held and moved, the icon's file is
+                                // dragged (handle_drop), as a File
+                                // Manager's entries are.
+                                let path = crate::userland::apps::join_in(&bg.get_desktop_dir(), &name);
+                                *crate::userland::apps::GLOBAL_DRAG_DROP.lock() = Some(crate::userland::apps::DragDropState {
+                                    sources: alloc::vec![path],
+                                    drag_start_x: mx as i32,
+                                    drag_start_y: my as i32,
+                                    is_dragging: false,
+                                    collapse_to: None,
+                                    hint: None,
+                                    hint_for: None,
+                                });
+                                bg.selected = Some(name);
+                                bg.selected_at = now;
+                                PendingClick::None
+                            }
+                        }
+                        None => {
+                            bg.selected = None;
+                            PendingClick::None
+                        }
                     }
                 } else {
                     PendingClick::None
@@ -2349,22 +3312,49 @@ pub fn poll_input() {
                 hit
             }
         } else {
+            // The window manager is busy (another CPU): leave the press
+            // unseen, so the next poll has it again.
+            SEEN_LEFT_PRESSES.fetch_sub(1, Ordering::Relaxed);
+            LAST_MB.store(false, Ordering::Relaxed);
             PendingClick::None
         }
     } else {
         if !mb && last_mb {
-            let mut dd = crate::userland::apps::GLOBAL_DRAG_DROP.lock();
-            if let Some(state) = dd.take() {
+            let taken = crate::userland::apps::GLOBAL_DRAG_DROP.lock().take();
+            if let Some(state) = taken {
                 if state.is_dragging {
-                    handle_drop(state.source_path, mx as i32, my as i32);
+                    handle_drop(state.sources, mx as i32, my as i32);
+                } else if let Some((wid, row)) = state.collapse_to {
+                    if let Some(idx) = crate::userland::apps::fm_slot_for_window(wid) {
+                        if let Some(mut fm) = crate::userland::apps::FILE_MANAGER_POOL[idx].try_lock() {
+                            fm.collapse_selection(row);
+                        }
+                    }
                 }
             }
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
-                wm.on_mouse_up();
+                wm.on_mouse_up(mx as i32, my as i32);
             }
         }
         PendingClick::None
     };
+
+    // What letting go would do, for the dragged label: worked out again
+    // when the pointer or Ctrl/Shift changes. (Not with the drag's lock
+    // held: drop_at takes a File Manager's, which is taken before it.)
+    {
+        let keys = (mx as i32, my as i32, crate::CTRL_HELD.load(Ordering::Relaxed), crate::SHIFT_HELD.load(Ordering::Relaxed));
+        let due = crate::userland::apps::GLOBAL_DRAG_DROP
+            .try_lock()
+            .and_then(|dd| dd.as_ref().filter(|s| s.is_dragging && s.hint_for != Some(keys)).map(|s| s.sources.clone()));
+        if let Some(sources) = due {
+            let hint = drop_hint(&sources, keys.0, keys.1);
+            if let Some(s) = crate::userland::apps::GLOBAL_DRAG_DROP.lock().as_mut() {
+                s.hint = hint;
+                s.hint_for = Some(keys);
+            }
+        }
+    }
 
     // 2. Drag movement
     if mx as u32 != last_mx || my as u32 != last_my {
@@ -2412,80 +3402,355 @@ pub fn poll_input() {
     }
 }
 
-pub fn handle_drop(source_path: alloc::string::String, x: i32, y: i32) {
-    let wm = DESKTOP_WM.lock();
-    let target_win_id = wm.windows.iter().rev().find(|w| {
-        x >= w.rect.x && x < w.rect.x + w.rect.w as i32 &&
-        y >= w.rect.y && y < w.rect.y + w.rect.h as i32
-    }).map(|w| w.id);
-    drop(wm);
+/// Where files dragged to (x, y) would go: into the folder under the
+/// pointer in a File Manager, or the one it shows; into a folder icon on the
+/// desktop, or the desktop; to a Windows program's window. Onto another
+/// window, its title bar or the taskbar, or where they all are already:
+/// nowhere.
+enum DropAt {
+    Nothing,
+    /// Into folder `dest`: one a File Manager shows (its slot), or the
+    /// desktop's or a folder on it.
+    Folder { dest: alloc::string::String, fm: Option<usize> },
+    /// A Windows program's window (WM_DROPFILES, if it takes files).
+    Program(u32),
+    /// The Recycle Bin (a File Manager showing it): moved into it.
+    Bin,
+}
 
-    if let Some(id) = target_win_id {
-        if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
-            let fm = crate::userland::apps::FILE_MANAGER_POOL[idx].lock();
-            let target_cwd = fm.cwd.clone();
-            drop(fm);
-            
-            let source_filename = match source_path.rfind('/') {
-                Some(pos) => &source_path[pos + 1..],
-                None => &source_path,
-            };
-            
-            let target_path = if target_cwd == "/" {
-                alloc::format!("/{}", source_filename)
-            } else {
-                alloc::format!("{}/{}", target_cwd, source_filename)
-            };
-            
-            if target_path != source_path
-                && crate::security::access::user_may(&source_path, crate::security::access::Op::Read)
-                && crate::security::mode::user_may_change(&target_path, false) {
-                crate::security::access::note_created(crate::security::access::session_uid(), &target_path);
-                let vfs = &crate::fs::vfs::VFS;
-                if let Ok(data) = vfs.read_file(&source_path) {
-                    if vfs.write_file(&target_path, &data).is_ok() {
-                        notify(NotifCategory::Success, "COPIED", &target_path);
-                        crate::userland::apps::FILE_MANAGER_POOL[idx].lock().refresh();
-                    }
-                }
-            }
+fn drop_at(sources: &[alloc::string::String], x: i32, y: i32) -> DropAt {
+    use crate::userland::apps;
+    let (top, bottom) = work_of(display_of(&Rect::new(x, y, 1, 1)));
+    if y < top || y >= bottom {
+        return DropAt::Nothing;
+    }
+    let Some(wm) = DESKTOP_WM.try_lock() else { return DropAt::Nothing };
+    let over_window = wm.window_at(x, y);
+    let content = wm.content_at(x, y);
+    drop(wm);
+    let folder = |dest: alloc::string::String, fm| {
+        // The bin isn't a folder (recycle::BIN): only what can go into it,
+        // and that the user may delete, is moved there.
+        if crate::userland::recycle::is_bin(&dest) {
+            use crate::security::access::{user_may_quiet, Op};
+            let ok = sources.iter().all(|p| crate::userland::recycle::can_recycle(p) && user_may_quiet(p, Op::Delete));
+            return if ok { DropAt::Bin } else { DropAt::Nothing };
         }
+        // Not where they all are already.
+        let all_there = sources.iter().all(|p| {
+            apps::parent_dir(p).trim_end_matches('/').eq_ignore_ascii_case(dest.trim_end_matches('/'))
+        });
+        if all_there { DropAt::Nothing } else { DropAt::Folder { dest, fm } }
+    };
+    if let Some(id) = content {
+        if let Some(idx) = apps::fm_slot_for_window(id) {
+            let dest = apps::FILE_MANAGER_POOL[idx].try_lock().and_then(|fm| fm.drop_folder(x, y, sources));
+            return dest.map_or(DropAt::Nothing, |d| folder(d, Some(idx)));
+        }
+        if crate::nt::user::owns(id) {
+            return DropAt::Program(id);
+        }
+        return DropAt::Nothing;
+    }
+    if over_window {
+        return DropAt::Nothing;
+    }
+    // The desktop: into a folder icon under the pointer (not one of those
+    // dragged), or the desktop's own folder.
+    let Some((dir, icon)) = DESKTOP_BG.try_lock().map(|bg| (bg.get_desktop_dir(), bg.hit_test(x, y))) else {
+        return DropAt::Nothing;
+    };
+    let dest = icon
+        .map(|name| apps::join_in(&dir, &name))
+        .filter(|p| !sources.iter().any(|s| s.eq_ignore_ascii_case(p)) && crate::fs::vfs::VFS.stat(p).is_some_and(|s| s.is_dir))
+        .unwrap_or(dir);
+    folder(dest, None)
+}
+
+/// Dropped files move, as in Explorer, when they stay on the same disk and
+/// copy to another; Ctrl copies, Shift moves. A file the user may not
+/// delete (or a folder holding a disk) is copied.
+fn drop_moves(sources: &[alloc::string::String], dest: &str) -> bool {
+    use crate::security::access::{user_may_quiet, Op};
+    use crate::fs::vfs::VFS;
+    if crate::CTRL_HELD.load(Ordering::Relaxed) {
+        return false;
+    }
+    let may_move = sources.iter().all(|s| user_may_quiet(s, Op::Delete) && !VFS.holds_mount(s));
+    if crate::SHIFT_HELD.load(Ordering::Relaxed) {
+        return may_move;
+    }
+    may_move && sources.iter().all(|s| VFS.same_volume(s, dest))
+}
+
+/// The files not already in `dest`.
+fn not_in(sources: alloc::vec::Vec<alloc::string::String>, dest: &str) -> alloc::vec::Vec<alloc::string::String> {
+    sources
+        .into_iter()
+        .filter(|p| !crate::userland::apps::parent_dir(p).trim_end_matches('/').eq_ignore_ascii_case(dest.trim_end_matches('/')))
+        .collect()
+}
+
+/// What letting go at (x, y) would do, for the dragged label: "Move to
+/// Desktop", "Copy to tests". None: nothing, or a program's window.
+fn drop_hint(sources: &[alloc::string::String], x: i32, y: i32) -> Option<alloc::string::String> {
+    let dest = match drop_at(sources, x, y) {
+        DropAt::Folder { dest, .. } => dest,
+        DropAt::Bin => return Some(alloc::string::String::from("Move to Recycle Bin")),
+        _ => return None,
+    };
+    let todo = not_in(sources.to_vec(), &dest);
+    let verb = if drop_moves(&todo, &dest) { "Move" } else { "Copy" };
+    let desktop = DESKTOP_BG.try_lock().map(|bg| bg.get_desktop_dir()).unwrap_or_default();
+    let home = crate::userland::recycle::home().unwrap_or_default();
+    let place = if dest.trim_end_matches('/').eq_ignore_ascii_case(desktop.trim_end_matches('/')) {
+        alloc::string::String::from("Desktop")
+    } else if !home.is_empty() && dest.trim_end_matches('/').eq_ignore_ascii_case(home.trim_end_matches('/')) {
+        alloc::string::String::from("Home")
     } else {
-        // Dropped on the desktop background
-        let mut cm = CONTEXT_MENU.lock();
-        cm.items.clear();
-        cm.items.push(ContextMenuItem { 
-            label: alloc::string::String::from("Copy to Desktop"), 
-            action: ContextAction::CopyToDesktop(source_path.clone()), 
-            enabled: true 
-        });
-        cm.items.push(ContextMenuItem { 
-            label: alloc::string::String::from("Move to Desktop"), 
-            action: ContextAction::MoveToDesktop(source_path), 
-            enabled: true 
-        });
-        cm.x = x;
-        cm.y = y;
-        cm.visible = true;
-        cm.source_window = None;
-        cm.channel_dropdown_idx = None;
-        cm.history_dropdown_open = false;
-        cm.hovered_idx = None;
+        match dest.trim_end_matches('/').rsplit('/').next() {
+            Some(n) if !n.is_empty() => alloc::string::String::from(n),
+            _ => alloc::string::String::from("/"),
+        }
+    };
+    Some(alloc::format!("{} to {}", verb, place))
+}
+
+/// What is at (x, y) for a drag a Windows program started (nt::clip):
+/// nt_abi::clip::drag::AT_PROGRAM and the desktop window (a program's;
+/// nt::clip sees whether it's the dragger's own), AT_DESKTOP (a folder
+/// that takes the drag's `files`: the desktop's, one on it, a File
+/// Manager's), or AT_NOTHING. Not the Recycle Bin: a program's files are
+/// copied, never moved or deleted.
+pub fn program_drag_at(files: &[alloc::string::String], x: i32, y: i32) -> (u32, Option<u32>) {
+    use nt_abi::clip::drag;
+    match drop_at(files, x, y) {
+        DropAt::Program(id) => (drag::AT_PROGRAM, Some(id)),
+        DropAt::Folder { .. } if !files.is_empty() => (drag::AT_DESKTOP, None),
+        _ => (drag::AT_NOTHING, None),
     }
 }
+
+/// A Windows program's files let go at (x, y) on a folder (program_drag_at
+/// said AT_DESKTOP): copied there, as Explorer copies what a program drops.
+pub fn program_drop(files: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+    if let DropAt::Folder { dest, fm } = drop_at(&files, x, y) {
+        let todo = not_in(files, &dest);
+        if todo.is_empty() {
+            return;
+        }
+        match fm {
+            Some(idx) => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_into(todo, dest, false),
+            None => crate::gui::desktop_files::drop_into(todo, dest, false),
+        }
+    }
+}
+
+/// Files dragged (from a File Manager or the desktop) let go at (x, y).
+pub fn handle_drop(sources: alloc::vec::Vec<alloc::string::String>, x: i32, y: i32) {
+    match drop_at(&sources, x, y) {
+        DropAt::Nothing => {}
+        DropAt::Folder { dest, fm } => {
+            let todo = not_in(sources, &dest);
+            if todo.is_empty() {
+                return;
+            }
+            let is_cut = drop_moves(&todo, &dest);
+            match fm {
+                Some(idx) => crate::userland::apps::FILE_MANAGER_POOL[idx].lock().drop_into(todo, dest, is_cut),
+                None => crate::gui::desktop_files::drop_into(todo, dest, is_cut),
+            }
+        }
+        // WM_DROPFILES, if the window there takes files (user32 decides:
+        // nt::user::drop_files).
+        DropAt::Program(id) => {
+            crate::nt::user::drop_files(id, x, y, &sources);
+        }
+        // Not asked first, as in Explorer: it can be restored.
+        DropAt::Bin => crate::userland::apps::delete_and_report(&sources, false),
+    }
+}
+/// A context menu is open (it takes the keyboard: menu_key).
+pub fn menu_open() -> bool {
+    CONTEXT_MENU.lock().visible
+}
+
+/// A context menu, or a question above the windows, has the keyboard: keys
+/// go to it, not to the focused window (a Windows program's included).
+pub fn dialog_has_keys() -> bool {
+    menu_open() || crate::gui::desktop_files::panel_open() || crate::gui::open_with::is_open()
+        || crate::userland::task_manager::asking()
+}
+
+/// An open context menu has the keyboard, as on Windows: Up/Down pick an
+/// item, Enter or Space does it, Esc closes the menu, and every other key is
+/// swallowed (it would otherwise reach the window under the menu: Delete
+/// asking to delete the file that was right-clicked, say). True if the menu
+/// took the key.
+fn menu_key(ch: Option<char>, raw: Option<pc_keyboard::KeyCode>) -> bool {
+    use pc_keyboard::KeyCode;
+    // The action runs once the menu's lock is let go.
+    let picked = (|| {
+        let mut cm = CONTEXT_MENU.lock();
+        if !cm.visible { return None; }
+        match (ch, raw) {
+            (Some('\x1b'), _) => cm.close(),
+            (Some('\n' | '\r' | ' '), _) => {
+                let source = cm.source_window;
+                if let Some(action) = cm.key_activate() {
+                    return Some(Some((action, source)));
+                }
+            }
+            (_, Some(KeyCode::ArrowDown)) => cm.key_move(true),
+            (_, Some(KeyCode::ArrowUp)) => cm.key_move(false),
+            _ => {}
+        }
+        Some(None)
+    })();
+    match picked {
+        None => false,
+        Some(None) => true,
+        Some(Some((action, source))) => {
+            run_context_action(action, source);
+            true
+        }
+    }
+}
+
 /// Deliver a key character to whichever phase owns the keyboard right now.
 pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_raw(key),
         DesktopPhase::Desktop => {
-            let mut wm = DESKTOP_WM.lock();
-            // A Windows program's window had the key itself (nt_user::key_event).
-            if wm.focused_id.is_some_and(crate::nt::user::owns) {
+            if crate::gui::search::is_open() {
+                crate::gui::search::on_raw(key);
                 return;
             }
-            let _ = wm.handle_arrow_navigation(key);
+            if menu_key(None, Some(key)) { return; }
+            // "How do you want to open this file?" (open_with).
+            if crate::gui::open_with::on_raw(key) { return; }
+            // The desktop's panel, rename box or icons (desktop_files).
+            if crate::gui::desktop_files::on_raw(key) { return; }
+            let Some(id) = DESKTOP_WM.lock().focused_id else { return };
+            // A Windows program's window had the key itself (nt_user::key_event).
+            if crate::nt::user::owns(id) {
+                return;
+            }
+            // The focused app's own keys: arrows, Home/End, Page Up/Down,
+            // Delete. (Moving windows between tiles is Win+arrows.)
+            if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+                crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+                // F2, Delete, and the rename box's caret keys.
+                crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
+                // The command line's arrows, Home/End, Delete and history.
+                crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
+            } else if crate::userland::log_viewer::owns(id) {
+                crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::task_manager::owns(id) {
+                crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            }
         }
     }
+}
+
+/// Ctrl+Z, Y, F, H: the focused Text Editor's undo, redo, find, replace.
+pub fn editor_ctrl(c: char) {
+    if dialog_has_keys() { return; }
+    let focused = DESKTOP_WM.lock().focused_id;
+    if let Some(id) = focused {
+        if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+            crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
+        }
+    }
+}
+
+/// Ctrl+S: save the focused text editor's file.
+pub fn save_focused() {
+    // Not the window behind a question.
+    if dialog_has_keys() { return; }
+    let focused = DESKTOP_WM.lock().focused_id;
+    if let Some(id) = focused {
+        if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
+            crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().save();
+        }
+    }
+}
+
+/// Win+arrows: move the focused window to the next tile that way (a Windows
+/// program's window too, as on Windows).
+pub fn tile_focused(key: pc_keyboard::KeyCode) {
+    let _ = DESKTOP_WM.lock().handle_arrow_navigation(key);
+}
+
+/// The windows Win+D minimized, and the one that was active: Win+D again
+/// brings them back while none is showing.
+static SHOWN_DESKTOP: Mutex<(Vec<u32>, Option<u32>)> = Mutex::new((Vec::new(), None));
+
+/// Win+D: show the desktop (minimize every window), or, pressed again with
+/// none showing, bring back the windows it minimized, the active one in
+/// front, as on Windows.
+pub fn show_desktop() {
+    let mut wm = DESKTOP_WM.lock();
+    let mut saved = SHOWN_DESKTOP.lock();
+    let showing: Vec<u32> = wm.windows.iter()
+        .filter(|w| !w.frameless && w.taskbar && w.state != WindowState::Minimized)
+        .map(|w| w.id)
+        .collect();
+    if showing.is_empty() {
+        let (ids, active) = core::mem::take(&mut *saved);
+        // Back in the order they were stacked, the active one last (front).
+        let mut back: Vec<(i32, u32)> = wm.windows.iter()
+            .filter(|w| ids.contains(&w.id) && w.state == WindowState::Minimized)
+            .map(|w| (w.z_order, w.id))
+            .collect();
+        back.sort();
+        for &(_, id) in &back {
+            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                w.state = WindowState::Normal;
+                w.dirty = true;
+            }
+        }
+        let front = active.filter(|a| back.iter().any(|&(_, id)| id == *a))
+            .or_else(|| back.last().map(|&(_, id)| id));
+        if let Some(id) = front {
+            wm.focused_id = None;
+            wm.focus(id);
+        }
+    } else {
+        *saved = (showing.clone(), wm.focused_id);
+        for id in showing {
+            if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
+                w.state = WindowState::Minimized;
+            }
+        }
+        // The desktop has the keyboard.
+        wm.blur();
+    }
+    wm.z_order_dirty = true;
+}
+
+/// Alt+F4: close the active window, as its X does (a program is asked; an
+/// editor with unsaved changes asks first). A Windows program's window is
+/// left the key, which its DefWindowProc turns into SC_CLOSE, so a program
+/// that handles Alt+F4 itself still can. False if Alt+F4 isn't the
+/// desktop's to act on.
+pub fn close_focused() -> bool {
+    if dialog_has_keys() { return false; }
+    let mut wm = DESKTOP_WM.lock();
+    let Some(id) = wm.focused_id else { return false };
+    // A program not responding can't take its own Alt+F4: the desktop asks
+    // whether to end it (close).
+    if crate::nt::user::is_hung_window(id) {
+        wm.close(id);
+        return true;
+    }
+    if crate::nt::user::owns(id) || !wm.windows.iter().any(|w| w.id == id && !w.frameless) {
+        return false;
+    }
+    wm.close(id);
+    true
 }
 
 pub fn dispatch_key(ch: char) {
@@ -2495,10 +3760,30 @@ pub fn dispatch_key(ch: char) {
     match DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) {
         DesktopPhase::Login | DesktopPhase::Locked => crate::gui::login::on_char(ch),
         DesktopPhase::Desktop => {
+            // Search has the keys while it's open.
+            if crate::gui::search::is_open() {
+                crate::gui::search::on_key(ch);
+                return;
+            }
+            // "... isn't responding": Enter ends it, Esc waits.
+            if crate::userland::task_manager::question_key(ch) { return; }
+            if menu_key(Some(ch), None) { return; }
+            // "How do you want to open this file?" (open_with).
+            if crate::gui::open_with::on_key(ch) { return; }
+            // The desktop's panel, rename box or icons (desktop_files).
+            if crate::gui::desktop_files::on_key(ch) { return; }
             let focused_id = DESKTOP_WM.lock().focused_id;
 
             if let Some(id) = focused_id {
                 // Pool lookup order: terminal → text editor → launcher → settings → Win32.
+                if crate::userland::log_viewer::owns(id) {
+                    crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if crate::userland::task_manager::owns(id) {
+                    crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
                     crate::userland::apps::TERMINAL_POOL[idx].lock().on_key(ch);
                     return;
@@ -2511,14 +3796,19 @@ pub fn dispatch_key(ch: char) {
                     crate::userland::apps::APP_LAUNCHER_POOL[idx].lock().handle_key(ch);
                     return;
                 }
+                if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
+                    // Typing a new name, answering the delete question, Delete.
+                    crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    return;
+                }
                 if crate::nt::user::deliver(id, crate::nt::user::WM_CHAR, ch as u64, 0) {
                     return;
                 }
                 // Check whether this is a live Win32 window before dispatching.
                 // If the EXE has exited and its veilos window ID is stale (the
                 // window was removed from WIN32_USER but focused_id hasn't been
-                // updated yet), find_hwnd_by_veilos_id() returns None and we fall
-                // through to the terminal instead of silently dropping the key.
+                // updated yet), find_hwnd_by_veilos_id() returns None and the
+                // key is dropped below.
                 let is_live_win32 = crate::exec::loader::lock_guard::lock_tracked(&crate::nt::win32_user::WIN32_USER)
                     .find_hwnd_by_veilos_id(id)
                     .is_some();
@@ -2527,13 +3817,16 @@ pub fn dispatch_key(ch: char) {
                     crate::nt::win32_user::dispatch_veilos_input(id, crate::nt::win32_user::WM_CHAR, ch as u64, 0);
                     return;
                 }
-                // focused_id points at a window that no longer exists in any known
-                // pool.  Clear stale focus so the next interaction refocuses naturally,
-                // then route to the boot terminal.
-                DESKTOP_WM.lock().focused_id = None;
+                // A window that takes no typing (a viewer):
+                // the key does nothing. One that's gone: drop the stale focus.
+                let mut wm = DESKTOP_WM.lock();
+                if wm.focused_id == Some(id) && !wm.windows.iter().any(|w| w.id == id) {
+                    wm.focused_id = None;
+                }
             }
-            // Fallback: send to pool slot 0 (the boot terminal).
-            crate::userland::apps::TERMINAL_POOL[0].lock().on_key(ch);
+            // No window has the keyboard: the key goes nowhere. (It used to go
+            // to terminal slot 0, whose window was closed by then, so typing on
+            // an empty desktop ran commands nobody could see.)
         }
     }
 }
@@ -2571,7 +3864,7 @@ pub fn init() {
     println!("[DE]   Boot phase: {}", if on_desktop { "Desktop (auto-login)" } else { "LoginScreen" });
     println!("[DE]   Window manager: drag, resize, minimize, maximize, Z-order");
     println!("[DE]   Panel: clock, taskbar, policy toggle, launcher");
-    println!("[DE]   Notifications: {} toast slots, {}ms TTL", MAX_TOASTS, TOAST_TTL_MS);
+    println!("[DE]   Notifications: {} toast slots, {}-{}ms by length", MAX_TOASTS, TOAST_MIN_MS, TOAST_MAX_MS);
     println!("[DE]   Settings UI: Appearance / Display / Security / About tabs");
 }
 
@@ -2627,6 +3920,8 @@ pub fn needs_wallpaper_refresh(ms: u64) -> bool {
 }
 
 pub fn paint_desktop(ms: u64) {
+    // A display added or taken away (maximize and the tiles go by them).
+    refresh_displays();
     let phase = DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire));
 
     // Check idle timeout — may transition Desktop → Locked.
@@ -2634,6 +3929,7 @@ pub fn paint_desktop(ms: u64) {
         let should_lock = crate::security::users::SESSION.lock().tick();
         if should_lock {
             let name = crate::security::users::SESSION.lock().username.clone();
+            crate::gui::notif_center::close();
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
@@ -2759,23 +4055,52 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::CLIPBOARD_VIEWER_POOL[idx].lock().paint();
                     } else if let Some(&(_, idx)) = mesh_slots.iter().find(|(id, _)| *id == win_id) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
+                    } else if crate::userland::log_viewer::owns(win_id) {
+                        crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+                    } else if crate::userland::task_manager::owns(win_id) {
+                        crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
                     }
                     crate::gui::ui::clip_reset();
                 }
             }
             // Everything else in the shell: above windows, below notifications/menus.
             crate::vsh::shell::paint_overlay_layer();
-            // Notifications (topmost layer, writes into back buffer).
+            // The desktop's question or Properties panel (desktop_files).
+            crate::gui::desktop_files::paint_panel();
+            // "How do you want to open this file?" (open_with).
+            crate::gui::open_with::paint();
+            // Copies and moves under way (file_ops), with notifications
+            // above them.
+            crate::gui::file_ops::paint();
+            // Notifications (topmost layer, writes into back buffer): the
+            // notification centre if open, the toasts otherwise.
             {
+                let pointer = {
+                    let m = crate::task::mouse::MOUSE_STATE.lock();
+                    (m.x as i32, m.y as i32)
+                };
                 let mut ns = NOTIF_SYS.lock();
-                ns.tick(ms);
-                ns.paint();
+                ns.tick(ms, pointer);
+                if !crate::gui::notif_center::is_open() {
+                    ns.paint();
+                }
             }
+            crate::gui::notif_center::paint();
+            // The tray's flyouts (volume, network); Search.
+            crate::gui::flyout::paint();
+            crate::gui::search::paint();
+
+            // A sign-out or shutdown waiting for programs (session_end).
+            crate::gui::session_end::paint();
+            // "... isn't responding" (task_manager).
+            crate::userland::task_manager::paint_question();
 
             // Context Menu (absolute topmost)
             {
                 CONTEXT_MENU.lock().paint();
             }
+            // Alt+Tab's window list.
+            crate::gui::switcher::paint();
 
             // Pending Role Dialog (mesh confirmation, above drag indicator)
             {
@@ -2793,10 +4118,16 @@ pub fn paint_desktop(ms: u64) {
                         let my = state_mouse.y as i32;
                         drop(state_mouse);
                         let r = crate::gui::gui_toolkit::Renderer::new(0);
-                        let filename = match state.source_path.rfind('/') {
-                            Some(pos) => &state.source_path[pos + 1..],
-                            None => &state.source_path,
+                        let what = match state.sources.as_slice() {
+                            [one] => alloc::string::String::from(one.rsplit('/').next().unwrap_or(one)),
+                            many => alloc::format!("{} items", many.len()),
                         };
+                        // With what letting go here would do.
+                        let label = match &state.hint {
+                            Some(h) => alloc::format!("{}: {}", h, what),
+                            None => what,
+                        };
+                        let filename = label.as_str();
                         let w = (r.text_width(filename) + 16) as u32;
                         r.fill_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 60, g: 100, b: 200 });
                         r.stroke_rect(crate::gui::gui_toolkit::Rect::new(mx + 10, my + 10, w, 24), crate::gfx::graphics::Color { r: 255, g: 255, b: 255 });
@@ -2875,8 +4206,8 @@ pub mod dispatch_key_bug_tests {
 //         terminal `focused_id` values, the char arrives in exactly the
 //         correct pool slot's input_buf — no other slot is affected.
 //
-//   P2b — None fallback: for all printable chars with `focused_id = None`,
-//         the char arrives in TERMINAL_POOL[0].input_buf.
+//   P2b — No focus: for all printable chars with `focused_id = None`,
+//         the char reaches no terminal (TERMINAL_POOL[0] is unchanged).
 //
 //   P2c — Live Win32 routing: for all printable chars with a live Win32
 //         `focused_id`, a WM_CHAR message with the correct w_param is
@@ -3082,19 +4413,16 @@ pub mod dispatch_key_preservation_tests {
     }
 
     // ------------------------------------------------------------------
-    // P2b — None Fallback Preservation
+    // P2b — No focus, no typing
     //
-    // For every printable character with focused_id = None, dispatch_key
-    // must route the character to TERMINAL_POOL[0].input_buf.  This path
-    // was correct before the fix and must remain correct after it.
+    // With focused_id = None no window has the keyboard, so dispatch_key
+    // must not route characters anywhere. (It used to fall back to
+    // TERMINAL_POOL[0], whose window was closed by then: typing on an empty
+    // desktop ran commands in a terminal nobody could see.)
     // ------------------------------------------------------------------
     pub fn test_p2b_none_fallback() {
         setup();
 
-        // Make sure TERMINAL_POOL[0] has no registered window so
-        // terminal_slot_for_window(0) returns None and we truly exercise
-        // the fallback path (focused_id == None → bottom of dispatch_key).
-        // We save and restore window_id in case the boot terminal is set up.
         let saved_win_id = TERMINAL_POOL[0].lock().window_id;
         TERMINAL_POOL[0].lock().window_id = 0;
 
@@ -3109,10 +4437,9 @@ pub mod dispatch_key_preservation_tests {
             let post = TERMINAL_POOL[0].lock().input_buf.len();
 
             assert!(
-                post > pre,
-                "P2b FAIL: dispatch_key({:?}) with focused_id=None did NOT \
-                 route character to TERMINAL_POOL[0].input_buf. \
-                 pre={}, post={}. Fallback path is broken.",
+                post == pre,
+                "P2b FAIL: dispatch_key({:?}) with focused_id=None reached \
+                 TERMINAL_POOL[0].input_buf (pre={}, post={}).",
                 ch, pre, post
             );
         }
@@ -3208,9 +4535,9 @@ pub mod dispatch_key_preservation_tests {
         test_p2a_live_terminal_routing();
         crate::println!("[TEST]   P2a: PASS — chars routed to correct terminal slot only");
 
-        crate::println!("[TEST]   P2b: None fallback preservation ...");
+        crate::println!("[TEST]   P2b: no focus, no typing ...");
         test_p2b_none_fallback();
-        crate::println!("[TEST]   P2b: PASS — chars with focused_id=None reached TERMINAL_POOL[0]");
+        crate::println!("[TEST]   P2b: PASS — chars with focused_id=None went nowhere");
 
         crate::println!("[TEST]   P2c: Live Win32 routing preservation ...");
         test_p2c_live_win32_routing();
@@ -3219,7 +4546,7 @@ pub mod dispatch_key_preservation_tests {
         crate::println!("[TEST] dispatch_key preservation — ALL PASS");
         crate::println!("[TEST] All three preservation properties hold:");
         crate::println!("[TEST]   Terminal routing:  correct slot only, no spillover");
-        crate::println!("[TEST]   None fallback:     always reaches TERMINAL_POOL[0]");
+        crate::println!("[TEST]   No focus:          keys go nowhere");
         crate::println!("[TEST]   Win32 routing:     WM_CHAR queued, no double-route");
     }
 }

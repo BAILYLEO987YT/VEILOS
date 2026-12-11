@@ -8,6 +8,160 @@
 
 #![no_std]
 
+pub mod tz;
+pub mod kbd;
+
+/// VEIL_USER_QUERY's questions about the displays (`what`'s low byte). A
+/// display's place `n` counts from 0, left to right.
+pub mod display_query {
+    /// [how many displays, the main one's n].
+    pub const COUNT: u32 = 7;
+    /// `| n << 8`: [left edge, width << 16 | height].
+    pub const DISPLAY: u32 = 8;
+    /// `| n << 8`: [top, bottom] of where windows go on it (the main one's
+    /// taskbar left out).
+    pub const WORK: u32 = 9;
+}
+
+/// VEIL_USER_QUERY's questions about the colours and text (`what`'s low
+/// byte): a high-contrast theme (Settings, Personalise) gives Windows
+/// programs its colours as the system colours, as Windows' contrast themes
+/// do, and the text size makes their system fonts bigger.
+pub mod colour_query {
+    /// [1 while a high-contrast theme is on, else 0; a number that changes
+    /// whenever the colours do].
+    pub const HIGH_CONTRAST: u32 = 10;
+    /// `| index << 8` (COLOR_SCROLLBAR 0 .. COLOR_MENUBAR 30): [1 and the
+    /// colour (COLORREF) while a high-contrast theme is on, else 0, 0].
+    pub const SYS_COLOR: u32 = 11;
+    /// How many system colours there are.
+    pub const COUNT: usize = 31;
+    /// [the text size in percent (Settings, accessibility: 100 to 200), 0]:
+    /// the fonts SystemParametersInfo gives are this much bigger.
+    pub const TEXT_SIZE: u32 = 12;
+}
+
+/// The clipboard and drag-and-drop between programs (VEIL_CLIP_*, VEIL_DRAG).
+///
+/// Data goes in Windows clipboard formats, as bytes: a standard format by
+/// its number, a registered one by its name (each process numbers those its
+/// own way). Only formats that are memory (HGLOBAL) are shared, as between
+/// processes on Windows; user32 turns a bitmap into CF_DIB first. The
+/// kernel adds formats for what the desktop copies (CF_UNICODETEXT for
+/// text, CF_HDROP and "Preferred DropEffect" for files), and reads text and
+/// files out of what programs publish, so each side pastes the other's.
+pub mod clip {
+    /// `source`: the clipboard (else a drag's token).
+    pub const CLIPBOARD: u64 = 0;
+
+    /// One format with its data, for VEIL_CLIP_PUBLISH.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Item {
+        /// A standard format (CF_*), or 0 with a name.
+        pub format: u32,
+        /// The name's length in UTF-16 units (0: standard).
+        pub name_len: u32,
+        pub name: u64,
+        pub data: u64,
+        pub len: u64,
+    }
+
+    /// The longest registered format name kept.
+    pub const NAME_MAX: usize = 128;
+
+    /// One format there is, from VEIL_CLIP_FORMATS.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Format {
+        pub format: u32,
+        pub name_len: u32,
+        /// Its data's size in bytes.
+        pub size: u64,
+        pub name: [u16; NAME_MAX],
+    }
+
+    impl Default for Format {
+        fn default() -> Format {
+            Format { format: 0, name_len: 0, size: 0, name: [0; NAME_MAX] }
+        }
+    }
+
+    /// VEIL_CLIP_READ's question and answer.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Read {
+        pub source: u64,
+        pub format: u32,
+        pub name_len: u32,
+        pub name: u64,
+        pub buf: u64,
+        pub cap: u64,
+        /// Out: the data's size (all of it, however much fitted).
+        pub len: u64,
+    }
+
+    /// VEIL_DRAG's question and answer.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Drag {
+        pub op: u32,
+        /// MK_* keys held (MK_LBUTTON, MK_SHIFT, MK_CONTROL...).
+        pub keys: u32,
+        /// The drag's token (from VEIL_CLIP_PUBLISH).
+        pub token: u64,
+        /// Where, on the screen.
+        pub x: i32,
+        pub y: i32,
+        /// DROPEFFECT_* the source allows.
+        pub effects: u32,
+        /// Out: what is under the point (drag::AT_*).
+        pub at: u32,
+        /// Out: AT_OWN's top-level window.
+        pub hwnd: u64,
+        /// Out: a question asked of another program (OVER, DROP; ANSWER
+        /// takes it).
+        pub question: u32,
+        /// Out: the effect (DROPEFFECT_*) the target gave, or the desktop's.
+        pub effect: u32,
+    }
+
+    pub mod drag {
+        /// What is at (x, y) (fills `at`, `hwnd`).
+        pub const AT: u32 = 1;
+        /// The pointer is at (x, y) with `keys`: another program's window
+        /// there is asked (a question), the desktop answers at once.
+        pub const OVER: u32 = 2;
+        /// Let go at (x, y): the same, dropping.
+        pub const DROP: u32 = 3;
+        /// The answer to `question`, if given: `effect`; STATUS_PENDING if
+        /// not yet.
+        pub const ANSWER: u32 = 4;
+        /// The pointer left the program it was over (or the drag was
+        /// called off there): it's told.
+        pub const LEAVE: u32 = 5;
+        /// The drag is over: its data is forgotten.
+        pub const END: u32 = 6;
+
+        /// Nothing takes a drop there.
+        pub const AT_NOTHING: u32 = 0;
+        /// A window of this process (`hwnd`): its own drop targets.
+        pub const AT_OWN: u32 = 1;
+        /// Another program's window.
+        pub const AT_PROGRAM: u32 = 2;
+        /// The desktop or a File Manager folder: files are copied there.
+        pub const AT_DESKTOP: u32 = 3;
+
+        /// The message another program's top-level window is asked with:
+        /// wParam the drag's token, lParam `phase | keys << 8 | effects <<
+        /// 40`, and MSG's point where. The answer is the effect.
+        pub const VEIL_OLEDRAG: u32 = 0x7FFF_0005;
+        pub const PHASE_OVER: u64 = 1;
+        pub const PHASE_DROP: u64 = 2;
+        pub const PHASE_LEAVE: u64 = 3;
+    }
+}
+
 /// NTSTATUS values used on both sides.
 pub type NtStatus = i32;
 
@@ -135,7 +289,9 @@ pub mod sys {
     /// VEIL_USER_TIMER(hwnd, id, interval_ms (0: kill)).
     pub const VEIL_USER_TIMER: u32 = BASE + 45;
     /// VEIL_USER_QUERY(what: 0 screen size, 1 cursor position, 2 | vk << 8 key
-    /// state [down, toggled], out: *mut [i32; 2]).
+    /// state [down, toggled], 3-6 the keyboard layout (kbd::query), 7-9 the
+    /// displays (display_query), 10-12 the colours and text size (colour_query), out:
+    /// *mut [i32; 2]).
     pub const VEIL_USER_QUERY: u32 = BASE + 46;
     /// NtCreateSemaphore(handle_out*, access, attributes*, initial, maximum).
     pub const NT_CREATE_SEMAPHORE: u32 = BASE + 47;
@@ -241,11 +397,36 @@ pub mod sys {
     /// in*, in_length, out*, out_length): an IRP_MJ_DEVICE_CONTROL to the
     /// Windows driver behind a device handle (src/nt/ntos/io.rs).
     pub const NT_DEVICE_IO_CONTROL_FILE: u32 = BASE + 90;
+    /// VEIL_USER_REPLY(token, result): what a window procedure returned for
+    /// a message the kernel asked a question with (WM_QUERYENDSESSION,
+    /// WM_ENDSESSION). The kernel marks such a message with a token in
+    /// MSG's `private` field; DispatchMessage reports the result with it.
+    pub const VEIL_USER_REPLY: u32 = BASE + 91;
+    /// VEIL_USER_DROP(token, buf: *mut u16, cap, chars_out*): the files of a
+    /// drop on one of this process's windows (the desktop posts the token
+    /// with its private VEIL_DROP message), as paths each ended by a NUL and
+    /// then one more NUL. buf null: just the length, in UTF-16 units; given
+    /// a buffer, the drop is copied and forgotten.
+    pub const VEIL_USER_DROP: u32 = BASE + 92;
+    /// VEIL_CLIP_PUBLISH(items: *const clip::Item, count, to, token_out*):
+    /// data in Windows clipboard formats, for everyone. `to` 0: the
+    /// clipboard (a new entry, as a copy); 1: a drag this process starts
+    /// (DoDragDrop), whose token is written to `token_out`.
+    pub const VEIL_CLIP_PUBLISH: u32 = BASE + 93;
+    /// VEIL_CLIP_FORMATS(source, out: *mut clip::Format, cap, n_out*): the
+    /// formats of `source` (clip::CLIPBOARD, or a drag's token), as many as
+    /// fit; `n_out` gets how many there are.
+    pub const VEIL_CLIP_FORMATS: u32 = BASE + 94;
+    /// VEIL_CLIP_READ(req: *mut clip::Read): one format's data.
+    pub const VEIL_CLIP_READ: u32 = BASE + 95;
+    /// VEIL_DRAG(req: *mut clip::Drag): a drag between programs and the
+    /// desktop (DoDragDrop), step by step (clip::drag).
+    pub const VEIL_DRAG: u32 = BASE + 96;
     /// VEIL_D3DKMT(op, args*): gdi32's D3DKMT* calls, `args` being the
     /// Windows structure of that call, layout unchanged (src/nt/dxgk/kmt.rs).
     /// Ops: `kmt::*`.
-    pub const VEIL_D3DKMT: u32 = BASE + 91;
-    pub const END: u32 = BASE + 92;
+    pub const VEIL_D3DKMT: u32 = BASE + 97;
+    pub const END: u32 = BASE + 98;
 }
 
 /// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.
@@ -552,6 +733,9 @@ pub mod kusd {
     /// FILETIME (100 ns since 1601-01-01), UTC.
     pub const SYSTEM_TIME: usize = 0x014;
     pub const TIME_ZONE_BIAS: usize = 0x020;
+    /// TIME_ZONE_ID_UNKNOWN (0, no daylight saving), _STANDARD (1) or
+    /// _DAYLIGHT (2): which is in force now.
+    pub const TIME_ZONE_ID: usize = 0x240;
     pub const NT_BUILD_NUMBER: usize = 0x260;
     pub const NT_PRODUCT_TYPE: usize = 0x264;
     pub const PRODUCT_TYPE_IS_VALID: usize = 0x268;

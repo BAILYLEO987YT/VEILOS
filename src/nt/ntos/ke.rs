@@ -330,11 +330,15 @@ fn pause() {
         return;
     }
     let were_on = interrupts::are_enabled();
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     interrupts::enable_and_hlt();
+    let slept = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
     crate::sched::kthread::woke();
     if !were_on {
         interrupts::disable();
     }
+    // Idle time, not the waiting thread's (the Task Manager's CPU).
+    crate::sched::kthread::halted(slept);
 }
 
 pub extern "win64" fn KeWaitForSingleObject(obj: *mut u8, _reason: u32, _mode: u8, _alertable: u8, timeout: *const i64) -> NtStatus {
@@ -517,10 +521,18 @@ pub extern "win64" fn KeDelayExecutionThread(_mode: u8, _alertable: u8, interval
 
 // -----| time |-----
 
-/// Windows system time: 100 ns units since 1601-01-01 UTC.
+/// Windows system time: 100 ns units since 1601-01-01 UTC: the shared
+/// page's (the clock chip's, in UTC: sys::timezone), as programs see it.
+/// (The network's clock offset, which only an NTP answer sets and nothing
+/// asks for yet, gave drivers 1970.)
 pub fn system_time() -> i64 {
-    const UNIX_TO_1601_US: i64 = 11_644_473_600_000_000;
-    (crate::net::network::wall_clock_us() + UNIX_TO_1601_US) * 10
+    match crate::nt::kusd::system_time() {
+        0 => {
+            const UNIX_TO_1601_US: i64 = 11_644_473_600_000_000;
+            (crate::net::network::wall_clock_us() + UNIX_TO_1601_US) * 10
+        }
+        t => t as i64,
+    }
 }
 
 pub extern "win64" fn KeQuerySystemTimePrecise(out: *mut i64) {
@@ -531,8 +543,12 @@ pub extern "win64" fn KeQuerySystemTime(out: *mut i64) {
     unsafe { out.write(system_time()) };
 }
 
+/// UTC to local time, in the time zone chosen (sys::timezone).
 pub extern "win64" fn ExSystemTimeToLocalTime(sys: *const i64, local: *mut i64) {
-    unsafe { local.write(sys.read()) };
+    let t = unsafe { sys.read() };
+    let secs = t.div_euclid(10_000_000);
+    let rest = t.rem_euclid(10_000_000);
+    unsafe { local.write(crate::sys::timezone::utc_to_local(secs) * 10_000_000 + rest) };
 }
 
 /// The clock interrupt's period in 100 ns units: VEILOS's tick is 1 ms.

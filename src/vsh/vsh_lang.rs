@@ -1705,6 +1705,11 @@ impl Interp {
         self.variables.get(name)
     }
 
+    /// Has any loaded script an `on_event name` handler?
+    pub fn has_event(&self, name: &str) -> bool {
+        self.events.iter().any(|(_, e)| e.name == name)
+    }
+
     // ---------------- loading ----------------
 
     fn source_mut(&mut self, source: &str) -> &mut SourceInfo {

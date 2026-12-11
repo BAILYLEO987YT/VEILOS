@@ -244,6 +244,90 @@ pub static ACTIVE_THEME: Mutex<Theme> = Mutex::new(Theme {
     button_padding:   EdgeInsets::sym(6, 14),
 });
 
+/// The system colours Windows programs get while a high-contrast theme is
+/// on (COLORREFs, COLOR_SCROLLBAR .. COLOR_MENUBAR), and a number that
+/// changes with them (nt::user::query, nt_abi::colour_query).
+static HIGH_CONTRAST: Mutex<Option<[u32; 31]>> = Mutex::new(None);
+static COLOURS_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn colorref(c: Color) -> u32 {
+    c.r as u32 | (c.g as u32) << 8 | (c.b as u32) << 16
+}
+
+/// Black or white, whichever reads on `c`.
+fn text_on(c: Color) -> Color {
+    let luma = (c.r as u32 * 299 + c.g as u32 * 587 + c.b as u32 * 114) / 1000;
+    if luma > 140 { Color { r: 0, g: 0, b: 0 } } else { Color { r: 255, g: 255, b: 255 } }
+}
+
+/// A theme was applied (vscript): with `Some(palette)` it's a high-contrast
+/// one, and Windows programs' system colours become its colours, as
+/// Windows' contrast themes make them; with None they're Windows' own
+/// again. Programs are told (WM_SYSCOLORCHANGE, WM_SETTINGCHANGE) when
+/// that changes anything.
+pub fn set_high_contrast(p: Option<&ColorPalette>) {
+    let table = p.map(|p| {
+        let (bg, fg) = (colorref(p.background), colorref(p.text_primary));
+        let border = colorref(p.border);
+        let sel = colorref(p.selection);
+        let sel_text = colorref(text_on(p.selection));
+        [
+            bg,                         // 0  COLOR_SCROLLBAR
+            bg,                         // 1  COLOR_BACKGROUND (desktop)
+            colorref(p.titlebar),       // 2  COLOR_ACTIVECAPTION
+            bg,                         // 3  COLOR_INACTIVECAPTION
+            bg,                         // 4  COLOR_MENU
+            bg,                         // 5  COLOR_WINDOW
+            fg,                         // 6  COLOR_WINDOWFRAME
+            fg,                         // 7  COLOR_MENUTEXT
+            fg,                         // 8  COLOR_WINDOWTEXT
+            colorref(p.titlebar_text),  // 9  COLOR_CAPTIONTEXT
+            border,                     // 10 COLOR_ACTIVEBORDER
+            border,                     // 11 COLOR_INACTIVEBORDER
+            bg,                         // 12 COLOR_APPWORKSPACE
+            sel,                        // 13 COLOR_HIGHLIGHT
+            sel_text,                   // 14 COLOR_HIGHLIGHTTEXT
+            bg,                         // 15 COLOR_BTNFACE
+            border,                     // 16 COLOR_BTNSHADOW
+            colorref(p.text_disabled),  // 17 COLOR_GRAYTEXT
+            fg,                         // 18 COLOR_BTNTEXT
+            colorref(p.text_secondary), // 19 COLOR_INACTIVECAPTIONTEXT
+            fg,                         // 20 COLOR_BTNHIGHLIGHT
+            border,                     // 21 COLOR_3DDKSHADOW
+            border,                     // 22 COLOR_3DLIGHT
+            fg,                         // 23 COLOR_INFOTEXT
+            bg,                         // 24 COLOR_INFOBK
+            0,                          // 25 (none)
+            colorref(p.accent),         // 26 COLOR_HOTLIGHT (links)
+            colorref(p.titlebar),       // 27 COLOR_GRADIENTACTIVECAPTION
+            bg,                         // 28 COLOR_GRADIENTINACTIVECAPTION
+            sel,                        // 29 COLOR_MENUHILIGHT
+            bg,                         // 30 COLOR_MENUBAR
+        ]
+    });
+    let changed = {
+        let mut hc = HIGH_CONTRAST.lock();
+        let changed = *hc != table;
+        *hc = table;
+        changed
+    };
+    if changed {
+        COLOURS_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::nt::user::colours_changed();
+    }
+}
+
+/// Is a high-contrast theme on, and the colours' generation.
+pub fn high_contrast() -> (bool, u32) {
+    let on = HIGH_CONTRAST.try_lock().map_or(false, |h| h.is_some());
+    (on, COLOURS_GEN.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// System colour `index` while a high-contrast theme is on.
+pub fn high_contrast_colour(index: usize) -> Option<u32> {
+    HIGH_CONTRAST.try_lock()?.as_ref()?.get(index).copied()
+}
+
 pub fn set_theme(kind: ThemeKind) {
     let mut t = ACTIVE_THEME.lock();
     let palette = match kind {
@@ -316,18 +400,23 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(pid: u32) -> Self { Self { pid } }
 
-    /// Fill a rectangle — routes to GPU in Performance Mode, CPU back-buffer otherwise.
+    /// Fill a rectangle in the back buffer, inside the clip rectangle
+    /// (draw_rect_atomic, which bands large fills over every CPU through
+    /// the logical GPU).
+    ///
+    /// In Performance Mode this used to go to the GPU command queue, whose
+    /// FillRect draws straight on the visible framebuffer, outside the back
+    /// buffer and the clip: the next present of the back buffer covered it,
+    /// so every window lost its backgrounds and only its text was left.
     pub fn fill_rect(&self, r: Rect, color: Color) {
-        if r.w == 0 || r.h == 0 { return; }
-        use crate::security::policy::PolicyMode;
-        if crate::security::policy::POLICY.lock().get_mode() == PolicyMode::Performance {
-            let c = (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32;
-            crate::gfx::gpu_driver::submit(self.pid, crate::gfx::gpu_driver::GpuCommand::FillRect {
-                x: r.x.max(0) as u32, y: r.y.max(0) as u32, w: r.w, h: r.h, color: c,
-            });
-        } else {
-            draw_rect_atomic(r.x.max(0) as usize, r.y.max(0) as usize, r.w as usize, r.h as usize, color);
-        }
+        // Trim a part above or left of the screen, rather than shifting the
+        // whole rect onto it (a window dragged partly off the left edge).
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let w = (r.w as i64 - (x0 - r.x) as i64).max(0) as u32;
+        let h = (r.h as i64 - (y0 - r.y) as i64).max(0) as u32;
+        if w == 0 || h == 0 { return; }
+        draw_rect_atomic(x0 as usize, y0 as usize, w as usize, h as usize, color);
     }
 
     /// Draw a 1-pixel border around a rect.
@@ -341,15 +430,15 @@ impl Renderer {
 
     /// Draw text (left-aligned, single line) in the UI font (gui::text),
     /// its capitals centred where an 8-pixel bitmap line at `y` would be.
+    /// Clipped per pixel (gui::text), so a string that starts off screen
+    /// still shows the part that is on it.
     pub fn draw_text(&self, text: &str, x: i32, y: i32, color: Color) {
-        if x < 0 || y < 0 { return; }
         crate::gui::text::draw(crate::gui::text::Face::Ui, text, x, y, color);
     }
 
     /// Draw text in the monospaced face: one character per
     /// `gui::text::MONO_CELL_W` pixels (the terminal, the text editor).
     pub fn draw_mono(&self, text: &str, x: i32, y: i32, color: Color) {
-        if x < 0 || y < 0 { return; }
         crate::gui::text::draw(crate::gui::text::Face::Mono, text, x, y, color);
     }
 

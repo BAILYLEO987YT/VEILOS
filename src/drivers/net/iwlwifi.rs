@@ -2933,6 +2933,19 @@ pub fn mac_text(m: &[u8; 6]) -> String {
 // ---- terminal ---------------------------------------------------------------------
 
 /// The terminal's WIFI command.
+/// The Wi-Fi card in a few words, for the network flyout: None with no
+/// card; Some((connected, text)). None also if it's busy right now.
+pub fn summary() -> Option<Option<(bool, String)>> {
+    let guard = WIFI.try_lock()?;
+    let Some(iwl) = guard.as_ref() else { return Some(None) };
+    Some(Some(match &iwl.link {
+        Some(l) if l.authorized => (true, format!("Connected to {}", l.bss.ssid_text())),
+        Some(l) => (false, format!("Joining {}", l.bss.ssid_text())),
+        None if iwl.rf_kill() => (false, String::from("Off (the wireless switch)")),
+        None => (false, format!("{}: not connected", iwl.model())),
+    }))
+}
+
 /// Before S3: the firmware dies with the power; the card is down until
 /// WIFI UP starts it again.
 fn suspend(_dev: &crate::hal::pci::PciDevice) {

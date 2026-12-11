@@ -31,9 +31,16 @@ const REVERSE_VIDEO: u16 = 0x4000;
 const UNDERSCORE: u16 = 0x8000;
 const FG_INTENSITY: u16 = 0x08;
 
+/// COMMON_LVB_LEADING_BYTE / TRAILING_BYTE: the two cells a wide character
+/// (CJK, an emoji) takes, as Windows' console marks them.
+pub const LEAD: u16 = 0x0100;
+pub const TRAIL: u16 = 0x0200;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
-    pub ch: u16,
+    /// The character (all of it: an emoji isn't split in two here; the
+    /// UTF-16 calls get its halves from its two cells, `utf16`).
+    pub ch: u32,
     pub attr: u16,
     /// Bright because of SGR bold, not by colour (a pseudo-console sends it
     /// on as bold, as Windows' does).
@@ -87,8 +94,31 @@ pub struct ScreenBuffer {
     high: Option<u16>,
 }
 
+impl Cell {
+    /// The cell as a UTF-16 unit (ReadConsoleOutput's): a character above
+    /// U+FFFF gives its high surrogate in its first cell, its low one in
+    /// the second.
+    pub fn utf16(&self) -> u16 {
+        match self.ch {
+            c if c < 0x1_0000 => c as u16,
+            c if self.attr & TRAIL != 0 => 0xDC00 | ((c - 0x1_0000) & 0x3FF) as u16,
+            c => 0xD800 | ((c - 0x1_0000) >> 10) as u16,
+        }
+    }
+
+    /// The second cell of a wide character (drawn by the first).
+    pub fn is_trail(&self) -> bool {
+        self.attr & TRAIL != 0
+    }
+
+    /// Its colours, without the wide-character marks.
+    pub fn colours(&self) -> u16 {
+        self.attr & !(LEAD | TRAIL)
+    }
+}
+
 fn blank(attr: u16) -> Cell {
-    Cell { ch: b' ' as u16, attr, bold: false }
+    Cell { ch: b' ' as u32, attr, bold: false }
 }
 
 impl ScreenBuffer {
@@ -294,20 +324,56 @@ impl ScreenBuffer {
             self.high = Some(u);
             return;
         }
-        let ch = if (0xDC00..0xE000).contains(&u) { self.high.take().unwrap_or(0xFFFD) } else { u };
+        let ch: u32 = match u {
+            0xDC00..=0xDFFF => match self.high.take() {
+                Some(h) => 0x1_0000 + (((h as u32) - 0xD800) << 10) + (u as u32 - 0xDC00),
+                None => 0xFFFD,
+            },
+            u => u as u32,
+        };
+        // A wide character (CJK, an emoji) takes two cells; a variation
+        // selector or joiner none (it only changes how the one before it
+        // shows).
+        let cells = char::from_u32(ch).map_or(1, crate::gfx::font::cell_width);
+        if cells == 0 {
+            return;
+        }
         let wrap = self.mode & ENABLE_WRAP_AT_EOL_OUTPUT != 0;
         if self.wrap_pending && wrap {
             self.wrap_pending = false;
             self.cursor.0 = 0;
             self.line_feed();
         }
-        let (x, y) = self.cursor;
         let bold = self.bold && self.fg & FG_INTENSITY == 0 && self.attr & 0x0F == self.fg | FG_INTENSITY;
-        self.set(x, y, Cell { ch, attr: self.attr, bold });
-        if x + 1 < self.width {
-            self.cursor.0 += 1;
-        } else if wrap {
-            self.wrap_pending = true;
+        // Not room for both halves at the end of the line: it goes on the
+        // next (the last cell left blank), as Windows' console does.
+        if cells == 2 && self.cursor.0 + 1 >= self.width && self.width > 1 {
+            if wrap {
+                let (x, y) = self.cursor;
+                self.set(x, y, Cell { ch: b' ' as u32, attr: self.attr, bold });
+                self.cursor.0 = 0;
+                self.line_feed();
+            } else {
+                // Nowhere to go: one cell, not cut in half.
+                let (x, y) = self.cursor;
+                self.set(x, y, Cell { ch, attr: self.attr, bold });
+                return;
+            }
+        }
+        let (x, y) = self.cursor;
+        if cells == 2 {
+            self.set(x, y, Cell { ch, attr: self.attr | LEAD, bold });
+            self.set(x + 1, y, Cell { ch, attr: self.attr | TRAIL, bold });
+        } else {
+            self.set(x, y, Cell { ch, attr: self.attr, bold });
+        }
+        if x + cells < self.width {
+            self.cursor.0 += cells;
+        } else {
+            self.cursor.0 = self.width - 1;
+            if wrap {
+                self.wrap_pending = true;
+            }
         }
     }
 

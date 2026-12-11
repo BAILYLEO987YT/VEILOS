@@ -828,8 +828,16 @@ pub unsafe extern "system" fn ShellMessageBoxW(inst: u64, hwnd: u64, text: *cons
     unsafe { mb(hwnd, shown, c, kind) }
 }
 
-/// No files are ever dropped yet.
+/// `DragQueryFileW`, for a program that imports it through an API set kernel32
+/// hosts: shell32 has the dropped-files handles, so it answers. shell32 is
+/// looked up when it's needed (kernel32 doesn't link to it).
 #[no_mangle]
-pub extern "system" fn DragQueryFileW(_drop: u64, _i: u32, _out: *mut u16, _cap: u32) -> u32 {
-    0
+pub unsafe extern "system" fn DragQueryFileW(drop: u64, i: u32, out: *mut u16, cap: u32) -> u32 {
+    let shell32 = unsafe { crate::module::LoadLibraryW(widen(b"shell32.dll\0".as_ptr()).as_ptr()) };
+    let f = unsafe { crate::module::GetProcAddress(shell32, b"DragQueryFileW\0".as_ptr()) };
+    if f == 0 {
+        return 0;
+    }
+    let query: unsafe extern "system" fn(u64, u32, *mut u16, u32) -> u32 = unsafe { core::mem::transmute(f as usize) };
+    unsafe { query(drop, i, out, cap) }
 }

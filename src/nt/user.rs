@@ -96,6 +96,43 @@ fn by_vid(vid: u32) -> Option<Arc<UserWindow>> {
     WINDOWS.lock().iter().find(|w| w.vid == vid).cloned()
 }
 
+/// The displays changed (Settings): every program's windows get
+/// WM_DISPLAYCHANGE, with the bits per pixel and the main display's size,
+/// as Windows sends it.
+pub fn display_changed(w: u32, h: u32) {
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    let wins: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.alive.load(Ordering::Relaxed)).cloned().collect();
+    for win in wins {
+        post_to(win.tid, win.hwnd as u64, WM_DISPLAYCHANGE, 32, ((h as u64 & 0xFFFF) << 16) | (w as u64 & 0xFFFF));
+    }
+}
+
+/// The system colours changed (a high-contrast theme put on or taken
+/// off): every window is told, as Windows tells top-level windows.
+pub fn colours_changed() {
+    const WM_SYSCOLORCHANGE: u32 = 0x0015;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SPI_SETHIGHCONTRAST: u64 = 0x0043;
+    let wins: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.alive.load(Ordering::Relaxed)).cloned().collect();
+    for win in wins {
+        post_to(win.tid, win.hwnd as u64, WM_SYSCOLORCHANGE, 0, 0);
+        post_to(win.tid, win.hwnd as u64, WM_SETTINGCHANGE, SPI_SETHIGHCONTRAST, 0);
+    }
+}
+
+/// The text size changed (Settings, accessibility): the fonts
+/// SystemParametersInfo gives (SPI_GETNONCLIENTMETRICS,
+/// SPI_GETICONTITLELOGFONT) follow it, and every window is told, as
+/// Windows does.
+pub fn metrics_changed() {
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SPI_SETNONCLIENTMETRICS: u64 = 0x002A;
+    let wins: Vec<Arc<UserWindow>> = WINDOWS.lock().iter().filter(|w| w.alive.load(Ordering::Relaxed)).cloned().collect();
+    for win in wins {
+        post_to(win.tid, win.hwnd as u64, WM_SETTINGCHANGE, SPI_SETNONCLIENTMETRICS, 0);
+    }
+}
+
 /// Is desktop window `vid` a Windows program's?
 pub fn owns(vid: u32) -> bool {
     WINDOWS.lock().iter().any(|w| w.vid == vid)
@@ -120,9 +157,58 @@ struct Queue {
     tid: u32,
     messages: VecDeque<Msg>,
     timers: Vec<Timer>,
+    /// When the thread last asked for a message (GetMessage, PeekMessage):
+    /// with messages waiting and none asked for in 5 s, its windows are
+    /// "not responding" (`update_hung`), as Windows has it.
+    fetched: u64,
 }
 
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
+
+/// How long a thread with messages waiting may not ask for one before its
+/// windows aren't responding (Windows' IsHungAppWindow: 5 s).
+const HUNG_MS: u64 = 5000;
+
+/// The windows not responding now: (process, desktop window). Worked out
+/// once a second by the GUI loop (`update_hung`), so drawing a title bar
+/// never waits on the queues.
+static HUNG: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+/// Work out which windows aren't responding. True if that changed.
+pub fn update_hung() -> bool {
+    let t = now();
+    let stuck: Vec<u32> = QUEUES.lock().iter()
+        .filter(|q| !q.messages.is_empty() && t.saturating_sub(q.fetched) >= HUNG_MS)
+        .map(|q| q.tid)
+        .collect();
+    let list: Vec<(u32, u32)> = if stuck.is_empty() {
+        Vec::new()
+    } else {
+        WINDOWS.lock().iter()
+            .filter(|w| w.alive.load(Ordering::Relaxed) && stuck.contains(&w.tid))
+            .map(|w| (w.pid, w.vid))
+            .collect()
+    };
+    let mut h = HUNG.lock();
+    if *h == list {
+        return false;
+    }
+    for &(pid, vid) in list.iter().filter(|x| !h.contains(x)) {
+        crate::serial_println!("[USER] pid {} window {} isn't responding", pid, vid);
+    }
+    *h = list;
+    true
+}
+
+/// Is desktop window `vid` a program's that isn't responding?
+pub fn is_hung_window(vid: u32) -> bool {
+    HUNG.try_lock().is_some_and(|h| h.iter().any(|x| x.1 == vid))
+}
+
+/// Has process `pid` a window that isn't responding?
+pub fn is_hung_process(pid: u32) -> bool {
+    HUNG.try_lock().is_some_and(|h| h.iter().any(|x| x.0 == pid))
+}
 
 fn now() -> u64 {
     crate::arch::interrupts::TICKS.load(Ordering::Relaxed)
@@ -133,7 +219,7 @@ fn with_queue<R>(tid: u32, f: impl FnOnce(&mut Queue) -> R) -> R {
     if let Some(q) = queues.iter_mut().find(|q| q.tid == tid) {
         return f(q);
     }
-    queues.push(Queue { tid, messages: VecDeque::new(), timers: Vec::new() });
+    queues.push(Queue { tid, messages: VecDeque::new(), timers: Vec::new(), fetched: now() });
     let q = queues.last_mut().unwrap();
     f(q)
 }
@@ -154,6 +240,172 @@ fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
     });
 }
 
+// -----| questions the kernel asks (the end of a session) |-----
+//
+// Windows *sends* WM_QUERYENDSESSION and WM_ENDSESSION and reads what the
+// window procedure returns (FALSE to WM_QUERYENDSESSION: don't end the
+// session). Here the message is posted with a token in MSG's `private`
+// field, and user32's DispatchMessage reports the result with
+// VEIL_USER_REPLY; the desktop (gui::session_end) waits for it.
+
+struct Question {
+    token: u32,
+    pid: u32,
+    answer: Option<i64>,
+}
+
+static QUESTIONS: Mutex<Vec<Question>> = Mutex::new(Vec::new());
+static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
+
+/// A top-level window of a Windows program: (hwnd, pid, its desktop window).
+pub fn top_windows() -> Vec<(u32, u32, u32)> {
+    WINDOWS.lock().iter()
+        .filter(|w| w.alive.load(Ordering::Acquire))
+        .map(|w| (w.hwnd, w.pid, w.vid))
+        .collect()
+}
+
+/// Is window `hwnd` still there?
+pub fn window_alive(hwnd: u32) -> bool {
+    by_hwnd(hwnd as u64).is_some_and(|w| w.alive.load(Ordering::Acquire))
+}
+
+/// Post `message` to window `hwnd` as a question: the token to read the
+/// answer with (`answer`), or None if the window is gone.
+pub fn ask(hwnd: u32, message: u32, wparam: u64, lparam: u64) -> Option<u32> {
+    let win = by_hwnd(hwnd as u64).filter(|w| w.alive.load(Ordering::Acquire))?;
+    let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    QUESTIONS.lock().push(Question { token, pid: win.pid, answer: None });
+    let (x, y) = cursor();
+    let msg = Msg { hwnd: hwnd as u64, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: token };
+    with_queue(win.tid, |q| q.messages.push_back(msg));
+    Some(token)
+}
+
+/// `ask`, with the message's point at (x, y) (a drag's, not the pointer's
+/// as last seen).
+pub fn ask_at(hwnd: u32, message: u32, wparam: u64, lparam: u64, x: i32, y: i32) -> Option<u32> {
+    let win = by_hwnd(hwnd as u64).filter(|w| w.alive.load(Ordering::Acquire))?;
+    let mut token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    QUESTIONS.lock().push(Question { token, pid: win.pid, answer: None });
+    let msg = Msg { hwnd: hwnd as u64, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: token };
+    with_queue(win.tid, |q| q.messages.push_back(msg));
+    Some(token)
+}
+
+/// Is question `token` still waiting for its answer (not given up on)?
+pub fn question_pending(token: u32) -> bool {
+    QUESTIONS.lock().iter().any(|q| q.token == token && q.answer.is_none())
+}
+
+/// A Windows program's desktop window `vid`: its top-level hwnd and pid.
+pub fn window_of(vid: u32) -> Option<(u32, u32)> {
+    by_vid(vid).filter(|w| w.alive.load(Ordering::Acquire)).map(|w| (w.hwnd, w.pid))
+}
+
+/// The answer to question `token`, once the program has given it.
+pub fn answer(token: u32) -> Option<i64> {
+    QUESTIONS.lock().iter().find(|q| q.token == token).and_then(|q| q.answer)
+}
+
+/// Question `token` no longer matters (answered, or given up on).
+pub fn forget(token: u32) {
+    QUESTIONS.lock().retain(|q| q.token != token);
+}
+
+/// VEIL_USER_REPLY(token, result): from the process the question went to.
+pub fn reply(pid: u32, token: u64, result: u64) -> NtStatus {
+    let mut qs = QUESTIONS.lock();
+    match qs.iter_mut().find(|q| q.token as u64 == token && q.pid == pid) {
+        Some(q) => {
+            q.answer = Some(result as i64);
+            status::SUCCESS
+        }
+        // Given up on already, or not this process's.
+        None => status::INVALID_PARAMETER,
+    }
+}
+
+// -----| files dropped on a window (WM_DROPFILES) |-----
+//
+// The desktop posts VEIL_DROP with a token to the window the files were
+// dropped on; user32 takes the files with VEIL_USER_DROP, finds the window
+// under the point that accepts files (WS_EX_ACCEPTFILES, DragAcceptFiles)
+// and gives it WM_DROPFILES with a DROPFILES block of its own, as Windows'
+// shell does. user32 has the windows' styles, so it decides; the kernel
+// keeps a drop only until it's taken.
+
+/// Files dropped on a window (wParam: the token; lParam: where, in the
+/// window's pixels, as a mouse message's).
+const VEIL_DROP: u32 = 0x7FFF_0004;
+
+struct Dropped {
+    token: u32,
+    pid: u32,
+    /// When, to forget one a program never takes.
+    at: u64,
+    /// The paths (C:\...), each ended by a NUL, then another NUL.
+    files: Vec<u16>,
+}
+
+static DROPS: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
+static NEXT_DROP: AtomicU32 = AtomicU32::new(1);
+/// A drop not taken in this long (ms) is forgotten: its program isn't
+/// reading its messages.
+const DROP_KEPT_MS: u64 = 60_000;
+
+/// The desktop dropped the files at `paths` (VEILOS paths) on desktop window
+/// `vid`, at (x, y) on the screen. False if it isn't a Windows program's.
+pub fn drop_files(vid: u32, x: i32, y: i32, paths: &[String]) -> bool {
+    let Some(win) = by_vid(vid) else { return false };
+    let mut files: Vec<u16> = Vec::new();
+    for p in paths {
+        files.extend(alloc::format!("C:{}", p.replace('/', "\\")).encode_utf16());
+        files.push(0);
+    }
+    files.push(0);
+    let token = NEXT_DROP.fetch_add(1, Ordering::Relaxed).max(1);
+    {
+        let mut drops = DROPS.lock();
+        let t = now();
+        drops.retain(|d| t.saturating_sub(d.at) < DROP_KEPT_MS);
+        drops.push(Dropped { token, pid: win.pid, at: t, files });
+    }
+    post_to(win.tid, win.hwnd as u64, VEIL_DROP, token as u64, client_lparam(&win, x, y));
+    true
+}
+
+/// VEIL_USER_DROP(token, buf, cap, chars_out*): from the process the files
+/// were dropped on.
+pub fn take_drop(pid: u32, token: u64, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
+    let mut drops = DROPS.lock();
+    let Some(i) = drops.iter().position(|d| d.token as u64 == token && d.pid == pid) else {
+        return status::INVALID_PARAMETER;
+    };
+    let n = drops[i].files.len();
+    if ptr_ok(chars_out, 4) {
+        unsafe { *(chars_out as *mut u32) = n as u32 };
+    }
+    if buf == 0 {
+        return status::SUCCESS;
+    }
+    if (cap as usize) < n {
+        return status::BUFFER_TOO_SMALL;
+    }
+    if !ptr_ok(buf, n * 2) {
+        return status::ACCESS_VIOLATION;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(drops[i].files.as_ptr(), buf as *mut u16, n) };
+    drops.remove(i);
+    status::SUCCESS
+}
+
 /// The thread is gone: so is its queue.
 pub fn thread_exited(tid: u32) {
     QUEUES.lock().retain(|q| q.tid != tid);
@@ -161,6 +413,7 @@ pub fn thread_exited(tid: u32) {
 
 /// The process is gone: close its windows.
 pub fn process_exited(pid: u32) {
+    DROPS.lock().retain(|d| d.pid != pid);
     let gone: Vec<Arc<UserWindow>> = {
         let mut windows = WINDOWS.lock();
         let (gone, keep) = core::mem::take(&mut *windows).into_iter().partition(|w| w.pid == pid);
@@ -171,6 +424,7 @@ pub fn process_exited(pid: u32) {
         w.alive.store(false, Ordering::Release);
         close_desktop_window(w.vid);
     }
+    QUESTIONS.lock().retain(|q| q.pid != pid);
 }
 
 fn close_desktop_window(vid: u32) {
@@ -228,10 +482,16 @@ pub fn deliver(vid: u32, message: u32, wparam: u64, lparam: u64) -> bool {
         }
         WM_CHAR => {
             // A typed character (its key went as WM_KEYDOWN/UP): with Ctrl a
-            // control character, with Alt WM_SYSCHAR. Enter types CR.
+            // control character, with Alt WM_SYSCHAR. Enter types CR. Ctrl
+            // with Alt is AltGr (the character typed, which AltGr's own left
+            // Ctrl comes with) where the layout has it, and types nothing
+            // where it hasn't, as on Windows.
             let mut ch = if wparam == 0x0A { 0x0D } else { wparam as u32 };
             let (ctrl, alt) = (key_down(VK_CONTROL), key_down(VK_MENU));
-            if ctrl && (0x40..0x80).contains(&ch) {
+            if ctrl && alt && !crate::sys::keyboard_layout::info().altgr {
+                return true;
+            }
+            if ctrl && !alt && (0x40..0x80).contains(&ch) {
                 ch &= 0x1F;
             }
             let msg = if alt && !ctrl { WM_SYSCHAR } else { WM_CHAR };
@@ -377,7 +637,16 @@ fn vk_of(key: pc_keyboard::KeyCode) -> Option<(u32, Option<u32>, u32, bool)> {
         K::Tab => (0x09, None, 0x0F, false),
         K::Oem4 => (0xDB, None, 0x1A, false),
         K::Oem6 => (0xDD, None, 0x1B, false),
-        K::Oem5 | K::Oem7 => (0xDC, None, 0x2B, false),
+        K::Oem7 => (0xDC, None, 0x2B, false),
+        // The key left of Z on ISO keyboards (scancode 56): VK_OEM_102.
+        K::Oem5 => (0xE2, None, 0x56, false),
+        // Japanese keyboards' own: Muhenkan, Henkan, Katakana/Hiragana,
+        // Ro (\ _) and Yen.
+        K::Oem9 => (0x1D, None, 0x7B, false),
+        K::Oem10 => (0x1C, None, 0x79, false),
+        K::Oem11 => (0xF2, None, 0x70, false),
+        K::Oem12 => (0xE2, None, 0x73, false),
+        K::Oem13 => (0xDC, None, 0x7D, false),
         K::Return => (0x0D, None, 0x1C, false),
         K::CapsLock => (0x14, None, 0x3A, false),
         K::Oem1 => (0xBA, None, 0x27, false),
@@ -452,19 +721,73 @@ fn vk_of(key: pc_keyboard::KeyCode) -> Option<(u32, Option<u32>, u32, bool)> {
     })
 }
 
+/// A key's virtual key as on a US keyboard (its place), with the left or
+/// right one of Shift, Ctrl and Alt.
+pub fn physical_vk(key: pc_keyboard::KeyCode) -> Option<u32> {
+    vk_of(key).map(|(vk, ..)| vk)
+}
+
+/// A key's scan code, and whether it's extended (after E0).
+pub fn physical_scan(key: pc_keyboard::KeyCode) -> Option<(u32, bool)> {
+    vk_of(key).map(|(_, _, scan, ext)| (scan, ext))
+}
+
+/// A key's virtual key with the keyboard layout in use
+/// (sys::keyboard_layout), and its left or right one.
+pub fn layout_vk(key: pc_keyboard::KeyCode) -> Option<(u32, Option<u32>)> {
+    let (vk, side, ..) = vk_of(key)?;
+    Some((crate::sys::keyboard_layout::vk(crate::sys::keyboard_layout::active(), key, vk), side))
+}
+
+pub fn is_numpad(key: pc_keyboard::KeyCode) -> bool {
+    use pc_keyboard::KeyCode as K;
+    matches!(key, K::Numpad0 | K::Numpad1 | K::Numpad2 | K::Numpad3 | K::Numpad4 | K::Numpad5 | K::Numpad6
+        | K::Numpad7 | K::Numpad8 | K::Numpad9 | K::NumpadPeriod | K::NumpadAdd | K::NumpadSubtract
+        | K::NumpadMultiply | K::NumpadDivide | K::NumpadEnter | K::NumpadLock)
+}
+
+/// The virtual key each key held down was given (by scan code, E0 ones
+/// from 0x80): its release gets the same one, if the layout changed while
+/// it was held.
+static DOWN_VK: [core::sync::atomic::AtomicU8; 256] = [const { core::sync::atomic::AtomicU8::new(0) }; 256];
+
 /// A key went down or up. The key state is kept for every key (for
 /// GetAsyncKeyState); if a Windows program's window has the keyboard, it
 /// gets WM_KEYDOWN/WM_KEYUP (WM_SYSKEYDOWN/UP with Alt, or for F10).
 /// True if a program's window had the keyboard.
 pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> bool {
     use pc_keyboard::KeyState;
-    let Some((vk, side, scan, ext)) = vk_of(key) else { return false };
+    let Some((_, side, scan, ext)) = vk_of(key) else { return false };
+    // AltGr: Windows sends left Ctrl with it (programs see Ctrl+Alt, and
+    // the keys typed with it are characters, not Alt shortcuts).
+    if matches!(key, pc_keyboard::KeyCode::RAltGr | pc_keyboard::KeyCode::RAlt2)
+        && crate::sys::keyboard_layout::info().altgr
+    {
+        key_event(pc_keyboard::KeyCode::LControl, state);
+    }
+    let slot = &DOWN_VK[(scan as usize & 0x7F) | (ext as usize) << 7];
+    let vk = match state {
+        KeyState::Up => match slot.swap(0, Ordering::Relaxed) {
+            0 => layout_vk(key).map_or(0, |v| v.0),
+            v => v as u32,
+        },
+        _ => {
+            let v = layout_vk(key).map_or(0, |v| v.0);
+            slot.store(v as u8, Ordering::Relaxed);
+            v
+        }
+    };
     let presses: &[bool] = match state {
         KeyState::Down => &[true],
         KeyState::Up => &[false],
         KeyState::SingleShot => &[true, false],
     };
     let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    // A context menu or a question above the windows has the keyboard: what
+    // is pressed there isn't typed into the program behind it too. A release
+    // still goes, for a key pressed before the menu opened.
+    let dialog = target.is_some() && crate::gui::desktop::dialog_has_keys();
+    let mut sent = false;
     for &down in presses {
         let was = key_down(vk);
         for v in core::iter::once(vk).chain(side) {
@@ -474,6 +797,10 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
             k.store((toggled & 2) | down as u8, Ordering::Relaxed);
         }
         let Some(win) = target.as_ref() else { continue };
+        if dialog && down {
+            continue;
+        }
+        sent = true;
         let alt = key_down(VK_MENU);
         let sys = (alt && !key_down(VK_CONTROL)) || vk == VK_F10 || vk == VK_MENU;
         let message = match (down, sys) {
@@ -488,7 +815,22 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
             | ((was || !down) as u64) << 30 | (!down as u64) << 31;
         post_to(win.tid, win.hwnd as u64, message, vk as u64, lp);
     }
-    target.is_some()
+    // A key the program had: the desktop doesn't also use it as a shortcut.
+    sent && !dialog
+}
+
+/// Alt+Tab is over and Alt is being let go: the window now active gets a
+/// key press of VK 0xFF (no key) with Alt first, as Windows sends, so that
+/// to DefWindowProc the Alt release that follows isn't Alt pressed alone,
+/// which opens the menu bar.
+pub fn mask_alt() {
+    if !key_down(VK_MENU) {
+        return;
+    }
+    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    let Some(win) = target else { return };
+    post_to(win.tid, win.hwnd as u64, WM_SYSKEYDOWN, 0xFF, 1 | 1 << 29);
+    post_to(win.tid, win.hwnd as u64, WM_SYSKEYUP, 0xFF, 1 | 1 << 29 | 1 << 30 | 1 << 31);
 }
 
 // -----| the desktop's view: drawing a window's pixels |-----
@@ -817,6 +1159,8 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
     loop {
         report_changes(tid);
         let found = with_queue(tid, |q| {
+            // Asking (and waiting) for messages: responding.
+            q.fetched = now();
             if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
                 return Some(if remove { q.messages.remove(i).unwrap() } else { q.messages[i] });
             }
@@ -884,7 +1228,12 @@ pub fn clip_set(pid: u32, text: u64, chars: u64) -> NtStatus {
 /// VEIL_CLIP_GET(buf*, cap, chars_out*, seq_out*): the latest text.
 pub fn clip_get(pid: u32, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
     let seq_out = stack(4).unwrap_or(0);
-    let text = crate::gui::clipboard::CLIPBOARD.lock().paste_text(pid).unwrap_or_default();
+    // Only the length and sequence (no buffer): a look, not a paste.
+    let text = if buf == 0 {
+        crate::gui::clipboard::CLIPBOARD.lock().peek_text(pid).unwrap_or_default()
+    } else {
+        crate::gui::clipboard::CLIPBOARD.lock().paste_text(pid).unwrap_or_default()
+    };
     let units: Vec<u16> = text.encode_utf16().collect();
     if ptr_ok(chars_out, 4) {
         unsafe { *(chars_out as *mut u32) = units.len() as u32 };
@@ -925,7 +1274,49 @@ pub fn query(what: u64, out: u64) -> NtStatus {
             };
             [down as i32, (k >> 1 & 1) as i32]
         }
-        _ => return status::INVALID_PARAMETER,
+        // The keyboard layout (nt_abi::kbd::query).
+        w => {
+            use crate::sys::keyboard_layout as kl;
+            use nt_abi::kbd::query as q;
+            use nt_abi::display_query as dq;
+            use nt_abi::colour_query as cq;
+            match w & 0xFF {
+                dq::COUNT | dq::DISPLAY | dq::WORK => {
+                    let ds = crate::gui::desktop::displays();
+                    let main = crate::gui::desktop::main_display();
+                    let n = (w >> 8) as usize;
+                    match (w & 0xFF, ds.get(n)) {
+                        (dq::COUNT, _) => [ds.len() as i32, ds.iter().position(|d| d.0 == main.0).unwrap_or(0) as i32],
+                        (dq::DISPLAY, Some(d)) => [d.0, ((d.1 as i32 & 0xFFFF) << 16) | (d.2 as i32 & 0xFFFF)],
+                        (dq::WORK, Some(d)) => {
+                            let (top, bottom) = crate::gui::desktop::work_of(*d);
+                            [top, bottom]
+                        }
+                        _ => [0, 0],
+                    }
+                }
+                cq::TEXT_SIZE => [crate::gui::personal::text_size() as i32, 0],
+                cq::HIGH_CONTRAST => {
+                    let (on, generation) = crate::gui::gui_toolkit::high_contrast();
+                    [on as i32, generation as i32]
+                }
+                cq::SYS_COLOR => match crate::gui::gui_toolkit::high_contrast_colour((w >> 8) as usize) {
+                    Some(c) => [1, c as i32],
+                    None => [0, 0],
+                },
+                q::ACTIVE => [kl::active() as i32, kl::list().len() as i32],
+                q::LIST => {
+                    let list = kl::list();
+                    match list.get((w >> 8) as usize) {
+                        Some(&i) => [i as i32, list.len() as i32],
+                        None => [-1, list.len() as i32],
+                    }
+                }
+                q::MAP_VK => [kl::map_virtual_key(w >> 16, (w >> 8) & 0xFF) as i32, 0],
+                q::VK_SCAN => [kl::vk_key_scan((w >> 8) as u16) as i32, 0],
+                _ => return status::INVALID_PARAMETER,
+            }
+        }
     };
     unsafe { *(out as *mut [i32; 2]) = v };
     status::SUCCESS
@@ -936,7 +1327,8 @@ pub fn query(what: u64, out: u64) -> NtStatus {
 /// A key's virtual-key code, scan code and whether it's extended, for a
 /// console's KEY_EVENT records.
 pub fn console_key_code(key: pc_keyboard::KeyCode) -> Option<(u16, u16, bool)> {
-    vk_of(key).map(|(vk, _, scan, ext)| (vk as u16, scan as u16, ext))
+    let (scan, ext) = physical_scan(key)?;
+    layout_vk(key).map(|(vk, _)| (vk as u16, scan as u16, ext))
 }
 
 /// KEY_EVENT_RECORD's dwControlKeyState, from the keys held and toggled now.

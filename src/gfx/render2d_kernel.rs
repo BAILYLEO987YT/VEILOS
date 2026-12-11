@@ -14,7 +14,7 @@
 // BackBufferGuard is active its raw pointer is used (no lock), otherwise the
 // BACK_BUFFER mutex is taken. The global clip rect (CLIP_*) is honoured.
 
-use core::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrd};
 use spin::Mutex;
 
 use alloc::format;
@@ -169,9 +169,82 @@ pub fn load_fonts() -> (usize, usize) {
     if let Some(mut g) = GLYPHS.try_lock() {
         g.clear();
     }
+    // The library was emptied, fallbacks too: read again when wanted.
+    FALLBACKS_TRIED.store(false, AtomicOrd::Release);
     FONTS_GEN.fetch_add(1, AtomicOrd::Relaxed);
     FONTS_TRIED.store(true, AtomicOrd::Relaxed);
     (loaded, failed)
+}
+
+// -----| fallback fonts (CJK, symbols, emoji) |-----
+//
+// /FONTS/FALLBACK holds faces only for characters the others lack: Droid
+// Sans Fallback (Chinese, Japanese, Korean), Symbola (symbols), Noto Color
+// Emoji (colour emoji). They're big (about 18 MB together), so they're read
+// the first time text has a character no loaded face has
+// (font::take_wants_fallback, checked by the GUI loop), not at boot.
+
+pub const FALLBACK_DIR: &str = "/FONTS/FALLBACK";
+const MAX_FALLBACK_BYTES: u64 = 24 * 1024 * 1024;
+static FALLBACKS_TRIED: AtomicBool = AtomicBool::new(false);
+
+/// The kernel's PNG decoder for colour glyphs (font::set_png_decoder).
+fn decode_png_argb(raw: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let (w, h, ch, px) = crate::gui::ui::decode_png_within(raw, 1024 * 1024)?;
+    let n = (w as usize).checked_mul(h as usize)?;
+    let out: Vec<u32> = match ch {
+        4 => px.chunks_exact(4).take(n).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect(),
+        3 => px.chunks_exact(3).take(n).map(|p| 0xFF00_0000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect(),
+        _ => return None,
+    };
+    (out.len() == n).then_some((w as u32, h as u32, out))
+}
+
+/// Read the fallback faces into the library (once). True if any came.
+pub fn load_fallbacks() -> bool {
+    if FALLBACKS_TRIED.swap(true, AtomicOrd::AcqRel) {
+        return false;
+    }
+    crate::gfx::font::set_png_decoder(decode_png_argb);
+    let Ok(entries) = crate::fs::vfs::VFS.list_dir(FALLBACK_DIR) else {
+        crate::serial_println!("[FONT] no {}: no fallback for characters the fonts lack", FALLBACK_DIR);
+        return false;
+    };
+    let mut names: Vec<String> = entries.into_iter()
+        .filter(|e| e.file_type == crate::fs::vfs::FileType::File && e.name.to_ascii_uppercase().ends_with(".TTF") && e.size <= MAX_FALLBACK_BYTES)
+        .map(|e| e.name)
+        .collect();
+    // In name order: the order they're tried in.
+    names.sort_by_key(|n| n.to_ascii_uppercase());
+    let mut faces = Vec::new();
+    for n in names {
+        let path = format!("{}/{}", FALLBACK_DIR, n);
+        match crate::fs::vfs::VFS.read_file(&path).map_err(|_| "could not be read").and_then(|b| Font::parse(b).map_err(|e| e.describe())) {
+            Ok(f) => {
+                crate::serial_println!("[FONT] fallback {}: {}, {} glyphs{}", n, f.family, f.num_glyphs(), if f.is_colour() { ", colour" } else { "" });
+                faces.push(f);
+            }
+            Err(e) => crate::serial_println!("[FONT] fallback {}: {}", n, e),
+        }
+    }
+    if faces.is_empty() {
+        return false;
+    }
+    {
+        let mut lib = FONTS.lock();
+        for f in faces {
+            lib.add_fallback(f);
+        }
+    }
+    FONTS_GEN.fetch_add(1, AtomicOrd::Relaxed);
+    true
+}
+
+/// From the GUI loop: text lacked a character since the last call, and the
+/// fallback faces aren't loaded yet: load them. True if the screen is to
+/// be drawn again (with them).
+pub fn fallbacks_if_wanted() -> bool {
+    crate::gfx::font::take_wants_fallback() && !FALLBACKS_TRIED.load(AtomicOrd::Acquire) && load_fallbacks()
 }
 
 /// Load the fonts once if nothing has tried yet (test card, shell start).

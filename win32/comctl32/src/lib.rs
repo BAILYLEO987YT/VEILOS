@@ -42,6 +42,7 @@ mod propsheet;
 mod rebar;
 mod status;
 mod tabs;
+mod taskdialog;
 mod toolbar;
 mod treeview;
 
@@ -105,8 +106,9 @@ unsafe extern "system" {
     pub(crate) fn CreateDialogIndirectParamW(inst: u64, t: *const u8, parent: Hwnd, proc: usize, param: i64) -> Hwnd;
     pub(crate) fn CreateDialogIndirectParamA(inst: u64, t: *const u8, parent: Hwnd, proc: usize, param: i64) -> Hwnd;
     pub(crate) fn DialogBoxIndirectParamW(inst: u64, t: *const u8, parent: Hwnd, proc: usize, param: i64) -> i64;
-    pub(crate) fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     pub(crate) fn LoadStringW(inst: u64, id: u32, buf: *mut u16, cap: i32) -> i32;
+    pub(crate) fn SetTimer(hwnd: Hwnd, id: u64, ms: u32, proc: u64) -> u64;
+    pub(crate) fn KillTimer(hwnd: Hwnd, id: u64) -> Bool;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -117,6 +119,8 @@ unsafe extern "system" {
     pub(crate) fn LoadResource(inst: u64, res: u64) -> u64;
     pub(crate) fn LockResource(h: u64) -> *const u8;
     pub(crate) fn SizeofResource(inst: u64, res: u64) -> u32;
+    pub(crate) fn GetTickCount() -> u32;
+    pub(crate) fn GetModuleFileNameW(module: u64, buf: *mut u16, cap: u32) -> u32;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -136,6 +140,8 @@ unsafe extern "system" {
     pub(crate) fn GdiAlphaBlend(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> Bool;
     pub(crate) fn CreateSolidBrush(color: u32) -> u64;
     pub(crate) fn GetTextExtentPoint32W(hdc: u64, s: *const u16, n: i32, size: *mut [i32; 2]) -> Bool;
+    pub(crate) fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32,
+                              charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, face: *const u16) -> u64;
 }
 
 // -----| strings, for the controls' A and W messages |-----

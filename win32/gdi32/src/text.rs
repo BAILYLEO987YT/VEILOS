@@ -83,15 +83,16 @@ fn glyph(c: u16) -> &'static [u8; 16] {
     &GLYPHS[i]
 }
 
-/// Each character's x (q6 pixels from the start) and the total advance.
-fn layout(face: &Face, text: &[u16], advances: Option<&[i32]>) -> (Vec<(u16, i32)>, i32) {
+/// Each character's glyph (a TrueType face's `ttf::glyph_ref`, or the bitmap
+/// font's character) and x (q6 pixels from the start), and the total advance.
+fn layout(face: &Face, text: &[u16], advances: Option<&[i32]>) -> (Vec<(u32, i32)>, i32) {
     match face {
         Face::TrueType(r) => ttf::layout(r, text, advances),
         Face::Bitmap { scale, .. } => {
             let mut x = 0;
             let mut out = Vec::with_capacity(text.len());
             for (i, &ch) in text.iter().enumerate() {
-                out.push((ch, x * 64));
+                out.push((ch as u32, x * 64));
                 x += advances.and_then(|a| a.get(i).copied()).unwrap_or(CELL_W * scale);
             }
             (out, x * 64)
@@ -152,7 +153,7 @@ fn draw(hdc: Handle, x: i32, y: i32, text: &[u16], opts: u32, rect: Option<[i32;
     for &(g, x_q6) in &glyphs {
         match &face {
             Face::TrueType(r) => ttf::draw_glyph(&c, r, g, left * 64 + x_q6, baseline, fg),
-            Face::Bitmap { scale, .. } => bitmap_glyph(&c, g, left + x_q6 / 64, top, *scale, fg),
+            Face::Bitmap { scale, .. } => bitmap_glyph(&c, g as u16, left + x_q6 / 64, top, *scale, fg),
         }
     }
     let (underline, strike) = face.lines();

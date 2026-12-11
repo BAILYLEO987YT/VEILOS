@@ -2,6 +2,7 @@
 
 pub mod checkpoint;
 pub mod distributed;
+pub mod netconfig;
 pub mod network;
 pub mod task_capsule;
 pub mod tls;

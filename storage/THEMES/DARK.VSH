@@ -13,6 +13,7 @@ var DARK = {
     foreground_dim: #9696aa,   // secondary text, tray indicators
     accent:         #5882dc,   // primary action / selection
     accent_hover:   #6e9bf0,   // accent on hover
+    on_accent:      #ffffff,   // text on the accent colour
     danger:         #d23737,   // destructive actions
     border:         #46466a,   // borders, dividers, separators
     surface_raised: #2a2a40,   // menus, dropdowns
