@@ -200,6 +200,140 @@ static HRESULT APIENTRY DestroySynchronizationObjectCb(HANDLE rt, const D3DDDICB
     return st >= 0 ? S_OK : E_FAIL;
 }
 
+// The runtime's resources (the driver names them by the runtime's handle)
+// and the kernel's resource for each.
+static struct { HANDLE rt; D3DKMT_HANDLE km; } g_resources[64];
+
+static D3DKMT_HANDLE km_resource(HANDLE rt) {
+    int i;
+    for (i = 0; i < 64; i++) if (rt && g_resources[i].rt == rt) return g_resources[i].km;
+    return 0;
+}
+
+static HRESULT APIENTRY AllocateCb(HANDLE rt, D3DDDICB_ALLOCATE *a) {
+    D3DKMT_CREATEALLOCATION k = {0};
+    NTSTATUS st;
+    UINT i;
+    g_calls++;
+    k.hDevice = g_device;
+    k.hResource = km_resource(a->hResource);
+    k.pPrivateDriverData = a->pPrivateDriverData;
+    k.PrivateDriverDataSize = a->PrivateDriverDataSize;
+    k.NumAllocations = a->NumAllocations;
+    k.pAllocationInfo2 = a->pAllocationInfo2;
+    k.Flags.CreateResource = a->hResource && !k.hResource;
+    st = D3DKMTCreateAllocation2(&k);
+    printf("kmt2:   callback AllocateCb (%u allocation(s), %u bytes for the resource, resource %s) -> %#lx\n",
+           a->NumAllocations, a->PrivateDriverDataSize, a->hResource ? (k.Flags.CreateResource ? "new" : "existing") : "none", st);
+    if (st < 0) return st == (NTSTATUS)0xC0000017 ? E_OUTOFMEMORY : E_INVALIDARG;
+    for (i = 0; i < a->NumAllocations; i++)
+        printf("kmt2:     allocation %u: %u bytes private, flags %#x, handle %s\n", i, a->pAllocationInfo2[i].PrivateDriverDataSize,
+               a->pAllocationInfo2[i].Flags.Value, a->pAllocationInfo2[i].hAllocation ? "given" : "none");
+    if (k.Flags.CreateResource)
+        for (i = 0; i < 64; i++) if (!g_resources[i].rt) { g_resources[i].rt = a->hResource; g_resources[i].km = k.hResource; break; }
+    a->hKMResource = k.hResource;
+    return S_OK;
+}
+
+static HRESULT deallocate(const char *which, HANDLE resource, UINT n, const D3DKMT_HANDLE *list) {
+    D3DKMT_DESTROYALLOCATION2 k = {0};
+    NTSTATUS st;
+    int i;
+    g_calls++;
+    k.hDevice = g_device;
+    k.hResource = km_resource(resource);
+    k.phAllocationList = resource ? NULL : list;
+    k.AllocationCount = resource ? 0 : n;
+    st = D3DKMTDestroyAllocation2(&k);
+    printf("kmt2:   callback %s (%s) -> %#lx\n", which, resource ? "a resource" : "allocations", st);
+    if (resource && st >= 0)
+        for (i = 0; i < 64; i++) if (g_resources[i].rt == resource) g_resources[i].rt = 0;
+    return st >= 0 ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY DeallocateCb(HANDLE rt, const D3DDDICB_DEALLOCATE *d) {
+    return deallocate("DeallocateCb", d->hResource, d->NumAllocations, d->HandleList);
+}
+
+static HRESULT APIENTRY Deallocate2Cb(HANDLE rt, const D3DDDICB_DEALLOCATE2 *d) {
+    return deallocate("Deallocate2Cb", d->hResource, d->NumAllocations, d->HandleList);
+}
+
+static HRESULT APIENTRY MapGpuVirtualAddressCb(HANDLE rt, D3DDDI_MAPGPUVIRTUALADDRESS *m) {
+    NTSTATUS st = D3DKMTMapGpuVirtualAddress(m);
+    g_calls++;
+    printf("kmt2:   callback MapGpuVirtualAddressCb (pages %llu+%llu, base %s) -> %#lx, address %s\n",
+           m->OffsetInPages, m->SizeInPages, m->BaseAddress ? "given" : "any", st, m->VirtualAddress ? "given" : "none");
+    return st >= 0 ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY ReserveGpuVirtualAddressCb(HANDLE rt, D3DDDI_RESERVEGPUVIRTUALADDRESS *r) {
+    NTSTATUS st;
+    g_calls++;
+    if (!r->hPagingQueue) r->hAdapter = g_adapter;
+    st = D3DKMTReserveGpuVirtualAddress(r);
+    printf("kmt2:   callback ReserveGpuVirtualAddressCb (%#llx bytes, type %u) -> %#lx\n", r->Size, r->ReservationType, st);
+    return st >= 0 ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT APIENTRY FreeGpuVirtualAddressCb(HANDLE rt, const D3DDDICB_FREEGPUVIRTUALADDRESS *f) {
+    D3DKMT_FREEGPUVIRTUALADDRESS k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hAdapter = g_adapter;
+    k.BaseAddress = f->BaseAddress;
+    k.Size = f->Size;
+    st = D3DKMTFreeGpuVirtualAddress(&k);
+    printf("kmt2:   callback FreeGpuVirtualAddressCb -> %#lx\n", st);
+    return st >= 0 ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY MakeResidentCb(HANDLE rt, D3DDDI_MAKERESIDENT *m) {
+    NTSTATUS st = D3DKMTMakeResident(m);
+    g_calls++;
+    printf("kmt2:   callback MakeResidentCb (%u allocation(s)) -> %#lx, paging fence %llu\n", m->NumAllocations, st, m->PagingFenceValue);
+    return st >= 0 ? (st == STATUS_PENDING ? S_FALSE : S_OK) : E_OUTOFMEMORY;
+}
+
+static HRESULT APIENTRY EvictCb(HANDLE rt, D3DDDICB_EVICT *e) {
+    D3DKMT_EVICT k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.NumAllocations = e->NumAllocations;
+    k.AllocationList = e->AllocationList;
+    k.Flags = e->Flags;
+    st = D3DKMTEvict(&k);
+    e->NumBytesToTrim = k.NumBytesToTrim;
+    printf("kmt2:   callback EvictCb (%u allocation(s)) -> %#lx\n", e->NumAllocations, st);
+    return st >= 0 ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY Lock2Cb(HANDLE rt, D3DDDICB_LOCK2 *l) {
+    D3DKMT_LOCK2 k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.hAllocation = l->hAllocation;
+    k.Flags = l->Flags;
+    st = D3DKMTLock2(&k);
+    printf("kmt2:   callback Lock2Cb (flags %#x) -> %#lx, data %s\n", l->Flags.Value, st, k.pData ? "mapped" : "none");
+    if (st < 0) return E_INVALIDARG;
+    l->pData = k.pData;
+    return S_OK;
+}
+
+static HRESULT APIENTRY Unlock2Cb(HANDLE rt, const D3DDDICB_UNLOCK2 *u) {
+    D3DKMT_UNLOCK2 k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.hAllocation = u->hAllocation;
+    st = D3DKMTUnlock2(&k);
+    printf("kmt2:   callback Unlock2Cb -> %#lx\n", st);
+    return st >= 0 ? S_OK : E_INVALIDARG;
+}
+
 // The device the driver names is the runtime's: the kernel device here.
 static HRESULT APIENTRY EscapeCb(HANDLE rt, const D3DDDICB_ESCAPE *e) {
     D3DKMT_ESCAPE k = {0};
@@ -258,6 +392,16 @@ static void try_device(D3D10_2DDI_ADAPTERFUNCS *funcs, D3D10DDI_HADAPTER adapter
     kt.t.pfnCreateSynchronizationObjectCb = CreateSynchronizationObjectCb;
     kt.t.pfnCreateSynchronizationObject2Cb = CreateSynchronizationObject2Cb;
     kt.t.pfnDestroySynchronizationObjectCb = DestroySynchronizationObjectCb;
+    kt.t.pfnAllocateCb = AllocateCb;
+    kt.t.pfnDeallocateCb = DeallocateCb;
+    kt.t.pfnDeallocate2Cb = Deallocate2Cb;
+    kt.t.pfnMapGpuVirtualAddressCb = MapGpuVirtualAddressCb;
+    kt.t.pfnReserveGpuVirtualAddressCb = ReserveGpuVirtualAddressCb;
+    kt.t.pfnFreeGpuVirtualAddressCb = FreeGpuVirtualAddressCb;
+    kt.t.pfnMakeResidentCb = MakeResidentCb;
+    kt.t.pfnEvictCb = EvictCb;
+    kt.t.pfnLock2Cb = Lock2Cb;
+    kt.t.pfnUnlock2Cb = Unlock2Cb;
 
     calc.Interface = (UINT)(version >> 32);
     calc.Version = (UINT)version;

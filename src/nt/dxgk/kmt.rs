@@ -45,7 +45,7 @@ const DXGKQAITYPE_UMDRIVERPRIVATE: u32 = 0;
 const D3DKMT_ESCAPE_DRIVERPRIVATE: u32 = 0;
 
 /// The most private data a call may carry (NVIDIA's are a few KB).
-const MAX_PRIVATE: usize = 1 << 20;
+pub(super) const MAX_PRIVATE: usize = 1 << 20;
 
 /// Open adapter handles: (process, handle, adapter id).
 static HANDLES: Mutex<Vec<(u32, u32, usize)>> = Mutex::new(Vec::new());
@@ -73,7 +73,7 @@ fn adapter_of(pid: u32, h: u32) -> Option<usize> {
 }
 
 /// A process ended: its adapter handles go.
-pub fn process_exited(pid: u32) {
+pub fn process_exited(pid: u32, code: Option<i32>) {
     // Quick for the many programs that never made a device.
     if PROCESSES.lock().iter().any(|p| p.pid == pid) {
         destroy_where(|p, _| p != pid);
@@ -85,11 +85,15 @@ pub fn process_exited(pid: u32) {
         had
     };
     if had_device {
+        match code {
+            Some(c) => crate::serial_println!("[D3DKMT] pid {} ended, exit code {:#010x}", pid, c as u32),
+            None => crate::serial_println!("[D3DKMT] pid {} ended", pid),
+        }
         // What the driver said about the program's device is on disk even
         // if the system goes down before a driver unload saves it. On a
         // thread of its own: the exit path may hold locks the save needs.
         crate::sched::kthread::spawn("D3D device log save", || {
-            crate::task::terminal::save_kernel_log_now("after a program with a D3D device ended");
+            crate::task::terminal::save_kernel_log_now("after a program that used D3D ended");
             crate::sched::kthread::exit_current();
         });
     }
@@ -97,7 +101,7 @@ pub fn process_exited(pid: u32) {
 }
 
 /// The caller's structure, copied in (`len` bytes at `p`).
-fn read_args(p: u64, len: usize) -> Option<Vec<u8>> {
+pub(super) fn read_args(p: u64, len: usize) -> Option<Vec<u8>> {
     if !ptr_ok(p, len) {
         return None;
     }
@@ -106,7 +110,7 @@ fn read_args(p: u64, len: usize) -> Option<Vec<u8>> {
     Some(v)
 }
 
-fn write_user(p: u64, data: &[u8]) -> bool {
+pub(super) fn write_user(p: u64, data: &[u8]) -> bool {
     if !ptr_ok(p, data.len()) {
         return false;
     }
@@ -114,23 +118,56 @@ fn write_user(p: u64, data: &[u8]) -> bool {
     true
 }
 
-fn u32_at(b: &[u8], o: usize) -> u32 {
+pub(super) fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
-fn u64_at(b: &[u8], o: usize) -> u64 {
+pub(super) fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
-fn put32(b: &mut [u8], o: usize, v: u32) {
+pub(super) fn put32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
-fn put64(b: &mut [u8], o: usize, v: u64) {
+pub(super) fn put64(b: &mut [u8], o: usize, v: u64) {
     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 
 /// VEIL_D3DKMT(op, args*): see nt_abi.
 pub fn call(proc: &Process, op: u64, args: u64) -> NtStatus {
     let pid = proc.pid as u32;
-    let r = match op {
+    // A system call runs with interrupts off; the driver is called at
+    // PASSIVE_LEVEL, where Windows has them on. A driver that waits there
+    // for its interrupt, a DPC or a timer would otherwise spin on this CPU
+    // for good, and the CPUs that need it next would stop with it. (Ring 0
+    // is never preempted, so nothing else changes.)
+    let was_on = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    // From its first call, the program's run is saved (when it ends too).
+    {
+        let mut used = MADE_DEVICES.lock();
+        if !used.contains(&pid) {
+            used.push(pid);
+        }
+    }
+    start_log_saves();
+    {
+        use core::sync::atomic::Ordering;
+        CALL_CPU.store(crate::arch::smp::cpu_index() as u64 + 1, Ordering::Relaxed);
+        CALL_OP.store(op, Ordering::Relaxed);
+        CALL_SINCE.store(crate::arch::time::now_ms(), Ordering::Release);
+    }
+    let r = dispatch(pid, op, args);
+    CALL_CPU.store(0, core::sync::atomic::Ordering::Release);
+    if !was_on {
+        x86_64::instructions::interrupts::disable();
+    }
+    if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) || r < 0 {
+        crate::serial_println!("[D3DKMT] pid {}: op {} -> {:#x}", pid, op, r as u32);
+    }
+    r
+}
+
+fn dispatch(pid: u32, op: u64, args: u64) -> NtStatus {
+    match op {
         kmt::ENUM_ADAPTERS2 => enum_adapters(pid, args, 0x10, 0, 8),
         kmt::ENUM_ADAPTERS3 => enum_adapters(pid, args, 0x18, 8, 0x10),
         kmt::OPEN_ADAPTER_FROM_LUID => open_from_luid(pid, args),
@@ -148,12 +185,18 @@ pub fn call(proc: &Process, op: u64, args: u64) -> NtStatus {
         kmt::CREATE_SYNC_OBJECT => create_sync_object(pid, args),
         kmt::CREATE_SYNC_OBJECT2 => create_sync_object2(pid, args),
         kmt::DESTROY_SYNC_OBJECT => destroy_sync_object(pid, args),
+        kmt::CREATE_ALLOCATION => super::allocation::create(pid, args, false),
+        kmt::CREATE_ALLOCATION2 => super::allocation::create(pid, args, true),
+        kmt::DESTROY_ALLOCATION => super::allocation::destroy(pid, args),
+        kmt::MAP_GPU_VA => super::allocation::map_gpu_va(pid, args),
+        kmt::RESERVE_GPU_VA => super::allocation::reserve_gpu_va(pid, args),
+        kmt::FREE_GPU_VA => super::allocation::free_gpu_va(pid, args),
+        kmt::MAKE_RESIDENT => super::allocation::make_resident(pid, args),
+        kmt::EVICT => super::allocation::evict(pid, args),
+        kmt::LOCK2 => super::allocation::lock2(pid, args),
+        kmt::UNLOCK2 => super::allocation::unlock2(pid, args),
         _ => status::INVALID_PARAMETER,
-    };
-    if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) || r < 0 {
-        crate::serial_println!("[D3DKMT] pid {}: op {} -> {:#x}", pid, op, r as u32);
     }
-    r
 }
 
 /// D3DKMT_ENUMADAPTERS2 / 3: NumAdapters at `num`, pAdapters at `list`
@@ -548,8 +591,89 @@ static NEXT_DXGK: Mutex<u64> = Mutex::new(0);
 /// recorded before the driver is asked to make them (it may call back
 /// about them while it does).
 static OWNERS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Programs that made a device (the log is saved when they end).
+/// Programs that have called D3DKMT (the log is saved when they end).
 static MADE_DEVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The log-saving thread is running.
+static SAVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The D3DKMT call in progress: its CPU + 1 (0: none), op and start (ms).
+static CALL_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CALL_OP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CALL_SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A call this long is stuck: where its CPU is gets sampled and logged.
+const STUCK_MS: u64 = 8_000;
+
+/// The saver, on a CPU of its own: a D3DKMT call stuck past STUCK_MS is
+/// sampled (the watchdog's NMI: where the driver is, at what IRQL, its
+/// functions on the stack), every save.
+fn sample_stuck_call() {
+    use core::sync::atomic::Ordering;
+    let cpu = CALL_CPU.load(Ordering::Acquire);
+    if cpu == 0 {
+        return;
+    }
+    let ms = crate::arch::time::now_ms().saturating_sub(CALL_SINCE.load(Ordering::Acquire));
+    if ms < STUCK_MS {
+        return;
+    }
+    let cpu = (cpu - 1) as usize;
+    let op = CALL_OP.load(Ordering::Relaxed);
+    match crate::sys::watchdog::sample_cpu(cpu) {
+        Some((rip, irql, flags, frames)) => {
+            let mut at = String::new();
+            let _ = crate::nt::ntos::seh::write_address(&mut at, rip);
+            let mut on = String::new();
+            for f in frames {
+                on.push(' ');
+                let _ = crate::nt::ntos::seh::write_address(&mut on, f);
+            }
+            crate::serial_println!(
+                "[D3DKMT] op {} has run {} s on CPU {}: at {}, IRQL {}, interrupts {}; on its stack:{}",
+                op, ms / 1000, cpu, at, irql, if flags & (1 << 9) != 0 { "on" } else { "off" }, on
+            );
+            let (rsp, words) = crate::sys::watchdog::sampled_stack();
+            let mut w = String::new();
+            for v in words.iter().take(48) {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!(" {:x}", v));
+            }
+            crate::serial_println!("[D3DKMT]   its stack from {:#x}:{}", rsp, w);
+        }
+        None => crate::serial_println!("[D3DKMT] op {} has run {} s on CPU {}: it didn't answer a sample", op, ms / 1000, cpu),
+    }
+}
+
+/// While any program has a D3D device, save the kernel log every 3 s
+/// when it has grown: a driver call that never comes back (or takes the
+/// system down) still leaves what led up to it on disk.
+fn start_log_saves() {
+    use core::sync::atomic::Ordering;
+    if SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Not on the program's CPU (a call stuck there would starve it: ring 0
+    // isn't preempted), nor the last one, where drivers load and their
+    // interrupts and DPCs run, nor the desktop's.
+    let here = crate::arch::smp::cpu_index();
+    let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
+    let last = 63 - online.leading_zeros() as usize;
+    let cpu = (1..last).find(|&c| c != here && online & (1 << c) != 0).unwrap_or(0);
+    crate::sched::kthread::spawn_on(cpu, "D3D log saves", || {
+        let mut saved = 0usize;
+        loop {
+            let wait = -30_000_000i64; // 3 s, in 100 ns units
+            let _ = crate::nt::ntos::ke::wait_for(|| MADE_DEVICES.lock().is_empty(), &wait);
+            if MADE_DEVICES.lock().is_empty() {
+                break;
+            }
+            sample_stuck_call();
+            if crate::sys::klog::text().len() != saved {
+                crate::task::terminal::save_kernel_log_now("while a program has a D3D device");
+                saved = crate::sys::klog::text().len();
+            }
+        }
+        SAVING.store(false, Ordering::Release);
+        crate::sched::kthread::exit_current()
+    });
+}
 
 /// The process object (dxgkrnl's handle) a device or context of dxgkrnl's
 /// belongs to: a program's, or the system process's.
@@ -570,8 +694,8 @@ fn dxgk_handle() -> u64 {
     0x5645_494C_0001_0000 + *n
 }
 
-/// A new D3DKMT handle (devices and contexts share adapters' numbering).
-fn new_handle() -> u32 {
+/// A new D3DKMT handle (every kind shares adapters' numbering).
+pub(super) fn new_handle() -> u32 {
     let mut n = NEXT.lock();
     *n += 1;
     0x4000_0000 | (*n << 6)
@@ -635,6 +759,7 @@ fn create_device(pid: u32, p: u64) -> NtStatus {
             made.push(pid);
         }
     }
+    start_log_saves();
     put32(&mut a, 0xC, handle);
     for o in (0x10..0x40).step_by(8) {
         put64(&mut a, o, 0);
@@ -655,6 +780,7 @@ fn destroy_device_handle(pid: u32, handle: u32) -> NtStatus {
         list.iter().position(|d| d.pid == pid && d.handle == handle).map(|i| list.remove(i))
     };
     let Some(d) = gone else { return status::INVALID_HANDLE };
+    super::allocation::destroy_where(|p, dev, _| !(p == pid && dev == handle));
     drop_queues_and_fences(|p, dev, _| p == pid && dev == handle);
     let contexts: Vec<Context> = {
         let mut list = CONTEXTS.lock();
@@ -733,6 +859,7 @@ fn destroy_context(pid: u32, p: u64) -> NtStatus {
 /// Destroy what `keep` rejects: paging queues and fences, contexts, then
 /// devices, then process objects, each through its driver.
 fn destroy_where(keep: impl Fn(u32, usize) -> bool) {
+    super::allocation::destroy_where(|p, _, a| keep(p, a));
     drop_queues_and_fences(|p, _, a| !keep(p, a));
     let contexts: Vec<Context> = {
         let mut list = CONTEXTS.lock();
@@ -943,6 +1070,25 @@ fn sync_kind(t: u32) -> &'static str {
 /// The program's device: (adapter, its process object).
 fn device_of(pid: u32, device: u32) -> Option<(usize, u64)> {
     DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| (d.adapter, d.process))
+}
+
+/// The program's device: (adapter, the driver's device, its process
+/// object).
+pub(super) fn device_info(pid: u32, device: u32) -> Option<(usize, u64, u64)> {
+    DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| (d.adapter, d.driver, d.process))
+}
+
+/// The device a program's paging queue is for.
+pub(super) fn queue_device(pid: u32, queue: u32) -> Option<u32> {
+    QUEUES.lock().iter().find(|q| q.pid == pid && q.handle == queue).map(|q| q.device)
+}
+
+/// A program's adapter handle: (adapter, the program's process object on
+/// it, if it has made a device there).
+pub(super) fn adapter_process(pid: u32, adapter: u32) -> Option<(usize, u64)> {
+    let id = adapter_of(pid, adapter)?;
+    let process = PROCESSES.lock().iter().find(|p| p.pid == pid && p.adapter == id).map(|p| p.dxgk)?;
+    Some((id, process))
 }
 
 /// D3DKMTCreateSynchronizationObject2.

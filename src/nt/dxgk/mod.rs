@@ -27,6 +27,7 @@
 // driver's table (DRIVER_INITIALIZATION_DATA) is accepted and its adapter
 // started, but rendering (VidMm, VidSch) is W5.
 
+pub mod allocation;
 pub mod cb;
 pub mod ctxalloc;
 pub mod device;
@@ -37,6 +38,7 @@ pub mod kmt;
 pub mod pmo;
 pub mod vidmm;
 pub mod vidpn;
+pub mod vram;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};

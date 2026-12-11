@@ -61,6 +61,10 @@ typedef struct {
 // -----| state |-----
 
 typedef struct { ULONG Type, Width, Height, Pitch; } K4ALLOCDATA;  // private data
+// Programs' buffers (k4umd11): Pitch bytes, in the aperture or video memory.
+#define K4_BUFFER 0x100
+#define K4_VRAM 0x101
+typedef struct { ULONG Tag; } K4RESOURCE;  // a program's resource
 
 typedef struct {
     K4ALLOCDATA D;
@@ -439,10 +443,34 @@ static NTSTATUS GetStandardAllocationDriverData(HANDLE ctx, DXGKARG_GETSTANDARDA
 static NTSTATUS CreateAllocation(HANDLE ctx, DXGKARG_CREATEALLOCATION *a) {
     K4 *k = (K4 *)ctx;
     ULONG i;
+    if (a->Flags.Resource && !a->hResource) {
+        K4RESOURCE *r = (K4RESOURCE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(K4RESOURCE), TAG);
+        if (!r) return STATUS_NO_MEMORY;
+        r->Tag = a->PrivateDriverDataSize >= 4 ? *(ULONG *)a->pPrivateDriverData : 0;
+        a->hResource = r;
+        LOG("resource %p made (tag %#x)", r, r->Tag);
+    }
     for (i = 0; i < a->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *info = &a->pAllocationInfo[i];
         K4ALLOC *al;
         if (info->PrivateDriverDataSize < sizeof(K4ALLOCDATA)) return STATUS_INVALID_PARAMETER;
+        if (((K4ALLOCDATA *)info->pPrivateDriverData)->Type >= K4_BUFFER) {
+            K4ALLOCDATA *d = (K4ALLOCDATA *)info->pPrivateDriverData;
+            ULONG seg = d->Type == K4_VRAM ? SEG_VRAM : SEG_APERTURE;
+            al = (K4ALLOC *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(K4ALLOC), TAG);
+            if (!al) return STATUS_NO_MEMORY;
+            al->D = *d;
+            al->Size = d->Pitch;
+            info->hAllocation = al;
+            info->Alignment = PAGE_SIZE;
+            info->Size = (al->Size + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1);
+            info->PreferredSegment.SegmentId0 = seg;
+            info->SupportedReadSegmentSet = info->SupportedWriteSegmentSet = 1 << (seg - 1);
+            info->Flags.CpuVisible = 1;
+            LOG("allocation %p: program %s buffer, %llu bytes in segment %u", al, d->Type == K4_VRAM ? "video memory" : "aperture",
+                (ULONG64)info->Size, seg);
+            continue;
+        }
         al = (K4ALLOC *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(K4ALLOC), TAG);
         if (!al) return STATUS_NO_MEMORY;
         al->D = *(K4ALLOCDATA *)info->pPrivateDriverData;
@@ -471,6 +499,10 @@ static NTSTATUS DestroyAllocation(HANDLE ctx, const DXGKARG_DESTROYALLOCATION *a
     ULONG i;
     UNREFERENCED_PARAMETER(ctx);
     for (i = 0; i < a->NumAllocations; i++) if (a->pAllocationList[i]) ExFreePoolWithTag(a->pAllocationList[i], TAG);
+    if (a->Flags.DestroyResource && a->hResource) {
+        LOG("resource %p destroyed with %u allocation(s)", a->hResource, a->NumAllocations);
+        ExFreePoolWithTag(a->hResource, TAG);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -484,15 +516,31 @@ static NTSTATUS DescribeAllocation(HANDLE ctx, DXGKARG_DESCRIBEALLOCATION *a) {
 }
 
 static NTSTATUS OpenAllocation(HANDLE dev, const DXGKARG_OPENALLOCATION *a) {
+    K4DEV *d = (K4DEV *)dev;
     ULONG i;
-    UNREFERENCED_PARAMETER(dev);
-    // The device-specific handle is the allocation (one device).
-    for (i = 0; i < a->NumAllocations; i++) a->pOpenAllocation[i].hDeviceSpecificAllocation = a->pOpenAllocation[i].pPrivateDriverData;
+    // The device-specific handle is the allocation (dxgkrnl says which):
+    // the first through AcquireHandleData and ReleaseHandleData, as
+    // NVIDIA's does, the rest through GetHandleData.
+    for (i = 0; i < a->NumAllocations; i++) {
+        DXGKARGCB_GETHANDLEDATA g = {0};
+        g.hObject = a->pOpenAllocation[i].hAllocation;
+        g.Type = DXGK_HANDLE_ALLOCATION;
+        if (i == 0) {
+            DXGKARGCB_RELEASEHANDLEDATA r = {0};
+            a->pOpenAllocation[i].hDeviceSpecificAllocation = d->k->Dxgk.DxgkCbAcquireHandleData(&g, &r.ReleaseHandle);
+            r.Type = DXGK_HANDLE_ALLOCATION;
+            d->k->Dxgk.DxgkCbReleaseHandleData(r);
+        } else {
+            a->pOpenAllocation[i].hDeviceSpecificAllocation = d->k->Dxgk.DxgkCbGetHandleData(&g);
+        }
+        if (!a->pOpenAllocation[i].hDeviceSpecificAllocation) return STATUS_INVALID_PARAMETER;
+    }
+    LOG("%u allocation(s) opened on device %p, the first is %p", a->NumAllocations, d, a->NumAllocations ? a->pOpenAllocation[0].hDeviceSpecificAllocation : NULL);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS CloseAllocation(HANDLE dev, const DXGKARG_CLOSEALLOCATION *a) {
-    UNREFERENCED_PARAMETER(dev); UNREFERENCED_PARAMETER(a);
+    LOG("%u allocation(s) closed on device %p", a->NumAllocations, dev);
     return STATUS_SUCCESS;
 }
 
@@ -737,6 +785,15 @@ static NTSTATUS Escape(HANDLE ctx, const DXGKARG_ESCAPE *a) {
     // A program's device and context (W5b) are K4's own.
     if (a->hDevice && ((K4DEV *)a->hDevice)->k != (K4 *)ctx) return STATUS_INVALID_PARAMETER;
     if (a->hContext && ((K4CTX *)a->hContext)->k != (K4 *)ctx) return STATUS_INVALID_PARAMETER;
+    if (d[0] == 0x4B35) {
+        // Stuck on purpose for 10 s at PASSIVE_LEVEL, as a driver waiting
+        // for its hardware: VEILOS samples where a stuck call is (W5b).
+        ULONG i;
+        LOG("escape 4b35: busy for 10 s");
+        for (i = 0; i < 10000; i++) KeStallExecutionProcessor(1000);
+        d[1] = 10;
+        return STATUS_SUCCESS;
+    }
     d[1] = RtlUlongByteSwap(d[0]);
     LOG("escape %08x -> %08x (device %p, context %p)", d[0], d[1], a->hDevice, a->hContext);
     return STATUS_SUCCESS;

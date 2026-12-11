@@ -83,6 +83,11 @@ pub fn reserve(process: u64, size: u64, align: u64, base: u64, min: u64, max: u6
     Some(start)
 }
 
+/// Whether [`start`, `start + size`) lies inside one range `process` has.
+pub fn within(process: u64, start: u64, size: u64) -> bool {
+    RANGES.lock().iter().any(|&(p, s, n)| p == process && s <= start && start + size <= s + n)
+}
+
 /// Give back the range of `process`'s that starts at `start`.
 pub fn release(process: u64, start: u64) {
     RANGES.lock().retain(|&(p, s, _)| !(p == process && s == start));

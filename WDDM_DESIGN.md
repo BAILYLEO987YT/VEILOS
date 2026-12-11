@@ -697,6 +697,81 @@ Next: allocations (`D3DKMTCreateAllocation2`, `DxgkDdiCreateAllocation`,
 placement, `MapGpuVirtualAddress`), with the page tables for a program's
 GPU address space.
 
+### W5b, third slice: programs' allocations (2026-12-11)
+
+- **Allocations** (`src/nt/dxgk/allocation.rs`, D3DKMT ops 17–26 and their
+  gdi32 exports):
+  - `D3DKMTCreateAllocation(2)` asks the driver
+    (`DxgkDdiCreateAllocation`) with the program's private data, places
+    each allocation, then opens them on the driver's device
+    (`DxgkDdiOpenAllocation`, Create set). A resource's allocations are
+    made together, and later ones can join it.
+  - `DestroyAllocation(2)` closes and destroys them (`DxgkDdiCloseAllocation`,
+    `DxgkDdiDestroyAllocation`), and so does the device or the program
+    going away.
+  - Placement is shared with context allocations (`vram.rs`): first fit in
+    video memory, or cleared contiguous pages for an aperture segment.
+    Video memory the CPU reaches is cleared; other video memory isn't yet.
+  - `ReserveGpuVirtualAddress`, `MapGpuVirtualAddress` and
+    `FreeGpuVirtualAddress` hand out ranges of the program's GPU address
+    space. The page tables behind them aren't written yet.
+  - `MakeResident` and `Evict` succeed with paging fence 0: everything is
+    resident from creation until it's destroyed.
+  - `Lock2` maps an allocation into the program (system memory, or video
+    memory the CPU reaches); `Unlock2` takes it back.
+  - Not yet: the allocation flags VEILOS can't honour (bits 1, 5, 11, 12,
+    16 and 17) and `pSystemMem`, which are refused with
+    `STATUS_NOT_SUPPORTED`.
+- **Callbacks for handles:** `DxgkCbGetHandleData`, `AcquireHandleData`
+  and `ReleaseHandleData`, `GetHandleParent` and `EnumHandleChildren`.
+- **D3DKMT calls run with interrupts on.** A driver call that waits on its
+  own interrupts, DPCs or work items no longer stops the CPUs that need
+  them.
+- **Finding a freeze:**
+  - From a program's first D3DKMT call, a thread on another CPU (not the
+    program's, the driver's or the desktop's) saves the kernel log every
+    3 s while it has changed.
+  - If a call has run for 8 s, that thread samples the program's CPU (the
+    watchdog's NMI) and logs where it is, at what IRQL, and the driver
+    functions on its stack.
+  - When the program ends, its exit code is logged and the log is saved.
+
+The freeze on the test PC: NVIDIA's `DxgkDdiOpenAllocation` calls
+`DxgkCbAcquireHandleData`, which VEILOS didn't have yet. Its placeholder
+returned `STATUS_NOT_SUPPORTED`, but this callback returns a pointer, so
+the driver used `0xC00000BB` as its allocation's data and hung. The
+placeholder's "missing callback" line never reached the log, because it is
+written after the call. The log saved one step at a time while the
+driver's calls were traced showed the callback as the last thing called.
+
+Tests:
+
+- **QEMU, K4:** `k4umd11.dll` makes a resource of two allocations (8 KiB
+  in the aperture, 64 KiB of video memory) and one more allocation, makes
+  them resident, reserves 1 MiB of GPU space and maps each allocation (the
+  video one inside the reserved range), writes and reads each back
+  through `Lock2`, evicts them, and frees everything with the device. K4
+  opens the first allocation through `AcquireHandleData` and
+  `ReleaseHandleData`, as NVIDIA's driver does, and the rest through
+  `GetHandleData`. Video memory reads back as zero. A 10 s escape checks
+  the stuck-call sampler. Both runs pass and K4 unloads.
+- **Test PC, NVIDIA:** `CreateDevice` gets to its first command
+  submission.
+  - 38 allocations are made, opened, mapped in the program's GPU space
+    and freed. Most are 16–128 KiB in segment 1 (system memory); one,
+    768 KiB, is in video memory.
+  - 22 `Lock2`s, 28 `MakeResident`s, two contexts and 113 synchronization
+    objects succeed.
+  - `pfnSubmitCommandCb` is called twice and kmt2 doesn't answer it yet,
+    so `CreateDevice` fails (`E_NOTIMPL`). Everything is destroyed cleanly
+    and kmt2 exits with 0.
+  - Also unanswered: `pfnPerformAmortizedProcessingCb` and
+    `QueryAdapterInfo2` type 1.
+
+Next: command submission (`pfnSubmitCommandCb`, then `D3DKMTSubmitCommand`
+to `DxgkDdiSubmitCommandVirtual`), with page tables for the program's GPU
+address space so the GPU can reach what it's given.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

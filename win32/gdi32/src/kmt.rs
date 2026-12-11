@@ -44,6 +44,17 @@ kmt_calls! {
     D3DKMTCreateSynchronizationObject => kmt::CREATE_SYNC_OBJECT;
     D3DKMTCreateSynchronizationObject2 => kmt::CREATE_SYNC_OBJECT2;
     D3DKMTDestroySynchronizationObject => kmt::DESTROY_SYNC_OBJECT;
+    D3DKMTCreateAllocation => kmt::CREATE_ALLOCATION;
+    D3DKMTCreateAllocation2 => kmt::CREATE_ALLOCATION2;
+    D3DKMTDestroyAllocation => kmt::DESTROY_ALLOCATION;
+    D3DKMTDestroyAllocation2 => kmt::DESTROY_ALLOCATION;
+    D3DKMTMapGpuVirtualAddress => kmt::MAP_GPU_VA;
+    D3DKMTReserveGpuVirtualAddress => kmt::RESERVE_GPU_VA;
+    D3DKMTFreeGpuVirtualAddress => kmt::FREE_GPU_VA;
+    D3DKMTMakeResident => kmt::MAKE_RESIDENT;
+    D3DKMTEvict => kmt::EVICT;
+    D3DKMTLock2 => kmt::LOCK2;
+    D3DKMTUnlock2 => kmt::UNLOCK2;
 }
 
 /// D3DKMTEnumAdapters (the older call): D3DKMT_ENUMADAPTERS { NumAdapters,
@@ -82,11 +93,10 @@ macro_rules! not_yet {
 }
 
 // What NVIDIA's D3D11 driver looks up (nvwgf2umx.dll), for the next
-// slices: allocations, submission, synchronization, keyed mutexes.
+// slices: submission, synchronization, keyed mutexes.
 not_yet! {
     D3DKMTCreateContext
-    D3DKMTCreateAllocation D3DKMTCreateAllocation2 D3DKMTDestroyAllocation D3DKMTDestroyAllocation2
-    D3DKMTLock D3DKMTUnlock D3DKMTLock2 D3DKMTUnlock2 D3DKMTRender D3DKMTPresent
+    D3DKMTLock D3DKMTUnlock D3DKMTRender D3DKMTPresent
     D3DKMTGetDeviceState D3DKMTQueryResourceInfo D3DKMTOpenResource D3DKMTOpenResource2
     D3DKMTQueryVideoMemoryInfo D3DKMTQueryClockCalibration D3DKMTSetQueuedLimit
     D3DKMTOpenSynchronizationObject
@@ -94,6 +104,5 @@ not_yet! {
     D3DKMTWaitForSynchronizationObject D3DKMTWaitForSynchronizationObject2 D3DKMTWaitForSynchronizationObjectFromCpu D3DKMTWaitForSynchronizationObjectFromGpu
     D3DKMTCreateKeyedMutex D3DKMTCreateKeyedMutex2 D3DKMTOpenKeyedMutex D3DKMTOpenKeyedMutex2 D3DKMTDestroyKeyedMutex
     D3DKMTAcquireKeyedMutex D3DKMTAcquireKeyedMutex2 D3DKMTReleaseKeyedMutex D3DKMTReleaseKeyedMutex2
-    D3DKMTMakeResident D3DKMTEvict D3DKMTMapGpuVirtualAddress D3DKMTReserveGpuVirtualAddress
-    D3DKMTFreeGpuVirtualAddress D3DKMTUpdateGpuVirtualAddress D3DKMTSubmitCommand D3DKMTOpenAdapterFromHdc
+    D3DKMTUpdateGpuVirtualAddress D3DKMTSubmitCommand D3DKMTOpenAdapterFromHdc
 }

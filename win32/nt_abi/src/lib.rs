@@ -267,6 +267,16 @@ pub mod kmt {
     pub const CREATE_SYNC_OBJECT: u64 = 14;
     pub const CREATE_SYNC_OBJECT2: u64 = 15;
     pub const DESTROY_SYNC_OBJECT: u64 = 16;
+    pub const CREATE_ALLOCATION: u64 = 17;
+    pub const CREATE_ALLOCATION2: u64 = 18;
+    pub const DESTROY_ALLOCATION: u64 = 19;
+    pub const MAP_GPU_VA: u64 = 20;
+    pub const RESERVE_GPU_VA: u64 = 21;
+    pub const FREE_GPU_VA: u64 = 22;
+    pub const MAKE_RESIDENT: u64 = 23;
+    pub const EVICT: u64 = 24;
+    pub const LOCK2: u64 = 25;
+    pub const UNLOCK2: u64 = 26;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

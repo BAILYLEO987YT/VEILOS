@@ -6,11 +6,7 @@
 // (DxgkCbCreateContextAllocation), and may map it in the context's GPU
 // address space (DxgkCbMapContextAllocation).
 //
-// VidMm places one in the segment the driver prefers:
-// - a memory segment (video memory): first fit, clear of W4's primary
-//   and the present engine's page tables;
-// - an aperture segment (system memory the GPU reaches through its page
-//   tables): contiguous system pages, cleared.
+// VidMm places one in the segment the driver prefers (vram.rs).
 // Mapping takes a range of the owner process's GPU address space (gpuva.rs).
 // Not yet: writing that range's page tables (a program's address space has
 // none yet), paging the allocation in (DXGK_OPERATION_INIT_CONTEXT_RESOURCE)
@@ -32,11 +28,8 @@
 use alloc::{format, vec::Vec};
 use spin::Mutex;
 
-use super::{note, rd, with_adapter, wr};
+use super::{note, rd, vram, wr};
 use crate::nt::ntos::{NtStatus, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_SUCCESS};
-
-/// DXGK_SEGMENTFLAGS.Aperture.
-const SEGMENT_APERTURE: u32 = 1;
 
 struct Allocation {
     adapter: usize,
@@ -44,9 +37,7 @@ struct Allocation {
     /// The process object it belongs to (dxgkrnl's handle).
     process: u64,
     segment: u32,
-    /// Its address in the segment (video memory), or its system memory's
-    /// kernel address (aperture).
-    address: u64,
+    place: vram::Place,
     size: u64,
     /// GPU virtual ranges it's mapped at.
     mapped: Vec<u64>,
@@ -64,29 +55,6 @@ fn new_handle() -> u64 {
 /// The adapter a DXGKRNL_INTERFACE DeviceHandle is.
 fn adapter_of(h: u64) -> Option<usize> {
     super::fast_of(h).map(|f| f.id)
-}
-
-/// The lowest free `size` bytes of video segment `seg` (1-based), aligned.
-fn place_video(id: usize, seg: u32, base: u64, end: u64, size: u64, align: u64) -> Option<u64> {
-    // In use: context allocations, the primary, the present engine's tables.
-    let mut busy: Vec<(u64, u64)> = ALLOCATIONS.lock().iter().filter(|a| a.adapter == id && a.segment == seg).map(|a| (a.address, a.address + a.size)).collect();
-    if let Some(p) = with_adapter(id, |a| a.primary).flatten().filter(|p| p.segment == seg) {
-        busy.push((p.address, p.address + p.primary.size));
-    }
-    if let Some((_, start, stop)) = super::gpummu::video_in_use(id).filter(|u| u.0 == seg) {
-        busy.push((start, stop));
-    }
-    let mut at = base;
-    loop {
-        at = at.div_ceil(align) * align;
-        if at + size > end {
-            return None;
-        }
-        match busy.iter().filter(|&&(s, e)| at < e && s < at + size).map(|&(_, e)| e).max() {
-            Some(after) => at = after,
-            None => return Some(at),
-        }
-    }
 }
 
 /// DxgkCbCreateContextAllocation(pArgs).
@@ -107,38 +75,20 @@ pub extern "win64" fn create_context_allocation(a: *mut u8) -> NtStatus {
         note(id, format!("DxgkCbCreateContextAllocation: device {:#x} / context {:#x} isn't dxgkrnl's", device, context));
         return STATUS_INVALID_PARAMETER;
     };
-    let segs = with_adapter(id, |a| a.segments.clone()).unwrap_or_default();
-    // The preferred segment if it may hold it, else the first that may.
-    let first = preferred & 0x1F;
-    let seg = if first != 0 && supported & (1 << (first - 1)) != 0 { first } else if supported != 0 { supported.trailing_zeros() + 1 } else { 0 };
-    let Some(d) = (seg != 0).then(|| segs.get(seg as usize - 1)).flatten() else {
+    let seg = vram::choose(preferred, supported);
+    if seg == 0 {
         note(id, format!("DxgkCbCreateContextAllocation: no segment for it (supported {:#x}, preferred {:#x})", supported, preferred));
         return STATUS_INVALID_PARAMETER;
-    };
-    let align = (align as u64).max(4096);
+    }
     let size = size.div_ceil(4096) * 4096;
-    let aperture = d.flags & SEGMENT_APERTURE != 0;
-    let address = if aperture {
-        let va = crate::nt::ntos::mm::MmAllocateContiguousMemorySpecifyCache(size as usize, 0, u64::MAX, 0, 1);
-        if va != 0 {
-            unsafe { core::ptr::write_bytes(va as *mut u8, 0, size as usize) };
-        }
-        va
-    } else {
-        place_video(id, seg, d.base, d.base + d.size, size, align).unwrap_or(0)
-    };
-    if address == 0 {
+    let Some(place) = vram::take(id, seg, size, align as u64) else {
         note(id, format!("DxgkCbCreateContextAllocation: no room for {:#x} bytes in segment {}", size, seg));
         return STATUS_NO_MEMORY;
-    }
-    let handle = new_handle();
-    ALLOCATIONS.lock().push(Allocation { adapter: id, handle, process, segment: seg, address, size, mapped: Vec::new() });
-    unsafe { wr::<u64>(a, 0x48, handle) };
-    let at = if aperture {
-        format!("system memory {:#x}", crate::nt::ntos::mm::phys_of(address).unwrap_or(0))
-    } else {
-        format!("{:#x}", address)
     };
+    let handle = new_handle();
+    ALLOCATIONS.lock().push(Allocation { adapter: id, handle, process, segment: seg, place, size, mapped: Vec::new() });
+    unsafe { wr::<u64>(a, 0x48, handle) };
+    let at = vram::describe(place);
     note(id, format!(
         "context allocation {:#x} (driver's {:#x}, flags {:#x}, allocation flags {:#x}) for {} {:#x}: {:#x} bytes in segment {} at {}",
         handle, driver, flags, aflags, if context != 0 { "context" } else { "device" }, owner, size, seg, at
@@ -164,10 +114,7 @@ fn free(a: Allocation) {
     for va in &a.mapped {
         super::gpuva::release(a.process, *va);
     }
-    let aperture = with_adapter(a.adapter, |ad| ad.segments.get(a.segment as usize - 1).map(|s| s.flags & SEGMENT_APERTURE != 0)).flatten().unwrap_or(false);
-    if aperture {
-        crate::nt::ntos::mm::MmFreeContiguousMemory(a.address);
-    }
+    vram::give(a.adapter, a.segment, a.place);
 }
 
 /// DxgkCbMapContextAllocation(hAdapter, pArgs): the GPU virtual address, 0

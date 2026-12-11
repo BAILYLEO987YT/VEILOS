@@ -56,6 +56,12 @@ pub fn make_interface(id: usize) -> *mut u8 {
         (slot_of("DxgkCbReportDiagnostic"), report_diagnostic as *const ()),
         (slot_of("DxgkCbIsFeatureEnabled"), is_feature_enabled as *const ()),
         (slot_of("DxgkCbQueryFeatureSupport"), query_feature_support as *const ()),
+        // Programs' allocations' handles (allocation.rs).
+        (slot_of("DxgkCbGetHandleData"), super::allocation::get_handle_data as *const ()),
+        (slot_of("DxgkCbGetHandleParent"), super::allocation::get_handle_parent as *const ()),
+        (slot_of("DxgkCbAcquireHandleData"), super::allocation::acquire_handle_data as *const ()),
+        (slot_of("DxgkCbReleaseHandleData"), super::allocation::release_handle_data as *const ()),
+        (slot_of("DxgkCbEnumHandleChildren"), super::allocation::enum_handle_children as *const ()),
         // Context allocations (ctxalloc.rs).
         (slot_of("DxgkCbCreateContextAllocation"), super::ctxalloc::create_context_allocation as *const ()),
         (slot_of("DxgkCbDestroyContextAllocation"), super::ctxalloc::destroy_context_allocation as *const ()),
