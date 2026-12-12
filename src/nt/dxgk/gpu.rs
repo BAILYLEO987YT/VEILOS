@@ -602,6 +602,67 @@ pub(super) fn log_instance(id: usize, when: &str) {
 /// Channels 16-19's control words (PCCSR 0x800080+: instance, then bit 0
 /// enable, 22 PBDMA faulted, 23 engine faulted, 24-27 status, 28 busy) and
 /// PBDMA 1's status, while tracing.
+/// Where NVIDIA's engines are (Maxwell registers, from nouveau's public
+/// documentation): FIFO engine status (0x2640 + 8i: bits 0-11 the current
+/// channel, 13-15 context-switch state, 16-27 the next, 31 busy), each
+/// PBDMA's status, channel, GP get/put and last method/data (0x40000 +
+/// 0x2000i: +0x100, +0x120, +0x14/+0, +0xC0/+0xC4), PGRAPH's status and
+/// interrupts (0x400700, 0x400100), FECS's current and next context
+/// (0x409B00, 0x409B04) and mailbox (0x409800), and the enabled channels
+/// (0x800000 + 8n: instance, state).
+pub(super) fn log_engines(id: usize, when: &str) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let read = |off: u64| -> u32 {
+        let page = off & !0xFFF;
+        let va = ntos::mm::MmMapIoSpace(bar0 + page, 0x1000, 0);
+        if va == 0 {
+            return 0xDEAD_DEAD;
+        }
+        let v = unsafe { core::ptr::read_volatile((va + (off & 0xFFF)) as *const u32) };
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
+        v
+    };
+    let engines: Vec<String> = (0..4u64).map(|i| format!("{:08x}", read(0x2640 + 8 * i))).collect();
+    let pbdmas: Vec<String> = (0..3u64).map(|i| {
+        let b = 0x40000 + 0x2000 * i;
+        format!("{}: status {:08x} channel {:08x} GP {:#x}/{:#x} method {:08x} data {:08x}",
+            i, read(b + 0x100), read(b + 0x120), read(b + 0x14), read(b), read(b + 0xC0), read(b + 0xC4))
+    }).collect();
+    note(id, format!("engines {}: FIFO engine status {}; PBDMA {}; PGRAPH status {:08x} interrupts {:08x}; FECS context {:08x} next {:08x} mailbox {:08x}",
+        when, engines.join(" "), pbdmas.join("; "), read(0x400700), read(0x400100), read(0x409B00), read(0x409B04), read(0x409800)));
+    // Raw, for reading against nouveau's register documentation: PBDMA 0
+    // (0x40000-0x401FF), PFIFO's interrupts, runlist and scheduler
+    // registers, PGRAPH's access, exceptions and status words, and FECS's
+    // control, status and mailboxes.
+    let dump = |from: u64, n: u64| -> String {
+        (0..n).map(|i| format!("{:08x}", read(from + 4 * i))).collect::<Vec<_>>().join(" ")
+    };
+    note(id, format!("  PBDMA 0 registers 0x40000: {}", dump(0x40000, 64)));
+    note(id, format!("  PBDMA 0 registers 0x40100: {}", dump(0x40100, 64)));
+    note(id, format!("  PFIFO 0x2100: {}; 0x2250: {}; 0x2620: {}; 0x2a30: {}",
+        dump(0x2100, 4), dump(0x2250, 12), dump(0x2620, 8), dump(0x2a30, 2)));
+    note(id, format!("  PGRAPH 0x400100: {}; 0x400500: {}; 0x400700: {}; FECS 0x409100: {}; 0x409800: {}; 0x409b00: {}; 0x409c18: {}",
+        dump(0x400100, 4), dump(0x400500, 2), dump(0x400700, 8), dump(0x409100, 2), dump(0x409800, 8), dump(0x409b00, 4), dump(0x409c18, 2)));
+    // The enabled channels (one page of the channel table at a time).
+    let mut on = Vec::new();
+    for page in 0..4u64 {
+        let va = ntos::mm::MmMapIoSpace(bar0 + 0x800000 + page * 0x1000, 0x1000, 0);
+        if va == 0 {
+            break;
+        }
+        for n in 0..512u64 {
+            let (inst, state) = unsafe {
+                (core::ptr::read_volatile((va + n * 8) as *const u32), core::ptr::read_volatile((va + n * 8 + 4) as *const u32))
+            };
+            if state & 1 != 0 && on.len() < 24 {
+                on.push(format!("{} {:08x} {:08x}", page * 512 + n, inst, state));
+            }
+        }
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
+    }
+    note(id, format!("  enabled channels: {}", if on.is_empty() { String::from("none") } else { on.join(", ") }));
+}
+
 pub(super) fn log_channels(id: usize, when: &str) {
     let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
     let va = ntos::mm::MmMapIoSpace(bar0 + 0x800000, 0x1000, 0);

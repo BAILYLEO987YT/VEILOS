@@ -841,6 +841,25 @@ While submission is new, a refused buffer is tried once more with the
 user-mode driver's own private data size (one buffer was refused with the
 context's size and accepted with the user-mode driver's).
 
+**The graphics engine (2026-12-12, later).** Its first buffer raised a GPU
+page fault (`DMA_PAGE_FAULTED`, kept by the interrupt callback and reported
+with the submission): a write to GPU address 0. NVIDIA's graphics contexts
+make three context allocations with `MapGpuVirtualAddress`, which asks
+dxgkrnl to map each one in the context's GPU space and hand the address to
+the driver in an `INIT_CONTEXT_RESOURCE` paging operation. VEILOS now does
+that before the context's first submission (`ctxalloc::init_for_context`,
+`gpummu::init_context_resource`): no fault since, and the refusal with the
+context's private data size went with it.
+
+The graphics buffers still don't complete. When one doesn't, the engines'
+registers are logged (`gpu::log_engines`; meanings from nouveau's
+documentation). On the PC: the graphics engine has the program's channel
+context loaded (FECS's current context is its instance) and is idle with
+no exceptions; PBDMA 0 has the channel with no interrupts, stopped at GP
+entry 0x73 of 0xf9 with the buffer's first graphics methods queued (bind
+0xA140 on subchannel 2, 0x902D on 3); the scheduler is enabled. Nothing is
+in error: the handover from PBDMA to the graphics engine is waiting.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

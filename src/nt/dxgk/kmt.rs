@@ -595,6 +595,13 @@ pub(super) fn context_process(pid: u32, handle: u32) -> Option<u64> {
 
 /// A program's context: (adapter, the driver's context, node, private data
 /// size).
+/// dxgkrnl's handles for a program's context and its device.
+pub(super) fn context_handles(pid: u32, handle: u32) -> Option<(u64, u64)> {
+    let (dxgk, device) = CONTEXTS.lock().iter().find(|c| c.pid == pid && c.handle == handle).map(|c| (c.dxgk, c.device))?;
+    let device = DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| d.dxgk)?;
+    Some((dxgk, device))
+}
+
 pub(super) fn context_info(pid: u32, handle: u32) -> Option<(usize, u64, u32, u32)> {
     CONTEXTS.lock().iter().find(|c| c.pid == pid && c.handle == handle).map(|c| (c.adapter, c.driver, c.node, c.private))
 }

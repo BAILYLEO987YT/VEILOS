@@ -65,6 +65,7 @@ const DDI_BUILD_PAGING_BUFFER: Ddi = Ddi(0, 0xE0);
 const DDI_SUBMIT_COMMAND_VIRTUAL: Ddi = Ddi(0, 0x2D0);
 const DDI_SET_ROOT_PAGE_TABLE: Ddi = Ddi(0, 0x2D8);
 const OP_VIRTUAL_TRANSFER: u32 = 8;
+const OP_INIT_CONTEXT_RESOURCE: u32 = 10;
 const SYSTEM_TO_LOCAL: u32 = 1;
 const SUBMIT_PAGING: u32 = 1;
 const STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: NtStatus = 0xC01E_0001u32 as i32;
@@ -318,6 +319,66 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
                 if done { "done" } else { "NOT done in 500 ms" }, y0, vram, sys));
             super::gpu::log_channels(id, "after the first present");
         }
+    }
+}
+
+/// A context allocation's first contents: the driver's INIT_CONTEXT_RESOURCE
+/// paging buffer for it (at `address` in segment `segment`, mapped at GPU
+/// `va` in its process's space), run on the paging engine and waited for.
+/// Ok: its fence.
+///
+/// DXGK_BUILDPAGINGBUFFER_INITCONTEXTRESOURCE (at 0x28, checked with MSVC
+/// against the WDK): hAllocation 0x28, Destination.SegmentId 0x30,
+/// SegmentAddress 0x38, VirtualAddress 0x40 (no CPU mapping: 0),
+/// GpuVirtualAddress 0x48.
+pub fn init_context_resource(id: usize, driver: u64, segment: u32, address: u64, va: u64) -> Result<u32, String> {
+    let mut engines = ENGINES.lock();
+    let e = engines.get_mut(&id).ok_or_else(|| String::from("no paging engine running"))?;
+    let k = slot_of(e.fence.wrapping_add(1).max(1));
+    if !wait_node_fence(id, e.node, e.slot_fence[k], 500) {
+        return Err(format!("the paging buffer slot's last copy (fence {}) isn't done", e.slot_fence[k]));
+    }
+    let base = e.dma.va + (k * e.slot) as u64;
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, base);
+        wr::<u32>(q, 8, e.slot as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u32>(q, 0x1C, OP_INIT_CONTEXT_RESOURCE);
+        wr::<u64>(q, 0x28, driver);
+        wr::<u32>(q, 0x30, segment);
+        wr::<u64>(q, 0x38, address);
+        wr::<u64>(q, 0x48, va);
+        wr::<u64>(q, 0x128, e.context);
+        wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);
+    }
+    let st = ntos::with_kernel_gs(|| call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr()))?;
+    if st < 0 {
+        return Err(format!("DxgkDdiBuildPagingBuffer (init context resource) -> {:#010x}", st as u32));
+    }
+    let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
+    let used = dma_end.wrapping_sub(base);
+    let pused = priv_end.wrapping_sub(e.private.as_ptr() as u64);
+    if used == 0 {
+        // Nothing for the GPU to do: the driver initialized it itself.
+        return Ok(0);
+    }
+    if used > e.slot as u64 {
+        return Err(format!("its paging buffer is {} bytes", used));
+    }
+    let fence = submit(id, e, k, used, pused)?;
+    e.slot_fence[k] = fence;
+    let start = crate::arch::time::now_ms();
+    loop {
+        if super::gpu::node_fence_done(id, e.node).wrapping_sub(fence) as i32 >= 0 {
+            return Ok(fence);
+        }
+        if crate::arch::time::now_ms() - start > 1000 {
+            return Err(format!("its paging buffer ({} bytes, fence {}) wasn't done in a second", used, fence));
+        }
+        core::hint::spin_loop();
     }
 }
 

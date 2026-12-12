@@ -103,6 +103,10 @@ pub(super) fn submit_command(pid: u32, p: u64) -> NtStatus {
         // the user-mode driver's part at the start.
         let mut data = vec![0u8; (kmd_private as usize).max(umd.len())];
         data[..umd.len()].copy_from_slice(&umd);
+        // The context's memory dxgkrnl maps, before it first runs.
+        if let Some((dxgk_context, dxgk_device)) = super::kmt::context_handles(pid, handle) {
+            super::ctxalloc::init_for_context(id, dxgk_device, dxgk_context);
+        }
         let before = notify_counts(id);
         let traced = crate::nt::ntos::calltrace::seq();
         // One submission with the private data size given; `private_len`
@@ -189,6 +193,20 @@ pub(super) fn submit_command(pid: u32, p: u64) -> NtStatus {
             super::gpu::node_fence_done(id, node),
             if seen.is_empty() { String::from("none") } else { seen.join(", ") }
         ));
+        if !done {
+            super::gpu::log_engines(id, &format!("after context {:#x}'s fence {} wasn't done", handle, fence));
+        }
+        if after[9] != before[9] {
+            if let Some(f) = super::with_adapter(id, |a| a.fast).and_then(|f| super::fast_of(f as u64)) {
+                let v: Vec<u64> = f.last_fault.iter().map(|x| x.load(core::sync::atomic::Ordering::Relaxed)).collect();
+                let at = v[2];
+                note(id, format!(
+                    "  GPU page fault: GPU address {:#x}, fence {}, node {} engine {}, flags {:#x}, page table level {}, error code {:#x}; there VEILOS has {}",
+                    at, v[0], v[3] & 0xFFFF_FFFF, v[3] >> 32, v[1], v[4], v[5],
+                    super::procmmu::describe(id, at)
+                ));
+            }
+        }
         let values: Vec<String> = super::kmt::fence_values(pid).iter().map(|(g, v)| format!("GPU {:#x} = {}", g, v)).collect();
         note(id, format!("  the program's monitored fences now: {}", values.join(", ")));
     }

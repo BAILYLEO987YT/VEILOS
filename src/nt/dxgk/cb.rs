@@ -349,6 +349,26 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
                 f.node_fence_done[node].fetch_max(fence, core::sync::atomic::Ordering::AcqRel);
             }
         }
+        // DXGK_INTERRUPT_DMA_PAGE_FAULTED (9), offsets checked with MSVC
+        // against the WDK: FaultedFenceId 8, PageFaultFlags 0x20,
+        // FaultedVirtualAddress 0x28, NodeOrdinal 0x30, EngineOrdinal 0x34,
+        // PageTableLevel 0x38, FaultErrorCode 0x3C. Kept for submit.rs to
+        // report (this runs at interrupt level).
+        if kind == 9 {
+            let v = unsafe {
+                [
+                    rd::<u32>(data, 8) as u64,
+                    rd::<u32>(data, 0x20) as u64,
+                    rd::<u64>(data, 0x28),
+                    rd::<u32>(data, 0x30) as u64 | (rd::<u32>(data, 0x34) as u64) << 32,
+                    rd::<u32>(data, 0x38) as u64,
+                    rd::<u32>(data, 0x3C) as u64,
+                ]
+            };
+            for (slot, x) in f.last_fault.iter().zip(v) {
+                slot.store(x, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
 

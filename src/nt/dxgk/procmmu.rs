@@ -22,7 +22,7 @@
 // FLUSH_TLB). Entries are only added before first use and cleared when an
 // allocation goes, so nothing is remapped while the GPU may hold it.
 
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
 use super::gpu::{pramin_read, pramin_write};
@@ -205,6 +205,35 @@ pub fn unmap_owner(id: usize, tag: u64) {
 /// `process` freed [start, start + size): mappings inside it are cleared.
 pub fn unmap_range(process: u64, start: u64, size: u64) {
     clear_where(|s, m| !(s.process == process && m.1 >= start && m.1 < start + size));
+}
+
+/// What VEILOS has mapped at GPU address `va` on adapter `id`, in any
+/// program's space (for a GPU page fault's report).
+pub fn describe(id: usize, va: u64) -> String {
+    let list = SPACES.lock();
+    let mut out = Vec::new();
+    for s in list.iter().filter(|s| s.adapter == id) {
+        match s.maps.iter().find(|m| va >= m.1 && va < m.1 + m.2 * 4096) {
+            Some(&(tag, start, pages, target)) => out.push(format!(
+                "in process {:#x}: owner {:#x}'s {:#x}+{} pages, {}", s.process, tag, start, pages,
+                match target {
+                    Target::Video(b) => format!("video memory {:#x}", b + (va - start)),
+                    Target::System { phys, cached } => format!("system memory {:#x} ({})", phys + (va - start), if cached { "coherent" } else { "not coherent" }),
+                }
+            )),
+            None => {
+                // The nearest mappings either side, to show how far off it is.
+                let below = s.maps.iter().filter(|m| m.1 + m.2 * 4096 <= va).max_by_key(|m| m.1);
+                let above = s.maps.iter().filter(|m| m.1 > va).min_by_key(|m| m.1);
+                out.push(format!(
+                    "in process {:#x}: nothing (nearest below ends {}, above starts {})", s.process,
+                    below.map_or(String::from("-"), |m| format!("{:#x}", m.1 + m.2 * 4096)),
+                    above.map_or(String::from("-"), |m| format!("{:#x}", m.1))
+                ));
+            }
+        }
+    }
+    if out.is_empty() { String::from("no program address spaces") } else { out.join("; ") }
 }
 
 /// `n` bytes at GPU address `va` in `process`'s space, as the CPU reads

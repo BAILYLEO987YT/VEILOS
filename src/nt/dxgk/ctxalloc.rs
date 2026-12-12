@@ -8,9 +8,13 @@
 //
 // VidMm places one in the segment the driver prefers (vram.rs).
 // Mapping takes a range of the owner process's GPU address space (gpuva.rs).
-// Not yet: writing that range's page tables (a program's address space has
-// none yet), paging the allocation in (DXGK_OPERATION_INIT_CONTEXT_RESOURCE)
-// and DxgkCbUpdateContextAllocation.
+// One asked for with MapGpuVirtualAddress (flags bit 1) is dxgkrnl's to map:
+// before its context's first submission (init_for_context) it gets a range
+// of the process's GPU space, its page tables, and the driver's
+// INIT_CONTEXT_RESOURCE paging buffer with that address, run on the paging
+// engine (gpummu.rs). NVIDIA's graphics contexts have three such; without
+// them the graphics engine wrote to GPU address 0 and stopped.
+// Not yet: DxgkCbUpdateContextAllocation.
 //
 // Layouts (d3dkmddi.h, checked in k1's layout.c):
 //   DXGKARGCB_CREATECONTEXTALLOCATION (0x58): ContextAllocationFlags 0
@@ -41,6 +45,49 @@ struct Allocation {
     size: u64,
     /// GPU virtual ranges it's mapped at.
     mapped: Vec<u64>,
+    /// The driver's handle, the context (or for one shared across a
+    /// device's contexts, 0) and device (dxgkrnl's handles), the flags,
+    /// and the GPU address dxgkrnl mapped and initialized it at.
+    driver: u64,
+    context: u64,
+    device: u64,
+    flags: u32,
+    init: Option<u64>,
+}
+
+/// MapGpuVirtualAddress (DXGK_CREATECONTEXTALLOCATIONFLAGS bit 1).
+const MAP_GPU_VA: u32 = 2;
+
+/// Before `context`'s first submission (dxgkrnl's handles for it and its
+/// device): its allocations that dxgkrnl maps, and its device's shared
+/// ones, mapped and initialized by the driver's paging buffer.
+pub fn init_for_context(id: usize, device: u64, context: u64) {
+    let todo: Vec<(u64, u64, u32, vram::Place, u64, u64)> = ALLOCATIONS.lock().iter()
+        .filter(|a| a.adapter == id && a.flags & MAP_GPU_VA != 0 && a.init.is_none()
+            && (a.context == context || (a.flags & 1 != 0 && a.device == device)))
+        .map(|a| (a.handle, a.driver, a.segment, a.place, a.size, a.process))
+        .collect();
+    for (handle, driver, segment, place, size, process) in todo {
+        let Some(va) = super::gpuva::reserve(process, size, 64 << 10, 0, 0, u64::MAX) else {
+            note(id, format!("context allocation {:#x}: no GPU address range for {:#x} bytes", handle, size));
+            continue;
+        };
+        let (target, address) = match place {
+            vram::Place::Video { address, .. } => (super::procmmu::Target::Video(address), address),
+            vram::Place::System { phys, cached, .. } => (super::procmmu::Target::System { phys, cached }, phys),
+        };
+        let tables = super::procmmu::map(id, process, handle, va, size / 4096, target);
+        let init = super::gpummu::init_context_resource(id, driver, segment, address, va);
+        note(id, format!(
+            "context allocation {:#x} for context {:#x}: mapped at GPU {:#x} ({}); InitContextResource: {}",
+            handle, context, va, if tables { "page tables written" } else { "no page tables" },
+            match &init { Ok(f) => format!("done (paging fence {})", f), Err(why) => why.clone() }
+        ));
+        if let Some(a) = ALLOCATIONS.lock().iter_mut().find(|a| a.handle == handle) {
+            a.mapped.push(va);
+            a.init = Some(va);
+        }
+    }
 }
 
 static ALLOCATIONS: Mutex<Vec<Allocation>> = Mutex::new(Vec::new());
@@ -86,7 +133,7 @@ pub extern "win64" fn create_context_allocation(a: *mut u8) -> NtStatus {
         return STATUS_NO_MEMORY;
     };
     let handle = new_handle();
-    ALLOCATIONS.lock().push(Allocation { adapter: id, handle, process, segment: seg, place, size, mapped: Vec::new() });
+    ALLOCATIONS.lock().push(Allocation { adapter: id, handle, process, segment: seg, place, size, mapped: Vec::new(), driver, context, device, flags, init: None });
     unsafe { wr::<u64>(a, 0x48, handle) };
     let at = vram::describe(place);
     note(id, format!(
