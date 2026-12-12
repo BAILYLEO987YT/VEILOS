@@ -1,8 +1,10 @@
 # VEILOS Native App ABI: design plan
 
-Status: **plan, nothing built yet.** This document is the plan for VEILOS's own
+Status: **N0 and N1 built** (2026-12-12): the ABI crates, `veil.dll`, the SDK
+and `veilpack`, and a kernel that runs native apps with the first twelve calls
+(§3). The rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
-personality. It is written against the code as it stands on 2026-12-07; every
+personality. It was written against the code as it stood on 2026-12-07; every
 "exists today" claim below names the file it was checked in.
 
 ## Goal
@@ -46,8 +48,8 @@ app.
 |---|---|---|
 | Syscall entry | `arch/interrupts.rs` `syscall_entry` → `syscall_dispatch(id, a0..a3)` | Works for every process. 4 register arguments, more on the user stack (`interrupts::syscall_stack_arg`). |
 | Per-process personality | `sched/process.rs` `Process.subsystem: Box<dyn Subsystem>`, `handle_syscall` runs the process's syscall filter first | Works. This is the hook a native personality plugs into. |
-| `NativeSubsystem` | `nt/subsystem.rs` | Exists, routes `0x5000..=0x5FFF` to `userland/toolchain.rs::dispatch_native_syscall`. **No process is ever created with it**: the loader always uses `WindowsSubsystem` (`exec/loader.rs:279`). |
-| `dispatch_native_syscall` | `userland/toolchain.rs` | A stub. `SYS_WRITE` reads the user buffer with `from_raw_parts` and no `user_ptr_ok` check, `SYS_OPEN` always returns 3, `SYS_READ` returns 0. **Not safe to build on**; replace it, don't extend it. |
+| `NativeSubsystem`, `dispatch_native_syscall` | `nt/subsystem.rs`, `userland/toolchain.rs` | **Deleted in N0.** They routed `0x5000..=0x5FFF` to a stub that read user buffers without `user_ptr_ok`, and no process was ever created with them. `toolchain.rs` now only reports the real SDK (terminal `SDK INFO`, `SDK CALLS`), from `veil_abi`. |
+| Native app PEs | `exec/loader.rs`, `src/native/` | Since N1 the loader reads a `0x5645` PE's manifest, links it to `veil.dll` alone, and creates its process with `native::VeilSubsystem` (§3). |
 | Executable loading | `exec/loader.rs`, `exec/executable.rs` | PE only (relocation, ASLR, W^X, DLL imports). `ElfFile::parse` exists but only prints. |
 | User threads | `nt/process.rs` `start_thread` / `run_thread_here` | A new thread goes on `smp::AP_WORK_QUEUE`, the least-loaded AP takes it, and it **never moves CPU again** (`sched/kthread.rs` header). No way to ask for a CPU. |
 | Kernel worker pool | `sched/workers.rs` `for_each(n, f)` | Spreads *kernel* closures over every CPU (3.7× on 4 CPUs, `HAL_DESIGN.md` 7B). Runs kernel code only; can't run user code. |
@@ -137,16 +139,80 @@ a manifest to a Windows exe that uses the bridge (§8).
 
 ### 3. Native personality (kernel)
 
-New module `src/native/` (not `userland/`, which holds the unused stubs):
+New module `src/native/` (not `userland/`):
 
-- `native/subsystem.rs`: `VeilSubsystem: Subsystem`, dispatching on
-  `veil_abi` numbers. Replaces the `NativeSubsystem` stub, which is deleted
-  together with `toolchain::dispatch_native_syscall`.
-- One file per area (`proc.rs`, `file.rs`, `crew.rs`, `ui.rs`, `mesh.rs`),
-  each call checked against the process's granted abilities (§7) before doing
-  anything.
+- `native/mod.rs`: `VeilSubsystem: Subsystem`, dispatching on `veil_abi`
+  numbers, and `App`, what the loader read from the manifest. Replaces the
+  `NativeSubsystem` stub, which N0 deleted together with
+  `toolchain::dispatch_native_syscall`.
+- One file per area (`process.rs`, `file.rs`, later `crew.rs`, `ui.rs`,
+  `mesh.rs`), each call checked against the process's abilities (§7) before
+  doing anything; `log.rs` is the activity log.
 - Reuses what's there underneath: the VAD for memory, the VFS for files, the
   handle table for objects, `kthread` for threads, `ui_runtime` for elements.
+
+**As built in N1** (2026-12-12):
+
+- *Loading* (`exec/loader.rs` `native_app`): a PE32+ with subsystem `0x5645`
+  must have exactly one `.veil` section holding a manifest that
+  `Manifest::parse` accepts, for ABI major 1 and no newer minor than the
+  kernel's, and no delay-load imports. Its abilities are
+  `abilities_in(the system's mode now)`, fixed for the life of the process
+  (§10's per-app mode switch comes in N9). `Linker::new_native` takes
+  `veil.dll` from `/SYSTEM` only and any other DLL from the app's own folder
+  only, and an import nothing exports stops the load (no stubs, no built-in
+  addresses, no APC hook). Every native app gets a console for now; windowed
+  apps come with N3.
+- *Pointers*: read through `user_ptr_ok`, written through the new
+  `user_ptr_writable` (present, user and writable at every level). A bad one
+  is `VEIL_BAD_POINTER`. File data and console text go through a 64 KiB
+  kernel buffer, so the file system never works on app memory.
+- *Memory*: `VadSpace::alloc_private` / `free_private` / `protect_private`.
+  Always readable (a no-access page would be unmapped while owning its
+  frame); data is NX; read-write-execute is `VEIL_DENIED` in Security Mode
+  (W^X), and RW then RX stays allowed. Free and protect only touch regions
+  `veil_mem_alloc` gave, never the loader's image, stack or environment.
+- *Files*: `nt::file::native_open` / `native_stat` on the same `SharedFile`s
+  Windows programs use. A relative path is from the app's folder; `..` stops
+  at the root; backslashes and control characters are refused. Reading or
+  stat needs `files.read`, writing, creating or emptying `files.write`, in
+  the app's folder too, and then the user's own limits (role capability,
+  file owner) as for any program. Handles are per process and close at exit.
+- *Log*: `/etc/log/apps.log`, one line per start (with the abilities), end,
+  use outside the app's folder and refusal, repeats counted; refusals also in
+  the security log and, once per process and ability, as a notification.
+  Lines are queued in the call and written from the main loop. `APPLOG [app]`
+  in the terminal shows the latest 40 (by id or its last part).
+- *Sandbox*: the syscall filter's refusal of a native call answers
+  `VEIL_DENIED`, not the NT status.
+- *Checked* in QEMU (TCG, 4 CPUs) on 2026-12-12 with `storage/tests/
+  hello_native_c.exe` and `hello_native_rs.exe` (`sdk/tests/hello_native`),
+  run with `RUN` from the terminal in both modes: each prints the same 36
+  `ok:` lines and exits with code 0. That covers bad pointers (null page,
+  kernel address, unmapped page, read-only page as an output), memory
+  alloc/protect/free and its refusals, W^X (refused in Security Mode, given
+  in Performance Mode), stat/open/read in the app's folder, bad handles, and
+  `files.write` refused because it wasn't declared, which shows in `APPLOG`
+  and the security log. Not exercised by the test: a file outside the app's
+  folder (the "allowed" log line) and a refusal by the user's own limits.
+
+**Left for N2** (they need more than one thread to matter):
+
+- A user buffer is checked and then copied. With one thread nothing can unmap
+  it in between; with a crew another thread can (`veil_mem_free`), and the
+  copy would fault in the kernel. The copies must become fault-tolerant (an
+  exception-table copy routine) or the address space must be held still for
+  the call.
+- `veil_mem_protect` and `veil_mem_free` flush the TLB of the CPU they run on
+  only. With a crew's threads on other CPUs, a page made read-only or freed
+  stays usable there until each CPU's TLB is flushed: they need a TLB
+  shootdown.
+
+Found on the way, not changed: on the Windows side, `nt::memory::
+nt_protect_to_page_flags` never sets NO_EXECUTE, so every `PAGE_READWRITE` and
+`PAGE_READONLY` allocation of a Windows program is executable (EFER.NXE is on,
+so the bit would work). Fixing it changes what Windows programs can do and
+wants its own test run; native memory sets NX itself.
 
 ### 4. Crews ("super threading")
 
@@ -460,6 +526,24 @@ changes how it runs, inside limits it declared in advance:
    can't keep it.
 3. **`veil_mode_get()`** and the `ModeChanged` event let an app read the mode
    any time, for example a game switching its own quality settings.
+4. **Each app has its own mode (decided).** The system mode is the default,
+   not a rule: the user can hold an app they're wary of in Security Mode
+   while everything else runs in Performance Mode, or give one app
+   Performance Mode while the system stays in Security Mode. The rest of the
+   system keeps its speed while the one app gets the scrutiny.
+   - *At launch*, an app starts in the system's current mode. Its right-click
+     menu (desktop, Start menu, file manager) has **Open in Security Mode** or
+     **Open in Performance Mode**, whichever is the opposite.
+   - *When the system mode changes* while native apps are running, a popup
+     lists each one with a switch: **follow the system's mode** or **stay in
+     its current mode**. An app that stays keeps its profile; the others go
+     through the switch protocol above. Nothing changes for an app until the
+     user has chosen (or dismissed the popup, which means follow).
+   - The taskbar button of an app whose mode differs from the system's shows
+     which mode it is in, so a held-back app is easy to spot.
+   - Grants are approved once, at first launch, with the other abilities
+     (§7). The launch choice and the popup decide which of the app's two
+     approved profiles is in force.
 
 **Grants a native app can get in Performance Mode.** Each one removes
 overhead from the app's *own* work and never gives it a way into other
@@ -497,14 +581,27 @@ addresses from being overwritten. VEILOS doesn't enable CET today, and
 Windows programs would need their own opt-in, so this is native-first.
 
 **What this needs, beyond the grants themselves:**
-- a per-process mode profile in the kernel, applied on a switch to every
-  native process (today only the active process is touched,
-  `sandbox::on_performance_mode`);
+- a mode per process in the kernel, with the system mode as the default. The
+  checks that today read the one global flag (`policy::performance()`, in
+  the table above) have to ask about the process concerned instead:
+  write-through or write-back for *its* files, the firewall for *its*
+  traffic, cross-process checks, W^X, ASLR and the audit log for *its*
+  calls. A process held in Security Mode on a Performance system is then
+  checked exactly as if the whole system were in Security Mode;
+- per-app profiles applied on a switch to every native process (today only
+  the active process is touched, `sandbox::on_performance_mode`), skipping
+  apps the user chose to keep in their mode;
+- the launch option in the right-click menus and the popup on a switch;
 - the switch protocol (events, deadline, forced revocation);
 - for native processes, the abilities checked in both modes instead of
   `capability::gate`'s Performance Mode bypass. (That bypass, and the
   firewall's, also affect the kernel's own VNR, network and TLS callers;
   worth revisiting separately.)
+
+The per-process mode is kernel-side, so it doesn't need the app's help: the
+same mechanism could hold a Windows program the user is wary of in Security
+Mode too ("Open in Security Mode" on any `.exe`). Only the grants and the
+switch protocol are native-only.
 
 ## Proposed order
 
@@ -513,8 +610,8 @@ Win32 plans.
 
 | Step | Work | Done when |
 |---|---|---|
-| **N0** | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
-| **N1** | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
+| **N0** (done) | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
+| **N1** (done) | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
 | **N2** | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
@@ -522,7 +619,7 @@ Win32 plans.
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** | Modes (§10): the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | A test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
@@ -560,12 +657,9 @@ Answered on 2026-12-07:
 9. **Native apps take part in the modes**: told about a switch, given time
    to adapt, and run under their own declared profile for each mode, with
    Performance and security grants Windows programs don't get (§10).
-
-Still open:
-
-- **Per-app mode**: may the user put one native app in Performance Mode
-  while the system stays in Security Mode (or the reverse)? The profiles in
-  §10 make this possible, since the kernel already applies them per app.
-- **Approving Performance grants**: does the user approve them once per app
-  (at first launch, with the other abilities) or each time Performance Mode
-  starts?
+10. **Each app has its own mode**, the system's by default (decided
+    2026-12-12). An app starts in the system's mode, or the opposite one from
+    its right-click menu. When the system mode changes, a popup lets the user
+    choose for each running app whether it follows or keeps its mode, so a
+    suspect app can be held in Security Mode without slowing the rest of the
+    system (§10).

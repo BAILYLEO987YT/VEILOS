@@ -1,0 +1,11 @@
+[package]
+name = "veil"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS veil.dll: the native app interface (NATIVE_ABI_DESIGN.md). Imports nothing; every export is in veil_abi's call table"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+veil_abi = { path = "../veil_abi" }

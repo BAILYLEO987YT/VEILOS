@@ -38,6 +38,72 @@ impl SharedFile {
     pub fn len(&self) -> u64 {
         self.file.len()
     }
+    pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), crate::fs::vfs::VfsError> {
+        self.file.write_at(off, data)
+    }
+}
+
+// -----| for native apps (native/file.rs) |-----
+//
+// A native app's files are the same `SharedFile`s as Windows programs', so
+// both kinds see each other's writes, and the same rules hold: a deleted
+// file's name stays taken while it's open, and a running image can't be
+// emptied. The caller has already checked who may do what.
+
+/// Why `native_open` failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeOpenError {
+    NotFound,
+    IsFolder,
+    Exists,
+    Busy,
+    ReadOnly,
+    Io,
+}
+
+/// Open the file at VFS path `path`: create it if it doesn't exist and
+/// `create` (failing with `Exists` if it does and `exclusive`), empty it if
+/// `truncate`. Returns the file and whether it was created.
+pub fn native_open(path: &str, create: bool, exclusive: bool, truncate: bool) -> Result<(Arc<SharedFile>, bool), NativeOpenError> {
+    use crate::fs::vfs::VfsError;
+    let vfs_err = |e: VfsError| match e {
+        VfsError::FileNotFound | VfsError::NotADirectory => NativeOpenError::NotFound,
+        VfsError::IsDirectory => NativeOpenError::IsFolder,
+        VfsError::ReadOnly => NativeOpenError::ReadOnly,
+        _ => NativeOpenError::Io,
+    };
+    match stat(path) {
+        Some((true, _)) => Err(NativeOpenError::IsFolder),
+        Some((false, _)) if create && exclusive => Err(NativeOpenError::Exists),
+        Some((false, _)) => {
+            let s = open_shared(path).map_err(vfs_err)?;
+            if truncate {
+                if s.images.load(Ordering::Acquire) != 0 {
+                    return Err(NativeOpenError::Busy);
+                }
+                s.file.set_len(0).map_err(vfs_err)?;
+            }
+            Ok((s, false))
+        }
+        // Deleted, but still open somewhere: the name is taken until it closes.
+        None if find_open(path).is_some() => Err(if create { NativeOpenError::Busy } else { NativeOpenError::NotFound }),
+        None if !create || !parent_exists(path) => Err(NativeOpenError::NotFound),
+        None => {
+            VFS.write_file(path, &[]).map_err(vfs_err)?;
+            Ok((open_shared(path).map_err(vfs_err)?, true))
+        }
+    }
+}
+
+/// What's at VFS path `path`: (is a folder, length, last write as a
+/// FILETIME, 0 if not known). Sees files open elsewhere as they are now.
+pub fn native_stat(path: &str) -> Option<(bool, u64, i64)> {
+    let (is_dir, len) = stat(path)?;
+    let mtime = match find_open(path) {
+        Some(s) => s.file.mtime(),
+        None => VFS.stat(path).map_or(0, |s| s.mtime),
+    };
+    Some((is_dir, len, mtime))
 }
 
 /// The file is running as an image for as long as this lives.

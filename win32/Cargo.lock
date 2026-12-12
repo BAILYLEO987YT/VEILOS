@@ -97,6 +97,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "veil"
+version = "0.1.0"
+dependencies = [
+ "veil_abi",
+]
+
+[[package]]
+name = "veil_abi"
+version = "0.1.0"
+
+[[package]]
 name = "winmm"
 version = "0.1.0"
 dependencies = [

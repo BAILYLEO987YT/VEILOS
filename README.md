@@ -96,6 +96,16 @@ Nothing reaches `main` or the release until the branch is merged. To build the s
 
 VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It's written for Git Bash on Windows and needs LLVM (`clang-cl`, `lld-link`) installed. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (some tests are designed to cause errors to where if they do they count as passed, though its best to assume no errors is a pass).
 
+Native VEILOS apps (the plan is in [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md); step N1 runs them with files, memory and the console so far) are PE programs that import only `veil.dll`. Build one with any compiler that targets `x86_64-pc-windows-msvc`, from Rust with [`sdk/veil`](sdk/veil) or from C and C++ with [`sdk/include/veil.h`](sdk/include/veil.h) and [`sdk/lib/veil.lib`](sdk/lib/veil.lib), then mark it native with `veilpack pack APP.exe --manifest veil.toml -o APP.exe`. [`sdk/examples`](sdk/examples) has both kinds. This works on Linux too (`clang` and `lld-link`, or Rust's `rust-lld`). Build `veilpack` from outside the repository, because the repository's `.cargo/config.toml` targets the kernel:
+
+```bash
+cargo +nightly-2026-05-11 build --release --manifest-path /path/to/VEILOS/tools/veilpack/Cargo.toml
+```
+
+The native test apps are in [`sdk/tests`](sdk/tests): `sh sdk/tests/hello_native/build.sh` builds `hello_native` in C and in Rust into `storage/tests/` (run them with `RUN /tests/hello_native_c.exe` in the terminal; `APPLOG` shows what they did).
+
+`veil.h`, `veil.def` and `veil.lib` are generated from [`win32/veil_abi`](win32/veil_abi) by `veilpack header`, `veilpack def` and `llvm-lib /def:sdk/lib/veil.def /machine:x64 /out:sdk/lib/veil.lib`; regenerate them when that crate changes.
+
 ## Repository layout
 
 | Path | Contents |
@@ -103,7 +113,8 @@ VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built fr
 | [`src/`](src) | The kernel (layout below) |
 | [`win32/`](win32) | The Windows system DLLs (Rust, built as real PE DLLs) and the Win32 test programs |
 | [`storage/`](storage) | The disk contents VEILOS boots with: system DLLs, config and themes, fonts, wallpapers, test programs |
-| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, launcher scripts that ship in the zip |
+| [`sdk/`](sdk) | The native app SDK: the `veil` Rust crate, `veil.h` and `veil.lib` for C and C++, examples |
+| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, launcher scripts that ship in the zip, `veilpack` |
 | [`.github/workflows/`](.github/workflows) | CI: builds, boots the result in QEMU, and publishes the latest release |
 
 ### The kernel (`src/`)

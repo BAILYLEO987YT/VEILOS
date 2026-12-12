@@ -1,0 +1,337 @@
+// -----| native calls: files and the console |-----
+//
+// A native app's files are nt::file's SharedFiles, the same objects Windows
+// programs open, so each sees the other's writes. Opening needs the ability
+// the access asks for (files.read to read or stat, files.write to write,
+// create or empty), even in the app's own folder, and then what any program
+// of the user's needs: their role's capability (security::mode::require) and
+// a say over the file (security::mode::require_access). A file outside the
+// app's folder is logged when used (log.rs).
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use veil_abi::{ability, file_kind, open, status, FileInfo, Handle, Status};
+
+use super::{log, put, App, VeilSubsystem};
+use crate::nt::file::{NativeOpenError, SharedFile};
+use crate::sched::process::Process;
+
+/// The longest path a call takes, in bytes.
+const PATH_MAX: u64 = 4096;
+/// The most files an app has open at once.
+const OPEN_MAX: usize = 4096;
+/// Reads and writes go through a kernel buffer of this size: the file
+/// system never works on the app's memory directly.
+const CHUNK: usize = 64 * 1024;
+
+struct OpenFile {
+    shared: Arc<SharedFile>,
+    read: bool,
+    write: bool,
+}
+
+/// The app's open files by handle.
+pub struct Files {
+    next: Handle,
+    open: BTreeMap<Handle, OpenFile>,
+}
+
+impl Files {
+    pub fn new() -> Self {
+        Self { next: 4, open: BTreeMap::new() }
+    }
+
+    fn insert(&mut self, f: OpenFile) -> Option<Handle> {
+        if self.open.len() >= OPEN_MAX {
+            return None;
+        }
+        // Multiples of 4, never 0, not reused until the counter wraps
+        // (which 2^62 opens never reach).
+        let h = self.next;
+        self.next += 4;
+        self.open.insert(h, f);
+        Some(h)
+    }
+
+    /// Process exit: every file closes. A SharedFile is written back when
+    /// its last user lets go (nt::file).
+    pub fn close_all(&mut self) {
+        self.open.clear();
+    }
+}
+
+// -----| paths |-----
+
+/// The app's path argument as text: UTF-8, no control characters, no
+/// backslashes (VEILOS paths use `/`; a `\` would read as a name character
+/// here and as a separator to Windows programs).
+fn read_path(ptr: u64, len: u64) -> Result<String, Status> {
+    if len == 0 || len > PATH_MAX {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if !crate::mm::memory::user_ptr_ok(ptr, len as usize) {
+        return Err(status::BAD_POINTER);
+    }
+    let mut bytes = alloc::vec![0u8; len as usize];
+    unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+    let text = String::from_utf8(bytes).map_err(|_| status::INVALID_ARGUMENT)?;
+    if text.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok(text)
+}
+
+/// `path` as a VFS path: from the root if it starts with `/`, else from
+/// `folder`. `.` is skipped and `..` goes up, never above the root.
+fn resolve(folder: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let start = if path.starts_with('/') { "" } else { folder };
+    for part in start.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = String::new();
+    for p in parts {
+        out.push('/');
+        out.push_str(p);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// What the user's own limits say about `proc` reading (and, if `write`,
+/// changing) `path`. A refusal is logged here as well as by security::mode.
+fn user_allows(proc: &Process, app: &App, path: &str, write: bool) -> Result<(), Status> {
+    use crate::security::access::Op;
+    use crate::security::capability::Capability as C;
+    let caps = [(true, C::FsRead, "reading files"), (write, C::FsWrite, "writing files")];
+    for (needed, cap, what) in caps {
+        if needed && crate::security::mode::require(proc, cap, what).is_err() {
+            let bit = if write { ability::FILES_WRITE } else { ability::FILES_READ };
+            log::refused(proc, app, bit, path, "the user's account doesn't allow it", false);
+            return Err(status::DENIED);
+        }
+    }
+    for (needed, op) in [(true, Op::Read), (write, Op::Write)] {
+        if needed && crate::security::mode::require_access(proc, path, op).is_err() {
+            let bit = if op == Op::Write { ability::FILES_WRITE } else { ability::FILES_READ };
+            log::refused(proc, app, bit, path, "the file isn't the user's to use", false);
+            return Err(status::DENIED);
+        }
+    }
+    Ok(())
+}
+
+// -----| calls |-----
+
+/// veil_file_open(path, path_len, flags, out).
+pub fn open(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, flags: u32, out: u64) -> Result<Status, Status> {
+    let (read, write) = (flags & open::READ != 0, flags & open::WRITE != 0);
+    let (create, truncate, exclusive) = (flags & open::CREATE != 0, flags & open::TRUNCATE != 0, flags & open::EXCLUSIVE != 0);
+    if flags & !open::ALL != 0 || !(read || write) || (truncate && !write) || (exclusive && !create) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if !crate::mm::memory::user_ptr_writable(out, 8) {
+        return Err(status::BAD_POINTER);
+    }
+    let app = &sub.app;
+    let path = resolve(&app.folder, &read_path(path, path_len)?);
+    // Creating or emptying a file changes it as much as writing does.
+    let changes = write || create || truncate;
+    if read {
+        sub.need(proc, ability::FILES_READ, &path)?;
+    }
+    if changes {
+        sub.need(proc, ability::FILES_WRITE, &path)?;
+    }
+    user_allows(proc, app, &path, changes)?;
+    if !app.owns(&path) {
+        let bit = if changes { ability::FILES_WRITE } else { ability::FILES_READ };
+        log::allowed(proc, app, bit, &path);
+    }
+
+    let (shared, created) = crate::nt::file::native_open(&path, create, exclusive, truncate).map_err(|e| match e {
+        NativeOpenError::NotFound => status::NOT_FOUND,
+        NativeOpenError::IsFolder => status::IS_FOLDER,
+        NativeOpenError::Exists => status::ALREADY_EXISTS,
+        NativeOpenError::Busy => status::BUSY,
+        NativeOpenError::ReadOnly => status::DENIED,
+        NativeOpenError::Io => status::IO_ERROR,
+    })?;
+    if created {
+        crate::security::access::note_created(proc.uid.load(core::sync::atomic::Ordering::Relaxed), &path);
+    }
+    let handle = sub.files.lock().insert(OpenFile { shared, read, write }).ok_or(status::NO_MEMORY)?;
+    if let Err(e) = put(out, handle) {
+        sub.files.lock().open.remove(&handle);
+        return Err(e);
+    }
+    Ok(status::OK)
+}
+
+/// veil_file_read / veil_file_write(file, offset, buf, len, done).
+pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, done: u64, writing: bool) -> Result<Status, Status> {
+    if done != 0 && !crate::mm::memory::user_ptr_writable(done, 8) {
+        return Err(status::BAD_POINTER);
+    }
+    let shared = {
+        let files = sub.files.lock();
+        let f = files.open.get(&handle).ok_or(status::BAD_HANDLE)?;
+        if (writing && !f.write) || (!writing && !f.read) {
+            return Err(status::DENIED);
+        }
+        f.shared.clone()
+    };
+    if len != 0 {
+        let ok = if writing {
+            crate::mm::memory::user_ptr_ok(buf, len as usize)
+        } else {
+            crate::mm::memory::user_ptr_writable(buf, len as usize)
+        };
+        if !ok || len > isize::MAX as u64 {
+            return Err(status::BAD_POINTER);
+        }
+        if offset.checked_add(len).is_none() {
+            return Err(status::INVALID_ARGUMENT);
+        }
+    }
+
+    let mut chunk = alloc::vec![0u8; (len as usize).min(CHUNK)];
+    let mut moved: u64 = 0;
+    let mut result = Ok(status::OK);
+    while moved < len {
+        let n = ((len - moved) as usize).min(CHUNK);
+        let at = buf + moved;
+        if writing {
+            unsafe { core::ptr::copy_nonoverlapping(at as *const u8, chunk.as_mut_ptr(), n) };
+            if let Err(e) = shared.write_at(offset + moved, &chunk[..n]) {
+                result = Err(vfs_status(e));
+                break;
+            }
+            moved += n as u64;
+        } else {
+            match shared.read_at(offset + moved, &mut chunk[..n]) {
+                Ok(got) => {
+                    unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), at as *mut u8, got) };
+                    moved += got as u64;
+                    if got < n {
+                        break; // the end of the file
+                    }
+                }
+                Err(e) => {
+                    result = Err(vfs_status(e));
+                    break;
+                }
+            }
+        }
+    }
+    if done != 0 {
+        put(done, moved)?;
+    }
+    result
+}
+
+fn vfs_status(e: crate::fs::vfs::VfsError) -> Status {
+    match e {
+        crate::fs::vfs::VfsError::ReadOnly => status::DENIED,
+        _ => status::IO_ERROR,
+    }
+}
+
+/// veil_file_close(file).
+pub fn close(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Status> {
+    // Dropped outside the lock: the last reference writes the file back.
+    let f = sub.files.lock().open.remove(&handle).ok_or(status::BAD_HANDLE)?;
+    drop(f);
+    Ok(status::OK)
+}
+
+/// veil_file_stat(path, path_len, info).
+pub fn stat(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, info: u64) -> Result<Status, Status> {
+    const SIZE: usize = core::mem::size_of::<FileInfo>();
+    if !crate::mm::memory::user_ptr_ok(info, 4) {
+        return Err(status::BAD_POINTER);
+    }
+    let given = unsafe { core::ptr::read_unaligned(info as *const u32) };
+    if (given as usize) < SIZE {
+        return Err(status::TOO_SMALL);
+    }
+    if !crate::mm::memory::user_ptr_writable(info, SIZE) {
+        return Err(status::BAD_POINTER);
+    }
+    let app = &sub.app;
+    let path = resolve(&app.folder, &read_path(path, path_len)?);
+    sub.need(proc, ability::FILES_READ, &path)?;
+    user_allows(proc, app, &path, false)?;
+    if !app.owns(&path) {
+        log::allowed(proc, app, ability::FILES_READ, &path);
+    }
+    let (is_dir, length, mtime) = crate::nt::file::native_stat(&path).ok_or(status::NOT_FOUND)?;
+    // FILETIME (100 ns since 1601) to ms since 1970; 0 stays unknown.
+    const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+    let modified_ms = if mtime > EPOCH_DIFF { ((mtime - EPOCH_DIFF) / 10_000) as u64 } else { 0 };
+    let out = FileInfo {
+        size: SIZE as u32,
+        kind: if is_dir { file_kind::FOLDER } else { file_kind::FILE },
+        length: if is_dir { 0 } else { length },
+        modified_ms,
+    };
+    put(info, out)?;
+    Ok(status::OK)
+}
+
+/// veil_console_write(text, len).
+pub fn console_write(proc: &Process, text: u64, len: u64) -> Result<Status, Status> {
+    if len == 0 {
+        return Ok(status::OK);
+    }
+    if len > isize::MAX as u64 || !crate::mm::memory::user_ptr_ok(text, len as usize) {
+        return Err(status::BAD_POINTER);
+    }
+    let console = proc.current_console();
+    let mut chunk = alloc::vec![0u8; (len as usize).min(CHUNK)];
+    let mut at = 0u64;
+    while at < len {
+        let mut n = ((len - at) as usize).min(CHUNK);
+        unsafe { core::ptr::copy_nonoverlapping((text + at) as *const u8, chunk.as_mut_ptr(), n) };
+        // A character cut by the chunk's end goes with the next chunk, so
+        // the console doesn't show it as two bad ones.
+        if at + (n as u64) < len {
+            n = complete_utf8(&chunk[..n]);
+        }
+        match &console {
+            Some(c) => c.write(&chunk[..n]),
+            None => crate::serial_println!("[NATIVE {}] {}", proc.pid, String::from_utf8_lossy(&chunk[..n]).trim_end()),
+        }
+        at += n as u64;
+    }
+    Ok(status::OK)
+}
+
+/// How much of `b` is whole UTF-8 characters, leaving out a character that
+/// starts in its last 3 bytes and doesn't end in it.
+fn complete_utf8(b: &[u8]) -> usize {
+    for back in 1..=b.len().min(3) {
+        let c = b[b.len() - back];
+        if c & 0xC0 == 0x80 {
+            continue; // a continuation byte: look further back for the lead
+        }
+        let need = match c {
+            0xF0.. => 4,
+            0xE0.. => 3,
+            0xC0.. => 2,
+            _ => 1,
+        };
+        return if need > back { b.len() - back } else { b.len() };
+    }
+    b.len()
+}

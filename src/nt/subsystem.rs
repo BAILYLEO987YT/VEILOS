@@ -96,6 +96,9 @@ pub trait Subsystem: Send + Sync {
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64;
     /// Optional: called on every scheduler tick to allow the subsystem to perform background work.
     fn tick(&self) -> Option<&'static str> { None }
+    /// The process is being torn down (loader::on_process_exit): release
+    /// what the subsystem holds for it (a native app's open files).
+    fn on_exit(&self, _proc: &crate::sched::process::Process) {}
 }
 
 // -----| kernel / nul subsystem |-----
@@ -112,23 +115,8 @@ impl Subsystem for NoopSubsystem {
 
 
 // -----| native veilos subsystem |-----
-
-pub struct NativeSubsystem;
-
-impl Subsystem for NativeSubsystem {
-    fn get_type(&self) -> SubsystemType { SubsystemType::VeilosNative }
-
-    fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, _arg3: u64) -> u64 {
-        // Route all VEILOS native syscalls (0x5000–0x5FFF) to the SDK dispatcher.
-        if id >= 0x5000 && id <= 0x5FFF {
-            return crate::userland::toolchain::dispatch_native_syscall(id, arg0, arg1, arg2);
-        }
-        match id {
-            1 => { println!("[NATIVE] sys_write: buffer at {:#X}", arg0); 0 }
-            _ => { println!("[NATIVE] Unknown syscall: {:#x}", id); u64::MAX }
-        }
-    }
-}
+//
+// Native apps (NATIVE_ABI_DESIGN.md) run with native::VeilSubsystem.
 
 // -----| windows nt subsystem |-----
 

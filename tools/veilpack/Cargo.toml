@@ -1,0 +1,15 @@
+[package]
+name = "veilpack"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Turns a linked PE into a native VEILOS app, checks one, and generates veil.h and veil.def (NATIVE_ABI_DESIGN.md §2)"
+
+# Not part of the kernel's build: run from outside the repo (the kernel's
+# .cargo/config.toml targets bare metal) as
+#   cargo run --manifest-path tools/veilpack/Cargo.toml -- ...
+[workspace]
+
+[dependencies]
+veil_abi = { path = "../../win32/veil_abi" }
+toml = "0.8"

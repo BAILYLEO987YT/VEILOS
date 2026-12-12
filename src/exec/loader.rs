@@ -171,7 +171,7 @@ fn load_and_spawn_pe_inner(
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     mapped_pages: &mut Vec<u64>,
 ) -> Result<Arc<Process>, &'static str> {
-    crate::serial_println!("\n[LOADER] >>> LOADING WINDOWS EXECUTABLE: {}", path);
+    crate::serial_println!("\n[LOADER] >>> LOADING EXECUTABLE: {}", path);
 
     // 1. Read binary data from VFS
     let file = crate::nt::file::open_mapped(path).map_err(|_| "Failed to read PE file from VFS")?;
@@ -184,17 +184,30 @@ fn load_and_spawn_pe_inner(
     };
     pe.print_info();
 
-    // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
-    // terminal window to show it (apps::open_file_absolute).
-    let is_console = {
+    let subsystem = {
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
-        data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]])) == Some(3)
+        data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]]))
     };
+    // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
+    // says what it may do, fixed now for the mode it starts in.
+    let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        Some(native_app(path, &file, &data, &pe)?)
+    } else {
+        None
+    };
+    // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
+    // terminal window to show it (apps::open_file_absolute). So does every
+    // native app for now: windowed ones come with the UI calls (step N3).
+    let is_console = subsystem == Some(3) || native.is_some();
 
     // 3. Map the EXE (headers + sections, relocated). Its DLLs are loaded and
     //    every import bound once the NT environment exists (3c below).
     let exe_entry_rva = pe.entry_point;
-    let mut linker = crate::exec::modules::Linker::new(path);
+    let mut linker = if native.is_some() {
+        crate::exec::modules::Linker::new_native(path)
+    } else {
+        crate::exec::modules::Linker::new(path)
+    };
     let mapped_image_base = {
         linker.load_exe(path, &file, &data, pe)?
     };
@@ -279,7 +292,12 @@ fn load_and_spawn_pe_inner(
     // Named by its file ("notepad.exe"): PS, the Task Manager, and the
     // scheduler's per-program profiles (all were "WindowsApp").
     let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
-    let mut process_inner = Process::new(pid, image, Box::new(WindowsSubsystem));
+    let native_started = native.as_ref().map(crate::native::log::start_note);
+    let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match native {
+        Some(app) => Box::new(crate::native::VeilSubsystem::new(app)),
+        None => Box::new(WindowsSubsystem),
+    };
+    let mut process_inner = Process::new(pid, image, subsystem_box);
     // The startup routine runs TLS callbacks and DllMains, then jumps to the
     // EXE's own entry point (modules::Linker::link).
     process_inner.entry_point = crate::exec::modules::INIT_ENTRY;
@@ -332,7 +350,7 @@ fn load_and_spawn_pe_inner(
         THREAD_MANAGER.lock().spawn_worker(
             pid,
             short_name,
-            ThreadSubsystem::Win32,
+            if native_started.is_some() { ThreadSubsystem::Native } else { ThreadSubsystem::Win32 },
             process.entry_point,
             0x8000,
             node_caps,
@@ -776,6 +794,9 @@ fn load_and_spawn_pe_inner(
         owned.extend_from_slice(mapped_pages);
     }
     mapped_pages.clear();
+    if let Some(note) = native_started {
+        crate::native::log::started(&process, note);
+    }
 
     // 8. Spawn the Process Execution Task onto the Async Executor.
     crate::trace_println!("[LOADER] Spawning Execution Fiber for Pid={}...", pid);
@@ -786,6 +807,71 @@ fn load_and_spawn_pe_inner(
 
     crate::trace_println!("[LOADER] Successfully prepared Windows executable at {:#X}", mapped_image_base + exe_entry_rva);
     Ok(process)
+}
+
+/// The native app at `path` as the kernel runs it: its `.veil` manifest
+/// read and checked, and the abilities it has for the mode it starts in
+/// (NATIVE_ABI_DESIGN.md §7, §9), fixed from now on. Refused: no manifest or
+/// a bad one, a newer ABI than this kernel's, delay-loaded imports (a native
+/// app has no loader of its own to resolve them with).
+fn native_app(
+    path: &str,
+    file: &crate::nt::file::SharedFile,
+    headers: &[u8],
+    pe: &PeFile,
+) -> Result<crate::native::App, &'static str> {
+    let opt = u32::from_le_bytes(headers[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
+    if headers.get(opt..opt + 2) != Some(&[0x0B, 0x02][..]) {
+        return Err("a native app must be a 64-bit (PE32+) image");
+    }
+    // Data directory 13: delay-load imports.
+    let count = headers.get(opt + 108..opt + 112).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    if count > 13 {
+        let at = opt + 112 + 13 * 8;
+        let dir = headers.get(at..at + 8).map_or([0u8; 8], |b| b.try_into().unwrap());
+        if dir != [0u8; 8] {
+            return Err("a native app can't have delay-loaded imports");
+        }
+    }
+
+    let mut found = pe.sections.iter().filter(|s| s.name == veil_abi::SECTION_NAME);
+    let section = found.next().ok_or("this native app has no .veil manifest section (pack it with veilpack)")?;
+    if found.next().is_some() {
+        return Err("this native app has more than one .veil section");
+    }
+    let size = (section.size_of_raw_data as usize).min(veil_abi::manifest::MAX_SIZE);
+    let mut bytes = alloc::vec![0u8; size];
+    let n = file.read_at(section.pointer_to_raw_data as u64, &mut bytes).map_err(|_| "can't read the native app's manifest")?;
+    bytes.truncate(n);
+    let manifest = veil_abi::Manifest::parse(&bytes).map_err(|e| {
+        crate::serial_println!("[LOADER] {}: bad manifest: {:?}", path, e);
+        e.describe()
+    })?;
+    let wanted = manifest.header.abi_version;
+    if wanted >> 16 != veil_abi::ABI_VERSION >> 16 || wanted > veil_abi::ABI_VERSION {
+        crate::serial_println!("[LOADER] {}: needs native ABI {:#x}, this kernel has {:#x}", path, wanted, veil_abi::ABI_VERSION);
+        return Err("this native app needs a newer VEILOS");
+    }
+
+    let performance = crate::security::policy::performance();
+    let folder = match path.rsplit_once('/') {
+        Some(("", _)) | None => String::from("/"),
+        Some((dir, _)) => String::from(dir),
+    };
+    let app = crate::native::App {
+        id: String::from(manifest.id),
+        name: String::from(manifest.name),
+        version: String::from(manifest.version),
+        folder,
+        abilities: manifest.abilities_in(performance),
+        performance,
+    };
+    crate::serial_println!(
+        "[LOADER] native app {} ({}), {} Mode, abilities: {}",
+        app.id, path, if performance { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities)
+    );
+    Ok(app)
 }
 
 async fn process_execution_task(process: Arc<Process>, teb_base: u64) {
@@ -874,6 +960,8 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if let Some(console) = process.console.as_ref().filter(|c| c.pid() == process.pid) {
         console.finish(*process.exit_code.lock());
     }
+    // A native app's files (native/file.rs) are closed and written back.
+    process.subsystem.on_exit(process);
     match process.handles.try_lock() {
         Some(mut h) => { h.close_all(); }
         None => crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid),

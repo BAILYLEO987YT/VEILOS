@@ -1,0 +1,15 @@
+[package]
+name = "hello-native"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+veil = { path = "../../veil" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[workspace]

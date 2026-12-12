@@ -254,8 +254,7 @@ impl SyscallFuzzer {
             0x4B, 0x52, 0x53,
             // Win32 User
             0x4001, 0x4002, 0x4003, 0x4006, 0x4007, 0x400C, 0x4010,
-            // VEILOS native
-            0x5001, 0x5002, 0x5010, 0x5020, 0x5021,
+            // (Native app calls go to their own subsystem from N1, not this one.)
         ];
 
         let adversarial_args: &[u64] = &[
