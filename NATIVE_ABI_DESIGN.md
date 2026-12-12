@@ -371,6 +371,9 @@ N× on N CPUs in QEMU (4 CPUs: ≥3.5×), and no desktop stutter while it runs.
     everything runs on the calling thread: that run found the piece-size bug
     above, and passes since; in Performance Mode it gets one worker on CPU 0
     and passes.
+  - After that fix, again with 4 CPUs: `crew_bench_c` twice (best 3.35 and
+    3.59×, median 3.25 and 3.50×) and `crew_bench_rs` in Security Mode (3
+    workers, best 2.98×) pass and are torn down.
 
 ### 5. Mesh offload
 
