@@ -1927,7 +1927,8 @@ impl Subsystem for WindowsSubsystem {
                 // abort() / terminate()
                 crate::serial_println!("[CRT] abort() called — terminating process");
                 if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                    proc.terminate(-1);
+                    // Its threads stop (the caller on its way out of this call).
+                    crate::nt::process::kill_process(&proc, -1);
                 }
                 crate::arch::interrupts::USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
                 0
@@ -2302,7 +2303,7 @@ impl Subsystem for WindowsSubsystem {
             0x9110 => {       // terminate → terminate process, don't freeze kernel
                 crate::serial_println!("[CRT] terminate() called");
                 if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                    proc.terminate(-3);
+                    crate::nt::process::kill_process(&proc, -3);
                 }
                 crate::arch::interrupts::USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
                 unsafe { crate::exec::loader::return_from_usermode() }

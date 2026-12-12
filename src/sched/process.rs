@@ -175,7 +175,10 @@ impl Process {
         match action {
             FilterAction::Deny  => return denied,
             FilterAction::Kill  => {
-                self.terminate(-1);
+                // Every thread stops, not just the caller's process record:
+                // a process kept until its last thread is out (reap_zombies)
+                // would otherwise run on with working system calls.
+                crate::nt::process::kill_process(self, -1);
                 return denied;
             }
             FilterAction::Audit => {

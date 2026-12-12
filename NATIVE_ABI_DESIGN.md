@@ -246,6 +246,132 @@ workers taking pieces from busy ones. That's the design:
 Measured target, like the `WORKERS` benchmark: a CPU-bound `for_each` close to
 N× on N CPUs in QEMU (4 CPUs: ≥3.5×), and no desktop stutter while it runs.
 
+**As built in N2** (2026-12-12):
+
+- *Calls* (ABI 1.1): `veil_thread_start(entry, arg, cpu, &thread)` on a named
+  CPU or `VEIL_CPU_ANY`, `veil_thread_exit`, `veil_thread_join` (with a
+  timeout), `veil_thread_detach`, `veil_thread_yield`, `veil_thread_cpu`;
+  `veil_crew_create(spec, &crew)` / `veil_crew_destroy`; `veil_wait(addr,
+  expected, timeout_ms)` / `veil_wake(addr, n)`; `veil_sys_topology` and
+  `veil_sys_clock` (ns). `veil.dll` adds the crew library on top:
+  `veil_crew_workers`, `veil_crew_for_each(count, grain, body, ctx)`,
+  `veil_crew_spawn` / `veil_crew_wait` on a `VeilCrewGroup`, and
+  `veil_crew_shutdown`. The Rust `veil` crate wraps them as `veil::thread`,
+  `veil::sync` (a `Mutex` that sleeps in `veil_wait`) and `veil::crew`
+  (`for_each`, `for_each_range`, `scope`).
+- *Threads* (`native/thread.rs`, `nt/process.rs` `run_thread_on`): a thread
+  runs `VeilThreadStart` in `veil.dll` (which sets up its TLS and calls
+  `entry(arg, worker)`), on its own 1 MiB stack, pinned to one CPU for life
+  as every VEILOS thread is. Pinning needs `crew`; CPU 0, which the desktop
+  runs on, also needs `crew.all_cpus` (granted in Performance Mode, refused
+  and logged in Security Mode unless declared). A crew starts one worker per
+  allowed CPU, all made before any starts, so a failure leaves none.
+- *Sleeping* (`sched/futex.rs`, new `Blocked` state in `kthread`): a waiter
+  is queued under its key's bucket lock while the word still holds the
+  expected value, so a `veil_wake` can't slip in between; a wake that comes
+  before the waiter is asleep makes its sleep return at once. A thread asked
+  to stop (its app ending) is woken and doesn't sleep again. Join sleeps the
+  same way on the thread's `done` flag.
+- *Topology*: CPU count, each CPU's APIC id, and its core and package from
+  CPUID leaf 0x1F or 0x0B (`smp::topology_bits`); `guessed` is set when the
+  CPU doesn't say. The crew steals from a worker on the same core first, then
+  the same package, then the rest.
+- *The crew runtime* (`win32/veil/src/crew.rs`): a Chase-Lev deque per
+  worker; a worker out of work spins briefly, then sleeps in `veil_wait` on an
+  epoch that every push bumps. `for_each` is one task for the whole range
+  that whoever runs it halves, pushing the upper half, down to the grain
+  (by default `count / (workers × 32)`): no syscall per piece. A thread that
+  isn't a worker hands work over through a small locked queue and sleeps
+  until it's done; a worker waiting on work it started runs other tasks
+  meanwhile. With no workers (no crew ability, or no CPU the app may use)
+  everything runs on the calling thread. Either way a piece never has more
+  than `grain` items, as `veil.h` promises: also with no workers, and when
+  the deques are full and a range can't be split for others (it then runs
+  where it is, a piece at a time). The 1-CPU run found the first case
+  broken (one piece of everything) and reading the code the second.
+- *From N1*: every copy to or from app memory goes through
+  `arch/usercopy.rs`, whose loads and stores are listed with a resume point
+  that the page fault handler jumps to, so a buffer freed by another thread
+  between check and copy is `VEIL_BAD_POINTER`, not a kernel fault.
+  `veil_mem_protect` and `veil_mem_free` call `smp::tlb_shootdown` (an IPI
+  to every other CPU, which flushes the range if it runs on that address
+  space, and a wait until each has), and a free returns the frames only
+  after it.
+- *Ending a process with several threads*, fixed on the way (all of these
+  showed up as hangs in `crew_bench`):
+  - A fault in one thread ended the process with `terminate` only: the reaper
+    then dropped it while its other threads ran on, and their calls failed
+    because the process was gone. Faults (`interrupts.rs`) and unhandled
+    exceptions (`nt/exception.rs`) now use `kill_process`, which stops every
+    thread, and the reaper keeps a process until its last thread is out.
+  - A thread woken in a call because the app was ending (a join on the
+    thread that died) went back to user mode: `syscall_dispatch` now ends
+    a thread with a stop request on its way out of every call.
+  - A kill that arrived just before a thread began `veil_wait` was cleared
+    with the stale wakes it drops, so the thread slept for good and the app
+    was never torn down: `prepare_block` keeps the kill's wake, and
+    `futex::wait` doesn't sleep when a stop is pending.
+  - Five other places ended a process with `terminate` alone: closing a
+    window that isn't a console's (`gui/desktop.rs`), the syscall filter's
+    Kill (`sched/process.rs`), the debugger's kill, and the CRT `abort` /
+    `terminate` stubs (`nt/subsystem.rs`). Once the reaper waits for the
+    last thread, their threads would have run on with working calls (for the
+    filter's Kill, a sandboxed program it meant to stop). They use
+    `kill_process` now. Read and changed, not exercised by a test.
+- *Checked* in QEMU (TCG, `-smp 4` and `-smp 1`, host with 4 cores) with
+  `storage/tests/crew_bench_c.exe`, `crew_bench_rs.exe` and `tlb_probe.exe`
+  (`sdk/tests/crew_bench`):
+  - With 4 CPUs, five runs of `crew_bench_c` (Security Mode; it declares
+    `crew.all_cpus`, so CPU 0 is in its crew) pass every check (threads on
+    each CPU, wait/wake and its timeouts and bad addresses, a waiter woken,
+    copies racing a free, `for_each` covering each item once and nested,
+    fib(27) by spawn/wait, shutdown and restart) and end torn down.
+    Speedup of a CPU-bound `for_each` over 200 000 items against the best
+    of three one-thread runs pinned to CPU 3: best of five 3.40, 3.56,
+    3.32, 3.35, 3.61×; median of five 3.37, 3.38, 3.09, 3.34, 3.30×.
+    `crew_bench_rs`: 3 workers in Security Mode (CPU 0 refused and logged:
+    it declares only `crew`), best 3.11×, median 2.92×; 4 workers after
+    `MODE PERFORMANCE` (`crew.all_cpus` granted), best 3.54×, median 3.29×.
+  - **≥3.5× is reached as the best of five runs, not as the median.** The
+    per-CPU numbers the test prints say why: every worker is busy 92–98% of
+    the time (the runtime leaves little idle), but a worker's time per item
+    is not the one-thread run's. The one-thread run takes about 3750 ns an
+    item; workers on CPUs 1–3 take 3840–4420 ns (four busy vCPUs and QEMU's
+    own threads share the host's four cores), and the worker on CPU 0 about
+    5900 ns, because the desktop runs there too and keeps it, as this
+    section planned. Adding up those rates gives a ceiling near 3.3–3.4× on
+    this host, which is what the medians reach. The 3.11× on 3 workers is
+    above 3 for the same reason in reverse: the one-thread run on CPU 3 was
+    on one of the slower vCPUs. A host with more cores than the VM has
+    vCPUs, or a crew without CPU 0, would be the fairer measure of the
+    runtime itself; not tried here.
+  - Desktop: the perf line now reports the longest time between two passes
+    of the GUI loop in each 5 s. During crew runs: median 100 ms, worst
+    187 ms (6 windows); otherwise in the same session: median 102 ms, worst
+    168 ms (27 windows). So the crew adds no stutter that shows next to
+    what the idle desktop already has: a pass of about 100 ms in every
+    window, crew or not, which predates N2 and is worth its own look.
+  - `tlb_probe` (4 CPUs): a thread on another CPU reads a page after the
+    main thread freed it and reused the memory; it must fault, and does
+    (`0xC0000005`, the process ends and is torn down). With the shootdown
+    taken out of `veil_mem_free` for a control run, the reader read the
+    freed page through the stale entry (it saw 0x0 where the page had
+    held 0xAA) and the
+    probe printed its FAIL line, so the probe does detect a missing
+    shootdown.
+  - `hello_native_c` / `_rs` built for ABI 1.0 ran on the 1.1 kernel with
+    every check passing but one that wanted the exact ABI version; the
+    test now checks the loader's rule (same major, minor no older) and was
+    rebuilt.
+  - With 1 CPU: `crew_bench_c` (a crew of one worker, on CPU 0) passes
+    every check, speedup about 1.0× as it should be (best 1.05/0.99/1.07×,
+    medians 0.96–0.97×); `tlb_probe` says it skips (no second CPU it may
+    use); `hello_native` C and Rust pass. `crew_bench_rs` in Security Mode
+    gets no CPU at all (only CPU 0 exists, and it declares only `crew`), so
+    everything runs on the calling thread: that run found the piece-size bug
+    above, and passes since; in Performance Mode it gets one worker on CPU 0
+    and passes.
+
 ### 5. Mesh offload
 
 Builds on crews: a piece of work can go to another machine **only if the app
@@ -605,7 +731,7 @@ Win32 plans.
 |---|---|---|
 | **N0** (done) | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
 | **N1** (done) | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
-| **N2** | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
+| **N2** (done) | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
 | **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |

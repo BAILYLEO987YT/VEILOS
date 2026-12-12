@@ -802,7 +802,7 @@ impl DesktopWindowManager {
                 // Non-Win32 window: just terminate the owning process.
                 if pid > 0 {
                     if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                        proc.terminate(0);
+                        crate::nt::process::kill_process(&proc, 0);
                     }
                 }
             }
