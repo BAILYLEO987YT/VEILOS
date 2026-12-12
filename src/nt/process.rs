@@ -43,6 +43,7 @@ pub struct Start {
     pub teb: u64,
     pub rcx: u64,
     pub rdx: u64,
+    pub r8: u64,
 }
 
 pub struct ThreadObj {
@@ -98,11 +99,16 @@ pub fn start_thread(process: Arc<Process>, thread: Arc<ThreadObj>) {
 
 /// Start `thread` on a new kthread on this CPU.
 pub fn run_thread_here(process: Arc<Process>, thread: Arc<ThreadObj>) {
-    let cpu = crate::arch::smp::cpu_index();
+    run_thread_on(crate::arch::smp::cpu_index(), process, thread);
+}
+
+/// Start `thread` (counted as live already) on a new kthread on CPU `cpu`
+/// (an online one), where it stays.
+pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) {
     let (pid, cr3) = (process.pid, process.cr3);
     crate::arch::smp::USER_THREADS[cpu].fetch_add(1, Ordering::AcqRel);
     let t = thread.clone();
-    let id = crate::sched::kthread::spawn_user("user-thread", cr3, pid, move || {
+    let id = crate::sched::kthread::spawn_user_on(cpu, "user-thread", cr3, pid, move || {
         unsafe {
             let user = crate::sched::kthread::current_user();
             (*user).dying = &process.dying as *const AtomicBool as usize;
@@ -110,7 +116,7 @@ pub fn run_thread_here(process: Arc<Process>, thread: Arc<ThreadObj>) {
         }
         if !process.dying.load(Ordering::Acquire) {
             let s = t.start;
-            unsafe { crate::exec::loader::launch_into_usermode_with(s.rip, s.rsp, s.teb, s.rcx, s.rdx) };
+            unsafe { crate::exec::loader::launch_into_usermode_with(s.rip, s.rsp, s.teb, s.rcx, s.rdx, s.r8) };
             // Back here by the long jump out of ring 3 (thread or process
             // exit, a fault, a kill), with interrupts still off.
             x86_64::instructions::interrupts::enable();
@@ -120,6 +126,11 @@ pub fn run_thread_here(process: Arc<Process>, thread: Arc<ThreadObj>) {
         crate::arch::smp::USER_THREADS[cpu].fetch_sub(1, Ordering::AcqRel);
     });
     thread.kthread.store(id, Ordering::Release);
+}
+
+/// What a wait for `thread` to stop sleeps on (sched/futex.rs).
+pub fn done_key(thread: &ThreadObj) -> crate::sched::futex::Key {
+    crate::sched::futex::Key { space: 0, addr: &thread.done as *const AtomicBool as u64 }
 }
 
 /// A thread has left user mode for good. The last one out ends the process.
@@ -139,15 +150,18 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         process.dying.store(true, Ordering::Release);
         thread.done.store(true, Ordering::Release);
         // Every thread's own pages, then the process.
-        for t in process.threads.lock().iter() {
+        let threads: Vec<Arc<ThreadObj>> = process.threads.lock().clone();
+        for t in &threads {
             free_pages(&mut t.pages.lock());
             t.done.store(true, Ordering::Release);
+            crate::sched::futex::wake(done_key(t), u32::MAX);
         }
         crate::exec::loader::on_process_exit(process);
         process.ended.store(true, Ordering::Release);
     } else {
         free_pages(&mut thread.pages.lock());
         thread.done.store(true, Ordering::Release);
+        crate::sched::futex::wake(done_key(thread), u32::MAX);
         crate::exec::loader::invalidate_exec_context();
         crate::serial_println!("[NT] pid {}: thread {} exited with {}", process.pid, thread.tid, code as i32);
     }
@@ -227,17 +241,51 @@ pub fn spawn_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64) -> 
     if entry == 0 {
         return Err(status::PROCEDURE_NOT_FOUND);
     }
+    // Stack: its size in pages in the upper half of `flags`, at least the
+    // default.
+    let suspended = flags as u32 & 4 != 0; // CREATE_SUSPENDED
+    let t = new_thread(proc, entry, [start, param, 0], (flags >> 32) * 0x1000, false, suspended)?;
+    proc.threads.lock().push(t.clone());
+    if !suspended {
+        proc.live_threads.fetch_add(1, Ordering::AcqRel);
+        start_thread(proc.clone(), t.clone());
+    }
+    Ok(t)
+}
+
+/// A thread of `proc`, not started yet nor listed in `proc.threads`: a
+/// stack of at least `stack_size` bytes (at least the default) and a TEB,
+/// entering user mode at `rip` with `args` in RCX, RDX and R8. With `tls`,
+/// it also gets its own TLS blocks, copied from each module's template as
+/// the loader made the first thread's (native threads: nothing in user mode
+/// does it for them, as ntdll does for a Windows program's).
+pub fn new_thread(proc: &Arc<Process>, rip: u64, args: [u64; 3], stack_size: u64, tls: bool, suspended: bool) -> Result<Arc<ThreadObj>, NtStatus> {
     let tid = alloc_tid();
     let mut pages = Vec::new();
 
-    // Stack: its size in pages in the upper half of `flags`, at least the
-    // default, zero pages as they're touched. A gap below it catches overflow.
-    let stack_size = ((flags >> 32) * 0x1000).max(THREAD_STACK).next_multiple_of(0x1_0000);
+    // Zero pages as they're touched; a gap below catches overflow.
+    let stack_size = stack_size.max(THREAD_STACK).next_multiple_of(0x1_0000);
     let stack_base = NEXT_STACK.fetch_add(stack_size + THREAD_STACK, Ordering::Relaxed);
     let stack_top = stack_base + stack_size;
     // As if called: a null return address and home space.
     let rsp = stack_top - 40;
-    let teb = crate::exec::loader::alloc_teb_range(2);
+
+    // TLS: the pointer array, then each module's block (64-byte aligned),
+    // after the TEB's two pages.
+    let templates = if tls { proc.linker.lock().as_ref().map(|l| l.tls_templates()).unwrap_or_default() } else { Vec::new() };
+    let array_bytes = nt_abi::layout::TLS_ARRAY_SLOTS as u64 * 8;
+    let mut tls_bytes = if templates.is_empty() { 0 } else { array_bytes };
+    let mut blocks = Vec::new();
+    for &(index, start, end, zero) in &templates {
+        if index as usize >= nt_abi::layout::TLS_ARRAY_SLOTS {
+            continue;
+        }
+        let len = end.saturating_sub(start) + zero;
+        blocks.push((index, start, end.saturating_sub(start), tls_bytes));
+        tls_bytes = (tls_bytes + len).next_multiple_of(64);
+    }
+    let tls_pages = tls_bytes.div_ceil(0x1000);
+    let teb = crate::exec::loader::alloc_teb_range(2 + tls_pages);
     let peb = proc.nt_env.lock().peb_base;
 
     // All of this goes into `proc`'s address space, which needn't be the
@@ -246,7 +294,7 @@ pub fn spawn_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64) -> 
     let mapped = crate::mm::address_space::with(proc.cr3, || {
         crate::nt::demand::add_zero(stack_base, stack_size);
         // TEB: like the first thread's (loader.rs), sharing its PEB.
-        map_user(teb, 2, false, &mut pages)?;
+        map_user(teb, 2 + tls_pages, false, &mut pages)?;
         unsafe {
             use nt_abi::layout::*;
             let w = |o: usize, v: u64| core::ptr::write_unaligned((teb as usize + o) as *mut u64, v);
@@ -258,6 +306,17 @@ pub fn spawn_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64) -> 
             w(TEB_PROCESS_ID, proc.pid as u64);
             w(TEB_THREAD_ID, tid as u64);
             w(TEB_PEB, peb);
+            if tls_pages > 0 {
+                let area = teb + 0x2000;
+                for &(index, start, len, at) in &blocks {
+                    // The template is the module's own (relocated) data.
+                    if len > 0 {
+                        core::ptr::copy_nonoverlapping(start as *const u8, (area + at) as *mut u8, len as usize);
+                    }
+                    core::ptr::write_unaligned((area + index as u64 * 8) as *mut u64, area + at);
+                }
+                w(0x58, area); // TEB.ThreadLocalStoragePointer
+            }
         }
         Ok(())
     });
@@ -268,17 +327,10 @@ pub fn spawn_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64) -> 
     {
         let mut vad = proc.vad.lock();
         vad.record_image(stack_base, stack_size as usize);
-        vad.record_image(teb, 0x2000);
+        vad.record_image(teb, ((2 + tls_pages) * 0x1000) as usize);
     }
-
-    let suspended = flags as u32 & 4 != 0; // CREATE_SUSPENDED
-    let t = Arc::new(ThreadObj::new(proc.pid, tid, Start { rip: entry, rsp, teb, rcx: start, rdx: param }, suspended, pages));
-    proc.threads.lock().push(t.clone());
-    if !suspended {
-        proc.live_threads.fetch_add(1, Ordering::AcqRel);
-        start_thread(proc.clone(), t.clone());
-    }
-    Ok(t)
+    let start = Start { rip, rsp, teb, rcx: args[0], rdx: args[1], r8: args[2] };
+    Ok(Arc::new(ThreadObj::new(proc.pid, tid, start, suspended, pages)))
 }
 
 /// NtTerminateThread(handle, code).

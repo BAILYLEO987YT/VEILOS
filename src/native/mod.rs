@@ -7,8 +7,10 @@
 //
 // The rules every call keeps:
 // - A pointer the app passes is checked before the kernel touches it
-//   (mm::memory::user_ptr_ok to read, user_ptr_writable to write); a bad one
-//   is VEIL_BAD_POINTER, never a kernel fault.
+//   (mm::memory::user_ptr_ok to read, user_ptr_writable to write), and then
+//   copied with arch::usercopy, which turns a page another thread freed in
+//   between into an error too: a bad pointer is VEIL_BAD_POINTER, never a
+//   kernel fault.
 // - An ability the manifest didn't declare is refused (VEIL_DENIED) and
 //   logged (log.rs). The abilities are fixed when the app starts, for the
 //   mode it started in (§9), and on top of them the user's own limits (their
@@ -19,10 +21,12 @@
 pub mod log;
 mod file;
 mod process;
+mod thread;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
-use veil_abi::{call, status, Status};
+use veil_abi::{call, status, Handle, Status};
 
 use crate::nt::subsystem::{Subsystem, SubsystemType};
 use crate::sched::process::Process;
@@ -62,14 +66,61 @@ impl App {
     }
 }
 
+/// What a handle stands for.
+pub enum Object {
+    File(file::OpenFile),
+    Thread(Arc<crate::nt::process::ThreadObj>),
+    Crew(Arc<thread::Crew>),
+}
+
+/// The most handles an app has at once.
+const HANDLES_MAX: usize = 4096;
+
+/// The app's handles: files, threads, crews.
+pub struct Handles {
+    next: Handle,
+    map: BTreeMap<Handle, Object>,
+}
+
+impl Handles {
+    fn new() -> Self {
+        Self { next: 4, map: BTreeMap::new() }
+    }
+
+    fn insert(&mut self, o: Object) -> Option<Handle> {
+        if self.map.len() >= HANDLES_MAX {
+            return None;
+        }
+        // Multiples of 4, never 0, not reused until the counter wraps
+        // (which 2^62 handles never reach).
+        let h = self.next;
+        self.next += 4;
+        self.map.insert(h, o);
+        Some(h)
+    }
+
+    fn get(&self, h: Handle) -> Option<&Object> {
+        self.map.get(&h)
+    }
+
+    fn remove(&mut self, h: Handle) -> Option<Object> {
+        self.map.remove(&h)
+    }
+
+    /// Remove `h` if it is the kind `is` accepts.
+    fn remove_if(&mut self, h: Handle, is: impl Fn(&Object) -> bool) -> Option<Object> {
+        if self.map.get(&h).is_some_and(is) { self.map.remove(&h) } else { None }
+    }
+}
+
 pub struct VeilSubsystem {
     app: App,
-    files: spin::Mutex<file::Files>,
+    handles: spin::Mutex<Handles>,
 }
 
 impl VeilSubsystem {
     pub fn new(app: App) -> Self {
-        Self { app, files: spin::Mutex::new(file::Files::new()) }
+        Self { app, handles: spin::Mutex::new(Handles::new()) }
     }
 
     /// Ok if the app declared `bit`; else the refusal is logged and the
@@ -95,8 +146,20 @@ const IMPLEMENTED: &[u64] = &[
     call::FILE_CLOSE,
     call::FILE_STAT,
     call::CONSOLE_WRITE,
+    call::THREAD_START,
+    call::THREAD_EXIT,
+    call::THREAD_JOIN,
+    call::THREAD_DETACH,
+    call::THREAD_CPU,
+    call::THREAD_YIELD,
+    call::CREW_CREATE,
+    call::CREW_DESTROY,
+    call::WAIT,
+    call::WAKE,
     call::SYS_VERSION,
     call::SYS_HAS,
+    call::SYS_TOPOLOGY,
+    call::SYS_CLOCK,
 ];
 
 fn ret(r: Result<Status, Status>) -> u64 {
@@ -107,11 +170,27 @@ fn ret(r: Result<Status, Status>) -> u64 {
 
 /// Write `value` to the app's memory at `ptr`, checked.
 fn put<T: Copy>(ptr: u64, value: T) -> Result<(), Status> {
-    if !crate::mm::memory::user_ptr_writable(ptr, core::mem::size_of::<T>()) {
+    if !crate::mm::memory::user_ptr_writable(ptr, core::mem::size_of::<T>()) || !crate::arch::usercopy::put(ptr, value) {
         return Err(status::BAD_POINTER);
     }
-    unsafe { core::ptr::write_unaligned(ptr as *mut T, value) };
     Ok(())
+}
+
+/// Read a `T` from the app's memory at `ptr`, checked.
+fn get<T: Copy + Default>(ptr: u64) -> Result<T, Status> {
+    if !crate::mm::memory::user_ptr_ok(ptr, core::mem::size_of::<T>()) {
+        return Err(status::BAD_POINTER);
+    }
+    crate::arch::usercopy::get(ptr).ok_or(status::BAD_POINTER)
+}
+
+/// A timeout in milliseconds as a TICKS deadline (None: no limit).
+fn deadline(timeout_ms: u64) -> Option<u64> {
+    if timeout_ms == veil_abi::WAIT_FOREVER {
+        return None;
+    }
+    let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    Some(now.saturating_add(timeout_ms))
 }
 
 impl Subsystem for VeilSubsystem {
@@ -143,15 +222,32 @@ impl Subsystem for VeilSubsystem {
             call::FILE_CLOSE => file::close(self, a0),
             call::FILE_STAT => file::stat(self, proc, a0, a1, a2),
             call::CONSOLE_WRITE => file::console_write(proc, a0, a1),
+            call::THREAD_START => thread::start(self, proc, a0, a1, a2 as u32, a3),
+            call::THREAD_EXIT => thread::exit(proc, a0 as u32),
+            call::THREAD_JOIN => thread::join(self, proc, a0, a1, a2),
+            call::THREAD_DETACH => thread::detach(self, a0),
+            call::THREAD_CPU => Ok(crate::arch::smp::cpu_index() as Status),
+            call::THREAD_YIELD => {
+                crate::sched::kthread::yield_now();
+                Ok(status::OK)
+            }
+            call::CREW_CREATE => thread::crew_create(self, proc, a0, a1),
+            call::CREW_DESTROY => thread::crew_destroy(self, a0),
+            call::WAIT => thread::wait(proc, a0, a1 as u32, a2),
+            call::WAKE => thread::wake(proc, a0, a1 as u32),
             call::SYS_VERSION => put(a0, veil_abi::ABI_VERSION).map(|()| status::OK),
             call::SYS_HAS => Ok(IMPLEMENTED.contains(&a0) as Status),
+            call::SYS_TOPOLOGY => thread::topology(self, a0),
+            call::SYS_CLOCK => put(a0, crate::arch::time::now_ns()).map(|()| status::OK),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
 
     fn on_exit(&self, proc: &Process) {
-        // Its files close (and are written back once nothing else has them open).
-        self.files.lock().close_all();
+        // Its files close (and are written back once nothing else has them
+        // open); its threads have all stopped.
+        let handles = core::mem::take(&mut self.handles.lock().map);
+        drop(handles);
         log::ended(proc, &self.app);
     }
 }

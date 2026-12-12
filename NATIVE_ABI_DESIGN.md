@@ -196,17 +196,10 @@ New module `src/native/` (not `userland/`):
   and the security log. Not exercised by the test: a file outside the app's
   folder (the "allowed" log line) and a refusal by the user's own limits.
 
-**Left for N2** (they need more than one thread to matter):
-
-- A user buffer is checked and then copied. With one thread nothing can unmap
-  it in between; with a crew another thread can (`veil_mem_free`), and the
-  copy would fault in the kernel. The copies must become fault-tolerant (an
-  exception-table copy routine) or the address space must be held still for
-  the call.
-- `veil_mem_protect` and `veil_mem_free` flush the TLB of the CPU they run on
-  only. With a crew's threads on other CPUs, a page made read-only or freed
-  stays usable there until each CPU's TLB is flushed: they need a TLB
-  shootdown.
+**Left for N2**, both done in N2 (§4, "As built in N2"): user buffers are
+copied with fault-tolerant routines (`arch/usercopy.rs`), and
+`veil_mem_protect` / `veil_mem_free` do a TLB shootdown on every CPU before
+they return (and, for a free, before the frames are reused).
 
 Found on the way, not changed: on the Windows side, `nt::memory::
 nt_protect_to_page_flags` never sets NO_EXECUTE, so every `PAGE_READWRITE` and

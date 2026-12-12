@@ -6,3 +6,4 @@ pub mod interrupts;
 pub mod ioapic;
 pub mod smp;
 pub mod time;
+pub mod usercopy;

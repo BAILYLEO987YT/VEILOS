@@ -1191,6 +1191,157 @@ pub fn wake_aps() {
     });
 }
 
+/// Wake CPU `cpu` from `hlt` (the same IPI as `wake_aps`, to that CPU
+/// only): a thread there has become ready to run (kthread::unblock).
+pub fn wake_cpu(cpu: usize) {
+    if cpu >= MAX_CPUS || LAPIC_BASE.load(Ordering::Relaxed) == 0 || CPU_ONLINE.load(Ordering::Acquire) & (1u64 << cpu) == 0 {
+        return;
+    }
+    let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+    // Physical destination, level assert, fixed delivery.
+    let icr = 0x0000_4000 | crate::arch::interrupts::AP_TIMER_VECTOR as u32;
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        send_icr(id, icr);
+    });
+}
+
+/// CPU `cpu`'s local APIC id, if it is online.
+pub fn apic_id_of(cpu: usize) -> Option<u32> {
+    (cpu < MAX_CPUS && CPU_ONLINE.load(Ordering::Acquire) & (1u64 << cpu) != 0)
+        .then(|| unsafe { (*percpu_ptr(cpu)).apic_id } as u32)
+}
+
+/// How an APIC id splits into package, core and hardware thread: the low
+/// `smt_bits` number the threads of a core, the bits up to `package_shift`
+/// the core within its package, the rest the package. From CPUID leaf 0x1F
+/// (V2 extended topology), else 0x0B; the widths are the same on every CPU.
+/// Without either, each CPU counts as its own core of one package.
+pub struct TopologyBits {
+    pub smt_bits: u32,
+    pub package_shift: u32,
+    /// Neither leaf was there: the split is a guess.
+    pub guessed: bool,
+}
+
+pub fn topology_bits() -> TopologyBits {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let max = __cpuid(0).eax;
+    let leaf = [0x1Fu32, 0x0B].into_iter().find(|&l| max >= l && __cpuid_count(l, 0).ebx & 0xFFFF != 0);
+    let Some(leaf) = leaf else {
+        return TopologyBits { smt_bits: 0, package_shift: 32, guessed: true };
+    };
+    let (mut smt_bits, mut package_shift) = (0, 0);
+    for sub in 0..8 {
+        let r = __cpuid_count(leaf, sub);
+        let kind = (r.ecx >> 8) & 0xFF;
+        if kind == 0 {
+            break;
+        }
+        let shift = r.eax & 0x1F;
+        if kind == 1 {
+            smt_bits = shift;
+        }
+        // The last level's shift is the package's.
+        package_shift = shift;
+    }
+    TopologyBits { smt_bits, package_shift: package_shift.max(smt_bits), guessed: false }
+}
+
+// ── TLB shootdown ──────────────────────────────────────────────────────
+//
+// Each CPU caches translations in its own TLB, and flushing it (invlpg, a
+// CR3 write) only affects that CPU. When a page of an address space other
+// CPUs may be using is unmapped or loses a permission, they must flush it
+// too before the change can be relied on, and before an unmapped page's
+// frame is reused. `tlb_shootdown` asks every other CPU, by IPI, to flush
+// the range if it runs on that address space now (a CPU that switches to it
+// later loads CR3, which flushes everything not global), and waits until all
+// have done it.
+//
+// One shootdown runs at a time. While waiting for its turn a CPU answers
+// the one in progress itself, so two CPUs starting one at once, with
+// interrupts off, can't wait for each other forever. The caller must hold
+// no spinlock another CPU could be spinning on with interrupts off: that
+// CPU couldn't take the IPI.
+
+/// The shootdown IPI. In priority class 15, so a raised IRQL (CR8, Windows
+/// drivers) never holds it back.
+pub const TLB_VECTOR: u8 = 0xFD;
+
+static SHOOTDOWN_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SHOOTDOWN_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHOOTDOWN_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHOOTDOWN_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// CPUs that haven't flushed yet for the shootdown in progress.
+static SHOOTDOWN_PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Flush `start .. end` of the current address space from this CPU's TLB:
+/// page by page for a few pages, else all of it.
+fn flush_local(start: u64, end: u64) {
+    let pages = end.saturating_sub(start).div_ceil(4096);
+    if pages > 32 {
+        x86_64::instructions::tlb::flush_all();
+    } else {
+        for i in 0..pages {
+            x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(start + i * 4096));
+        }
+    }
+}
+
+/// This CPU's part of the shootdown in progress, if it has one.
+pub fn tlb_service() {
+    let me = cpu_index();
+    if me >= MAX_CPUS || SHOOTDOWN_PENDING.load(Ordering::Acquire) & (1u64 << me) == 0 {
+        return;
+    }
+    if crate::mm::address_space::active() == SHOOTDOWN_CR3.load(Ordering::Acquire) {
+        flush_local(SHOOTDOWN_START.load(Ordering::Acquire), SHOOTDOWN_END.load(Ordering::Acquire));
+    }
+    SHOOTDOWN_PENDING.fetch_and(!(1u64 << me), Ordering::AcqRel);
+}
+
+/// Make every CPU forget translations of `start .. end` in the address
+/// space at `cr3` (this one included, if it runs on it), and return once
+/// they have. Call holding no spinlock (see above).
+pub fn tlb_shootdown(cr3: u64, start: u64, end: u64) {
+    if crate::mm::address_space::active() == cr3 {
+        flush_local(start, end);
+    }
+    let me = cpu_index();
+    let others = CPU_ONLINE.load(Ordering::Acquire) & !(1u64 << me);
+    if others == 0 || LAPIC_BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        while SHOOTDOWN_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            tlb_service();
+            core::hint::spin_loop();
+        }
+        SHOOTDOWN_CR3.store(cr3, Ordering::Release);
+        SHOOTDOWN_START.store(start, Ordering::Release);
+        SHOOTDOWN_END.store(end, Ordering::Release);
+        SHOOTDOWN_PENDING.store(others, Ordering::Release);
+        // "All excluding self", level assert, fixed delivery.
+        unsafe { send_icr(0, 0x000C_4000 | TLB_VECTOR as u32) };
+        let t0 = crate::arch::time::now_ms();
+        let mut warned = false;
+        while SHOOTDOWN_PENDING.load(Ordering::Acquire) & others != 0 {
+            core::hint::spin_loop();
+            // A CPU that went offline (S3) answers nothing: not waited for.
+            let online = CPU_ONLINE.load(Ordering::Acquire);
+            SHOOTDOWN_PENDING.fetch_and(online, Ordering::AcqRel);
+            if !warned && crate::arch::time::now_ms().saturating_sub(t0) > 1000 {
+                warned = true;
+                crate::serial_println!(
+                    "[SMP] TLB shootdown: CPUs {:#x} haven't answered in 1 s (interrupts off?); still waiting",
+                    SHOOTDOWN_PENDING.load(Ordering::Acquire)
+                );
+            }
+        }
+        SHOOTDOWN_BUSY.store(false, Ordering::Release);
+    });
+}
+
 /// At a kernel panic: an NMI to every other CPU, whose handler halts it for
 /// good once `crash::stopping()` (interrupts.rs). Waits a little at most.
 pub fn stop_others() {

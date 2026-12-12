@@ -11,6 +11,23 @@ EXPORTS
     veil_file_close
     veil_file_stat
     veil_console_write
+    veil_thread_start
+    veil_thread_exit
+    veil_thread_join
+    veil_thread_detach
+    veil_thread_cpu
+    veil_thread_yield
+    veil_crew_create
+    veil_crew_destroy
+    veil_wait
+    veil_wake
     veil_sys_version
     veil_sys_has
+    veil_sys_topology
+    veil_sys_clock
+    veil_crew_for_each
+    veil_crew_spawn
+    veil_crew_wait
+    veil_crew_workers
+    veil_crew_shutdown
     __chkstk

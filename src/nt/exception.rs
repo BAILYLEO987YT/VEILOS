@@ -300,8 +300,10 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
             "[EXCEPTION] pid {} {:#010x} at {:#x}: no room on its stack (rsp {:#x}) — ending it",
             pid, code, address, t.rsp
         );
+        // The whole process ends, not just this thread (see
+        // interrupts::end_faulting_process).
         if let Some(p) = proc {
-            p.terminate(code as i32);
+            crate::nt::process::kill_process(&p, code as i32);
         }
         interrupts::USER_PROCESS_ACTIVE.store(false, Ordering::Relaxed);
         unsafe { crate::exec::loader::return_from_usermode() }

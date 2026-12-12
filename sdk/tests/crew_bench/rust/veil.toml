@@ -1,0 +1,12 @@
+# crew_bench (Rust): crew always, and CPU 0 (crew.all_cpus) only in
+# Performance Mode, as NATIVE_ABI_DESIGN.md §7 has it. In Security Mode its
+# crew skips CPU 0, and pinning a thread there is refused and logged.
+name = "crew_bench (Rust)"
+id = "org.veilos.tests.crew_bench_rs"
+version = "1.0"
+abi = "1.1"
+abilities = ["crew"]
+placement = "default"
+
+[mode.performance]
+grants = ["crew.all_cpus"]

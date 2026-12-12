@@ -58,14 +58,25 @@ pub fn mem_alloc(proc: &Process, app: &App, size: u64, protect: u32, out: u64) -
     }
     let (nt_protect, flags) = protection(proc, app, protect)?;
     let base = proc.vad.lock().alloc_private(size as usize, nt_protect, flags).map_err(vad_status)?;
-    put(out, base)?;
+    if let Err(e) = put(out, base) {
+        // `out` went away since it was checked (another thread freed it):
+        // nobody would learn the address, so give the memory back.
+        let _ = mem_free(proc, base);
+        return Err(e);
+    }
     Ok(status::OK)
 }
 
 /// veil_mem_free(base): only a region veil_mem_alloc gave (the loader's
 /// image, stack and environment pages are its own).
 pub fn mem_free(proc: &Process, base: u64) -> Result<Status, Status> {
-    proc.vad.lock().free_private(base).map_err(vad_status)?;
+    let (size, frames) = proc.vad.lock().free_private(base).map_err(vad_status)?;
+    // The app's other threads, on other CPUs, may have the pages in their
+    // TLBs: they forget them before the frames can go to anyone else.
+    crate::arch::smp::tlb_shootdown(proc.cr3, base, base + size as u64);
+    for f in frames {
+        crate::mm::memory::deallocate_frame(f);
+    }
     Ok(status::OK)
 }
 
@@ -76,5 +87,7 @@ pub fn mem_protect(proc: &Process, app: &App, base: u64, size: u64, protect: u32
     }
     let (nt_protect, flags) = protection(proc, app, protect)?;
     proc.vad.lock().protect_private(base, size as usize, nt_protect, flags).map_err(vad_status)?;
+    // A permission taken away holds on the other CPUs once they've flushed.
+    crate::arch::smp::tlb_shootdown(proc.cr3, base, base + size.next_multiple_of(4096));
     Ok(status::OK)
 }

@@ -45,7 +45,7 @@ use alloc::vec::Vec;
 use alloc::sync::Arc;
 use x86_64::{
     VirtAddr,
-    structures::paging::{Page, PageTableFlags, Size4KiB, Mapper},
+    structures::paging::{Page, PageTableFlags, PhysFrame, Size4KiB, Mapper},
 };
 use crate::mm::memory::{self, GlobalFrameAllocator};
 use crate::nt::objects::{
@@ -416,14 +416,26 @@ impl VadSpace {
         Ok(base)
     }
 
-    /// Free the private allocation that starts at `base`.
-    pub fn free_private(&mut self, base: u64) -> Result<(), u64> {
+    /// Unmap the private allocation that starts at `base` and forget it,
+    /// returning its size and its frames, which are NOT freed yet: other
+    /// CPUs may still have the pages in their TLBs. The caller frees them
+    /// (memory::deallocate_frame) after a TLB shootdown, with this VAD's
+    /// lock released (smp::tlb_shootdown can't wait holding it).
+    pub fn free_private(&mut self, base: u64) -> Result<(usize, Vec<PhysFrame>), u64> {
         let idx = self.entries.iter()
             .position(|e| e.base == base && e.vad_type == VadType::Private)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         let vad = self.entries.remove(idx);
-        self.decommit_range(vad.base, vad.size);
-        Ok(())
+        let mut mapper = unsafe { memory::get_mapper() };
+        let mut frames = Vec::new();
+        for i in 0..vad.size / 0x1000 {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vad.base + i as u64 * 0x1000));
+            if let Ok((frame, flush)) = mapper.unmap(page) {
+                flush.flush();
+                frames.push(frame);
+            }
+        }
+        Ok((vad.size, frames))
     }
 
     /// Map the pages of `addr .. addr + size` with `flags` (`protect` as a

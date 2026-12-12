@@ -37,7 +37,10 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// The ABI version this crate describes: major in the high 16 bits, minor in
 /// the low 16. A minor version adds calls; a major one would remove some,
 /// which the rules above rule out, so the major version stays 1.
-pub const ABI_VERSION: u32 = 1 << 16;
+///
+/// 1.0: N1 (process, memory, files, console, version). 1.1: N2 (threads,
+/// crews, wait/wake, topology, clock).
+pub const ABI_VERSION: u32 = 1 << 16 | 1;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -87,6 +90,8 @@ pub mod status {
     /// program's image can't be emptied, and a deleted file's name can't be
     /// used again until its last handle closes.
     pub const BUSY: Status = -13;
+    /// The time a wait allowed ran out first.
+    pub const TIMEOUT: Status = -14;
 
     /// The constant's name, for logs and `veil.h`.
     pub const fn name(s: Status) -> &'static str {
@@ -105,6 +110,7 @@ pub mod status {
             BAD_HANDLE => "VEIL_BAD_HANDLE",
             IS_FOLDER => "VEIL_IS_FOLDER",
             BUSY => "VEIL_BUSY",
+            TIMEOUT => "VEIL_TIMEOUT",
             _ => "VEIL_UNKNOWN_STATUS",
         }
     }
@@ -113,7 +119,7 @@ pub mod status {
     pub const ALL: &[Status] = &[
         OK, INVALID_ARGUMENT, BAD_POINTER, NOT_IMPLEMENTED, UNKNOWN_CALL, DENIED,
         NOT_FOUND, NO_MEMORY, TOO_SMALL, IO_ERROR, ALREADY_EXISTS, BAD_HANDLE,
-        IS_FOLDER, BUSY,
+        IS_FOLDER, BUSY, TIMEOUT,
     ];
 }
 
@@ -210,11 +216,115 @@ veil_calls! {
     /// window, or the log when it has none).
     CONSOLE_WRITE = FILE + 0x80, "veil_console_write", "VeilStatus", ("const char *text, uint64_t len", 2);
 
+    /// Starts a thread running `entry(arg, 0)` and writes its handle to
+    /// `*out`. `cpu` is VEIL_CPU_ANY (the kernel picks the least busy CPU)
+    /// or a CPU number, which pins the thread there for its life: that needs
+    /// the crew ability, and CPU 0 (the desktop's) also crew.all_cpus. A
+    /// thread ends when `entry` returns (with what it returns as its code)
+    /// or calls `veil_thread_exit`; the app ends when its last thread does,
+    /// or when any thread calls `veil_exit`. Join or detach every handle.
+    THREAD_START = THREAD + 0x00, "veil_thread_start", "VeilStatus", ("VeilThreadFn entry, void *arg, uint32_t cpu, VeilHandle *out", 4);
+    /// Ends the calling thread with `code`. Never returns.
+    THREAD_EXIT = THREAD + 0x01, "veil_thread_exit", "VeilStatus", ("uint32_t code", 1);
+    /// Waits up to `timeout_ms` (VEIL_WAIT_FOREVER: no limit) for a thread
+    /// to end, writes its code to `*code` (may be null) and closes the
+    /// handle. VEIL_TIMEOUT leaves the handle open.
+    THREAD_JOIN = THREAD + 0x02, "veil_thread_join", "VeilStatus", ("VeilHandle thread, uint64_t timeout_ms, uint32_t *code", 3);
+    /// Closes a thread's handle without waiting; the thread runs on.
+    THREAD_DETACH = THREAD + 0x03, "veil_thread_detach", "VeilStatus", ("VeilHandle thread", 1);
+    /// The number of the CPU the calling thread runs on (0 or more).
+    THREAD_CPU = THREAD + 0x04, "veil_thread_cpu", "VeilStatus", ("void", 0);
+    /// Gives the rest of the thread's time slice to another thread on its
+    /// CPU, if one is waiting.
+    THREAD_YIELD = THREAD + 0x05, "veil_thread_yield", "VeilStatus", ("void", 0);
+    /// Starts a crew: one thread pinned to each CPU of `spec->cpus` (0: every
+    /// CPU the app may use, as `veil_sys_topology` lists them), lowest CPU
+    /// first, each running `spec->entry(spec->arg, worker)` with its worker
+    /// number 0, 1, .... Writes the crew's handle to `*out` and returns how
+    /// many workers it has (0 when the app may use no CPU but the one
+    /// running it). Needs the crew ability; CPU 0 also needs crew.all_cpus.
+    /// Most apps use the crew functions below instead, which run one.
+    CREW_CREATE = THREAD + 0x10, "veil_crew_create", "VeilStatus", ("const VeilCrewSpec *spec, VeilHandle *out", 2);
+    /// Waits for every worker of a crew to return (tell them to first), then
+    /// closes its handle.
+    CREW_DESTROY = THREAD + 0x11, "veil_crew_destroy", "VeilStatus", ("VeilHandle crew", 1);
+
+    /// If `*addr` still holds `expected`, sleeps until `veil_wake` on the
+    /// same address or `timeout_ms` passes (VEIL_WAIT_FOREVER: no limit).
+    /// VEIL_OK when woken or when `*addr` had already changed, VEIL_TIMEOUT
+    /// when the time ran out. A wake can come for no reason: check again.
+    /// `addr` must be 4-byte aligned.
+    WAIT = SYNC + 0x00, "veil_wait", "VeilStatus", ("const volatile uint32_t *addr, uint32_t expected, uint64_t timeout_ms", 3);
+    /// Wakes up to `count` threads sleeping in `veil_wait` on `addr` and
+    /// returns how many it woke.
+    WAKE = SYNC + 0x01, "veil_wake", "VeilStatus", ("const volatile uint32_t *addr, uint32_t count", 2);
+
     /// Writes the kernel's ABI version (major << 16 | minor) to `*out`.
     SYS_VERSION = SYSTEM + 0x00, "veil_sys_version", "VeilStatus", ("uint32_t *out", 1);
     /// 1 if the kernel does call `number` (a VEIL_CALL_* value), else 0.
     SYS_HAS = SYSTEM + 0x01, "veil_sys_has", "VeilStatus", ("uint64_t number", 1);
+    /// Describes the CPUs in `*out` (set `out->size` to
+    /// sizeof(VeilTopology) first): how many, which the app may pin threads
+    /// to, and which share a core (SMT siblings) or a package.
+    SYS_TOPOLOGY = SYSTEM + 0x02, "veil_sys_topology", "VeilStatus", ("VeilTopology *out", 1);
+    /// Writes the time since the machine started, in nanoseconds, to `*ns`.
+    /// It only goes forward, so differences time things.
+    SYS_CLOCK = SYSTEM + 0x03, "veil_sys_clock", "VeilStatus", ("uint64_t *ns", 1);
 }
+
+/// A function `veil.dll` exports that does its work in user mode, without a
+/// system call (`veil.h` declares them after the calls).
+#[derive(Clone, Copy, Debug)]
+pub struct LibraryFn {
+    pub export: &'static str,
+    pub ret: &'static str,
+    pub params: &'static str,
+    pub doc: &'static str,
+}
+
+/// The crew runtime (NATIVE_ABI_DESIGN.md §4), in `veil.dll` so C and Rust
+/// apps share it. It runs one crew per app, started on first use: a worker
+/// pinned to each CPU the app may use, each with a deque of pieces of work,
+/// taking from its own end and stealing from the others' (a core's SMT
+/// sibling first) when it runs out, and sleeping in `veil_wait` when there
+/// is nothing to steal.
+pub const LIBRARY: &[LibraryFn] = &[
+    LibraryFn {
+        export: "veil_crew_for_each",
+        ret: "void",
+        params: "uint64_t count, uint64_t grain, VeilRangeFn body, void *ctx",
+        doc: " Runs `body(ctx, begin, end)` over pieces of `0 .. count` on the\n app's crew, and returns when every piece is done. A piece has at most\n `grain` items (0: chosen from `count` and the number of workers). Pieces\n run in any order, at the same time on different CPUs. Called from a\n piece, it runs nested work on the same crew.\n",
+    },
+    LibraryFn {
+        export: "veil_crew_spawn",
+        ret: "void",
+        params: "VeilCrewGroup *group, VeilTaskFn task, void *ctx",
+        doc: " Queues `task(ctx)` to run on the crew as part of `group` (zeroed\n before its first use, left where it is until `veil_crew_wait` on it\n returns). A task can spawn more into the same group.\n",
+    },
+    LibraryFn {
+        export: "veil_crew_wait",
+        ret: "void",
+        params: "VeilCrewGroup *group",
+        doc: " Returns once every task spawned into `group` has finished, helping to\n run them meanwhile when called from the crew.\n",
+    },
+    LibraryFn {
+        export: "veil_crew_workers",
+        ret: "uint32_t",
+        params: "void",
+        doc: " How many workers the app's crew has, starting it if it hasn't been. 0\n when the app may not start one (no crew ability, or no CPU it may use\n but the one running it): the crew functions then run everything on the\n calling thread.\n",
+    },
+    LibraryFn {
+        export: "veil_crew_shutdown",
+        ret: "VeilStatus",
+        params: "void",
+        doc: " Stops the app's crew once its work is done and waits for its workers\n to end. The next crew function starts it again. Not from a worker.\n",
+    },
+];
+
+/// The function `veil.dll` exports for the kernel, not for apps: where every
+/// thread after the first starts, as `VeilThreadStart(entry, arg, worker)`.
+/// It calls `entry(arg, worker)` and ends the thread with what that returns.
+pub const THREAD_START_EXPORT: &str = "VeilThreadStart";
 
 /// What `veil.dll` exports besides the calls: support code compilers call
 /// on their own, which a native app can't get from a C runtime. `veil.h`
@@ -233,8 +343,84 @@ pub fn find_call(export: &str) -> Option<&'static CallInfo> {
 // -----| argument values and structures |-----
 // =====================================================================
 
-/// An open file (later also other kernel objects). 0 is never a handle.
+/// An open file, a thread or a crew. 0 is never a handle.
 pub type Handle = u64;
+
+/// `cpu` for [`call::THREAD_START`]: any CPU.
+pub const CPU_ANY: u32 = u32::MAX;
+/// A timeout of no limit (`veil_wait`, `veil_thread_join`).
+pub const WAIT_FOREVER: u64 = u64::MAX;
+/// The most CPUs [`Topology`] describes.
+pub const MAX_CPUS: usize = 64;
+
+/// What [`call::CREW_CREATE`] starts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrewSpec {
+    /// `size_of::<CrewSpec>()`, set by the caller.
+    pub size: u32,
+    /// None defined yet: 0.
+    pub flags: u32,
+    /// Bit n: a worker on CPU n. 0: every CPU the app may use.
+    pub cpus: u64,
+    /// `uint32_t entry(void *arg, uint32_t worker)`.
+    pub entry: u64,
+    pub arg: u64,
+}
+
+/// `flags` in [`CpuInfo`].
+pub mod cpu_flags {
+    /// The app may pin threads to it.
+    pub const ALLOWED: u16 = 1;
+    /// CPU 0, which also runs the desktop.
+    pub const BOOT: u16 = 2;
+}
+
+/// One CPU, in [`Topology`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuInfo {
+    /// Its local APIC id.
+    pub apic_id: u32,
+    /// Its package (socket), core within the package, and its number among
+    /// the hardware threads of that core (SMT siblings share a core).
+    pub package: u16,
+    pub core: u16,
+    pub thread: u16,
+    /// [`cpu_flags`] bits.
+    pub flags: u16,
+    pub reserved: u32,
+}
+
+/// What [`call::SYS_TOPOLOGY`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Topology {
+    /// `size_of::<Topology>()`, set by the caller.
+    pub size: u32,
+    /// CPUs running: `cpus[0 .. count]` describe them.
+    pub count: u32,
+    /// Bit n: the app may pin threads to CPU n (crew ability, and CPU 0
+    /// only with crew.all_cpus).
+    pub allowed: u64,
+    pub cpus: [CpuInfo; MAX_CPUS],
+}
+
+impl Default for Topology {
+    fn default() -> Self {
+        Topology { size: core::mem::size_of::<Topology>() as u32, count: 0, allowed: 0, cpus: [CpuInfo::default(); MAX_CPUS] }
+    }
+}
+
+/// What the crew runtime's `veil_crew_spawn` / `veil_crew_wait` share.
+/// Zeroed before its first use.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct CrewGroup {
+    /// Tasks spawned and not finished (a waiter sleeps on its low half).
+    pub pending: core::sync::atomic::AtomicU64,
+    pub reserved: [u32; 2],
+}
 
 /// `protect` for the memory calls.
 pub mod prot {
@@ -276,8 +462,8 @@ pub struct FileInfo {
     pub modified_ms: u64,
 }
 
-/// `FileInfo` in C, for `veil.h`. The layout is checked against the Rust
-/// structure below.
+/// The structures and function types in C, for `veil.h`. The layouts are
+/// checked against the Rust structures below.
 pub const C_TYPES: &str = "\
 /* What veil_file_stat writes. Set `size` to sizeof(VeilFileInfo) first. */
 typedef struct VeilFileInfo {
@@ -286,13 +472,69 @@ typedef struct VeilFileInfo {
     uint64_t length;      /* bytes, for a file */
     uint64_t modified_ms; /* last change, ms since 1970-01-01 UTC (0: unknown) */
 } VeilFileInfo;
+
+/* A thread's code: `worker` is its number in a crew, 0 for a thread. What it
+ * returns is the thread's exit code. */
+typedef uint32_t (*VeilThreadFn)(void *arg, uint32_t worker);
+
+/* What veil_crew_create starts. Set `size` to sizeof(VeilCrewSpec). */
+typedef struct VeilCrewSpec {
+    uint32_t size;
+    uint32_t flags;      /* 0 */
+    uint64_t cpus;       /* bit n: a worker on CPU n; 0: every CPU the app may use */
+    VeilThreadFn entry;
+    void *arg;
+} VeilCrewSpec;
+
+/* One CPU in VeilTopology. */
+typedef struct VeilCpuInfo {
+    uint32_t apic_id;
+    uint16_t package;    /* socket */
+    uint16_t core;       /* core within the package */
+    uint16_t thread;     /* number among the core's hardware threads (SMT) */
+    uint16_t flags;      /* VEIL_CPU_ALLOWED, VEIL_CPU_BOOT */
+    uint32_t reserved;
+} VeilCpuInfo;
+
+/* What veil_sys_topology writes. Set `size` to sizeof(VeilTopology) first. */
+typedef struct VeilTopology {
+    uint32_t size;
+    uint32_t count;      /* CPUs running: cpus[0 .. count] */
+    uint64_t allowed;    /* bit n: the app may pin threads to CPU n */
+    VeilCpuInfo cpus[VEIL_MAX_CPUS];
+} VeilTopology;
+
+/* The crew runtime's work: a range of items, and a task. */
+typedef void (*VeilRangeFn)(void *ctx, uint64_t begin, uint64_t end);
+typedef void (*VeilTaskFn)(void *ctx);
+
+/* Tasks spawned together (veil_crew_spawn). Zero it before first use. */
+typedef struct VeilCrewGroup {
+    uint64_t pending;
+    uint32_t reserved[2];
+} VeilCrewGroup;
 ";
 
 const _: () = {
-    assert!(core::mem::size_of::<FileInfo>() == 24);
-    assert!(core::mem::offset_of!(FileInfo, kind) == 4);
-    assert!(core::mem::offset_of!(FileInfo, length) == 8);
-    assert!(core::mem::offset_of!(FileInfo, modified_ms) == 16);
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<FileInfo>() == 24);
+    assert!(offset_of!(FileInfo, kind) == 4);
+    assert!(offset_of!(FileInfo, length) == 8);
+    assert!(offset_of!(FileInfo, modified_ms) == 16);
+    assert!(size_of::<CrewSpec>() == 32);
+    assert!(offset_of!(CrewSpec, cpus) == 8);
+    assert!(offset_of!(CrewSpec, entry) == 16);
+    assert!(offset_of!(CrewSpec, arg) == 24);
+    assert!(size_of::<CpuInfo>() == 16);
+    assert!(offset_of!(CpuInfo, package) == 4);
+    assert!(offset_of!(CpuInfo, core) == 6);
+    assert!(offset_of!(CpuInfo, thread) == 8);
+    assert!(offset_of!(CpuInfo, flags) == 10);
+    assert!(size_of::<Topology>() == 16 + 16 * MAX_CPUS);
+    assert!(offset_of!(Topology, allowed) == 8);
+    assert!(offset_of!(Topology, cpus) == 16);
+    assert!(size_of::<CrewGroup>() == 16);
+    assert!(offset_of!(CrewGroup, reserved) == 8);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -307,6 +549,11 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_OPEN_EXCLUSIVE", open::EXCLUSIVE as u64),
     ("VEIL_FILE_KIND_FILE", file_kind::FILE as u64),
     ("VEIL_FILE_KIND_FOLDER", file_kind::FOLDER as u64),
+    ("VEIL_CPU_ANY", CPU_ANY as u64),
+    ("VEIL_WAIT_FOREVER", WAIT_FOREVER),
+    ("VEIL_MAX_CPUS", MAX_CPUS as u64),
+    ("VEIL_CPU_ALLOWED", cpu_flags::ALLOWED as u64),
+    ("VEIL_CPU_BOOT", cpu_flags::BOOT as u64),
 ];
 
 // =====================================================================
@@ -745,7 +992,8 @@ mod tests {
                 assert_ne!(a.export, b.export);
             }
             // The argument count matches the C parameter list.
-            assert_eq!(a.params.split(',').count(), a.args as usize, "{}", a.export);
+            let params = if a.params == "void" { 0 } else { a.params.split(',').count() };
+            assert_eq!(params, a.args as usize, "{}", a.export);
         }
         assert!(!is_veil_call(nt_like_last()));
     }
@@ -754,6 +1002,15 @@ mod tests {
     /// BASE + 97 = 0x0200_0061); the native block starts well above it.
     fn nt_like_last() -> u64 {
         0x0200_0061
+    }
+
+    #[test]
+    fn library_functions_are_unique_and_not_calls() {
+        for (i, f) in LIBRARY.iter().enumerate() {
+            assert!(f.export.starts_with("veil_crew_"));
+            assert!(find_call(f.export).is_none(), "{}", f.export);
+            assert!(LIBRARY[i + 1..].iter().all(|g| g.export != f.export));
+        }
     }
 
     #[test]

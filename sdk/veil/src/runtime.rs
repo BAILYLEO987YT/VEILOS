@@ -7,12 +7,14 @@
 //! of a class is aligned to its size, since chunks are page-aligned and
 //! classes are powers of two, so an alignment up to 2 KiB is met by picking a
 //! class at least that big. Anything bigger gets its own pages from the
-//! kernel and goes straight back when freed. One spin lock guards the lists;
-//! a crew (N2) will want per-worker caches in front of it.
+//! kernel and goes straight back when freed. One lock guards the lists; its
+//! waiters sleep (`sync::raw_lock`) rather than spin, since a holder can lose
+//! its CPU for a whole time slice. (Per-worker caches in front of it would
+//! cut the contention when a crew's workers all allocate at once.)
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicU32;
 
 use veil_abi::prot;
 
@@ -32,7 +34,7 @@ struct Lists {
 }
 
 struct Heap {
-    lock: AtomicBool,
+    lock: AtomicU32,
     lists: UnsafeCell<Lists>,
 }
 
@@ -41,7 +43,7 @@ unsafe impl Sync for Heap {}
 
 #[global_allocator]
 static HEAP: Heap = Heap {
-    lock: AtomicBool::new(false),
+    lock: AtomicU32::new(0),
     lists: UnsafeCell::new(Lists { free: [0; CLASSES], next: [0; CLASSES], end: [0; CLASSES] }),
 };
 
@@ -61,11 +63,9 @@ fn pages(size: usize) -> usize {
 
 impl Heap {
     fn with<R>(&self, f: impl FnOnce(&mut Lists) -> R) -> R {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
+        crate::sync::raw_lock(&self.lock);
         let r = f(unsafe { &mut *self.lists.get() });
-        self.lock.store(false, Ordering::Release);
+        crate::sync::raw_unlock(&self.lock);
         r
     }
 }

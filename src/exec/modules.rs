@@ -184,6 +184,9 @@ struct Module {
     deps: Vec<usize>,
     tls_index: Option<u32>,
     tls_callbacks: Vec<u64>,
+    /// Its TLS template (start, end) and zero fill, for each new thread's
+    /// block (native threads, `tls_templates`).
+    tls_template: Option<(u64, u64, u64)>,
 }
 
 /// Built-in function names that must run in user mode (they call back into
@@ -479,7 +482,7 @@ impl Linker {
 
     fn push_module(&mut self, name: String, path: String, base: u64, size: u64, entry: u64, is_exe: bool, pe: PeFile) -> usize {
         crate::trace_println!("[MODULES] {} at {:#x} ({} KiB)", name, base, size / 1024);
-        self.modules.push(Module { name, path, base, size, entry, is_exe, pe, deps: Vec::new(), tls_index: None, tls_callbacks: Vec::new() });
+        self.modules.push(Module { name, path, base, size, entry, is_exe, pe, deps: Vec::new(), tls_index: None, tls_callbacks: Vec::new(), tls_template: None });
         self.modules.len() - 1
     }
 
@@ -851,6 +854,7 @@ impl Linker {
         crate::trace_println!("[MODULES] {}: TLS index {}, {} bytes, {} callback(s)", self.modules[i].name, index, end.saturating_sub(start), cbs.len());
         self.modules[i].tls_index = Some(index);
         self.modules[i].tls_callbacks = cbs;
+        self.modules[i].tls_template = Some((start, end, zero_fill));
         Some((start, end, zero_fill))
     }
 
@@ -1194,6 +1198,15 @@ impl Linker {
     pub fn module_export<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, dll: &str, sym: &str) -> Option<u64> {
         let i = self.modules.iter().position(|m| m.name == dll)?;
         self.export_address(mem, i, Sym::Name(sym), 0).ok().flatten()
+    }
+
+    /// Each module's TLS index, template (start, end) and zero fill: what a
+    /// new thread's TLS blocks are made from (native/thread.rs).
+    pub fn tls_templates(&self) -> Vec<(u32, u64, u64, u64)> {
+        self.modules
+            .iter()
+            .filter_map(|m| Some((m.tls_index?, m.tls_template?.0, m.tls_template?.1, m.tls_template?.2)))
+            .collect()
     }
 
     /// Every region the loader mapped, for the process's VAD (so VirtualAlloc

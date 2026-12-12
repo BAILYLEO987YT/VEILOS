@@ -291,8 +291,13 @@ impl ProcessManager {
     }
 
     pub fn reap_zombies(&mut self) {
+        // A process is reaped once it has ended and its last thread is out:
+        // an exit code is set before its threads stop (they stop at their
+        // next chance), and until then they still make system calls, which
+        // find their process here.
+        let gone = |p: &Arc<Process>| !p.is_alive() && p.live_threads.load(core::sync::atomic::Ordering::Acquire) == 0;
         // Revoke all tokens for terminated processes before removing them.
-        for p in self.processes.iter().filter(|p| !p.is_alive()) {
+        for p in self.processes.iter().filter(|p| gone(p)) {
             crate::security::capability::TOKEN_REGISTRY.lock().revoke_all_for(p.pid);
 
             // Drop any worker threads still attributed to this pid, otherwise
@@ -309,7 +314,7 @@ impl ProcessManager {
             // This reaper runs on the kernel's page tables, where the
             // process's pages were never mapped.
         }
-        self.processes.retain(|p| p.is_alive());
+        self.processes.retain(|p| !gone(p));
         if let Some(pid) = self.current_pid {
             if self.find(pid).is_none() { self.current_pid = None; }
         }

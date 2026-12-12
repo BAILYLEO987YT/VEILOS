@@ -5,7 +5,8 @@
 //! gives it what it needs instead:
 //!
 //! - safe wrappers over every function in `veil.dll` ([`console`], [`fs`],
-//!   [`mem`], [`process`], [`sys`]);
+//!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], and [`crew`] for
+//!   running work on every CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -37,7 +38,14 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{FileInfo, Handle, Status};
+    use veil_abi::{CrewGroup, CrewSpec, FileInfo, Handle, Status, Topology};
+
+    /// `uint32_t entry(void *arg, uint32_t worker)`.
+    pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
+    /// `void body(void *ctx, uint64_t begin, uint64_t end)`.
+    pub type RangeFn = unsafe extern "C" fn(*mut u8, u64, u64);
+    /// `void task(void *ctx)`.
+    pub type TaskFn = unsafe extern "C" fn(*mut u8);
 
     #[link(name = "veil", kind = "raw-dylib")]
     unsafe extern "C" {
@@ -51,8 +59,25 @@ pub mod ffi {
         pub fn veil_file_close(file: Handle) -> Status;
         pub fn veil_file_stat(path: *const u8, path_len: u64, info: *mut FileInfo) -> Status;
         pub fn veil_console_write(text: *const u8, len: u64) -> Status;
+        pub fn veil_thread_start(entry: ThreadFn, arg: *mut u8, cpu: u32, out: *mut Handle) -> Status;
+        pub fn veil_thread_exit(code: u32) -> Status;
+        pub fn veil_thread_join(thread: Handle, timeout_ms: u64, code: *mut u32) -> Status;
+        pub fn veil_thread_detach(thread: Handle) -> Status;
+        pub fn veil_thread_cpu() -> Status;
+        pub fn veil_thread_yield() -> Status;
+        pub fn veil_crew_create(spec: *const CrewSpec, out: *mut Handle) -> Status;
+        pub fn veil_crew_destroy(crew: Handle) -> Status;
+        pub fn veil_wait(addr: *const u32, expected: u32, timeout_ms: u64) -> Status;
+        pub fn veil_wake(addr: *const u32, count: u32) -> Status;
         pub fn veil_sys_version(out: *mut u32) -> Status;
         pub fn veil_sys_has(number: u64) -> Status;
+        pub fn veil_sys_topology(out: *mut Topology) -> Status;
+        pub fn veil_sys_clock(ns: *mut u64) -> Status;
+        pub fn veil_crew_for_each(count: u64, grain: u64, body: RangeFn, ctx: *mut u8);
+        pub fn veil_crew_spawn(group: *mut CrewGroup, task: TaskFn, ctx: *mut u8);
+        pub fn veil_crew_wait(group: *mut CrewGroup);
+        pub fn veil_crew_workers() -> u32;
+        pub fn veil_crew_shutdown() -> Status;
         /// The stack probe compilers call for frames of 4 KiB or more
         /// (declared so the import is there; never called from Rust code).
         pub fn __chkstk();
@@ -140,6 +165,259 @@ pub mod sys {
     /// Whether the kernel does call `number` (a `veil::abi::call` value).
     pub fn has(number: u64) -> bool {
         matches!(check(unsafe { super::ffi::veil_sys_has(number) }), Ok(1))
+    }
+
+    /// Nanoseconds since the machine started (only goes forward).
+    pub fn clock_ns() -> u64 {
+        let mut ns = 0u64;
+        let _ = check(unsafe { super::ffi::veil_sys_clock(&mut ns) });
+        ns
+    }
+
+    /// The CPUs, and which the app may pin threads to.
+    pub fn topology() -> Result<veil_abi::Topology> {
+        let mut t = veil_abi::Topology::default();
+        check(unsafe { super::ffi::veil_sys_topology(&mut t) })?;
+        Ok(t)
+    }
+}
+
+pub mod thread {
+    //! Threads. Most apps want [`crate::crew`] instead: one worker per CPU,
+    //! with the work shared out in user mode.
+    use super::{check, Handle, Result};
+    use alloc::boxed::Box;
+
+    /// A running thread; join it to get what it returned. Dropping it
+    /// detaches it (it runs on).
+    #[derive(Debug)]
+    pub struct JoinHandle(Handle);
+
+    unsafe extern "C" fn trampoline<F: FnOnce() -> u32 + Send + 'static>(arg: *mut u8, _worker: u32) -> u32 {
+        let f = unsafe { Box::from_raw(arg as *mut F) };
+        f()
+    }
+
+    /// Starts a thread running `f` on any CPU (`cpu` None) or pinned to
+    /// CPU `cpu` (needs the crew ability; CPU 0 also crew.all_cpus).
+    pub fn spawn_on<F: FnOnce() -> u32 + Send + 'static>(cpu: Option<u32>, f: F) -> Result<JoinHandle> {
+        let arg = Box::into_raw(Box::new(f)) as *mut u8;
+        let mut h: Handle = 0;
+        let r = check(unsafe { super::ffi::veil_thread_start(trampoline::<F>, arg, cpu.unwrap_or(veil_abi::CPU_ANY), &mut h) });
+        if let Err(e) = r {
+            // Never started: the closure is still ours to drop.
+            drop(unsafe { Box::from_raw(arg as *mut F) });
+            return Err(e);
+        }
+        Ok(JoinHandle(h))
+    }
+
+    /// Starts a thread running `f` on any CPU.
+    pub fn spawn<F: FnOnce() -> u32 + Send + 'static>(f: F) -> Result<JoinHandle> {
+        spawn_on(None, f)
+    }
+
+    impl JoinHandle {
+        /// Waits for the thread to end; what it returned.
+        pub fn join(self) -> Result<u32> {
+            let mut code = 0u32;
+            let h = self.0;
+            core::mem::forget(self);
+            check(unsafe { super::ffi::veil_thread_join(h, veil_abi::WAIT_FOREVER, &mut code) })?;
+            Ok(code)
+        }
+    }
+
+    impl Drop for JoinHandle {
+        fn drop(&mut self) {
+            unsafe { super::ffi::veil_thread_detach(self.0) };
+        }
+    }
+
+    /// The CPU the calling thread runs on.
+    pub fn cpu() -> u32 {
+        unsafe { super::ffi::veil_thread_cpu() as u32 }
+    }
+
+    /// Lets another thread on this CPU run.
+    pub fn yield_now() {
+        unsafe { super::ffi::veil_thread_yield() };
+    }
+
+    /// Ends the calling thread with `code`.
+    pub fn exit(code: u32) -> ! {
+        unsafe { super::ffi::veil_thread_exit(code) };
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+pub mod sync {
+    //! Sleeping until woken on an address, and a lock built on it.
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// Sleeps while `word` holds `expected`, until [`wake`] or
+    /// `timeout_ms` (None: no limit). Can return for no reason: check again.
+    /// False if the time ran out.
+    pub fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u64>) -> bool {
+        let s = unsafe { super::ffi::veil_wait(word.as_ptr(), expected, timeout_ms.unwrap_or(veil_abi::WAIT_FOREVER)) };
+        s != veil_abi::status::TIMEOUT
+    }
+
+    /// Wakes up to `count` threads waiting on `word`; how many it woke.
+    pub fn wake(word: &AtomicU32, count: u32) -> u32 {
+        let s = unsafe { super::ffi::veil_wake(word.as_ptr(), count) };
+        if s < 0 { 0 } else { s as u32 }
+    }
+
+    /// A mutual-exclusion lock whose waiters sleep (a holder can lose its
+    /// CPU for a whole time slice; spinning would waste it).
+    pub struct Mutex<T> {
+        state: AtomicU32, // 0 free, 1 held, 2 held with sleepers
+        value: UnsafeCell<T>,
+    }
+
+    unsafe impl<T: Send> Send for Mutex<T> {}
+    unsafe impl<T: Send> Sync for Mutex<T> {}
+
+    pub struct MutexGuard<'a, T> {
+        m: &'a Mutex<T>,
+    }
+
+    impl<T> Mutex<T> {
+        pub const fn new(value: T) -> Self {
+            Mutex { state: AtomicU32::new(0), value: UnsafeCell::new(value) }
+        }
+
+        pub fn lock(&self) -> MutexGuard<'_, T> {
+            raw_lock(&self.state);
+            MutexGuard { m: self }
+        }
+    }
+
+    pub(crate) fn raw_lock(state: &AtomicU32) {
+        for _ in 0..100 {
+            if state.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        while state.swap(2, Ordering::Acquire) != 0 {
+            wait(state, 2, None);
+        }
+    }
+
+    pub(crate) fn raw_unlock(state: &AtomicU32) {
+        if state.swap(0, Ordering::Release) == 2 {
+            wake(state, 1);
+        }
+    }
+
+    impl<T> core::ops::Deref for MutexGuard<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            unsafe { &*self.m.value.get() }
+        }
+    }
+
+    impl<T> core::ops::DerefMut for MutexGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            unsafe { &mut *self.m.value.get() }
+        }
+    }
+
+    impl<T> Drop for MutexGuard<'_, T> {
+        fn drop(&mut self) {
+            raw_unlock(&self.m.state);
+        }
+    }
+}
+
+pub mod crew {
+    //! Work on every CPU the app may use, through veil.dll's crew runtime:
+    //! one worker pinned per CPU, the work cut into pieces that idle
+    //! workers steal (NATIVE_ABI_DESIGN.md §4).
+    //!
+    //! ```ignore
+    //! veil::crew::for_each(0..1_000_000, |i| work(i));      // data-parallel
+    //! veil::crew::scope(|s| { s.spawn(|| a()); s.spawn(|| b()); });   // fork/join
+    //! ```
+    use alloc::boxed::Box;
+    use core::marker::PhantomData;
+    use core::ops::Range;
+    use veil_abi::CrewGroup;
+
+    /// How many workers the app's crew has (starting it if needed); 0 when
+    /// work runs on the calling thread alone.
+    pub fn workers() -> u32 {
+        unsafe { super::ffi::veil_crew_workers() }
+    }
+
+    /// Stops the crew's workers; the next crew call starts them again.
+    pub fn shutdown() -> super::Result<()> {
+        super::check(unsafe { super::ffi::veil_crew_shutdown() }).map(|_| ())
+    }
+
+    unsafe extern "C" fn range_body<F: Fn(Range<u64>) + Sync>(ctx: *mut u8, begin: u64, end: u64) {
+        let f = unsafe { &*(ctx as *const F) };
+        f(begin..end);
+    }
+
+    /// Runs `body` on pieces of `range` (at most `grain` items each, 0:
+    /// chosen for you) on every worker, returning when all are done.
+    pub fn for_each_range<F: Fn(Range<u64>) + Sync>(range: Range<u64>, grain: u64, body: F) {
+        let start = range.start;
+        let count = range.end.saturating_sub(range.start);
+        let shifted = move |r: Range<u64>| body(r.start + start..r.end + start);
+        run(count, grain, &shifted);
+    }
+
+    /// `shifted` (and what it borrows) outlives every piece: the call only
+    /// returns when they are all done.
+    fn run<F: Fn(Range<u64>) + Sync>(count: u64, grain: u64, f: &F) {
+        unsafe { super::ffi::veil_crew_for_each(count, grain, range_body::<F>, f as *const F as *mut u8) };
+    }
+
+    /// Runs `f(i)` for every `i` in `range` on the crew.
+    pub fn for_each<F: Fn(u64) + Sync>(range: Range<u64>, f: F) {
+        for_each_range(range, 0, |r| {
+            for i in r {
+                f(i)
+            }
+        });
+    }
+
+    /// Tasks started in a [`scope`]; they may borrow anything that outlives
+    /// it.
+    pub struct Scope<'scope> {
+        group: CrewGroup,
+        _borrows: PhantomData<&'scope mut &'scope ()>,
+    }
+
+    unsafe impl Sync for Scope<'_> {}
+
+    unsafe extern "C" fn run_task<F: FnOnce() + Send>(ctx: *mut u8) {
+        let f = unsafe { Box::from_raw(ctx as *mut F) };
+        f();
+    }
+
+    impl<'scope> Scope<'scope> {
+        /// Starts `f` on the crew; it finishes before `scope` returns.
+        pub fn spawn<F: FnOnce() + Send + 'scope>(&self, f: F) {
+            let ctx = Box::into_raw(Box::new(f)) as *mut u8;
+            unsafe { super::ffi::veil_crew_spawn(&self.group as *const CrewGroup as *mut CrewGroup, run_task::<F>, ctx) };
+        }
+    }
+
+    /// Runs `f`, which can start tasks with [`Scope::spawn`] (from `f` or
+    /// from those tasks), and returns once they have all finished.
+    pub fn scope<'scope, R>(f: impl FnOnce(&Scope<'scope>) -> R) -> R {
+        let s = Scope { group: CrewGroup::default(), _borrows: PhantomData };
+        let r = f(&s);
+        unsafe { super::ffi::veil_crew_wait(&s.group as *const CrewGroup as *mut CrewGroup) };
+        r
     }
 }
 

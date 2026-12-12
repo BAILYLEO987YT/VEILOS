@@ -764,14 +764,19 @@ fn load_and_spawn_pe_inner(
         // and where its threads after the first start (nt/process.rs).
         let dispatcher = linker.module_export(&mut mem, "ntdll.dll", "KiUserExceptionDispatcher").unwrap_or(0);
         process.exception_dispatcher.store(dispatcher, core::sync::atomic::Ordering::Release);
-        let thread_start = linker.module_export(&mut mem, "ntdll.dll", "RtlUserThreadStart").unwrap_or(0);
+        // A native app's threads start in veil.dll (native/thread.rs).
+        let thread_start = if native_started.is_some() {
+            linker.module_export(&mut mem, veil_abi::DLL_NAME, veil_abi::THREAD_START_EXPORT).unwrap_or(0)
+        } else {
+            linker.module_export(&mut mem, "ntdll.dll", "RtlUserThreadStart").unwrap_or(0)
+        };
         process.thread_entry.store(thread_start, core::sync::atomic::Ordering::Release);
     }
     // Its first thread (its stack and TEB belong to the process).
     process.threads.lock().push(Arc::new(crate::nt::process::ThreadObj::new(
         pid,
         main_tid,
-        crate::nt::process::Start { rip: crate::exec::modules::INIT_ENTRY, rsp: launch_rsp, teb: teb_base, rcx: 0, rdx: 0 },
+        crate::nt::process::Start { rip: crate::exec::modules::INIT_ENTRY, rsp: launch_rsp, teb: teb_base, rcx: 0, rdx: 0, r8: 0 },
         options.suspended,
         Vec::new(),
     )));
@@ -1065,15 +1070,16 @@ pub fn has_exec_context() -> bool {
 /// locked forever — so we force-release the tracked ones first.  See
 /// `lock_guard`.
 /// End process `pid` from outside: its thread stops the next time a timer
-/// interrupt finds it in user mode (within a tick), or when a blocking
-/// syscall it's waiting in checks (`kill_if_requested`). Its exit code must
+/// interrupt finds it in user mode (within a tick), when a blocking syscall
+/// it's waiting in checks, or as any syscall returns (`kill_if_requested`). Its exit code must
 /// already be set.
 pub fn request_kill(pid: u32) {
     crate::sched::kthread::kill_pid(pid);
 }
 
-/// Called with the running thread in ring 3 (timer ISRs) or waiting in a
-/// syscall: carries out a pending `request_kill` the way ExitProcess would.
+/// Called with the running thread in ring 3 (timer ISRs), waiting in a
+/// syscall, or at the end of any syscall (interrupts::syscall_dispatch):
+/// carries out a pending `request_kill` the way ExitProcess would.
 /// Returns if nothing is pending.
 pub fn kill_if_requested() {
     if crate::sched::kthread::current_pid() != 0 && crate::sched::kthread::take_kill() {
@@ -1254,12 +1260,12 @@ pub fn alloc_teb_range(pages: u64) -> u64 {
 
 /// Transition from ring 0 to ring 3.
 pub unsafe fn launch_into_usermode(entry: u64, stack_top: u64, teb_base: u64) {
-    unsafe { launch_into_usermode_with(entry, stack_top, teb_base, 0, 0) }
+    unsafe { launch_into_usermode_with(entry, stack_top, teb_base, 0, 0, 0) }
 }
 
 /// Enter ring 3 at `entry` with RSP `stack_top`, GS_BASE `teb_base`, and
-/// RCX/RDX holding the first two arguments.
-pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64) {
+/// RCX/RDX/R8 holding the first three arguments.
+pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64, arg2: u64) {
     unsafe {
     let sel = crate::arch::gdt::get_selectors();
     let ucs = sel.user_code_selector.0 as u64;
@@ -1297,20 +1303,20 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "lea rax, [rip + 2f]",
         "mov [rdi + 56], rax",
         
-        "mov ds, r8w",
-        "mov es, r8w",
-        "mov gs, r8w",
+        "mov ds, si",
+        "mov es, si",
+        "mov gs, si",
         
         "mov ecx, 0xC0000101",
         "mov eax, r14d",
         "mov rdx, r14",
         "shr rdx, 32",
         "wrmsr",
-        // The entry point's first two arguments.
+        // The entry point's first three arguments (r8 is already the third).
         "mov rcx, r12",
         "mov rdx, r13",
 
-        "push r8",
+        "push rsi",
         "push r10",
         "push 0x202",
         "push r9",
@@ -1318,7 +1324,8 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "iretq",
         "2:",
         in("rdi") ctx_ptr,
-        in("r8") uds,
+        in("rsi") uds,
+        in("r8") arg2,
         in("r9") ucs,
         in("r10") stack_top,
         in("r11") entry,

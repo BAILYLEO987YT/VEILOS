@@ -9,10 +9,13 @@
 //! `[rsp + 0x28]` when the `syscall` runs, which is where the kernel reads
 //! them (`interrupts::syscall_stack_arg`).
 //!
-//! The crew scheduler, event rings and anything else that does real work in
-//! user mode will live here too, so C and Rust apps share it (§1).
+//! Work done in user mode lives here too, so C and Rust apps share it (§1):
+//! the crew runtime (`crew.rs`, `veil_abi::LIBRARY`) and `VeilThreadStart`,
+//! where the kernel starts every thread after the first.
 
 #![no_std]
+
+mod crew;
 
 use core::arch::naked_asm;
 use veil_abi::call;
@@ -44,9 +47,120 @@ veil_stubs! {
     veil_file_close => FILE_CLOSE;
     veil_file_stat => FILE_STAT;
     veil_console_write => CONSOLE_WRITE;
+    veil_thread_start => THREAD_START;
+    veil_thread_exit => THREAD_EXIT;
+    veil_thread_join => THREAD_JOIN;
+    veil_thread_detach => THREAD_DETACH;
+    veil_thread_cpu => THREAD_CPU;
+    veil_thread_yield => THREAD_YIELD;
+    veil_crew_create => CREW_CREATE;
+    veil_crew_destroy => CREW_DESTROY;
+    veil_wait => WAIT;
+    veil_wake => WAKE;
     veil_sys_version => SYS_VERSION;
     veil_sys_has => SYS_HAS;
+    veil_sys_topology => SYS_TOPOLOGY;
+    veil_sys_clock => SYS_CLOCK;
 }
+
+/// The calls the runtime makes itself, through the stubs above (typed:
+/// the stubs are declared without parameters).
+mod sys {
+    use core::sync::atomic::AtomicU32;
+    use veil_abi::{prot, CrewSpec, Topology};
+
+    macro_rules! typed {
+        ($stub:path, fn($($t:ty),*) -> i64) => {
+            core::mem::transmute::<unsafe extern "C" fn(), unsafe extern "C" fn($($t),*) -> i64>($stub)
+        };
+    }
+
+    pub fn wait(word: &AtomicU32, expected: u32, timeout_ms: u64) -> i64 {
+        unsafe { typed!(super::veil_wait, fn(*const AtomicU32, u32, u64) -> i64)(word, expected, timeout_ms) }
+    }
+
+    pub fn wake(word: &AtomicU32, count: u32) -> i64 {
+        wake_addr(word, count)
+    }
+
+    /// A wake by address only: the memory may be gone by the time the
+    /// kernel looks (it never reads it).
+    pub fn wake_addr(word: *const AtomicU32, count: u32) -> i64 {
+        unsafe { typed!(super::veil_wake, fn(*const AtomicU32, u32) -> i64)(word, count) }
+    }
+
+    pub fn topology(out: &mut Topology) -> i64 {
+        out.size = core::mem::size_of::<Topology>() as u32;
+        unsafe { typed!(super::veil_sys_topology, fn(*mut Topology) -> i64)(out) }
+    }
+
+    pub fn alloc(bytes: usize) -> Option<u64> {
+        let mut p = 0u64;
+        let s = unsafe { typed!(super::veil_mem_alloc, fn(u64, u32, *mut u64) -> i64)(bytes as u64, prot::READ | prot::WRITE, &mut p) };
+        (s >= 0).then_some(p)
+    }
+
+    pub fn free(p: u64) {
+        if p != 0 {
+            unsafe { typed!(super::veil_mem_free, fn(u64) -> i64)(p) };
+        }
+    }
+
+    pub fn crew_create(spec: &CrewSpec, out: &mut u64) -> i64 {
+        unsafe { typed!(super::veil_crew_create, fn(*const CrewSpec, *mut u64) -> i64)(spec, out) }
+    }
+
+    pub fn crew_destroy(handle: u64) -> i64 {
+        unsafe { typed!(super::veil_crew_destroy, fn(u64) -> i64)(handle) }
+    }
+
+    pub fn thread_exit(code: u32) -> ! {
+        unsafe { typed!(super::veil_thread_exit, fn(u32) -> i64)(code) };
+        // Only a kernel without threads answers; nothing sensible is left.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+// -----| the crew runtime's exports (veil_abi::LIBRARY) |-----
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_crew_for_each(count: u64, grain: u64, body: crew::RangeFn, ctx: *mut u8) {
+    crew::for_each(count, grain, body, ctx)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_crew_spawn(group: *mut veil_abi::CrewGroup, task: crew::TaskFn, ctx: *mut u8) {
+    crew::spawn(unsafe { &*group }, task, ctx)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_crew_wait(group: *mut veil_abi::CrewGroup) {
+    crew::wait(unsafe { &*group })
+}
+
+#[no_mangle]
+pub extern "C" fn veil_crew_workers() -> u32 {
+    crew::workers()
+}
+
+#[no_mangle]
+pub extern "C" fn veil_crew_shutdown() -> i64 {
+    crew::shutdown()
+}
+
+/// Where the kernel starts every thread after the first
+/// (`veil_abi::THREAD_START_EXPORT`): `entry(arg, worker)`, then the thread
+/// ends with what it returned. Entered like a function, with a null return
+/// address it never uses.
+#[no_mangle]
+pub unsafe extern "C" fn VeilThreadStart(entry: unsafe extern "C" fn(*mut u8, u32) -> u32, arg: *mut u8, worker: u64) -> ! {
+    let code = unsafe { entry(arg, worker as u32) };
+    sys::thread_exit(code)
+}
+
+const _: () = assert!(str_eq(veil_abi::THREAD_START_EXPORT, "VeilThreadStart"));
 
 // Every entry of the call table has a stub here with the same number, and
 // nothing else is exported: checked when the DLL is compiled.
@@ -112,8 +226,8 @@ pub extern "system" fn VeilDllMain(_module: usize, _reason: u32, _reserved: usiz
 #[no_mangle]
 static _fltused: i32 = 0;
 
-/// Nothing in the stubs can panic; if anything here ever does, end the
-/// process rather than return into a broken state.
+/// Nothing here should panic; if anything ever does, end the process
+/// rather than return into a broken state.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe {

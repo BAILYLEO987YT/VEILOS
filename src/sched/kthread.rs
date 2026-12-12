@@ -23,6 +23,13 @@
 // (RSP0) and the per-CPU block (syscall entry), and swaps GS_BASE and
 // KERNEL_GS_BASE, which hold the user TEB on one side or the other. So any
 // number of processes can share a CPU. Threads never move between CPUs.
+//
+// Blocking. A thread can sleep until something wakes it (`block` /
+// `unblock`, used by sched/futex.rs) or a deadline passes: it is then
+// Blocked and never picked until `unblock` makes it Ready, its deadline
+// (TICKS) passes, or it is asked to stop (`kill_pid`, `kill_thread`). A
+// wake that comes before the thread has gone to sleep is kept (`wakeup`),
+// so `block` returns at once instead of missing it.
 
 use alloc::{boxed::Box, vec::Vec};
 use spin::Mutex;
@@ -80,6 +87,8 @@ unsafe fn save_fpu(area: *mut u8) {
 enum State {
     Ready,
     Running,
+    /// Asleep in `block` until `unblock`, a kill or its `wake_at`.
+    Blocked,
     Dead,
 }
 
@@ -126,6 +135,17 @@ struct Thread {
     polling: bool,
     /// ...and had looked at the CPU's `wakes` count this was.
     seen: u64,
+    /// While Blocked: the TICKS at which it runs again anyway (u64::MAX: never).
+    wake_at: u64,
+    /// `unblock` came (and nothing has cleared it since): `block` doesn't sleep.
+    wakeup: bool,
+}
+
+impl Thread {
+    /// Can it be switched to at `now` (TICKS)?
+    fn runnable(&self, now: u64) -> bool {
+        self.state == State::Ready || (self.state == State::Blocked && now >= self.wake_at)
+    }
 }
 
 struct CpuThreads {
@@ -162,6 +182,8 @@ impl CpuThreads {
                 cr3: 0,
                 polling: false,
                 seen: 0,
+                wake_at: u64::MAX,
+                wakeup: false,
             }));
             self.current = 0;
         }
@@ -170,7 +192,8 @@ impl CpuThreads {
     /// Next Ready thread after the current one, round-robin.
     fn next_ready(&self) -> Option<usize> {
         let n = self.threads.len();
-        (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].state == State::Ready)
+        let now = now_ms();
+        (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].runnable(now))
     }
 
     /// Next Ready thread worth switching to from an idle one: one with
@@ -179,9 +202,10 @@ impl CpuThreads {
     /// keep it busy forever and never let it sleep.)
     fn next_worth_running(&self) -> Option<usize> {
         let n = self.threads.len();
+        let now = now_ms();
         (1..n).map(|k| (self.current + k) % n).find(|&i| {
             let t = &self.threads[i];
-            t.state == State::Ready && (!t.polling || t.seen != self.wakes)
+            t.runnable(now) && (!t.polling || t.seen != self.wakes)
         })
     }
 }
@@ -362,11 +386,25 @@ extern "C" fn thread_start() -> ! {
 /// one in `becomes`. Interrupts must be off. Returns false (and does nothing)
 /// if no other thread is Ready.
 unsafe fn reschedule(cpu: usize, becomes: State, idle: bool) -> bool {
+    unsafe { reschedule_until(cpu, becomes, idle, u64::MAX) }
+}
+
+/// `reschedule`, and for `becomes` Blocked: asleep until `wake_at` (TICKS)
+/// at the latest. A thread with a wake already pending doesn't go to
+/// sleep (returns false, the pending wake used up).
+unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64) -> bool {
     let (old, new) = {
         let mut ct = CPUS[cpu].lock();
         ct.ensure_boot_thread();
-        let next = if idle { ct.next_worth_running() } else { ct.next_ready() };
         let cur = ct.current;
+        if becomes == State::Blocked {
+            if ct.threads[cur].wakeup {
+                ct.threads[cur].wakeup = false;
+                return false;
+            }
+            ct.threads[cur].wake_at = wake_at;
+        }
+        let next = if idle { ct.next_worth_running() } else { ct.next_ready() };
         let wakes = ct.wakes;
         ct.threads[cur].polling = idle;
         ct.threads[cur].seen = wakes;
@@ -425,6 +463,17 @@ pub fn spawn_in(name: &'static str, cr3: u64, f: impl FnOnce() + Send + 'static)
 /// to also serve its syscalls and interrupts from ring 3.
 pub fn spawn_user(name: &'static str, cr3: u64, pid: u32, f: impl FnOnce() + Send + 'static) -> u64 {
     spawn_with(name, cr3, pid, USER_STACK_SIZE, f)
+}
+
+/// A thread for process `pid` (as `spawn_user`) on CPU `cpu`, an online
+/// one, where it stays: a native app's thread pinned to a CPU
+/// (native/thread.rs). The CPU is woken to run it.
+pub fn spawn_user_on(cpu: usize, name: &'static str, cr3: u64, pid: u32, f: impl FnOnce() + Send + 'static) -> u64 {
+    let id = spawn_for(cpu, name, cr3, pid, USER_STACK_SIZE, f);
+    if cpu != crate::arch::smp::cpu_index() {
+        crate::arch::smp::wake_cpu(cpu);
+    }
+    id
 }
 
 /// A kernel thread on CPU `cpu` (an online one) rather than this one: work
@@ -509,6 +558,8 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         cr3,
         polling: false,
         seen: 0,
+        wake_at: u64::MAX,
+        wakeup: false,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };
@@ -560,6 +611,64 @@ pub fn idle_yield() -> bool {
     let switched = without_interrupts(|| unsafe { reschedule(cpu, State::Ready, true) });
     reap(cpu);
     switched
+}
+
+/// Forget a wake that came before the running thread got ready to wait:
+/// call before publishing that it waits (sched/futex.rs), so only a wake
+/// meant for this wait stops `block`. The wake that came with a kill is
+/// kept: `kill_where` sets `kill` and `wakeup` together under this CPU's
+/// lock, so a thread asked to stop just before it began to wait would
+/// otherwise sleep on with nobody left to wake it (seen as a crew worker
+/// that entered veil_wait just after its app's main thread had returned,
+/// keeping the app from ever being torn down).
+pub fn prepare_block() {
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        ct.ensure_boot_thread();
+        let cur = ct.current;
+        if !ct.threads[cur].user.kill {
+            ct.threads[cur].wakeup = false;
+        }
+    });
+}
+
+/// Sleep until `unblock` (or one came since `prepare_block`), a kill, or
+/// TICKS reaches `until`. Can return early for no reason: the caller checks
+/// what it waits for. Call holding no spinlock.
+pub fn block(until: Option<u64>) {
+    let cpu = crate::arch::smp::cpu_index();
+    // No switch means a wake was pending (now used up): the CPU's boot
+    // thread can always run, so there is always a thread to switch to.
+    without_interrupts(|| unsafe { reschedule_until(cpu, State::Blocked, false, until.unwrap_or(u64::MAX)) });
+    reap(cpu);
+}
+
+/// Wake thread `id` on CPU `cpu` from `block` (or make its next `block`
+/// return at once). Nothing happens if it has ended.
+pub fn unblock(cpu: usize, id: u64) {
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let readied = without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        match ct.threads.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.wakeup = true;
+                if t.state == State::Blocked {
+                    t.state = State::Ready;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    });
+    if readied && cpu != crate::arch::smp::cpu_index() {
+        // It may be halted with nothing else to do.
+        crate::arch::smp::wake_cpu(cpu);
+    }
 }
 
 /// This CPU woke from sleep: every polling thread may look again.
@@ -636,6 +745,25 @@ pub fn current_id() -> u64 {
     })
 }
 
+/// The running thread's CPU and its id there (what `unblock` takes).
+pub fn current_ident() -> (usize, u64) {
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let ct = CPUS[cpu].lock();
+        (cpu, ct.threads.get(ct.current).map_or(0, |t| t.id))
+    })
+}
+
+/// The running thread has been asked to stop, or its process is exiting
+/// (what `take_kill` reports, without clearing it).
+pub fn kill_pending() -> bool {
+    let u = current_user();
+    unsafe {
+        let dying = (*u).dying;
+        (*u).kill || (dying != 0 && (*(dying as *const core::sync::atomic::AtomicBool)).load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
 /// The running thread's stack (lowest address, one past the highest), if
 /// VEILOS allocated it (the boot stack and per-CPU idle stacks: None).
 pub fn current_stack() -> Option<(u64, u64)> {
@@ -664,14 +792,31 @@ pub fn set_kernel_entry_stack(top: u64) {
 
 /// Ask every thread of process `pid`, on any CPU, to end it.
 pub fn kill_pid(pid: u32) {
-    for cpu in CPUS.iter() {
-        without_interrupts(|| {
+    kill_where(|t| t.user.pid == pid);
+}
+
+/// Set the kill flag of every thread `which` picks, waking any that sleep
+/// in `block` so they see it.
+fn kill_where(which: impl Fn(&Thread) -> bool) {
+    let me = crate::arch::smp::cpu_index();
+    for (c, cpu) in CPUS.iter().enumerate() {
+        let readied = without_interrupts(|| {
+            let mut readied = false;
             for t in cpu.lock().threads.iter_mut() {
-                if t.user.pid == pid {
+                if which(t) {
                     t.user.kill = true;
+                    t.wakeup = true;
+                    if t.state == State::Blocked {
+                        t.state = State::Ready;
+                        readied = true;
+                    }
                 }
             }
+            readied
         });
+        if readied && c != me {
+            crate::arch::smp::wake_cpu(c);
+        }
     }
 }
 
@@ -680,15 +825,7 @@ pub fn kill_thread(id: u64) {
     if id == 0 {
         return;
     }
-    for cpu in CPUS.iter() {
-        without_interrupts(|| {
-            for t in cpu.lock().threads.iter_mut() {
-                if t.id == id {
-                    t.user.kill = true;
-                }
-            }
-        });
-    }
+    kill_where(|t| t.id == id);
 }
 
 /// True (once) if the running thread has been asked to stop, or (every

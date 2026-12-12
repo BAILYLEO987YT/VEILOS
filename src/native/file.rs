@@ -8,58 +8,27 @@
 // a say over the file (security::mode::require_access). A file outside the
 // app's folder is logged when used (log.rs).
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use veil_abi::{ability, file_kind, open, status, FileInfo, Handle, Status};
 
-use super::{log, put, App, VeilSubsystem};
+use super::{log, put, App, Object, VeilSubsystem};
+use crate::arch::usercopy;
 use crate::nt::file::{NativeOpenError, SharedFile};
 use crate::sched::process::Process;
 
 /// The longest path a call takes, in bytes.
 const PATH_MAX: u64 = 4096;
-/// The most files an app has open at once.
-const OPEN_MAX: usize = 4096;
 /// Reads and writes go through a kernel buffer of this size: the file
 /// system never works on the app's memory directly.
 const CHUNK: usize = 64 * 1024;
 
-struct OpenFile {
+/// A file the app has open (one of its handles, mod.rs).
+pub struct OpenFile {
     shared: Arc<SharedFile>,
     read: bool,
     write: bool,
-}
-
-/// The app's open files by handle.
-pub struct Files {
-    next: Handle,
-    open: BTreeMap<Handle, OpenFile>,
-}
-
-impl Files {
-    pub fn new() -> Self {
-        Self { next: 4, open: BTreeMap::new() }
-    }
-
-    fn insert(&mut self, f: OpenFile) -> Option<Handle> {
-        if self.open.len() >= OPEN_MAX {
-            return None;
-        }
-        // Multiples of 4, never 0, not reused until the counter wraps
-        // (which 2^62 opens never reach).
-        let h = self.next;
-        self.next += 4;
-        self.open.insert(h, f);
-        Some(h)
-    }
-
-    /// Process exit: every file closes. A SharedFile is written back when
-    /// its last user lets go (nt::file).
-    pub fn close_all(&mut self) {
-        self.open.clear();
-    }
 }
 
 // -----| paths |-----
@@ -75,7 +44,9 @@ fn read_path(ptr: u64, len: u64) -> Result<String, Status> {
         return Err(status::BAD_POINTER);
     }
     let mut bytes = alloc::vec![0u8; len as usize];
-    unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+    if !usercopy::read(ptr, &mut bytes) {
+        return Err(status::BAD_POINTER);
+    }
     let text = String::from_utf8(bytes).map_err(|_| status::INVALID_ARGUMENT)?;
     if text.chars().any(|c| c.is_control() || c == '\\') {
         return Err(status::INVALID_ARGUMENT);
@@ -170,9 +141,9 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, flags
     if created {
         crate::security::access::note_created(proc.uid.load(core::sync::atomic::Ordering::Relaxed), &path);
     }
-    let handle = sub.files.lock().insert(OpenFile { shared, read, write }).ok_or(status::NO_MEMORY)?;
+    let handle = sub.handles.lock().insert(Object::File(OpenFile { shared, read, write })).ok_or(status::NO_MEMORY)?;
     if let Err(e) = put(out, handle) {
-        sub.files.lock().open.remove(&handle);
+        sub.handles.lock().remove(handle);
         return Err(e);
     }
     Ok(status::OK)
@@ -184,8 +155,8 @@ pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, 
         return Err(status::BAD_POINTER);
     }
     let shared = {
-        let files = sub.files.lock();
-        let f = files.open.get(&handle).ok_or(status::BAD_HANDLE)?;
+        let handles = sub.handles.lock();
+        let Some(Object::File(f)) = handles.get(handle) else { return Err(status::BAD_HANDLE) };
         if (writing && !f.write) || (!writing && !f.read) {
             return Err(status::DENIED);
         }
@@ -212,7 +183,12 @@ pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, 
         let n = ((len - moved) as usize).min(CHUNK);
         let at = buf + moved;
         if writing {
-            unsafe { core::ptr::copy_nonoverlapping(at as *const u8, chunk.as_mut_ptr(), n) };
+            // Another of the app's threads may have freed the buffer since
+            // it was checked: then the call stops there.
+            if !usercopy::read(at, &mut chunk[..n]) {
+                result = Err(status::BAD_POINTER);
+                break;
+            }
             if let Err(e) = shared.write_at(offset + moved, &chunk[..n]) {
                 result = Err(vfs_status(e));
                 break;
@@ -221,7 +197,10 @@ pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, 
         } else {
             match shared.read_at(offset + moved, &mut chunk[..n]) {
                 Ok(got) => {
-                    unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), at as *mut u8, got) };
+                    if !usercopy::write(at, &chunk[..got]) {
+                        result = Err(status::BAD_POINTER);
+                        break;
+                    }
                     moved += got as u64;
                     if got < n {
                         break; // the end of the file
@@ -250,7 +229,7 @@ fn vfs_status(e: crate::fs::vfs::VfsError) -> Status {
 /// veil_file_close(file).
 pub fn close(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Status> {
     // Dropped outside the lock: the last reference writes the file back.
-    let f = sub.files.lock().open.remove(&handle).ok_or(status::BAD_HANDLE)?;
+    let f = sub.handles.lock().remove_if(handle, |o| matches!(o, Object::File(_))).ok_or(status::BAD_HANDLE)?;
     drop(f);
     Ok(status::OK)
 }
@@ -261,7 +240,7 @@ pub fn stat(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, info:
     if !crate::mm::memory::user_ptr_ok(info, 4) {
         return Err(status::BAD_POINTER);
     }
-    let given = unsafe { core::ptr::read_unaligned(info as *const u32) };
+    let given: u32 = usercopy::get(info).ok_or(status::BAD_POINTER)?;
     if (given as usize) < SIZE {
         return Err(status::TOO_SMALL);
     }
@@ -302,7 +281,9 @@ pub fn console_write(proc: &Process, text: u64, len: u64) -> Result<Status, Stat
     let mut at = 0u64;
     while at < len {
         let mut n = ((len - at) as usize).min(CHUNK);
-        unsafe { core::ptr::copy_nonoverlapping((text + at) as *const u8, chunk.as_mut_ptr(), n) };
+        if !usercopy::read(text + at, &mut chunk[..n]) {
+            return Err(status::BAD_POINTER);
+        }
         // A character cut by the chunk's end goes with the next chunk, so
         // the console doesn't show it as two bad ones.
         if at + (n as u64) < len {
