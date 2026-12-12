@@ -1009,6 +1009,10 @@ impl Linker {
         for p in 0..(len as u64 / 4096) {
             mem.protect(start + p * 4096, RW | PageTableFlags::NO_EXECUTE);
         }
+        // UNRESOLVED_REGION keeps RW and executable on purpose: each slot is
+        // a stub that may be called (it logs the missing import) or used as
+        // data (an unresolved variable import), so it must be both. It holds
+        // only these loader-written slots, never program data.
     }
 
     /// Link the EXE (already mapped by `load_exe`): load its DLLs, bind every
