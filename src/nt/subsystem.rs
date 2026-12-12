@@ -112,23 +112,9 @@ impl Subsystem for NoopSubsystem {
 
 
 // -----| native veilos subsystem |-----
-
-pub struct NativeSubsystem;
-
-impl Subsystem for NativeSubsystem {
-    fn get_type(&self) -> SubsystemType { SubsystemType::VeilosNative }
-
-    fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, _arg3: u64) -> u64 {
-        // Route all VEILOS native syscalls (0x5000–0x5FFF) to the SDK dispatcher.
-        if id >= 0x5000 && id <= 0x5FFF {
-            return crate::userland::toolchain::dispatch_native_syscall(id, arg0, arg1, arg2);
-        }
-        match id {
-            1 => { println!("[NATIVE] sys_write: buffer at {:#X}", arg0); 0 }
-            _ => { println!("[NATIVE] Unknown syscall: {:#x}", id); u64::MAX }
-        }
-    }
-}
+//
+// Native apps (NATIVE_ABI_DESIGN.md) get their own subsystem in step N1,
+// dispatching the `veil_abi` calls. Until then the loader refuses them.
 
 // -----| windows nt subsystem |-----
 

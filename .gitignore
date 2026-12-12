@@ -16,3 +16,6 @@ win32/tests/*/build/
 
 # Release builds (tools/package_release.sh)
 /dist/
+
+# Native SDK examples: build output
+sdk/examples/*/out/

@@ -31,6 +31,7 @@ dependencies = [
  "spin",
  "tinybmp",
  "uart_16550",
+ "veil_abi",
  "volatile 0.2.7",
  "x509-cert",
  "x86_64",
@@ -1139,6 +1140,10 @@ dependencies = [
  "crypto-common",
  "subtle",
 ]
+
+[[package]]
+name = "veil_abi"
+version = "0.1.0"
 
 [[package]]
 name = "version_check"

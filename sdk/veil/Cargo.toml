@@ -1,0 +1,17 @@
+[package]
+name = "veil"
+version = "0.1.0"
+edition = "2021"
+description = "Write native VEILOS apps in Rust: safe wrappers over veil.dll (NATIVE_ABI_DESIGN.md)"
+
+[features]
+# The heap allocator and panic handler a no_std app needs. Turn off to bring
+# your own.
+default = ["runtime"]
+runtime = []
+
+[dependencies]
+veil_abi = { path = "../../win32/veil_abi" }
+
+# Not part of the kernel's or win32's build.
+[workspace]

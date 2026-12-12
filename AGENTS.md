@@ -60,10 +60,16 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   - accounts, sign-in, permissions, security log → `ACCOUNTS_DESIGN.md`
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
-  - native app ABI (planned) → `NATIVE_ABI_DESIGN.md`
+  - native app ABI → `NATIVE_ABI_DESIGN.md`
   - what's left for v1 → `V1_CHECKLIST.md`
 - Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in
   `win32/nt_abi`. Change both sides together.
+- The native app ABI lives in `win32/veil_abi` (call numbers, manifest), used
+  by the kernel, `win32/veil` (veil.dll), `sdk/veil` and `tools/veilpack`.
+  After changing it, regenerate `sdk/include/veil.h`, `sdk/lib/veil.def` and
+  `sdk/lib/veil.lib` (see README.md). Run host tools and their tests from
+  outside the repo with `--manifest-path`: the root `.cargo/config.toml`
+  forces the kernel target and `build-std`.
 - Skip unless the task is about them: `storage/` (the boot disk contents:
   binaries, fonts, images, prebuilt DLLs and test `.exe`s), `target/`,
   `scratch/` (one-off reverse-engineering helpers), and `*.lock` files.

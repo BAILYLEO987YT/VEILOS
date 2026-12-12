@@ -184,12 +184,19 @@ fn load_and_spawn_pe_inner(
     };
     pe.print_info();
 
+    let subsystem = {
+        let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
+        data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md) imports only
+    // veil.dll, whose calls no subsystem dispatches until step N1: started as
+    // a Windows program it would fail on its first call. Refuse it plainly.
+    if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        return Err("native VEILOS apps can't run yet: this build has no native app loader (step N1)");
+    }
     // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
     // terminal window to show it (apps::open_file_absolute).
-    let is_console = {
-        let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
-        data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]])) == Some(3)
-    };
+    let is_console = subsystem == Some(3);
 
     // 3. Map the EXE (headers + sections, relocated). Its DLLs are loaded and
     //    every import bound once the NT environment exists (3c below).

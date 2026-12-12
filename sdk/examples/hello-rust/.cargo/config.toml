@@ -1,0 +1,14 @@
+# A native app is a PE for x86_64-pc-windows-msvc with no C runtime: core and
+# alloc are built from source, and the entry point is the SDK's veil_start.
+# On Windows the linker is LLVM's lld-link; elsewhere set it with
+#   --config 'target.x86_64-pc-windows-msvc.linker="lld-link"'
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"
+rustflags = ["-Clink-arg=/ENTRY:veil_start", "-Clink-arg=/NODEFAULTLIB", "-Clink-arg=/SUBSYSTEM:CONSOLE"]

@@ -866,7 +866,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
-            history.push(String::from(" SDK:     SDK INFO  SDK HEADERS"));
+            history.push(String::from(" SDK:     SDK INFO  SDK CALLS"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
@@ -1166,23 +1166,9 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "SDK" => {
             let sub = parts.get(1).copied().unwrap_or("INFO");
             match sub {
-                "INFO" => {
-                    let t = &crate::userland::toolchain::VEILOS_TARGET;
-                    history.push(alloc::format!("  Target:  {}", t.triple));
-                    history.push(alloc::format!("  CPU:     {}", t.cpu));
-                    history.push(alloc::format!("  ABI:     {}", t.abi));
-                    history.push(alloc::format!("  Linker:  {}", t.linker));
-                    for c in crate::userland::toolchain::SDK_COMPONENTS {
-                        history.push(alloc::format!("  {:?}: {} v{}", c.kind, c.name, c.version));
-                    }
-                }
-                "HEADERS" => {
-                    history.push(String::from("  VEILOS SDK headers:"));
-                    for h in crate::userland::toolchain::HEADERS {
-                        history.push(alloc::format!("    {}", h.path));
-                    }
-                }
-                _ => history.push(String::from("Usage: SDK [INFO|HEADERS]")),
+                "INFO" => history.extend(crate::userland::toolchain::info_lines()),
+                "CALLS" => history.extend(crate::userland::toolchain::call_lines()),
+                _ => history.push(String::from("Usage: SDK [INFO|CALLS]")),
             }
         }
 

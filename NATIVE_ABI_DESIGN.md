@@ -46,8 +46,8 @@ app.
 |---|---|---|
 | Syscall entry | `arch/interrupts.rs` `syscall_entry` → `syscall_dispatch(id, a0..a3)` | Works for every process. 4 register arguments, more on the user stack (`interrupts::syscall_stack_arg`). |
 | Per-process personality | `sched/process.rs` `Process.subsystem: Box<dyn Subsystem>`, `handle_syscall` runs the process's syscall filter first | Works. This is the hook a native personality plugs into. |
-| `NativeSubsystem` | `nt/subsystem.rs` | Exists, routes `0x5000..=0x5FFF` to `userland/toolchain.rs::dispatch_native_syscall`. **No process is ever created with it**: the loader always uses `WindowsSubsystem` (`exec/loader.rs:279`). |
-| `dispatch_native_syscall` | `userland/toolchain.rs` | A stub. `SYS_WRITE` reads the user buffer with `from_raw_parts` and no `user_ptr_ok` check, `SYS_OPEN` always returns 3, `SYS_READ` returns 0. **Not safe to build on**; replace it, don't extend it. |
+| `NativeSubsystem`, `dispatch_native_syscall` | `nt/subsystem.rs`, `userland/toolchain.rs` | **Deleted in N0.** They routed `0x5000..=0x5FFF` to a stub that read user buffers without `user_ptr_ok`, and no process was ever created with them. `toolchain.rs` now only reports the real SDK (terminal `SDK INFO`, `SDK CALLS`), from `veil_abi`. |
+| Native app PEs | `exec/loader.rs` | Since N0 the loader refuses a PE with subsystem `0x5645` with a clear message, until N1 gives it a personality. |
 | Executable loading | `exec/loader.rs`, `exec/executable.rs` | PE only (relocation, ASLR, W^X, DLL imports). `ElfFile::parse` exists but only prints. |
 | User threads | `nt/process.rs` `start_thread` / `run_thread_here` | A new thread goes on `smp::AP_WORK_QUEUE`, the least-loaded AP takes it, and it **never moves CPU again** (`sched/kthread.rs` header). No way to ask for a CPU. |
 | Kernel worker pool | `sched/workers.rs` `for_each(n, f)` | Spreads *kernel* closures over every CPU (3.7× on 4 CPUs, `HAL_DESIGN.md` 7B). Runs kernel code only; can't run user code. |
@@ -137,7 +137,7 @@ a manifest to a Windows exe that uses the bridge (§8).
 
 ### 3. Native personality (kernel)
 
-New module `src/native/` (not `userland/`, which holds the unused stubs):
+New module `src/native/` (not `userland/`):
 
 - `native/subsystem.rs`: `VeilSubsystem: Subsystem`, dispatching on
   `veil_abi` numbers. Replaces the `NativeSubsystem` stub, which is deleted
@@ -544,7 +544,7 @@ Win32 plans.
 
 | Step | Work | Done when |
 |---|---|---|
-| **N0** | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
+| **N0** (done) | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
 | **N1** | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
 | **N2** | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |

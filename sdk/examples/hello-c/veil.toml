@@ -1,0 +1,6 @@
+name = "Hello (C)"
+id = "org.veilos.examples.hello-c"
+version = "0.1.0"
+abi = "1.0"
+abilities = ["files.read"]
+placement = "efficiency"

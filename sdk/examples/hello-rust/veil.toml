@@ -1,0 +1,15 @@
+# veilpack reads this to make the linked program a native app.
+name = "Hello"
+id = "org.veilos.examples.hello-rust"
+version = "0.1.0"
+# The oldest ABI the app needs: major.minor.
+abi = "1.0"
+# Abilities in both modes.
+abilities = ["files.read"]
+placement = "default"
+
+[mode.performance]
+grants = []
+
+[mode.security]
+grants = []
