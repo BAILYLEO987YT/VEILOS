@@ -31,6 +31,11 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+/// HeapCreate/RtlCreateHeap: the heap's memory is executable. Without it
+/// heap memory is NX (the kernel enforces DEP), as on Windows.
+pub const HEAP_CREATE_ENABLE_EXECUTE: u32 = 0x0004_0000;
 
 pub const HEAP_ZERO_MEMORY: u32 = 0x08;
 pub const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10;
@@ -64,6 +69,8 @@ pub struct Heap {
     end: usize,
     /// Segments (first word of each points at the previous), for destroy.
     segments: usize,
+    /// The page protection of every mapping this heap makes.
+    protect: u32,
 }
 
 fn round_up(n: usize) -> usize {
@@ -77,11 +84,11 @@ fn large_bin(cap: usize) -> usize {
     (((log - 10) * 4) + ((cap >> (log - 2)) & 3)).min(LARGE_BINS - 1)
 }
 
-unsafe fn map(size: usize) -> Option<usize> {
+unsafe fn map(size: usize, protect: u32) -> Option<usize> {
     let mut base: usize = 0;
     let mut len: usize = size;
     let s = unsafe {
-        NtAllocateVirtualMemory(CURRENT_PROCESS, &mut base, 0, &mut len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        NtAllocateVirtualMemory(CURRENT_PROCESS, &mut base, 0, &mut len, MEM_RESERVE | MEM_COMMIT, protect)
     };
     (status::is_success(s) && base != 0).then_some(base)
 }
@@ -103,8 +110,10 @@ impl Drop for Guard {
 
 impl Heap {
     /// A new heap: its header sits at the start of its first segment.
-    pub unsafe fn create() -> *mut Heap {
-        let Some(base) = (unsafe { map(SEGMENT_SIZE) }) else { return core::ptr::null_mut() };
+    /// `flags`: HEAP_CREATE_ENABLE_EXECUTE or not; other flags are ignored.
+    pub unsafe fn create(flags: u32) -> *mut Heap {
+        let protect = if flags & HEAP_CREATE_ENABLE_EXECUTE != 0 { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE };
+        let Some(base) = (unsafe { map(SEGMENT_SIZE, protect) }) else { return core::ptr::null_mut() };
         let heap = base as *mut Heap;
         let first = round_up(base + core::mem::size_of::<Heap>());
         unsafe {
@@ -117,6 +126,7 @@ impl Heap {
                 end: base + SEGMENT_SIZE,
                 // The first segment holds this header; destroy frees it last.
                 segments: 0,
+                protect,
             });
         }
         heap
@@ -146,7 +156,7 @@ impl Heap {
     pub unsafe fn alloc(&mut self, size: usize, flags: u32) -> *mut u8 {
         let cap = round_up(size.max(1));
         let p = if cap >= BIG_LIMIT {
-            let Some(base) = (unsafe { map(cap + HEADER) }) else { return core::ptr::null_mut() };
+            let Some(base) = (unsafe { map(cap + HEADER, self.protect) }) else { return core::ptr::null_mut() };
             let b = base as *mut Block;
             unsafe { b.write(Block { capacity: cap, requested: size as u32, tag: TAG_BIG }) };
             (base + HEADER) as *mut u8
@@ -229,7 +239,7 @@ impl Heap {
 
     unsafe fn carve(&mut self, cap: usize) -> *mut Block {
         if self.top + HEADER + cap > self.end {
-            let Some(base) = (unsafe { map(SEGMENT_SIZE) }) else { return core::ptr::null_mut() };
+            let Some(base) = (unsafe { map(SEGMENT_SIZE, self.protect) }) else { return core::ptr::null_mut() };
             unsafe { self.push_segment(base) };
             self.top = round_up(base + core::mem::size_of::<usize>());
             self.end = base + SEGMENT_SIZE;

@@ -61,8 +61,10 @@ pub extern "system" fn GetProcessHeap() -> Handle {
 }
 
 #[no_mangle]
-pub extern "system" fn HeapCreate(_options: u32, _initial: usize, _maximum: usize) -> Handle {
-    let h = unsafe { crate::RtlCreateHeap(0, 0, 0, 0, 0, 0) };
+pub extern "system" fn HeapCreate(options: u32, _initial: usize, _maximum: usize) -> Handle {
+    // HEAP_CREATE_ENABLE_EXECUTE: without it the heap is NX (DEP).
+    const HEAP_CREATE_ENABLE_EXECUTE: u32 = 0x0004_0000;
+    let h = unsafe { crate::RtlCreateHeap(options & HEAP_CREATE_ENABLE_EXECUTE, 0, 0, 0, 0, 0) };
     if h == 0 {
         fail(status::NO_MEMORY);
     }

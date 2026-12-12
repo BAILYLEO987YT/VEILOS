@@ -236,8 +236,8 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
 use heap::Heap;
 
 #[no_mangle]
-pub unsafe extern "system" fn RtlCreateHeap(_flags: u32, _base: usize, _reserve: usize, _commit: usize, _lock: usize, _params: usize) -> *mut Heap {
-    unsafe { Heap::create() }
+pub unsafe extern "system" fn RtlCreateHeap(flags: u32, _base: usize, _reserve: usize, _commit: usize, _lock: usize, _params: usize) -> *mut Heap {
+    unsafe { Heap::create(flags) }
 }
 
 #[no_mangle]
@@ -303,7 +303,7 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
     if reason == 1 {
         unsafe {
             let peb = *(teb().add(layout::TEB_PEB) as *const *mut u8);
-            *(peb.add(layout::PEB_PROCESS_HEAP) as *mut *mut Heap) = Heap::create();
+            *(peb.add(layout::PEB_PROCESS_HEAP) as *mut *mut Heap) = Heap::create(0);
             // PEB.FastPebLock: ntdll's own, as on Windows (sec.rs).
             *(peb.add(0x38) as *mut *mut u8) = sec::fast_peb_lock();
         }
