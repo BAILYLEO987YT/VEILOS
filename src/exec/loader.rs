@@ -222,7 +222,7 @@ fn load_and_spawn_pe_inner(
 
     for i in (stack_size / 4096 - COMMITTED_PAGES)..stack_size / 4096 {
         let page = Page::containing_address(VirtAddr::new(stack_base + (i as u64 * 4096)));
-        let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
         let frame = memory::allocate_frame().ok_or("No frames for stack")?;
         memory::map_page(page, frame, stack_flags, mapper, frame_allocator);
         mapped_pages.push(page.start_address().as_u64());
@@ -399,11 +399,8 @@ fn load_and_spawn_pe_inner(
         mapped_pages.push(page.start_address().as_u64());
         unsafe { core::ptr::write_bytes((teb_base + i * 0x1000) as *mut u8, 0, 4096); }
     }
-    // The _initterm page holds code.
-    unsafe {
-        let _ = mapper.update_flags(Page::containing_address(VirtAddr::new(teb_base + 0x4000)),
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE).map(|f| f.flush());
-    }
+    // The _initterm page holds code: written below while still RW + NX, then
+    // made read-execute.
 
     let peb_base = teb_base + 0x2000;
     let ldr_base = teb_base + 0x3000;
@@ -697,6 +694,11 @@ fn load_and_spawn_pe_inner(
         core::ptr::write_volatile(c.add(0x40 + 31), 0x31); // xor eax, eax
         core::ptr::write_volatile(c.add(0x40 + 32), 0xC0);
         core::ptr::write_volatile(c.add(0x40 + 33), 0xC3); // ret
+    }
+    // Read-execute from here on (W^X): nothing writes this page again.
+    unsafe {
+        let _ = mapper.update_flags(Page::containing_address(VirtAddr::new(initterm_code_base)),
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE).map(|f| f.flush());
     }
 
     // -----| __p___argc / __p___argv data stubs |-----

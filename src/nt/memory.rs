@@ -631,13 +631,16 @@ impl VadSpace {
         let mut buf = [0u8; 4096];
         unsafe { core::ptr::copy_nonoverlapping(vaddr.as_ptr::<u8>(), buf.as_mut_ptr(), 4096); }
 
-        // Remap as private writable.
+        // Remap as private writable; executable only if the shared page was
+        // (PAGE_EXECUTE_WRITECOPY), so a PAGE_WRITECOPY page stays NX.
+        let exec = crate::nt::demand::page_flags(page_base)
+            .is_some_and(|f| !f.contains(PageTableFlags::NO_EXECUTE));
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        if !exec {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
         if let Ok((_f, flush)) = mapper.unmap(page) { flush.flush(); }
-        memory::map_page(
-            page, frame,
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-            &mut mapper, &mut GlobalFrameAllocator,
-        );
+        memory::map_page(page, frame, flags, &mut mapper, &mut GlobalFrameAllocator);
 
         // Restore contents into the new private frame.
         unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), vaddr.as_mut_ptr::<u8>(), 4096); }
@@ -645,7 +648,7 @@ impl VadSpace {
         // Upgrade protection on the VAD.
         if let Some(vad_mut) = self.find_mut(page_base) {
             vad_mut.vad_type  = VadType::Private;
-            vad_mut.protect   = PAGE_READWRITE;
+            vad_mut.protect   = if exec { PAGE_EXECUTE_RW } else { PAGE_READWRITE };
         }
         println!("[NTMEM] CoW fault handled at {:#X}", fault_addr);
         Ok(())
@@ -717,24 +720,30 @@ pub fn nt_protect_to_page_flags(protect: u32) -> PageTableFlags {
     let core_protect = protect & 0xFF; // Strip modifier flags
     let mut flags    = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
 
+    // DEP: only the PAGE_EXECUTE_* protections leave NX clear (EFER.NXE is
+    // on, so the bit is honoured). A program that writes code into data
+    // memory must VirtualProtect it to PAGE_EXECUTE_* first, as on Windows.
     match core_protect {
         PAGE_NOACCESS => {
             flags.remove(PageTableFlags::PRESENT);
+            flags |= PageTableFlags::NO_EXECUTE;
         }
         PAGE_READONLY | PAGE_WRITECOPY => {
             // Read-only; CoW pages start read-only and get a private writable copy on fault.
+            flags |= PageTableFlags::NO_EXECUTE;
         }
         PAGE_READWRITE => {
-            flags |= PageTableFlags::WRITABLE;
+            flags |= PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
         }
         PAGE_EXECUTE | PAGE_EXECUTE_READ => {
-            // Default is executable in x86_64 paging (NX not set).
+            // Executable: NX stays clear.
         }
         PAGE_EXECUTE_RW | PAGE_EXECUTE_WRITECOPY => {
             flags |= PageTableFlags::WRITABLE;
         }
         _ => {
-            // Unknown — default to readable.
+            // Unknown (Windows rejects these): readable, not executable.
+            flags |= PageTableFlags::NO_EXECUTE;
         }
     }
 
