@@ -111,6 +111,7 @@ pub extern "win64" fn destroy_context_allocation(adapter: u64, handle: u64) -> N
 }
 
 fn free(a: Allocation) {
+    super::procmmu::unmap_owner(a.adapter, a.handle);
     for va in &a.mapped {
         super::gpuva::release(a.process, *va);
     }
@@ -143,9 +144,16 @@ pub extern "win64" fn map_context_allocation(adapter: u64, a: *const u8) -> u64 
         return 0;
     };
     al.mapped.push(va);
+    let target = match al.place {
+        vram::Place::Video { address, .. } => super::procmmu::Target::Video(address + offset * 4096),
+        vram::Place::System { phys, cached, .. } => super::procmmu::Target::System { phys: phys + offset * 4096, cached },
+    };
+    let (process, mapped_by) = (al.process, al.handle);
+    drop(list);
+    let tables = super::procmmu::map(id, process, mapped_by, va, size / 4096, target);
     note(id, format!(
-        "context allocation {:#x} pages {}+{} mapped at GPU {:#x} in process {:#x} (protection {:#x}; page tables not written yet)",
-        handle, offset, size / 4096, va, al.process, protection
+        "context allocation {:#x} pages {}+{} mapped at GPU {:#x} in process {:#x} (protection {:#x}; {})",
+        handle, offset, size / 4096, va, process, protection, if tables { "page tables written" } else { "no page tables" }
     ));
     va
 }

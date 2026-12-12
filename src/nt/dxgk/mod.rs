@@ -39,6 +39,7 @@ pub mod pmo;
 pub mod vidmm;
 pub mod vidpn;
 pub mod vram;
+pub mod procmmu;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1436,6 +1437,7 @@ fn stop(id: usize) {
             device::destroy_system(id, &sys);
         }
         ctxalloc::adapter_stopped(id);
+        procmmu::process_gone(id, None);
         // The driver hands the display back: what it shows now. A full WDDM
         // driver (WDDM 1.2 and later) has the same entry, and is stopped
         // after it.

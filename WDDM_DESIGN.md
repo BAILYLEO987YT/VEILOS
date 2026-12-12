@@ -772,6 +772,37 @@ Next: command submission (`pfnSubmitCommandCb`, then `D3DKMTSubmitCommand`
 to `DxgkDdiSubmitCommandVirtual`), with page tables for the program's GPU
 address space so the GPU can reach what it's given.
 
+### W5b, fourth slice: programs' page tables (2026-12-12)
+
+`src/nt/dxgk/procmmu.rs` writes the page tables behind a program's GPU
+address space, for a GpuMmu driver where the present engine runs (NVIDIA):
+
+- Each program's process gets a root table (8192 entries, 64 MiB each) in
+  video memory, written through PRAMIN in the present engine's format.
+  Leaf tables (4 KiB pages, 64 MiB each) are added as ranges are mapped.
+- `MapGpuVirtualAddress` and `DxgkCbMapContextAllocation` write the
+  entries: video memory (memory kind 0, pitch), or system memory as
+  non-coherent (7) or, for cached memory, coherent (5).
+- Each of the program's contexts gets the root through
+  `DxgkDdiSetRootPageTable` as soon as it's made.
+- Entries are cleared when an allocation or a range is freed, and the
+  tables go back with the process or the adapter.
+- Not yet: TLB flushes after entries change (`DXGK_OPERATION_FLUSH_TLB`).
+  Entries are only added before first use, so nothing is remapped while
+  the GPU may hold it.
+
+Tests:
+
+- **QEMU, K4:** not GpuMmu, so no tables; the allocation test passes as
+  before.
+- **Test PC, NVIDIA:** the program's root went in video memory, both
+  contexts took it, and all 38 mappings read back as written (two root
+  entries, the 8–9 GiB range). `CreateDevice` stops at `pfnSubmitCommandCb`
+  as before, nothing faulted, and kmt2 exits with 0.
+
+Next: submission (`pfnSubmitCommandCb` through `D3DKMTSubmitCommand` to
+`DxgkDdiSubmitCommandVirtual` on the program's context).
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

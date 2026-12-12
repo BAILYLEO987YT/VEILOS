@@ -826,6 +826,8 @@ fn create_context_virtual(pid: u32, p: u64) -> NtStatus {
             return st;
         }
     };
+    // Its process's page tables, before it runs anything.
+    super::procmmu::context_made(id, process, driver);
     let handle = new_handle();
     CONTEXTS.lock().push(Context { pid, handle, device, adapter: id, dxgk, driver });
     if size != 0 {

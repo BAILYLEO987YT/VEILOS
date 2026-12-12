@@ -88,6 +88,11 @@ pub fn within(process: u64, start: u64, size: u64) -> bool {
     RANGES.lock().iter().any(|&(p, s, n)| p == process && s <= start && start + size <= s + n)
 }
 
+/// The size of `process`'s range starting at `start`.
+pub fn size_of(process: u64, start: u64) -> Option<u64> {
+    RANGES.lock().iter().find(|&&(p, s, _)| p == process && s == start).map(|r| r.2)
+}
+
 /// Give back the range of `process`'s that starts at `start`.
 pub fn release(process: u64, start: u64) {
     RANGES.lock().retain(|&(p, s, _)| !(p == process && s == start));

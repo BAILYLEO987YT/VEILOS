@@ -136,6 +136,7 @@ pub fn create_process(id: usize, dxgk: u64, system: bool) -> Result<u64, NtStatu
 
 pub fn destroy_process(id: usize, dxgk: u64, process: u64) {
     super::gpuva::forget_process(dxgk);
+    super::procmmu::process_gone(id, Some(dxgk));
     let (f, ctx) = ddi(id, DDI_DESTROY_PROCESS);
     if f != 0 && process != 0 {
         let f: extern "win64" fn(u64, u64) -> NtStatus = unsafe { core::mem::transmute(f) };

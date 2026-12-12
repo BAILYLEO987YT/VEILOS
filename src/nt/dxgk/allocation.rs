@@ -184,7 +184,16 @@ fn driver_close(id: usize, device: u64, open: &[u64]) {
 
 /// What VEILOS keeps of an allocation goes: its mapping in the program,
 /// its GPU ranges, its memory.
+/// Where an allocation's pages from `offset` are, for its page tables.
+fn target(place: vram::Place, offset: u64) -> super::procmmu::Target {
+    match place {
+        vram::Place::Video { address, .. } => super::procmmu::Target::Video(address + offset),
+        vram::Place::System { phys, cached, .. } => super::procmmu::Target::System { phys: phys + offset, cached },
+    }
+}
+
 fn release(a: &Allocation) {
+    super::procmmu::unmap_owner(a.adapter, a.handle as u64);
     if a.user != 0 {
         crate::nt::ntos::mm::unmap_from_program(a.user);
     }
@@ -467,14 +476,18 @@ pub(super) fn map_gpu_va(pid: u32, p: u64) -> NtStatus {
         x.gpu.push(va);
         va
     };
-    let (id, process) = (x.adapter, x.process);
+    let (id, process, place) = (x.adapter, x.process, x.place);
     drop(list);
+    let tables = super::procmmu::map(id, process, handle as u64, va, pages, target(place, offset * 4096));
     put64(&mut a, 0x58, va);
     put64(&mut a, 0x60, 0);
     if !write_user(p, &a) {
         return status::ACCESS_VIOLATION;
     }
-    crate::serial_println!("[D3DKMT] adapter {}: allocation {:#x} pages {}+{} at GPU {:#x} in process {:#x} (page tables not written yet)", id, handle, offset, pages, va, process);
+    crate::serial_println!(
+        "[D3DKMT] adapter {}: allocation {:#x} pages {}+{} at GPU {:#x} in process {:#x} ({})",
+        id, handle, offset, pages, va, process, if tables { "page tables written" } else { "no page tables" }
+    );
     status::SUCCESS
 }
 
@@ -502,6 +515,9 @@ pub(super) fn free_gpu_va(pid: u32, p: u64) -> NtStatus {
     let Some(a) = read_args(p, 0x18) else { return status::ACCESS_VIOLATION };
     let Some(process) = process_for(pid, u32_at(&a, 0), true) else { return status::INVALID_HANDLE };
     let base = u64_at(&a, 8);
+    if let Some(size) = super::gpuva::size_of(process, base) {
+        super::procmmu::unmap_range(process, base, size);
+    }
     super::gpuva::release(process, base);
     for x in ALLOCATIONS.lock().iter_mut().filter(|x| x.process == process) {
         x.gpu.retain(|&v| v != base);
