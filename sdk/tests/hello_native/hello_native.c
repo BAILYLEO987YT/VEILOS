@@ -57,7 +57,10 @@ static int hello(void) {
     /* --- the system --- */
     uint32_t abi = 0;
     expect("veil_sys_version", veil_sys_version(&abi), VEIL_OK);
-    check("the kernel's ABI is this app's", abi == VEIL_ABI_VERSION);
+    /* The loader's rule: the same major version, and a minor no older than
+       the one this app was built for. */
+    check("the kernel's ABI runs this app's",
+          (abi >> 16) == (VEIL_ABI_VERSION >> 16) && (abi & 0xFFFF) >= (VEIL_ABI_VERSION & 0xFFFF));
     expect("veil_sys_has(FILE_STAT) is 1", veil_sys_has(VEIL_CALL_FILE_STAT), 1);
     expect("veil_sys_has(an unknown number) is 0", veil_sys_has(VEIL_CALL_FILE_STAT + 0x7000), 0);
 

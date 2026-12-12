@@ -56,7 +56,9 @@ unsafe fn run() {
     // --- the system ---
     let mut abi = 0u32;
     expect("veil_sys_version", ffi::veil_sys_version(&mut abi), status::OK);
-    check("the kernel's ABI is this app's", abi == ABI_VERSION);
+    // The loader's rule: the same major version, and a minor no older than
+    // the one this app was built for.
+    check("the kernel's ABI runs this app's", abi >> 16 == ABI_VERSION >> 16 && abi & 0xFFFF >= ABI_VERSION & 0xFFFF);
     expect("veil_sys_has(FILE_STAT) is 1", ffi::veil_sys_has(call::FILE_STAT), 1);
     expect("veil_sys_has(an unknown number) is 0", ffi::veil_sys_has(call::FILE_STAT + 0x7000), 0);
 
