@@ -803,6 +803,44 @@ Tests:
 Next: submission (`pfnSubmitCommandCb` through `D3DKMTSubmitCommand` to
 `DxgkDdiSubmitCommandVirtual` on the program's context).
 
+### W5b, fifth slice: programs' command buffers reach the GPU (2026-12-12)
+
+`D3DKMTSubmitCommand` (D3DKMT op 27, `src/nt/dxgk/submit.rs`) hands a
+program's command buffer to the driver's `DxgkDdiSubmitCommandVirtual`
+on the context's node. The user-mode driver's private data is copied into
+a buffer of the context's size, and fences come from one sequence per node,
+which the present engine (gpummu.rs) shares. Completion is the node's own
+`DMA_COMPLETED` notification (node at +0xC), never the adapter-wide count.
+
+What it took on the GTX 745, in order:
+
+- **Thread start race** (`mm::memory::map_page`): seven of NVIDIA's
+  user-mode driver threads started at once, and two lost their TEB pages
+  when two CPUs made the same new page table. Mapping now holds a lock.
+- **Programs' event handles in drivers** (`ntos/ob.rs`): right after making
+  a context, NVIDIA's user-mode driver sends escape `0x01000090` with its
+  events, and the kernel driver references them with
+  `ObReferenceObjectByHandle(UserMode, ExEventObjectType)`. VEILOS knew
+  only kernel handles, the escape was refused, the context was never
+  registered, and NVIDIA refused every command buffer (its handler takes an
+  unregistered context's buffers only as kernel paging work). A program's
+  event now gives a pool KEVENT tied to it: `KeSetEvent`/`KeResetEvent`/
+  `KeClearEvent` reach the program's event.
+- **`QueryAdapterInfo2` type 2** (an application-specific driver blob, kept
+  by the runtime): answered "none" (the buffer back as it came). Answering
+  "not implemented" made `CreateDevice` fail with that code.
+- **Monitored fences for the GPU** (kmt.rs): each fence page is mapped
+  (cache-coherent) at its GPU address in the program's space.
+
+Result on the PC: NVIDIA's D3D11 user-mode driver makes its device; its
+copy-engine buffer (node 5) completes in 1 ms and the GPU writes the
+program's monitored fences. Its graphics-engine buffers (node 0) are
+accepted but don't complete within a second, and write no fences: next.
+
+While submission is new, a refused buffer is tried once more with the
+user-mode driver's own private data size (one buffer was refused with the
+context's size and accepted with the user-mode driver's).
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

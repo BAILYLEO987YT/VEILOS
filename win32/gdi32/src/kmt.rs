@@ -55,6 +55,7 @@ kmt_calls! {
     D3DKMTEvict => kmt::EVICT;
     D3DKMTLock2 => kmt::LOCK2;
     D3DKMTUnlock2 => kmt::UNLOCK2;
+    D3DKMTSubmitCommand => kmt::SUBMIT_COMMAND;
 }
 
 /// D3DKMTEnumAdapters (the older call): D3DKMT_ENUMADAPTERS { NumAdapters,
@@ -104,5 +105,5 @@ not_yet! {
     D3DKMTWaitForSynchronizationObject D3DKMTWaitForSynchronizationObject2 D3DKMTWaitForSynchronizationObjectFromCpu D3DKMTWaitForSynchronizationObjectFromGpu
     D3DKMTCreateKeyedMutex D3DKMTCreateKeyedMutex2 D3DKMTOpenKeyedMutex D3DKMTOpenKeyedMutex2 D3DKMTDestroyKeyedMutex
     D3DKMTAcquireKeyedMutex D3DKMTAcquireKeyedMutex2 D3DKMTReleaseKeyedMutex D3DKMTReleaseKeyedMutex2
-    D3DKMTUpdateGpuVirtualAddress D3DKMTSubmitCommand D3DKMTOpenAdapterFromHdc
+    D3DKMTUpdateGpuVirtualAddress D3DKMTOpenAdapterFromHdc
 }

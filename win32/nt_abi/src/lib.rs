@@ -458,6 +458,7 @@ pub mod kmt {
     pub const EVICT: u64 = 24;
     pub const LOCK2: u64 = 25;
     pub const UNLOCK2: u64 = 26;
+    pub const SUBMIT_COMMAND: u64 = 27;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

@@ -54,8 +54,20 @@ static HRESULT APIENTRY GetMultisampleMethodListCb(HANDLE rt, D3DDDICB_GETMULTIS
 // pfnQueryAdapterInfoCb; others aren't answered.
 static HRESULT APIENTRY QueryAdapterInfoCb2(HANDLE rt, const D3DDDICB_QUERYADAPTERINFO2 *q) {
     D3DDDICB_QUERYADAPTERINFO one;
+    if (q->QueryType == 2) {
+        // An application-specific driver blob: the runtime keeps these
+        // itself (nothing in the kernel); this program has none, so the
+        // driver's buffer goes back as it came.
+        printf("kmt2:   callback QueryAdapterInfo2 type 2 (%u bytes): no blob for this program; its buffer starts:", q->PrivateDriverDataSize);
+        dump(q->pPrivateDriverData, q->PrivateDriverDataSize < 32 ? q->PrivateDriverDataSize : 32);
+        printf("\n");
+        g_calls++;
+        return S_OK;
+    }
     if (q->QueryType != 0) {
-        printf("kmt2:   callback QueryAdapterInfo2 type %u (%u bytes): not answered\n", q->QueryType, q->PrivateDriverDataSize);
+        printf("kmt2:   callback QueryAdapterInfo2 type %u (%u bytes): not answered; its buffer starts:", q->QueryType, q->PrivateDriverDataSize);
+        dump(q->pPrivateDriverData, q->PrivateDriverDataSize < 32 ? q->PrivateDriverDataSize : 32);
+        printf("\n");
         g_calls++;
         return E_NOTIMPL;
     }
@@ -309,6 +321,34 @@ static HRESULT APIENTRY EvictCb(HANDLE rt, D3DDDICB_EVICT *e) {
     return st >= 0 ? S_OK : E_INVALIDARG;
 }
 
+// A command buffer the driver built, to each context it names (W5b).
+static HRESULT APIENTRY SubmitCommandCb(HANDLE rt, const D3DDDICB_SUBMITCOMMAND *c) {
+    D3DKMT_SUBMITCOMMAND k = {0};
+    NTSTATUS st;
+    UINT i;
+    g_calls++;
+    if (c->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT) return E_INVALIDARG;
+    k.Commands = c->Commands;
+    k.CommandLength = c->CommandLength;
+    k.Flags.NullRendering = c->Flags.NullRendering;
+    k.BroadcastContextCount = c->BroadcastContextCount;
+    for (i = 0; i < c->BroadcastContextCount; i++) k.BroadcastContext[i] = (D3DKMT_HANDLE)(UINT_PTR)c->BroadcastContext[i];
+    k.pPrivateDriverData = c->pPrivateDriverData;
+    k.PrivateDriverDataSize = c->PrivateDriverDataSize;
+    k.NumPrimaries = c->NumPrimaries;
+    for (i = 0; i < c->NumPrimaries && i < D3DDDI_MAX_WRITTEN_PRIMARIES; i++) k.WrittenPrimaries[i] = c->WrittenPrimaries[i];
+    st = D3DKMTSubmitCommand(&k);
+    printf("kmt2:   callback SubmitCommandCb (GPU %#llx, %u bytes, %u context(s), %u bytes private, flags %#x) -> %#lx\n",
+        (unsigned long long)c->Commands, c->CommandLength, c->BroadcastContextCount, c->PrivateDriverDataSize, c->Flags.Value, st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
+// The runtime's chance to do deferred work between calls: none here.
+static void APIENTRY PerformAmortizedProcessingCb(D3D10DDI_HRTCORELAYER rt) {
+    g_calls++;
+    printf("kmt2:   callback PerformAmortizedProcessingCb\n");
+}
+
 static HRESULT APIENTRY Lock2Cb(HANDLE rt, D3DDDICB_LOCK2 *l) {
     D3DKMT_LOCK2 k = {0};
     NTSTATUS st;
@@ -402,6 +442,8 @@ static void try_device(D3D10_2DDI_ADAPTERFUNCS *funcs, D3D10DDI_HADAPTER adapter
     kt.t.pfnEvictCb = EvictCb;
     kt.t.pfnLock2Cb = Lock2Cb;
     kt.t.pfnUnlock2Cb = Unlock2Cb;
+    kt.t.pfnSubmitCommandCb = SubmitCommandCb;
+    core.t.pfnPerformAmortizedProcessingCb = PerformAmortizedProcessingCb;
 
     calc.Interface = (UINT)(version >> 32);
     calc.Version = (UINT)version;

@@ -40,6 +40,7 @@ pub mod vidmm;
 pub mod vidpn;
 pub mod vram;
 pub mod procmmu;
+pub mod submit;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -205,6 +206,8 @@ pub struct Fast {
     /// The last DMA buffer's fence the driver reported done
     /// (DXGK_INTERRUPT_DMA_COMPLETED).
     pub fence_done: AtomicU64,
+    /// The same per node (DmaCompleted.NodeOrdinal): fences count per node.
+    pub node_fence_done: [AtomicU64; 16],
     /// While tracing: the calls into VEILOS the driver's interrupt routine
     /// made the last time (import numbers, calltrace), and the IRQL it ran at.
     pub isr_calls: [AtomicU64; ISR_CALLS],
@@ -459,6 +462,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         notify_types: [const { AtomicU64::new(0) }; 16],
         last_notify: AtomicU64::new(0),
         fence_done: AtomicU64::new(0),
+        node_fence_done: [const { AtomicU64::new(0) }; 16],
         isr_calls: [const { AtomicU64::new(0) }; ISR_CALLS],
         isr_calls_n: AtomicU64::new(0),
         isr_irql: AtomicU64::new(0),

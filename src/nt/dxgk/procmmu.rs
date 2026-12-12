@@ -55,8 +55,8 @@ struct Space {
     root_at: u64,
     /// Leaves: (root index, the place, its video memory address).
     leaves: Vec<(u64, vram::Place, u64)>,
-    /// Mappings: (owner tag, start, pages).
-    maps: Vec<(u64, u64, u64)>,
+    /// Mappings: (owner tag, start, pages, where).
+    maps: Vec<(u64, u64, u64, Target)>,
 }
 
 static SPACES: Mutex<Vec<Space>> = Mutex::new(Vec::new());
@@ -167,7 +167,7 @@ pub fn map(id: usize, process: u64, tag: u64, va: u64, pages: u64, target: Targe
         note(id, format!("process {:#x}: no video memory for a page table at GPU {:#x}", process, va));
         return false;
     }
-    s.maps.push((tag, va, pages));
+    s.maps.push((tag, va, pages, target));
     // Read back: the first entry, and the root entry above it.
     let index = va / LEAF_SPAN;
     if let Some(l) = s.leaves.iter().find(|l| l.0 == index).map(|l| l.2) {
@@ -182,7 +182,7 @@ pub fn map(id: usize, process: u64, tag: u64, va: u64, pages: u64, target: Targe
     true
 }
 
-fn clear_where(keep: impl Fn(&Space, &(u64, u64, u64)) -> bool) {
+fn clear_where(keep: impl Fn(&Space, &(u64, u64, u64, Target)) -> bool) {
     let mut list = SPACES.lock();
     for s in list.iter_mut() {
         let (gone, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut s.maps).into_iter().partition(|m| !keep(s, m));
@@ -191,7 +191,7 @@ fn clear_where(keep: impl Fn(&Space, &(u64, u64, u64)) -> bool) {
         if !enabled(s.adapter) {
             continue;
         }
-        for (_, va, pages) in gone {
+        for (_, va, pages, _) in gone {
             write(s, va, pages, None);
         }
     }
@@ -205,6 +205,28 @@ pub fn unmap_owner(id: usize, tag: u64) {
 /// `process` freed [start, start + size): mappings inside it are cleared.
 pub fn unmap_range(process: u64, start: u64, size: u64) {
     clear_where(|s, m| !(s.process == process && m.1 >= start && m.1 < start + size));
+}
+
+/// `n` bytes at GPU address `va` in `process`'s space, as the CPU reads
+/// them (system memory directly, video memory through PRAMIN). None if
+/// nothing is mapped there.
+pub fn read(id: usize, process: u64, va: u64, n: usize) -> Option<Vec<u8>> {
+    let list = SPACES.lock();
+    let s = list.iter().find(|s| s.adapter == id && s.process == process)?;
+    let &(_, start, pages, target) = s.maps.iter().find(|m| va >= m.1 && va + n as u64 <= m.1 + m.2 * 4096)?;
+    let off = va - start;
+    match target {
+        Target::System { phys, .. } => {
+            let p = (crate::mm::memory::get_phys_mem_offset().as_u64() + phys + off) as *const u8;
+            let mut out = vec![0u8; n];
+            unsafe { core::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n) };
+            Some(out)
+        }
+        Target::Video(base) => {
+            let _ = pages;
+            Some(super::gpu::pramin_read(id, base + off, n))
+        }
+    }
 }
 
 /// Give `process`'s root to `context` (DxgkDdiSetRootPageTable), making

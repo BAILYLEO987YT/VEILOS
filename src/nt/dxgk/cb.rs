@@ -344,6 +344,10 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
         if kind == 1 {
             let fence = unsafe { rd::<u32>(data, 8) } as u64;
             f.fence_done.fetch_max(fence, core::sync::atomic::Ordering::AcqRel);
+            let node = unsafe { rd::<u32>(data, 0xC) } as usize;
+            if node < 16 {
+                f.node_fence_done[node].fetch_max(fence, core::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 }

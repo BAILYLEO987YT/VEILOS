@@ -195,6 +195,7 @@ fn dispatch(pid: u32, op: u64, args: u64) -> NtStatus {
         kmt::EVICT => super::allocation::evict(pid, args),
         kmt::LOCK2 => super::allocation::lock2(pid, args),
         kmt::UNLOCK2 => super::allocation::unlock2(pid, args),
+        kmt::SUBMIT_COMMAND => super::submit::submit_command(pid, args),
         _ => status::INVALID_PARAMETER,
     }
 }
@@ -580,6 +581,22 @@ struct Context {
     adapter: usize,
     dxgk: u64,
     driver: u64,
+    /// Its node, and the private data size its DMA buffers carry
+    /// (DxgkDdiCreateContext).
+    node: u32,
+    private: u32,
+}
+
+/// The process object (dxgkrnl's handle) of a program's context.
+pub(super) fn context_process(pid: u32, handle: u32) -> Option<u64> {
+    let device = CONTEXTS.lock().iter().find(|c| c.pid == pid && c.handle == handle).map(|c| c.device)?;
+    DEVICES.lock().iter().find(|d| d.pid == pid && d.handle == device).map(|d| d.process)
+}
+
+/// A program's context: (adapter, the driver's context, node, private data
+/// size).
+pub(super) fn context_info(pid: u32, handle: u32) -> Option<(usize, u64, u32, u32)> {
+    CONTEXTS.lock().iter().find(|c| c.pid == pid && c.handle == handle).map(|c| (c.adapter, c.driver, c.node, c.private))
 }
 
 static PROCESSES: Mutex<Vec<DriverProcess>> = Mutex::new(Vec::new());
@@ -819,7 +836,7 @@ fn create_context_virtual(pid: u32, p: u64) -> NtStatus {
     let dxgk_flags = 4 | (flags & 0x10);
     let dxgk = dxgk_handle();
     OWNERS.lock().push((dxgk, process));
-    let (driver, _info) = match super::device::create_context(id, driver_device, dxgk, node, affinity, dxgk_flags, &mut private) {
+    let (driver, info) = match super::device::create_context(id, driver_device, dxgk, node, affinity, dxgk_flags, &mut private) {
         Ok(v) => v,
         Err(st) => {
             disown(dxgk);
@@ -829,7 +846,7 @@ fn create_context_virtual(pid: u32, p: u64) -> NtStatus {
     // Its process's page tables, before it runs anything.
     super::procmmu::context_made(id, process, driver);
     let handle = new_handle();
-    CONTEXTS.lock().push(Context { pid, handle, device, adapter: id, dxgk, driver });
+    CONTEXTS.lock().push(Context { pid, handle, device, adapter: id, dxgk, driver, node, private: info[2] });
     if size != 0 {
         write_user(data, &private);
     }
@@ -959,8 +976,15 @@ fn new_fence(pid: u32, device: u32, adapter: usize) -> Option<u32> {
     Some(handle)
 }
 
+/// A program's monitored fences with GPU addresses: (GPU address, value).
+pub(super) fn fence_values(pid: u32) -> Vec<(u64, u64)> {
+    FENCES.lock().iter().filter(|f| f.pid == pid && f.gpu != 0)
+        .map(|f| (f.gpu, unsafe { (f.kernel as *const u64).read_volatile() })).collect()
+}
+
 fn free_fence(f: Fence) {
     if f.gpu != 0 {
+        super::procmmu::unmap_owner(f.adapter, f.kernel);
         super::gpuva::release(f.process, f.gpu);
     }
     crate::nt::ntos::mm::unmap_from_program(f.user);
@@ -1028,8 +1052,8 @@ fn drop_queues_and_fences(gone: impl Fn(u32, u32, usize) -> bool) {
 //
 // A monitored fence is a fence page like a paging queue's: its value at a
 // CPU address the program reads (read-only), starting at the value asked.
-// Its GPU address is taken from the program's GPU address space, but the
-// page tables behind it aren't written yet, so the GPU can't signal it.
+// Its GPU address is taken from the program's GPU address space and the
+// page mapped there (procmmu), so the GPU can signal it.
 // The other kinds (mutex, semaphore, fence, CPU notification) are recorded
 // only: waiting and signalling come with submission.
 //
@@ -1107,11 +1131,19 @@ fn create_sync_object2(pid: u32, p: u64) -> NtStatus {
             unsafe { (kernel as *mut u64).write_volatile(initial) };
             let gpu = super::gpuva::reserve(process, 4096, 4096, 0, 0, u64::MAX).unwrap_or(0);
             FENCES.lock().iter_mut().filter(|f| f.handle == handle).for_each(|f| f.gpu = gpu);
+            // The GPU writes the value there when the program's commands
+            // signal it: the fence page in the program's GPU space,
+            // cache-coherent (the CPU reads it at `user`).
+            let mapped = gpu != 0 && match crate::nt::ntos::mm::phys_of(kernel) {
+                Some(phys) => super::procmmu::map(id, process, kernel, gpu, 1, super::procmmu::Target::System { phys, cached: true }),
+                None => false,
+            };
             put64(&mut a, 0x18, user);
             put64(&mut a, 0x20, gpu);
             crate::serial_println!(
-                "[D3DKMT] adapter {}: device {:#x} has monitored fence {:#x} (flags {:#x}, from {}, engines {:#x}) at {:#x}, GPU {:#x} (not mapped for the GPU yet)",
-                id, device, handle, flags, initial, u32_at(&a, 0x28), user, gpu
+                "[D3DKMT] adapter {}: device {:#x} has monitored fence {:#x} (flags {:#x}, from {}, engines {:#x}) at {:#x}, GPU {:#x} ({})",
+                id, device, handle, flags, initial, u32_at(&a, 0x28), user, gpu,
+                if mapped { "mapped for the GPU" } else { "not mapped for the GPU: no page tables" }
             );
             handle
         }

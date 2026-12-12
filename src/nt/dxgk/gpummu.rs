@@ -57,7 +57,7 @@
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
-use super::gpu::{call, fence_done, pramin_read, pramin_write, wait_fence, Dma};
+use super::gpu::{call, engine_fence_done, pramin_read, pramin_write, wait_node_fence, Dma};
 use super::{ddi, note, rd, with_adapter, wr, Ddi};
 use crate::nt::ntos::{self, NtStatus};
 
@@ -212,7 +212,7 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
         height: h,
         primary: primary.primary.h_allocation,
         vram: primary.address,
-        fence: fence_done(id),
+        fence: engine_fence_done(id, sys.node),
         chunk: gobs,
         pending: None,
         presents: 0,
@@ -278,7 +278,7 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
         // The next slot, once the copy it last held is done (with SLOTS of
         // them, normally long since).
         let k = slot_of(e.fence.wrapping_add(1).max(1));
-        if !wait_fence(id, e.slot_fence[k], WAIT_MS) {
+        if !wait_node_fence(id, e.node, e.slot_fence[k], WAIT_MS) {
             e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
             e.skipped += 1;
             break;
@@ -306,11 +306,11 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
     e.presents += 1;
     if e.presents == 1 || e.presents % 500 == 0 {
         note(id, format!("GpuMmu present {}: ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, up to {} block(s) a copy",
-            e.presents, x0, y0, x1, y1, e.fence, fence_done(id), e.skipped, e.chunk));
+            e.presents, x0, y0, x1, y1, e.fence, engine_fence_done(id, e.node), e.skipped, e.chunk));
         if e.presents == 1 && ntos::tracing() {
             // Whether the copy arrived: the primary's first changed GOB,
             // read back through PRAMIN, beside the staging surface's.
-            let done = wait_fence(id, e.fence, 500);
+            let done = wait_node_fence(id, e.node, e.fence, 500);
             let at = gob_offset(x0 * 4, y0, e.gobs) as u64;
             let vram = pramin_read(id, e.vram + at, 16);
             let sys = unsafe { core::slice::from_raw_parts((e.staging.va + at) as *const u8, 16) };
@@ -377,7 +377,10 @@ fn build_transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -
 /// has one buffer (NVIDIA's transfers use none): when there is some, the
 /// copy is waited for before it's reused.
 fn submit(id: usize, e: &mut Engine, k: usize, used: u64, pused: u64) -> Result<u32, String> {
-    let fence = e.fence.wrapping_add(1).max(1);
+    // From the node's one sequence, taken and submitted under one lock:
+    // programs' contexts can be on this node too (submit.rs).
+    let one = super::gpu::SUBMIT.lock();
+    let fence = super::submit::next_fence(id, e.node);
     let mut v = [0u8; 0x40];
     unsafe {
         let q = v.as_mut_ptr();
@@ -390,13 +393,15 @@ fn submit(id: usize, e: &mut Engine, k: usize, used: u64, pused: u64) -> Result<
         wr::<u32>(q, 0x34, SUBMIT_PAGING);
         wr::<u32>(q, 0x3C, e.node);
     }
-    let st = ntos::with_kernel_gs(|| call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()))?;
+    let st = ntos::with_kernel_gs(|| call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()));
+    drop(one);
+    let st = st?;
     if st < 0 {
         return Err(format!("DxgkDdiSubmitCommandVirtual -> {:#010x}", st as u32));
     }
     e.fence = fence;
     if pused > 0 {
-        wait_fence(id, fence, WAIT_MS);
+        wait_node_fence(id, e.node, fence, WAIT_MS);
     }
     Ok(fence)
 }
@@ -417,7 +422,7 @@ fn gob_offset(xb: usize, y: usize, gobs: usize) -> usize {
 /// the system context goes with the device.)
 pub fn stop(id: usize) {
     let Some(e) = ENGINES.lock().remove(&id) else { return };
-    let done = wait_fence(id, e.fence, 1000);
+    let done = wait_node_fence(id, e.node, e.fence, 1000);
     note(id, format!("GpuMmu present engine stopped: {} present(s), {} waited, fence {} {}", e.presents, e.skipped, e.fence, if done { "done" } else { "NOT done" }));
     if !done {
         // The GPU may still read them.
