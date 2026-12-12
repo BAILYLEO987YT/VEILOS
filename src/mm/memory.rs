@@ -94,7 +94,6 @@ pub fn map_page_checked(
     mapper: &mut impl x86_64::structures::paging::Mapper<Size4KiB>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<(), &'static str> {
-    use x86_64::structures::paging::mapper::MapToError;
 
     // A user page in a slot shared with the kernel would appear in the kernel
     // and in every process (see address_space).
@@ -108,6 +107,27 @@ pub fn map_page_checked(
         return Err("user mapping in a kernel-shared slot");
     }
 
+    // One CPU at a time: map_to makes a missing page table by reading the
+    // parent entry, then writing a new table there. Two CPUs mapping in the
+    // same new 2 MiB region at once each made one, and the later write
+    // dropped the other's mapping (two threads of a program started on two
+    // CPUs faulted zeroing their TEBs). Interrupts off while it's held, so
+    // an interrupt that maps on this CPU can't wait on it.
+    static MAPPING: spin::Mutex<()> = spin::Mutex::new(());
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _one = MAPPING.lock();
+        map_locked(page, frame, flags, mapper, frame_allocator)
+    })
+}
+
+fn map_locked(
+    page: x86_64::structures::paging::Page<Size4KiB>,
+    frame: PhysFrame<Size4KiB>,
+    flags: x86_64::structures::paging::PageTableFlags,
+    mapper: &mut impl x86_64::structures::paging::Mapper<Size4KiB>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<(), &'static str> {
+    use x86_64::structures::paging::mapper::MapToError;
     let res = unsafe { mapper.map_to(page, frame, flags, frame_allocator) };
     match res {
         Ok(flush) => { flush.flush(); Ok(()) }
