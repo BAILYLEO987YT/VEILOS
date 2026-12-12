@@ -550,7 +550,9 @@ unsafe fn run_range(batch: u64, begin: u64, end: u64) {
         }
         end = mid;
     }
-    unsafe { (b.body)(b.ctx as *mut u8, begin, end) };
+    // Normally one piece by now; if the deques were full it is more, run
+    // here a piece at a time (a piece never has more than `grain` items).
+    unsafe { run_pieces(b.body, b.ctx as *mut u8, begin, end, b.grain) };
     let n = end - begin;
     if b.remaining.fetch_sub(n, Ordering::AcqRel) == n {
         // The last piece. Setting `done` is the last touch of the batch: the
@@ -561,13 +563,25 @@ unsafe fn run_range(batch: u64, begin: u64, end: u64) {
     }
 }
 
+/// `body` over `begin .. end` on this thread, in pieces of at most `grain`.
+unsafe fn run_pieces(body: RangeFn, ctx: *mut u8, begin: u64, end: u64, grain: u64) {
+    let mut at = begin;
+    while at < end {
+        let stop = at + grain.min(end - at);
+        unsafe { body(ctx, at, stop) };
+        at = stop;
+    }
+}
+
 pub fn for_each(count: u64, grain: u64, body: RangeFn, ctx: *mut u8) {
     if count == 0 {
         return;
     }
     let workers = ensure() as u64;
     if workers == 0 {
-        unsafe { body(ctx, 0, count) };
+        // No crew: all on this thread, still in pieces of at most `grain`
+        // (0: one piece, there being nobody to share it with).
+        unsafe { run_pieces(body, ctx, 0, count, if grain != 0 { grain } else { count }) };
         return;
     }
     // Auto: about 32 pieces per worker. Pieces come from halving (a deque
