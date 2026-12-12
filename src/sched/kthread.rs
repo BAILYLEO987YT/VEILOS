@@ -126,6 +126,61 @@ struct Thread {
     polling: bool,
     /// ...and had looked at the CPU's `wakes` count this was.
     seen: u64,
+    /// What Windows drivers' KeGetCurrentThread gives for it (KPRCB
+    /// CurrentThread): a thread object, signalled when the thread ends...
+    nt: Box<NtThread>,
+    /// ...or the one its handle names, for a driver's system thread
+    /// (PsCreateSystemThread sets it): the two are one object on Windows.
+    nt_override: u64,
+}
+
+/// A Windows thread object: a dispatcher header (type 6, size 0x10 dwords,
+/// SignalState at 4, wait list at 8). A driver stopping keeps its worker
+/// threads' KeGetCurrentThread and waits on them to end (NVIDIA's
+/// DxgkDdiStopDeviceAndReleasePostDisplayOwnership does): VEILOS's own
+/// thread record there never signalled, and was freed when reaped.
+#[repr(C, align(16))]
+struct NtThread([u8; 0x40]);
+
+impl NtThread {
+    fn new() -> Box<NtThread> {
+        let mut b = Box::new(NtThread([0; 0x40]));
+        let p = b.0.as_mut_ptr();
+        unsafe {
+            p.write(6);
+            p.add(2).write(0x10);
+            let list = p.add(8) as *mut u64;
+            list.write(list as u64);
+            list.add(1).write(list as u64);
+        }
+        b
+    }
+}
+
+impl Thread {
+    fn nt_address(&self) -> u64 {
+        if self.nt_override != 0 { self.nt_override } else { &*self.nt as *const NtThread as u64 }
+    }
+}
+
+/// Ended threads' objects, kept a while after their thread is reaped: a
+/// driver may still wait on one (Windows keeps it while referenced;
+/// VEILOS doesn't count references).
+static ENDED: Mutex<alloc::collections::VecDeque<Box<NtThread>>> = Mutex::new(alloc::collections::VecDeque::new());
+const ENDED_KEPT: usize = 1024;
+
+/// The running thread's Windows thread object is the one at `obj` from
+/// now on (a driver's system thread: the object its handle names).
+pub fn set_nt_thread_object(obj: u64) {
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        let cur = ct.current;
+        if let Some(t) = ct.threads.get_mut(cur) {
+            t.nt_override = obj;
+        }
+        crate::arch::smp::set_current_thread(cpu, obj);
+    });
 }
 
 struct CpuThreads {
@@ -162,6 +217,8 @@ impl CpuThreads {
                 cr3: 0,
                 polling: false,
                 seen: 0,
+                nt: NtThread::new(),
+                nt_override: 0,
             }));
             self.current = 0;
         }
@@ -394,7 +451,7 @@ unsafe fn reschedule(cpu: usize, becomes: State, idle: bool) -> bool {
             kgs.write(ct.threads[next].kernel_gs_base);
         }
         // Windows drivers' KeGetCurrentThread: this thread's own record.
-        crate::arch::smp::set_current_thread(cpu, &*ct.threads[next] as *const Thread as u64);
+        crate::arch::smp::set_current_thread(cpu, ct.threads[next].nt_address());
         let krsp = ct.threads[next].user.kernel_rsp;
         if krsp != 0 {
             crate::arch::gdt::set_rsp0(cpu, krsp);
@@ -509,6 +566,8 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         cr3,
         polling: false,
         seen: 0,
+        nt: NtThread::new(),
+        nt_override: 0,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };
@@ -534,6 +593,13 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
 pub fn exit_current() -> ! {
     x86_64::instructions::interrupts::disable();
     let cpu = crate::arch::smp::cpu_index();
+    // Its thread object is signalled: a driver waiting for it to end goes on.
+    {
+        let ct = CPUS[cpu].lock();
+        if let Some(t) = ct.threads.get(ct.current) {
+            unsafe { ((t.nt_address() + 4) as *mut i32).write_volatile(1) };
+        }
+    }
     unsafe { reschedule(cpu, State::Dead, false) };
     // reschedule only fails if nothing else is Ready, but the CPU's boot
     // thread always is, unless this *is* the boot thread.
@@ -721,5 +787,23 @@ fn reap(cpu: usize) {
             crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, t.id, t.name);
         }
     }
-    // Dropped here, with interrupts on (heap frees are IRQ-safe either way).
+    // Their thread objects are kept a while; the rest is dropped here, with
+    // interrupts on (heap frees are IRQ-safe either way).
+    if !dead.is_empty() {
+        let mut ended = without_interrupts(|| core::mem::take(&mut *ENDED.lock()));
+        let mut old = Vec::new();
+        for t in dead {
+            ended.push_back(t.nt);
+            while ended.len() > ENDED_KEPT {
+                old.extend(ended.pop_front());
+            }
+        }
+        without_interrupts(|| {
+            let mut e = ENDED.lock();
+            // Another CPU's reap may have put some in meanwhile.
+            ended.extend(e.drain(..));
+            *e = ended;
+        });
+        drop(old);
+    }
 }

@@ -10,7 +10,7 @@ use crate::{fail, Bool, Handle};
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 
 /// Each loaded module: (base, size, full name, base name).
-fn modules(mut f: impl FnMut(u64, u32, &[u16], &[u16]) -> bool) {
+pub(crate) fn modules(mut f: impl FnMut(u64, u32, &[u16], &[u16]) -> bool) {
     unsafe {
         let ldr = *(crate::peb().add(layout::PEB_LDR) as *const u64);
         let head = ldr + layout::LDR_IN_LOAD_ORDER as u64;

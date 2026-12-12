@@ -5,7 +5,7 @@
 // display, PCI config space, mapping memory, DPCs and synchronizing with
 // the interrupt, child status, the VidPN and monitor interfaces. The rest
 // (allocations, GPU virtual memory, power components: W5 and W7) answer
-// STATUS_NOT_SUPPORTED and are logged the first time.
+// STATUS_NOT_SUPPORTED, and each is logged by name the first time.
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -56,6 +56,16 @@ pub fn make_interface(id: usize) -> *mut u8 {
         (slot_of("DxgkCbReportDiagnostic"), report_diagnostic as *const ()),
         (slot_of("DxgkCbIsFeatureEnabled"), is_feature_enabled as *const ()),
         (slot_of("DxgkCbQueryFeatureSupport"), query_feature_support as *const ()),
+        // Programs' allocations' handles (allocation.rs).
+        (slot_of("DxgkCbGetHandleData"), super::allocation::get_handle_data as *const ()),
+        (slot_of("DxgkCbGetHandleParent"), super::allocation::get_handle_parent as *const ()),
+        (slot_of("DxgkCbAcquireHandleData"), super::allocation::acquire_handle_data as *const ()),
+        (slot_of("DxgkCbReleaseHandleData"), super::allocation::release_handle_data as *const ()),
+        (slot_of("DxgkCbEnumHandleChildren"), super::allocation::enum_handle_children as *const ()),
+        // Context allocations (ctxalloc.rs).
+        (slot_of("DxgkCbCreateContextAllocation"), super::ctxalloc::create_context_allocation as *const ()),
+        (slot_of("DxgkCbDestroyContextAllocation"), super::ctxalloc::destroy_context_allocation as *const ()),
+        (slot_of("DxgkCbMapContextAllocation"), super::ctxalloc::map_context_allocation as *const ()),
         // GPU virtual address ranges (gpuva.rs).
         (slot_of("DxgkCbReserveGpuVirtualAddressRange"), super::gpuva::reserve_gpu_virtual_address_range as *const ()),
         // System memory for the GPU (pmo.rs).
@@ -81,7 +91,7 @@ pub fn make_interface(id: usize) -> *mut u8 {
         // Everything not done yet answers STATUS_NOT_SUPPORTED.
         let mut off = 0x10;
         while off < INTERFACE_SIZE {
-            wr::<u64>(p, off, not_supported as *const () as u64);
+            wr::<u64>(p, off, not_supported_at(off));
             off += 8;
         }
         for &(off, f) in slots {
@@ -149,22 +159,31 @@ fn slot_name(off: usize) -> Option<&'static str> {
     NAMES.get((off - 0x10) / 8).copied()
 }
 
-/// Any callback VEILOS doesn't do yet.
-/// While tracing, the call tracer's stub for the slot ran just before: its
-/// newest entry names the callback.
-extern "win64" fn not_supported(_h: u64) -> NtStatus {
-    static SEEN: Mutex<bool> = Mutex::new(false);
-    if ntos::tracing() {
-        let mut which = alloc::string::String::new();
-        ntos::calltrace::write_latest(&mut which);
-        ntos::refused(format_args!("a DxgkCb callback VEILOS doesn't have ({})", which));
+/// Any callback VEILOS doesn't do yet: one stub per slot, so the log names
+/// it the first time each one is called (tracing or not).
+extern "win64" fn not_supported<const OFF: usize>(_h: u64) -> NtStatus {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let i = (OFF - 0x10) / 8;
+    let bit = 1u64 << (i % 64);
+    let name = slot_name(OFF).unwrap_or("an unnamed slot");
+    if SEEN[i / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        crate::serial_println!("[DXGK] {} was called: VEILOS doesn't have it yet (STATUS_NOT_SUPPORTED)", name);
     }
-    let mut s = SEEN.lock();
-    if !*s {
-        *s = true;
-        crate::serial_println!("[DXGK] a DxgkCb callback VEILOS doesn't have yet was called (DRIVER TRACE names it)");
-    }
+    ntos::refused(format_args!("{}, which VEILOS doesn't have", name));
     STATUS_NOT_SUPPORTED
+}
+
+/// `not_supported` for every slot, by offset.
+fn not_supported_at(off: usize) -> u64 {
+    macro_rules! table {
+        ($($i:literal)*) => { [$(not_supported::<{ 0x10 + $i * 8 }> as *const () as u64),*] };
+    }
+    const SLOTS: usize = (INTERFACE_SIZE - 0x10) / 8;
+    let t: [u64; SLOTS] = table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29
+        30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59
+        60 61 62 63 64 65 66 67 68 69);
+    t[(off - 0x10) / 8]
 }
 
 // DXGKARGCB_ISFEATUREENABLED: DeviceHandle 0, FeatureId 8, Enabled 0xC.
@@ -325,6 +344,10 @@ extern "win64" fn notify_interrupt(h: u64, data: *const u8) {
         if kind == 1 {
             let fence = unsafe { rd::<u32>(data, 8) } as u64;
             f.fence_done.fetch_max(fence, core::sync::atomic::Ordering::AcqRel);
+            let node = unsafe { rd::<u32>(data, 0xC) } as usize;
+            if node < 16 {
+                f.node_fence_done[node].fetch_max(fence, core::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 }

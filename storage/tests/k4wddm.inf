@@ -15,7 +15,13 @@ DriverVer   = 12/01/2026,1.0.0.0
 
 [K4_Install.NT]
 CopyFiles = K4_Files
+AddReg = K4_AddReg
 FeatureScore = F8
+
+; Its user-mode driver (there is none: the name is what W5a's
+; D3DKMTQueryAdapterInfo test looks for), one per D3D version.
+[K4_AddReg]
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,%13%\k4umd9.dll,%13%\k4umd10.dll,%13%\k4umd11.dll,%13%\k4umd12.dll
 
 [K4_Install.NT.Services]
 AddService = k4wddm, 0x00000002, K4_Service
@@ -32,3 +38,4 @@ k4wddm.sys
 [Strings]
 VEILOS = "VEILOS"
 K4Desc = "VEILOS K4 full WDDM test driver"
+REG_MULTI_SZ = 0x00010000

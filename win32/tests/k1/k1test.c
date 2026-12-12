@@ -121,6 +121,7 @@ int main(void) {
         check("in a request: wait for a work item", ok && (mask & 0x08));
         check("in a request: wait for a timer's DPC", ok && (mask & 0x10));
         check("in a request: KPCR through GS", ok && (mask & 0x20));
+        check("in a request: wait on a system thread's KeGetCurrentThread", ok && (mask & 0x40));
     }
     {
         BOOL ok = DeviceIoControl(h, CTL_CODE(FILE_DEVICE_UNKNOWN, 0x8FF, METHOD_BUFFERED, FILE_ANY_ACCESS), NULL, 0, NULL, 0, &got, NULL);

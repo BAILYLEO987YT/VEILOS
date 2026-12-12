@@ -285,6 +285,18 @@ pub unsafe extern "system" fn InterlockedPushEntrySList(h: *mut u64, e: *mut u64
     })
 }
 
+/// Push a chain already linked (`list` first, `end` last, `count` entries).
+#[no_mangle]
+pub unsafe extern "system" fn InterlockedPushListSListEx(h: *mut u64, list: *mut u64, end: *mut u64, count: u32) -> *mut u64 {
+    locked(|| unsafe {
+        let first = *h;
+        *end = first;
+        *h = list as u64;
+        *h.add(1) += count as u64;
+        first as *mut u64
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn InterlockedPopEntrySList(h: *mut u64) -> *mut u64 {
     locked(|| unsafe {

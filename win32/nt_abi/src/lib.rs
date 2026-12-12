@@ -422,7 +422,43 @@ pub mod sys {
     /// VEIL_DRAG(req: *mut clip::Drag): a drag between programs and the
     /// desktop (DoDragDrop), step by step (clip::drag).
     pub const VEIL_DRAG: u32 = BASE + 96;
-    pub const END: u32 = BASE + 97;
+    /// VEIL_D3DKMT(op, args*): gdi32's D3DKMT* calls, `args` being the
+    /// Windows structure of that call, layout unchanged (src/nt/dxgk/kmt.rs).
+    /// Ops: `kmt::*`.
+    pub const VEIL_D3DKMT: u32 = BASE + 97;
+    pub const END: u32 = BASE + 98;
+}
+
+/// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.
+pub mod kmt {
+    pub const ENUM_ADAPTERS2: u64 = 0;
+    pub const ENUM_ADAPTERS3: u64 = 1;
+    pub const OPEN_ADAPTER_FROM_LUID: u64 = 2;
+    pub const CLOSE_ADAPTER: u64 = 3;
+    pub const QUERY_ADAPTER_INFO: u64 = 4;
+    pub const ESCAPE: u64 = 5;
+    pub const OPEN_ADAPTER_FROM_GDI_DISPLAY_NAME: u64 = 6;
+    pub const OPEN_ADAPTER_FROM_DEVICE_NAME: u64 = 7;
+    pub const CREATE_DEVICE: u64 = 8;
+    pub const DESTROY_DEVICE: u64 = 9;
+    pub const CREATE_CONTEXT_VIRTUAL: u64 = 10;
+    pub const DESTROY_CONTEXT: u64 = 11;
+    pub const CREATE_PAGING_QUEUE: u64 = 12;
+    pub const DESTROY_PAGING_QUEUE: u64 = 13;
+    pub const CREATE_SYNC_OBJECT: u64 = 14;
+    pub const CREATE_SYNC_OBJECT2: u64 = 15;
+    pub const DESTROY_SYNC_OBJECT: u64 = 16;
+    pub const CREATE_ALLOCATION: u64 = 17;
+    pub const CREATE_ALLOCATION2: u64 = 18;
+    pub const DESTROY_ALLOCATION: u64 = 19;
+    pub const MAP_GPU_VA: u64 = 20;
+    pub const RESERVE_GPU_VA: u64 = 21;
+    pub const FREE_GPU_VA: u64 = 22;
+    pub const MAKE_RESIDENT: u64 = 23;
+    pub const EVICT: u64 = 24;
+    pub const LOCK2: u64 = 25;
+    pub const UNLOCK2: u64 = 26;
+    pub const SUBMIT_COMMAND: u64 = 27;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).

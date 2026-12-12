@@ -28,6 +28,7 @@ dependencies = [
 name = "gdi32"
 version = "0.1.0"
 dependencies = [
+ "nt_abi",
  "zune-png",
 ]
 

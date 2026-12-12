@@ -12,6 +12,11 @@
 //! DER or PEM certificates in C:\system\certs, unless the program asked to
 //! check them itself (SCH_CRED_MANUAL_CRED_VALIDATION). Revocation isn't
 //! checked.
+//!
+//! It also holds crypt32's certificate and signed-message functions
+//! (certs.rs) and wintrust's Authenticode check (trust.rs): crypt32.dll and
+//! wintrust.dll forward to them, since they need the same parsing and
+//! cryptography.
 
 #![allow(clippy::missing_safety_doc)]
 // The function tables hold the functions as addresses.
@@ -701,90 +706,14 @@ pub unsafe extern "system" fn ApplyControlToken(h: *mut SecHandle, input: *mut S
 // -----| the server's certificates |-----
 //
 // What SECPKG_ATTR_REMOTE_CERT_CONTEXT hands out: a CERT_CONTEXT for the
-// server's certificate, whose store holds the rest of what it sent. crypt32's
-// functions for walking and freeing these forward here.
+// server's certificate, whose store holds the rest of what it sent (certs.rs;
+// crypt32's certificate functions forward there).
 
-/// CERT_CONTEXT: encoding, the DER and its length, CERT_INFO (zeros here:
-/// programs reading the certificate parse the DER), the store.
-#[repr(C)]
-pub struct CertContext {
-    encoding: u32,
-    der: *const u8,
-    der_len: u32,
-    info: *const u8,
-    store: *mut CertStore,
-}
+mod certs;
+mod der;
+mod trust;
 
-pub struct CertStore {
-    contexts: Vec<*mut CertContext>,
-    ders: Vec<Vec<u8>>,
-}
-
-static CERT_INFO_ZEROS: [u8; 256] = [0; 256];
-
-fn make_store(chain: &[CertificateDer<'_>]) -> *mut CertStore {
-    let store = Box::into_raw(Box::new(CertStore { contexts: Vec::new(), ders: chain.iter().map(|c| c.to_vec()).collect() }));
-    unsafe {
-        let s = &mut *store;
-        for d in &s.ders {
-            let ctx = Box::into_raw(Box::new(CertContext { encoding: 0x0001_0001, der: d.as_ptr(), der_len: d.len() as u32, info: CERT_INFO_ZEROS.as_ptr(), store }));
-            s.contexts.push(ctx);
-        }
-    }
-    store
-}
-
-fn store_of<'a>(ctx: *const CertContext) -> Option<&'a CertStore> {
-    if ctx.is_null() {
-        return None;
-    }
-    let store = unsafe { (*ctx).store };
-    (!store.is_null()).then(|| unsafe { &*store })
-}
-
-/// The next certificate after `prev` (the first when `prev` is NULL).
-#[no_mangle]
-pub unsafe extern "system" fn CertEnumCertificatesInStore(store: *mut CertStore, prev: *const CertContext) -> *const CertContext {
-    if store.is_null() {
-        return std::ptr::null();
-    }
-    let s = unsafe { &*store };
-    let next = match s.contexts.iter().position(|&c| c as *const _ == prev) {
-        Some(i) => i + 1,
-        None if prev.is_null() => 0,
-        None => return std::ptr::null(),
-    };
-    s.contexts.get(next).map_or(std::ptr::null(), |&c| c as *const _)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn CertDuplicateCertificateContext(ctx: *const CertContext) -> *const CertContext {
-    ctx
-}
-
-/// The contexts belong to their store, which goes with the server
-/// certificate's own context (the one a program was given).
-#[no_mangle]
-pub unsafe extern "system" fn CertFreeCertificateContext(ctx: *const CertContext) -> i32 {
-    if let Some(s) = store_of(ctx) {
-        if s.contexts.first().map(|&c| c as *const _) == Some(ctx) {
-            let store = unsafe { (*ctx).store };
-            unsafe {
-                for &c in &(*store).contexts {
-                    drop(Box::from_raw(c));
-                }
-                drop(Box::from_raw(store));
-            }
-        }
-    }
-    1
-}
-
-/// Stores are freed with their certificate; closing one is nothing more.
-#[no_mangle]
-pub unsafe extern "system" fn CertCloseStore(_store: *mut CertStore, _flags: u32) -> i32 {
-    1
-}
+use certs::{make_store, CertContext};
 
 const SECPKG_ATTR_REMOTE_CERT_CONTEXT: u32 = 0x53;
 const SECPKG_ATTR_STREAM_SIZES: u32 = 4;
@@ -831,7 +760,7 @@ unsafe fn query(h: *const SecHandle, attr: u32, out: *mut u8) -> Status {
         }
         SECPKG_ATTR_REMOTE_CERT_CONTEXT => match c.conn.peer_certificates() {
             Some(chain) if !chain.is_empty() => {
-                let store = make_store(chain);
+                let store = make_store(chain, 1);
                 unsafe { *(out as *mut *const CertContext) = (&(*store).contexts)[0] };
                 SEC_E_OK
             }

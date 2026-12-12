@@ -27,14 +27,20 @@
 // driver's table (DRIVER_INITIALIZATION_DATA) is accepted and its adapter
 // started, but rendering (VidMm, VidSch) is W5.
 
+pub mod allocation;
 pub mod cb;
+pub mod ctxalloc;
 pub mod device;
 pub mod gpu;
 pub mod gpummu;
 pub mod gpuva;
+pub mod kmt;
 pub mod pmo;
 pub mod vidmm;
 pub mod vidpn;
+pub mod vram;
+pub mod procmmu;
+pub mod submit;
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -200,6 +206,8 @@ pub struct Fast {
     /// The last DMA buffer's fence the driver reported done
     /// (DXGK_INTERRUPT_DMA_COMPLETED).
     pub fence_done: AtomicU64,
+    /// The same per node (DmaCompleted.NodeOrdinal): fences count per node.
+    pub node_fence_done: [AtomicU64; 16],
     /// While tracing: the calls into VEILOS the driver's interrupt routine
     /// made the last time (import numbers, calltrace), and the IRQL it ran at.
     pub isr_calls: [AtomicU64; ISR_CALLS],
@@ -454,6 +462,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         notify_types: [const { AtomicU64::new(0) }; 16],
         last_notify: AtomicU64::new(0),
         fence_done: AtomicU64::new(0),
+        node_fence_done: [const { AtomicU64::new(0) }; 16],
         isr_calls: [const { AtomicU64::new(0) }; ISR_CALLS],
         isr_calls_n: AtomicU64::new(0),
         isr_irql: AtomicU64::new(0),
@@ -708,8 +717,12 @@ pub fn log_interrupt_counts() {
 /// 0x140 and 0x144, ENABLE 0x200; PBUS 0x1700..0x1714 (BAR windows); PFIFO INTR_0 0x2100,
 /// INTR_EN_0 0x2140, details 0x252C 0x254C 0x256C 0x258C 0x259C, and the
 /// fault records at 0x2800 (16 bytes each).
+/// No GPU register reads from the log saves: a driver is stopping, and may
+/// be powering its GPU down (a read then can stall the CPU making it).
+pub static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn log_nvidia_registers() {
-    if !ntos::tracing() {
+    if !ntos::tracing() || QUIET.load(Ordering::Acquire) {
         return;
     }
     let found: Vec<(usize, u64)> = match ADAPTERS.try_lock() {
@@ -854,6 +867,12 @@ fn watch_mode_set() {
 /// 0x800 each, the VGA control 0x619f00, and the core channel's armed
 /// state 0x640000 (SOR control 0x640200, heads 0x640400 + 0x300 each) and
 /// assembly state 0x660000. Reads only.
+fn is_nvidia(id: usize) -> bool {
+    with_adapter(id, |a| a.pdo).map_or(false, |pdo| {
+        ntos::pnp::with_device(pdo as *mut u8, |d| d.pci.vendor_id == 0x10DE).unwrap_or(false)
+    })
+}
+
 fn note_nvidia_display(id: usize, when: &str) {
     let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
     note(id, format!("display engine {}:", when));
@@ -991,7 +1010,7 @@ const SEGDESC3_SIZE: usize = 0x48;
 /// QUERYSEGMENT3 (DXGKDDI_WDDMv2).
 const WDDM_2_0: u32 = 0x2000;
 
-fn query_adapter_info(id: usize, kind: u32, input: &mut [u8], output: &mut [u8]) -> NtStatus {
+pub(crate) fn query_adapter_info(id: usize, kind: u32, input: &mut [u8], output: &mut [u8]) -> NtStatus {
     let (f, ctx) = ddi(id, DDI_QUERY_ADAPTER_INFO);
     if f == 0 {
         return STATUS_NOT_SUPPORTED;
@@ -1411,20 +1430,30 @@ fn stop(id: usize) {
         // The present engine first (its staging surface), then the primary
         // surface: the driver shows its own POST display again once it's
         // released.
+        note(id, String::from("stopping: the present engine first"));
         gpu::stop(id);
         gpummu::stop(id);
+        kmt::adapter_stopping(id);
         if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
             vidmm::destroy_primary(id, &p.primary);
         }
         if let Some(sys) = with_adapter(id, |a| a.system.take()).flatten() {
             device::destroy_system(id, &sys);
         }
+        ctxalloc::adapter_stopped(id);
+        procmmu::process_gone(id, None);
         // The driver hands the display back: what it shows now. A full WDDM
         // driver (WDDM 1.2 and later) has the same entry, and is stopped
         // after it.
         let (f, ctx) = ddi(id, DDI_STOP_AND_RELEASE_POST);
         let mut back: Option<Display> = None;
         if f != 0 {
+            // Saved first: a driver that hangs here takes the screen with it.
+            note(id, String::from("calling DxgkDdiStopDeviceAndReleasePostDisplayOwnership"));
+            if is_nvidia(id) && ntos::tracing() {
+                note_nvidia_display(id, "before the display is handed back");
+            }
+            crate::task::terminal::save_kernel_log_now("before the display is handed back");
             let mut info = [0u8; 0x20];
             let f: extern "win64" fn(u64, u32, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
             let st = f(ctx, 0, info.as_mut_ptr());
@@ -1439,6 +1468,8 @@ fn stop(id: usize) {
     if !display_only {
         let (f, ctx) = ddi(id, DDI_STOP_DEVICE);
         if f != 0 {
+            note(id, String::from("calling DxgkDdiStopDevice"));
+            crate::task::terminal::save_kernel_log_now("before DxgkDdiStopDevice");
             let f: extern "win64" fn(u64) -> NtStatus = unsafe { core::mem::transmute(f) };
             let st = f(ctx);
             ke::set_irql(0);
@@ -1455,9 +1486,11 @@ fn stop(id: usize) {
 fn remove(id: usize) {
     let (f, ctx) = ddi(id, DDI_REMOVE_DEVICE);
     if f != 0 {
+        note(id, String::from("calling DxgkDdiRemoveDevice"));
         let f: extern "win64" fn(u64) -> NtStatus = unsafe { core::mem::transmute(f) };
-        let _ = f(ctx);
+        let st = f(ctx);
         ke::set_irql(0);
+        note(id, format!("DxgkDdiRemoveDevice -> {:#010x}", st as u32));
     }
     let a = {
         let mut list = ADAPTERS.lock();

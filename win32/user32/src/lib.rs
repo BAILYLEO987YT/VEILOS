@@ -40,6 +40,7 @@ mod dialog;
 mod dllrt;
 mod edit;
 mod image;
+mod info;
 mod keyboard;
 mod listbox;
 mod menu;

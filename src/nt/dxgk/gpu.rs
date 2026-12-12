@@ -165,6 +165,39 @@ pub(super) fn fence_done(id: usize) -> u32 {
     with_adapter(id, |a| a.fast).and_then(|f| fast_of(f as u64)).map_or(0, |f| f.fence_done.load(core::sync::atomic::Ordering::Acquire) as u32)
 }
 
+/// One submission at a time on an adapter: the present engines' and
+/// programs' (submit.rs).
+pub(super) static SUBMIT: Mutex<()> = Mutex::new(());
+
+/// The last fence `node` reported done.
+pub(super) fn node_fence_done(id: usize, node: u32) -> u32 {
+    with_adapter(id, |a| a.fast)
+        .and_then(|f| fast_of(f as u64))
+        .map_or(0, |f| f.node_fence_done[(node as usize).min(15)].load(core::sync::atomic::Ordering::Acquire) as u32)
+}
+
+/// The fence an engine on `node` goes by: its node's, once the driver has
+/// reported one there, else the adapter's (as before nodes were counted).
+pub(super) fn engine_fence_done(id: usize, node: u32) -> u32 {
+    match node_fence_done(id, node) {
+        0 => fence_done(id),
+        f => f,
+    }
+}
+
+pub(super) fn wait_node_fence(id: usize, node: u32, fence: u32, ms: u64) -> bool {
+    let end = crate::arch::time::now_ms() + ms;
+    loop {
+        if engine_fence_done(id, node).wrapping_sub(fence) as i32 >= 0 {
+            return true;
+        }
+        if crate::arch::time::now_ms() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 pub(super) fn wait_fence(id: usize, fence: u32, ms: u64) -> bool {
     let end = crate::arch::time::now_ms() + ms;
     loop {
