@@ -26,7 +26,7 @@ pub fn info_lines() -> Vec<String> {
             veil_abi::DLL_NAME, veil_abi::SUBSYSTEM_VEIL),
         String::from("  Build: any x86_64-pc-windows-msvc compiler (Rust: sdk/veil, C/C++: sdk/include/veil.h)"),
         String::from("  Pack:  veilpack pack APP.exe --manifest veil.toml -o APP.exe"),
-        String::from("  Native apps don't run yet: the loader gains them in step N1"),
+        String::from("  Run: from the terminal like any program; APPLOG [app] shows what apps did"),
     ]
 }
 

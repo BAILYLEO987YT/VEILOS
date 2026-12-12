@@ -98,7 +98,10 @@ fn pack(args: &[String]) -> Result<()> {
 
     let mut image = read_pe(input)?;
     if image.is_dll() {
-        return Err(format!("{input} is a DLL; veilpack packs programs (native DLLs come with the loader, N1)"));
+        return Err(format!(
+            "{input} is a DLL; veilpack packs programs. A native app's own DLLs aren't packed: \
+             ship them in the app's folder, importing only veil.dll and the app's other DLLs"
+        ));
     }
     if image.section(&veil_abi::SECTION_NAME).is_some() {
         return Err(format!("{input} already has a .veil section (packed already?)"));
@@ -126,7 +129,11 @@ fn check_imports(image: &Pe, own_dlls: &[String]) -> Result<()> {
     let mut problems = Vec::new();
     for imp in &imports {
         let dll = imp.dll.to_ascii_lowercase();
-        if dll == veil_abi::DLL_NAME {
+        if imp.delayed {
+            // The kernel binds every import at start; a native app has no
+            // LoadLibrary for a delay-load helper to call.
+            problems.push(format!("delay-loads {}: a native app can't delay-load DLLs (the kernel refuses it)", imp.dll));
+        } else if dll == veil_abi::DLL_NAME {
             for name in &imp.names {
                 let known = veil_abi::find_call(name).is_some() || veil_abi::RUNTIME_EXPORTS.contains(&name.as_str());
                 if !known {
@@ -174,7 +181,8 @@ fn check(args: &[String]) -> Result<()> {
 }
 
 /// What the kernel will insist on: native subsystem, a valid manifest, and
-/// imports only from veil.dll and DLLs that aren't Windows ones. (`own_dlls`
+/// imports, none delay-loaded, only from veil.dll and DLLs that aren't
+/// Windows ones. (`own_dlls`
 /// lets `pack` accept the app's own DLLs; `check` lists them instead.)
 fn verify(image: &Pe, own_dlls: &[String]) -> Result<()> {
     if image.subsystem() != veil_abi::SUBSYSTEM_VEIL {
@@ -194,8 +202,9 @@ fn verify(image: &Pe, own_dlls: &[String]) -> Result<()> {
     }
     let mut own: Vec<String> = own_dlls.to_vec();
     if own.is_empty() {
-        // Listing only: accept non-veil DLLs here but say which they are, so
-        // the kernel's own check (N1) is the one that decides.
+        // Listing only: an app's own DLLs aren't named in the image, so any
+        // DLL that isn't a Windows one passes here; the kernel then loads
+        // them from the app's folder only, or refuses to start it.
         for imp in image.imports().map_err(|e| e.to_string())? {
             if !imp.dll.eq_ignore_ascii_case(veil_abi::DLL_NAME) && is_windows_dll(&imp.dll) {
                 return Err(format!("imports from {}, a Windows system DLL: native apps can't", imp.dll));

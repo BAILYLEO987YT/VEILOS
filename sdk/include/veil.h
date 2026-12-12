@@ -41,6 +41,8 @@ typedef uint64_t VeilHandle;
 #define VEIL_IO_ERROR ((VeilStatus)-9)
 #define VEIL_ALREADY_EXISTS ((VeilStatus)-10)
 #define VEIL_BAD_HANDLE ((VeilStatus)-11)
+#define VEIL_IS_FOLDER ((VeilStatus)-12)
+#define VEIL_BUSY ((VeilStatus)-13)
 
 #define VEIL_PROT_READ 1u
 #define VEIL_PROT_WRITE 2u
@@ -81,9 +83,10 @@ typedef struct VeilFileInfo {
 VEIL_IMPORT VeilStatus veil_exit(int32_t code);
 
 /*
- * Reserves and commits `size` bytes (rounded up to whole pages) with
- * `protect` (VEIL_PROT_*) and writes their address to `*out`. Writable
- * and executable together is refused where the app's mode enforces W^X.
+ * Reserves and commits `size` bytes (rounded up to whole pages, zeroed)
+ * with `protect` (VEIL_PROT_*, always including VEIL_PROT_READ) and
+ * writes their address to `*out`. Writable and executable together is
+ * refused (VEIL_DENIED) where the app's mode enforces W^X.
  */
 VEIL_IMPORT VeilStatus veil_mem_alloc(uint64_t size, uint32_t protect, void **out);
 
@@ -93,26 +96,32 @@ VEIL_IMPORT VeilStatus veil_mem_alloc(uint64_t size, uint32_t protect, void **ou
 VEIL_IMPORT VeilStatus veil_mem_free(void *base);
 
 /*
- * Changes the protection of the pages covering `base .. base + size`.
+ * Changes the protection of the pages covering `base .. base + size`
+ * (`base` page-aligned, the range inside one region `veil_mem_alloc`
+ * gave) to `protect`, as for `veil_mem_alloc`.
  */
 VEIL_IMPORT VeilStatus veil_mem_protect(void *base, uint64_t size, uint32_t protect);
 
 /*
- * Opens the file at `path` (UTF-8, `path_len` bytes, `/`-separated)
- * with `flags` (VEIL_OPEN_*) and writes its handle to `*out`.
+ * Opens the file at `path` (UTF-8, `path_len` bytes, `/`-separated;
+ * relative to the app's own folder unless it starts with `/`) with
+ * `flags` (VEIL_OPEN_*) and writes its handle to `*out`. Reading needs
+ * the files.read ability; writing, creating or emptying files.write
+ * (VEIL_DENIED, logged, without them), in the app's folder too.
  */
 VEIL_IMPORT VeilStatus veil_file_open(const char *path, uint64_t path_len, uint32_t flags, VeilHandle *out);
 
 /*
  * Reads up to `len` bytes at byte `offset` of the file into `buf` and
- * writes how many were read to `*done` (0 at the end of the file).
+ * writes how many were read to `*done` (0 at the end of the file;
+ * `done` may be null).
  * Positional, so a crew's workers can read one file at once.
  */
 VEIL_IMPORT VeilStatus veil_file_read(VeilHandle file, uint64_t offset, void *buf, uint64_t len, uint64_t *done);
 
 /*
  * Writes `len` bytes from `buf` at byte `offset` of the file, growing it
- * if needed, and writes how many were written to `*done`.
+ * if needed, and writes how many were written to `*done` (may be null).
  */
 VEIL_IMPORT VeilStatus veil_file_write(VeilHandle file, uint64_t offset, const void *buf, uint64_t len, uint64_t *done);
 
@@ -122,8 +131,9 @@ VEIL_IMPORT VeilStatus veil_file_write(VeilHandle file, uint64_t offset, const v
 VEIL_IMPORT VeilStatus veil_file_close(VeilHandle file);
 
 /*
- * Describes the file or folder at `path` in `*info` (set `info->size`
- * to `sizeof(VeilFileInfo)` first).
+ * Describes the file or folder at `path` (as for `veil_file_open`) in
+ * `*info` (set `info->size` to `sizeof(VeilFileInfo)` first). Needs
+ * files.read.
  */
 VEIL_IMPORT VeilStatus veil_file_stat(const char *path, uint64_t path_len, VeilFileInfo *info);
 

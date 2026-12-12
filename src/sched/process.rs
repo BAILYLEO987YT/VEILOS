@@ -169,12 +169,14 @@ impl Process {
         use crate::security::sandbox::FilterAction;
         use crate::nt::objects::STATUS_ACCESS_DENIED;
 
+        // A native call (veil_abi) is refused with the native ABI's status.
+        let denied = if veil_abi::is_veil_call(id) { veil_abi::status::DENIED as u64 } else { STATUS_ACCESS_DENIED };
         let action = self.syscall_filter.lock().evaluate(id);
         match action {
-            FilterAction::Deny  => return STATUS_ACCESS_DENIED,
+            FilterAction::Deny  => return denied,
             FilterAction::Kill  => {
                 self.terminate(-1);
-                return STATUS_ACCESS_DENIED;
+                return denied;
             }
             FilterAction::Audit => {
                 crate::security::sandbox::audit(self.pid, 0, 0, 0,

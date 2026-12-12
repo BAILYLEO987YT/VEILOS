@@ -19,6 +19,7 @@ pub mod net;       // network stack, TLS, distributed mesh
 pub mod security;  // capabilities, sandboxing, policy, users, crypto
 pub mod exec;      // PE images and loaders
 pub mod nt;        // the Windows NT personality
+pub mod native;    // native VEILOS apps (NATIVE_ABI_DESIGN.md)
 pub mod gfx;       // framebuffers and rendering
 pub mod gui;       // windows, widgets, desktop
 pub mod vsh;       // the shell and its language
@@ -1227,6 +1228,7 @@ async fn gui_refresh_task() {
         crate::fs::block::tick(crate::arch::time::now_ms());
         crate::sched::scheduler::flush_if_due(crate::arch::time::now_ms());
         crate::security::mode::flush_audit(crate::arch::time::now_ms());
+        crate::native::log::flush(crate::arch::time::now_ms());
         
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.

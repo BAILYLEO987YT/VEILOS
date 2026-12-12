@@ -1,0 +1,7 @@
+# hello_native (Rust): files.read only, so writing must be refused and logged.
+name = "hello_native (Rust)"
+id = "org.veilos.tests.hello_native_rs"
+version = "1.0"
+abi = "1.0"
+abilities = ["files.read"]
+placement = "default"

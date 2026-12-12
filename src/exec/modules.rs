@@ -30,6 +30,13 @@
 //     and GetProcAddress later (`load_at_runtime`, `proc_address`). A DLL
 //     that exists only as kernel built-ins gets a pseudo module handle.
 //
+// A native VEILOS app (NATIVE_ABI_DESIGN.md, `Linker::new_native`) is linked
+// by stricter rules, as it has no Windows layer to fall back on: veil.dll
+// comes from /SYSTEM only, any other DLL from the app's own folder only, and
+// every import must be found in a real export (no API sets, built-in thunks
+// or unresolved stubs): anything else fails the load, naming the import in
+// the serial log. Its startup ends with veil_exit instead of ExitProcess.
+//
 // Regions (per process, so fixed addresses don't collide between processes):
 
 use alloc::collections::BTreeMap;
@@ -209,6 +216,8 @@ pub struct Linker {
     initialized: Vec<usize>,
     /// Pseudo handles handed out for built-in-only DLLs.
     builtin_handles: Vec<String>,
+    /// A native app: native linking rules (see the top of this file).
+    native: bool,
 }
 
 #[derive(Default)]
@@ -393,7 +402,13 @@ impl Linker {
             ldr: 0,
             initialized: Vec::new(),
             builtin_handles: Vec::new(),
+            native: false,
         }
+    }
+
+    /// The linker for a native app at `exe_path`.
+    pub fn new_native(exe_path: &str) -> Self {
+        Linker { native: true, ..Self::new(exe_path) }
     }
 
     /// Set the user-mode `_initterm`/`_initterm_e` (built with the TEB, after
@@ -468,10 +483,19 @@ impl Linker {
         self.modules.len() - 1
     }
 
-    /// The DLL file for `name`: /SYSTEM first, then the EXE's folder.
+    /// The DLL file for `name`: /SYSTEM first, then the EXE's folder. A
+    /// native app gets veil.dll from /SYSTEM and nothing else there (the
+    /// Windows DLLs live there too), and its own DLLs from its folder.
     fn find_dll_file(&self, name: &str) -> Option<(String, Arc<SharedFile>, Vec<u8>)> {
-        let dirs = ["/SYSTEM", self.exe_dir.as_str()];
-        for dir in dirs {
+        let system_only = ["/SYSTEM"];
+        let own_only = [self.exe_dir.as_str()];
+        let both = ["/SYSTEM", self.exe_dir.as_str()];
+        let dirs: &[&str] = match (self.native, name == veil_abi::DLL_NAME) {
+            (false, _) => &both,
+            (true, true) => &system_only,
+            (true, false) => &own_only,
+        };
+        for &dir in dirs {
             let path = if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
             if let Ok(file) = crate::nt::file::open_mapped(&path) {
                 if let Ok(headers) = read_headers(&file) {
@@ -589,6 +613,21 @@ impl Linker {
     /// Where symbols imported from `requested` come from.
     fn provider<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, requested: &str) -> Result<Provider, &'static str> {
         let name = normalize(requested);
+        if self.native {
+            // No API sets, no built-ins: the DLL itself, or the load fails.
+            return match self.load_dll(mem, &name)? {
+                Some(i) => Ok(Provider { real: Some(i), builtin: Vec::new(), label: name }),
+                None => {
+                    crate::serial_println!("[MODULES] native app: {} not found ({})", name,
+                        if name == veil_abi::DLL_NAME { "in /SYSTEM" } else { "in the app's folder" });
+                    Err(if name == veil_abi::DLL_NAME {
+                        "veil.dll isn't installed in /SYSTEM"
+                    } else {
+                        "a native app imports a DLL that isn't in its folder (only veil.dll and its own DLLs are allowed)"
+                    })
+                }
+            };
+        }
         let host = api_set_host(&name);
         let mut real = None;
         if host.is_none() {
@@ -657,6 +696,14 @@ impl Linker {
                 return Ok(addr);
             }
         }
+        if self.native {
+            crate::serial_println!("[MODULES] native app: {}!{} isn't exported", p.label, sym.describe());
+            return Err(if p.label == veil_abi::DLL_NAME {
+                "a native app imports a call this kernel's veil.dll doesn't have (built for a newer VEILOS?)"
+            } else {
+                "a native app imports something its own DLL doesn't export"
+            });
+        }
         if let Some(addr) = self.builtin_address(mem, p, sym)? {
             self.stats.to_builtin += 1;
             return Ok(addr);
@@ -704,8 +751,10 @@ impl Linker {
                 return Ok(Some(addr));
             }
         }
-        if let Some(addr) = self.builtin_address(mem, &provider, fsym)? {
-            return Ok(Some(addr));
+        if !self.native {
+            if let Some(addr) = self.builtin_address(mem, &provider, fsym)? {
+                return Ok(Some(addr));
+            }
         }
         crate::trace_println!("[MODULES] {}!{} forwards to {}, which isn't available", from, sym.describe(), target);
         Ok(None)
@@ -747,6 +796,10 @@ impl Linker {
     /// and returns 0; used as data, it's 32 writable bytes.
     fn unresolved_stub<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, dll: &str, sym: Sym) -> Result<u64, &'static str> {
         let key = format!("{}!{}", dll, sym.describe());
+        if self.native {
+            crate::serial_println!("[MODULES] native app: {} isn't available", key);
+            return Err("a native app imports something that isn't available");
+        }
         if let Some(&addr) = self.unresolved_by_name.get(&key) {
             return Ok(addr);
         }
@@ -878,7 +931,8 @@ impl Linker {
         }
         // APCs queued during the DllMains run now, before the entry point, as
         // Windows' loader runs them (Cygwin starts its signal thread so).
-        if let Some(run_apcs) = self.module_export(mem, "kernel32.dll", "VeilRunApcs") {
+        // A native app has no kernel32 (and no APCs).
+        if let Some(run_apcs) = self.module_export(mem, "kernel32.dll", "VeilRunApcs").filter(|_| !self.native) {
             code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
             code.extend_from_slice(&run_apcs.to_le_bytes());
             code.extend_from_slice(&[0xFF, 0xD0]); // call rax
@@ -889,10 +943,15 @@ impl Linker {
         code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64 (EXE entry)
         code.extend_from_slice(&exe.entry.to_le_bytes());
         code.extend_from_slice(&[0xFF, 0xD0]); // call rax
-        // The entry point returned: ExitProcess(eax) through the built-in.
-        let exit_id = crate::exec::dll::DLL_REGISTRY.lock().get_dll("kernel32.dll")
-            .and_then(|d| d.symbols.iter().find(|s| s.name == "ExitProcess").map(|s| s.syscall_id as u32))
-            .ok_or("no built-in ExitProcess")?;
+        // The entry point returned: ExitProcess(eax) through the built-in,
+        // or for a native app veil_exit(eax).
+        let exit_id = if self.native {
+            veil_abi::call::EXIT as u32
+        } else {
+            crate::exec::dll::DLL_REGISTRY.lock().get_dll("kernel32.dll")
+                .and_then(|d| d.symbols.iter().find(|s| s.name == "ExitProcess").map(|s| s.syscall_id as u32))
+                .ok_or("no built-in ExitProcess")?
+        };
         code.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
         code.extend_from_slice(&[0x49, 0x89, 0xCA]); // mov r10, rcx
         code.extend_from_slice(&[0xB8]); // mov eax, imm32

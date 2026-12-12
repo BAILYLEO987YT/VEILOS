@@ -218,6 +218,28 @@ pub fn user_ptr_ok(ptr: u64, len: usize) -> bool {
     true
 }
 
+/// `user_ptr_ok`, and every page also writable: for a buffer the kernel will
+/// write into. A write to a read-only user page from a system call faults
+/// (CR0.WP), which ends the process instead of answering it with an error.
+/// (Copy-on-write views read as not writable here; only the NT layer maps
+/// those, and it doesn't use this.)
+pub fn user_ptr_writable(ptr: u64, len: usize) -> bool {
+    if !user_ptr_ok(ptr, len) {
+        return false;
+    }
+    let Some(offset) = phys_mem_offset() else { return false };
+    let end = ptr + len as u64; // user_ptr_ok checked it doesn't overflow
+    let mut addr = ptr & !0xFFF;
+    while addr < end {
+        use x86_64::structures::paging::PageTableFlags as F;
+        if !page_has(addr, offset, F::USER_ACCESSIBLE | F::WRITABLE) {
+            return false;
+        }
+        addr += 4096;
+    }
+    true
+}
+
 /// Convenience: validate a NUL-terminated user string of at most `max` bytes.
 /// Returns the number of readable bytes up to (not including) the NUL, or None.
 pub fn user_cstr_len(ptr: u64, max: usize) -> Option<usize> {
@@ -236,6 +258,12 @@ pub fn user_cstr_len(ptr: u64, max: usize) -> Option<usize> {
 /// Walk the 4-level tables by hand so we can check USER_ACCESSIBLE at every
 /// level (the `Translate` trait only tells us whether a mapping exists).
 fn page_is_user_accessible(addr: u64, phys_offset: VirtAddr) -> bool {
+    page_has(addr, phys_offset, x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE)
+}
+
+/// The page at `addr` is present with every flag in `want` at every level
+/// of the walk (a page is writable only if each level allows writing).
+fn page_has(addr: u64, phys_offset: VirtAddr, want: x86_64::structures::paging::PageTableFlags) -> bool {
     use x86_64::registers::control::Cr3;
     use x86_64::structures::paging::PageTableFlags as F;
 
@@ -250,7 +278,7 @@ fn page_is_user_accessible(addr: u64, phys_offset: VirtAddr) -> bool {
         let entry = &table[*idx];
         let flags = entry.flags();
         if !flags.contains(F::PRESENT) { return false; }
-        if !flags.contains(F::USER_ACCESSIBLE) { return false; }
+        if !flags.contains(want) { return false; }
         // Huge page terminates the walk early (levels 3 and 2 only).
         if flags.contains(F::HUGE_PAGE) && level >= 1 { return true; }
         table_phys = entry.addr().as_u64();

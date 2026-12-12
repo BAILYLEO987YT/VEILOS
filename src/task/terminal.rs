@@ -842,7 +842,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG",
 ];
 
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
@@ -866,7 +866,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
-            history.push(String::from(" SDK:     SDK INFO  SDK CALLS"));
+            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  (native apps' activity log)"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
@@ -1169,6 +1169,30 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 "INFO" => history.extend(crate::userland::toolchain::info_lines()),
                 "CALLS" => history.extend(crate::userland::toolchain::call_lines()),
                 _ => history.push(String::from("Usage: SDK [INFO|CALLS]")),
+            }
+        }
+
+        // Native apps' activity log (native/log.rs): APPLOG [app id, or its
+        // last part], the latest 40 lines.
+        "APPLOG" => {
+            let app = typed.get(1).copied().unwrap_or("");
+            let lines = crate::native::log::lines_for(app, 40);
+            if lines.is_empty() {
+                history.push(if app.is_empty() {
+                    String::from("No native app has run yet.")
+                } else {
+                    alloc::format!("Nothing logged for {} (APPLOG with no name lists every app).", app)
+                });
+            }
+            // "<time> <app>" on a line, then the rest wrapped to the window.
+            for l in &lines {
+                match l.find(" pid ") {
+                    Some(i) => {
+                        history.push(String::from(&l[..i]));
+                        history.extend(wrap_lines(&l[i + 1..]));
+                    }
+                    None => history.extend(wrap_lines(l)),
+                }
             }
         }
 

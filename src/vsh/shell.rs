@@ -1253,11 +1253,12 @@ fn run_action(a: OsAction) {
 }
 
 /// What has to reach the disk before the power goes: users, scheduler
-/// profiles, the audit log, and the disk cache last. Also before a restart.
+/// profiles, the audit and app activity logs, and the disk cache last. Also before a restart.
 pub fn save_for_power_off() {
     crate::security::users::USER_DB.lock().save();
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);
+    crate::native::log::flush(0);
     crate::fs::block::flush_all();
 }
 

@@ -385,11 +385,83 @@ impl VadSpace {
         Err(STATUS_INVALID_PARAMETER)
     }
 
+    // ----- Native apps' memory (native/process.rs) -----
+    //
+    // Only private allocations, by the address they were given, so a native
+    // app can't free or re-protect what the loader mapped (its image, stack,
+    // TEB): those pages belong to the loader's list and would be freed twice.
+    // The page flags come from the caller, who sets NX itself
+    // (`nt_protect_to_page_flags` leaves every protection executable).
+
+    /// Reserve and commit `size` bytes anywhere, mapped with `flags`; the VAD
+    /// records `protect` (a PAGE_* value) for queries. Nothing is left behind
+    /// if it fails.
+    pub fn alloc_private(&mut self, size: usize, protect: u32, flags: PageTableFlags) -> Result<u64, u64> {
+        if size == 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let size = align_up(size, 0x1000);
+        let base = self.find_free_region(0, size).ok_or(STATUS_NO_MEMORY)?;
+        self.entries.push(VadEntry {
+            base, size, state: VadState::Reserved,
+            vad_type: VadType::Private,
+            protect, alloc_protect: protect,
+            section: None, section_offset: 0,
+        });
+        self.entries.sort_by_key(|e| e.base);
+        if let Err(e) = self.commit_range_flags(base, size, protect, flags) {
+            // Out of frames part-way: give back what was mapped, and the range.
+            self.decommit_range(base, size);
+            self.entries.retain(|e| e.base != base);
+            return Err(e);
+        }
+        Ok(base)
+    }
+
+    /// Free the private allocation that starts at `base`.
+    pub fn free_private(&mut self, base: u64) -> Result<(), u64> {
+        let idx = self.entries.iter()
+            .position(|e| e.base == base && e.vad_type == VadType::Private)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let vad = self.entries.remove(idx);
+        self.decommit_range(vad.base, vad.size);
+        Ok(())
+    }
+
+    /// Map the pages of `addr .. addr + size` with `flags` (`protect` as a
+    /// PAGE_* value). The range must lie inside one committed private
+    /// allocation. The allocation's recorded protection becomes `protect`
+    /// when the whole of it changes.
+    pub fn protect_private(&mut self, addr: u64, size: usize, protect: u32, flags: PageTableFlags) -> Result<(), u64> {
+        if size == 0 || addr & 0xFFF != 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let size = align_up(size, 0x1000);
+        let end = addr.checked_add(size as u64).ok_or(STATUS_INVALID_PARAMETER)?;
+        let vad = self.entries.iter_mut()
+            .find(|e| e.vad_type == VadType::Private && e.base <= addr && end <= e.end())
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        if vad.state != VadState::Committed { return Err(STATUS_INVALID_PARAMETER); }
+        if vad.base == addr && vad.size == size {
+            vad.protect = protect;
+        }
+        let mut mapper = unsafe { memory::get_mapper() };
+        for i in 0..size / 0x1000 {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr + i as u64 * 0x1000));
+            // Committed private memory is always mapped (commit_range_flags).
+            unsafe {
+                if let Ok(flush) = mapper.update_flags(page, flags) {
+                    flush.flush();
+                }
+            }
+        }
+        Ok(())
+    }
+
     // ----- Commit (map physical frames) -----
 
     fn commit_range(&mut self, base: u64, size: usize, protect: u32) -> Result<(), u64> {
+        self.commit_range_flags(base, size, protect, nt_protect_to_page_flags(protect))
+    }
+
+    fn commit_range_flags(&mut self, base: u64, size: usize, protect: u32, flags: PageTableFlags) -> Result<(), u64> {
         use x86_64::structures::paging::Translate;
-        let flags = nt_protect_to_page_flags(protect);
         let mut mapper = unsafe { memory::get_mapper() };
         let num_pages = size / 0x1000;
         let phys_offset = memory::get_phys_mem_offset().as_u64();

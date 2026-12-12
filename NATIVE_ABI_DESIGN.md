@@ -1,8 +1,10 @@
 # VEILOS Native App ABI: design plan
 
-Status: **plan, nothing built yet.** This document is the plan for VEILOS's own
+Status: **N0 and N1 built** (2026-12-12): the ABI crates, `veil.dll`, the SDK
+and `veilpack`, and a kernel that runs native apps with the first twelve calls
+(§3). The rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
-personality. It is written against the code as it stands on 2026-12-07; every
+personality. It was written against the code as it stood on 2026-12-07; every
 "exists today" claim below names the file it was checked in.
 
 ## Goal
@@ -47,7 +49,7 @@ app.
 | Syscall entry | `arch/interrupts.rs` `syscall_entry` → `syscall_dispatch(id, a0..a3)` | Works for every process. 4 register arguments, more on the user stack (`interrupts::syscall_stack_arg`). |
 | Per-process personality | `sched/process.rs` `Process.subsystem: Box<dyn Subsystem>`, `handle_syscall` runs the process's syscall filter first | Works. This is the hook a native personality plugs into. |
 | `NativeSubsystem`, `dispatch_native_syscall` | `nt/subsystem.rs`, `userland/toolchain.rs` | **Deleted in N0.** They routed `0x5000..=0x5FFF` to a stub that read user buffers without `user_ptr_ok`, and no process was ever created with them. `toolchain.rs` now only reports the real SDK (terminal `SDK INFO`, `SDK CALLS`), from `veil_abi`. |
-| Native app PEs | `exec/loader.rs` | Since N0 the loader refuses a PE with subsystem `0x5645` with a clear message, until N1 gives it a personality. |
+| Native app PEs | `exec/loader.rs`, `src/native/` | Since N1 the loader reads a `0x5645` PE's manifest, links it to `veil.dll` alone, and creates its process with `native::VeilSubsystem` (§3). |
 | Executable loading | `exec/loader.rs`, `exec/executable.rs` | PE only (relocation, ASLR, W^X, DLL imports). `ElfFile::parse` exists but only prints. |
 | User threads | `nt/process.rs` `start_thread` / `run_thread_here` | A new thread goes on `smp::AP_WORK_QUEUE`, the least-loaded AP takes it, and it **never moves CPU again** (`sched/kthread.rs` header). No way to ask for a CPU. |
 | Kernel worker pool | `sched/workers.rs` `for_each(n, f)` | Spreads *kernel* closures over every CPU (3.7× on 4 CPUs, `HAL_DESIGN.md` 7B). Runs kernel code only; can't run user code. |
@@ -139,14 +141,78 @@ a manifest to a Windows exe that uses the bridge (§8).
 
 New module `src/native/` (not `userland/`):
 
-- `native/subsystem.rs`: `VeilSubsystem: Subsystem`, dispatching on
-  `veil_abi` numbers. Replaces the `NativeSubsystem` stub, which is deleted
-  together with `toolchain::dispatch_native_syscall`.
-- One file per area (`proc.rs`, `file.rs`, `crew.rs`, `ui.rs`, `mesh.rs`),
-  each call checked against the process's granted abilities (§7) before doing
-  anything.
+- `native/mod.rs`: `VeilSubsystem: Subsystem`, dispatching on `veil_abi`
+  numbers, and `App`, what the loader read from the manifest. Replaces the
+  `NativeSubsystem` stub, which N0 deleted together with
+  `toolchain::dispatch_native_syscall`.
+- One file per area (`process.rs`, `file.rs`, later `crew.rs`, `ui.rs`,
+  `mesh.rs`), each call checked against the process's abilities (§7) before
+  doing anything; `log.rs` is the activity log.
 - Reuses what's there underneath: the VAD for memory, the VFS for files, the
   handle table for objects, `kthread` for threads, `ui_runtime` for elements.
+
+**As built in N1** (2026-12-12):
+
+- *Loading* (`exec/loader.rs` `native_app`): a PE32+ with subsystem `0x5645`
+  must have exactly one `.veil` section holding a manifest that
+  `Manifest::parse` accepts, for ABI major 1 and no newer minor than the
+  kernel's, and no delay-load imports. Its abilities are
+  `abilities_in(the system's mode now)`, fixed for the life of the process
+  (§10's per-app mode switch comes in N9). `Linker::new_native` takes
+  `veil.dll` from `/SYSTEM` only and any other DLL from the app's own folder
+  only, and an import nothing exports stops the load (no stubs, no built-in
+  addresses, no APC hook). Every native app gets a console for now; windowed
+  apps come with N3.
+- *Pointers*: read through `user_ptr_ok`, written through the new
+  `user_ptr_writable` (present, user and writable at every level). A bad one
+  is `VEIL_BAD_POINTER`. File data and console text go through a 64 KiB
+  kernel buffer, so the file system never works on app memory.
+- *Memory*: `VadSpace::alloc_private` / `free_private` / `protect_private`.
+  Always readable (a no-access page would be unmapped while owning its
+  frame); data is NX; read-write-execute is `VEIL_DENIED` in Security Mode
+  (W^X), and RW then RX stays allowed. Free and protect only touch regions
+  `veil_mem_alloc` gave, never the loader's image, stack or environment.
+- *Files*: `nt::file::native_open` / `native_stat` on the same `SharedFile`s
+  Windows programs use. A relative path is from the app's folder; `..` stops
+  at the root; backslashes and control characters are refused. Reading or
+  stat needs `files.read`, writing, creating or emptying `files.write`, in
+  the app's folder too, and then the user's own limits (role capability,
+  file owner) as for any program. Handles are per process and close at exit.
+- *Log*: `/etc/log/apps.log`, one line per start (with the abilities), end,
+  use outside the app's folder and refusal, repeats counted; refusals also in
+  the security log and, once per process and ability, as a notification.
+  Lines are queued in the call and written from the main loop. `APPLOG [app]`
+  in the terminal shows the latest 40 (by id or its last part).
+- *Sandbox*: the syscall filter's refusal of a native call answers
+  `VEIL_DENIED`, not the NT status.
+- *Checked* in QEMU (TCG, 4 CPUs) on 2026-12-12 with `storage/tests/
+  hello_native_c.exe` and `hello_native_rs.exe` (`sdk/tests/hello_native`),
+  run with `RUN` from the terminal in both modes: each prints the same 36
+  `ok:` lines and exits with code 0. That covers bad pointers (null page,
+  kernel address, unmapped page, read-only page as an output), memory
+  alloc/protect/free and its refusals, W^X (refused in Security Mode, given
+  in Performance Mode), stat/open/read in the app's folder, bad handles, and
+  `files.write` refused because it wasn't declared, which shows in `APPLOG`
+  and the security log. Not exercised by the test: a file outside the app's
+  folder (the "allowed" log line) and a refusal by the user's own limits.
+
+**Left for N2** (they need more than one thread to matter):
+
+- A user buffer is checked and then copied. With one thread nothing can unmap
+  it in between; with a crew another thread can (`veil_mem_free`), and the
+  copy would fault in the kernel. The copies must become fault-tolerant (an
+  exception-table copy routine) or the address space must be held still for
+  the call.
+- `veil_mem_protect` and `veil_mem_free` flush the TLB of the CPU they run on
+  only. With a crew's threads on other CPUs, a page made read-only or freed
+  stays usable there until each CPU's TLB is flushed: they need a TLB
+  shootdown.
+
+Found on the way, not changed: on the Windows side, `nt::memory::
+nt_protect_to_page_flags` never sets NO_EXECUTE, so every `PAGE_READWRITE` and
+`PAGE_READONLY` allocation of a Windows program is executable (EFER.NXE is on,
+so the bit would work). Fixing it changes what Windows programs can do and
+wants its own test run; native memory sets NX itself.
 
 ### 4. Crews ("super threading")
 
@@ -545,7 +611,7 @@ Win32 plans.
 | Step | Work | Done when |
 |---|---|---|
 | **N0** (done) | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
-| **N1** | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
+| **N1** (done) | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
 | **N2** | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |

@@ -81,6 +81,12 @@ pub mod status {
     pub const ALREADY_EXISTS: Status = -10;
     /// The handle isn't open, or isn't the kind the call takes.
     pub const BAD_HANDLE: Status = -11;
+    /// The path is a folder where a file is needed.
+    pub const IS_FOLDER: Status = -12;
+    /// The file is in use in a way that rules the call out: a running
+    /// program's image can't be emptied, and a deleted file's name can't be
+    /// used again until its last handle closes.
+    pub const BUSY: Status = -13;
 
     /// The constant's name, for logs and `veil.h`.
     pub const fn name(s: Status) -> &'static str {
@@ -97,6 +103,8 @@ pub mod status {
             IO_ERROR => "VEIL_IO_ERROR",
             ALREADY_EXISTS => "VEIL_ALREADY_EXISTS",
             BAD_HANDLE => "VEIL_BAD_HANDLE",
+            IS_FOLDER => "VEIL_IS_FOLDER",
+            BUSY => "VEIL_BUSY",
             _ => "VEIL_UNKNOWN_STATUS",
         }
     }
@@ -105,6 +113,7 @@ pub mod status {
     pub const ALL: &[Status] = &[
         OK, INVALID_ARGUMENT, BAD_POINTER, NOT_IMPLEMENTED, UNKNOWN_CALL, DENIED,
         NOT_FOUND, NO_MEMORY, TOO_SMALL, IO_ERROR, ALREADY_EXISTS, BAD_HANDLE,
+        IS_FOLDER, BUSY,
     ];
 }
 
@@ -165,29 +174,37 @@ macro_rules! veil_calls {
 veil_calls! {
     /// Ends the process with `code`. Never returns.
     EXIT = PROCESS + 0x00, "veil_exit", "VeilStatus", ("int32_t code", 1);
-    /// Reserves and commits `size` bytes (rounded up to whole pages) with
-    /// `protect` (VEIL_PROT_*) and writes their address to `*out`. Writable
-    /// and executable together is refused where the app's mode enforces W^X.
+    /// Reserves and commits `size` bytes (rounded up to whole pages, zeroed)
+    /// with `protect` (VEIL_PROT_*, always including VEIL_PROT_READ) and
+    /// writes their address to `*out`. Writable and executable together is
+    /// refused (VEIL_DENIED) where the app's mode enforces W^X.
     MEM_ALLOC = PROCESS + 0x01, "veil_mem_alloc", "VeilStatus", ("uint64_t size, uint32_t protect, void **out", 3);
     /// Frees a region `veil_mem_alloc` gave, by its address.
     MEM_FREE = PROCESS + 0x02, "veil_mem_free", "VeilStatus", ("void *base", 1);
-    /// Changes the protection of the pages covering `base .. base + size`.
+    /// Changes the protection of the pages covering `base .. base + size`
+    /// (`base` page-aligned, the range inside one region `veil_mem_alloc`
+    /// gave) to `protect`, as for `veil_mem_alloc`.
     MEM_PROTECT = PROCESS + 0x03, "veil_mem_protect", "VeilStatus", ("void *base, uint64_t size, uint32_t protect", 3);
 
-    /// Opens the file at `path` (UTF-8, `path_len` bytes, `/`-separated)
-    /// with `flags` (VEIL_OPEN_*) and writes its handle to `*out`.
+    /// Opens the file at `path` (UTF-8, `path_len` bytes, `/`-separated;
+    /// relative to the app's own folder unless it starts with `/`) with
+    /// `flags` (VEIL_OPEN_*) and writes its handle to `*out`. Reading needs
+    /// the files.read ability; writing, creating or emptying files.write
+    /// (VEIL_DENIED, logged, without them), in the app's folder too.
     FILE_OPEN = FILE + 0x00, "veil_file_open", "VeilStatus", ("const char *path, uint64_t path_len, uint32_t flags, VeilHandle *out", 4);
     /// Reads up to `len` bytes at byte `offset` of the file into `buf` and
-    /// writes how many were read to `*done` (0 at the end of the file).
+    /// writes how many were read to `*done` (0 at the end of the file;
+    /// `done` may be null).
     /// Positional, so a crew's workers can read one file at once.
     FILE_READ = FILE + 0x01, "veil_file_read", "VeilStatus", ("VeilHandle file, uint64_t offset, void *buf, uint64_t len, uint64_t *done", 5);
     /// Writes `len` bytes from `buf` at byte `offset` of the file, growing it
-    /// if needed, and writes how many were written to `*done`.
+    /// if needed, and writes how many were written to `*done` (may be null).
     FILE_WRITE = FILE + 0x02, "veil_file_write", "VeilStatus", ("VeilHandle file, uint64_t offset, const void *buf, uint64_t len, uint64_t *done", 5);
     /// Closes a handle.
     FILE_CLOSE = FILE + 0x03, "veil_file_close", "VeilStatus", ("VeilHandle file", 1);
-    /// Describes the file or folder at `path` in `*info` (set `info->size`
-    /// to `sizeof(VeilFileInfo)` first).
+    /// Describes the file or folder at `path` (as for `veil_file_open`) in
+    /// `*info` (set `info->size` to `sizeof(VeilFileInfo)` first). Needs
+    /// files.read.
     FILE_STAT = FILE + 0x04, "veil_file_stat", "VeilStatus", ("const char *path, uint64_t path_len, VeilFileInfo *info", 3);
     /// Writes `len` bytes of UTF-8 text to the app's console (its terminal
     /// window, or the log when it has none).

@@ -96,6 +96,9 @@ pub trait Subsystem: Send + Sync {
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64;
     /// Optional: called on every scheduler tick to allow the subsystem to perform background work.
     fn tick(&self) -> Option<&'static str> { None }
+    /// The process is being torn down (loader::on_process_exit): release
+    /// what the subsystem holds for it (a native app's open files).
+    fn on_exit(&self, _proc: &crate::sched::process::Process) {}
 }
 
 // -----| kernel / nul subsystem |-----
@@ -113,8 +116,7 @@ impl Subsystem for NoopSubsystem {
 
 // -----| native veilos subsystem |-----
 //
-// Native apps (NATIVE_ABI_DESIGN.md) get their own subsystem in step N1,
-// dispatching the `veil_abi` calls. Until then the loader refuses them.
+// Native apps (NATIVE_ABI_DESIGN.md) run with native::VeilSubsystem.
 
 // -----| windows nt subsystem |-----
 

@@ -19,3 +19,5 @@ win32/tests/*/build/
 
 # Native SDK examples: build output
 sdk/examples/*/out/
+sdk/tests/*/build/
+sdk/tests/*/rust/target/
