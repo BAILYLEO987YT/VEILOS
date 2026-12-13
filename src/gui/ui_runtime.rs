@@ -20,7 +20,7 @@
 // so it is the fallback colour when no wallpaper covers it); everything added
 // under a root draws above windows.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -769,7 +769,13 @@ pub struct Elem {
     live_exprs: Vec<(String, Expr)>,
     hover_exprs: Vec<(String, Expr)>,
     pressed_exprs: Vec<(String, Expr)>,
+    /// Calls time(): re-evaluated each second. Found in its expressions, or
+    /// seen when they ran (a function of the script's calling it).
     uses_time: bool,
+    /// The globals its expressions read when last evaluated: only a change
+    /// to one of them re-evaluates it. None (not evaluated yet, or it reads
+    /// another element's properties): any change does.
+    deps: Option<BTreeSet<String>>,
     pub snap: Snap,
     pub live: Live,
     live_hover: Live,
@@ -823,6 +829,27 @@ fn expr_calls_time(e: &Expr) -> bool {
 pub trait Evaluator {
     fn eval(&mut self, expr: &Expr, scope: &BTreeMap<String, VValue>) -> Result<VValue, String>;
     fn generation(&self) -> u64;
+    /// The variables written since generation `since`, when nothing else
+    /// changed. None: anything may have changed.
+    fn writes_since(&self, since: u64) -> Option<Vec<String>> {
+        let _ = since;
+        None
+    }
+    /// Record what the next `eval`s read, until `end_reads`.
+    fn begin_reads(&mut self) {}
+    /// What was read since `begin_reads`. None when it can't be told by the
+    /// variables' names.
+    fn end_reads(&mut self) -> Option<Reads> {
+        None
+    }
+}
+
+/// What an element's expressions read (`Evaluator::end_reads`).
+pub struct Reads {
+    /// The global variables, by name.
+    pub globals: BTreeSet<String>,
+    /// time() was called.
+    pub time: bool,
 }
 
 pub struct Shell {
@@ -1097,6 +1124,7 @@ impl Shell {
             hover_exprs,
             pressed_exprs,
             uses_time,
+            deps: None,
             snap,
             live: Live::defaults(),
             live_hover: Live::defaults(),
@@ -1203,6 +1231,15 @@ impl Shell {
         if !all && !tick && !self.structure_changed {
             return false;
         }
+        // Only the kernel's variables changed (CPU_USAGE each second, the
+        // network, ...): just the elements that read them are evaluated
+        // again, not every element (40-70 ms of the desktop's loop under
+        // QEMU). None: anything may have changed, so everything is.
+        let written: Option<BTreeSet<String>> = if all && self.gen_seen != u64::MAX {
+            ev.writes_since(self.gen_seen).map(|w| w.into_iter().collect())
+        } else {
+            None
+        };
         self.gen_seen = generation;
         self.time_seen = now_sec;
         let mut changed = self.structure_changed;
@@ -1213,9 +1250,14 @@ impl Shell {
                 Some(e) => e,
                 None => continue,
             };
-            if !(all || !e.evaluated || (tick && e.uses_time)) {
+            let inputs_changed = all && match (&written, &e.deps) {
+                (Some(w), Some(deps)) => w.iter().any(|name| deps.contains(name)),
+                _ => true,
+            };
+            if !(inputs_changed || !e.evaluated || (tick && e.uses_time)) {
                 continue;
             }
+            ev.begin_reads();
             let mut base = Live::defaults();
             let mut fail = |k: &str, msg: String, l: &mut Live, kind: Kind| {
                 errs.push(format!("element.{} #{} '{}': {}", kind.name(), id, k, msg));
@@ -1272,6 +1314,13 @@ impl Shell {
             e.live_hover = hover;
             e.live_pressed = pressed;
             e.evaluated = true;
+            match ev.end_reads() {
+                Some(reads) => {
+                    e.deps = Some(reads.globals);
+                    e.uses_time |= reads.time;
+                }
+                None => e.deps = None,
+            }
         }
         for m in errs {
             self.error(m);
@@ -2252,6 +2301,10 @@ pub const ACTION_FUNCTIONS: &[&str] = &["launch", "focus_window", "toggle_window
 pub struct ReadOnlyHost<'a> {
     pub scopes: &'a BTreeMap<u32, BTreeMap<String, VValue>>,
     pub now: DateTime,
+    /// time() was called.
+    pub called_time: bool,
+    /// Another element's property was read (`ref[...]`).
+    pub read_element: bool,
 }
 
 impl<'a> Host for ReadOnlyHost<'a> {
@@ -2261,6 +2314,7 @@ impl<'a> Host for ReadOnlyHost<'a> {
 
     fn call(&mut self, name: &str, args: &[CallArg]) -> Option<Result<VValue, String>> {
         if name == "time" {
+            self.called_time = true;
             return Some(time_call(args, &self.now));
         }
         if ACTION_FUNCTIONS.contains(&name) {
@@ -2270,6 +2324,7 @@ impl<'a> Host for ReadOnlyHost<'a> {
     }
 
     fn element_prop(&mut self, id: u32, key: &str) -> Result<VValue, String> {
+        self.read_element = true;
         let sc = self.scopes.get(&id).ok_or_else(|| format!("element #{} does not exist (destroyed?)", id))?;
         sc.get(key).cloned().ok_or_else(|| format!("element #{} has no property '{}'", id, key))
     }
@@ -2296,15 +2351,44 @@ pub struct Eval<'a> {
     pub interp: &'a mut Interp,
     pub scopes: BTreeMap<u32, BTreeMap<String, VValue>>,
     pub now: DateTime,
+    /// Since `begin_reads`: time() called, another element's property read.
+    called_time: bool,
+    read_element: bool,
+}
+
+impl<'a> Eval<'a> {
+    pub fn new(interp: &'a mut Interp, scopes: BTreeMap<u32, BTreeMap<String, VValue>>, now: DateTime) -> Self {
+        Eval { interp, scopes, now, called_time: false, read_element: false }
+    }
 }
 
 impl<'a> Evaluator for Eval<'a> {
     fn eval(&mut self, expr: &Expr, scope: &BTreeMap<String, VValue>) -> Result<VValue, String> {
-        let mut host = ReadOnlyHost { scopes: &self.scopes, now: self.now };
-        self.interp.eval_in(expr, scope, &mut host)
+        let mut host = ReadOnlyHost { scopes: &self.scopes, now: self.now, called_time: false, read_element: false };
+        let r = self.interp.eval_in(expr, scope, &mut host);
+        self.called_time |= host.called_time;
+        self.read_element |= host.read_element;
+        r
     }
     fn generation(&self) -> u64 {
         self.interp.generation
+    }
+    fn writes_since(&self, since: u64) -> Option<Vec<String>> {
+        self.interp.writes_since(since).map(|w| w.into_iter().map(String::from).collect())
+    }
+    fn begin_reads(&mut self) {
+        self.called_time = false;
+        self.read_element = false;
+        self.interp.begin_reads();
+    }
+    fn end_reads(&mut self) -> Option<Reads> {
+        let globals = self.interp.end_reads();
+        // Other elements' properties aren't variables: re-evaluated on any
+        // change, as before.
+        if self.read_element {
+            return None;
+        }
+        Some(Reads { globals, time: self.called_time })
     }
 }
 
