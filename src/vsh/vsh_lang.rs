@@ -20,6 +20,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 // =====================================================================
 // -----| limits |-----
@@ -1432,7 +1433,20 @@ pub struct Interp {
     /// Bumped on every variable write, `set`, load and unload. The UI runtime
     /// re-evaluates live properties only when this changes (nothing is polled).
     pub generation: u64,
+    /// The generation of the last change other than a kernel `set_global`
+    /// (a script's write, a load, ...), which `writes_since` can't name.
+    untracked_gen: u64,
+    /// The latest `set_global` writes, oldest first: the generation each
+    /// made, and the variable.
+    global_writes: Vec<(u64, String)>,
+    /// While recording (`begin_reads`): every global name looked up, found
+    /// or not.
+    reads: RefCell<Option<BTreeSet<String>>>,
 }
+
+/// How many `set_global` writes `writes_since` can name; past that, the
+/// UI runtime re-evaluates everything.
+const MAX_GLOBAL_WRITES: usize = 64;
 
 const CORE_FUNCTIONS: [&str; 2] = ["format", "len"];
 
@@ -1495,7 +1509,41 @@ impl Interp {
             steps: 0,
             anon_counter: 0,
             generation: 0,
+            untracked_gen: 0,
+            global_writes: Vec::new(),
+            reads: RefCell::new(None),
         }
+    }
+
+    /// A change `writes_since` can't name.
+    fn bump(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.untracked_gen = self.generation;
+    }
+
+    /// The globals the kernel wrote with `set_global` since generation
+    /// `since`, when that is all that changed. None when anything else
+    /// changed too (a script ran, a load), or too much to name.
+    pub fn writes_since(&self, since: u64) -> Option<Vec<&str>> {
+        if since > self.generation || self.untracked_gen > since {
+            return None;
+        }
+        // Every bump after `since` was a set_global, each logged once.
+        let n = (self.generation - since) as usize;
+        if n > self.global_writes.len() {
+            return None;
+        }
+        Some(self.global_writes[self.global_writes.len() - n..].iter().map(|(_, name)| name.as_str()).collect())
+    }
+
+    /// Record the global names that evaluations look up, until `end_reads`.
+    pub fn begin_reads(&self) {
+        *self.reads.borrow_mut() = Some(BTreeSet::new());
+    }
+
+    /// The global names looked up since `begin_reads`.
+    pub fn end_reads(&self) -> BTreeSet<String> {
+        self.reads.borrow_mut().take().unwrap_or_default()
     }
 
     // ---------------- public API ----------------
@@ -1512,7 +1560,7 @@ impl Interp {
     /// its functions, event handlers, globals and imports are removed first -
     /// but only after the new text parsed successfully.
     pub fn load(&mut self, source: &str, text: &str, host: &mut dyn Host) -> Vec<String> {
-        self.generation = self.generation.wrapping_add(1);
+        self.bump();
         let tokens = match lex(text) {
             Ok(t) => t,
             Err(e) => return alloc::vec![format!("LEX ERROR: {}", e)],
@@ -1540,7 +1588,7 @@ impl Interp {
 
     /// Remove everything a source (and the sources it imported) registered.
     pub fn unload(&mut self, source: &str) {
-        self.generation = self.generation.wrapping_add(1);
+        self.bump();
         let info = match self.sources.remove(source) {
             Some(i) => i,
             None => return,
@@ -1597,8 +1645,15 @@ impl Interp {
         self.steps = 0;
 
         // Legacy: `index` variables reset to 0 whenever an event fires.
+        let mut reset = false;
         for v in self.variables.values_mut() {
-            if let VValue::IndexVar(x) = v { *x = 0; }
+            if let VValue::IndexVar(x) = v {
+                reset |= *x != 0;
+                *x = 0;
+            }
+        }
+        if reset {
+            self.bump();
         }
 
         let handlers: Vec<Arc<EventDef>> = self.events.iter()
@@ -1694,6 +1749,10 @@ impl Interp {
             return; // unchanged: no generation bump, no re-evaluation
         }
         self.generation = self.generation.wrapping_add(1);
+        if self.global_writes.len() >= MAX_GLOBAL_WRITES {
+            self.global_writes.remove(0);
+        }
+        self.global_writes.push((self.generation, name.to_string()));
         let v = match self.global_types.get(name) {
             Some(t) => t.coerce(value.clone()).unwrap_or(value),
             None => value,
@@ -1799,11 +1858,18 @@ impl Interp {
                 if let Some(b) = scope.get(name) { return Some(&b.value); }
             }
         }
+        // A global (or a name that isn't one yet): what a live property
+        // depends on (`begin_reads`).
+        if let Some(reads) = self.reads.borrow_mut().as_mut() {
+            if !reads.contains(name) {
+                reads.insert(name.to_string());
+            }
+        }
         self.variables.get(name)
     }
 
     fn declare(&mut self, name: &str, value: VValue, ty: Option<Type>) {
-        self.generation = self.generation.wrapping_add(1);
+        self.bump();
         if let Some(frame) = self.frames.last_mut() {
             if let Some(scope) = frame.scopes.last_mut() {
                 scope.insert(name.to_string(), Binding { value, ty });
@@ -1899,7 +1965,7 @@ impl Interp {
                 Ok(Flow::Normal)
             }
             StmtKind::SetSystem { name, value } => {
-                self.generation = self.generation.wrapping_add(1);
+                self.bump();
                 let v = self.eval(value, host).map_err(wrap)?;
                 host.set_system(name, &v).map_err(|m| wrap(format!("set {}: {}", name, m)))?;
                 // The value is now readable from scripts (THEME[accent], ...).
@@ -2025,7 +2091,7 @@ impl Interp {
     // ---------------- assignment ----------------
 
     fn assign(&mut self, target: &Target, value: VValue, host: &mut dyn Host) -> Result<(), String> {
-        self.generation = self.generation.wrapping_add(1);
+        self.bump();
         // Evaluate path keys first (they may read variables).
         enum Key { Name(String), Idx(i64) }
         let mut keys: Vec<Key> = Vec::new();
