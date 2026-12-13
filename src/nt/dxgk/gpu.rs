@@ -637,6 +637,12 @@ pub(super) fn log_engines(id: usize, when: &str) {
     let dump = |from: u64, n: u64| -> String {
         (0..n).map(|i| format!("{:08x}", read(from + 4 * i))).collect::<Vec<_>>().join(" ")
     };
+    log_pbdma_position(id, 0, &read);
+    for i in 0..2u64 {
+        log_instance_block(id, (read(0x40000 + 0x2000 * i + 0x120) & 0xFFF) as u64, &read);
+    }
+    note(id, format!("  FIFO engine status and debug 0x2640: {}; PGRAPH 0x400380: {}; 0x404000: {}; 0x404490: {}; 0x400088: {}; FECS 0x409400: {}; 0x409c00: {}",
+        dump(0x2640, 8), dump(0x400380, 8), dump(0x404000, 8), dump(0x404490, 4), dump(0x400088, 2), dump(0x409400, 8), dump(0x409c00, 8)));
     note(id, format!("  PBDMA 0 registers 0x40000: {}", dump(0x40000, 64)));
     note(id, format!("  PBDMA 0 registers 0x40100: {}", dump(0x40100, 64)));
     note(id, format!("  PFIFO 0x2100: {}; 0x2250: {}; 0x2620: {}; 0x2a30: {}",
@@ -661,6 +667,113 @@ pub(super) fn log_engines(id: usize, when: &str) {
         ntos::mm::MmUnmapIoSpace(va, 0x1000);
     }
     note(id, format!("  enabled channels: {}", if on.is_empty() { String::from("none") } else { on.join(", ") }));
+}
+
+/// `n` bytes at GPU address `va` in the address space whose root page
+/// table is at video memory `dir`, as the GPU would read them: the root
+/// (64 MiB an entry; high dword (leaf >> 8) | 1 for a 4 KiB-page table in
+/// video memory) and the leaf (low dword (address >> 8) | 1, high dword's
+/// low bits 0 for video memory, else system memory) walked through PRAMIN,
+/// as procmmu.rs writes them. Err: where the walk stopped.
+pub(super) fn gpu_read(id: usize, dir: u64, va: u64, n: usize) -> Result<Vec<u8>, String> {
+    let word = |a: u64| {
+        let b = pramin_read(id, a, 4);
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    };
+    let mut out = Vec::with_capacity(n);
+    let mut at = va;
+    while out.len() < n {
+        let ri = at >> 26;
+        let (rlo, rhi) = (word(dir + ri * 8), word(dir + ri * 8 + 4));
+        if rhi & 0xF != 1 {
+            return Err(format!("root entry {} (for {:#x}) is {:08x} {:08x}", ri, at, rlo, rhi));
+        }
+        let leaf = ((rhi & !0xF) as u64) << 8;
+        let li = (at >> 12) & 0x3FFF;
+        let (lo, hi) = (word(leaf + li * 8), word(leaf + li * 8 + 4));
+        if lo & 1 == 0 {
+            return Err(format!("the page entry for {:#x} (table at {:#x}) is {:08x} {:08x}", at, leaf, lo, hi));
+        }
+        let page = ((lo & !0xF) as u64) << 8;
+        let off = at & 0xFFF;
+        let take = ((4096 - off) as usize).min(n - out.len());
+        if hi & 7 == 0 {
+            out.extend(pramin_read(id, page + off, take));
+        } else {
+            let p = (crate::mm::memory::get_phys_mem_offset().as_u64() + page + off) as *const u8;
+            out.extend_from_slice(unsafe { core::slice::from_raw_parts(p, take) });
+        }
+        at += take as u64;
+    }
+    Ok(out)
+}
+
+/// Channel `ch`'s instance block, for comparing a stuck channel with one
+/// that runs: RAMFC (its first 0x100 bytes, what the PBDMA is loaded
+/// from) and 0x200-0x27F (page directory, then the engine context
+/// pointers; graphics at 0x210/0x214, nouveau's gk104 layout), and the
+/// first words at the graphics context pointer, read through the
+/// channel's own page tables.
+fn log_instance_block(id: usize, ch: u64, read: &dyn Fn(u64) -> u32) {
+    let inst = read(0x800000 + ch * 8);
+    if inst >> 28 & 3 != 0 || ch >= 0x1000 {
+        note(id, format!("  channel {}'s instance {:08x} isn't in video memory", ch, inst));
+        return;
+    }
+    let block = (inst as u64 & 0x0FFF_FFFF) << 12;
+    let hex = |v: &[u8]| v.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+    let low = pramin_read(id, block, 0x100);
+    let high = pramin_read(id, block + 0x200, 0x80);
+    let w = |v: &[u8], i: usize| u32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
+    let dir = ((w(&high, 4) as u64) << 32 | w(&high, 0) as u64) & !0xFFF;
+    let gr = (w(&high, 0x14) as u64) << 32 | (w(&high, 0x10) & !0xFFF) as u64;
+    let ctx = if gr == 0 {
+        String::from("no pointer")
+    } else {
+        match gpu_read(id, dir, gr, 0x80) {
+            Ok(v) => hex(&v),
+            Err(why) => why,
+        }
+    };
+    note(id, format!(
+        "  channel {} instance at {:#x}: RAMFC {}; 0x200: {}; graphics context at GPU {:#x}: {}",
+        ch, block, hex(&low), hex(&high), gr, ctx
+    ));
+}
+
+/// The commands PBDMA `i`'s channel is at: its page directory (from its
+/// instance block), the GP entries around GP_GET (GP base 0x48/0x4C) and
+/// the push buffer at GET (0x18/0x1C), read through its page tables.
+fn log_pbdma_position(id: usize, i: u64, read: &dyn Fn(u64) -> u32) {
+    let b = 0x40000 + 0x2000 * i;
+    let ch = (read(b + 0x120) & 0xFFF) as u64;
+    let inst = read(0x800000 + ch * 8);
+    if inst >> 28 & 3 != 0 {
+        note(id, format!("  PBDMA {}'s channel {}: instance {:08x} isn't in video memory", i, ch, inst));
+        return;
+    }
+    let block = (inst as u64 & 0x0FFF_FFFF) << 12;
+    let w = |a: u64| {
+        let v = pramin_read(id, a, 4);
+        u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+    };
+    let dir = ((w(block + 0x204) as u64) << 32 | w(block + 0x200) as u64) & !0xFFF;
+    let hex = |v: &[u8]| v.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+    let gp_base = ((read(b + 0x4C) & 0xFF) as u64) << 32 | (read(b + 0x48) & !7) as u64;
+    let gp_get = read(b + 0x14) as u64;
+    let gp = match gpu_read(id, dir, gp_base + gp_get.saturating_sub(1) * 8, 24) {
+        Ok(v) => hex(&v),
+        Err(why) => why,
+    };
+    let get = ((read(b + 0x1C) & 0xFF) as u64) << 32 | read(b + 0x18) as u64;
+    let pb = match gpu_read(id, dir, get, 0x80) {
+        Ok(v) => hex(&v),
+        Err(why) => why,
+    };
+    note(id, format!(
+        "  PBDMA {}'s channel {}: instance at {:#x}, page directory {:#x}; GP base {:#x}, entries {}-{}: {}; push buffer at GET {:#x}: {}",
+        i, ch, block, dir, gp_base, gp_get.saturating_sub(1), gp_get + 1, gp, get, pb
+    ));
 }
 
 pub(super) fn log_channels(id: usize, when: &str) {

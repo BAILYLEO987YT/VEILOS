@@ -52,22 +52,26 @@ struct Allocation {
     context: u64,
     device: u64,
     flags: u32,
+    /// DXGK_ALLOCATIONINFOFLAGS the driver gave it.
+    aflags: u32,
     init: Option<u64>,
 }
 
 /// MapGpuVirtualAddress (DXGK_CREATECONTEXTALLOCATIONFLAGS bit 1).
 const MAP_GPU_VA: u32 = 2;
+/// ExplicitResidencyNotification (DXGK_ALLOCATIONINFOFLAGS_WDDM2_0, MSVC-checked).
+const EXPLICIT_RESIDENCY: u32 = 0x1_0000;
 
 /// Before `context`'s first submission (dxgkrnl's handles for it and its
 /// device): its allocations that dxgkrnl maps, and its device's shared
 /// ones, mapped and initialized by the driver's paging buffer.
 pub fn init_for_context(id: usize, device: u64, context: u64) {
-    let todo: Vec<(u64, u64, u32, vram::Place, u64, u64)> = ALLOCATIONS.lock().iter()
+    let todo: Vec<(u64, u64, u32, vram::Place, u64, u64, u32)> = ALLOCATIONS.lock().iter()
         .filter(|a| a.adapter == id && a.flags & MAP_GPU_VA != 0 && a.init.is_none()
             && (a.context == context || (a.flags & 1 != 0 && a.device == device)))
-        .map(|a| (a.handle, a.driver, a.segment, a.place, a.size, a.process))
+        .map(|a| (a.handle, a.driver, a.segment, a.place, a.size, a.process, a.aflags))
         .collect();
-    for (handle, driver, segment, place, size, process) in todo {
+    for (handle, driver, segment, place, size, process, aflags) in todo {
         let Some(va) = super::gpuva::reserve(process, size, 64 << 10, 0, 0, u64::MAX) else {
             note(id, format!("context allocation {:#x}: no GPU address range for {:#x} bytes", handle, size));
             continue;
@@ -77,6 +81,13 @@ pub fn init_for_context(id: usize, device: u64, context: u64) {
             vram::Place::System { phys, cached, .. } => (super::procmmu::Target::System { phys, cached }, phys),
         };
         let tables = super::procmmu::map(id, process, handle, va, size / 4096, target);
+        // Resident now: a driver that asked to be told (NVIDIA's graphics
+        // context) learns where it is before initializing it.
+        if aflags & EXPLICIT_RESIDENCY != 0 {
+            let r = super::gpummu::notify_residency(id, driver, segment, address, true);
+            note(id, format!("context allocation {:#x}: residency notified ({} {:#x}): {}", handle, segment, address,
+                match &r { Ok(f) => format!("done (paging fence {})", f), Err(why) => why.clone() }));
+        }
         let init = super::gpummu::init_context_resource(id, driver, segment, address, va);
         note(id, format!(
             "context allocation {:#x} for context {:#x}: mapped at GPU {:#x} ({}); InitContextResource: {}",
@@ -133,7 +144,7 @@ pub extern "win64" fn create_context_allocation(a: *mut u8) -> NtStatus {
         return STATUS_NO_MEMORY;
     };
     let handle = new_handle();
-    ALLOCATIONS.lock().push(Allocation { adapter: id, handle, process, segment: seg, place, size, mapped: Vec::new(), driver, context, device, flags, init: None });
+    ALLOCATIONS.lock().push(Allocation { adapter: id, handle, process, segment: seg, place, size, mapped: Vec::new(), driver, context, device, flags, aflags, init: None });
     unsafe { wr::<u64>(a, 0x48, handle) };
     let at = vram::describe(place);
     note(id, format!(

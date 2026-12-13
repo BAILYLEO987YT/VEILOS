@@ -860,6 +860,23 @@ entry 0x73 of 0xf9 with the buffer's first graphics methods queued (bind
 0xA140 on subchannel 2, 0x902D on 3); the scheduler is enabled. Nothing is
 in error: the handover from PBDMA to the graphics engine is waiting.
 
+**Graphics buffers complete (2026-12-13).** The waiting was an empty
+graphics context. NVIDIA's graphics context allocation sets
+`ExplicitResidencyNotification` (DXGK_ALLOCATIONINFOFLAGS 0x10000): dxgkrnl
+must tell the driver where it is resident (`NOTIFY_RESIDENCY`, paging
+operation 15) before using it. VEILOS didn't, so at `INIT_CONTEXT_RESOURCE`
+NVIDIA asked its resource manager (a deferred `0x2080012d` call) to
+initialize the context at physical address 0, and FECS loaded a context
+nobody had written. VEILOS now sends `NOTIFY_RESIDENCY` (segment and offset)
+first (`gpummu::notify_residency`): the context gets its image and both of
+kmt2's graphics buffers complete in a millisecond. Still to do: notify
+non-residency before such an allocation is freed.
+
+Found with breakpoint probes (`src/nt/ntos/probe.rs`): with `DRIVER TRACE`
+on, an int3 at each listed address in a driver; a hit logs the registers
+and memory the probe asks for, puts the byte back and resumes. The list is
+kept empty between investigations, since addresses belong to one build.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

@@ -303,6 +303,7 @@ fn load_driver(path: &str) -> Result<(String, NtStatus), String> {
     let file = crate::fs::vfs::VFS.read_file(path).map_err(|e| format!("reading {}: {:?}", path, e))?;
     let m = map(&file)?;
     crate::serial_println!("[NTOS] {} mapped at {:#x} ({} KiB), entry {:#x}", name, m.base, m.size / 1024, m.entry);
+    super::probe::arm(&name, m.base);
 
     let drv = pool::alloc_tracked(io::DRV_SIZE);
     let ext = pool::alloc_tracked(0x80);
@@ -385,6 +386,7 @@ pub fn unload(name: &str) -> Result<(), String> {
     super::inf::forget(name);
     // Its image goes; whatever the driver left behind (a queued DPC, a
     // timer) would now point at nothing, as on Windows.
+    super::probe::disarm(base, size);
     let pages = pool::free_image(base, size);
     pool::free_tracked(unsafe { (drv.add(io::DRV_EXTENSION) as *const *mut u8).read() });
     pool::free_tracked(drv);
