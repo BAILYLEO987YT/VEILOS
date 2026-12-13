@@ -25,6 +25,7 @@ use x86_64::VirtAddr;
 
 use crate::mm::memory::{self, GlobalFrameAllocator};
 use crate::nt::file::{ImageHold, SharedFile};
+use crate::nt::memory::{take_page, StaleTlb};
 
 const PAGE: u64 = 4096;
 const SCN_CNT_CODE: u32 = 0x20;
@@ -135,14 +136,21 @@ pub fn add_section_view(base: u64, size: u64, section: Arc<crate::nt::objects::S
 }
 
 /// Take away the section view at `base`: its pages are unmapped (a private
-/// copy freed, the section's own left to it). Its size.
-pub fn remove_section_view(base: u64) -> Option<u64> {
+/// copy to be freed, the section's own left to it). Its size, and what the
+/// caller `finish`es once it holds no lock: the process's other threads may
+/// have the pages in their TLBs, so the private copies are freed, and the
+/// section (whose last reference frees its pages) let go, only after that.
+pub fn remove_section_view(base: u64) -> Option<(u64, StaleTlb)> {
     let s = current()?;
     let r = {
         let mut regions = s.regions.lock();
         let at = regions.iter().position(|r| matches!(r.backing, Backing::Section { .. }) && r.base == base)?;
         regions.remove(at)
     };
+    let mut stale = StaleTlb::new();
+    if let Backing::Section { section, .. } = &r.backing {
+        stale.keep(section.clone());
+    }
     let mut mapper = unsafe { memory::get_mapper() };
     let mut touched = s.touched.lock();
     let mut p = r.base;
@@ -150,13 +158,16 @@ pub fn remove_section_view(base: u64) -> Option<u64> {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p));
         if let Some(i) = touched.iter().position(|&t| t == p) {
             touched.swap_remove(i);
-            let _ = memory::unmap_and_free_page(page, &mut mapper);
+            if let Some(frame) = take_page(&mut mapper, page) {
+                stale.page(p, Some(frame));
+            }
         } else if let Ok((_, flush)) = x86_64::structures::paging::Mapper::unmap(&mut mapper, page) {
             flush.flush();
+            stale.page(p, None);
         }
         p += PAGE;
     }
-    Some(r.size)
+    Some((r.size, stale))
 }
 
 /// Zero pages at `base`, as they're touched.
@@ -165,23 +176,28 @@ pub fn add_zero(base: u64, size: u64) {
     space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
 }
 
-/// Take away the view holding `addr`, and free its pages. Its (base, size).
-pub fn remove_view(addr: u64) -> Option<(u64, u64)> {
+/// Take away the view holding `addr`, and unmap its pages. Its (base, size),
+/// and what the caller `finish`es once it holds no lock, to free the pages
+/// after the process's other threads have forgotten them.
+pub fn remove_view(addr: u64) -> Option<(u64, u64, StaleTlb)> {
     let s = current()?;
     let r = {
         let mut regions = s.regions.lock();
         let at = regions.iter().position(|r| matches!(r.backing, Backing::View { .. }) && addr >= r.base && addr < r.base + r.size)?;
         regions.remove(at)
     };
+    let mut stale = StaleTlb::new();
     let mut mapper = unsafe { memory::get_mapper() };
     s.touched.lock().retain(|&p| {
         let inside = p >= r.base && p < r.base + r.size;
         if inside {
-            let _ = memory::unmap_and_free_page(Page::containing_address(VirtAddr::new(p)), &mut mapper);
+            if let Some(frame) = take_page(&mut mapper, Page::containing_address(VirtAddr::new(p))) {
+                stale.page(p, Some(frame));
+            }
         }
         !inside
     });
-    Some((r.base, r.size))
+    Some((r.base, r.size, stale))
 }
 
 /// The active address space is going: free every page brought in.

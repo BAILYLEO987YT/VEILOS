@@ -136,13 +136,19 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
 pub fn unmap_view(proc: &Arc<Process>, process: u64, base: u64) -> NtStatus {
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
     let base = base & !0xFFF;
-    crate::mm::address_space::with(target.cr3, || match crate::nt::demand::remove_section_view(base) {
-        Some(_) => {
+    let removed = crate::mm::address_space::with(target.cr3, || crate::nt::demand::remove_section_view(base));
+    match removed {
+        Some((_, stale)) => {
+            // The target's threads on other CPUs forget the view's pages
+            // before its private copies are freed, the section let go (the
+            // view held it: if no handle does, that frees its pages), or the
+            // range handed out again.
+            stale.finish(target.cr3);
             let _ = target.vad.lock().unmap_view_of_section(base);
             status::SUCCESS
         }
         None => STATUS_NOT_MAPPED_VIEW,
-    })
+    }
 }
 
 /// NtWriteVirtualMemory(process, address, buffer*, size, written*): a page

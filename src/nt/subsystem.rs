@@ -79,6 +79,9 @@ fn crt_free(base: u64) -> bool {
             }
         }
     }
+    // The program's other threads, on other CPUs, may still have the pages
+    // in their TLBs; the range can be handed out again once they've flushed.
+    crate::arch::smp::tlb_shootdown(crate::mm::address_space::active(), base, base + num_pages as u64 * 4096);
     true
 }
 

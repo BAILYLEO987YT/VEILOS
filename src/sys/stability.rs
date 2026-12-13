@@ -152,7 +152,12 @@ impl KernelFuzzer {
                             crate::nt::objects::PAGE_READWRITE,
                         );
                         if let Ok(addr) = result {
-                            let _ = proc.vad.lock().virtual_free(addr, 0, crate::nt::memory::MEM_RELEASE);
+                            // Freed before any thread learns the address, so
+                            // no other CPU has its pages: no shootdown (which
+                            // couldn't wait here, under PROCESSOR's lock).
+                            if let Ok(stale) = proc.vad.lock().virtual_free(addr, 0, crate::nt::memory::MEM_RELEASE) {
+                                stale.finish_local();
+                            }
                         }
                     }
                 }

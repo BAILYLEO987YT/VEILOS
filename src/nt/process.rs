@@ -159,7 +159,13 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         crate::exec::loader::on_process_exit(process);
         process.ended.store(true, Ordering::Release);
     } else {
-        free_pages(&mut thread.pages.lock());
+        // Its stack and TEB, while the process's other threads run on: they
+        // may have those pages in their TLBs (a pointer to a stack variable
+        // passed to another thread, the TEB written by its creator), so they
+        // forget them before the frames are freed. Taken out of the list
+        // first: the shootdown waits holding no lock.
+        let pages = core::mem::take(&mut *thread.pages.lock());
+        unmap_pages(pages).finish(process.cr3);
         thread.done.store(true, Ordering::Release);
         crate::sched::futex::wake(done_key(thread), u32::MAX);
         crate::exec::loader::invalidate_exec_context();
@@ -167,7 +173,22 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
     }
 }
 
-/// Unmap and free pages of the current address space.
+/// Unmap pages of the current address space, keeping their frames for
+/// `StaleTlb::finish`.
+fn unmap_pages(pages: Vec<u64>) -> crate::nt::memory::StaleTlb {
+    let mut stale = crate::nt::memory::StaleTlb::new();
+    let mut mapper = unsafe { crate::mm::memory::get_mapper() };
+    for addr in pages {
+        if let Some(frame) = crate::nt::memory::take_page(&mut mapper, Page::containing_address(VirtAddr::new(addr))) {
+            stale.page(addr, Some(frame));
+        }
+    }
+    stale
+}
+
+/// Unmap and free pages of the current address space, where no other CPU
+/// can have them in its TLB: the process's last thread is out, or the
+/// pages' thread never started.
 fn free_pages(pages: &mut Vec<u64>) {
     if pages.is_empty() {
         return;
