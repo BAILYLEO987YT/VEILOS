@@ -201,11 +201,12 @@ copied with fault-tolerant routines (`arch/usercopy.rs`), and
 `veil_mem_protect` / `veil_mem_free` do a TLB shootdown on every CPU before
 they return (and, for a free, before the frames are reused).
 
-Found on the way, not changed: on the Windows side, `nt::memory::
-nt_protect_to_page_flags` never sets NO_EXECUTE, so every `PAGE_READWRITE` and
-`PAGE_READONLY` allocation of a Windows program is executable (EFER.NXE is on,
-so the bit would work). Fixing it changes what Windows programs can do and
-wants its own test run; native memory sets NX itself.
+Found on the way: on the Windows side, `nt::memory::nt_protect_to_page_flags`
+never set NO_EXECUTE, so every `PAGE_READWRITE` and `PAGE_READONLY` allocation
+of a Windows program was executable. Fixed since, in its own change ("DEP for
+Windows programs: NX on data pages"); native memory always set NX itself. The
+NT memory calls have also had a TLB shootdown since ("NT memory: TLB shootdown
+for free, decommit, protect and unmap").
 
 ### 4. Crews ("super threading")
 
