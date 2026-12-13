@@ -1042,6 +1042,14 @@ async fn gui_refresh_task() {
                         // taskbar): Tab, the arrows, Home/End, Enter, Space.
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if !ctrl && !alt && !crate::gui::desktop::dialog_has_keys()
+                        && !crate::gui::search::is_open() && crate::native::ui::nav_key(code, shift)
+                    {
+                        // A native app's window: Tab between its elements;
+                        // the arrows, Home/End, Enter and Space while one has
+                        // the focus (native/ui.rs).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
                     } else if !ctrl && !alt && code == 0x01 && !crate::gui::desktop::dialog_has_keys()
                         && crate::vsh::shell::escape()
                     {
@@ -1361,6 +1369,10 @@ async fn gui_refresh_task() {
 
         // VSH shell: handlers, window events, live values, layout, OS actions.
         if crate::vsh::shell::pump(ms) {
+            ui_dirty = true;
+        }
+        // Native apps' windows: their handlers, live values and layout.
+        if crate::native::ui::pump(ms) {
             ui_dirty = true;
         }
         // Where the apps' windows are, for the next to open there.

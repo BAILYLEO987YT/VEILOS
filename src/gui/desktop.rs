@@ -185,6 +185,9 @@ pub struct DesktopWindow {
     /// The built-in app it's a window of ("terminal"), whose last place
     /// the next one opens at (gui::window_places); empty for others.
     pub app: &'static str,
+    /// Its frame's colours, when not the theme's (a native app's
+    /// APP_THEME, native/ui.rs).
+    pub palette: Option<crate::gui::gui_toolkit::ColorPalette>,
 }
 
 impl DesktopWindow {
@@ -194,6 +197,7 @@ impl DesktopWindow {
             id, title: String::from(title), rect, saved_rect: rect,
             state: WindowState::Normal, z_order: 0, resizable: true,
             owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true, app: "",
+            palette: None,
         }
     }
 
@@ -205,7 +209,7 @@ impl DesktopWindow {
     pub fn paint(&self, r: &Renderer) {
         if self.state == WindowState::Minimized { return; }
         let t = ACTIVE_THEME.lock();
-        let p = t.palette;
+        let p = self.palette.unwrap_or(t.palette);
         let title_h = t.titlebar_height;
         drop(t);
 
@@ -756,6 +760,11 @@ impl DesktopWindowManager {
             if let Some(win) = self.windows.iter().find(|w| w.id == id) {
                 crate::nt::win32_user::watch_close(win.owner_pid);
             }
+            return;
+        }
+        // A native app's window (native/ui.rs): a Close event, and the app
+        // decides; pressed again before it has read that, the app is ended.
+        if crate::native::ui::close_requested(id) {
             return;
         }
         // A Text Editor with unsaved changes asks first (Save, Don't save,
@@ -2942,6 +2951,15 @@ pub fn dispatch_pending_click(click: PendingClick) {
         PendingClick::RightClick { window_id, x, y } => (window_id, x, y, true),
     };
 
+    // A native app's window (native/ui.rs): its elements take the press;
+    // it has no Copy/Cut/Paste menu of the desktop's.
+    if crate::native::ui::owns(window_id) {
+        if !is_right {
+            crate::native::ui::press(window_id, x, y);
+        }
+        return;
+    }
+
     let button = if is_right { crate::nt::user::WM_RBUTTONDOWN } else { crate::nt::user::WM_LBUTTONDOWN };
     if crate::nt::user::deliver(window_id, button, 0, (y as u16 as u64) << 16 | x as u16 as u64) {
         return;
@@ -3082,6 +3100,9 @@ pub fn poll_input() {
     let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
         || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
+    // Native apps' windows (native/ui.rs): hover, and a held press's moves
+    // and release, before anything below can return.
+    crate::native::ui::pointer_tick(mx as i32, my as i32, held_l);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
     let last_mx = LAST_MX.load(Ordering::Relaxed);
@@ -3636,6 +3657,10 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
             if crate::nt::user::owns(id) {
                 return;
             }
+            // A native app's window: a KEY event (native/ui.rs).
+            if crate::native::ui::raw_key(id, key) {
+                return;
+            }
             // The focused app's own keys: arrows, Home/End, Page Up/Down,
             // Delete. (Moving windows between tiles is Win+arrows.)
             if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
@@ -3799,6 +3824,10 @@ pub fn dispatch_key(ch: char) {
                 if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                     // Typing a new name, answering the delete question, Delete.
                     crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    return;
+                }
+                // A native app's window: a KEY event (native/ui.rs).
+                if crate::native::ui::key(id, ch) {
                     return;
                 }
                 if crate::nt::user::deliver(id, crate::nt::user::WM_CHAR, ch as u64, 0) {
@@ -4059,6 +4088,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if crate::native::ui::paint(win_id) {
+                        // A native app's window, drawn from its scripts.
                     }
                     crate::gui::ui::clip_reset();
                 }

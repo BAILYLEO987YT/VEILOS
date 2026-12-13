@@ -21,6 +21,13 @@ EXPORTS
     veil_crew_destroy
     veil_wait
     veil_wake
+    veil_ui_open
+    veil_ui_close
+    veil_ui_set
+    veil_ui_next_event
+    veil_ui_reload
+    veil_ui_canvas_info
+    veil_ui_canvas_present
     veil_sys_version
     veil_sys_has
     veil_sys_topology

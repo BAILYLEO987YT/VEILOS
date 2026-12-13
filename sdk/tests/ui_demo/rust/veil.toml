@@ -1,0 +1,11 @@
+# ui_demo: step N3's sample app (NATIVE_ABI_DESIGN.md §6). Its window comes
+# from ui.vsh, in its folder; the user's override applies (ui.user_script).
+# No console: the window is all it shows.
+name = "UI demo"
+id = "org.veilos.tests.ui_demo"
+version = "1.0"
+abi = "1.2"
+abilities = ["ui.script", "ui.user_script"]
+ui = ["ui.vsh"]
+console = false
+placement = "default"

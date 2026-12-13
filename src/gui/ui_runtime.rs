@@ -35,6 +35,10 @@ use crate::vsh::vsh_lang::{CallArg, ElementDef, Expr, Handler, Host, Interp, Int
 
 pub const KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "label", "divider", "icon"];
 
+/// What an app window's scripts can add (native/ui.rs): the desktop's kinds
+/// and `canvas`, a box the app draws in itself (`veil_ui_canvas_present`).
+pub const APP_KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "label", "divider", "icon", "canvas"];
+
 /// Baked at `add`.
 pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
@@ -87,6 +91,9 @@ pub enum Kind {
     Label,
     Divider,
     Icon,
+    /// A box whose pixels the app gives (`Shell::set_canvas`), drawn over its
+    /// body; it takes the pointer for the app (`take_canvas_pointer`).
+    Canvas,
 }
 
 impl Kind {
@@ -100,6 +107,7 @@ impl Kind {
             "label" => Kind::Label,
             "divider" => Kind::Divider,
             "icon" => Kind::Icon,
+            "canvas" => Kind::Canvas,
             _ => return None,
         })
     }
@@ -113,6 +121,7 @@ impl Kind {
             Kind::Label => "label",
             Kind::Divider => "divider",
             Kind::Icon => "icon",
+            Kind::Canvas => "canvas",
         }
     }
     fn has_text(self) -> bool {
@@ -783,7 +792,30 @@ pub struct Elem {
     pub pressed: bool,
     layer: CachedLayer,
     evaluated: bool,
+    /// A canvas's pixels, and the size last reported by `take_canvas_sizes`.
+    canvas: Option<CanvasImage>,
+    canvas_reported: (i32, i32),
 }
+
+/// What a canvas element shows: premultiplied 0xAARRGGBB pixels, `w` x `h`,
+/// drawn 1:1 from the element's top-left and cut to its box.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CanvasImage {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+/// What the pointer did on a canvas (`take_canvas_pointer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerAction {
+    Press,
+    Release,
+    /// Moved with the button held after a press on the canvas.
+    Drag,
+}
+
+const MAX_POINTER_EVENTS: usize = 32;
 
 impl Elem {
     /// The look for its current interaction state.
@@ -873,6 +905,16 @@ pub struct Shell {
     /// The ring's colours: outer (the theme's text colour) and the line
     /// inside it (its background), so it shows on any fill.
     pub focus_ring: (Color32, Color32),
+    /// An app window's tree (`for_window`): roots are hit and painted like
+    /// the rest, inside the window, not on the desktop.
+    in_window: bool,
+    /// The canvas a press landed on, which gets the drags and the release.
+    canvas_capture: Option<u32>,
+    /// (canvas, action, x, y in the canvas), not yet taken.
+    pointer_events: [(u32, PointerAction, i32, i32); MAX_POINTER_EVENTS],
+    n_pointer_events: usize,
+    /// Where the pointer was at the last `pointer` call.
+    last_xy: (i32, i32),
 }
 
 /// A keyboard action on the shell's elements.
@@ -915,7 +957,20 @@ impl Shell {
             focus_index: 0,
             shown_groups: Vec::new(),
             focus_ring: (Color32::rgb(255, 255, 255), Color32::rgb(0, 0, 0)),
+            in_window: false,
+            canvas_capture: None,
+            pointer_events: [(0, PointerAction::Press, 0, 0); MAX_POINTER_EVENTS],
+            n_pointer_events: 0,
+            last_xy: (i32::MIN, i32::MIN),
         }
+    }
+
+    /// A tree for an app's window (native/ui.rs): laid out in its content
+    /// box, its roots taking the pointer too, painted with `paint_window`.
+    pub fn for_window() -> Shell {
+        let mut s = Shell::new();
+        s.in_window = true;
+        s
     }
 
     pub fn len(&self) -> usize {
@@ -974,6 +1029,8 @@ impl Shell {
         self.kb_engaged = false;
         self.want_pick = false;
         self.shown_groups.clear();
+        self.canvas_capture = None;
+        self.n_pointer_events = 0;
     }
 
     // ---------------- add / destroy / read ----------------
@@ -1110,6 +1167,8 @@ impl Shell {
             pressed: false,
             layer: CachedLayer::new(),
             evaluated: false,
+            canvas: None,
+            canvas_reported: (-1, -1),
         };
         self.elems.insert(id, e);
         match parent {
@@ -1157,7 +1216,18 @@ impl Shell {
             if self.press_target == Some(*d) {
                 self.press_target = None;
             }
+            if self.canvas_capture == Some(*d) {
+                self.canvas_capture = None;
+            }
         }
+        let mut w = 0;
+        for i in 0..self.n_pointer_events {
+            if self.elems.contains_key(&self.pointer_events[i].0) {
+                self.pointer_events[w] = self.pointer_events[i];
+                w += 1;
+            }
+        }
+        self.n_pointer_events = w;
         // Drop queued events for destroyed elements.
         let mut w = 0;
         for i in 0..self.n_events {
@@ -1639,7 +1709,10 @@ impl Shell {
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<u32> {
-        for id in self.overlay_order.iter().rev() {
+        // In a window the roots are its content too (on the desktop their
+        // bodies are the desktop's, under the windows).
+        let roots: &[u32] = if self.in_window { &self.desktop_order } else { &[] };
+        for id in self.overlay_order.iter().rev().chain(roots.iter().rev()) {
             if let Some(e) = self.elems.get(id) {
                 let r = e.rect;
                 if x >= r.x && y >= r.y && x < r.right() && y < r.bottom() {
@@ -1721,6 +1794,7 @@ impl Shell {
             self.hover_hit = hit;
             self.state_changed = true;
         }
+        self.canvas_pointer(hit, x, y, down_edge, up_edge);
         if up_edge {
             if let Some(p) = self.press_target.take() {
                 if let Some(e) = self.elems.get_mut(&p) {
@@ -1738,6 +1812,113 @@ impl Shell {
             return took;
         }
         false
+    }
+
+    /// The pointer for the app on a canvas: a press on one, then drags and
+    /// the release wherever they are (positions relative to the canvas).
+    /// Allocation-free.
+    fn canvas_pointer(&mut self, hit: Option<u32>, x: i32, y: i32, down_edge: bool, up_edge: bool) {
+        let moved = (x, y) != self.last_xy;
+        self.last_xy = (x, y);
+        if down_edge {
+            if let Some(h) = hit.filter(|h| self.elems.get(h).is_some_and(|e| e.kind == Kind::Canvas)) {
+                self.canvas_capture = Some(h);
+                self.push_pointer(h, PointerAction::Press, x, y);
+            }
+            return;
+        }
+        let Some(c) = self.canvas_capture else { return };
+        if up_edge {
+            self.canvas_capture = None;
+            self.push_pointer(c, PointerAction::Release, x, y);
+        } else if moved {
+            self.push_pointer(c, PointerAction::Drag, x, y);
+        }
+    }
+
+    fn push_pointer(&mut self, id: u32, action: PointerAction, x: i32, y: i32) {
+        let Some(r) = self.elems.get(&id).map(|e| e.rect) else { return };
+        let (cx, cy) = (x - r.x, y - r.y);
+        if action == PointerAction::Drag {
+            // Only a move makes a drag; moves the app hasn't taken yet
+            // become one (the latest position).
+            if let Some(last) = self.n_pointer_events.checked_sub(1).map(|i| &mut self.pointer_events[i]) {
+                if last.0 == id && last.1 == PointerAction::Drag {
+                    *last = (id, action, cx, cy);
+                    return;
+                }
+            }
+        }
+        if self.n_pointer_events < MAX_POINTER_EVENTS {
+            self.pointer_events[self.n_pointer_events] = (id, action, cx, cy);
+            self.n_pointer_events += 1;
+        }
+    }
+
+    /// The canvas pointer events since the last call: (the canvas's `id`
+    /// argument, what happened, x, y in the canvas). Canvases without an
+    /// `id` have theirs dropped.
+    pub fn take_canvas_pointer(&mut self) -> Vec<(String, PointerAction, i32, i32)> {
+        let mut out = Vec::new();
+        for i in 0..self.n_pointer_events {
+            let (id, a, x, y) = self.pointer_events[i];
+            if let Some(VValue::String(name)) = self.elems.get(&id).and_then(|e| e.scope.get("id")) {
+                out.push((name.clone(), a, x, y));
+            }
+        }
+        self.n_pointer_events = 0;
+        out
+    }
+
+    /// The canvas element whose `id` argument is `name`.
+    fn canvas_named(&self, name: &str) -> Option<u32> {
+        self.elems
+            .values()
+            .find(|e| e.kind == Kind::Canvas && matches!(e.scope.get("id"), Some(VValue::String(s)) if s == name))
+            .map(|e| e.id)
+    }
+
+    /// The size of the canvas whose `id` is `name` (0 x 0 while it isn't
+    /// shown), or None if there's no such canvas.
+    pub fn canvas_size(&self, name: &str) -> Option<(i32, i32)> {
+        let e = self.elems.get(&self.canvas_named(name)?)?;
+        Some((e.rect.w.max(0), e.rect.h.max(0)))
+    }
+
+    /// Pixels the canvas whose `id` is `name` holds now.
+    pub fn canvas_held(&self, name: &str) -> usize {
+        self.canvas_named(name).and_then(|id| self.elems.get(&id)).and_then(|e| e.canvas.as_ref()).map_or(0, |c| c.px.len())
+    }
+
+    /// Show `img` in the canvas whose `id` is `name`. Returns the image it
+    /// showed before, or gives `img` back if there's no such canvas.
+    pub fn set_canvas(&mut self, name: &str, img: CanvasImage) -> Result<Option<CanvasImage>, CanvasImage> {
+        let Some(id) = self.canvas_named(name) else { return Err(img) };
+        let e = self.elems.get_mut(&id).ok_or(CanvasImage::default())?;
+        self.state_changed = true;
+        Ok(e.canvas.replace(img))
+    }
+
+    /// Pixels held by every canvas.
+    pub fn canvas_pixels(&self) -> usize {
+        self.elems.values().filter_map(|e| e.canvas.as_ref()).map(|c| c.px.len()).sum()
+    }
+
+    /// The canvases whose size changed since they were last reported (and
+    /// those never reported): (`id`, width, height). Call after `layout`.
+    pub fn take_canvas_sizes(&mut self) -> Vec<(String, i32, i32)> {
+        let mut out = Vec::new();
+        for e in self.elems.values_mut().filter(|e| e.kind == Kind::Canvas) {
+            let size = (e.rect.w.max(0), e.rect.h.max(0));
+            if size == e.canvas_reported {
+                continue;
+            }
+            e.canvas_reported = size;
+            if let Some(VValue::String(name)) = e.scope.get("id") {
+                out.push((name.clone(), size.0, size.1));
+            }
+        }
+        out
     }
 
     /// Esc: every showing element with on_dismiss is told. True if any was.
@@ -1843,6 +2024,16 @@ impl Shell {
     /// The group `id` is in: its ancestor (or itself) right under a root.
     fn group_of(&self, id: u32) -> Option<u32> {
         let mut node = id;
+        if self.in_window {
+            // A window's whole tree is one group: Tab goes through all of it.
+            for _ in 0..65 {
+                match self.elems.get(&node)?.parent {
+                    None => return Some(node),
+                    Some(p) => node = p,
+                }
+            }
+            return None;
+        }
         for _ in 0..65 {
             let parent = self.elems.get(&node)?.parent?;
             match self.elems.get(&parent)?.parent {
@@ -1872,6 +2063,9 @@ impl Shell {
 
     /// The groups shown, bottom to top.
     fn groups_shown(&self) -> Vec<u32> {
+        if self.in_window {
+            return self.desktop_order.iter().copied().filter(|r| self.elems.get(r).is_some_and(|e| !e.rect.is_empty())).collect();
+        }
         let mut out: Vec<u32> = Vec::new();
         for id in &self.overlay_order {
             if let Some(e) = self.elems.get(id) {
@@ -1970,6 +2164,24 @@ impl Shell {
         self.focus = None;
         self.want_pick = false;
         self.focus_picked = false;
+    }
+
+    /// Tab (or Shift+Tab, `forward` false) in an app window: the keyboard
+    /// comes to its elements, on the first (last) one that takes a click,
+    /// or moves on. False if none takes the keyboard.
+    pub fn window_tab(&mut self, forward: bool) -> bool {
+        if self.kb_engaged && self.focus.is_some_and(|f| self.focusable(f)) {
+            return self.nav(if forward { Nav::Next } else { Nav::Prev });
+        }
+        let all: Vec<u32> = self.overlay_order.iter().copied().filter(|id| self.focusable(*id)).collect();
+        let pick = if forward { all.first() } else { all.last() };
+        let Some(&f) = pick else { return false };
+        self.kb_engaged = true;
+        self.focus_visible = true;
+        self.focus_picked = false;
+        self.want_pick = false;
+        self.set_focus(f);
+        true
     }
 
     /// Does the shell have the keyboard?
@@ -2165,6 +2377,7 @@ impl Shell {
         let direct = (lw as i64) * (lh as i64) > MAX_CACHED_PIXELS && e.snap.rotation == 0 && opacity == 255;
         if direct {
             Self::render(e, &l, r, c, cache, fonts, glyphs);
+            Self::paint_canvas(e, c, opacity);
             return;
         }
         let key = Self::look_key(e, &l, r.w, r.h, fonts_ver);
@@ -2185,6 +2398,29 @@ impl Shell {
             }
         }
         e.layer = layer;
+        Self::paint_canvas(e, c, opacity);
+    }
+
+    /// A canvas's pixels over its body, cut to its box (not rotated).
+    fn paint_canvas(e: &Elem, c: &mut Canvas, opacity: u8) {
+        let Some(img) = e.canvas.as_ref() else { return };
+        let prev = c.push_clip(e.rect);
+        c.blit_premul(&img.px, img.w, img.h, e.rect.x, e.rect.y, opacity);
+        c.pop_clip(prev);
+    }
+
+    /// An app window's whole tree (`for_window`), back to front, with the
+    /// focus ring: the caller has clipped the canvas to the window.
+    pub fn paint_window(&mut self, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
+        let order = self.desktop_order.clone();
+        for id in order {
+            self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
+        }
+        let order = self.overlay_order.clone();
+        for id in order {
+            self.paint_one(id, c, cache, fonts, glyphs, fonts_ver);
+        }
+        self.paint_focus_ring(c, cache);
     }
 
     /// Root bodies: call before the wallpaper is drawn.

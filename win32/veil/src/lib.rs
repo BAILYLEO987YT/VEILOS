@@ -57,6 +57,13 @@ veil_stubs! {
     veil_crew_destroy => CREW_DESTROY;
     veil_wait => WAIT;
     veil_wake => WAKE;
+    veil_ui_open => UI_OPEN;
+    veil_ui_close => UI_CLOSE;
+    veil_ui_set => UI_SET;
+    veil_ui_next_event => UI_NEXT_EVENT;
+    veil_ui_reload => UI_RELOAD;
+    veil_ui_canvas_info => UI_CANVAS_INFO;
+    veil_ui_canvas_present => UI_CANVAS_PRESENT;
     veil_sys_version => SYS_VERSION;
     veil_sys_has => SYS_HAS;
     veil_sys_topology => SYS_TOPOLOGY;

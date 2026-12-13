@@ -1,0 +1,18 @@
+[package]
+name = "ui_demo"
+version = "1.0.0"
+edition = "2021"
+description = "Step N3's sample app: a window defined by its ui.vsh, a canvas it draws in"
+
+[dependencies]
+veil = { path = "../../../veil" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+# Not part of the kernel's or win32's build.
+[workspace]

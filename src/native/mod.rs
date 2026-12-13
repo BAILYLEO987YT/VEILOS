@@ -22,10 +22,12 @@ pub mod log;
 mod file;
 mod process;
 mod thread;
+pub mod ui;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use veil_abi::{call, status, Handle, Status};
 
 use crate::nt::subsystem::{Subsystem, SubsystemType};
@@ -33,6 +35,7 @@ use crate::sched::process::Process;
 
 /// What the loader read from the app's manifest, fixed for the life of the
 /// process.
+#[derive(Clone)]
 pub struct App {
     /// Reverse-domain id ("org.example.hello"): names it in the activity log.
     pub id: String,
@@ -46,6 +49,11 @@ pub struct App {
     pub abilities: u64,
     /// Started in Performance Mode (else Security Mode).
     pub performance: bool,
+    /// It has a console (a terminal window, or its parent's): the manifest
+    /// didn't say `console = false`.
+    pub console: bool,
+    /// The manifest's UI scripts, paths inside its folder, in load order.
+    pub ui_scripts: Vec<String>,
 }
 
 impl App {
@@ -71,12 +79,13 @@ pub enum Object {
     File(file::OpenFile),
     Thread(Arc<crate::nt::process::ThreadObj>),
     Crew(Arc<thread::Crew>),
+    Window(Arc<ui::AppWindow>),
 }
 
 /// The most handles an app has at once.
 const HANDLES_MAX: usize = 4096;
 
-/// The app's handles: files, threads, crews.
+/// The app's handles: files, threads, crews, windows.
 pub struct Handles {
     next: Handle,
     map: BTreeMap<Handle, Object>,
@@ -160,6 +169,13 @@ const IMPLEMENTED: &[u64] = &[
     call::SYS_HAS,
     call::SYS_TOPOLOGY,
     call::SYS_CLOCK,
+    call::UI_OPEN,
+    call::UI_CLOSE,
+    call::UI_SET,
+    call::UI_NEXT_EVENT,
+    call::UI_RELOAD,
+    call::UI_CANVAS_INFO,
+    call::UI_CANVAS_PRESENT,
 ];
 
 fn ret(r: Result<Status, Status>) -> u64 {
@@ -239,15 +255,28 @@ impl Subsystem for VeilSubsystem {
             call::SYS_HAS => Ok(IMPLEMENTED.contains(&a0) as Status),
             call::SYS_TOPOLOGY => thread::topology(self, a0),
             call::SYS_CLOCK => put(a0, crate::arch::time::now_ns()).map(|()| status::OK),
+            call::UI_OPEN => ui::open(self, proc, a0, a1),
+            call::UI_CLOSE => ui::close(self, a0),
+            call::UI_SET => ui::set(self, a0, a1, a2, a3),
+            call::UI_NEXT_EVENT => ui::next_event(self, a0, a1, a2),
+            call::UI_RELOAD => ui::reload(self, a0),
+            call::UI_CANVAS_INFO => ui::canvas_info(self, a0, a1, a2, a3),
+            call::UI_CANVAS_PRESENT => ui::canvas_present(self, a0, a1, a2, a3),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
 
     fn on_exit(&self, proc: &Process) {
         // Its files close (and are written back once nothing else has them
-        // open); its threads have all stopped.
+        // open); its threads have all stopped; its windows go.
         let handles = core::mem::take(&mut self.handles.lock().map);
-        drop(handles);
+        let mut windows = Vec::new();
+        for (_, o) in handles {
+            if let Object::Window(w) = o {
+                windows.push(w);
+            }
+        }
+        ui::app_ended(windows);
         log::ended(proc, &self.app);
     }
 }

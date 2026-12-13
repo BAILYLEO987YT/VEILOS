@@ -457,6 +457,8 @@ pub fn start(path: &str) -> Result<String, String> {
     LAST_VOLUME.store(vol, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     DIRTY.store(true, Ordering::Release);
+    // Its THEME is the system's now (app windows follow it).
+    crate::vsh::vscript::theme_changed();
     let n = SHELL.lock().len();
     crate::serial_println!("[SHELL] {} running: {} elements", path, n);
     Ok(format!("{} running: {} elements (problems, if any, are on the serial log)", path, n))
@@ -481,6 +483,7 @@ pub fn stop() {
     SHELL.lock().clear();
     KNOWN_WINDOWS.lock().clear();
     DIRTY.store(true, Ordering::Release);
+    crate::vsh::vscript::theme_changed();
 }
 
 /// Called by `set SHELL = "/PATH";` (engine is locked then, so it is deferred).

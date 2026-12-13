@@ -39,8 +39,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// which the rules above rule out, so the major version stays 1.
 ///
 /// 1.0: N1 (process, memory, files, console, version). 1.1: N2 (threads,
-/// crews, wait/wake, topology, clock).
-pub const ABI_VERSION: u32 = 1 << 16 | 1;
+/// crews, wait/wake, topology, clock). 1.2: N3 (app windows defined by VSH
+/// scripts, their events, canvases; the manifest's `flags`).
+pub const ABI_VERSION: u32 = 1 << 16 | 2;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -259,6 +260,40 @@ veil_calls! {
     /// returns how many it woke.
     WAKE = SYNC + 0x01, "veil_wake", "VeilStatus", ("const volatile uint32_t *addr, uint32_t count", 2);
 
+    /// Opens a window whose content the app's VSH scripts define (its
+    /// manifest's `ui` scripts, then the user's override for the app) and
+    /// writes its handle to `*out`. `spec->width` and `spec->height` are the
+    /// content's size (0: 480 x 360), `spec->title` its title (empty: the
+    /// app's name). The scripts' `start` event has run when it returns. Needs
+    /// ui.script; the user's override applies only with ui.user_script.
+    UI_OPEN = UI + 0x00, "veil_ui_open", "VeilStatus", ("const VeilWindowSpec *spec, VeilHandle *out", 2);
+    /// Closes a window and its handle.
+    UI_CLOSE = UI + 0x01, "veil_ui_close", "VeilStatus", ("VeilHandle window", 1);
+    /// Sets the window's script variable `name` (letters, digits and `_`,
+    /// not starting with a digit; not THEME or APP_THEME) to `*value`: live
+    /// properties that read it update on their own. Kept across
+    /// `veil_ui_reload`.
+    UI_SET = UI + 0x02, "veil_ui_set", "VeilStatus", ("VeilHandle window, const char *name, uint64_t name_len, const VeilValue *value", 4);
+    /// Waits up to `timeout_ms` (0: don't wait; VEIL_WAIT_FOREVER: no limit)
+    /// for the window's next event and writes it to `*event` (set
+    /// `event->size` to sizeof(VeilUiEvent) first). VEIL_TIMEOUT when none
+    /// came. Events: a script's `emit(name, value)`, the close button, a
+    /// canvas's size, a key, a script error, a reload, the pointer on a
+    /// canvas.
+    UI_NEXT_EVENT = UI + 0x03, "veil_ui_next_event", "VeilStatus", ("VeilHandle window, VeilUiEvent *event, uint64_t timeout_ms", 3);
+    /// Loads the window's scripts again from their files (the app's, then
+    /// the user's override), keeping the variables `veil_ui_set` set, and
+    /// runs `start`. A VEIL_UI_EVENT_RELOADED event follows.
+    UI_RELOAD = UI + 0x04, "veil_ui_reload", "VeilStatus", ("VeilHandle window", 1);
+    /// Writes the size, in pixels, of the canvas element whose `id` is
+    /// `id[0 .. id_len]` to `*info` (set `info->size` to
+    /// sizeof(VeilCanvasInfo) first). 0 x 0 while it isn't shown.
+    UI_CANVAS_INFO = UI + 0x05, "veil_ui_canvas_info", "VeilStatus", ("VeilHandle window, const char *id, uint64_t id_len, VeilCanvasInfo *info", 4);
+    /// Shows `*image` in the canvas element whose `id` is `id[0 .. id_len]`,
+    /// its top-left at the canvas's top-left, 1:1 and cut to the canvas. The
+    /// pixels are copied: the app may change or free them once this returns.
+    UI_CANVAS_PRESENT = UI + 0x06, "veil_ui_canvas_present", "VeilStatus", ("VeilHandle window, const char *id, uint64_t id_len, const VeilImage *image", 4);
+
     /// Writes the kernel's ABI version (major << 16 | minor) to `*out`.
     SYS_VERSION = SYSTEM + 0x00, "veil_sys_version", "VeilStatus", ("uint32_t *out", 1);
     /// 1 if the kernel does call `number` (a VEIL_CALL_* value), else 0.
@@ -462,6 +497,204 @@ pub struct FileInfo {
     pub modified_ms: u64,
 }
 
+// ----- app windows (N3) -----
+
+/// What [`call::UI_OPEN`] opens.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowSpec {
+    /// `size_of::<WindowSpec>()`, set by the caller.
+    pub size: u32,
+    /// None defined yet: 0.
+    pub flags: u32,
+    /// The content's size in pixels (0: [`ui::DEFAULT_WIDTH`] x
+    /// [`ui::DEFAULT_HEIGHT`]).
+    pub width: u32,
+    pub height: u32,
+    /// UTF-8, `title_len` bytes (at most [`ui::TITLE_MAX`]; 0: the app's
+    /// name).
+    pub title: u64,
+    pub title_len: u64,
+}
+
+/// `kind` of a [`Value`] and `value_kind` of a [`UiEvent`].
+pub mod value_kind {
+    pub const NONE: u32 = 0;
+    pub const BOOL: u32 = 1;
+    pub const INT: u32 = 2;
+    pub const FLOAT: u32 = 3;
+    pub const STRING: u32 = 4;
+}
+
+/// A script value, for [`call::UI_SET`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Value {
+    /// A [`value_kind`].
+    pub kind: u32,
+    pub reserved: u32,
+    /// BOOL (0 or 1) and INT.
+    pub int_value: i64,
+    /// FLOAT.
+    pub float_value: f64,
+    /// STRING: UTF-8, `str_len` bytes (at most [`ui::STRING_MAX`]).
+    pub str: u64,
+    pub str_len: u64,
+}
+
+/// `kind` of a [`UiEvent`].
+pub mod event_kind {
+    /// A script called `emit(name, value)`: `name`, and the value in
+    /// `value_kind` and `int_value`, `float_value` or `text`.
+    pub const EMIT: u32 = 1;
+    /// The user pressed the window's close button. The window stays until
+    /// the app closes it (or ends); pressed again while this event is still
+    /// waiting to be read, the app is ended.
+    pub const CLOSE: u32 = 2;
+    /// A canvas element got a new size (and when it is first shown):
+    /// `name` is its `id`, `width` and `height` its size. Present a new image.
+    pub const CANVAS: u32 = 3;
+    /// A key pressed while the window has the keyboard and no element took
+    /// it. A character: `int_value` is its Unicode code point, `text` its
+    /// UTF-8. A key without one: `int_value` 0 and `name` the key ("left",
+    /// "right", "up", "down", "home", "end", "page_up", "page_down",
+    /// "insert", "delete", "f1" .. "f12").
+    pub const KEY: u32 = 4;
+    /// A script failed (`text` says how); the window goes on.
+    pub const ERROR: u32 = 5;
+    /// The scripts were loaded again (`veil_ui_reload`, or the user's
+    /// `APPUI RELOAD`).
+    pub const RELOADED: u32 = 6;
+    /// The pointer on a canvas: `name` is its `id`, `int_value` a
+    /// [`super::pointer_action`], `x` and `y` where, from the canvas's
+    /// top-left (a drag or release can be outside it).
+    pub const POINTER: u32 = 7;
+}
+
+/// `int_value` of a POINTER [`UiEvent`].
+pub mod pointer_action {
+    /// The left button went down on the canvas.
+    pub const PRESS: i64 = 1;
+    /// It went up, after a press on the canvas.
+    pub const RELEASE: i64 = 2;
+    /// The pointer moved with the button held, after a press on the canvas.
+    pub const DRAG: i64 = 3;
+}
+
+/// `flags` of a [`UiEvent`].
+pub mod event_flags {
+    /// `name` or `text` was cut to fit.
+    pub const TRUNCATED: u32 = 1;
+    /// The queue was full and events were dropped before this one.
+    pub const LOST: u32 = 2;
+}
+
+/// What [`call::UI_NEXT_EVENT`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiEvent {
+    /// `size_of::<UiEvent>()`, set by the caller.
+    pub size: u32,
+    /// An [`event_kind`].
+    pub kind: u32,
+    /// [`event_flags`] bits.
+    pub flags: u32,
+    /// EMIT: a [`value_kind`].
+    pub value_kind: u32,
+    pub int_value: i64,
+    pub float_value: f64,
+    /// CANVAS: its size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// POINTER: where, from the canvas's top-left.
+    pub x: i32,
+    pub y: i32,
+    /// Bytes used of `name` and `text` (neither ends with a NUL).
+    pub name_len: u32,
+    pub text_len: u32,
+    pub name: [u8; ui::NAME_MAX],
+    pub text: [u8; ui::TEXT_MAX],
+}
+
+impl Default for UiEvent {
+    fn default() -> Self {
+        UiEvent {
+            size: core::mem::size_of::<UiEvent>() as u32,
+            kind: 0,
+            flags: 0,
+            value_kind: 0,
+            int_value: 0,
+            float_value: 0.0,
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+            name_len: 0,
+            text_len: 0,
+            name: [0; ui::NAME_MAX],
+            text: [0; ui::TEXT_MAX],
+        }
+    }
+}
+
+/// What [`call::UI_CANVAS_INFO`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasInfo {
+    /// `size_of::<CanvasInfo>()`, set by the caller.
+    pub size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub reserved: u32,
+}
+
+/// `format` of an [`Image`].
+pub mod pixel_format {
+    /// 4 bytes a pixel, B, G, R, A in memory (a little-endian 0xAARRGGBB),
+    /// alpha not premultiplied: 255 opaque, 0 the canvas's background.
+    pub const BGRA8: u32 = 1;
+}
+
+/// What [`call::UI_CANVAS_PRESENT`] shows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Image {
+    /// `size_of::<Image>()`, set by the caller.
+    pub size: u32,
+    /// A [`pixel_format`].
+    pub format: u32,
+    /// At most [`ui::CANVAS_MAX`] each.
+    pub width: u32,
+    pub height: u32,
+    /// Bytes from one row to the next (at least `width * 4`).
+    pub stride: u64,
+    pub pixels: u64,
+}
+
+/// Limits of the app-window calls.
+pub mod ui {
+    /// The content's size when [`super::WindowSpec`] gives 0.
+    pub const DEFAULT_WIDTH: u32 = 480;
+    pub const DEFAULT_HEIGHT: u32 = 360;
+    /// The biggest content [`super::WindowSpec`] may ask for.
+    pub const MAX_SIDE: u32 = 4096;
+    /// Bytes of a [`super::UiEvent`]'s `name` and of a variable's name.
+    pub const NAME_MAX: usize = 64;
+    /// Bytes of a [`super::UiEvent`]'s `text`.
+    pub const TEXT_MAX: usize = 1024;
+    /// Bytes of a string [`super::Value`].
+    pub const STRING_MAX: usize = 64 * 1024;
+    /// Bytes of a window's title.
+    pub const TITLE_MAX: usize = 256;
+    /// Pixels on a side of an [`super::Image`].
+    pub const CANVAS_MAX: u32 = 4096;
+    /// Events a window keeps unread; past that the newest are dropped (the
+    /// next one read has `event_flags::LOST`).
+    pub const EVENTS_MAX: usize = 256;
+    /// Windows an app has open at once.
+    pub const WINDOWS_MAX: usize = 16;
+}
+
 /// The structures and function types in C, for `veil.h`. The layouts are
 /// checked against the Rust structures below.
 pub const C_TYPES: &str = "\
@@ -513,6 +746,63 @@ typedef struct VeilCrewGroup {
     uint64_t pending;
     uint32_t reserved[2];
 } VeilCrewGroup;
+
+/* What veil_ui_open opens. Set `size` to sizeof(VeilWindowSpec). */
+typedef struct VeilWindowSpec {
+    uint32_t size;
+    uint32_t flags;      /* 0 */
+    uint32_t width;      /* content size in pixels; 0: 480 x 360 */
+    uint32_t height;
+    const char *title;   /* UTF-8, at most VEIL_UI_TITLE_MAX bytes; title_len 0: the app's name */
+    uint64_t title_len;
+} VeilWindowSpec;
+
+/* A script value (veil_ui_set). */
+typedef struct VeilValue {
+    uint32_t kind;       /* VEIL_VALUE_* */
+    uint32_t reserved;   /* 0 */
+    int64_t int_value;   /* BOOL (0 or 1), INT */
+    double float_value;  /* FLOAT */
+    const char *str;     /* STRING: UTF-8, str_len bytes */
+    uint64_t str_len;
+} VeilValue;
+
+/* What veil_ui_next_event writes. Set `size` to sizeof(VeilUiEvent) first.
+ * `name` and `text` hold name_len and text_len bytes, with no NUL. */
+typedef struct VeilUiEvent {
+    uint32_t size;
+    uint32_t kind;        /* VEIL_UI_EVENT_* */
+    uint32_t flags;       /* VEIL_UI_EVENT_TRUNCATED, VEIL_UI_EVENT_LOST */
+    uint32_t value_kind;  /* EMIT: VEIL_VALUE_* */
+    int64_t int_value;    /* EMIT: BOOL, INT; KEY: the code point; POINTER: VEIL_POINTER_* */
+    double float_value;   /* EMIT: FLOAT */
+    uint32_t width;       /* CANVAS: its size */
+    uint32_t height;
+    int32_t x;            /* POINTER: where, from the canvas's top-left */
+    int32_t y;
+    uint32_t name_len;
+    uint32_t text_len;
+    char name[VEIL_UI_NAME_MAX];  /* EMIT: the event; CANVAS, POINTER: the canvas's id; KEY: a key's name */
+    char text[VEIL_UI_TEXT_MAX];  /* EMIT: a STRING value; KEY: the key; ERROR: the message */
+} VeilUiEvent;
+
+/* What veil_ui_canvas_info writes. Set `size` to sizeof(VeilCanvasInfo). */
+typedef struct VeilCanvasInfo {
+    uint32_t size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t reserved;
+} VeilCanvasInfo;
+
+/* What veil_ui_canvas_present shows. Set `size` to sizeof(VeilImage). */
+typedef struct VeilImage {
+    uint32_t size;
+    uint32_t format;      /* VEIL_PIXEL_BGRA8 */
+    uint32_t width;       /* at most VEIL_UI_CANVAS_MAX each */
+    uint32_t height;
+    uint64_t stride;      /* bytes from one row to the next */
+    const void *pixels;
+} VeilImage;
 ";
 
 const _: () = {
@@ -535,6 +825,27 @@ const _: () = {
     assert!(offset_of!(Topology, cpus) == 16);
     assert!(size_of::<CrewGroup>() == 16);
     assert!(offset_of!(CrewGroup, reserved) == 8);
+    assert!(size_of::<WindowSpec>() == 32);
+    assert!(offset_of!(WindowSpec, width) == 8);
+    assert!(offset_of!(WindowSpec, title) == 16);
+    assert!(offset_of!(WindowSpec, title_len) == 24);
+    assert!(size_of::<Value>() == 40);
+    assert!(offset_of!(Value, int_value) == 8);
+    assert!(offset_of!(Value, float_value) == 16);
+    assert!(offset_of!(Value, str) == 24);
+    assert!(offset_of!(Value, str_len) == 32);
+    assert!(size_of::<UiEvent>() == 56 + ui::NAME_MAX + ui::TEXT_MAX);
+    assert!(offset_of!(UiEvent, int_value) == 16);
+    assert!(offset_of!(UiEvent, float_value) == 24);
+    assert!(offset_of!(UiEvent, width) == 32);
+    assert!(offset_of!(UiEvent, x) == 40);
+    assert!(offset_of!(UiEvent, name_len) == 48);
+    assert!(offset_of!(UiEvent, name) == 56);
+    assert!(offset_of!(UiEvent, text) == 56 + ui::NAME_MAX);
+    assert!(size_of::<CanvasInfo>() == 16);
+    assert!(size_of::<Image>() == 32);
+    assert!(offset_of!(Image, stride) == 16);
+    assert!(offset_of!(Image, pixels) == 24);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -554,6 +865,30 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_MAX_CPUS", MAX_CPUS as u64),
     ("VEIL_CPU_ALLOWED", cpu_flags::ALLOWED as u64),
     ("VEIL_CPU_BOOT", cpu_flags::BOOT as u64),
+    ("VEIL_VALUE_NONE", value_kind::NONE as u64),
+    ("VEIL_VALUE_BOOL", value_kind::BOOL as u64),
+    ("VEIL_VALUE_INT", value_kind::INT as u64),
+    ("VEIL_VALUE_FLOAT", value_kind::FLOAT as u64),
+    ("VEIL_VALUE_STRING", value_kind::STRING as u64),
+    ("VEIL_UI_EVENT_EMIT", event_kind::EMIT as u64),
+    ("VEIL_UI_EVENT_CLOSE", event_kind::CLOSE as u64),
+    ("VEIL_UI_EVENT_CANVAS", event_kind::CANVAS as u64),
+    ("VEIL_UI_EVENT_KEY", event_kind::KEY as u64),
+    ("VEIL_UI_EVENT_ERROR", event_kind::ERROR as u64),
+    ("VEIL_UI_EVENT_RELOADED", event_kind::RELOADED as u64),
+    ("VEIL_UI_EVENT_POINTER", event_kind::POINTER as u64),
+    ("VEIL_POINTER_PRESS", pointer_action::PRESS as u64),
+    ("VEIL_POINTER_RELEASE", pointer_action::RELEASE as u64),
+    ("VEIL_POINTER_DRAG", pointer_action::DRAG as u64),
+    ("VEIL_UI_EVENT_TRUNCATED", event_flags::TRUNCATED as u64),
+    ("VEIL_UI_EVENT_LOST", event_flags::LOST as u64),
+    ("VEIL_PIXEL_BGRA8", pixel_format::BGRA8 as u64),
+    ("VEIL_UI_NAME_MAX", ui::NAME_MAX as u64),
+    ("VEIL_UI_TEXT_MAX", ui::TEXT_MAX as u64),
+    ("VEIL_UI_STRING_MAX", ui::STRING_MAX as u64),
+    ("VEIL_UI_TITLE_MAX", ui::TITLE_MAX as u64),
+    ("VEIL_UI_CANVAS_MAX", ui::CANVAS_MAX as u64),
+    ("VEIL_UI_MAX_SIDE", ui::MAX_SIDE as u64),
 ];
 
 // =====================================================================
@@ -720,8 +1055,17 @@ pub struct ManifestHeader {
     /// NUL-separated.
     pub ui_off: u32,
     pub ui_len: u32,
-    /// 76: 0.
-    pub reserved: u32,
+    /// 76: [`manifest_flags`] bits (0 before ABI 1.2).
+    pub flags: u32,
+}
+
+/// `flags` in the manifest.
+pub mod manifest_flags {
+    /// The app has no console: it isn't given a terminal window when it
+    /// starts, and `veil_console_write` goes to the kernel's log. For apps
+    /// whose windows are all they show (`console = false` in `veil.toml`).
+    pub const NO_CONSOLE: u32 = 1;
+    pub const ALL: u32 = NO_CONSOLE;
 }
 
 const _: () = assert!(core::mem::size_of::<ManifestHeader>() == manifest::HEADER_SIZE);
@@ -760,7 +1104,7 @@ impl ManifestHeader {
             version_len: u32_at(b, 64),
             ui_off: u32_at(b, 68),
             ui_len: u32_at(b, 72),
-            reserved: u32_at(b, 76),
+            flags: u32_at(b, 76),
         })
     }
 
@@ -780,7 +1124,7 @@ impl ManifestHeader {
             (64, self.version_len),
             (68, self.ui_off),
             (72, self.ui_len),
-            (76, self.reserved),
+            (76, self.flags),
         ];
         for (o, v) in words32 {
             b[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -809,7 +1153,8 @@ pub enum ManifestError {
     BadPlacement(u32),
     /// The id is empty, or has a character other than `a-z 0-9 . - _`.
     BadId,
-    ReservedNotZero,
+    /// A [`manifest_flags`] bit this ABI doesn't have.
+    UnknownFlags(u32),
 }
 
 impl ManifestError {
@@ -823,7 +1168,7 @@ impl ManifestError {
             ManifestError::PerformanceGrantOutsidePerformance(_) => "a perf.* grant is declared outside the Performance profile",
             ManifestError::BadPlacement(_) => "unknown placement value",
             ManifestError::BadId => "the app id must be non-empty and use only a-z 0-9 . - _",
-            ManifestError::ReservedNotZero => "a reserved field isn't 0",
+            ManifestError::UnknownFlags(_) => "the manifest sets a flag this ABI doesn't have",
         }
     }
 }
@@ -864,8 +1209,8 @@ impl<'a> Manifest<'a> {
         if total < manifest::HEADER_SIZE || total > b.len() || total > manifest::MAX_SIZE {
             return Err(ManifestError::BadSize);
         }
-        if h.reserved != 0 {
-            return Err(ManifestError::ReservedNotZero);
+        if h.flags & !manifest_flags::ALL != 0 {
+            return Err(ManifestError::UnknownFlags(h.flags & !manifest_flags::ALL));
         }
         let b = &b[..total];
         for set in [h.abilities, h.security_grants, h.performance_grants] {
@@ -923,6 +1268,7 @@ mod tests {
             security_grants: ability::SEC_DROP,
             performance_grants: ability::PERF_WRITEBACK,
             placement: placement::EFFICIENCY,
+            flags: manifest_flags::NO_CONSOLE,
             ..Default::default()
         };
         let mut body = Vec::new();
@@ -951,6 +1297,7 @@ mod tests {
         assert_eq!(m.name, "Hello");
         assert_eq!(m.id, "org.example.hello");
         assert_eq!(m.version, "1.0");
+        assert_eq!(m.header.flags, manifest_flags::NO_CONSOLE);
         assert_eq!(m.ui_scripts().collect::<Vec<_>>(), ["ui.vsh", "more.vsh"]);
         assert_eq!(m.abilities_in(true), ability::FILES_READ | ability::PERF_WRITEBACK);
         assert_eq!(m.abilities_in(false), ability::FILES_READ | ability::SEC_DROP);
@@ -978,6 +1325,10 @@ mod tests {
         let mut b = sample();
         b[56..60].copy_from_slice(&5_000u32.to_le_bytes()); // id_len past the end
         assert!(matches!(Manifest::parse(&b), Err(ManifestError::BadString("id"))));
+
+        let mut b = sample();
+        b[76..80].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(Manifest::parse(&b).unwrap_err(), ManifestError::UnknownFlags(2));
 
         assert_eq!(Manifest::parse(&[0u8; 10]).unwrap_err(), ManifestError::TooShort);
     }

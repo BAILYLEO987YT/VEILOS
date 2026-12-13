@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use pe::Pe;
-use veil_abi::{ability, manifest, placement, status, Manifest, ManifestHeader};
+use veil_abi::{ability, manifest, manifest_flags, placement, status, Manifest, ManifestHeader};
 
 const USAGE: &str = "\
 usage: veilpack pack PROGRAM.exe --manifest veil.toml -o OUT.exe
@@ -237,6 +237,9 @@ fn print_manifest(m: &Manifest) {
     println!("    Performance Mode grants: {}", ability_list(m.header.performance_grants));
     let p = placement::NAMES.iter().find(|(v, _)| *v == m.header.placement).map(|(_, n)| *n).unwrap_or("?");
     println!("    placement: {p}");
+    if m.header.flags & manifest_flags::NO_CONSOLE != 0 {
+        println!("    console: none (console = false)");
+    }
     let ui: Vec<&str> = m.ui_scripts().collect();
     if !ui.is_empty() {
         println!("    UI scripts: {}", ui.join(", "));
@@ -308,6 +311,8 @@ struct AppToml {
     placement: u32,
     ui: Vec<String>,
     dlls: Vec<String>,
+    /// `veil_abi::manifest_flags` bits.
+    flags: u32,
 }
 
 fn string_list(v: &toml::Value, key: &str) -> Result<Vec<String>> {
@@ -370,6 +375,14 @@ impl AppToml {
                         .ok_or(format!("`placement` is one of default, performance, efficiency, balanced, not \"{t}\""))?;
                 }
                 "ui" => app.ui = string_list(v, key)?,
+                "console" => {
+                    let c = v.as_bool().ok_or("`console` must be true or false")?;
+                    if c {
+                        app.flags &= !manifest_flags::NO_CONSOLE;
+                    } else {
+                        app.flags |= manifest_flags::NO_CONSOLE;
+                    }
+                }
                 "dlls" => app.dlls = string_list(v, key)?,
                 "mode" => {
                     let modes = v.as_table().ok_or("`mode` must be a table ([mode.security], [mode.performance])")?;
@@ -413,6 +426,10 @@ impl AppToml {
                 return Err(format!("`{what}` is longer than {max} bytes"));
             }
         }
+        // A kernel before ABI 1.2 refuses a manifest with flags.
+        if app.flags != 0 && app.abi < (1 << 16 | 2) {
+            return Err("`console = false` needs `abi` 1.2 or later".into());
+        }
         if app.ui.iter().any(|u| u.is_empty() || u.contains('\0')) {
             return Err("`ui` entries must be non-empty paths".into());
         }
@@ -432,6 +449,7 @@ impl AppToml {
             security_grants: self.security_grants,
             performance_grants: self.performance_grants,
             placement: self.placement,
+            flags: self.flags,
             ..Default::default()
         };
         let mut body = Vec::new();
@@ -601,6 +619,17 @@ grants = ["sec.drop"]
         assert_eq!(m.header.placement, placement::EFFICIENCY);
         assert_eq!(m.ui_scripts().collect::<Vec<_>>(), ["ui.vsh"]);
         assert_eq!(app.dlls, ["mylib.dll"]);
+        assert_eq!(m.header.flags, 0);
+    }
+
+    #[test]
+    fn console_false_sets_the_flag() {
+        let app = AppToml::parse("name = \"A\"\nid = \"a.b\"\nconsole = false").unwrap();
+        let m_bytes = app.encode().unwrap();
+        let m = Manifest::parse(&m_bytes).unwrap();
+        assert_eq!(m.header.flags, manifest_flags::NO_CONSOLE);
+        let app = AppToml::parse("name = \"A\"\nid = \"a.b\"\nconsole = true").unwrap();
+        assert_eq!(app.flags, 0);
     }
 
     #[test]
@@ -612,6 +641,8 @@ grants = ["sec.drop"]
         assert!(bad("colour = \"red\"").contains("unknown key"));
         assert!(bad("abi = \"9.0\"").contains("newer"));
         assert!(bad("placement = \"fast\"").contains("placement"));
+        assert!(bad("console = \"no\"").contains("true or false"));
+        assert!(bad("abi = \"1.1\"\nconsole = false").contains("1.2"));
         assert!(AppToml::parse("name = \"A\"\nid = \"Not Valid\"").unwrap_err().contains("id"));
         assert!(AppToml::parse("id = \"a.b\"").unwrap_err().contains("name"));
     }

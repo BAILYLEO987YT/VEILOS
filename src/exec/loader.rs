@@ -196,9 +196,14 @@ fn load_and_spawn_pe_inner(
         None
     };
     // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
-    // terminal window to show it (apps::open_file_absolute). So does every
-    // native app for now: windowed ones come with the UI calls (step N3).
-    let is_console = subsystem == Some(3) || native.is_some();
+    // terminal window to show it (apps::open_file_absolute). A native app
+    // (its subsystem is veilpack's SUBSYSTEM_VEIL) has one unless its
+    // manifest says it has none (`console = false`: its windows are all it
+    // shows, native/ui.rs).
+    let is_console = match &native {
+        Some(app) => app.console,
+        None => subsystem == Some(3),
+    };
 
     // 3. Map the EXE (headers + sections, relocated). Its DLLs are loaded and
     //    every import bound once the NT environment exists (3c below).
@@ -872,6 +877,8 @@ fn native_app(
         folder,
         abilities: manifest.abilities_in(performance),
         performance,
+        console: manifest.header.flags & veil_abi::manifest_flags::NO_CONSOLE == 0,
+        ui_scripts: manifest.ui_scripts().map(String::from).collect(),
     };
     crate::serial_println!(
         "[LOADER] native app {} ({}), {} Mode, abilities: {}",

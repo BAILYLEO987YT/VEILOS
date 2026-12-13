@@ -1,0 +1,1259 @@
+// -----| native calls: app windows defined by VSH (NATIVE_ABI_DESIGN.md §6) |-----
+//
+// A window a native app opens with veil_ui_open has its own VSH interpreter
+// and element tree (ui_runtime::Shell::for_window), not the desktop shell's
+// GLOBAL_ENGINE: its scripts reach only their own window. They are the
+// manifest's `ui` scripts, from the app's folder (ui.script), then the
+// user's override /home/<user>/apps/<app id>.vsh (ui.user_script), loaded
+// after them so the user wins.
+//
+// Who runs what:
+// - The app's threads, in its calls: opening (the scripts load and `start`
+//   runs there, on the app's time), veil_ui_set (one variable write),
+//   presenting a canvas (the pixels are copied in before the window's lock is
+//   taken), reading events (a sleep on the window's event count, futex.rs).
+// - The GUI task, each frame (`pump`, `paint`): the element handlers the
+//   pointer and keyboard queued, live properties, layout, painting. Handlers
+//   are bounded like the shell's (vsh_lang MAX_STEPS each), and at most
+//   HANDLERS_PER_FRAME run per window per frame.
+//
+// Locks, in the order they may be taken: GLOBAL_ENGINE (only to copy the
+// system THEME, never held with the rest), FONTS, a window's `ui`, its
+// `queue`. DESKTOP_WM is never taken with a window's `ui` or `queue` held,
+// except that close() (holding DESKTOP_WM) takes a `queue`, which is a leaf:
+// nothing is locked under it. Notifications and activity-log lines a script
+// causes are kept in the window's `actions` and done once its lock is let go.
+//
+// The theme: a window's THEME is the system's (the shell's THEME object, or
+// one made from the palette in use) with the keys its scripts `set
+// APP_THEME = {...}` laid over it, each set adding to the last, so the
+// user's override changes only what it names. The frame (title bar, border,
+// buttons) is drawn in the same colours (DesktopWindow::palette).
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use spin::Mutex;
+use veil_abi::{ability, event_flags, event_kind, pixel_format, pointer_action, status, value_kind, ui as limits};
+use veil_abi::{CanvasInfo, Handle, Image, Status, UiEvent, Value, WindowSpec};
+
+use super::{get, put, App, Object, VeilSubsystem};
+use crate::arch::usercopy;
+use crate::gui::gui_toolkit::ColorPalette;
+use crate::gui::ui_runtime::{self, CanvasImage, DateTime, Eval, PointerAction, Shell};
+use crate::sched::futex::{self, Key, Waited};
+use crate::sched::process::Process;
+use crate::vsh::vsh_lang::{CallArg, ElementDef, Host, Interp, VValue};
+
+/// Element handlers run per window per frame, at most.
+const HANDLERS_PER_FRAME: usize = 16;
+/// Pixels an app's canvases hold, all its windows together (16 MB).
+const CANVAS_BUDGET: usize = 4 * 1024 * 1024;
+/// The most bytes of a script file.
+const SCRIPT_MAX: usize = 1024 * 1024;
+
+// =====================================================================
+// -----| a window |-----
+// =====================================================================
+
+/// An event waiting for the app (veil_abi::UiEvent once read).
+enum Ev {
+    Emit(String, VValue),
+    Close,
+    Canvas(String, i32, i32),
+    /// A character, or a key without one by name.
+    Key(Option<char>, &'static str),
+    Error(String),
+    Reloaded,
+    Pointer(String, PointerAction, i32, i32),
+}
+
+struct Queue {
+    q: VecDeque<Ev>,
+    /// Events were dropped since the last one read.
+    lost: bool,
+}
+
+/// Something a script asked for that is done with no window locked.
+enum Action {
+    Notify(String, String),
+    Allowed(u64, String),
+    Refused(u64, String),
+}
+
+/// What the GUI task and the app's calls share about a window's content.
+struct AppUi {
+    interp: Interp,
+    shell: Shell,
+    /// The keys `set APP_THEME` gave, checked, the latest of each.
+    app_theme: BTreeMap<String, VValue>,
+    /// `app_theme` changed since THEME was last written.
+    theme_dirty: bool,
+    /// The THEME_GEN the system theme was last read at.
+    theme_gen: u64,
+    /// What veil_ui_set wrote, written again after a reload.
+    app_vars: BTreeMap<String, VValue>,
+    /// The frame's colours (None: the system's), and whether the desktop
+    /// window has them yet.
+    palette: Option<ColorPalette>,
+    palette_dirty: bool,
+    actions: Vec<Action>,
+}
+
+impl AppUi {
+    fn new() -> AppUi {
+        AppUi {
+            interp: Interp::new(),
+            shell: Shell::for_window(),
+            app_theme: BTreeMap::new(),
+            theme_dirty: true,
+            theme_gen: u64::MAX,
+            app_vars: BTreeMap::new(),
+            palette: None,
+            palette_dirty: true,
+            actions: Vec::new(),
+        }
+    }
+}
+
+pub struct AppWindow {
+    /// Its DesktopWindow (0 until it has one).
+    window_id: AtomicU32,
+    pid: u32,
+    app: App,
+    ui: Mutex<AppUi>,
+    queue: Mutex<Queue>,
+    /// Events queued: what a reader sleeps on while it's 0.
+    pending: AtomicU32,
+    /// Closed by the app (or its end): readers stop waiting.
+    closed: AtomicBool,
+    /// Pixels its canvases hold (the app's budget, CANVAS_BUDGET).
+    canvas_px: AtomicUsize,
+}
+
+impl AppWindow {
+    fn id(&self) -> u32 {
+        self.window_id.load(Ordering::Acquire)
+    }
+
+    fn key(&self) -> Key {
+        Key { space: 0, addr: &self.pending as *const AtomicU32 as u64 }
+    }
+
+    fn push(&self, ev: Ev) {
+        {
+            let mut q = self.queue.lock();
+            if q.q.len() >= limits::EVENTS_MAX {
+                q.lost = true;
+                return;
+            }
+            q.q.push_back(ev);
+            self.pending.fetch_add(1, Ordering::Release);
+        }
+        futex::wake(self.key(), u32::MAX);
+    }
+
+    fn pop(&self) -> Option<(Ev, bool)> {
+        let mut q = self.queue.lock();
+        let ev = q.q.pop_front()?;
+        self.pending.fetch_sub(1, Ordering::Release);
+        let lost = core::mem::replace(&mut q.lost, false);
+        Some((ev, lost))
+    }
+
+    /// A script problem: the app's event, and the kernel's log.
+    fn error(&self, msg: String) {
+        crate::serial_println!("[APPUI] {} (pid {}): {}", self.app.id, self.pid, msg);
+        self.push(Ev::Error(msg));
+    }
+}
+
+/// Every app window open, in the order they opened.
+static WINDOWS: Mutex<Vec<Arc<AppWindow>>> = Mutex::new(Vec::new());
+/// Something to draw that `pump` wouldn't otherwise see (a canvas
+/// presented, a variable set, a window opened or closed).
+static DIRTY: AtomicBool = AtomicBool::new(false);
+/// The window whose element or canvas the left button went down on, while
+/// it is held: it gets the moves and the release.
+static POINTER_OWNER: AtomicU32 = AtomicU32::new(0);
+/// The window the pointer was last over (for its hover to end).
+static HOVERED: AtomicU32 = AtomicU32::new(0);
+static LAST_LEFT: AtomicBool = AtomicBool::new(false);
+static WINDOWS_OPENED: AtomicU64 = AtomicU64::new(0);
+
+fn find(window_id: u32) -> Option<Arc<AppWindow>> {
+    if window_id == 0 {
+        return None;
+    }
+    WINDOWS.lock().iter().find(|w| w.id() == window_id).cloned()
+}
+
+/// Is `window_id` an app window (native/ui.rs)?
+pub fn owns(window_id: u32) -> bool {
+    find(window_id).is_some()
+}
+
+// =====================================================================
+// -----| the scripts' host |-----
+// =====================================================================
+
+struct AppHost<'a> {
+    win: &'a AppWindow,
+    shell: &'a mut Shell,
+    app_theme: &'a mut BTreeMap<String, VValue>,
+    theme_dirty: &'a mut bool,
+    actions: &'a mut Vec<Action>,
+    now: DateTime,
+}
+
+fn now() -> DateTime {
+    crate::vsh::shell::wall_clock_cached().unwrap_or_default()
+}
+
+/// Where scripts may import from: the app's folder, the system's themes,
+/// the user's own app scripts.
+fn may_import(app: &App, path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if app.owns(path) || lower.starts_with("/themes/") {
+        return true;
+    }
+    user_apps_folder().is_some_and(|f| lower.starts_with(&format!("{}/", f.to_ascii_lowercase())))
+}
+
+/// The signed-in user's folder of app overrides.
+fn user_apps_folder() -> Option<String> {
+    let s = crate::security::users::SESSION.lock();
+    (s.logged_in && !s.username.is_empty()).then(|| format!("/home/{}/apps", s.username))
+}
+
+fn read_script(path: &str) -> Result<String, String> {
+    let bytes = crate::fs::vfs::VFS.read_file(path).map_err(|_| format!("can't read {}", path))?;
+    if bytes.len() > SCRIPT_MAX {
+        return Err(format!("{} is bigger than {} bytes", path, SCRIPT_MAX));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8 text", path))
+}
+
+fn one_string(args: &[CallArg], i: usize, what: &str) -> Result<String, String> {
+    match args.get(i).map(|a| &a.value) {
+        Some(VValue::String(s)) => Ok(s.clone()),
+        Some(other) => Err(format!("{}: expected a string, got {}", what, other.type_name())),
+        None => Err(format!("{}: missing", what)),
+    }
+}
+
+impl Host for AppHost<'_> {
+    fn set_system(&mut self, name: &str, value: &VValue) -> Result<(), String> {
+        match name {
+            "APP_THEME" => {
+                let VValue::Object(obj) = value else {
+                    return Err(format!("APP_THEME expects an object, got {}", value.type_name()));
+                };
+                for (k, v) in obj {
+                    crate::vsh::vscript::check_app_theme_key(k, v)?;
+                }
+                for (k, v) in obj {
+                    self.app_theme.insert(k.clone(), v.clone());
+                }
+                *self.theme_dirty = true;
+                Ok(())
+            }
+            _ => Err(format!("an app's script can only set APP_THEME, not {}", name)),
+        }
+    }
+
+    fn call(&mut self, name: &str, args: &[CallArg]) -> Option<Result<VValue, String>> {
+        Some(match name {
+            "time" => ui_runtime::time_call(args, &self.now),
+            "print" => {
+                let line: Vec<String> = args.iter().map(|a| a.value.to_display()).collect();
+                crate::serial_println!("[APPUI] {}: {}", self.win.app.id, line.join(" "));
+                Ok(VValue::None)
+            }
+            // emit(name) or emit(name, value): an event for the app.
+            "emit" => (|| {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(String::from("emit(name, value) takes 1 or 2 arguments"));
+                }
+                let ev = one_string(args, 0, "emit's name")?;
+                if ev.is_empty() || ev.len() > limits::NAME_MAX {
+                    return Err(format!("emit's name must be 1 to {} bytes", limits::NAME_MAX));
+                }
+                let value = args.get(1).map_or(VValue::None, |a| a.value.clone());
+                self.win.push(Ev::Emit(ev, value));
+                Ok(VValue::None)
+            })(),
+            "destroy" => match args {
+                [a] => match a.value {
+                    VValue::Ref(id) => self.shell.destroy(id).map(|()| VValue::None),
+                    ref other => Err(format!("destroy(element): expected an element_ref, got {}", other.type_name())),
+                },
+                _ => Err(String::from("destroy() takes exactly 1 argument")),
+            },
+            // notify(title, text): a notification, with ui.notify.
+            "notify" => (|| {
+                if args.len() != 2 {
+                    return Err(String::from("notify(title, text) takes 2 arguments"));
+                }
+                let title = one_string(args, 0, "notify's title")?;
+                let text = one_string(args, 1, "notify's text")?;
+                if self.win.app.abilities & ability::UI_NOTIFY == 0 {
+                    self.actions.push(Action::Refused(ability::UI_NOTIFY, title));
+                    return Err(String::from("notify needs the ui.notify ability"));
+                }
+                self.actions.push(Action::Allowed(ability::UI_NOTIFY, title.clone()));
+                self.actions.push(Action::Notify(title, text));
+                Ok(VValue::None)
+            })(),
+            _ => return None,
+        })
+    }
+
+    fn add_element(&mut self, kind: &str, def: &ElementDef, named: &[CallArg], snapshot: &[(String, Result<VValue, String>)]) -> Result<VValue, String> {
+        self.shell.add(kind, def, named, snapshot).map(VValue::Ref)
+    }
+
+    fn snapshot_key(&self, key: &str) -> bool {
+        ui_runtime::is_snapshot_key(key)
+    }
+
+    fn element_prop(&mut self, id: u32, key: &str) -> Result<VValue, String> {
+        self.shell.prop(id, key)
+    }
+
+    fn is_element_kind(&self, kind: &str) -> bool {
+        ui_runtime::APP_KINDS.contains(&kind)
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        let full = super::file::resolve(&self.win.app.folder, path);
+        if !may_import(&self.win.app, &full) {
+            return Err(format!("{} is outside the app's folder (an app's script imports from its folder or /THEMES)", full));
+        }
+        read_script(&full)
+    }
+}
+
+// =====================================================================
+// -----| loading and theming |-----
+// =====================================================================
+
+/// The system's THEME object: the shell's, or one made from the palette.
+fn system_theme() -> BTreeMap<String, VValue> {
+    let shell_theme = match crate::vsh::vscript::GLOBAL_ENGINE.lock().get_global("THEME") {
+        Some(VValue::Object(o)) => Some(o.clone()),
+        _ => None,
+    };
+    shell_theme.unwrap_or_else(crate::vsh::vscript::theme_object_from_palette)
+}
+
+/// Write the window's THEME (the system's with the app's keys over it) and
+/// work out its frame's colours.
+fn apply_theme(ui: &mut AppUi, system: &BTreeMap<String, VValue>) {
+    let mut theme = system.clone();
+    for (k, v) in &ui.app_theme {
+        theme.insert(k.clone(), v.clone());
+    }
+    ui.interp.set_global("THEME", VValue::Object(theme));
+    let base = crate::gui::gui_toolkit::ACTIVE_THEME.lock().palette;
+    let palette = crate::vsh::vscript::palette_with(base, &ui.app_theme);
+    if palette != ui.palette {
+        ui.palette = palette;
+        ui.palette_dirty = true;
+    }
+    ui.theme_dirty = false;
+}
+
+/// The scripts to load: the manifest's (from the app's folder), then the
+/// user's override. A script that can't be read is an error event; the
+/// override without ui.user_script is skipped, and logged.
+fn gather_scripts(win: &AppWindow) -> Vec<(String, Result<String, String>)> {
+    let mut out = Vec::new();
+    for rel in &win.app.ui_scripts {
+        let full = super::file::resolve(&win.app.folder, rel);
+        if !win.app.owns(&full) {
+            out.push((full.clone(), Err(format!("{} is outside the app's folder", full))));
+            continue;
+        }
+        let text = read_script(&full);
+        out.push((full, text));
+    }
+    if let Some(folder) = user_apps_folder() {
+        let path = format!("{}/{}.vsh", folder, win.app.id);
+        if crate::fs::vfs::VFS.read_file(&path).is_ok() {
+            if win.app.abilities & ability::UI_USER_SCRIPT != 0 {
+                let text = read_script(&path);
+                out.push((path, text));
+            } else {
+                win.ui.lock().actions.push(Action::Refused(ability::UI_USER_SCRIPT, path));
+            }
+        }
+    }
+    out
+}
+
+/// Start the window's content again from `scripts`: a new interpreter and
+/// tree, the scripts loaded in order, the app's variables written again,
+/// THEME, then `start`.
+fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
+    let system = system_theme();
+    let theme_gen = crate::vsh::vscript::THEME_GEN.load(Ordering::Acquire);
+    let mut errs: Vec<String> = Vec::new();
+    {
+        let mut guard = win.ui.lock();
+        let ui = &mut *guard;
+        ui.interp = Interp::new();
+        ui.shell = Shell::for_window();
+        ui.app_theme.clear();
+        ui.theme_dirty = true;
+        let now = now();
+        // THEME is there while the scripts load (a top-level `var` may read it).
+        apply_theme(ui, &system);
+        ui.theme_gen = theme_gen;
+        let mut host = AppHost {
+            win,
+            shell: &mut ui.shell,
+            app_theme: &mut ui.app_theme,
+            theme_dirty: &mut ui.theme_dirty,
+            actions: &mut ui.actions,
+            now,
+        };
+        for (path, text) in &scripts {
+            match text {
+                Ok(t) => errs.extend(ui.interp.load(path, t, &mut host).into_iter().map(|e| format!("{}: {}", path, e))),
+                Err(e) => errs.push(e.clone()),
+            }
+        }
+        for (k, v) in &ui.app_vars {
+            ui.interp.set_global(k, v.clone());
+        }
+        apply_theme(ui, &system);
+        let mut host = AppHost {
+            win,
+            shell: &mut ui.shell,
+            app_theme: &mut ui.app_theme,
+            theme_dirty: &mut ui.theme_dirty,
+            actions: &mut ui.actions,
+            now,
+        };
+        errs.extend(ui.interp.trigger("start", None, &BTreeMap::new(), &mut host));
+        if ui.theme_dirty {
+            apply_theme(ui, &system);
+        }
+        errs.extend(ui.shell.take_errors());
+    }
+    for e in errs {
+        win.error(e);
+    }
+    if win.ui.lock().shell.is_empty() {
+        win.error(String::from("the window's scripts added no elements (does one have `on_event start`?)"));
+    }
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// Do what scripts asked for outside their window, with no window locked.
+fn run_actions(win: &AppWindow, actions: Vec<Action>) {
+    if actions.is_empty() {
+        return;
+    }
+    let proc = crate::sched::process::PROCESSOR.lock().find(win.pid);
+    for a in actions {
+        match a {
+            Action::Notify(title, text) => {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, &title, &text);
+            }
+            Action::Allowed(bit, target) => {
+                if let Some(p) = &proc {
+                    super::log::allowed(p, &win.app, bit, &target);
+                }
+            }
+            Action::Refused(bit, target) => {
+                if let Some(p) = &proc {
+                    super::log::refused(p, &win.app, bit, &target, "not declared in its manifest", bit != ability::UI_USER_SCRIPT);
+                }
+            }
+        }
+    }
+}
+
+fn take_actions(win: &AppWindow) -> Vec<Action> {
+    core::mem::take(&mut win.ui.lock().actions)
+}
+
+// =====================================================================
+// -----| the calls |-----
+// =====================================================================
+
+/// The window behind handle `h`.
+fn window_of(sub: &VeilSubsystem, h: Handle) -> Result<Arc<AppWindow>, Status> {
+    match sub.handles.lock().get(h) {
+        Some(Object::Window(w)) => Ok(w.clone()),
+        _ => Err(status::BAD_HANDLE),
+    }
+}
+
+/// `len` bytes of UTF-8 at `ptr`.
+fn read_text(ptr: u64, len: u64, max: usize) -> Result<String, Status> {
+    if len == 0 {
+        return Ok(String::new());
+    }
+    if len > max as u64 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if !crate::mm::memory::user_ptr_ok(ptr, len as usize) {
+        return Err(status::BAD_POINTER);
+    }
+    let mut bytes = alloc::vec![0u8; len as usize];
+    if !usercopy::read(ptr, &mut bytes) {
+        return Err(status::BAD_POINTER);
+    }
+    String::from_utf8(bytes).map_err(|_| status::INVALID_ARGUMENT)
+}
+
+/// veil_ui_open(spec, out).
+pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Result<Status, Status> {
+    sub.need(proc, ability::UI_SCRIPT, "a window")?;
+    let spec: WindowSpec = get(spec_ptr)?;
+    if (spec.size as usize) < core::mem::size_of::<WindowSpec>() || spec.flags != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if spec.width > limits::MAX_SIDE || spec.height > limits::MAX_SIDE {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let title = read_text(spec.title, spec.title_len, limits::TITLE_MAX)?;
+    if title.chars().any(|c| c.is_control()) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    // Checked before the work: the handle is written last.
+    if !crate::mm::memory::user_ptr_writable(out, 8) {
+        return Err(status::BAD_POINTER);
+    }
+    let open_now = sub.handles.lock().map.values().filter(|o| matches!(o, Object::Window(_))).count();
+    if open_now >= limits::WINDOWS_MAX {
+        return Err(status::NO_MEMORY);
+    }
+    let w = if spec.width == 0 { limits::DEFAULT_WIDTH } else { spec.width };
+    let h = if spec.height == 0 { limits::DEFAULT_HEIGHT } else { spec.height };
+    let title = if title.is_empty() { sub.app.name_or_id().to_string() } else { title };
+
+    crate::gfx::render2d_kernel::ensure_fonts();
+    let win = Arc::new(AppWindow {
+        window_id: AtomicU32::new(0),
+        pid: proc.pid,
+        app: sub.app.clone(),
+        ui: Mutex::new(AppUi::new()),
+        queue: Mutex::new(Queue { q: VecDeque::new(), lost: false }),
+        pending: AtomicU32::new(0),
+        closed: AtomicBool::new(false),
+        canvas_px: AtomicUsize::new(0),
+    });
+    let scripts = gather_scripts(&win);
+    load(&win, scripts);
+    let actions = take_actions(&win);
+    run_actions(&win, actions);
+
+    // Its frame: the content size asked for, on the main display, each new
+    // one a step down and right of the last.
+    let title_h = crate::gui::gui_toolkit::ACTIVE_THEME.lock().titlebar_height;
+    let (dx, dw, dh) = crate::gui::desktop::main_display();
+    let (top, bottom) = crate::gui::desktop::work_of((dx, dw, dh));
+    let (fw, fh) = (w + 2, h + title_h);
+    let step = (WINDOWS_OPENED.fetch_add(1, Ordering::Relaxed) % 8) as i32 * 28;
+    let x = dx + ((dw as i32 - fw as i32) / 2).max(0) + step;
+    let y = top + ((bottom - top - fh as i32) / 2).max(0) + step;
+    let id = {
+        let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+        let id = wm.open(&title, x, y, fw, fh, proc.pid);
+        if let Some(dw) = wm.window_mut(id) {
+            dw.palette = win.ui.lock().palette;
+        }
+        id
+    };
+    win.window_id.store(id, Ordering::Release);
+    win.ui.lock().palette_dirty = false;
+
+    let handle = match sub.handles.lock().insert(Object::Window(win.clone())) {
+        Some(h) => h,
+        None => {
+            close_window(&win);
+            return Err(status::NO_MEMORY);
+        }
+    };
+    WINDOWS.lock().push(win.clone());
+    DIRTY.store(true, Ordering::Release);
+    crate::serial_println!("[APPUI] {} (pid {}): window {} \"{}\" opened, {} elements", sub.app.id, proc.pid, id, title, win.ui.lock().shell.len());
+    put(out, handle).map(|()| status::OK)
+}
+
+/// The window goes: off the desktop and the list, its readers woken.
+fn close_window(win: &AppWindow) {
+    win.closed.store(true, Ordering::Release);
+    futex::wake(win.key(), u32::MAX);
+    let id = win.id();
+    WINDOWS.lock().retain(|w| !core::ptr::eq(&**w, win));
+    if id != 0 {
+        // try_lock: an app's end can come while the desktop holds it
+        // (closing it from its frame); the desktop's next poll does it then.
+        match crate::gui::desktop::DESKTOP_WM.try_lock() {
+            Some(mut wm) => wm.close_silent(id),
+            None => crate::gui::desktop::schedule_close_silent(id),
+        }
+    }
+    let _ = POINTER_OWNER.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed);
+    let _ = HOVERED.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// veil_ui_close(window).
+pub fn close(sub: &VeilSubsystem, h: Handle) -> Result<Status, Status> {
+    let obj = sub.handles.lock().remove_if(h, |o| matches!(o, Object::Window(_)));
+    match obj {
+        Some(Object::Window(w)) => {
+            close_window(&w);
+            Ok(status::OK)
+        }
+        _ => Err(status::BAD_HANDLE),
+    }
+}
+
+/// The app has ended (VeilSubsystem::on_exit): its windows go.
+pub fn app_ended(windows: Vec<Arc<AppWindow>>) {
+    for w in windows {
+        close_window(&w);
+    }
+}
+
+/// A script variable's name the app may set.
+fn valid_name(n: &str) -> bool {
+    let mut b = n.bytes();
+    matches!(b.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && n != "THEME"
+        && n != "APP_THEME"
+}
+
+/// veil_ui_set(window, name, name_len, value).
+pub fn set(sub: &VeilSubsystem, h: Handle, name_ptr: u64, name_len: u64, value_ptr: u64) -> Result<Status, Status> {
+    let win = window_of(sub, h)?;
+    if name_len == 0 || name_len > limits::NAME_MAX as u64 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let name = read_text(name_ptr, name_len, limits::NAME_MAX)?;
+    if !valid_name(&name) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let v: Value = get(value_ptr)?;
+    if v.reserved != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let value = match v.kind {
+        value_kind::NONE => VValue::None,
+        value_kind::BOOL => VValue::Boolean(v.int_value != 0),
+        value_kind::INT => VValue::Integer(v.int_value),
+        value_kind::FLOAT if v.float_value.is_finite() => VValue::Float(v.float_value),
+        value_kind::STRING => VValue::String(read_text(v.str, v.str_len, limits::STRING_MAX)?),
+        _ => return Err(status::INVALID_ARGUMENT),
+    };
+    let mut ui = win.ui.lock();
+    ui.interp.set_global(&name, value.clone());
+    ui.app_vars.insert(name, value);
+    drop(ui);
+    DIRTY.store(true, Ordering::Release);
+    Ok(status::OK)
+}
+
+/// Copy `s` into `buf`, cut at a character's start if it doesn't fit.
+/// Returns (bytes written, whether it was cut).
+fn fill(buf: &mut [u8], s: &str) -> (u32, bool) {
+    let mut n = s.len().min(buf.len());
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+    (n as u32, n < s.len())
+}
+
+fn to_abi(ev: Ev, lost: bool) -> UiEvent {
+    let mut e = UiEvent::default();
+    let mut cut = false;
+    let name = |e: &mut UiEvent, s: &str| {
+        let (n, c) = fill(&mut e.name, s);
+        e.name_len = n;
+        c
+    };
+    match ev {
+        Ev::Emit(n, v) => {
+            e.kind = event_kind::EMIT;
+            cut |= name(&mut e, &n);
+            match v {
+                VValue::None => e.value_kind = value_kind::NONE,
+                VValue::Boolean(b) => {
+                    e.value_kind = value_kind::BOOL;
+                    e.int_value = b as i64;
+                }
+                VValue::Integer(i) | VValue::IndexVar(i) => {
+                    e.value_kind = value_kind::INT;
+                    e.int_value = i;
+                }
+                VValue::Float(f) => {
+                    e.value_kind = value_kind::FLOAT;
+                    e.float_value = f;
+                }
+                other => {
+                    e.value_kind = value_kind::STRING;
+                    let s = match other {
+                        VValue::String(s) => s,
+                        o => o.to_display(),
+                    };
+                    let (n, c) = fill(&mut e.text, &s);
+                    e.text_len = n;
+                    cut |= c;
+                }
+            }
+        }
+        Ev::Close => e.kind = event_kind::CLOSE,
+        Ev::Canvas(n, w, h) => {
+            e.kind = event_kind::CANVAS;
+            cut |= name(&mut e, &n);
+            e.width = w.max(0) as u32;
+            e.height = h.max(0) as u32;
+        }
+        Ev::Key(ch, key_name) => {
+            e.kind = event_kind::KEY;
+            match ch {
+                Some(c) => {
+                    e.int_value = c as i64;
+                    let mut b = [0u8; 4];
+                    let (n, _) = fill(&mut e.text, c.encode_utf8(&mut b));
+                    e.text_len = n;
+                }
+                None => {
+                    name(&mut e, key_name);
+                }
+            }
+        }
+        Ev::Error(m) => {
+            e.kind = event_kind::ERROR;
+            let (n, c) = fill(&mut e.text, &m);
+            e.text_len = n;
+            cut |= c;
+        }
+        Ev::Reloaded => e.kind = event_kind::RELOADED,
+        Ev::Pointer(n, a, x, y) => {
+            e.kind = event_kind::POINTER;
+            cut |= name(&mut e, &n);
+            e.int_value = match a {
+                PointerAction::Press => pointer_action::PRESS,
+                PointerAction::Release => pointer_action::RELEASE,
+                PointerAction::Drag => pointer_action::DRAG,
+            };
+            e.x = x;
+            e.y = y;
+        }
+    }
+    if cut {
+        e.flags |= event_flags::TRUNCATED;
+    }
+    if lost {
+        e.flags |= event_flags::LOST;
+    }
+    e
+}
+
+/// veil_ui_next_event(window, event, timeout_ms).
+pub fn next_event(sub: &VeilSubsystem, h: Handle, ev_ptr: u64, timeout_ms: u64) -> Result<Status, Status> {
+    let win = window_of(sub, h)?;
+    let size: u32 = get(ev_ptr)?;
+    if (size as usize) < core::mem::size_of::<UiEvent>() {
+        return Err(status::TOO_SMALL);
+    }
+    if !crate::mm::memory::user_ptr_writable(ev_ptr, core::mem::size_of::<UiEvent>()) {
+        return Err(status::BAD_POINTER);
+    }
+    let until = super::deadline(timeout_ms);
+    loop {
+        if let Some((ev, lost)) = win.pop() {
+            return put(ev_ptr, to_abi(ev, lost)).map(|()| status::OK);
+        }
+        if win.closed.load(Ordering::Acquire) {
+            return Err(status::BAD_HANDLE);
+        }
+        if timeout_ms == 0 {
+            return Err(status::TIMEOUT);
+        }
+        let held = || Some(win.pending.load(Ordering::Acquire) == 0 && !win.closed.load(Ordering::Acquire));
+        match futex::wait(win.key(), held, until) {
+            Ok(Waited::TimedOut) => return Err(status::TIMEOUT),
+            Ok(Waited::Stopped) => {
+                crate::exec::loader::kill_if_requested();
+                return Err(status::TIMEOUT);
+            }
+            Ok(Waited::Woken) | Ok(Waited::Changed) | Err(()) => {}
+        }
+    }
+}
+
+/// Load a window's scripts again from their files.
+fn reload_window(win: &AppWindow) {
+    let scripts = gather_scripts(win);
+    load(win, scripts);
+    let actions = take_actions(win);
+    run_actions(win, actions);
+    // Its canvases start empty: the app is told their sizes again.
+    win.canvas_px.store(0, Ordering::Release);
+    win.push(Ev::Reloaded);
+    let id = win.id();
+    let palette = {
+        let mut ui = win.ui.lock();
+        ui.palette_dirty = false;
+        ui.palette
+    };
+    if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().window_mut(id) {
+        dw.palette = palette;
+    }
+}
+
+/// veil_ui_reload(window).
+pub fn reload(sub: &VeilSubsystem, h: Handle) -> Result<Status, Status> {
+    let win = window_of(sub, h)?;
+    reload_window(&win);
+    Ok(status::OK)
+}
+
+/// veil_ui_canvas_info(window, id, id_len, info).
+pub fn canvas_info(sub: &VeilSubsystem, h: Handle, id_ptr: u64, id_len: u64, info_ptr: u64) -> Result<Status, Status> {
+    let win = window_of(sub, h)?;
+    let id = read_text(id_ptr, id_len, limits::NAME_MAX)?;
+    let size: u32 = get(info_ptr)?;
+    if (size as usize) < core::mem::size_of::<CanvasInfo>() {
+        return Err(status::TOO_SMALL);
+    }
+    let (w, hgt) = win.ui.lock().shell.canvas_size(&id).ok_or(status::NOT_FOUND)?;
+    let info = CanvasInfo { size: core::mem::size_of::<CanvasInfo>() as u32, width: w as u32, height: hgt as u32, reserved: 0 };
+    put(info_ptr, info).map(|()| status::OK)
+}
+
+/// Straight-alpha BGRA to the premultiplied 0xAARRGGBB the renderer blends.
+fn premultiply(p: u32) -> u32 {
+    let a = p >> 24;
+    match a {
+        255 => p,
+        0 => 0,
+        _ => {
+            let ch = |shift: u32| (((p >> shift) & 0xFF) * a + 127) / 255;
+            a << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
+        }
+    }
+}
+
+/// veil_ui_canvas_present(window, id, id_len, image).
+pub fn canvas_present(sub: &VeilSubsystem, h: Handle, id_ptr: u64, id_len: u64, img_ptr: u64) -> Result<Status, Status> {
+    let win = window_of(sub, h)?;
+    let id = read_text(id_ptr, id_len, limits::NAME_MAX)?;
+    let img: Image = get(img_ptr)?;
+    if (img.size as usize) < core::mem::size_of::<Image>() || img.format != pixel_format::BGRA8 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if img.width == 0 || img.height == 0 || img.width > limits::CANVAS_MAX || img.height > limits::CANVAS_MAX {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if img.stride < img.width as u64 * 4 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    // Only what the canvas shows is copied: the rest would be cut anyway.
+    let ((cw, ch), held) = {
+        let ui = win.ui.lock();
+        (ui.shell.canvas_size(&id).ok_or(status::NOT_FOUND)?, ui.shell.canvas_held(&id))
+    };
+    let w = (img.width as i32).min(cw).max(0) as usize;
+    let hgt = (img.height as i32).min(ch).max(0) as usize;
+    let px_count = w * hgt;
+    // Every canvas of the app's, with this one's image replaced. (Two of its
+    // threads presenting at once can each pass this; the budget is a bound
+    // on what an app holds, not an exact count.)
+    let all: usize = WINDOWS.lock().iter().filter(|o| o.pid == win.pid).map(|o| o.canvas_px.load(Ordering::Acquire)).sum();
+    if all.saturating_sub(held) + px_count > CANVAS_BUDGET {
+        return Err(status::NO_MEMORY);
+    }
+    let mut px: Vec<u32> = Vec::new();
+    px.try_reserve_exact(px_count).map_err(|_| status::NO_MEMORY)?;
+    if px_count > 0 {
+        let row_bytes = w * 4;
+        let last_row_end = img.stride.checked_mul(hgt as u64 - 1).and_then(|o| o.checked_add(row_bytes as u64)).ok_or(status::INVALID_ARGUMENT)?;
+        if !crate::mm::memory::user_ptr_ok(img.pixels, last_row_end as usize) {
+            return Err(status::BAD_POINTER);
+        }
+        let mut row = alloc::vec![0u8; row_bytes];
+        for y in 0..hgt {
+            if !usercopy::read(img.pixels + y as u64 * img.stride, &mut row) {
+                return Err(status::BAD_POINTER);
+            }
+            px.extend(row.chunks_exact(4).map(|b| premultiply(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))));
+        }
+    }
+    let image = CanvasImage { w: w as i32, h: hgt as i32, px };
+    let mut ui = win.ui.lock();
+    match ui.shell.set_canvas(&id, image) {
+        Ok(_) => {}
+        // The canvas went while the pixels were copied.
+        Err(_) => return Err(status::NOT_FOUND),
+    }
+    let total = ui.shell.canvas_pixels();
+    drop(ui);
+    win.canvas_px.store(total, Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
+    Ok(status::OK)
+}
+
+// =====================================================================
+// -----| the GUI task: each frame |-----
+// =====================================================================
+
+/// Handlers, live properties and layout for every app window (main loop,
+/// after the shell's pump). True if one needs drawing again.
+pub fn pump(_ms: u64) -> bool {
+    let wins: Vec<Arc<AppWindow>> = WINDOWS.lock().clone();
+    let mut changed = DIRTY.swap(false, Ordering::AcqRel);
+    if wins.is_empty() {
+        return changed;
+    }
+    // Where each window's content is, and which has the keyboard.
+    let (content, focused) = {
+        let title_h = crate::gui::gui_toolkit::ACTIVE_THEME.lock().titlebar_height as i32;
+        let wm = crate::gui::desktop::DESKTOP_WM.lock();
+        let content: BTreeMap<u32, Option<(i32, i32, i32, i32)>> = wins
+            .iter()
+            .filter_map(|aw| {
+                let w = wm.windows.iter().find(|w| w.id == aw.id())?;
+                let shown = w.state != crate::gui::desktop::WindowState::Minimized;
+                let r = (w.rect.x + 1, w.rect.y + title_h, w.rect.w as i32 - 2, w.rect.h as i32 - title_h);
+                Some((aw.id(), shown.then_some(r)))
+            })
+            .collect();
+        (content, wm.focused_id)
+    };
+    let theme_gen = crate::vsh::vscript::THEME_GEN.load(Ordering::Acquire);
+    let needs_theme = wins.iter().any(|w| w.ui.lock().theme_gen != theme_gen);
+    let system = needs_theme.then(system_theme);
+    let now = now();
+    let now_sec = now.hour as u64 * 3600 + now.minute as u64 * 60 + now.second as u64;
+    let mut palettes: Vec<(u32, Option<ColorPalette>)> = Vec::new();
+
+    for win in &wins {
+        let Some(area) = content.get(&win.id()) else { continue };
+        let mut errs: Vec<String> = Vec::new();
+        let mut canvas_events: Vec<Ev> = Vec::new();
+        // Scripts first, with no font lock held (the shell's paint wants it).
+        {
+            let mut guard = win.ui.lock();
+            let ui = &mut *guard;
+            if let Some(sys) = &system {
+                if ui.theme_gen != theme_gen {
+                    apply_theme(ui, sys);
+                    ui.theme_gen = theme_gen;
+                }
+            }
+            // The keyboard went to another window: no focus ring here.
+            if focused != Some(win.id()) && ui.shell.engaged() {
+                ui.shell.disengage();
+            }
+            // 1. Element handlers the pointer and keyboard queued.
+            let handlers = ui.shell.take_handlers();
+            if handlers.len() > HANDLERS_PER_FRAME {
+                errs.push(format!("{} clicks at once: only the first {} ran", handlers.len(), HANDLERS_PER_FRAME));
+            }
+            for (hd, me) in handlers.into_iter().take(HANDLERS_PER_FRAME) {
+                let mut host = AppHost {
+                    win,
+                    shell: &mut ui.shell,
+                    app_theme: &mut ui.app_theme,
+                    theme_dirty: &mut ui.theme_dirty,
+                    actions: &mut ui.actions,
+                    now,
+                };
+                if let Err(e) = ui.interp.run_handler(&hd, alloc::vec![me], &mut host) {
+                    errs.push(format!("handler: {}", e));
+                }
+                changed = true;
+            }
+            if ui.theme_dirty {
+                let sys = system.clone().unwrap_or_else(system_theme);
+                apply_theme(ui, &sys);
+            }
+            // 2. Live properties.
+            let scopes = ui.shell.scopes();
+            let mut ev = Eval { interp: &mut ui.interp, scopes, now };
+            changed |= ui.shell.refresh(&mut ev, now_sec);
+        }
+        // 3. Layout in the content box (FONTS before the window, as paint).
+        {
+            let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
+            let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
+            let mut guard = win.ui.lock();
+            let ui = &mut *guard;
+            if let Some(a) = *area {
+                changed |= ui.shell.layout(a, fonts);
+            }
+            changed |= core::mem::replace(&mut ui.shell.state_changed, false);
+            errs.extend(ui.shell.take_errors());
+            for (n, w, h) in ui.shell.take_canvas_sizes() {
+                canvas_events.push(Ev::Canvas(n, w, h));
+            }
+            for (n, a, x, y) in ui.shell.take_canvas_pointer() {
+                canvas_events.push(Ev::Pointer(n, a, x, y));
+            }
+            if ui.palette_dirty {
+                ui.palette_dirty = false;
+                palettes.push((win.id(), ui.palette));
+            }
+        }
+        for e in canvas_events {
+            win.push(e);
+        }
+        for e in errs {
+            win.error(e);
+        }
+        let actions = take_actions(win);
+        run_actions(win, actions);
+    }
+    if !palettes.is_empty() {
+        let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
+        for (id, p) in palettes {
+            if let Some(w) = wm.window_mut(id) {
+                w.palette = p;
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Draw an app window's content (desktop.rs's window loop, clipped to the
+/// content box). False if `window_id` isn't an app window.
+pub fn paint(window_id: u32) -> bool {
+    let Some(win) = find(window_id) else { return false };
+    let fonts_guard = crate::gfx::render2d_kernel::FONTS.lock();
+    let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
+    let mut ui = win.ui.lock();
+    if let Some(t) = crate::gui::gui_toolkit::ACTIVE_THEME.try_lock() {
+        let p = ui.palette.unwrap_or(t.palette);
+        let (f, b) = (p.text_primary, p.background);
+        ui.shell.focus_ring = (crate::gfx::render2d::Color32::rgb(f.r, f.g, f.b), crate::gfx::render2d::Color32::rgb(b.r, b.g, b.b));
+    }
+    let ver = crate::gfx::render2d_kernel::FONTS_GEN.load(Ordering::Relaxed);
+    let mut shared = crate::gfx::render2d_kernel::GLYPHS.try_lock();
+    let mut temp = crate::gfx::font::GlyphCache::new();
+    let glyphs: &mut crate::gfx::font::GlyphCache = match shared.as_mut() {
+        Some(g) => &mut **g,
+        None => &mut temp,
+    };
+    let _ = crate::gfx::render2d_kernel::with_backbuffer(|c, cache| {
+        ui.shell.paint_window(c, cache, fonts, glyphs, ver);
+    });
+    true
+}
+
+// =====================================================================
+// -----| input (the GUI task) |-----
+// =====================================================================
+
+/// A left press on an app window's content (desktop.rs dispatch_pending_click).
+/// False if it isn't one.
+pub fn press(window_id: u32, x: i32, y: i32) -> bool {
+    let Some(win) = find(window_id) else { return false };
+    // The pointer was over another window, or the desktop, before.
+    let was = HOVERED.swap(window_id, Ordering::AcqRel);
+    if was != window_id {
+        leave(was);
+    }
+    win.ui.lock().shell.pointer(x, y, true, false);
+    POINTER_OWNER.store(window_id, Ordering::Release);
+    LAST_LEFT.store(true, Ordering::Release);
+    DIRTY.store(true, Ordering::Release);
+    true
+}
+
+/// The pointer left window `id`: its hover ends.
+fn leave(id: u32) {
+    if let Some(w) = find(id) {
+        w.ui.lock().shell.pointer(i32::MIN / 2, i32::MIN / 2, false, false);
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
+/// The pointer each poll (desktop.rs poll_input, after clicks): hover for
+/// the app window under it, and the moves and release for the one a press
+/// went to.
+pub fn pointer_tick(mx: i32, my: i32, left: bool) {
+    let was_left = LAST_LEFT.swap(left, Ordering::AcqRel);
+    let up_edge = was_left && !left;
+    let owner = POINTER_OWNER.load(Ordering::Acquire);
+    if owner != 0 {
+        if let Some(w) = find(owner) {
+            w.ui.lock().shell.pointer(mx, my, false, up_edge);
+        }
+        if up_edge || find(owner).is_none() {
+            POINTER_OWNER.store(0, Ordering::Release);
+        }
+        return;
+    }
+    if WINDOWS.lock().is_empty() {
+        return;
+    }
+    // The app window whose content is topmost under the pointer, if any.
+    let under = match crate::gui::desktop::DESKTOP_WM.try_lock() {
+        Some(wm) => wm.content_at(mx, my).filter(|id| owns(*id)).unwrap_or(0),
+        None => return,
+    };
+    let was = HOVERED.swap(under, Ordering::AcqRel);
+    if was != under && was != 0 {
+        leave(was);
+    }
+    if let Some(w) = find(under) {
+        w.ui.lock().shell.pointer(mx, my, false, false);
+    }
+}
+
+/// The close button on an app window (DesktopWindowManager::close, which
+/// holds DESKTOP_WM): the app is told, and decides. Pressed again while it
+/// hasn't read that, the app is ended. False if it isn't an app window.
+pub fn close_requested(window_id: u32) -> bool {
+    let Some(win) = find(window_id) else { return false };
+    let unread = win.queue.lock().q.iter().any(|e| matches!(e, Ev::Close));
+    if unread {
+        crate::serial_println!("[APPUI] {} (pid {}): closed again without answering, ending it", win.app.id, win.pid);
+        if let Some(p) = crate::sched::process::PROCESSOR.lock().find(win.pid) {
+            crate::nt::process::kill_process(&p, 0);
+        }
+    } else {
+        win.push(Ev::Close);
+    }
+    true
+}
+
+/// The focused window, if it's an app window.
+fn focused() -> Option<Arc<AppWindow>> {
+    let id = crate::gui::desktop::DESKTOP_WM.try_lock()?.focused_id?;
+    find(id)
+}
+
+/// Tab, Shift+Tab, the arrows, Enter and Space (main.rs, by scan code) for
+/// the focused app window's elements. True if they took it.
+pub fn nav_key(code: u16, shift: bool) -> bool {
+    use crate::gui::ui_runtime::Nav;
+    // Every scan code comes here (releases too): the rest go on untouched,
+    // and nothing is locked for them.
+    if !matches!(code, 0x0F | 0xE048 | 0xE04B | 0xE050 | 0xE04D | 0xE047 | 0xE04F | 0x1C | 0xE01C | 0x39) {
+        return false;
+    }
+    if WINDOWS.lock().is_empty() {
+        return false;
+    }
+    let Some(win) = focused() else { return false };
+    let mut ui = win.ui.lock();
+    let took = match code {
+        0x0F => ui.shell.window_tab(!shift),
+        // The arrows, Home and End move the focus only while an element
+        // has it; otherwise they are the app's keys.
+        0xE048 | 0xE04B if ui.shell.engaged() => ui.shell.nav(Nav::Prev),
+        0xE050 | 0xE04D if ui.shell.engaged() => ui.shell.nav(Nav::Next),
+        0xE047 if ui.shell.engaged() => ui.shell.nav(Nav::First),
+        0xE04F if ui.shell.engaged() => ui.shell.nav(Nav::Last),
+        0x1C | 0xE01C | 0x39 if ui.shell.engaged() => ui.shell.nav(Nav::Activate),
+        _ => false,
+    };
+    if took {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
+/// A typed character for an app window (desktop.rs dispatch_key). False if
+/// `window_id` isn't one.
+pub fn key(window_id: u32, ch: char) -> bool {
+    let Some(win) = find(window_id) else { return false };
+    win.push(Ev::Key(Some(ch), ""));
+    true
+}
+
+/// A key without a character for an app window (dispatch_raw_key). False
+/// if `window_id` isn't one.
+pub fn raw_key(window_id: u32, key: pc_keyboard::KeyCode) -> bool {
+    use pc_keyboard::KeyCode as K;
+    let Some(win) = find(window_id) else { return false };
+    let name = match key {
+        K::ArrowLeft => "left",
+        K::ArrowRight => "right",
+        K::ArrowUp => "up",
+        K::ArrowDown => "down",
+        K::Home => "home",
+        K::End => "end",
+        K::PageUp => "page_up",
+        K::PageDown => "page_down",
+        K::Insert => "insert",
+        K::Delete => "delete",
+        K::F1 => "f1",
+        K::F2 => "f2",
+        K::F3 => "f3",
+        K::F4 => "f4",
+        K::F5 => "f5",
+        K::F6 => "f6",
+        K::F7 => "f7",
+        K::F8 => "f8",
+        K::F9 => "f9",
+        K::F10 => "f10",
+        K::F11 => "f11",
+        K::F12 => "f12",
+        _ => return true,
+    };
+    win.push(Ev::Key(None, name));
+    true
+}
+
+// =====================================================================
+// -----| the terminal's APPUI |-----
+// =====================================================================
+
+/// One line per app window: for APPUI.
+pub fn list() -> Vec<String> {
+    WINDOWS
+        .lock()
+        .iter()
+        .map(|w| {
+            let ui = w.ui.lock();
+            format!(
+                "window {}  pid {}  {}  {} elements, {} events unread{}",
+                w.id(),
+                w.pid,
+                w.app.id,
+                ui.shell.len(),
+                w.pending.load(Ordering::Acquire),
+                if ui.app_theme.is_empty() { String::new() } else { format!(", APP_THEME: {}", ui.app_theme.keys().cloned().collect::<Vec<_>>().join(" ")) }
+            )
+        })
+        .collect()
+}
+
+/// APPUI RELOAD <app id, its last part, or a window number>: the matching
+/// windows load their scripts again. How many did.
+pub fn reload_matching(what: &str) -> usize {
+    let lower = what.to_ascii_lowercase();
+    let wins: Vec<Arc<AppWindow>> = WINDOWS
+        .lock()
+        .iter()
+        .filter(|w| {
+            w.app.id == lower
+                || w.app.id.rsplit('.').next() == Some(lower.as_str())
+                || what.parse::<u32>().ok() == Some(w.id())
+        })
+        .cloned()
+        .collect();
+    for w in &wins {
+        reload_window(w);
+        crate::serial_println!("[APPUI] {} (pid {}): window {} reloaded", w.app.id, w.pid, w.id());
+    }
+    wins.len()
+}

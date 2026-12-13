@@ -837,12 +837,12 @@ pub const COMMANDS: &[&str] = &[
     "HELP", "LS", "CAT", "HEAD", "PWD", "MKDIR", "RM", "PS", "KILL", "CAPS", "POLICY", "PKG",
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
-    "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
+    "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI",
 ];
 
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
@@ -860,13 +860,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         // -----| help |-----
         "HELP" => {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
-            history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  RM [file]  PWD"));
+            history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
-            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  (native apps' activity log)"));
+            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  (native apps' log, windows)"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
@@ -971,6 +971,38 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("mkdir: cannot create '{}': parent directory does not exist", path)),
                 Err(_) =>
                     history.push(alloc::format!("mkdir: cannot create '{}': filesystem is read-only or unsupported", path)),
+            }
+        }
+        // CP <from> <to>: a file's copy (a folder as <to>: into it, same name).
+        "CP" => {
+            if parts.len() < 3 { history.push(String::from("Usage: CP [from] [to]")); return; }
+            let from = normalize_path(typed[1]);
+            let mut to = normalize_path(typed[2]);
+            if VFS.stat(&to).is_some_and(|s| s.is_dir) {
+                let name = from.rsplit('/').next().unwrap_or("");
+                to = alloc::format!("{}/{}", to.trim_end_matches('/'), name);
+            }
+            if !may(&from, Op::Read, history) || !may(&to, Op::Write, history) { return; }
+            if VFS.stat(&from).is_some_and(|s| s.is_dir) {
+                history.push(alloc::format!("cp: '{}' is a folder (CP copies files)", from));
+                return;
+            }
+            let data = match VFS.read_file(&from) {
+                Ok(d) => d,
+                Err(_) => { history.push(alloc::format!("cp: cannot read '{}'", from)); return; }
+            };
+            let new = VFS.stat(&to).is_none();
+            match VFS.write_file(&to, &data) {
+                Ok(()) => {
+                    if new {
+                        crate::security::access::note_created(crate::security::access::session_uid(), &to);
+                    }
+                    history.push(alloc::format!("cp: copied {} bytes to '{}'", data.len(), to));
+                }
+                Err(crate::fs::vfs::VfsError::FileNotFound) =>
+                    history.push(alloc::format!("cp: cannot write '{}': its folder does not exist", to)),
+                Err(_) =>
+                    history.push(alloc::format!("cp: cannot write '{}': filesystem is read-only or unsupported", to)),
             }
         }
         "RM" => {
@@ -1195,6 +1227,33 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 }
             }
         }
+
+        // Native apps' windows (native/ui.rs): APPUI lists them; APPUI
+        // RELOAD <app id, its last part, or a window number> loads their
+        // scripts again (the app's and the user's override).
+        "APPUI" => match parts.get(1).copied() {
+            None => {
+                let lines = crate::native::ui::list();
+                if lines.is_empty() {
+                    history.push(String::from("No native app has a window open."));
+                }
+                for l in &lines {
+                    history.extend(wrap_lines(l));
+                }
+            }
+            Some("RELOAD") => match typed.get(2) {
+                Some(what) => {
+                    let n = crate::native::ui::reload_matching(what);
+                    history.push(if n == 0 {
+                        alloc::format!("No app window matches {} (APPUI lists them).", what)
+                    } else {
+                        alloc::format!("Reloaded {} window{}.", n, if n == 1 { "" } else { "s" })
+                    });
+                }
+                None => history.push(String::from("Usage: APPUI RELOAD <app or window number>")),
+            },
+            _ => history.push(String::from("Usage: APPUI [RELOAD <app or window number>]")),
+        },
 
         // -----| stability |-----
         "FUZZ" => {

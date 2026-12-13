@@ -56,7 +56,7 @@ fn read_path(ptr: u64, len: u64) -> Result<String, Status> {
 
 /// `path` as a VFS path: from the root if it starts with `/`, else from
 /// `folder`. `.` is skipped and `..` goes up, never above the root.
-fn resolve(folder: &str, path: &str) -> String {
+pub(super) fn resolve(folder: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let start = if path.starts_with('/') { "" } else { folder };
     for part in start.split('/').chain(path.split('/')) {

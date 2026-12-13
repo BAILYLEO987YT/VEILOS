@@ -423,7 +423,7 @@ stay out of reach.
 
 - **Where scripts come from**: `ui.vsh` shipped in the app package (the app's
   default look and layout), then the user's override
-  (a per-user file such as `/USER/<name>/APPS/<app>.vsh`; path to be decided) if present, loaded after it, so the user wins.
+  (`/home/<user>/apps/<app id>.vsh`, decided in N3) if present, loaded after it, so the user wins.
   Same limits as the shell: bounded steps, bounded recursion.
 - **What a script controls**:
   - *Theme and fonts*: the app inherits the system `THEME` object; the script
@@ -453,6 +453,96 @@ stay out of reach.
   - `ui_runtime` instances get a target: desktop (today) or a window's
     content area.
   - A `canvas` element kind.
+
+**As built in N3** (2026-12-13):
+
+- *Calls* (ABI 1.2): `veil_ui_open(spec, &window)` (needs `ui.script`; a
+  `VeilWindowSpec` gives the content size, 0 for 480 x 360, and a title, ""
+  for the app's name), `veil_ui_close`, `veil_ui_set(window, name, len,
+  &value)` (a `VeilValue`: none, bool, int, float or a string up to 64 KiB;
+  `THEME` and `APP_THEME` can't be set this way), `veil_ui_next_event(window,
+  &event, timeout_ms)`, `veil_ui_reload`, `veil_ui_canvas_info` and
+  `veil_ui_canvas_present`. An app has at most 16 windows. The Rust `veil`
+  crate wraps them as `veil::ui::Window` and `veil::ui::Event`.
+- *Events* (`VeilUiEvent`, 1144 bytes, `size` set by the caller):
+  - `EMIT`: a script's `emit(name[, value])`.
+  - `CLOSE`: the close button. The app decides whether to close; a second
+    press while that event is still unread ends the app.
+  - `CANVAS`: a canvas's size, once it has one and on every change.
+  - `POINTER`: press, drag or release on a canvas, in its own pixels; drags
+    are merged, and once a press lands on a canvas it keeps the pointer
+    until release.
+  - `KEY`: a character, or a key's name (`left`, `page_up`, `f5`...).
+  - `ERROR`: a script's error, also written to the kernel log.
+  - `RELOADED`.
+  
+  A window queues at most 256 events. Past that they are dropped, and the
+  next event read carries `VEIL_UI_EVENT_LOST`. A name or text cut to fit
+  carries `TRUNCATED`. A reader sleeps on the window's event count
+  (`sched::futex`), with no polling.
+- *Scripts*:
+  - Each window has its own interpreter and element tree
+    (`ui_runtime::Shell::for_window`, `src/native/ui.rs`). It loads the
+    manifest's `ui` scripts, which must be inside the app's folder, then the
+    user's override `/home/<user>/apps/<app id>.vsh`, which needs
+    `ui.user_script`; without it the override is skipped and the refusal
+    logged.
+  - The app's variables are written again after the scripts load, then
+    `on_event start` runs.
+  - Imports work from the app's folder, `/THEMES` and the user's apps
+    folder.
+  - Host functions: `time`, `print` (kernel log), `emit`, `destroy`, and
+    `notify(title, text)` (needs `ui.notify` and is logged). Nothing else
+    outside the window is reachable.
+  - Element kinds are the shell's plus `canvas`.
+  - Handlers run on the GUI loop, at most 16 per window per frame, each
+    with the shell's step limit. Loading and `start` run in the app's own
+    `veil_ui_open` / `veil_ui_reload` call.
+- *Theme*:
+  - `THEME` is the system's (the shell's THEME, or one built from the
+    palette in use), with every `set APP_THEME = {...}` laid over it in
+    order. So the override changes only the keys it names.
+  - Accepted keys are the palette colours plus `surface_sunken` and
+    `on_accent`, `border_radius` (0–64), `font_family` and `font_size`
+    (4–128). `high_contrast` stays the system's.
+  - The window's frame (title bar, border, buttons) takes the same colours
+    (`DesktopWindow::palette`).
+  - A system theme change reaches open windows (`THEME_GEN`).
+- *Canvas*:
+  - The app presents straight-alpha BGRA (`VEIL_PIXEL_BGRA8`). The kernel
+    **copies** the part that fits the canvas and premultiplies it.
+  - This differs from the "shared pixel buffer" above: a copy needs no
+    page sharing with the compositor, and the app can reuse its buffer at
+    once.
+  - An app's canvases hold at most 4M pixels together.
+  - A reload empties them, and the app is told their sizes again.
+- *Keyboard*: Tab and Shift+Tab move between the window's elements.
+  While one has the focus, the arrows, Home/End, Enter and Space are
+  theirs; otherwise every key is a `KEY` event.
+- *Manifest*: the header's reserved word is now `flags`.
+  `VEIL_MANIFEST_NO_CONSOLE` (veilpack's `console = false`, ABI ≥ 1.2)
+  means the app gets no console window. An unknown flag is refused.
+- *Terminal*: `APPUI` lists the app windows (elements, unread events,
+  `APP_THEME` keys). `APPUI RELOAD <app id, its last part, or a window
+  number>` loads their scripts again. `CP <from> <to>` copies a file, for
+  example to start an override from one an app ships.
+- *Sample*: `sdk/tests/ui_demo` (Rust). Its window, `storage/tests/ui_demo/`
+  with `ui.vsh` and `example_override.vsh`, is defined entirely by
+  `ui.vsh`: a title, a live `Count` label the app writes, three buttons
+  that `emit`, a canvas the app draws in and dots where it is dragged, and
+  a status line. Checked in QEMU:
+  - the buttons, drawing, `c` to clear, named keys and maximising (the
+    canvas is resized and redrawn) all work;
+  - `CP /tests/ui_demo/example_override.vsh
+    /home/tester/apps/org.veilos.tests.ui_demo.vsh`, then `APPUI RELOAD
+    ui_demo`, changes the window's colours, title bar, corner radius and
+    font (Cascadia Mono to Poppins 16), keeping the count;
+  - the close button ends the app with code 0.
+
+**Left for later** from this section: `WINDOW_SHAPE` (rounded or masked
+windows, with hit-testing and the shadow) and `WINDOW_FRAME = "none" |
+"script"`. Both need the compositor's damage tracking to follow a shape. A
+bitmap the app shares instead of copies could come with the GPU path (WDDM).
 
 ### 7. Abilities and security
 
@@ -736,7 +826,7 @@ Win32 plans.
 | **N0** (done) | Pick `VEIL_BASE`. Create `veil_abi` (numbers, structs, status codes), the `veil.dll` skeleton, the `veil` Rust crate, `veil.h`/`veil.lib` generation, and `veilpack`. Delete `NativeSubsystem` + `toolchain::dispatch_native_syscall`. | `cargo check` passes for kernel and the new crates; `veilpack` turns a linked PE into a native one and rejects one that imports `kernel32`. |
 | **N1** (done) | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
 | **N2** (done) | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
-| **N3** | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
+| **N3** (done) | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
 | **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |

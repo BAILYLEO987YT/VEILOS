@@ -38,7 +38,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{CrewGroup, CrewSpec, FileInfo, Handle, Status, Topology};
+    use veil_abi::{CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, Image, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -78,6 +78,13 @@ pub mod ffi {
         pub fn veil_crew_wait(group: *mut CrewGroup);
         pub fn veil_crew_workers() -> u32;
         pub fn veil_crew_shutdown() -> Status;
+        pub fn veil_ui_open(spec: *const WindowSpec, out: *mut Handle) -> Status;
+        pub fn veil_ui_close(window: Handle) -> Status;
+        pub fn veil_ui_set(window: Handle, name: *const u8, name_len: u64, value: *const Value) -> Status;
+        pub fn veil_ui_next_event(window: Handle, event: *mut UiEvent, timeout_ms: u64) -> Status;
+        pub fn veil_ui_reload(window: Handle) -> Status;
+        pub fn veil_ui_canvas_info(window: Handle, id: *const u8, id_len: u64, info: *mut CanvasInfo) -> Status;
+        pub fn veil_ui_canvas_present(window: Handle, id: *const u8, id_len: u64, image: *const Image) -> Status;
         /// The stack probe compilers call for frames of 4 KiB or more
         /// (declared so the import is there; never called from Rust code).
         pub fn __chkstk();
@@ -554,5 +561,225 @@ pub mod fs {
     /// Whether `e` means the file isn't there.
     pub fn is_not_found(e: &Error) -> bool {
         e.0 == veil_abi::status::NOT_FOUND
+    }
+}
+
+pub mod ui {
+    //! App windows whose content a VSH script (`ui.vsh`) defines
+    //! (NATIVE_ABI_DESIGN.md §6). Needs the `ui.script` ability.
+    use super::{check, Handle, Result};
+    use alloc::string::String;
+    pub use veil_abi::{event_flags, event_kind, pointer_action, ui as limits, CanvasInfo, Image, UiEvent, WindowSpec};
+
+    /// A value written into a script variable (`Window::set`).
+    #[derive(Clone, Copy, Debug)]
+    pub enum Value<'a> {
+        None,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(&'a str),
+    }
+
+    /// What a script's `emit(name, value)` gave.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum EventValue {
+        None,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(String),
+    }
+
+    /// A press, a move while pressed, or a release, on a canvas.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Pointer {
+        Press,
+        Release,
+        Drag,
+    }
+
+    /// What happened in a window.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Event {
+        /// A script called `emit(name, value)`.
+        Emit { name: String, value: EventValue },
+        /// The close button: the app decides (close the window, or not).
+        /// Pressed again before the app read this, the app is ended.
+        Close,
+        /// A canvas's size, when it has one and each time it changes. Its
+        /// pixels start empty: present an image.
+        Canvas { id: String, width: u32, height: u32 },
+        /// A key typed in the window: a character, or a key without one by
+        /// name (`left`, `page_up`, `f5`...).
+        Key { ch: Option<char>, name: String },
+        /// A script's problem (it failed to load, or a handler stopped).
+        Error(String),
+        /// The window's scripts loaded again (`reload`, or the user's
+        /// `APPUI RELOAD`): its variables were written again; its canvases
+        /// are empty until presented again.
+        Reloaded,
+        /// The pointer on a canvas, in its own pixels.
+        Pointer { id: String, action: Pointer, x: i32, y: i32 },
+    }
+
+    /// An event, with what was lost on the way.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Received {
+        pub event: Event,
+        /// A name or text was cut to fit (`limits::NAME_MAX`, `TEXT_MAX`).
+        pub truncated: bool,
+        /// Events were dropped before this one (more than
+        /// `limits::EVENTS_MAX` waited unread).
+        pub lost: bool,
+    }
+
+    fn text(bytes: &[u8], len: u32) -> String {
+        let n = (len as usize).min(bytes.len());
+        String::from_utf8_lossy(&bytes[..n]).into_owned()
+    }
+
+    impl Received {
+        /// The event the kernel wrote.
+        pub fn from_raw(e: &UiEvent) -> Option<Received> {
+            let name = || text(&e.name, e.name_len);
+            let event = match e.kind {
+                event_kind::EMIT => Event::Emit {
+                    name: name(),
+                    value: match e.value_kind {
+                        veil_abi::value_kind::BOOL => EventValue::Bool(e.int_value != 0),
+                        veil_abi::value_kind::INT => EventValue::Int(e.int_value),
+                        veil_abi::value_kind::FLOAT => EventValue::Float(e.float_value),
+                        veil_abi::value_kind::STRING => EventValue::Str(text(&e.text, e.text_len)),
+                        _ => EventValue::None,
+                    },
+                },
+                event_kind::CLOSE => Event::Close,
+                event_kind::CANVAS => Event::Canvas { id: name(), width: e.width, height: e.height },
+                event_kind::KEY => Event::Key {
+                    ch: if e.text_len > 0 { char::from_u32(e.int_value as u32) } else { None },
+                    name: name(),
+                },
+                event_kind::ERROR => Event::Error(text(&e.text, e.text_len)),
+                event_kind::RELOADED => Event::Reloaded,
+                event_kind::POINTER => Event::Pointer {
+                    id: name(),
+                    action: match e.int_value {
+                        pointer_action::PRESS => Pointer::Press,
+                        pointer_action::RELEASE => Pointer::Release,
+                        _ => Pointer::Drag,
+                    },
+                    x: e.x,
+                    y: e.y,
+                },
+                _ => return None,
+            };
+            Some(Received { event, truncated: e.flags & event_flags::TRUNCATED != 0, lost: e.flags & event_flags::LOST != 0 })
+        }
+    }
+
+    /// A window, closed when dropped.
+    #[derive(Debug)]
+    pub struct Window(Handle);
+
+    impl Window {
+        /// Opens a window `width` x `height` (0: the default size) titled
+        /// `title` ("": the app's name), its content from the manifest's
+        /// `ui` scripts and the user's override.
+        pub fn open(title: &str, width: u32, height: u32) -> Result<Window> {
+            let spec = WindowSpec {
+                size: core::mem::size_of::<WindowSpec>() as u32,
+                flags: 0,
+                width,
+                height,
+                title: title.as_ptr() as u64,
+                title_len: title.len() as u64,
+            };
+            let mut h: Handle = 0;
+            check(unsafe { super::ffi::veil_ui_open(&spec, &mut h) })?;
+            Ok(Window(h))
+        }
+
+        /// Writes the script variable `name`; live properties that read it
+        /// update. Kept across a reload.
+        pub fn set(&self, name: &str, value: Value) -> Result<()> {
+            let mut v = veil_abi::Value::default();
+            match value {
+                Value::None => v.kind = veil_abi::value_kind::NONE,
+                Value::Bool(b) => {
+                    v.kind = veil_abi::value_kind::BOOL;
+                    v.int_value = b as i64;
+                }
+                Value::Int(i) => {
+                    v.kind = veil_abi::value_kind::INT;
+                    v.int_value = i;
+                }
+                Value::Float(f) => {
+                    v.kind = veil_abi::value_kind::FLOAT;
+                    v.float_value = f;
+                }
+                Value::Str(s) => {
+                    v.kind = veil_abi::value_kind::STRING;
+                    v.str = s.as_ptr() as u64;
+                    v.str_len = s.len() as u64;
+                }
+            }
+            check(unsafe { super::ffi::veil_ui_set(self.0, name.as_ptr(), name.len() as u64, &v) }).map(|_| ())
+        }
+
+        /// The next event, waiting up to `timeout_ms` (Some(0): don't wait;
+        /// None: no limit). Err(VEIL_TIMEOUT) if none came.
+        pub fn next_event(&self, timeout_ms: Option<u64>) -> Result<Received> {
+            let mut e = UiEvent::default();
+            loop {
+                check(unsafe { super::ffi::veil_ui_next_event(self.0, &mut e, timeout_ms.unwrap_or(veil_abi::WAIT_FOREVER)) })?;
+                // A kind this SDK doesn't know (a newer kernel's): skipped.
+                if let Some(r) = Received::from_raw(&e) {
+                    return Ok(r);
+                }
+            }
+        }
+
+        /// Loads the window's scripts again from their files.
+        pub fn reload(&self) -> Result<()> {
+            check(unsafe { super::ffi::veil_ui_reload(self.0) }).map(|_| ())
+        }
+
+        /// The size of the canvas whose `id` is `id`, in pixels (0 x 0 until
+        /// laid out).
+        pub fn canvas_size(&self, id: &str) -> Result<(u32, u32)> {
+            let mut info = CanvasInfo { size: core::mem::size_of::<CanvasInfo>() as u32, ..Default::default() };
+            check(unsafe { super::ffi::veil_ui_canvas_info(self.0, id.as_ptr(), id.len() as u64, &mut info) })?;
+            Ok((info.width, info.height))
+        }
+
+        /// Shows `pixels` (0xAARRGGBB, straight alpha; `stride` pixels a
+        /// row) in the canvas `id`. They are copied: the buffer is free
+        /// again when this returns. What doesn't fit the canvas is cut.
+        pub fn present(&self, id: &str, pixels: &[u32], width: u32, height: u32, stride: u32) -> Result<()> {
+            if stride < width || (height > 0 && pixels.len() < (stride as usize) * (height as usize - 1) + width as usize) {
+                return Err(super::Error(veil_abi::status::INVALID_ARGUMENT));
+            }
+            let img = Image {
+                size: core::mem::size_of::<Image>() as u32,
+                format: veil_abi::pixel_format::BGRA8,
+                width,
+                height,
+                stride: stride as u64 * 4,
+                pixels: pixels.as_ptr() as u64,
+            };
+            check(unsafe { super::ffi::veil_ui_canvas_present(self.0, id.as_ptr(), id.len() as u64, &img) }).map(|_| ())
+        }
+
+        /// The kernel's handle.
+        pub fn handle(&self) -> Handle {
+            self.0
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe { super::ffi::veil_ui_close(self.0) };
+        }
     }
 }
