@@ -67,12 +67,15 @@ struct Mapping {
     file: Handle,
     size: u64,
     writable: bool,
+    /// Created PAGE_EXECUTE_READWRITE: its contents are executable (they
+    /// are shared by every view, so executable for all of them).
+    executable: bool,
     /// The contents (VirtualAlloc'd), and how many views are open.
     base: usize,
     views: u32,
 }
 
-const EMPTY: Mapping = Mapping { handle: 0, file: 0, size: 0, writable: false, base: 0, views: 0 };
+const EMPTY: Mapping = Mapping { handle: 0, file: 0, size: 0, writable: false, executable: false, base: 0, views: 0 };
 static mut TABLE: [Mapping; 128] = [EMPTY; 128];
 static LOCK: AtomicBool = AtomicBool::new(false);
 
@@ -136,7 +139,7 @@ pub unsafe extern "system" fn CreateFileMappingW(file: Handle, _sa: usize, prote
     }
     let ok = with(|t| match t.iter_mut().find(|m| m.handle == 0) {
         Some(m) => {
-            *m = Mapping { handle, file: own, size, writable, base: 0, views: 0 };
+            *m = Mapping { handle, file: own, size, writable, executable: protect & 0xFF == PAGE_EXECUTE_READWRITE, base: 0, views: 0 };
             true
         }
         None => false,
@@ -216,7 +219,9 @@ fn contents(i: usize) -> Option<usize> {
     if m.base != 0 {
         return Some(m.base);
     }
-    let base = unsafe { crate::mem::VirtualAlloc(0, m.size as usize, 0x3000, 0x04) };
+    // NX unless the mapping is PAGE_EXECUTE_READWRITE (DEP).
+    let protect = if m.executable { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE };
+    let base = unsafe { crate::mem::VirtualAlloc(0, m.size as usize, 0x3000, protect) };
     if base == 0 {
         return None;
     }

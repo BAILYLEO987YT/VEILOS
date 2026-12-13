@@ -629,10 +629,16 @@ fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type:
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_free(base, size as usize, free_type as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r);
+        crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
     }
     match r {
-        Ok(()) => status::SUCCESS,
+        Ok(stale) => {
+            // The target's other threads, on other CPUs, may have the pages
+            // in their TLBs: they forget them before the frames go to anyone
+            // else. The VAD's lock is released by now (see StaleTlb).
+            stale.finish(target.cr3);
+            status::SUCCESS
+        }
         Err(e) => st(e),
     }
 }
@@ -667,7 +673,10 @@ fn map_view(proc: &Process, file: u64, offset: u64, size: u64, out: u64) -> NtSt
 /// VEIL_UNMAP_VIEW(addr): not one of these views if it fails.
 fn unmap_view(proc: &Process, addr: u64) -> NtStatus {
     match crate::nt::demand::remove_view(addr) {
-        Some((base, _)) => {
+        Some((base, _, stale)) => {
+            // Its pages leave other CPUs' TLBs before the address can be
+            // handed out again or the frames freed.
+            stale.finish(proc.cr3);
             proc.vad.lock().forget(base);
             status::SUCCESS
         }
@@ -685,10 +694,13 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
         target.vad.lock().virtual_protect(base, size as usize, new as u32)
     });
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r);
+        crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r.as_ref().map(|(old, _)| *old));
     }
     match r {
-        Ok(old) => {
+        Ok((old, stale)) => {
+            // Until the target's other CPUs have flushed, the old protection
+            // still holds there. The VAD's lock is released by now.
+            stale.finish(target.cr3);
             if ptr_ok(old_ptr, 4) {
                 unsafe { *(old_ptr as *mut u32) = old };
             }

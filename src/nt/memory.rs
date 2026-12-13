@@ -161,6 +161,117 @@ impl VadEntry {
 }
 
 // =====================================================================
+// -----| Changes other CPUs haven't seen yet |-----
+// =====================================================================
+//
+// A process's threads run on several CPUs (nt/process.rs start_thread), and
+// each CPU caches translations in its own TLB: the invlpg that follows a
+// page-table change only reaches the CPU that made it. Until the others have
+// flushed (smp::tlb_shootdown), a page that was unmapped is still readable
+// and writable there, and a permission taken away still holds there. So a
+// frame unmapped from a live address space is freed only after the
+// shootdown, or another CPU could write into it once it belongs to someone
+// else.
+
+/// What a change to a user address space leaves for `finish`: the range
+/// other CPUs must flush, the frames that come free once they have, and the
+/// sections whose views were taken away (the last reference to a section
+/// frees its pages, `SectionObject::drop`).
+///
+/// `finish` waits for the other CPUs, so it is called holding no spinlock
+/// another CPU could be spinning on with interrupts off (see
+/// `smp::tlb_shootdown`). In particular not a VAD lock or nt_demand's: a
+/// thread of the process that faults on another CPU takes those in its page
+/// fault handler, with interrupts off. Dropped without `finish`, its frames
+/// are never freed (leaked, never reused while still reachable).
+#[must_use = "other CPUs are flushed, and the frames freed, only by `finish`"]
+pub struct StaleTlb {
+    start: u64,
+    end: u64,
+    frames: Vec<PhysFrame>,
+    sections: Vec<Arc<SectionObject>>,
+}
+
+impl StaleTlb {
+    pub const fn new() -> Self {
+        Self { start: u64::MAX, end: 0, frames: Vec::new(), sections: Vec::new() }
+    }
+
+    /// The translations of `start .. end` changed.
+    pub fn range(&mut self, start: u64, end: u64) {
+        if start < end {
+            self.start = self.start.min(start);
+            self.end = self.end.max(end);
+        }
+    }
+
+    /// The page at `addr` was unmapped; `frame` (if it's the page's own, to
+    /// free) comes free once the other CPUs have forgotten it.
+    pub fn page(&mut self, addr: u64, frame: Option<PhysFrame>) {
+        self.range(addr, addr + 0x1000);
+        self.frames.extend(frame);
+    }
+
+    /// Keep `section` until the other CPUs have forgotten its pages.
+    pub fn keep(&mut self, section: Arc<SectionObject>) {
+        self.sections.push(section);
+    }
+
+    /// Have every CPU forget the changed translations of the address space
+    /// at `cr3`, then free the frames. Holding no spinlock (see above).
+    pub fn finish(self, cr3: u64) {
+        if self.start < self.end {
+            crate::arch::smp::tlb_shootdown(cr3, self.start, self.end);
+        }
+        self.free();
+    }
+
+    /// Free the frames without a shootdown: only where no other CPU can have
+    /// the pages in its TLB. Either no thread was ever told their address (an
+    /// allocation undone before it returned), or no thread of the process is
+    /// left (its teardown, after the last one is out: a CPU that ran one
+    /// loaded another CR3 since, which flushed its pages, as there are no
+    /// PCIDs and user pages aren't global). This CPU flushed them as they
+    /// were unmapped.
+    pub fn finish_local(self) {
+        self.free();
+    }
+
+    fn free(self) {
+        for f in self.frames {
+            memory::deallocate_frame(f);
+        }
+        drop(self.sections);
+    }
+}
+
+/// Unmap `page` from the active tables and return its frame, flushing this
+/// CPU's TLB (other CPUs: `StaleTlb`). A PAGE_NOACCESS page counts: its
+/// entry keeps the frame with PRESENT clear, which the x86_64 crate's
+/// `unmap` turns down as "not mapped" (it would stay in the page table, its
+/// frame lost). None if nothing is mapped there.
+pub(crate) fn take_page(mapper: &mut impl Mapper<Size4KiB>, page: Page<Size4KiB>) -> Option<PhysFrame> {
+    // A used entry, present or not.
+    let frame = mapper.translate_page(page).ok()?;
+    match mapper.unmap(page) {
+        Ok((f, flush)) => {
+            flush.flush();
+            Some(f)
+        }
+        Err(_) => {
+            // Not present: give it PRESENT for `unmap`'s sake, kernel-only
+            // and read-only, so no program can use it in between.
+            let kernel_ro = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+            unsafe { mapper.update_flags(page, kernel_ro).ok()?.ignore() };
+            let (f, flush) = mapper.unmap(page).ok()?;
+            flush.flush();
+            debug_assert_eq!(f, frame);
+            Some(f)
+        }
+    }
+}
+
+// =====================================================================
 // -----| VadSpace — the process's virtual address book |-----
 // =====================================================================
 
@@ -409,7 +520,8 @@ impl VadSpace {
         self.entries.sort_by_key(|e| e.base);
         if let Err(e) = self.commit_range_flags(base, size, protect, flags) {
             // Out of frames part-way: give back what was mapped, and the range.
-            self.decommit_range(base, size);
+            // Its address was never returned, so no other thread has used it.
+            self.decommit_range(base, size).finish_local();
             self.entries.retain(|e| e.base != base);
             return Err(e);
         }
@@ -430,10 +542,7 @@ impl VadSpace {
         let mut frames = Vec::new();
         for i in 0..vad.size / 0x1000 {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vad.base + i as u64 * 0x1000));
-            if let Ok((frame, flush)) = mapper.unmap(page) {
-                flush.flush();
-                frames.push(frame);
-            }
+            frames.extend(take_page(&mut mapper, page));
         }
         Ok((vad.size, frames))
     }
@@ -502,12 +611,16 @@ impl VadSpace {
 
     // ----- VirtualFree -----
 
+    /// Unmap (in the active tables) what `addr`/`size`/`free_type` frees.
+    /// The frames are not freed yet: other CPUs running the process's
+    /// threads may still have the pages in their TLBs. The caller drops this
+    /// VAD's lock, then calls `finish` on what this returns.
     pub fn virtual_free(
         &mut self,
         addr: u64,
         size: usize,
         free_type: u32,
-    ) -> Result<(), u64> {
+    ) -> Result<StaleTlb, u64> {
         let addr = align_down(addr, 0x1000);
 
         if free_type & MEM_RELEASE != 0 {
@@ -517,52 +630,67 @@ impl VadSpace {
                 .ok_or(STATUS_INVALID_PARAMETER)?;
             let vad = self.entries.remove(idx);
             if vad.state == VadState::Committed {
-                self.decommit_range(vad.base, vad.size);
+                return Ok(self.decommit_range(vad.base, vad.size));
             }
-            return Ok(());
+            return Ok(StaleTlb::new());
         }
 
         if free_type & MEM_DECOMMIT != 0 {
             let size = align_up(size, 0x1000);
-            self.decommit_range(addr, size);
+            let stale = self.decommit_range(addr, size);
             if let Some(vad) = self.find_mut(addr) {
                 vad.state = VadState::Reserved;
             }
-            return Ok(());
+            return Ok(stale);
         }
 
         Err(STATUS_INVALID_PARAMETER)
     }
 
-    fn decommit_range(&self, base: u64, size: usize) {
+    /// Unmap the pages of `base .. base + size` that are mapped (pages never
+    /// committed are skipped), in the active tables. Their frames come back
+    /// in the `StaleTlb`, to free once other CPUs have forgotten them.
+    fn decommit_range(&self, base: u64, size: usize) -> StaleTlb {
         let mut mapper = unsafe { memory::get_mapper() };
+        let mut stale = StaleTlb::new();
         let num_pages = size / 0x1000;
         for i in 0..num_pages {
-            let vaddr = VirtAddr::new(base + (i as u64 * 0x1000));
-            let page  = Page::<Size4KiB>::containing_address(vaddr);
-            // Unmap and free; pages never committed are skipped.
-            let _ = memory::unmap_and_free_page(page, &mut mapper);
+            let vaddr = base + (i as u64 * 0x1000);
+            let page  = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
+            if let Some(frame) = take_page(&mut mapper, page) {
+                stale.page(vaddr, Some(frame));
+            }
         }
+        stale
     }
 
     /// Process exit: free every private allocation's memory. (Image and
-    /// loader regions belong to the loader's page list.)
+    /// loader regions belong to the loader's page list.) Runs once the last
+    /// thread is out (nt/process.rs thread_stopped), so no shootdown.
     pub fn release_all(&mut self) {
         for e in core::mem::take(&mut self.entries) {
             if e.vad_type == VadType::Private && e.state == VadState::Committed {
-                self.decommit_range(e.base, e.size);
+                self.decommit_range(e.base, e.size).finish_local();
             }
         }
     }
 
     // ----- VirtualProtect -----
 
+    /// Change the protection of the committed pages of `addr .. addr +
+    /// size` (in the active tables), returning the old protection and the
+    /// range other CPUs must flush: until they have, the old permissions
+    /// still hold there. That matters both ways: a permission taken away
+    /// still allows the access, and one given still faults (the page fault
+    /// handler doesn't take a protection fault on a page that now allows it
+    /// as spurious: the program gets an access violation). The caller drops
+    /// this VAD's lock, then calls `finish` on it.
     pub fn virtual_protect(
         &mut self,
         addr: u64,
         size: usize,
         new_protect: u32,
-    ) -> Result<u32, u64> {
+    ) -> Result<(u32, StaleTlb), u64> {
         let addr = align_down(addr, 0x1000);
         let size = align_up(size, 0x1000);
 
@@ -573,26 +701,29 @@ impl VadSpace {
         // The old protection is the first page's own: one VAD entry covers a
         // whole image, whose sections differ (MinGW's pseudo-relocations
         // restore what this returns on .data pages).
-        // The old protection is the first page's own: one VAD entry covers a
-        // whole image, whose sections differ.
         let old_protect = crate::nt::demand::page_flags(addr).map_or(vad.protect, flags_to_protect);
         vad.protect = new_protect;
 
         let new_flags = nt_protect_to_page_flags(new_protect);
         let num_pages  = size / 0x1000;
+        let mut stale = StaleTlb::new();
 
         for i in 0..num_pages {
-            let vaddr = VirtAddr::new(addr + (i as u64 * 0x1000));
-            let page  = Page::<Size4KiB>::containing_address(vaddr);
-            if let Ok(phys_frame) = mapper.translate_page(page) {
-                if let Ok((_old_frame, flush)) = mapper.unmap(page) {
-                    flush.flush();
-                }
-                memory::map_page(page, phys_frame, new_flags, &mut mapper, &mut GlobalFrameAllocator);
+            let vaddr = addr + (i as u64 * 0x1000);
+            let page  = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
+            // The flags are rewritten in place, frame kept: unmapping and
+            // mapping again would leave the page absent for a moment, and a
+            // thread on another CPU touching it then would take an access
+            // violation. Fails only where nothing is mapped (a page never
+            // committed), which stays so. A PAGE_NOACCESS page's entry keeps
+            // its frame, so it comes back here too.
+            if let Ok(flush) = unsafe { mapper.update_flags(page, new_flags) } {
+                flush.flush();
+                stale.page(vaddr, None);
             }
         }
 
-        Ok(old_protect)
+        Ok((old_protect, stale))
     }
 
     // ----- VirtualQuery -----
@@ -715,13 +846,16 @@ impl VadSpace {
         let mut buf = [0u8; 4096];
         unsafe { core::ptr::copy_nonoverlapping(vaddr.as_ptr::<u8>(), buf.as_mut_ptr(), 4096); }
 
-        // Remap as private writable.
+        // Remap as private writable; executable only if the shared page was
+        // (PAGE_EXECUTE_WRITECOPY), so a PAGE_WRITECOPY page stays NX.
+        let exec = crate::nt::demand::page_flags(page_base)
+            .is_some_and(|f| !f.contains(PageTableFlags::NO_EXECUTE));
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        if !exec {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
         if let Ok((_f, flush)) = mapper.unmap(page) { flush.flush(); }
-        memory::map_page(
-            page, frame,
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-            &mut mapper, &mut GlobalFrameAllocator,
-        );
+        memory::map_page(page, frame, flags, &mut mapper, &mut GlobalFrameAllocator);
 
         // Restore contents into the new private frame.
         unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), vaddr.as_mut_ptr::<u8>(), 4096); }
@@ -729,7 +863,7 @@ impl VadSpace {
         // Upgrade protection on the VAD.
         if let Some(vad_mut) = self.find_mut(page_base) {
             vad_mut.vad_type  = VadType::Private;
-            vad_mut.protect   = PAGE_READWRITE;
+            vad_mut.protect   = if exec { PAGE_EXECUTE_RW } else { PAGE_READWRITE };
         }
         println!("[NTMEM] CoW fault handled at {:#X}", fault_addr);
         Ok(())
@@ -801,24 +935,30 @@ pub fn nt_protect_to_page_flags(protect: u32) -> PageTableFlags {
     let core_protect = protect & 0xFF; // Strip modifier flags
     let mut flags    = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
 
+    // DEP: only the PAGE_EXECUTE_* protections leave NX clear (EFER.NXE is
+    // on, so the bit is honoured). A program that writes code into data
+    // memory must VirtualProtect it to PAGE_EXECUTE_* first, as on Windows.
     match core_protect {
         PAGE_NOACCESS => {
             flags.remove(PageTableFlags::PRESENT);
+            flags |= PageTableFlags::NO_EXECUTE;
         }
         PAGE_READONLY | PAGE_WRITECOPY => {
             // Read-only; CoW pages start read-only and get a private writable copy on fault.
+            flags |= PageTableFlags::NO_EXECUTE;
         }
         PAGE_READWRITE => {
-            flags |= PageTableFlags::WRITABLE;
+            flags |= PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
         }
         PAGE_EXECUTE | PAGE_EXECUTE_READ => {
-            // Default is executable in x86_64 paging (NX not set).
+            // Executable: NX stays clear.
         }
         PAGE_EXECUTE_RW | PAGE_EXECUTE_WRITECOPY => {
             flags |= PageTableFlags::WRITABLE;
         }
         _ => {
-            // Unknown — default to readable.
+            // Unknown (Windows rejects these): readable, not executable.
+            flags |= PageTableFlags::NO_EXECUTE;
         }
     }
 
@@ -873,8 +1013,15 @@ pub fn dispatch_nt_memory_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
             let addr      = arg0;
             let size      = arg1 as usize;
             let free_type = arg2 as u32;
-            match process.vad.lock().virtual_free(addr, size, free_type) {
-                Ok(_)  => { println!("[NTMEM] NtFreeVirtualMemory: {:#X}", addr); STATUS_SUCCESS }
+            // The VAD's lock is dropped at the end of this statement, before
+            // the shootdown. The pages were unmapped from the active tables.
+            let freed = process.vad.lock().virtual_free(addr, size, free_type);
+            match freed {
+                Ok(stale) => {
+                    stale.finish(crate::mm::address_space::active());
+                    println!("[NTMEM] NtFreeVirtualMemory: {:#X}", addr);
+                    STATUS_SUCCESS
+                }
                 Err(e) => { println!("[NTMEM] NtFreeVirtualMemory failed: {:#X}", e); e }
             }
         }
@@ -885,8 +1032,10 @@ pub fn dispatch_nt_memory_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
             let addr        = arg0;
             let size        = arg1 as usize;
             let new_protect = arg2 as u32;
-            match process.vad.lock().virtual_protect(addr, size, new_protect) {
-                Ok(old) => {
+            let changed = process.vad.lock().virtual_protect(addr, size, new_protect);
+            match changed {
+                Ok((old, stale)) => {
+                    stale.finish(crate::mm::address_space::active());
                     println!("[NTMEM] NtProtectVirtualMemory: {:#X} protect {:#x}->{:#x}", addr, old, new_protect);
                     STATUS_SUCCESS
                 }

@@ -79,6 +79,9 @@ fn crt_free(base: u64) -> bool {
             }
         }
     }
+    // The program's other threads, on other CPUs, may still have the pages
+    // in their TLBs; the range can be handed out again once they've flushed.
+    crate::arch::smp::tlb_shootdown(crate::mm::address_space::active(), base, base + num_pages as u64 * 4096);
     true
 }
 
@@ -137,7 +140,8 @@ fn tpool_alloc() -> u64 {
         crate::mm::memory::map_page(page, frame,
             x86_64::structures::paging::PageTableFlags::PRESENT |
             x86_64::structures::paging::PageTableFlags::WRITABLE |
-            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE,
+            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
+            x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
             &mut mapper, &mut fa);
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, 4096); }
         addr
@@ -341,15 +345,19 @@ impl Subsystem for WindowsSubsystem {
                         core::sync::atomic::Ordering::Relaxed,
                     )
                 };
+                // Always writable (this path never could change protection),
+                // executable only for a PAGE_EXECUTE_* protection (DEP).
+                let mut flags = x86_64::structures::paging::PageTableFlags::PRESENT
+                    | x86_64::structures::paging::PageTableFlags::WRITABLE
+                    | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
+                if !matches!(arg3 as u32 & 0xFF, 0x10 | 0x20 | 0x40 | 0x80) {
+                    flags |= x86_64::structures::paging::PageTableFlags::NO_EXECUTE;
+                }
                 for i in 0..num_pages {
                     let page = x86_64::structures::paging::Page::containing_address(
                         x86_64::VirtAddr::new(addr + (i as u64 * 4096)));
                     if let Some(frame) = crate::mm::memory::allocate_frame() {
-                        crate::mm::memory::map_page(page, frame,
-                            x86_64::structures::paging::PageTableFlags::PRESENT |
-                            x86_64::structures::paging::PageTableFlags::WRITABLE |
-                            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE,
-                            &mut mapper, &mut fa);
+                        crate::mm::memory::map_page(page, frame, flags, &mut mapper, &mut fa);
                     } else { return 0; }
                 }
                 // Zero the allocated memory (MEM_COMMIT zeroes pages)
@@ -380,7 +388,8 @@ impl Subsystem for WindowsSubsystem {
                         crate::mm::memory::map_page(page, frame,
                             x86_64::structures::paging::PageTableFlags::PRESENT |
                             x86_64::structures::paging::PageTableFlags::WRITABLE |
-                            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE,
+                            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
+                            x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
                             &mut mapper, &mut fa);
                     } else { return 0; }
                 }
@@ -579,7 +588,8 @@ impl Subsystem for WindowsSubsystem {
                     crate::mm::memory::map_page(page, frame,
                         x86_64::structures::paging::PageTableFlags::PRESENT |
                         x86_64::structures::paging::PageTableFlags::WRITABLE |
-                        x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE,
+                        x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
+                        x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
                         &mut mapper, &mut fa);
                 }
                 // Zero pages — frames contain physical memory leftovers.
@@ -1351,7 +1361,8 @@ impl Subsystem for WindowsSubsystem {
                     crate::mm::memory::map_page(page, frame,
                         x86_64::structures::paging::PageTableFlags::PRESENT |
                         x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-                        x86_64::structures::paging::PageTableFlags::WRITABLE,
+                        x86_64::structures::paging::PageTableFlags::WRITABLE |
+                        x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
                         &mut mapper, &mut fa);
                 }
                 // Register so free() can unmap the correct number of pages.
@@ -1394,7 +1405,8 @@ impl Subsystem for WindowsSubsystem {
                     crate::mm::memory::map_page(page, frame,
                         x86_64::structures::paging::PageTableFlags::PRESENT |
                         x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-                        x86_64::structures::paging::PageTableFlags::WRITABLE,
+                        x86_64::structures::paging::PageTableFlags::WRITABLE |
+                        x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
                         &mut mapper, &mut fa);
                 }
                 // calloc guarantees zero-initialised memory.
