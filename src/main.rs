@@ -803,6 +803,11 @@ async fn gui_refresh_task() {
     let mut diag_full_cycles: u64 = 0;
     // Per-stage split of full frames: (clear, paint, flush) cycles.
     let mut diag_stage: [u64; 3] = [0; 3];
+    // The longest time between two passes of the loop (ms): a stall the
+    // averages above would hide, such as the desktop waiting out another
+    // thread's time slice on this CPU.
+    let mut diag_last_ms: u64 = 0;
+    let mut diag_max_gap: u64 = 0;
 
     loop {
         let ms = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -812,6 +817,10 @@ async fn gui_refresh_task() {
             crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
         }
         diag_iters += 1;
+        if diag_last_ms != 0 {
+            diag_max_gap = diag_max_gap.max(ms.saturating_sub(diag_last_ms));
+        }
+        diag_last_ms = ms;
         let mut ui_dirty = false;
         // A display change from Settings (or one not kept, undone): made
         // here, before anything draws (gfx::graphics::apply_pending).
@@ -1496,7 +1505,7 @@ async fn gui_refresh_task() {
             let (dl_flushes, dl_ops, dl_cycles) = crate::gfx::lgpu::take_stats();
             let shell_cycles = crate::vsh::shell::take_paint_cycles();
             serial_println!(
-                "[GUI] perf: {} loop iters, {} full frames (avg {} Mcycles each: clear {}.{} paint {}.{} flush {}.{}; display list {} flushes, {} ops, {}.{} rendering; shell {}.{}), {} cursor-only; {} Mcycles elapsed over {} ticks",
+                "[GUI] perf: {} loop iters, {} full frames (avg {} Mcycles each: clear {}.{} paint {}.{} flush {}.{}; display list {} flushes, {} ops, {}.{} rendering; shell {}.{}), {} cursor-only, longest gap {} ms; {} Mcycles elapsed over {} ticks",
                 diag_iters, diag_full, avg_mc,
                 per(diag_stage[0]) / 10, per(diag_stage[0]) % 10,
                 per(diag_stage[1]) / 10, per(diag_stage[1]) % 10,
@@ -1504,7 +1513,7 @@ async fn gui_refresh_task() {
                 dl_flushes / diag_full.max(1), dl_ops / diag_full.max(1),
                 per(dl_cycles) / 10, per(dl_cycles) % 10,
                 per(shell_cycles) / 10, per(shell_cycles) % 10,
-                diag_cursor,
+                diag_cursor, diag_max_gap,
                 now_tsc.wrapping_sub(diag_tsc0) / 1_000_000,
                 ms.wrapping_sub(diag_ticks0));
             diag_stage = [0; 3];
@@ -1515,6 +1524,7 @@ async fn gui_refresh_task() {
             diag_full = 0;
             diag_cursor = 0;
             diag_full_cycles = 0;
+            diag_max_gap = 0;
         }
 
         last_mb = mb;
