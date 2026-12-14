@@ -66,6 +66,7 @@ const DDI_SUBMIT_COMMAND_VIRTUAL: Ddi = Ddi(0, 0x2D0);
 const DDI_SET_ROOT_PAGE_TABLE: Ddi = Ddi(0, 0x2D8);
 const OP_VIRTUAL_TRANSFER: u32 = 8;
 const OP_INIT_CONTEXT_RESOURCE: u32 = 10;
+const OP_UPDATE_PAGE_TABLE: u32 = 11;
 const OP_NOTIFY_RESIDENCY: u32 = 15;
 const SYSTEM_TO_LOCAL: u32 = 1;
 const SUBMIT_PAGING: u32 = 1;
@@ -357,6 +358,76 @@ pub fn notify_residency(id: usize, driver: u64, segment: u32, address: u64, resi
         wr::<u64>(q, 0x38, address);
         wr::<u32>(q, 0x40, resident as u32);
     })
+}
+
+/// The driver's own leaf entries for `pages` video memory pages of its
+/// allocation `driver` (from `offset` bytes in it, at `address`), as
+/// written at index `start` of the leaf at video memory `leaf`: an
+/// UPDATE_PAGE_TABLE paging buffer is built, not submitted, and NVIDIA's
+/// starts with the entries it would write, 8 bytes each. That's how the
+/// allocation's memory kind (block-linear layouts) reaches the tables.
+///
+/// DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (at 0x28): PageTableLevel 0,
+/// hAllocation 8, PageTableAddress 0x10 (SegmentId, then SegmentOffset at
+/// 0x18), pPageTableEntries 0x20, StartIndex 0x28, NumPageTableEntries
+/// 0x2C, Flags 0x34, DriverProtection 0x38, AllocationOffsetInBytes 0x40,
+/// hProcess 0x48, UpdateMode 0x50, pPageTableEntries64KB 0x58,
+/// FirstPteVirtualAddress 0x60. DXGK_PTE (0x10): flags (Valid 0, Segment
+/// 5-9), then PageAddress (>> 12).
+pub fn encode_video_entries(id: usize, driver: u64, process: u64, offset: u64, address: u64, pages: u32, leaf: u64, start: u32, va: u64) -> Result<Vec<u64>, String> {
+    const SEGMENT: u64 = 2;
+    let mut engines = ENGINES.lock();
+    let e = engines.get_mut(&id).ok_or_else(|| String::from("no paging engine running"))?;
+    let k = slot_of(e.fence.wrapping_add(1).max(1));
+    if !wait_node_fence(id, e.node, e.slot_fence[k], 500) {
+        return Err(format!("the paging buffer slot's last copy (fence {}) isn't done", e.slot_fence[k]));
+    }
+    if pages as usize * 8 > e.slot {
+        return Err(format!("{} entries don't fit a paging buffer slot", pages));
+    }
+    let base = e.dma.va + (k * e.slot) as u64;
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages as usize * 8) };
+    let mut ptes = vec![0u8; pages as usize * 0x10];
+    for i in 0..pages as usize {
+        let flags: u64 = 1 | (SEGMENT << 5);
+        ptes[i * 0x10..i * 0x10 + 8].copy_from_slice(&flags.to_le_bytes());
+        ptes[i * 0x10 + 8..i * 0x10 + 16].copy_from_slice(&((address >> 12) + i as u64).to_le_bytes());
+    }
+    // The 64 KiB-page entries beside them: none valid (NVIDIA reads them).
+    let mut big = vec![0u8; ptes.len()];
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, base);
+        wr::<u32>(q, 8, e.slot as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u32>(q, 0x1C, OP_UPDATE_PAGE_TABLE);
+        let u = q.add(0x28);
+        wr::<u32>(u, 0, 0);
+        wr::<u64>(u, 8, driver);
+        wr::<u32>(u, 0x10, SEGMENT as u32);
+        wr::<u64>(u, 0x18, leaf);
+        wr::<u64>(u, 0x20, ptes.as_mut_ptr() as u64);
+        wr::<u32>(u, 0x28, start);
+        wr::<u32>(u, 0x2C, pages);
+        wr::<u64>(u, 0x40, offset);
+        wr::<u64>(u, 0x48, process);
+        wr::<u32>(u, 0x50, 2); // DXGK_PAGETABLEUPDATE_GPU_PHYSICAL
+        wr::<u64>(u, 0x58, big.as_mut_ptr() as u64);
+        wr::<u64>(u, 0x60, va);
+        wr::<u64>(q, 0x128, e.context);
+        wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);
+    }
+    let st = ntos::with_kernel_gs(|| call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr()))?;
+    if st < 0 {
+        return Err(format!("DxgkDdiBuildPagingBuffer (update page table) -> {:#010x}", st as u32));
+    }
+    let used = unsafe { rd::<u64>(a.as_ptr(), 0) }.wrapping_sub(base);
+    if used < pages as u64 * 8 {
+        return Err(format!("its paging buffer is {} bytes, short of {} entries", used, pages));
+    }
+    Ok((0..pages as u64).map(|i| unsafe { core::ptr::read_volatile((base + i * 8) as *const u64) }).collect())
 }
 
 /// One of the driver's paging operations: the arguments (`set` fills in

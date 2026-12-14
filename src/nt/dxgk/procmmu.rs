@@ -182,6 +182,72 @@ pub fn map(id: usize, process: u64, tag: u64, va: u64, pages: u64, target: Targe
     true
 }
 
+/// A program allocation's video memory mapping (made by `map`) rewritten
+/// with the driver's own entries, so its pages have the memory kind the
+/// driver laid them out for: a render target the 3D engine writes
+/// block-linear faults on pitch pages ("MEMLAYOUT Violation", seen on the
+/// PC). `driver`: its handle from DxgkDdiCreateAllocation; `offset`: bytes
+/// into it where the mapping starts. Entries whose address isn't the one
+/// VEILOS wrote are left as they were.
+pub fn use_driver_entries(id: usize, process: u64, va: u64, pages: u64, base: u64, driver: u64, offset: u64) {
+    /// Entries per paging buffer.
+    const CHUNK: u64 = 256;
+    // The operation names the driver's process object, not dxgkrnl's
+    // handle (the PC stopped when it got that).
+    let Some(kmd) = super::kmt::kmd_process(id, process) else {
+        note(id, format!("process {:#x}: no driver process object; memory kind 0 kept", process));
+        return;
+    };
+    // The first time this asks the driver: the log on disk first, in case
+    // it stops the machine (as a wrong process object did, before the
+    // 3 s save).
+    static FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+    if FIRST.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        crate::serial_println!("[DXGK] process {:#x} (the driver's {:#x}): asking the driver for its entries for GPU {:#x}+{} pages", process, kmd, va, pages);
+        crate::task::terminal::save_kernel_log_now("before the driver first encodes page table entries");
+    }
+    let mut kinds: Vec<u32> = Vec::new();
+    let mut done = 0;
+    while done < pages {
+        let at = va + done * 4096;
+        let index = at / LEAF_SPAN;
+        let first = (at % LEAF_SPAN) >> 12;
+        let n = (LEAF_ENTRIES - first).min(pages - done).min(CHUNK);
+        let leaf_at = {
+            let list = SPACES.lock();
+            match list.iter().find(|s| s.adapter == id && s.process == process).and_then(|s| s.leaves.iter().find(|l| l.0 == index)) {
+                Some(l) => l.2,
+                None => return,
+            }
+        };
+        let address = base + done * 4096;
+        match super::gpummu::encode_video_entries(id, driver, kmd, offset + done * 4096, address, n as u32, leaf_at, first as u32, at) {
+            Ok(words) => {
+                let mut e = vec![0u8; n as usize * 8];
+                for (i, w) in words.iter().enumerate() {
+                    let want = ((address + i as u64 * 4096) >> 8) | 1;
+                    let w = if *w as u32 as u64 == want { *w } else { want };
+                    let kind = ((w >> 36) & 0xFF) as u32;
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                    e[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+                }
+                pramin_write(id, leaf_at + first * 8, &e);
+            }
+            Err(why) => {
+                note(id, format!("process {:#x}: GPU {:#x}+{} pages: the driver's entries: {}; memory kind 0 kept", process, at, n, why));
+                return;
+            }
+        }
+        done += n;
+    }
+    crate::serial_println!(
+        "[DXGK] process {:#x}: GPU {:#x}+{} pages rewritten with the driver's entries, memory kind(s) {:x?}",
+        process, va, pages, kinds
+    );
+}
+
 fn clear_where(keep: impl Fn(&Space, &(u64, u64, u64, Target)) -> bool) {
     let mut list = SPACES.lock();
     for s in list.iter_mut() {

@@ -877,6 +877,36 @@ on, an int3 at each listed address in a driver; a hit logs the registers
 and memory the probe asks for, puts the byte back and resumes. The list is
 kept empty between investigations, since addresses belong to one build.
 
+**First picture from the GPU (2026-12-14).** `kmt2 render` uses NVIDIA's
+D3D11 driver the way a program would. It makes a 64x64 R8G8B8A8 render
+target, clears it to (1, 0.5, 0.25, 1), copies it to a staging texture,
+flushes, maps it and checks every pixel. On the test PC all 4096 pixels
+read `ff407fff`. Both submissions completed: the 3D engine's (node 0) and
+the copy engine's (node 5). D3D lets 0.5 round to 127 or 128, so the test
+allows each channel to be one off. Three things were missing:
+
+- **Memory kinds.** VEILOS mapped every video memory page as pitch (kind 0).
+  The 3D engine writes NVIDIA's render targets block-linear, so it stopped
+  with "3D-C MEMLAYOUT Violation". Now, when a program maps a video memory
+  allocation, VEILOS has the driver build an `UPDATE_PAGE_TABLE` paging
+  buffer (operation 11) for it, with the allocation's handle and the
+  driver's process object, and doesn't submit it. NVIDIA's buffer starts
+  with the entries it would write, so VEILOS writes those
+  (`procmmu::use_driver_entries`). The render target got kind 0xfe; other
+  allocations got 0. Naming dxgkrnl's process handle instead of the
+  driver's object stopped the PC.
+- **Fence signals and waits.** These D3DKMT calls are now implemented
+  (ops 28-31): `SignalSynchronizationObjectFromGpu2`,
+  `WaitForSynchronizationObjectFromCpu`, `WaitForSynchronizationObjectFromGpu`
+  and `SignalSynchronizationObjectFromCpu`. A program's command buffer has
+  finished by the time `SubmitCommand` returns, so a signal "from the GPU"
+  takes effect at once, and a wait checks the values. NVIDIA passes a
+  value (0) where an array of values is expected, and it signals its
+  mutexes too (a no-op here). When the signal failed, NVIDIA treated its
+  device as removed.
+- **kmt2's callbacks.** kmt2 now answers `SetPriorityCb` (a hint) and
+  `SetErrorCb`.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

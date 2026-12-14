@@ -476,9 +476,12 @@ pub(super) fn map_gpu_va(pid: u32, p: u64) -> NtStatus {
         x.gpu.push(va);
         va
     };
-    let (id, process, place) = (x.adapter, x.process, x.place);
+    let (id, process, place, driver) = (x.adapter, x.process, x.place, x.driver);
     drop(list);
     let tables = super::procmmu::map(id, process, handle as u64, va, pages, target(place, offset * 4096));
+    if let (true, vram::Place::Video { address, .. }) = (tables, place) {
+        super::procmmu::use_driver_entries(id, process, va, pages, address + offset * 4096, driver, offset * 4096);
+    }
     put64(&mut a, 0x58, va);
     put64(&mut a, 0x60, 0);
     if !write_user(p, &a) {

@@ -13,6 +13,8 @@
 
 static D3DKMT_HANDLE g_adapter;
 static int g_calls;
+// "render" on the command line: the render test (R1) on the device.
+static int g_render;
 
 static void dump(const void *p, UINT size) {
     const unsigned *u = (const unsigned *)p;
@@ -393,6 +395,177 @@ static HRESULT APIENTRY EscapeCb(HANDLE rt, const D3DDDICB_ESCAPE *e) {
     return st >= 0 ? S_OK : E_FAIL;
 }
 
+// Monitored fences: the driver signals them after its work and waits for
+// them before it reads results back.
+static HRESULT APIENTRY SignalFromGpu2Cb(HANDLE rt, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *c) {
+    D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 k = {0};
+    D3DKMT_HANDLE ctx[D3DDDI_MAX_BROADCAST_CONTEXT];
+    NTSTATUS st;
+    UINT i;
+    g_calls++;
+    if (c->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT) return E_INVALIDARG;
+    for (i = 0; i < c->BroadcastContextCount; i++) ctx[i] = (D3DKMT_HANDLE)(UINT_PTR)c->BroadcastContextArray[i];
+    k.ObjectCount = c->ObjectCount;
+    k.ObjectHandleArray = c->ObjectHandleArray;
+    k.Flags = c->Flags;
+    k.BroadcastContextCount = c->BroadcastContextCount;
+    k.BroadcastContextArray = ctx;
+    k.MonitoredFenceValueArray = c->MonitoredFenceValueArray;
+    st = D3DKMTSignalSynchronizationObjectFromGpu2(&k);
+    // The union may hold a value, not an array (NVIDIA: 0): not read.
+    printf("kmt2:   callback SignalSynchronizationObjectFromGpu2 (%u object(s), values %#llx, flags %#x) -> %#lx\n",
+        c->ObjectCount, (unsigned long long)c->FenceValue, c->Flags.Value, st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
+static HRESULT APIENTRY WaitFromCpuCb(HANDLE rt, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *c) {
+    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.ObjectCount = c->ObjectCount;
+    k.ObjectHandleArray = c->ObjectHandleArray;
+    k.FenceValueArray = c->FenceValueArray;
+    k.hAsyncEvent = c->hAsyncEvent;
+    k.Flags = c->Flags;
+    st = D3DKMTWaitForSynchronizationObjectFromCpu(&k);
+    printf("kmt2:   callback WaitForSynchronizationObjectFromCpu (%u object(s), first for %llu%s) -> %#lx\n",
+        c->ObjectCount, c->ObjectCount ? (unsigned long long)c->FenceValueArray[0] : 0ULL, c->hAsyncEvent ? ", event" : "", st);
+    return st == 0 ? S_OK : E_FAIL;
+}
+
+static HRESULT APIENTRY WaitFromGpuCb(HANDLE rt, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *c) {
+    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hContext = (D3DKMT_HANDLE)(UINT_PTR)c->hContext;
+    k.ObjectCount = c->ObjectCount;
+    k.ObjectHandleArray = c->ObjectHandleArray;
+    k.MonitoredFenceValueArray = c->MonitoredFenceValueArray;
+    st = D3DKMTWaitForSynchronizationObjectFromGpu(&k);
+    printf("kmt2:   callback WaitForSynchronizationObjectFromGpu (%u object(s)) -> %#lx\n", c->ObjectCount, st);
+    return st == 0 ? S_OK : E_FAIL;
+}
+
+static HRESULT APIENTRY SignalFromCpuCb(HANDLE rt, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *c) {
+    D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU k = {0};
+    NTSTATUS st;
+    g_calls++;
+    k.hDevice = g_device;
+    k.ObjectCount = c->ObjectCount;
+    k.ObjectHandleArray = c->ObjectHandleArray;
+    k.FenceValueArray = c->FenceValueArray;
+    st = D3DKMTSignalSynchronizationObjectFromCpu(&k);
+    printf("kmt2:   callback SignalSynchronizationObjectFromCpu (%u object(s)) -> %#lx\n", c->ObjectCount, st);
+    return st >= 0 ? S_OK : E_FAIL;
+}
+
+// Allocation priorities: a hint for eviction, which nothing does here.
+static HRESULT APIENTRY SetPriorityCb(HANDLE rt, const D3DDDICB_SETPRIORITY *p) {
+    g_calls++;
+    printf("kmt2:   callback SetPriorityCb (%u allocation(s)): taken as a hint\n", p->NumAllocations);
+    return S_OK;
+}
+
+// Errors the driver reports on calls that return nothing.
+static void APIENTRY SetErrorCb(D3D10DDI_HRTCORELAYER rt, HRESULT hr) {
+    g_calls++;
+    printf("kmt2:   callback SetErrorCb (%#lx)\n", hr);
+}
+
+// R1: a picture from the GPU. A 64x64 render target is cleared to a known
+// colour, copied to a staging texture, flushed, and the staging texture
+// mapped and read: the GPU's work if the pixels are the colour.
+#define RW 64
+#define RH 64
+static void render_test(D3DWDDM2_0DDI_DEVICEFUNCS *f, D3D10DDI_HDEVICE dev) {
+    D3D10DDI_MIPINFO mip = {RW, RH, 1, RW, RH, 1};
+    D3D11DDIARG_CREATERESOURCE rc = {0};
+    D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW rv = {0};
+    D3D10DDI_HRESOURCE target = {0}, staging = {0};
+    D3D10DDI_HRENDERTARGETVIEW view = {0};
+    D3D10DDI_HRTRESOURCE rt_target = {(void *)0x1001}, rt_staging = {(void *)0x1002};
+    D3D10DDI_HRTRENDERTARGETVIEW rt_view = {(void *)0x1003};
+    D3D10DDI_MAPPED_SUBRESOURCE m = {0};
+    FLOAT colour[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+    // R8G8B8A8_UNORM, read as a little-endian word. 0.5 is 127.5: D3D
+    // lets a GPU round it either way (the GTX 745 gives 0x7f), so each
+    // channel may be one off.
+    const UINT want = 0xff4080ff;
+    int before = g_calls;
+    UINT x, y, good = 0, first_bad = 0;
+    int bad_at = -1;
+
+    if (!f->pfnCreateResource || !f->pfnCreateRenderTargetView || !f->pfnClearRenderTargetView || !f->pfnResourceCopy ||
+        !f->pfnStagingResourceMap || !f->pfnFlush) { printf("kmt2: render test: functions missing\n"); return; }
+    rc.pMipInfoList = &mip;
+    rc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+    rc.Usage = D3D10_DDI_USAGE_DEFAULT;
+    rc.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+    rc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rc.SampleDesc.Count = 1;
+    rc.MipLevels = 1;
+    rc.ArraySize = 1;
+    target.pDrvPrivate = calloc(1, f->pfnCalcPrivateResourceSize(dev, &rc));
+    f->pfnCreateResource(dev, &rc, target, rt_target);
+    printf("kmt2: render test: render target made after %d callback(s)\n", g_calls - before);
+
+    rc.Usage = D3D10_DDI_USAGE_STAGING;
+    rc.BindFlags = 0;
+    rc.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+    before = g_calls;
+    staging.pDrvPrivate = calloc(1, f->pfnCalcPrivateResourceSize(dev, &rc));
+    f->pfnCreateResource(dev, &rc, staging, rt_staging);
+    printf("kmt2: render test: staging texture made after %d callback(s)\n", g_calls - before);
+
+    rv.hDrvResource = target;
+    rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rv.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+    rv.Tex2D.ArraySize = 1;
+    before = g_calls;
+    view.pDrvPrivate = calloc(1, f->pfnCalcPrivateRenderTargetViewSize(dev, &rv));
+    f->pfnCreateRenderTargetView(dev, &rv, view, rt_view);
+    printf("kmt2: render test: view made after %d callback(s)\n", g_calls - before);
+
+    before = g_calls;
+    f->pfnClearRenderTargetView(dev, view, colour);
+    f->pfnResourceCopy(dev, staging, target);
+    printf("kmt2: render test: clear and copy recorded after %d callback(s)\n", g_calls - before);
+    before = g_calls;
+    f->pfnFlush(dev, D3DWDDM2_0DDI_CONTEXTTYPE_ALL, 0);
+    printf("kmt2: render test: flushed after %d callback(s)\n", g_calls - before);
+    before = g_calls;
+    f->pfnStagingResourceMap(dev, staging, 0, D3D10_DDI_MAP_READ, 0, &m);
+    printf("kmt2: render test: mapped after %d callback(s): %s, row pitch %u\n", g_calls - before, m.pData ? "data" : "no data", m.RowPitch);
+    if (m.pData) {
+        for (y = 0; y < RH; y++)
+            for (x = 0; x < RW; x++) {
+                UINT v = ((const UINT *)((const char *)m.pData + y * m.RowPitch))[x];
+                int close = 1, c;
+                for (c = 0; c < 32; c += 8) {
+                    int d = (int)((v >> c) & 0xff) - (int)((want >> c) & 0xff);
+                    if (d < -1 || d > 1) close = 0;
+                }
+                if (close) good++;
+                else if (bad_at < 0) { bad_at = (int)(y * RW + x); first_bad = v; }
+            }
+        printf("kmt2: render test: pixel 0 %08x, pixel %d %08x; %u of %u are %08x (each channel within 1)\n",
+            ((const UINT *)m.pData)[0], RW * RH - 1, ((const UINT *)((const char *)m.pData + (RH - 1) * m.RowPitch))[RW - 1], good, RW * RH, want);
+        if (bad_at >= 0) printf("kmt2: render test: first other pixel %d is %08x\n", bad_at, first_bad);
+        printf("kmt2: render test: %s\n", good == RW * RH ? "pass (the GPU's picture)" : "FAIL");
+        if (f->pfnStagingResourceUnmap) f->pfnStagingResourceUnmap(dev, staging, 0);
+    } else {
+        printf("kmt2: render test: FAIL (no mapping)\n");
+    }
+    before = g_calls;
+    if (f->pfnDestroyRenderTargetView) f->pfnDestroyRenderTargetView(dev, view);
+    if (f->pfnDestroyResource) { f->pfnDestroyResource(dev, staging); f->pfnDestroyResource(dev, target); }
+    printf("kmt2: render test: destroyed after %d callback(s)\n", g_calls - before);
+    free(view.pDrvPrivate);
+    free(staging.pDrvPrivate);
+    free(target.pDrvPrivate);
+}
+
 // The driver's D3D11 device on the WDDM 2.0 interface (11.32), as the D3D
 // runtime of Windows 10 opens one, then destroyed. `version`: the driver's
 // own entry for that interface (from GetSupportedVersions).
@@ -444,6 +617,12 @@ static void try_device(D3D10_2DDI_ADAPTERFUNCS *funcs, D3D10DDI_HADAPTER adapter
     kt.t.pfnUnlock2Cb = Unlock2Cb;
     kt.t.pfnSubmitCommandCb = SubmitCommandCb;
     core.t.pfnPerformAmortizedProcessingCb = PerformAmortizedProcessingCb;
+    core.t.pfnSetErrorCb = SetErrorCb;
+    kt.t.pfnSetPriorityCb = SetPriorityCb;
+    kt.t.pfnSignalSynchronizationObjectFromGpu2Cb = SignalFromGpu2Cb;
+    kt.t.pfnWaitForSynchronizationObjectFromCpuCb = WaitFromCpuCb;
+    kt.t.pfnWaitForSynchronizationObjectFromGpuCb = WaitFromGpuCb;
+    kt.t.pfnSignalSynchronizationObjectFromCpuCb = SignalFromCpuCb;
 
     calc.Interface = (UINT)(version >> 32);
     calc.Version = (UINT)version;
@@ -465,6 +644,7 @@ static void try_device(D3D10_2DDI_ADAPTERFUNCS *funcs, D3D10DDI_HADAPTER adapter
     before = g_calls;
     hr = funcs->pfnCreateDevice(adapter, &cd);
     printf("kmt2: CreateDevice -> %#lx after %d callback(s); DestroyDevice %s\n", hr, g_calls - before, dev.t.pfnDestroyDevice ? "given" : "missing");
+    if (SUCCEEDED(hr) && g_render) render_test(&dev.t, cd.hDrvDevice);
     if (SUCCEEDED(hr) && dev.t.pfnDestroyDevice) {
         before = g_calls;
         dev.t.pfnDestroyDevice(cd.hDrvDevice);
@@ -478,7 +658,7 @@ out:
     g_device = 0;
 }
 
-// kmt2 [DLL] [trace]: DLL is the user-mode driver to load instead of the
+// kmt2 [DLL] [trace] [render]: DLL is the user-mode driver to load instead of the
 // one the adapter names; "trace" turns on VEILOS's log of this process's
 // system calls (ntdll's VeilSysInfo, op 3) before it loads.
 int wmain(int argc, wchar_t **argv) {
@@ -501,6 +681,7 @@ int wmain(int argc, wchar_t **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     for (i = 1; i < (UINT)argc; i++) {
         if (!wcscmp(argv[i], L"trace")) trace = 1;
+        else if (!wcscmp(argv[i], L"render")) g_render = 1;
         else dll = argv[i];
     }
 

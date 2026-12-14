@@ -196,6 +196,10 @@ fn dispatch(pid: u32, op: u64, args: u64) -> NtStatus {
         kmt::LOCK2 => super::allocation::lock2(pid, args),
         kmt::UNLOCK2 => super::allocation::unlock2(pid, args),
         kmt::SUBMIT_COMMAND => super::submit::submit_command(pid, args),
+        kmt::SIGNAL_SYNC_FROM_GPU2 => signal_from_gpu2(pid, args),
+        kmt::WAIT_SYNC_FROM_CPU => wait_from_cpu(pid, args),
+        kmt::WAIT_SYNC_FROM_GPU => wait_from_gpu(pid, args),
+        kmt::SIGNAL_SYNC_FROM_CPU => signal_from_cpu(pid, args),
         _ => status::INVALID_PARAMETER,
     }
 }
@@ -607,6 +611,14 @@ pub(super) fn context_info(pid: u32, handle: u32) -> Option<(usize, u64, u32, u3
 }
 
 static PROCESSES: Mutex<Vec<DriverProcess>> = Mutex::new(Vec::new());
+
+/// The driver's process object (DxgkDdiCreateProcess's) for dxgkrnl's
+/// process handle `dxgk` on adapter `id`: what the driver's own calls
+/// (BuildPagingBuffer's hProcess) name. None: no such process, or a
+/// driver without process objects.
+pub(super) fn kmd_process(id: usize, dxgk: u64) -> Option<u64> {
+    PROCESSES.lock().iter().find(|p| p.adapter == id && p.dxgk == dxgk && p.kmd != 0).map(|p| p.kmd)
+}
 static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 static CONTEXTS: Mutex<Vec<Context>> = Mutex::new(Vec::new());
 /// The driver's handles for dxgkrnl's objects: distinct, never 0.
@@ -1221,4 +1233,156 @@ fn destroy_sync_handle(pid: u32, handle: u32) -> NtStatus {
 fn destroy_sync_object(pid: u32, p: u64) -> NtStatus {
     let Some(a) = read_args(p, 4) else { return status::ACCESS_VIOLATION };
     destroy_sync_handle(pid, u32_at(&a, 0))
+}
+
+// -----| Monitored fences signalled and waited for (W5b) |-----
+//
+// A program's command buffers run to completion while SubmitCommand waits
+// (submit.rs), so by the time a driver asks for a fence to be signalled
+// "from the GPU" after its work, that work is done: the value is written
+// then. Waits look at the values (and give the CPU up while they aren't
+// there yet). Offsets checked with MSVC against the WDK:
+//
+// D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 (0x60): ObjectCount 0,
+//   ObjectHandleArray 8, Flags 0x10, BroadcastContextCount 0x14,
+//   BroadcastContextArray 0x18, FenceValue / MonitoredFenceValueArray 0x20.
+// D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU (0x28): hDevice 0,
+//   ObjectCount 4, ObjectHandleArray 8, FenceValueArray 0x10,
+//   hAsyncEvent 0x18, Flags 0x20.
+// D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU (0x50): hContext 0,
+//   ObjectCount 4, ObjectHandleArray 8, MonitoredFenceValueArray 0x10.
+// D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU (0x20): hDevice 0,
+//   ObjectCount 4, ObjectHandleArray 8, FenceValueArray 0x10, Flags 0x18.
+
+/// `n` handles and `n` 64-bit values from the program.
+fn handles_values(handles: u64, values: u64, n: u32) -> Option<Vec<(u32, u64)>> {
+    if n == 0 || n > 64 {
+        return None;
+    }
+    let h = read_args(handles, n as usize * 4)?;
+    let v = read_args(values, n as usize * 8)?;
+    Some((0..n as usize).map(|i| (u32_at(&h, i * 4), u64_at(&v, i * 8))).collect())
+}
+
+/// The program's monitored fence `handle`'s value, None if it isn't one.
+fn fence_value(pid: u32, handle: u32) -> Option<u64> {
+    FENCES.lock().iter().find(|f| f.pid == pid && f.handle == handle).map(|f| unsafe { (f.kernel as *const u64).read_volatile() })
+}
+
+/// Set the program's monitored fences to these values (a fence only moves
+/// forward). Its other synchronization objects (mutexes, semaphores; only
+/// recorded) are signalled after work that is already done, so there's
+/// nothing to do for them: NVIDIA releases a mutex this way after a flush,
+/// and takes a failure as its device being removed. False: one isn't the
+/// program's.
+fn set_fences(pid: u32, list: &[(u32, u64)]) -> bool {
+    let fences = FENCES.lock();
+    let others = SYNC_OBJECTS.lock();
+    for &(h, _) in list {
+        if !fences.iter().any(|f| f.pid == pid && f.handle == h) && !others.iter().any(|o| o.pid == pid && o.handle == h) {
+            return false;
+        }
+    }
+    drop(others);
+    for &(h, v) in list {
+        if let Some(f) = fences.iter().find(|f| f.pid == pid && f.handle == h) {
+            let p = f.kernel as *mut u64;
+            unsafe {
+                if p.read_volatile() < v {
+                    p.write_volatile(v);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Wait (giving the CPU up) until each fence has reached its value, for at
+/// most `ms`. False: one hadn't.
+fn wait_fences(pid: u32, list: &[(u32, u64)], ms: u64) -> bool {
+    let start = crate::arch::time::now_ms();
+    loop {
+        if list.iter().all(|&(h, v)| fence_value(pid, h).is_some_and(|x| x >= v)) {
+            return true;
+        }
+        if crate::arch::time::now_ms() - start > ms {
+            return false;
+        }
+        crate::sched::kthread::yield_now();
+    }
+}
+
+fn signal_from_gpu2(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 0x60) else { return status::ACCESS_VIOLATION };
+    let (n, values) = (u32_at(&a, 0), u64_at(&a, 0x20));
+    // NVIDIA's driver has given its monitored fences a FenceValue (0) in
+    // the union rather than an array: a value that isn't one is one value
+    // for every object.
+    let list = match handles_values(u64_at(&a, 8), values, n) {
+        Some(l) => l,
+        None => match (n, read_args(u64_at(&a, 8), n as usize * 4)) {
+            (1..=64, Some(h)) => (0..n as usize).map(|i| (u32_at(&h, i * 4), values)).collect(),
+            _ => {
+                crate::serial_println!("[D3DKMT] SignalSynchronizationObjectFromGpu2: {} object(s), flags {:#x}: not done", n, u32_at(&a, 0x10));
+                return status::INVALID_PARAMETER;
+            }
+        },
+    };
+    if !set_fences(pid, &list) {
+        crate::serial_println!("[D3DKMT] SignalSynchronizationObjectFromGpu2: {:x?}: not the program's synchronization objects", list);
+        return STATUS_NOT_SUPPORTED;
+    }
+    crate::serial_println!("[D3DKMT] SignalSynchronizationObjectFromGpu2 (flags {:#x}): {:x?}", u32_at(&a, 0x10), list);
+    status::SUCCESS
+}
+
+fn signal_from_cpu(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 0x20) else { return status::ACCESS_VIOLATION };
+    let Some(list) = handles_values(u64_at(&a, 8), u64_at(&a, 0x10), u32_at(&a, 4)) else { return status::INVALID_PARAMETER };
+    if !set_fences(pid, &list) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    status::SUCCESS
+}
+
+fn wait_from_cpu(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 0x28) else { return status::ACCESS_VIOLATION };
+    let Some(list) = handles_values(u64_at(&a, 8), u64_at(&a, 0x10), u32_at(&a, 4)) else { return status::INVALID_PARAMETER };
+    if list.iter().any(|&(h, _)| fence_value(pid, h).is_none()) {
+        crate::serial_println!("[D3DKMT] WaitForSynchronizationObjectFromCpu: only monitored fences are done");
+        return STATUS_NOT_SUPPORTED;
+    }
+    let reached = wait_fences(pid, &list, 5000);
+    let event = u64_at(&a, 0x18);
+    if event != 0 {
+        // Asynchronous: the event says when. Waited for already here.
+        let proc = crate::sched::process::PROCESSOR.lock().get_active();
+        if let Some(proc) = proc {
+            if let Some(crate::nt::objects::KernelObjectRef::Event(e)) = crate::nt::process::object(&proc, event) {
+                if reached {
+                    e.set();
+                }
+            }
+        }
+    }
+    if !reached {
+        crate::serial_println!("[D3DKMT] WaitForSynchronizationObjectFromCpu: {:x?} not reached in 5 s", list);
+        return status::TIMEOUT;
+    }
+    status::SUCCESS
+}
+
+fn wait_from_gpu(pid: u32, p: u64) -> NtStatus {
+    let Some(a) = read_args(p, 0x50) else { return status::ACCESS_VIOLATION };
+    let Some(list) = handles_values(u64_at(&a, 8), u64_at(&a, 0x10), u32_at(&a, 4)) else { return status::INVALID_PARAMETER };
+    if list.iter().any(|&(h, _)| fence_value(pid, h).is_none()) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    // The context's later work would wait on the GPU; here the values have
+    // to be there before it's submitted.
+    if !wait_fences(pid, &list, 5000) {
+        crate::serial_println!("[D3DKMT] WaitForSynchronizationObjectFromGpu: {:x?} not reached in 5 s", list);
+        return status::TIMEOUT;
+    }
+    status::SUCCESS
 }

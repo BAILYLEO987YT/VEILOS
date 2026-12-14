@@ -56,6 +56,10 @@ kmt_calls! {
     D3DKMTLock2 => kmt::LOCK2;
     D3DKMTUnlock2 => kmt::UNLOCK2;
     D3DKMTSubmitCommand => kmt::SUBMIT_COMMAND;
+    D3DKMTSignalSynchronizationObjectFromGpu2 => kmt::SIGNAL_SYNC_FROM_GPU2;
+    D3DKMTWaitForSynchronizationObjectFromCpu => kmt::WAIT_SYNC_FROM_CPU;
+    D3DKMTWaitForSynchronizationObjectFromGpu => kmt::WAIT_SYNC_FROM_GPU;
+    D3DKMTSignalSynchronizationObjectFromCpu => kmt::SIGNAL_SYNC_FROM_CPU;
 }
 
 /// D3DKMTEnumAdapters (the older call): D3DKMT_ENUMADAPTERS { NumAdapters,
@@ -101,8 +105,8 @@ not_yet! {
     D3DKMTGetDeviceState D3DKMTQueryResourceInfo D3DKMTOpenResource D3DKMTOpenResource2
     D3DKMTQueryVideoMemoryInfo D3DKMTQueryClockCalibration D3DKMTSetQueuedLimit
     D3DKMTOpenSynchronizationObject
-    D3DKMTSignalSynchronizationObject D3DKMTSignalSynchronizationObject2 D3DKMTSignalSynchronizationObjectFromGpu D3DKMTSignalSynchronizationObjectFromGpu2
-    D3DKMTWaitForSynchronizationObject D3DKMTWaitForSynchronizationObject2 D3DKMTWaitForSynchronizationObjectFromCpu D3DKMTWaitForSynchronizationObjectFromGpu
+    D3DKMTSignalSynchronizationObject D3DKMTSignalSynchronizationObject2 D3DKMTSignalSynchronizationObjectFromGpu
+    D3DKMTWaitForSynchronizationObject D3DKMTWaitForSynchronizationObject2
     D3DKMTCreateKeyedMutex D3DKMTCreateKeyedMutex2 D3DKMTOpenKeyedMutex D3DKMTOpenKeyedMutex2 D3DKMTDestroyKeyedMutex
     D3DKMTAcquireKeyedMutex D3DKMTAcquireKeyedMutex2 D3DKMTReleaseKeyedMutex D3DKMTReleaseKeyedMutex2
     D3DKMTUpdateGpuVirtualAddress D3DKMTOpenAdapterFromHdc

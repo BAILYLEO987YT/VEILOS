@@ -459,6 +459,10 @@ pub mod kmt {
     pub const LOCK2: u64 = 25;
     pub const UNLOCK2: u64 = 26;
     pub const SUBMIT_COMMAND: u64 = 27;
+    pub const SIGNAL_SYNC_FROM_GPU2: u64 = 28;
+    pub const WAIT_SYNC_FROM_CPU: u64 = 29;
+    pub const WAIT_SYNC_FROM_GPU: u64 = 30;
+    pub const SIGNAL_SYNC_FROM_CPU: u64 = 31;
 }
 
 /// The pseudo-handle for "this process" (NtCurrentProcess()).
