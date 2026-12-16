@@ -10,11 +10,13 @@
 #include <stdlib.h>
 #include <d3dkmthk.h>
 #include <d3d10umddi.h>
+#include "build/tri_shaders.h"
 
 static D3DKMT_HANDLE g_adapter;
 static int g_calls;
-// "render" on the command line: the render test (R1) on the device.
-static int g_render;
+// "render" on the command line: the render test (R1) on the device;
+// "triangle": a triangle drawn over the cleared target too (R2).
+static int g_render, g_triangle;
 
 static void dump(const void *p, UINT size) {
     const unsigned *u = (const unsigned *)p;
@@ -473,6 +475,96 @@ static void APIENTRY SetErrorCb(D3D10DDI_HRTCORELAYER rt, HRESULT hr) {
     printf("kmt2:   callback SetErrorCb (%#lx)\n", hr);
 }
 
+// R2: a triangle over the cleared target, as a D3D11 program draws one:
+// shaders (tri_vs.hlsl makes the vertices from SV_VertexID, so no vertex
+// buffer or input layout), default states, the viewport, the target, Draw.
+// What it made, for draw_done to free.
+typedef struct { D3D10DDI_HSHADER vs, ps; D3D10DDI_HRASTERIZERSTATE rs; D3D10DDI_HBLENDSTATE bs; D3D10DDI_HDEPTHSTENCILSTATE ds; } Drawn;
+
+static int draw_triangle(D3DWDDM2_0DDI_DEVICEFUNCS *f, D3D10DDI_HDEVICE dev, D3D10DDI_HRENDERTARGETVIEW view, UINT w, UINT h, Drawn *d) {
+    D3D11_1DDIARG_SIGNATURE_ENTRY2 vs_in = {D3D10_SB_NAME_VERTEX_ID, 0, 1, 0, D3D10_SB_REGISTER_COMPONENT_UINT32, D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT};
+    D3D11_1DDIARG_SIGNATURE_ENTRY2 pos = {D3D10_SB_NAME_POSITION, 0, 0xf, 0, D3D10_SB_REGISTER_COMPONENT_FLOAT32, D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT};
+    D3D11_1DDIARG_SIGNATURE_ENTRY2 target = {D3D10_SB_NAME_UNDEFINED, 0, 0xf, 0, D3D10_SB_REGISTER_COMPONENT_FLOAT32, D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT};
+    D3D11_1DDIARG_STAGE_IO_SIGNATURES vsig = {0}, psig = {0};
+    D3DWDDM2_0DDI_RASTERIZER_DESC rd = {0};
+    D3D11_1_DDI_BLEND_DESC bd = {0};
+    D3D10_DDI_DEPTH_STENCIL_DESC dd = {0};
+    D3D10_DDI_VIEWPORT vp = {0, 0, (FLOAT)w, (FLOAT)h, 0, 1};
+    FLOAT factor[4] = {1, 1, 1, 1};
+    int before = g_calls;
+
+    if (!f->pfnCalcPrivateShaderSize || !f->pfnCreateVertexShader || !f->pfnCreatePixelShader || !f->pfnVsSetShader || !f->pfnPsSetShader ||
+        !f->pfnCreateRasterizerState || !f->pfnCreateBlendState || !f->pfnCreateDepthStencilState || !f->pfnSetRenderTargets ||
+        !f->pfnSetViewports || !f->pfnIaSetTopology || !f->pfnDraw) { printf("kmt2: triangle: functions missing\n"); return 0; }
+    vsig.pInputSignature = &vs_in;
+    vsig.NumInputSignatureEntries = 1;
+    vsig.pOutputSignature = &pos;
+    vsig.NumOutputSignatureEntries = 1;
+    psig.pInputSignature = &pos;
+    psig.NumInputSignatureEntries = 1;
+    psig.pOutputSignature = &target;
+    psig.NumOutputSignatureEntries = 1;
+    d->vs.pDrvPrivate = calloc(1, f->pfnCalcPrivateShaderSize(dev, g_tri_vs, &vsig));
+    f->pfnCreateVertexShader(dev, g_tri_vs, d->vs, (D3D10DDI_HRTSHADER){(void *)0x2001}, &vsig);
+    d->ps.pDrvPrivate = calloc(1, f->pfnCalcPrivateShaderSize(dev, g_tri_ps, &psig));
+    f->pfnCreatePixelShader(dev, g_tri_ps, d->ps, (D3D10DDI_HRTSHADER){(void *)0x2002}, &psig);
+    printf("kmt2: triangle: shaders made after %d callback(s)\n", g_calls - before);
+
+    // D3D11's defaults: solid, no culling (the winding isn't the test),
+    // depth clip; no blending, all channels written; no depth or stencil.
+    rd.FillMode = D3D10_DDI_FILL_SOLID;
+    rd.CullMode = D3D10_DDI_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D10_DDI_BLEND_ONE;
+    bd.RenderTarget[0].DestBlend = D3D10_DDI_BLEND_ZERO;
+    bd.RenderTarget[0].BlendOp = D3D10_DDI_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D10_DDI_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D10_DDI_BLEND_ZERO;
+    bd.RenderTarget[0].BlendOpAlpha = D3D10_DDI_BLEND_OP_ADD;
+    bd.RenderTarget[0].LogicOp = D3D11_1_DDI_LOGIC_OP_NOOP;
+    bd.RenderTarget[0].RenderTargetWriteMask = 0xf;
+    dd.DepthWriteMask = D3D10_DDI_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc = D3D10_DDI_COMPARISON_LESS;
+    dd.StencilReadMask = dd.StencilWriteMask = 0xff;
+    dd.FrontFace.StencilFailOp = dd.FrontFace.StencilDepthFailOp = dd.FrontFace.StencilPassOp = D3D10_DDI_STENCIL_OP_KEEP;
+    dd.FrontFace.StencilFunc = D3D10_DDI_COMPARISON_ALWAYS;
+    dd.BackFace = dd.FrontFace;
+    before = g_calls;
+    d->rs.pDrvPrivate = calloc(1, f->pfnCalcPrivateRasterizerStateSize(dev, &rd));
+    f->pfnCreateRasterizerState(dev, &rd, d->rs, (D3D10DDI_HRTRASTERIZERSTATE){(void *)0x2003});
+    d->bs.pDrvPrivate = calloc(1, f->pfnCalcPrivateBlendStateSize(dev, &bd));
+    f->pfnCreateBlendState(dev, &bd, d->bs, (D3D10DDI_HRTBLENDSTATE){(void *)0x2004});
+    d->ds.pDrvPrivate = calloc(1, f->pfnCalcPrivateDepthStencilStateSize(dev, &dd));
+    f->pfnCreateDepthStencilState(dev, &dd, d->ds, (D3D10DDI_HRTDEPTHSTENCILSTATE){(void *)0x2005});
+    printf("kmt2: triangle: states made after %d callback(s)\n", g_calls - before);
+
+    before = g_calls;
+    f->pfnSetRasterizerState(dev, d->rs);
+    f->pfnSetBlendState(dev, d->bs, factor, 0xffffffff);
+    f->pfnSetDepthStencilState(dev, d->ds, 0);
+    f->pfnSetViewports(dev, 1, 0, &vp);
+    f->pfnSetRenderTargets(dev, &view, 1, 0, (D3D10DDI_HDEPTHSTENCILVIEW){0}, NULL, NULL, 1, 0, 0, 0);
+    f->pfnIaSetTopology(dev, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (f->pfnIaSetInputLayout) f->pfnIaSetInputLayout(dev, (D3D10DDI_HELEMENTLAYOUT){0});
+    f->pfnVsSetShader(dev, d->vs);
+    f->pfnPsSetShader(dev, d->ps);
+    f->pfnDraw(dev, 3, 0);
+    printf("kmt2: triangle: drawn after %d callback(s)\n", g_calls - before);
+    return 1;
+}
+
+static void draw_done(D3DWDDM2_0DDI_DEVICEFUNCS *f, D3D10DDI_HDEVICE dev, Drawn *d) {
+    D3D10DDI_HRENDERTARGETVIEW none = {0};
+    if (f->pfnSetRenderTargets) f->pfnSetRenderTargets(dev, &none, 0, 1, (D3D10DDI_HDEPTHSTENCILVIEW){0}, NULL, NULL, 1, 0, 0, 0);
+    if (f->pfnVsSetShader) f->pfnVsSetShader(dev, (D3D10DDI_HSHADER){0});
+    if (f->pfnPsSetShader) f->pfnPsSetShader(dev, (D3D10DDI_HSHADER){0});
+    if (f->pfnDestroyShader) { f->pfnDestroyShader(dev, d->vs); f->pfnDestroyShader(dev, d->ps); }
+    if (f->pfnDestroyRasterizerState) f->pfnDestroyRasterizerState(dev, d->rs);
+    if (f->pfnDestroyBlendState) f->pfnDestroyBlendState(dev, d->bs);
+    if (f->pfnDestroyDepthStencilState) f->pfnDestroyDepthStencilState(dev, d->ds);
+    free(d->vs.pDrvPrivate); free(d->ps.pDrvPrivate); free(d->rs.pDrvPrivate); free(d->bs.pDrvPrivate); free(d->ds.pDrvPrivate);
+}
+
 // R1: a picture from the GPU. A 64x64 render target is cleared to a known
 // colour, copied to a staging texture, flushed, and the staging texture
 // mapped and read: the GPU's work if the pixels are the colour.
@@ -493,7 +585,11 @@ static void render_test(D3DWDDM2_0DDI_DEVICEFUNCS *f, D3D10DDI_HDEVICE dev) {
     // channel may be one off.
     const UINT want = 0xff4080ff;
     int before = g_calls;
-    UINT x, y, good = 0, first_bad = 0;
+    // The triangle's colour (0.25, 0.75, 1, 1).
+    const UINT tri = 0xffffbf40;
+    UINT x, y, good = 0, first_bad = 0, inside = 0, tri_seen = 0;
+    Drawn d = {0};
+    int drawn = 0;
     int bad_at = -1;
 
     if (!f->pfnCreateResource || !f->pfnCreateRenderTargetView || !f->pfnClearRenderTargetView || !f->pfnResourceCopy ||
@@ -529,8 +625,11 @@ static void render_test(D3DWDDM2_0DDI_DEVICEFUNCS *f, D3D10DDI_HDEVICE dev) {
 
     before = g_calls;
     f->pfnClearRenderTargetView(dev, view, colour);
+    printf("kmt2: render test: clear recorded after %d callback(s)\n", g_calls - before);
+    if (g_triangle) drawn = draw_triangle(f, dev, view, RW, RH, &d);
+    before = g_calls;
     f->pfnResourceCopy(dev, staging, target);
-    printf("kmt2: render test: clear and copy recorded after %d callback(s)\n", g_calls - before);
+    printf("kmt2: render test: copy recorded after %d callback(s)\n", g_calls - before);
     before = g_calls;
     f->pfnFlush(dev, D3DWDDM2_0DDI_CONTEXTTYPE_ALL, 0);
     printf("kmt2: render test: flushed after %d callback(s)\n", g_calls - before);
@@ -541,23 +640,30 @@ static void render_test(D3DWDDM2_0DDI_DEVICEFUNCS *f, D3D10DDI_HDEVICE dev) {
         for (y = 0; y < RH; y++)
             for (x = 0; x < RW; x++) {
                 UINT v = ((const UINT *)((const char *)m.pData + y * m.RowPitch))[x];
+                // With the triangle: its colour above the diagonal x + y =
+                // 63, the clear colour below; pixels on it either.
+                UINT expect = want;
                 int close = 1, c;
+                if (drawn && x + y >= 62 && x + y <= 64) { good++; continue; }
+                if (drawn && x + y < 62) { expect = tri; inside++; if (v == tri) tri_seen++; }
                 for (c = 0; c < 32; c += 8) {
-                    int d = (int)((v >> c) & 0xff) - (int)((want >> c) & 0xff);
+                    int d = (int)((v >> c) & 0xff) - (int)((expect >> c) & 0xff);
                     if (d < -1 || d > 1) close = 0;
                 }
                 if (close) good++;
                 else if (bad_at < 0) { bad_at = (int)(y * RW + x); first_bad = v; }
             }
-        printf("kmt2: render test: pixel 0 %08x, pixel %d %08x; %u of %u are %08x (each channel within 1)\n",
-            ((const UINT *)m.pData)[0], RW * RH - 1, ((const UINT *)((const char *)m.pData + (RH - 1) * m.RowPitch))[RW - 1], good, RW * RH, want);
+        printf("kmt2: render test: pixel 0 %08x, pixel %d %08x; %u of %u as expected (each channel within 1)\n",
+            ((const UINT *)m.pData)[0], RW * RH - 1, ((const UINT *)((const char *)m.pData + (RH - 1) * m.RowPitch))[RW - 1], good, RW * RH);
+        if (drawn) printf("kmt2: render test: %u pixels inside the triangle, %u exactly %08x\n", inside, tri_seen, tri);
         if (bad_at >= 0) printf("kmt2: render test: first other pixel %d is %08x\n", bad_at, first_bad);
-        printf("kmt2: render test: %s\n", good == RW * RH ? "pass (the GPU's picture)" : "FAIL");
+        printf("kmt2: render test: %s\n", good == RW * RH ? (drawn ? "pass (the GPU's triangle)" : "pass (the GPU's picture)") : "FAIL");
         if (f->pfnStagingResourceUnmap) f->pfnStagingResourceUnmap(dev, staging, 0);
     } else {
         printf("kmt2: render test: FAIL (no mapping)\n");
     }
     before = g_calls;
+    if (drawn) draw_done(f, dev, &d);
     if (f->pfnDestroyRenderTargetView) f->pfnDestroyRenderTargetView(dev, view);
     if (f->pfnDestroyResource) { f->pfnDestroyResource(dev, staging); f->pfnDestroyResource(dev, target); }
     printf("kmt2: render test: destroyed after %d callback(s)\n", g_calls - before);
@@ -658,7 +764,7 @@ out:
     g_device = 0;
 }
 
-// kmt2 [DLL] [trace] [render]: DLL is the user-mode driver to load instead of the
+// kmt2 [DLL] [trace] [render | triangle]: DLL is the user-mode driver to load instead of the
 // one the adapter names; "trace" turns on VEILOS's log of this process's
 // system calls (ntdll's VeilSysInfo, op 3) before it loads.
 int wmain(int argc, wchar_t **argv) {
@@ -682,6 +788,7 @@ int wmain(int argc, wchar_t **argv) {
     for (i = 1; i < (UINT)argc; i++) {
         if (!wcscmp(argv[i], L"trace")) trace = 1;
         else if (!wcscmp(argv[i], L"render")) g_render = 1;
+        else if (!wcscmp(argv[i], L"triangle")) g_render = g_triangle = 1;
         else dll = argv[i];
     }
 

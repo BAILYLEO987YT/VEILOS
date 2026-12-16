@@ -19,6 +19,12 @@ OUT=../../../storage/tests
 mkdir -p build "$OUT"
 export INCLUDE="$VC/include;$KITS/Include/$VER/ucrt;$KITS/Include/$VER/um;$KITS/Include/$VER/shared"
 export LIB="$VC/lib/x64;$KITS/Lib/$VER/ucrt/x64;$KITS/Lib/$VER/um/x64"
+# kmt2's triangle shaders (R2), compiled with the SDK's fxc into the
+# program tokens a driver's CreateVertexShader takes (build/tri_shaders.h).
+FXC="$KITS/bin/$VER/x64/fxc.exe"
+"$FXC" /nologo /T vs_5_0 /E main /Fo build/tri_vs.dxbc tri_vs.hlsl >/dev/null
+"$FXC" /nologo /T ps_5_0 /E main /Fo build/tri_ps.dxbc tri_ps.hlsl >/dev/null
+python shaderhdr.py build/tri_shaders.h g_tri_vs build/tri_vs.dxbc g_tri_ps build/tri_ps.dxbc
 "$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /std:c11 /D_CRT_SECURE_NO_WARNINGS kmt2.c /Fobuild/kmt2.obj /Febuild/kmt2.exe /link gdi32.lib /SUBSYSTEM:CONSOLE
 cp build/kmt2.exe "$OUT/"
 # k4umd11.dll: K4's user-mode driver (k4wddm.inf names it), so kmt2 tests

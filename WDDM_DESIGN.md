@@ -907,6 +907,25 @@ allows each channel to be one off. Three things were missing:
 - **kmt2's callbacks.** kmt2 now answers `SetPriorityCb` (a hint) and
   `SetErrorCb`.
 
+**First triangle (2026-12-16).** `kmt2 triangle` also draws over the
+cleared target, the way a D3D11 program does:
+
+- It makes shaders: `tri_vs.hlsl` builds the three corners from
+  `SV_VertexID`, so there's no vertex buffer or input layout, and
+  `tri_ps.hlsl` returns a constant colour. fxc compiles them, and
+  `shaderhdr.py` extracts the program tokens the driver takes.
+- It makes D3D11's default rasterizer, blend and depth states, with
+  culling off.
+- It sets the viewport, the render target and a triangle list, then
+  calls `Draw(3)`.
+
+The triangle covers the upper-left half. Every pixel is checked against
+what Windows' WARP rasterizer draws for the same shaders; pixels on the
+diagonal are skipped. It passed on the test PC the first time: all 1953
+inside pixels were `ffffbf40`, the rest were the clear colour, and the
+3D engine's buffer completed in under a millisecond. VEILOS needed no
+changes for the draw.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the
