@@ -12,6 +12,7 @@ dependencies = [
  "bootloader_api",
  "conquer-once",
  "crossbeam-queue",
+ "ed25519-dalek",
  "embedded-io",
  "embedded-tls",
  "futures-util",

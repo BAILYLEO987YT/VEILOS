@@ -1,8 +1,10 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 and N1 built** (2026-12-12): the ABI crates, `veil.dll`, the SDK
-and `veilpack`, and a kernel that runs native apps with the first twelve calls
-(§3). The rest is plan. This document is the plan for VEILOS's own
+Status: **N0 to N5 built** (2026-12-16): the ABI crates, `veil.dll`, the SDK
+and `veilpack`, native apps with files, memory and the console (§3), threads
+and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
+and mesh trust: pairing, node keys and encrypted connections (§5). Each
+section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
 "exists today" claim below names the file it was checked in.
@@ -390,6 +392,93 @@ data on another machine needs, before anything else:
 - a per-node key pair, stored like the account saved keys,
 - every mesh connection authenticated and encrypted with it (the TLS code in
   `net/tls.rs` or a Noise-style handshake), and unpaired nodes refused.
+
+**As built in N5** (2026-12-16):
+
+- *Node key* (`src/net/mesh_trust.rs`): `/etc/keys/node.key` holds an
+  Ed25519 signing key and an X25519 key. It is made at first use and only
+  administrators can read it (`/etc/keys` is in `access.rs`'s sensitive
+  list). A damaged file is never replaced, so a node never quietly gets a
+  new identity. A node is shown by its fingerprint, `xxxx-xxxx-xxxx-xxxx`:
+  the start of SHA-256 over both public keys.
+- *Paired list*: `/etc/keys/mesh_peers.vmp` holds both public keys, the
+  node id and the name of each paired node, up to 256.
+- *Connections* (`src/net/noise.rs`, `src/net/mesh_link.rs`): every DFS
+  (7701) and remote-exec (7702) connection is
+  `Noise_IK_25519_ChaChaPoly_SHA256`, with the port in the prologue. It is
+  checked byte for byte against the cacophony test vectors, IK and XX,
+  handshake and transport, on the host.
+  - The client needs the server's key from the paired list before it
+    connects, so an unpaired node is refused locally ("that node isn't
+    paired").
+  - The server reads the client's key from the first handshake message.
+    If the key isn't paired, it sends a refusal record and closes. C sees
+    "refused", and the refusal goes to the security log: one line per key
+    and address a minute, with a count of the rest when the minute ends.
+    The line names the node by its fingerprint, as `PEERS` does, when the
+    node announces itself, and otherwise by the start of its key.
+  - The request travels only in transport messages, so a replayed first
+    message gets nothing.
+  - Records are length-prefixed, so a frame of any size up to 16 MiB goes
+    through. A record of over 256 bytes is refused before the handshake
+    ends.
+- *Pairing* (`src/net/mesh_pair.rs`, port 7707):
+  - `Noise_XX`, with a commitment, so that someone in the middle can't
+    search for keys that give the same code. The initiator's first message
+    carries a hash of its nonce, the responder sends its nonce, and only
+    then does the initiator reveal its own.
+  - Each side sends its signing key and node id, signed over the handshake
+    hash.
+  - The 6-digit code comes from the handshake hash and both nonces.
+  - Both people must confirm before either side saves the pairing.
+  - The port listens only while no pairing is under way.
+  - Only a signed-in administrator at the machine can start, confirm,
+    cancel or unpair (`may_manage`: never from a remote shell).
+- *Announcements* (`src/net/distributed.rs`): UDP announcements stay
+  plaintext, so that nodes can still be found, but carry an Ed25519
+  signature, the boot id and a sequence number.
+  - A node counts as paired only if its announcement is validly signed by
+    a key in the paired list and is newer than the last one seen.
+  - Unsigned or unpaired announcements are shown in `PEERS` as not paired
+    and never replace a paired entry.
+  - Controller elections, `local_mesh_size`, peer choice for work
+    (`find_peer_with`, `sched::select_node`) and every DFS or exec call
+    count paired nodes only. A node that loses the election becomes a
+    Tenant with no capabilities, as before.
+- *Control messages*: Disconnect, capability, type and role
+  request/response used to go over UDP. Now they go over the
+  authenticated exec port, through a non-blocking outbox (`mesh_link::post`,
+  driven from the mesh tick), and the same messages over UDP are ignored.
+  - A role request is accepted only when it names its sender.
+  - Type and capability changes, and a promotion's answer, are accepted
+    only from the paired Controller.
+- *Interface*:
+  - Terminal: `MESH`, `MESH PAIR peerN|id|ip`,
+    `MESH PAIR CONFIRM|CANCEL|STATUS`, `MESH PAIRED`, `MESH UNPAIR <fp>`.
+    `PEERS` shows paired or not, with the fingerprint.
+  - A pairing dialog shows on both machines with the other's name,
+    fingerprint and code (`src/gui/pair_dialog.rs`).
+  - The mesh manager has a Pair button.
+  - Pairing, unpairing and refusals are in the security log.
+- *Checked* with three QEMU VMs on one network:
+  - A and B pair, with the same code on both, confirmed once from the
+    dialog and once from the terminal.
+  - EXEC and DFSGET/DFSPUT work both ways, including a 31,536-byte file.
+  - C, unpaired, is refused locally.
+  - C paired with A, then unpaired on A only: A's server refuses C's EXEC
+    and DFS.
+  - A cancel on one side ends the pairing on both.
+  - The pairing and the node key survive a reboot.
+- *Left as they are*:
+  - Announcements can be replayed within a boot's sequence. A copy from an
+    earlier boot is taken as fresh, but it only says what that node said
+    then, signed.
+  - The WAN relay (`connect_relay`, never configured) is still plaintext;
+    decision 6 puts it after the LAN.
+  - Nothing listens on the GPU port (7703), as before.
+  - A paired node's DFS requests are served with the kernel's access to
+    every path. Paired now means trusted; narrowing that (a shared folder,
+    or the user's own permissions) is a separate decision.
 
 **What gets shipped.** Not a terminal command (today's capsule) and not a
 thread (shared memory over a network is out of scope by design). A *mesh
@@ -919,7 +1008,7 @@ Win32 plans.
 | **N2** (done) | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** (done) | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** (done) | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
-| **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
+| **N5** (done) | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |

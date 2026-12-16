@@ -944,6 +944,8 @@ impl OffloadBroker {
         let mut best: Option<(crate::net::distributed::NodeId, usize)> = None;
 
         for (id, peer) in mesh.peers.iter() {
+            // Work only goes to nodes paired with this one.
+            if !peer.paired { continue; }
             if peer.capabilities & cap_required != cap_required { continue; }
             if exclude == Some(id) { continue; }
 

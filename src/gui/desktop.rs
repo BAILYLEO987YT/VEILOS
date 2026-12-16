@@ -3312,6 +3312,10 @@ pub fn poll_input() {
             PendingClick::None
         }
     } else if mb && !last_mb {
+            // A mesh pairing's dialog takes presses on itself.
+            if crate::gui::pair_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
             // Check pending role dialog first (it captures all clicks when visible)
             if PENDING_ROLE_DIALOG.lock().visible {
                 if let Some(mut dlg) = PENDING_ROLE_DIALOG.try_lock() {
@@ -4245,6 +4249,8 @@ pub fn paint_desktop(ms: u64) {
                 PENDING_ROLE_DIALOG.lock().check_timeout();
                 PENDING_ROLE_DIALOG.lock().paint();
             }
+            // A mesh pairing's code (gui::pair_dialog).
+            crate::gui::pair_dialog::paint();
 
             // Drag and drop visual indicator
             {

@@ -1406,6 +1406,10 @@ async fn gui_refresh_task() {
         if crate::gui::ui::take_full_repaint() {
             ui_dirty = true;
         }
+        // A mesh pairing moved on (gui::pair_dialog).
+        if crate::gui::pair_dialog::changed() {
+            ui_dirty = true;
+        }
         // Advance animations for focused windows or wallpaper
         if !ui_dirty && (crate::userland::apps::needs_animation_refresh(ms) || crate::gui::desktop::needs_wallpaper_refresh(ms)) {
             ui_dirty = true;

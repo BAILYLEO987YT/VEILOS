@@ -5223,9 +5223,13 @@ impl MeshManagerState {
         r.fill_rect(btn_type_t, p.accent);
         r.draw_text("Set Tenant", btn_type_t.x + (btn_type_t.w as i32 - r.text_width("Set Tenant")) / 2, btn_type_t.y + 8, p.text_primary);
 
+        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
+        r.fill_rect(btn_pair, p.accent);
+        r.draw_text("Pair", btn_pair.x + (btn_pair.w as i32 - r.text_width("Pair")) / 2, btn_pair.y + 8, p.text_primary);
+
         let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
         let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
-        r.draw_text(mode_str, cx + 10, cy + 244, p.text_secondary);
+        r.draw_text(mode_str, cx + 10, cy + 280, p.text_secondary);
 
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
@@ -5277,6 +5281,8 @@ impl MeshManagerState {
             };
 
             r.draw_text(type_str, pr.x + 5, pr.y + 5, p.text_primary);
+            let (trust, tc) = if peer.paired { ("paired", p.success) } else { ("not paired", p.warning) };
+            r.draw_text(trust, pr.x + pr.w as i32 - r.text_width(trust) - 5, pr.y + 5, tc);
             r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 20, p.text_secondary);
             r.draw_text(&alloc::format!("Caps: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
             
@@ -5298,6 +5304,22 @@ impl MeshManagerState {
         let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
         let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
         let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
+        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
+
+        if btn_pair.contains(mx, my) {
+            // Pair with the selected node (net/mesh_pair.rs): both machines
+            // then show a code (gui/pair_dialog.rs).
+            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| n.ip));
+            match ip {
+                None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
+                Some(ip) => {
+                    if let Err(e) = crate::net::mesh_pair::start(ip) {
+                        notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
+                    }
+                }
+            }
+            return;
+        }
 
         if btn_scan.contains(mx, my) {
             let count = crate::net::distributed::NODE_MESH.lock().peer_count();

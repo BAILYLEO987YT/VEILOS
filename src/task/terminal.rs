@@ -842,8 +842,107 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH",
 ];
+
+/// MESH: this node's identity, pairing, and the paired list
+/// (net/mesh_trust.rs, net/mesh_pair.rs).
+fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
+    use crate::net::{mesh_pair, mesh_trust};
+    let sub = parts.get(1).copied().unwrap_or("STATUS");
+    match sub {
+        "STATUS" => {
+            match mesh_trust::identity() {
+                Ok(id) => history.push(alloc::format!("  This node: {}", id.fingerprint())),
+                Err(e) => history.push(alloc::format!("  This node has no identity: {}", e)),
+            }
+            history.push(alloc::format!("  Paired with {} node(s) (MESH PAIRED to list them).", mesh_trust::paired_list().len()));
+            match mesh_pair::view() {
+                None => history.push(String::from("  No pairing under way.")),
+                Some(v) => mesh_pair_view(&v, history),
+            }
+        }
+        "PAIR" => match parts.get(2).copied() {
+            None | Some("STATUS") => match mesh_pair::view() {
+                None => history.push(String::from("  No pairing under way. Usage: MESH PAIR [peerN|ip]")),
+                Some(v) => mesh_pair_view(&v, history),
+            },
+            Some("CONFIRM") | Some("YES") => match mesh_pair::confirm() {
+                Ok(()) => history.push(String::from("  Confirmed here. The other machine must confirm too.")),
+                Err(e) => history.push(alloc::format!("Error: {}", e)),
+            },
+            Some("CANCEL") | Some("NO") => {
+                mesh_pair::reject();
+                history.push(String::from("  Pairing cancelled."));
+            }
+            Some(target) => {
+                let ip = {
+                    let mesh = crate::net::distributed::NODE_MESH.lock();
+                    mesh.resolve_target(target).and_then(|id| mesh.peers.get(&id).map(|p| p.ip))
+                };
+                let ip = ip.or_else(|| {
+                    let o: Vec<u8> = target.split('.').filter_map(|x| x.parse().ok()).collect();
+                    (o.len() == 4).then(|| smoltcp::wire::Ipv4Address::new(o[0], o[1], o[2], o[3]))
+                });
+                let Some(ip) = ip else {
+                    history.push(String::from("Error: unknown node (a peerN alias or id from PEERS, or an IP address)"));
+                    return;
+                };
+                match mesh_pair::start(ip) {
+                    Ok(()) => {
+                        history.push(alloc::format!("  Pairing with {}... Both machines will show a code.", ip));
+                        history.push(String::from("  If the codes match, confirm on both (the dialog, or MESH PAIR CONFIRM)."));
+                    }
+                    Err(e) => history.push(alloc::format!("Error: {}", e)),
+                }
+            }
+        },
+        "PAIRED" => {
+            let list = mesh_trust::paired_list();
+            if list.is_empty() {
+                history.push(String::from("  No paired nodes."));
+            }
+            for p in list {
+                let id: String = p.node.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+                history.push(alloc::format!("  {}  {}  (id {} when paired)", p.id.fingerprint(), p.name, id));
+            }
+        }
+        "UNPAIR" => {
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            let Some(fp) = typed.get(2) else {
+                history.push(String::from("Usage: MESH UNPAIR [fingerprint] (see MESH PAIRED; the first 4+ characters will do)"));
+                return;
+            };
+            match mesh_trust::remove_paired(fp) {
+                Ok(p) => {
+                    crate::security::access::seclog(&alloc::format!("mesh: unpaired {} ({})", p.name, p.id.fingerprint()));
+                    history.push(alloc::format!("  Unpaired {} ({}). It can no longer connect to this node.", p.name, p.id.fingerprint()));
+                }
+                Err(e) => history.push(alloc::format!("Error: {}", e)),
+            }
+        }
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint]")),
+    }
+}
+
+fn mesh_pair_view(v: &crate::net::mesh_pair::View, history: &mut Vec<String>) {
+    use crate::net::mesh_pair::{format_code, Phase};
+    let who = v.peer.as_ref().map(|p| alloc::format!("{} ({})", p.name, p.id.fingerprint())).unwrap_or_else(|| alloc::format!("{}", v.ip));
+    match v.phase {
+        Phase::Handshake => history.push(alloc::format!("  Pairing with {}: connecting...", v.ip)),
+        Phase::Confirm => {
+            history.push(alloc::format!("  Pairing with {}", who));
+            history.push(alloc::format!("  Code: {}", format_code(v.code.unwrap_or(0))));
+            history.push(alloc::format!("  Confirmed here: {}   on the other machine: {}",
+                if v.local_ok { "yes" } else { "no (MESH PAIR CONFIRM)" }, if v.remote_ok { "yes" } else { "not yet" }));
+        }
+        Phase::Paired => history.push(alloc::format!("  Paired with {}.", who)),
+        Phase::Failed => history.push(alloc::format!("  Pairing with {} didn't finish: {}.", who, v.why)),
+    }
+}
 
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
     // `parts`: the words in capitals, for the command word and keywords
@@ -877,6 +976,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
+            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
@@ -2135,6 +2235,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 _ => history.push(String::from("Usage: NET [STATUS] | NET SET DHCP | NET SET STATIC <ip/prefix> [gw] | NET DNS AUTO|<servers>")),
             }
         }
+        "MESH" => mesh_command(&parts, &typed, history),
         "PEERS" => {
             let mesh = crate::net::distributed::NODE_MESH.lock();
             if mesh.peers.is_empty() {
@@ -2144,10 +2245,15 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
                 for (i, (id, p)) in mesh.peers.iter().enumerate() {
                     let age_ms = now.saturating_sub(p.last_seen);
-                    history.push(alloc::format!("    peer{}  {}  id:{}  ip:{}  caps:{:#x}  seen:{}ms ago",
-                        i + 1, p.hostname, id.to_hex(), p.ip, p.capabilities, age_ms));
+                    let trust = match (p.paired, p.identity) {
+                        (true, Some(k)) => alloc::format!("paired {}", k.fingerprint()),
+                        (false, Some(k)) => alloc::format!("NOT paired (key {})", k.fingerprint()),
+                        _ => String::from("NOT paired (unsigned)"),
+                    };
+                    history.push(alloc::format!("    peer{}  {}  id:{}  ip:{}  caps:{:#x}  seen:{}ms ago  {}",
+                        i + 1, p.hostname, id.to_hex(), p.ip, p.capabilities, age_ms, trust));
                 }
-                history.push(String::from("  (use \"peerN\" as a shortcut for the full id in EXEC/DFSGET/DFSPUT)"));
+                history.push(String::from("  (use \"peerN\" as a shortcut for the full id in EXEC/DFSGET/DFSPUT; MESH PAIR peerN to pair)"));
             }
         }
         "DIAG" => {
@@ -2250,7 +2356,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         Err(_) => history.push(alloc::format!("  [{} bytes, not valid UTF-8]", stdout.len())),
                     }
                 }
-                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
+                Err(e) => history.push(alloc::format!("Error: {}", e.describe())),
             }
         }
         "DFSGET" => {
@@ -2283,7 +2389,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         }
                     }
                 }
-                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
+                Err(e) => history.push(alloc::format!("Error: {}", e.describe())),
             }
         }
         "DFSPUT" => {
@@ -2307,7 +2413,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), typed[3].trim_start_matches('/'));
             match crate::net::distributed::DistributedFs::write_file(&net_path, &data) {
                 Ok(()) => history.push(alloc::format!("  Sent {} bytes to {}", data.len(), net_path)),
-                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
+                Err(e) => history.push(alloc::format!("Error: {}", e.describe())),
             }
         }
         "MODE" => {
