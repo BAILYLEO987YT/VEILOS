@@ -445,6 +445,27 @@ data on another machine needs, before anything else:
     (`find_peer_with`, `sched::select_node`) and every DFS or exec call
     count paired nodes only. A node that loses the election becomes a
     Tenant with no capabilities, as before.
+- *Shared folder* (decided 2026-12-16): a paired node's DFS reads and
+  writes reach only `/mesh` (`access::MESH_SHARED`), not the whole disk.
+  - `/mesh` is made at boot. It is shared in the ownership table, so every
+    account here can put files in it and read what other machines write
+    there. Existing installs get the entry at boot, unless an admin has
+    already given the folder an owner.
+  - `/mesh` is the remote's root: `DFSGET peer1 /notes.txt` reads that
+    node's `/mesh/notes.txt`.
+  - `DistributedFs::shared_path` refuses any path that could name a place
+    outside it: a `.` or `..` component (FAT folders hold real `..` entries,
+    which the lookup follows), a name of dots only, a backslash, a control
+    character, or a path on another volume. Such a request gets status 3
+    ("refused: the other machine only shares its /mesh folder") and goes to
+    the security log, naming the node.
+  - A write onto the folder itself, or onto a folder in it, is refused.
+    Every remote write is in the security log with the node's fingerprint
+    and the size.
+  - Remote `EXEC` commands already ran as `Actor::NOBODY`: read-only, shared
+    and system files only.
+  - `checkpoint::read_checkpoint_remote` (checkpoints in `/tmp`) can't reach
+    them now. Nothing calls it; N6 returns a job's output over the link.
 - *Control messages*: Disconnect, capability, type and role
   request/response used to go over UDP. Now they go over the
   authenticated exec port, through a non-blocking outbox (`mesh_link::post`,
@@ -476,9 +497,6 @@ data on another machine needs, before anything else:
   - The WAN relay (`connect_relay`, never configured) is still plaintext;
     decision 6 puts it after the LAN.
   - Nothing listens on the GPU port (7703), as before.
-  - A paired node's DFS requests are served with the kernel's access to
-    every path. Paired now means trusted; narrowing that (a shared folder,
-    or the user's own permissions) is a separate decision.
 
 **What gets shipped.** Not a terminal command (today's capsule) and not a
 thread (shared memory over a network is out of scope by design). A *mesh
@@ -1056,3 +1074,6 @@ Answered on 2026-12-07:
     choose for each running app whether it follows or keeps its mode, so a
     suspect app can be held in Security Mode without slowing the rest of the
     system (§10).
+11. **Paired nodes share one folder, not the disk** (decided 2026-12-16).
+    A paired machine's DFS reads and writes reach only `/mesh` on the
+    other, which every account there can use (§5, "As built in N5").

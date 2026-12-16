@@ -121,7 +121,12 @@ const SHIPPED: &[&str] = &[
 ];
 
 /// Shared by default (entries in the table, so admins can change them).
-const SHARED_BY_DEFAULT: &[&str] = &["/tmp", "/desktop", "/mnt"];
+const SHARED_BY_DEFAULT: &[&str] = &["/tmp", "/desktop", "/mnt", MESH_SHARED];
+
+/// The folder paired mesh nodes may read and write (net/distributed.rs
+/// DistributedFs): shared, so every account here can put files in it and
+/// read what other machines leave there.
+pub const MESH_SHARED: &str = "/mesh";
 
 fn norm(path: &str) -> String {
     let mut p = path.trim().to_ascii_lowercase().replace('\\', "/");
@@ -248,7 +253,14 @@ impl Owners {
 
 /// Load (or make) the ownership table. After users::init.
 pub fn init() {
-    OWNERS.lock().load();
+    let mut o = OWNERS.lock();
+    o.load();
+    // Tables made before the mesh's shared folder existed: mark it shared
+    // (unless an admin has already given it an owner).
+    if !o.entries.iter().any(|e| e.path == MESH_SHARED) {
+        o.entries.push(Entry { path: String::from(MESH_SHARED), owner: Owner::Shared, grants: Vec::new() });
+        o.save();
+    }
 }
 
 // -----| deciding |-----

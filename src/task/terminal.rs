@@ -2363,7 +2363,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // DFSGET <node_id_or_alias> <remote_path> [local_path]
             if parts.len() < 3 {
                 history.push(String::from("Usage: DFSGET [node_id_or_alias] [remote_path] [local_path]"));
-                history.push(String::from("  Reads REMOTE_PATH from the given node. Prints it if LOCAL_PATH is omitted."));
+                history.push(String::from("  Reads REMOTE_PATH from the given node's shared folder (/mesh there: /notes.txt is its /mesh/notes.txt)."));
+                history.push(String::from("  Prints it if LOCAL_PATH is omitted."));
                 history.push(String::from("  NODE_ID_OR_ALIAS can be the full hex ID or a short alias like peer1 — see PEERS."));
                 return;
             }
@@ -2396,7 +2397,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // DFSPUT <local_path> <node_id_hex> <remote_path>
             if parts.len() < 4 {
                 history.push(String::from("Usage: DFSPUT [local_path] [node_id_or_alias] [remote_path]"));
-                history.push(String::from("  Uploads LOCAL_PATH to REMOTE_PATH on the given node."));
+                history.push(String::from("  Uploads LOCAL_PATH to REMOTE_PATH in the given node's shared folder (/mesh there)."));
                 history.push(String::from("  NODE_ID_OR_ALIAS can be the full hex ID or a short alias like peer1 — see PEERS."));
                 return;
             }

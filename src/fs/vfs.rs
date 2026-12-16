@@ -525,7 +525,7 @@ pub static VFS: VfsManager = VfsManager::new();
 /// checkpoints, `/net/...`, `/home/<user>`). Created on the root volume at
 /// boot if missing; a read-only root just leaves them absent.
 pub fn ensure_standard_dirs() {
-    for dir in ["/etc", "/tmp", "/var", "/net", "/home"] {
+    for dir in ["/etc", "/tmp", "/var", "/net", "/home", crate::security::access::MESH_SHARED] {
         if let Err(e) = VFS.create_dir(dir) {
             crate::serial_println!("[VFS] could not create {}: {:?}", dir, e);
         }

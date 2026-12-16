@@ -1341,46 +1341,109 @@ impl DistributedFs {
         Ok(())
     }
 
-    /// Handle an incoming DFS request on the server side.
-    /// Returns the response bytes to send back.
-    pub fn handle_request(data: &[u8]) -> Vec<u8> {
+    /// Where a path a paired node asked for is on this machine: inside the
+    /// mesh's shared folder, whose root it is (`/net/<this node>/a/b` is
+    /// `/mesh/a/b` here). None for anything that could name a place outside
+    /// it: `.` or `..` (FAT folders hold real `..` entries), a name of dots
+    /// only, a backslash, a control character, or a path landing on another
+    /// volume.
+    pub fn shared_path(requested: &str) -> Option<String> {
+        let root = crate::security::access::MESH_SHARED;
+        let rest = requested.strip_prefix('/')?;
+        if requested.len() > 1024 {
+            return None;
+        }
+        let mut out = String::from(root);
+        for part in rest.split('/') {
+            if part.is_empty() {
+                continue; // "//" and a trailing '/'
+            }
+            if part.chars().all(|c| c == '.')
+                || part.chars().any(|c| c == '\\' || c.is_control())
+            {
+                return None;
+            }
+            out.push('/');
+            out.push_str(part);
+        }
+        if !crate::fs::vfs::VFS.same_volume(&out, root) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Handle an incoming DFS request on the server side, from the paired
+    /// node `from` (mesh_link checked who it is). Only the shared folder is
+    /// served. Returns the response bytes to send back.
+    pub fn handle_request(data: &[u8], from: &crate::net::mesh_trust::Paired) -> Vec<u8> {
         let (msg_type, payload) = match decode_message(data) {
             Some(m) => m,
-            None    => return encode_message(MessageType::DfsReadResponse,
-                                             &[1,0,0,0]), // status=1 (error)
+            None    => return encode_message(MessageType::DfsReadResponse, &DFS_ERROR.to_le_bytes()),
+        };
+        let who = || alloc::format!("{} ({})", from.name, from.id.fingerprint());
+        let outside = |path: &str| {
+            crate::serial_println!("[DIST/DFS] {} asked for {:?}, outside the shared folder", who(), path);
+            crate::security::access::seclog_as(0, &alloc::format!(
+                "mesh: refused {}'s request for {:?}: outside {}", who(), path, crate::security::access::MESH_SHARED));
         };
 
         match msg_type {
             MessageType::DfsReadRequest => {
-                let path = core::str::from_utf8(payload).unwrap_or("/");
-                match crate::fs::vfs::VFS.read_file(path) {
+                let requested = core::str::from_utf8(payload).unwrap_or("");
+                let Some(path) = Self::shared_path(requested) else {
+                    outside(requested);
+                    return encode_message(MessageType::DfsReadResponse, &DFS_OUTSIDE.to_le_bytes());
+                };
+                match crate::fs::vfs::VFS.read_file(&path) {
                     Ok(data) => {
                         let mut resp = vec![0u8; 4];
                         resp.extend_from_slice(&data);
                         encode_message(MessageType::DfsReadResponse, &resp)
                     }
-                    Err(_) => encode_message(MessageType::DfsReadResponse, &[1,0,0,0]),
+                    Err(_) => encode_message(MessageType::DfsReadResponse, &DFS_ERROR.to_le_bytes()),
                 }
             }
             MessageType::DfsWriteRequest => {
                 if payload.len() < 2 {
-                    return encode_message(MessageType::DfsWriteResponse, &[1,0,0,0]);
+                    return encode_message(MessageType::DfsWriteResponse, &DFS_ERROR.to_le_bytes());
                 }
                 let path_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
                 if payload.len() < 2 + path_len {
-                    return encode_message(MessageType::DfsWriteResponse, &[1,0,0,0]);
+                    return encode_message(MessageType::DfsWriteResponse, &DFS_ERROR.to_le_bytes());
                 }
-                let path = core::str::from_utf8(&payload[2..2+path_len]).unwrap_or("/");
+                let requested = core::str::from_utf8(&payload[2..2+path_len]).unwrap_or("");
                 let data = &payload[2+path_len..];
-                match crate::fs::vfs::VFS.write_file(path, data) {
-                    Ok(_)  => encode_message(MessageType::DfsWriteResponse, &[0,0,0,0]),
-                    Err(_) => encode_message(MessageType::DfsWriteResponse, &[1,0,0,0]),
+                let Some(path) = Self::shared_path(requested) else {
+                    outside(requested);
+                    return encode_message(MessageType::DfsWriteResponse, &DFS_OUTSIDE.to_le_bytes());
+                };
+                // Not the folder itself (or another folder in it).
+                if path == crate::security::access::MESH_SHARED
+                    || crate::fs::vfs::VFS.stat(&path).is_some_and(|st| st.is_dir)
+                {
+                    return encode_message(MessageType::DfsWriteResponse, &DFS_ERROR.to_le_bytes());
+                }
+                match crate::fs::vfs::VFS.write_file(&path, data) {
+                    Ok(_)  => {
+                        crate::security::access::seclog_as(0, &alloc::format!(
+                            "mesh: {} wrote {} ({} bytes)", who(), path, data.len()));
+                        encode_message(MessageType::DfsWriteResponse, &0u32.to_le_bytes())
+                    }
+                    Err(_) => encode_message(MessageType::DfsWriteResponse, &DFS_ERROR.to_le_bytes()),
                 }
             }
-            _ => encode_message(MessageType::DfsReadResponse, &[2,0,0,0]), // unknown
+            _ => encode_message(MessageType::DfsReadResponse, &DFS_UNKNOWN.to_le_bytes()),
         }
     }
 }
+
+/// DFS reply status (the first 4 bytes, LE): 0 is OK.
+/// No such file, a folder, or the disk failed.
+pub const DFS_ERROR: u32 = 1;
+/// A request type the server doesn't serve.
+pub const DFS_UNKNOWN: u32 = 2;
+/// The path is outside the node's shared folder.
+pub const DFS_OUTSIDE: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DfsError {
@@ -1405,6 +1468,9 @@ impl DfsError {
             DfsError::NodeNotFound => String::from("no such node (see PEERS)"),
             DfsError::NetworkError => String::from("the node didn't answer"),
             DfsError::ProtocolError => String::from("the node's answer wasn't valid"),
+            DfsError::RemoteError(DFS_ERROR) => String::from("not found there (or a folder, or its disk failed)"),
+            DfsError::RemoteError(DFS_OUTSIDE) => String::from("refused: the other machine only shares its /mesh folder (give a path inside it, e.g. /notes.txt)"),
+            DfsError::RemoteError(DFS_UNKNOWN) => String::from("the node doesn't serve that kind of request"),
             DfsError::RemoteError(c) => alloc::format!("the node reported an error ({})", c),
             DfsError::NotPaired => String::from("that node isn't paired with this one (MESH PAIR)"),
             DfsError::Refused => String::from("refused: that node hasn't paired with this one"),
@@ -2088,7 +2154,7 @@ pub fn service_mesh_once() {
     let pending = NODE_MESH.lock().poll_servers();
     if let Some((which, req)) = pending {
         let resp = if which == 0 {
-            DistributedFs::handle_request(&req.frame)
+            DistributedFs::handle_request(&req.frame, &req.peer)
         } else {
             handle_exec_request(&req.frame, &req.peer, req.ip)
         };
