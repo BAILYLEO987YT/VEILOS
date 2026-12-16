@@ -29,6 +29,14 @@
 // APP_THEME = {...}` laid over it, each set adding to the last, so the
 // user's override changes only what it names. The frame (title bar, border,
 // buttons) is drawn in the same colours (DesktopWindow::palette).
+//
+// The outline (N4): `set WINDOW_SHAPE = {...}` gives the window rounded
+// corners or a mask (gui::shape), and `set WINDOW_FRAME = "none" | "script"`
+// leaves out the desktop's title bar, border and buttons: the window's
+// elements are all of it, and the script draws its own, with `drag_window`
+// elements to move it by and window_close / window_minimize /
+// window_maximize for its buttons. Both are kept in the window's `look` and
+// given to its DesktopWindow with no window locked, as the palette is.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -43,6 +51,7 @@ use veil_abi::{CanvasInfo, Handle, Image, Status, UiEvent, Value, WindowSpec};
 use super::{get, put, App, Object, VeilSubsystem};
 use crate::arch::usercopy;
 use crate::gui::gui_toolkit::ColorPalette;
+use crate::gui::shape::WindowShape;
 use crate::gui::ui_runtime::{self, CanvasImage, DateTime, Eval, PointerAction, Shell};
 use crate::sched::futex::{self, Key, Waited};
 use crate::sched::process::Process;
@@ -82,6 +91,73 @@ enum Action {
     Notify(String, String),
     Allowed(u64, String),
     Refused(u64, String),
+    /// window_close(): as the close button (the app is told).
+    Close,
+    Minimize,
+    MaximizeRestore,
+}
+
+/// The most pixels of a WINDOW_SHAPE mask (1024 x 1024): the whole window
+/// is blended each frame it's drawn (gui::shape).
+const MASK_MAX_PIXELS: usize = 1024 * 1024;
+/// The most bytes of a mask's PNG file.
+const MASK_FILE_MAX: usize = 8 * 1024 * 1024;
+
+/// The window's outline and frame, as its scripts set them.
+#[derive(Clone)]
+struct Look {
+    /// WINDOW_FRAME "none" or "script" (or a mask): no desktop frame.
+    scripted: bool,
+    shape: WindowShape,
+    /// Changed since its DesktopWindow was given it.
+    dirty: bool,
+}
+
+impl Look {
+    fn new() -> Look {
+        Look { scripted: false, shape: WindowShape::Rect, dirty: true }
+    }
+
+    /// Whether the desktop draws no frame: asked for, or a mask's window
+    /// (the mask is its whole outline).
+    fn no_frame(&self) -> bool {
+        self.scripted || matches!(self.shape, WindowShape::Mask(_))
+    }
+
+    /// The window's size for content `w` by `h`: its frame around it, or the
+    /// mask's own size.
+    fn window_size(&self, w: u32, h: u32) -> (u32, u32) {
+        if let WindowShape::Mask(m) = &self.shape {
+            return (m.w, m.h);
+        }
+        if self.no_frame() {
+            return (w, h);
+        }
+        let title_h = crate::gui::gui_toolkit::ACTIVE_THEME.lock().titlebar_height;
+        (w + 2, h + title_h)
+    }
+
+    /// Give it to its DesktopWindow. A mask fixes the window's size (no
+    /// resizing or maximizing); without one it may be resized again.
+    fn apply(&self, dw: &mut crate::gui::desktop::DesktopWindow) {
+        use crate::gui::desktop::WindowState;
+        dw.scripted_frame = self.no_frame();
+        dw.shape = self.shape.clone();
+        match &self.shape {
+            WindowShape::Mask(m) => {
+                if dw.state == WindowState::Maximized {
+                    dw.rect = dw.saved_rect;
+                    dw.state = WindowState::Normal;
+                }
+                dw.rect.w = m.w;
+                dw.rect.h = m.h;
+                dw.saved_rect = dw.rect;
+                dw.resizable = false;
+            }
+            _ => dw.resizable = true,
+        }
+        dw.dirty = true;
+    }
 }
 
 /// What the GUI task and the app's calls share about a window's content.
@@ -100,6 +176,10 @@ struct AppUi {
     /// window has them yet.
     palette: Option<ColorPalette>,
     palette_dirty: bool,
+    /// WINDOW_SHAPE and WINDOW_FRAME.
+    look: Look,
+    /// WINDOW_MAXIMIZED as last written (None: to be written).
+    maximized: Option<bool>,
     actions: Vec<Action>,
 }
 
@@ -114,6 +194,8 @@ impl AppUi {
             app_vars: BTreeMap::new(),
             palette: None,
             palette_dirty: true,
+            look: Look::new(),
+            maximized: None,
             actions: Vec::new(),
         }
     }
@@ -124,6 +206,8 @@ pub struct AppWindow {
     window_id: AtomicU32,
     pid: u32,
     app: App,
+    /// Its title (WINDOW_TITLE to its scripts).
+    title: String,
     ui: Mutex<AppUi>,
     queue: Mutex<Queue>,
     /// Events queued: what a reader sleeps on while it's 0.
@@ -205,6 +289,7 @@ struct AppHost<'a> {
     shell: &'a mut Shell,
     app_theme: &'a mut BTreeMap<String, VValue>,
     theme_dirty: &'a mut bool,
+    look: &'a mut Look,
     actions: &'a mut Vec<Action>,
     now: DateTime,
 }
@@ -245,6 +330,93 @@ fn one_string(args: &[CallArg], i: usize, what: &str) -> Result<String, String> 
     }
 }
 
+/// A corner radius in a WINDOW_SHAPE: a whole number of pixels, 0 to
+/// shape::MAX_RADIUS.
+fn radius_of(v: &VValue) -> Result<u16, String> {
+    let n = match v {
+        VValue::Integer(i) => *i,
+        // Rounded to the nearest pixel (a negative one is refused below).
+        VValue::Float(f) if f.is_finite() => if *f < 0.0 { -1 } else { (*f + 0.5) as i64 },
+        other => return Err(format!("a radius is a number, not {}", other.type_name())),
+    };
+    if !(0..=crate::gui::shape::MAX_RADIUS as i64).contains(&n) {
+        return Err(format!("a radius is 0 to {}, not {}", crate::gui::shape::MAX_RADIUS, n));
+    }
+    Ok(n as u16)
+}
+
+impl AppHost<'_> {
+    /// WINDOW_SHAPE's value: `{ radius: 12 }`, `{ radii: [tl, tr, br, bl] }`,
+    /// `{ mask: "shape.png" }` (from the app's folder), or `"rect"` / none /
+    /// `{}` for a plain rectangle.
+    fn window_shape(&self, value: &VValue) -> Result<WindowShape, String> {
+        let obj = match value {
+            VValue::None => return Ok(WindowShape::Rect),
+            VValue::String(s) if s == "rect" => return Ok(WindowShape::Rect),
+            VValue::Object(o) => o,
+            other => return Err(format!("WINDOW_SHAPE expects an object ({{radius}}, {{radii}} or {{mask}}), got {}", other.type_name())),
+        };
+        if obj.len() > 1 {
+            return Err(String::from("WINDOW_SHAPE takes one of radius, radii or mask"));
+        }
+        let Some((key, v)) = obj.iter().next() else { return Ok(WindowShape::Rect) };
+        match key.as_str() {
+            "radius" => {
+                let r = radius_of(v)?;
+                Ok(WindowShape::Rounded([r; 4]))
+            }
+            "radii" => {
+                let VValue::Array(l) = v else {
+                    return Err(String::from("radii is a list of 4: [top left, top right, bottom right, bottom left]"));
+                };
+                if l.len() != 4 {
+                    return Err(format!("radii has 4 corners (top left, top right, bottom right, bottom left), not {}", l.len()));
+                }
+                Ok(WindowShape::Rounded([radius_of(&l[0])?, radius_of(&l[1])?, radius_of(&l[2])?, radius_of(&l[3])?]))
+            }
+            "mask" => {
+                let VValue::String(path) = v else {
+                    return Err(format!("mask is a PNG file's name, not {}", v.type_name()));
+                };
+                load_mask(&self.win.app, path).map(|m| WindowShape::Mask(Arc::new(m)))
+            }
+            other => Err(format!("WINDOW_SHAPE has no key {} (radius, radii or mask)", other)),
+        }
+    }
+}
+
+/// A WINDOW_SHAPE mask from a PNG in the app's folder (or where its scripts
+/// may import from): its alpha channel, or without one its brightness, is
+/// how much of each pixel is the window's.
+fn load_mask(app: &App, path: &str) -> Result<crate::gui::shape::ShapeMask, String> {
+    let full = super::file::resolve(&app.folder, path);
+    if !may_import(app, &full) {
+        return Err(format!("{} is outside the app's folder", full));
+    }
+    let raw = crate::fs::vfs::VFS.read_file(&full).map_err(|_| format!("can't read {}", full))?;
+    if raw.len() > MASK_FILE_MAX {
+        return Err(format!("{} is bigger than {} bytes", full, MASK_FILE_MAX));
+    }
+    let (w, h, channels, px) = crate::gui::ui::decode_png_within(&raw, MASK_MAX_PIXELS)
+        .ok_or_else(|| format!("{} isn't a PNG of at most {} pixels", full, MASK_MAX_PIXELS))?;
+    let (w, h) = (w as u32, h as u32);
+    if w == 0 || h == 0 || w > limits::MAX_SIDE || h > limits::MAX_SIDE {
+        return Err(format!("{} is {}x{}", full, w, h));
+    }
+    // 8 bits a channel (a 16-bit PNG comes out with 2 bytes a channel).
+    if px.len() != (w * h) as usize * channels {
+        return Err(format!("{}: only 8-bit PNGs can be masks", full));
+    }
+    let alpha: Vec<u8> = match channels {
+        4 => px.chunks_exact(4).map(|p| p[3]).collect(),
+        _ => px.chunks_exact(3).map(|p| ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8).collect(),
+    };
+    if alpha.iter().all(|&a| a < 128) {
+        return Err(format!("{} covers no pixel: the window would be invisible", full));
+    }
+    Ok(crate::gui::shape::ShapeMask { w, h, alpha })
+}
+
 impl Host for AppHost<'_> {
     fn set_system(&mut self, name: &str, value: &VValue) -> Result<(), String> {
         match name {
@@ -261,7 +433,22 @@ impl Host for AppHost<'_> {
                 *self.theme_dirty = true;
                 Ok(())
             }
-            _ => Err(format!("an app's script can only set APP_THEME, not {}", name)),
+            "WINDOW_SHAPE" => {
+                let shape = self.window_shape(value)?;
+                self.look.shape = shape;
+                self.look.dirty = true;
+                Ok(())
+            }
+            "WINDOW_FRAME" => {
+                self.look.scripted = match value {
+                    VValue::String(s) if s == "system" => false,
+                    VValue::String(s) if s == "none" || s == "script" => true,
+                    other => return Err(format!("WINDOW_FRAME is \"system\", \"none\" or \"script\", not {}", other.to_display())),
+                };
+                self.look.dirty = true;
+                Ok(())
+            }
+            _ => Err(format!("an app's script can only set APP_THEME, WINDOW_SHAPE and WINDOW_FRAME, not {}", name)),
         }
     }
 
@@ -286,6 +473,20 @@ impl Host for AppHost<'_> {
                 self.win.push(Ev::Emit(ev, value));
                 Ok(VValue::None)
             })(),
+            // The window's own buttons, for a frame its script draws
+            // (WINDOW_FRAME = "script"): as the desktop's. Closing tells the
+            // app, which decides.
+            "window_close" | "window_minimize" | "window_maximize" => {
+                if !args.is_empty() {
+                    return Some(Err(format!("{}() takes no arguments", name)));
+                }
+                self.actions.push(match name {
+                    "window_close" => Action::Close,
+                    "window_minimize" => Action::Minimize,
+                    _ => Action::MaximizeRestore,
+                });
+                Ok(VValue::None)
+            }
             "destroy" => match args {
                 [a] => match a.value {
                     VValue::Ref(id) => self.shell.destroy(id).map(|()| VValue::None),
@@ -341,13 +542,21 @@ impl Host for AppHost<'_> {
 // -----| loading and theming |-----
 // =====================================================================
 
-/// The system's THEME object: the shell's, or one made from the palette.
+/// The system's THEME object: one made from the palette in use, with the
+/// shell's THEME laid over it. The shell's theme contract (THEMES/DARK.VSH)
+/// has fewer keys than the palette (no titlebar, titlebar_text,
+/// accent_press, ...): the palette's fill them in, so an app window has
+/// every key whichever theme is set.
 fn system_theme() -> BTreeMap<String, VValue> {
     let shell_theme = match crate::vsh::vscript::GLOBAL_ENGINE.lock().get_global("THEME") {
         Some(VValue::Object(o)) => Some(o.clone()),
         _ => None,
     };
-    shell_theme.unwrap_or_else(crate::vsh::vscript::theme_object_from_palette)
+    let mut theme = crate::vsh::vscript::theme_object_from_palette();
+    for (k, v) in shell_theme.into_iter().flatten() {
+        theme.insert(k, v);
+    }
+    theme
 }
 
 /// Write the window's THEME (the system's with the app's keys over it) and
@@ -409,6 +618,12 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
         ui.shell = Shell::for_window();
         ui.app_theme.clear();
         ui.theme_dirty = true;
+        // Its outline and frame are the scripts' again (dirty: given to the
+        // desktop window, even if the same).
+        ui.look = Look::new();
+        ui.interp.set_global("WINDOW_TITLE", VValue::String(win.title.clone()));
+        ui.interp.set_global("WINDOW_MAXIMIZED", VValue::Boolean(false));
+        ui.maximized = None;
         let now = now();
         // THEME is there while the scripts load (a top-level `var` may read it).
         apply_theme(ui, &system);
@@ -418,6 +633,7 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
             shell: &mut ui.shell,
             app_theme: &mut ui.app_theme,
             theme_dirty: &mut ui.theme_dirty,
+            look: &mut ui.look,
             actions: &mut ui.actions,
             now,
         };
@@ -436,6 +652,7 @@ fn load(win: &AppWindow, scripts: Vec<(String, Result<String, String>)>) {
             shell: &mut ui.shell,
             app_theme: &mut ui.app_theme,
             theme_dirty: &mut ui.theme_dirty,
+            look: &mut ui.look,
             actions: &mut ui.actions,
             now,
         };
@@ -474,6 +691,16 @@ fn run_actions(win: &AppWindow, actions: Vec<Action>) {
                 if let Some(p) = &proc {
                     super::log::refused(p, &win.app, bit, &target, "not declared in its manifest", bit != ability::UI_USER_SCRIPT);
                 }
+            }
+            Action::Close => {
+                close_requested(win.id());
+            }
+            Action::Minimize => {
+                crate::gui::desktop::DESKTOP_WM.lock().minimize(win.id());
+            }
+            Action::MaximizeRestore => {
+                crate::gui::desktop::DESKTOP_WM.lock().maximize_restore(win.id());
+                DIRTY.store(true, Ordering::Release);
             }
         }
     }
@@ -544,6 +771,7 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Res
         window_id: AtomicU32::new(0),
         pid: proc.pid,
         app: sub.app.clone(),
+        title: title.clone(),
         ui: Mutex::new(AppUi::new()),
         queue: Mutex::new(Queue { q: VecDeque::new(), lost: false }),
         pending: AtomicU32::new(0),
@@ -552,15 +780,19 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Res
     });
     let scripts = gather_scripts(&win);
     load(&win, scripts);
-    let actions = take_actions(&win);
-    run_actions(&win, actions);
 
-    // Its frame: the content size asked for, on the main display, each new
+    // Its frame: the content size asked for (in the frame, or the whole
+    // window without one; a mask's own size), on the main display, each new
     // one a step down and right of the last.
-    let title_h = crate::gui::gui_toolkit::ACTIVE_THEME.lock().titlebar_height;
+    let (palette, look) = {
+        let mut ui = win.ui.lock();
+        ui.palette_dirty = false;
+        ui.look.dirty = false;
+        (ui.palette, ui.look.clone())
+    };
+    let (fw, fh) = look.window_size(w, h);
     let (dx, dw, dh) = crate::gui::desktop::main_display();
     let (top, bottom) = crate::gui::desktop::work_of((dx, dw, dh));
-    let (fw, fh) = (w + 2, h + title_h);
     let step = (WINDOWS_OPENED.fetch_add(1, Ordering::Relaxed) % 8) as i32 * 28;
     let x = dx + ((dw as i32 - fw as i32) / 2).max(0) + step;
     let y = top + ((bottom - top - fh as i32) / 2).max(0) + step;
@@ -568,12 +800,16 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Res
         let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
         let id = wm.open(&title, x, y, fw, fh, proc.pid);
         if let Some(dw) = wm.window_mut(id) {
-            dw.palette = win.ui.lock().palette;
+            dw.palette = palette;
+            look.apply(dw);
         }
         id
     };
     win.window_id.store(id, Ordering::Release);
-    win.ui.lock().palette_dirty = false;
+    // What `start` asked for (a notification, or a window button's action,
+    // which needs the window to be there).
+    let actions = take_actions(&win);
+    run_actions(&win, actions);
 
     let handle = match sub.handles.lock().insert(Object::Window(win.clone())) {
         Some(h) => h,
@@ -631,8 +867,7 @@ fn valid_name(n: &str) -> bool {
     let mut b = n.bytes();
     matches!(b.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        && n != "THEME"
-        && n != "APP_THEME"
+        && !matches!(n, "THEME" | "APP_THEME" | "WINDOW_SHAPE" | "WINDOW_FRAME" | "WINDOW_TITLE" | "WINDOW_MAXIMIZED")
 }
 
 /// veil_ui_set(window, name, name_len, value).
@@ -806,13 +1041,15 @@ fn reload_window(win: &AppWindow) {
     win.canvas_px.store(0, Ordering::Release);
     win.push(Ev::Reloaded);
     let id = win.id();
-    let palette = {
+    let (palette, look) = {
         let mut ui = win.ui.lock();
         ui.palette_dirty = false;
-        ui.palette
+        ui.look.dirty = false;
+        (ui.palette, ui.look.clone())
     };
     if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().window_mut(id) {
         dw.palette = palette;
+        look.apply(dw);
     }
 }
 
@@ -921,16 +1158,19 @@ pub fn pump(_ms: u64) -> bool {
         return changed;
     }
     // Where each window's content is, and which has the keyboard.
+    // Where each window's content is (None while minimized), whether it's
+    // maximized, and which has the keyboard.
     let (content, focused) = {
-        let title_h = crate::gui::gui_toolkit::ACTIVE_THEME.lock().titlebar_height as i32;
         let wm = crate::gui::desktop::DESKTOP_WM.lock();
-        let content: BTreeMap<u32, Option<(i32, i32, i32, i32)>> = wins
+        let content: BTreeMap<u32, (Option<(i32, i32, i32, i32)>, bool)> = wins
             .iter()
             .filter_map(|aw| {
                 let w = wm.windows.iter().find(|w| w.id == aw.id())?;
                 let shown = w.state != crate::gui::desktop::WindowState::Minimized;
-                let r = (w.rect.x + 1, w.rect.y + title_h, w.rect.w as i32 - 2, w.rect.h as i32 - title_h);
-                Some((aw.id(), shown.then_some(r)))
+                let maximized = w.state == crate::gui::desktop::WindowState::Maximized;
+                let c = w.content_rect();
+                let r = (c.x, c.y, c.w as i32, c.h as i32);
+                Some((aw.id(), (shown.then_some(r), maximized)))
             })
             .collect();
         (content, wm.focused_id)
@@ -941,9 +1181,10 @@ pub fn pump(_ms: u64) -> bool {
     let now = now();
     let now_sec = now.hour as u64 * 3600 + now.minute as u64 * 60 + now.second as u64;
     let mut palettes: Vec<(u32, Option<ColorPalette>)> = Vec::new();
+    let mut looks: Vec<(u32, Look)> = Vec::new();
 
     for win in &wins {
-        let Some(area) = content.get(&win.id()) else { continue };
+        let Some(&(area, maximized)) = content.get(&win.id()) else { continue };
         let mut errs: Vec<String> = Vec::new();
         let mut canvas_events: Vec<Ev> = Vec::new();
         // Scripts first, with no font lock held (the shell's paint wants it).
@@ -955,6 +1196,13 @@ pub fn pump(_ms: u64) -> bool {
                     apply_theme(ui, sys);
                     ui.theme_gen = theme_gen;
                 }
+            }
+            // WINDOW_MAXIMIZED, for a frame the script draws (its maximize
+            // button's look); live properties that read it follow.
+            if ui.maximized != Some(maximized) {
+                ui.maximized = Some(maximized);
+                ui.interp.set_global("WINDOW_MAXIMIZED", VValue::Boolean(maximized));
+                changed = true;
             }
             // The keyboard went to another window: no focus ring here.
             if focused != Some(win.id()) && ui.shell.engaged() {
@@ -971,6 +1219,7 @@ pub fn pump(_ms: u64) -> bool {
                     shell: &mut ui.shell,
                     app_theme: &mut ui.app_theme,
                     theme_dirty: &mut ui.theme_dirty,
+                    look: &mut ui.look,
                     actions: &mut ui.actions,
                     now,
                 };
@@ -994,7 +1243,7 @@ pub fn pump(_ms: u64) -> bool {
             let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
             let mut guard = win.ui.lock();
             let ui = &mut *guard;
-            if let Some(a) = *area {
+            if let Some(a) = area {
                 changed |= ui.shell.layout(a, fonts);
             }
             changed |= core::mem::replace(&mut ui.shell.state_changed, false);
@@ -1009,6 +1258,10 @@ pub fn pump(_ms: u64) -> bool {
                 ui.palette_dirty = false;
                 palettes.push((win.id(), ui.palette));
             }
+            if ui.look.dirty {
+                ui.look.dirty = false;
+                looks.push((win.id(), ui.look.clone()));
+            }
         }
         for e in canvas_events {
             win.push(e);
@@ -1019,11 +1272,16 @@ pub fn pump(_ms: u64) -> bool {
         let actions = take_actions(win);
         run_actions(win, actions);
     }
-    if !palettes.is_empty() {
+    if !palettes.is_empty() || !looks.is_empty() {
         let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
         for (id, p) in palettes {
             if let Some(w) = wm.window_mut(id) {
                 w.palette = p;
+            }
+        }
+        for (id, look) in looks {
+            if let Some(w) = wm.window_mut(id) {
+                look.apply(w);
             }
         }
         changed = true;
@@ -1068,6 +1326,13 @@ pub fn press(window_id: u32, x: i32, y: i32) -> bool {
     let was = HOVERED.swap(window_id, Ordering::AcqRel);
     if was != window_id {
         leave(was);
+    }
+    // A drag area of a frame the script draws: the window moves, as by
+    // its title bar (DESKTOP_WM after the window's lock: the order above).
+    let drag = win.ui.lock().shell.drag_area_at(x, y);
+    if drag {
+        crate::gui::desktop::DESKTOP_WM.lock().begin_drag(window_id, x, y);
+        return true;
     }
     win.ui.lock().shell.pointer(x, y, true, false);
     POINTER_OWNER.store(window_id, Ordering::Release);

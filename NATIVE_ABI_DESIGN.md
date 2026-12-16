@@ -499,9 +499,12 @@ stay out of reach.
     with the shell's step limit. Loading and `start` run in the app's own
     `veil_ui_open` / `veil_ui_reload` call.
 - *Theme*:
-  - `THEME` is the system's (the shell's THEME, or one built from the
-    palette in use), with every `set APP_THEME = {...}` laid over it in
-    order. So the override changes only the keys it names.
+  - `THEME` is the system's, with every `set APP_THEME = {...}` laid over
+    it in order. So the override changes only the keys it names. The
+    system's is one built from the palette in use, with the shell's THEME
+    laid over it (fixed in N4: the shell's contract has no `titlebar`,
+    `titlebar_text`, `accent_press`, ..., which an app window then lacked
+    while a shell theme was set).
   - Accepted keys are the palette colours plus `surface_sunken` and
     `on_accent`, `border_radius` (0–64), `font_family` and `font_size`
     (4–128). `high_contrast` stays the system's.
@@ -539,10 +542,98 @@ stay out of reach.
     font (Cascadia Mono to Poppins 16), keeping the count;
   - the close button ends the app with code 0.
 
-**Left for later** from this section: `WINDOW_SHAPE` (rounded or masked
-windows, with hit-testing and the shadow) and `WINDOW_FRAME = "none" |
-"script"`. Both need the compositor's damage tracking to follow a shape. A
-bitmap the app shares instead of copies could come with the GPU path (WDDM).
+**As built in N4** (2026-12-16):
+
+- *Shapes* (`src/gui/shape.rs`): `DesktopWindow::shape` is a rectangle,
+  rounded corners (a radius each, at most 256 and half the shorter side) or
+  a mask (one alpha byte a pixel). A maximized window is a rectangle,
+  whatever its shape (`effective_shape`).
+- *Painting*: the window is drawn as any other, chrome then content. Before
+  that, the pixels under the parts the shape covers only partly are kept:
+  the four corner squares of a rounded window, or all of a masked one.
+  After it, those parts are blended with them by coverage, so the edge is
+  smooth and the cut-away parts show what is behind.
+  - Coverage of a rounded corner is 4×4 samples a pixel, in integers.
+  - The shadow is the shape itself, offset 4 px right and down as the
+    rectangle's is, so it follows the corners and shows inside a mask's
+    holes.
+  - With the desktop's frame, the 1 px border is drawn along the curve:
+    the ring between the shape and the shape 1 px in.
+- *Damage*: every frame the desktop is redrawn from the wallpaper up and
+  committed whole (`main.rs` `gui_refresh_task`, `paint_desktop`), so the
+  pixels kept under a window are always the current frame's. A shaped
+  window moved, resized or closed leaves nothing behind, with no damage
+  rectangles to keep. If the compositor ever redraws only damaged areas, a
+  shaped window's damage is its rectangle plus the shadow's 4 px.
+- *Hit-testing*: a point inside the rectangle that the shape covers less
+  than half of isn't the window's. `hit_test` says None, and the click,
+  the hover and the drop go to what is under it. The resize edges outside
+  the rectangle stay as they are.
+- *Frames*: `DesktopWindow::scripted_frame` means no title bar, border or
+  buttons from the desktop. The content is the whole window
+  (`content_rect`), which keeps its taskbar button, focus, Alt+F4, resize
+  edges (inside the rectangle) and tiling. A drag keeps up to a title bar's
+  height of its top on screen (`grip_height`).
+- *Scripts* (`src/native/ui.rs`):
+  - `set WINDOW_SHAPE = { radius: 12 }`, `{ radii: [tl, tr, br, bl] }`,
+    `{ mask: "shape.png" }`, or `"rect"` / `none` / `{}`.
+  - A mask is a PNG from where the app's scripts may import (its folder,
+    `/THEMES`, the user's apps folder). It is at most 1024 × 1024 and 8 MB,
+    8 bits a channel. Its alpha is used, or its brightness if it has none.
+    It must cover some pixel.
+  - A masked window is the mask's size and is not resized: no resizing,
+    maximizing does nothing, and tiling moves it into a tile at its own
+    size, centred. It never has the desktop's frame.
+  - `set WINDOW_FRAME = "system" | "none" | "script"`. `none` and `script`
+    are the same for the desktop. `script` says the script draws a title
+    bar.
+  - Both are kept as the window's `look` and given to its `DesktopWindow`
+    with no window locked, as the palette is: at open, after a reload, and
+    in `pump` when a handler changes them. A reload starts from a plain
+    rectangle with the desktop's frame. At open, the window is sized from
+    the content size asked for: the frame added to it, nothing added
+    without one, or the mask's size.
+  - New snapshot property `drag_window: true`: a press on such an element,
+    or inside one, drags the window as a title bar does (a double press
+    maximizes or restores). It doesn't when an element on the way has
+    `on_click` (a button in the bar) or is a canvas
+    (`Shell::drag_area_at`, `DesktopWindowManager::begin_drag`).
+  - New host functions `window_close()` (as the close button: the app
+    gets `CLOSE` and decides; a second one while that is unread ends it),
+    `window_minimize()` and `window_maximize()` (maximize or restore). They
+    run once the window's lock is let go.
+  - New globals: `WINDOW_TITLE`, and `WINDOW_MAXIMIZED`, written when it
+    changes, so live properties follow (a maximize button's label). An
+    app's `veil_ui_set` can't write these, `WINDOW_SHAPE` or
+    `WINDOW_FRAME`.
+- *Sample*: `sdk/tests/shape_demo` (Rust). It opens two windows on two
+  threads from one `ui.vsh`, told apart by `WINDOW_TITLE`:
+  - "Rounded": 16 px corners and a title bar its script draws, with
+    `drag_window` and its own minimize, maximize and close.
+  - "Masked": the outline of `mask.png`, a disc with a hole
+    (`make_mask.py`).
+
+  `system_frame_override.vsh`, as the user's override, gives "Rounded" the
+  desktop's frame with only its top corners rounded. Checked in QEMU:
+  - both windows draw with smooth edges and shaped shadows, and their
+    buttons count clicks;
+  - a click inside the mask's hole reached the File Manager under it and
+    raised it;
+  - dragging either window (by the script's title bar, or by the disc)
+    left nothing behind;
+  - the script's maximize button maximized the window, which was then
+    square, its label changed to `v`, and restore brought it back;
+  - minimize, the taskbar, and close all work, and closing both ends the
+    app with code 0;
+  - Win+Up moved the masked window to the tile above at its own size;
+  - with the override, the border follows the rounded top corners and the
+    desktop's close button closes the window;
+  - `ui_demo` is unchanged.
+
+**Left for later** from this section: a bitmap the app shares instead of
+copies, which could come with the GPU path (WDDM). Resize grips inside the
+corners of a rounded window are the rectangle's, partly in the cut-away
+part.
 
 ### 7. Abilities and security
 
@@ -827,7 +918,7 @@ Win32 plans.
 | **N1** (done) | Loader recognises a native PE and creates the process with `VeilSubsystem`; manifest read and abilities fixed at start. Calls: exit, version/has, write to console, memory alloc/free/protect, file open/read/write/close/stat, every pointer validated. Activity log and `APPLOG`. A `hello_native` test app **in both C and Rust** in `storage/tests`. | Both `hello_native` builds print and exit from the terminal; a bad pointer returns an error instead of faulting the kernel; an undeclared ability is refused and logged; boot test passes. |
 | **N2** (done) | Threads and crews: start a user thread on a named CPU, `veil_wait`/`veil_wake`, topology (CPU count; SMT siblings from CPUID), crew create/destroy; the `veil::crew` work-stealing runtime. | A `crew_bench` test reaches ≥3.5× on 4 CPUs in QEMU with no desktop stutter; 1 CPU runs correctly. |
 | **N3** (done) | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
-| **N4** | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
+| **N4** (done) | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
 | **N5** | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |

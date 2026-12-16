@@ -11,6 +11,7 @@ pub mod gui_toolkit;
 pub mod login;
 pub mod open_with;
 pub mod screenshot;
+pub mod shape;
 pub mod switcher;
 pub mod notif_center;
 pub mod flyout;

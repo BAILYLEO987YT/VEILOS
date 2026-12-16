@@ -43,7 +43,7 @@ pub const APP_KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "la
 pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
     "border_radius", "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
-    "cursor", "font_features", "z",
+    "cursor", "font_features", "z", "drag_window",
 ];
 
 /// Re-evaluated when a variable they read is written.
@@ -495,6 +495,11 @@ pub struct Snap {
     pub rotation: i32,
     pub text_align: Option<TextAlign>,
     pub tabular: bool,
+    /// In an app window (native/ui.rs): a press on it, or on an element in
+    /// it without on_click, drags the window, as a title bar does (a frame
+    /// the app's script draws: WINDOW_FRAME = "script"). No effect on the
+    /// desktop.
+    pub drag_window: bool,
 }
 
 /// The text size (accessibility), in percent: the shell is laid out and
@@ -582,6 +587,7 @@ impl Snap {
             rotation: 0,
             text_align: None,
             tabular: false,
+            drag_window: false,
         }
     }
 
@@ -609,6 +615,7 @@ impl Snap {
                 }
             }
             "z" => self.z = val_px(v, -1000, 1000)?,
+            "drag_window" => self.drag_window = val_bool(v)?,
             "anchor" => {
                 // (horizontal, vertical); a single "center" centres both ways.
                 let l = list_of(v);
@@ -1721,6 +1728,25 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// Does a press at (x, y) drag the window (an app window's frame drawn
+    /// by its script)? It does on an element with `drag_window`, or inside
+    /// one, unless an element on the way there takes clicks (a button in a
+    /// title bar) or is a canvas (whose presses are the app's).
+    pub fn drag_area_at(&self, x: i32, y: i32) -> bool {
+        let mut node = self.hit(x, y);
+        for _ in 0..65 {
+            let Some(e) = node.and_then(|n| self.elems.get(&n)) else { return false };
+            if e.on_click.is_some() || e.kind == Kind::Canvas {
+                return false;
+            }
+            if e.snap.drag_window {
+                return true;
+            }
+            node = e.parent;
+        }
+        false
     }
 
     fn is_ancestor_or_self(&self, anc: u32, mut node: u32) -> bool {
