@@ -40,8 +40,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 ///
 /// 1.0: N1 (process, memory, files, console, version). 1.1: N2 (threads,
 /// crews, wait/wake, topology, clock). 1.2: N3 (app windows defined by VSH
-/// scripts, their events, canvases; the manifest's `flags`).
-pub const ABI_VERSION: u32 = 1 << 16 | 2;
+/// scripts, their events, canvases; the manifest's `flags`). 1.3: N6 (mesh
+/// kernels: submit, wait, read, close, output; `veil_crew_for_each_mesh`).
+pub const ABI_VERSION: u32 = 1 << 16 | 3;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -93,6 +94,10 @@ pub mod status {
     pub const BUSY: Status = -13;
     /// The time a wait allowed ran out first.
     pub const TIMEOUT: Status = -14;
+    /// `veil_mesh_submit`: no paired node can take the piece now (none
+    /// paired, the user's MESH_OFFLOAD_POLICY is disabled or still asking,
+    /// or every node is busy). Not a failure: run it here.
+    pub const RUN_LOCALLY: Status = -15;
 
     /// The constant's name, for logs and `veil.h`.
     pub const fn name(s: Status) -> &'static str {
@@ -112,6 +117,7 @@ pub mod status {
             IS_FOLDER => "VEIL_IS_FOLDER",
             BUSY => "VEIL_BUSY",
             TIMEOUT => "VEIL_TIMEOUT",
+            RUN_LOCALLY => "VEIL_RUN_LOCALLY",
             _ => "VEIL_UNKNOWN_STATUS",
         }
     }
@@ -120,7 +126,7 @@ pub mod status {
     pub const ALL: &[Status] = &[
         OK, INVALID_ARGUMENT, BAD_POINTER, NOT_IMPLEMENTED, UNKNOWN_CALL, DENIED,
         NOT_FOUND, NO_MEMORY, TOO_SMALL, IO_ERROR, ALREADY_EXISTS, BAD_HANDLE,
-        IS_FOLDER, BUSY, TIMEOUT,
+        IS_FOLDER, BUSY, TIMEOUT, RUN_LOCALLY,
     ];
 }
 
@@ -294,6 +300,30 @@ veil_calls! {
     /// pixels are copied: the app may change or free them once this returns.
     UI_CANVAS_PRESENT = UI + 0x06, "veil_ui_canvas_present", "VeilStatus", ("VeilHandle window, const char *id, uint64_t id_len, const VeilImage *image", 4);
 
+    /// Sends one piece of work, a mesh kernel of the app's own exe, to a
+    /// paired node and writes the job's handle to `*out`. The kernel is the
+    /// exe's export `job->export` (see VeilMeshKernelFn), run there in a
+    /// fresh process with no abilities on `job->input`. Needs the mesh
+    /// ability. VEIL_RUN_LOCALLY when no node can take it now: run it here.
+    /// Most apps use veil_crew_for_each_mesh, which does all of this.
+    MESH_SUBMIT = MESH + 0x00, "veil_mesh_submit", "VeilStatus", ("const VeilMeshJob *job, VeilHandle *out", 2);
+    /// Waits up to `timeout_ms` (0: don't wait; VEIL_WAIT_FOREVER: no
+    /// limit) for a job to end and describes how in `*result` (set
+    /// `result->size` to sizeof(VeilMeshResult) first). VEIL_TIMEOUT while
+    /// it runs. A job that FAILED (the node dropped, timed out, refused it,
+    /// or the kernel failed there) must be run here.
+    MESH_WAIT = MESH + 0x01, "veil_mesh_wait", "VeilStatus", ("VeilHandle job, uint64_t timeout_ms, VeilMeshResult *result", 3);
+    /// Copies a DONE job's output (`result.output_len` bytes) to `buf` and
+    /// closes the handle. VEIL_TOO_SMALL, leaving it open, if `len` is less.
+    MESH_READ = MESH + 0x02, "veil_mesh_read", "VeilStatus", ("VeilHandle job, void *buf, uint64_t len", 3);
+    /// Closes a job's handle; a job still running is called off.
+    MESH_CLOSE = MESH + 0x03, "veil_mesh_close", "VeilStatus", ("VeilHandle job", 1);
+    /// Adds `len` bytes to the output of the mesh kernel this process runs
+    /// (on the node it was sent to). Kernels reach it through their
+    /// VeilMeshSink, never directly; any other process gets
+    /// VEIL_INVALID_ARGUMENT.
+    MESH_OUTPUT = MESH + 0x04, "veil_mesh_output", "VeilStatus", ("const void *data, uint64_t len", 2);
+
     /// Writes the kernel's ABI version (major << 16 | minor) to `*out`.
     SYS_VERSION = SYSTEM + 0x00, "veil_sys_version", "VeilStatus", ("uint32_t *out", 1);
     /// 1 if the kernel does call `number` (a VEIL_CALL_* value), else 0.
@@ -354,12 +384,24 @@ pub const LIBRARY: &[LibraryFn] = &[
         params: "void",
         doc: " Stops the app's crew once its work is done and waits for its workers\n to end. The next crew function starts it again. Not from a worker.\n",
     },
+    LibraryFn {
+        export: "veil_crew_for_each_mesh",
+        ret: "VeilStatus",
+        params: "const char *export_name, uint64_t export_len, VeilMeshKernelFn kernel, const VeilBytes *pieces, uint64_t count, VeilMeshDoneFn done, void *ctx",
+        doc: " Runs the mesh kernel `kernel` (the app's export `export_name`) on every\n piece and calls `done(ctx, index, code, output, len, remote)` once for\n each, from any thread, in any order: `code` is what the kernel returned\n and `remote` is 1 when it ran on a paired node. Pieces run on the crew\n here; with the mesh ability, a paired node and the user's\n MESH_OFFLOAD_POLICY allowing it, some go to other machines too, and one\n a node fails (it dropped, timed out or refused) runs here instead. So a\n kernel must be pure: the same input always gives the same output.\n An output over VEIL_MESH_OUTPUT_MAX, or one memory ran out for, is\n reported with code VEIL_TOO_SMALL or VEIL_NO_MEMORY. Returns once every\n piece is reported: VEIL_OK, or VEIL_INVALID_ARGUMENT.\n",
+    },
 ];
 
 /// The function `veil.dll` exports for the kernel, not for apps: where every
 /// thread after the first starts, as `VeilThreadStart(entry, arg, worker)`.
 /// It calls `entry(arg, worker)` and ends the thread with what that returns.
 pub const THREAD_START_EXPORT: &str = "VeilThreadStart";
+
+/// The function `veil.dll` exports for mesh kernels run on another node,
+/// not for apps: the `write` of the [`MeshSink`] such a kernel is given,
+/// `VeilMeshOutput(ctx, data, len)`, which passes the bytes to
+/// [`call::MESH_OUTPUT`].
+pub const MESH_OUTPUT_EXPORT: &str = "VeilMeshOutput";
 
 /// What `veil.dll` exports besides the calls: support code compilers call
 /// on their own, which a native app can't get from a C runtime. `veil.h`
@@ -671,6 +713,107 @@ pub struct Image {
     pub pixels: u64,
 }
 
+/// A piece of work for [`call::MESH_SUBMIT`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshJob {
+    /// `size_of::<MeshJob>()`, set by the caller.
+    pub size: u32,
+    /// None defined yet: 0.
+    pub flags: u32,
+    /// The kernel's export name (UTF-8, at most [`mesh::EXPORT_MAX`] bytes).
+    pub export: u64,
+    pub export_len: u64,
+    /// Its input (at most [`mesh::INPUT_MAX`] bytes; copied by the call).
+    pub input: u64,
+    pub input_len: u64,
+    /// How long it may run on the node, in ms (0: [`mesh::TIMEOUT_DEFAULT`];
+    /// at most [`mesh::TIMEOUT_MAX`]).
+    pub timeout_ms: u64,
+}
+
+/// `state` of a [`MeshResult`].
+pub mod mesh_state {
+    /// It ran there and the kernel returned 0: read the output.
+    pub const DONE: u32 = 1;
+    /// Run it here instead; `reason` says why.
+    pub const FAILED: u32 = 2;
+}
+
+/// `reason` of a FAILED [`MeshResult`].
+pub mod mesh_fail {
+    /// The node dropped, or couldn't be reached.
+    pub const NETWORK: u32 = 1;
+    /// It ran out of its time on the node.
+    pub const TIMED_OUT: u32 = 2;
+    /// The node refused it (it no longer pairs with this one, or doesn't
+    /// take work in its mesh role).
+    pub const REFUSED: u32 = 3;
+    /// The node had no room for it.
+    pub const BUSY: u32 = 4;
+    /// The kernel returned `code` (not 0), or ended another way (a fault,
+    /// its memory limit), there.
+    pub const KERNEL: u32 = 5;
+    /// The node couldn't load the module or find the export.
+    pub const MODULE: u32 = 6;
+    /// The output was bigger than [`super::mesh::OUTPUT_MAX`].
+    pub const TOO_BIG: u32 = 7;
+}
+
+/// What [`call::MESH_WAIT`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshResult {
+    /// `size_of::<MeshResult>()`, set by the caller.
+    pub size: u32,
+    /// A [`mesh_state`].
+    pub state: u32,
+    /// DONE: the output's length.
+    pub output_len: u64,
+    /// FAILED with [`mesh_fail::KERNEL`]: what the kernel returned, or the
+    /// process's exit code.
+    pub code: i32,
+    /// FAILED: a [`mesh_fail`].
+    pub reason: u32,
+    /// The node it was sent to (its mesh node id).
+    pub node: [u8; 8],
+}
+
+/// Where a mesh kernel writes its output: `write(ctx, data, len)`, as many
+/// times as it likes (the pieces are joined).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshSink {
+    pub write: u64,
+    pub ctx: u64,
+}
+
+/// A run of bytes (a piece's input).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bytes {
+    pub data: u64,
+    pub len: u64,
+}
+
+/// Limits of the mesh calls.
+pub mod mesh {
+    /// Bytes of a kernel's export name.
+    pub const EXPORT_MAX: usize = 128;
+    /// Bytes of a piece's input.
+    pub const INPUT_MAX: usize = 8 * 1024 * 1024;
+    /// Bytes of a piece's output.
+    pub const OUTPUT_MAX: usize = 8 * 1024 * 1024;
+    /// Bytes of the module (the app's exe) a node accepts.
+    pub const MODULE_MAX: usize = 8 * 1024 * 1024;
+    /// A job's time on the node when it doesn't say, in ms.
+    pub const TIMEOUT_DEFAULT: u64 = 60_000;
+    /// The most time a job may ask for, in ms.
+    pub const TIMEOUT_MAX: u64 = 600_000;
+    /// The memory a kernel's process may allocate on the node.
+    pub const MEMORY_MAX: u64 = 256 * 1024 * 1024;
+}
+
 /// Limits of the app-window calls.
 pub mod ui {
     /// The content's size when [`super::WindowSpec`] gives 0.
@@ -803,6 +946,48 @@ typedef struct VeilImage {
     uint64_t stride;      /* bytes from one row to the next */
     const void *pixels;
 } VeilImage;
+
+/* Where a mesh kernel writes its output: call write(ctx, data, len) as
+ * often as needed (the pieces are joined). */
+typedef struct VeilMeshSink {
+    VeilStatus (*write)(void *ctx, const void *data, uint64_t len);
+    void *ctx;
+} VeilMeshSink;
+
+/* A mesh kernel: an export of the app's exe, pure (the same input always
+ * gives the same output), returning 0 when it worked. It may run here or on
+ * a paired node, in a process with no abilities: memory and its sink only. */
+typedef int32_t (*VeilMeshKernelFn)(const uint8_t *input, uint64_t len, VeilMeshSink *sink);
+
+/* A run of bytes. */
+typedef struct VeilBytes {
+    const void *data;
+    uint64_t len;
+} VeilBytes;
+
+/* veil_crew_for_each_mesh's report of one piece. */
+typedef void (*VeilMeshDoneFn)(void *ctx, uint64_t index, int32_t code, const uint8_t *output, uint64_t len, uint32_t remote);
+
+/* What veil_mesh_submit sends. Set `size` to sizeof(VeilMeshJob). */
+typedef struct VeilMeshJob {
+    uint32_t size;
+    uint32_t flags;       /* 0 */
+    const char *export_name; /* the kernel's export, UTF-8 */
+    uint64_t export_len;  /* at most VEIL_MESH_EXPORT_MAX */
+    const void *input;
+    uint64_t input_len;   /* at most VEIL_MESH_INPUT_MAX */
+    uint64_t timeout_ms;  /* 0: VEIL_MESH_TIMEOUT_DEFAULT */
+} VeilMeshJob;
+
+/* What veil_mesh_wait writes. Set `size` to sizeof(VeilMeshResult) first. */
+typedef struct VeilMeshResult {
+    uint32_t size;
+    uint32_t state;       /* VEIL_MESH_DONE, VEIL_MESH_FAILED */
+    uint64_t output_len;  /* DONE */
+    int32_t code;         /* FAILED with VEIL_MESH_FAIL_KERNEL */
+    uint32_t reason;      /* FAILED: VEIL_MESH_FAIL_* */
+    uint8_t node[8];      /* the node's id */
+} VeilMeshResult;
 ";
 
 const _: () = {
@@ -846,6 +1031,19 @@ const _: () = {
     assert!(size_of::<Image>() == 32);
     assert!(offset_of!(Image, stride) == 16);
     assert!(offset_of!(Image, pixels) == 24);
+    assert!(size_of::<MeshJob>() == 48);
+    assert!(offset_of!(MeshJob, export) == 8);
+    assert!(offset_of!(MeshJob, export_len) == 16);
+    assert!(offset_of!(MeshJob, input) == 24);
+    assert!(offset_of!(MeshJob, input_len) == 32);
+    assert!(offset_of!(MeshJob, timeout_ms) == 40);
+    assert!(size_of::<MeshResult>() == 32);
+    assert!(offset_of!(MeshResult, output_len) == 8);
+    assert!(offset_of!(MeshResult, code) == 16);
+    assert!(offset_of!(MeshResult, reason) == 20);
+    assert!(offset_of!(MeshResult, node) == 24);
+    assert!(size_of::<MeshSink>() == 16);
+    assert!(size_of::<Bytes>() == 16);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -889,6 +1087,20 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_UI_TITLE_MAX", ui::TITLE_MAX as u64),
     ("VEIL_UI_CANVAS_MAX", ui::CANVAS_MAX as u64),
     ("VEIL_UI_MAX_SIDE", ui::MAX_SIDE as u64),
+    ("VEIL_MESH_DONE", mesh_state::DONE as u64),
+    ("VEIL_MESH_FAILED", mesh_state::FAILED as u64),
+    ("VEIL_MESH_FAIL_NETWORK", mesh_fail::NETWORK as u64),
+    ("VEIL_MESH_FAIL_TIMED_OUT", mesh_fail::TIMED_OUT as u64),
+    ("VEIL_MESH_FAIL_REFUSED", mesh_fail::REFUSED as u64),
+    ("VEIL_MESH_FAIL_BUSY", mesh_fail::BUSY as u64),
+    ("VEIL_MESH_FAIL_KERNEL", mesh_fail::KERNEL as u64),
+    ("VEIL_MESH_FAIL_MODULE", mesh_fail::MODULE as u64),
+    ("VEIL_MESH_FAIL_TOO_BIG", mesh_fail::TOO_BIG as u64),
+    ("VEIL_MESH_EXPORT_MAX", mesh::EXPORT_MAX as u64),
+    ("VEIL_MESH_INPUT_MAX", mesh::INPUT_MAX as u64),
+    ("VEIL_MESH_OUTPUT_MAX", mesh::OUTPUT_MAX as u64),
+    ("VEIL_MESH_TIMEOUT_DEFAULT", mesh::TIMEOUT_DEFAULT),
+    ("VEIL_MESH_TIMEOUT_MAX", mesh::TIMEOUT_MAX),
 ];
 
 // =====================================================================

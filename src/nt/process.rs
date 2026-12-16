@@ -924,6 +924,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         inherited,
         startup_flags: p.startup_flags as u32,
         runtime_data,
+        kernel: None,
     };
     let mut fa = crate::mm::memory::GlobalFrameAllocator;
     let child = match crate::exec::loader::load_and_spawn_pe_with(&path, options, &mut fa) {

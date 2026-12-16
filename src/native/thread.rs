@@ -77,6 +77,9 @@ fn run(proc: &Arc<Process>, t: &Arc<ThreadObj>, cpu: Option<usize>) {
     }
 }
 
+/// What a thread costs a mesh kernel run's memory budget.
+const KERNEL_THREAD_COST: u64 = 0x10_0000 + 0x2000;
+
 /// veil_thread_start(entry, arg, cpu, out).
 pub fn start(sub: &VeilSubsystem, proc: &Arc<Process>, entry: u64, arg: u64, cpu: u32, out: u64) -> Result<Status, Status> {
     if !crate::mm::memory::user_ptr_writable(out, 8) {
@@ -92,7 +95,22 @@ pub fn start(sub: &VeilSubsystem, proc: &Arc<Process>, entry: u64, arg: u64, cpu
         may_pin(sub, proc, 1u64 << c)?;
         Some(c)
     };
-    let t = new_thread(proc, entry, arg, 0)?;
+    // A mesh kernel run's threads come out of its memory budget: a stack
+    // (1 MiB, nt::process) and a TEB each, for the rest of its run.
+    if let Some(r) = sub.run.as_ref() {
+        if !r.charge(KERNEL_THREAD_COST) {
+            return Err(status::NO_MEMORY);
+        }
+    }
+    let t = match new_thread(proc, entry, arg, 0) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(r) = sub.run.as_ref() {
+                r.release(KERNEL_THREAD_COST);
+            }
+            return Err(e);
+        }
+    };
     let handle = sub.handles.lock().insert(Object::Thread(t.clone())).ok_or(status::NO_MEMORY)?;
     proc.threads.lock().push(t.clone());
     run(proc, &t, cpu);

@@ -102,6 +102,9 @@ pub trait Subsystem: Send + Sync {
     /// The process is being torn down (loader::on_process_exit): release
     /// what the subsystem holds for it (a native app's open files).
     fn on_exit(&self, _proc: &crate::sched::process::Process) {}
+    /// A process nobody sees (a mesh kernel run for another node,
+    /// net/mesh_kernel.rs): its end doesn't move the keyboard focus.
+    fn is_background(&self) -> bool { false }
 }
 
 // -----| kernel / nul subsystem |-----

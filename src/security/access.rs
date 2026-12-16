@@ -128,6 +128,11 @@ const SHARED_BY_DEFAULT: &[&str] = &["/tmp", "/desktop", "/mnt", MESH_SHARED];
 /// read what other machines leave there.
 pub const MESH_SHARED: &str = "/mesh";
 
+/// Where this node keeps the modules of mesh kernels other nodes sent it
+/// (net/mesh_kernel.rs): the system's, so no account here can change what
+/// runs for another node (an administrator can).
+pub const MESH_CACHE: &str = "/var/cache/mesh";
+
 fn norm(path: &str) -> String {
     let mut p = path.trim().to_ascii_lowercase().replace('\\', "/");
     while p.len() > 1 && p.ends_with('/') {
@@ -259,6 +264,12 @@ pub fn init() {
     // (unless an admin has already given it an owner).
     if !o.entries.iter().any(|e| e.path == MESH_SHARED) {
         o.entries.push(Entry { path: String::from(MESH_SHARED), owner: Owner::Shared, grants: Vec::new() });
+        o.save();
+    }
+    // The mesh kernel module cache is the system's, whatever the table's
+    // default (an install whose default is Shared).
+    if !o.entries.iter().any(|e| e.path == MESH_CACHE) {
+        o.entries.push(Entry { path: String::from(MESH_CACHE), owner: Owner::System, grants: Vec::new() });
         o.save();
     }
 }

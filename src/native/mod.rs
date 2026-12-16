@@ -20,6 +20,7 @@
 
 pub mod log;
 mod file;
+pub mod mesh;
 mod process;
 mod thread;
 pub mod ui;
@@ -42,6 +43,8 @@ pub struct App {
     /// The name the user sees.
     pub name: String,
     pub version: String,
+    /// Its exe's VFS path: the module its mesh kernels are sent as.
+    pub exe: String,
     /// The VFS folder its exe is in ("/tests"; "/" for the root): its own
     /// files, which it reaches by relative paths and whose use isn't logged.
     pub folder: String,
@@ -80,6 +83,7 @@ pub enum Object {
     Thread(Arc<crate::nt::process::ThreadObj>),
     Crew(Arc<thread::Crew>),
     Window(Arc<ui::AppWindow>),
+    MeshJob(Arc<crate::net::mesh_kernel::Job>),
 }
 
 /// The most handles an app has at once.
@@ -125,11 +129,32 @@ impl Handles {
 pub struct VeilSubsystem {
     app: App,
     handles: spin::Mutex<Handles>,
+    /// It runs a mesh kernel for another node (net/mesh_kernel.rs): its
+    /// memory budget and its output.
+    run: Option<Arc<mesh::KernelRun>>,
+    /// Its exe as sent to other nodes, read on its first mesh submission.
+    module: spin::Mutex<Option<Arc<crate::net::mesh_kernel::Module>>>,
 }
 
 impl VeilSubsystem {
     pub fn new(app: App) -> Self {
-        Self { app, handles: spin::Mutex::new(Handles::new()) }
+        Self { app, handles: spin::Mutex::new(Handles::new()), run: None, module: spin::Mutex::new(None) }
+    }
+
+    /// A mesh kernel run's process (its abilities already taken away).
+    pub fn new_kernel(app: App, run: Arc<mesh::KernelRun>) -> Self {
+        Self { run: Some(run), ..Self::new(app) }
+    }
+
+    /// The app's exe as its mesh kernels are sent: read and hashed once.
+    fn module(&self) -> Result<Arc<crate::net::mesh_kernel::Module>, &'static str> {
+        if let Some(m) = self.module.lock().as_ref() {
+            return Ok(m.clone());
+        }
+        // Read with no lock held (a file read); a second thread doing the
+        // same meanwhile just reads it twice.
+        let m = crate::net::mesh_kernel::Module::read(&self.app.exe)?;
+        Ok(self.module.lock().get_or_insert(m).clone())
     }
 
     /// Ok if the app declared `bit`; else the refusal is logged and the
@@ -176,6 +201,11 @@ const IMPLEMENTED: &[u64] = &[
     call::UI_RELOAD,
     call::UI_CANVAS_INFO,
     call::UI_CANVAS_PRESENT,
+    call::MESH_SUBMIT,
+    call::MESH_WAIT,
+    call::MESH_READ,
+    call::MESH_CLOSE,
+    call::MESH_OUTPUT,
 ];
 
 fn ret(r: Result<Status, Status>) -> u64 {
@@ -227,8 +257,8 @@ impl Subsystem for VeilSubsystem {
         let proc: &Arc<Process> = &proc;
         ret(match id {
             call::EXIT => process::exit(proc, &self.app, a0 as u32 as i32),
-            call::MEM_ALLOC => process::mem_alloc(proc, &self.app, a0, a1 as u32, a2),
-            call::MEM_FREE => process::mem_free(proc, a0),
+            call::MEM_ALLOC => process::mem_alloc(proc, &self.app, self.run.as_deref(), a0, a1 as u32, a2),
+            call::MEM_FREE => process::mem_free(proc, self.run.as_deref(), a0),
             call::MEM_PROTECT => process::mem_protect(proc, &self.app, a0, a1, a2 as u32),
             call::FILE_OPEN => file::open(self, proc, a0, a1, a2 as u32, a3),
             call::FILE_READ | call::FILE_WRITE => match a4 {
@@ -262,6 +292,11 @@ impl Subsystem for VeilSubsystem {
             call::UI_RELOAD => ui::reload(self, a0),
             call::UI_CANVAS_INFO => ui::canvas_info(self, a0, a1, a2, a3),
             call::UI_CANVAS_PRESENT => ui::canvas_present(self, a0, a1, a2, a3),
+            call::MESH_SUBMIT => mesh::submit(self, proc, a0, a1),
+            call::MESH_WAIT => mesh::wait(self, a0, a1, a2),
+            call::MESH_READ => mesh::read(self, a0, a1, a2),
+            call::MESH_CLOSE => mesh::close(self, a0),
+            call::MESH_OUTPUT => mesh::output(self, a0, a1),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
@@ -272,12 +307,22 @@ impl Subsystem for VeilSubsystem {
         let handles = core::mem::take(&mut self.handles.lock().map);
         let mut windows = Vec::new();
         for (_, o) in handles {
-            if let Object::Window(w) = o {
-                windows.push(w);
+            match o {
+                Object::Window(w) => windows.push(w),
+                // Its jobs on other nodes are called off.
+                Object::MeshJob(j) => j.cancel(),
+                _ => {}
             }
         }
         ui::app_ended(windows);
-        log::ended(proc, &self.app);
+        // A kernel run's start was its one line (log::kernel_started).
+        if self.run.is_none() {
+            log::ended(proc, &self.app);
+        }
+    }
+
+    fn is_background(&self) -> bool {
+        self.run.is_some()
     }
 }
 

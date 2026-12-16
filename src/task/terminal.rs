@@ -924,7 +924,38 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 Err(e) => history.push(alloc::format!("Error: {}", e)),
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint]")),
+        "JOBS" => {
+            for line in crate::net::mesh_kernel::status_lines() {
+                history.push(line);
+            }
+        }
+        "ALLOW" | "DENY" => {
+            // Someone at this machine, signed in: the app's work leaving it
+            // is the user's call (pairing the nodes was an administrator's).
+            if crate::security::access::REMOTE.load(core::sync::atomic::Ordering::Acquire) {
+                history.push(String::from("Error: this can't be done from another machine"));
+                return;
+            }
+            if !crate::security::users::SESSION.lock().logged_in {
+                history.push(String::from("Error: sign in first"));
+                return;
+            }
+            let Some(id) = typed.get(2) else {
+                history.push(alloc::format!("Usage: MESH {} [app id] (MESH JOBS lists the apps that asked)", sub));
+                return;
+            };
+            if sub == "ALLOW" {
+                crate::net::mesh_kernel::allow(id);
+                crate::security::access::seclog(&alloc::format!("mesh: {} may send work to paired nodes this boot", id));
+                history.push(alloc::format!("  {} may send work to paired nodes until this machine restarts.", id));
+            } else if crate::net::mesh_kernel::deny(id) {
+                crate::security::access::seclog(&alloc::format!("mesh: {} may no longer send work to paired nodes", id));
+                history.push(alloc::format!("  {}'s work stays on this machine again.", id));
+            } else {
+                history.push(alloc::format!("  {} wasn't allowed.", id));
+            }
+        }
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH JOBS | MESH ALLOW|DENY [app id]")),
     }
 }
 

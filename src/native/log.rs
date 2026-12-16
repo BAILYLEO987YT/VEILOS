@@ -89,6 +89,8 @@ fn ability_name(bit: u64) -> &'static str {
 pub struct StartNote {
     id: String,
     what: String,
+    /// A mesh kernel run: counted on the line before when that's the same.
+    merge: bool,
 }
 
 pub fn start_note(app: &App) -> StartNote {
@@ -100,13 +102,25 @@ pub fn start_note(app: &App) -> StartNote {
         if app.performance { "Performance" } else { "Security" },
         super::ability_names(app.abilities),
     );
-    StartNote { id: app.id.clone(), what }
+    StartNote { id: app.id.clone(), what, merge: false }
+}
+
+/// What the log says of a mesh kernel run for another node: its one line
+/// (its end isn't logged, so a job's many pieces read as one line, counted).
+pub fn kernel_note(app: &App, export: &str, from: &str) -> StartNote {
+    StartNote { id: app.id.clone(), what: alloc::format!("mesh kernel {} for {} (no abilities)", export, from), merge: true }
 }
 
 /// The app started (loader, once nothing more can fail).
 pub fn started(proc: &Process, note: StartNote) {
     let uid = proc.uid.load(core::sync::atomic::Ordering::Relaxed);
     let mut p = PENDING.lock();
+    if note.merge {
+        if let Some(last) = p.0.last_mut().filter(|l| l.kind == Kind::Started && l.app == note.id && l.what == note.what) {
+            last.count = last.count.saturating_add(1);
+            return;
+        }
+    }
     if p.0.len() >= PENDING_MAX {
         p.1 = p.1.saturating_add(1);
         return;

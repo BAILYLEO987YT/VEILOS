@@ -126,6 +126,11 @@ impl Drop for ImageHold {
     }
 }
 
+/// `path` is open (a running image, or a file a program has open).
+pub fn in_use(path: &str) -> bool {
+    find_open(path).is_some()
+}
+
 /// Open `path` to map it.
 pub fn open_mapped(path: &str) -> Result<Arc<SharedFile>, crate::fs::vfs::VfsError> {
     open_shared(path)

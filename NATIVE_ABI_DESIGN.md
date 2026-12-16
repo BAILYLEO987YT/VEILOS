@@ -1,9 +1,11 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N5 built** (2026-12-16): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N6 built** (2026-12-16): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
-and mesh trust: pairing, node keys and encrypted connections (§5). Each
+mesh trust: pairing, node keys and encrypted connections (§5), and mesh
+kernels: pieces of a crew job run on paired nodes, with a local rerun when
+one fails (§5). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -518,6 +520,127 @@ kernel*: a function in a native module with a fixed shape,
   same result either way, so pieces must be pure (same input → same output);
   the docs say so and the library can't enforce it.
 
+**As built in N6** (2026-12-16):
+
+- *ABI 1.3* (`win32/veil_abi`): five calls and one library function.
+  - `veil_mesh_submit(const VeilMeshJob *, VeilHandle *)` sends one piece:
+    the export's name, the input (up to 8 MiB) and a timeout (default 60 s,
+    at most 10 min). It names no module: the module is always the calling
+    app's own exe. It returns `VEIL_RUN_LOCALLY` (new status, -15) when the
+    piece should run here: the policy says so, no paired node has room, or
+    the exe can't be sent.
+  - `veil_mesh_wait(job, timeout_ms, VeilMeshResult *)` reports DONE with
+    the output's length, or FAILED with a reason (`VEIL_MESH_FAIL_*`:
+    NETWORK, TIMED_OUT, REFUSED, BUSY, KERNEL, MODULE, TOO_BIG) and the
+    kernel's code, plus the node's id.
+  - `veil_mesh_read(job, buf, len)` takes the output and closes the job;
+    `veil_mesh_close(job)` calls a job off.
+  - `veil_mesh_output(data, len)` exists only in a kernel's process: it
+    appends to the output (up to 8 MiB; past that the job fails TOO_BIG).
+  - A kernel is an export of the app's exe:
+    `int32_t kernel(const uint8_t *input, uint64_t len, VeilMeshSink *sink)`,
+    writing its output through `sink->write(sink->ctx, data, len)`. 0 means
+    it worked.
+  - `veil_crew_for_each_mesh(export, export_len, kernel, pieces, count,
+    done, ctx)` (in `veil.dll`, `win32/veil/src/mesh.rs`) runs the kernel on
+    every piece and calls `done(ctx, index, code, output, len, remote)` once
+    per piece, from whichever thread finished it.
+    - The calling thread feeds the mesh: it submits pieces from the front
+      for as long as nodes take them (up to 32 in flight), then picks up
+      results between runs of its own. The crew's workers claim pieces and
+      run them here. A piece is claimed once: the feeder submits the next
+      one, then moves the shared index past it, and calls its job off if a
+      worker got there first.
+    - Any FAILED piece runs here, on the feeder. A kernel run here has the
+      same output limit as on a node, so every piece's result is the
+      kernel's own wherever it ran.
+  - SDK: `veil::mesh_kernel!(static K = export_name(rust_fn))` makes the
+    export from an `fn(&[u8]) -> Vec<u8>` and adds the `/EXPORT:` linker
+    directive itself (`.drectve`), so no `.def` file is needed;
+    `veil::crew::for_each_mesh(&pieces, &K)` returns every piece's code,
+    output and where it ran. C uses `veil_crew_for_each_mesh` and
+    `/EXPORT:` directly. `veilpack check` lists an exe's exports as mesh
+    kernels.
+- *The node's side* (`src/net/mesh_kernel.rs`, port 7708): one connection
+  per job, over a Noise IK link (as in N5), so both nodes must be paired.
+  - Frames: `KernelSubmit` (a `TaskCapsule` of the new kind 1: module
+    SHA-256 and length, export, input, timeout), `KernelNeedModule`,
+    `KernelModule` (the exe), `KernelWorking` (slots and running kernels;
+    sent when the kernel starts and every second after), `KernelResult` (a
+    `TaskResult` with the output, or the failure's reason and code), and
+    `KernelBusy`. The terminal-command capsules of `REMOTE` stay kind 0, and
+    the exec port refuses kind 1.
+  - The node takes work only when its role gives it `CAP_EXEC` (a Tenant
+    refuses: REFUSED), and runs one kernel per online CPU (more: BUSY).
+  - Modules are cached in `/var/cache/mesh/<sha-256>.exe`: the system's in
+    the ownership table, so no account there can change what runs for
+    another node. The cache keeps at most 32 modules and 64 MiB, dropping
+    the oldest ones not running. A copy is hashed again every time a kernel
+    starts from it, under an image hold, so it can't change between the
+    check and the load. A copy that doesn't match is fetched again. When
+    several jobs ask for a module at once, the first copy to arrive is
+    kept, and the others use it.
+  - The kernel runs in a process of its own (`LaunchOptions::kernel`):
+    - The loader starts it at the export, with the input in pages of its
+      own, instead of at the entry point.
+    - It has no abilities at all, whatever its manifest says, so no files,
+      network, windows or mesh. It runs as nobody (`Actor::NOBODY`, no
+      capabilities), with no console.
+    - Its memory has a 256 MiB budget: image, stacks, input and
+      allocations.
+    - The node stops it (`kill_process`) past its timeout, and when the
+      job's sender goes away: the connection closes or resets, or its
+      heartbeats go unacknowledged for 10 s (a TCP timeout).
+    - Exit code 0 is success. Anything else (a returned error, a fault's
+      NTSTATUS) is KERNEL with that code.
+    - Its start goes to the activity log as "mesh kernel X for node Y (no
+      abilities)", with repeats counted, not repeated. Its exit doesn't
+      take the desktop's focus.
+- *The sender's side* (same file): jobs are driven a step at a time from
+  `distributed::tick`, so no thread waits on a socket; an app's thread sleeps
+  in `veil_mesh_wait` on the job's futex key.
+  - Node choice: paired, alive, `CAP_EXEC`, with the most room in
+    proportion to its slots. A node has 2 slots until its `KernelWorking`
+    says how many it has.
+  - A node is paused after a failure: 1 s after BUSY, 15 s after a failed
+    connection (so new jobs don't wait on a node that has gone until its
+    announcements time out), 30 s after REFUSED. A module a node couldn't
+    run isn't sent there again for 5 minutes.
+  - A node that says nothing for 5 s (it misses its heartbeats) has gone:
+    NETWORK. Past the job's timeout plus 10 s: TIMED_OUT.
+- *Policy*: `MESH_OFFLOAD_POLICY` (as before, default "ask"). Under
+  "disabled" nothing leaves. Under "always" every app with `mesh` may send.
+  Under "ask", the first piece an app tries to send shows a notification
+  naming the command, `MESH ALLOW <app id>`. It lets that app's work go to
+  paired nodes until the machine restarts, and `MESH DENY <app id>` takes it
+  back. Both need someone signed in at the machine, not a remote shell, and
+  both go to the security log. Until then the app's pieces run here.
+  `MESH JOBS` shows the jobs going out, each node's load, the kernels
+  running here, the policy and the apps that asked.
+- *Checked* with three QEMU VMs (2 CPUs each, TCG) and
+  `storage/tests/mesh_test.exe` (`sdk/tests/mesh_test`). A is the sender;
+  B and C are paired with A and set to Compute.
+  - The test computes 24 pieces on A's crew alone, then twice with
+    `for_each_mesh`, and compares every piece.
+  - Under "ask" with no `MESH ALLOW`: no piece left A, and every piece
+    matched.
+  - Allowed: 13 and 12 of 24 pieces ran on B and C (7.8 s and 7.7 s,
+    against 15.2 s on A alone). Every output matched, with the same
+    digest. Each node received the module once.
+  - C killed (QEMU stopped) during the first mesh run: its two jobs in
+    flight failed NETWORK after 5.3 s and ran on A, and no more went to C.
+    The run finished in 9.7 s, and the second used B alone. Every piece
+    matched.
+  - A killed (QEMU stopped) while B ran two 50-second pieces: B noticed
+    11 s later (the 10 s TCP timeout), stopped both kernels and freed their
+    memory, instead of running them to their 60 s deadline.
+- *Left as they are*:
+  - The module is the exe alone. An app whose kernels need its own DLLs
+    gets MODULE from the node, and those pieces run here.
+  - A kernel that fails on a node (KERNEL) runs again here, to give the
+    app the kernel's own result. That costs the run twice.
+  - Approval is per app for one boot. Nothing remembers it.
+
 ### 6. VSH-driven apps
 
 Each native app that opts in gets **its own VSH interpreter**, not the shell's
@@ -1027,7 +1150,7 @@ Win32 plans.
 | **N3** (done) | App windows with VSH: per-app interpreter and `AppHost`, `ui_runtime` rendering into a window, `veil_ui_set` / `veil_ui_next_event`, app theme override, user override script, `canvas` element. | A sample app's UI is defined entirely in its `ui.vsh`; editing the user override changes its colours and fonts on reload. |
 | **N4** (done) | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
 | **N5** (done) | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
-| **N6** | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
+| **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |

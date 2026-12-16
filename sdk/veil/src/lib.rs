@@ -38,7 +38,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, Image, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, Image, MeshJob, MeshResult, MeshSink, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -46,6 +46,11 @@ pub mod ffi {
     pub type RangeFn = unsafe extern "C" fn(*mut u8, u64, u64);
     /// `void task(void *ctx)`.
     pub type TaskFn = unsafe extern "C" fn(*mut u8);
+    /// `int32_t kernel(const uint8_t *input, uint64_t len, VeilMeshSink *sink)`.
+    pub type MeshKernelFn = unsafe extern "C" fn(*const u8, u64, *mut MeshSink) -> i32;
+    /// `void done(void *ctx, uint64_t index, int32_t code, const uint8_t
+    /// *output, uint64_t len, uint32_t remote)`.
+    pub type MeshDoneFn = unsafe extern "C" fn(*mut u8, u64, i32, *const u8, u64, u32);
 
     #[link(name = "veil", kind = "raw-dylib")]
     unsafe extern "C" {
@@ -78,6 +83,12 @@ pub mod ffi {
         pub fn veil_crew_wait(group: *mut CrewGroup);
         pub fn veil_crew_workers() -> u32;
         pub fn veil_crew_shutdown() -> Status;
+        pub fn veil_crew_for_each_mesh(export: *const u8, export_len: u64, kernel: MeshKernelFn, pieces: *const Bytes, count: u64, done: MeshDoneFn, ctx: *mut u8) -> Status;
+        pub fn veil_mesh_submit(job: *const MeshJob, out: *mut Handle) -> Status;
+        pub fn veil_mesh_wait(job: Handle, timeout_ms: u64, result: *mut MeshResult) -> Status;
+        pub fn veil_mesh_read(job: Handle, buf: *mut u8, len: u64) -> Status;
+        pub fn veil_mesh_close(job: Handle) -> Status;
+        pub fn veil_mesh_output(data: *const u8, len: u64) -> Status;
         pub fn veil_ui_open(spec: *const WindowSpec, out: *mut Handle) -> Status;
         pub fn veil_ui_close(window: Handle) -> Status;
         pub fn veil_ui_set(window: Handle, name: *const u8, name_len: u64, value: *const Value) -> Status;
@@ -426,6 +437,138 @@ pub mod crew {
         unsafe { super::ffi::veil_crew_wait(&s.group as *const CrewGroup as *mut CrewGroup) };
         r
     }
+
+    /// One piece's result from [`for_each_mesh`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Piece {
+        /// What the kernel returned (0 when it worked; a kernel defined with
+        /// [`crate::mesh_kernel!`] always returns 0), or `VEIL_TOO_SMALL` /
+        /// `VEIL_NO_MEMORY` when its output didn't fit.
+        pub code: i32,
+        pub output: alloc::vec::Vec<u8>,
+        /// It ran on a paired node.
+        pub remote: bool,
+    }
+
+    struct Results {
+        slots: alloc::vec::Vec<core::cell::UnsafeCell<Option<Piece>>>,
+    }
+
+    // Each slot is written once, by the one `done` call for its piece.
+    unsafe impl Sync for Results {}
+
+    unsafe extern "C" fn piece_done(ctx: *mut u8, index: u64, code: i32, output: *const u8, len: u64, remote: u32) {
+        let r = unsafe { &*(ctx as *const Results) };
+        let output = if len == 0 { alloc::vec::Vec::new() } else { unsafe { core::slice::from_raw_parts(output, len as usize) }.to_vec() };
+        if let Some(slot) = r.slots.get(index as usize) {
+            unsafe { *slot.get() = Some(Piece { code, output, remote: remote != 0 }) };
+        }
+    }
+
+    /// Runs `kernel` on every piece and returns their results in order.
+    /// Pieces run on the crew here; with the `mesh` ability, a paired node
+    /// and the user's `MESH_OFFLOAD_POLICY` allowing it, some run on other
+    /// machines too, and one a node fails (it dropped, timed out, refused)
+    /// runs here instead. So the kernel must be pure: the same input must
+    /// always give the same output (NATIVE_ABI_DESIGN.md §5).
+    ///
+    /// ```ignore
+    /// fn sum(input: &[u8]) -> Vec<u8> { ... }
+    /// veil::mesh_kernel!(static SUM = sum_kernel(sum));
+    /// let results = veil::crew::for_each_mesh(&pieces, &SUM);
+    /// ```
+    pub fn for_each_mesh<P: AsRef<[u8]>>(pieces: &[P], kernel: &crate::mesh::Kernel) -> alloc::vec::Vec<Piece> {
+        let inputs: alloc::vec::Vec<veil_abi::Bytes> =
+            pieces.iter().map(|p| veil_abi::Bytes { data: p.as_ref().as_ptr() as u64, len: p.as_ref().len() as u64 }).collect();
+        let results = Results { slots: (0..pieces.len()).map(|_| core::cell::UnsafeCell::new(None)).collect() };
+        let s = unsafe {
+            super::ffi::veil_crew_for_each_mesh(
+                kernel.export.as_ptr(),
+                kernel.export.len() as u64,
+                kernel.entry,
+                inputs.as_ptr(),
+                inputs.len() as u64,
+                piece_done,
+                &results as *const Results as *mut u8,
+            )
+        };
+        results
+            .slots
+            .into_iter()
+            .map(|c| c.into_inner().unwrap_or(Piece { code: if s < 0 { s as i32 } else { veil_abi::status::INVALID_ARGUMENT as i32 }, output: alloc::vec::Vec::new(), remote: false }))
+            .collect()
+    }
+}
+
+pub mod mesh {
+    //! Mesh kernels (NATIVE_ABI_DESIGN.md §5): functions of the app's exe,
+    //! `fn(&[u8]) -> Vec<u8>`, that [`crate::crew::for_each_mesh`] runs
+    //! here or on paired nodes. On a node a kernel runs in a fresh process
+    //! with no abilities: no files, no network, no windows; memory, its
+    //! input and its output only.
+
+    use veil_abi::MeshSink;
+
+    /// A kernel [`crate::mesh_kernel!`] defined: its export's name and the
+    /// export itself.
+    pub struct Kernel {
+        pub export: &'static str,
+        pub entry: super::ffi::MeshKernelFn,
+    }
+
+    /// What a kernel's export does: `f` on the input, its output to the
+    /// sink. 0, or the sink's error.
+    ///
+    /// # Safety
+    /// `input .. input + len` is readable and `sink` valid (the caller is
+    /// the crew runtime or the kernel).
+    pub unsafe fn run(input: *const u8, len: u64, sink: *mut MeshSink, f: fn(&[u8]) -> alloc::vec::Vec<u8>) -> i32 {
+        let input = if len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(input, len as usize) } };
+        let out = f(input);
+        let sink = unsafe { &*sink };
+        let write: unsafe extern "C" fn(*mut u8, *const u8, u64) -> super::Status = unsafe { core::mem::transmute(sink.write as usize) };
+        let s = unsafe { write(sink.ctx as *mut u8, out.as_ptr(), out.len() as u64) };
+        if s < 0 { s as i32 } else { 0 }
+    }
+
+    /// The `/EXPORT:` directive that makes a kernel an export of the exe
+    /// (the linker reads `.drectve` sections; a Rust program exports
+    /// nothing otherwise).
+    pub const fn directive<const N: usize>(text: &str) -> [u8; N] {
+        let b = text.as_bytes();
+        let mut out = [0u8; N];
+        let mut i = 0;
+        while i < N {
+            out[i] = b[i];
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Defines a mesh kernel: `$export`, an export of the exe running
+/// `$f: fn(&[u8]) -> Vec<u8>`, and `$name`, a [`mesh::Kernel`] to pass to
+/// [`crew::for_each_mesh`].
+///
+/// ```ignore
+/// fn squares(input: &[u8]) -> Vec<u8> { input.iter().map(|b| b.wrapping_mul(*b)).collect() }
+/// veil::mesh_kernel!(pub static SQUARES = squares_kernel(squares));
+/// ```
+#[macro_export]
+macro_rules! mesh_kernel {
+    ($vis:vis static $name:ident = $export:ident($f:path) $(;)?) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $export(input: *const u8, len: u64, sink: *mut $crate::abi::MeshSink) -> i32 {
+            unsafe { $crate::mesh::run(input, len, sink, $f) }
+        }
+        const _: () = {
+            const TEXT: &str = concat!(" /EXPORT:", stringify!($export), " ");
+            #[link_section = ".drectve"]
+            #[used]
+            static DIRECTIVE: [u8; TEXT.len()] = $crate::mesh::directive::<{ TEXT.len() }>(TEXT);
+        };
+        $vis static $name: $crate::mesh::Kernel = $crate::mesh::Kernel { export: stringify!($export), entry: $export };
+    };
 }
 
 pub mod console {

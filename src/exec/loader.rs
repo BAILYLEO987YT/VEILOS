@@ -99,6 +99,10 @@ pub struct LaunchOptions {
     /// STARTUPINFO's dwFlags and lpReserved2 bytes, for GetStartupInfo.
     pub startup_flags: u32,
     pub runtime_data: Vec<u8>,
+    /// Run a mesh kernel of this native module for another node
+    /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
+    /// kernel's export with its input instead of at the entry point.
+    pub kernel: Option<crate::native::mesh::KernelLaunch>,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -191,10 +195,22 @@ fn load_and_spawn_pe_inner(
     // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
     // says what it may do, fixed now for the mode it starts in.
     let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
-        Some(native_app(path, &file, &data, &pe)?)
+        let mut app = native_app(path, &file, &data, &pe)?;
+        if options.kernel.is_some() {
+            // A mesh kernel run has no abilities at all, whatever its
+            // manifest declares (NATIVE_ABI_DESIGN.md §5): memory, its input
+            // and its output only. No console and no windows either.
+            app.abilities = 0;
+            app.console = false;
+            app.ui_scripts.clear();
+        }
+        Some(app)
     } else {
         None
     };
+    if options.kernel.is_some() && native.is_none() {
+        return Err("a mesh kernel's module must be a native app");
+    }
     // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
     // terminal window to show it (apps::open_file_absolute). A native app
     // (its subsystem is veilpack's SUBSYSTEM_VEIL) has one unless its
@@ -234,6 +250,15 @@ fn load_and_spawn_pe_inner(
     };
     const COMMITTED_PAGES: u64 = 16;
     let stack_size = reserve;
+    // A mesh kernel run's image and stack come out of its memory budget
+    // first (its .bss is in SizeOfImage).
+    if let Some(k) = &options.kernel {
+        let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
+        let image = data.get(opt + 56..opt + 60).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) as u64;
+        if !k.run.charge(image.next_multiple_of(4096) + reserve) {
+            return Err("the kernel's module needs more than a mesh kernel's memory limit");
+        }
+    }
     // Security Mode: a random place in the slot (aslr.rs).
     let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size);
     crate::nt::demand::add_zero(stack_base, stack_size - COMMITTED_PAGES * 4096);
@@ -297,10 +322,14 @@ fn load_and_spawn_pe_inner(
     // Named by its file ("notepad.exe"): PS, the Task Manager, and the
     // scheduler's per-program profiles (all were "WindowsApp").
     let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
-    let native_started = native.as_ref().map(crate::native::log::start_note);
-    let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match native {
-        Some(app) => Box::new(crate::native::VeilSubsystem::new(app)),
-        None => Box::new(WindowsSubsystem),
+    let native_started = native.as_ref().map(|app| match &options.kernel {
+        Some(k) => crate::native::log::kernel_note(app, &k.export, &k.from),
+        None => crate::native::log::start_note(app),
+    });
+    let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match (native, &options.kernel) {
+        (Some(app), Some(k)) => Box::new(crate::native::VeilSubsystem::new_kernel(app, k.run.clone())),
+        (Some(app), None) => Box::new(crate::native::VeilSubsystem::new(app)),
+        (None, _) => Box::new(WindowsSubsystem),
     };
     let mut process_inner = Process::new(pid, image, subsystem_box);
     // The startup routine runs TLS callbacks and DllMains, then jumps to the
@@ -328,6 +357,12 @@ fn load_and_spawn_pe_inner(
     // Security Mode: the parent's capabilities, or the signed-in user's (security/mode.rs).
     *process_inner.capabilities.lock() = crate::security::mode::caps_for_new(options.parent_pid);
     process_inner.uid.store(crate::security::access::uid_for_new(options.parent_pid), core::sync::atomic::Ordering::Relaxed);
+    if options.kernel.is_some() {
+        // A mesh kernel run is nobody's: no user here asked for it, and it
+        // holds no capability (its abilities are none as well).
+        *process_inner.capabilities.lock() = crate::security::capability::CapabilitySet::new(0);
+        process_inner.uid.store(crate::security::access::Actor::NOBODY.uid, core::sync::atomic::Ordering::Relaxed);
+    }
     // Security Mode: heaps and VirtualAlloc start at a random place, or
     // where the parent's did (aslr.rs).
     {
@@ -760,6 +795,28 @@ fn load_and_spawn_pe_inner(
     // Runs HERE, after the NT environment is built: `_initterm`/`_initterm_e`
     // link against this process's own trampoline page, and TLS and PEB.Ldr
     // need the TEB and PEB. Also protects each section (read-only, NX).
+    // A mesh kernel run: its sink (veil_abi::MeshSink, `write` filled in
+    // once veil.dll is loaded) and its input, in pages of its own, charged
+    // to its budget; the startup routine calls the kernel with them.
+    let kernel_sink = match &options.kernel {
+        Some(k) => {
+            const INPUT_AT: u64 = 32;
+            let bytes = INPUT_AT as usize + k.input.len();
+            if !k.run.charge((bytes as u64).next_multiple_of(4096)) {
+                return Err("the kernel's input is over its memory limit");
+            }
+            let at = extra_pages(bytes, mapper, frame_allocator, mapped_pages)?;
+            unsafe { core::ptr::copy_nonoverlapping(k.input.as_ptr(), (at + INPUT_AT) as *mut u8, k.input.len()) };
+            linker.set_kernel_entry(crate::exec::modules::KernelEntry {
+                export: k.export.clone(),
+                input: at + INPUT_AT,
+                len: k.input.len() as u64,
+                sink: at,
+            });
+            Some(at)
+        }
+        None => None,
+    };
     linker.set_user_mode_overrides(crate::exec::modules::UserModeOverrides {
         initterm: env.initterm,
         initterm_e: env.initterm_e,
@@ -778,6 +835,11 @@ fn load_and_spawn_pe_inner(
             linker.module_export(&mut mem, "ntdll.dll", "RtlUserThreadStart").unwrap_or(0)
         };
         process.thread_entry.store(thread_start, core::sync::atomic::Ordering::Release);
+        if let Some(sink) = kernel_sink {
+            let write = linker.module_export(&mut mem, veil_abi::DLL_NAME, veil_abi::MESH_OUTPUT_EXPORT)
+                .ok_or("this node's veil.dll can't take a mesh kernel's output (it's older than the kernel)")?;
+            unsafe { *(sink as *mut veil_abi::MeshSink) = veil_abi::MeshSink { write, ctx: 0 } };
+        }
     }
     // Its first thread (its stack and TEB belong to the process).
     process.threads.lock().push(Arc::new(crate::nt::process::ThreadObj::new(
@@ -879,6 +941,7 @@ fn native_app(
         performance,
         console: manifest.header.flags & veil_abi::manifest_flags::NO_CONSOLE == 0,
         ui_scripts: manifest.ui_scripts().map(String::from).collect(),
+        exe: String::from(path),
     };
     crate::serial_println!(
         "[LOADER] native app {} ({}), {} Mode, abilities: {}",
@@ -984,10 +1047,13 @@ pub fn on_process_exit(process: &Arc<Process>) {
     process.linker.lock().take();
 
     // 5. Re-focus the boot terminal so keyboard/mouse input is routed to a
-    //    live kernel window rather than landing on the Settings window.
-    let term_vid = crate::userland::apps::TERMINAL_POOL[0].try_lock()
-        .map(|t| t.window_id)
-        .unwrap_or(0);
+    //    live kernel window rather than landing on the Settings window
+    //    (not for a process nobody saw: a mesh kernel run).
+    let term_vid = if process.subsystem.is_background() { 0 } else {
+        crate::userland::apps::TERMINAL_POOL[0].try_lock()
+            .map(|t| t.window_id)
+            .unwrap_or(0)
+    };
     if term_vid != 0 {
         if let Some(mut wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
             if wm.windows.iter().any(|w| w.id == term_vid) {

@@ -28,6 +28,11 @@ EXPORTS
     veil_ui_reload
     veil_ui_canvas_info
     veil_ui_canvas_present
+    veil_mesh_submit
+    veil_mesh_wait
+    veil_mesh_read
+    veil_mesh_close
+    veil_mesh_output
     veil_sys_version
     veil_sys_has
     veil_sys_topology
@@ -37,4 +42,5 @@ EXPORTS
     veil_crew_wait
     veil_crew_workers
     veil_crew_shutdown
+    veil_crew_for_each_mesh
     __chkstk

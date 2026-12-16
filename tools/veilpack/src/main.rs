@@ -172,6 +172,13 @@ fn check(args: &[String]) -> Result<()> {
     for imp in image.imports().map_err(|e| e.to_string())? {
         println!("  imports from {}{}: {}", imp.dll, if imp.delayed { " (delay-loaded)" } else { "" }, imp.names.join(" "));
     }
+    // An exe's exports are its mesh kernels (NATIVE_ABI_DESIGN.md §5).
+    if !image.is_dll() {
+        let exports = image.exports().map_err(|e| e.to_string())?;
+        if !exports.is_empty() {
+            println!("  mesh kernels (exports): {}", exports.join(" "));
+        }
+    }
     if let Some(s) = image.section(&veil_abi::SECTION_NAME) {
         let data = image.section_data(s).map_err(|e| e.to_string())?;
         match Manifest::parse(data) {
@@ -277,7 +284,7 @@ fn check_dll(args: &[String]) -> Result<()> {
         .map(|c| c.export)
         .chain(veil_abi::LIBRARY.iter().map(|f| f.export))
         .chain(veil_abi::RUNTIME_EXPORTS.iter().copied())
-        .chain([veil_abi::THREAD_START_EXPORT])
+        .chain([veil_abi::THREAD_START_EXPORT, veil_abi::MESH_OUTPUT_EXPORT])
         .map(String::from)
         .collect();
     let missing: Vec<&String> = want.difference(&have).collect();

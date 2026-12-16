@@ -184,7 +184,7 @@ impl Link {
     }
 
     /// The server side of a connection a listener just accepted.
-    fn accept(handle: SocketHandle, port: u16) -> Result<Self, LinkError> {
+    pub(crate) fn accept(handle: SocketHandle, port: u16) -> Result<Self, LinkError> {
         let s = mesh_trust::static_keypair().map_err(|_| LinkError::NoKey)?;
         let hs = Handshake::new(Pattern::IK, false, &prologue(port), s, None, mesh_trust::random)
             .map_err(|_| LinkError::NoKey)?;
@@ -563,7 +563,7 @@ fn push_refusal(r: Refusal) {
 /// Note a refused connection: logged once per key and address a minute,
 /// the rest counted and summed up when that minute is over. Called with
 /// the network lock held, so the node is named later, in flush_log.
-fn refused(tag: &str, ip: Ipv4Address, key: &[u8; 32]) {
+pub(crate) fn refused(tag: &str, ip: Ipv4Address, key: &[u8; 32]) {
     let t = now();
     crate::serial_println!("[MESH] refused {} connection from {}: node key {}… isn't paired", tag, ip, key_hint(key));
     let mut r = RECENT.lock();

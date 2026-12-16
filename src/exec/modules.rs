@@ -221,6 +221,18 @@ pub struct Linker {
     builtin_handles: Vec<String>,
     /// A native app: native linking rules (see the top of this file).
     native: bool,
+    /// A mesh kernel run (net/mesh_kernel.rs): the startup routine calls
+    /// this export of the EXE instead of its entry point.
+    kernel: Option<KernelEntry>,
+}
+
+/// The kernel a mesh kernel run starts at: `export(input, len, sink)`
+/// (veil_abi's VeilMeshKernelFn), then veil_exit with what it returns.
+pub struct KernelEntry {
+    pub export: String,
+    pub input: u64,
+    pub len: u64,
+    pub sink: u64,
 }
 
 #[derive(Default)]
@@ -406,12 +418,19 @@ impl Linker {
             initialized: Vec::new(),
             builtin_handles: Vec::new(),
             native: false,
+            kernel: None,
         }
     }
 
     /// The linker for a native app at `exe_path`.
     pub fn new_native(exe_path: &str) -> Self {
         Linker { native: true, ..Self::new(exe_path) }
+    }
+
+    /// Start at a mesh kernel (an export of the EXE) instead of the EXE's
+    /// entry point. Before `link`.
+    pub fn set_kernel_entry(&mut self, k: KernelEntry) {
+        self.kernel = Some(k);
     }
 
     /// Set the user-mode `_initterm`/`_initterm_e` (built with the TEB, after
@@ -942,11 +961,26 @@ impl Linker {
             code.extend_from_slice(&[0xFF, 0xD0]); // call rax
         }
         let exe = self.modules.iter().find(|m| m.is_exe).ok_or("no EXE module")?;
-        code.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64 (PEB)
-        code.extend_from_slice(&peb.to_le_bytes());
-        code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64 (EXE entry)
-        code.extend_from_slice(&exe.entry.to_le_bytes());
-        code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        if let Some(k) = &self.kernel {
+            // A mesh kernel: the EXE's own code only, so not a forwarder,
+            // and inside its image.
+            let rva = export_by_name(exe.base, exe.pe.export_dir, &k.export).ok_or("the module has no such kernel export")?;
+            let forwarded = exe.pe.export_dir_range.is_some_and(|(lo, hi)| rva >= lo && rva < hi);
+            if forwarded || rva as u64 >= exe.size {
+                return Err("the kernel export isn't code in the module");
+            }
+            for (op, v) in [([0x48u8, 0xB9], k.input), ([0x48, 0xBA], k.len), ([0x49, 0xB8], k.sink), ([0x48, 0xB8], exe.base + rva as u64)] {
+                code.extend_from_slice(&op); // mov rcx / rdx / r8 / rax, imm64
+                code.extend_from_slice(&v.to_le_bytes());
+            }
+            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        } else {
+            code.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64 (PEB)
+            code.extend_from_slice(&peb.to_le_bytes());
+            code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64 (EXE entry)
+            code.extend_from_slice(&exe.entry.to_le_bytes());
+            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        }
         // The entry point returned: ExitProcess(eax) through the built-in,
         // or for a native app veil_exit(eax).
         let exit_id = if self.native {

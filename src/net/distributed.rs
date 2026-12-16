@@ -208,6 +208,14 @@ pub enum MessageType {
     ClusterRoleRequest   = 0x68,
     ClusterRoleResponse  = 0x69,
 
+    // Mesh kernels (net/mesh_kernel.rs, port 7708)
+    KernelSubmit      = 0x70,
+    KernelNeedModule  = 0x71,
+    KernelModule      = 0x72,
+    KernelWorking     = 0x73,
+    KernelResult      = 0x74,
+    KernelBusy        = 0x75,
+
     Unknown           = 0xFF,
 }
 
@@ -253,6 +261,12 @@ impl MessageType {
             0x67 => Self::ClusterTypeUpdate,
             0x68 => Self::ClusterRoleRequest,
             0x69 => Self::ClusterRoleResponse,
+            0x70 => Self::KernelSubmit,
+            0x71 => Self::KernelNeedModule,
+            0x72 => Self::KernelModule,
+            0x73 => Self::KernelWorking,
+            0x74 => Self::KernelResult,
+            0x75 => Self::KernelBusy,
             _    => Self::Unknown,
         }
     }
@@ -1662,6 +1676,11 @@ fn handle_task_capsule(payload: &[u8]) -> crate::net::task_capsule::TaskResult {
         "[DIST/CAPSULE] Received: {}",
         capsule.describe()
     );
+    // A mesh kernel goes to the kernel port (net/mesh_kernel.rs), never
+    // here: this path runs terminal commands.
+    if capsule.kernel.is_some() {
+        return TaskResult::err(capsule.job_id, capsule.step_index, "a mesh kernel capsule goes to the kernel port");
+    }
 
     // 2. Capability check — local node must advertise what the capsule needs.
     //    capability_requirements uses the distributed CAP_* bitmask, which is
@@ -2185,6 +2204,8 @@ pub fn tick() {
         // no mesh lock held (they take the network lock themselves).
         crate::net::mesh_pair::service();
         crate::net::mesh_link::drive_outbox();
+        // Mesh kernels: this node's jobs on others, and others' here.
+        crate::net::mesh_kernel::tick();
     }
     crate::net::mesh_link::flush_log();
     crate::security::anticheat::KUSD.lock().tick();

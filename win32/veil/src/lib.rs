@@ -16,6 +16,7 @@
 #![no_std]
 
 mod crew;
+mod mesh;
 
 use core::arch::naked_asm;
 use veil_abi::call;
@@ -64,6 +65,11 @@ veil_stubs! {
     veil_ui_reload => UI_RELOAD;
     veil_ui_canvas_info => UI_CANVAS_INFO;
     veil_ui_canvas_present => UI_CANVAS_PRESENT;
+    veil_mesh_submit => MESH_SUBMIT;
+    veil_mesh_wait => MESH_WAIT;
+    veil_mesh_read => MESH_READ;
+    veil_mesh_close => MESH_CLOSE;
+    veil_mesh_output => MESH_OUTPUT;
     veil_sys_version => SYS_VERSION;
     veil_sys_has => SYS_HAS;
     veil_sys_topology => SYS_TOPOLOGY;
@@ -74,7 +80,7 @@ veil_stubs! {
 /// the stubs are declared without parameters).
 mod sys {
     use core::sync::atomic::AtomicU32;
-    use veil_abi::{prot, CrewSpec, Topology};
+    use veil_abi::{prot, CrewSpec, MeshJob, MeshResult, Topology};
 
     macro_rules! typed {
         ($stub:path, fn($($t:ty),*) -> i64) => {
@@ -121,6 +127,26 @@ mod sys {
         unsafe { typed!(super::veil_crew_destroy, fn(u64) -> i64)(handle) }
     }
 
+    pub fn mesh_submit(job: &MeshJob, out: &mut u64) -> i64 {
+        unsafe { typed!(super::veil_mesh_submit, fn(*const MeshJob, *mut u64) -> i64)(job, out) }
+    }
+
+    pub fn mesh_wait(job: u64, timeout_ms: u64, out: &mut MeshResult) -> i64 {
+        unsafe { typed!(super::veil_mesh_wait, fn(u64, u64, *mut MeshResult) -> i64)(job, timeout_ms, out) }
+    }
+
+    pub fn mesh_read(job: u64, buf: u64, len: u64) -> i64 {
+        unsafe { typed!(super::veil_mesh_read, fn(u64, u64, u64) -> i64)(job, buf, len) }
+    }
+
+    pub fn mesh_close(job: u64) -> i64 {
+        unsafe { typed!(super::veil_mesh_close, fn(u64) -> i64)(job) }
+    }
+
+    pub fn mesh_output(data: *const u8, len: u64) -> i64 {
+        unsafe { typed!(super::veil_mesh_output, fn(*const u8, u64) -> i64)(data, len) }
+    }
+
     pub fn thread_exit(code: u32) -> ! {
         unsafe { typed!(super::veil_thread_exit, fn(u32) -> i64)(code) };
         // Only a kernel without threads answers; nothing sensible is left.
@@ -156,6 +182,29 @@ pub extern "C" fn veil_crew_workers() -> u32 {
 pub extern "C" fn veil_crew_shutdown() -> i64 {
     crew::shutdown()
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_crew_for_each_mesh(
+    export: *const u8,
+    export_len: u64,
+    kernel: Option<mesh::KernelFn>,
+    pieces: *const veil_abi::Bytes,
+    count: u64,
+    done: Option<mesh::DoneFn>,
+    ctx: *mut u8,
+) -> i64 {
+    mesh::for_each_mesh(export, export_len, kernel, pieces, count, done, ctx)
+}
+
+/// The `write` of the sink a mesh kernel run for another node is given
+/// (`veil_abi::MESH_OUTPUT_EXPORT`): its output goes to the kernel, which
+/// sends it back.
+#[no_mangle]
+pub unsafe extern "C" fn VeilMeshOutput(_ctx: *mut u8, data: *const u8, len: u64) -> i64 {
+    sys::mesh_output(data, len)
+}
+
+const _: () = assert!(str_eq(veil_abi::MESH_OUTPUT_EXPORT, "VeilMeshOutput"));
 
 /// Where the kernel starts every thread after the first
 /// (`veil_abi::THREAD_START_EXPORT`): `entry(arg, worker)`, then the thread

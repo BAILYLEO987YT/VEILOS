@@ -941,6 +941,13 @@ impl NetworkStack {
         self.sockets.get_mut::<tcp::Socket>(handle).may_send()
     }
 
+    /// Abort the connection when what it sent goes unacknowledged for
+    /// `ms` (the other end is gone: no reset will come from a machine that
+    /// was switched off).
+    pub fn tcp_set_timeout(&mut self, handle: SocketHandle, ms: u64) {
+        self.sockets.get_mut::<tcp::Socket>(handle).set_timeout(Some(smoltcp::time::Duration::from_millis(ms)));
+    }
+
     /// False once the socket has closed or failed (e.g. connection refused,
     /// reset, or timed out) — used to bail out of a wait loop early instead
     /// of spinning until an outer timeout.
