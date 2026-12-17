@@ -126,7 +126,37 @@ impl Subsystem for NoopSubsystem {
 
 // -----| windows nt subsystem |-----
 
-pub struct WindowsSubsystem;
+/// A Windows program. With a `.veil` manifest (veilpack pack --windows) it
+/// also has `bridge`: the native calls it may make (NATIVE_ABI_DESIGN.md §8),
+/// checked against its manifest as a native app's are.
+pub struct WindowsSubsystem {
+    bridge: Option<crate::native::VeilSubsystem>,
+}
+
+impl WindowsSubsystem {
+    /// A Windows program without a manifest: no native calls.
+    pub const fn new() -> Self {
+        Self { bridge: None }
+    }
+
+    /// A Windows program whose manifest says it is `app`.
+    pub fn with_bridge(app: crate::native::App) -> Self {
+        Self { bridge: Some(crate::native::VeilSubsystem::new_bridge(app)) }
+    }
+}
+
+/// A native call from a Windows program without a manifest: refused
+/// (VEIL_DENIED) and logged under the program's file name.
+fn native_call_without_manifest(id: u64) -> u64 {
+    // The PROCESSOR guard ends with this statement: nothing below runs
+    // under it.
+    let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else {
+        return veil_abi::status::DENIED as u64;
+    };
+    let program = proc.linker.lock().as_ref().and_then(|l| l.exe_name()).unwrap_or_else(|| proc.name.clone());
+    crate::native::log::refused_no_manifest(&proc, &program, id);
+    veil_abi::status::DENIED as u64
+}
 
 /// Allocate a zeroed page for a threadpool object stub.
 /// Returns a pointer to 4096 zeroed bytes so callers can safely
@@ -216,6 +246,14 @@ impl Subsystem for WindowsSubsystem {
     fn get_type(&self) -> SubsystemType { SubsystemType::WindowsNT }
 
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
+
+        // ---- The native calls (veil.dll), through the bridge ----
+        if veil_abi::is_veil_call(id) {
+            return match &self.bridge {
+                Some(b) => b.handle_syscall(id, arg0, arg1, arg2, arg3),
+                None => native_call_without_manifest(id),
+            };
+        }
 
         // ---- NT system services for VEILOS's ntdll.dll ----
         if crate::nt::syscalls::handles(id) {
@@ -2354,6 +2392,14 @@ impl Subsystem for WindowsSubsystem {
                 println!("[WINDOWS] Unhandled NT syscall: {:#X}", id);
                 objects::STATUS_NOT_IMPLEMENTED
             }
+        }
+    }
+
+    // Its app windows close, its mesh jobs are called off and its end is
+    // logged, as for a native app.
+    fn on_exit(&self, proc: &crate::sched::process::Process) {
+        if let Some(b) = &self.bridge {
+            b.on_exit(proc);
         }
     }
 }

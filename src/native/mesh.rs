@@ -113,6 +113,13 @@ pub fn submit(sub: &VeilSubsystem, proc: &Process, spec: u64, out: u64) -> Resul
         return Err(status::INVALID_ARGUMENT);
     }
     sub.need(proc, ability::MESH, "sending work to paired nodes")?;
+    // A Windows program's pieces run here (NATIVE_ABI_DESIGN.md §8): a node
+    // runs a kernel in a native process with no abilities, and a Windows exe
+    // can't be one (it needs the whole Win32 layer, whose calls abilities
+    // don't limit), so its exe isn't sent anywhere.
+    if sub.windows {
+        return Err(status::RUN_LOCALLY);
+    }
     let input = read_bytes(spec.input, spec.input_len, mesh::INPUT_MAX)?;
     let module = sub.module().map_err(|e| {
         crate::serial_println!("[NATIVE] pid {} ({}): its exe can't be sent: {}", proc.pid, sub.app.id, e);

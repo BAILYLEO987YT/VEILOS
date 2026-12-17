@@ -277,7 +277,7 @@ impl SyscallFuzzer {
                     // We catch any STATUS_NOT_IMPLEMENTED / STATUS_INVALID_PARAMETER —
                     // those are valid. What we must NOT see is a kernel panic.
                     use crate::nt::subsystem::{WindowsSubsystem, Subsystem};
-                    let ws = WindowsSubsystem;
+                    let ws = WindowsSubsystem::new();
                     let ret = ws.handle_syscall(id, a0, a1, 0, 0);
 
                     // Verify: return value must be a valid NTSTATUS (top nibble 0xC = error, 0x0 = success, etc.)

@@ -9,6 +9,12 @@
 // pinned thread per CPU, started together; the work-stealing that keeps
 // them busy is veil.dll's, in user mode.
 //
+// In a Windows program (the bridge, NATIVE_ABI_DESIGN.md §8) the process's
+// thread entry is ntdll's RtlUserThreadStart(start, param, extra), which
+// takes the same three values: it gives the thread its TLS and tells the
+// DLLs (DLL_THREAD_ATTACH), calls entry(arg, worker), and ends the thread
+// as ExitThread does, so the kernel copies no TLS blocks for it.
+//
 // veil_wait / veil_wake are sched/futex.rs on the app's own addresses; a
 // join waits the same way on the thread's `done` flag, which
 // nt::process::thread_stopped wakes.
@@ -54,16 +60,17 @@ fn may_pin(sub: &VeilSubsystem, proc: &Process, cpus: u64) -> Result<(), Status>
 }
 
 /// A new thread of the app at `entry(arg, worker)`, not started.
-fn new_thread(proc: &Arc<Process>, entry: u64, arg: u64, worker: u64) -> Result<Arc<ThreadObj>, Status> {
+fn new_thread(sub: &VeilSubsystem, proc: &Arc<Process>, entry: u64, arg: u64, worker: u64) -> Result<Arc<ThreadObj>, Status> {
     let start = proc.thread_entry.load(Ordering::Acquire);
     if start == 0 {
-        // veil.dll isn't loaded, or is older than this kernel.
+        // veil.dll (ntdll.dll for a Windows program) isn't loaded, or is
+        // older than this kernel.
         return Err(status::NOT_IMPLEMENTED);
     }
     if entry == 0 || entry >= 0x0000_8000_0000_0000 {
         return Err(status::INVALID_ARGUMENT);
     }
-    crate::nt::process::new_thread(proc, start, [entry, arg, worker], 0, true, false).map_err(|s| {
+    crate::nt::process::new_thread(proc, start, [entry, arg, worker], 0, !sub.windows, false).map_err(|s| {
         if s == nt_abi::status::NO_MEMORY { status::NO_MEMORY } else { status::INVALID_ARGUMENT }
     })
 }
@@ -102,7 +109,7 @@ pub fn start(sub: &VeilSubsystem, proc: &Arc<Process>, entry: u64, arg: u64, cpu
             return Err(status::NO_MEMORY);
         }
     }
-    let t = match new_thread(proc, entry, arg, 0) {
+    let t = match new_thread(sub, proc, entry, arg, 0) {
         Ok(t) => t,
         Err(e) => {
             if let Some(r) = sub.run.as_ref() {
@@ -206,7 +213,7 @@ pub fn crew_create(sub: &VeilSubsystem, proc: &Arc<Process>, spec: u64, out: u64
     // Every worker is made before any starts, so a failure leaves none.
     let mut workers = Vec::new();
     for (i, _cpu) in (0..veil_abi::MAX_CPUS).filter(|c| cpus & (1u64 << c) != 0).enumerate() {
-        workers.push(new_thread(proc, spec.entry, spec.arg, i as u64)?);
+        workers.push(new_thread(sub, proc, spec.entry, spec.arg, i as u64)?);
     }
     let crew = Arc::new(Crew { workers });
     let handle = sub.handles.lock().insert(Object::Crew(crew.clone())).ok_or(status::NO_MEMORY)?;

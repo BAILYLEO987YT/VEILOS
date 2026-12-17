@@ -64,6 +64,12 @@ fn now_text() -> String {
 }
 
 fn push(proc: &Process, app: &App, kind: Kind, what: String, why: &'static str) {
+    push_as(proc, &app.id, kind, what, why);
+}
+
+/// `push` for a program known only by `app` (a Windows program without a
+/// manifest: its file name).
+fn push_as(proc: &Process, app: &str, kind: Kind, what: String, why: &'static str) {
     let uid = proc.uid.load(core::sync::atomic::Ordering::Relaxed);
     let mut p = PENDING.lock();
     let (list, dropped) = &mut *p;
@@ -77,7 +83,7 @@ fn push(proc: &Process, app: &App, kind: Kind, what: String, why: &'static str) 
         *dropped = dropped.saturating_add(1);
         return;
     }
-    list.push(Entry { time: now_text(), uid, pid: proc.pid, app: app.id.clone(), kind, what, why, count: 1 });
+    list.push(Entry { time: now_text(), uid, pid: proc.pid, app: String::from(app), kind, what, why, count: 1 });
 }
 
 fn ability_name(bit: u64) -> &'static str {
@@ -161,6 +167,31 @@ pub fn refused(proc: &Process, app: &App, bit: u64, target: &str, why: &'static 
             crate::gui::desktop::NotifCategory::Warning,
             "Security",
             &alloc::format!("{} was refused {} ({})", app.name_or_id(), name, why),
+        );
+    }
+}
+
+/// A Windows program without a `.veil` manifest made a native call
+/// (NATIVE_ABI_DESIGN.md §8): refused, logged under its file name, and shown
+/// once per process.
+pub fn refused_no_manifest(proc: &Process, program: &str, id: u64) {
+    let call = veil_abi::CALLS.iter().find(|c| c.number == id).map_or("an unknown native call", |c| c.export);
+    let why = "a Windows program without a manifest (veilpack pack --windows)";
+    crate::serial_println!("[NATIVE] pid {} ({}): refused {} ({})", proc.pid, program, call, why);
+    push_as(proc, program, Kind::Refused, alloc::format!("native call {}", call), why);
+    // Keyed apart from every ability bit.
+    let first = {
+        let mut n = NOTIFIED.lock();
+        if n.len() > 4096 {
+            n.clear();
+        }
+        n.insert((proc.pid, u64::MAX))
+    };
+    if first {
+        crate::gui::desktop::notify(
+            crate::gui::desktop::NotifCategory::Warning,
+            "Security",
+            &alloc::format!("{} was refused native calls: it has no manifest", program),
         );
     }
 }

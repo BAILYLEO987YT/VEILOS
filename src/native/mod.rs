@@ -17,6 +17,14 @@
 //   role's capabilities, who owns a file) still apply.
 // - A 32-bit argument is read from the low half of its register only: the
 //   x64 calling convention leaves the upper half undefined.
+//
+// A Windows program with a manifest (veilpack pack --windows) reaches these
+// calls too, through the bridge (NATIVE_ABI_DESIGN.md §8): its
+// WindowsSubsystem holds a VeilSubsystem made with `new_bridge`, and passes it
+// every call in the VEIL_BASE block. It gets crews, threads, wait/wake,
+// memory, system information, app windows and the mesh calls, with the same
+// ability checks and log; its files and console stay Win32's (`BRIDGE_LEAVES`),
+// and its mesh pieces run on this machine (mesh.rs).
 
 pub mod log;
 mod file;
@@ -134,11 +142,24 @@ pub struct VeilSubsystem {
     run: Option<Arc<mesh::KernelRun>>,
     /// Its exe as sent to other nodes, read on its first mesh submission.
     module: spin::Mutex<Option<Arc<crate::net::mesh_kernel::Module>>>,
+    /// A Windows program using the bridge (§8): its threads start through
+    /// ntdll, and the calls in `BRIDGE_LEAVES` aren't its.
+    windows: bool,
 }
 
 impl VeilSubsystem {
     pub fn new(app: App) -> Self {
-        Self { app, handles: spin::Mutex::new(Handles::new()), run: None, module: spin::Mutex::new(None) }
+        Self { app, handles: spin::Mutex::new(Handles::new()), run: None, module: spin::Mutex::new(None), windows: false }
+    }
+
+    /// A Windows program's native calls (its WindowsSubsystem holds this).
+    pub fn new_bridge(app: App) -> Self {
+        Self { windows: true, ..Self::new(app) }
+    }
+
+    /// The call is one this kernel does for this process (veil_sys_has).
+    fn has(&self, id: u64) -> bool {
+        IMPLEMENTED.contains(&id) && !(self.windows && BRIDGE_LEAVES.contains(&id))
     }
 
     /// A mesh kernel run's process (its abilities already taken away).
@@ -208,6 +229,20 @@ const IMPLEMENTED: &[u64] = &[
     call::MESH_OUTPUT,
 ];
 
+/// What a Windows program does through Win32 instead (§8): its files and its
+/// console (opened, read and written as a Windows program's are), and a
+/// mesh kernel's output (a Windows program's pieces never run on a node).
+/// It gets VEIL_NOT_IMPLEMENTED, and veil_sys_has says 0.
+const BRIDGE_LEAVES: &[u64] = &[
+    call::FILE_OPEN,
+    call::FILE_READ,
+    call::FILE_WRITE,
+    call::FILE_CLOSE,
+    call::FILE_STAT,
+    call::CONSOLE_WRITE,
+    call::MESH_OUTPUT,
+];
+
 fn ret(r: Result<Status, Status>) -> u64 {
     match r {
         Ok(s) | Err(s) => s as u64,
@@ -241,10 +276,13 @@ fn deadline(timeout_ms: u64) -> Option<u64> {
 
 impl Subsystem for VeilSubsystem {
     fn get_type(&self) -> SubsystemType {
-        SubsystemType::VeilosNative
+        if self.windows { SubsystemType::WindowsNT } else { SubsystemType::VeilosNative }
     }
 
     fn handle_syscall(&self, id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+        if self.windows && BRIDGE_LEAVES.contains(&id) {
+            return status::NOT_IMPLEMENTED as u64;
+        }
         // The fifth argument is on the app's stack: read it before anything
         // can wait (the CPU's saved user RSP is then another thread's).
         let a4 = match id {
@@ -282,7 +320,7 @@ impl Subsystem for VeilSubsystem {
             call::WAIT => thread::wait(proc, a0, a1 as u32, a2),
             call::WAKE => thread::wake(proc, a0, a1 as u32),
             call::SYS_VERSION => put(a0, veil_abi::ABI_VERSION).map(|()| status::OK),
-            call::SYS_HAS => Ok(IMPLEMENTED.contains(&a0) as Status),
+            call::SYS_HAS => Ok(self.has(a0) as Status),
             call::SYS_TOPOLOGY => thread::topology(self, a0),
             call::SYS_CLOCK => put(a0, crate::arch::time::now_ns()).map(|()| status::OK),
             call::UI_OPEN => ui::open(self, proc, a0, a1),

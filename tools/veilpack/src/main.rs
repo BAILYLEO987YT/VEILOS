@@ -4,9 +4,16 @@
 //!       Checks the program imports nothing but veil.dll (and the app's own
 //!       DLLs listed in veil.toml), writes the manifest into a `.veil`
 //!       section and marks the program native (Subsystem = 0x5645).
+//!   veilpack pack --windows PROGRAM.exe --manifest veil.toml -o OUT.exe
+//!       The same for a Windows program that uses the native calls through
+//!       the bridge (NATIVE_ABI_DESIGN.md §8): it keeps its Windows
+//!       subsystem and its Windows imports; its veil.dll imports are checked
+//!       and the manifest says which native calls it may make. Without one,
+//!       a Windows program is refused every native call.
 //!   veilpack check FILE
-//!       Says whether FILE is a valid native app and prints its manifest and
-//!       imports. Exits with 1 if it isn't.
+//!       Says whether FILE is a valid native app, or a Windows program with
+//!       a valid manifest, and prints its manifest and imports. Exits with 1
+//!       if it isn't.
 //!   veilpack check-dll veil.dll
 //!       Checks veil.dll exports exactly the calls in veil_abi (and its
 //!       runtime exports).
@@ -27,7 +34,7 @@ use pe::Pe;
 use veil_abi::{ability, manifest, manifest_flags, placement, status, Manifest, ManifestHeader};
 
 const USAGE: &str = "\
-usage: veilpack pack PROGRAM.exe --manifest veil.toml -o OUT.exe
+usage: veilpack pack [--windows] PROGRAM.exe --manifest veil.toml -o OUT.exe
        veilpack check FILE
        veilpack check-dll veil.dll
        veilpack header [-o veil.h]
@@ -77,9 +84,11 @@ fn read_pe(path: &str) -> Result<Pe> {
 
 fn pack(args: &[String]) -> Result<()> {
     let (mut input, mut manifest_path, mut output) = (None, None, None);
+    let mut windows = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--windows" => windows = true,
             "--manifest" => manifest_path = it.next(),
             "-o" => output = it.next(),
             _ if input.is_none() && !a.starts_with('-') => input = Some(a),
@@ -92,6 +101,16 @@ fn pack(args: &[String]) -> Result<()> {
 
     let toml_text = std::fs::read_to_string(manifest_path).map_err(|e| format!("{manifest_path}: {e}"))?;
     let app = AppToml::parse(&toml_text).map_err(|e| format!("{manifest_path}: {e}"))?;
+    if windows {
+        // A Windows program's console comes from its PE subsystem, and its
+        // DLLs are found as a Windows program's are.
+        if app.console_key {
+            return Err(format!("{manifest_path}: `console`: a Windows program has a console if it is a console program (/SUBSYSTEM:CONSOLE); leave it out"));
+        }
+        if !app.dlls.is_empty() {
+            return Err(format!("{manifest_path}: `dlls`: a Windows program finds its DLLs as on Windows; leave it out"));
+        }
+    }
     let bytes = app.encode()?;
     // Read back exactly as the kernel will.
     Manifest::parse(&bytes).map_err(|e| format!("{manifest_path}: {}", e.describe()))?;
@@ -109,18 +128,72 @@ fn pack(args: &[String]) -> Result<()> {
     if image.dir(pe::DIR_SECURITY).map_err(|e| e.to_string())?.1 != 0 {
         return Err(format!("{input} is signed; pack it first, then sign the result"));
     }
-    check_imports(&image, &app.dlls).map_err(|e| format!("{input}: {e}"))?;
+    if windows {
+        if !is_windows_subsystem(image.subsystem()) {
+            return Err(format!(
+                "{input}: --windows packs a Windows program (subsystem 2, GUI, or 3, console), not subsystem {:#x}",
+                image.subsystem()
+            ));
+        }
+        check_veil_imports(&image).map_err(|e| format!("{input}: {e}"))?;
+    } else {
+        check_imports(&image, &app.dlls).map_err(|e| format!("{input}: {e}"))?;
+    }
 
     image.add_section(veil_abi::SECTION_NAME, &bytes).map_err(|e| format!("{input}: {e}"))?;
-    image.set_subsystem(veil_abi::SUBSYSTEM_VEIL);
+    if !windows {
+        image.set_subsystem(veil_abi::SUBSYSTEM_VEIL);
+    }
     image.update_checksum();
     std::fs::write(output, &image.data).map_err(|e| format!("{output}: {e}"))?;
 
     // The result must pass the same check the `check` command does.
     let packed = read_pe(output)?;
-    verify(&packed, &app.dlls)?;
-    println!("{output}: native app \"{}\" ({}), {} bytes of manifest", app.name, app.id, bytes.len());
+    if windows {
+        verify_windows(&packed)?;
+        println!("{output}: Windows program \"{}\" ({}) with the native bridge, {} bytes of manifest", app.name, app.id, bytes.len());
+        if app.abilities & ability::MESH != 0 {
+            println!("  note: a Windows program's mesh pieces run on this machine (veil_mesh_submit says VEIL_RUN_LOCALLY)");
+        }
+    } else {
+        verify(&packed, &app.dlls)?;
+        println!("{output}: native app \"{}\" ({}), {} bytes of manifest", app.name, app.id, bytes.len());
+    }
     Ok(())
+}
+
+/// IMAGE_SUBSYSTEM_WINDOWS_GUI or _CUI.
+fn is_windows_subsystem(v: u16) -> bool {
+    v == 2 || v == 3
+}
+
+/// A Windows program's veil.dll imports must be calls this ABI has; its
+/// other imports are its business.
+fn check_veil_imports(image: &Pe) -> Result<()> {
+    let mut problems = Vec::new();
+    for imp in image.imports().map_err(|e| e.to_string())? {
+        if !imp.dll.eq_ignore_ascii_case(veil_abi::DLL_NAME) {
+            continue;
+        }
+        for name in &imp.names {
+            if !known_veil_export(name) {
+                problems.push(format!("imports {name} from veil.dll, which ABI {} doesn't have", abi_text(veil_abi::ABI_VERSION)));
+            }
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n  ")) }
+}
+
+/// What a Windows program with a manifest needs: a Windows subsystem, a
+/// read-only `.veil` section holding a valid manifest, and veil.dll imports
+/// that this ABI has.
+fn verify_windows(image: &Pe) -> Result<()> {
+    if !is_windows_subsystem(image.subsystem()) {
+        return Err(format!("not a Windows program (subsystem {:#x})", image.subsystem()));
+    }
+    let s = image.section(&veil_abi::SECTION_NAME).ok_or("no .veil section: run veilpack pack --windows")?;
+    verify_manifest_section(image, s)?;
+    check_veil_imports(image)
 }
 
 /// Every import must be from veil.dll (a call it has) or one of `own_dlls`.
@@ -135,10 +208,7 @@ fn check_imports(image: &Pe, own_dlls: &[String]) -> Result<()> {
             problems.push(format!("delay-loads {}: a native app can't delay-load DLLs (the kernel refuses it)", imp.dll));
         } else if dll == veil_abi::DLL_NAME {
             for name in &imp.names {
-                let known = veil_abi::find_call(name).is_some()
-                    || veil_abi::LIBRARY.iter().any(|f| f.export == name)
-                    || veil_abi::RUNTIME_EXPORTS.contains(&name.as_str());
-                if !known {
+                if !known_veil_export(name) {
                     problems.push(format!("imports {name} from veil.dll, which ABI {} doesn't have", abi_text(veil_abi::ABI_VERSION)));
                 }
             }
@@ -156,6 +226,14 @@ fn check_imports(image: &Pe, own_dlls: &[String]) -> Result<()> {
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n  ")) }
 }
 
+/// A function veil.dll exports in this ABI: a call, a library function, or
+/// a runtime export.
+fn known_veil_export(name: &str) -> bool {
+    veil_abi::find_call(name).is_some()
+        || veil_abi::LIBRARY.iter().any(|f| f.export == name)
+        || veil_abi::RUNTIME_EXPORTS.contains(&name)
+}
+
 fn abi_text(v: u32) -> String {
     format!("{}.{}", v >> 16, v & 0xFFFF)
 }
@@ -168,12 +246,20 @@ fn check(args: &[String]) -> Result<()> {
     let [path] = args else { return Err(USAGE.to_string()) };
     let image = read_pe(path)?;
     println!("{path}:");
-    println!("  subsystem {:#06x}{}", image.subsystem(), if image.subsystem() == veil_abi::SUBSYSTEM_VEIL { " (native VEILOS app)" } else { "" });
+    let label = match image.subsystem() {
+        veil_abi::SUBSYSTEM_VEIL => " (native VEILOS app)",
+        2 => " (Windows GUI program)",
+        3 => " (Windows console program)",
+        _ => "",
+    };
+    println!("  subsystem {:#06x}{label}", image.subsystem());
+    let windows = is_windows_subsystem(image.subsystem());
     for imp in image.imports().map_err(|e| e.to_string())? {
         println!("  imports from {}{}: {}", imp.dll, if imp.delayed { " (delay-loaded)" } else { "" }, imp.names.join(" "));
     }
-    // An exe's exports are its mesh kernels (NATIVE_ABI_DESIGN.md §5).
-    if !image.is_dll() {
+    // A native exe's exports are its mesh kernels (NATIVE_ABI_DESIGN.md §5);
+    // a Windows program's run on this machine only (§8).
+    if !image.is_dll() && !windows {
         let exports = image.exports().map_err(|e| e.to_string())?;
         if !exports.is_empty() {
             println!("  mesh kernels (exports): {}", exports.join(" "));
@@ -185,6 +271,9 @@ fn check(args: &[String]) -> Result<()> {
             Ok(m) => print_manifest(&m),
             Err(e) => println!("  manifest: invalid: {}", e.describe()),
         }
+    }
+    if windows {
+        return verify_windows(&image).map(|()| println!("  OK: a Windows program with a valid manifest (native bridge)"));
     }
     verify(&image, &[]).map(|()| println!("  OK: a valid native app"))
 }
@@ -198,17 +287,7 @@ fn verify(image: &Pe, own_dlls: &[String]) -> Result<()> {
         return Err("not a native app: its subsystem isn't VEILOS's (0x5645); run veilpack pack".into());
     }
     let s = image.section(&veil_abi::SECTION_NAME).ok_or("not a native app: no .veil section")?;
-    // Read-only data: the app can't rewrite its own grants once loaded, and
-    // the manifest is never code.
-    const WRITE_OR_EXEC: u32 = pe::SCN_MEM_WRITE | pe::SCN_MEM_EXECUTE | pe::SCN_CNT_CODE;
-    if s.characteristics & WRITE_OR_EXEC != 0 {
-        return Err(format!(".veil section is writable or executable (characteristics {:#x})", s.characteristics));
-    }
-    let data = image.section_data(s).map_err(|e| e.to_string())?;
-    let m = Manifest::parse(data).map_err(|e| format!("invalid manifest: {}", e.describe()))?;
-    if m.header.abi_version > veil_abi::ABI_VERSION {
-        return Err(format!("needs ABI {}, newer than this veilpack knows ({})", abi_text(m.header.abi_version), abi_text(veil_abi::ABI_VERSION)));
-    }
+    verify_manifest_section(image, s)?;
     let mut own: Vec<String> = own_dlls.to_vec();
     if own.is_empty() {
         // Listing only: an app's own DLLs aren't named in the image, so any
@@ -222,6 +301,22 @@ fn verify(image: &Pe, own_dlls: &[String]) -> Result<()> {
         }
     }
     check_imports(image, &own)
+}
+
+/// The `.veil` section: read-only data (the program can't rewrite its own
+/// grants once loaded, and the manifest is never code), holding a valid
+/// manifest for an ABI this veilpack knows.
+fn verify_manifest_section(image: &Pe, s: &pe::Section) -> Result<()> {
+    const WRITE_OR_EXEC: u32 = pe::SCN_MEM_WRITE | pe::SCN_MEM_EXECUTE | pe::SCN_CNT_CODE;
+    if s.characteristics & WRITE_OR_EXEC != 0 {
+        return Err(format!(".veil section is writable or executable (characteristics {:#x})", s.characteristics));
+    }
+    let data = image.section_data(s).map_err(|e| e.to_string())?;
+    let m = Manifest::parse(data).map_err(|e| format!("invalid manifest: {}", e.describe()))?;
+    if m.header.abi_version > veil_abi::ABI_VERSION {
+        return Err(format!("needs ABI {}, newer than this veilpack knows ({})", abi_text(m.header.abi_version), abi_text(veil_abi::ABI_VERSION)));
+    }
+    Ok(())
 }
 
 /// A DLL VEILOS provides for Windows programs (storage/system), which a
@@ -320,6 +415,8 @@ struct AppToml {
     dlls: Vec<String>,
     /// `veil_abi::manifest_flags` bits.
     flags: u32,
+    /// The file has a `console` key (a Windows program's can't).
+    console_key: bool,
 }
 
 fn string_list(v: &toml::Value, key: &str) -> Result<Vec<String>> {
@@ -384,6 +481,7 @@ impl AppToml {
                 "ui" => app.ui = string_list(v, key)?,
                 "console" => {
                     let c = v.as_bool().ok_or("`console` must be true or false")?;
+                    app.console_key = true;
                     if c {
                         app.flags &= !manifest_flags::NO_CONSOLE;
                     } else {

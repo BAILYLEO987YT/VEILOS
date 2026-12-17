@@ -1,11 +1,12 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N6 built** (2026-12-16): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7 built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
 kernels: pieces of a crew job run on paired nodes, with a local rerun when
-one fails (§5). Each
+one fails (§5), and the Windows bridge: a Windows program with a manifest
+makes native calls, checked and logged as a native app's are (§8). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -919,6 +920,88 @@ user read an app's history.
   thread pool create, and data passed between Win32 and native calls has to
   be converted by the program.
 
+**As built in N7** (2026-12-17):
+
+- *Packing*: `veilpack pack --windows PROGRAM.exe --manifest veil.toml -o
+  OUT.exe` adds the same read-only `.veil` section a native app has, and
+  leaves the program a Windows one (subsystem 2 or 3) with its Windows
+  imports. Only its `veil.dll` imports are checked, against the ABI.
+  `console` and `dlls` are refused in its `veil.toml`: its console comes
+  from its PE subsystem, and its DLLs are found as on Windows.
+  `veilpack check` recognises such a program.
+- *Loading* (`exec/loader.rs` `windows_app`): a Windows program with a
+  `.veil` section has its manifest read with the native app's parser and
+  ABI-version check, and abilities fixed for the mode it starts in. A bad
+  manifest, or two `.veil` sections, refuses the start, as for a native
+  app. Its start and end go to the activity log under its id.
+- *Dispatch*: `WindowsSubsystem` now holds `bridge: Option<VeilSubsystem>`
+  (`VeilSubsystem::new_bridge`). Every number in the `VEIL_BASE` block goes
+  to it first, through the same dispatcher, pointer checks, ability checks
+  and log as a native app's. The syscall filter in `Process::handle_syscall`
+  still runs before both. Without a manifest every native call gets
+  `VEIL_DENIED`. That is logged under the program's file name ("refused
+  native call veil_sys_version (a Windows program without a manifest)"),
+  goes to the security log, and is shown once per process. On exit, the
+  bridge closes its app windows and calls off its mesh jobs, as for a
+  native app.
+- *What it gets*: memory (veil.dll's crew and mesh code needs it; the
+  allocations are in the same VAD as `VirtualAlloc`'s), threads and crews,
+  wait/wake, topology and the clock, `veil_exit`, app windows
+  (`veil_ui_*`), and the mesh calls.
+  - Files and the console stay Win32's: `veil_file_*` and
+    `veil_console_write` answer `VEIL_NOT_IMPLEMENTED`, and `veil_sys_has`
+    says 0 for them.
+  - Mesh pieces run on this machine. A declared `mesh` ability is still
+    checked (and logged when missing), then `veil_mesh_submit` answers
+    `VEIL_RUN_LOCALLY`, so `for_each_mesh` runs every piece here. A node runs
+    a kernel in a native process with no abilities. A Windows exe needs the
+    whole Win32 layer, whose NT calls abilities don't limit, so it can't run
+    on another machine under the same guarantee, and it isn't sent.
+  - `veil_exit` ends the program as `TerminateProcess` does, and
+    `veil_thread_exit` ends a thread as `TerminateThread` does: no
+    `DLL_THREAD_DETACH`, and ntdll keeps the thread's TLS array. The crew
+    runtime never calls it; a thread that returns from its entry ends
+    through ntdll like any other.
+- *Threads*: a Windows process's thread entry stays ntdll's
+  `RtlUserThreadStart`, which now takes a third value and calls
+  `start(param, extra)`. CreateThread's threads get 0, which their
+  one-argument routine never reads. A crew worker or `veil_thread_start`
+  thread gets `entry(arg, worker)`, the same three values `VeilThreadStart`
+  takes. So a bridged worker gets its TLS from the template and
+  `DLL_THREAD_ATTACH` goes to every module, as for any thread of the
+  program, and the kernel copies no TLS blocks for it (`native/thread.rs`,
+  `tls` off). Before this change the kernel would have started workers at
+  `RtlUserThreadStart(entry, arg)`, losing the worker number.
+  `storage/system/ntdll.dll` was rebuilt for this on Linux with `lld-link`.
+  The same source built there differs from the committed DLL only in its
+  timestamps and debug id, so the rebuild carries this change alone.
+- *Checked* in QEMU (4 CPUs, TCG) with `sdk/tests/win_bridge`, a Windows
+  console program in C, no C runtime. It imports `kernel32.dll` and
+  `veil.dll`, has static TLS (`__declspec(thread)`) and a TLS callback, and
+  declares only `crew`.
+  - `win_bridge.exe` passed all 14 checks:
+    - the bridge answered (ABI 1.3), and `veil_sys_has` said yes to crews
+      and no to files; `veil_file_open` said `VEIL_NOT_IMPLEMENTED`;
+    - a crew of 3 ran on CPUs 1 to 3 (CPU 0 is left out without
+      `crew.all_cpus`), over 4 million items, with the same result as one
+      thread;
+    - every piece saw its own initialised TLS, and the program heard
+      `DLL_THREAD_ATTACH` 4 times (3 workers and a Win32 thread);
+    - a CreateThread thread ran alongside and returned the right value;
+    - `veil_mesh_submit` was refused with `VEIL_DENIED`, and logged;
+    - the crew shut down.
+  - `APPLOG org.veilos.tests.win_bridge` shows its start (abilities:
+    crew), the refusal and its end.
+  - `win_bridge_bare.exe` (no manifest) was refused its first call and
+    exited with 42. `APPLOG win_bridge_bare.exe` shows the refusal.
+  - Regressions: `w6thread.exe` (threads, TLS, `_beginthread`, suspended
+    threads) matches its Windows output on all 29 lines with the new
+    ntdll, and `crew_bench_c.exe` (native) passes with a 3.2× best
+    speedup on 4 workers.
+- *Not checked yet*: app windows (`veil_ui_*`) opened by a Windows program.
+  The calls are the same and `native/ui.rs` assumes nothing native-only,
+  but no test opens one from a Windows program.
+
 ### 9. Seeing the real hardware ("peering through the smoke")
 
 **What Windows programs see.** The HAL's rule (`HAL_DESIGN.md`, Proposed
@@ -1151,7 +1234,7 @@ Win32 plans.
 | **N4** (done) | Window shapes and script-drawn frames: shape on `DesktopWindow`, painting, hit-testing, damage. | A rounded and a masked window draw and click correctly; dragging one leaves no artefacts. |
 | **N5** (done) | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
-| **N7** | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
+| **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |

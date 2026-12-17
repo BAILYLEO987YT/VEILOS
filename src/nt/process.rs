@@ -5,8 +5,9 @@
 // A Windows process runs any number of threads. Each is a `ThreadObj`: a
 // TEB and a user stack in the process, and a kernel thread (kthread) of its
 // own, placed on the least-loaded CPU. The first starts at the loader's
-// startup routine; the others at ntdll's RtlUserThreadStart(start, param),
-// which sets up their TLS and calls the DLLs before the start routine.
+// startup routine; the others at ntdll's RtlUserThreadStart(start, param,
+// extra), which sets up their TLS and calls the DLLs before the start
+// routine (`extra` is 0, or a crew worker's number: native/thread.rs).
 //
 // A process ends when its last thread stops: that thread tears it down
 // (loader::on_process_exit). ExitProcess or TerminateProcess marks it

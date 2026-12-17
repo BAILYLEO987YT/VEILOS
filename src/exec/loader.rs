@@ -211,6 +211,14 @@ fn load_and_spawn_pe_inner(
     if options.kernel.is_some() && native.is_none() {
         return Err("a mesh kernel's module must be a native app");
     }
+    // A Windows program packed with `veilpack pack --windows`: its manifest
+    // says which native calls it may make, through the bridge
+    // (NATIVE_ABI_DESIGN.md §8). Without one it makes none.
+    let bridged = if native.is_none() && matches!(subsystem, Some(2) | Some(3)) {
+        windows_app(path, &file, &pe, subsystem == Some(3))?
+    } else {
+        None
+    };
     // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
     // terminal window to show it (apps::open_file_absolute). A native app
     // (its subsystem is veilpack's SUBSYSTEM_VEIL) has one unless its
@@ -326,10 +334,14 @@ fn load_and_spawn_pe_inner(
         Some(k) => crate::native::log::kernel_note(app, &k.export, &k.from),
         None => crate::native::log::start_note(app),
     });
+    let bridge_started = bridged.as_ref().map(crate::native::log::start_note);
     let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match (native, &options.kernel) {
         (Some(app), Some(k)) => Box::new(crate::native::VeilSubsystem::new_kernel(app, k.run.clone())),
         (Some(app), None) => Box::new(crate::native::VeilSubsystem::new(app)),
-        (None, _) => Box::new(WindowsSubsystem),
+        (None, _) => Box::new(match bridged {
+            Some(app) => WindowsSubsystem::with_bridge(app),
+            None => WindowsSubsystem::new(),
+        }),
     };
     let mut process_inner = Process::new(pid, image, subsystem_box);
     // The startup routine runs TLS callbacks and DllMains, then jumps to the
@@ -868,7 +880,7 @@ fn load_and_spawn_pe_inner(
         owned.extend_from_slice(mapped_pages);
     }
     mapped_pages.clear();
-    if let Some(note) = native_started {
+    if let Some(note) = native_started.or(bridge_started) {
         crate::native::log::started(&process, note);
     }
 
@@ -908,10 +920,53 @@ fn native_app(
         }
     }
 
+    let app = read_manifest(path, file, pe, "this native app has no .veil manifest section (pack it with veilpack)")?
+        .ok_or("this native app has more than one .veil section")?;
+    crate::serial_println!(
+        "[LOADER] native app {} ({}), {} Mode, abilities: {}",
+        app.id, path, if app.performance { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities)
+    );
+    Ok(app)
+}
+
+/// A Windows program's manifest, if it has one (`veilpack pack --windows`):
+/// what it may do through the bridge (NATIVE_ABI_DESIGN.md §8), fixed for
+/// the mode it starts in. None without a `.veil` section; a bad manifest
+/// refuses the start, as for a native app. Its console comes from its PE
+/// subsystem (`console`), not from the manifest.
+fn windows_app(
+    path: &str,
+    file: &crate::nt::file::SharedFile,
+    pe: &PeFile,
+    console: bool,
+) -> Result<Option<crate::native::App>, &'static str> {
+    if !pe.sections.iter().any(|s| s.name == veil_abi::SECTION_NAME) {
+        return Ok(None);
+    }
+    let mut app = read_manifest(path, file, pe, "")?.ok_or("this program has more than one .veil section")?;
+    app.console = console;
+    crate::serial_println!(
+        "[LOADER] Windows program {} ({}) uses the native bridge, {} Mode, abilities: {}",
+        app.id, path, if app.performance { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities)
+    );
+    Ok(Some(app))
+}
+
+/// The `.veil` manifest of the program at `path`, read and checked, as the
+/// app it describes (abilities for the mode it starts in). Err(`missing`)
+/// without a `.veil` section, Ok(None) with more than one.
+fn read_manifest(
+    path: &str,
+    file: &crate::nt::file::SharedFile,
+    pe: &PeFile,
+    missing: &'static str,
+) -> Result<Option<crate::native::App>, &'static str> {
     let mut found = pe.sections.iter().filter(|s| s.name == veil_abi::SECTION_NAME);
-    let section = found.next().ok_or("this native app has no .veil manifest section (pack it with veilpack)")?;
+    let section = found.next().ok_or(missing)?;
     if found.next().is_some() {
-        return Err("this native app has more than one .veil section");
+        return Ok(None);
     }
     let size = (section.size_of_raw_data as usize).min(veil_abi::manifest::MAX_SIZE);
     let mut bytes = alloc::vec![0u8; size];
@@ -924,7 +979,7 @@ fn native_app(
     let wanted = manifest.header.abi_version;
     if wanted >> 16 != veil_abi::ABI_VERSION >> 16 || wanted > veil_abi::ABI_VERSION {
         crate::serial_println!("[LOADER] {}: needs native ABI {:#x}, this kernel has {:#x}", path, wanted, veil_abi::ABI_VERSION);
-        return Err("this native app needs a newer VEILOS");
+        return Err("this program's manifest needs a newer VEILOS");
     }
 
     let performance = crate::security::policy::performance();
@@ -943,12 +998,7 @@ fn native_app(
         ui_scripts: manifest.ui_scripts().map(String::from).collect(),
         exe: String::from(path),
     };
-    crate::serial_println!(
-        "[LOADER] native app {} ({}), {} Mode, abilities: {}",
-        app.id, path, if performance { "Performance" } else { "Security" },
-        crate::native::ability_names(app.abilities)
-    );
-    Ok(app)
+    Ok(Some(app))
 }
 
 async fn process_execution_task(process: Arc<Process>, teb_base: u64) {
