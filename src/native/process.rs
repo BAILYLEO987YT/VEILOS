@@ -33,7 +33,7 @@ fn protection(proc: &Process, app: &App, protect: u32) -> Result<(u32, F), Statu
         (false, false) => Ok((0x02, base | F::NO_EXECUTE)),           // PAGE_READONLY
         (true, false) => Ok((0x04, base | F::WRITABLE | F::NO_EXECUTE)), // PAGE_READWRITE
         (false, true) => Ok((0x20, base)),                             // PAGE_EXECUTE_READ
-        (true, true) if app.performance => Ok((0x40, base | F::WRITABLE)), // PAGE_EXECUTE_READWRITE
+        (true, true) if app.performance() => Ok((0x40, base | F::WRITABLE)), // PAGE_EXECUTE_READWRITE
         (true, true) => {
             log::refused_wx(proc, app);
             Err(status::DENIED)

@@ -30,6 +30,7 @@ pub mod log;
 mod file;
 pub mod hw;
 pub mod mesh;
+pub mod mode;
 mod process;
 mod thread;
 pub mod ui;
@@ -57,10 +58,16 @@ pub struct App {
     /// The VFS folder its exe is in ("/tests"; "/" for the root): its own
     /// files, which it reaches by relative paths and whose use isn't logged.
     pub folder: String,
-    /// The abilities in force (veil_abi::ability bits).
-    pub abilities: u64,
-    /// Started in Performance Mode (else Security Mode).
-    pub performance: bool,
+    /// What the manifest declares (veil_abi::ability bits): `base` in both
+    /// modes, and the extra grants of each (§10). Fixed for the life of the
+    /// process; which of the two profiles is in force is `mode`.
+    pub base: u64,
+    pub security_grants: u64,
+    pub performance_grants: u64,
+    /// The mode it runs in now and the abilities that gives it (mode.rs
+    /// changes both on a switch). Shared by every copy of the App (its
+    /// windows hold one), so a switch reaches them all at once.
+    pub mode: Arc<AppMode>,
     /// It has a console (a terminal window, or its parent's): the manifest
     /// didn't say `console = false`.
     pub console: bool,
@@ -71,7 +78,55 @@ pub struct App {
     pub placement: u32,
 }
 
+/// An app's mode and the abilities in force (`App::mode`).
+pub struct AppMode {
+    performance: core::sync::atomic::AtomicBool,
+    abilities: core::sync::atomic::AtomicU64,
+}
+
 impl App {
+    /// The abilities in force now: `base` and the grants of its mode.
+    pub fn abilities(&self) -> u64 {
+        self.mode.abilities.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Does it run in Performance Mode now (its profile's mode)?
+    pub fn performance(&self) -> bool {
+        self.mode.performance.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The abilities its manifest gives it in Performance Mode (`true`) or
+    /// Security Mode.
+    pub fn profile(&self, performance: bool) -> u64 {
+        self.base | if performance { self.performance_grants } else { self.security_grants }
+    }
+
+    /// The abilities and mode state for starting in `performance`.
+    pub fn mode_for(base: u64, security_grants: u64, performance_grants: u64, performance: bool) -> Arc<AppMode> {
+        Arc::new(AppMode {
+            performance: core::sync::atomic::AtomicBool::new(performance),
+            abilities: core::sync::atomic::AtomicU64::new(base | if performance { performance_grants } else { security_grants }),
+        })
+    }
+
+    /// Put its other profile in force (mode.rs, at the end of a switch):
+    /// the grants of the mode it leaves are gone at once, whether or not it
+    /// answered the switch. Abilities it dropped for good (`dropped`) stay
+    /// dropped.
+    pub fn set_profile(&self, performance: bool, dropped: u64) {
+        use core::sync::atomic::Ordering;
+        self.mode.abilities.store(self.profile(performance) & !dropped, Ordering::Release);
+        self.mode.performance.store(performance, Ordering::Release);
+    }
+
+    /// No abilities at all, in either mode (a mesh kernel run, §5).
+    pub fn strip(&mut self) {
+        self.base = 0;
+        self.security_grants = 0;
+        self.performance_grants = 0;
+        self.mode = Self::mode_for(0, 0, 0, self.performance());
+    }
+
     /// What to call it in a message: its name, else its id.
     fn name_or_id(&self) -> &str {
         if self.name.is_empty() { &self.id } else { &self.name }
@@ -151,6 +206,8 @@ pub struct VeilSubsystem {
     windows: bool,
     /// Where it runs (hw.rs); the process's `placed_cpus` holds the same set.
     placement: spin::Mutex<hw::Placed>,
+    /// Its mode events and the switch it is in (mode.rs).
+    modes: mode::ModeQueue,
 }
 
 impl VeilSubsystem {
@@ -164,12 +221,18 @@ impl VeilSubsystem {
             module: spin::Mutex::new(None),
             windows: false,
             placement: spin::Mutex::new(placed.unwrap_or_default()),
+            modes: mode::ModeQueue::new(),
         }
     }
 
     /// A Windows program's native calls (its WindowsSubsystem holds this).
     pub fn new_bridge(app: App, placed: Option<hw::Placed>) -> Self {
         Self { windows: true, ..Self::new(app, placed) }
+    }
+
+    /// A Windows program's bridge (§8), not a native app's own subsystem.
+    pub fn is_bridge(&self) -> bool {
+        self.windows
     }
 
     /// The call is one this kernel does for this process (veil_sys_has).
@@ -196,7 +259,7 @@ impl VeilSubsystem {
     /// Ok if the app declared `bit`; else the refusal is logged and the
     /// call gets VEIL_DENIED.
     fn need(&self, proc: &Process, bit: u64, target: &str) -> Result<(), Status> {
-        if self.app.abilities & bit != 0 {
+        if self.app.abilities() & bit != 0 {
             return Ok(());
         }
         log::refused(proc, &self.app, bit, target, "not declared in its manifest", true);
@@ -245,6 +308,9 @@ const IMPLEMENTED: &[u64] = &[
     call::HW_LIST,
     call::HW_PLACE,
     call::HW_PLACEMENT,
+    call::MODE_GET,
+    call::MODE_NEXT_EVENT,
+    call::MODE_READY,
 ];
 
 /// What a Windows program does through Win32 instead (§8): its files and its
@@ -356,6 +422,9 @@ impl Subsystem for VeilSubsystem {
             call::HW_LIST => hw::list(self, proc, a0 as u32, a1, a2, a3),
             call::HW_PLACE => hw::place(self, proc, a0, a1),
             call::HW_PLACEMENT => hw::current(self, a0 as u32, a1),
+            call::MODE_GET => mode::get_info(self, proc, a0),
+            call::MODE_NEXT_EVENT => mode::next_event(self, a0, a1),
+            call::MODE_READY => mode::ready(self, proc),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
@@ -382,6 +451,10 @@ impl Subsystem for VeilSubsystem {
 
     fn is_background(&self) -> bool {
         self.run.is_some()
+    }
+
+    fn veil(&self) -> Option<&VeilSubsystem> {
+        Some(self)
     }
 }
 

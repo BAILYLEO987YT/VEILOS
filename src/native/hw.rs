@@ -188,7 +188,7 @@ fn online() -> u64 {
 /// desktop's), or with crew.all_cpus every CPU; just CPU 0 if it is alone.
 pub fn base_set(app: &App) -> u64 {
     let on = online();
-    let s = if app.abilities & ability::CREW_ALL_CPUS != 0 { on } else { on & !1 };
+    let s = if app.abilities() & ability::CREW_ALL_CPUS != 0 { on } else { on & !1 };
     if s == 0 { on } else { s }
 }
 
@@ -316,7 +316,7 @@ pub fn describe(p: &Placed) -> String {
 /// placement; without a placement, every CPU but 0 (and 0 too with
 /// crew.all_cpus).
 pub fn pinnable(sub: &VeilSubsystem) -> u64 {
-    let a = sub.app.abilities;
+    let a = sub.app.abilities();
     if a & ability::CREW == 0 {
         return 0;
     }

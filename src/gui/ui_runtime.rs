@@ -57,7 +57,7 @@ pub const STATE_KEYS: &[&str] = &["hover", "pressed"];
 
 /// `on_dismiss`: a press outside the element while it shows, or Esc (a
 /// menu closing itself, as the Start menu does).
-pub const HANDLER_KEYS: &[&str] = &["on_click", "on_hover_enter", "on_hover_leave", "on_dismiss"];
+pub const HANDLER_KEYS: &[&str] = &["on_click", "on_hover_enter", "on_hover_leave", "on_dismiss", "on_right_click"];
 
 pub fn is_snapshot_key(k: &str) -> bool {
     SNAPSHOT_KEYS.contains(&k)
@@ -772,6 +772,7 @@ pub enum EventKind {
     HoverEnter,
     HoverLeave,
     Dismiss,
+    RightClick,
 }
 
 pub struct Elem {
@@ -794,6 +795,7 @@ pub struct Elem {
     on_hover_enter: Option<Handler>,
     on_hover_leave: Option<Handler>,
     on_dismiss: Option<Handler>,
+    on_right_click: Option<Handler>,
     pub rect: IRect,
     pub hovered: bool,
     pub pressed: bool,
@@ -1083,7 +1085,7 @@ impl Shell {
 
         // Snapshot: definition values (already evaluated), then named arguments.
         let mut snap = Snap::defaults(kind);
-        let mut handlers: [Option<Handler>; 4] = [None, None, None, None];
+        let mut handlers: [Option<Handler>; 5] = [None, None, None, None, None];
         for (k, r) in snapshot {
             match r {
                 Ok(v) => {
@@ -1094,7 +1096,7 @@ impl Shell {
                             other => errors.push(format!("{}: expected a function or {{ ... }} block, got {}", label(k), other.type_name())),
                         }
                     } else if k.starts_with("on_") {
-                        errors.push(format!("{}: unknown event (use on_click, on_hover_enter, on_hover_leave, on_dismiss)", label(k)));
+                        errors.push(format!("{}: unknown event (use on_click, on_right_click, on_hover_enter, on_hover_leave, on_dismiss)", label(k)));
                     } else if let Err(e) = snap.apply(k, v) {
                         errors.push(format!("{}: {}", label(k), e));
                     }
@@ -1169,6 +1171,7 @@ impl Shell {
             on_hover_enter: handlers[1].take(),
             on_hover_leave: handlers[2].take(),
             on_dismiss: handlers[3].take(),
+            on_right_click: handlers[4].take(),
             rect: IRect::EMPTY,
             hovered: false,
             pressed: false,
@@ -1769,6 +1772,29 @@ impl Shell {
         }
     }
 
+    /// A right press at (x, y): on_right_click of the element there or its
+    /// nearest ancestor with one. True if it was on an element (the shell
+    /// takes it, handler or not: the desktop's menu isn't for its elements).
+    /// Allocation-free.
+    pub fn right_press(&mut self, x: i32, y: i32) -> bool {
+        let Some(h) = self.hit(x, y) else { return false };
+        let mut node = Some(h);
+        let mut guard = 0;
+        while let Some(n) = node {
+            guard += 1;
+            if guard > 65 {
+                break;
+            }
+            if self.elems.get(&n).is_some_and(|e| e.on_right_click.is_some()) {
+                self.push_event(n, EventKind::RightClick);
+                self.state_changed = true;
+                break;
+            }
+            node = self.elems.get(&n).and_then(|e| e.parent);
+        }
+        true
+    }
+
     /// Feed one pointer sample. `down_edge` / `up_edge` are left-button
     /// transitions. Returns true if the shell took the press (so it must not
     /// reach the windows underneath). Allocation-free.
@@ -2029,6 +2055,7 @@ impl Shell {
                     EventKind::HoverEnter => &e.on_hover_enter,
                     EventKind::HoverLeave => &e.on_hover_leave,
                     EventKind::Dismiss => &e.on_dismiss,
+                    EventKind::RightClick => &e.on_right_click,
                 };
                 if let Some(h) = h {
                     out.push((h.clone(), VValue::Ref(id)));

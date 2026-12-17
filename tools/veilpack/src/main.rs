@@ -629,6 +629,13 @@ typedef uint64_t VeilHandle;
         let _ = writeln!(h, "#define {name} {value}u");
     }
     h.push('\n');
+    // The abilities, as veil_mode_get and VEIL_MODE_CHANGED report them
+    // ("files.read": VEIL_ABILITY_FILES_READ).
+    for (bit, name) in veil_abi::ability::NAMES {
+        let c: String = name.chars().map(|c| if c == '.' { '_' } else { c.to_ascii_uppercase() }).collect();
+        let _ = writeln!(h, "#define VEIL_ABILITY_{c} 0x{bit:x}ull");
+    }
+    h.push('\n');
     h.push_str(veil_abi::C_TYPES);
     h.push_str("\n/* Call numbers, for veil_sys_has. */\n");
     for c in veil_abi::CALLS {

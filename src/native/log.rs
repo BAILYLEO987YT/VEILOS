@@ -30,6 +30,7 @@ enum Kind {
     Refused,
     Ended,
     Placed,
+    Mode,
 }
 
 struct Entry {
@@ -106,8 +107,8 @@ pub fn start_note(app: &App) -> StartNote {
         app.name,
         if app.version.is_empty() { "-" } else { &app.version },
         app.folder,
-        if app.performance { "Performance" } else { "Security" },
-        super::ability_names(app.abilities),
+        if app.performance() { "Performance" } else { "Security" },
+        super::ability_names(app.abilities()),
     );
     StartNote { id: app.id.clone(), what, merge: false }
 }
@@ -150,6 +151,12 @@ pub fn ended(proc: &Process, app: &App) {
 /// The app chose where it runs (veil_hw_place): `what` is the set granted.
 pub fn placed(proc: &Process, app: &App, what: String) {
     push(proc, app, Kind::Placed, what, "");
+}
+
+/// The app's mode changed (mode.rs): `what` says from what to what and how
+/// ("Security to Performance, answered in 12 ms").
+pub fn mode(proc: &Process, app: &App, what: String) {
+    push(proc, app, Kind::Mode, what, "");
 }
 
 /// The app used `bit` on `target` (outside its own folder).
@@ -230,6 +237,7 @@ fn line(e: &Entry, user: &str) -> String {
         Kind::Refused => s.push_str("refused "),
         Kind::Ended => s.push_str("ended, "),
         Kind::Placed => s.push_str("placed on "),
+        Kind::Mode => s.push_str("mode "),
     }
     s.push_str(&e.what);
     if !e.why.is_empty() {

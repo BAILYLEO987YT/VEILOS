@@ -1,5 +1,4 @@
 use crate::nt::subsystem::Subsystem;
-use crate::security::policy::PolicyMode;
 use crate::nt::objects::HandleTable;
 use crate::nt::memory::VadSpace;
 use crate::security::capability::CapabilitySet;
@@ -39,7 +38,6 @@ pub struct Process {
     /// Its program's file name ("notepad.exe"), "kernel" for PID 0.
     pub name:        alloc::string::String,
     pub subsystem:   Box<dyn Subsystem>,
-    pub policy_mode: PolicyMode,
 
     /// Per-process handle table (NT kernel objects).
     pub handles: Mutex<HandleTable>,
@@ -134,7 +132,6 @@ impl Process {
             pid,
             name: alloc::string::String::from(name),
             subsystem,
-            policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles:        Mutex::new(HandleTable::new()),
             vad:            Mutex::new(VadSpace::new()),
             capabilities:   Mutex::new(caps),
@@ -223,7 +220,6 @@ impl ProcessManager {
             pid: 0,
             name: alloc::string::String::from("kernel"),
             subsystem: Box::new(NoopSubsystem),
-            policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles: Mutex::new(HandleTable::new()),
             vad: Mutex::new(VadSpace::new()),
             capabilities: Mutex::new(CapabilitySet::new(CAP_KERNEL)),
@@ -307,15 +303,24 @@ impl ProcessManager {
         // Revoke all tokens for terminated processes before removing them.
         for p in self.processes.iter().filter(|p| gone(p)) {
             crate::security::capability::TOKEN_REGISTRY.lock().revoke_all_for(p.pid);
-
             // Drop any worker threads still attributed to this pid, otherwise
             // THREAD_MANAGER keeps handing stale tids to the Win32 layer.
             if let Some(mut tm) = THREAD_MANAGER.try_lock() {
                 tm.remove_threads_for_pid(p.pid);
             }
 
-            // Close NT handles so the object manager can drop refcounts.
-            if let Some(mut h) = p.handles.try_lock() { h.close_all(); }
+            // Close NT handles so the object manager can drop refcounts. A
+            // file closed here may still have data to write (its directory
+            // entry is written at its last close): in the program's mode,
+            // write-through if it ran in Security Mode, whatever the system's.
+            if let Some(mut h) = p.handles.try_lock() {
+                crate::sched::kthread::acting_for(p.pid, || h.close_all());
+            }
+
+            // Its own mode, if it had one, and any switch it was in
+            // (native::mode; takes no PROCESSOR lock). After the handles:
+            // until then its mode is still its own.
+            crate::native::mode::process_gone(p.pid);
 
             // Pages and page tables are released by loader::on_process_exit,
             // which runs on the process's own CPU with its CR3 still active.

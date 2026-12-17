@@ -336,6 +336,15 @@ fn net_cap(proc: &Process, cap: Capability, what: &str) -> Res<()> {
     crate::security::mode::require(proc, cap, what).map_err(|_| WSAEACCES)
 }
 
+/// The firewall (net/network.rs `program_allowed`), for an operation that
+/// reaches past this machine; checked in the program's own Security Mode.
+fn firewall(proc: &Process, s: &SocketObj, inbound: bool, port: u16) -> Res<()> {
+    use crate::net::network::{Direction, SocketProto};
+    let proto = if s.kind == KIND_UDP { SocketProto::Udp } else { SocketProto::Tcp };
+    let dir = if inbound { Direction::Inbound } else { Direction::Outbound };
+    if crate::net::network::program_allowed(proc.pid, &proc.name, dir, proto, port) { Ok(()) } else { Err(WSAEACCES) }
+}
+
 /// VEIL_SOCKET(op, a, b, c, [d, e]): see nt_abi.
 pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
     let d = stack(4).unwrap_or(0);
@@ -344,24 +353,30 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         0 => create(proc, a as u32, b),
         1 => socket_of(proc, a).and_then(|s| {
             // A UDP socket on a network address hears from outside.
-            let (ip, _) = read_sockaddr(b)?;
+            let (ip, port) = read_sockaddr(b)?;
             if s.kind == KIND_UDP && !is_loopback(ip) {
                 net_cap(proc, Capability::NetBind, "listening on the network")?;
+                // A fixed port is a server's; port 0 a client's.
+                if port != 0 {
+                    firewall(proc, &s, true, port)?;
+                }
             }
             bind(&s, b)
         }),
         2 => socket_of(proc, a).and_then(|s| {
-            let (ip, _) = read_sockaddr(b)?;
+            let (ip, port) = read_sockaddr(b)?;
             if !is_loopback(ip) {
                 net_cap(proc, Capability::NetConnect, "connecting to the network")?;
+                firewall(proc, &s, false, port)?;
                 crate::security::mode::audit(proc.pid, &alloc::format!("connects to {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
             }
             connect(&s, b)
         }),
         3 => socket_of(proc, a).and_then(|s| {
             let local = s.state.lock().local;
-            if local.is_some_and(|(ip, _)| !is_loopback(ip)) {
+            if let Some((_, port)) = local.filter(|&(ip, _)| !is_loopback(ip)) {
                 net_cap(proc, Capability::NetBind, "listening on the network")?;
+                firewall(proc, &s, true, port)?;
             }
             listen(&s, b as usize)
         }),
@@ -372,6 +387,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             let to = read_sockaddr(e)?;
             if !is_loopback(to.0) {
                 net_cap(proc, Capability::NetConnect, "sending to the network")?;
+                firewall(proc, &s, false, to.1)?;
             }
             send(&s, b, c as usize, Some(to))
         }).map(|n| write_out(d, n as u64)),

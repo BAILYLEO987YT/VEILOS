@@ -43,8 +43,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// scripts, their events, canvases; the manifest's `flags`). 1.3: N6 (mesh
 /// kernels: submit, wait, read, close, output; `veil_crew_for_each_mesh`).
 /// 1.4: N8 (the hardware view: `veil_hw_list`, `veil_hw_place`,
-/// `veil_hw_placement`).
-pub const ABI_VERSION: u32 = 1 << 16 | 4;
+/// `veil_hw_placement`). 1.5: N9 (modes: `veil_mode_get`,
+/// `veil_mode_next_event`, `veil_mode_ready`; the MODE window event).
+pub const ABI_VERSION: u32 = 1 << 16 | 5;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -147,6 +148,7 @@ pub mod area {
     pub const SYSTEM: u64 = 0x0700;
     pub const ABILITY: u64 = 0x0800;
     pub const HW: u64 = 0x0900;
+    pub const MODE: u64 = 0x0A00;
 }
 
 /// One call, as `veil.h` and `veil.def` describe it.
@@ -359,6 +361,25 @@ veil_calls! {
     /// Writes where the app runs now, for `hw_class`, to `*out` (set
     /// `out->size` first): the set, the objective and who chose it.
     HW_PLACEMENT = HW + 0x02, "veil_hw_placement", "VeilStatus", ("uint32_t hw_class, VeilPlacement *out", 2);
+
+    /// Writes the mode the app runs in to `*out` (set `out->size` to
+    /// sizeof(VeilModeInfo) first): its own (VEIL_MODE_SECURITY or
+    /// VEIL_MODE_PERFORMANCE), the system's, whether it follows the system
+    /// or the user holds it in its mode, the abilities in force, and the
+    /// switch under way, if any, with the time left to answer it.
+    MODE_GET = MODE + 0x00, "veil_mode_get", "VeilStatus", ("VeilModeInfo *out", 1);
+    /// Waits up to `timeout_ms` (0: don't wait; VEIL_WAIT_FOREVER) for the
+    /// next mode event and writes it to `*out` (set `out->size` first):
+    /// VEIL_MODE_CHANGING (a switch is coming: get ready, then call
+    /// veil_mode_ready before `deadline_ms` passes) or VEIL_MODE_CHANGED (the
+    /// mode in force now and its abilities). VEIL_TIMEOUT if none came. An
+    /// app with windows also gets both as VEIL_UI_EVENT_MODE.
+    MODE_NEXT_EVENT = MODE + 0x01, "veil_mode_next_event", "VeilStatus", ("VeilModeEvent *out, uint64_t timeout_ms", 2);
+    /// Answers the switch under way: the app is ready, and the new mode
+    /// applies now instead of at the deadline. VEIL_NOT_FOUND when no switch
+    /// is waiting for an answer (none came, or its deadline passed and it
+    /// was applied without one).
+    MODE_READY = MODE + 0x02, "veil_mode_ready", "VeilStatus", ("void", 0);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -746,6 +767,98 @@ impl Default for Placement {
     }
 }
 
+/// Security Mode or Performance Mode (§10).
+pub mod mode {
+    pub const SECURITY: u32 = 0;
+    pub const PERFORMANCE: u32 = 1;
+    /// [`super::ModeInfo::switching_to`]: no switch under way.
+    pub const NONE: u32 = u32::MAX;
+}
+
+/// [`ModeInfo::how`]: why the app is in its mode.
+pub mod mode_how {
+    /// It follows the system's mode.
+    pub const FOLLOWS: u32 = 0;
+    /// The user holds it in its mode, whatever the system's ("Open in
+    /// Security Mode", or "stay" when the system switched).
+    pub const HELD: u32 = 1;
+}
+
+/// [`ModeEvent::kind`].
+pub mod mode_event {
+    /// A switch is coming: `to`, and `deadline_ms` to get ready in.
+    pub const CHANGING: u32 = 1;
+    /// The mode in force now (`to`), with its `abilities`.
+    pub const CHANGED: u32 = 2;
+}
+
+/// [`ModeEvent::flags`] of a CHANGED event.
+pub mod mode_flags {
+    /// The app answered (veil_mode_ready) before the deadline.
+    pub const ANSWERED: u32 = 1;
+    /// The deadline passed first: the new profile was applied anyway, and
+    /// the grants of the old one taken away.
+    pub const FORCED: u32 = 2;
+    /// The switch was called off (the system went back before it applied,
+    /// or the user kept the app in its mode): `to` equals `from`.
+    pub const CANCELLED: u32 = 4;
+}
+
+/// What [`call::MODE_GET`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeInfo {
+    /// `size_of::<ModeInfo>()`, set by the caller.
+    pub size: u32,
+    /// The app's mode (a [`mode`] value), whose profile is in force.
+    pub mode: u32,
+    /// The system's mode.
+    pub system: u32,
+    /// A [`mode_how`] value.
+    pub how: u32,
+    /// The abilities in force ([`ability`] bits).
+    pub abilities: u64,
+    /// The mode a switch under way goes to, or [`mode::NONE`].
+    pub switching_to: u32,
+    pub reserved: u32,
+    /// Milliseconds left to answer that switch (0 with none).
+    pub deadline_ms: u64,
+}
+
+impl Default for ModeInfo {
+    fn default() -> Self {
+        ModeInfo { size: core::mem::size_of::<ModeInfo>() as u32, mode: 0, system: 0, how: 0, abilities: 0, switching_to: mode::NONE, reserved: 0, deadline_ms: 0 }
+    }
+}
+
+/// What [`call::MODE_NEXT_EVENT`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeEvent {
+    /// `size_of::<ModeEvent>()`, set by the caller.
+    pub size: u32,
+    /// A [`mode_event`] value.
+    pub kind: u32,
+    /// The mode it comes from and goes to (CHANGED: is now in).
+    pub from: u32,
+    pub to: u32,
+    /// CHANGED: [`mode_flags`] bits.
+    pub flags: u32,
+    pub reserved: u32,
+    /// Numbers the switch: its CHANGING and CHANGED events carry the same.
+    pub serial: u64,
+    /// CHANGING: the milliseconds it has to answer.
+    pub deadline_ms: u64,
+    /// CHANGED: the abilities in force now ([`ability`] bits).
+    pub abilities: u64,
+}
+
+impl Default for ModeEvent {
+    fn default() -> Self {
+        ModeEvent { size: core::mem::size_of::<ModeEvent>() as u32, kind: 0, from: 0, to: 0, flags: 0, reserved: 0, serial: 0, deadline_ms: 0, abilities: 0 }
+    }
+}
+
 /// What the crew runtime's `veil_crew_spawn` / `veil_crew_wait` share.
 /// Zeroed before its first use.
 #[repr(C)]
@@ -868,6 +981,12 @@ pub mod event_kind {
     /// [`super::pointer_action`], `x` and `y` where, from the canvas's
     /// top-left (a drag or release can be outside it).
     pub const POINTER: u32 = 7;
+    /// A mode switch (§10, as [`super::call::MODE_NEXT_EVENT`] also gives
+    /// it): `name` is "changing" or "changed", `int_value` the mode it goes
+    /// to or is now in (a [`super::mode`] value), `x` the mode it comes
+    /// from. "changing": `width` is the milliseconds it has to call
+    /// veil_mode_ready. "changed": `height` holds [`super::mode_flags`].
+    pub const MODE: u32 = 8;
 }
 
 /// `int_value` of a POINTER [`UiEvent`].
@@ -1198,6 +1317,31 @@ typedef struct VeilPlacement {
     uint32_t reserved;
 } VeilPlacement;
 
+/* The app's mode (veil_mode_get). Set `size` first. */
+typedef struct VeilModeInfo {
+    uint32_t size;
+    uint32_t mode;         /* VEIL_MODE_SECURITY, VEIL_MODE_PERFORMANCE: its own */
+    uint32_t system;       /* the system's */
+    uint32_t how;          /* VEIL_MODE_FOLLOWS, VEIL_MODE_HELD */
+    uint64_t abilities;    /* VEIL_ABILITY_* in force */
+    uint32_t switching_to; /* a switch under way, or VEIL_MODE_NONE */
+    uint32_t reserved;
+    uint64_t deadline_ms;  /* left to answer it with veil_mode_ready */
+} VeilModeInfo;
+
+/* A mode switch (veil_mode_next_event). Set `size` first. */
+typedef struct VeilModeEvent {
+    uint32_t size;
+    uint32_t kind;         /* VEIL_MODE_CHANGING, VEIL_MODE_CHANGED */
+    uint32_t from;
+    uint32_t to;           /* CHANGED: the mode in force now */
+    uint32_t flags;        /* CHANGED: VEIL_MODE_ANSWERED, VEIL_MODE_FORCED, VEIL_MODE_CANCELLED */
+    uint32_t reserved;
+    uint64_t serial;       /* the same in a switch's two events */
+    uint64_t deadline_ms;  /* CHANGING: time to answer */
+    uint64_t abilities;    /* CHANGED: VEIL_ABILITY_* in force */
+} VeilModeEvent;
+
 /* The crew runtime's work: a range of items, and a task. */
 typedef void (*VeilRangeFn)(void *ctx, uint64_t begin, uint64_t end);
 typedef void (*VeilTaskFn)(void *ctx);
@@ -1385,6 +1529,15 @@ const _: () = {
     assert!(offset_of!(Placement, devices) == 8);
     assert!(offset_of!(Placement, objective) == 16);
     assert!(offset_of!(Placement, flags) == 24);
+    assert!(size_of::<ModeInfo>() == 40);
+    assert!(offset_of!(ModeInfo, abilities) == 16);
+    assert!(offset_of!(ModeInfo, switching_to) == 24);
+    assert!(offset_of!(ModeInfo, deadline_ms) == 32);
+    assert!(size_of::<ModeEvent>() == 48);
+    assert!(offset_of!(ModeEvent, flags) == 16);
+    assert!(offset_of!(ModeEvent, serial) == 24);
+    assert!(offset_of!(ModeEvent, deadline_ms) == 32);
+    assert!(offset_of!(ModeEvent, abilities) == 40);
     assert!(size_of::<Bytes>() == 16);
 };
 
@@ -1417,6 +1570,7 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_UI_EVENT_ERROR", event_kind::ERROR as u64),
     ("VEIL_UI_EVENT_RELOADED", event_kind::RELOADED as u64),
     ("VEIL_UI_EVENT_POINTER", event_kind::POINTER as u64),
+    ("VEIL_UI_EVENT_MODE", event_kind::MODE as u64),
     ("VEIL_POINTER_PRESS", pointer_action::PRESS as u64),
     ("VEIL_POINTER_RELEASE", pointer_action::RELEASE as u64),
     ("VEIL_POINTER_DRAG", pointer_action::DRAG as u64),
@@ -1448,6 +1602,16 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_POWER_UNIFORM", power_class::UNIFORM as u64),
     ("VEIL_POWER_PERFORMANCE", power_class::PERFORMANCE as u64),
     ("VEIL_POWER_EFFICIENCY", power_class::EFFICIENCY as u64),
+    ("VEIL_MODE_SECURITY", mode::SECURITY as u64),
+    ("VEIL_MODE_PERFORMANCE", mode::PERFORMANCE as u64),
+    ("VEIL_MODE_NONE", mode::NONE as u64),
+    ("VEIL_MODE_FOLLOWS", mode_how::FOLLOWS as u64),
+    ("VEIL_MODE_HELD", mode_how::HELD as u64),
+    ("VEIL_MODE_CHANGING", mode_event::CHANGING as u64),
+    ("VEIL_MODE_CHANGED", mode_event::CHANGED as u64),
+    ("VEIL_MODE_ANSWERED", mode_flags::ANSWERED as u64),
+    ("VEIL_MODE_FORCED", mode_flags::FORCED as u64),
+    ("VEIL_MODE_CANCELLED", mode_flags::CANCELLED as u64),
     ("VEIL_HW_SIMULATED", hw_flags::SIMULATED as u64),
     ("VEIL_HW_BOOT", hw_flags::BOOT as u64),
     ("VEIL_HW_ALLOWED", hw_flags::ALLOWED as u64),

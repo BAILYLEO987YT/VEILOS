@@ -296,9 +296,21 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
 
     let base = (t.rsp.wrapping_sub(FRAME_SIZE)) & !0xF;
     if dispatcher == 0 || !crate::mm::memory::user_ptr_ok(base, FRAME_SIZE as usize) {
+        // Why it can't take it: a native app (no ntdll) has no dispatcher.
+        let why = if dispatcher == 0 {
+            alloc::string::String::from("no exception dispatcher (a native app, or ntdll not started)")
+        } else {
+            alloc::format!("no room on its stack (rsp {:#x})", t.rsp)
+        };
+        let what = if code == STATUS_ACCESS_VIOLATION && nparams == 2 {
+            let kind = match params[0] { 1 => "write to", 8 => "execute at", _ => "read from" };
+            alloc::format!(" ({} {:#x})", kind, params[1])
+        } else {
+            alloc::string::String::new()
+        };
         crate::serial_println!(
-            "[EXCEPTION] pid {} {:#010x} at {:#x}: no room on its stack (rsp {:#x}) — ending it",
-            pid, code, address, t.rsp
+            "[EXCEPTION] pid {} {:#010x}{} at {:#x}: {} — ending it",
+            pid, code, what, address, why
         );
         // The whole process ends, not just this thread (see
         // interrupts::end_faulting_process).

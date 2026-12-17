@@ -575,6 +575,51 @@ impl VadSpace {
         Ok(())
     }
 
+    /// Every committed private page that is writable and executable loses
+    /// write access (it stays executable): what a native app keeps of
+    /// Performance Mode's writable code when it is switched to Security
+    /// Mode (native::mode). In the active tables: the caller switches to the
+    /// process's address space and flushes the other CPUs' TLBs. The ranges
+    /// changed, page by page merged into runs.
+    pub fn revoke_writable_code(&mut self) -> Vec<(u64, u64)> {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        use x86_64::structures::paging::Translate;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+        let mapper = unsafe { memory::get_mapper() };
+        let mut changed: Vec<(u64, u64)> = Vec::new();
+        for vad in self.entries.iter_mut() {
+            if vad.vad_type != VadType::Private || vad.state != VadState::Committed {
+                continue;
+            }
+            for i in 0..vad.size / 0x1000 {
+                let addr = vad.base + i as u64 * 0x1000;
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+                let flags = match mapper.translate(VirtAddr::new(addr)) {
+                    TranslateResult::Mapped { flags, .. } => flags,
+                    _ => continue,
+                };
+                if !flags.contains(PageTableFlags::WRITABLE) || flags.contains(PageTableFlags::NO_EXECUTE) {
+                    continue;
+                }
+                let mut m = unsafe { memory::get_mapper() };
+                unsafe {
+                    if let Ok(flush) = m.update_flags(page, flags - PageTableFlags::WRITABLE) {
+                        flush.flush();
+                    }
+                }
+                match changed.last_mut() {
+                    Some(last) if last.1 == addr => last.1 = addr + 0x1000,
+                    _ => changed.push((addr, addr + 0x1000)),
+                }
+            }
+            if vad.protect & 0xFF == PAGE_EXECUTE_READWRITE {
+                vad.protect = (vad.protect & !0xFF) | PAGE_EXECUTE_READ;
+            }
+        }
+        changed
+    }
+
     // ----- Commit (map physical frames) -----
 
     fn commit_range(&mut self, base: u64, size: usize, protect: u32) -> Result<(), u64> {

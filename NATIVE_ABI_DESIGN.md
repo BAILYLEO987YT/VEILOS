@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7 and N8's CPU part built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part and N9's modes part built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -8,7 +8,9 @@ kernels: pieces of a crew job run on paired nodes, with a local rerun when
 one fails (§5), and the Windows bridge: a Windows program with a manifest
 makes native calls, checked and logged as a native app's are (§8), and the
 hardware view's CPU part: the CPUs listed with their kinds, SMT and caches,
-and an app's placement on a CPU set, which the user's own rule beats (§9). Each
+and an app's placement on a CPU set, which the user's own rule beats (§9),
+and N9's modes part: a mode per program, the switch protocol, Open in
+Security/Performance Mode and the follow-or-stay popup (§10). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1299,6 +1301,131 @@ same mechanism could hold a Windows program the user is wary of in Security
 Mode too ("Open in Security Mode" on any `.exe`). Only the grants and the
 switch protocol are native-only.
 
+**As built in N9, the modes part** (2026-12-17):
+
+- *A mode per program* (`security/policy.rs`): the system mode is still one
+  flag and is the default. A program can be *held* in one mode instead,
+  in a small lock-free table (`hold`, `held`). Every check in the table
+  above now asks about the program concerned (`mode_of(pid)`,
+  `performance_of(pid)`, or `performance_here()` for the program the
+  current thread is working for). A held Security program on a Performance
+  system is checked as if the whole system were in Security Mode:
+  - write-through for its disk writes (`fs/block.rs`; the cache stays
+    big while any program is in Performance Mode);
+  - the firewall for its sockets;
+  - W^X and the cross-process checks and audit log for its calls
+    (`security/mode.rs`);
+  - randomised stack and heap bases (`mm/aslr.rs`);
+  - a SMAP fault that ends it (`arch/interrupts.rs`);
+  - the normal slice length (`sched/kthread.rs`);
+  - the checked GPU path and VNR, and the game SDK's checks.
+  Kernel threads doing work for a program (closing its handles when it
+  ends, for example) count as that program (`kthread::acting_for`).
+  `capability::gate`'s Performance bypass no longer applies to native
+  processes. A held program's hold ends when it does
+  (`native::mode::process_gone`, from `reap_zombies`).
+- *The firewall now covers Windows programs.* It found an older gap: a
+  Windows program's sockets went straight to smoltcp, and the firewall was
+  never asked, in either mode. `nt/socket.rs` now asks it once per
+  operation that leaves the machine, not per packet:
+  - connect and send, as outbound to the remote port;
+  - listen on the network and a UDP bind to a fixed port, as inbound to
+    the local port;
+  - loopback is never asked.
+  In Security Mode outbound is allowed and inbound denied unless a rule
+  says otherwise. In Performance Mode (the program's own) nothing is
+  checked. The user's rules name programs by file name, since pids change
+  every run (`allow in tcp 8080 server.exe`). They live in
+  `/etc/firewall.txt` and are managed with the terminal's `FIREWALL`
+  command (list, `ALLOW`/`DENY` a rule, `REMOVE n`; changes need
+  AdminTask and go to the security log).
+- *Windows programs keep their profiles right* (`security/sandbox.rs`):
+  - Entering Performance Mode used to replace the active process's
+    abilities with the "performance" profile, which handed back
+    abilities its role had taken away. It now adds only what the
+    profile adds and the role allows.
+  - The saved set is per process (a `Weak<Process>`), so a switch back
+    restores the right process's own set even after focus moved.
+  - `policy::set_mode` no longer holds the process lock while applying a
+    profile, which takes the same lock. This was a latent deadlock.
+- *ABI 1.5.* Three calls in a new area (`MODE`, 0x0A00):
+  - `veil_mode_get(VeilModeInfo*)`: the app's mode, the system's,
+    `FOLLOWS`/`HELD`, its abilities in force, and any switch under way
+    with its deadline.
+  - `veil_mode_next_event(VeilModeEvent*, timeout_ms)`.
+  - `veil_mode_ready()`.
+  `VEIL_ABILITY_*` constants are in `veil.h`, and `veil::mode` is in the
+  Rust SDK. An app with windows also gets the events as
+  `VEIL_UI_EVENT_MODE`.
+- *The per-mode profiles*: the manifest's `[mode.security]` and
+  `[mode.performance]` grants (in the format since N0) now decide what is in
+  force. A native app's abilities are its base set plus the profile of its
+  current mode (`native::AppMode`).
+- *The switch protocol* (`native/mode.rs`). A switch for a native app goes
+  through these steps:
+  1. The app is sent `VEIL_MODE_CHANGING { to, deadline }`. The deadline
+     is `MODE_SWITCH_MS` from VSH: 500 ms by default, at most 10 s.
+  2. The app stays held in its old mode until it answers with
+     `veil_mode_ready` or the main loop's `poll` finds the deadline past.
+  3. Either way the new profile is applied. Leaving Performance Mode
+     takes back what must not survive, whatever the app did: write access
+     to every executable page it made writable (`VadSpace::revoke_writable_code`,
+     with a TLB shootdown), and its written-back disk blocks flushed.
+  4. The app is sent `VEIL_MODE_CHANGED`, flagged `ANSWERED`, `FORCED` or
+     `CANCELLED`.
+  The activity log records each switch ("answered in 56 ms" or "no answer
+  in 500 ms, applied anyway, write access taken from 4 KiB of code").
+  Windows programs (bridged ones included) change at once, since they
+  can't take part.
+- *Open in Security/Performance Mode*: on an `.exe` or `.com`, the opposite
+  of the system's mode, in these places:
+  - the desktop icon menu, the file manager menu (one file selected);
+  - a new right-click menu on Start pins (Open, the mode item, Unpin; the
+    shell's `on_right_click` handler);
+  - in the terminal, `RUN SECURITY|PERFORMANCE file`.
+  Opening a program in Performance Mode on a Security system needs the
+  same authorization as switching the system. The loader logs "X runs in
+  Y Mode".
+- *The popup on a switch* (`gui/mode_dialog.rs`): when the system mode
+  changes while programs are running, it lists each with Follow and Stay.
+  - A program held in its own mode starts on Stay; the rest start on
+    Follow.
+  - Native apps that follow are held at the old mode until the user is
+    done. Done, the close box, or `MODE DONE` apply what is chosen so
+    far (each row's starting choice if the user didn't change it).
+  - Keeping a program in Performance Mode after the system leaves it
+    needs the Performance authorization.
+  - `MODE APP pid SECURITY|PERFORMANCE|FOLLOW` changes one program at any
+    time. `MODE` lists the programs with their modes and how much each
+    wrote through and back to disk.
+  - Taskbar buttons of windows whose program is in a mode other than the
+    system's end in "(Security)" or "(Performance)". A console program
+    runs in the kernel's terminal window, which no program owns, so its
+    button isn't marked.
+- *Test apps* (`sdk/tests/mode_test`, in `storage/tests`):
+  - `mode_answer.exe` and `mode_late.exe` (native, granted `sec.drop` and
+    `perf.writeback`) print each event, try an RWX page in each mode, and
+    answer within the deadline or don't answer.
+  - `mode_win.exe` is a Windows program that tries an RWX page, listens on
+    port 47100 and writes 64 KiB to a file.
+  Checked in QEMU:
+  - On a Performance system, `RUN SECURITY mode_win.exe` was refused W^X
+    and listening, and wrote through (104 KiB), while a second copy
+    following the system got both and cached its writes.
+  - `mode_answer` answered a switch in 56 to 58 ms. `mode_late` didn't
+    answer and was switched at 500 ms.
+  - Both lost write access to their RWX page on leaving Performance Mode:
+    a later write there faults.
+  - The popup kept a held program and switched a following one.
+
+**Left for N9:** the grants themselves. `sec.drop` and `perf.writeback` are
+recorded and reported as abilities but not enforced yet (the app's files
+follow its mode, not its grant). Then come `perf.rings`, `sec.cells`,
+`sec.secret`, `sec.seal`, `perf.cores` with `perf.slice`, `perf.memory`,
+`perf.flows` with `sec.endpoints`, `sec.vault` and `sec.input`. The last
+two "done when" checks (reserved cores, secret memory missing from a crash
+log) need `perf.cores` and `sec.secret`.
+
 ## Proposed order
 
 Each step ends with something that boots and can be checked, like the HAL and
@@ -1315,7 +1442,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

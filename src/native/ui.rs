@@ -78,6 +78,8 @@ enum Ev {
     Error(String),
     Reloaded,
     Pointer(String, PointerAction, i32, i32),
+    /// A mode switch (mode.rs), as veil_mode_next_event gives it.
+    Mode(veil_abi::ModeEvent),
 }
 
 struct Queue {
@@ -501,7 +503,7 @@ impl Host for AppHost<'_> {
                 }
                 let title = one_string(args, 0, "notify's title")?;
                 let text = one_string(args, 1, "notify's text")?;
-                if self.win.app.abilities & ability::UI_NOTIFY == 0 {
+                if self.win.app.abilities() & ability::UI_NOTIFY == 0 {
                     self.actions.push(Action::Refused(ability::UI_NOTIFY, title));
                     return Err(String::from("notify needs the ui.notify ability"));
                 }
@@ -593,7 +595,7 @@ fn gather_scripts(win: &AppWindow) -> Vec<(String, Result<String, String>)> {
     if let Some(folder) = user_apps_folder() {
         let path = format!("{}/{}.vsh", folder, win.app.id);
         if crate::fs::vfs::VFS.read_file(&path).is_ok() {
-            if win.app.abilities & ability::UI_USER_SCRIPT != 0 {
+            if win.app.abilities() & ability::UI_USER_SCRIPT != 0 {
                 let text = read_script(&path);
                 out.push((path, text));
             } else {
@@ -856,6 +858,15 @@ pub fn close(sub: &VeilSubsystem, h: Handle) -> Result<Status, Status> {
 }
 
 /// The app has ended (VeilSubsystem::on_exit): its windows go.
+/// A mode switch of process `pid` (mode.rs): to each of its windows too, so
+/// an app that waits on its windows' events hears of it there.
+pub fn mode_event(pid: u32, ev: &veil_abi::ModeEvent) {
+    let wins: Vec<Arc<AppWindow>> = WINDOWS.lock().iter().filter(|w| w.pid == pid).cloned().collect();
+    for w in wins {
+        w.push(Ev::Mode(*ev));
+    }
+}
+
 pub fn app_ended(windows: Vec<Arc<AppWindow>>) {
     for w in windows {
         close_window(&w);
@@ -987,6 +998,18 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
             };
             e.x = x;
             e.y = y;
+        }
+        Ev::Mode(m) => {
+            e.kind = event_kind::MODE;
+            let changing = m.kind == veil_abi::mode_event::CHANGING;
+            name(&mut e, if changing { "changing" } else { "changed" });
+            e.int_value = m.to as i64;
+            e.x = m.from as i32;
+            if changing {
+                e.width = m.deadline_ms.min(u32::MAX as u64) as u32;
+            } else {
+                e.height = m.flags;
+            }
         }
     }
     if cut {

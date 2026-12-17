@@ -82,7 +82,6 @@ use smoltcp::wire::{
 
 use crate::println;
 use crate::security::capability::{Capability, CapabilityChecker};
-use crate::security::policy::{POLICY, PolicyMode};
 
 // =====================================================================
 // -----| Part 1 — Constants & Global State |-----
@@ -1160,25 +1159,80 @@ pub enum FirewallAction { Allow, Deny }
 pub struct FirewallRule {
     /// PID this rule applies to. None = all processes.
     pub pid:       Option<u32>,
+    /// The program it applies to, by file name ("server.exe", any case).
+    /// None = all programs. (The user's rules name programs: pids change
+    /// every run.)
+    pub program:   Option<alloc::string::String>,
     pub direction: Direction,
     pub proto:     Option<SocketProto>,
-    /// Port 0 = any.
+    /// Port 0 = any. Inbound: the local port listened on; outbound: the
+    /// remote port reached.
     pub port:      u16,
     pub action:    FirewallAction,
+    /// The user's (FIREWALL, /etc/firewall.txt), not the kernel's own.
+    pub user:      bool,
 }
 
 impl FirewallRule {
     pub fn allow_all(pid: u32) -> Self {
-        Self { pid: Some(pid), direction: Direction::Both, proto: None, port: 0, action: FirewallAction::Allow }
+        Self { pid: Some(pid), program: None, direction: Direction::Both, proto: None, port: 0, action: FirewallAction::Allow, user: false }
     }
     pub fn deny_all(pid: u32) -> Self {
-        Self { pid: Some(pid), direction: Direction::Both, proto: None, port: 0, action: FirewallAction::Deny }
+        Self { pid: Some(pid), program: None, direction: Direction::Both, proto: None, port: 0, action: FirewallAction::Deny, user: false }
     }
     pub fn allow_port(pid: u32, dir: Direction, proto: SocketProto, port: u16) -> Self {
-        Self { pid: Some(pid), direction: dir, proto: Some(proto), port, action: FirewallAction::Allow }
+        Self { pid: Some(pid), program: None, direction: dir, proto: Some(proto), port, action: FirewallAction::Allow, user: false }
     }
     pub fn deny_port(pid: u32, dir: Direction, proto: SocketProto, port: u16) -> Self {
-        Self { pid: Some(pid), direction: dir, proto: Some(proto), port, action: FirewallAction::Deny }
+        Self { pid: Some(pid), program: None, direction: dir, proto: Some(proto), port, action: FirewallAction::Deny, user: false }
+    }
+
+    /// The rule as /etc/firewall.txt and FIREWALL write it:
+    /// `allow in tcp 8080 server.exe` (`any` for any protocol or port; no
+    /// program: every program).
+    pub fn to_line(&self) -> alloc::string::String {
+        alloc::format!(
+            "{} {} {} {}{}",
+            if self.action == FirewallAction::Allow { "allow" } else { "deny" },
+            match self.direction { Direction::Inbound => "in", Direction::Outbound => "out", Direction::Both => "both" },
+            match self.proto { Some(SocketProto::Tcp) => "tcp", Some(SocketProto::Udp) => "udp", None => "any" },
+            if self.port == 0 { alloc::string::String::from("any") } else { alloc::format!("{}", self.port) },
+            self.program.as_ref().map(|p| alloc::format!(" {}", p)).unwrap_or_default(),
+        )
+    }
+
+    /// A line in that form, as a user rule.
+    pub fn parse_line(line: &str) -> Result<Self, &'static str> {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.len() < 4 || w.len() > 5 {
+            return Err("expected: allow|deny in|out|both tcp|udp|any <port>|any [program.exe]");
+        }
+        let action = match w[0].to_ascii_lowercase().as_str() {
+            "allow" => FirewallAction::Allow,
+            "deny" => FirewallAction::Deny,
+            _ => return Err("the first word is allow or deny"),
+        };
+        let direction = match w[1].to_ascii_lowercase().as_str() {
+            "in" => Direction::Inbound,
+            "out" => Direction::Outbound,
+            "both" => Direction::Both,
+            _ => return Err("the direction is in, out or both"),
+        };
+        let proto = match w[2].to_ascii_lowercase().as_str() {
+            "tcp" => Some(SocketProto::Tcp),
+            "udp" => Some(SocketProto::Udp),
+            "any" => None,
+            _ => return Err("the protocol is tcp, udp or any"),
+        };
+        let port = match w[3] {
+            p if p.eq_ignore_ascii_case("any") => 0,
+            p => match p.parse::<u16>() {
+                Ok(n) if n != 0 => n,
+                _ => return Err("the port is 1 to 65535, or any"),
+            },
+        };
+        let program = w.get(4).map(|p| p.to_ascii_lowercase());
+        Ok(Self { pid: None, program, direction, proto, port, action, user: true })
     }
 }
 
@@ -1209,8 +1263,18 @@ impl Firewall {
     pub fn evaluate(
         &self, pid: u32, dir: Direction, proto: SocketProto, port: u16,
     ) -> FirewallAction {
-        // Performance Mode: bypass firewall entirely.
-        if POLICY.lock().get_mode() == PolicyMode::Performance {
+        self.evaluate_for(pid, "", dir, proto, port)
+    }
+
+    /// `evaluate` for program `program` (its file name; "" for the kernel's
+    /// own connections).
+    pub fn evaluate_for(
+        &self, pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16,
+    ) -> FirewallAction {
+        // Performance Mode, the program's own (NATIVE_ABI_DESIGN.md §10):
+        // bypass the firewall. A program held in Security Mode on a
+        // Performance system is checked.
+        if crate::security::policy::performance_of(pid) {
             return FirewallAction::Allow;
         }
 
@@ -1218,6 +1282,9 @@ impl Firewall {
         for rule in self.rules.iter().rev() {
             if let Some(rpid) = rule.pid {
                 if rpid != pid { continue; }
+            }
+            if let Some(p) = &rule.program {
+                if !p.eq_ignore_ascii_case(program) { continue; }
             }
             let dir_match = matches!(
                 (rule.direction, dir),
@@ -1246,6 +1313,109 @@ lazy_static! {
 /// Capability check helper (bypassed in Performance Mode).
 fn check_net_cap(pid: u32, cap: Capability) -> NetResult<()> {
     CapabilityChecker::gate(pid, cap).map_err(|_| NetError::PermissionDenied)
+}
+
+// -----| Windows programs' connections (nt/socket.rs) |-----
+//
+// A program's own sockets go to smoltcp directly, so the firewall is asked
+// here, once per operation that reaches past this machine, not per packet:
+// connecting and sending out (outbound, the remote port), listening on the
+// network and binding a UDP socket to a fixed port there (inbound, the local
+// port; a UDP bind to port 0 is a client's, answered by whoever it sends to).
+// Loopback is never asked. In Security Mode the defaults are: out allowed,
+// in denied, unless a rule (FIREWALL, /etc/firewall.txt) says otherwise; in
+// Performance Mode (the program's own) nothing is checked.
+
+/// The user's rules: read from /etc/firewall.txt once, before the first
+/// check or FIREWALL command that needs them.
+const RULES_PATH: &str = "/etc/firewall.txt";
+static USER_RULES_LOADED: AtomicBool = AtomicBool::new(false);
+
+fn load_user_rules() {
+    if USER_RULES_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Read with no lock held: FIREWALL is taken on the network's paths.
+    let text = crate::fs::vfs::VFS.read_file(RULES_PATH).unwrap_or_default();
+    let mut rules = Vec::new();
+    for (n, line) in core::str::from_utf8(&text).unwrap_or("").lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match FirewallRule::parse_line(line) {
+            Ok(r) => rules.push(r),
+            Err(e) => crate::serial_println!("[FIREWALL] {} line {}: {}", RULES_PATH, n + 1, e),
+        }
+    }
+    if !rules.is_empty() {
+        crate::serial_println!("[FIREWALL] {} rule(s) from {}", rules.len(), RULES_PATH);
+    }
+    FIREWALL.lock().rules.extend(rules);
+}
+
+/// The user's rules, in order (later ones win).
+pub fn user_rules() -> Vec<FirewallRule> {
+    load_user_rules();
+    FIREWALL.lock().rules.iter().filter(|r| r.user).cloned().collect()
+}
+
+/// Replace the user's rules with `rules` and save them. Err if they
+/// couldn't be saved (they are in force anyway).
+pub fn set_user_rules(rules: Vec<FirewallRule>) -> Result<(), &'static str> {
+    load_user_rules();
+    let mut text = alloc::string::String::from(
+        "# The firewall's rules (FIREWALL in the terminal). In Security Mode a\n\
+         # program's connections out are allowed and listening on the network is\n\
+         # denied unless a rule here says otherwise; later rules win.\n");
+    for r in &rules {
+        text.push_str(&r.to_line());
+        text.push('\n');
+    }
+    {
+        let mut fw = FIREWALL.lock();
+        fw.rules.retain(|r| !r.user);
+        fw.rules.extend(rules);
+    }
+    let _ = crate::fs::vfs::VFS.create_dir("/etc");
+    crate::fs::vfs::VFS.write_file(RULES_PATH, text.as_bytes()).map_err(|_| "couldn't write /etc/firewall.txt")
+}
+
+/// May program `pid` (`program`, its file name) do this? A refusal is
+/// logged, audited and shown once per program, direction and port.
+pub fn program_allowed(pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16) -> bool {
+    if crate::security::policy::performance_of(pid) {
+        return true;
+    }
+    load_user_rules();
+    if FIREWALL.lock().evaluate_for(pid, program, dir, proto, port) == FirewallAction::Allow {
+        return true;
+    }
+    static SHOWN: Mutex<alloc::collections::BTreeSet<(u32, bool, u16)>> = Mutex::new(alloc::collections::BTreeSet::new());
+    let inbound = dir == Direction::Inbound;
+    let first = {
+        let mut s = SHOWN.lock();
+        if s.len() > 1024 {
+            s.clear();
+        }
+        s.insert((pid, inbound, port))
+    };
+    let p = if proto == SocketProto::Tcp { "TCP" } else { "UDP" };
+    let what = if inbound {
+        alloc::format!("listening on the network ({} port {})", p, port)
+    } else {
+        alloc::format!("connecting out ({} port {})", p, port)
+    };
+    crate::security::mode::audit(pid, &alloc::format!("firewall denied {}", what));
+    if first {
+        crate::serial_println!("[FIREWALL] pid {} ({}): {} denied", pid, program, what);
+        crate::gui::desktop::notify(
+            crate::gui::desktop::NotifCategory::Warning,
+            "Firewall",
+            &alloc::format!("{} was denied {}. FIREWALL in the terminal can allow it", program, what),
+        );
+    }
+    false
 }
 
 /// Firewall check helper.

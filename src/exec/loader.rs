@@ -61,9 +61,20 @@ pub fn load_and_spawn_pe_with_args(
     args: &str,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Arc<Process>, &'static str> {
+    load_and_spawn_pe_in(path, args, None, frame_allocator)
+}
+
+/// The same, held in `mode` ("Open in Security Mode", RUN SECURITY), or
+/// (None) in the system's mode.
+pub fn load_and_spawn_pe_in(
+    path: &str,
+    args: &str,
+    mode: Option<crate::security::policy::PolicyMode>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<Arc<Process>, &'static str> {
     let dos_path = alloc::format!("C:{}", path.replace('/', "\\"));
     let command_line = if args.is_empty() { alloc::format!("\"{}\"", dos_path) } else { alloc::format!("\"{}\" {}", dos_path, args) };
-    let options = LaunchOptions { command_line: Some(command_line), ..LaunchOptions::default() };
+    let options = LaunchOptions { command_line: Some(command_line), mode, ..LaunchOptions::default() };
     load_and_spawn_pe_with(path, options, frame_allocator)
 }
 
@@ -103,6 +114,11 @@ pub struct LaunchOptions {
     /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
     /// kernel's export with its input instead of at the entry point.
     pub kernel: Option<crate::native::mesh::KernelLaunch>,
+    /// Run it in this mode whatever the system's ("Open in Security Mode",
+    /// NATIVE_ABI_DESIGN.md §10): it is held there until the user lets it
+    /// follow. None: its parent's mode if the parent is held, else it
+    /// follows the system's.
+    pub mode: Option<crate::security::policy::PolicyMode>,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -192,15 +208,25 @@ fn load_and_spawn_pe_inner(
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
         data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]]))
     };
+    // The mode it runs in (NATIVE_ABI_DESIGN.md §10): the one asked for, or
+    // its parent's if the parent is held in one (a program held in Security
+    // Mode can't start a helper that escapes it), else the system's. Decided
+    // now: the manifest's profile, the stack's and heap's places and the
+    // first disk writes depend on it. A mesh kernel run follows the system.
+    let held_mode = match &options.kernel {
+        Some(_) => None,
+        None => options.mode.or_else(|| crate::security::policy::held(options.parent_pid)),
+    };
+    let performance = held_mode.map_or_else(crate::security::policy::performance, |m| m == crate::security::policy::PolicyMode::Performance);
     // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
     // says what it may do, fixed now for the mode it starts in.
     let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
-        let mut app = native_app(path, &file, &data, &pe)?;
+        let mut app = native_app(path, &file, &data, &pe, performance)?;
         if options.kernel.is_some() {
             // A mesh kernel run has no abilities at all, whatever its
             // manifest declares (NATIVE_ABI_DESIGN.md §5): memory, its input
             // and its output only. No console and no windows either.
-            app.abilities = 0;
+            app.strip();
             app.console = false;
             app.ui_scripts.clear();
         }
@@ -215,7 +241,7 @@ fn load_and_spawn_pe_inner(
     // says which native calls it may make, through the bridge
     // (NATIVE_ABI_DESIGN.md §8). Without one it makes none.
     let bridged = if native.is_none() && matches!(subsystem, Some(2) | Some(3)) {
-        windows_app(path, &file, &pe, subsystem == Some(3))?
+        windows_app(path, &file, &pe, subsystem == Some(3), performance)?
     } else {
         None
     };
@@ -268,7 +294,7 @@ fn load_and_spawn_pe_inner(
         }
     }
     // Security Mode: a random place in the slot (aslr.rs).
-    let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size);
+    let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size, performance);
     crate::nt::demand::add_zero(stack_base, stack_size - COMMITTED_PAGES * 4096);
 
     for i in (stack_size / 4096 - COMMITTED_PAGES)..stack_size / 4096 {
@@ -327,6 +353,15 @@ fn load_and_spawn_pe_inner(
 
     // 5. Create Process
     let pid = PROCESSOR.lock().alloc_pid();
+    // Held in its mode from now (security::policy), before anything checks
+    // it; let go again if the start fails before the process is complete.
+    let mut hold = HoldGuard(None);
+    if let Some(m) = held_mode {
+        crate::security::policy::hold(pid, Some(m))?;
+        hold.0 = Some(pid);
+        crate::serial_println!("[LOADER] {} runs in {} Mode (the system is in {} Mode)", path,
+            crate::security::policy::mode_name(m), crate::security::policy::mode_name(crate::security::policy::system()));
+    }
     // Named by its file ("notepad.exe"): PS, the Task Manager, and the
     // scheduler's per-program profiles (all were "WindowsApp").
     let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
@@ -397,10 +432,10 @@ fn load_and_spawn_pe_inner(
             .then(|| PROCESSOR.lock().find(options.parent_pid))
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
-        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data));
+        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance);
         process_inner.vad.lock().set_bottom_up(offset);
     }
-    crate::security::mode::audit(options.parent_pid, &alloc::format!("starts pid {} ({})", pid, path));
+    crate::security::mode::audit_start(options.parent_pid, pid, &alloc::format!("starts pid {} ({})", pid, path));
     process_inner.stack_base = stack_base;
     // mapped_pages is transferred to the process at the very end of this
     // function, once nothing else can fail — until then the caller's rollback
@@ -907,7 +942,21 @@ fn load_and_spawn_pe_inner(
     }
 
     crate::trace_println!("[LOADER] Successfully prepared Windows executable at {:#X}", mapped_image_base + exe_entry_rva);
+    // The process exists now: its hold ends when it is reaped
+    // (native::mode::process_gone).
+    hold.0 = None;
     Ok(process)
+}
+
+/// A new process's hold (security::policy::hold), let go if its start fails.
+struct HoldGuard(Option<u32>);
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = crate::security::policy::hold(pid, None);
+        }
+    }
 }
 
 /// The native app at `path` as the kernel runs it: its `.veil` manifest
@@ -920,6 +969,7 @@ fn native_app(
     file: &crate::nt::file::SharedFile,
     headers: &[u8],
     pe: &PeFile,
+    performance: bool,
 ) -> Result<crate::native::App, &'static str> {
     let opt = u32::from_le_bytes(headers[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
     if headers.get(opt..opt + 2) != Some(&[0x0B, 0x02][..]) {
@@ -935,12 +985,12 @@ fn native_app(
         }
     }
 
-    let app = read_manifest(path, file, pe, "this native app has no .veil manifest section (pack it with veilpack)")?
+    let app = read_manifest(path, file, pe, "this native app has no .veil manifest section (pack it with veilpack)", performance)?
         .ok_or("this native app has more than one .veil section")?;
     crate::serial_println!(
         "[LOADER] native app {} ({}), {} Mode, abilities: {}",
-        app.id, path, if app.performance { "Performance" } else { "Security" },
-        crate::native::ability_names(app.abilities)
+        app.id, path, if app.performance() { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities())
     );
     Ok(app)
 }
@@ -955,28 +1005,31 @@ fn windows_app(
     file: &crate::nt::file::SharedFile,
     pe: &PeFile,
     console: bool,
+    performance: bool,
 ) -> Result<Option<crate::native::App>, &'static str> {
     if !pe.sections.iter().any(|s| s.name == veil_abi::SECTION_NAME) {
         return Ok(None);
     }
-    let mut app = read_manifest(path, file, pe, "")?.ok_or("this program has more than one .veil section")?;
+    let mut app = read_manifest(path, file, pe, "", performance)?.ok_or("this program has more than one .veil section")?;
     app.console = console;
     crate::serial_println!(
         "[LOADER] Windows program {} ({}) uses the native bridge, {} Mode, abilities: {}",
-        app.id, path, if app.performance { "Performance" } else { "Security" },
-        crate::native::ability_names(app.abilities)
+        app.id, path, if app.performance() { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities())
     );
     Ok(Some(app))
 }
 
 /// The `.veil` manifest of the program at `path`, read and checked, as the
-/// app it describes (abilities for the mode it starts in). Err(`missing`)
-/// without a `.veil` section, Ok(None) with more than one.
+/// app it describes: both of its profiles, the one for `performance` (the
+/// mode it starts in) in force. Err(`missing`) without a `.veil` section,
+/// Ok(None) with more than one.
 fn read_manifest(
     path: &str,
     file: &crate::nt::file::SharedFile,
     pe: &PeFile,
     missing: &'static str,
+    performance: bool,
 ) -> Result<Option<crate::native::App>, &'static str> {
     let mut found = pe.sections.iter().filter(|s| s.name == veil_abi::SECTION_NAME);
     let section = found.next().ok_or(missing)?;
@@ -997,7 +1050,6 @@ fn read_manifest(
         return Err("this program's manifest needs a newer VEILOS");
     }
 
-    let performance = crate::security::policy::performance();
     let folder = match path.rsplit_once('/') {
         Some(("", _)) | None => String::from("/"),
         Some((dir, _)) => String::from(dir),
@@ -1007,8 +1059,15 @@ fn read_manifest(
         name: String::from(manifest.name),
         version: String::from(manifest.version),
         folder,
-        abilities: manifest.abilities_in(performance),
-        performance,
+        base: manifest.header.abilities,
+        security_grants: manifest.header.security_grants,
+        performance_grants: manifest.header.performance_grants,
+        mode: crate::native::App::mode_for(
+            manifest.header.abilities,
+            manifest.header.security_grants,
+            manifest.header.performance_grants,
+            performance,
+        ),
         console: manifest.header.flags & veil_abi::manifest_flags::NO_CONSOLE == 0,
         ui_scripts: manifest.ui_scripts().map(String::from).collect(),
         placement: manifest.header.placement,

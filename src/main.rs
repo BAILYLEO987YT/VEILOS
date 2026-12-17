@@ -1249,6 +1249,7 @@ async fn gui_refresh_task() {
         crate::native::log::flush(crate::arch::time::now_ms());
         // The user's APP_PLACEMENT, copied for the loader and veil_hw_place.
         crate::native::hw::poll_policy();
+        crate::native::mode::poll(crate::arch::time::now_ms());
         
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.
@@ -1411,6 +1412,10 @@ async fn gui_refresh_task() {
         }
         // A mesh pairing moved on (gui::pair_dialog).
         if crate::gui::pair_dialog::changed() {
+            ui_dirty = true;
+        }
+        // The follow-or-stay popup after a mode switch (gui::mode_dialog).
+        if crate::gui::mode_dialog::changed() {
             ui_dirty = true;
         }
         // Advance animations for focused windows or wallpaper

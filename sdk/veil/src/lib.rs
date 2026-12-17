@@ -6,8 +6,8 @@
 //!
 //! - safe wrappers over every function in `veil.dll` ([`console`], [`fs`],
 //!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], [`hw`] for the
-//!   hardware view and placement, and [`crew`] for running work on every
-//!   CPU);
+//!   hardware view and placement, [`mode`] for Security/Performance Mode
+//!   and its switches, and [`crew`] for running work on every CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -39,7 +39,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, PlaceRequest, Placement, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -82,6 +82,9 @@ pub mod ffi {
         pub fn veil_hw_list(hw_class: u32, out: *mut HwDevice, capacity: u64, count: *mut u64) -> Status;
         pub fn veil_hw_place(request: *const PlaceRequest, granted: *mut Placement) -> Status;
         pub fn veil_hw_placement(hw_class: u32, out: *mut Placement) -> Status;
+        pub fn veil_mode_get(out: *mut ModeInfo) -> Status;
+        pub fn veil_mode_next_event(out: *mut ModeEvent, timeout_ms: u64) -> Status;
+        pub fn veil_mode_ready() -> Status;
         pub fn veil_crew_for_each(count: u64, grain: u64, body: RangeFn, ctx: *mut u8);
         pub fn veil_crew_spawn(group: *mut CrewGroup, task: TaskFn, ctx: *mut u8);
         pub fn veil_crew_wait(group: *mut CrewGroup);
@@ -247,6 +250,46 @@ pub mod hw {
         let mut p = Placement::default();
         check(unsafe { super::ffi::veil_hw_placement(hw_class::CPU, &mut p) })?;
         Ok(p)
+    }
+}
+
+pub mod mode {
+    //! The app's mode (NATIVE_ABI_DESIGN.md §10): Security or Performance,
+    //! the system's or one the user holds it in, and the switch protocol.
+    //! When its mode is about to change the app gets a
+    //! [`veil_abi::mode_event::CHANGING`] event (here and as a
+    //! `VEIL_UI_EVENT_MODE` event in each of its windows) with a deadline;
+    //! it gets ready (stops using what the other mode won't allow) and
+    //! calls [`ready`]. At the deadline the switch happens anyway, and
+    //! [`veil_abi::mode_event::CHANGED`] says how it went.
+    use super::{check, Result};
+    use veil_abi::{ModeEvent, ModeInfo};
+
+    /// The app's mode, the system's, whether it follows the system, its
+    /// abilities now, and any switch under way.
+    pub fn get() -> Result<ModeInfo> {
+        let mut m = ModeInfo::default();
+        check(unsafe { super::ffi::veil_mode_get(&mut m) })?;
+        Ok(m)
+    }
+
+    /// Is the app in Performance Mode now?
+    pub fn performance() -> Result<bool> {
+        Ok(get()?.mode == veil_abi::mode::PERFORMANCE)
+    }
+
+    /// The next mode event, waiting up to `timeout_ms` (0: don't wait;
+    /// `u64::MAX`: no limit). Err TIMEOUT if none came.
+    pub fn next_event(timeout_ms: u64) -> Result<ModeEvent> {
+        let mut e = ModeEvent::default();
+        check(unsafe { super::ffi::veil_mode_next_event(&mut e, timeout_ms) })?;
+        Ok(e)
+    }
+
+    /// Ready for the switch under way: it happens now. Err NOT_FOUND if
+    /// none is.
+    pub fn ready() -> Result<()> {
+        check(unsafe { super::ffi::veil_mode_ready() }).map(|_| ())
     }
 }
 

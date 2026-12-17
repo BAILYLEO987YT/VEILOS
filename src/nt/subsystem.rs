@@ -105,6 +105,10 @@ pub trait Subsystem: Send + Sync {
     /// A process nobody sees (a mesh kernel run for another node,
     /// net/mesh_kernel.rs): its end doesn't move the keyboard focus.
     fn is_background(&self) -> bool { false }
+    /// Its native side: a native app's own subsystem, or a Windows
+    /// program's bridge (NATIVE_ABI_DESIGN.md §8). What takes part in a mode
+    /// switch (native::mode) and has a manifest's profiles.
+    fn veil(&self) -> Option<&crate::native::VeilSubsystem> { None }
 }
 
 // -----| kernel / nul subsystem |-----
@@ -2401,6 +2405,10 @@ impl Subsystem for WindowsSubsystem {
         if let Some(b) = &self.bridge {
             b.on_exit(proc);
         }
+    }
+
+    fn veil(&self) -> Option<&crate::native::VeilSubsystem> {
+        self.bridge.as_ref()
     }
 }
 

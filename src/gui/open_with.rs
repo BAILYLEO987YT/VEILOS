@@ -392,6 +392,34 @@ pub fn open(path: &str, name: &str) {
     }
 }
 
+/// A program's "Open in Security Mode" (on a system in Performance Mode) or
+/// "Open in Performance Mode" (in Security Mode): None for anything else.
+pub fn mode_item(path: &str) -> Option<crate::gui::desktop::ContextMenuItem> {
+    use crate::security::policy::{self, PolicyMode};
+    if !is_program(path) {
+        return None;
+    }
+    let mode = match policy::system() {
+        PolicyMode::Performance => PolicyMode::Security,
+        PolicyMode::Security => PolicyMode::Performance,
+    };
+    Some(crate::gui::desktop::ContextMenuItem {
+        label: alloc::format!("Open in {} Mode", policy::mode_name(mode)),
+        action: crate::gui::desktop::ContextAction::OpenInMode(String::from(path), mode),
+        enabled: true,
+    })
+}
+
+/// Run the program at `path` held in `mode` (its menu's Open in ... Mode).
+pub fn open_in_mode(path: &str, mode: crate::security::policy::PolicyMode) {
+    if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
+        return;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    crate::userland::apps::FREQUENT_FILES.lock().record(path);
+    apps::run_program_in(path, "", name, Some(mode));
+}
+
 /// Open the file at `path` with `h`.
 pub fn open_as(path: &str, name: &str, h: &Handler) {
     let size = VFS.stat(path).map_or(0, |s| s.size);

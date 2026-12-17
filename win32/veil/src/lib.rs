@@ -77,6 +77,9 @@ veil_stubs! {
     veil_hw_list => HW_LIST;
     veil_hw_place => HW_PLACE;
     veil_hw_placement => HW_PLACEMENT;
+    veil_mode_get => MODE_GET;
+    veil_mode_next_event => MODE_NEXT_EVENT;
+    veil_mode_ready => MODE_READY;
 }
 
 /// The calls the runtime makes itself, through the stubs above (typed:

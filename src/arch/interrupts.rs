@@ -759,8 +759,10 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     // goes on to the fault handling below, which ends that program. Otherwise
     // (Performance Mode, or kernel threads) it's allowed: the flag is set in
     // the interrupted context and the access runs again, so a place not yet
-    // marked can't stop the OS.
-    let enforce = !crate::security::policy::performance() && crate::exec::loader::has_exec_context();
+    // marked can't stop the OS. The mode is the running program's (§10 of
+    // NATIVE_ABI_DESIGN.md): one held in Security Mode is ended on a
+    // Performance system too. Asked only here, on a SMAP fault: the kernel
+    // touching user memory holds no scheduler lock.
     if !in_user_mode
         && crate::arch::smp::SMAP_ON.load(Ordering::Relaxed)
         && error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
@@ -770,6 +772,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         && stack_frame.cpu_flags & (1 << 18) == 0
     {
         crate::arch::smp::smap_violation(stack_frame.instruction_pointer.as_u64(), faulting_addr.as_u64());
+        let enforce = crate::exec::loader::has_exec_context() && !crate::security::policy::performance_here();
         if !enforce {
             unsafe { stack_frame.as_mut().update(|f| f.cpu_flags |= 1 << 18) };
             return;

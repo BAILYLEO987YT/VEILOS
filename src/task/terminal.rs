@@ -808,7 +808,7 @@ pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
 /// in here, an admin included.
 const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
-    "CHOWN", "GRANT", "ELEVATE", "SIGNIN",
+    "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
 ];
@@ -842,7 +842,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -852,6 +852,115 @@ pub const COMMANDS: &[&str] = &[
 /// each placed app runs, and the user's APP_PLACEMENT. HW SIMULATE <cpus> |
 /// OFF (admins): treat those CPUs as efficiency cores and the rest as
 /// performance cores, to try placement on a CPU without hybrid cores.
+/// MODE: the system's mode and every program's (native/mode.rs).
+fn mode_status(history: &mut Vec<String>) {
+    use crate::security::policy::{self, mode_name};
+    history.push(alloc::format!("  The system is in {} Mode.", mode_name(policy::system())));
+    for (pid, name, m, held, switching) in crate::native::mode::programs() {
+        let how = if switching { "switching" } else if held { "held" } else { "follows the system" };
+        let (through, back) = crate::fs::block::writes_of(pid);
+        let disk = if through + back == 0 {
+            String::new()
+        } else {
+            alloc::format!("  disk: {} KiB written through, {} KiB cached", through / 2, back / 2)
+        };
+        history.push(alloc::format!("  {:>5}  {:<28} {:<12} {}{}", pid, name, mode_name(m), how, disk));
+    }
+    if let Some(p) = crate::native::mode::popup() {
+        history.push(alloc::format!("  Waiting for a choice after the switch to {} Mode ({} program(s)): MODE APP pid ..., or MODE DONE.", mode_name(p.to), p.rows.len()));
+    }
+    history.push(String::from("  Usage: MODE [SECURITY|PERFORMANCE]  MODE APP pid SECURITY|PERFORMANCE|FOLLOW  MODE DONE"));
+}
+
+/// MODE APP pid SECURITY|PERFORMANCE|FOLLOW: one program in its own mode,
+/// or back to following the system.
+fn mode_app_command(parts: &[&str], history: &mut Vec<String>) {
+    use crate::security::policy::PolicyMode;
+    let pid = parts.get(2).and_then(|p| p.parse::<u32>().ok());
+    let target = match parts.get(3).copied() {
+        Some("SECURITY") => Some(Some(PolicyMode::Security)),
+        Some("PERFORMANCE") => Some(Some(PolicyMode::Performance)),
+        Some("FOLLOW") => Some(None),
+        _ => None,
+    };
+    let (Some(pid), Some(target)) = (pid, target) else {
+        history.push(String::from("  Usage: MODE APP pid SECURITY|PERFORMANCE|FOLLOW"));
+        return;
+    };
+    // Into Performance Mode (held there, or following a system in it)
+    // relaxes its checks: the right to enter Performance Mode.
+    if target.unwrap_or_else(crate::security::policy::system) == PolicyMode::Performance {
+        if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+            history.push(alloc::format!("  mode: {}", e));
+            return;
+        }
+    }
+    match crate::native::mode::set_program(pid, target) {
+        Ok(msg) => {
+            crate::security::access::seclog(&alloc::format!("MODE APP {}: {}", pid, msg));
+            history.push(alloc::format!("  {}", msg));
+        }
+        Err(e) => history.push(alloc::format!("  mode: {}", e)),
+    }
+}
+
+/// FIREWALL: the user's rules for programs' connections in Security Mode
+/// (net/network.rs). Changing them is an admin task.
+fn firewall_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
+    use crate::net::network::{self, FirewallRule};
+    match parts.get(1).copied() {
+        None | Some("LIST") => {
+            let rules = network::user_rules();
+            history.push(String::from("  In Security Mode, programs may connect out and may not listen on the network unless a rule says otherwise."));
+            history.push(String::from("  Programs in Performance Mode aren't checked. Later rules win."));
+            if rules.is_empty() {
+                history.push(String::from("  No rules (/etc/firewall.txt)."));
+            }
+            for (i, r) in rules.iter().enumerate() {
+                history.push(alloc::format!("  {:>3}  {}", i + 1, r.to_line()));
+            }
+        }
+        Some("ALLOW") | Some("DENY") => {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::AdminTask) {
+                history.push(alloc::format!("  firewall: {}", e));
+                return;
+            }
+            let line = typed[1..].join(" ").to_ascii_lowercase();
+            match FirewallRule::parse_line(&line) {
+                Ok(r) => {
+                    let text = r.to_line();
+                    let mut rules = network::user_rules();
+                    rules.push(r);
+                    match network::set_user_rules(rules) {
+                        Ok(()) => history.push(alloc::format!("  Added: {}", text)),
+                        Err(e) => history.push(alloc::format!("  Added (in force, but {}): {}", e, text)),
+                    }
+                    crate::security::access::seclog(&alloc::format!("firewall rule added: {}", text));
+                }
+                Err(e) => history.push(alloc::format!("  firewall: {}", e)),
+            }
+        }
+        Some("REMOVE") => {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::AdminTask) {
+                history.push(alloc::format!("  firewall: {}", e));
+                return;
+            }
+            let mut rules = network::user_rules();
+            let Some(n) = parts.get(2).and_then(|n| n.parse::<usize>().ok()).filter(|&n| n >= 1 && n <= rules.len()) else {
+                history.push(String::from("  Usage: FIREWALL REMOVE n (the rule's number in FIREWALL)"));
+                return;
+            };
+            let gone = rules.remove(n - 1).to_line();
+            match network::set_user_rules(rules) {
+                Ok(()) => history.push(alloc::format!("  Removed: {}", gone)),
+                Err(e) => history.push(alloc::format!("  Removed (in force, but {}): {}", e, gone)),
+            }
+            crate::security::access::seclog(&alloc::format!("firewall rule removed: {}", gone));
+        }
+        _ => history.push(String::from("  Usage: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n")),
+    }
+}
+
 fn hw_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
     use crate::arch::cpuinfo;
     match parts.get(1).copied() {
@@ -1081,7 +1190,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
-            history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
+            history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE|APP pid SECURITY|PERFORMANCE|FOLLOW|DONE]"));
+            history.push(String::from(" Firewall: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n"));
             history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  HW [APPS|SIMULATE cpus|OFF]  (native apps' log, windows, CPUs)"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
@@ -1985,15 +2095,35 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(alloc::format!("  {}", audio::describe()));
         }
         "RUN" => {
-            // RUN <path>: start a Windows program (as double-clicking it does).
-            let Some(arg) = parts.get(1) else {
-                history.push(String::from("Usage: RUN [path]  e.g. RUN /tests/w1test.exe"));
+            // RUN [SECURITY|PERFORMANCE] <path>: start a Windows program (as
+            // double-clicking it does), or with the word first, held in that
+            // mode (as Open in Security/Performance Mode does).
+            use crate::security::policy::PolicyMode;
+            let (mode, at) = match parts.get(1).copied() {
+                Some("SECURITY") => (Some(PolicyMode::Security), 2),
+                Some("PERFORMANCE") => (Some(PolicyMode::Performance), 2),
+                _ => (None, 1),
+            };
+            let Some(arg) = parts.get(at) else {
+                history.push(String::from("Usage: RUN [SECURITY|PERFORMANCE] [path]  e.g. RUN /tests/w1test.exe"));
                 return;
             };
             let path = arg.to_ascii_lowercase();
             let name = String::from(path.rsplit('/').next().unwrap_or(&path));
-            history.push(alloc::format!("  starting {}", path));
-            crate::userland::apps::open_file_absolute(&path, &name);
+            match mode {
+                None => {
+                    history.push(alloc::format!("  starting {}", path));
+                    crate::userland::apps::open_file_absolute(&path, &name);
+                }
+                Some(m) => {
+                    if !crate::security::access::user_may(&path, crate::security::access::Op::Read) {
+                        history.push(alloc::format!("  {}: not allowed", path));
+                        return;
+                    }
+                    history.push(alloc::format!("  starting {} in {} Mode", path, crate::security::policy::mode_name(m)));
+                    crate::userland::apps::run_program_in(&path, "", &name, Some(m));
+                }
+            }
         }
         "BT" | "BLUETOOTH" => {
             // BT: the Bluetooth adapter, connections, paired devices and
@@ -2555,13 +2685,21 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         Err(e) => history.push(alloc::format!("mode: {}", e)),
                     }
                 }
-                _ => {
-                    let mode = crate::security::policy::POLICY.lock().get_mode();
-                    history.push(alloc::format!("  Current mode: {:?}", mode));
-                    history.push(String::from("  Usage: MODE [SECURITY|PERFORMANCE]"));
+                "APP" => mode_app_command(&parts, history),
+                "DONE" => {
+                    // The follow-or-stay popup's Done (gui::mode_dialog).
+                    let lines = crate::native::mode::finish_popup();
+                    if lines.is_empty() {
+                        history.push(String::from("  No mode choice is waiting."));
+                    }
+                    for l in lines {
+                        history.push(alloc::format!("  {}", l));
+                    }
                 }
+                _ => mode_status(history),
             }
         }
+        "FIREWALL" => firewall_command(&parts, &typed, history),
         "WIFI" => {
             // The Intel 7265 Wi-Fi card (iwlwifi.rs).
             history.extend(crate::drivers::net::iwlwifi::command(&typed[1..]));

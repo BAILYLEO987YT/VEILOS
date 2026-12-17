@@ -2265,6 +2265,12 @@ pub enum ContextAction {
     /// Settings' Personalise page.
     SetWallpaper(alloc::string::String),
     Personalise,
+    /// A program's menu: run it held in the other mode than the system's
+    /// (native::mode, NATIVE_ABI_DESIGN.md §10).
+    OpenInMode(alloc::string::String, crate::security::policy::PolicyMode),
+    /// Open a file, folder or program by its path, as a double-click does
+    /// (a Start pin's menu).
+    OpenPath(alloc::string::String),
 }
 
 pub struct ContextMenuItem {
@@ -3120,6 +3126,11 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
         ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
         ContextAction::Personalise => return crate::vsh::shell::open_settings_page("personalise"),
+        ContextAction::OpenInMode(path, mode) => return crate::gui::open_with::open_in_mode(path, *mode),
+        ContextAction::OpenPath(path) => {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            return crate::userland::apps::open_file_absolute(path, name);
+        }
         _ => {}
     }
     // The desktop's own menus.
@@ -3276,6 +3287,10 @@ pub fn poll_input() {
     if crate::vsh::shell::pointer_hook(mx as i32, my as i32, mb, last_mb) {
         return;
     }
+    // A right press on one of them (a Start pin's menu) too.
+    if rmb && !last_rmb && crate::vsh::shell::right_pointer_hook(mx as i32, my as i32) {
+        return;
+    }
 
     // 1. Clicks and window buttons.
     let pending_click = if rmb && !last_rmb {
@@ -3314,6 +3329,10 @@ pub fn poll_input() {
     } else if mb && !last_mb {
             // A mesh pairing's dialog takes presses on itself.
             if crate::gui::pair_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does the follow-or-stay popup after a mode switch.
+            if crate::gui::mode_dialog::handle_click(mx as i32, my as i32) {
                 return;
             }
             // Check pending role dialog first (it captures all clicks when visible)
@@ -4251,6 +4270,8 @@ pub fn paint_desktop(ms: u64) {
             }
             // A mesh pairing's code (gui::pair_dialog).
             crate::gui::pair_dialog::paint();
+            // The follow-or-stay popup after a mode switch.
+            crate::gui::mode_dialog::paint();
 
             // Drag and drop visual indicator
             {

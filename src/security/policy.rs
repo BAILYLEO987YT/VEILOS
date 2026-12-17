@@ -32,20 +32,36 @@ impl PolicyManager {
             crate::fs::block::flush_all();
         }
         println!("\n[POLICY] Switching to {:?} Mode...", mode);
+        let old = match mode {
+            PolicyMode::Security => PolicyMode::Performance,
+            PolicyMode::Performance => PolicyMode::Security,
+        };
+        // The programs held in a mode, and the native apps (which take part
+        // in a switch), are sorted out by the popup; the others follow now.
+        crate::native::mode::system_switched(old, mode);
 
         match mode {
             PolicyMode::Security => {
                 println!("  -> Enforcing Ring 3 isolation, capability checks, syscall filter.");
-                // Restore Security profile for the active process.
-                if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                    crate::security::sandbox::POLICY_ENGINE.lock().on_security_mode(proc.pid);
+                // Every program elevated by Performance Mode gets its own
+                // set back, unless the user holds it in Performance Mode
+                // (not only the one in front now: focus may have moved
+                // since it was elevated).
+                let mut engine = crate::security::sandbox::POLICY_ENGINE.lock();
+                for pid in engine.elevated() {
+                    if !performance_of(pid) {
+                        engine.on_security_mode(pid);
+                    }
                 }
             }
             PolicyMode::Performance => {
                 println!("  -> Performance Mode: elevating the active process's capabilities.");
-                // Elevate capabilities for the active process.
-                if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                    crate::security::sandbox::POLICY_ENGINE.lock().on_performance_mode(proc.pid);
+                // The program in front, if it follows the system.
+                let active = crate::sched::process::PROCESSOR.lock().get_active();
+                if let Some(proc) = active {
+                    if proc.pid != 0 && performance_of(proc.pid) && proc.subsystem.veil().is_none() {
+                        crate::security::sandbox::POLICY_ENGINE.lock().on_performance_mode(proc.pid);
+                    }
                 }
             }
         }
@@ -156,6 +172,149 @@ pub static POLICY: Mutex<PolicyManager> = Mutex::new(PolicyManager::new());
 /// cache). Kept equal to POLICY's by `set_mode`.
 pub static PERFORMANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// The *system's* mode: the default for every program the user hasn't held
+/// in a mode of its own. For a check about one program, use
+/// `performance_of` (or `performance_here` for the running one).
 pub fn performance() -> bool {
     PERFORMANCE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The system's mode.
+pub fn system() -> PolicyMode {
+    if performance() { PolicyMode::Performance } else { PolicyMode::Security }
+}
+
+// -----| a mode per program (NATIVE_ABI_DESIGN.md §10) |-----
+//
+// The system's mode is the default, not a rule: a program can be held in
+// Security Mode while the system runs in Performance Mode, or the other way
+// round ("Open in Security Mode", the popup on a switch, MODE APP). A held
+// program is checked exactly as if the whole system were in its mode: the
+// checks that used to read the one global flag ask `performance_of(pid)`.
+//
+// The holds are a small table read without a lock, because some of those
+// checks run where no lock may be taken (the timer interrupt's slice, the
+// page-fault handler's SMAP decision) or on every disk write. Each entry is
+// `pid | mode << 32` (mode: HELD_SECURITY or HELD_PERFORMANCE; 0 is a free
+// slot). Changes are made under HOLD_LOCK, so two writers can't take the same
+// slot; readers see an entry whole or not at all (one 64-bit word).
+// `native::mode` keeps what belongs to an app's switch (the popup, the
+// protocol, its grants); this table is only who is in which mode.
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const HOLDS: usize = 64;
+const HELD_SECURITY: u64 = 1;
+const HELD_PERFORMANCE: u64 = 2;
+
+static HELD: [AtomicU64; HOLDS] = [const { AtomicU64::new(0) }; HOLDS];
+/// Entries in use, and of those how many hold Performance Mode: the hot
+/// paths skip the table when it's empty.
+static HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HELD_PERF: AtomicUsize = AtomicUsize::new(0);
+static HOLD_LOCK: Mutex<()> = Mutex::new(());
+
+fn code(mode: PolicyMode) -> u64 {
+    match mode {
+        PolicyMode::Security => HELD_SECURITY,
+        PolicyMode::Performance => HELD_PERFORMANCE,
+    }
+}
+
+/// The mode `pid` is held in, if it is held.
+pub fn held(pid: u32) -> Option<PolicyMode> {
+    if pid == 0 || HELD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for slot in HELD.iter() {
+        let e = slot.load(Ordering::Acquire);
+        if e != 0 && e as u32 == pid {
+            return Some(if e >> 32 == HELD_PERFORMANCE { PolicyMode::Performance } else { PolicyMode::Security });
+        }
+    }
+    None
+}
+
+/// The mode program `pid` runs in: its own if held, else the system's
+/// (pid 0, the kernel's own work, always the system's).
+pub fn mode_of(pid: u32) -> PolicyMode {
+    held(pid).unwrap_or_else(system)
+}
+
+/// Is program `pid` in Performance Mode?
+pub fn performance_of(pid: u32) -> bool {
+    mode_of(pid) == PolicyMode::Performance
+}
+
+/// Is the program running on this CPU in Performance Mode? (A kernel
+/// thread: the system's mode, unless it is acting for a program,
+/// kthread::acting_for.) With nothing held this reads one flag; otherwise it
+/// takes this CPU's scheduler lock briefly (kthread::current_user), so an
+/// interrupt handler may call it only where that lock can't be held under
+/// it: the timer's ring-3 path, a fault on user memory.
+pub fn performance_here() -> bool {
+    if HELD_COUNT.load(Ordering::Acquire) == 0 {
+        return performance();
+    }
+    performance_of(crate::sched::kthread::mode_pid())
+}
+
+/// Does anything run in Performance Mode (the system, or a program held in
+/// it)? The disk cache keeps its Performance size while it does, so a held
+/// program's written-back sectors aren't squeezed out at once.
+pub fn any_performance() -> bool {
+    performance() || HELD_PERF.load(Ordering::Acquire) != 0
+}
+
+/// Hold `pid` in `mode`, or (None) let it follow the system's mode again.
+/// Err if the table is full. Callers (native::mode) do what the change
+/// means for the program; this only records it.
+pub fn hold(pid: u32, mode: Option<PolicyMode>) -> Result<(), &'static str> {
+    if pid == 0 {
+        return Err("the kernel always runs in the system's mode");
+    }
+    let _g = HOLD_LOCK.lock();
+    let at = HELD.iter().position(|s| {
+        let e = s.load(Ordering::Relaxed);
+        e != 0 && e as u32 == pid
+    });
+    let old = at.map(|i| HELD[i].load(Ordering::Relaxed) >> 32);
+    match (at, mode) {
+        (Some(i), Some(m)) => HELD[i].store(pid as u64 | code(m) << 32, Ordering::Release),
+        (Some(i), None) => {
+            HELD[i].store(0, Ordering::Release);
+            HELD_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        (None, Some(m)) => {
+            let free = HELD.iter().position(|s| s.load(Ordering::Relaxed) == 0)
+                .ok_or("too many programs are held in a mode of their own")?;
+            // Count first: a reader that sees the entry also sees the count.
+            HELD_COUNT.fetch_add(1, Ordering::AcqRel);
+            HELD[free].store(pid as u64 | code(m) << 32, Ordering::Release);
+        }
+        (None, None) => {}
+    }
+    let new = mode.map(code);
+    if old == Some(HELD_PERFORMANCE) && new != Some(HELD_PERFORMANCE) {
+        HELD_PERF.fetch_sub(1, Ordering::AcqRel);
+    } else if old != Some(HELD_PERFORMANCE) && new == Some(HELD_PERFORMANCE) {
+        HELD_PERF.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(())
+}
+
+/// Every hold, as (pid, mode).
+pub fn holds() -> alloc::vec::Vec<(u32, PolicyMode)> {
+    HELD.iter()
+        .map(|s| s.load(Ordering::Acquire))
+        .filter(|&e| e != 0)
+        .map(|e| (e as u32, if e >> 32 == HELD_PERFORMANCE { PolicyMode::Performance } else { PolicyMode::Security }))
+        .collect()
+}
+
+pub fn mode_name(mode: PolicyMode) -> &'static str {
+    match mode {
+        PolicyMode::Security => "Security",
+        PolicyMode::Performance => "Performance",
+    }
 }

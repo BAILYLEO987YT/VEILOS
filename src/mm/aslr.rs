@@ -61,8 +61,10 @@ pub fn exe_shift(name: &str, try_: u64) -> u64 {
 }
 
 /// Security Mode: where in a `slot`-byte slot a `size`-byte stack goes.
-pub fn stack_offset(slot: u64, size: u64) -> u64 {
-    if crate::security::policy::performance() || size >= slot {
+/// `performance`: the new program's own mode (it may be held in a mode
+/// other than the system's).
+pub fn stack_offset(slot: u64, size: u64, performance: bool) -> u64 {
+    if performance || size >= slot {
         return 0;
     }
     let mut b = [0u8; 8];
@@ -75,11 +77,12 @@ pub fn stack_offset(slot: u64, size: u64) -> u64 {
 /// randomization: 256 steps of 64 KiB (16 MiB), or 2^24 steps (1 TiB) for a
 /// program marked IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA. A child takes
 /// its parent's (`parent`), so Git Bash's fork finds the same layout.
-pub fn bottom_up_offset(parent: Option<u64>, high_entropy: bool) -> u64 {
+/// `performance`: the new program's own mode.
+pub fn bottom_up_offset(parent: Option<u64>, high_entropy: bool, performance: bool) -> u64 {
     if let Some(p) = parent {
         return p;
     }
-    if crate::security::policy::performance() {
+    if performance {
         return 0;
     }
     let mut b = [0u8; 8];

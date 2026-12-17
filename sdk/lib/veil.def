@@ -40,6 +40,9 @@ EXPORTS
     veil_hw_list
     veil_hw_place
     veil_hw_placement
+    veil_mode_get
+    veil_mode_next_event
+    veil_mode_ready
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait

@@ -106,11 +106,15 @@ pub struct UserCtx {
     pub dying: usize,
     /// Its Windows thread id.
     pub tid: u32,
+    /// A kernel thread doing a program's work for it (closing a finished
+    /// program's files, `acting_for`): whose mode its disk writes take
+    /// (0: its own). Only this thread reads or writes it.
+    pub acting_for: u32,
 }
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0 }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0 }
     }
 }
 
@@ -714,7 +718,9 @@ pub fn others_ready() -> bool {
 pub fn preempt_from_timer() {
     let cpu = crate::arch::smp::cpu_index();
     let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
-    let slice = if crate::security::policy::performance() && fg != 0 && current_pid() == fg { FOREGROUND_SLICE_MS } else { USER_SLICE_MS };
+    // The focused program's longer slice is Performance Mode's: its own
+    // mode, so one held in Security Mode keeps the usual slice.
+    let slice = if fg != 0 && current_pid() == fg && crate::security::policy::performance_of(fg) { FOREGROUND_SLICE_MS } else { USER_SLICE_MS };
     let due = {
         let ct = CPUS[cpu].lock();
         now_ms().wrapping_sub(ct.slice_start) >= slice
@@ -777,6 +783,31 @@ pub fn current_stack() -> Option<(u64, u64)> {
 /// The process the running thread belongs to (0: a kernel thread).
 pub fn current_pid() -> u32 {
     unsafe { (*current_user()).pid }
+}
+
+/// The program whose mode the running thread's work takes
+/// (security::policy::performance_here): its own process, or the one a
+/// kernel thread is acting for.
+pub fn mode_pid() -> u32 {
+    let u = current_user();
+    unsafe {
+        match (*u).acting_for {
+            0 => (*u).pid,
+            p => p,
+        }
+    }
+}
+
+/// Run `f` with this thread's work counted as program `pid`'s
+/// (security::policy::performance_here): the reaper closing a finished
+/// program's files writes them in that program's mode. Per thread, so a
+/// wait inside `f` that lets another thread run doesn't lend it the mode.
+pub fn acting_for<T>(pid: u32, f: impl FnOnce() -> T) -> T {
+    let u = current_user();
+    let before = unsafe { core::mem::replace(&mut (*u).acting_for, pid) };
+    let r = f();
+    unsafe { (*current_user()).acting_for = before };
+    r
 }
 
 /// Set the running thread's kernel stack for syscalls and ring-3 interrupts,
