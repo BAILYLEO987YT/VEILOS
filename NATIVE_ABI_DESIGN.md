@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part, and N9's modes part and first grants built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants and `perf.rings` built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -12,7 +12,7 @@ and an app's placement on a CPU set, which the user's own rule beats (§9),
 and N9's modes part: a mode per program, the switch protocol, Open in
 Security/Performance Mode and the follow-or-stay popup, and its first
 grants: `sec.drop`, `perf.writeback`, `sec.secret`, `sec.seal`,
-`perf.cores` and `perf.slice` (§10). Each
+`perf.cores`, `perf.slice` and `perf.rings` (§10). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1523,9 +1523,72 @@ other mode's profile, or given up with `sec.drop`.
   - Not checked in QEMU: moving a Windows driver's interrupt off a reserved
     CPU (no Windows driver with a device runs there).
 
-**Left for N9:** `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows`
-with `sec.endpoints`, `sec.vault` (after the key-saving fix) and
-`sec.input`.
+**As built in N9, `perf.rings`** (2026-12-17, ABI 1.7):
+- *Calls*: `veil_ring_create(spec, info)`, `veil_ring_enter(ring,
+  min_complete, timeout_ms)`, `veil_ring_destroy(ring)`
+  (`src/native/ring.rs`; `veil::ring::Ring` in the Rust SDK).
+- *Memory*: a ring is a section the kernel holds, mapped into the app as
+  a view. The first page is a `VeilRingHeader` with `sq_head`, `sq_tail`,
+  `cq_head` and `cq_tail`, each on its own cache line. Then come the
+  64-byte `VeilRingEntry` requests (1 to 4096, a power of two) and the
+  16-byte `VeilRingCompletion` results (twice as many by default).
+  - The kernel reads and writes the ring through the physical map, never
+    through the app's mapping. It keeps its own copy of the indices it
+    owns, and reads the app's once each, checked.
+  - An impossible `sq_tail` or `cq_head` is `VEIL_INVALID_ARGUMENT`. A full
+    completion ring is `VEIL_BUSY`, and the next entries wait.
+  - At most `VEIL_RING_MAX` (16) rings per app.
+- *Ops*: `NOP`, `FILE_READ`, `FILE_WRITE`, `FILE_SYNC`, `WAKE`, `UI_SET`
+  and `UI_CANVAS_PRESENT`.
+  - Each runs through the same function as the call it names, with the
+    same ability checks and log. Its completion holds what the call
+    returns, or the bytes moved.
+  - An error stays in that entry's completion, and the entries after it
+    still run. Entries run in order, taken by one taker at a time.
+  - A Windows program using the bridge gets `VEIL_NOT_IMPLEMENTED` for the
+    file ops: its files are Win32's.
+- *Polling* (`VEIL_RING_POLL`):
+  - A kernel thread runs on the app's page tables, acting for it (its
+    disk writes and mode), on the least busy AP nothing has reserved.
+    Never on CPU 0, and with no poller on a one-CPU machine.
+  - It takes entries as they come. After `poll_idle_ms` (2 ms by default,
+    1 s at most) with nothing to do, it sets `VEIL_RING_NEED_WAKEUP` and
+    sleeps on `sq_tail`. `veil_ring_enter`, or `veil_wake` on `sq_tail`,
+    wakes it.
+  - The app can sleep on `cq_tail` with `veil_wait`: the kernel wakes it
+    when it adds completions.
+  - At the app's end, every poller leaves the app's page tables before
+    they are freed (`ring::process_ending`, from `on_exit`).
+- *Modes*: `perf.rings` is in the Performance profile only.
+  - While it isn't in force (a switch to Security Mode, or a drop), the
+    rings are `VEIL_RING_SUSPENDED`: nothing is taken, `veil_ring_enter`
+    and `veil_ring_create` are refused, and entries wait.
+  - Back in Performance Mode they run (`ring::refresh`, from
+    `grants::refresh`).
+- *Tested in QEMU* (4 CPUs, `sdk/tests/ring_test`, 0 failures):
+  - 64 NOPs for one call.
+  - 16 file writes and a sync for one call, then 16 reads; the data read
+    back.
+  - Errors stayed in their own entries.
+  - A `WAKE` entry woke a sleeping thread.
+  - The impossible-index and full-completion cases.
+  - 16 rings at most.
+  - A polled ring on CPU 1 completed 4096 reads with no system call at all
+    (the loop counts empty passes instead of reading the clock). Idle, the
+    poller slept, and `veil_ring_enter` and `veil_wake` each woke it.
+  - Switched by hand to Security Mode (`MODE APP 1 SECURITY`), both rings
+    were suspended and refused; back in Performance Mode their waiting
+    entries ran.
+  - The app ended with its polled ring running: `HW CORES` then showed
+    only the park loops on CPU 1.
+  - Timings under QEMU TCG swing from run to run and aren't checked. For
+    64-byte reads, one call each took 22–23 µs, 64 to a call 13–21 µs,
+    and polled 33–50 µs. Most of each read's time is the kernel's work,
+    and the polled case shares 4 host cores with the emulated ones. A
+    real machine is needed to say what polling is worth.
+
+**Left for N9:** `sec.cells`, `perf.memory`, `perf.flows` with
+`sec.endpoints`, `sec.vault` (after the key-saving fix) and `sec.input`.
 
 ## Proposed order
 
@@ -1543,7 +1606,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part and first grants done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part, first grants and perf.rings done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

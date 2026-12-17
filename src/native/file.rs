@@ -189,6 +189,23 @@ pub fn io(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, buf:
     if done != 0 && !crate::mm::memory::user_ptr_writable(done, 8) {
         return Err(status::BAD_POINTER);
     }
+    let (moved, result) = io_moved(sub, proc, handle, offset, buf, len, writing);
+    if done != 0 {
+        put(done, moved)?;
+    }
+    result
+}
+
+/// A read or write (`io` without `done`, and a ring's entry, ring.rs): the
+/// bytes moved, and how it ended.
+pub(super) fn io_moved(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, buf: u64, len: u64, writing: bool) -> (u64, Result<Status, Status>) {
+    match io_checked(sub, proc, handle, offset, buf, len, writing) {
+        Ok(r) => r,
+        Err(e) => (0, Err(e)),
+    }
+}
+
+fn io_checked(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, buf: u64, len: u64, writing: bool) -> Result<(u64, Result<Status, Status>), Status> {
     let shared = {
         let handles = sub.handles.lock();
         let Some(Object::File(f)) = handles.get(handle) else { return Err(status::BAD_HANDLE) };
@@ -257,10 +274,7 @@ pub fn io(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, buf:
             }
         }
     }
-    if done != 0 {
-        put(done, moved)?;
-    }
-    result
+    Ok((moved, result))
 }
 
 fn vfs_status(e: crate::fs::vfs::VfsError) -> Status {

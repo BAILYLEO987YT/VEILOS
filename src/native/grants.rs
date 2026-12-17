@@ -10,6 +10,8 @@
 //   while the grant is in force.
 // - perf.cores: its reserved CPUs (arch/smp.rs) go back once the grant isn't
 //   in force.
+// - perf.rings: its rings are suspended while the grant isn't in force
+//   (ring.rs).
 // - sec.secret: a switch to Security Mode wipes its secret memory (the
 //   design's rule: whatever a program kept secret in Performance Mode
 //   doesn't survive into Security Mode). The ranges stay its own and secret.
@@ -38,6 +40,8 @@ pub(super) fn refresh(proc: &Process, sub: &VeilSubsystem, to_security: bool) {
             log::grant(proc, &sub.app, alloc::format!("reserved CPUs given back: {}", crate::arch::cpuinfo::format_cpus(freed)));
         }
     }
+    // perf.rings: suspended while it isn't in force.
+    super::ring::refresh(proc, sub);
     if to_security {
         let wiped = wipe_secrets(proc);
         if wiped != 0 {

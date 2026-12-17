@@ -47,8 +47,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// `veil_mode_next_event`, `veil_mode_ready`; the MODE window event).
 /// 1.6: N9's grants (`veil_ability_drop`, `veil_file_sync`,
 /// `veil_file_scratch`, `veil_mem_seal`, `VEIL_MEM_SECRET`,
-/// `VEIL_PLACE_RESERVE`).
-pub const ABI_VERSION: u32 = 1 << 16 | 6;
+/// `VEIL_PLACE_RESERVE`). 1.7: perf.rings (`veil_ring_create`,
+/// `veil_ring_enter`, `veil_ring_destroy`).
+pub const ABI_VERSION: u32 = 1 << 16 | 7;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -152,6 +153,7 @@ pub mod area {
     pub const ABILITY: u64 = 0x0800;
     pub const HW: u64 = 0x0900;
     pub const MODE: u64 = 0x0A00;
+    pub const RING: u64 = 0x0B00;
 }
 
 /// One call, as `veil.h` and `veil.def` describe it.
@@ -409,6 +411,29 @@ veil_calls! {
     /// files.write once its files are loaded). Handles already open lose
     /// what the dropped abilities allowed. Needs the sec.drop grant.
     ABILITY_DROP = ABILITY + 0x00, "veil_ability_drop", "VeilStatus", ("uint64_t abilities", 1);
+
+    /// Makes a submission and completion ring shared with the kernel
+    /// (`*spec`; set `spec->size` first) and describes it in `*out` (set
+    /// `out->size` first): its handle and where its header, entries and
+    /// completions are mapped. The app adds VeilRingEntry requests and
+    /// moves `sq_tail`; the kernel runs them in order and adds a
+    /// VeilRingCompletion for each. With VEIL_RING_POLL a kernel thread on
+    /// another CPU takes entries as they come (VEIL_RING_POLLING in
+    /// `out->flags`; not on a machine with one CPU). Needs the perf.rings
+    /// grant, so only in Performance Mode; at most VEIL_RING_MAX per app.
+    RING_CREATE = RING + 0x00, "veil_ring_create", "VeilStatus", ("const VeilRingSpec *spec, VeilRingInfo *out", 2);
+    /// Runs the ring's new entries (without a poller; with one, wakes it
+    /// if it sleeps), then waits up to `timeout_ms` until at least
+    /// `min_complete` completions are there to read. The number of entries
+    /// this call ran. VEIL_TIMEOUT if the completions didn't come in time
+    /// (the entries were still taken); VEIL_DENIED while perf.rings isn't
+    /// in force (the ring is VEIL_RING_SUSPENDED: entries wait); VEIL_BUSY
+    /// past the end of the completion ring (read some, then call again);
+    /// VEIL_INVALID_ARGUMENT if `sq_tail` or `cq_head` is impossible.
+    RING_ENTER = RING + 0x01, "veil_ring_enter", "VeilStatus", ("VeilHandle ring, uint32_t min_complete, uint64_t timeout_ms", 3);
+    /// Stops the ring (its poller first), unmaps it and closes the handle.
+    /// Entries not taken yet are never run.
+    RING_DESTROY = RING + 0x02, "veil_ring_destroy", "VeilStatus", ("VeilHandle ring", 1);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -954,6 +979,186 @@ pub struct FileInfo {
     pub modified_ms: u64,
 }
 
+// ----- rings (perf.rings, §10) -----
+
+/// The limits of a ring.
+pub mod ring {
+    /// The most entries a submission ring has.
+    pub const ENTRIES_MAX: u32 = 4096;
+    /// The most completions.
+    pub const COMPLETIONS_MAX: u32 = 8192;
+    /// The most rings an app has at once.
+    pub const MAX: u32 = 16;
+    /// How long a poller looks for entries before it sleeps, if the spec
+    /// says 0; and the most it may say.
+    pub const POLL_IDLE_DEFAULT_MS: u32 = 2;
+    pub const POLL_IDLE_MAX_MS: u32 = 1000;
+    /// Where the entries start in the mapping (the header is the first
+    /// page); the completions follow them.
+    pub const ENTRIES_OFFSET: u64 = 4096;
+}
+
+/// [`RingSpec::flags`].
+pub mod ring_spec {
+    /// A kernel thread polls the ring (§10: no system calls at all).
+    pub const POLL: u32 = 1;
+}
+
+/// [`RingHeader::flags`] and [`RingInfo::flags`], set by the kernel.
+pub mod ring_flags {
+    /// A kernel thread polls this ring.
+    pub const POLLING: u32 = 1;
+    /// The poller found nothing for its idle time and sleeps: after moving
+    /// `sq_tail` (and a full fence), call veil_ring_enter or
+    /// veil_wake(&header->sq_tail, 1).
+    pub const NEED_WAKEUP: u32 = 2;
+    /// perf.rings isn't in force (Security Mode, or dropped): entries wait,
+    /// veil_ring_enter says VEIL_DENIED.
+    pub const SUSPENDED: u32 = 4;
+}
+
+/// [`RingEntry::op`]. Each runs as the call it names would, with the same
+/// checks; its completion's `result` is what the call would return, or
+/// for a read or write the bytes moved.
+pub mod ring_op {
+    /// Nothing: result 0.
+    pub const NOP: u32 = 0;
+    /// `handle` (a file), `offset`, `addr` (the buffer), `len`: the bytes read.
+    pub const FILE_READ: u32 = 1;
+    /// As FILE_READ: the bytes written.
+    pub const FILE_WRITE: u32 = 2;
+    /// `handle` (a file): veil_file_sync.
+    pub const FILE_SYNC: u32 = 3;
+    /// `addr`, `len` (the count): veil_wake, the threads woken.
+    pub const WAKE: u32 = 4;
+    /// `handle` (a window), `addr`/`len` (the name), `arg` (a VeilValue *):
+    /// veil_ui_set.
+    pub const UI_SET: u32 = 5;
+    /// `handle` (a window), `addr`/`len` (the canvas id), `arg` (a
+    /// VeilImage *): veil_ui_canvas_present.
+    pub const UI_CANVAS_PRESENT: u32 = 6;
+}
+
+/// What [`call::RING_CREATE`] makes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingSpec {
+    /// `size_of::<RingSpec>()`, set by the caller.
+    pub size: u32,
+    /// Submission entries: a power of two, 1 to [`ring::ENTRIES_MAX`].
+    pub entries: u32,
+    /// Completions: 0 for twice `entries`, else a power of two at least
+    /// `entries`, up to [`ring::COMPLETIONS_MAX`].
+    pub completions: u32,
+    /// [`ring_spec`] bits.
+    pub flags: u32,
+    /// POLL: how long the poller looks before it sleeps (0: the default).
+    pub poll_idle_ms: u32,
+    pub reserved: u32,
+}
+
+impl Default for RingSpec {
+    fn default() -> Self {
+        RingSpec { size: core::mem::size_of::<RingSpec>() as u32, entries: 64, completions: 0, flags: 0, poll_idle_ms: 0, reserved: 0 }
+    }
+}
+
+/// What [`call::RING_CREATE`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingInfo {
+    /// `size_of::<RingInfo>()`, set by the caller.
+    pub size: u32,
+    /// [`ring_flags`] bits at creation.
+    pub flags: u32,
+    pub handle: Handle,
+    /// The [`RingHeader`] (the start of the mapping).
+    pub header: u64,
+    /// The [`RingEntry`] array (`entries` long) and the [`RingCompletion`]
+    /// array (`completions` long).
+    pub entries_at: u64,
+    pub completions_at: u64,
+    pub entries: u32,
+    pub completions: u32,
+    /// Bytes mapped.
+    pub mapped: u64,
+    /// The CPU the poller runs on (POLLING), else [`CPU_ANY`].
+    pub poll_cpu: u32,
+    pub reserved: u32,
+}
+
+impl Default for RingInfo {
+    fn default() -> Self {
+        RingInfo {
+            size: core::mem::size_of::<RingInfo>() as u32,
+            flags: 0,
+            handle: 0,
+            header: 0,
+            entries_at: 0,
+            completions_at: 0,
+            entries: 0,
+            completions: 0,
+            mapped: 0,
+            poll_cpu: CPU_ANY,
+            reserved: 0,
+        }
+    }
+}
+
+/// The first page of a ring's mapping. Each index has a cache line of its
+/// own, so the side moving one doesn't slow the other. Indices only grow
+/// (wrapping at 2^32): an entry's slot is its index masked by the count.
+/// The kernel never trusts what it reads here: it keeps its own copy of
+/// what it writes.
+#[repr(C)]
+#[derive(Debug)]
+pub struct RingHeader {
+    /// The next entry the kernel takes (kernel's).
+    pub sq_head: core::sync::atomic::AtomicU32,
+    /// [`ring_flags`] bits (kernel's).
+    pub flags: core::sync::atomic::AtomicU32,
+    pub entries: u32,
+    pub completions: u32,
+    pub pad0: [u32; 12],
+    /// One past the last entry the app has written (app's).
+    pub sq_tail: core::sync::atomic::AtomicU32,
+    pub pad1: [u32; 15],
+    /// The next completion the app reads (app's).
+    pub cq_head: core::sync::atomic::AtomicU32,
+    pub pad2: [u32; 15],
+    /// One past the last completion the kernel has written (kernel's).
+    /// veil_wait on it sleeps until completions come.
+    pub cq_tail: core::sync::atomic::AtomicU32,
+    pub pad3: [u32; 15],
+}
+
+/// A request (64 bytes). Fields an op doesn't use are ignored.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingEntry {
+    /// A [`ring_op`] value.
+    pub op: u32,
+    /// 0 (no flags are defined yet).
+    pub flags: u32,
+    /// Copied to the completion, for the app to know which it is.
+    pub user_data: u64,
+    pub handle: Handle,
+    pub offset: u64,
+    pub addr: u64,
+    pub len: u64,
+    pub arg: u64,
+    pub reserved: u64,
+}
+
+/// A result (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingCompletion {
+    pub user_data: u64,
+    /// What the op's call would return (a [`Status`]), or the bytes moved.
+    pub result: Status,
+}
+
 // ----- app windows (N3) -----
 
 /// What [`call::UI_OPEN`] opens.
@@ -1387,6 +1592,67 @@ typedef struct VeilModeEvent {
     uint64_t abilities;    /* CHANGED: VEIL_ABILITY_* in force */
 } VeilModeEvent;
 
+/* A ring (veil_ring_create). Set `size` first. */
+typedef struct VeilRingSpec {
+    uint32_t size;
+    uint32_t entries;      /* a power of two, 1 to VEIL_RING_ENTRIES_MAX */
+    uint32_t completions;  /* 0: twice `entries` */
+    uint32_t flags;        /* VEIL_RING_POLL */
+    uint32_t poll_idle_ms; /* 0: VEIL_RING_POLL_IDLE_DEFAULT_MS */
+    uint32_t reserved;
+} VeilRingSpec;
+
+/* Where a ring is (veil_ring_create). Set `size` first. */
+typedef struct VeilRingInfo {
+    uint32_t size;
+    uint32_t flags;        /* VEIL_RING_POLLING */
+    VeilHandle handle;
+    uint64_t header;       /* VeilRingHeader * */
+    uint64_t entries_at;   /* VeilRingEntry[entries] */
+    uint64_t completions_at; /* VeilRingCompletion[completions] */
+    uint32_t entries;
+    uint32_t completions;
+    uint64_t mapped;
+    uint32_t poll_cpu;     /* VEIL_CPU_ANY without a poller */
+    uint32_t reserved;
+} VeilRingInfo;
+
+/* A ring's first page. Indices only grow (wrapping); a slot is the index
+   masked by the count. The app writes sq_tail and cq_head, the kernel the
+   rest. */
+typedef struct VeilRingHeader {
+    volatile uint32_t sq_head;
+    volatile uint32_t flags;  /* VEIL_RING_POLLING, VEIL_RING_NEED_WAKEUP, VEIL_RING_SUSPENDED */
+    uint32_t entries;
+    uint32_t completions;
+    uint32_t pad0[12];
+    volatile uint32_t sq_tail;
+    uint32_t pad1[15];
+    volatile uint32_t cq_head;
+    uint32_t pad2[15];
+    volatile uint32_t cq_tail; /* veil_wait on it for completions */
+    uint32_t pad3[15];
+} VeilRingHeader;
+
+/* A request: `op` is a VEIL_RING_OP_*. */
+typedef struct VeilRingEntry {
+    uint32_t op;
+    uint32_t flags;        /* 0 */
+    uint64_t user_data;    /* copied to its completion */
+    VeilHandle handle;
+    uint64_t offset;
+    uint64_t addr;
+    uint64_t len;
+    uint64_t arg;
+    uint64_t reserved;
+} VeilRingEntry;
+
+/* A result: what the op's call returns, or the bytes moved. */
+typedef struct VeilRingCompletion {
+    uint64_t user_data;
+    VeilStatus result;
+} VeilRingCompletion;
+
 /* The crew runtime's work: a range of items, and a task. */
 typedef void (*VeilRangeFn)(void *ctx, uint64_t begin, uint64_t end);
 typedef void (*VeilTaskFn)(void *ctx);
@@ -1584,6 +1850,18 @@ const _: () = {
     assert!(offset_of!(ModeEvent, deadline_ms) == 32);
     assert!(offset_of!(ModeEvent, abilities) == 40);
     assert!(size_of::<Bytes>() == 16);
+    assert!(size_of::<RingSpec>() == 24);
+    assert!(size_of::<RingInfo>() == 64);
+    assert!(offset_of!(RingInfo, handle) == 8);
+    assert!(offset_of!(RingInfo, entries) == 40);
+    assert!(offset_of!(RingInfo, mapped) == 48);
+    assert!(offset_of!(RingInfo, poll_cpu) == 56);
+    assert!(size_of::<RingHeader>() == 256);
+    assert!(offset_of!(RingHeader, sq_tail) == 64);
+    assert!(offset_of!(RingHeader, cq_head) == 128);
+    assert!(offset_of!(RingHeader, cq_tail) == 192);
+    assert!(size_of::<RingEntry>() == 64);
+    assert!(size_of::<RingCompletion>() == 16);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -1678,6 +1956,22 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_PLACE_SIMULATED", place_flags::SIMULATED as u64),
     ("VEIL_PLACE_RESERVED", place_flags::RESERVED as u64),
     ("VEIL_PLACE_RESERVE", place_request::RESERVE as u64),
+    ("VEIL_RING_ENTRIES_MAX", ring::ENTRIES_MAX as u64),
+    ("VEIL_RING_COMPLETIONS_MAX", ring::COMPLETIONS_MAX as u64),
+    ("VEIL_RING_MAX", ring::MAX as u64),
+    ("VEIL_RING_POLL_IDLE_DEFAULT_MS", ring::POLL_IDLE_DEFAULT_MS as u64),
+    ("VEIL_RING_POLL_IDLE_MAX_MS", ring::POLL_IDLE_MAX_MS as u64),
+    ("VEIL_RING_POLL", ring_spec::POLL as u64),
+    ("VEIL_RING_POLLING", ring_flags::POLLING as u64),
+    ("VEIL_RING_NEED_WAKEUP", ring_flags::NEED_WAKEUP as u64),
+    ("VEIL_RING_SUSPENDED", ring_flags::SUSPENDED as u64),
+    ("VEIL_RING_OP_NOP", ring_op::NOP as u64),
+    ("VEIL_RING_OP_FILE_READ", ring_op::FILE_READ as u64),
+    ("VEIL_RING_OP_FILE_WRITE", ring_op::FILE_WRITE as u64),
+    ("VEIL_RING_OP_FILE_SYNC", ring_op::FILE_SYNC as u64),
+    ("VEIL_RING_OP_WAKE", ring_op::WAKE as u64),
+    ("VEIL_RING_OP_UI_SET", ring_op::UI_SET as u64),
+    ("VEIL_RING_OP_UI_CANVAS_PRESENT", ring_op::UI_CANVAS_PRESENT as u64),
     ("VEIL_CPU_FEATURE_SSE3", cpu_feature::SSE3),
     ("VEIL_CPU_FEATURE_SSSE3", cpu_feature::SSSE3),
     ("VEIL_CPU_FEATURE_SSE4_1", cpu_feature::SSE4_1),

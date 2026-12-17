@@ -47,6 +47,9 @@ EXPORTS
     veil_mode_next_event
     veil_mode_ready
     veil_ability_drop
+    veil_ring_create
+    veil_ring_enter
+    veil_ring_destroy
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait

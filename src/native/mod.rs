@@ -33,6 +33,7 @@ pub mod hw;
 pub mod mesh;
 pub mod mode;
 mod process;
+mod ring;
 mod thread;
 pub mod ui;
 
@@ -168,6 +169,7 @@ pub enum Object {
     Crew(Arc<thread::Crew>),
     Window(Arc<ui::AppWindow>),
     MeshJob(Arc<crate::net::mesh_kernel::Job>),
+    Ring(Arc<ring::Ring>),
 }
 
 /// The most handles an app has at once.
@@ -228,6 +230,9 @@ pub struct VeilSubsystem {
     /// Folders inside its own whose files are written back
     /// (veil_file_scratch), as VFS paths.
     scratch: spin::Mutex<Vec<String>>,
+    /// Its rings (ring.rs, perf.rings), until each has stopped and its
+    /// poller has left: whether or not a handle still names it.
+    rings: spin::Mutex<Vec<Arc<ring::Ring>>>,
 }
 
 impl VeilSubsystem {
@@ -243,6 +248,7 @@ impl VeilSubsystem {
             placement: spin::Mutex::new(placed.unwrap_or_default()),
             modes: mode::ModeQueue::new(),
             scratch: spin::Mutex::new(Vec::new()),
+            rings: spin::Mutex::new(Vec::new()),
         }
     }
 
@@ -344,6 +350,9 @@ const IMPLEMENTED: &[u64] = &[
     call::MODE_GET,
     call::MODE_NEXT_EVENT,
     call::MODE_READY,
+    call::RING_CREATE,
+    call::RING_ENTER,
+    call::RING_DESTROY,
 ];
 
 /// What a Windows program does through Win32 instead (§8): its files and its
@@ -471,11 +480,17 @@ impl Subsystem for VeilSubsystem {
             call::MODE_GET => mode::get_info(self, proc, a0),
             call::MODE_NEXT_EVENT => mode::next_event(self, a0, a1),
             call::MODE_READY => mode::ready(self, proc),
+            call::RING_CREATE => ring::create(self, proc, a0, a1),
+            call::RING_ENTER => ring::enter(self, proc, a0, a1 as u32, a2),
+            call::RING_DESTROY => ring::destroy(self, proc, a0),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
 
     fn on_exit(&self, proc: &Process) {
+        // Its rings first: their pollers leave its page tables before
+        // anything of it goes.
+        ring::process_ending(self);
         // Its files close (and are written back once nothing else has them
         // open); its threads have all stopped; its windows go.
         let handles = core::mem::take(&mut self.handles.lock().map);

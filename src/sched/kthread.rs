@@ -542,6 +542,21 @@ pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'stati
     id
 }
 
+/// A kernel thread on the page tables at `cr3` (a process's) that will
+/// keep a CPU busy: a ring's poller (native/ring.rs). It goes on the least
+/// busy AP nothing has reserved, never CPU 0 (the desktop's); None, and
+/// nothing started, if there is no such AP. The CPU it went to.
+pub fn spawn_on_free_ap(name: &'static str, cr3: u64, f: impl FnOnce() + Send + 'static) -> Option<usize> {
+    let _placing = crate::arch::smp::PLACING.lock();
+    let free = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire) & !crate::arch::smp::reserved_mask() & !1;
+    let cpu = crate::arch::smp::least_loaded_in(free)?;
+    spawn_for(cpu, name, cr3, 0, STACK_SIZE, f);
+    if cpu != crate::arch::smp::cpu_index() {
+        crate::arch::smp::wake_cpu(cpu);
+    }
+    Some(cpu)
+}
+
 /// On this CPU, unless it is reserved for another process than `pid`
 /// (perf.cores): then on the least busy CPU that isn't, as `spawn_on`. A
 /// driver's PsCreateSystemThread, for one, may run on an app's reserved CPU.

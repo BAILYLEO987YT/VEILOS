@@ -7,8 +7,9 @@
 //! - safe wrappers over every function in `veil.dll` ([`console`], [`fs`],
 //!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], [`hw`] for the
 //!   hardware view and placement, [`mode`] for Security/Performance Mode
-//!   and its switches, [`ability`] for giving abilities up, and [`crew`]
-//!   for running work on every CPU);
+//!   and its switches, [`ability`] for giving abilities up, [`ring`] for
+//!   many requests in one system call or none, and [`crew`] for running
+//!   work on every CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -40,7 +41,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -69,6 +70,9 @@ pub mod ffi {
         pub fn veil_file_sync(file: Handle) -> Status;
         pub fn veil_file_scratch(path: *const u8, path_len: u64) -> Status;
         pub fn veil_ability_drop(abilities: u64) -> Status;
+        pub fn veil_ring_create(spec: *const RingSpec, out: *mut RingInfo) -> Status;
+        pub fn veil_ring_enter(ring: Handle, min_complete: u32, timeout_ms: u64) -> Status;
+        pub fn veil_ring_destroy(ring: Handle) -> Status;
         pub fn veil_console_write(text: *const u8, len: u64) -> Status;
         pub fn veil_thread_start(entry: ThreadFn, arg: *mut u8, cpu: u32, out: *mut Handle) -> Status;
         pub fn veil_thread_exit(code: u32) -> Status;
@@ -268,6 +272,129 @@ pub mod ability {
     /// loaded. Needs the `sec.drop` grant (which can drop itself).
     pub fn drop(abilities: u64) -> Result<()> {
         check(unsafe { super::ffi::veil_ability_drop(abilities) }).map(|_| ())
+    }
+}
+
+pub mod ring {
+    //! A submission and completion ring shared with the kernel (the
+    //! `perf.rings` grant, NATIVE_ABI_DESIGN.md §10): many requests (file
+    //! reads and writes, window updates, wake-ups) for one system call, or,
+    //! with a poller, none. Only in Performance Mode: in Security Mode the
+    //! ring is suspended and [`Ring::enter`] fails with DENIED.
+    //!
+    //! ```ignore
+    //! let mut r = veil::ring::Ring::new(64, false)?;
+    //! r.push(RingEntry { op: ring_op::FILE_READ, handle: f.handle(), addr: buf.as_mut_ptr() as u64, len: 4096, user_data: 1, ..Default::default() });
+    //! r.submit_and_wait(1, u64::MAX)?;
+    //! let done = r.pop().unwrap(); // done.result: bytes read, or an error
+    //! ```
+    use super::{check, Result};
+    use core::sync::atomic::{fence, Ordering};
+    pub use veil_abi::{ring_flags, ring_op, ring_spec, RingCompletion, RingEntry, RingHeader, RingInfo, RingSpec};
+
+    /// A ring, destroyed when dropped. One thread adds entries and reads
+    /// completions (`&mut self`).
+    pub struct Ring {
+        info: RingInfo,
+        /// The next entry's index (what `sq_tail` becomes on submit).
+        tail: u32,
+    }
+
+    impl Ring {
+        /// `entries` (a power of two up to 4096) entries and twice as many
+        /// completions; `poll`: a kernel thread takes entries as they come.
+        pub fn new(entries: u32, poll: bool) -> Result<Ring> {
+            let spec = RingSpec { entries, flags: if poll { ring_spec::POLL } else { 0 }, ..RingSpec::default() };
+            Self::with_spec(&spec)
+        }
+
+        pub fn with_spec(spec: &RingSpec) -> Result<Ring> {
+            let mut info = RingInfo::default();
+            check(unsafe { super::ffi::veil_ring_create(spec, &mut info) })?;
+            Ok(Ring { info, tail: 0 })
+        }
+
+        /// Where it is, how big, and whether it is polled.
+        pub fn info(&self) -> &RingInfo {
+            &self.info
+        }
+
+        pub fn header(&self) -> &RingHeader {
+            unsafe { &*(self.info.header as *const RingHeader) }
+        }
+
+        /// A kernel thread polls it (it may be asleep: see `submit`).
+        pub fn polled(&self) -> bool {
+            self.header().flags.load(Ordering::Acquire) & ring_flags::POLLING != 0
+        }
+
+        /// Adds `e` (not yet seen by the kernel: see [`Ring::submit`]).
+        /// False if the ring is full.
+        pub fn push(&mut self, e: RingEntry) -> bool {
+            let head = self.header().sq_head.load(Ordering::Acquire);
+            if self.tail.wrapping_sub(head) >= self.info.entries {
+                return false;
+            }
+            let slot = (self.tail & (self.info.entries - 1)) as u64;
+            unsafe { core::ptr::write_volatile((self.info.entries_at as *mut RingEntry).add(slot as usize), e) };
+            self.tail = self.tail.wrapping_add(1);
+            true
+        }
+
+        /// Gives the kernel what was pushed. Without a poller this runs it
+        /// (one system call); with one, it costs none unless the poller
+        /// sleeps. The entries this call ran.
+        pub fn submit(&mut self) -> Result<u32> {
+            self.publish();
+            if self.polled() && self.header().flags.load(Ordering::Acquire) & ring_flags::NEED_WAKEUP == 0 {
+                return Ok(0);
+            }
+            self.enter(0, 0)
+        }
+
+        /// `submit`, then wait up to `timeout_ms` until `min` completions
+        /// are there to read.
+        pub fn submit_and_wait(&mut self, min: u32, timeout_ms: u64) -> Result<u32> {
+            self.publish();
+            self.enter(min, timeout_ms)
+        }
+
+        /// veil_ring_enter: run (or wake the poller for) what was
+        /// submitted, then wait for `min` completions.
+        pub fn enter(&self, min: u32, timeout_ms: u64) -> Result<u32> {
+            check(unsafe { super::ffi::veil_ring_enter(self.info.handle, min, timeout_ms) }).map(|n| n as u32)
+        }
+
+        fn publish(&mut self) {
+            self.header().sq_tail.store(self.tail, Ordering::Release);
+            // Before reading the poller's NEED_WAKEUP: see ring_flags.
+            fence(Ordering::SeqCst);
+        }
+
+        /// Completions there to read.
+        pub fn ready(&self) -> u32 {
+            let h = self.header();
+            h.cq_tail.load(Ordering::Acquire).wrapping_sub(h.cq_head.load(Ordering::Relaxed))
+        }
+
+        /// The next completion, if there is one.
+        pub fn pop(&mut self) -> Option<RingCompletion> {
+            let h = self.header();
+            let head = h.cq_head.load(Ordering::Relaxed);
+            if h.cq_tail.load(Ordering::Acquire) == head {
+                return None;
+            }
+            let slot = (head & (self.info.completions - 1)) as usize;
+            let c = unsafe { core::ptr::read_volatile((self.info.completions_at as *const RingCompletion).add(slot)) };
+            h.cq_head.store(head.wrapping_add(1), Ordering::Release);
+            Some(c)
+        }
+    }
+
+    impl Drop for Ring {
+        fn drop(&mut self) {
+            unsafe { super::ffi::veil_ring_destroy(self.info.handle) };
+        }
     }
 }
 
