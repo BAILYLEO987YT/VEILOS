@@ -847,6 +847,92 @@ pub const COMMANDS: &[&str] = &[
 
 /// MESH: this node's identity, pairing, and the paired list
 /// (net/mesh_trust.rs, net/mesh_pair.rs).
+/// HW: the CPUs as native apps see them (NATIVE_ABI_DESIGN.md §9): kind
+/// (performance or efficiency core), SMT and cache siblings. HW APPS: where
+/// each placed app runs, and the user's APP_PLACEMENT. HW SIMULATE <cpus> |
+/// OFF (admins): treat those CPUs as efficiency cores and the rest as
+/// performance cores, to try placement on a CPU without hybrid cores.
+fn hw_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
+    use crate::arch::cpuinfo;
+    match parts.get(1).copied() {
+        None => {
+            let v = cpuinfo::vendor();
+            let b = cpuinfo::brand();
+            let name = core::str::from_utf8(&b).unwrap_or("").trim_end_matches('\0');
+            let (family, model, stepping) = cpuinfo::signature();
+            let (base, max) = cpuinfo::mhz();
+            history.push(alloc::format!("  {} ({}), family {:#x} model {:#x} stepping {}, base {} MHz, max {} MHz",
+                name, core::str::from_utf8(&v).unwrap_or("?"), family, model, stepping, base, max));
+            let (p, e) = cpuinfo::kinds();
+            history.push(if p | e == 0 {
+                String::from("  Every core is the same kind (no performance and efficiency cores).")
+            } else {
+                alloc::format!("  Performance cores: CPUs {}; efficiency cores: CPUs {}{}", cpuinfo::format_cpus(p), cpuinfo::format_cpus(e),
+                    if cpuinfo::simulated() { " (SIMULATED by HW SIMULATE)" } else { "" })
+            });
+            for c in cpuinfo::cpus().into_iter().flatten() {
+                history.push(alloc::format!(
+                    "  CPU {}: {}, package {} core {} thread {}, SMT {}, L2 {} KiB with {}, L3 {} KiB with {}",
+                    c.cpu, cpuinfo::kind_name(c.kind), c.package, c.core, c.thread,
+                    cpuinfo::format_cpus(c.smt_siblings), c.l2_kib, cpuinfo::format_cpus(c.l2_siblings),
+                    c.l3_kib, cpuinfo::format_cpus(c.l3_siblings)));
+            }
+            if let Some(c) = cpuinfo::cpus().into_iter().flatten().next() {
+                let names: Vec<&str> = veil_abi::cpu_feature::NAMES.iter().filter(|(b, _)| c.features & b != 0).map(|(_, n)| *n).collect();
+                history.extend(wrap_lines(&alloc::format!("  Features (CPU 0): {}", names.join(" "))));
+            }
+        }
+        Some("APPS") => {
+            let pm = crate::sched::process::PROCESSOR.lock();
+            let mut any = false;
+            for p in pm.processes.iter().filter(|p| p.is_alive()) {
+                let set = p.placed_cpus.load(Ordering::Acquire);
+                if set != 0 {
+                    history.push(alloc::format!("  pid {} {}: CPUs {}", p.pid, p.name, cpuinfo::format_cpus(set)));
+                    any = true;
+                }
+            }
+            drop(pm);
+            if !any {
+                history.push(String::from("  No running app has a placement (they run on every CPU)."));
+            }
+            let rules = crate::native::hw::rules_text();
+            if rules.is_empty() {
+                history.push(String::from("  APP_PLACEMENT: none (set it in your user.vsh)"));
+            } else {
+                history.push(String::from("  APP_PLACEMENT:"));
+                for r in rules {
+                    history.push(alloc::format!("    {}", r));
+                }
+            }
+        }
+        Some("SIMULATE") => {
+            if let Err(e) = users::authorize(Action::AdminTask) {
+                history.push(alloc::format!("HW SIMULATE: {}", e));
+                return;
+            }
+            match typed.get(2).copied() {
+                Some(w) if w.eq_ignore_ascii_case("OFF") => {
+                    cpuinfo::simulate(None);
+                    crate::serial_println!("[HW] simulated core kinds off");
+                    history.push(String::from("  Core kinds are the CPU's own again."));
+                }
+                Some(w) => match cpuinfo::parse_cpus(w) {
+                    Some(m) => {
+                        cpuinfo::simulate(Some(m));
+                        crate::serial_println!("[HW] SIMULATED: efficiency cores {}, performance cores the rest", cpuinfo::format_cpus(m));
+                        history.push(alloc::format!("  SIMULATED: CPUs {} count as efficiency cores, the rest as performance cores,", cpuinfo::format_cpus(m)));
+                        history.push(String::from("  for apps placed from now on (HW SIMULATE OFF to stop). The hardware is unchanged."));
+                    }
+                    None => history.push(String::from("  HW SIMULATE: give CPUs like 2-3 or 1,3, or OFF")),
+                },
+                None => history.push(String::from("Usage: HW SIMULATE <cpus>|OFF")),
+            }
+        }
+        _ => history.push(String::from("Usage: HW | HW APPS | HW SIMULATE <cpus>|OFF")),
+    }
+}
+
 fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
     use crate::net::{mesh_pair, mesh_trust};
     let sub = parts.get(1).copied().unwrap_or("STATUS");
@@ -996,7 +1082,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
-            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  (native apps' log, windows)"));
+            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  HW [APPS|SIMULATE cpus|OFF]  (native apps' log, windows, CPUs)"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
             history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
@@ -2267,6 +2353,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "MESH" => mesh_command(&parts, &typed, history),
+        "HW" => hw_command(&parts, &typed, history),
         "PEERS" => {
             let mesh = crate::net::distributed::NODE_MESH.lock();
             if mesh.peers.is_empty() {

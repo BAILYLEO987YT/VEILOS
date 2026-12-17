@@ -87,6 +87,9 @@ pub struct Process {
     pub exception_dispatcher: core::sync::atomic::AtomicU64,
     /// ntdll's RtlUserThreadStart, where threads after the first begin.
     pub thread_entry: core::sync::atomic::AtomicU64,
+    /// Bit n: CPU n. Where its threads not pinned to a CPU start (a native
+    /// app's placement, NATIVE_ABI_DESIGN.md §9); 0: anywhere.
+    pub placed_cpus: core::sync::atomic::AtomicU64,
     /// kernel32's CtrlRoutine: where a console control event (Ctrl+C,
     /// Ctrl+Break) starts a thread in this process, as on Windows.
     pub ctrl_routine: core::sync::atomic::AtomicU64,
@@ -152,6 +155,7 @@ impl Process {
             linker:      Mutex::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
+            placed_cpus: core::sync::atomic::AtomicU64::new(0),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -240,6 +244,7 @@ impl ProcessManager {
             linker: Mutex::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
+            placed_cpus: core::sync::atomic::AtomicU64::new(0),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),

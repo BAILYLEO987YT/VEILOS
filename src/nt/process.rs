@@ -88,9 +88,13 @@ impl ThreadObj {
 
 // -----| running threads |-----
 
-/// Run `thread` (counted as live already) on the least-loaded CPU.
+/// Run `thread` (counted as live already) on the least-loaded CPU: of the
+/// process's placement if it has one (native/hw.rs), else of the APs.
 pub fn start_thread(process: Arc<Process>, thread: Arc<ThreadObj>) {
-    if crate::arch::smp::CPU_COUNT.load(Ordering::Relaxed) > 1 {
+    let placed = process.placed_cpus.load(Ordering::Acquire);
+    if let Some(cpu) = (placed != 0).then(|| crate::arch::smp::least_loaded_in(placed)).flatten() {
+        run_thread_on(cpu, process, thread);
+    } else if crate::arch::smp::CPU_COUNT.load(Ordering::Relaxed) > 1 {
         crate::arch::smp::AP_WORK_QUEUE.lock().push(crate::arch::smp::ApWorkItem { pid: process.pid, tid: thread.tid });
         crate::arch::smp::wake_aps();
     } else {

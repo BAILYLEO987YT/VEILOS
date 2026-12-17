@@ -1130,6 +1130,15 @@ fn least_loaded_ap(cpu: usize) -> bool {
         .all(|c| USER_THREADS[c].load(Ordering::Acquire) >= mine)
 }
 
+/// The online CPU in `mask` running the fewest user threads (ties: not CPU
+/// 0, then the lowest number); None if none in it is online.
+pub fn least_loaded_in(mask: u64) -> Option<usize> {
+    let online = CPU_ONLINE.load(Ordering::Acquire) & mask;
+    (0..MAX_CPUS)
+        .filter(|&c| online & (1u64 << c) != 0)
+        .min_by_key(|&c| (USER_THREADS[c].load(Ordering::Acquire), c == 0, c))
+}
+
 /// An AP's boot thread: the CPU's worker loop (HAL step 7B).
 ///
 /// Each pass it helps with any posted `workers::for_each` batch, starts a
@@ -1408,6 +1417,7 @@ pub extern "C" fn ap_entry(cpu_index: u32) -> ! {
     enable_sse();
     init_pat();
     crate::arch::cpupower::init_cpu(false);
+    crate::arch::cpuinfo::record(cpu_index as usize);
     crate::sys::mce::enable();
 
     // 3. Enable the LAPIC and configure the timer on this core.

@@ -74,6 +74,9 @@ veil_stubs! {
     veil_sys_has => SYS_HAS;
     veil_sys_topology => SYS_TOPOLOGY;
     veil_sys_clock => SYS_CLOCK;
+    veil_hw_list => HW_LIST;
+    veil_hw_place => HW_PLACE;
+    veil_hw_placement => HW_PLACEMENT;
 }
 
 /// The calls the runtime makes itself, through the stubs above (typed:

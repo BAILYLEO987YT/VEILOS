@@ -29,6 +29,7 @@ enum Kind {
     Allowed,
     Refused,
     Ended,
+    Placed,
 }
 
 struct Entry {
@@ -111,6 +112,12 @@ pub fn start_note(app: &App) -> StartNote {
     StartNote { id: app.id.clone(), what, merge: false }
 }
 
+/// Add where the app starts (native/hw.rs) to its start line.
+pub fn note_placement(note: &mut StartNote, what: &str) {
+    note.what.push_str(", placed on ");
+    note.what.push_str(what);
+}
+
 /// What the log says of a mesh kernel run for another node: its one line
 /// (its end isn't logged, so a job's many pieces read as one line, counted).
 pub fn kernel_note(app: &App, export: &str, from: &str) -> StartNote {
@@ -138,6 +145,11 @@ pub fn started(proc: &Process, note: StartNote) {
 pub fn ended(proc: &Process, app: &App) {
     let code = (*proc.exit_code.lock()).unwrap_or(0);
     push(proc, app, Kind::Ended, alloc::format!("code {}", code), "");
+}
+
+/// The app chose where it runs (veil_hw_place): `what` is the set granted.
+pub fn placed(proc: &Process, app: &App, what: String) {
+    push(proc, app, Kind::Placed, what, "");
 }
 
 /// The app used `bit` on `target` (outside its own folder).
@@ -217,6 +229,7 @@ fn line(e: &Entry, user: &str) -> String {
         Kind::Allowed => s.push_str("allowed "),
         Kind::Refused => s.push_str("refused "),
         Kind::Ended => s.push_str("ended, "),
+        Kind::Placed => s.push_str("placed on "),
     }
     s.push_str(&e.what);
     if !e.why.is_empty() {

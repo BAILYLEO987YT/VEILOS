@@ -1,12 +1,14 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7 built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7 and N8's CPU part built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
 kernels: pieces of a crew job run on paired nodes, with a local rerun when
 one fails (§5), and the Windows bridge: a Windows program with a manifest
-makes native calls, checked and logged as a native app's are (§8). Each
+makes native calls, checked and logged as a native app's are (§8), and the
+hardware view's CPU part: the CPUs listed with their kinds, SMT and caches,
+and an app's placement on a CPU set, which the user's own rule beats (§9). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1098,6 +1100,83 @@ decision 2). Existing CUDA programs still run as Windows programs.
 The API's design (kernel language or intermediate format, memory model,
 ray-tracing scene format) gets its own plan when the GPU work reaches it.
 
+**As built in N8, the CPU part** (2026-12-17):
+
+- *ABI 1.4.* Three calls in a new area (`HW`, 0x0900):
+  `veil_hw_list(class, out, capacity, count)`, `veil_hw_place(request,
+  granted)` and `veil_hw_placement(class, out)`, with `VeilHwDevice`,
+  `VeilHwFilter`, `VeilPlaceRequest` and `VeilPlacement` (`veil_abi`, the
+  generated `veil.h`, and `veil::hw` in the Rust SDK). The device record is
+  one shape for every class: class, index (its bit in a device set), power
+  class, flags, features, memory, clock, generation, then the CPU fields
+  (APIC id, package, core, thread, SMT, L2 and L3 siblings and sizes),
+  vendor and name. Only `VEIL_HW_CPU` is answered; `VEIL_HW_GPU` is
+  `VEIL_NOT_IMPLEMENTED` until GPUs are listed. A request has the objective,
+  one requirement filter, up to four preferences (`VEIL_PREFER_MAX`) and a
+  spread; a filter narrows by device set, power class and features.
+- *What each CPU is* (`arch/cpuinfo.rs`): every CPU describes itself, by
+  CPUID run on that CPU, as it starts: core type from leaf 0x1A where
+  CPUID.7:EDX[15] says the CPU is hybrid (0x20 efficiency, 0x40
+  performance); L2 and L3 size and sharing from leaf 4 (Intel) or
+  0x8000001D (AMD with TOPOEXT); SMT siblings from the APIC id split leaf
+  0x1F/0x0B gives. Features are what a program can use: AVX and AVX-512
+  count only where VEILOS saves their registers (XCR0). AMD's mixed
+  Zen/Zen-c parts report no core type this way and count as one kind.
+- *Placement* (`native/hw.rs`): an app's placement is a CPU set. Its
+  unpinned threads start on the least busy CPU of it
+  (`Process::placed_cpus`, `nt::process::start_thread`, so the main thread
+  too, and a bridged Windows program's CreateThread threads); the CPUs it
+  may pin to, which `veil_sys_topology` reports as `allowed` and veil.dll's
+  crew runtime builds its workers from, are the set; a pin outside it is
+  refused and logged. The manifest's `placement` is applied before the app
+  runs; "default" with no user rule means no placement (every CPU but 0, as
+  before). `performance` and `efficiency` take the cores of that kind, and
+  on a CPU without both kinds keep every core with
+  `VEIL_PLACE_NO_SUCH_KIND`; `balanced` and `default` are the same CPU set
+  today (they differ only once GPUs are placed). CPU 0, where the desktop
+  runs, is in a set only with `crew.all_cpus` or when the user puts it
+  there. Threads never move once started, so a new placement applies to
+  threads started after it; a running crew keeps its workers until
+  `veil_crew_shutdown`.
+- *The user wins*: `APP_PLACEMENT` in the user's VSH (`user.vsh`; in
+  `/config.vsh` for everyone) is a list of `{ app, placement, cpus }`
+  (`cpus` like `"2-3"`). Its CPUs are the only ones the app's own requests
+  are chosen among, and its objective replaces the app's; the answer says
+  `VEIL_PLACED_BY_USER`. The main loop copies the list out of the script
+  engine whenever it changes (`hw::poll_policy`), because a script that
+  starts a program holds the engine's lock while the loader runs.
+- *Seen by the user*: `HW` in the terminal lists the CPUs (kind, package,
+  core, thread, SMT, caches, features), `HW APPS` the placed apps and the
+  rules, and the activity log (`APPLOG`) has the placement on the app's
+  start line and each `veil_hw_place` ("placed on CPUs 2-3 (efficiency, by
+  the user's APP_PLACEMENT)"). `veil_hw_list` is logged as hw.inspect.
+- *Testing without a hybrid CPU*: QEMU's CPU models (TCG, as here) report
+  no core types, so `HW SIMULATE <cpus>`
+  (administrators) marks CPUs as efficiency cores and the rest as
+  performance cores for placements made after it. Everything built from
+  that map is flagged `SIMULATED` (`VEIL_HW_SIMULATED`,
+  `VEIL_PLACE_SIMULATED`, the log line).
+- *Verified* (QEMU, `-cpu max,vendor=GenuineIntel`, 4 CPUs as 2 cores of 2
+  threads): `HW` and `veil_hw_list` give SMT pairs 0-1 and 2-3, L2 per core
+  and L3 shared by all four. `sdk/tests/hw_place` (manifest `efficiency`,
+  abilities crew and hw.inspect) passed every check in three runs: with no
+  hybrid cores (placed on CPUs 1-3 with "no such cores"); under
+  `HW SIMULATE 2-3` (first thread, unpinned threads and crew on CPUs 2-3, a
+  pin to CPU 1 refused, `performance` moved new threads and a restarted crew
+  to CPU 1); and under the user's rule `placement: "performance"` (every one
+  of its requests, efficiency included, answered with CPU 1 by the user,
+  a pin to CPU 2 refused "outside the CPUs the user placed it on").
+  `crew_bench_c`, whose manifest asks for every CPU, CPU 0 included, ran
+  under the user's rule `cpus: "2-3"` with `allowed` 0xc, a crew of 2 and
+  work on CPUs 2 and 3 only (1.92x on 2 workers); `win_bridge.exe` (no
+  placement) still passed with its crew on CPUs 1-3.
+- *Not verified*: core types on a real hybrid CPU (CPUID leaf 0x1A): the
+  "efficiency app on efficiency cores" result above is with simulated
+  kinds; the same placement code runs on real ones, but the leaf 0x1A
+  reading itself has only been checked against Intel's documentation, not
+  run on a hybrid PC. `veil_hw_next_event` (devices changing while an app
+  runs) and everything GPU are not built.
+
 ### 10. Taking part in Security and Performance Mode
 
 **What the modes do today (checked in the code).** The mode is one global
@@ -1235,7 +1314,7 @@ Win32 plans.
 | **N5** (done) | Mesh trust: pairing, node keys, authenticated encrypted connections, unpaired nodes refused. | Two VMs (`run_dual.ps1`) pair; a third, unpaired, is refused. |
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
-| **N8** | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
+| **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |

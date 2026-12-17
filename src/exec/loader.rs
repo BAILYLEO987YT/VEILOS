@@ -330,20 +330,35 @@ fn load_and_spawn_pe_inner(
     // Named by its file ("notepad.exe"): PS, the Task Manager, and the
     // scheduler's per-program profiles (all were "WindowsApp").
     let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
-    let native_started = native.as_ref().map(|app| match &options.kernel {
+    // Where it starts (native/hw.rs): its manifest's placement inside the
+    // user's APP_PLACEMENT. A mesh kernel run has none.
+    let placed = match (&native, &options.kernel) {
+        (Some(app), None) => crate::native::hw::initial(app),
+        (None, _) => bridged.as_ref().and_then(crate::native::hw::initial),
+        _ => None,
+    };
+    let mut native_started = native.as_ref().map(|app| match &options.kernel {
         Some(k) => crate::native::log::kernel_note(app, &k.export, &k.from),
         None => crate::native::log::start_note(app),
     });
-    let bridge_started = bridged.as_ref().map(crate::native::log::start_note);
+    let mut bridge_started = bridged.as_ref().map(crate::native::log::start_note);
+    if let Some(p) = &placed {
+        let what = crate::native::hw::describe(p);
+        crate::serial_println!("[LOADER] {} placed on {}", path, what);
+        if let Some(note) = native_started.as_mut().or(bridge_started.as_mut()) {
+            crate::native::log::note_placement(note, &what);
+        }
+    }
     let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match (native, &options.kernel) {
         (Some(app), Some(k)) => Box::new(crate::native::VeilSubsystem::new_kernel(app, k.run.clone())),
-        (Some(app), None) => Box::new(crate::native::VeilSubsystem::new(app)),
+        (Some(app), None) => Box::new(crate::native::VeilSubsystem::new(app, placed)),
         (None, _) => Box::new(match bridged {
-            Some(app) => WindowsSubsystem::with_bridge(app),
+            Some(app) => WindowsSubsystem::with_bridge(app, placed),
             None => WindowsSubsystem::new(),
         }),
     };
     let mut process_inner = Process::new(pid, image, subsystem_box);
+    process_inner.placed_cpus.store(placed.map_or(0, |p| p.cpus), core::sync::atomic::Ordering::Relaxed);
     // The startup routine runs TLS callbacks and DllMains, then jumps to the
     // EXE's own entry point (modules::Linker::link).
     process_inner.entry_point = crate::exec::modules::INIT_ENTRY;
@@ -996,6 +1011,7 @@ fn read_manifest(
         performance,
         console: manifest.header.flags & veil_abi::manifest_flags::NO_CONSOLE == 0,
         ui_scripts: manifest.ui_scripts().map(String::from).collect(),
+        placement: manifest.header.placement,
         exe: String::from(path),
     };
     Ok(Some(app))

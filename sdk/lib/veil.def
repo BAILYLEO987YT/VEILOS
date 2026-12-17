@@ -37,6 +37,9 @@ EXPORTS
     veil_sys_has
     veil_sys_topology
     veil_sys_clock
+    veil_hw_list
+    veil_hw_place
+    veil_hw_placement
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait

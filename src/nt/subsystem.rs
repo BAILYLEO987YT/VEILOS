@@ -140,8 +140,8 @@ impl WindowsSubsystem {
     }
 
     /// A Windows program whose manifest says it is `app`.
-    pub fn with_bridge(app: crate::native::App) -> Self {
-        Self { bridge: Some(crate::native::VeilSubsystem::new_bridge(app)) }
+    pub fn with_bridge(app: crate::native::App, placed: Option<crate::native::hw::Placed>) -> Self {
+        Self { bridge: Some(crate::native::VeilSubsystem::new_bridge(app, placed)) }
     }
 }
 

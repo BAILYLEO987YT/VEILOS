@@ -40,19 +40,32 @@ fn online() -> u64 {
 }
 
 /// The CPUs the app may pin threads to: none without the crew ability;
-/// with it every CPU but 0, and CPU 0 too with crew.all_cpus.
+/// with it its placement (hw.rs) if it has one, else every CPU but 0, and
+/// CPU 0 too with crew.all_cpus.
 fn allowed(sub: &VeilSubsystem) -> u64 {
-    let a = sub.app.abilities;
-    if a & ability::CREW == 0 {
-        return 0;
-    }
-    online() & if a & ability::CREW_ALL_CPUS != 0 { !0 } else { !1 }
+    super::hw::pinnable(sub)
 }
 
 /// Ok if the app may pin threads to every CPU in `cpus` (online ones);
-/// a refusal is logged.
+/// a refusal is logged. With a placement, the CPUs must be in it (the user's
+/// placement beats the app's own pins); CPU 0 is in one only where the app
+/// has crew.all_cpus or the user put it there.
 fn may_pin(sub: &VeilSubsystem, proc: &Process, cpus: u64) -> Result<(), Status> {
     sub.need(proc, ability::CREW, "pinning threads to CPUs")?;
+    let placed = *sub.placement.lock();
+    if placed.cpus != 0 {
+        if cpus & !placed.cpus != 0 {
+            let why = if placed.source == veil_abi::place_source::USER {
+                "outside the CPUs the user placed it on"
+            } else {
+                "outside its placement"
+            };
+            let target = alloc::format!("CPUs {}", crate::arch::cpuinfo::format_cpus(cpus & !placed.cpus));
+            super::log::refused(proc, &sub.app, ability::CREW, &target, why, true);
+            return Err(status::DENIED);
+        }
+        return Ok(());
+    }
     if cpus & 1 != 0 {
         sub.need(proc, ability::CREW_ALL_CPUS, "CPU 0")?;
     }

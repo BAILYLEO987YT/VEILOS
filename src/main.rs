@@ -435,6 +435,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Write-combining memory type for framebuffers (same PAT on every CPU).
     crate::arch::smp::init_pat();
     crate::arch::cpupower::init_cpu(true);
+    crate::arch::cpuinfo::record(0);
     crate::serial_println!("[INIT] SSE enabled (CR4.OSFXSR+OSXMMEXCPT, CR0.EM/TS cleared)");
 
     // Calibrate the TSC against the PIT: the clock for delay_us and driver timeouts.
@@ -1246,6 +1247,8 @@ async fn gui_refresh_task() {
         crate::sched::scheduler::flush_if_due(crate::arch::time::now_ms());
         crate::security::mode::flush_audit(crate::arch::time::now_ms());
         crate::native::log::flush(crate::arch::time::now_ms());
+        // The user's APP_PLACEMENT, copied for the loader and veil_hw_place.
+        crate::native::hw::poll_policy();
         
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.

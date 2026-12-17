@@ -28,6 +28,7 @@
 
 pub mod log;
 mod file;
+pub mod hw;
 pub mod mesh;
 mod process;
 mod thread;
@@ -65,6 +66,9 @@ pub struct App {
     pub console: bool,
     /// The manifest's UI scripts, paths inside its folder, in load order.
     pub ui_scripts: Vec<String>,
+    /// The manifest's `placement` (veil_abi::placement): where it asks to
+    /// run before any of its code does (hw.rs).
+    pub placement: u32,
 }
 
 impl App {
@@ -145,16 +149,27 @@ pub struct VeilSubsystem {
     /// A Windows program using the bridge (§8): its threads start through
     /// ntdll, and the calls in `BRIDGE_LEAVES` aren't its.
     windows: bool,
+    /// Where it runs (hw.rs); the process's `placed_cpus` holds the same set.
+    placement: spin::Mutex<hw::Placed>,
 }
 
 impl VeilSubsystem {
-    pub fn new(app: App) -> Self {
-        Self { app, handles: spin::Mutex::new(Handles::new()), run: None, module: spin::Mutex::new(None), windows: false }
+    /// `placed`: where it starts (hw::initial), which the loader also puts
+    /// in the process's `placed_cpus`.
+    pub fn new(app: App, placed: Option<hw::Placed>) -> Self {
+        Self {
+            app,
+            handles: spin::Mutex::new(Handles::new()),
+            run: None,
+            module: spin::Mutex::new(None),
+            windows: false,
+            placement: spin::Mutex::new(placed.unwrap_or_default()),
+        }
     }
 
     /// A Windows program's native calls (its WindowsSubsystem holds this).
-    pub fn new_bridge(app: App) -> Self {
-        Self { windows: true, ..Self::new(app) }
+    pub fn new_bridge(app: App, placed: Option<hw::Placed>) -> Self {
+        Self { windows: true, ..Self::new(app, placed) }
     }
 
     /// The call is one this kernel does for this process (veil_sys_has).
@@ -164,7 +179,7 @@ impl VeilSubsystem {
 
     /// A mesh kernel run's process (its abilities already taken away).
     pub fn new_kernel(app: App, run: Arc<mesh::KernelRun>) -> Self {
-        Self { run: Some(run), ..Self::new(app) }
+        Self { run: Some(run), ..Self::new(app, None) }
     }
 
     /// The app's exe as its mesh kernels are sent: read and hashed once.
@@ -227,6 +242,9 @@ const IMPLEMENTED: &[u64] = &[
     call::MESH_READ,
     call::MESH_CLOSE,
     call::MESH_OUTPUT,
+    call::HW_LIST,
+    call::HW_PLACE,
+    call::HW_PLACEMENT,
 ];
 
 /// What a Windows program does through Win32 instead (§8): its files and its
@@ -335,6 +353,9 @@ impl Subsystem for VeilSubsystem {
             call::MESH_READ => mesh::read(self, a0, a1, a2),
             call::MESH_CLOSE => mesh::close(self, a0),
             call::MESH_OUTPUT => mesh::output(self, a0, a1),
+            call::HW_LIST => hw::list(self, proc, a0 as u32, a1, a2, a3),
+            call::HW_PLACE => hw::place(self, proc, a0, a1),
+            call::HW_PLACEMENT => hw::current(self, a0 as u32, a1),
             _ => Err(status::UNKNOWN_CALL),
         })
     }

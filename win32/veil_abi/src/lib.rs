@@ -42,7 +42,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// crews, wait/wake, topology, clock). 1.2: N3 (app windows defined by VSH
 /// scripts, their events, canvases; the manifest's `flags`). 1.3: N6 (mesh
 /// kernels: submit, wait, read, close, output; `veil_crew_for_each_mesh`).
-pub const ABI_VERSION: u32 = 1 << 16 | 3;
+/// 1.4: N8 (the hardware view: `veil_hw_list`, `veil_hw_place`,
+/// `veil_hw_placement`).
+pub const ABI_VERSION: u32 = 1 << 16 | 4;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -144,6 +146,7 @@ pub mod area {
     pub const MESH: u64 = 0x0600;
     pub const SYSTEM: u64 = 0x0700;
     pub const ABILITY: u64 = 0x0800;
+    pub const HW: u64 = 0x0900;
 }
 
 /// One call, as `veil.h` and `veil.def` describe it.
@@ -335,6 +338,27 @@ veil_calls! {
     /// Writes the time since the machine started, in nanoseconds, to `*ns`.
     /// It only goes forward, so differences time things.
     SYS_CLOCK = SYSTEM + 0x03, "veil_sys_clock", "VeilStatus", ("uint64_t *ns", 1);
+
+    /// Describes the devices of `hw_class` (VEIL_HW_CPU) behind the logical
+    /// one, one VeilHwDevice each: set `out[0].size` to sizeof(VeilHwDevice)
+    /// first, the size of every entry. Writes up to `capacity` entries and
+    /// the number there are to `*count`; VEIL_TOO_SMALL when that is more
+    /// than `capacity` (the first `capacity` are written). Needs the
+    /// hw.inspect ability. VEIL_HW_GPU is VEIL_NOT_IMPLEMENTED until VEILOS
+    /// lists GPUs.
+    HW_LIST = HW + 0x00, "veil_hw_list", "VeilStatus", ("uint32_t hw_class, VeilHwDevice *out, uint64_t capacity, uint64_t *count", 4);
+    /// Asks to run on the devices `*request` describes (an objective,
+    /// requirements, preferences, a spread) and writes the set granted to
+    /// `*granted` (set `granted->size` first). The user's APP_PLACEMENT
+    /// beats the request: the set is chosen inside theirs, with their
+    /// objective. VEIL_NOT_FOUND, and nothing changes, when no device meets
+    /// the requirements. New threads and crews use the set; threads already
+    /// running stay where they are, and a running crew keeps its workers
+    /// until veil_crew_shutdown.
+    HW_PLACE = HW + 0x01, "veil_hw_place", "VeilStatus", ("const VeilPlaceRequest *request, VeilPlacement *granted", 2);
+    /// Writes where the app runs now, for `hw_class`, to `*out` (set
+    /// `out->size` first): the set, the objective and who chose it.
+    HW_PLACEMENT = HW + 0x02, "veil_hw_placement", "VeilStatus", ("uint32_t hw_class, VeilPlacement *out", 2);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -486,6 +510,239 @@ pub struct Topology {
 impl Default for Topology {
     fn default() -> Self {
         Topology { size: core::mem::size_of::<Topology>() as u32, count: 0, allowed: 0, cpus: [CpuInfo::default(); MAX_CPUS] }
+    }
+}
+
+/// What [`call::HW_LIST`] lists and placement chooses among.
+pub mod hw_class {
+    pub const CPU: u32 = 1;
+    /// Not listed yet (after WDDM W4, NATIVE_ABI_DESIGN.md §9).
+    pub const GPU: u32 = 2;
+}
+
+/// How a device trades speed for power ([`HwDevice::power`]); the same
+/// numbers as the [`placement`] objectives.
+pub mod power_class {
+    /// Every device of its class is the same kind (a CPU without
+    /// performance and efficiency cores), or the kind isn't known.
+    pub const UNIFORM: u8 = 0;
+    pub const PERFORMANCE: u8 = 1;
+    pub const EFFICIENCY: u8 = 2;
+}
+
+/// `flags` in [`HwDevice`].
+pub mod hw_flags {
+    /// Its power class is the one an admin set with `HW SIMULATE`, not the
+    /// hardware's (for trying placement where the CPU has no hybrid cores).
+    pub const SIMULATED: u32 = 1;
+    /// CPU 0, which also runs the desktop.
+    pub const BOOT: u32 = 2;
+    /// The app may pin threads to it now (crew ability, and its placement).
+    pub const ALLOWED: u32 = 4;
+    /// It is in the app's placement.
+    pub const PLACED: u32 = 8;
+}
+
+/// What a program on a CPU can use ([`HwDevice::features`],
+/// [`HwFilter::features`]): the instructions, and for AVX and AVX-512 also
+/// that VEILOS saves their registers.
+pub mod cpu_feature {
+    pub const SSE3: u64 = 1 << 0;
+    pub const SSSE3: u64 = 1 << 1;
+    pub const SSE4_1: u64 = 1 << 2;
+    pub const SSE4_2: u64 = 1 << 3;
+    pub const POPCNT: u64 = 1 << 4;
+    pub const AES: u64 = 1 << 5;
+    pub const PCLMULQDQ: u64 = 1 << 6;
+    pub const RDRAND: u64 = 1 << 7;
+    pub const AVX: u64 = 1 << 8;
+    pub const F16C: u64 = 1 << 9;
+    pub const FMA: u64 = 1 << 10;
+    pub const AVX2: u64 = 1 << 11;
+    pub const BMI1: u64 = 1 << 12;
+    pub const BMI2: u64 = 1 << 13;
+    pub const ADX: u64 = 1 << 14;
+    pub const RDSEED: u64 = 1 << 15;
+    pub const SHA: u64 = 1 << 16;
+    pub const AVX512F: u64 = 1 << 17;
+    pub const AVX512BW: u64 = 1 << 18;
+    pub const AVX512VL: u64 = 1 << 19;
+    pub const AVX512_VNNI: u64 = 1 << 20;
+    pub const AVX_VNNI: u64 = 1 << 21;
+    pub const VAES: u64 = 1 << 22;
+    pub const GFNI: u64 = 1 << 23;
+
+    pub const NAMES: &[(u64, &str)] = &[
+        (SSE3, "sse3"), (SSSE3, "ssse3"), (SSE4_1, "sse4.1"), (SSE4_2, "sse4.2"), (POPCNT, "popcnt"),
+        (AES, "aes"), (PCLMULQDQ, "pclmulqdq"), (RDRAND, "rdrand"), (AVX, "avx"), (F16C, "f16c"),
+        (FMA, "fma"), (AVX2, "avx2"), (BMI1, "bmi1"), (BMI2, "bmi2"), (ADX, "adx"), (RDSEED, "rdseed"),
+        (SHA, "sha"), (AVX512F, "avx512f"), (AVX512BW, "avx512bw"), (AVX512VL, "avx512vl"),
+        (AVX512_VNNI, "avx512vnni"), (AVX_VNNI, "avxvnni"), (VAES, "vaes"), (GFNI, "gfni"),
+    ];
+}
+
+/// One device behind a logical one ([`call::HW_LIST`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwDevice {
+    /// `size_of::<HwDevice>()`, set by the caller in the first entry.
+    pub size: u32,
+    /// A [`hw_class`] value.
+    pub class: u32,
+    /// Its number: bit `index` stands for it in a device set (for a CPU,
+    /// its CPU number, as in [`Topology`]).
+    pub index: u32,
+    /// A [`power_class`] value.
+    pub power: u32,
+    /// [`hw_flags`] bits.
+    pub flags: u32,
+    pub reserved: u32,
+    /// Per class: [`cpu_feature`] bits for a CPU.
+    pub features: u64,
+    /// Bytes of its own memory (0 for a CPU).
+    pub memory: u64,
+    /// Its base and highest clock, MHz (0: not known).
+    pub base_mhz: u32,
+    pub max_mhz: u32,
+    /// Its generation: for a CPU the display family and model.
+    pub family: u32,
+    pub model: u32,
+    /// A hybrid CPU's core model (CPUID leaf 0x1A), else 0.
+    pub native_model: u32,
+    /// CPU: its local APIC id, package, core and hardware thread, as in
+    /// [`CpuInfo`].
+    pub apic_id: u32,
+    pub package: u16,
+    pub core: u16,
+    pub thread: u16,
+    pub reserved2: u16,
+    /// CPU: the CPUs sharing its core (SMT), its L2 and its L3 cache, itself
+    /// included (0: not known).
+    pub smt_siblings: u64,
+    pub l2_siblings: u64,
+    pub l3_siblings: u64,
+    pub l2_kib: u32,
+    pub l3_kib: u32,
+    /// Its maker and name, UTF-8, NUL-padded ("GenuineIntel").
+    pub vendor: [u8; 16],
+    pub name: [u8; 48],
+}
+
+impl Default for HwDevice {
+    fn default() -> Self {
+        // SAFETY: all integers and byte arrays: zero is a valid value.
+        let mut d: HwDevice = unsafe { core::mem::zeroed() };
+        d.size = core::mem::size_of::<HwDevice>() as u32;
+        d
+    }
+}
+
+/// Which devices a placement may use ([`PlaceRequest`]); a field left 0
+/// doesn't narrow anything.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwFilter {
+    /// Bit n: device n only.
+    pub devices: u64,
+    /// Only devices of this [`power_class`] (PERFORMANCE or EFFICIENCY).
+    pub power: u32,
+    pub reserved: u32,
+    /// Only devices with every one of these features.
+    pub features: u64,
+}
+
+/// `spread` in [`PlaceRequest`].
+pub mod spread {
+    /// Every matching device, the work split between them.
+    pub const ALL: u32 = 0;
+    /// The single best match.
+    pub const ONE: u32 = 1;
+}
+
+/// The most preferences a [`PlaceRequest`] holds.
+pub const PREFER_MAX: usize = 4;
+
+/// What [`call::HW_PLACE`] asks for.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceRequest {
+    /// `size_of::<PlaceRequest>()`, set by the caller.
+    pub size: u32,
+    /// A [`hw_class`] value: CPU (GPU sets come later).
+    pub class: u32,
+    /// A [`placement`] value.
+    pub objective: u32,
+    /// A [`spread`] value.
+    pub spread: u32,
+    /// Met, or the request fails (VEIL_NOT_FOUND).
+    pub require: HwFilter,
+    /// How many of `prefer` are used.
+    pub prefer_count: u32,
+    /// None defined yet: 0.
+    pub flags: u32,
+    /// Used in order where they leave a device, skipped where they don't.
+    pub prefer: [HwFilter; PREFER_MAX],
+}
+
+impl Default for PlaceRequest {
+    fn default() -> Self {
+        PlaceRequest {
+            size: core::mem::size_of::<PlaceRequest>() as u32,
+            class: hw_class::CPU,
+            objective: placement::DEFAULT,
+            spread: spread::ALL,
+            require: HwFilter::default(),
+            prefer_count: 0,
+            flags: 0,
+            prefer: [HwFilter::default(); PREFER_MAX],
+        }
+    }
+}
+
+/// Who chose an app's placement ([`Placement::source`]).
+pub mod place_source {
+    /// Nobody: every CPU, as for any program.
+    pub const NONE: u32 = 0;
+    /// The manifest's `placement`.
+    pub const MANIFEST: u32 = 1;
+    /// The app, with [`super::call::HW_PLACE`].
+    pub const APP: u32 = 2;
+    /// The user's APP_PLACEMENT (it beats the app's own choice).
+    pub const USER: u32 = 3;
+}
+
+/// `flags` in [`Placement`].
+pub mod place_flags {
+    /// The objective asked for a kind of core the CPU doesn't have (it has
+    /// no performance and efficiency cores): every core of the set is used.
+    pub const NO_SUCH_KIND: u32 = 1;
+    /// A preference matched nothing and was skipped.
+    pub const PREFERENCE_SKIPPED: u32 = 2;
+    /// The cores' kinds are `HW SIMULATE`'s, not the hardware's.
+    pub const SIMULATED: u32 = 4;
+}
+
+/// Where an app runs ([`call::HW_PLACE`], [`call::HW_PLACEMENT`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// `size_of::<Placement>()`, set by the caller.
+    pub size: u32,
+    pub class: u32,
+    /// Bit n: device n. New threads start on these; crews are made of them.
+    pub devices: u64,
+    /// The [`placement`] objective in force (the user's, when they chose).
+    pub objective: u32,
+    /// A [`place_source`] value.
+    pub source: u32,
+    /// [`place_flags`] bits.
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Placement { size: core::mem::size_of::<Placement>() as u32, class: hw_class::CPU, devices: 0, objective: 0, source: 0, flags: 0, reserved: 0 }
     }
 }
 
@@ -880,6 +1137,67 @@ typedef struct VeilTopology {
     VeilCpuInfo cpus[VEIL_MAX_CPUS];
 } VeilTopology;
 
+/* One device behind a logical one (veil_hw_list). Set `size` in the first
+ * entry to sizeof(VeilHwDevice). */
+typedef struct VeilHwDevice {
+    uint32_t size;
+    uint32_t hw_class;     /* VEIL_HW_* */
+    uint32_t index;        /* bit `index` stands for it in a device set (a CPU: its number) */
+    uint32_t power;        /* VEIL_POWER_* */
+    uint32_t flags;        /* VEIL_HW_SIMULATED, VEIL_HW_BOOT, VEIL_HW_ALLOWED, VEIL_HW_PLACED */
+    uint32_t reserved;
+    uint64_t features;     /* a CPU: VEIL_CPU_FEATURE_* */
+    uint64_t memory;       /* bytes of its own memory (0 for a CPU) */
+    uint32_t base_mhz;     /* 0: not known */
+    uint32_t max_mhz;
+    uint32_t family;       /* its generation: a CPU's display family and model */
+    uint32_t model;
+    uint32_t native_model; /* a hybrid CPU's core model (CPUID 0x1A), else 0 */
+    uint32_t apic_id;
+    uint16_t package;
+    uint16_t core;
+    uint16_t thread;
+    uint16_t reserved2;
+    uint64_t smt_siblings; /* CPUs sharing its core, its L2, its L3 (itself included) */
+    uint64_t l2_siblings;
+    uint64_t l3_siblings;
+    uint32_t l2_kib;
+    uint32_t l3_kib;
+    char vendor[16];       /* UTF-8, NUL-padded */
+    char name[48];
+} VeilHwDevice;
+
+/* Which devices a placement may use; a field left 0 doesn't narrow. */
+typedef struct VeilHwFilter {
+    uint64_t devices;      /* bit n: device n only */
+    uint32_t power;        /* VEIL_POWER_PERFORMANCE or VEIL_POWER_EFFICIENCY */
+    uint32_t reserved;
+    uint64_t features;     /* every one of these */
+} VeilHwFilter;
+
+/* What veil_hw_place asks for. Set `size` to sizeof(VeilPlaceRequest). */
+typedef struct VeilPlaceRequest {
+    uint32_t size;
+    uint32_t hw_class;     /* VEIL_HW_CPU */
+    uint32_t objective;    /* VEIL_PLACEMENT_* */
+    uint32_t spread;       /* VEIL_SPREAD_ALL, VEIL_SPREAD_ONE */
+    VeilHwFilter require;  /* met, or VEIL_NOT_FOUND */
+    uint32_t prefer_count; /* at most VEIL_PREFER_MAX */
+    uint32_t flags;        /* 0 */
+    VeilHwFilter prefer[VEIL_PREFER_MAX]; /* in order, each skipped if it leaves nothing */
+} VeilPlaceRequest;
+
+/* Where the app runs (veil_hw_place, veil_hw_placement). Set `size` first. */
+typedef struct VeilPlacement {
+    uint32_t size;
+    uint32_t hw_class;
+    uint64_t devices;      /* bit n: device n */
+    uint32_t objective;    /* VEIL_PLACEMENT_* in force */
+    uint32_t source;       /* VEIL_PLACED_BY_* */
+    uint32_t flags;        /* VEIL_PLACE_NO_SUCH_KIND, VEIL_PLACE_PREFERENCE_SKIPPED, VEIL_PLACE_SIMULATED */
+    uint32_t reserved;
+} VeilPlacement;
+
 /* The crew runtime's work: a range of items, and a task. */
 typedef void (*VeilRangeFn)(void *ctx, uint64_t begin, uint64_t end);
 typedef void (*VeilTaskFn)(void *ctx);
@@ -1043,6 +1361,30 @@ const _: () = {
     assert!(offset_of!(MeshResult, reason) == 20);
     assert!(offset_of!(MeshResult, node) == 24);
     assert!(size_of::<MeshSink>() == 16);
+    assert!(size_of::<HwDevice>() == 168);
+    assert!(offset_of!(HwDevice, features) == 24);
+    assert!(offset_of!(HwDevice, memory) == 32);
+    assert!(offset_of!(HwDevice, base_mhz) == 40);
+    assert!(offset_of!(HwDevice, native_model) == 56);
+    assert!(offset_of!(HwDevice, apic_id) == 60);
+    assert!(offset_of!(HwDevice, package) == 64);
+    assert!(offset_of!(HwDevice, reserved2) == 70);
+    assert!(offset_of!(HwDevice, smt_siblings) == 72);
+    assert!(offset_of!(HwDevice, l3_siblings) == 88);
+    assert!(offset_of!(HwDevice, l2_kib) == 96);
+    assert!(offset_of!(HwDevice, vendor) == 104);
+    assert!(offset_of!(HwDevice, name) == 120);
+    assert!(size_of::<HwFilter>() == 24);
+    assert!(offset_of!(HwFilter, power) == 8);
+    assert!(offset_of!(HwFilter, features) == 16);
+    assert!(size_of::<PlaceRequest>() == 48 + 24 * PREFER_MAX);
+    assert!(offset_of!(PlaceRequest, require) == 16);
+    assert!(offset_of!(PlaceRequest, prefer_count) == 40);
+    assert!(offset_of!(PlaceRequest, prefer) == 48);
+    assert!(size_of::<Placement>() == 32);
+    assert!(offset_of!(Placement, devices) == 8);
+    assert!(offset_of!(Placement, objective) == 16);
+    assert!(offset_of!(Placement, flags) == 24);
     assert!(size_of::<Bytes>() == 16);
 };
 
@@ -1101,6 +1443,53 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_MESH_OUTPUT_MAX", mesh::OUTPUT_MAX as u64),
     ("VEIL_MESH_TIMEOUT_DEFAULT", mesh::TIMEOUT_DEFAULT),
     ("VEIL_MESH_TIMEOUT_MAX", mesh::TIMEOUT_MAX),
+    ("VEIL_HW_CPU", hw_class::CPU as u64),
+    ("VEIL_HW_GPU", hw_class::GPU as u64),
+    ("VEIL_POWER_UNIFORM", power_class::UNIFORM as u64),
+    ("VEIL_POWER_PERFORMANCE", power_class::PERFORMANCE as u64),
+    ("VEIL_POWER_EFFICIENCY", power_class::EFFICIENCY as u64),
+    ("VEIL_HW_SIMULATED", hw_flags::SIMULATED as u64),
+    ("VEIL_HW_BOOT", hw_flags::BOOT as u64),
+    ("VEIL_HW_ALLOWED", hw_flags::ALLOWED as u64),
+    ("VEIL_HW_PLACED", hw_flags::PLACED as u64),
+    ("VEIL_PLACEMENT_DEFAULT", placement::DEFAULT as u64),
+    ("VEIL_PLACEMENT_PERFORMANCE", placement::PERFORMANCE as u64),
+    ("VEIL_PLACEMENT_EFFICIENCY", placement::EFFICIENCY as u64),
+    ("VEIL_PLACEMENT_BALANCED", placement::BALANCED as u64),
+    ("VEIL_SPREAD_ALL", spread::ALL as u64),
+    ("VEIL_SPREAD_ONE", spread::ONE as u64),
+    ("VEIL_PREFER_MAX", PREFER_MAX as u64),
+    ("VEIL_PLACED_BY_NONE", place_source::NONE as u64),
+    ("VEIL_PLACED_BY_MANIFEST", place_source::MANIFEST as u64),
+    ("VEIL_PLACED_BY_APP", place_source::APP as u64),
+    ("VEIL_PLACED_BY_USER", place_source::USER as u64),
+    ("VEIL_PLACE_NO_SUCH_KIND", place_flags::NO_SUCH_KIND as u64),
+    ("VEIL_PLACE_PREFERENCE_SKIPPED", place_flags::PREFERENCE_SKIPPED as u64),
+    ("VEIL_PLACE_SIMULATED", place_flags::SIMULATED as u64),
+    ("VEIL_CPU_FEATURE_SSE3", cpu_feature::SSE3),
+    ("VEIL_CPU_FEATURE_SSSE3", cpu_feature::SSSE3),
+    ("VEIL_CPU_FEATURE_SSE4_1", cpu_feature::SSE4_1),
+    ("VEIL_CPU_FEATURE_SSE4_2", cpu_feature::SSE4_2),
+    ("VEIL_CPU_FEATURE_POPCNT", cpu_feature::POPCNT),
+    ("VEIL_CPU_FEATURE_AES", cpu_feature::AES),
+    ("VEIL_CPU_FEATURE_PCLMULQDQ", cpu_feature::PCLMULQDQ),
+    ("VEIL_CPU_FEATURE_RDRAND", cpu_feature::RDRAND),
+    ("VEIL_CPU_FEATURE_AVX", cpu_feature::AVX),
+    ("VEIL_CPU_FEATURE_F16C", cpu_feature::F16C),
+    ("VEIL_CPU_FEATURE_FMA", cpu_feature::FMA),
+    ("VEIL_CPU_FEATURE_AVX2", cpu_feature::AVX2),
+    ("VEIL_CPU_FEATURE_BMI1", cpu_feature::BMI1),
+    ("VEIL_CPU_FEATURE_BMI2", cpu_feature::BMI2),
+    ("VEIL_CPU_FEATURE_ADX", cpu_feature::ADX),
+    ("VEIL_CPU_FEATURE_RDSEED", cpu_feature::RDSEED),
+    ("VEIL_CPU_FEATURE_SHA", cpu_feature::SHA),
+    ("VEIL_CPU_FEATURE_AVX512F", cpu_feature::AVX512F),
+    ("VEIL_CPU_FEATURE_AVX512BW", cpu_feature::AVX512BW),
+    ("VEIL_CPU_FEATURE_AVX512VL", cpu_feature::AVX512VL),
+    ("VEIL_CPU_FEATURE_AVX512_VNNI", cpu_feature::AVX512_VNNI),
+    ("VEIL_CPU_FEATURE_AVX_VNNI", cpu_feature::AVX_VNNI),
+    ("VEIL_CPU_FEATURE_VAES", cpu_feature::VAES),
+    ("VEIL_CPU_FEATURE_GFNI", cpu_feature::GFNI),
 ];
 
 // =====================================================================

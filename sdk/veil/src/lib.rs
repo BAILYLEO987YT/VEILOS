@@ -5,8 +5,9 @@
 //! gives it what it needs instead:
 //!
 //! - safe wrappers over every function in `veil.dll` ([`console`], [`fs`],
-//!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], and [`crew`] for
-//!   running work on every CPU);
+//!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], [`hw`] for the
+//!   hardware view and placement, and [`crew`] for running work on every
+//!   CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -38,7 +39,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, Image, MeshJob, MeshResult, MeshSink, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, PlaceRequest, Placement, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -78,6 +79,9 @@ pub mod ffi {
         pub fn veil_sys_has(number: u64) -> Status;
         pub fn veil_sys_topology(out: *mut Topology) -> Status;
         pub fn veil_sys_clock(ns: *mut u64) -> Status;
+        pub fn veil_hw_list(hw_class: u32, out: *mut HwDevice, capacity: u64, count: *mut u64) -> Status;
+        pub fn veil_hw_place(request: *const PlaceRequest, granted: *mut Placement) -> Status;
+        pub fn veil_hw_placement(hw_class: u32, out: *mut Placement) -> Status;
         pub fn veil_crew_for_each(count: u64, grain: u64, body: RangeFn, ctx: *mut u8);
         pub fn veil_crew_spawn(group: *mut CrewGroup, task: TaskFn, ctx: *mut u8);
         pub fn veil_crew_wait(group: *mut CrewGroup);
@@ -197,6 +201,52 @@ pub mod sys {
         let mut t = veil_abi::Topology::default();
         check(unsafe { super::ffi::veil_sys_topology(&mut t) })?;
         Ok(t)
+    }
+}
+
+pub mod hw {
+    //! The hardware behind the logical devices (NATIVE_ABI_DESIGN.md §9):
+    //! what it is ([`list`], with the `hw.inspect` ability) and where the
+    //! app runs ([`place`], [`placement`]).
+    use super::{check, Result};
+    use alloc::vec::Vec;
+    use veil_abi::{hw_class, HwDevice, PlaceRequest, Placement};
+
+    /// Every CPU, with its kind (performance or efficiency core), SMT and
+    /// cache siblings, clock and features.
+    pub fn cpus() -> Result<Vec<HwDevice>> {
+        list(hw_class::CPU)
+    }
+
+    /// Every device of `class`.
+    pub fn list(class: u32) -> Result<Vec<HwDevice>> {
+        let mut count = 0u64;
+        check(unsafe { super::ffi::veil_hw_list(class, core::ptr::null_mut(), 0, &mut count) }).or_else(|e| {
+            if e.0 == veil_abi::status::TOO_SMALL { Ok(0) } else { Err(e) }
+        })?;
+        let mut out = alloc::vec![HwDevice::default(); count as usize];
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let mut written = 0u64;
+        check(unsafe { super::ffi::veil_hw_list(class, out.as_mut_ptr(), out.len() as u64, &mut written) })?;
+        out.truncate(written as usize);
+        Ok(out)
+    }
+
+    /// Asks to run where `request` says; the set granted (the user's
+    /// APP_PLACEMENT may make it different).
+    pub fn place(request: &PlaceRequest) -> Result<Placement> {
+        let mut granted = Placement::default();
+        check(unsafe { super::ffi::veil_hw_place(request, &mut granted) })?;
+        Ok(granted)
+    }
+
+    /// Where the app runs now.
+    pub fn placement() -> Result<Placement> {
+        let mut p = Placement::default();
+        check(unsafe { super::ffi::veil_hw_placement(hw_class::CPU, &mut p) })?;
+        Ok(p)
     }
 }
 
