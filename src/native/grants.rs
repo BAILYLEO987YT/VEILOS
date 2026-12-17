@@ -42,6 +42,17 @@ pub(super) fn refresh(proc: &Process, sub: &VeilSubsystem, to_security: bool) {
             log::grant(proc, &sub.app, alloc::format!("reserved CPUs given back: {}", crate::arch::cpuinfo::format_cpus(freed)));
         }
     }
+    // perf.memory: its memory comes in up front while in force; what came
+    // in stays when it leaves force (native/process.rs mem_alloc).
+    let up_front = ab & ability::PERF_MEMORY != 0;
+    if crate::nt::demand::up_front(proc.cr3) != up_front {
+        crate::nt::demand::set_up_front(proc.cr3, up_front);
+        log::grant(proc, &sub.app, String::from(if up_front {
+            "memory up front and in 2 MiB pages (perf.memory)"
+        } else {
+            "memory on demand and in 4 KiB pages again"
+        }));
+    }
     // perf.rings: suspended while it isn't in force.
     super::ring::refresh(proc, sub);
     // Its cells share its mode state: the same follows for them.

@@ -1,0 +1,11 @@
+# mem_test: step N9's test of perf.memory, which is in its Performance
+# profile only: started in Performance Mode it has it, switched to Security
+# Mode it doesn't. sec.drop lets it give it up for good at the end.
+name = "mem_test (C)"
+id = "org.veilos.tests.mem_test"
+version = "1.0"
+abi = "1.9"
+abilities = ["sec.drop"]
+
+[mode.performance]
+grants = ["perf.memory"]

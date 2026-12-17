@@ -271,6 +271,12 @@ fn load_and_spawn_pe_inner(
         Some(app) => app.console,
         None => subsystem == Some(3),
     };
+    // perf.memory in force from the start: its memory comes in up front
+    // (nt/demand.rs), the image and stack included. A switch or a drop turns
+    // it on or off later (native/grants.rs).
+    if native.as_ref().or(bridged.as_ref()).is_some_and(|a| a.abilities() & veil_abi::ability::PERF_MEMORY != 0) {
+        crate::nt::demand::set_up_front(crate::mm::address_space::active(), true);
+    }
 
     // 3. Map the EXE (headers + sections, relocated). Its DLLs are loaded and
     //    every import bound once the NT environment exists (3c below).

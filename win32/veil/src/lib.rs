@@ -45,6 +45,7 @@ veil_stubs! {
     veil_mem_free => MEM_FREE;
     veil_mem_protect => MEM_PROTECT;
     veil_mem_seal => MEM_SEAL;
+    veil_mem_stats => MEM_STATS;
     veil_file_open => FILE_OPEN;
     veil_file_read => FILE_READ;
     veil_file_write => FILE_WRITE;

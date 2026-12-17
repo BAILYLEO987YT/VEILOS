@@ -381,6 +381,7 @@ const IMPLEMENTED: &[u64] = &[
     call::MEM_FREE,
     call::MEM_PROTECT,
     call::MEM_SEAL,
+    call::MEM_STATS,
     call::ABILITY_DROP,
     call::FILE_OPEN,
     call::FILE_READ,
@@ -512,6 +513,7 @@ impl Subsystem for VeilSubsystem {
             call::MEM_SEAL => self
                 .need(proc, veil_abi::ability::SEC_SEAL, "sealing memory")
                 .and_then(|_| process::mem_seal(proc, &self.app, a0, a1)),
+            call::MEM_STATS => process::mem_stats(proc, &self.app, a0),
             call::ABILITY_DROP => grants::drop_abilities(self, proc, a0),
             call::MEM_FREE => process::mem_free(proc, self.budget.as_deref(), a0),
             call::MEM_PROTECT => process::mem_protect(proc, &self.app, a0, a1, a2 as u32),

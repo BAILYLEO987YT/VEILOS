@@ -271,6 +271,113 @@ pub(crate) fn take_page(mapper: &mut impl Mapper<Size4KiB>, page: Page<Size4KiB>
     }
 }
 
+/// Bytes in a 2 MiB page (perf.memory: `VadSpace::alloc_private_large`).
+const LARGE: u64 = memory::LARGE_PAGE;
+
+/// Unmap whatever is mapped in `base .. base + size` (active tables) into
+/// `stale`: 4 KiB pages one by one, a 2 MiB page whole when it lies inside
+/// the range. One only partly inside is split first; callers that can fail
+/// split the range's edges beforehand (`split_edges`), so this happens only
+/// where they couldn't, and if no frame is free for the split, that page
+/// stays mapped (said in the log) rather than freed in part.
+fn take_range(base: u64, size: u64, stale: &mut StaleTlb) {
+    let mut mapper = unsafe { memory::get_mapper() };
+    let end = base + size;
+    let mut p = base;
+    while p < end {
+        if let Some((start, _)) = memory::large_page_at(p) {
+            if start >= base && start + LARGE <= end {
+                if let Some(phys) = memory::unmap_large(start) {
+                    stale.range(start, start + LARGE);
+                    for i in 0..LARGE / 0x1000 {
+                        stale.frames.push(PhysFrame::containing_address(x86_64::PhysAddr::new(phys + i * 0x1000)));
+                    }
+                }
+                p = start + LARGE;
+                continue;
+            }
+            if memory::split_large(p).is_err() {
+                crate::serial_println!("[VAD] no frame to split the 2 MiB page at {:#x}: it stays mapped", start);
+                p = start + LARGE;
+                continue;
+            }
+        }
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p));
+        if let Some(frame) = take_page(&mut mapper, page) {
+            stale.page(p, Some(frame));
+        }
+        p += 0x1000;
+    }
+}
+
+/// Split the 2 MiB pages that lie only partly inside `base .. end`, so a
+/// change to the range can go page by page: STATUS_NO_MEMORY if no frame
+/// was free for a page table (what was split stays split, which changes
+/// nothing a program sees).
+fn split_edges(base: u64, end: u64) -> Result<(), u64> {
+    for at in [base, end.saturating_sub(0x1000)] {
+        if let Some((start, _)) = memory::large_page_at(at) {
+            if start < base || start + LARGE > end {
+                memory::split_large(at).map_err(|_| STATUS_NO_MEMORY)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split what a change of `base .. end` to `flags` needs split before it
+/// starts, so the change itself can't fail half-way: the 2 MiB pages at the
+/// edges, and, for flags without PRESENT (PAGE_NOACCESS), every one in the
+/// range, since a 2 MiB entry is never left not present
+/// (`memory::protect_large`). STATUS_NO_MEMORY if no frame was free for a
+/// page table; nothing a program sees has changed then.
+fn split_for(base: u64, end: u64, flags: PageTableFlags) -> Result<(), u64> {
+    split_edges(base, end)?;
+    if !flags.contains(PageTableFlags::PRESENT) {
+        let mut p = base;
+        while p < end {
+            match memory::large_page_at(p) {
+                Some((start, _)) => {
+                    memory::split_large(p).map_err(|_| STATUS_NO_MEMORY)?;
+                    p = start + LARGE;
+                }
+                None => p += 0x1000,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give the mapped pages of `base .. base + size` (active tables) `flags`;
+/// a 2 MiB page whole. The caller has split what needs it (`split_for`).
+/// Each page changed goes into `stale`, if given.
+fn protect_range(base: u64, size: u64, flags: PageTableFlags, mut stale: Option<&mut StaleTlb>) {
+    let mut mapper = unsafe { memory::get_mapper() };
+    let end = base + size;
+    let mut p = base;
+    while p < end {
+        if let Some((start, _)) = memory::large_page_at(p) {
+            if memory::protect_large(start, flags) {
+                if let Some(s) = stale.as_deref_mut() {
+                    s.range(start, start + LARGE);
+                }
+            }
+            p = start + LARGE;
+            continue;
+        }
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p));
+        // The flags are rewritten in place, frame kept. Fails only where
+        // nothing is mapped (a page never committed), which stays so.
+        if let Ok(flush) = unsafe { mapper.update_flags(page, flags) } {
+            flush.flush();
+            if let Some(s) = stale.as_deref_mut() {
+                s.page(p, None);
+            }
+        }
+        p += 0x1000;
+    }
+}
+
 // =====================================================================
 // -----| VadSpace — the process's virtual address book |-----
 // =====================================================================
@@ -626,6 +733,77 @@ impl VadSpace {
         Ok(base)
     }
 
+    /// `alloc_private`, with 2 MiB pages (perf.memory): the allocation starts
+    /// on a 2 MiB boundary, and each whole 2 MiB of it is one 2 MiB page
+    /// where an aligned run of 512 free frames is there to be had, 4 KiB
+    /// pages where not (and for what is left past the last whole 2 MiB).
+    /// The base and how many of its bytes are in 2 MiB pages.
+    ///
+    /// A page table left empty in the range by memory freed before is taken
+    /// out for a 2 MiB page, into `stale`: the caller frees it with
+    /// `stale.finish`, with this VAD's lock released, whatever the result.
+    pub fn alloc_private_large(&mut self, size: usize, protect: u32, flags: PageTableFlags, stale: &mut StaleTlb) -> Result<(u64, u64), u64> {
+        if size == 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let size = align_up(size, 0x1000);
+        if (size as u64) < LARGE {
+            return self.alloc_private(size, protect, flags).map(|b| (b, 0));
+        }
+        let base = self.find_free_within(0, 0, LARGE, size, false).ok_or(STATUS_NO_MEMORY)?;
+        self.entries.push(VadEntry {
+            base, size, state: VadState::Reserved,
+            vad_type: VadType::Private,
+            protect, alloc_protect: protect,
+            section: None, section_offset: 0,
+        });
+        self.entries.sort_by_key(|e| e.base);
+        let offset = memory::get_phys_mem_offset().as_u64();
+        let whole = size as u64 / LARGE;
+        let mut large = 0u64;
+        let mut result = Ok(());
+        for i in 0..whole {
+            let at = base + i * LARGE;
+            let made = memory::allocate_large_frames().and_then(|phys| {
+                // Frames never used since boot hold what was there then.
+                unsafe { core::ptr::write_bytes((offset + phys) as *mut u8, 0, LARGE as usize) };
+                if let Some(table) = memory::take_empty_table(at) {
+                    stale.range(at, at + LARGE);
+                    stale.frames.push(table);
+                }
+                match memory::map_large(at, phys, flags) {
+                    Ok(()) => Some(()),
+                    Err(_) => {
+                        let run = PhysFrame::containing_address(x86_64::PhysAddr::new(phys));
+                        memory::deallocate_contiguous(run, (LARGE / 0x1000) as usize);
+                        None
+                    }
+                }
+            });
+            if made.is_some() {
+                large += LARGE;
+            } else if let Err(e) = self.commit_range_flags(at, LARGE as usize, protect, flags) {
+                result = Err(e);
+                break;
+            }
+        }
+        let tail = size as u64 - whole * LARGE;
+        if result.is_ok() && tail != 0 {
+            result = self.commit_range_flags(base + whole * LARGE, tail as usize, protect, flags);
+        }
+        if let Err(e) = result {
+            // Out of frames part-way: give back what was mapped, and the
+            // range. Its address was never returned, so no other thread has
+            // used it.
+            self.decommit_range(base, size).finish_local();
+            self.entries.retain(|e| e.base != base);
+            return Err(e);
+        }
+        if let Some(vad) = self.find_mut(base) {
+            vad.state = VadState::Committed;
+            vad.protect = protect;
+        }
+        Ok((base, large))
+    }
+
     /// Unmap the private allocation that starts at `base` and forget it,
     /// returning its size and its frames, which are NOT freed yet: other
     /// CPUs may still have the pages in their TLBs. The caller frees them
@@ -640,13 +818,9 @@ impl VadSpace {
         }
         let vad = self.entries.remove(idx);
         self.forget_secret(vad.base, vad.end());
-        let mut mapper = unsafe { memory::get_mapper() };
-        let mut frames = Vec::new();
-        for i in 0..vad.size / 0x1000 {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vad.base + i as u64 * 0x1000));
-            frames.extend(take_page(&mut mapper, page));
-        }
-        Ok((vad.size, frames))
+        let mut stale = StaleTlb::new();
+        take_range(vad.base, vad.size as u64, &mut stale);
+        Ok((vad.size, stale.frames))
     }
 
     /// Map the pages of `addr .. addr + size` with `flags` (`protect` as a
@@ -664,19 +838,14 @@ impl VadSpace {
             .find(|e| e.vad_type == VadType::Private && e.base <= addr && end <= e.end())
             .ok_or(STATUS_INVALID_PARAMETER)?;
         if vad.state != VadState::Committed { return Err(STATUS_INVALID_PARAMETER); }
-        if vad.base == addr && vad.size == size {
+        let whole = vad.base == addr && vad.size == size;
+        // Committed private memory is always mapped (commit_range_flags,
+        // alloc_private_large); a 2 MiB page only partly changed is split.
+        split_for(addr, end, flags)?;
+        if let Some(vad) = self.find_mut(addr).filter(|_| whole) {
             vad.protect = protect;
         }
-        let mut mapper = unsafe { memory::get_mapper() };
-        for i in 0..size / 0x1000 {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr + i as u64 * 0x1000));
-            // Committed private memory is always mapped (commit_range_flags).
-            unsafe {
-                if let Ok(flush) = mapper.update_flags(page, flags) {
-                    flush.flush();
-                }
-            }
-        }
+        protect_range(addr, size as u64, flags, None);
         Ok(())
     }
 
@@ -697,10 +866,24 @@ impl VadSpace {
             if vad.vad_type != VadType::Private || vad.state != VadState::Committed {
                 continue;
             }
-            for i in 0..vad.size / 0x1000 {
-                let addr = vad.base + i as u64 * 0x1000;
-                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-                let flags = match mapper.translate(VirtAddr::new(addr)) {
+            let mut addr = vad.base;
+            while addr < vad.end() {
+                // A 2 MiB page (perf.memory) loses write access whole.
+                if let Some((start, flags)) = memory::large_page_at(addr) {
+                    if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(PageTableFlags::NO_EXECUTE) {
+                        memory::protect_large(start, flags - PageTableFlags::WRITABLE - PageTableFlags::HUGE_PAGE);
+                        match changed.last_mut() {
+                            Some(last) if last.1 == start => last.1 = start + LARGE,
+                            _ => changed.push((start, start + LARGE)),
+                        }
+                    }
+                    addr = start + LARGE;
+                    continue;
+                }
+                let at = addr;
+                addr += 0x1000;
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                let flags = match mapper.translate(VirtAddr::new(at)) {
                     TranslateResult::Mapped { flags, .. } => flags,
                     _ => continue,
                 };
@@ -714,8 +897,8 @@ impl VadSpace {
                     }
                 }
                 match changed.last_mut() {
-                    Some(last) if last.1 == addr => last.1 = addr + 0x1000,
-                    _ => changed.push((addr, addr + 0x1000)),
+                    Some(last) if last.1 == at => last.1 = at + 0x1000,
+                    _ => changed.push((at, at + 0x1000)),
                 }
             }
             if vad.protect & 0xFF == PAGE_EXECUTE_READWRITE {
@@ -794,6 +977,8 @@ impl VadSpace {
             if meets(&self.sealed, addr, addr + size as u64) {
                 return Err(STATUS_ACCESS_DENIED);
             }
+            // Part of a 2 MiB page goes: split it first.
+            split_edges(addr, addr + size as u64)?;
             self.forget_secret(addr, addr + size as u64);
             let stale = self.decommit_range(addr, size);
             if let Some(vad) = self.find_mut(addr) {
@@ -809,16 +994,8 @@ impl VadSpace {
     /// committed are skipped), in the active tables. Their frames come back
     /// in the `StaleTlb`, to free once other CPUs have forgotten them.
     fn decommit_range(&self, base: u64, size: usize) -> StaleTlb {
-        let mut mapper = unsafe { memory::get_mapper() };
         let mut stale = StaleTlb::new();
-        let num_pages = size / 0x1000;
-        for i in 0..num_pages {
-            let vaddr = base + (i as u64 * 0x1000);
-            let page  = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
-            if let Some(frame) = take_page(&mut mapper, page) {
-                stale.page(vaddr, Some(frame));
-            }
-        }
+        take_range(base, size as u64, &mut stale);
         stale
     }
 
@@ -857,34 +1034,27 @@ impl VadSpace {
             return Err(STATUS_ACCESS_DENIED);
         }
 
-        let vad = self.find_mut(addr).ok_or(STATUS_INVALID_PARAMETER)?;
+        let vad = self.find(addr).ok_or(STATUS_INVALID_PARAMETER)?;
         if vad.state != VadState::Committed { return Err(STATUS_INVALID_PARAMETER); }
+        // Part of a 2 MiB page changes, or one goes PAGE_NOACCESS: split
+        // first, so nothing fails half-way.
+        let new_flags = nt_protect_to_page_flags(new_protect);
+        split_for(addr, addr + size as u64, new_flags)?;
+        let vad = self.find_mut(addr).ok_or(STATUS_INVALID_PARAMETER)?;
 
-        let mut mapper = unsafe { memory::get_mapper() };
         // The old protection is the first page's own: one VAD entry covers a
         // whole image, whose sections differ (MinGW's pseudo-relocations
         // restore what this returns on .data pages).
         let old_protect = crate::nt::demand::page_flags(addr).map_or(vad.protect, flags_to_protect);
         vad.protect = new_protect;
 
-        let new_flags = nt_protect_to_page_flags(new_protect);
-        let num_pages  = size / 0x1000;
         let mut stale = StaleTlb::new();
-
-        for i in 0..num_pages {
-            let vaddr = addr + (i as u64 * 0x1000);
-            let page  = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
-            // The flags are rewritten in place, frame kept: unmapping and
-            // mapping again would leave the page absent for a moment, and a
-            // thread on another CPU touching it then would take an access
-            // violation. Fails only where nothing is mapped (a page never
-            // committed), which stays so. A PAGE_NOACCESS page's entry keeps
-            // its frame, so it comes back here too.
-            if let Ok(flush) = unsafe { mapper.update_flags(page, new_flags) } {
-                flush.flush();
-                stale.page(vaddr, None);
-            }
-        }
+        // The flags are rewritten in place, frame kept: unmapping and
+        // mapping again would leave the page absent for a moment, and a
+        // thread on another CPU touching it then would take an access
+        // violation. A PAGE_NOACCESS page's entry keeps its frame, so it
+        // comes back here too.
+        protect_range(addr, size as u64, new_flags, Some(&mut stale));
 
         Ok((old_protect, stale))
     }

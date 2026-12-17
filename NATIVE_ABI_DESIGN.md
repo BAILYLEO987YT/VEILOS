@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings` and `sec.cells` built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells` and `perf.memory` built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -1254,7 +1254,7 @@ programs or the kernel. Each must be declared, and the user can refuse any.
 | `perf.rings` | Submission and completion rings shared with the kernel (file I/O, UI updates, crew wake-ups) so many requests cost one system call or none; in Performance Mode a kernel thread can poll the ring so the app makes no system calls at all | the event rings of §6, `vnr.rs`'s ring buffer idea |
 | `perf.cores` | Reserved CPUs: the app's crew gets cores no other user thread is scheduled on, with device interrupts routed elsewhere | per-CPU thread lists in `kthread.rs`; MSI/MSI-X targets in `hal/pci.rs` (`enable_msi(vector, apic_id)`) and the I/O APIC routes |
 | `perf.slice` | Longer slices or none on reserved cores | `FOREGROUND_SLICE_MS` today applies to one process; this makes it per crew |
-| `perf.memory` | Memory committed and mapped up front (no demand-zero faults while running), and 2 MiB pages | the demand-zero path in `nt/demand.rs`; 2 MiB user pages are new (the mapper doesn't make them today) |
+| `perf.memory` | Memory committed and mapped up front (no demand-zero faults while running), and 2 MiB pages | the demand-zero path in `nt/demand.rs`; 2 MiB user pages (built in N9: `mm/memory.rs`, `nt/memory.rs`) |
 | `perf.writeback` | The app's files written back instead of through, with `veil_file_sync` for the moments it needs durability. In Security Mode an app may still mark its own scratch and cache folders write-back, because it knows they're disposable | the write-back cache in `fs/block.rs`, made per file instead of global |
 | `perf.flows` | Network connections to endpoints the app declared are approved once, then skip per-packet rule checks. This replaces the global firewall bypass for native apps | `net/network.rs` firewall |
 | `perf.gpu` | Direct submission to the GPU queues of its device set (§9), without going through the kernel per command | WDDM W5 (contexts, fences); later, with the native compute API |
@@ -1675,8 +1675,79 @@ other mode's profile, or given up with `sec.drop`.
     250–480 µs, and 16 KiB messages out of a cell ran at 50–180 MB/s.
     Neither is checked; a real machine is needed for real numbers.
 
-**Left for N9:** `perf.memory`, `perf.flows` with `sec.endpoints`,
-`sec.vault` (after the key-saving fix) and `sec.input`.
+**As built in N9, `perf.memory`** (2026-12-17, ABI 1.9):
+- *2 MiB pages*: while the grant is in force, `veil_mem_alloc` of 2 MiB
+  or more starts on a 2 MiB boundary and each whole 2 MiB of it is one
+  2 MiB page (`VadSpace::alloc_private_large`); what is left past the last
+  whole 2 MiB is 4 KiB pages. Under 2 MiB, and Windows' own allocations
+  through the bridge, are 4 KiB pages as before.
+  - A 2 MiB page's frames are 512 ordinary frames on a 2 MiB boundary,
+    taken from above 4 GiB first so devices limited to 32-bit addresses
+    keep what is below (`memory::allocate_large_frames`, a search of whole
+    bitmap words). Where no such run is free, that 2 MiB is 4 KiB pages.
+  - A page table left empty by memory freed earlier is taken out for the
+    2 MiB page and freed after a TLB shootdown, outside the VAD lock.
+  - Anything that needs part of a 2 MiB page (a protection change on part
+    of it, a decommit, a partial free) splits it first into a page table
+    of the same frames and flags. A change on a whole 2 MiB page keeps it
+    whole. A 2 MiB entry is never left not present: PAGE_NOACCESS splits
+    it. Splitting happens before the change, so a change that can't get a
+    frame for the table fails with nothing changed.
+  - Freeing, the switch to Security Mode (RWX loses write access), secret
+    memory's wipe, sealing and the Task Manager's count all handle 2 MiB
+    pages.
+- *Up front*: an address space with the grant in force has its memory
+  brought in when it is set up, not when it is touched (`nt/demand.rs`).
+  - Stacks (zero regions) come in whole as they are added: the main
+    thread's at launch, each new thread's as it starts. Images and file
+    views come in at the next fault, all of them at once.
+  - The loader sets it before the exe is mapped, for a native app or a
+    bridged Windows program whose abilities in force include it. A switch
+    or a drop turns it on or off (`grants::refresh`, which cells get
+    through their app).
+  - Turned off, nothing is taken back: what came in stays, 2 MiB pages
+    included; new memory is on demand and 4 KiB pages again.
+  - Bringing memory in up front stops when free memory falls under
+    1/32 of all frames (at least 16 MiB), and logs it; the rest comes in on
+    demand. Taking the last memory for one program isn't worth it.
+- *Call*: `veil_mem_stats(out)` (needs no ability): bytes in, bytes in
+  2 MiB pages, pages brought in by a fault so far, and `VEIL_MEM_UP_FRONT`
+  while the grant is in force. The Rust SDK has `veil::mem::stats()`.
+- *Fixed on the way*: the page tables above a page are now always made
+  present, writable and (for a user page) user-accessible, so the page's
+  own entry alone says what it allows (`memory::table_flags`). The
+  x86_64 crate's `map_to` gives a new table's entry the page's own
+  writable bit, so memory mapped read-only in a fresh table and made
+  writable later (`veil_mem_protect`, `NtProtectVirtualMemory`) faulted
+  on the first write and the program was ended. `mem_test` hit it with
+  4 MiB read-only made read-write.
+- *Not yet*: 2 MiB pages for Windows' own allocations (`MEM_LARGE_PAGES`
+  asks for them on Windows), for images and for stacks; 1 GiB pages.
+- *Tested in QEMU* (4 CPUs, 1 GiB, `sdk/tests/mem_test`, 42 checks, 0
+  failures), started in Performance Mode:
+  - 600 KiB of the main stack and of a new thread's stack touched with no
+    fault.
+  - 8 MiB in four 2 MiB pages, zeroed, written and read with no fault;
+    3 MiB and 12 KiB as one 2 MiB page and 4 KiB pages; under 2 MiB as
+    4 KiB pages.
+  - 4 KiB of a 2 MiB page made read-only split only that one, the rest
+    still writable; a whole 2 MiB page made read-only and back stayed
+    whole; freeing gave back all of it.
+  - RWX code in a 2 MiB page ran.
+  - Switched by hand to Security Mode: the grant left force, 4 MiB came
+    as 4 KiB pages, a new thread's stack came in on demand, what was in
+    2 MiB pages stayed, the RWX 2 MiB page lost write access (logged) and
+    its code still ran. Switched back: up front and 2 MiB pages again.
+  - Read-only memory made writable, in 2 MiB and in 4 KiB pages (the bug
+    above), and a 2 MiB page where an empty page table was.
+  - Dropped with `sec.drop`: out of force for good, its 2 MiB pages kept.
+  - The test's stack checks first passed for the wrong reason: clang kept
+    only the two bytes of each frame's array that were written, so
+    "600 KiB" was 10 KiB. Security Mode's on-demand check showed it (2
+    faults, not about 150); the array's indices are now read at run time.
+
+**Left for N9:** `perf.flows` with `sec.endpoints`, `sec.vault` (after
+the key-saving fix) and `sec.input`.
 
 ## Proposed order
 
@@ -1694,7 +1765,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part, first grants, perf.rings and sec.cells done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part, first grants, perf.rings, sec.cells and perf.memory done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

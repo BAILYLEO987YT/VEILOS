@@ -1,6 +1,6 @@
 // -----| native calls: the process and its memory |-----
 
-use veil_abi::{prot, status, Status};
+use veil_abi::{ability, prot, status, Status};
 use x86_64::structures::paging::PageTableFlags as F;
 
 use super::{log, mesh::Budget, put, App};
@@ -82,14 +82,26 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&Budget>, size: u64, pro
             return Err(status::NO_MEMORY);
         }
     }
+    let mut stale = crate::nt::memory::StaleTlb::new();
     let made = {
         let mut vad = proc.vad.lock();
-        let made = vad.alloc_private(size as usize, nt_protect, flags);
+        // perf.memory: whole 2 MiB of it in 2 MiB pages, where free 2 MiB
+        // runs of memory are left (nt/memory.rs alloc_private_large).
+        let made = if app.abilities() & ability::PERF_MEMORY != 0 && size >= crate::mm::memory::LARGE_PAGE {
+            vad.alloc_private_large(size as usize, nt_protect, flags, &mut stale).map(|(b, large)| {
+                crate::trace_println!("[NATIVE] pid {}: {} bytes at {:#x}, {} in 2 MiB pages", proc.pid, size, b, large);
+                b
+            })
+        } else {
+            vad.alloc_private(size as usize, nt_protect, flags)
+        };
         if let (true, Ok(b)) = (secret, &made) {
             vad.mark_secret(*b, size);
         }
         made
     };
+    // Page tables a 2 MiB page replaced, once every CPU has forgotten them.
+    stale.finish(proc.cr3);
     let base = match made {
         Ok(b) => b,
         Err(e) => {
@@ -127,6 +139,30 @@ pub fn mem_free(proc: &Process, run: Option<&Budget>, base: u64) -> Result<Statu
 /// veil_mem_seal(base, size) (sec.seal, checked by the caller): the pages'
 /// protection is fixed until the process ends, and the region can't be
 /// freed. Pages that are writable and executable can't be sealed.
+/// veil_mem_stats(out).
+pub fn mem_stats(proc: &Process, app: &App, out: u64) -> Result<Status, Status> {
+    let size: u32 = super::get(out)?;
+    if (size as usize) < core::mem::size_of::<veil_abi::MemStats>() {
+        return Err(status::TOO_SMALL);
+    }
+    // Page tables are only freed with the address space, so they can be
+    // walked while its other threads run; the VAD lock keeps its regions
+    // from changing under the count.
+    let (resident, large) = {
+        let _vad = proc.vad.lock();
+        crate::mm::memory::user_page_bytes(proc.cr3)
+    };
+    let stats = veil_abi::MemStats {
+        size: core::mem::size_of::<veil_abi::MemStats>() as u32,
+        flags: if app.abilities() & ability::PERF_MEMORY != 0 { veil_abi::mem_stats::UP_FRONT } else { 0 },
+        resident,
+        large,
+        faults: crate::nt::demand::faults(proc.cr3),
+        reserved: 0,
+    };
+    put(out, stats).map(|()| status::OK)
+}
+
 pub fn mem_seal(proc: &Process, app: &App, base: u64, size: u64) -> Result<Status, Status> {
     if size == 0 || size > MAX_ALLOC || base & 0xFFF != 0 {
         return Err(status::INVALID_ARGUMENT);

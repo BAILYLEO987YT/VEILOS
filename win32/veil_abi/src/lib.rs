@@ -51,7 +51,8 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// `veil_ring_enter`, `veil_ring_destroy`). 1.8: sec.cells
 /// (`veil_cell_start`, `veil_cell_wait`, `veil_cell_close`,
 /// `veil_cell_send`, `veil_cell_recv`; `VEIL_GONE`, `VEIL_BROKEN`).
-pub const ABI_VERSION: u32 = 1 << 16 | 8;
+/// 1.9: perf.memory (`veil_mem_stats`, `VEIL_MEM_UP_FRONT`).
+pub const ABI_VERSION: u32 = 1 << 16 | 9;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -218,7 +219,9 @@ veil_calls! {
     /// memory is secret: no other program can read or write it, even in
     /// Performance Mode, it is left out of logs and crash reports, and it
     /// reads as zero after a switch to Security Mode (keep only what can be
-    /// made again).
+    /// made again). While the perf.memory grant is in force, `size` of 2 MiB
+    /// or more is placed on a 2 MiB boundary and each whole 2 MiB of it is
+    /// one 2 MiB page, where the memory has free 2 MiB runs left.
     MEM_ALLOC = PROCESS + 0x01, "veil_mem_alloc", "VeilStatus", ("uint64_t size, uint32_t protect, void **out", 3);
     /// Frees a region `veil_mem_alloc` gave, by its address.
     MEM_FREE = PROCESS + 0x02, "veil_mem_free", "VeilStatus", ("void *base", 1);
@@ -232,6 +235,11 @@ veil_calls! {
     /// ends, in either mode. Pages writable and executable together can't be
     /// sealed (VEIL_DENIED). Needs the sec.seal grant.
     MEM_SEAL = PROCESS + 0x04, "veil_mem_seal", "VeilStatus", ("void *base, uint64_t size", 2);
+    /// Writes what the app's memory is now to `*out` (set `out->size` to
+    /// sizeof(VeilMemStats) first): bytes in, bytes of them in 2 MiB pages,
+    /// pages brought in by a fault so far, and whether perf.memory is in
+    /// force (VEIL_MEM_UP_FRONT). Needs no ability.
+    MEM_STATS = PROCESS + 0x05, "veil_mem_stats", "VeilStatus", ("VeilMemStats *out", 1);
 
     /// Opens the file at `path` (UTF-8, `path_len` bytes, `/`-separated;
     /// relative to the app's own folder unless it starts with `/`) with
@@ -1608,6 +1616,30 @@ pub struct CellInfo {
     pub channel: CellChannel,
 }
 
+/// What [`call::MEM_STATS`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemStats {
+    /// `size_of::<MemStats>()`, set by the caller.
+    pub size: u32,
+    /// [`mem_stats::UP_FRONT`].
+    pub flags: u32,
+    /// Bytes of the app's memory in (mapped), all kinds.
+    pub resident: u64,
+    /// Bytes of them in 2 MiB (or larger) pages.
+    pub large: u64,
+    /// Pages brought in by a fault so far: touched while not in yet.
+    pub faults: u64,
+    pub reserved: u64,
+}
+
+/// [`MemStats::flags`].
+pub mod mem_stats {
+    /// perf.memory is in force: memory comes in up front, and big
+    /// allocations in 2 MiB pages.
+    pub const UP_FRONT: u32 = 1;
+}
+
 /// What a cell's function is given (in the cell's own memory).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1868,6 +1900,16 @@ typedef struct VeilCellInfo {
     VeilCellChannel channel; /* the app's end */
 } VeilCellInfo;
 
+/* What veil_mem_stats writes. Set `size` to sizeof(VeilMemStats) first. */
+typedef struct VeilMemStats {
+    uint32_t size;
+    uint32_t flags;          /* VEIL_MEM_UP_FRONT */
+    uint64_t resident;       /* bytes in */
+    uint64_t large;          /* bytes of them in 2 MiB pages */
+    uint64_t faults;         /* pages brought in by a fault so far */
+    uint64_t reserved;
+} VeilMemStats;
+
 /* What a cell's function is given: int32_t cell(VeilCellStart *start). */
 typedef struct VeilCellStart {
     uint32_t size;
@@ -2111,6 +2153,10 @@ const _: () = {
     assert!(offset_of!(CellStart, abilities) == 16);
     assert!(offset_of!(CellStart, channel) == 24);
     assert!(cell::TO_APP_SEND_WAITS + 4 <= cell::DATA_OFFSET);
+    assert!(size_of::<MemStats>() == 40);
+    assert!(offset_of!(MemStats, resident) == 8);
+    assert!(offset_of!(MemStats, large) == 16);
+    assert!(offset_of!(MemStats, faults) == 24);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -2119,6 +2165,7 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_PROT_WRITE", prot::WRITE as u64),
     ("VEIL_PROT_EXECUTE", prot::EXECUTE as u64),
     ("VEIL_MEM_SECRET", prot::SECRET as u64),
+    ("VEIL_MEM_UP_FRONT", mem_stats::UP_FRONT as u64),
     ("VEIL_OPEN_READ", open::READ as u64),
     ("VEIL_OPEN_WRITE", open::WRITE as u64),
     ("VEIL_OPEN_CREATE", open::CREATE as u64),
@@ -2727,7 +2774,7 @@ mod tests {
     #[test]
     fn library_functions_are_unique_and_not_calls() {
         for (i, f) in LIBRARY.iter().enumerate() {
-            assert!(f.export.starts_with("veil_crew_"));
+            assert!(f.export.starts_with("veil_"), "{}", f.export);
             assert!(find_call(f.export).is_none(), "{}", f.export);
             assert!(LIBRARY[i + 1..].iter().all(|g| g.export != f.export));
         }

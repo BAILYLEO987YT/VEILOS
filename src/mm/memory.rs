@@ -108,7 +108,7 @@ pub fn map_page_checked(
         return Err("user mapping in a kernel-shared slot");
     }
 
-    let res = unsafe { mapper.map_to(page, frame, flags, frame_allocator) };
+    let res = unsafe { mapper.map_to_with_table_flags(page, frame, flags, table_flags(flags), frame_allocator) };
     match res {
         Ok(flush) => { flush.flush(); Ok(()) }
         Err(MapToError::PageAlreadyMapped(existing)) => {
@@ -126,7 +126,7 @@ pub fn map_page_checked(
                         frame.start_address().as_u64()
                     );
                 }
-                let retry = unsafe { mapper.map_to(page, frame, flags, frame_allocator) };
+                let retry = unsafe { mapper.map_to_with_table_flags(page, frame, flags, table_flags(flags), frame_allocator) };
                 match retry {
                     Ok(flush) => { flush.flush(); Ok(()) }
                     Err(_)    => Err("remap after unmap failed"),
@@ -299,6 +299,179 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
     unsafe { &mut *page_table_ptr }
 }
 
+// -----| 2 MiB user pages (perf.memory) |-----
+//
+// A program's large allocations may be mapped with 2 MiB pages
+// (nt/memory.rs `alloc_private_large`): one level-2 entry instead of a page
+// table of 512. Its frames are an aligned run of 512 ordinary 4 KiB frames,
+// so they are freed one by one like any other. Whatever needs 4 KiB
+// granularity on part of one (a protection change, a partial free) splits it
+// first into a page table of the same frames and flags.
+
+/// The flags of the page-table entries above a page mapped with `flags`:
+/// present and writable, and user-accessible for a user page. What the page
+/// allows is said by its own entry alone. (`map_to` gives a new table's
+/// entry the page's own writable bit, so a page mapped read-only in a fresh
+/// table and later made writable faulted on every write: the entry above
+/// it still said read-only, and `update_flags` changes only the page's.)
+fn table_flags(flags: x86_64::structures::paging::PageTableFlags) -> x86_64::structures::paging::PageTableFlags {
+    use x86_64::structures::paging::PageTableFlags as F;
+    F::PRESENT | F::WRITABLE | (flags & F::USER_ACCESSIBLE)
+}
+
+/// Bytes in a 2 MiB page.
+pub const LARGE_PAGE: u64 = 0x20_0000;
+/// 4 KiB frames in one.
+const LARGE_FRAMES: usize = (LARGE_PAGE / 4096) as usize;
+
+/// The frames of one 2 MiB page: 512 free frames on a 2 MiB boundary,
+/// taken (freed one by one, like any). Above 4 GiB where there is RAM
+/// there, so devices limited to 32-bit addresses keep what is below
+/// (`DMA_LIMIT`); below it where not.
+pub fn allocate_large_frames() -> Option<u64> {
+    let high = (DMA_LIMIT / 4096) as usize;
+    with_frames(|b| b.alloc_large_run(high, usize::MAX).or_else(|| b.alloc_large_run(0, high)))
+        .flatten()
+        .map(|f| f as u64 * 4096)
+}
+
+/// The level-2 entry of the active tables that maps `addr` with a 2 MiB
+/// page, if one does.
+fn large_entry(addr: u64) -> Option<&'static mut x86_64::structures::paging::page_table::PageTableEntry> {
+    use x86_64::structures::paging::PageTableFlags as F;
+    let offset = phys_mem_offset()?;
+    let va = VirtAddr::new(addr);
+    let l4 = unsafe { active_level_4_table(offset) };
+    let e4 = &l4[va.p4_index()];
+    if !e4.flags().contains(F::PRESENT) {
+        return None;
+    }
+    let l3: &mut PageTable = unsafe { &mut *(offset + e4.addr().as_u64()).as_mut_ptr() };
+    let e3 = &l3[va.p3_index()];
+    if !e3.flags().contains(F::PRESENT) || e3.flags().contains(F::HUGE_PAGE) {
+        return None;
+    }
+    let l2: &mut PageTable = unsafe { &mut *(offset + e3.addr().as_u64()).as_mut_ptr() };
+    let e2 = &mut l2[va.p2_index()];
+    (e2.flags().contains(F::PRESENT | F::HUGE_PAGE)).then_some(e2)
+}
+
+/// `addr` is in a 2 MiB page of the active tables: (its start, its flags).
+pub fn large_page_at(addr: u64) -> Option<(u64, x86_64::structures::paging::PageTableFlags)> {
+    large_entry(addr).map(|e| (addr & !(LARGE_PAGE - 1), e.flags()))
+}
+
+/// Map the 2 MiB page at `addr` (aligned, in the active tables) to the
+/// frames from `phys` (aligned) with `flags` (HUGE_PAGE is added). Fails,
+/// changing nothing, where anything is mapped there or a page table exists
+/// for the range, or it is in a slot shared with the kernel.
+pub fn map_large(addr: u64, phys: u64, flags: x86_64::structures::paging::PageTableFlags) -> Result<(), &'static str> {
+    use x86_64::structures::paging::{Mapper, Page, Size2MiB};
+    if addr & (LARGE_PAGE - 1) != 0 || phys & (LARGE_PAGE - 1) != 0 {
+        return Err("not 2 MiB aligned");
+    }
+    if crate::mm::address_space::is_kernel_slot(addr) {
+        return Err("user mapping in a kernel-shared slot");
+    }
+    let mut mapper = unsafe { get_mapper() };
+    let page = Page::<Size2MiB>::containing_address(VirtAddr::new(addr));
+    let frame = PhysFrame::<Size2MiB>::containing_address(x86_64::PhysAddr::new(phys));
+    match unsafe { mapper.map_to_with_table_flags(page, frame, flags, table_flags(flags), &mut GlobalFrameAllocator) } {
+        Ok(flush) => {
+            flush.flush();
+            Ok(())
+        }
+        Err(_) => Err("something is mapped there"),
+    }
+}
+
+/// The page table for the 2 MiB at `addr` (active tables), if it maps
+/// nothing at all (what was in it was freed): taken out, the entry above it
+/// left unused, so a 2 MiB page can go there. Its frame is returned, for
+/// the caller to free once every CPU has forgotten the range (a CPU may
+/// still hold the entry in its paging-structure caches; INVLPG of any
+/// address clears those).
+pub fn take_empty_table(addr: u64) -> Option<PhysFrame> {
+    use x86_64::structures::paging::PageTableFlags as F;
+    let offset = phys_mem_offset()?;
+    let va = VirtAddr::new(addr);
+    let l4 = unsafe { active_level_4_table(offset) };
+    let e4 = &l4[va.p4_index()];
+    if !e4.flags().contains(F::PRESENT) {
+        return None;
+    }
+    let l3: &mut PageTable = unsafe { &mut *(offset + e4.addr().as_u64()).as_mut_ptr() };
+    let e3 = &l3[va.p3_index()];
+    if !e3.flags().contains(F::PRESENT) || e3.flags().contains(F::HUGE_PAGE) {
+        return None;
+    }
+    let l2: &mut PageTable = unsafe { &mut *(offset + e3.addr().as_u64()).as_mut_ptr() };
+    let e2 = &mut l2[va.p2_index()];
+    if !e2.flags().contains(F::PRESENT) || e2.flags().contains(F::HUGE_PAGE) {
+        return None;
+    }
+    let table = e2.addr();
+    let pt: &PageTable = unsafe { &*(offset + table.as_u64()).as_ptr() };
+    // A used entry is one with a frame, present or not (PAGE_NOACCESS).
+    if pt.iter().any(|e| !e.is_unused()) {
+        return None;
+    }
+    e2.set_unused();
+    x86_64::instructions::tlb::flush(VirtAddr::new(addr & !(LARGE_PAGE - 1)));
+    Some(PhysFrame::containing_address(table))
+}
+
+/// Unmap the 2 MiB page at `addr` (its start) from the active tables; the
+/// physical address of its frames. The caller frees them after a
+/// shootdown.
+pub fn unmap_large(addr: u64) -> Option<u64> {
+    let e = large_entry(addr)?;
+    let phys = e.addr().as_u64();
+    e.set_unused();
+    x86_64::instructions::tlb::flush(VirtAddr::new(addr & !(LARGE_PAGE - 1)));
+    Some(phys)
+}
+
+/// Give the 2 MiB page holding `addr` new `flags` (HUGE_PAGE kept). Never
+/// one without PRESENT (PAGE_NOACCESS): a 2 MiB entry not present would be
+/// lost to `large_page_at`, and its frames with it. Split it instead.
+pub fn protect_large(addr: u64, flags: x86_64::structures::paging::PageTableFlags) -> bool {
+    use x86_64::structures::paging::PageTableFlags as F;
+    if !flags.contains(F::PRESENT) {
+        return false;
+    }
+    let Some(e) = large_entry(addr) else { return false };
+    let phys = e.addr();
+    e.set_addr(phys, flags | F::HUGE_PAGE);
+    x86_64::instructions::tlb::flush(VirtAddr::new(addr & !(LARGE_PAGE - 1)));
+    true
+}
+
+/// Split the 2 MiB page holding `addr`, if one does, into a page table of
+/// 512 4 KiB pages: the same frames, the same flags. Ok(true) if it split;
+/// Err if no frame was free for the table (nothing changed).
+///
+/// Other CPUs may keep the 2 MiB translation until they flush; it maps the
+/// same frames with the same flags, so either is right meanwhile, and the
+/// caller, which splits to change part of the range, shoots that part down.
+pub fn split_large(addr: u64) -> Result<bool, ()> {
+    use x86_64::structures::paging::PageTableFlags as F;
+    let Some(e) = large_entry(addr) else { return Ok(false) };
+    let table = allocate_frame().ok_or(())?;
+    let offset = get_phys_mem_offset();
+    let pt: &mut PageTable = unsafe { &mut *(offset + table.start_address().as_u64()).as_mut_ptr() };
+    let base = e.addr().as_u64();
+    // HUGE_PAGE's bit is PAT in a 4 KiB entry: never set here.
+    let leaf = e.flags() - F::HUGE_PAGE;
+    for (i, pte) in pt.iter_mut().enumerate() {
+        pte.set_addr(x86_64::PhysAddr::new(base + i as u64 * 4096), leaf);
+    }
+    // The table's own entry allows everything; the leaves decide.
+    e.set_addr(table.start_address(), F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE);
+    x86_64::instructions::tlb::flush(VirtAddr::new(addr & !(LARGE_PAGE - 1)));
+    Ok(true)
+}
+
 // -----| physical frame allocator |-----
 //
 // One bit per 4 KiB frame (1 = free), covering every frame up to the end of
@@ -384,6 +557,25 @@ impl FrameBitmap {
         }
         None
     }
+
+    /// An aligned run of `LARGE_FRAMES` free frames (a 2 MiB page's) in
+    /// frames `from .. to`, taken: whole bitmap words at a time, so a
+    /// search of all of RAM is a few thousand compares.
+    fn alloc_large_run(&mut self, from: usize, to: usize) -> Option<usize> {
+        const WORDS: usize = LARGE_FRAMES / 64;
+        let to = to.min(self.frames);
+        let mut start = from.next_multiple_of(LARGE_FRAMES);
+        while start + LARGE_FRAMES <= to {
+            let w = start / 64;
+            if self.words[w..w + WORDS].iter().all(|&x| x == u64::MAX) {
+                self.words[w..w + WORDS].fill(0);
+                self.free -= LARGE_FRAMES;
+                return Some(start);
+            }
+            start += LARGE_FRAMES;
+        }
+        None
+    }
 }
 
 /// Build the frame bitmap from the bootloader memory map. Call once, after
@@ -457,8 +649,14 @@ static MAX_PHYS: AtomicU64 = AtomicU64::new(0);
 /// process's tables can be in the middle of being freed: a table pointer
 /// outside RAM isn't followed, so the worst that happens is a wrong count.
 pub fn resident_user_bytes(cr3: u64) -> u64 {
+    user_page_bytes(cr3).0
+}
+
+/// A process's user pages present, and how many of those bytes are in
+/// 2 MiB or 1 GiB pages (see `resident_user_bytes`).
+pub fn user_page_bytes(cr3: u64) -> (u64, u64) {
     use x86_64::structures::paging::PageTableFlags as F;
-    let Some(offset) = phys_mem_offset() else { return 0 };
+    let Some(offset) = phys_mem_offset() else { return (0, 0) };
     let top = MAX_PHYS.load(Ordering::Relaxed);
     let table = |phys: u64| -> Option<&'static PageTable> {
         let phys = phys & 0x000F_FFFF_FFFF_F000;
@@ -469,19 +667,22 @@ pub fn resident_user_bytes(cr3: u64) -> u64 {
     };
     let user = |f: F| f.contains(F::PRESENT | F::USER_ACCESSIBLE);
     let mut bytes = 0u64;
-    let Some(l4) = table(cr3) else { return 0 };
+    let mut large = 0u64;
+    let Some(l4) = table(cr3) else { return (0, 0) };
     // The user half only (the kernel's is shared by every process).
     for e4 in l4.iter().take(256).filter(|e| user(e.flags())) {
         let Some(l3) = table(e4.addr().as_u64()) else { continue };
         for e3 in l3.iter().filter(|e| user(e.flags())) {
             if e3.flags().contains(F::HUGE_PAGE) {
                 bytes += 1 << 30;
+                large += 1 << 30;
                 continue;
             }
             let Some(l2) = table(e3.addr().as_u64()) else { continue };
             for e2 in l2.iter().filter(|e| user(e.flags())) {
                 if e2.flags().contains(F::HUGE_PAGE) {
                     bytes += 2 << 20;
+                    large += 2 << 20;
                     continue;
                 }
                 let Some(l1) = table(e2.addr().as_u64()) else { continue };
@@ -489,7 +690,7 @@ pub fn resident_user_bytes(cr3: u64) -> u64 {
             }
         }
     }
-    bytes
+    (bytes, large)
 }
 
 /// Number of free frames (diagnostics).

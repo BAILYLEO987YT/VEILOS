@@ -6,6 +6,7 @@ EXPORTS
     veil_mem_free
     veil_mem_protect
     veil_mem_seal
+    veil_mem_stats
     veil_file_open
     veil_file_read
     veil_file_write

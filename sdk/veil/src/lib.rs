@@ -42,7 +42,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -63,6 +63,7 @@ pub mod ffi {
         pub fn veil_mem_free(base: *mut u8) -> Status;
         pub fn veil_mem_protect(base: *mut u8, size: u64, protect: u32) -> Status;
         pub fn veil_mem_seal(base: *mut u8, size: u64) -> Status;
+        pub fn veil_mem_stats(out: *mut MemStats) -> Status;
         pub fn veil_file_open(path: *const u8, path_len: u64, flags: u32, out: *mut Handle) -> Status;
         pub fn veil_file_read(file: Handle, offset: u64, buf: *mut u8, len: u64, done: *mut u64) -> Status;
         pub fn veil_file_write(file: Handle, offset: u64, buf: *const u8, len: u64, done: *mut u64) -> Status;
@@ -1011,13 +1012,15 @@ macro_rules! println {
 
 pub mod mem {
     use super::{check, Result};
-    pub use veil_abi::prot;
+    pub use veil_abi::{mem_stats, prot, MemStats};
 
     /// Reserves and commits whole pages: at least `size` bytes with
     /// `protect` (`prot::*`). With `prot::SECRET` (the `sec.secret` grant)
     /// the memory is secret: no other program can read or write it, it is
     /// left out of the kernel's logs and so of crash reports, and a switch
-    /// to Security Mode wipes it.
+    /// to Security Mode wipes it. While the `perf.memory` grant is in
+    /// force, 2 MiB or more starts on a 2 MiB boundary and comes in 2 MiB
+    /// pages where the machine has them free.
     pub fn alloc(size: usize, protect: u32) -> Result<*mut u8> {
         let mut p = core::ptr::null_mut();
         check(unsafe { super::ffi::veil_mem_alloc(size as u64, protect, &mut p) })?;
@@ -1037,6 +1040,15 @@ pub mod mem {
     /// executable. `base` must be page-aligned.
     pub fn seal(base: *const u8, size: usize) -> Result<()> {
         check(unsafe { super::ffi::veil_mem_seal(base as *mut u8, size as u64) }).map(|_| ())
+    }
+
+    /// What the app's memory is now: bytes in, bytes in 2 MiB pages, pages
+    /// brought in by a fault so far, and whether `perf.memory` is in force
+    /// (`mem_stats::UP_FRONT` in `flags`).
+    pub fn stats() -> Result<MemStats> {
+        let mut s = MemStats { size: core::mem::size_of::<MemStats>() as u32, ..MemStats::default() };
+        check(unsafe { super::ffi::veil_mem_stats(&mut s) })?;
+        Ok(s)
     }
 
     /// Frees a region [`alloc`] gave.
