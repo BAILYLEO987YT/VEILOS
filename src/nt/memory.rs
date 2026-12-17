@@ -282,6 +282,20 @@ pub struct VadSpace {
     next_alloc: u64,
     /// Where it began (USER_SPACE_START, or above it in Security Mode).
     start: u64,
+    /// Ranges [start, end) the program sealed (veil_mem_seal, sec.seal):
+    /// their protection can't change and they can't be freed or unmapped
+    /// until it ends, in either mode.
+    sealed: Vec<(u64, u64)>,
+    /// Ranges of secret memory (VEIL_MEM_SECRET, sec.secret): no other
+    /// program reads or writes them (nt/process.rs, nt/section.rs), logs
+    /// leave them out, and a switch to Security Mode wipes them
+    /// (native/grants.rs).
+    secret: Vec<(u64, u64)>,
+}
+
+/// `[a, b)` meets one of `list`'s ranges.
+fn meets(list: &[(u64, u64)], a: u64, b: u64) -> bool {
+    list.iter().any(|&(s, e)| a < e && b > s)
 }
 
 // Starts at 4 GiB: the low 4 GiB holds the kernel image (GiB 0) and
@@ -293,7 +307,91 @@ const USER_SPACE_END:   u64 = 0x0000_7FFF_FFFF_F000; // Top of user address spac
 
 impl VadSpace {
     pub fn new() -> Self {
-        Self { entries: Vec::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START }
+        Self { entries: Vec::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START, sealed: Vec::new(), secret: Vec::new() }
+    }
+
+    // ----- Sealed and secret memory (NATIVE_ABI_DESIGN.md §10) -----
+
+    /// Some page of `[base, base + size)` is sealed.
+    pub fn is_sealed(&self, base: u64, size: u64) -> bool {
+        meets(&self.sealed, base, base.saturating_add(size))
+    }
+
+    /// Seal `[base, base + size)` (page-aligned, inside one committed
+    /// private allocation or image, every page mapped and none writable
+    /// and executable). In the active tables.
+    pub fn seal(&mut self, base: u64, size: u64) -> Result<(), u64> {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        use x86_64::structures::paging::Translate;
+        if size == 0 || base & 0xFFF != 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let end = base.checked_add(align_up_u64(size, 0x1000)).ok_or(STATUS_INVALID_PARAMETER)?;
+        if !self.can_seal(base, end) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mapper = unsafe { memory::get_mapper() };
+        let mut page = base;
+        while page < end {
+            match mapper.translate(VirtAddr::new(page)) {
+                TranslateResult::Mapped { flags, .. } => {
+                    if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(PageTableFlags::NO_EXECUTE) {
+                        return Err(STATUS_ACCESS_DENIED);
+                    }
+                }
+                _ => return Err(STATUS_INVALID_PARAMETER),
+            }
+            page += 0x1000;
+        }
+        self.sealed.push((base, end));
+        Ok(())
+    }
+
+    /// `[base, end)` lies inside one committed private allocation or image:
+    /// what `seal` accepts.
+    pub fn can_seal(&self, base: u64, end: u64) -> bool {
+        self.entries.iter().any(|e| {
+            matches!(e.vad_type, VadType::Private | VadType::Image) && e.state == VadState::Committed && e.base <= base && end <= e.end()
+        })
+    }
+
+    /// The region holding `addr` has a sealed page (it can't be unmapped).
+    pub fn sealed_region_at(&self, addr: u64) -> bool {
+        self.find(addr).is_some_and(|e| meets(&self.sealed, e.base, e.end()))
+    }
+
+    /// Note `[base, base + size)` (a private allocation just made) as secret.
+    pub fn mark_secret(&mut self, base: u64, size: u64) {
+        self.secret.push((base, base + align_up_u64(size, 0x1000)));
+    }
+
+    /// Some byte of `[addr, addr + len)` is secret.
+    pub fn is_secret(&self, addr: u64, len: u64) -> bool {
+        meets(&self.secret, addr, addr.saturating_add(len.max(1)))
+    }
+
+    /// The program has secret memory at all.
+    pub fn has_secret(&self) -> bool {
+        !self.secret.is_empty()
+    }
+
+    /// Its secret ranges.
+    pub fn secret_ranges(&self) -> Vec<(u64, u64)> {
+        self.secret.clone()
+    }
+
+    /// `[a, b)` was freed: none of it is secret any more.
+    fn forget_secret(&mut self, a: u64, b: u64) {
+        let mut kept = Vec::new();
+        for &(s, e) in &self.secret {
+            if b <= s || a >= e {
+                kept.push((s, e));
+            } else {
+                if s < a { kept.push((s, a)); }
+                if e > b { kept.push((b, e)); }
+            }
+        }
+        self.secret = kept;
     }
 
     /// Where bottom-up allocations (heaps, VirtualAlloc with no address)
@@ -537,7 +635,11 @@ impl VadSpace {
         let idx = self.entries.iter()
             .position(|e| e.base == base && e.vad_type == VadType::Private)
             .ok_or(STATUS_INVALID_PARAMETER)?;
+        if meets(&self.sealed, base, self.entries[idx].end()) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
         let vad = self.entries.remove(idx);
+        self.forget_secret(vad.base, vad.end());
         let mut mapper = unsafe { memory::get_mapper() };
         let mut frames = Vec::new();
         for i in 0..vad.size / 0x1000 {
@@ -555,6 +657,9 @@ impl VadSpace {
         if size == 0 || addr & 0xFFF != 0 { return Err(STATUS_INVALID_PARAMETER); }
         let size = align_up(size, 0x1000);
         let end = addr.checked_add(size as u64).ok_or(STATUS_INVALID_PARAMETER)?;
+        if meets(&self.sealed, addr, end) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
         let vad = self.entries.iter_mut()
             .find(|e| e.vad_type == VadType::Private && e.base <= addr && end <= e.end())
             .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -673,7 +778,11 @@ impl VadSpace {
             if size != 0 { return Err(STATUS_INVALID_PARAMETER); } // NT requires size=0 for RELEASE
             let idx = self.entries.iter().position(|e| e.base == addr)
                 .ok_or(STATUS_INVALID_PARAMETER)?;
+            if meets(&self.sealed, addr, self.entries[idx].end()) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
             let vad = self.entries.remove(idx);
+            self.forget_secret(vad.base, vad.end());
             if vad.state == VadState::Committed {
                 return Ok(self.decommit_range(vad.base, vad.size));
             }
@@ -682,6 +791,10 @@ impl VadSpace {
 
         if free_type & MEM_DECOMMIT != 0 {
             let size = align_up(size, 0x1000);
+            if meets(&self.sealed, addr, addr + size as u64) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            self.forget_secret(addr, addr + size as u64);
             let stale = self.decommit_range(addr, size);
             if let Some(vad) = self.find_mut(addr) {
                 vad.state = VadState::Reserved;
@@ -713,6 +826,8 @@ impl VadSpace {
     /// loader regions belong to the loader's page list.) Runs once the last
     /// thread is out (nt/process.rs thread_stopped), so no shootdown.
     pub fn release_all(&mut self) {
+        self.sealed.clear();
+        self.secret.clear();
         for e in core::mem::take(&mut self.entries) {
             if e.vad_type == VadType::Private && e.state == VadState::Committed {
                 self.decommit_range(e.base, e.size).finish_local();
@@ -738,6 +853,9 @@ impl VadSpace {
     ) -> Result<(u32, StaleTlb), u64> {
         let addr = align_down(addr, 0x1000);
         let size = align_up(size, 0x1000);
+        if meets(&self.sealed, addr, addr + size as u64) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
 
         let vad = self.find_mut(addr).ok_or(STATUS_INVALID_PARAMETER)?;
         if vad.state != VadState::Committed { return Err(STATUS_INVALID_PARAMETER); }

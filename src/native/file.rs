@@ -7,6 +7,16 @@
 // of the user's needs: their role's capability (security::mode::require) and
 // a say over the file (security::mode::require_access). A file outside the
 // app's folder is logged when used (log.rs).
+//
+// Each read and write asks again for the ability it needs, so a handle
+// loses what an ability dropped for good (sec.drop) or a mode switch took
+// away allowed.
+//
+// How a write reaches the disk is the file's, not the app's mode
+// (NATIVE_ABI_DESIGN.md §10, perf.writeback): written back by the lazy
+// writer (fs/block.rs) when the perf.writeback grant is in force or the file
+// is in a folder the app marked as scratch (veil_file_scratch), else written
+// through, in Performance Mode too. veil_file_sync puts it on the disk.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -29,6 +39,31 @@ pub struct OpenFile {
     shared: Arc<SharedFile>,
     read: bool,
     write: bool,
+}
+
+/// The most scratch folders an app marks.
+const SCRATCH_MAX: usize = 16;
+
+/// `path` (a VFS path) is `folder` or inside it, case aside (FAT).
+fn inside(path: &str, folder: &str) -> bool {
+    let (p, f) = (path.to_ascii_lowercase(), folder.to_ascii_lowercase());
+    p == f || (p.len() > f.len() && p.starts_with(&f) && p.as_bytes()[f.len()] == b'/')
+}
+
+/// How the app's writes to `shared` go (kthread::WRITE_*).
+pub(super) fn write_policy(sub: &VeilSubsystem, shared: &SharedFile) -> u8 {
+    use crate::sched::kthread::{WRITE_BACK, WRITE_THROUGH};
+    if sub.app.abilities() & ability::PERF_WRITEBACK != 0 {
+        return WRITE_BACK;
+    }
+    let path = shared.path();
+    if sub.scratch.lock().iter().any(|f| inside(&path, f)) { WRITE_BACK } else { WRITE_THROUGH }
+}
+
+/// Let go of `f`: the last reference writes the file's entry, by its policy.
+pub(super) fn release(sub: &VeilSubsystem, f: OpenFile) {
+    let policy = write_policy(sub, &f.shared);
+    crate::sched::kthread::with_write_policy(policy, move || drop(f));
 }
 
 // -----| paths |-----
@@ -150,7 +185,7 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, flags
 }
 
 /// veil_file_read / veil_file_write(file, offset, buf, len, done).
-pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, done: u64, writing: bool) -> Result<Status, Status> {
+pub fn io(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, buf: u64, len: u64, done: u64, writing: bool) -> Result<Status, Status> {
     if done != 0 && !crate::mm::memory::user_ptr_writable(done, 8) {
         return Err(status::BAD_POINTER);
     }
@@ -162,6 +197,14 @@ pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, 
         }
         f.shared.clone()
     };
+    // The ability, in force now (it may have been dropped, or gone with a
+    // switch, since the file was opened).
+    let bit = if writing { ability::FILES_WRITE } else { ability::FILES_READ };
+    if sub.app.abilities() & bit == 0 {
+        log::refused(proc, &sub.app, bit, &shared.path(), "no longer in force", true);
+        return Err(status::DENIED);
+    }
+    let policy = if writing { write_policy(sub, &shared) } else { crate::sched::kthread::WRITE_BY_MODE };
     if len != 0 {
         let ok = if writing {
             crate::mm::memory::user_ptr_ok(buf, len as usize)
@@ -189,7 +232,8 @@ pub fn io(sub: &VeilSubsystem, handle: Handle, offset: u64, buf: u64, len: u64, 
                 result = Err(status::BAD_POINTER);
                 break;
             }
-            if let Err(e) = shared.write_at(offset + moved, &chunk[..n]) {
+            let w = crate::sched::kthread::with_write_policy(policy, || shared.write_at(offset + moved, &chunk[..n]));
+            if let Err(e) = w {
                 result = Err(vfs_status(e));
                 break;
             }
@@ -230,7 +274,52 @@ fn vfs_status(e: crate::fs::vfs::VfsError) -> Status {
 pub fn close(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Status> {
     // Dropped outside the lock: the last reference writes the file back.
     let f = sub.handles.lock().remove_if(handle, |o| matches!(o, Object::File(_))).ok_or(status::BAD_HANDLE)?;
-    drop(f);
+    if let Object::File(f) = f {
+        release(sub, f);
+    }
+    Ok(status::OK)
+}
+
+/// veil_file_sync(file): its entry, then every sector the disk cache holds
+/// dirty (the cache doesn't know which file a sector is: what other
+/// programs left there goes too, earlier than the lazy writer would).
+pub fn sync(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Status> {
+    let shared = {
+        let handles = sub.handles.lock();
+        let Some(Object::File(f)) = handles.get(handle) else { return Err(status::BAD_HANDLE) };
+        f.shared.clone()
+    };
+    let r = crate::sched::kthread::with_write_policy(crate::sched::kthread::WRITE_THROUGH, || shared.sync());
+    crate::fs::block::flush_all();
+    r.map(|()| status::OK).map_err(vfs_status)
+}
+
+/// veil_file_scratch(path, path_len).
+pub fn scratch(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64) -> Result<Status, Status> {
+    let app = &sub.app;
+    let path = resolve(&app.folder, &read_path(path, path_len)?);
+    sub.need(proc, ability::FILES_WRITE, &path)?;
+    // Inside the app's own folder, and not all of it: its settings and
+    // data stay written through.
+    if !app.owns(&path) || path.eq_ignore_ascii_case(&app.folder) {
+        log::refused(proc, app, ability::FILES_WRITE, &path, "a scratch folder must be inside the app's own folder", false);
+        return Err(status::DENIED);
+    }
+    match crate::nt::file::native_stat(&path) {
+        Some((true, _, _)) => {}
+        Some(_) => return Err(status::INVALID_ARGUMENT),
+        None => return Err(status::NOT_FOUND),
+    }
+    {
+        let mut list = sub.scratch.lock();
+        if !list.iter().any(|f| f.eq_ignore_ascii_case(&path)) {
+            if list.len() >= SCRATCH_MAX {
+                return Err(status::NO_MEMORY);
+            }
+            list.push(path.clone());
+        }
+    }
+    log::grant(proc, app, alloc::format!("scratch folder {} (written back)", path));
     Ok(status::OK)
 }
 

@@ -387,6 +387,11 @@ pub fn forget_writer(pid: u32) {
         return;
     }
     if let Some(i) = WRITER_PID.iter().position(|p| p.load(Ordering::Acquire) == pid) {
+        // What it wrote, for the record once MODE can no longer show it.
+        let (through, back) = (WRITER_THROUGH[i].load(Ordering::Relaxed), WRITER_BACK[i].load(Ordering::Relaxed));
+        if through + back != 0 {
+            crate::serial_println!("[DISK] pid {} ended: wrote {} KiB through, {} KiB to the cache", pid, through / 2, back / 2);
+        }
         WRITER_THROUGH[i].store(0, Ordering::Relaxed);
         WRITER_BACK[i].store(0, Ordering::Relaxed);
         WRITER_PID[i].store(0, Ordering::Release);
@@ -485,10 +490,16 @@ impl Disk {
     /// veil_file_write, a FAT update for it), so a program held in Security
     /// Mode writes through on a Performance system, and one held in
     /// Performance Mode writes back on a Security system. Kernel threads
-    /// (pid 0) follow the system.
+    /// (pid 0) follow the system. A native app's file writes say for
+    /// themselves (kthread::with_write_policy, native/file.rs): written back
+    /// only with the perf.writeback grant or in a scratch folder.
     pub fn write(&self, lba: u64, buf: &[u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
-        let perf = crate::security::policy::performance_here();
+        let perf = match crate::sched::kthread::write_policy() {
+            crate::sched::kthread::WRITE_THROUGH => false,
+            crate::sched::kthread::WRITE_BACK => true,
+            _ => crate::security::policy::performance_here(),
+        };
         count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         let mut d = self.inner.lock();
         if !d.may_write(lba, count as u64) {

@@ -28,6 +28,7 @@
 
 pub mod log;
 mod file;
+pub mod grants;
 pub mod hw;
 pub mod mesh;
 pub mod mode;
@@ -82,12 +83,27 @@ pub struct App {
 pub struct AppMode {
     performance: core::sync::atomic::AtomicBool,
     abilities: core::sync::atomic::AtomicU64,
+    /// What it gave up for good (veil_ability_drop, sec.drop): never in
+    /// force again, in either mode.
+    dropped: core::sync::atomic::AtomicU64,
 }
 
 impl App {
-    /// The abilities in force now: `base` and the grants of its mode.
+    /// The abilities in force now: `base` and the grants of its mode, less
+    /// what it dropped.
     pub fn abilities(&self) -> u64 {
-        self.mode.abilities.load(core::sync::atomic::Ordering::Acquire)
+        use core::sync::atomic::Ordering;
+        self.mode.abilities.load(Ordering::Acquire) & !self.mode.dropped.load(Ordering::Acquire)
+    }
+
+    /// What it dropped for good.
+    pub fn dropped(&self) -> u64 {
+        self.mode.dropped.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Give up `bits` for good (grants.rs): gone from every profile at once.
+    pub fn drop_abilities(&self, bits: u64) {
+        self.mode.dropped.fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
     }
 
     /// Does it run in Performance Mode now (its profile's mode)?
@@ -106,16 +122,17 @@ impl App {
         Arc::new(AppMode {
             performance: core::sync::atomic::AtomicBool::new(performance),
             abilities: core::sync::atomic::AtomicU64::new(base | if performance { performance_grants } else { security_grants }),
+            dropped: core::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// Put its other profile in force (mode.rs, at the end of a switch):
     /// the grants of the mode it leaves are gone at once, whether or not it
-    /// answered the switch. Abilities it dropped for good (`dropped`) stay
-    /// dropped.
-    pub fn set_profile(&self, performance: bool, dropped: u64) {
+    /// answered the switch. Abilities it dropped for good stay dropped
+    /// (`abilities` masks them).
+    pub fn set_profile(&self, performance: bool) {
         use core::sync::atomic::Ordering;
-        self.mode.abilities.store(self.profile(performance) & !dropped, Ordering::Release);
+        self.mode.abilities.store(self.profile(performance), Ordering::Release);
         self.mode.performance.store(performance, Ordering::Release);
     }
 
@@ -208,6 +225,9 @@ pub struct VeilSubsystem {
     placement: spin::Mutex<hw::Placed>,
     /// Its mode events and the switch it is in (mode.rs).
     modes: mode::ModeQueue,
+    /// Folders inside its own whose files are written back
+    /// (veil_file_scratch), as VFS paths.
+    scratch: spin::Mutex<Vec<String>>,
 }
 
 impl VeilSubsystem {
@@ -222,6 +242,7 @@ impl VeilSubsystem {
             windows: false,
             placement: spin::Mutex::new(placed.unwrap_or_default()),
             modes: mode::ModeQueue::new(),
+            scratch: spin::Mutex::new(Vec::new()),
         }
     }
 
@@ -256,13 +277,21 @@ impl VeilSubsystem {
         Ok(self.module.lock().get_or_insert(m).clone())
     }
 
-    /// Ok if the app declared `bit`; else the refusal is logged and the
-    /// call gets VEIL_DENIED.
+    /// Ok if `bit` is in force; else the refusal is logged and the call
+    /// gets VEIL_DENIED. The log says why: given up (sec.drop), only in the
+    /// other mode's profile, or not declared at all.
     fn need(&self, proc: &Process, bit: u64, target: &str) -> Result<(), Status> {
         if self.app.abilities() & bit != 0 {
             return Ok(());
         }
-        log::refused(proc, &self.app, bit, target, "not declared in its manifest", true);
+        let why = if self.app.dropped() & bit != 0 {
+            "given up for good with sec.drop"
+        } else if self.app.profile(!self.app.performance()) & bit != 0 {
+            if self.app.performance() { "only in its Security Mode profile" } else { "only in its Performance Mode profile" }
+        } else {
+            "not declared in its manifest"
+        };
+        log::refused(proc, &self.app, bit, target, why, true);
         Err(status::DENIED)
     }
 }
@@ -273,11 +302,15 @@ const IMPLEMENTED: &[u64] = &[
     call::MEM_ALLOC,
     call::MEM_FREE,
     call::MEM_PROTECT,
+    call::MEM_SEAL,
+    call::ABILITY_DROP,
     call::FILE_OPEN,
     call::FILE_READ,
     call::FILE_WRITE,
     call::FILE_CLOSE,
     call::FILE_STAT,
+    call::FILE_SYNC,
+    call::FILE_SCRATCH,
     call::CONSOLE_WRITE,
     call::THREAD_START,
     call::THREAD_EXIT,
@@ -323,6 +356,8 @@ const BRIDGE_LEAVES: &[u64] = &[
     call::FILE_WRITE,
     call::FILE_CLOSE,
     call::FILE_STAT,
+    call::FILE_SYNC,
+    call::FILE_SCRATCH,
     call::CONSOLE_WRITE,
     call::MESH_OUTPUT,
 ];
@@ -379,16 +414,27 @@ impl Subsystem for VeilSubsystem {
         let proc: &Arc<Process> = &proc;
         ret(match id {
             call::EXIT => process::exit(proc, &self.app, a0 as u32 as i32),
-            call::MEM_ALLOC => process::mem_alloc(proc, &self.app, self.run.as_deref(), a0, a1 as u32, a2),
+            call::MEM_ALLOC => if a1 as u32 & veil_abi::prot::SECRET != 0 {
+                self.need(proc, veil_abi::ability::SEC_SECRET, "secret memory")
+            } else {
+                Ok(())
+            }
+            .and_then(|_| process::mem_alloc(proc, &self.app, self.run.as_deref(), a0, a1 as u32, a2)),
+            call::MEM_SEAL => self
+                .need(proc, veil_abi::ability::SEC_SEAL, "sealing memory")
+                .and_then(|_| process::mem_seal(proc, &self.app, a0, a1)),
+            call::ABILITY_DROP => grants::drop_abilities(self, proc, a0),
             call::MEM_FREE => process::mem_free(proc, self.run.as_deref(), a0),
             call::MEM_PROTECT => process::mem_protect(proc, &self.app, a0, a1, a2 as u32),
             call::FILE_OPEN => file::open(self, proc, a0, a1, a2 as u32, a3),
             call::FILE_READ | call::FILE_WRITE => match a4 {
-                Some(done) => file::io(self, a0, a1, a2, a3, done, id == call::FILE_WRITE),
+                Some(done) => file::io(self, proc, a0, a1, a2, a3, done, id == call::FILE_WRITE),
                 None => Err(status::BAD_POINTER),
             },
             call::FILE_CLOSE => file::close(self, a0),
             call::FILE_STAT => file::stat(self, proc, a0, a1, a2),
+            call::FILE_SYNC => file::sync(self, a0),
+            call::FILE_SCRATCH => file::scratch(self, proc, a0, a1),
             call::CONSOLE_WRITE => file::console_write(proc, a0, a1),
             call::THREAD_START => thread::start(self, proc, a0, a1, a2 as u32, a3),
             call::THREAD_EXIT => thread::exit(proc, a0 as u32),
@@ -405,7 +451,7 @@ impl Subsystem for VeilSubsystem {
             call::WAKE => thread::wake(proc, a0, a1 as u32),
             call::SYS_VERSION => put(a0, veil_abi::ABI_VERSION).map(|()| status::OK),
             call::SYS_HAS => Ok(self.has(a0) as Status),
-            call::SYS_TOPOLOGY => thread::topology(self, a0),
+            call::SYS_TOPOLOGY => thread::topology(self, proc.pid, a0),
             call::SYS_CLOCK => put(a0, crate::arch::time::now_ns()).map(|()| status::OK),
             call::UI_OPEN => ui::open(self, proc, a0, a1),
             call::UI_CLOSE => ui::close(self, a0),
@@ -421,7 +467,7 @@ impl Subsystem for VeilSubsystem {
             call::MESH_OUTPUT => mesh::output(self, a0, a1),
             call::HW_LIST => hw::list(self, proc, a0 as u32, a1, a2, a3),
             call::HW_PLACE => hw::place(self, proc, a0, a1),
-            call::HW_PLACEMENT => hw::current(self, a0 as u32, a1),
+            call::HW_PLACEMENT => hw::current(self, proc.pid, a0 as u32, a1),
             call::MODE_GET => mode::get_info(self, proc, a0),
             call::MODE_NEXT_EVENT => mode::next_event(self, a0, a1),
             call::MODE_READY => mode::ready(self, proc),
@@ -439,6 +485,8 @@ impl Subsystem for VeilSubsystem {
                 Object::Window(w) => windows.push(w),
                 // Its jobs on other nodes are called off.
                 Object::MeshJob(j) => j.cancel(),
+                // Written back or through as its writes were.
+                Object::File(f) => file::release(self, f),
                 _ => {}
             }
         }
@@ -455,6 +503,14 @@ impl Subsystem for VeilSubsystem {
 
     fn veil(&self) -> Option<&VeilSubsystem> {
         Some(self)
+    }
+}
+
+/// A native app or bridged Windows program was just built (the loader,
+/// before its first thread runs): what follows its grants is set up.
+pub fn grants_started(proc: &Process) {
+    if let Some(v) = proc.subsystem.veil() {
+        grants::refresh(proc, v, false);
     }
 }
 

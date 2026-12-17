@@ -7,7 +7,8 @@
 //! - safe wrappers over every function in `veil.dll` ([`console`], [`fs`],
 //!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], [`hw`] for the
 //!   hardware view and placement, [`mode`] for Security/Performance Mode
-//!   and its switches, and [`crew`] for running work on every CPU);
+//!   and its switches, [`ability`] for giving abilities up, and [`crew`]
+//!   for running work on every CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -59,11 +60,15 @@ pub mod ffi {
         pub fn veil_mem_alloc(size: u64, protect: u32, out: *mut *mut u8) -> Status;
         pub fn veil_mem_free(base: *mut u8) -> Status;
         pub fn veil_mem_protect(base: *mut u8, size: u64, protect: u32) -> Status;
+        pub fn veil_mem_seal(base: *mut u8, size: u64) -> Status;
         pub fn veil_file_open(path: *const u8, path_len: u64, flags: u32, out: *mut Handle) -> Status;
         pub fn veil_file_read(file: Handle, offset: u64, buf: *mut u8, len: u64, done: *mut u64) -> Status;
         pub fn veil_file_write(file: Handle, offset: u64, buf: *const u8, len: u64, done: *mut u64) -> Status;
         pub fn veil_file_close(file: Handle) -> Status;
         pub fn veil_file_stat(path: *const u8, path_len: u64, info: *mut FileInfo) -> Status;
+        pub fn veil_file_sync(file: Handle) -> Status;
+        pub fn veil_file_scratch(path: *const u8, path_len: u64) -> Status;
+        pub fn veil_ability_drop(abilities: u64) -> Status;
         pub fn veil_console_write(text: *const u8, len: u64) -> Status;
         pub fn veil_thread_start(entry: ThreadFn, arg: *mut u8, cpu: u32, out: *mut Handle) -> Status;
         pub fn veil_thread_exit(code: u32) -> Status;
@@ -250,6 +255,19 @@ pub mod hw {
         let mut p = Placement::default();
         check(unsafe { super::ffi::veil_hw_placement(hw_class::CPU, &mut p) })?;
         Ok(p)
+    }
+}
+
+pub mod ability {
+    //! The app's abilities (NATIVE_ABI_DESIGN.md §7, §10).
+    use super::{check, Result};
+    pub use veil_abi::ability::*;
+
+    /// Gives up `abilities` (`veil::abi::ability` bits) for good, in both
+    /// modes: for example `FILES_READ | FILES_WRITE` once its files are
+    /// loaded. Needs the `sec.drop` grant (which can drop itself).
+    pub fn drop(abilities: u64) -> Result<()> {
+        check(unsafe { super::ffi::veil_ability_drop(abilities) }).map(|_| ())
     }
 }
 
@@ -706,11 +724,29 @@ pub mod mem {
     pub use veil_abi::prot;
 
     /// Reserves and commits whole pages: at least `size` bytes with
-    /// `protect` (`prot::*`).
+    /// `protect` (`prot::*`). With `prot::SECRET` (the `sec.secret` grant)
+    /// the memory is secret: no other program can read or write it, it is
+    /// left out of the kernel's logs and so of crash reports, and a switch
+    /// to Security Mode wipes it.
     pub fn alloc(size: usize, protect: u32) -> Result<*mut u8> {
         let mut p = core::ptr::null_mut();
         check(unsafe { super::ffi::veil_mem_alloc(size as u64, protect, &mut p) })?;
         Ok(p)
+    }
+
+    /// Secret memory ([`alloc`] with `prot::READ | prot::WRITE |
+    /// prot::SECRET`): needs the `sec.secret` grant.
+    pub fn alloc_secret(size: usize) -> Result<*mut u8> {
+        alloc(size, prot::READ | prot::WRITE | prot::SECRET)
+    }
+
+    /// Seals the pages covering `base .. base + size` (the `sec.seal`
+    /// grant): their protection can't change again and the region can't be
+    /// freed while the app runs, in either mode. They must be in one region
+    /// [`alloc`] gave, or in the app's image, and none may be writable and
+    /// executable. `base` must be page-aligned.
+    pub fn seal(base: *const u8, size: usize) -> Result<()> {
+        check(unsafe { super::ffi::veil_mem_seal(base as *mut u8, size as u64) }).map(|_| ())
     }
 
     /// Frees a region [`alloc`] gave.
@@ -775,6 +811,14 @@ pub mod fs {
             }
         }
 
+        /// Makes what was written to the file durable: on the disk when
+        /// this returns. Writes are written through anyway unless the app
+        /// has `perf.writeback` in force or the file is in a [`scratch`]
+        /// folder.
+        pub fn sync(&self) -> Result<()> {
+            check(unsafe { super::ffi::veil_file_sync(self.0) }).map(|_| ())
+        }
+
         /// The kernel's handle.
         pub fn handle(&self) -> Handle {
             self.0
@@ -792,6 +836,14 @@ pub mod fs {
         let mut info = FileInfo { size: core::mem::size_of::<FileInfo>() as u32, ..Default::default() };
         check(unsafe { super::ffi::veil_file_stat(path.as_ptr(), path.len() as u64, &mut info) })?;
         Ok(info)
+    }
+
+    /// Marks `path`, a folder strictly inside the app's own, as scratch:
+    /// files opened in it from now on are written back (kept in the cache)
+    /// rather than through, in either mode, because the app can afford to
+    /// lose them. Needs `files.write`; at most 16 folders.
+    pub fn scratch(path: &str) -> Result<()> {
+        check(unsafe { super::ffi::veil_file_scratch(path.as_ptr(), path.len() as u64) }).map(|_| ())
     }
 
     /// Whether `e` means the file isn't there.

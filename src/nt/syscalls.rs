@@ -182,7 +182,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         sys::VEIL_DEBUG_PRINT => {
             let n = (a1 as usize).min(1024);
-            if ptr_ok(a0, n) {
+            // Not from a program holding secret memory (sec.secret): the
+            // log ends up in crash reports.
+            if ptr_ok(a0, n) && !crate::native::grants::holds_secret(proc.pid) {
                 let text = unsafe { core::slice::from_raw_parts(a0 as *const u8, n) };
                 crate::serial_println!("[DEBUG {}] {}", proc.pid, alloc::string::String::from_utf8_lossy(text).trim_end());
             }
@@ -373,8 +375,13 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
     if writing && proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         let at = if ptr_ok(offset, 8) { unsafe { *(offset as *const i64) } } else { -99 };
         let n = length.min(40);
-        let text: alloc::string::String = unsafe { core::slice::from_raw_parts(buffer as *const u8, n) }
-            .iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
+        // Secret memory (sec.secret) stays out of the trace.
+        let text: alloc::string::String = if proc.vad.lock().is_secret(buffer, n as u64) {
+            alloc::string::String::from("(secret memory)")
+        } else {
+            unsafe { core::slice::from_raw_parts(buffer as *const u8, n) }
+                .iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect()
+        };
         crate::serial_println!("[IO] pid {}: write {:#x} {} bytes at {} {:?}", proc.pid, handle, length, at, text);
     }
     match object(proc, handle) {
@@ -672,6 +679,10 @@ fn map_view(proc: &Process, file: u64, offset: u64, size: u64, out: u64) -> NtSt
 
 /// VEIL_UNMAP_VIEW(addr): not one of these views if it fails.
 fn unmap_view(proc: &Process, addr: u64) -> NtStatus {
+    // Sealed (veil_mem_seal): stays until the program ends.
+    if proc.vad.lock().sealed_region_at(addr) {
+        return status::ACCESS_DENIED;
+    }
     match crate::nt::demand::remove_view(addr) {
         Some((base, _, stale)) => {
             // Its pages leave other CPUs' TLBs before the address can be

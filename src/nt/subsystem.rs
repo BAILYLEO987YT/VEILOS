@@ -1856,7 +1856,12 @@ impl Subsystem for WindowsSubsystem {
             0x112E => {
                 // OutputDebugStringA/W (one ID): the serial log is the debugger.
                 // A wide string shows up as a zero second byte.
-                crate::serial_println!("[WIN32] OutputDebugString: {}", read_debug_string(arg0));
+                // Not from a program holding secret memory (sec.secret): the
+                // log ends up in crash reports.
+                let pid = unsafe { (*crate::sched::kthread::current_user()).pid };
+                if !crate::native::grants::holds_secret(pid) {
+                    crate::serial_println!("[WIN32] OutputDebugString: {}", read_debug_string(arg0));
+                }
                 0
             }
             0x112F => {

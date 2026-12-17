@@ -37,8 +37,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 use veil_abi::{
-    ability, hw_class, hw_flags, place_flags, place_source, placement, power_class, spread, status, HwDevice, HwFilter,
-    PlaceRequest, Placement, Status, PREFER_MAX,
+    ability, hw_class, hw_flags, place_flags, place_request, place_source, placement, power_class, spread, status, HwDevice,
+    HwFilter, PlaceRequest, Placement, Status, PREFER_MAX,
 };
 
 use super::{get, put, App, VeilSubsystem};
@@ -224,8 +224,11 @@ fn filter_ok(f: &HwFilter) -> bool {
 
 /// The set `request` asks for, for `app`, chosen inside the user's rule
 /// (which also replaces the objective). `source`: who asks (MANIFEST or
-/// APP). Err(NOT_FOUND) if no CPU meets the requirements.
-pub fn choose(app: &App, request: &PlaceRequest, mut source: u32) -> Result<Placed, Status> {
+/// APP). Err(NOT_FOUND) if no CPU meets the requirements. CPUs reserved
+/// for `pid` (perf.cores) count as free; those reserved for another program
+/// are left out, unless that would leave nothing (threads then start where
+/// they can: nt::process::start_thread).
+pub fn choose(app: &App, pid: u32, request: &PlaceRequest, mut source: u32) -> Result<Placed, Status> {
     let cpus = cpuinfo::cpus();
     let kinds = cpuinfo::kinds();
     let mut cand = base_set(app);
@@ -261,6 +264,10 @@ pub fn choose(app: &App, request: &PlaceRequest, mut source: u32) -> Result<Plac
     if cand == 0 {
         return Err(status::NOT_FOUND);
     }
+    let usable = cand & crate::arch::smp::usable_by(pid);
+    if usable != 0 {
+        cand = usable;
+    }
     for f in &request.prefer[..(request.prefer_count as usize).min(PREFER_MAX)] {
         let n = filter(cand, f, &cpus, kinds);
         if n != 0 {
@@ -286,7 +293,7 @@ pub fn initial(app: &App) -> Option<Placed> {
     }
     let request = PlaceRequest { objective: app.placement, ..Default::default() };
     // No requirements, so it can't fail; were it to, the app runs anywhere.
-    choose(app, &request, place_source::MANIFEST).ok()
+    choose(app, 0, &request, place_source::MANIFEST).ok()
 }
 
 /// How the log and HW APPS describe a placement.
@@ -307,6 +314,9 @@ pub fn describe(p: &Placed) -> String {
     if p.flags & place_flags::SIMULATED != 0 {
         s.push_str(", core kinds simulated (HW SIMULATE)");
     }
+    if p.flags & place_flags::RESERVED != 0 {
+        s.push_str(", reserved");
+    }
     s
 }
 
@@ -314,23 +324,45 @@ pub fn describe(p: &Placed) -> String {
 
 /// The CPUs the app may pin threads to now: with the crew ability, its
 /// placement; without a placement, every CPU but 0 (and 0 too with
-/// crew.all_cpus).
-pub fn pinnable(sub: &VeilSubsystem) -> u64 {
+/// crew.all_cpus). Never a CPU reserved for another program (`pid` is the
+/// app's own).
+pub fn pinnable(sub: &VeilSubsystem, pid: u32) -> u64 {
     let a = sub.app.abilities();
     if a & ability::CREW == 0 {
         return 0;
     }
+    let usable = crate::arch::smp::usable_by(pid);
     let placed = sub.placement.lock().cpus;
     if placed != 0 {
-        return placed & online();
+        return placed & usable;
     }
-    online() & if a & ability::CREW_ALL_CPUS != 0 { !0 } else { !1 }
+    usable & if a & ability::CREW_ALL_CPUS != 0 { !0 } else { !1 }
 }
 
-/// Where new threads start: the placement, else `base_set`.
-fn start_set(sub: &VeilSubsystem) -> u64 {
+/// Where new threads start: the placement, else `base_set`, less CPUs
+/// reserved for other programs.
+fn start_set(sub: &VeilSubsystem, pid: u32) -> u64 {
     let placed = sub.placement.lock().cpus;
-    if placed != 0 { placed & online() } else { base_set(&sub.app) }
+    let set = if placed != 0 { placed & online() } else { base_set(&sub.app) };
+    let usable = set & crate::arch::smp::usable_by(pid);
+    if usable != 0 { usable } else { set }
+}
+
+/// Give back the app's reserved CPUs (perf.cores no longer in force): its
+/// placement stays the same CPUs, no longer its alone. The mask given back.
+pub fn unreserve(proc: &Process, sub: &VeilSubsystem) -> u64 {
+    let freed = crate::arch::smp::release_reserved(proc.pid);
+    if freed != 0 {
+        sub.placement.lock().flags &= !place_flags::RESERVED;
+        crate::serial_println!("[HW] pid {} ({}): reserved CPUs {} given back", proc.pid, sub.app.id, cpuinfo::format_cpus(freed));
+    }
+    freed
+}
+
+/// Nothing but the boot thread (an AP's park loop) and `pid`'s own threads
+/// is on `cpu`: it can be reserved for `pid`.
+fn only_its_own(cpu: usize, pid: u32) -> bool {
+    crate::sched::kthread::threads_on(cpu).iter().all(|t| t.boot || t.pid == pid)
 }
 
 /// veil_hw_list(class, out, capacity, count).
@@ -356,8 +388,8 @@ pub fn list(sub: &VeilSubsystem, proc: &Process, class: u32, out: u64, capacity:
     };
     let cpus = cpuinfo::cpus();
     let total = cpus.iter().flatten().count() as u64;
-    let pin = pinnable(sub);
-    let start = start_set(sub);
+    let pin = pinnable(sub, proc.pid);
+    let start = start_set(sub, proc.pid);
     let vendor = cpuinfo::vendor();
     let name = cpuinfo::brand();
     let (family, model, _) = cpuinfo::signature();
@@ -420,7 +452,7 @@ pub fn place(sub: &VeilSubsystem, proc: &Process, request: u64, out: u64) -> Res
     }
     let valid = placement::NAMES.iter().any(|(p, _)| *p == req.objective)
         && matches!(req.spread, spread::ALL | spread::ONE)
-        && req.flags == 0
+        && req.flags & !place_request::RESERVE == 0
         && req.prefer_count as usize <= PREFER_MAX
         && filter_ok(&req.require)
         && req.prefer[..req.prefer_count as usize].iter().all(filter_ok);
@@ -430,13 +462,39 @@ pub fn place(sub: &VeilSubsystem, proc: &Process, request: u64, out: u64) -> Res
     if !crate::mm::memory::user_ptr_writable(out, core::mem::size_of::<Placement>()) {
         return Err(status::BAD_POINTER);
     }
-    let p = match choose(&sub.app, &req, place_source::APP) {
+    let reserve = req.flags & place_request::RESERVE != 0;
+    if reserve {
+        sub.need(proc, ability::PERF_CORES, "reserved CPUs")?;
+    }
+    let mut p = match choose(&sub.app, proc.pid, &req, place_source::APP) {
         Ok(p) => p,
         Err(e) => {
             crate::serial_println!("[HW] pid {} ({}): no CPU meets its placement's requirements", proc.pid, sub.app.id);
             return Err(e);
         }
     };
+    if reserve {
+        // The CPUs of the set nothing else runs on become its own (those it
+        // had and doesn't keep go back). The user's APP_PLACEMENT already
+        // narrowed the set.
+        let pid = proc.pid;
+        let got = crate::arch::smp::reserve_set(pid, p.cpus, req.spread == spread::ONE, |c| only_its_own(c, pid));
+        if got == 0 {
+            crate::serial_println!(
+                "[HW] pid {} ({}): none of CPUs {} can be reserved (other threads run there, or it would leave no CPU to the rest)",
+                pid, sub.app.id, cpuinfo::format_cpus(p.cpus)
+            );
+            return Err(status::BUSY);
+        }
+        p.cpus = got;
+        p.flags |= place_flags::RESERVED;
+        // Device interrupts go elsewhere (the I/O APIC's and the USB
+        // controller's already go to CPU 0, which is never reserved).
+        crate::nt::ntos::pnp::steer_interrupts_off(got);
+    } else {
+        // A placement without reserving replaces one that reserved.
+        unreserve(proc, sub);
+    }
     *sub.placement.lock() = p;
     proc.placed_cpus.store(p.cpus, Ordering::Release);
     crate::serial_println!("[HW] pid {} ({}) placed on {}", proc.pid, sub.app.id, describe(&p));
@@ -446,7 +504,7 @@ pub fn place(sub: &VeilSubsystem, proc: &Process, request: u64, out: u64) -> Res
 }
 
 /// veil_hw_placement(class, out).
-pub fn current(sub: &VeilSubsystem, class: u32, out: u64) -> Result<Status, Status> {
+pub fn current(sub: &VeilSubsystem, pid: u32, class: u32, out: u64) -> Result<Status, Status> {
     match class {
         hw_class::CPU => {}
         hw_class::GPU => return Err(status::NOT_IMPLEMENTED),
@@ -457,6 +515,6 @@ pub fn current(sub: &VeilSubsystem, class: u32, out: u64) -> Result<Status, Stat
         return Err(status::TOO_SMALL);
     }
     let p = *sub.placement.lock();
-    put(out, granted(&p, start_set(sub)))?;
+    put(out, granted(&p, start_set(sub, pid)))?;
     Ok(status::OK)
 }

@@ -41,9 +41,10 @@ fn online() -> u64 {
 
 /// The CPUs the app may pin threads to: none without the crew ability;
 /// with it its placement (hw.rs) if it has one, else every CPU but 0, and
-/// CPU 0 too with crew.all_cpus.
-fn allowed(sub: &VeilSubsystem) -> u64 {
-    super::hw::pinnable(sub)
+/// CPU 0 too with crew.all_cpus. Never a CPU reserved for another
+/// program (perf.cores).
+fn allowed(sub: &VeilSubsystem, pid: u32) -> u64 {
+    super::hw::pinnable(sub, pid)
 }
 
 /// Ok if the app may pin threads to every CPU in `cpus` (online ones);
@@ -52,6 +53,13 @@ fn allowed(sub: &VeilSubsystem) -> u64 {
 /// has crew.all_cpus or the user put it there.
 fn may_pin(sub: &VeilSubsystem, proc: &Process, cpus: u64) -> Result<(), Status> {
     sub.need(proc, ability::CREW, "pinning threads to CPUs")?;
+    // A CPU another program reserved (perf.cores) is its alone.
+    let taken = cpus & online() & !crate::arch::smp::usable_by(proc.pid);
+    if taken != 0 {
+        let target = alloc::format!("CPUs {}", crate::arch::cpuinfo::format_cpus(taken));
+        super::log::refused(proc, &sub.app, ability::CREW, &target, "reserved for another program", false);
+        return Err(status::BUSY);
+    }
     let placed = *sub.placement.lock();
     if placed.cpus != 0 {
         if cpus & !placed.cpus != 0 {
@@ -217,7 +225,7 @@ pub fn crew_create(sub: &VeilSubsystem, proc: &Arc<Process>, spec: u64, out: u64
         return Err(status::BAD_POINTER);
     }
     sub.need(proc, ability::CREW, "starting a crew")?;
-    let cpus = if spec.cpus == 0 { allowed(sub) } else { spec.cpus };
+    let cpus = if spec.cpus == 0 { allowed(sub, proc.pid) } else { spec.cpus };
     if cpus & !online() != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -294,14 +302,14 @@ pub fn wake(proc: &Process, addr: u64, count: u32) -> Result<Status, Status> {
 }
 
 /// veil_sys_topology(out).
-pub fn topology(sub: &VeilSubsystem, out: u64) -> Result<Status, Status> {
+pub fn topology(sub: &VeilSubsystem, pid: u32, out: u64) -> Result<Status, Status> {
     const SIZE: usize = core::mem::size_of::<Topology>();
     let size: u32 = get(out)?;
     if (size as usize) < SIZE {
         return Err(status::TOO_SMALL);
     }
     let bits = crate::arch::smp::topology_bits();
-    let allowed = allowed(sub);
+    let allowed = allowed(sub, pid);
     let mut t = Topology { size: SIZE as u32, allowed, ..Default::default() };
     let mut count = 0;
     for cpu in 0..veil_abi::MAX_CPUS {

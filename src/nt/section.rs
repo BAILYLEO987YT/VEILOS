@@ -165,6 +165,12 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
     while done < size {
         let at = addr.wrapping_add(done);
         let n = (0x1000 - (at & 0xFFF)).min(size - done) as usize;
+        // Another program's secret memory (sec.secret) isn't written.
+        if target.pid != proc.pid && target.vad.lock().is_secret(at, n as u64) {
+            crate::nt::process::secret_refused(proc, &target, "write to");
+            result = if done == 0 { nt_abi::status::ACCESS_DENIED } else { STATUS_PARTIAL_COPY };
+            break;
+        }
         unsafe { core::ptr::copy_nonoverlapping((buf + done) as *const u8, page.as_mut_ptr(), n) };
         let ok = crate::mm::address_space::with(target.cr3, || {
             // Brings the page in if it isn't yet.

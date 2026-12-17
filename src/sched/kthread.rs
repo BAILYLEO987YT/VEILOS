@@ -52,6 +52,42 @@ pub const USER_SLICE_MS: u64 = 10;
 pub const FOREGROUND_SLICE_MS: u64 = 30;
 /// The process owning the focused window (desktop.rs), 0 for none.
 pub static FOREGROUND_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// A native app with the perf.slice grant, on a CPU reserved for it
+/// (perf.cores): what's left on such a CPU is its own threads and the
+/// CPU's park loop, which needs a turn now and then (S3 sleep stops each
+/// CPU there).
+pub const RESERVED_SLICE_MS: u64 = 100;
+
+/// Processes whose threads have the perf.slice grant in force (native
+/// apps, NATIVE_ABI_DESIGN.md §10): FOREGROUND_SLICE_MS wherever they run,
+/// focused or not, and RESERVED_SLICE_MS on CPUs reserved for them. A
+/// lock-free table, read by the timer.
+const LONG_SLICE_SLOTS: usize = 32;
+static LONG_SLICE: [core::sync::atomic::AtomicU32; LONG_SLICE_SLOTS] = [const { core::sync::atomic::AtomicU32::new(0) }; LONG_SLICE_SLOTS];
+
+/// `pid` has (`on`) or no longer has the perf.slice grant. False if the
+/// table is full (it then runs with the usual slices).
+pub fn set_long_slice(pid: u32, on: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    if pid == 0 {
+        return false;
+    }
+    let at = LONG_SLICE.iter().position(|p| p.load(Ordering::Acquire) == pid);
+    match (at, on) {
+        (Some(_), true) => true,
+        (Some(i), false) => {
+            LONG_SLICE[i].store(0, Ordering::Release);
+            true
+        }
+        (None, false) => true,
+        (None, true) => LONG_SLICE.iter().any(|p| p.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire).is_ok()),
+    }
+}
+
+/// `pid` has long slices (perf.slice).
+pub fn long_slice(pid: u32) -> bool {
+    pid != 0 && LONG_SLICE.iter().any(|p| p.load(core::sync::atomic::Ordering::Acquire) == pid)
+}
 
 /// Saved state of a switched-out thread. `fx` (at offset 64) is the
 /// FXSAVE area, or the XSAVE area when the CPU has XSAVE (`smp::XSAVE_MASK`:
@@ -110,13 +146,24 @@ pub struct UserCtx {
     /// program's files, `acting_for`): whose mode its disk writes take
     /// (0: its own). Only this thread reads or writes it.
     pub acting_for: u32,
+    /// How the disk writes it makes now go (`with_write_policy`): one of
+    /// the WRITE_* values. Only this thread reads or writes it.
+    pub write_policy: u8,
 }
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0 }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0, write_policy: WRITE_BY_MODE }
     }
 }
+
+/// `UserCtx::write_policy`: as the mode of the program the thread works
+/// for says (security::policy::performance_here)...
+pub const WRITE_BY_MODE: u8 = 0;
+/// ...through to the disk, whatever the mode...
+pub const WRITE_THROUGH: u8 = 1;
+/// ...or back, by the lazy writer (fs/block.rs).
+pub const WRITE_BACK: u8 = 2;
 
 struct Thread {
     id: u64,
@@ -484,14 +531,29 @@ pub fn spawn_user_on(cpu: usize, name: &'static str, cr3: u64, pid: u32, f: impl
 /// that may keep its CPU a long time without giving it back (a Windows
 /// driver starting, ntos/image.rs) goes where it can't freeze the desktop
 /// on the BSP. The CPU is woken to run it.
+///
+/// A CPU reserved for a native app (perf.cores) gets no kernel work: the
+/// thread goes to the least busy CPU that isn't reserved instead.
 pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> u64 {
+    let _placing = crate::arch::smp::PLACING.lock();
+    let cpu = crate::arch::smp::unreserved_or(cpu, 0);
     let id = spawn_for(cpu, name, 0, 0, STACK_SIZE, f);
     crate::arch::smp::wake_aps();
     id
 }
 
+/// On this CPU, unless it is reserved for another process than `pid`
+/// (perf.cores): then on the least busy CPU that isn't, as `spawn_on`. A
+/// driver's PsCreateSystemThread, for one, may run on an app's reserved CPU.
 fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
-    spawn_for(crate::arch::smp::cpu_index(), name, cr3, pid, stack_size, f)
+    let _placing = crate::arch::smp::PLACING.lock();
+    let here = crate::arch::smp::cpu_index();
+    let cpu = crate::arch::smp::unreserved_or(here, pid);
+    let id = spawn_for(cpu, name, cr3, pid, stack_size, f);
+    if cpu != here {
+        crate::arch::smp::wake_cpu(cpu);
+    }
+    id
 }
 
 /// A thread's stack. Windows code expects kernel addresses in the upper
@@ -720,7 +782,14 @@ pub fn preempt_from_timer() {
     let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
     // The focused program's longer slice is Performance Mode's: its own
     // mode, so one held in Security Mode keeps the usual slice.
-    let slice = if fg != 0 && current_pid() == fg && crate::security::policy::performance_of(fg) { FOREGROUND_SLICE_MS } else { USER_SLICE_MS };
+    let pid = current_pid();
+    let slice = if long_slice(pid) {
+        if crate::arch::smp::reserved_by(cpu) == pid { RESERVED_SLICE_MS } else { FOREGROUND_SLICE_MS }
+    } else if fg != 0 && pid == fg && crate::security::policy::performance_of(fg) {
+        FOREGROUND_SLICE_MS
+    } else {
+        USER_SLICE_MS
+    };
     let due = {
         let ct = CPUS[cpu].lock();
         now_ms().wrapping_sub(ct.slice_start) >= slice
@@ -728,6 +797,44 @@ pub fn preempt_from_timer() {
     if due {
         unsafe { reschedule(cpu, State::Ready, false) };
     }
+}
+
+/// A thread on a CPU's list, as `threads_on` describes it.
+pub struct ThreadInfo {
+    pub id: u64,
+    pub name: &'static str,
+    /// Its process (0: a kernel thread).
+    pub pid: u32,
+    /// The CPU's boot thread (the BSP's executor, an AP's park loop).
+    pub boot: bool,
+    pub state: &'static str,
+}
+
+/// The threads on `cpu` that haven't ended (HW CORES, and whether a CPU
+/// can be reserved: native/hw.rs).
+pub fn threads_on(cpu: usize) -> Vec<ThreadInfo> {
+    if cpu >= MAX_CPUS {
+        return Vec::new();
+    }
+    without_interrupts(|| {
+        let ct = CPUS[cpu].lock();
+        ct.threads
+            .iter()
+            .filter(|t| t.state != State::Dead)
+            .map(|t| ThreadInfo {
+                id: t.id,
+                name: t.name,
+                pid: t.user.pid,
+                boot: t.id == 0,
+                state: match t.state {
+                    State::Ready => "ready",
+                    State::Running => "running",
+                    State::Blocked => "waiting",
+                    State::Dead => "ended",
+                },
+            })
+            .collect()
+    })
 }
 
 /// The running thread's user state. The pointer stays valid while the
@@ -808,6 +915,23 @@ pub fn acting_for<T>(pid: u32, f: impl FnOnce() -> T) -> T {
     let r = f();
     unsafe { (*current_user()).acting_for = before };
     r
+}
+
+/// Run `f` with this thread's disk writes going `policy` (a WRITE_* value):
+/// a native app's file written back or through by its grants, not its mode
+/// (native/file.rs, NATIVE_ABI_DESIGN.md §10 perf.writeback). Per thread,
+/// like `acting_for`.
+pub fn with_write_policy<T>(policy: u8, f: impl FnOnce() -> T) -> T {
+    let u = current_user();
+    let before = unsafe { core::mem::replace(&mut (*u).write_policy, policy) };
+    let r = f();
+    unsafe { (*current_user()).write_policy = before };
+    r
+}
+
+/// The running thread's write policy (fs/block.rs).
+pub fn write_policy() -> u8 {
+    unsafe { (*current_user()).write_policy }
 }
 
 /// Set the running thread's kernel stack for syscalls and ring-3 interrupts,

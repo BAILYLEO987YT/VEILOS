@@ -219,7 +219,7 @@ fn complete(proc: &Process, v: &VeilSubsystem, answered: bool) {
         crate::serial_println!("[MODE] pid {}: hold not kept", proc.pid);
     }
     let performance = now == PolicyMode::Performance;
-    v.app.set_profile(performance, 0);
+    v.app.set_profile(performance);
     let mut revoked = 0u64;
     if !performance && sw.from == PolicyMode::Performance {
         // What only Performance Mode allows doesn't survive it, whatever
@@ -234,6 +234,9 @@ fn complete(proc: &Process, v: &VeilSubsystem, answered: bool) {
         }
         crate::fs::block::flush_all();
     }
+    // Long slices and reserved CPUs follow the profile now in force; secret
+    // memory is wiped on the way into Security Mode.
+    super::grants::refresh(proc, v, !performance && sw.from == PolicyMode::Performance);
     let flags = if now == sw.from {
         mode_flags::CANCELLED
     } else if answered {
@@ -554,6 +557,7 @@ pub fn poll(now: u64) {
 /// Process `pid` was reaped (PROCESSOR is held: nothing here takes it).
 pub fn process_gone(pid: u32) {
     let _ = policy::hold(pid, None);
+    super::grants::process_gone(pid);
     crate::fs::block::forget_writer(pid);
     IN_FLIGHT.lock().retain(|&p| p != pid);
     let mut emptied = false;

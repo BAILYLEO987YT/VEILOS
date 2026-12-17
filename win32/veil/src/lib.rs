@@ -42,11 +42,14 @@ veil_stubs! {
     veil_mem_alloc => MEM_ALLOC;
     veil_mem_free => MEM_FREE;
     veil_mem_protect => MEM_PROTECT;
+    veil_mem_seal => MEM_SEAL;
     veil_file_open => FILE_OPEN;
     veil_file_read => FILE_READ;
     veil_file_write => FILE_WRITE;
     veil_file_close => FILE_CLOSE;
     veil_file_stat => FILE_STAT;
+    veil_file_sync => FILE_SYNC;
+    veil_file_scratch => FILE_SCRATCH;
     veil_console_write => CONSOLE_WRITE;
     veil_thread_start => THREAD_START;
     veil_thread_exit => THREAD_EXIT;
@@ -80,6 +83,7 @@ veil_stubs! {
     veil_mode_get => MODE_GET;
     veil_mode_next_event => MODE_NEXT_EVENT;
     veil_mode_ready => MODE_READY;
+    veil_ability_drop => ABILITY_DROP;
 }
 
 /// The calls the runtime makes itself, through the stubs above (typed:

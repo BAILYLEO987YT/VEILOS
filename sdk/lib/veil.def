@@ -5,11 +5,14 @@ EXPORTS
     veil_mem_alloc
     veil_mem_free
     veil_mem_protect
+    veil_mem_seal
     veil_file_open
     veil_file_read
     veil_file_write
     veil_file_close
     veil_file_stat
+    veil_file_sync
+    veil_file_scratch
     veil_console_write
     veil_thread_start
     veil_thread_exit
@@ -43,6 +46,7 @@ EXPORTS
     veil_mode_get
     veil_mode_next_event
     veil_mode_ready
+    veil_ability_drop
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait

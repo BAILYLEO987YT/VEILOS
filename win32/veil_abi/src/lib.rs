@@ -45,7 +45,10 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// 1.4: N8 (the hardware view: `veil_hw_list`, `veil_hw_place`,
 /// `veil_hw_placement`). 1.5: N9 (modes: `veil_mode_get`,
 /// `veil_mode_next_event`, `veil_mode_ready`; the MODE window event).
-pub const ABI_VERSION: u32 = 1 << 16 | 5;
+/// 1.6: N9's grants (`veil_ability_drop`, `veil_file_sync`,
+/// `veil_file_scratch`, `veil_mem_seal`, `VEIL_MEM_SECRET`,
+/// `VEIL_PLACE_RESERVE`).
+pub const ABI_VERSION: u32 = 1 << 16 | 6;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -195,7 +198,12 @@ veil_calls! {
     /// Reserves and commits `size` bytes (rounded up to whole pages, zeroed)
     /// with `protect` (VEIL_PROT_*, always including VEIL_PROT_READ) and
     /// writes their address to `*out`. Writable and executable together is
-    /// refused (VEIL_DENIED) where the app's mode enforces W^X.
+    /// refused (VEIL_DENIED) where the app's mode enforces W^X. With
+    /// VEIL_MEM_SECRET (the sec.secret grant; not with VEIL_PROT_EXECUTE) the
+    /// memory is secret: no other program can read or write it, even in
+    /// Performance Mode, it is left out of logs and crash reports, and it
+    /// reads as zero after a switch to Security Mode (keep only what can be
+    /// made again).
     MEM_ALLOC = PROCESS + 0x01, "veil_mem_alloc", "VeilStatus", ("uint64_t size, uint32_t protect, void **out", 3);
     /// Frees a region `veil_mem_alloc` gave, by its address.
     MEM_FREE = PROCESS + 0x02, "veil_mem_free", "VeilStatus", ("void *base", 1);
@@ -203,6 +211,12 @@ veil_calls! {
     /// (`base` page-aligned, the range inside one region `veil_mem_alloc`
     /// gave) to `protect`, as for `veil_mem_alloc`.
     MEM_PROTECT = PROCESS + 0x03, "veil_mem_protect", "VeilStatus", ("void *base, uint64_t size, uint32_t protect", 3);
+    /// Seals the pages covering `base .. base + size` (`base` page-aligned,
+    /// inside one region `veil_mem_alloc` gave or the app's own image): their
+    /// protection can't change again and they can't be freed, until the app
+    /// ends, in either mode. Pages writable and executable together can't be
+    /// sealed (VEIL_DENIED). Needs the sec.seal grant.
+    MEM_SEAL = PROCESS + 0x04, "veil_mem_seal", "VeilStatus", ("void *base, uint64_t size", 2);
 
     /// Opens the file at `path` (UTF-8, `path_len` bytes, `/`-separated;
     /// relative to the app's own folder unless it starts with `/`) with
@@ -224,6 +238,15 @@ veil_calls! {
     /// `*info` (set `info->size` to `sizeof(VeilFileInfo)` first). Needs
     /// files.read.
     FILE_STAT = FILE + 0x04, "veil_file_stat", "VeilStatus", ("const char *path, uint64_t path_len, VeilFileInfo *info", 3);
+    /// Puts what was written to the file on the disk before returning:
+    /// for an app whose files are written back (perf.writeback, or a
+    /// scratch folder), the moments it needs them durable.
+    FILE_SYNC = FILE + 0x05, "veil_file_sync", "VeilStatus", ("VeilHandle file", 1);
+    /// Marks the folder at `path` (inside the app's own folder, not the
+    /// folder itself) as scratch until the app ends: files in it hold
+    /// what the app can make again (caches, temporary files), so they are
+    /// written back, not through, even in Security Mode. Needs files.write.
+    FILE_SCRATCH = FILE + 0x06, "veil_file_scratch", "VeilStatus", ("const char *path, uint64_t path_len", 2);
     /// Writes `len` bytes of UTF-8 text to the app's console (its terminal
     /// window, or the log when it has none).
     CONSOLE_WRITE = FILE + 0x80, "veil_console_write", "VeilStatus", ("const char *text, uint64_t len", 2);
@@ -380,6 +403,12 @@ veil_calls! {
     /// is waiting for an answer (none came, or its deadline passed and it
     /// was applied without one).
     MODE_READY = MODE + 0x02, "veil_mode_ready", "VeilStatus", ("void", 0);
+
+    /// Gives up `abilities` (VEIL_ABILITY_* bits) for good: in both modes,
+    /// until the app ends, whatever its manifest says (for example
+    /// files.write once its files are loaded). Handles already open lose
+    /// what the dropped abilities allowed. Needs the sec.drop grant.
+    ABILITY_DROP = ABILITY + 0x00, "veil_ability_drop", "VeilStatus", ("uint64_t abilities", 1);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -699,7 +728,7 @@ pub struct PlaceRequest {
     pub require: HwFilter,
     /// How many of `prefer` are used.
     pub prefer_count: u32,
-    /// None defined yet: 0.
+    /// [`place_request`] bits.
     pub flags: u32,
     /// Used in order where they leave a device, skipped where they don't.
     pub prefer: [HwFilter; PREFER_MAX],
@@ -732,6 +761,18 @@ pub mod place_source {
     pub const USER: u32 = 3;
 }
 
+/// `flags` in [`PlaceRequest`].
+pub mod place_request {
+    /// Reserve the CPUs chosen (the perf.cores grant, in Performance Mode):
+    /// no other program's thread, kernel work or device interrupt runs on
+    /// them while the app holds them. Only CPUs nothing else runs on now
+    /// are chosen (VEIL_BUSY if none is), never CPU 0, and at least one
+    /// other CPU is left for everything else. With VEIL_SPREAD_ONE one CPU,
+    /// else every one that qualifies. A placement without this flag, the
+    /// app ending, or a switch to Security Mode gives them back.
+    pub const RESERVE: u32 = 1;
+}
+
 /// `flags` in [`Placement`].
 pub mod place_flags {
     /// The objective asked for a kind of core the CPU doesn't have (it has
@@ -741,6 +782,8 @@ pub mod place_flags {
     pub const PREFERENCE_SKIPPED: u32 = 2;
     /// The cores' kinds are `HW SIMULATE`'s, not the hardware's.
     pub const SIMULATED: u32 = 4;
+    /// The CPUs are reserved for the app ([`super::place_request::RESERVE`]).
+    pub const RESERVED: u32 = 8;
 }
 
 /// Where an app runs ([`call::HW_PLACE`], [`call::HW_PLACEMENT`]).
@@ -874,6 +917,8 @@ pub mod prot {
     pub const READ: u32 = 1;
     pub const WRITE: u32 = 2;
     pub const EXECUTE: u32 = 4;
+    /// [`super::call::MEM_ALLOC`] only: secret memory (sec.secret).
+    pub const SECRET: u32 = 0x100;
 }
 
 /// `flags` for [`call::FILE_OPEN`]. Without CREATE the file must exist.
@@ -1302,7 +1347,7 @@ typedef struct VeilPlaceRequest {
     uint32_t spread;       /* VEIL_SPREAD_ALL, VEIL_SPREAD_ONE */
     VeilHwFilter require;  /* met, or VEIL_NOT_FOUND */
     uint32_t prefer_count; /* at most VEIL_PREFER_MAX */
-    uint32_t flags;        /* 0 */
+    uint32_t flags;        /* VEIL_PLACE_RESERVE */
     VeilHwFilter prefer[VEIL_PREFER_MAX]; /* in order, each skipped if it leaves nothing */
 } VeilPlaceRequest;
 
@@ -1313,7 +1358,7 @@ typedef struct VeilPlacement {
     uint64_t devices;      /* bit n: device n */
     uint32_t objective;    /* VEIL_PLACEMENT_* in force */
     uint32_t source;       /* VEIL_PLACED_BY_* */
-    uint32_t flags;        /* VEIL_PLACE_NO_SUCH_KIND, VEIL_PLACE_PREFERENCE_SKIPPED, VEIL_PLACE_SIMULATED */
+    uint32_t flags;        /* VEIL_PLACE_NO_SUCH_KIND, VEIL_PLACE_PREFERENCE_SKIPPED, VEIL_PLACE_SIMULATED, VEIL_PLACE_RESERVED */
     uint32_t reserved;
 } VeilPlacement;
 
@@ -1546,6 +1591,7 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_PROT_READ", prot::READ as u64),
     ("VEIL_PROT_WRITE", prot::WRITE as u64),
     ("VEIL_PROT_EXECUTE", prot::EXECUTE as u64),
+    ("VEIL_MEM_SECRET", prot::SECRET as u64),
     ("VEIL_OPEN_READ", open::READ as u64),
     ("VEIL_OPEN_WRITE", open::WRITE as u64),
     ("VEIL_OPEN_CREATE", open::CREATE as u64),
@@ -1630,6 +1676,8 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_PLACE_NO_SUCH_KIND", place_flags::NO_SUCH_KIND as u64),
     ("VEIL_PLACE_PREFERENCE_SKIPPED", place_flags::PREFERENCE_SKIPPED as u64),
     ("VEIL_PLACE_SIMULATED", place_flags::SIMULATED as u64),
+    ("VEIL_PLACE_RESERVED", place_flags::RESERVED as u64),
+    ("VEIL_PLACE_RESERVE", place_request::RESERVE as u64),
     ("VEIL_CPU_FEATURE_SSE3", cpu_feature::SSE3),
     ("VEIL_CPU_FEATURE_SSSE3", cpu_feature::SSSE3),
     ("VEIL_CPU_FEATURE_SSE4_1", cpu_feature::SSE4_1),

@@ -932,6 +932,9 @@ fn load_and_spawn_pe_inner(
     mapped_pages.clear();
     if let Some(note) = native_started.or(bridge_started) {
         crate::native::log::started(&process, note);
+        // What follows its grants in force (perf.slice) applies from its
+        // first thread.
+        crate::native::grants_started(&process);
     }
 
     // 8. Spawn the Process Execution Task onto the Async Executor.

@@ -42,10 +42,18 @@ fn protection(proc: &Process, app: &App, protect: u32) -> Result<(u32, F), Statu
 }
 
 fn vad_status(nt: u64) -> Status {
-    if nt == crate::nt::objects::STATUS_NO_MEMORY { status::NO_MEMORY } else { status::INVALID_ARGUMENT }
+    use crate::nt::objects::{STATUS_ACCESS_DENIED, STATUS_NO_MEMORY};
+    match nt {
+        STATUS_NO_MEMORY => status::NO_MEMORY,
+        // A sealed region (veil_mem_seal), or a page a seal refuses.
+        STATUS_ACCESS_DENIED => status::DENIED,
+        _ => status::INVALID_ARGUMENT,
+    }
 }
 
 /// veil_mem_alloc(size, protect, out).
+/// VEIL_MEM_SECRET in `protect` (sec.secret, checked by the caller) makes it
+/// secret memory: never code, recorded in the VAD from the moment it exists.
 /// A mesh kernel run (`run`) allocates within its budget: whole pages
 /// charged here, given back by mem_free.
 pub fn mem_alloc(proc: &Process, app: &App, run: Option<&KernelRun>, size: u64, protect: u32, out: u64) -> Result<Status, Status> {
@@ -58,7 +66,14 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&KernelRun>, size: u64, 
     if size > MAX_ALLOC {
         return Err(status::NO_MEMORY);
     }
-    let (nt_protect, flags) = protection(proc, app, protect)?;
+    let secret = protect & prot::SECRET != 0;
+    if secret && protect & prot::EXECUTE != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let (nt_protect, flags) = protection(proc, app, protect & !prot::SECRET)?;
+    if secret && !super::grants::note_secret(proc.pid) {
+        return Err(status::NO_MEMORY);
+    }
     let pages = size.next_multiple_of(4096);
     if let Some(r) = run {
         if !r.charge(pages) {
@@ -66,7 +81,15 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&KernelRun>, size: u64, 
             return Err(status::NO_MEMORY);
         }
     }
-    let base = match proc.vad.lock().alloc_private(size as usize, nt_protect, flags) {
+    let made = {
+        let mut vad = proc.vad.lock();
+        let made = vad.alloc_private(size as usize, nt_protect, flags);
+        if let (true, Ok(b)) = (secret, &made) {
+            vad.mark_secret(*b, size);
+        }
+        made
+    };
+    let base = match made {
         Ok(b) => b,
         Err(e) => {
             if let Some(r) = run {
@@ -97,6 +120,32 @@ pub fn mem_free(proc: &Process, run: Option<&KernelRun>, base: u64) -> Result<St
     for f in frames {
         crate::mm::memory::deallocate_frame(f);
     }
+    Ok(status::OK)
+}
+
+/// veil_mem_seal(base, size) (sec.seal, checked by the caller): the pages'
+/// protection is fixed until the process ends, and the region can't be
+/// freed. Pages that are writable and executable can't be sealed.
+pub fn mem_seal(proc: &Process, app: &App, base: u64, size: u64) -> Result<Status, Status> {
+    if size == 0 || size > MAX_ALLOC || base & 0xFFF != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let end = base + size.next_multiple_of(4096);
+    if !proc.vad.lock().can_seal(base, end) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    // An image's pages not read from its file yet are brought in first: a
+    // seal is checked against the pages as mapped. (No VAD lock is held:
+    // bringing a page in reads the disk.)
+    let mut page = base;
+    while page < end {
+        if !crate::mm::memory::is_mapped(page) {
+            crate::nt::demand::fault_in(page);
+        }
+        page += 4096;
+    }
+    proc.vad.lock().seal(base, size).map_err(vad_status)?;
+    log::grant(proc, app, alloc::format!("sealed {:#x}+{:#x}", base, size.next_multiple_of(4096)));
     Ok(status::OK)
 }
 

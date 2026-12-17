@@ -31,6 +31,7 @@ enum Kind {
     Ended,
     Placed,
     Mode,
+    Grant,
 }
 
 struct Entry {
@@ -215,6 +216,13 @@ pub fn refused_no_manifest(proc: &Process, program: &str, id: u64) {
     }
 }
 
+/// A grant used (NATIVE_ABI_DESIGN.md §10): "sec.drop: files.write" and
+/// the like.
+pub fn grant(proc: &Process, app: &App, what: String) {
+    crate::serial_println!("[NATIVE] pid {} ({}): {}", proc.pid, app.id, what);
+    push(proc, app, Kind::Grant, what, "");
+}
+
 /// Writable and executable memory refused (W^X, Security Mode).
 pub fn refused_wx(proc: &Process, app: &App) {
     crate::serial_println!("[NATIVE] pid {} ({}): writable and executable memory refused (W^X)", proc.pid, app.id);
@@ -238,6 +246,7 @@ fn line(e: &Entry, user: &str) -> String {
         Kind::Ended => s.push_str("ended, "),
         Kind::Placed => s.push_str("placed on "),
         Kind::Mode => s.push_str("mode "),
+        Kind::Grant => s.push_str("grant "),
     }
     s.push_str(&e.what);
     if !e.why.is_empty() {

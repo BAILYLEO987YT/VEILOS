@@ -849,7 +849,8 @@ pub const COMMANDS: &[&str] = &[
 /// (net/mesh_trust.rs, net/mesh_pair.rs).
 /// HW: the CPUs as native apps see them (NATIVE_ABI_DESIGN.md §9): kind
 /// (performance or efficiency core), SMT and cache siblings. HW APPS: where
-/// each placed app runs, and the user's APP_PLACEMENT. HW SIMULATE <cpus> |
+/// each placed app runs, and the user's APP_PLACEMENT. HW CORES: each
+/// CPU's threads and which CPUs are reserved (perf.cores). HW SIMULATE <cpus> |
 /// OFF (admins): treat those CPUs as efficiency cores and the rest as
 /// performance cores, to try placement on a CPU without hybrid cores.
 /// MODE: the system's mode and every program's (native/mode.rs).
@@ -1015,6 +1016,37 @@ fn hw_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 }
             }
         }
+        Some("CORES") => {
+            // Every CPU's threads, and which are reserved (perf.cores). Also
+            // on the serial line, for checking a reservation from outside.
+            let names: Vec<(u32, String)> = {
+                let pm = crate::sched::process::PROCESSOR.lock();
+                pm.processes.iter().map(|p| (p.pid, p.name.clone())).collect()
+            };
+            let name_of = |pid: u32| names.iter().find(|(p, _)| *p == pid).map_or("?", |(_, n)| n.as_str());
+            let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
+            for cpu in (0..crate::arch::smp::MAX_CPUS).filter(|c| online & (1u64 << c) != 0) {
+                let by = crate::arch::smp::reserved_by(cpu);
+                let head = if by != 0 {
+                    alloc::format!("CPU {}: reserved for pid {} ({})", cpu, by, name_of(by))
+                } else {
+                    alloc::format!("CPU {}:", cpu)
+                };
+                let mut line = String::new();
+                for t in crate::sched::kthread::threads_on(cpu) {
+                    let who = if t.boot {
+                        String::from(if cpu == 0 { "boot" } else { "park" })
+                    } else if t.pid == 0 {
+                        alloc::format!("{} (kernel)", t.name)
+                    } else {
+                        alloc::format!("{} (pid {} {})", t.name, t.pid, name_of(t.pid))
+                    };
+                    line.push_str(&alloc::format!(" [{} {} {}]", t.id, who, t.state));
+                }
+                crate::serial_println!("[HW] CORES {}{}", head, line);
+                history.extend(wrap_lines(&alloc::format!("  {}{}", head, line)));
+            }
+        }
         Some("SIMULATE") => {
             if let Err(e) = users::authorize(Action::AdminTask) {
                 history.push(alloc::format!("HW SIMULATE: {}", e));
@@ -1038,7 +1070,7 @@ fn hw_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 None => history.push(String::from("Usage: HW SIMULATE <cpus>|OFF")),
             }
         }
-        _ => history.push(String::from("Usage: HW | HW APPS | HW SIMULATE <cpus>|OFF")),
+        _ => history.push(String::from("Usage: HW | HW APPS | HW CORES | HW SIMULATE <cpus>|OFF")),
     }
 }
 

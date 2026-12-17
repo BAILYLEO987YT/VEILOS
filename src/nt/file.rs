@@ -41,6 +41,15 @@ impl SharedFile {
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), crate::fs::vfs::VfsError> {
         self.file.write_at(off, data)
     }
+    /// Its VFS path now (it follows a rename).
+    pub fn path(&self) -> String {
+        self.path.lock().clone()
+    }
+    /// Its size and directory entry written (the sectors then go as the
+    /// writer's policy says: fs/block.rs).
+    pub fn sync(&self) -> Result<(), crate::fs::vfs::VfsError> {
+        self.file.sync()
+    }
 }
 
 // -----| for native apps (native/file.rs) |-----

@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part and N9's modes part built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part and first grants built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -10,7 +10,9 @@ makes native calls, checked and logged as a native app's are (§8), and the
 hardware view's CPU part: the CPUs listed with their kinds, SMT and caches,
 and an app's placement on a CPU set, which the user's own rule beats (§9),
 and N9's modes part: a mode per program, the switch protocol, Open in
-Security/Performance Mode and the follow-or-stay popup (§10). Each
+Security/Performance Mode and the follow-or-stay popup, and its first
+grants: `sec.drop`, `perf.writeback`, `sec.secret`, `sec.seal`,
+`perf.cores` and `perf.slice` (§10). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1418,13 +1420,112 @@ switch protocol are native-only.
     a later write there faults.
   - The popup kept a held program and switched a following one.
 
-**Left for N9:** the grants themselves. `sec.drop` and `perf.writeback` are
-recorded and reported as abilities but not enforced yet (the app's files
-follow its mode, not its grant). Then come `perf.rings`, `sec.cells`,
-`sec.secret`, `sec.seal`, `perf.cores` with `perf.slice`, `perf.memory`,
-`perf.flows` with `sec.endpoints`, `sec.vault` and `sec.input`. The last
-two "done when" checks (reserved cores, secret memory missing from a crash
-log) need `perf.cores` and `sec.secret`.
+**As built in N9, the first grants** (2026-12-17): `sec.drop`,
+`perf.writeback`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`.
+ABI 1.6 adds `veil_mem_seal`, `veil_file_sync`, `veil_file_scratch`,
+`veil_ability_drop`, the `VEIL_MEM_SECRET` flag for `veil_mem_alloc`, and
+`VEIL_PLACE_RESERVE` / `VEIL_PLACE_RESERVED` for `veil_hw_place`. A grant
+is checked where it is used; what has to follow the abilities in force
+when they change (at start, at the end of a mode switch, on a drop) is in
+`native/grants.rs`. A refusal now says why: not declared, only in the
+other mode's profile, or given up with `sec.drop`.
+
+- *`sec.drop`* (`veil_ability_drop(bits)`): the bits are gone for good,
+  from both profiles (`AppMode.dropped`, masked by `App::abilities`). An
+  open file rechecks `files.read`/`files.write` on every read and write,
+  so a drop holds for handles opened before it. Undefined bits are refused.
+- *`perf.writeback`*: the disk's write-through decision is now per thread
+  (`kthread::UserCtx.write_policy`, read by `block::Disk::write`). A native
+  app's file writes are written back only while `perf.writeback` is in
+  force or the file is in one of its *scratch folders*
+  (`veil_file_scratch`: a folder strictly inside its own, existing, at most
+  16; no grant needed, as §10 allows in Security Mode). Otherwise they are
+  written through, in either mode. `veil_file_sync` writes the file's
+  cached blocks to the disk. When a program ends, the serial log says how
+  much it wrote through and how much it left to the cache.
+- *`sec.secret`* (`VEIL_MEM_SECRET`, never with `VEIL_PROT_EXECUTE`): the
+  range is recorded in the VAD (`VadSpace.secret`) from the moment it
+  exists, and forgotten when freed (freed frames were already zeroed).
+  - Another program's `NtReadVirtualMemory`/`NtWriteVirtualMemory` on it
+    is refused whatever the reader may otherwise do (debug rights,
+    Performance Mode), on the serial and security logs.
+  - The kernel logs leave it out: an exception delivered to a program
+    holding secret memory is logged without its registers and stack words;
+    the `[IO]` write trace and the `[OBJ]` caller trail skip it; and the
+    program's console output, `OutputDebugString` and debug prints are no
+    longer copied to the kernel log (they still show on screen). That log
+    is what a crash report keeps, and there is no other dump.
+  - A switch to Security Mode zeroes it (the pages stay the program's, and
+    secret).
+  - Values a program passes in registers to a system call are logged only
+    under a syscall trace a developer turns on.
+- *`sec.seal`* (`veil_mem_seal(base, size)`): pages of one committed
+  private region or image, none writable and executable, are sealed until
+  the program ends. Changing their protection or freeing them is refused on
+  every path: `veil_mem_protect`/`veil_mem_free`, `VirtualProtect`,
+  `VirtualFree` (release and decommit), and unmapping a view. Image pages
+  not read from the file yet are brought in first, so the check sees them
+  as mapped.
+- *`perf.cores`* (`VEIL_PLACE_RESERVE` on `veil_hw_place`): the CPUs of
+  the chosen set that only the app's own threads and the CPU's park loop
+  run on become its own (`arch/smp.rs`, `RESERVED_BY`). CPU 0 is never
+  reserved and one AP is always left to everyone else; `VEIL_BUSY` if none
+  qualifies. While a CPU is reserved:
+  - no other process's thread starts there (`start_thread`,
+    `run_thread_on`); another app can't pin to it (`VEIL_BUSY`) or be
+    placed on it;
+  - kernel threads go elsewhere, also those started from the CPU itself (a
+    driver's `PsCreateSystemThread`);
+  - its park loop takes no AP queue work and no `workers` batches;
+  - Windows drivers' device interrupts (MSI and MSI-X) are moved to an
+    unreserved CPU (`pnp::steer_interrupts_off`), and new ones aren't
+    routed there. The I/O APIC and the USB controller already go to
+    CPU 0.
+  Deciding that a CPU is free and starting a thread on a CPU both happen
+  under one lock (`smp::PLACING`), so neither can slip past the other. The
+  CPUs go back on a new placement, when the grant leaves force (a switch to
+  Security Mode or a drop), and when the process is reaped. `HW CORES` in
+  the terminal lists every CPU's threads and who it is reserved for.
+- *`perf.slice`*: the app's threads get 30 ms slices instead of the
+  usual ones, and 100 ms on a CPU reserved for it. The slice stays finite,
+  so the park loop and suspend still get their turn.
+- *Test programs* (`sdk/tests/grants_test`, in `storage/tests`):
+  - `grant_perf.exe`, native: reserves CPUs, runs a crew on them for 60 s,
+    drops `perf.cores`, writes a file and a scratch folder, and drops
+    `files.write` with a file open.
+  - `grant_secret.exe`, a Windows program with the bridge: secret and
+    plain pages, the seal checks, a drop, then after 60 s a fault with the
+    first page in its registers and on its stack. Its results go to
+    `C:\home\tester\grant_secret.txt`.
+  - `secret_reader.exe`, a plain Windows program: reads both pages with
+    `ReadProcessMemory`.
+  Checked in QEMU (4 CPUs, Performance Mode):
+  - **Reserved cores:** `grant_perf` got CPUs 1-2. `HW CORES` while its
+    crew ran showed only each CPU's park loop and `grant_perf`'s own
+    threads there; a second copy got `VEIL_BUSY` (CPU 3 is the one left);
+    after the drop, the CPUs were free again.
+  - **Secret memory and the crash log:** the reader read the plain page
+    and was refused the secret one (error 5, on the security log). The
+    fault was logged without registers. After `CRASH TEST`, the saved
+    crash log holds the reader's `PLAINMARK_` text and the refusal, and
+    not `SECRETMARK` as text or as any of its 8-byte words. In the control
+    run (`grant_secret.exe plain`), the same fault logged the page's words
+    in the registers and stack, and the reader printed them: that is what
+    the secret run kept out.
+  - Switched to Security Mode with `MODE APP`, `grant_secret` found its
+    secret page zeroed.
+  - All seal and drop checks passed, through `veil.dll` and Win32 alike.
+  - `RUN SECURITY grant_perf.exe` was refused reserving ("only in its
+    Performance Mode profile"). Its own file was written through and its
+    scratch folder written back (306 KiB through, 591 KiB to the cache).
+    In Performance Mode, with `perf.writeback`, it wrote 0 KiB through
+    and 892 KiB to the cache.
+  - Not checked in QEMU: moving a Windows driver's interrupt off a reserved
+    CPU (no Windows driver with a device runs there).
+
+**Left for N9:** `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows`
+with `sec.endpoints`, `sec.vault` (after the key-saving fix) and
+`sec.input`.
 
 ## Proposed order
 
@@ -1442,7 +1543,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part and first grants done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

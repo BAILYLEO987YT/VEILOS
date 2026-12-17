@@ -89,9 +89,10 @@ impl ThreadObj {
 // -----| running threads |-----
 
 /// Run `thread` (counted as live already) on the least-loaded CPU: of the
-/// process's placement if it has one (native/hw.rs), else of the APs.
+/// process's placement if it has one (native/hw.rs), else of the APs. CPUs
+/// reserved for another program (perf.cores) are never chosen.
 pub fn start_thread(process: Arc<Process>, thread: Arc<ThreadObj>) {
-    let placed = process.placed_cpus.load(Ordering::Acquire);
+    let placed = process.placed_cpus.load(Ordering::Acquire) & crate::arch::smp::usable_by(process.pid);
     if let Some(cpu) = (placed != 0).then(|| crate::arch::smp::least_loaded_in(placed)).flatten() {
         run_thread_on(cpu, process, thread);
     } else if crate::arch::smp::CPU_COUNT.load(Ordering::Relaxed) > 1 {
@@ -108,9 +109,13 @@ pub fn run_thread_here(process: Arc<Process>, thread: Arc<ThreadObj>) {
 }
 
 /// Start `thread` (counted as live already) on a new kthread on CPU `cpu`
-/// (an online one), where it stays.
+/// (an online one), where it stays. A CPU reserved for another program
+/// since it was chosen (perf.cores, smp::PLACING) isn't used: the thread
+/// goes to the least busy CPU that isn't.
 pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) {
     let (pid, cr3) = (process.pid, process.cr3);
+    let placing = crate::arch::smp::PLACING.lock();
+    let cpu = crate::arch::smp::unreserved_or(cpu, pid);
     crate::arch::smp::USER_THREADS[cpu].fetch_add(1, Ordering::AcqRel);
     let t = thread.clone();
     let id = crate::sched::kthread::spawn_user_on(cpu, "user-thread", cr3, pid, move || {
@@ -130,6 +135,7 @@ pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) 
         let cpu = crate::arch::smp::cpu_index();
         crate::arch::smp::USER_THREADS[cpu].fetch_sub(1, Ordering::AcqRel);
     });
+    drop(placing);
     thread.kthread.store(id, Ordering::Release);
 }
 
@@ -560,6 +566,13 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
     while done < size {
         let at = addr.wrapping_add(done);
         let n = (0x1000 - (at & 0xFFF)).min(size - done) as usize;
+        // Another program's secret memory (sec.secret) isn't read, whatever
+        // the reader may otherwise do (ProcTrace, Performance Mode).
+        if p.pid != proc.pid && p.vad.lock().is_secret(at, n as u64) {
+            secret_refused(proc, &p, "read");
+            result = if done == 0 { status::ACCESS_DENIED } else { status::PARTIAL_COPY };
+            break;
+        }
         let ok = crate::mm::address_space::with(p.cr3, || {
             if !ptr_ok(at, n) {
                 return false;
@@ -579,6 +592,21 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
         unsafe { *(read_out as *mut u64) = done };
     }
     result
+}
+
+/// `proc` was refused another program's secret memory (NATIVE_ABI_DESIGN.md
+/// §10, sec.secret): said on the security log.
+pub fn secret_refused(proc: &Process, target: &Process, what: &str) {
+    let line = alloc::format!(
+        "pid {} ({}) refused: {} the secret memory of pid {} ({})",
+        proc.pid,
+        proc.name,
+        what,
+        target.pid,
+        target.name
+    );
+    crate::serial_println!("[SECURITY] {}", line);
+    crate::security::access::seclog(&line);
 }
 
 /// NtQueryInformationThread(handle, ThreadBasicInformation, info*, length, return_length*).
