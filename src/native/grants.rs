@@ -12,6 +12,8 @@
 //   in force.
 // - perf.rings: its rings are suspended while the grant isn't in force
 //   (ring.rs).
+// - sec.cells: an app's cells lose what the app loses (they share its
+//   mode state), and this runs for each of them too (cell.rs).
 // - sec.secret: a switch to Security Mode wipes its secret memory (the
 //   design's rule: whatever a program kept secret in Performance Mode
 //   doesn't survive into Security Mode). The ranges stay its own and secret.
@@ -42,6 +44,8 @@ pub(super) fn refresh(proc: &Process, sub: &VeilSubsystem, to_security: bool) {
     }
     // perf.rings: suspended while it isn't in force.
     super::ring::refresh(proc, sub);
+    // Its cells share its mode state: the same follows for them.
+    super::cell::refresh_cells(sub, to_security);
     if to_security {
         let wiped = wipe_secrets(proc);
         if wiped != 0 {

@@ -25,32 +25,50 @@ use crate::arch::usercopy;
 use crate::net::mesh_kernel::{self, Ended, Job};
 use crate::sched::process::Process;
 
+/// The memory a process with a limit may use (a mesh kernel run, a cell):
+/// its image, its stacks and what it allocated, charged as they're made.
+pub struct Budget {
+    used: AtomicU64,
+    max: u64,
+}
+
+impl Budget {
+    pub fn new(max: u64) -> Arc<Self> {
+        Arc::new(Self { used: AtomicU64::new(0), max })
+    }
+
+    /// Charge `bytes`; false, charging nothing, if they don't fit.
+    pub fn charge(&self, bytes: u64) -> bool {
+        let max = self.max;
+        self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |m| m.checked_add(bytes).filter(|&t| t <= max)).is_ok()
+    }
+
+    pub fn release(&self, bytes: u64) {
+        let _ = self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |m| Some(m.saturating_sub(bytes)));
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub fn max(&self) -> u64 {
+        self.max
+    }
+}
+
 /// A mesh kernel's process on the node that runs it: what it may use and
 /// what it gave back.
 pub struct KernelRun {
     output: Mutex<Vec<u8>>,
     /// It tried to give more than veil_abi::mesh::OUTPUT_MAX.
     pub too_big: AtomicBool,
-    /// Bytes of memory charged to it: its image, its stacks, what it
-    /// allocated.
-    memory: AtomicU64,
+    /// Its memory (veil_abi::mesh::MEMORY_MAX).
+    pub budget: Arc<Budget>,
 }
 
 impl KernelRun {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { output: Mutex::new(Vec::new()), too_big: AtomicBool::new(false), memory: AtomicU64::new(0) })
-    }
-
-    /// Charge `bytes` to the budget (veil_abi::mesh::MEMORY_MAX); false,
-    /// charging nothing, if they don't fit.
-    pub fn charge(&self, bytes: u64) -> bool {
-        self.memory
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |m| m.checked_add(bytes).filter(|&t| t <= mesh::MEMORY_MAX))
-            .is_ok()
-    }
-
-    pub fn release(&self, bytes: u64) {
-        let _ = self.memory.fetch_update(Ordering::AcqRel, Ordering::Acquire, |m| Some(m.saturating_sub(bytes)));
+        Arc::new(Self { output: Mutex::new(Vec::new()), too_big: AtomicBool::new(false), budget: Budget::new(mesh::MEMORY_MAX) })
     }
 
     pub fn take_output(&self) -> Vec<u8> {

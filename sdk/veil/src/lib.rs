@@ -8,8 +8,9 @@
 //!   [`mem`], [`process`], [`sys`], [`thread`], [`sync`], [`hw`] for the
 //!   hardware view and placement, [`mode`] for Security/Performance Mode
 //!   and its switches, [`ability`] for giving abilities up, [`ring`] for
-//!   many requests in one system call or none, and [`crew`] for running
-//!   work on every CPU);
+//!   many requests in one system call or none, [`cell`] for running part
+//!   of the app as a process with fewer abilities, and [`crew`] for
+//!   running work on every CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
 //!   panic and ends the app;
@@ -41,7 +42,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -73,6 +74,11 @@ pub mod ffi {
         pub fn veil_ring_create(spec: *const RingSpec, out: *mut RingInfo) -> Status;
         pub fn veil_ring_enter(ring: Handle, min_complete: u32, timeout_ms: u64) -> Status;
         pub fn veil_ring_destroy(ring: Handle) -> Status;
+        pub fn veil_cell_start(spec: *const CellSpec, out: *mut CellInfo) -> Status;
+        pub fn veil_cell_wait(cell: Handle, timeout_ms: u64, code: *mut i32) -> Status;
+        pub fn veil_cell_close(cell: Handle) -> Status;
+        pub fn veil_cell_send(channel: *mut CellChannel, tag: u32, data: *const u8, len: u64, timeout_ms: u64) -> Status;
+        pub fn veil_cell_recv(channel: *mut CellChannel, tag: *mut u32, buf: *mut u8, cap: u64, len: *mut u64, timeout_ms: u64) -> Status;
         pub fn veil_console_write(text: *const u8, len: u64) -> Status;
         pub fn veil_thread_start(entry: ThreadFn, arg: *mut u8, cpu: u32, out: *mut Handle) -> Status;
         pub fn veil_thread_exit(code: u32) -> Status;
@@ -396,6 +402,163 @@ pub mod ring {
             unsafe { super::ffi::veil_ring_destroy(self.info.handle) };
         }
     }
+}
+
+pub mod cell {
+    //! Cells (the `sec.cells` grant, NATIVE_ABI_DESIGN.md §10): part of the
+    //! app (a file parser, a plugin) run as a process of its own with fewer
+    //! abilities, or none, so a bug in it reaches only what it may do. The
+    //! cell is a function of the app's exe, made with [`cell!`](crate::cell!);
+    //! the app starts it with [`Cell::start`] and they exchange messages
+    //! (a tag and bytes) over a [`Channel`].
+    //!
+    //! ```ignore
+    //! fn parser(ch: &mut veil::cell::Channel, _start: &veil::abi::CellStart) -> i32 {
+    //!     let mut buf = vec![0u8; 4096];
+    //!     while let Ok((tag, n)) = ch.recv(&mut buf, veil::abi::WAIT_FOREVER) {
+    //!         let _ = ch.send(tag, &parse(&buf[..n]), veil::abi::WAIT_FOREVER);
+    //!     }
+    //!     0
+    //! }
+    //! veil::cell!(parser_cell(parser));
+    //!
+    //! let mut c = veil::cell::Cell::start("parser_cell", 0, 0)?; // no abilities
+    //! c.channel().send(1, file_bytes, veil::abi::WAIT_FOREVER)?;
+    //! let (tag, n) = c.channel().recv(&mut out, 5000)?; // checked as a stranger's
+    //! ```
+    use super::{check, Result};
+    pub use veil_abi::{cell, cell_side, CellChannel, CellInfo, CellSpec, CellStart};
+
+    /// One end of a cell's channel. One thread sends and one receives at a
+    /// time (`&mut self`).
+    pub struct Channel(CellChannel);
+
+    impl Channel {
+        /// The cell's end, from what its function was given.
+        pub fn from_start(start: &CellStart) -> Channel {
+            Channel(start.channel)
+        }
+
+        /// The largest message it takes.
+        pub fn message_max(&self) -> usize {
+            cell::message_max(self.0.pipe_size) as usize
+        }
+
+        /// Sends `data` with `tag`, waiting up to `timeout_ms` for room.
+        /// GONE once the cell has ended.
+        pub fn send(&mut self, tag: u32, data: &[u8], timeout_ms: u64) -> Result<()> {
+            check(unsafe { super::ffi::veil_cell_send(&mut self.0, tag, data.as_ptr(), data.len() as u64, timeout_ms) }).map(|_| ())
+        }
+
+        /// The next message into `buf`, waiting up to `timeout_ms`: its tag
+        /// and length. TOO_SMALL (the message stays) if `buf` is too small;
+        /// GONE once the cell has ended and all it sent is read; BROKEN if
+        /// the other side wrote something impossible.
+        pub fn recv(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<(u32, usize)> {
+            let (mut tag, mut len) = (0u32, 0u64);
+            check(unsafe { super::ffi::veil_cell_recv(&mut self.0, &mut tag, buf.as_mut_ptr(), buf.len() as u64, &mut len, timeout_ms) })?;
+            Ok((tag, len as usize))
+        }
+
+        /// The next message, however long (up to the largest a message
+        /// can be).
+        pub fn recv_vec(&mut self, timeout_ms: u64) -> Result<(u32, alloc::vec::Vec<u8>)> {
+            let mut buf = alloc::vec![0u8; 4096];
+            loop {
+                let (mut tag, mut len) = (0u32, 0u64);
+                let s = unsafe { super::ffi::veil_cell_recv(&mut self.0, &mut tag, buf.as_mut_ptr(), buf.len() as u64, &mut len, timeout_ms) };
+                if s == veil_abi::status::TOO_SMALL && len as usize > buf.len() && len as usize <= self.message_max() {
+                    buf.resize(len as usize, 0);
+                    continue;
+                }
+                check(s)?;
+                buf.truncate(len as usize);
+                return Ok((tag, buf));
+            }
+        }
+    }
+
+    /// A cell the app started: closed (ended if it still runs) when
+    /// dropped.
+    pub struct Cell {
+        info: CellInfo,
+        channel: Channel,
+    }
+
+    impl Cell {
+        /// Starts the cell `export` (made with [`cell!`](crate::cell!)) with
+        /// `abilities` (VEIL_ABILITY_* bits, each in force for the app; 0
+        /// for none) and `arg`.
+        pub fn start(export: &str, abilities: u64, arg: u64) -> Result<Cell> {
+            let spec = CellSpec { export: export.as_ptr() as u64, export_len: export.len() as u64, abilities, arg, ..CellSpec::default() };
+            Self::with_spec(&spec)
+        }
+
+        pub fn with_spec(spec: &CellSpec) -> Result<Cell> {
+            let mut info = CellInfo { size: core::mem::size_of::<CellInfo>() as u32, ..CellInfo::default() };
+            check(unsafe { super::ffi::veil_cell_start(spec, &mut info) })?;
+            Ok(Cell { channel: Channel(info.channel), info })
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.info.pid
+        }
+
+        /// The app's end of the channel.
+        pub fn channel(&mut self) -> &mut Channel {
+            &mut self.channel
+        }
+
+        /// Waits up to `timeout_ms` for the cell to end: its exit code.
+        pub fn wait(&self, timeout_ms: u64) -> Result<i32> {
+            let mut code = 0i32;
+            check(unsafe { super::ffi::veil_cell_wait(self.info.handle, timeout_ms, &mut code) })?;
+            Ok(code)
+        }
+
+        /// Ends it now (what dropping it does), reporting an error.
+        pub fn close(self) -> Result<()> {
+            let h = self.info.handle;
+            core::mem::forget(self);
+            check(unsafe { super::ffi::veil_cell_close(h) }).map(|_| ())
+        }
+    }
+
+    impl Drop for Cell {
+        fn drop(&mut self) {
+            unsafe { super::ffi::veil_cell_close(self.info.handle) };
+        }
+    }
+
+    /// # Safety
+    /// `start` is what the kernel gave the cell (the caller is [`cell!`](crate::cell!)).
+    pub unsafe fn run(start: *mut CellStart, f: fn(&mut Channel, &CellStart) -> i32) -> i32 {
+        if start.is_null() {
+            return veil_abi::status::BAD_POINTER as i32;
+        }
+        let start = unsafe { &*start };
+        let mut ch = Channel::from_start(start);
+        f(&mut ch, start)
+    }
+}
+
+/// Defines a cell: `$export`, an export of the exe running
+/// `$f: fn(&mut cell::Channel, &CellStart) -> i32`, for
+/// [`cell::Cell::start`]`("$export", ...)`. What `$f` returns ends the cell.
+#[macro_export]
+macro_rules! cell {
+    ($export:ident($f:path) $(;)?) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $export(start: *mut $crate::abi::CellStart) -> i32 {
+            unsafe { $crate::cell::run(start, $f) }
+        }
+        const _: () = {
+            const TEXT: &str = concat!(" /EXPORT:", stringify!($export), " ");
+            #[link_section = ".drectve"]
+            #[used]
+            static DIRECTIVE: [u8; TEXT.len()] = $crate::mesh::directive::<{ TEXT.len() }>(TEXT);
+        };
+    };
 }
 
 pub mod mode {

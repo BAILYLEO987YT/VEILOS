@@ -221,19 +221,23 @@ pub struct Linker {
     builtin_handles: Vec<String>,
     /// A native app: native linking rules (see the top of this file).
     native: bool,
-    /// A mesh kernel run (net/mesh_kernel.rs): the startup routine calls
-    /// this export of the EXE instead of its entry point.
+    /// A mesh kernel run (net/mesh_kernel.rs) or a cell (native/cell.rs):
+    /// the startup routine calls this export of the EXE instead of its
+    /// entry point.
     kernel: Option<KernelEntry>,
 }
 
-/// The kernel a mesh kernel run starts at: `export(input, len, sink)`
-/// (veil_abi's VeilMeshKernelFn), then veil_exit with what it returns.
+/// Where a mesh kernel run or a cell starts: `export(args[0], args[1],
+/// args[2])` (veil_abi's VeilMeshKernelFn: input, len, sink; VeilCellFn:
+/// the start block), then veil_exit with what it returns.
 pub struct KernelEntry {
     pub export: String,
-    pub input: u64,
-    pub len: u64,
-    pub sink: u64,
+    pub args: [u64; 3],
 }
+
+/// `link`'s errors for a KernelEntry that isn't there.
+pub const NO_SUCH_EXPORT: &str = "the module has no such export";
+pub const EXPORT_NOT_CODE: &str = "the export isn't code in the module";
 
 #[derive(Default)]
 struct Stats {
@@ -427,8 +431,8 @@ impl Linker {
         Linker { native: true, ..Self::new(exe_path) }
     }
 
-    /// Start at a mesh kernel (an export of the EXE) instead of the EXE's
-    /// entry point. Before `link`.
+    /// Start at a mesh kernel or a cell (an export of the EXE) instead of
+    /// the EXE's entry point. Before `link`.
     pub fn set_kernel_entry(&mut self, k: KernelEntry) {
         self.kernel = Some(k);
     }
@@ -962,14 +966,22 @@ impl Linker {
         }
         let exe = self.modules.iter().find(|m| m.is_exe).ok_or("no EXE module")?;
         if let Some(k) = &self.kernel {
-            // A mesh kernel: the EXE's own code only, so not a forwarder,
-            // and inside its image.
-            let rva = export_by_name(exe.base, exe.pe.export_dir, &k.export).ok_or("the module has no such kernel export")?;
+            // A mesh kernel or a cell: the EXE's own code only, so not a forwarder,
+            // inside its image, and in a section that is code.
+            let rva = export_by_name(exe.base, exe.pe.export_dir, &k.export).ok_or(NO_SUCH_EXPORT)?;
+            // Code means a section protect_images maps executable: a data
+            // export is refused here instead of faulting when it runs.
             let forwarded = exe.pe.export_dir_range.is_some_and(|(lo, hi)| rva >= lo && rva < hi);
-            if forwarded || rva as u64 >= exe.size {
-                return Err("the kernel export isn't code in the module");
+            let in_code = exe.pe.sections.iter().any(|s| {
+                let len = s.virtual_size.max(s.size_of_raw_data) as u64;
+                s.characteristics & (SCN_MEM_EXECUTE | SCN_CNT_CODE) != 0
+                    && (rva as u64) >= s.virtual_address as u64
+                    && (rva as u64) < s.virtual_address as u64 + len
+            });
+            if forwarded || !in_code || rva as u64 >= exe.size {
+                return Err(EXPORT_NOT_CODE);
             }
-            for (op, v) in [([0x48u8, 0xB9], k.input), ([0x48, 0xBA], k.len), ([0x49, 0xB8], k.sink), ([0x48, 0xB8], exe.base + rva as u64)] {
+            for (op, v) in [([0x48u8, 0xB9], k.args[0]), ([0x48, 0xBA], k.args[1]), ([0x49, 0xB8], k.args[2]), ([0x48, 0xB8], exe.base + rva as u64)] {
                 code.extend_from_slice(&op); // mov rcx / rdx / r8 / rax, imm64
                 code.extend_from_slice(&v.to_le_bytes());
             }

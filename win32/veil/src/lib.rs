@@ -10,11 +10,13 @@
 //! them (`interrupts::syscall_stack_arg`).
 //!
 //! Work done in user mode lives here too, so C and Rust apps share it (§1):
-//! the crew runtime (`crew.rs`, `veil_abi::LIBRARY`) and `VeilThreadStart`,
+//! the crew runtime (`crew.rs`, `veil_abi::LIBRARY`), a cell's channel
+//! (`cell.rs`) and `VeilThreadStart`,
 //! where the kernel starts every thread after the first.
 
 #![no_std]
 
+mod cell;
 mod crew;
 mod mesh;
 
@@ -87,6 +89,9 @@ veil_stubs! {
     veil_ring_create => RING_CREATE;
     veil_ring_enter => RING_ENTER;
     veil_ring_destroy => RING_DESTROY;
+    veil_cell_start => CELL_START;
+    veil_cell_wait => CELL_WAIT;
+    veil_cell_close => CELL_CLOSE;
 }
 
 /// The calls the runtime makes itself, through the stubs above (typed:
@@ -113,6 +118,13 @@ mod sys {
     /// kernel looks (it never reads it).
     pub fn wake_addr(word: *const AtomicU32, count: u32) -> i64 {
         unsafe { typed!(super::veil_wake, fn(*const AtomicU32, u32) -> i64)(word, count) }
+    }
+
+    /// The clock in ns (veil_sys_clock).
+    pub fn clock() -> u64 {
+        let mut t = 0u64;
+        unsafe { typed!(super::veil_sys_clock, fn(*mut u64) -> i64)(&mut t) };
+        t
     }
 
     pub fn topology(out: &mut Topology) -> i64 {
@@ -207,6 +219,23 @@ pub unsafe extern "C" fn veil_crew_for_each_mesh(
     ctx: *mut u8,
 ) -> i64 {
     mesh::for_each_mesh(export, export_len, kernel, pieces, count, done, ctx)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_cell_send(channel: *mut veil_abi::CellChannel, tag: u32, data: *const u8, len: u64, timeout_ms: u64) -> i64 {
+    cell::send(channel, tag, data, len, timeout_ms)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn veil_cell_recv(
+    channel: *mut veil_abi::CellChannel,
+    tag: *mut u32,
+    buf: *mut u8,
+    cap: u64,
+    len: *mut u64,
+    timeout_ms: u64,
+) -> i64 {
+    cell::recv(channel, tag, buf, cap, len, timeout_ms)
 }
 
 /// The `write` of the sink a mesh kernel run for another node is given

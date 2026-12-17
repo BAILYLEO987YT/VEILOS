@@ -105,7 +105,7 @@ fn run(proc: &Arc<Process>, t: &Arc<ThreadObj>, cpu: Option<usize>) {
     }
 }
 
-/// What a thread costs a mesh kernel run's memory budget.
+/// What a thread costs a memory budget (a mesh kernel run's, a cell's).
 const KERNEL_THREAD_COST: u64 = 0x10_0000 + 0x2000;
 
 /// veil_thread_start(entry, arg, cpu, out).
@@ -123,9 +123,9 @@ pub fn start(sub: &VeilSubsystem, proc: &Arc<Process>, entry: u64, arg: u64, cpu
         may_pin(sub, proc, 1u64 << c)?;
         Some(c)
     };
-    // A mesh kernel run's threads come out of its memory budget: a stack
+    // A budgeted process's threads come out of its memory budget: a stack
     // (1 MiB, nt::process) and a TEB each, for the rest of its run.
-    if let Some(r) = sub.run.as_ref() {
+    if let Some(r) = sub.budget.as_ref() {
         if !r.charge(KERNEL_THREAD_COST) {
             return Err(status::NO_MEMORY);
         }
@@ -133,7 +133,7 @@ pub fn start(sub: &VeilSubsystem, proc: &Arc<Process>, entry: u64, arg: u64, cpu
     let t = match new_thread(sub, proc, entry, arg, 0) {
         Ok(t) => t,
         Err(e) => {
-            if let Some(r) = sub.run.as_ref() {
+            if let Some(r) = sub.budget.as_ref() {
                 r.release(KERNEL_THREAD_COST);
             }
             return Err(e);
@@ -231,10 +231,29 @@ pub fn crew_create(sub: &VeilSubsystem, proc: &Arc<Process>, spec: u64, out: u64
     }
     may_pin(sub, proc, cpus)?;
 
+    // A budgeted process (a cell given `crew`) pays for every worker as for
+    // a thread.
+    let cost = KERNEL_THREAD_COST * cpus.count_ones() as u64;
+    if let Some(r) = sub.budget.as_ref() {
+        if !r.charge(cost) {
+            return Err(status::NO_MEMORY);
+        }
+    }
+    let refund = || {
+        if let Some(r) = sub.budget.as_ref() {
+            r.release(cost);
+        }
+    };
     // Every worker is made before any starts, so a failure leaves none.
     let mut workers = Vec::new();
     for (i, _cpu) in (0..veil_abi::MAX_CPUS).filter(|c| cpus & (1u64 << c) != 0).enumerate() {
-        workers.push(new_thread(sub, proc, spec.entry, spec.arg, i as u64)?);
+        match new_thread(sub, proc, spec.entry, spec.arg, i as u64) {
+            Ok(t) => workers.push(t),
+            Err(e) => {
+                refund();
+                return Err(e);
+            }
+        }
     }
     let crew = Arc::new(Crew { workers });
     let handle = sub.handles.lock().insert(Object::Crew(crew.clone())).ok_or(status::NO_MEMORY)?;
@@ -264,20 +283,21 @@ pub fn crew_destroy(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Statu
 }
 
 /// The key `veil_wait` / `veil_wake` use for `addr` (4-byte aligned, in
-/// the user half).
-fn key(proc: &Process, addr: u64) -> Result<Key, Status> {
+/// the user half): the process's own, or in a cell's channel the channel's,
+/// which the app and the cell share (cell.rs).
+fn key(sub: &VeilSubsystem, proc: &Process, addr: u64) -> Result<Key, Status> {
     if addr & 3 != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
     if addr == 0 || addr >= 0x0000_8000_0000_0000 {
         return Err(status::BAD_POINTER);
     }
-    Ok(Key { space: proc.pid, addr })
+    Ok(super::cell::shared_key(sub, addr).unwrap_or(Key { space: proc.pid, addr }))
 }
 
 /// veil_wait(addr, expected, timeout_ms).
-pub fn wait(proc: &Process, addr: u64, expected: u32, timeout_ms: u64) -> Result<Status, Status> {
-    let key = key(proc, addr)?;
+pub fn wait(sub: &VeilSubsystem, proc: &Process, addr: u64, expected: u32, timeout_ms: u64) -> Result<Status, Status> {
+    let key = key(sub, proc, addr)?;
     // Also brings a page not touched yet in, so the look under the lock
     // doesn't have to.
     if !crate::mm::memory::user_ptr_ok(addr, 4) {
@@ -296,8 +316,8 @@ pub fn wait(proc: &Process, addr: u64, expected: u32, timeout_ms: u64) -> Result
 }
 
 /// veil_wake(addr, count): how many it woke.
-pub fn wake(proc: &Process, addr: u64, count: u32) -> Result<Status, Status> {
-    let key = key(proc, addr)?;
+pub fn wake(sub: &VeilSubsystem, proc: &Process, addr: u64, count: u32) -> Result<Status, Status> {
+    let key = key(sub, proc, addr)?;
     Ok(futex::wake(key, count) as Status)
 }
 

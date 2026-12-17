@@ -50,10 +50,15 @@ EXPORTS
     veil_ring_create
     veil_ring_enter
     veil_ring_destroy
+    veil_cell_start
+    veil_cell_wait
+    veil_cell_close
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait
     veil_crew_workers
     veil_crew_shutdown
     veil_crew_for_each_mesh
+    veil_cell_send
+    veil_cell_recv
     __chkstk

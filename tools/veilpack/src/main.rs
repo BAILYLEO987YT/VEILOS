@@ -257,12 +257,12 @@ fn check(args: &[String]) -> Result<()> {
     for imp in image.imports().map_err(|e| e.to_string())? {
         println!("  imports from {}{}: {}", imp.dll, if imp.delayed { " (delay-loaded)" } else { "" }, imp.names.join(" "));
     }
-    // A native exe's exports are its mesh kernels (NATIVE_ABI_DESIGN.md §5);
-    // a Windows program's run on this machine only (§8).
+    // A native exe's exports are its mesh kernels (NATIVE_ABI_DESIGN.md §5)
+    // and its cells (§10); a Windows program's run on this machine only (§8).
     if !image.is_dll() && !windows {
         let exports = image.exports().map_err(|e| e.to_string())?;
         if !exports.is_empty() {
-            println!("  mesh kernels (exports): {}", exports.join(" "));
+            println!("  exports (mesh kernels, cells): {}", exports.join(" "));
         }
     }
     if let Some(s) = image.section(&veil_abi::SECTION_NAME) {

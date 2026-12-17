@@ -3,7 +3,7 @@
 use veil_abi::{prot, status, Status};
 use x86_64::structures::paging::PageTableFlags as F;
 
-use super::{log, mesh::KernelRun, put, App};
+use super::{log, mesh::Budget, put, App};
 use crate::sched::process::Process;
 
 /// veil_exit: the process ends with `code`. Teardown (and the activity log's
@@ -54,9 +54,10 @@ fn vad_status(nt: u64) -> Status {
 /// veil_mem_alloc(size, protect, out).
 /// VEIL_MEM_SECRET in `protect` (sec.secret, checked by the caller) makes it
 /// secret memory: never code, recorded in the VAD from the moment it exists.
-/// A mesh kernel run (`run`) allocates within its budget: whole pages
-/// charged here, given back by mem_free.
-pub fn mem_alloc(proc: &Process, app: &App, run: Option<&KernelRun>, size: u64, protect: u32, out: u64) -> Result<Status, Status> {
+/// A process with a memory limit (a mesh kernel run, a cell: `run`)
+/// allocates within its budget: whole pages charged here, given back by
+/// mem_free.
+pub fn mem_alloc(proc: &Process, app: &App, run: Option<&Budget>, size: u64, protect: u32, out: u64) -> Result<Status, Status> {
     if !crate::mm::memory::user_ptr_writable(out, 8) {
         return Err(status::BAD_POINTER);
     }
@@ -77,7 +78,7 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&KernelRun>, size: u64, 
     let pages = size.next_multiple_of(4096);
     if let Some(r) = run {
         if !r.charge(pages) {
-            crate::serial_println!("[NATIVE] pid {}: mesh kernel over its memory limit ({} more bytes asked)", proc.pid, pages);
+            crate::serial_println!("[NATIVE] pid {}: over its memory limit of {} MiB ({} more bytes asked)", proc.pid, r.max() >> 20, pages);
             return Err(status::NO_MEMORY);
         }
     }
@@ -109,7 +110,7 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&KernelRun>, size: u64, 
 
 /// veil_mem_free(base): only a region veil_mem_alloc gave (the loader's
 /// image, stack and environment pages are its own).
-pub fn mem_free(proc: &Process, run: Option<&KernelRun>, base: u64) -> Result<Status, Status> {
+pub fn mem_free(proc: &Process, run: Option<&Budget>, base: u64) -> Result<Status, Status> {
     let (size, frames) = proc.vad.lock().free_private(base).map_err(vad_status)?;
     if let Some(r) = run {
         r.release((size as u64).next_multiple_of(4096));

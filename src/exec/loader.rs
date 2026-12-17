@@ -114,6 +114,10 @@ pub struct LaunchOptions {
     /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
     /// kernel's export with its input instead of at the entry point.
     pub kernel: Option<crate::native::mesh::KernelLaunch>,
+    /// Run it as a cell of a native app (native/cell.rs, sec.cells): the
+    /// app's own exe, started at an export, with the abilities, memory
+    /// limit and channel the app gave it, in the app's mode.
+    pub cell: Option<crate::native::cell::CellLaunch>,
     /// Run it in this mode whatever the system's ("Open in Security Mode",
     /// NATIVE_ABI_DESIGN.md §10): it is held there until the user lets it
     /// follow. None: its parent's mode if the parent is held, else it
@@ -213,11 +217,15 @@ fn load_and_spawn_pe_inner(
     // Mode can't start a helper that escapes it), else the system's. Decided
     // now: the manifest's profile, the stack's and heap's places and the
     // first disk writes depend on it. A mesh kernel run follows the system.
-    let held_mode = match &options.kernel {
-        Some(_) => None,
-        None => options.mode.or_else(|| crate::security::policy::held(options.parent_pid)),
+    // A cell is in its app's mode, whatever that becomes (follow_app below).
+    let held_mode = match (&options.kernel, &options.cell) {
+        (Some(_), _) | (_, Some(_)) => None,
+        (None, None) => options.mode.or_else(|| crate::security::policy::held(options.parent_pid)),
     };
-    let performance = held_mode.map_or_else(crate::security::policy::performance, |m| m == crate::security::policy::PolicyMode::Performance);
+    let performance = match &options.cell {
+        Some(c) => c.app.performance(),
+        None => held_mode.map_or_else(crate::security::policy::performance, |m| m == crate::security::policy::PolicyMode::Performance),
+    };
     // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
     // says what it may do, fixed now for the mode it starts in.
     let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
@@ -230,12 +238,21 @@ fn load_and_spawn_pe_inner(
             app.console = false;
             app.ui_scripts.clear();
         }
+        if let Some(c) = &options.cell {
+            // A cell runs the very file its app was loaded from (one renamed
+            // away and replaced since is refused), as the app it is part
+            // of, with only what the app gave it (native/cell.rs).
+            if !Arc::ptr_eq(&file, &c.exe) {
+                return Err(CELL_EXE_CHANGED);
+            }
+            app = c.app.clone();
+        }
         Some(app)
     } else {
         None
     };
-    if options.kernel.is_some() && native.is_none() {
-        return Err("a mesh kernel's module must be a native app");
+    if (options.kernel.is_some() || options.cell.is_some()) && native.is_none() {
+        return Err("a mesh kernel's or a cell's module must be a native app");
     }
     // A Windows program packed with `veilpack pack --windows`: its manifest
     // says which native calls it may make, through the bridge
@@ -284,13 +301,18 @@ fn load_and_spawn_pe_inner(
     };
     const COMMITTED_PAGES: u64 = 16;
     let stack_size = reserve;
-    // A mesh kernel run's image and stack come out of its memory budget
-    // first (its .bss is in SizeOfImage).
-    if let Some(k) = &options.kernel {
+    // A mesh kernel run's or a cell's image and stack come out of its
+    // memory budget first (its .bss is in SizeOfImage).
+    let budget = match (&options.kernel, &options.cell) {
+        (Some(k), _) => Some(k.run.budget.clone()),
+        (None, Some(c)) => Some(c.budget.clone()),
+        (None, None) => None,
+    };
+    if let Some(b) = &budget {
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
         let image = data.get(opt + 56..opt + 60).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) as u64;
-        if !k.run.charge(image.next_multiple_of(4096) + reserve) {
-            return Err("the kernel's module needs more than a mesh kernel's memory limit");
+        if !b.charge(image.next_multiple_of(4096) + reserve) {
+            return Err(OVER_MEMORY_LIMIT);
         }
     }
     // Security Mode: a random place in the slot (aslr.rs).
@@ -356,6 +378,10 @@ fn load_and_spawn_pe_inner(
     // Held in its mode from now (security::policy), before anything checks
     // it; let go again if the start fails before the process is complete.
     let mut hold = HoldGuard(None);
+    if let Some(c) = &options.cell {
+        crate::security::policy::follow_app(pid, c.cell.app_pid)?;
+        hold.0 = Some(pid);
+    }
     if let Some(m) = held_mode {
         crate::security::policy::hold(pid, Some(m))?;
         hold.0 = Some(pid);
@@ -367,14 +393,15 @@ fn load_and_spawn_pe_inner(
     let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
     // Where it starts (native/hw.rs): its manifest's placement inside the
     // user's APP_PLACEMENT. A mesh kernel run has none.
-    let placed = match (&native, &options.kernel) {
-        (Some(app), None) => crate::native::hw::initial(app),
-        (None, _) => bridged.as_ref().and_then(crate::native::hw::initial),
+    let placed = match (&native, &options.kernel, &options.cell) {
+        (Some(app), None, None) => crate::native::hw::initial(app),
+        (None, _, _) => bridged.as_ref().and_then(crate::native::hw::initial),
         _ => None,
     };
-    let mut native_started = native.as_ref().map(|app| match &options.kernel {
-        Some(k) => crate::native::log::kernel_note(app, &k.export, &k.from),
-        None => crate::native::log::start_note(app),
+    let mut native_started = native.as_ref().map(|app| match (&options.kernel, &options.cell) {
+        (Some(k), _) => crate::native::log::kernel_note(app, &k.export, &k.from),
+        (None, Some(c)) => crate::native::log::cell_note(app, c.export(), c.cell.app_pid),
+        (None, None) => crate::native::log::start_note(app),
     });
     let mut bridge_started = bridged.as_ref().map(crate::native::log::start_note);
     if let Some(p) = &placed {
@@ -386,7 +413,10 @@ fn load_and_spawn_pe_inner(
     }
     let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match (native, &options.kernel) {
         (Some(app), Some(k)) => Box::new(crate::native::VeilSubsystem::new_kernel(app, k.run.clone())),
-        (Some(app), None) => Box::new(crate::native::VeilSubsystem::new(app, placed)),
+        (Some(app), None) => Box::new(match &options.cell {
+            Some(c) => crate::native::VeilSubsystem::new_cell(app, c.cell.clone(), c.budget.clone()),
+            None => crate::native::VeilSubsystem::new(app, placed).with_exe(file.clone()),
+        }),
         (None, _) => Box::new(match bridged {
             Some(app) => WindowsSubsystem::with_bridge(app, placed),
             None => WindowsSubsystem::new(),
@@ -864,17 +894,29 @@ fn load_and_spawn_pe_inner(
         Some(k) => {
             const INPUT_AT: u64 = 32;
             let bytes = INPUT_AT as usize + k.input.len();
-            if !k.run.charge((bytes as u64).next_multiple_of(4096)) {
-                return Err("the kernel's input is over its memory limit");
+            if !k.run.budget.charge((bytes as u64).next_multiple_of(4096)) {
+                return Err(OVER_MEMORY_LIMIT);
             }
             let at = extra_pages(bytes, mapper, frame_allocator, mapped_pages)?;
             unsafe { core::ptr::copy_nonoverlapping(k.input.as_ptr(), (at + INPUT_AT) as *mut u8, k.input.len()) };
             linker.set_kernel_entry(crate::exec::modules::KernelEntry {
                 export: k.export.clone(),
-                input: at + INPUT_AT,
-                len: k.input.len() as u64,
-                sink: at,
+                args: [at + INPUT_AT, k.input.len() as u64, at],
             });
+            Some(at)
+        }
+        None => None,
+    };
+    // A cell: its start block (veil_abi::CellStart) in a page of its own,
+    // filled in once its channel is mapped (below, after the images are in
+    // the VAD, so the channel can't land on one).
+    let cell_start = match &options.cell {
+        Some(c) => {
+            if !c.budget.charge(4096) {
+                return Err(OVER_MEMORY_LIMIT);
+            }
+            let at = extra_pages(core::mem::size_of::<veil_abi::CellStart>(), mapper, frame_allocator, mapped_pages)?;
+            linker.set_kernel_entry(crate::exec::modules::KernelEntry { export: String::from(c.export()), args: [at, 0, 0] });
             Some(at)
         }
         None => None,
@@ -918,6 +960,22 @@ fn load_and_spawn_pe_inner(
             vad.record_image(base, size);
         }
     }
+    // A cell's end of its channel, shared with its app.
+    if let (Some(c), Some(at)) = (&options.cell, cell_start) {
+        const PAGE_READWRITE: u32 = 0x04;
+        let section = c.section();
+        let mapped = c.cell.mapped;
+        let view = process.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0).map_err(|_| OVER_MEMORY_LIMIT)?;
+        crate::nt::demand::add_section_view(
+            view,
+            mapped,
+            section,
+            0,
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+            false,
+        );
+        unsafe { *(at as *mut veil_abi::CellStart) = c.start_block(view) };
+    }
     *process.unresolved_imports.lock() = linker.unresolved.iter().map(|n| (n.clone(), false)).collect();
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);
@@ -949,6 +1007,21 @@ fn load_and_spawn_pe_inner(
     // (native::mode::process_gone).
     hold.0 = None;
     Ok(process)
+}
+
+/// Why a start failed, for the native call that asked for it.
+pub const OVER_MEMORY_LIMIT: &str = "the module needs more than its memory limit";
+pub const CELL_EXE_CHANGED: &str = "the app's exe was replaced since it started";
+
+/// A failed start (load_and_spawn_pe_with's error) as a native status.
+pub fn launch_status(e: &str) -> veil_abi::Status {
+    use veil_abi::status;
+    match e {
+        crate::exec::modules::NO_SUCH_EXPORT | crate::exec::modules::EXPORT_NOT_CODE => status::NOT_FOUND,
+        OVER_MEMORY_LIMIT | "Out of memory for page tables" | "No frames for stack" | "No frame for process parameters" => status::NO_MEMORY,
+        CELL_EXE_CHANGED => status::BUSY,
+        _ => status::IO_ERROR,
+    }
 }
 
 /// A new process's hold (security::policy::hold), let go if its start fails.
@@ -1075,6 +1148,7 @@ fn read_manifest(
         ui_scripts: manifest.ui_scripts().map(String::from).collect(),
         placement: manifest.header.placement,
         exe: String::from(path),
+        cell: None,
     };
     Ok(Some(app))
 }

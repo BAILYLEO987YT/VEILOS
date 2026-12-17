@@ -48,8 +48,10 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// 1.6: N9's grants (`veil_ability_drop`, `veil_file_sync`,
 /// `veil_file_scratch`, `veil_mem_seal`, `VEIL_MEM_SECRET`,
 /// `VEIL_PLACE_RESERVE`). 1.7: perf.rings (`veil_ring_create`,
-/// `veil_ring_enter`, `veil_ring_destroy`).
-pub const ABI_VERSION: u32 = 1 << 16 | 7;
+/// `veil_ring_enter`, `veil_ring_destroy`). 1.8: sec.cells
+/// (`veil_cell_start`, `veil_cell_wait`, `veil_cell_close`,
+/// `veil_cell_send`, `veil_cell_recv`; `VEIL_GONE`, `VEIL_BROKEN`).
+pub const ABI_VERSION: u32 = 1 << 16 | 8;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -105,6 +107,14 @@ pub mod status {
     /// paired, the user's MESH_OFFLOAD_POLICY is disabled or still asking,
     /// or every node is busy). Not a failure: run it here.
     pub const RUN_LOCALLY: Status = -15;
+    /// `veil_cell_send` / `veil_cell_recv`: the cell at the other end of
+    /// the channel has ended (and, for a receive, every message it sent
+    /// before it ended has been read).
+    pub const GONE: Status = -16;
+    /// `veil_cell_recv`: the other side wrote something impossible into
+    /// the channel (an index past the data, a message that runs off the
+    /// end). Nothing more is read from it: close the cell.
+    pub const BROKEN: Status = -17;
 
     /// The constant's name, for logs and `veil.h`.
     pub const fn name(s: Status) -> &'static str {
@@ -125,6 +135,8 @@ pub mod status {
             BUSY => "VEIL_BUSY",
             TIMEOUT => "VEIL_TIMEOUT",
             RUN_LOCALLY => "VEIL_RUN_LOCALLY",
+            GONE => "VEIL_GONE",
+            BROKEN => "VEIL_BROKEN",
             _ => "VEIL_UNKNOWN_STATUS",
         }
     }
@@ -133,7 +145,7 @@ pub mod status {
     pub const ALL: &[Status] = &[
         OK, INVALID_ARGUMENT, BAD_POINTER, NOT_IMPLEMENTED, UNKNOWN_CALL, DENIED,
         NOT_FOUND, NO_MEMORY, TOO_SMALL, IO_ERROR, ALREADY_EXISTS, BAD_HANDLE,
-        IS_FOLDER, BUSY, TIMEOUT, RUN_LOCALLY,
+        IS_FOLDER, BUSY, TIMEOUT, RUN_LOCALLY, GONE, BROKEN,
     ];
 }
 
@@ -154,6 +166,7 @@ pub mod area {
     pub const HW: u64 = 0x0900;
     pub const MODE: u64 = 0x0A00;
     pub const RING: u64 = 0x0B00;
+    pub const CELL: u64 = 0x0C00;
 }
 
 /// One call, as `veil.h` and `veil.def` describe it.
@@ -434,6 +447,26 @@ veil_calls! {
     /// Stops the ring (its poller first), unmaps it and closes the handle.
     /// Entries not taken yet are never run.
     RING_DESTROY = RING + 0x02, "veil_ring_destroy", "VeilStatus", ("VeilHandle ring", 1);
+
+    /// Starts a cell (`*spec`; set `spec->size` first): a process of its
+    /// own running the app's export `spec->export_name`, as
+    /// `int32_t cell(VeilCellStart *start)`, with only the abilities in
+    /// `spec->abilities` (each one the app has in force; never sec.cells),
+    /// and a memory limit. Writes its handle, its pid and the app's end of
+    /// the channel between them to `*out` (set `out->size` first): talk to
+    /// the cell with veil_cell_send and veil_cell_recv. The cell runs as
+    /// the same user, in the app's mode, and loses what the app loses
+    /// (a switch, a drop). It ends when it returns, when the app closes it,
+    /// and when the app ends. Needs the sec.cells grant; at most
+    /// VEIL_CELL_MAX at once.
+    CELL_START = CELL + 0x00, "veil_cell_start", "VeilStatus", ("const VeilCellSpec *spec, VeilCellInfo *out", 2);
+    /// Waits up to `timeout_ms` (0: don't wait; VEIL_WAIT_FOREVER) for the
+    /// cell to end, and writes its exit code to `*code`: what its function
+    /// returned, or the fault that ended it. VEIL_TIMEOUT if it still runs.
+    CELL_WAIT = CELL + 0x01, "veil_cell_wait", "VeilStatus", ("VeilHandle cell, uint64_t timeout_ms, int32_t *code", 3);
+    /// Ends the cell if it still runs, unmaps the app's end of the channel
+    /// and closes the handle.
+    CELL_CLOSE = CELL + 0x02, "veil_cell_close", "VeilStatus", ("VeilHandle cell", 1);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -488,6 +521,18 @@ pub const LIBRARY: &[LibraryFn] = &[
         ret: "VeilStatus",
         params: "const char *export_name, uint64_t export_len, VeilMeshKernelFn kernel, const VeilBytes *pieces, uint64_t count, VeilMeshDoneFn done, void *ctx",
         doc: " Runs the mesh kernel `kernel` (the app's export `export_name`) on every\n piece and calls `done(ctx, index, code, output, len, remote)` once for\n each, from any thread, in any order: `code` is what the kernel returned\n and `remote` is 1 when it ran on a paired node. Pieces run on the crew\n here; with the mesh ability, a paired node and the user's\n MESH_OFFLOAD_POLICY allowing it, some go to other machines too, and one\n a node fails (it dropped, timed out or refused) runs here instead. So a\n kernel must be pure: the same input always gives the same output.\n An output over VEIL_MESH_OUTPUT_MAX, or one memory ran out for, is\n reported with code VEIL_TOO_SMALL or VEIL_NO_MEMORY. Returns once every\n piece is reported: VEIL_OK, or VEIL_INVALID_ARGUMENT.\n",
+    },
+    LibraryFn {
+        export: "veil_cell_send",
+        ret: "VeilStatus",
+        params: "VeilCellChannel *channel, uint32_t tag, const void *data, uint64_t len, uint64_t timeout_ms",
+        doc: " Sends one message (`tag`, any value but VEIL_CELL_TAG_PAD, and `len`\n bytes, at most VEIL_CELL_MESSAGE_MAX(channel->pipe_size)) to the other\n end of a cell's channel: the app's end (VeilCellInfo) or the cell's\n (VeilCellStart). Waits up to `timeout_ms` for room. VEIL_TIMEOUT if\n there was none; VEIL_TOO_SMALL if the message can never fit; VEIL_GONE\n once the cell has ended. One thread at a time sends on a channel's end.\n",
+    },
+    LibraryFn {
+        export: "veil_cell_recv",
+        ret: "VeilStatus",
+        params: "VeilCellChannel *channel, uint32_t *tag, void *buf, uint64_t cap, uint64_t *len, uint64_t timeout_ms",
+        doc: " Takes the next message from the other end of a cell's channel,\n waiting up to `timeout_ms` for one: its tag to `*tag`, its bytes to\n `buf` and their number to `*len`. The bytes are copied out of the\n shared memory before it returns, so the other side can't change them\n afterwards; check them as input from a stranger all the same.\n VEIL_TOO_SMALL (`*len` says how big, the message stays) if `cap` is\n too small; VEIL_TIMEOUT if none came; VEIL_GONE once the cell has ended\n and everything it sent is read; VEIL_BROKEN if the other side wrote\n something impossible. One thread at a time receives on a channel's end.\n",
     },
 ];
 
@@ -1440,6 +1485,143 @@ pub mod mesh {
     pub const MEMORY_MAX: u64 = 256 * 1024 * 1024;
 }
 
+// ----- cells (sec.cells) -----
+
+/// Limits and the layout of a cell's channel.
+pub mod cell {
+    /// The most cells an app has at once.
+    pub const MAX: u32 = 16;
+    /// Bytes of a cell's export name.
+    pub const EXPORT_MAX: usize = 128;
+    /// Each pipe's data: a power of two from PIPE_MIN to PIPE_MAX bytes,
+    /// PIPE_DEFAULT if the spec says 0.
+    pub const PIPE_MIN: u32 = 4096;
+    pub const PIPE_MAX: u32 = 4 * 1024 * 1024;
+    pub const PIPE_DEFAULT: u32 = 64 * 1024;
+    /// The memory a cell may use (image, stacks, allocations) if the spec
+    /// says 0, and the most it may say.
+    pub const MEMORY_DEFAULT: u64 = 256 * 1024 * 1024;
+    pub const MEMORY_MAX: u64 = 1024 * 1024 * 1024;
+    /// Where the pipes' data starts in the channel (the header is the
+    /// first page): the app-to-cell pipe, then the cell-to-app pipe.
+    pub const DATA_OFFSET: u64 = 4096;
+    /// A message in a pipe: an 8-byte frame (`len` and `tag`, u32 each),
+    /// then its bytes, padded to 8. A frame never wraps: where the next one
+    /// wouldn't fit before the end, a frame with [`TAG_PAD`] fills the rest.
+    pub const FRAME: u64 = 8;
+    /// The tag of the filler frame; no message has it.
+    pub const TAG_PAD: u32 = u32::MAX;
+    /// The largest message a pipe of `pipe` bytes takes: half of it, less
+    /// a frame, so it always fits once the pipe has drained.
+    pub const fn message_max(pipe: u32) -> u64 {
+        pipe as u64 / 2 - FRAME
+    }
+    /// Byte offsets in the channel header (each index on a cache line of
+    /// its own): the state word, then per pipe its head (moved by the
+    /// receiver) with the receiver's waiting flag, and its tail (moved by
+    /// the sender) with the sender's waiting flag.
+    pub const STATE: u64 = 0;
+    pub const TO_CELL_HEAD: u64 = 64;
+    pub const TO_CELL_RECV_WAITS: u64 = 68;
+    pub const TO_CELL_TAIL: u64 = 128;
+    pub const TO_CELL_SEND_WAITS: u64 = 132;
+    pub const TO_APP_HEAD: u64 = 192;
+    pub const TO_APP_RECV_WAITS: u64 = 196;
+    pub const TO_APP_TAIL: u64 = 256;
+    pub const TO_APP_SEND_WAITS: u64 = 260;
+}
+
+/// [`CellChannel::side`].
+pub mod cell_side {
+    /// The app's end: sends on the app-to-cell pipe, receives on the other.
+    pub const APP: u32 = 0;
+    /// The cell's end.
+    pub const CELL: u32 = 1;
+}
+
+/// The channel header's state word ([`cell::STATE`]), written by the kernel.
+pub mod cell_state {
+    /// The cell has ended.
+    pub const GONE: u32 = 1;
+}
+
+/// What [`call::CELL_START`] starts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellSpec {
+    /// `size_of::<CellSpec>()`, set by the caller.
+    pub size: u32,
+    /// 0 (no flags are defined yet).
+    pub flags: u32,
+    /// The cell's function: an export of the app's exe, UTF-8.
+    pub export: u64,
+    pub export_len: u64,
+    /// The abilities it gets (VEIL_ABILITY_* bits): each must be in force
+    /// for the app; 0 for none at all.
+    pub abilities: u64,
+    /// Passed to the cell in [`CellStart::arg`].
+    pub arg: u64,
+    /// Bytes of each pipe (0: [`cell::PIPE_DEFAULT`]).
+    pub pipe_size: u32,
+    pub reserved: u32,
+    /// Its memory limit (0: [`cell::MEMORY_DEFAULT`]).
+    pub memory_max: u64,
+}
+
+impl Default for CellSpec {
+    fn default() -> Self {
+        CellSpec { size: core::mem::size_of::<CellSpec>() as u32, flags: 0, export: 0, export_len: 0, abilities: 0, arg: 0, pipe_size: 0, reserved: 0, memory_max: 0 }
+    }
+}
+
+/// One end of a cell's channel, in the memory of the process that uses it
+/// (never in the shared pages, which the other side can write): where the
+/// channel is, and where this end has got to. veil_cell_send and
+/// veil_cell_recv keep it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellChannel {
+    /// The channel's header in this process.
+    pub base: u64,
+    pub pipe_size: u32,
+    /// A [`cell_side`] value.
+    pub side: u32,
+    /// This end's own copy of the tail of the pipe it sends on, and of the
+    /// head of the one it receives on.
+    pub sent: u32,
+    pub taken: u32,
+    pub reserved: u64,
+}
+
+/// What [`call::CELL_START`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellInfo {
+    /// `size_of::<CellInfo>()`, set by the caller.
+    pub size: u32,
+    /// The cell's process.
+    pub pid: u32,
+    pub handle: Handle,
+    /// Bytes of the channel mapped.
+    pub mapped: u64,
+    /// The app's end.
+    pub channel: CellChannel,
+}
+
+/// What a cell's function is given (in the cell's own memory).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellStart {
+    pub size: u32,
+    pub flags: u32,
+    /// The app's [`CellSpec::arg`].
+    pub arg: u64,
+    /// The abilities it was given.
+    pub abilities: u64,
+    /// The cell's end.
+    pub channel: CellChannel,
+}
+
 /// Limits of the app-window calls.
 pub mod ui {
     /// The content's size when [`super::WindowSpec`] gives 0.
@@ -1653,6 +1835,54 @@ typedef struct VeilRingCompletion {
     VeilStatus result;
 } VeilRingCompletion;
 
+/* A cell (veil_cell_start). Set `size` first. */
+typedef struct VeilCellSpec {
+    uint32_t size;
+    uint32_t flags;          /* 0 */
+    const char *export_name; /* the cell's function, an export of the app's exe */
+    uint64_t export_len;     /* at most VEIL_CELL_EXPORT_MAX */
+    uint64_t abilities;      /* VEIL_ABILITY_* it gets, each in force for the app */
+    uint64_t arg;            /* VeilCellStart.arg */
+    uint32_t pipe_size;      /* 0: VEIL_CELL_PIPE_DEFAULT */
+    uint32_t reserved;
+    uint64_t memory_max;     /* 0: VEIL_CELL_MEMORY_DEFAULT */
+} VeilCellSpec;
+
+/* One end of a cell's channel, kept by veil_cell_send and veil_cell_recv.
+   It lives in this process's own memory: don't change it. */
+typedef struct VeilCellChannel {
+    uint64_t base;           /* the shared channel, in this process */
+    uint32_t pipe_size;
+    uint32_t side;           /* VEIL_CELL_SIDE_APP, VEIL_CELL_SIDE_CELL */
+    uint32_t sent;
+    uint32_t taken;
+    uint64_t reserved;
+} VeilCellChannel;
+
+/* What veil_cell_start writes. Set `size` first. */
+typedef struct VeilCellInfo {
+    uint32_t size;
+    uint32_t pid;
+    VeilHandle handle;
+    uint64_t mapped;
+    VeilCellChannel channel; /* the app's end */
+} VeilCellInfo;
+
+/* What a cell's function is given: int32_t cell(VeilCellStart *start). */
+typedef struct VeilCellStart {
+    uint32_t size;
+    uint32_t flags;
+    uint64_t arg;
+    uint64_t abilities;      /* VEIL_ABILITY_* it was given */
+    VeilCellChannel channel; /* the cell's end */
+} VeilCellStart;
+
+/* A cell's function: an export of the app's exe. What it returns ends it. */
+typedef int32_t (*VeilCellFn)(VeilCellStart *start);
+
+/* The largest message a pipe of `pipe` bytes takes. */
+#define VEIL_CELL_MESSAGE_MAX(pipe) ((uint64_t)(pipe) / 2 - VEIL_CELL_FRAME)
+
 /* The crew runtime's work: a range of items, and a task. */
 typedef void (*VeilRangeFn)(void *ctx, uint64_t begin, uint64_t end);
 typedef void (*VeilTaskFn)(void *ctx);
@@ -1862,6 +2092,25 @@ const _: () = {
     assert!(offset_of!(RingHeader, cq_tail) == 192);
     assert!(size_of::<RingEntry>() == 64);
     assert!(size_of::<RingCompletion>() == 16);
+    assert!(size_of::<CellSpec>() == 56);
+    assert!(offset_of!(CellSpec, export) == 8);
+    assert!(offset_of!(CellSpec, abilities) == 24);
+    assert!(offset_of!(CellSpec, arg) == 32);
+    assert!(offset_of!(CellSpec, pipe_size) == 40);
+    assert!(offset_of!(CellSpec, memory_max) == 48);
+    assert!(size_of::<CellChannel>() == 32);
+    assert!(offset_of!(CellChannel, side) == 12);
+    assert!(offset_of!(CellChannel, sent) == 16);
+    assert!(offset_of!(CellChannel, taken) == 20);
+    assert!(size_of::<CellInfo>() == 56);
+    assert!(offset_of!(CellInfo, handle) == 8);
+    assert!(offset_of!(CellInfo, mapped) == 16);
+    assert!(offset_of!(CellInfo, channel) == 24);
+    assert!(size_of::<CellStart>() == 56);
+    assert!(offset_of!(CellStart, arg) == 8);
+    assert!(offset_of!(CellStart, abilities) == 16);
+    assert!(offset_of!(CellStart, channel) == 24);
+    assert!(cell::TO_APP_SEND_WAITS + 4 <= cell::DATA_OFFSET);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -1972,6 +2221,19 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_RING_OP_WAKE", ring_op::WAKE as u64),
     ("VEIL_RING_OP_UI_SET", ring_op::UI_SET as u64),
     ("VEIL_RING_OP_UI_CANVAS_PRESENT", ring_op::UI_CANVAS_PRESENT as u64),
+    ("VEIL_CELL_MAX", cell::MAX as u64),
+    ("VEIL_CELL_EXPORT_MAX", cell::EXPORT_MAX as u64),
+    ("VEIL_CELL_PIPE_MIN", cell::PIPE_MIN as u64),
+    ("VEIL_CELL_PIPE_MAX", cell::PIPE_MAX as u64),
+    ("VEIL_CELL_PIPE_DEFAULT", cell::PIPE_DEFAULT as u64),
+    ("VEIL_CELL_MEMORY_DEFAULT", cell::MEMORY_DEFAULT),
+    ("VEIL_CELL_MEMORY_MAX", cell::MEMORY_MAX),
+    ("VEIL_CELL_DATA_OFFSET", cell::DATA_OFFSET),
+    ("VEIL_CELL_FRAME", cell::FRAME),
+    ("VEIL_CELL_TAG_PAD", cell::TAG_PAD as u64),
+    ("VEIL_CELL_SIDE_APP", cell_side::APP as u64),
+    ("VEIL_CELL_SIDE_CELL", cell_side::CELL as u64),
+    ("VEIL_CELL_GONE", cell_state::GONE as u64),
     ("VEIL_CPU_FEATURE_SSE3", cpu_feature::SSE3),
     ("VEIL_CPU_FEATURE_SSSE3", cpu_feature::SSSE3),
     ("VEIL_CPU_FEATURE_SSE4_1", cpu_feature::SSE4_1),

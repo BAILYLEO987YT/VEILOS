@@ -196,7 +196,8 @@ pub fn system() -> PolicyMode {
 // checks run where no lock may be taken (the timer interrupt's slice, the
 // page-fault handler's SMAP decision) or on every disk write. Each entry is
 // `pid | mode << 32` (mode: HELD_SECURITY or HELD_PERFORMANCE; 0 is a free
-// slot). Changes are made under HOLD_LOCK, so two writers can't take the same
+// slot), or for a cell `pid | (FOLLOWS_APP | app << 3) << 32`: a cell is in
+// its app's mode, whatever that becomes. Changes are made under HOLD_LOCK, so two writers can't take the same
 // slot; readers see an entry whole or not at all (one 64-bit word).
 // `native::mode` keeps what belongs to an app's switch (the popup, the
 // protocol, its grants); this table is only who is in which mode.
@@ -206,6 +207,9 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 const HOLDS: usize = 64;
 const HELD_SECURITY: u64 = 1;
 const HELD_PERFORMANCE: u64 = 2;
+/// A cell (native::cell): it is in whatever mode its app is, the app's pid
+/// in the bits above this one.
+const FOLLOWS_APP: u64 = 4;
 
 static HELD: [AtomicU64; HOLDS] = [const { AtomicU64::new(0) }; HOLDS];
 /// Entries in use, and of those how many hold Performance Mode: the hot
@@ -221,18 +225,46 @@ fn code(mode: PolicyMode) -> u64 {
     }
 }
 
-/// The mode `pid` is held in, if it is held.
+/// `pid`'s entry's tag (the bits above the pid), if it has one.
+fn entry_of(pid: u32) -> Option<u64> {
+    HELD.iter().map(|s| s.load(Ordering::Acquire)).find(|&e| e != 0 && e as u32 == pid).map(|e| e >> 32)
+}
+
+/// The mode `pid` is held in, if it is held. A cell is held where its app
+/// is (an app is never itself a cell, so this looks one step at most).
 pub fn held(pid: u32) -> Option<PolicyMode> {
     if pid == 0 || HELD_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    for slot in HELD.iter() {
-        let e = slot.load(Ordering::Acquire);
-        if e != 0 && e as u32 == pid {
-            return Some(if e >> 32 == HELD_PERFORMANCE { PolicyMode::Performance } else { PolicyMode::Security });
-        }
+    let mut tag = entry_of(pid)?;
+    if tag & FOLLOWS_APP != 0 {
+        tag = entry_of((tag >> 3) as u32).filter(|t| t & FOLLOWS_APP == 0)?;
     }
-    None
+    Some(if tag == HELD_PERFORMANCE { PolicyMode::Performance } else { PolicyMode::Security })
+}
+
+/// Cell `pid` runs in its app's mode, whatever that is now or becomes
+/// (until `hold(pid, None)`, which reaping does). Err if the table is full.
+pub fn follow_app(pid: u32, app: u32) -> Result<(), &'static str> {
+    if pid == 0 || app == 0 || app as u64 >= 1 << 29 {
+        return Err("no such program");
+    }
+    let _g = HOLD_LOCK.lock();
+    let entry = pid as u64 | (FOLLOWS_APP | (app as u64) << 3) << 32;
+    if let Some(slot) = HELD.iter().find(|s| {
+        let e = s.load(Ordering::Relaxed);
+        e != 0 && e as u32 == pid
+    }) {
+        if slot.load(Ordering::Relaxed) >> 32 == HELD_PERFORMANCE {
+            HELD_PERF.fetch_sub(1, Ordering::AcqRel);
+        }
+        slot.store(entry, Ordering::Release);
+        return Ok(());
+    }
+    let free = HELD.iter().position(|s| s.load(Ordering::Relaxed) == 0).ok_or("too many programs are held in a mode of their own")?;
+    HELD_COUNT.fetch_add(1, Ordering::AcqRel);
+    HELD[free].store(entry, Ordering::Release);
+    Ok(())
 }
 
 /// The mode program `pid` runs in: its own if held, else the system's
@@ -303,12 +335,12 @@ pub fn hold(pid: u32, mode: Option<PolicyMode>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Every hold, as (pid, mode).
+/// Every hold, as (pid, mode); a cell whose app is held, as its app.
 pub fn holds() -> alloc::vec::Vec<(u32, PolicyMode)> {
     HELD.iter()
         .map(|s| s.load(Ordering::Acquire))
         .filter(|&e| e != 0)
-        .map(|e| (e as u32, if e >> 32 == HELD_PERFORMANCE { PolicyMode::Performance } else { PolicyMode::Security }))
+        .filter_map(|e| held(e as u32).map(|m| (e as u32, m)))
         .collect()
 }
 

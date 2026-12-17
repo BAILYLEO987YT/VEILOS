@@ -27,6 +27,7 @@
 // and its mesh pieces run on this machine (mesh.rs).
 
 pub mod log;
+pub mod cell;
 mod file;
 pub mod grants;
 pub mod hw;
@@ -78,6 +79,26 @@ pub struct App {
     /// The manifest's `placement` (veil_abi::placement): where it asks to
     /// run before any of its code does (hw.rs).
     pub placement: u32,
+    /// A cell (cell.rs, sec.cells): what its app gave it, which is all it
+    /// ever has. None for an app.
+    pub cell: Option<CellLimit>,
+}
+
+/// A cell's abilities: it shares its app's `AppMode` (so a switch or a drop
+/// by the app reaches it at once), less what the app didn't give it and
+/// what it dropped itself.
+#[derive(Clone)]
+pub struct CellLimit {
+    /// What the app gave it at the start.
+    pub given: u64,
+    /// What of that it hasn't dropped (its own sec.drop).
+    left: Arc<core::sync::atomic::AtomicU64>,
+}
+
+impl CellLimit {
+    pub fn new(given: u64) -> Self {
+        Self { given, left: Arc::new(core::sync::atomic::AtomicU64::new(given)) }
+    }
 }
 
 /// An app's mode and the abilities in force (`App::mode`).
@@ -94,17 +115,36 @@ impl App {
     /// what it dropped.
     pub fn abilities(&self) -> u64 {
         use core::sync::atomic::Ordering;
-        self.mode.abilities.load(Ordering::Acquire) & !self.mode.dropped.load(Ordering::Acquire)
+        let ab = self.mode.abilities.load(Ordering::Acquire) & !self.mode.dropped.load(Ordering::Acquire);
+        match &self.cell {
+            Some(c) => ab & c.left.load(Ordering::Acquire),
+            None => ab,
+        }
     }
 
-    /// What it dropped for good.
+    /// What it dropped for good (a cell: what it dropped, and what its app
+    /// did).
     pub fn dropped(&self) -> u64 {
-        self.mode.dropped.load(core::sync::atomic::Ordering::Acquire)
+        use core::sync::atomic::Ordering;
+        let app = self.mode.dropped.load(Ordering::Acquire);
+        match &self.cell {
+            Some(c) => app | (c.given & !c.left.load(Ordering::Acquire)),
+            None => app,
+        }
     }
 
     /// Give up `bits` for good (grants.rs): gone from every profile at once.
+    /// A cell gives them up for itself, never for its app.
     pub fn drop_abilities(&self, bits: u64) {
-        self.mode.dropped.fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+        use core::sync::atomic::Ordering;
+        match &self.cell {
+            Some(c) => {
+                c.left.fetch_and(!bits, Ordering::AcqRel);
+            }
+            None => {
+                self.mode.dropped.fetch_or(bits, Ordering::AcqRel);
+            }
+        }
     }
 
     /// Does it run in Performance Mode now (its profile's mode)?
@@ -170,6 +210,7 @@ pub enum Object {
     Window(Arc<ui::AppWindow>),
     MeshJob(Arc<crate::net::mesh_kernel::Job>),
     Ring(Arc<ring::Ring>),
+    Cell(Arc<cell::Cell>),
 }
 
 /// The most handles an app has at once.
@@ -216,8 +257,18 @@ pub struct VeilSubsystem {
     app: App,
     handles: spin::Mutex<Handles>,
     /// It runs a mesh kernel for another node (net/mesh_kernel.rs): its
-    /// memory budget and its output.
+    /// output.
     run: Option<Arc<mesh::KernelRun>>,
+    /// Its memory limit (a mesh kernel run, a cell): what it allocates and
+    /// the threads it starts are charged to it.
+    budget: Option<Arc<mesh::Budget>>,
+    /// The file it was loaded from (a native app's own), which its cells
+    /// run.
+    exe: Option<Arc<crate::nt::file::SharedFile>>,
+    /// Its cells (cell.rs, sec.cells), until each is closed.
+    cells: spin::Mutex<Vec<Arc<cell::Cell>>>,
+    /// It is a cell: the one it is.
+    cell: Option<Arc<cell::Cell>>,
     /// Its exe as sent to other nodes, read on its first mesh submission.
     module: spin::Mutex<Option<Arc<crate::net::mesh_kernel::Module>>>,
     /// A Windows program using the bridge (§8): its threads start through
@@ -243,6 +294,10 @@ impl VeilSubsystem {
             app,
             handles: spin::Mutex::new(Handles::new()),
             run: None,
+            budget: None,
+            exe: None,
+            cells: spin::Mutex::new(Vec::new()),
+            cell: None,
             module: spin::Mutex::new(None),
             windows: false,
             placement: spin::Mutex::new(placed.unwrap_or_default()),
@@ -269,7 +324,22 @@ impl VeilSubsystem {
 
     /// A mesh kernel run's process (its abilities already taken away).
     pub fn new_kernel(app: App, run: Arc<mesh::KernelRun>) -> Self {
-        Self { run: Some(run), ..Self::new(app, None) }
+        Self { budget: Some(run.budget.clone()), run: Some(run), ..Self::new(app, None) }
+    }
+
+    /// A cell's process (its App already limited, cell.rs).
+    pub fn new_cell(app: App, c: Arc<cell::Cell>, budget: Arc<mesh::Budget>) -> Self {
+        Self { budget: Some(budget), cell: Some(c), ..Self::new(app, None) }
+    }
+
+    /// The file it was loaded from (the loader, for an app's own process).
+    pub fn with_exe(self, exe: Arc<crate::nt::file::SharedFile>) -> Self {
+        Self { exe: Some(exe), ..self }
+    }
+
+    /// It is a cell (sec.cells).
+    pub fn is_cell(&self) -> bool {
+        self.cell.is_some()
     }
 
     /// The app's exe as its mesh kernels are sent: read and hashed once.
@@ -290,7 +360,9 @@ impl VeilSubsystem {
         if self.app.abilities() & bit != 0 {
             return Ok(());
         }
-        let why = if self.app.dropped() & bit != 0 {
+        let why = if self.app.cell.as_ref().is_some_and(|c| c.given & bit == 0) {
+            "not given to this cell by its app"
+        } else if self.app.dropped() & bit != 0 {
             "given up for good with sec.drop"
         } else if self.app.profile(!self.app.performance()) & bit != 0 {
             if self.app.performance() { "only in its Security Mode profile" } else { "only in its Performance Mode profile" }
@@ -353,11 +425,16 @@ const IMPLEMENTED: &[u64] = &[
     call::RING_CREATE,
     call::RING_ENTER,
     call::RING_DESTROY,
+    call::CELL_START,
+    call::CELL_WAIT,
+    call::CELL_CLOSE,
 ];
 
 /// What a Windows program does through Win32 instead (§8): its files and its
-/// console (opened, read and written as a Windows program's are), and a
-/// mesh kernel's output (a Windows program's pieces never run on a node).
+/// console (opened, read and written as a Windows program's are), a mesh
+/// kernel's output (a Windows program's pieces never run on a node), and
+/// cells (a cell runs an export of a native exe, which a Windows program
+/// isn't).
 /// It gets VEIL_NOT_IMPLEMENTED, and veil_sys_has says 0.
 const BRIDGE_LEAVES: &[u64] = &[
     call::FILE_OPEN,
@@ -369,6 +446,9 @@ const BRIDGE_LEAVES: &[u64] = &[
     call::FILE_SCRATCH,
     call::CONSOLE_WRITE,
     call::MESH_OUTPUT,
+    call::CELL_START,
+    call::CELL_WAIT,
+    call::CELL_CLOSE,
 ];
 
 fn ret(r: Result<Status, Status>) -> u64 {
@@ -428,12 +508,12 @@ impl Subsystem for VeilSubsystem {
             } else {
                 Ok(())
             }
-            .and_then(|_| process::mem_alloc(proc, &self.app, self.run.as_deref(), a0, a1 as u32, a2)),
+            .and_then(|_| process::mem_alloc(proc, &self.app, self.budget.as_deref(), a0, a1 as u32, a2)),
             call::MEM_SEAL => self
                 .need(proc, veil_abi::ability::SEC_SEAL, "sealing memory")
                 .and_then(|_| process::mem_seal(proc, &self.app, a0, a1)),
             call::ABILITY_DROP => grants::drop_abilities(self, proc, a0),
-            call::MEM_FREE => process::mem_free(proc, self.run.as_deref(), a0),
+            call::MEM_FREE => process::mem_free(proc, self.budget.as_deref(), a0),
             call::MEM_PROTECT => process::mem_protect(proc, &self.app, a0, a1, a2 as u32),
             call::FILE_OPEN => file::open(self, proc, a0, a1, a2 as u32, a3),
             call::FILE_READ | call::FILE_WRITE => match a4 {
@@ -456,8 +536,8 @@ impl Subsystem for VeilSubsystem {
             }
             call::CREW_CREATE => thread::crew_create(self, proc, a0, a1),
             call::CREW_DESTROY => thread::crew_destroy(self, a0),
-            call::WAIT => thread::wait(proc, a0, a1 as u32, a2),
-            call::WAKE => thread::wake(proc, a0, a1 as u32),
+            call::WAIT => thread::wait(self, proc, a0, a1 as u32, a2),
+            call::WAKE => thread::wake(self, proc, a0, a1 as u32),
             call::SYS_VERSION => put(a0, veil_abi::ABI_VERSION).map(|()| status::OK),
             call::SYS_HAS => Ok(self.has(a0) as Status),
             call::SYS_TOPOLOGY => thread::topology(self, proc.pid, a0),
@@ -483,14 +563,18 @@ impl Subsystem for VeilSubsystem {
             call::RING_CREATE => ring::create(self, proc, a0, a1),
             call::RING_ENTER => ring::enter(self, proc, a0, a1 as u32, a2),
             call::RING_DESTROY => ring::destroy(self, proc, a0),
+            call::CELL_START => cell::start(self, proc, a0, a1),
+            call::CELL_WAIT => cell::wait(self, a0, a1, a2),
+            call::CELL_CLOSE => cell::close(self, proc, a0),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
 
     fn on_exit(&self, proc: &Process) {
         // Its rings first: their pollers leave its page tables before
-        // anything of it goes.
+        // anything of it goes. Its cells end with it.
         ring::process_ending(self);
+        cell::process_ending(self);
         // Its files close (and are written back once nothing else has them
         // open); its threads have all stopped; its windows go.
         let handles = core::mem::take(&mut self.handles.lock().map);
@@ -510,10 +594,16 @@ impl Subsystem for VeilSubsystem {
         if self.run.is_none() {
             log::ended(proc, &self.app);
         }
+        // A cell: its app learns it has ended.
+        if let Some(c) = &self.cell {
+            cell::cell_ended(c, proc);
+        }
     }
 
+    /// A mesh kernel run or a cell: nobody's window, not in the mode popup
+    /// (a cell is in its app's mode).
     fn is_background(&self) -> bool {
-        self.run.is_some()
+        self.run.is_some() || self.cell.is_some()
     }
 
     fn veil(&self) -> Option<&VeilSubsystem> {

@@ -486,6 +486,9 @@ pub fn finish_popup() -> Vec<String> {
 /// the system again.
 pub fn set_program(pid: u32, target: Option<PolicyMode>) -> Result<String, &'static str> {
     let p = find(pid).filter(|p| p.is_alive() && p.pid != 0).ok_or("no such program")?;
+    if p.subsystem.veil().is_some_and(|v| v.is_cell()) {
+        return Err("a cell is in its app's mode: move the app");
+    }
     if p.subsystem.is_background() {
         return Err("a mesh kernel run follows the system");
     }

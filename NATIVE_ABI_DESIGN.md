@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants and `perf.rings` built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings` and `sec.cells` built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -12,7 +12,7 @@ and an app's placement on a CPU set, which the user's own rule beats (§9),
 and N9's modes part: a mode per program, the switch protocol, Open in
 Security/Performance Mode and the follow-or-stay popup, and its first
 grants: `sec.drop`, `perf.writeback`, `sec.secret`, `sec.seal`,
-`perf.cores`, `perf.slice` and `perf.rings` (§10). Each
+`perf.cores`, `perf.slice`, `perf.rings` and `sec.cells` (§10). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1267,7 +1267,7 @@ cooperation:
 | Grant | What it does | Builds on |
 |---|---|---|
 | `sec.drop` | Drop abilities for good at run time, or after a phase (for example after loading its files, give up `files.*`) | §7 (abilities can only shrink) |
-| `sec.cells` | Run part of itself (a file parser, a plugin) as a *cell*: a separate process with fewer abilities or none, talking to the app through a ring. The same mechanism as mesh kernels (§5), run locally | the native process model, §5 |
+| `sec.cells` | Run part of itself (a file parser, a plugin) as a *cell*: a separate process with fewer abilities or none, talking to the app through a channel of two pipes. The same mechanism as mesh kernels (§5), run locally | the native process model, §5 |
 | `sec.secret` | Mark memory as secret: never written to the crash log or a dump, not readable by debugging or cross-process access even in Performance Mode, wiped on free and on a switch to Security Mode | frames are already zeroed when freed (`mm/memory.rs` `deallocate_frame`); exclusion from `sys/crash.rs` and `ProcTrace` is new |
 | `sec.seal` | Seal regions of its own memory so their protection can't change again (code stays read-only and executable, data never executable), even in Performance Mode where W^X is off | the VAD (`nt/memory.rs`) |
 | `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which has to be fixed first |
@@ -1587,8 +1587,96 @@ other mode's profile, or given up with `sec.drop`.
     and the polled case shares 4 host cores with the emulated ones. A
     real machine is needed to say what polling is worth.
 
-**Left for N9:** `sec.cells`, `perf.memory`, `perf.flows` with
-`sec.endpoints`, `sec.vault` (after the key-saving fix) and `sec.input`.
+**As built in N9, `sec.cells`** (2026-12-17, ABI 1.8):
+- *Calls*: `veil_cell_start(spec, info)`, `veil_cell_wait(cell,
+  timeout_ms, code)` and `veil_cell_close(cell)` (`src/native/cell.rs`),
+  and two library functions in `veil.dll`, `veil_cell_send` and
+  `veil_cell_recv` (`win32/veil/src/cell.rs`). The Rust SDK has
+  `veil::cell::{Cell, Channel}` and the `cell!` macro, which exports a
+  function as a cell.
+- *A cell* is a process of its own running an export of the app's exe, as
+  `int32_t cell(VeilCellStart *start)`, and ending with what it returns.
+  - It is the mesh kernel's start path (§5): the loader enters the export
+    instead of the exe's entry point. The export must be code (in an
+    executable section; a data export is `VEIL_NOT_FOUND`, a check mesh
+    kernels now get too).
+  - The file is the very one the app was loaded from: the loader checks it
+    is the same open file, so replacing the exe on disk can't change what
+    a cell runs (`VEIL_BUSY`).
+  - It runs as the app's user, with no console and no placement of its
+    own, within a memory limit (`memory_max`, 256 MiB by default, 1 GiB at
+    most). Its image and stack count, so a limit they don't fit in is
+    `VEIL_NO_MEMORY` at the start.
+  - At most `VEIL_CELL_MAX` (16) per app at once.
+  - It ends when its function returns, when the app closes it, and when
+    the app ends. A cell that was closed or whose app ended has the code
+    `VEIL_GONE`; a fault's is the fault's (`0xC0000005`).
+- *Abilities*: only those in `spec->abilities`, each one the app has in
+  force when it starts the cell (else `VEIL_DENIED`, logged), and never
+  `sec.cells` (`VEIL_INVALID_ARGUMENT`), so cells don't start cells.
+  - The cell shares the app's mode state with a mask (`App::cell`): what
+    the app loses (a switch, a drop) the cell loses at once, and what
+    comes back in force for the app comes back for the cell, within its
+    mask. What the cell drops (it needs `sec.drop` given) is its own.
+  - A refusal in a cell is logged under the app's id and the cell's pid,
+    saying "not given to this cell by its app".
+- *Mode*: a cell is in its app's mode (`policy::follow_app`): `MODE`
+  lists only the app, and `MODE APP <cell pid>` is refused ("a cell is in
+  its app's mode: move the app"). On a switch to Security Mode a cell's
+  RWX memory loses its write access, as the app's does.
+- *The channel*: a section the kernel maps into both processes. A header
+  page holds the state word and each pipe's indices and waiting flags, on
+  their own cache lines; then two pipes of `pipe_size` bytes each (a power
+  of two, 4 KiB to 4 MiB, 64 KiB by default), one each way.
+  - A message is an 8-byte frame (length, tag) and its bytes, padded to 8.
+    A frame never wraps: a filler frame takes the rest of the pipe. The
+    largest message is `VEIL_CELL_MESSAGE_MAX(pipe_size)`, half the pipe
+    less a frame.
+  - The kernel never reads the pipes. `veil_cell_send` and
+    `veil_cell_recv` keep them, and each treats the other side as hostile:
+    it keeps its own index in its own memory, reads the other side's
+    index and each frame once, checks them, and copies the bytes out
+    before returning. Anything impossible (an index that isn't whole
+    frames or is more than the pipe holds, a frame longer than the largest
+    message or past what was published, a filler that doesn't reach the
+    end) is `VEIL_BROKEN`.
+  - `veil_wait` and `veil_wake` on an address in the channel are keyed by
+    the channel and the offset, not by the process, so one side's wake
+    reaches the other's waiter.
+  - When the cell ends, the kernel marks the channel gone and wakes every
+    index. The app's receive then gives what the cell sent before ending,
+    and `VEIL_GONE` after that; a send gives `VEIL_GONE`.
+- *Not yet*: a cell's own windows, and a cell on another machine (a mesh
+  kernel that keeps running). A cell's `veil_mode_next_event` gets no
+  events: its app answers the switch.
+- *Tested in QEMU* (4 CPUs, `sdk/tests/cell_test`, 94 checks, 0 failures):
+  - Every refusal of `veil_cell_start`: bad specs, `sec.cells` for a cell,
+    an ability the app lacks, a missing export, a data export (which
+    first showed that the loader ran data exports as code: fixed for mesh
+    kernels too), a memory limit the image doesn't fit in.
+  - A cell with no abilities couldn't open a file; one given `files.read`
+    read one but couldn't write; what it dropped, the app kept; what the
+    app dropped, the cell lost.
+  - 3000 echoes of every size through a 4 KiB pipe (every wrap and
+    filler), 2000 messages into a cell and 1000 out of one with both sides
+    waiting for room, all intact.
+  - A cell with 8 MiB got 1 MiB and not 8 MiB more.
+  - A returning cell's code, its messages read after its end, then
+    `VEIL_GONE`; a faulting cell's code.
+  - Six kinds of hostile writes into the channel by a cell, each
+    `VEIL_BROKEN` for the app.
+  - 16 cells, then `VEIL_BUSY`.
+  - Switched by hand to Security Mode and back: the cells followed, the
+    one given `perf.writeback` lost it and got it back, a new RWX region
+    was refused, and a write to RWX code a cell made before the switch
+    faulted. `MODE APP` on a cell's pid was refused.
+  - The app ended with two cells running: both ended with `VEIL_GONE`.
+  - Speed under QEMU TCG, over three runs: a round trip of 8 bytes took
+    250–480 µs, and 16 KiB messages out of a cell ran at 50–180 MB/s.
+    Neither is checked; a real machine is needed for real numbers.
+
+**Left for N9:** `perf.memory`, `perf.flows` with `sec.endpoints`,
+`sec.vault` (after the key-saving fix) and `sec.input`.
 
 ## Proposed order
 
@@ -1606,7 +1694,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part, first grants and perf.rings done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part, first grants, perf.rings and sec.cells done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

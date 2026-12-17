@@ -126,6 +126,14 @@ pub fn kernel_note(app: &App, export: &str, from: &str) -> StartNote {
     StartNote { id: app.id.clone(), what: alloc::format!("mesh kernel {} for {} (no abilities)", export, from), merge: true }
 }
 
+/// What the log says of a cell's start (sec.cells): its function, its app
+/// and what it may do.
+pub fn cell_note(app: &App, export: &str, app_pid: u32) -> StartNote {
+    let what = alloc::format!("cell {} of pid {}, {} Mode, abilities: {}", export, app_pid,
+        if app.performance() { "Performance" } else { "Security" }, super::ability_names(app.abilities()));
+    StartNote { id: app.id.clone(), what, merge: false }
+}
+
 /// The app started (loader, once nothing more can fail).
 pub fn started(proc: &Process, note: StartNote) {
     let uid = proc.uid.load(core::sync::atomic::Ordering::Relaxed);

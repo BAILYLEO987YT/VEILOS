@@ -234,7 +234,7 @@ fn run(sub: &VeilSubsystem, proc: &Process, e: &RingEntry) -> Status {
         }
         ring_op::FILE_SYNC => super::file::sync(sub, e.handle),
         ring_op::WAKE if e.len > u32::MAX as u64 => Err(status::INVALID_ARGUMENT),
-        ring_op::WAKE => super::thread::wake(proc, e.addr, e.len as u32),
+        ring_op::WAKE => super::thread::wake(sub, proc, e.addr, e.len as u32),
         ring_op::UI_SET => super::ui::set(sub, e.handle, e.addr, e.len, e.arg),
         ring_op::UI_CANVAS_PRESENT => super::ui::canvas_present(sub, e.handle, e.addr, e.len, e.arg),
         _ => Err(status::INVALID_ARGUMENT),
