@@ -24,6 +24,8 @@
 //!   tess.rs    the tessellator (hull and domain shaders run in draw.rs)
 //!   draw.rs    the input assembler, clipping, the viewport, the states as
 //!              the kernel's, and the draw calls
+//!   hw/        the GPU path (W6): a device on the adapter's own user-mode
+//!              display driver, through the D3D11 DDI
 
 #![no_std]
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
@@ -41,6 +43,7 @@ mod draw;
 mod dxbc;
 mod dxgi;
 mod format;
+mod hw;
 mod ps;
 mod res;
 mod shader;

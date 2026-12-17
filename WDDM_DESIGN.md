@@ -926,6 +926,68 @@ inside pixels were `ffffbf40`, the rest were the clear colour, and the
 3D engine's buffer completed in under a millisecond. VEILOS needed no
 changes for the draw.
 
+## W6 progress
+
+### W6a: Direct3D 11 programs on the GPU through d3d11.dll (2026-12-17)
+
+VEILOS's `d3d11.dll` can now make its device on the adapter's own D3D11
+user-mode driver, as Windows' runtime does, so an ordinary program's
+calls reach the GPU. `win32/d3d11/src/hw/` is the C test `kmt2` redone in
+the DLL:
+
+- it opens the adapter's driver (`OpenAdapter10_2`);
+- it makes a kernel device and the driver's device on the WDDM 2.0
+  interface (11.32);
+- it answers the driver's callbacks through gdi32's D3DKMT calls.
+
+The structures are Windows'. `win32/d3d11/ddi/layout.c` prints every
+offset, size and function-table slot MSVC gives them from the WDK's
+headers, and `ddi/gen.sh` writes that into `hw/layout.rs`. Nothing is
+copied by hand.
+
+On the GPU so far:
+
+- buffers and 2D textures, including initial data;
+- render target views;
+- clears, CopyResource, CopySubresourceRegion and UpdateSubresource;
+- Map, through the function the runtime would pick: staging, dynamic
+  vertex/index buffer, dynamic constant buffer, other dynamic, or the
+  generic one.
+
+Present copies the back buffer into a staging texture on the GPU and the
+CPU puts it in the window, as GDI does. Shaders, states and draws still go
+through the software path: next.
+
+For now a program opts in with `VEIL_D3D11=gpu` (`gpu trace` logs every
+callback) and a HARDWARE device. If the GPU device can't be made, device
+creation fails (`DXGI_ERROR_UNSUPPORTED`) rather than quietly falling back
+to software.
+
+Two things that `kmt2`'s globals had hidden:
+
+- **The runtime's handles are memory.** NVIDIA reads through the
+  runtime's adapter handle during `CreateDevice`. The adapter, device and
+  core-layer handles are now zeroed blocks; the device's first word points
+  to VEILOS's device.
+- **`pfnEscapeCb` takes the adapter.** Its first parameter is the
+  runtime's adapter, unlike the other device callbacks; the device is the
+  structure's `hDevice`.
+
+Tested with `dxg1.exe` (`win32/tests/w43`). It makes a HARDWARE device and
+swap chain, then checks five things, each read back through a staging
+texture: a clear, an upload, an update plus a region copy, a dynamic buffer
+written through Map, and the back buffer. Then it cycles its window
+through colours for 3 seconds.
+
+- **Windows:** passes with Windows' own D3D11, which checks the test.
+- **QEMU:** passes on the software renderer (`dxg1 soft`). The GPU path
+  fails cleanly with no GPU, and with K4, whose driver has no resource
+  functions.
+- **GTX 745 (2026-12-17):** passes. The window cycled colours on screen.
+  The clear reads `ff407fff`, the GPU's rounding (the software renderer
+  gives `ff4080ff`). The driver made 100 submissions, 98 on the 3D engine
+  and 2 on the copy engine, and all completed.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

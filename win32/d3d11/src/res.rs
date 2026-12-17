@@ -111,6 +111,9 @@ pub struct Resource {
     /// Stream output: the bytes written (where the next write goes, and
     /// what DrawAuto draws).
     pub so_filled: u32,
+    /// On a GPU device (hw/): the driver's resource. `data` is then only
+    /// what the software path would use, not the resource's contents.
+    pub hw: Option<crate::hw::Res>,
 }
 
 impl Drop for Resource {
@@ -159,6 +162,14 @@ impl Resource {
     /// drawn there; the device's waiting draws go first).
     pub fn read_argb(&mut self, s: usize) -> Vec<u32> {
         let sub = self.subs[s];
+        if let Some(h) = self.hw.as_mut() {
+            // The GPU's: subresource 0 (what Present reads) so far.
+            let px = if s == 0 { h.read_argb(self.format, sub.w, sub.h) } else { None };
+            if px.is_none() {
+                crate::hw::log(alloc::format!("reading back subresource {} failed", s));
+            }
+            return px.unwrap_or_else(|| vec![0; (sub.w * sub.h) as usize]);
+        }
         if self.drawn[s] && !self.holds_depth() {
             self.flush_device();
             let mut px = vec![0u32; (sub.w * sub.h) as usize];
@@ -405,6 +416,7 @@ fn make_texture(dev: *mut Com, dim: u32, td: &Tex2DDesc, depth: u32, init: *cons
         priority: 0,
         so_filled: 0,
         device: dev,
+        hw: None,
     };
     if !init.is_null() {
         for (i, sub) in r.subs.clone().iter().enumerate() {
@@ -421,6 +433,24 @@ fn make_texture(dev: *mut Com, dim: u32, td: &Tex2DDesc, depth: u32, init: *cons
                 }
             }
         }
+    }
+    if let Some(hd) = crate::device::of(dev).hw.as_deref_mut() {
+        let desc = crate::hw::Desc {
+            dim,
+            format: td.format,
+            w: td.w,
+            h: if dim == DIM_TEXTURE1D { 1 } else { td.h },
+            depth: if dim == DIM_TEXTURE3D { depth } else { 1 },
+            array,
+            mips,
+            samples: td.sample,
+            usage: td.usage,
+            bind: td.bind,
+            cpu: td.cpu,
+            misc: td.misc,
+            stride: 0,
+        };
+        r.hw = Some(crate::hw::Res::new(hd, &desc, init as *const u8)?);
     }
     let (vt, iids): (*const (), &'static [Guid]) = match dim {
         DIM_TEXTURE1D => (&ID3D11TEXTURE1D as *const _ as *const (), &TEX1D_IIDS),
@@ -540,7 +570,7 @@ pub unsafe extern "system" fn Dev_CreateBuffer(this: *mut Com, desc: *const Buff
         }
         unsafe { core::ptr::copy_nonoverlapping(s.mem, data.as_mut_ptr(), d.size as usize) };
     }
-    let r = Resource {
+    let mut r = Resource {
         dim: DIM_BUFFER,
         format: 0,
         w: d.size,
@@ -562,7 +592,29 @@ pub unsafe extern "system" fn Dev_CreateBuffer(this: *mut Com, desc: *const Buff
         priority: 0,
         so_filled: 0,
         device: main_of(this),
+        hw: None,
     };
+    if let Some(hd) = crate::device::of(main_of(this)).hw.as_deref_mut() {
+        let desc = crate::hw::Desc {
+            dim: DIM_BUFFER,
+            format: 0,
+            w: d.size,
+            h: 1,
+            depth: 1,
+            array: 1,
+            mips: 1,
+            samples: [1, 0],
+            usage: d.usage,
+            bind: d.bind,
+            cpu: d.cpu,
+            misc: d.misc,
+            stride: d.stride,
+        };
+        match crate::hw::Res::new(hd, &desc, init as *const u8) {
+            Ok(h) => r.hw = Some(h),
+            Err(e) => return e,
+        }
+    }
     if out.is_null() {
         return S_FALSE;
     }
@@ -694,6 +746,8 @@ pub struct View {
     pub flags: u32,
     /// GetDesc's answer.
     pub desc: [u32; 6],
+    /// Of a GPU resource (hw/): the driver's view (render targets so far).
+    pub hw: Option<crate::hw::View>,
 }
 
 impl Drop for View {
@@ -803,8 +857,21 @@ unsafe fn make_view(dev: *mut Com, kind: u32, res: *mut Com, desc: *const [u32; 
     if out.is_null() {
         return S_FALSE;
     }
+    let mut hw = None;
+    if let Some(h) = r.hw.as_ref() {
+        if kind == VIEW_RTV {
+            // A buffer's view: (first element, count) in d[2], d[3].
+            let (first, count) = if r.dim == DIM_BUFFER { (d[2], d[3]) } else { (first, slices.max(1)) };
+            match crate::hw::View::render_target(h, r.dim, format, mip, first, count) {
+                Ok(v) => hw = Some(v),
+                Err(e) => return e,
+            }
+        } else {
+            crate::hw::log(alloc::format!("view kind {} isn't on the GPU yet: a software view", kind));
+        }
+    }
     unsafe { add_ref(res) };
-    let v = View { kind, res: main_of(res), format, dim: d[1], mip, mips, first, slices: slices.max(1), flags, desc: d };
+    let v = View { kind, res: main_of(res), format, dim: d[1], mip, mips, first, slices: slices.max(1), flags, desc: d, hw };
     let (iids, o): (&'static [Guid], *mut Com) = match kind {
         VIEW_SRV => (&SRV_IIDS, core::ptr::null_mut()),
         VIEW_RTV => (&RTV_IIDS, core::ptr::null_mut()),
@@ -894,7 +961,7 @@ pub struct Mapped {
     pub depth: u32,
 }
 
-pub unsafe extern "system" fn Ctx_Map(this: *mut Com, res: *mut Com, sub: u32, kind: u32, _flags: u32, out: *mut Mapped) -> i32 {
+pub unsafe extern "system" fn Ctx_Map(this: *mut Com, res: *mut Com, sub: u32, kind: u32, flags: u32, out: *mut Mapped) -> i32 {
     if let Some(d) = crate::deferred::of(this) {
         let Some((p, row, depth)) = crate::deferred::map(d, res, sub, kind) else { return E_INVALIDARG };
         if !out.is_null() {
@@ -909,6 +976,18 @@ pub unsafe extern "system" fn Ctx_Map(this: *mut Com, res: *mut Com, sub: u32, k
     let s = sub as usize;
     if s >= r.subs.len() || !(1..=5).contains(&kind) {
         return E_INVALIDARG;
+    }
+    if let Some(h) = r.hw.as_ref() {
+        return match h.map(sub, kind, flags) {
+            Ok((data, row, depth)) => {
+                r.mapped[s] = true;
+                if !out.is_null() {
+                    unsafe { *out = Mapped { data, row, depth } };
+                }
+                S_OK
+            }
+            Err(e) => e,
+        };
     }
     // Reading what was drawn: the draws go first. Draws already waiting
     // read their vertices and constants when made, so writing is free.
@@ -935,7 +1014,10 @@ pub unsafe extern "system" fn Ctx_Unmap(this: *mut Com, res: *mut Com, sub: u32)
     let s = sub as usize;
     if s < r.mapped.len() && r.mapped[s] {
         r.mapped[s] = false;
-        r.changed(s);
+        match r.hw.as_ref() {
+            Some(h) => h.unmap(sub),
+            None => r.changed(s),
+        }
     }
 }
 
@@ -968,6 +1050,10 @@ pub unsafe extern "system" fn Ctx_UpdateSubresource(this: *mut Com, res: *mut Co
     let r = resource(res);
     let s = sub as usize;
     if s >= r.subs.len() {
+        return;
+    }
+    if let Some(h) = r.hw.as_ref() {
+        h.update(sub, b as *const u8, src, pitch, depth_pitch);
         return;
     }
     r.sync(s);
@@ -1054,6 +1140,10 @@ pub unsafe extern "system" fn Ctx_CopyResource(this: *mut Com, dst: *mut Com, sr
     if !is_resource(dst) || !is_resource(src) {
         return;
     }
+    if let (Some(d), Some(s)) = (resource(dst).hw.as_ref(), resource(src).hw.as_ref()) {
+        crate::hw::Res::copy(d, s);
+        return;
+    }
     let n = resource(src).subs.len().min(resource(dst).subs.len());
     for i in 0..n {
         copy_sub(dst, i, (0, 0, 0), src, i, None);
@@ -1066,6 +1156,10 @@ pub unsafe extern "system" fn Ctx_CopySubresourceRegion(this: *mut Com, dst: *mu
         return;
     }
     if !is_resource(dst) || !is_resource(src) {
+        return;
+    }
+    if let (Some(d), Some(s)) = (resource(dst).hw.as_ref(), resource(src).hw.as_ref()) {
+        crate::hw::Res::copy_region(d, ds, [x, y, z], s, ss, b as *const u8);
         return;
     }
     copy_sub(dst, ds as usize, (x, y, z), src, ss as usize, if b.is_null() { None } else { Some(unsafe { *b }) });
@@ -1091,6 +1185,10 @@ pub unsafe extern "system" fn Ctx_ClearRenderTargetView(this: *mut Com, rtv: *mu
     }
     let (Some(v), false) = (view(rtv), color.is_null()) else { return };
     let c = unsafe { *color };
+    if let Some(h) = v.hw.as_ref() {
+        crate::hw::Res::clear_rtv(h, &c);
+        return;
+    }
     crate::device::of(main_of(this)).flush();
     let r = resource(v.res);
     let s = v.sub();
