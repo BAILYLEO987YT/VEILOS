@@ -18,6 +18,10 @@
 //! - No other program's window takes the focus: a new window opens behind
 //!   the focused one (desktop.rs `open`), and ShowWindow/SetForegroundWindow
 //!   from another program shows a window without focusing it.
+//! - No other program moves, resizes, maximizes or hides the owner's
+//!   Windows windows, or posts to them or its threads (nt/user.rs
+//!   `refuse_while_secure`, `post`): a posted WM_CLOSE or WM_SYSCOMMAND
+//!   would have the owner's own user32 close or minimize the window.
 //! - Print Screen covers a native app's `secure` and `private` elements
 //!   (gui/screenshot.rs).
 //!

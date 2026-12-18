@@ -25,15 +25,18 @@ cp input.vsh "$OUT/"
 "$VEILPACK" check "$OUT/input_test.exe"
 "$VEILPACK" check "$OUT/input_plain.exe"
 
-# The Windows programs that try what a key logger would (keyspy) and use a
-# Windows password edit (pwedit): freestanding C, no Windows SDK (win/win.h
-# has what they use), import libraries from win/*.def.
+# The Windows programs that try what a key logger would (keyspy), use a
+# Windows password edit (pwedit) and go for another program's window
+# (winpoke): freestanding C, no Windows SDK (win/win.h has what they use),
+# import libraries from win/*.def.
 mkdir -p build
 llvm-lib /nologo /def:win/kernel32.def /machine:x64 /out:build/kernel32.lib
 llvm-lib /nologo /def:win/user32.def /machine:x64 /out:build/user32.lib
-for t in keyspy pwedit; do
+# winpoke calls ntdll's VeilUser* directly, as a hostile program would.
+llvm-lib /nologo /def:win/ntdll.def /machine:x64 /out:build/ntdll.lib
+for t in keyspy pwedit winpoke; do
     clang --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall \
         -c win/$t.c -o build/$t.obj
     lld-link /nologo /NODEFAULTLIB /ENTRY:start /SUBSYSTEM:CONSOLE \
-        build/$t.obj build/kernel32.lib build/user32.lib /OUT:"$OUT/$t.exe"
+        build/$t.obj build/kernel32.lib build/user32.lib build/ntdll.lib /OUT:"$OUT/$t.exe"
 done

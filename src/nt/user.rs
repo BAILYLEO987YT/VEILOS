@@ -17,6 +17,13 @@
 // The desktop reports each window's content rectangle as it paints it
 // (`set_content_rect`); a change is reported to user32 (VEIL_GEOMETRY), and a new
 // size gives the window a new surface for user32 to fill.
+//
+// Whose window: user32 passes the calls here only its own windows, but a
+// program can call ntdll directly with any HWND. Destroying, retitling,
+// presenting into and timers are for the window's own process only (as
+// DestroyWindow and SetTimer are on Windows); moving, showing and posting
+// are open to all, as on Windows, except to a program taking a password
+// (sec.input, security/secure_input.rs).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -951,6 +958,24 @@ fn current_tid() -> u32 {
     unsafe { (*crate::sched::kthread::current_user()).tid }
 }
 
+/// Is thread `tid` one of process `pid`'s?
+fn thread_of(pid: u32, tid: u32) -> bool {
+    let Some(p) = crate::sched::process::PROCESSOR.lock().find(pid) else { return false };
+    let mine = p.threads.lock().iter().any(|t| t.tid == tid);
+    mine
+}
+
+/// Process `pid` is acting on a window of process `win_pid`. Refused (and
+/// logged, `secure_input::refused`) when that's another process and it is
+/// taking a password (sec.input).
+fn refuse_while_secure(pid: u32, win_pid: u32, what: &str) -> bool {
+    let refuse = pid != win_pid && crate::security::secure_input::owner() == Some(win_pid);
+    if refuse {
+        crate::security::secure_input::refused(pid, what);
+    }
+    refuse
+}
+
 /// VEIL_USER_CREATE_WINDOW(params*, hwnd_out*).
 pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
     if !ptr_ok(params, core::mem::size_of::<WindowParams>()) || !ptr_ok(out, 8) {
@@ -1014,8 +1039,16 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
     status::SUCCESS
 }
 
-pub fn destroy_window(hwnd: u64) -> NtStatus {
+/// VEIL_USER_DESTROY_WINDOW(hwnd): only the caller's own window, as
+/// DestroyWindow on another thread's window fails with ERROR_ACCESS_DENIED
+/// on Windows. (Windows asks for the same thread; user32 keeps one window
+/// table per process, so the kernel asks for the same process.)
+pub fn destroy_window(pid: u32, hwnd: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if win.pid != pid {
+        refuse_while_secure(pid, win.pid, "destroying a window of the program taking a password");
+        return status::ACCESS_DENIED;
+    }
     WINDOWS.lock().retain(|w| w.hwnd != win.hwnd);
     win.alive.store(false, Ordering::Release);
     close_desktop_window(win.vid);
@@ -1036,6 +1069,10 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     let owner_window = secure_input::owner().is_some_and(|o| o == win.pid) && secure_focus(win.vid).is_some();
     if owner_window && pid != win.pid && matches!(show as u32, 0 | 2) {
         secure_input::refused(pid, "hiding the window a password is typed in");
+        return status::ACCESS_DENIED;
+    }
+    // Maximizing resizes it (set_pos refuses that too).
+    if show as u32 == 3 && refuse_while_secure(pid, win.pid, "maximizing a window of the program taking a password") {
         return status::ACCESS_DENIED;
     }
     let focus = show as u32 == 1 && secure_input::may_take_focus(pid);
@@ -1062,8 +1099,19 @@ pub fn show_window(pid: u32, hwnd: u64, show: u64) -> NtStatus {
     status::SUCCESS
 }
 
-pub fn set_text(hwnd: u64, text: u64) -> NtStatus {
+/// VEIL_USER_SET_TEXT(hwnd, text*): the desktop title of the caller's own
+/// window. On Windows SetWindowText on another process's window sends it
+/// WM_SETTEXT and the owner's window procedure changes the title; this call
+/// changes the title directly, without the owner's user32 knowing (its
+/// GetWindowText would still say the old one), so it isn't that, and it is
+/// refused for anyone else's window: a program can't retitle another's.
+/// user32 only calls it from its own WM_SETTEXT handling.
+pub fn set_text(pid: u32, hwnd: u64, text: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if win.pid != pid {
+        refuse_while_secure(pid, win.pid, "retitling a window of the program taking a password");
+        return status::ACCESS_DENIED;
+    }
     let title = read_title(text);
     if let Some(dw) = crate::gui::desktop::DESKTOP_WM.lock().windows.iter_mut().find(|w| w.id == win.vid) {
         dw.title = title;
@@ -1074,9 +1122,19 @@ pub fn set_text(hwnd: u64, text: u64) -> NtStatus {
 }
 
 /// VEIL_USER_SET_POS(hwnd, place*, flags): place is the frame's screen
-/// position and the client size.
-pub fn set_pos(hwnd: u64, place: u64, flags: u64) -> NtStatus {
+/// position and the client size (flags: 1 move, 2 size).
+///
+/// Another process may move and size a window, as SetWindowPos may on
+/// Windows; the owner is then told as if the user had dragged it (its
+/// user32 sends WM_WINDOWPOSCHANGED, WM_SIZE and WM_MOVE). Not while the
+/// owner is taking a password (sec.input): a window moved off screen or
+/// shrunk to nothing is as good as hidden.
+pub fn set_pos(pid: u32, hwnd: u64, place: u64, flags: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if flags & 3 != 0 && refuse_while_secure(pid, win.pid, "moving or resizing a window of the program taking a password") {
+        return status::ACCESS_DENIED;
+    }
+    let own = win.pid == pid;
     if !ptr_ok(place, core::mem::size_of::<WindowPlace>()) {
         return status::ACCESS_VIOLATION;
     }
@@ -1092,13 +1150,18 @@ pub fn set_pos(hwnd: u64, place: u64, flags: u64) -> NtStatus {
             dw.rect.h = p.h.clamp(1, 4096) + title_h;
         }
         dw.dirty = true;
-        // What the program now sees (no notice for its own change).
         let place = WindowPlace { x: dw.rect.x + border as i32, y: dw.rect.y + title_h as i32, w: dw.rect.w - 2 * border, h: dw.rect.h - title_h };
         set_content_rect(win.vid, place.x, place.y, place.w, place.h);
-        *win.reported.lock() = place;
-        let mut s = win.surface.lock();
-        if s.w != place.w || s.h != place.h {
-            s.resize(place.w, place.h);
+        // What the program now sees: no notice for its own change. Another
+        // process's change is left unreported, so the owner's next
+        // GetMessage finds it (report_changes), resizes the surface and
+        // tells user32 (VEIL_GEOMETRY), as for a drag.
+        if own {
+            *win.reported.lock() = place;
+            let mut s = win.surface.lock();
+            if s.w != place.w || s.h != place.h {
+                s.resize(place.w, place.h);
+            }
         }
     }
     crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
@@ -1115,9 +1178,16 @@ pub fn get_pos(hwnd: u64, out: u64) -> NtStatus {
 }
 
 /// VEIL_USER_PRESENT(hwnd, pixels*, stride, rect*): copy a rectangle of
-/// the program's pixels into the window's surface.
-pub fn present(hwnd: u64, pixels: u64, stride: u64, rect: u64) -> NtStatus {
+/// the program's pixels into the window's surface. Only the caller's own
+/// window: a window's pixels are its program's, and another program
+/// painting over them (a fake password prompt in a real window) is refused.
+/// user32 presents only its own top-level windows.
+pub fn present(pid: u32, hwnd: u64, pixels: u64, stride: u64, rect: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if win.pid != pid {
+        refuse_while_secure(pid, win.pid, "drawing in a window of the program taking a password");
+        return status::ACCESS_DENIED;
+    }
     if !ptr_ok(rect, 16) {
         return status::ACCESS_VIOLATION;
     }
@@ -1154,14 +1224,31 @@ pub fn present(hwnd: u64, pixels: u64, stride: u64, rect: u64) -> NtStatus {
 /// VEIL_USER_POST(hwnd, message, wparam, lparam, tid): to a window's thread,
 /// or, for hwnd 0 or a window only user32 knows (a child window), to thread
 /// `tid` (0: this thread). The message keeps its hwnd.
-pub fn post(hwnd: u64, message: u64, wparam: u64, lparam: u64) -> NtStatus {
-    let tid = match by_hwnd(hwnd).filter(|_| hwnd != 0) {
-        Some(w) => w.tid,
+///
+/// Any process may post to any other, as PostMessage and PostThreadMessage
+/// may on Windows, except to the program taking a password (sec.input): a
+/// posted WM_CLOSE or WM_SYSCOMMAND would have its own user32 close or
+/// minimize the window (what destroy_window and show_window refuse), and a
+/// WM_CHAR to the password edit would type into it.
+pub fn post(pid: u32, hwnd: u64, message: u64, wparam: u64, lparam: u64) -> NtStatus {
+    let (tid, to_pid) = match by_hwnd(hwnd).filter(|_| hwnd != 0) {
+        Some(w) => (w.tid, Some(w.pid)),
         None => match stack(4).unwrap_or(0) as u32 {
-            0 => current_tid(),
-            t => t,
+            0 => (current_tid(), None),
+            t => (t, None),
         },
     };
+    if let Some(owner) = crate::security::secure_input::owner().filter(|&o| o != pid) {
+        // By window: its process. By thread: whether it's one of the owner's.
+        let to_owner = match to_pid {
+            Some(p) => p == owner,
+            None => tid != current_tid() && thread_of(owner, tid),
+        };
+        if to_owner {
+            crate::security::secure_input::refused(pid, "posting to the program taking a password");
+            return status::ACCESS_DENIED;
+        }
+    }
     post_to(tid, hwnd, message as u32, wparam, lparam);
     status::SUCCESS
 }
@@ -1250,9 +1337,15 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
 
 /// VEIL_USER_TIMER(hwnd, id, interval_ms): set or reset a timer, or (interval
 /// 0) kill it. A timer for hwnd 0 or a window only user32 knows is this
-/// thread's.
-pub fn timer(hwnd: u64, id: u64, interval: u64) -> NtStatus {
-    let tid = by_hwnd(hwnd).filter(|_| hwnd != 0).map_or_else(current_tid, |w| w.tid);
+/// thread's. Only for the caller's own windows: SetTimer on another
+/// process's window fails with ERROR_ACCESS_DENIED on Windows, and a timer
+/// here would put WM_TIMER in the other program's queue.
+pub fn timer(pid: u32, hwnd: u64, id: u64, interval: u64) -> NtStatus {
+    let win = by_hwnd(hwnd).filter(|_| hwnd != 0);
+    if win.as_ref().is_some_and(|w| w.pid != pid) {
+        return status::ACCESS_DENIED;
+    }
+    let tid = win.map_or_else(current_tid, |w| w.tid);
     let interval = interval as u32 as u64;
     let found = with_queue(tid, |q| {
         let before = q.timers.len();

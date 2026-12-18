@@ -1865,6 +1865,14 @@ other mode's profile, or given up with `sec.drop`.
     the focus; `ShowWindow`/`SetForegroundWindow` taking the focus is
     refused, and so is hiding or minimizing the owner's window. The loader
     doesn't give the focus back to terminal 0 when some other process ends.
+  - The owner's Windows windows can't be moved, resized or maximized by
+    another process (`VEIL_USER_SET_POS`, `VEIL_USER_SHOW_WINDOW` 3), and
+    nothing can be posted to its windows or its threads (`VEIL_USER_POST`):
+    a posted `WM_CLOSE` or `WM_SYSCOMMAND` would have its own user32 close
+    or minimize the window, and a `WM_CHAR` to the password edit would type
+    into it. At other times these are allowed, as on Windows, and a move or
+    resize by another process reaches the owner as a drag does
+    (`WM_WINDOWPOSCHANGED`, `WM_SIZE`, `WM_MOVE`).
   - Each refusal is a `[SECURE]` line on the serial log, and one
     security-log line per process per secure session.
   - Print Screen covers the app's `private` elements and secure fields
@@ -1878,6 +1886,17 @@ other mode's profile, or given up with `sec.drop`.
   (`ACCESS_DENIED` otherwise) and only while that window has the focus, so
   a program claiming it falsely protects nothing but itself. This is not a
   grant: every Windows program gets it, in either mode, with no manifest.
+- *Whose window* (`nt/user.rs`), at any time: destroying a Windows window
+  (`VEIL_USER_DESTROY_WINDOW`; `DestroyWindow` on another thread's window
+  fails with `ERROR_ACCESS_DENIED` on Windows), setting its title
+  (`VEIL_USER_SET_TEXT`, which changes the desktop's title without the
+  owner's `WM_SETTEXT`), presenting pixels into it (`VEIL_USER_PRESENT`)
+  and setting or killing its timers (`VEIL_USER_TIMER`; `SetTimer` on
+  another process's window is `ERROR_ACCESS_DENIED` on Windows) are
+  refused (`ACCESS_DENIED`) to every process but the window's own. user32
+  only passes these calls its own windows, so only a program calling ntdll
+  directly is refused. `VEIL_USER_GET_POS` stays open, as `GetWindowRect`
+  is.
 - *Remote desktop*: `distributed.rs`'s RDP server sends the VGA text
   console, not the desktop's pixels, so no window reaches it today. When it
   captures the desktop it must cover the same rectangles
@@ -1894,6 +1913,15 @@ other mode's profile, or given up with `sec.drop`.
     the focus (refused, one security-log line); Print Screen covered 12966
     pixels, the password field and the recovery code, and left the user
     name.
+  - `winpoke.exe` (no window of its own, ntdll's `VeilUser*` calls
+    directly) against `pwedit`'s window: with the password edit focused,
+    moving, resizing, maximizing, minimizing, posting `WM_SYSCOMMAND` and
+    `WM_CLOSE`, posting to pwedit's thread by id, retitling, presenting,
+    a timer and destroying were all `ACCESS_DENIED`, with `[SECURE]` lines
+    and one security-log line; after Alt+Tab away, moving and posting
+    went through (pwedit redrew at the new place, as after a drag), and
+    retitling, presenting, timers (pwedit's own kept firing) and
+    destroying were still refused. Typing into it and Alt+F4 still worked.
   - The same app switched to Performance Mode: keyspy saw the password's
     keys, its window took the focus, nothing was covered; without keyspy,
     Enter submitted. Ctrl+V into the user name field gave a `CHANGED`
