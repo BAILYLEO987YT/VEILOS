@@ -674,6 +674,7 @@ typedef uint64_t VeilHandle;
         let _ = writeln!(h, "#define {} ((VeilStatus){})", status::name(s), s);
     }
     h.push('\n');
+    let _ = writeln!(h, "#define VEIL_VAULT_PREFIX \"{}\"", veil_abi::VAULT_PREFIX);
     for (name, value) in veil_abi::C_CONSTANTS {
         let _ = writeln!(h, "#define {name} {value}u");
     }

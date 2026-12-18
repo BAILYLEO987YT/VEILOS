@@ -8,7 +8,9 @@
 // desktop, the kernel's own apps and the terminal. It holds in Security and
 // Performance Mode alike.
 //
-//   sensitive   /etc/keys, the user files, /etc/owners.vdb, /etc/log:
+//   sensitive   /etc/keys, /etc/vaults (apps' vaults, sec.vault: the
+//               kernel reads and writes them itself), the user files,
+//               /etc/owners.vdb, /etc/log:
 //               admins read (logged), only root changes
 //   protected   /system, /etc: everyone reads, only root changes
 //   system      everyone reads, admins change (OS files, and anything
@@ -151,7 +153,7 @@ fn under(path: &str, prefix: &str) -> bool {
 
 /// Only admins read these, only root changes them.
 fn sensitive(p: &str) -> bool {
-    under(p, "/etc/keys") || under(p, "/etc/log") || p == "/etc/users.vdb" || p == "/etc/users2.vdb" || p == OWNERS_PATH
+    under(p, "/etc/keys") || under(p, "/etc/vaults") || under(p, "/etc/log") || p == "/etc/users.vdb" || p == "/etc/users2.vdb" || p == OWNERS_PATH
 }
 
 /// Everyone reads these, only root changes them.

@@ -1291,6 +1291,24 @@ pub mod fs {
     pub fn is_not_found(e: &Error) -> bool {
         e.0 == veil_abi::status::NOT_FOUND
     }
+
+    /// The path of `name` in the app's vault (sec.vault), for
+    /// [`File::open`] and [`stat`]: `vault:name`. The vault is one folder
+    /// whose files are kept encrypted by a key only this app, for the
+    /// signed-in user, opens; `name` is one name (no `/`), told apart by
+    /// case. Opening needs the `sec.vault` grant in force as well as
+    /// `files.read`/`files.write`.
+    pub fn vault(name: &str) -> alloc::string::String {
+        let mut p = alloc::string::String::from(veil_abi::VAULT_PREFIX);
+        p.push_str(name);
+        p
+    }
+
+    /// Whether `e` means a vault's file failed its integrity check (changed
+    /// or damaged outside the app).
+    pub fn is_damaged(e: &Error) -> bool {
+        e.0 == veil_abi::status::DAMAGED
+    }
 }
 
 pub mod ui {

@@ -40,6 +40,7 @@ mod process;
 mod ring;
 mod thread;
 pub mod ui;
+pub mod vault;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -295,6 +296,9 @@ pub struct VeilSubsystem {
     /// What its lookups of declared names found, and what its network rules
     /// did (net.rs).
     flows: net::FlowState,
+    /// Its vault, once opened (vault.rs, sec.vault): opened again when the
+    /// signed-in user changes or the vault was bound elsewhere or deleted.
+    vault: spin::Mutex<Option<Arc<vault::Vault>>>,
 }
 
 impl VeilSubsystem {
@@ -316,6 +320,7 @@ impl VeilSubsystem {
             scratch: spin::Mutex::new(Vec::new()),
             rings: spin::Mutex::new(Vec::new()),
             flows: net::FlowState::default(),
+            vault: spin::Mutex::new(None),
         }
     }
 

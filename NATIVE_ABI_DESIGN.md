@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows`, `sec.endpoints` and `sec.input` built** (2026-12-18): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows`, `sec.endpoints`, `sec.input` and `sec.vault` built** (2026-12-18): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -13,7 +13,7 @@ and N9's modes part: a mode per program, the switch protocol, Open in
 Security/Performance Mode and the follow-or-stay popup, and its first
 grants: `sec.drop`, `perf.writeback`, `sec.secret`, `sec.seal`,
 `perf.cores`, `perf.slice`, `perf.rings`, `sec.cells`, `perf.memory`,
-`perf.flows`, `sec.endpoints` and `sec.input` (§10). Each
+`perf.flows`, `sec.endpoints`, `sec.input` and `sec.vault` (§10). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1271,7 +1271,7 @@ cooperation:
 | `sec.cells` | Run part of itself (a file parser, a plugin) as a *cell*: a separate process with fewer abilities or none, talking to the app through a channel of two pipes. The same mechanism as mesh kernels (§5), run locally | the native process model, §5 |
 | `sec.secret` | Mark memory as secret: never written to the crash log or a dump, not readable by debugging or cross-process access even in Performance Mode, wiped on free and on a switch to Security Mode | frames are already zeroed when freed (`mm/memory.rs` `deallocate_frame`); exclusion from `sys/crash.rs` and `ProcTrace` is new |
 | `sec.seal` | Seal regions of its own memory so their protection can't change again (code stays read-only and executable, data never executable), even in Performance Mode where W^X is off | the VAD (`nt/memory.rs`) |
-| `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which has to be fixed first |
+| `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which had to be fixed first (it was, by Accounts A0 and A2: see the as-built notes) |
 | `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process (built in N9: `native/net.rs`) |
 | `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop. Every Windows program's password edit (`ES_PASSWORD`) gets the same keyboard protection with no manifest at all (see the as-built notes) | the desktop's input routing; `distributed.rs`'s remote desktop |
 | `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified | package signing (needs the native package format, N10) |
@@ -1904,7 +1904,86 @@ other mode's profile, or given up with `sec.drop`.
   - `input_plain` in Security Mode: the warning once, the field works, and
     secure input never went on.
 
-**Left for N9:** `sec.vault` (after the key-saving fix).
+**As built in N9, `sec.vault`** (2026-12-18, ABI 1.12):
+- *The key-saving fix it waited for* was already done when this was
+  built: Accounts A0 and A2 gave each user a master key, kept in key slots
+  (`/etc/keys/<user>/master.vmk`) that their sign-in opens, and saved keys
+  in ledgers sealed by it; and keys come from the kernel's entropy pool
+  (`security/entropy.rs`: RDSEED/RDRAND, interrupt timing), not the
+  predictable counter the October audit found. Checked on a disk from a
+  QEMU run: the master key file and the system key were on it, written.
+- *For the app*: a path `vault:name` (`VAULT_PREFIX`) in `veil_file_open`
+  and `veil_file_stat` names a file in its vault, one folder per app and
+  user. Everything else is the file calls as they were: positional reads
+  and writes, `veil_file_sync`, rings. A name is one name (no `/`, not `.`
+  or `..`, at most 255 bytes), told apart by case; a file holds at most
+  1 GiB (`VAULT_FILE_MAX`). There is no listing, deleting or folders
+  inside, as there are none for other files yet. Opening needs
+  `files.read`/`files.write` as for any file, the `sec.vault` grant in
+  force, a user signed in, and the app running as them; each read and write
+  asks again, so a switch or `sec.drop` takes the vault away from open
+  handles too. New status `VEIL_DAMAGED`: a vault file failed its
+  integrity check. Rust SDK: `fs::vault(name)`, `fs::is_damaged`. C:
+  `VEIL_VAULT_PREFIX`, `VEIL_VAULT_NAME_MAX`, `VEIL_VAULT_FILE_MAX`.
+- *The key*: random, made the first time the app opens its vault, kept in
+  `/etc/vaults/<user>/<app id>.vk`, sealed (AES-256-GCM) by the user's
+  master key with the user and the app id as associated data, so it opens
+  only for that user's sign-in and only as that app's key. Signed out,
+  nothing opens it.
+- *The binding* (the user's choice): app ids aren't signed yet, so the key
+  file also names the exe that first opened the vault, and another exe
+  declaring the same id is refused ("bound to another program"), logged
+  with both paths, and on the security log. An update in place still
+  opens it. The terminal's `VAULT` lists the signed-in user's vaults (app,
+  files, exe); `VAULT BIND <app id> <exe>` moves one to another exe;
+  `VAULT DELETE <app id> CONFIRM` removes its key and files. Both are on
+  the security log, close the vault in running apps, and are refused from
+  another machine on the mesh.
+- *On the disk*: `/etc/vaults` is now one of the paths no program may open
+  (`access.rs` `sensitive`: admins read, logged; only the kernel changes).
+  Each file is `<HMAC of its name>.vf`, so the names don't show: a
+  64-byte header (a random file id, and the length sealed with the name as
+  associated data, so a file moved to another name doesn't open), then
+  4096-byte blocks, each AES-256-GCM with a random nonce and the file id
+  and its index as associated data (a block can't be moved within a file
+  or into another). `veil_file_stat` gives the app's length.
+- *Not protected against*: someone who can write the disk putting back an
+  older copy of a whole file or of one block (each still opens: there is
+  no counter kept elsewhere); a crash between a block and the header (the
+  bytes past the old length are lost, a torn block reads as
+  `VEIL_DAMAGED`). Plaintext is in the kernel only while a call runs, and
+  its buffers are wiped. A deleted vault's folder stays, empty: the VFS
+  has no way to remove a folder.
+- *A password reset* without the recovery key or the admin slot loses the
+  master key, so the vault's key no longer opens: the app is refused ("its
+  key doesn't open"), and `VAULT DELETE` starts a new vault.
+- *Tested in QEMU* (4 CPUs; `sdk/tests/vault_test`: `vault_test.exe`
+  with `sec.vault` in its Security profile, the same file copied to
+  `other/`, and `vault_plain.exe` without the grant; the account had no
+  password, so the master key opened through the system slot), across
+  three boots of one disk:
+  - First boot: 22 checks, 0 failures: names refused, NOT_FOUND, create,
+    read, the app's length, case, 10000 bytes written past the end (the gap
+    reads as zeros) and an edit across a block boundary read back,
+    TRUNCATE, then a file kept for the next boot; after `sec.drop` the
+    vault is refused. `other/vault_test.exe` was refused (bound to the
+    first exe), `vault_plain` refused (not declared), `vault_test` in
+    Performance Mode refused (only in its Security profile).
+  - On the host, from the disk image: the three files were 4188, 4188 and
+    16560 bytes (64 + 4124 per block), with hashed names; none held the
+    text, the pattern or the zero gap the app wrote.
+  - One byte of the big file's second block flipped on the host, then the
+    second boot: the kept file read back, the big file's first block read,
+    its second gave `VEIL_DAMAGED`, the others opened. `VAULT BIND` to
+    `other/`: that exe then opened the vault, the first was refused.
+  - Two files' contents swapped on the host, then the third boot: the
+    first open gave `VEIL_DAMAGED` (the header's name check). `VAULT
+    DELETE` without `CONFIRM` did nothing; with it, the key and 3 files
+    went, and the next run made a new vault (0 failures).
+
+**Left for N9:** nothing that doesn't wait on something else
+(`perf.gpu` waits for WDDM W5, `sec.self_check` for the package format,
+shadow stacks for CET support).
 
 ## Proposed order
 
@@ -1922,7 +2001,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part, first grants, perf.rings, sec.cells, perf.memory, perf.flows, sec.endpoints and sec.input done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part and every grant done but those that wait: perf.gpu, sec.self_check, shadow stacks) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix, done), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

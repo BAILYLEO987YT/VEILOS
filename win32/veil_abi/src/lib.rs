@@ -56,8 +56,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// manifest's endpoints, `manifest_flags::ENDPOINTS`; `VEIL_REFUSED`,
 /// `VEIL_UNREACHABLE`, `VEIL_IN_USE`, `VEIL_RESET`, `VEIL_NOT_CONNECTED`).
 /// 1.11: sec.input (the `field` element's FIELD event,
-/// `veil_ui_field_set`).
-pub const ABI_VERSION: u32 = 1 << 16 | 11;
+/// `veil_ui_field_set`). 1.12: sec.vault (`vault:` paths, [`VAULT_PREFIX`];
+/// `VEIL_DAMAGED`).
+pub const ABI_VERSION: u32 = 1 << 16 | 12;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -136,6 +137,10 @@ pub mod status {
     /// `veil_net_*`: the socket isn't connected (or the side the call needs
     /// was shut down).
     pub const NOT_CONNECTED: Status = -22;
+    /// A file in the app's vault (sec.vault) failed its integrity check:
+    /// changed, swapped or cut short outside the app, or damaged on the
+    /// disk.
+    pub const DAMAGED: Status = -23;
 
     /// The constant's name, for logs and `veil.h`.
     pub const fn name(s: Status) -> &'static str {
@@ -163,6 +168,7 @@ pub mod status {
             IN_USE => "VEIL_IN_USE",
             RESET => "VEIL_RESET",
             NOT_CONNECTED => "VEIL_NOT_CONNECTED",
+            DAMAGED => "VEIL_DAMAGED",
             _ => "VEIL_UNKNOWN_STATUS",
         }
     }
@@ -172,7 +178,7 @@ pub mod status {
         OK, INVALID_ARGUMENT, BAD_POINTER, NOT_IMPLEMENTED, UNKNOWN_CALL, DENIED,
         NOT_FOUND, NO_MEMORY, TOO_SMALL, IO_ERROR, ALREADY_EXISTS, BAD_HANDLE,
         IS_FOLDER, BUSY, TIMEOUT, RUN_LOCALLY, GONE, BROKEN, REFUSED, UNREACHABLE,
-        IN_USE, RESET, NOT_CONNECTED,
+        IN_USE, RESET, NOT_CONNECTED, DAMAGED,
     ];
 }
 
@@ -273,6 +279,9 @@ veil_calls! {
     /// `flags` (VEIL_OPEN_*) and writes its handle to `*out`. Reading needs
     /// the files.read ability; writing, creating or emptying files.write
     /// (VEIL_DENIED, logged, without them), in the app's folder too.
+    /// `vault:name` names a file in the app's vault (VEIL_VAULT_PREFIX,
+    /// sec.vault): it also needs the sec.vault grant in force and a
+    /// signed-in user; VEIL_DAMAGED if it fails its integrity check.
     FILE_OPEN = FILE + 0x00, "veil_file_open", "VeilStatus", ("const char *path, uint64_t path_len, uint32_t flags, VeilHandle *out", 4);
     /// Reads up to `len` bytes at byte `offset` of the file into `buf` and
     /// writes how many were read to `*done` (0 at the end of the file;
@@ -286,7 +295,8 @@ veil_calls! {
     FILE_CLOSE = FILE + 0x03, "veil_file_close", "VeilStatus", ("VeilHandle file", 1);
     /// Describes the file or folder at `path` (as for `veil_file_open`) in
     /// `*info` (set `info->size` to `sizeof(VeilFileInfo)` first). Needs
-    /// files.read.
+    /// files.read (and, for `vault:name`, sec.vault: the length is the
+    /// app's bytes, not what the disk holds).
     FILE_STAT = FILE + 0x04, "veil_file_stat", "VeilStatus", ("const char *path, uint64_t path_len, VeilFileInfo *info", 3);
     /// Puts what was written to the file on the disk before returning:
     /// for an app whose files are written back (perf.writeback, or a
@@ -1118,6 +1128,17 @@ pub mod open {
     pub const EXCLUSIVE: u32 = 16;
     pub const ALL: u32 = READ | WRITE | CREATE | TRUNCATE | EXCLUSIVE;
 }
+
+/// A path for [`call::FILE_OPEN`] or [`call::FILE_STAT`] that starts with
+/// this names a file in the app's vault (sec.vault): `vault:notes.txt`. The
+/// rest is one name (no `/`, not `.` or `..`, at most
+/// [`VAULT_NAME_MAX`] bytes), told apart by case. The vault is one folder,
+/// kept encrypted by a key only this app, for the signed-in user, opens.
+pub const VAULT_PREFIX: &str = "vault:";
+/// The longest name after [`VAULT_PREFIX`], in bytes.
+pub const VAULT_NAME_MAX: usize = 255;
+/// The largest file a vault holds, in bytes (1 GiB).
+pub const VAULT_FILE_MAX: u64 = 1 << 30;
 
 /// `kind` in [`FileInfo`].
 pub mod file_kind {
@@ -2642,6 +2663,8 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_OPEN_EXCLUSIVE", open::EXCLUSIVE as u64),
     ("VEIL_FILE_KIND_FILE", file_kind::FILE as u64),
     ("VEIL_FILE_KIND_FOLDER", file_kind::FOLDER as u64),
+    ("VEIL_VAULT_NAME_MAX", VAULT_NAME_MAX as u64),
+    ("VEIL_VAULT_FILE_MAX", VAULT_FILE_MAX),
     ("VEIL_CPU_ANY", CPU_ANY as u64),
     ("VEIL_WAIT_FOREVER", WAIT_FOREVER),
     ("VEIL_MAX_CPUS", MAX_CPUS as u64),

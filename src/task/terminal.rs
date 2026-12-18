@@ -807,7 +807,7 @@ pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
 /// machine on the mesh must not run them: it would act as whoever is signed
 /// in here, an admin included.
 const LOCAL_ONLY: &[&str] = &[
-    "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
+    "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
     "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
@@ -838,7 +838,7 @@ pub const COMMANDS: &[&str] = &[
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
     "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
-    "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
+    "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "VAULT", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
@@ -1230,6 +1230,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
+            history.push(String::from(" Vaults:  VAULT  VAULT BIND <app id> <exe>  VAULT DELETE <app id> CONFIRM"));
             history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
@@ -2042,6 +2043,49 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
             for l in out {
                 crate::serial_println!("[KEYS] {}", l);
+                history.push(l);
+            }
+        }
+        "VAULT" => {
+            // VAULT: the signed-in user's app vaults (sec.vault,
+            // native/vault.rs). VAULT BIND <app id> <exe>: the vault opens for
+            // that exe from now on (the app moved). VAULT DELETE <app id>
+            // CONFIRM: its key and files go for good.
+            use crate::native::vault;
+            let arg = |i: usize| typed.get(i).map(|s| String::from(*s));
+            let mut out: Vec<String> = Vec::new();
+            match parts.get(1).copied() {
+                Some("BIND") => match (arg(2), arg(3)) {
+                    (Some(id), Some(exe)) if exe.starts_with('/') => {
+                        out.push(match vault::bind(&id.to_ascii_lowercase(), &exe) {
+                            Ok(()) => alloc::format!("vault: {} now opens for {}", id, exe),
+                            Err(e) => alloc::format!("vault: not bound: {}", e),
+                        });
+                    }
+                    _ => out.push(String::from("Usage: VAULT BIND <app id> <exe path from />")),
+                },
+                Some("DELETE") => match (arg(2), parts.get(3).copied()) {
+                    (Some(id), Some("CONFIRM")) => out.push(match vault::delete(&id.to_ascii_lowercase()) {
+                        Ok(n) => alloc::format!("vault: {}'s vault deleted ({} files)", id, n),
+                        Err(e) => alloc::format!("vault: not deleted: {}", e),
+                    }),
+                    _ => out.push(String::from("Usage: VAULT DELETE <app id> CONFIRM   (its files can't be read again)")),
+                },
+                _ => match vault::list() {
+                    Ok(list) => {
+                        for v in &list {
+                            match &v.exe {
+                                Ok(exe) => out.push(alloc::format!("  {}  {} file(s), opens for {}", v.id, v.files, exe)),
+                                Err(why) => out.push(alloc::format!("  {}  {} file(s), {}", v.id, v.files, why)),
+                            }
+                        }
+                        out.push(alloc::format!("vault: {} app vault(s)", list.len()));
+                    }
+                    Err(e) => out.push(alloc::format!("vault: {}", e)),
+                },
+            }
+            for l in out {
+                crate::serial_println!("[VAULT] {}", l);
                 history.push(l);
             }
         }

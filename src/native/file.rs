@@ -23,7 +23,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use veil_abi::{ability, file_kind, open, status, FileInfo, Handle, Status};
 
-use super::{log, put, App, Object, VeilSubsystem};
+use super::{log, put, vault, App, Object, VeilSubsystem};
 use crate::arch::usercopy;
 use crate::nt::file::{NativeOpenError, SharedFile};
 use crate::sched::process::Process;
@@ -39,6 +39,9 @@ pub struct OpenFile {
     shared: Arc<SharedFile>,
     read: bool,
     write: bool,
+    /// A file of the app's vault (`vault:name`, sec.vault): reads and
+    /// writes go through vault.rs, which encrypts them.
+    vault: Option<vault::VaultFile>,
 }
 
 /// The most scratch folders an app marks.
@@ -118,6 +121,21 @@ pub(super) fn resolve(folder: &str, path: &str) -> String {
 /// changing) `path`. A refusal is logged here as well as by security::mode.
 fn user_allows(proc: &Process, app: &App, path: &str, write: bool) -> Result<(), Status> {
     use crate::security::access::Op;
+    role_allows(proc, app, path, write)?;
+    for (needed, op) in [(true, Op::Read), (write, Op::Write)] {
+        if needed && crate::security::mode::require_access(proc, path, op).is_err() {
+            let bit = if op == Op::Write { ability::FILES_WRITE } else { ability::FILES_READ };
+            log::refused(proc, app, bit, path, "the file isn't the user's to use", false);
+            return Err(status::DENIED);
+        }
+    }
+    Ok(())
+}
+
+/// What the user's role allows (reading, and if `write` changing, files):
+/// `user_allows` less the file's owner, which for a vault's file is the
+/// kernel's to decide (vault.rs).
+fn role_allows(proc: &Process, app: &App, path: &str, write: bool) -> Result<(), Status> {
     use crate::security::capability::Capability as C;
     let caps = [(true, C::FsRead, "reading files"), (write, C::FsWrite, "writing files")];
     for (needed, cap, what) in caps {
@@ -127,14 +145,13 @@ fn user_allows(proc: &Process, app: &App, path: &str, write: bool) -> Result<(),
             return Err(status::DENIED);
         }
     }
-    for (needed, op) in [(true, Op::Read), (write, Op::Write)] {
-        if needed && crate::security::mode::require_access(proc, path, op).is_err() {
-            let bit = if op == Op::Write { ability::FILES_WRITE } else { ability::FILES_READ };
-            log::refused(proc, app, bit, path, "the file isn't the user's to use", false);
-            return Err(status::DENIED);
-        }
-    }
     Ok(())
+}
+
+/// `text` (an app's path) names a file of its vault: the name, checked.
+fn vault_name(text: &str) -> Option<Result<&str, Status>> {
+    let name = text.strip_prefix(veil_abi::VAULT_PREFIX)?;
+    Some(if vault::name_ok(name) { Ok(name) } else { Err(status::INVALID_ARGUMENT) })
 }
 
 // -----| calls |-----
@@ -150,9 +167,29 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, flags
         return Err(status::BAD_POINTER);
     }
     let app = &sub.app;
-    let path = resolve(&app.folder, &read_path(path, path_len)?);
+    let text = read_path(path, path_len)?;
     // Creating or emptying a file changes it as much as writing does.
     let changes = write || create || truncate;
+    if let Some(name) = vault_name(&text) {
+        let name = name?;
+        let target = alloc::format!("{}{}", veil_abi::VAULT_PREFIX, name);
+        if read {
+            sub.need(proc, ability::FILES_READ, &target)?;
+        }
+        if changes {
+            sub.need(proc, ability::FILES_WRITE, &target)?;
+        }
+        role_allows(proc, app, &target, changes)?;
+        let vf = vault::open(sub, proc, name, create, exclusive, truncate)?;
+        let file = OpenFile { shared: vf.shared.clone(), read, write, vault: Some(vf) };
+        let handle = sub.handles.lock().insert(Object::File(file)).ok_or(status::NO_MEMORY)?;
+        if let Err(e) = put(out, handle) {
+            sub.handles.lock().remove(handle);
+            return Err(e);
+        }
+        return Ok(status::OK);
+    }
+    let path = resolve(&app.folder, &text);
     if read {
         sub.need(proc, ability::FILES_READ, &path)?;
     }
@@ -176,7 +213,7 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, flags
     if created {
         crate::security::access::note_created(proc.uid.load(core::sync::atomic::Ordering::Relaxed), &path);
     }
-    let handle = sub.handles.lock().insert(Object::File(OpenFile { shared, read, write })).ok_or(status::NO_MEMORY)?;
+    let handle = sub.handles.lock().insert(Object::File(OpenFile { shared, read, write, vault: None })).ok_or(status::NO_MEMORY)?;
     if let Err(e) = put(out, handle) {
         sub.handles.lock().remove(handle);
         return Err(e);
@@ -206,19 +243,24 @@ pub(super) fn io_moved(sub: &VeilSubsystem, proc: &Process, handle: Handle, offs
 }
 
 fn io_checked(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, buf: u64, len: u64, writing: bool) -> Result<(u64, Result<Status, Status>), Status> {
-    let shared = {
+    let (shared, vault) = {
         let handles = sub.handles.lock();
         let Some(Object::File(f)) = handles.get(handle) else { return Err(status::BAD_HANDLE) };
         if (writing && !f.write) || (!writing && !f.read) {
             return Err(status::DENIED);
         }
-        f.shared.clone()
+        (f.shared.clone(), f.vault.clone())
     };
     // The ability, in force now (it may have been dropped, or gone with a
     // switch, since the file was opened).
     let bit = if writing { ability::FILES_WRITE } else { ability::FILES_READ };
     if sub.app.abilities() & bit == 0 {
         log::refused(proc, &sub.app, bit, &shared.path(), "no longer in force", true);
+        return Err(status::DENIED);
+    }
+    // A vault's file: the grant too (a switch or a drop may have taken it).
+    if vault.is_some() && sub.app.abilities() & ability::SEC_VAULT == 0 {
+        log::refused(proc, &sub.app, ability::SEC_VAULT, "its vault", "no longer in force", true);
         return Err(status::DENIED);
     }
     let policy = if writing { write_policy(sub, &shared) } else { crate::sched::kthread::WRITE_BY_MODE };
@@ -249,14 +291,21 @@ fn io_checked(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, 
                 result = Err(status::BAD_POINTER);
                 break;
             }
-            let w = crate::sched::kthread::with_write_policy(policy, || shared.write_at(offset + moved, &chunk[..n]));
+            let w = crate::sched::kthread::with_write_policy(policy, || match &vault {
+                Some(vf) => vault::write_at(vf, offset + moved, &chunk[..n]),
+                None => shared.write_at(offset + moved, &chunk[..n]).map_err(vfs_status),
+            });
             if let Err(e) = w {
-                result = Err(vfs_status(e));
+                result = Err(e);
                 break;
             }
             moved += n as u64;
         } else {
-            match shared.read_at(offset + moved, &mut chunk[..n]) {
+            let r = match &vault {
+                Some(vf) => vault::read_at(vf, offset + moved, &mut chunk[..n]),
+                None => shared.read_at(offset + moved, &mut chunk[..n]).map_err(vfs_status),
+            };
+            match r {
                 Ok(got) => {
                     if !usercopy::write(at, &chunk[..got]) {
                         result = Err(status::BAD_POINTER);
@@ -268,11 +317,15 @@ fn io_checked(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, 
                     }
                 }
                 Err(e) => {
-                    result = Err(vfs_status(e));
+                    result = Err(e);
                     break;
                 }
             }
         }
+    }
+    // A vault's bytes, in the clear: not left in the kernel's heap.
+    if vault.is_some() {
+        zeroize::Zeroize::zeroize(&mut chunk);
     }
     Ok((moved, result))
 }
@@ -351,16 +404,27 @@ pub fn stat(sub: &VeilSubsystem, proc: &Process, path: u64, path_len: u64, info:
         return Err(status::BAD_POINTER);
     }
     let app = &sub.app;
-    let path = resolve(&app.folder, &read_path(path, path_len)?);
+    let text = read_path(path, path_len)?;
+    // FILETIME (100 ns since 1601) to ms since 1970; 0 stays unknown.
+    const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+    let ms = |mtime: i64| if mtime > EPOCH_DIFF { ((mtime - EPOCH_DIFF) / 10_000) as u64 } else { 0 };
+    if let Some(name) = vault_name(&text) {
+        let name = name?;
+        let target = alloc::format!("{}{}", veil_abi::VAULT_PREFIX, name);
+        sub.need(proc, ability::FILES_READ, &target)?;
+        role_allows(proc, app, &target, false)?;
+        let (length, mtime) = vault::stat(sub, proc, name)?;
+        put(info, FileInfo { size: SIZE as u32, kind: file_kind::FILE, length, modified_ms: ms(mtime) })?;
+        return Ok(status::OK);
+    }
+    let path = resolve(&app.folder, &text);
     sub.need(proc, ability::FILES_READ, &path)?;
     user_allows(proc, app, &path, false)?;
     if !app.owns(&path) {
         log::allowed(proc, app, ability::FILES_READ, &path);
     }
     let (is_dir, length, mtime) = crate::nt::file::native_stat(&path).ok_or(status::NOT_FOUND)?;
-    // FILETIME (100 ns since 1601) to ms since 1970; 0 stays unknown.
-    const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
-    let modified_ms = if mtime > EPOCH_DIFF { ((mtime - EPOCH_DIFF) / 10_000) as u64 } else { 0 };
+    let modified_ms = ms(mtime);
     let out = FileInfo {
         size: SIZE as u32,
         kind: if is_dir { file_kind::FOLDER } else { file_kind::FILE },
