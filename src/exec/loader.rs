@@ -1258,7 +1258,9 @@ pub fn on_process_exit(process: &Arc<Process>) {
     // 5. Re-focus the boot terminal so keyboard/mouse input is routed to a
     //    live kernel window rather than landing on the Settings window
     //    (not for a process nobody saw: a mesh kernel run).
-    let term_vid = if process.subsystem.is_background() { 0 } else {
+    // Not while another program's password is being typed
+    // (security/secure_input.rs).
+    let term_vid = if process.subsystem.is_background() || !crate::security::secure_input::may_take_focus(process.pid) { 0 } else {
         crate::userland::apps::TERMINAL_POOL[0].try_lock()
             .map(|t| t.window_id)
             .unwrap_or(0)

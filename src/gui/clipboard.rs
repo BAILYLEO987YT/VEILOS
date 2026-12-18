@@ -897,6 +897,19 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         }
         return;
     }
+    if crate::native::ui::owns(id) {
+        // A native app window: into the field that has the keyboard, if
+        // one does (an app has no clipboard call of its own).
+        let text = if let Some(history_idx) = opt_idx {
+            CLIPBOARD.lock().paste_text_at(history_idx)
+        } else {
+            CLIPBOARD.lock().paste_text(0)
+        };
+        if let Some(text) = text {
+            crate::native::ui::paste(id, &text);
+        }
+        return;
+    }
     if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
         // Into the rename box or the address bar: its text, on one line.
         let (renaming, modal) = {

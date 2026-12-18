@@ -810,9 +810,25 @@ impl DesktopWindowManager {
         let id = NEXT_WIN_ID.fetch_add(1, Ordering::Relaxed);
         let max_z = self.windows.iter().map(|w| w.z_order).max().unwrap_or(0);
         let mut win = DesktopWindow::new(id, title, x, y, w, h, pid);
-        win.z_order = max_z + 1;
-        self.windows.push(win);
-        self.focused_id = Some(id);
+        // While another program's password is being typed, a new window
+        // opens behind the one it's typed in, without the focus
+        // (security/secure_input.rs).
+        let focused_z = self.focused_id.and_then(|f| self.windows.iter().find(|w| w.id == f)).map(|w| w.z_order);
+        match focused_z {
+            Some(fz) if !crate::security::secure_input::may_take_focus(pid) => {
+                for w in self.windows.iter_mut().filter(|w| w.z_order >= fz) {
+                    w.z_order += 1;
+                }
+                win.z_order = fz;
+                self.windows.push(win);
+                crate::security::secure_input::refused(pid, "taking the focus with a new window");
+            }
+            _ => {
+                win.z_order = max_z + 1;
+                self.windows.push(win);
+                self.focused_id = Some(id);
+            }
+        }
         self.z_order_dirty = true;
         id
     }

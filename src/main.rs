@@ -1089,6 +1089,9 @@ async fn gui_refresh_task() {
                 }
 
                 if let Some(ev) = maybe_event {
+                    // Who has secure input, for this key (the field with
+                    // the keyboard may have changed since the last).
+                    crate::security::secure_input::refresh();
                     // The lock keys' lights on USB keyboards follow the
                     // decoder's toggles.
                     if ev.state == pc_keyboard::KeyState::Down {
@@ -1124,7 +1127,9 @@ async fn gui_refresh_task() {
                     let on_desktop = crate::gui::desktop::DesktopPhase::from_u8(
                         crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire),
                     ) == crate::gui::desktop::DesktopPhase::Desktop;
-                    if on_desktop {
+                    // Nor while a password is typed into a secure field
+                    // (security/secure_input.rs).
+                    if on_desktop && !crate::security::secure_input::on() {
                         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
                         let _ = eng.trigger_event("key_event", Some(&filters));
                     }
@@ -1379,6 +1384,9 @@ async fn gui_refresh_task() {
         if crate::native::ui::pump(ms) {
             ui_dirty = true;
         }
+        // Who has secure input (sec.input), as the frame leaves things: a
+        // click may have moved the focus.
+        crate::security::secure_input::refresh();
         // Where the apps' windows are, for the next to open there.
         crate::gui::window_places::tick(ms);
         // Once a second: windows not responding, the Task Manager's figures.

@@ -35,15 +35,17 @@ use crate::vsh::vsh_lang::{CallArg, ElementDef, Expr, Handler, Host, Interp, Int
 
 pub const KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "label", "divider", "icon"];
 
-/// What an app window's scripts can add (native/ui.rs): the desktop's kinds
-/// and `canvas`, a box the app draws in itself (`veil_ui_canvas_present`).
-pub const APP_KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "label", "divider", "icon", "canvas"];
+/// What an app window's scripts can add (native/ui.rs): the desktop's kinds,
+/// `canvas`, a box the app draws in itself (`veil_ui_canvas_present`), and
+/// `field`, a line of text the user types (its text goes to the app, never
+/// to the scripts).
+pub const APP_KINDS: &[&str] = &["panel", "row", "column", "menu", "button", "label", "divider", "icon", "canvas", "field"];
 
 /// Baked at `add`.
 pub const SNAPSHOT_KEYS: &[&str] = &[
     "size", "min_width", "max_width", "min_height", "max_height", "position", "anchor", "padding",
     "border_radius", "border_thickness", "shadow", "flow", "rotation", "text_align", "align",
-    "cursor", "font_features", "z", "drag_window",
+    "cursor", "font_features", "z", "drag_window", "secure", "max_length", "private",
 ];
 
 /// Re-evaluated when a variable they read is written.
@@ -94,6 +96,10 @@ pub enum Kind {
     /// A box whose pixels the app gives (`Shell::set_canvas`), drawn over its
     /// body; it takes the pointer for the app (`take_canvas_pointer`).
     Canvas,
+    /// A line of text the user types (`Field`): its `text` is the
+    /// placeholder shown while it's empty; what is typed goes to the app
+    /// (`take_field_events`), and no script can read it.
+    Field,
 }
 
 impl Kind {
@@ -108,6 +114,7 @@ impl Kind {
             "divider" => Kind::Divider,
             "icon" => Kind::Icon,
             "canvas" => Kind::Canvas,
+            "field" => Kind::Field,
             _ => return None,
         })
     }
@@ -122,6 +129,7 @@ impl Kind {
             Kind::Divider => "divider",
             Kind::Icon => "icon",
             Kind::Canvas => "canvas",
+            Kind::Field => "field",
         }
     }
     fn has_text(self) -> bool {
@@ -500,6 +508,14 @@ pub struct Snap {
     /// the app's script draws: WINDOW_FRAME = "script"). No effect on the
     /// desktop.
     pub drag_window: bool,
+    /// A field's text is shown as bullets, and while it has the keyboard
+    /// other programs can't see the keys (sec.input, native/ui.rs).
+    pub secure: bool,
+    /// The most characters a field takes.
+    pub max_length: u16,
+    /// In an app window with sec.input in force: left out of screenshots
+    /// (a secure field always is).
+    pub private: bool,
 }
 
 /// The text size (accessibility), in percent: the shell is laid out and
@@ -579,7 +595,8 @@ impl Snap {
             position: None,
             z: 0,
             anchor: (HAnchor::Left, VAnchor::Top),
-            padding: [0; 4],
+            // A field's text sits in from its edge.
+            padding: if kind == Kind::Field { [4, 6, 4, 6] } else { [0; 4] },
             radius: 0,
             border_thickness: [0; 4],
             shadow: None,
@@ -588,6 +605,9 @@ impl Snap {
             text_align: None,
             tabular: false,
             drag_window: false,
+            secure: false,
+            max_length: FIELD_DEFAULT_LENGTH,
+            private: false,
         }
     }
 
@@ -616,6 +636,9 @@ impl Snap {
             }
             "z" => self.z = val_px(v, -1000, 1000)?,
             "drag_window" => self.drag_window = val_bool(v)?,
+            "secure" => self.secure = val_bool(v)?,
+            "max_length" => self.max_length = val_px(v, 1, FIELD_MAX_LENGTH as i64)? as u16,
+            "private" => self.private = val_bool(v)?,
             "anchor" => {
                 // (horizontal, vertical); a single "center" centres both ways.
                 let l = list_of(v);
@@ -804,6 +827,8 @@ pub struct Elem {
     /// A canvas's pixels, and the size last reported by `take_canvas_sizes`.
     canvas: Option<CanvasImage>,
     canvas_reported: (i32, i32),
+    /// A field's text and caret.
+    field: Option<FieldState>,
 }
 
 /// What a canvas element shows: premultiplied 0xAARRGGBB pixels, `w` x `h`,
@@ -825,6 +850,175 @@ pub enum PointerAction {
 }
 
 const MAX_POINTER_EVENTS: usize = 32;
+
+/// The most characters a field takes (`max_length`): its text, 4 bytes a
+/// character at most, fits a UiEvent's text (veil_abi ui::TEXT_MAX).
+pub const FIELD_MAX_LENGTH: u16 = 256;
+/// A field's `max_length` when it gives none.
+pub const FIELD_DEFAULT_LENGTH: u16 = 128;
+/// A field's width when its `size` doesn't say.
+const FIELD_DEFAULT_WIDTH: i32 = 180;
+/// A secure field shows this for each character.
+const BULLET: char = '\u{2022}';
+
+/// Zero every byte `s` has room for (not only its length: what an edit
+/// moved along stays past it), then empty it. Volatile writes, so the
+/// compiler can't leave them out because the buffer goes next.
+pub fn wipe_string(s: &mut String) {
+    // SAFETY: bytes are written within the buffer's capacity, then the
+    // length is 0, so no invalid UTF-8 is ever read.
+    unsafe {
+        let v = s.as_mut_vec();
+        let p = v.as_mut_ptr();
+        for i in 0..v.capacity() {
+            core::ptr::write_volatile(p.add(i), 0);
+        }
+        v.set_len(0);
+    }
+}
+
+/// A field's text on its way to the app (`take_field_events`), wiped when
+/// it goes.
+pub struct FieldText(String);
+
+impl FieldText {
+    fn copy_of(s: &str) -> FieldText {
+        // Exactly the room it needs: one buffer, never moved.
+        let mut t = String::with_capacity(s.len());
+        t.push_str(s);
+        FieldText(t)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for FieldText {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
+/// What happened to a field (`take_field_events`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldChange {
+    /// Its text changed (the latest text, once a frame at most).
+    Changed,
+    /// Enter was pressed in it.
+    Submitted,
+}
+
+/// A key that moves a field's caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKey {
+    Left,
+    Right,
+    Home,
+    End,
+    /// Delete: the character after the caret.
+    Delete,
+}
+
+/// What a field holds and where its caret is. The text has one buffer,
+/// made at `add` with room for `max_length` characters of 4 bytes, so an
+/// edit never moves it (leaving a copy behind in freed memory); it is
+/// wiped when the text is replaced and when the field goes.
+pub struct FieldState {
+    text: String,
+    /// In characters, 0 ..= the text's length.
+    caret: usize,
+    /// How far the text is scrolled left (pixels) to keep the caret in view.
+    scroll: i32,
+    /// A press put the caret at this x (screen); placed when it's next
+    /// drawn, where the fonts are.
+    click_x: Option<i32>,
+    changed: bool,
+    submitted: bool,
+}
+
+impl FieldState {
+    fn new(max_length: u16) -> FieldState {
+        FieldState {
+            text: String::with_capacity(max_length as usize * 4),
+            caret: 0,
+            scroll: 0,
+            click_x: None,
+            changed: false,
+            submitted: false,
+        }
+    }
+
+    fn chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// The byte where character `i` starts.
+    fn byte_at(&self, i: usize) -> usize {
+        self.text.char_indices().nth(i).map_or(self.text.len(), |(b, _)| b)
+    }
+
+    /// Put `ch` at the caret, if there's room (`max`) and the buffer has it.
+    fn insert(&mut self, ch: char, max: usize) -> bool {
+        if self.chars() >= max || self.text.len() + ch.len_utf8() > self.text.capacity() {
+            return false;
+        }
+        let at = self.byte_at(self.caret);
+        self.text.insert(at, ch);
+        self.caret += 1;
+        self.changed = true;
+        true
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.caret == 0 {
+            return false;
+        }
+        self.caret -= 1;
+        let at = self.byte_at(self.caret);
+        self.text.remove(at);
+        self.changed = true;
+        true
+    }
+
+    fn delete(&mut self) -> bool {
+        if self.caret >= self.chars() {
+            return false;
+        }
+        let at = self.byte_at(self.caret);
+        self.text.remove(at);
+        self.changed = true;
+        true
+    }
+
+    /// Replace the text (the app's `veil_ui_field_set`): the old one wiped,
+    /// the new one cut to what fits; the caret at its end.
+    fn set(&mut self, text: &str, max: usize) {
+        wipe_string(&mut self.text);
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            if self.chars() >= max || self.text.len() + ch.len_utf8() > self.text.capacity() {
+                break;
+            }
+            self.text.push(ch);
+        }
+        self.caret = self.chars();
+        self.scroll = 0;
+    }
+
+    /// What is drawn: the text, or a bullet for each character.
+    fn shown(&self, secure: bool) -> String {
+        if secure {
+            core::iter::repeat(BULLET).take(self.chars()).collect()
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+impl Drop for FieldState {
+    fn drop(&mut self) {
+        wipe_string(&mut self.text);
+    }
+}
 
 impl Elem {
     /// The look for its current interaction state.
@@ -1149,6 +1343,12 @@ impl Shell {
             }
         }
         let uses_time = live_exprs.iter().chain(hover_exprs.iter()).chain(pressed_exprs.iter()).any(|(_, e)| expr_calls_time(e));
+        // A field's events carry its `id`: without one the app can't tell
+        // them apart, and they're dropped (as a canvas's are).
+        if kind == Kind::Field && !matches!(scope.get("id"), Some(VValue::String(s)) if !s.is_empty()) {
+            errors.push(format!("{}: a field needs an id (its text reaches the app by it)", label("id")));
+        }
+        let field = (kind == Kind::Field).then(|| FieldState::new(snap.max_length));
         scope.insert(String::from("self"), VValue::Ref(id));
 
         self.seq += 1;
@@ -1179,6 +1379,7 @@ impl Shell {
             evaluated: false,
             canvas: None,
             canvas_reported: (-1, -1),
+            field,
         };
         self.elems.insert(id, e);
         match parent {
@@ -1382,6 +1583,17 @@ impl Shell {
         }
     }
 
+    /// A line of text's height in `live`'s font (a field's, whatever it holds).
+    fn line_height(live: &Live, fonts: Option<&FontLibrary>) -> i32 {
+        match fonts.and_then(|l| l.pick(&live.font_family, live.font_weight, false)) {
+            Some(f) => {
+                let m = f.metrics(TextStyle::px(sc_font(live.font_size)).size_q6);
+                (m.ascent_q6 + m.descent_q6 + 63) / 64
+            }
+            None => 10,
+        }
+    }
+
     fn content_pad(e: &Elem) -> [i32; 4] {
         let p = e.snap.padding;
         match &e.snap.flow {
@@ -1430,6 +1642,9 @@ impl Shell {
         }
         if e.kind == Kind::Divider && e.children.is_empty() {
             return (sc(1), sc(1));
+        }
+        if e.kind == Kind::Field {
+            return (sc(FIELD_DEFAULT_WIDTH) + px, Self::line_height(&e.live, fonts) + py);
         }
         let inner = ((avail.0 - px).max(0), (avail.1 - py).max(0));
         let kids: Vec<(i32, i32)> = e
@@ -1741,7 +1956,7 @@ impl Shell {
         let mut node = self.hit(x, y);
         for _ in 0..65 {
             let Some(e) = node.and_then(|n| self.elems.get(&n)) else { return false };
-            if e.on_click.is_some() || e.kind == Kind::Canvas {
+            if e.on_click.is_some() || e.kind == Kind::Canvas || e.kind == Kind::Field {
                 return false;
             }
             if e.snap.drag_window {
@@ -1859,7 +2074,7 @@ impl Shell {
             // A press outside a showing element with on_dismiss (the Start
             // menu) tells it, after any click the press is: a toggle (the
             // Start button) has run first, so the menu ends up closed.
-            let took = self.press(hit);
+            let took = self.press(hit, x);
             self.dismiss_outside(Some((x, y)));
             return took;
         }
@@ -2002,7 +2217,21 @@ impl Shell {
 
     /// A left press on `hit`: the click goes to it or its nearest ancestor
     /// with on_click. True if the shell took it (it was on an element).
-    fn press(&mut self, hit: Option<u32>) -> bool {
+    fn press(&mut self, hit: Option<u32>, x: i32) -> bool {
+        // A field takes the keyboard, its caret where it was pressed.
+        if let Some(h) = hit.filter(|h| self.elems.get(h).is_some_and(|e| e.kind == Kind::Field)) {
+            if let Some(f) = self.elems.get_mut(&h).and_then(|e| e.field.as_mut()) {
+                f.click_x = Some(x);
+            }
+            self.focus = Some(h);
+            self.focus_visible = false;
+            self.focus_picked = false;
+            self.focus_group = self.group_of(h);
+            self.kb_engaged = true;
+            self.press_target = Some(h);
+            self.state_changed = true;
+            return true;
+        }
         if let Some(h) = hit {
             // The click goes to the nearest element (self or ancestor) with on_click.
             let mut node = Some(h);
@@ -2066,6 +2295,135 @@ impl Shell {
         out
     }
 
+    // ---------------- fields ----------------
+
+    /// The field that has the keyboard, if one does.
+    fn focused_field(&self) -> Option<u32> {
+        let f = self.focus.filter(|_| self.kb_engaged)?;
+        let e = self.elems.get(&f)?;
+        (e.kind == Kind::Field && e.live.visible && !e.rect.is_empty()).then_some(f)
+    }
+
+    /// Does a field have the keyboard (its keys are its own)?
+    pub fn field_has_keys(&self) -> bool {
+        self.focused_field().is_some()
+    }
+
+    /// Does a secure field have the keyboard?
+    pub fn secure_has_keys(&self) -> bool {
+        self.focused_field().and_then(|f| self.elems.get(&f)).is_some_and(|e| e.snap.secure)
+    }
+
+    /// A typed character for the field that has the keyboard: Backspace
+    /// (\x08), Delete (\x7f), Enter (submitted), Esc (the keyboard goes back
+    /// to the window), or a character to put at the caret. False if no
+    /// field has the keyboard.
+    pub fn field_char(&mut self, ch: char) -> bool {
+        let Some(id) = self.focused_field() else { return false };
+        if ch == '\x1b' {
+            self.disengage();
+            return true;
+        }
+        let Some(e) = self.elems.get_mut(&id) else { return false };
+        let max = e.snap.max_length as usize;
+        let Some(f) = e.field.as_mut() else { return false };
+        match ch {
+            '\x08' => {
+                f.backspace();
+            }
+            '\x7f' => {
+                f.delete();
+            }
+            '\n' | '\r' => f.submitted = true,
+            c if c.is_control() => {}
+            c => {
+                f.insert(c, max);
+            }
+        }
+        self.state_changed = true;
+        true
+    }
+
+    /// A key without a character for the field that has the keyboard.
+    pub fn field_key(&mut self, k: FieldKey) -> bool {
+        let Some(id) = self.focused_field() else { return false };
+        let Some(f) = self.elems.get_mut(&id).and_then(|e| e.field.as_mut()) else { return false };
+        let n = f.chars();
+        match k {
+            FieldKey::Left => f.caret = f.caret.saturating_sub(1),
+            FieldKey::Right => f.caret = (f.caret + 1).min(n),
+            FieldKey::Home => f.caret = 0,
+            FieldKey::End => f.caret = n,
+            FieldKey::Delete => {
+                f.delete();
+            }
+        }
+        self.state_changed = true;
+        true
+    }
+
+    /// Pasted text for the field that has the keyboard (one line: control
+    /// characters are left out), what fits. False if no field has it.
+    pub fn field_paste(&mut self, text: &str) -> bool {
+        let Some(id) = self.focused_field() else { return false };
+        let Some(e) = self.elems.get_mut(&id) else { return false };
+        let max = e.snap.max_length as usize;
+        let Some(f) = e.field.as_mut() else { return false };
+        for c in text.chars().filter(|c| !c.is_control()) {
+            if !f.insert(c, max) {
+                break;
+            }
+        }
+        self.state_changed = true;
+        true
+    }
+
+    /// Set the text of the field whose `id` is `name` (the app's call); no
+    /// event comes of it. False if there's no such field.
+    pub fn set_field(&mut self, name: &str, text: &str) -> bool {
+        let Some(e) = self.elems.values_mut().find(|e| e.kind == Kind::Field && matches!(e.scope.get("id"), Some(VValue::String(s)) if s == name)) else {
+            return false;
+        };
+        let max = e.snap.max_length as usize;
+        if let Some(f) = e.field.as_mut() {
+            f.set(text, max);
+        }
+        self.state_changed = true;
+        true
+    }
+
+    /// The fields whose text changed or that were submitted since the last
+    /// call: (`id`, what, the text). Fields without an `id` have theirs
+    /// dropped.
+    pub fn take_field_events(&mut self) -> Vec<(String, FieldChange, FieldText)> {
+        let mut out = Vec::new();
+        for e in self.elems.values_mut() {
+            let Some(f) = e.field.as_mut() else { continue };
+            let (changed, submitted) = (core::mem::replace(&mut f.changed, false), core::mem::replace(&mut f.submitted, false));
+            let Some(VValue::String(name)) = e.scope.get("id") else { continue };
+            if changed {
+                out.push((name.clone(), FieldChange::Changed, FieldText::copy_of(&f.text)));
+            }
+            if submitted {
+                out.push((name.clone(), FieldChange::Submitted, FieldText::copy_of(&f.text)));
+            }
+        }
+        out
+    }
+
+    /// Where the elements to leave out of a picture of the screen are: the
+    /// shown ones marked `private`, and secure fields.
+    pub fn private_rects(&self) -> Vec<IRect> {
+        self.desktop_order
+            .iter()
+            .chain(self.overlay_order.iter())
+            .filter_map(|id| self.elems.get(id))
+            .filter(|e| e.snap.private || (e.kind == Kind::Field && e.snap.secure))
+            .map(|e| e.rect)
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
     // ---------------- keyboard focus (accessibility) ----------------
     //
     // The shell's elements can be used without a mouse, as Windows' Start
@@ -2097,10 +2455,11 @@ impl Shell {
         None
     }
 
-    /// Can the keyboard stop on `id`: shown, laid out, and it takes a click.
+    /// Can the keyboard stop on `id`: shown, laid out, and it takes a click
+    /// or is a field.
     fn focusable(&self, id: u32) -> bool {
         match self.elems.get(&id) {
-            Some(e) => e.on_click.is_some() && !e.rect.is_empty() && e.live.visible && e.live.opacity > 0
+            Some(e) => (e.on_click.is_some() || e.kind == Kind::Field) && !e.rect.is_empty() && e.live.visible && e.live.opacity > 0
                 && self.overlay_order.contains(&id),
             None => false,
         }
@@ -2256,7 +2615,10 @@ impl Shell {
         self.focus_picked = false;
         self.state_changed = true;
         if k == Nav::Activate {
-            self.push_event(f, EventKind::Click);
+            // A field's Enter is its own (`field_char`); it has no click.
+            if self.elems.get(&f).is_some_and(|e| e.kind != Kind::Field) {
+                self.push_event(f, EventKind::Click);
+            }
             return true;
         }
         if reveal_only {
@@ -2412,6 +2774,7 @@ impl Shell {
     }
 
     fn paint_one(&mut self, id: u32, c: &mut Canvas, cache: &mut Cache, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache, fonts_ver: u64) {
+        let focused = self.focused_field() == Some(id);
         let e = match self.elems.get_mut(&id) {
             Some(e) => e,
             None => return,
@@ -2431,6 +2794,7 @@ impl Shell {
         if direct {
             Self::render(e, &l, r, c, cache, fonts, glyphs);
             Self::paint_canvas(e, c, opacity);
+            Self::paint_field(e, &l, focused, c, fonts, glyphs);
             return;
         }
         let key = Self::look_key(e, &l, r.w, r.h, fonts_ver);
@@ -2452,6 +2816,65 @@ impl Shell {
         }
         e.layer = layer;
         Self::paint_canvas(e, c, opacity);
+        Self::paint_field(e, &l, focused, c, fonts, glyphs);
+    }
+
+    /// A field's text (bullets for a secure one), or its placeholder (its
+    /// `text`) while it's empty, and the caret while it has the keyboard.
+    /// Drawn each frame, not kept in the element's layer: the layer holds
+    /// what scripts can see, and the text changes with each key.
+    fn paint_field(e: &mut Elem, l: &Live, focused: bool, c: &mut Canvas, fonts: Option<&FontLibrary>, glyphs: &mut GlyphCache) {
+        let secure = e.snap.secure;
+        let (p, r) = (e.snap.padding, e.rect);
+        let content = IRect::new(r.x + p[3], r.y + p[0], (r.w - p[1] - p[3]).max(0), (r.h - p[0] - p[2]).max(0));
+        let Some(f) = e.field.as_mut() else { return };
+        let Some(font) = fonts.and_then(|lib| lib.pick(&l.font_family, l.font_weight, false)) else { return };
+        let st = TextStyle::px(sc_font(l.font_size));
+        let fb = fonts.map(|lib| lib.fallbacks()).unwrap_or_default();
+        let shown = f.shown(secure);
+        let width_of = |t: &str| (measure_with(font, &fb, t, &st) + 63) / 64;
+        // A press: the caret goes to the gap between characters nearest it.
+        if let Some(x) = f.click_x.take() {
+            let at = x - content.x + f.scroll;
+            let (mut best, mut best_d) = (0usize, i32::MAX);
+            let mut prefix = String::new();
+            for (i, ch) in core::iter::once(None).chain(shown.chars().map(Some)).enumerate() {
+                if let Some(ch) = ch {
+                    prefix.push(ch);
+                }
+                let d = (width_of(&prefix) - at).abs();
+                if d < best_d {
+                    (best, best_d) = (i, d);
+                }
+            }
+            f.caret = best;
+        }
+        // Scrolled so the caret shows, and no further than the text's end.
+        let caret_px = width_of(&shown.chars().take(f.caret).collect::<String>());
+        let room = (content.w - 1).max(0);
+        if caret_px - f.scroll > room {
+            f.scroll = caret_px - room;
+        }
+        if caret_px < f.scroll {
+            f.scroll = caret_px;
+        }
+        f.scroll = f.scroll.min((width_of(&shown) - room).max(0)).max(0);
+        let baseline = font.baseline_for_centre(content.y + content.h / 2, st.size_q6);
+        let prev = c.push_clip(content);
+        if shown.is_empty() {
+            if !l.text.is_empty() {
+                draw_text_with(c, glyphs, font, &fb, &l.text, content.x, baseline, l.color, 128, &st);
+            }
+        } else {
+            draw_text_with(c, glyphs, font, &fb, &shown, content.x - f.scroll, baseline, l.color, 255, &st);
+        }
+        if focused {
+            let m = font.metrics(st.size_q6);
+            let h = (m.ascent_q6 + m.descent_q6 + 63) / 64;
+            let x = content.x + caret_px - f.scroll;
+            c.fill_rect(IRect::new(x.min(content.right() - 1), content.y + (content.h - h) / 2, sc(1).max(1), h), l.color, 255);
+        }
+        c.pop_clip(prev);
     }
 
     /// A canvas's pixels over its body, cut to its box (not rotated).

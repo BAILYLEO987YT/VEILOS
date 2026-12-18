@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows` and `sec.endpoints` built** (2026-12-18): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows`, `sec.endpoints` and `sec.input` built** (2026-12-18): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -12,7 +12,8 @@ and an app's placement on a CPU set, which the user's own rule beats (§9),
 and N9's modes part: a mode per program, the switch protocol, Open in
 Security/Performance Mode and the follow-or-stay popup, and its first
 grants: `sec.drop`, `perf.writeback`, `sec.secret`, `sec.seal`,
-`perf.cores`, `perf.slice`, `perf.rings` and `sec.cells` (§10). Each
+`perf.cores`, `perf.slice`, `perf.rings`, `sec.cells`, `perf.memory`,
+`perf.flows`, `sec.endpoints` and `sec.input` (§10). Each
 section's "As built" notes say what was done; the rest is plan. This document is the plan for VEILOS's own
 application interface, the one native apps use instead of the Windows NT
 personality. It was written against the code as it stood on 2026-12-07; every
@@ -1272,7 +1273,7 @@ cooperation:
 | `sec.seal` | Seal regions of its own memory so their protection can't change again (code stays read-only and executable, data never executable), even in Performance Mode where W^X is off | the VAD (`nt/memory.rs`) |
 | `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which has to be fixed first |
 | `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process (built in N9: `native/net.rs`) |
-| `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop | the desktop's input routing; `distributed.rs`'s remote desktop |
+| `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop. Every Windows program's password edit (`ES_PASSWORD`) gets the same keyboard protection with no manifest at all (see the as-built notes) | the desktop's input routing; `distributed.rs`'s remote desktop |
 | `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified | package signing (needs the native package format, N10) |
 
 Where the CPU supports it, native apps also run with **shadow stacks**
@@ -1826,7 +1827,84 @@ other mode's profile, or given up with `sec.drop`.
     `other.test` refused before any DNS packet; in Performance Mode 7001 is
     fast and 7004 is checked by the rules.
 
-**Left for N9:** `sec.vault` (after the key-saving fix) and `sec.input`.
+**As built in N9, `sec.input`** (2026-12-18, ABI 1.11):
+- *The field element*: VSH UI scripts have a new element kind, `field`, a
+  one-line text box the kernel edits itself (`ui_runtime.rs`): a caret,
+  Left/Right/Home/End, Backspace and Delete, Enter (submitted), Esc (the
+  keyboard back to the window), Ctrl+V (the clipboard's text, controls
+  taken out) and a click to place it. Keys `id`, `text`, `placeholder`,
+  `max_length` (characters, at most `FIELD_MAX_LENGTH`) and `secure` (shown
+  as bullets). Any element can be `private: true`. Because the kernel draws
+  and edits the field, it knows when a secure one has the keyboard; no app
+  has to say so, or can say so falsely.
+- *Events and calls*: a field with an `id` sends `VEIL_EVENT_FIELD`
+  (kind 9, name = the id, the text, `int_value` `CHANGED` or `SUBMITTED`).
+  An unread `CHANGED` event of the same field is replaced, not queued
+  behind. The kernel's copies of the text are wiped after delivery, and
+  the SDK wipes the raw event's. `veil_ui_field_set(window, id, text)`
+  (`UI+0x07`) sets a field's text with no event, `VEIL_NOT_FOUND` if
+  there's no such field. Rust SDK: `Event::Field { id, change, text }`,
+  `Window::set_field`. Nothing can copy text out of a field: the desktop's
+  Ctrl+C doesn't reach app windows' fields.
+- *When it is on*: the focused window is an app window whose secure field
+  has the keyboard and whose app has `sec.input` in the profile in force,
+  or a Windows window whose focused edit is a password edit
+  (`security/secure_input.rs`, worked out before each key and each frame).
+  The first is mode-dependent like every grant: an app declaring it only
+  under `[mode.security]` and switched to Performance Mode loses it at the
+  switch. An app with `secure`/`private` elements and no `sec.input` in any
+  profile is told once, by an error event (and an `[APPUI]` line on the
+  serial log), that they aren't protected.
+- *What it does while on*, against every other process:
+  - `GetAsyncKeyState` (the kernel's live key table, `VEIL_USER_QUERY`)
+    answers from a copy frozen when it went on; the copy catches up when it
+    goes off. `GetKeyState`/`GetKeyboardState` already came only from a
+    thread's own messages, which go to the focused window.
+  - The VSH runtime's key hook (`key_event`) isn't given the keys.
+  - A new window of another process opens behind the focused one, without
+    the focus; `ShowWindow`/`SetForegroundWindow` taking the focus is
+    refused, and so is hiding or minimizing the owner's window. The loader
+    doesn't give the focus back to terminal 0 when some other process ends.
+  - Each refusal is a `[SECURE]` line on the serial log, and one
+    security-log line per process per secure session.
+  - Print Screen covers the app's `private` elements and secure fields
+    (grey), where they are seen and not under a rectangular window in front.
+    A Windows password edit isn't covered: it shows only its password
+    characters.
+- *Windows password edits*: user32's edit control tells the kernel
+  (`VEIL_USER_SECURE`, `BASE+97`) when a password edit gains or loses the
+  focus, has its password character set or cleared (`EM_SETPASSWORDCHAR`),
+  or is destroyed. The kernel takes it only for the caller's own windows
+  (`ACCESS_DENIED` otherwise) and only while that window has the focus, so
+  a program claiming it falsely protects nothing but itself. This is not a
+  grant: every Windows program gets it, in either mode, with no manifest.
+- *Remote desktop*: `distributed.rs`'s RDP server sends the VGA text
+  console, not the desktop's pixels, so no window reaches it today. When it
+  captures the desktop it must cover the same rectangles
+  (`native::ui::private_rects`), as `screenshot.rs` does.
+- *Tested in QEMU* (`sdk/tests/input_test`: `input_test.exe` with
+  `sec.input` under `[mode.security]`, `input_plain.exe` without it, and
+  two Windows programs, `keyspy.exe`, which polls `GetAsyncKeyState` for
+  0-9 and A-Z and opens a window with `SetForegroundWindow` every 15 s,
+  and `pwedit.exe`, a window with a password edit):
+  - `input_test` in Security Mode: keyspy saw the letters typed in the
+    user name field and none of `hunter2` typed in the password field
+    (each key held 400 ms); the app got 7 `CHANGED` events and
+    `SUBMITTED` with the right text; keyspy's windows opened behind without
+    the focus (refused, one security-log line); Print Screen covered 12966
+    pixels, the password field and the recovery code, and left the user
+    name.
+  - The same app switched to Performance Mode: keyspy saw the password's
+    keys, its window took the focus, nothing was covered; without keyspy,
+    Enter submitted. Ctrl+V into the user name field gave a `CHANGED`
+    event with the clipboard's text.
+  - `pwedit` (no manifest): secure input went on at its password edit,
+    keyspy saw no keys typed into it, and three of keyspy's windows were
+    refused the focus.
+  - `input_plain` in Security Mode: the warning once, the field works, and
+    secure input never went on.
+
+**Left for N9:** `sec.vault` (after the key-saving fix).
 
 ## Proposed order
 
@@ -1844,7 +1922,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part, first grants, perf.rings, sec.cells, perf.memory, perf.flows and sec.endpoints done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part, first grants, perf.rings, sec.cells, perf.memory, perf.flows, sec.endpoints and sec.input done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

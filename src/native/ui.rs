@@ -52,13 +52,16 @@ use super::{get, put, App, Object, VeilSubsystem};
 use crate::arch::usercopy;
 use crate::gui::gui_toolkit::ColorPalette;
 use crate::gui::shape::WindowShape;
-use crate::gui::ui_runtime::{self, CanvasImage, DateTime, Eval, PointerAction, Shell};
+use crate::gui::ui_runtime::{self, CanvasImage, DateTime, Eval, FieldChange, FieldKey, FieldText, PointerAction, Shell};
 use crate::sched::futex::{self, Key, Waited};
 use crate::sched::process::Process;
 use crate::vsh::vsh_lang::{CallArg, ElementDef, Host, Interp, VValue};
 
 /// Element handlers run per window per frame, at most.
 const HANDLERS_PER_FRAME: usize = 16;
+// A field's whole text fits a FIELD event's text.
+const _: () = assert!(ui_runtime::FIELD_MAX_LENGTH as usize * 4 <= limits::TEXT_MAX);
+
 /// Pixels an app's canvases hold, all its windows together (16 MB).
 const CANVAS_BUDGET: usize = 4 * 1024 * 1024;
 /// The most bytes of a script file.
@@ -80,6 +83,8 @@ enum Ev {
     Pointer(String, PointerAction, i32, i32),
     /// A mode switch (mode.rs), as veil_mode_next_event gives it.
     Mode(veil_abi::ModeEvent),
+    /// A field's text (its `id`), wiped once it's given to the app.
+    Field(String, FieldChange, FieldText),
 }
 
 struct Queue {
@@ -218,11 +223,19 @@ pub struct AppWindow {
     closed: AtomicBool,
     /// Pixels its canvases hold (the app's budget, CANVAS_BUDGET).
     canvas_px: AtomicUsize,
+    /// It was told that `secure`/`private` protect nothing without
+    /// sec.input (once a window).
+    warned_input: AtomicBool,
 }
 
 impl AppWindow {
     fn id(&self) -> u32 {
         self.window_id.load(Ordering::Acquire)
+    }
+
+    /// sec.input is in force (the mode it runs in now gives it).
+    fn secure_input(&self) -> bool {
+        self.app.abilities() & ability::SEC_INPUT != 0
     }
 
     fn key(&self) -> Key {
@@ -232,6 +245,15 @@ impl AppWindow {
     fn push(&self, ev: Ev) {
         {
             let mut q = self.queue.lock();
+            // A field's text that changed again before the app read the
+            // last change: that one is out of date (dropped, so wiped).
+            if let Ev::Field(n, FieldChange::Changed, _) = &ev {
+                let stale = q.q.iter().position(|e| matches!(e, Ev::Field(m, FieldChange::Changed, _) if m == n));
+                if let Some(i) = stale {
+                    q.q[i] = ev;
+                    return;
+                }
+            }
             if q.q.len() >= limits::EVENTS_MAX {
                 q.lost = true;
                 return;
@@ -516,7 +538,19 @@ impl Host for AppHost<'_> {
     }
 
     fn add_element(&mut self, kind: &str, def: &ElementDef, named: &[CallArg], snapshot: &[(String, Result<VValue, String>)]) -> Result<VValue, String> {
-        self.shell.add(kind, def, named, snapshot).map(VValue::Ref)
+        let id = self.shell.add(kind, def, named, snapshot)?;
+        // `secure` and `private` ask for sec.input's protection: an app
+        // that declares it in neither mode is told, once, that it has none
+        // (a secure field still shows bullets).
+        let asks = snapshot.iter().any(|(k, v)| matches!(k.as_str(), "secure" | "private") && matches!(v, Ok(VValue::Boolean(true))));
+        let app = &self.win.app;
+        let declared = (app.base | app.security_grants | app.performance_grants) & ability::SEC_INPUT != 0;
+        if asks && !declared && !self.win.warned_input.swap(true, Ordering::AcqRel) {
+            self.win.error(String::from(
+                "`secure`/`private` elements are protected only with the sec.input grant, which the manifest doesn't ask for: other programs can read these keys and the screen",
+            ));
+        }
+        Ok(VValue::Ref(id))
     }
 
     fn snapshot_key(&self, key: &str) -> bool {
@@ -779,6 +813,7 @@ pub fn open(sub: &VeilSubsystem, proc: &Process, spec_ptr: u64, out: u64) -> Res
         pending: AtomicU32::new(0),
         closed: AtomicBool::new(false),
         canvas_px: AtomicUsize::new(0),
+        warned_input: AtomicBool::new(false),
     });
     let scripts = gather_scripts(&win);
     load(&win, scripts);
@@ -911,6 +946,27 @@ pub fn set(sub: &VeilSubsystem, h: Handle, name_ptr: u64, name_len: u64, value_p
     Ok(status::OK)
 }
 
+/// veil_ui_field_set(window, id, id_len, text, text_len): the text of the
+/// field whose `id` that is (no FIELD event comes of it). NOT_FOUND if the
+/// window has no such field.
+pub fn field_set(sub: &VeilSubsystem, h: Handle, id_ptr: u64, id_len: u64, text_ptr: u64, text_len: u64) -> Result<Status, Status> {
+    let win = window_of(sub, h)?;
+    if id_len == 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let id = read_text(id_ptr, id_len, limits::NAME_MAX)?;
+    let max = ui_runtime::FIELD_MAX_LENGTH as usize * 4;
+    let mut text = read_text(text_ptr, text_len, max)?;
+    let found = win.ui.lock().shell.set_field(&id, &text);
+    // It may be a password: no copy left in the kernel's heap.
+    ui_runtime::wipe_string(&mut text);
+    if !found {
+        return Err(status::NOT_FOUND);
+    }
+    DIRTY.store(true, Ordering::Release);
+    Ok(status::OK)
+}
+
 /// Copy `s` into `buf`, cut at a character's start if it doesn't fit.
 /// Returns (bytes written, whether it was cut).
 fn fill(buf: &mut [u8], s: &str) -> (u32, bool) {
@@ -999,6 +1055,18 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
             e.x = x;
             e.y = y;
         }
+        Ev::Field(n, change, text) => {
+            e.kind = event_kind::FIELD;
+            cut |= name(&mut e, &n);
+            e.value_kind = value_kind::STRING;
+            e.int_value = match change {
+                FieldChange::Changed => veil_abi::field_change::CHANGED,
+                FieldChange::Submitted => veil_abi::field_change::SUBMITTED,
+            };
+            let (n, c) = fill(&mut e.text, text.as_str());
+            e.text_len = n;
+            cut |= c;
+        }
         Ev::Mode(m) => {
             e.kind = event_kind::MODE;
             let changing = m.kind == veil_abi::mode_event::CHANGING;
@@ -1021,6 +1089,14 @@ fn to_abi(ev: Ev, lost: bool) -> UiEvent {
     e
 }
 
+/// Zero an event's text (volatile: the event is about to go out of scope).
+fn wipe_text(e: &mut UiEvent) {
+    for b in e.text.iter_mut() {
+        // SAFETY: a byte of the event's own array.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+}
+
 /// veil_ui_next_event(window, event, timeout_ms).
 pub fn next_event(sub: &VeilSubsystem, h: Handle, ev_ptr: u64, timeout_ms: u64) -> Result<Status, Status> {
     let win = window_of(sub, h)?;
@@ -1034,7 +1110,13 @@ pub fn next_event(sub: &VeilSubsystem, h: Handle, ev_ptr: u64, timeout_ms: u64) 
     let until = super::deadline(timeout_ms);
     loop {
         if let Some((ev, lost)) = win.pop() {
-            return put(ev_ptr, to_abi(ev, lost)).map(|()| status::OK);
+            let mut abi = to_abi(ev, lost);
+            let r = put(ev_ptr, abi).map(|()| status::OK);
+            // A field's text was in it: not left on the kernel's stack.
+            if abi.kind == event_kind::FIELD {
+                wipe_text(&mut abi);
+            }
+            return r;
         }
         if win.closed.load(Ordering::Acquire) {
             return Err(status::BAD_HANDLE);
@@ -1277,6 +1359,9 @@ pub fn pump(_ms: u64) -> bool {
             for (n, a, x, y) in ui.shell.take_canvas_pointer() {
                 canvas_events.push(Ev::Pointer(n, a, x, y));
             }
+            for (n, change, text) in ui.shell.take_field_events() {
+                canvas_events.push(Ev::Field(n, change, text));
+            }
             if ui.palette_dirty {
                 ui.palette_dirty = false;
                 palettes.push((win.id(), ui.palette));
@@ -1442,6 +1527,11 @@ pub fn nav_key(code: u16, shift: bool) -> bool {
     }
     let Some(win) = focused() else { return false };
     let mut ui = win.ui.lock();
+    // A field with the keyboard keeps Left/Right/Home/End, Enter and Space
+    // (its caret and text); Tab and Up/Down still move the focus.
+    if ui.shell.field_has_keys() && matches!(code, 0xE04B | 0xE04D | 0xE047 | 0xE04F | 0x1C | 0xE01C | 0x39) {
+        return false;
+    }
     let took = match code {
         0x0F => ui.shell.window_tab(!shift),
         // The arrows, Home and End move the focus only while an element
@@ -1463,6 +1553,12 @@ pub fn nav_key(code: u16, shift: bool) -> bool {
 /// `window_id` isn't one.
 pub fn key(window_id: u32, ch: char) -> bool {
     let Some(win) = find(window_id) else { return false };
+    // A field with the keyboard takes it: the app gets the field's text
+    // (a FIELD event), never the keys themselves.
+    if win.ui.lock().shell.field_char(ch) {
+        DIRTY.store(true, Ordering::Release);
+        return true;
+    }
     win.push(Ev::Key(Some(ch), ""));
     true
 }
@@ -1472,6 +1568,20 @@ pub fn key(window_id: u32, ch: char) -> bool {
 pub fn raw_key(window_id: u32, key: pc_keyboard::KeyCode) -> bool {
     use pc_keyboard::KeyCode as K;
     let Some(win) = find(window_id) else { return false };
+    let field_key = match key {
+        K::ArrowLeft => Some(FieldKey::Left),
+        K::ArrowRight => Some(FieldKey::Right),
+        K::Home => Some(FieldKey::Home),
+        K::End => Some(FieldKey::End),
+        K::Delete => Some(FieldKey::Delete),
+        _ => None,
+    };
+    if let Some(k) = field_key {
+        if win.ui.lock().shell.field_key(k) {
+            DIRTY.store(true, Ordering::Release);
+            return true;
+        }
+    }
     let name = match key {
         K::ArrowLeft => "left",
         K::ArrowRight => "right",
@@ -1499,6 +1609,44 @@ pub fn raw_key(window_id: u32, key: pc_keyboard::KeyCode) -> bool {
     };
     win.push(Ev::Key(None, name));
     true
+}
+
+/// Ctrl+V on an app window (clipboard.rs): the text goes into the field
+/// that has the keyboard. False if no field has it (or it isn't an app
+/// window).
+pub fn paste(window_id: u32, text: &str) -> bool {
+    let Some(win) = find(window_id) else { return false };
+    let took = win.ui.lock().shell.field_paste(text);
+    if took {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
+/// The app process whose secure field has the keyboard in app window
+/// `window_id`, with sec.input in force (security/secure_input.rs). None
+/// for any other window. DESKTOP_WM must not be held (a window's lock
+/// comes first).
+pub fn secure_focus(window_id: u32) -> Option<u32> {
+    let win = find(window_id)?;
+    if !win.secure_input() {
+        return None;
+    }
+    win.ui.lock().shell.secure_has_keys().then_some(win.pid)
+}
+
+/// Where the app windows with sec.input in force have elements to leave out
+/// of a picture of the screen (`private` ones and secure fields), by window
+/// id (gui/screenshot.rs). DESKTOP_WM must not be held.
+pub fn private_rects() -> Vec<(u32, Vec<crate::gfx::render2d::IRect>)> {
+    let wins: Vec<Arc<AppWindow>> = WINDOWS.lock().clone();
+    wins.iter()
+        .filter(|w| w.secure_input())
+        .filter_map(|w| {
+            let rects = w.ui.lock().shell.private_rects();
+            (!rects.is_empty()).then(|| (w.id(), rects))
+        })
+        .collect()
 }
 
 // =====================================================================

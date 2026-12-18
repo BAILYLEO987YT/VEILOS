@@ -55,7 +55,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// 1.10: perf.flows and sec.endpoints (the `veil_net_*` calls; the
 /// manifest's endpoints, `manifest_flags::ENDPOINTS`; `VEIL_REFUSED`,
 /// `VEIL_UNREACHABLE`, `VEIL_IN_USE`, `VEIL_RESET`, `VEIL_NOT_CONNECTED`).
-pub const ABI_VERSION: u32 = 1 << 16 | 10;
+/// 1.11: sec.input (the `field` element's FIELD event,
+/// `veil_ui_field_set`).
+pub const ABI_VERSION: u32 = 1 << 16 | 11;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -375,6 +377,12 @@ veil_calls! {
     /// its top-left at the canvas's top-left, 1:1 and cut to the canvas. The
     /// pixels are copied: the app may change or free them once this returns.
     UI_CANVAS_PRESENT = UI + 0x06, "veil_ui_canvas_present", "VeilStatus", ("VeilHandle window, const char *id, uint64_t id_len, const VeilImage *image", 4);
+    /// Sets the text of the window's `field` element whose `id` is `id`
+    /// (UTF-8, one line: control characters are left out, and what is past
+    /// its `max_length` is cut), the caret at its end. No FIELD event comes
+    /// of it. An empty text clears it (a secure field after its text was
+    /// used). VEIL_NOT_FOUND if there's no such field.
+    UI_FIELD_SET = UI + 0x07, "veil_ui_field_set", "VeilStatus", ("VeilHandle window, const char *id, uint64_t id_len, const char *text, uint64_t text_len", 5);
 
     /// Sends one piece of work, a mesh kernel of the app's own exe, to a
     /// paired node and writes the job's handle to `*out`. The kernel is the
@@ -1389,6 +1397,20 @@ pub mod event_kind {
     /// from. "changing": `width` is the milliseconds it has to call
     /// veil_mode_ready. "changed": `height` holds [`super::mode_flags`].
     pub const MODE: u32 = 8;
+    /// A `field` element's text: `name` is its `id`, `int_value` a
+    /// [`super::field_change`], `text` the whole text (UTF-8; it always
+    /// fits: a field takes 256 characters at most). A secure field's text
+    /// reaches only the app: no script can read it.
+    pub const FIELD: u32 = 9;
+}
+
+/// `int_value` of a FIELD [`UiEvent`].
+pub mod field_change {
+    /// The user changed the text (typed, deleted or pasted); the latest
+    /// text, once a frame at most.
+    pub const CHANGED: i64 = 1;
+    /// The user pressed Enter in the field.
+    pub const SUBMITTED: i64 = 2;
 }
 
 /// `int_value` of a POINTER [`UiEvent`].
@@ -2638,6 +2660,9 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_UI_EVENT_RELOADED", event_kind::RELOADED as u64),
     ("VEIL_UI_EVENT_POINTER", event_kind::POINTER as u64),
     ("VEIL_UI_EVENT_MODE", event_kind::MODE as u64),
+    ("VEIL_UI_EVENT_FIELD", event_kind::FIELD as u64),
+    ("VEIL_FIELD_CHANGED", field_change::CHANGED as u64),
+    ("VEIL_FIELD_SUBMITTED", field_change::SUBMITTED as u64),
     ("VEIL_POINTER_PRESS", pointer_action::PRESS as u64),
     ("VEIL_POINTER_RELEASE", pointer_action::RELEASE as u64),
     ("VEIL_POINTER_DRAG", pointer_action::DRAG as u64),

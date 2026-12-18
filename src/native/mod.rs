@@ -424,6 +424,7 @@ const IMPLEMENTED: &[u64] = &[
     call::UI_RELOAD,
     call::UI_CANVAS_INFO,
     call::UI_CANVAS_PRESENT,
+    call::UI_FIELD_SET,
     call::MESH_SUBMIT,
     call::MESH_WAIT,
     call::MESH_READ,
@@ -521,7 +522,7 @@ impl Subsystem for VeilSubsystem {
         // The fifth argument is on the app's stack: read it before anything
         // can wait (the CPU's saved user RSP is then another thread's).
         let a4 = match id {
-            call::FILE_READ | call::FILE_WRITE | call::NET_RECV => crate::arch::interrupts::syscall_stack_arg(4),
+            call::FILE_READ | call::FILE_WRITE | call::NET_RECV | call::UI_FIELD_SET => crate::arch::interrupts::syscall_stack_arg(4),
             _ => Some(0),
         };
         let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else {
@@ -577,6 +578,10 @@ impl Subsystem for VeilSubsystem {
             call::UI_RELOAD => ui::reload(self, a0),
             call::UI_CANVAS_INFO => ui::canvas_info(self, a0, a1, a2, a3),
             call::UI_CANVAS_PRESENT => ui::canvas_present(self, a0, a1, a2, a3),
+            call::UI_FIELD_SET => match a4 {
+                Some(text_len) => ui::field_set(self, a0, a1, a2, a3, text_len),
+                None => Err(status::BAD_POINTER),
+            },
             call::MESH_SUBMIT => mesh::submit(self, proc, a0, a1),
             call::MESH_WAIT => mesh::wait(self, a0, a1, a2),
             call::MESH_READ => mesh::read(self, a0, a1, a2),

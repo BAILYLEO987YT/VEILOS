@@ -71,6 +71,7 @@ veil_stubs! {
     veil_ui_reload => UI_RELOAD;
     veil_ui_canvas_info => UI_CANVAS_INFO;
     veil_ui_canvas_present => UI_CANVAS_PRESENT;
+    veil_ui_field_set => UI_FIELD_SET;
     veil_mesh_submit => MESH_SUBMIT;
     veil_mesh_wait => MESH_WAIT;
     veil_mesh_read => MESH_READ;

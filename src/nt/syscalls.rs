@@ -198,7 +198,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(proc.pid as u32, a0, a1),
         sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(a0),
-        sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(a0, a1),
+        sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(proc.pid as u32, a0, a1),
         sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(a0, a1),
         sys::VEIL_USER_SET_POS => crate::nt::user::set_pos(a0, a1, a2),
         sys::VEIL_USER_GET_POS => crate::nt::user::get_pos(a0, a1),
@@ -206,7 +206,8 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_USER_POST => crate::nt::user::post(a0, a1, a2, a3),
         sys::VEIL_USER_GET_MESSAGE => crate::nt::user::get_message(a0, a1, a2, a3),
         sys::VEIL_USER_TIMER => crate::nt::user::timer(a0, a1, a2),
-        sys::VEIL_USER_QUERY => crate::nt::user::query(a0, a1),
+        sys::VEIL_USER_QUERY => crate::nt::user::query(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SECURE => crate::nt::user::set_secure(proc.pid as u32, a0, a1),
         sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
         sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),

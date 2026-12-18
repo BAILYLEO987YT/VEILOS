@@ -134,6 +134,7 @@ pub mod ffi {
         pub fn veil_ui_reload(window: Handle) -> Status;
         pub fn veil_ui_canvas_info(window: Handle, id: *const u8, id_len: u64, info: *mut CanvasInfo) -> Status;
         pub fn veil_ui_canvas_present(window: Handle, id: *const u8, id_len: u64, image: *const Image) -> Status;
+        pub fn veil_ui_field_set(window: Handle, id: *const u8, id_len: u64, text: *const u8, text_len: u64) -> Status;
         /// The stack probe compilers call for frames of 4 KiB or more
         /// (declared so the import is there; never called from Rust code).
         pub fn __chkstk();
@@ -1297,7 +1298,7 @@ pub mod ui {
     //! (NATIVE_ABI_DESIGN.md §6). Needs the `ui.script` ability.
     use super::{check, Handle, Result};
     use alloc::string::String;
-    pub use veil_abi::{event_flags, event_kind, pointer_action, ui as limits, CanvasInfo, Image, UiEvent, WindowSpec};
+    pub use veil_abi::{event_flags, event_kind, field_change, pointer_action, ui as limits, CanvasInfo, Image, UiEvent, WindowSpec};
 
     /// A value written into a script variable (`Window::set`).
     #[derive(Clone, Copy, Debug)]
@@ -1327,6 +1328,15 @@ pub mod ui {
         Drag,
     }
 
+    /// Why a field's text came.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FieldChange {
+        /// It was typed in (or pasted into).
+        Changed,
+        /// Enter was pressed in it.
+        Submitted,
+    }
+
     /// What happened in a window.
     #[derive(Clone, Debug, PartialEq)]
     pub enum Event {
@@ -1349,6 +1359,12 @@ pub mod ui {
         Reloaded,
         /// The pointer on a canvas, in its own pixels.
         Pointer { id: String, action: Pointer, x: i32, y: i32 },
+        /// A `field` element's whole text, by its `id`: each time it's
+        /// changed (unread changes are merged into the latest), and when
+        /// Enter is pressed in it. A field's keys never come as `Key`
+        /// events. The text may be a password: the app keeps it as it sees
+        /// fit (the kernel keeps no copy).
+        Field { id: String, change: FieldChange, text: String },
     }
 
     /// An event, with what was lost on the way.
@@ -1399,6 +1415,11 @@ pub mod ui {
                     },
                     x: e.x,
                     y: e.y,
+                },
+                event_kind::FIELD => Event::Field {
+                    id: name(),
+                    change: if e.int_value == field_change::SUBMITTED { FieldChange::Submitted } else { FieldChange::Changed },
+                    text: text(&e.text, e.text_len),
                 },
                 _ => return None,
             };
@@ -1461,8 +1482,15 @@ pub mod ui {
             let mut e = UiEvent::default();
             loop {
                 check(unsafe { super::ffi::veil_ui_next_event(self.0, &mut e, timeout_ms.unwrap_or(veil_abi::WAIT_FOREVER)) })?;
+                let r = Received::from_raw(&e);
+                // A field's text isn't left on the stack.
+                if e.kind == event_kind::FIELD {
+                    for b in e.text.iter_mut() {
+                        unsafe { core::ptr::write_volatile(b, 0) };
+                    }
+                }
                 // A kind this SDK doesn't know (a newer kernel's): skipped.
-                if let Some(r) = Received::from_raw(&e) {
+                if let Some(r) = r {
                     return Ok(r);
                 }
             }
@@ -1497,6 +1525,13 @@ pub mod ui {
                 pixels: pixels.as_ptr() as u64,
             };
             check(unsafe { super::ffi::veil_ui_canvas_present(self.0, id.as_ptr(), id.len() as u64, &img) }).map(|_| ())
+        }
+
+        /// Sets the text of the field whose `id` is `id` (no `Field` event
+        /// comes of it); "" empties it. Err(VEIL_NOT_FOUND) if there's no
+        /// such field.
+        pub fn set_field(&self, id: &str, text: &str) -> Result<()> {
+            check(unsafe { super::ffi::veil_ui_field_set(self.0, id.as_ptr(), id.len() as u64, text.as_ptr(), text.len() as u64) }).map(|_| ())
         }
 
         /// The kernel's handle.
