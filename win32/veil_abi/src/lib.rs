@@ -52,7 +52,10 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// (`veil_cell_start`, `veil_cell_wait`, `veil_cell_close`,
 /// `veil_cell_send`, `veil_cell_recv`; `VEIL_GONE`, `VEIL_BROKEN`).
 /// 1.9: perf.memory (`veil_mem_stats`, `VEIL_MEM_UP_FRONT`).
-pub const ABI_VERSION: u32 = 1 << 16 | 9;
+/// 1.10: perf.flows and sec.endpoints (the `veil_net_*` calls; the
+/// manifest's endpoints, `manifest_flags::ENDPOINTS`; `VEIL_REFUSED`,
+/// `VEIL_UNREACHABLE`, `VEIL_IN_USE`, `VEIL_RESET`, `VEIL_NOT_CONNECTED`).
+pub const ABI_VERSION: u32 = 1 << 16 | 10;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -116,6 +119,21 @@ pub mod status {
     /// the channel (an index past the data, a message that runs off the
     /// end). Nothing more is read from it: close the cell.
     pub const BROKEN: Status = -17;
+    /// `veil_net_connect`: nothing listens there (the other machine
+    /// refused the connection).
+    pub const REFUSED: Status = -18;
+    /// `veil_net_*`: there is no network (no link or no address yet), or no
+    /// way to the address.
+    pub const UNREACHABLE: Status = -19;
+    /// `veil_net_bind`, `veil_net_listen`: something here already has the
+    /// port.
+    pub const IN_USE: Status = -20;
+    /// `veil_net_send`, `veil_net_recv`: the other side broke the
+    /// connection off (or it was lost).
+    pub const RESET: Status = -21;
+    /// `veil_net_*`: the socket isn't connected (or the side the call needs
+    /// was shut down).
+    pub const NOT_CONNECTED: Status = -22;
 
     /// The constant's name, for logs and `veil.h`.
     pub const fn name(s: Status) -> &'static str {
@@ -138,6 +156,11 @@ pub mod status {
             RUN_LOCALLY => "VEIL_RUN_LOCALLY",
             GONE => "VEIL_GONE",
             BROKEN => "VEIL_BROKEN",
+            REFUSED => "VEIL_REFUSED",
+            UNREACHABLE => "VEIL_UNREACHABLE",
+            IN_USE => "VEIL_IN_USE",
+            RESET => "VEIL_RESET",
+            NOT_CONNECTED => "VEIL_NOT_CONNECTED",
             _ => "VEIL_UNKNOWN_STATUS",
         }
     }
@@ -146,7 +169,8 @@ pub mod status {
     pub const ALL: &[Status] = &[
         OK, INVALID_ARGUMENT, BAD_POINTER, NOT_IMPLEMENTED, UNKNOWN_CALL, DENIED,
         NOT_FOUND, NO_MEMORY, TOO_SMALL, IO_ERROR, ALREADY_EXISTS, BAD_HANDLE,
-        IS_FOLDER, BUSY, TIMEOUT, RUN_LOCALLY, GONE, BROKEN,
+        IS_FOLDER, BUSY, TIMEOUT, RUN_LOCALLY, GONE, BROKEN, REFUSED, UNREACHABLE,
+        IN_USE, RESET, NOT_CONNECTED,
     ];
 }
 
@@ -168,6 +192,7 @@ pub mod area {
     pub const MODE: u64 = 0x0A00;
     pub const RING: u64 = 0x0B00;
     pub const CELL: u64 = 0x0C00;
+    pub const NET: u64 = 0x0D00;
 }
 
 /// One call, as `veil.h` and `veil.def` describe it.
@@ -475,6 +500,80 @@ veil_calls! {
     /// Ends the cell if it still runs, unmaps the app's end of the channel
     /// and closes the handle.
     CELL_CLOSE = CELL + 0x02, "veil_cell_close", "VeilStatus", ("VeilHandle cell", 1);
+
+    /// Opens a socket: `kind` VEIL_NET_TCP or VEIL_NET_UDP. Its handle to
+    /// `*out`. What it may reach past this machine is the app's: 127.x.x.x
+    /// needs nothing; connecting, sending and looking names up need
+    /// net.connect, listening needs net.bind, and with sec.endpoints in
+    /// force only the endpoints the manifest declares can be reached
+    /// (VEIL_DENIED for the rest). At most VEIL_NET_SOCKETS_MAX open.
+    NET_OPEN = NET + 0x00, "veil_net_open", "VeilStatus", ("uint32_t kind, VeilHandle *out", 2);
+    /// Gives the socket its local address and port (`addr->ip` 0.0.0.0:
+    /// every address of this machine; 127.0.0.1: this machine only;
+    /// `addr->port` 0: one chosen). A UDP socket bound to a network address
+    /// with a port hears from outside: net.bind, the firewall and, with
+    /// sec.endpoints, a declared `listen udp` endpoint. VEIL_IN_USE if the
+    /// port is taken.
+    NET_BIND = NET + 0x01, "veil_net_bind", "VeilStatus", ("VeilHandle sock, const VeilNetAddr *addr", 2);
+    /// Connects a TCP socket to `*addr` (a UDP socket: sets where
+    /// veil_net_send sends), waiting up to `timeout_ms` (0: start it and
+    /// return; VEIL_WAIT_FOREVER: up to the system's limit of 21 s).
+    /// VEIL_TIMEOUT while the attempt goes on: call again (with the same
+    /// address) to wait for it, or poll for VEIL_NET_WRITE. VEIL_REFUSED,
+    /// VEIL_UNREACHABLE; VEIL_DENIED by the app's abilities, its endpoints
+    /// or the firewall. With perf.flows in force a connection to a declared
+    /// endpoint is approved once here and the firewall's rules are skipped.
+    NET_CONNECT = NET + 0x02, "veil_net_connect", "VeilStatus", ("VeilHandle sock, const VeilNetAddr *addr, uint64_t timeout_ms", 3);
+    /// Listens for connections on a bound TCP socket (up to `backlog`
+    /// waiting, at most VEIL_NET_BACKLOG_MAX). On a network address: as for
+    /// veil_net_bind, with a `listen tcp` endpoint.
+    NET_LISTEN = NET + 0x03, "veil_net_listen", "VeilStatus", ("VeilHandle sock, uint32_t backlog", 2);
+    /// Waits up to `timeout_ms` for a connection to a listening socket:
+    /// its new socket's handle to `*out` and the other side's address to
+    /// `*peer` (may be NULL). VEIL_TIMEOUT if none came.
+    NET_ACCEPT = NET + 0x04, "veil_net_accept", "VeilStatus", ("VeilHandle sock, uint64_t timeout_ms, VeilHandle *out, VeilNetAddr *peer", 4);
+    /// Sends `len` bytes on a connected socket. TCP: waits up to
+    /// `timeout_ms` for room, and returns how many were sent, all of them
+    /// unless the time ran out first (VEIL_TIMEOUT only if none were). UDP:
+    /// one datagram to the connected address. VEIL_RESET if the connection
+    /// broke.
+    NET_SEND = NET + 0x05, "veil_net_send", "VeilStatus", ("VeilHandle sock, const void *data, uint64_t len, uint64_t timeout_ms", 4);
+    /// Sends one datagram of `len` bytes from a UDP socket to `*to`, never
+    /// waiting, and returns `len`. Checked as veil_net_connect is (each
+    /// address once while nothing changes, with perf.flows).
+    NET_SEND_TO = NET + 0x06, "veil_net_send_to", "VeilStatus", ("VeilHandle sock, const void *data, uint64_t len, const VeilNetAddr *to", 4);
+    /// Waits up to `timeout_ms` for data and returns how much was read, at
+    /// most `cap` bytes, and where it came from to `*from` (may be NULL).
+    /// TCP: 0 once the other side has finished sending. UDP: one datagram
+    /// (the rest of a longer one is lost). VEIL_TIMEOUT if none came.
+    NET_RECV = NET + 0x07, "veil_net_recv", "VeilStatus", ("VeilHandle sock, void *buf, uint64_t cap, uint64_t timeout_ms, VeilNetAddr *from", 5);
+    /// Stops receiving (VEIL_NET_SHUT_READ), sending (VEIL_NET_SHUT_WRITE:
+    /// the other side reads the end of the stream) or both.
+    NET_SHUTDOWN = NET + 0x08, "veil_net_shutdown", "VeilStatus", ("VeilHandle sock, uint32_t how", 2);
+    /// Closes the socket. A TCP connection's last data still goes out.
+    NET_CLOSE = NET + 0x09, "veil_net_close", "VeilStatus", ("VeilHandle sock", 1);
+    /// The socket's own address (`which` VEIL_NET_LOCAL) or the other
+    /// side's (VEIL_NET_PEER) to `*out`.
+    NET_ADDRESS = NET + 0x0A, "veil_net_address", "VeilStatus", ("VeilHandle sock, uint32_t which, VeilNetAddr *out", 3);
+    /// Looks up the IPv4 addresses of the host name `name` (`name_len`
+    /// bytes, at most VEIL_NET_NAME_MAX) and writes up to `max` of them to
+    /// `out` (ports 0). How many it wrote. Needs net.connect; with
+    /// sec.endpoints in force only a declared name is looked up, and the
+    /// addresses found are the ones that name's endpoints reach. VEIL_NOT_FOUND
+    /// if the name has none; VEIL_TIMEOUT if the DNS server didn't answer.
+    NET_RESOLVE = NET + 0x0B, "veil_net_resolve", "VeilStatus", ("const char *name, uint64_t name_len, VeilNetAddr *out, uint32_t max", 4);
+    /// Waits up to `timeout_ms` until one of the `count` sockets (at most
+    /// VEIL_NET_POLL_MAX) is ready for what its `wanted` asks
+    /// (VEIL_NET_READ, VEIL_NET_WRITE), and writes to each `got` what it is
+    /// ready for (VEIL_NET_ERROR and VEIL_NET_HUP always count). How many
+    /// have something; 0 if the time ran out.
+    NET_POLL = NET + 0x0C, "veil_net_poll", "VeilStatus", ("VeilNetPoll *list, uint32_t count, uint64_t timeout_ms", 3);
+    /// Writes the app's network rules and what they did to `*out` (set
+    /// `out->size` to sizeof(VeilNetInfo) first): whether sec.endpoints and
+    /// perf.flows are in force, how many endpoints it declared, and how many
+    /// operations were approved by a declared endpoint without the firewall,
+    /// checked by the firewall, and refused.
+    NET_INFO = NET + 0x0D, "veil_net_info", "VeilStatus", ("VeilNetInfo *out", 1);
 }
 
 /// A function `veil.dll` exports that does its work in user mode, without a
@@ -1640,6 +1739,318 @@ pub mod mem_stats {
     pub const UP_FRONT: u32 = 1;
 }
 
+// ----- the network (veil_net_*, perf.flows, sec.endpoints) -----
+
+/// An IPv4 address and port, as the `veil_net_*` calls take them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetAddr {
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub reserved: u16,
+}
+
+/// One socket for [`call::NET_POLL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetPoll {
+    pub socket: Handle,
+    /// [`net::READ`], [`net::WRITE`].
+    pub wanted: u32,
+    /// Written: what it is ready for ([`net::ERROR`] and [`net::HUP`] too).
+    pub got: u32,
+}
+
+/// What [`call::NET_INFO`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetInfo {
+    /// `size_of::<NetInfo>()`, set by the caller.
+    pub size: u32,
+    /// [`net::RESTRICTED`], [`net::FLOWS`].
+    pub flags: u32,
+    /// How many endpoints the manifest declares.
+    pub endpoints: u32,
+    pub reserved: u32,
+    /// Operations reaching past this machine approved by a declared
+    /// endpoint with perf.flows in force, without the firewall.
+    pub fast: u64,
+    /// Operations the firewall checked.
+    pub checked: u64,
+    /// Operations refused (abilities, endpoints or firewall).
+    pub refused: u64,
+}
+
+/// Values of the `veil_net_*` calls.
+pub mod net {
+    /// `kind` for [`super::call::NET_OPEN`].
+    pub const TCP: u32 = 1;
+    pub const UDP: u32 = 2;
+    /// [`super::NetPoll`] bits.
+    pub const READ: u32 = 1;
+    pub const WRITE: u32 = 2;
+    pub const ERROR: u32 = 4;
+    pub const HUP: u32 = 8;
+    /// `how` for [`super::call::NET_SHUTDOWN`].
+    pub const SHUT_READ: u32 = 0;
+    pub const SHUT_WRITE: u32 = 1;
+    pub const SHUT_BOTH: u32 = 2;
+    /// `which` for [`super::call::NET_ADDRESS`].
+    pub const LOCAL: u32 = 0;
+    pub const PEER: u32 = 1;
+    /// [`super::NetInfo::flags`]: sec.endpoints is in force (only declared
+    /// endpoints can be reached).
+    pub const RESTRICTED: u32 = 1;
+    /// perf.flows is in force (declared endpoints skip the firewall).
+    pub const FLOWS: u32 = 2;
+    /// Limits.
+    pub const SOCKETS_MAX: u32 = 256;
+    pub const BACKLOG_MAX: u32 = 8;
+    pub const POLL_MAX: u32 = 256;
+    pub const NAME_MAX: u32 = 253;
+}
+
+/// The network endpoints an app declares (`endpoints` in `veil.toml`), one
+/// per line of the manifest's endpoint text, which perf.flows and
+/// sec.endpoints use. A line is one of
+///
+/// ```text
+/// tcp|udp|any <host>:<port>     connecting out (and sending, for UDP)
+/// listen tcp|udp|any <port>     listening (a UDP socket bound to a port)
+/// ```
+///
+/// where `<host>` is an IPv4 address, a network `a.b.c.d/n`, a host name
+/// (`example.com`: that name, as `veil_net_resolve` or Winsock look it up),
+/// `*.name` (any name under it, not the name itself) or `*` (anywhere), and
+/// `<port>` is 1-65535 or `any`. Names are lowercase, without a final dot.
+pub mod endpoint {
+    /// The most endpoints a manifest declares.
+    pub const MAX: usize = 32;
+    /// Bytes of the endpoint text (lines joined with NULs).
+    pub const TEXT_MAX: usize = 2048;
+
+    /// The protocols an endpoint covers (bits).
+    pub const TCP: u8 = 1;
+    pub const UDP: u8 = 2;
+    pub const ANY: u8 = TCP | UDP;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Host<'a> {
+        /// `*`.
+        Any,
+        /// An address (`prefix` 32) or a network.
+        Net { ip: [u8; 4], prefix: u8 },
+        /// A host name.
+        Name(&'a str),
+        /// `*.name`: names under `name` (held without the `*.`).
+        Under(&'a str),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Endpoint<'a> {
+        /// A `listen` line: where the app may be reached, not what it
+        /// reaches. Its host is [`Host::Any`].
+        pub listen: bool,
+        /// [`TCP`], [`UDP`] or both.
+        pub protos: u8,
+        pub host: Host<'a>,
+        /// None: any port.
+        pub port: Option<u16>,
+    }
+
+    /// Why a line isn't an endpoint.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EndpointError {
+        /// Not `<proto> <host>:<port>` or `listen <proto> <port>`.
+        Form,
+        /// Not tcp, udp or any.
+        Proto,
+        /// Not an address, network, name, `*.name` or `*`.
+        Host,
+        /// Not 1-65535 or `any`.
+        Port,
+        /// A network whose address has bits past its prefix.
+        HostBits,
+    }
+
+    impl EndpointError {
+        pub fn describe(&self) -> &'static str {
+            match self {
+                EndpointError::Form => "write `tcp|udp|any <host>:<port>` or `listen tcp|udp|any <port>`",
+                EndpointError::Proto => "the protocol must be tcp, udp or any",
+                EndpointError::Host => "the host must be an IPv4 address, a.b.c.d/n, a lowercase host name, *.name or *",
+                EndpointError::Port => "the port must be 1-65535 or any",
+                EndpointError::HostBits => "the network's address has bits set past its prefix (write the network's first address)",
+            }
+        }
+    }
+
+    fn proto(w: &str) -> Result<u8, EndpointError> {
+        match w {
+            "tcp" => Ok(TCP),
+            "udp" => Ok(UDP),
+            "any" => Ok(ANY),
+            _ => Err(EndpointError::Proto),
+        }
+    }
+
+    fn port(w: &str) -> Result<Option<u16>, EndpointError> {
+        if w == "any" {
+            return Ok(None);
+        }
+        if w.is_empty() || w.len() > 5 || !w.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(EndpointError::Port);
+        }
+        match w.parse::<u32>() {
+            Ok(p @ 1..=65535) => Ok(Some(p as u16)),
+            _ => Err(EndpointError::Port),
+        }
+    }
+
+    /// A dotted IPv4 address: four decimal numbers 0-255, no leading zeros.
+    pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+        let mut out = [0u8; 4];
+        let mut parts = s.split('.');
+        for o in out.iter_mut() {
+            let p = parts.next()?;
+            if p.is_empty() || p.len() > 3 || !p.bytes().all(|c| c.is_ascii_digit()) || (p.len() > 1 && p.starts_with('0')) {
+                return None;
+            }
+            *o = u8::try_from(p.parse::<u32>().ok()?).ok()?;
+        }
+        parts.next().is_none().then_some(out)
+    }
+
+    /// A host name: labels of `a-z 0-9 -` (and `_`), 1-63 bytes each, not
+    /// starting or ending with `-`, at most 253 bytes in all, not all
+    /// digits and dots (that is an address).
+    pub fn valid_name(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= super::net::NAME_MAX as usize
+            && !s.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            && s.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+            })
+    }
+
+    fn host(w: &str) -> Result<Host<'_>, EndpointError> {
+        if w == "*" {
+            return Ok(Host::Any);
+        }
+        if let Some(rest) = w.strip_prefix("*.") {
+            return if valid_name(rest) { Ok(Host::Under(rest)) } else { Err(EndpointError::Host) };
+        }
+        if let Some((a, n)) = w.split_once('/') {
+            let ip = parse_ipv4(a).ok_or(EndpointError::Host)?;
+            if n.is_empty() || n.len() > 2 || !n.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(EndpointError::Host);
+            }
+            let prefix: u8 = n.parse().map_err(|_| EndpointError::Host)?;
+            if prefix > 32 {
+                return Err(EndpointError::Host);
+            }
+            if u32::from_be_bytes(ip) & !mask(prefix) != 0 {
+                return Err(EndpointError::HostBits);
+            }
+            return Ok(Host::Net { ip, prefix });
+        }
+        if let Some(ip) = parse_ipv4(w) {
+            return Ok(Host::Net { ip, prefix: 32 });
+        }
+        if valid_name(w) { Ok(Host::Name(w)) } else { Err(EndpointError::Host) }
+    }
+
+    fn mask(prefix: u8) -> u32 {
+        if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) }
+    }
+
+    /// Reads one line.
+    pub fn parse(line: &str) -> Result<Endpoint<'_>, EndpointError> {
+        let mut words = line.split_ascii_whitespace();
+        let first = words.next().ok_or(EndpointError::Form)?;
+        let e = if first == "listen" {
+            let protos = proto(words.next().ok_or(EndpointError::Form)?)?;
+            let port = port(words.next().ok_or(EndpointError::Form)?)?;
+            Endpoint { listen: true, protos, host: Host::Any, port }
+        } else {
+            let protos = proto(first)?;
+            let target = words.next().ok_or(EndpointError::Form)?;
+            let (h, p) = target.rsplit_once(':').ok_or(EndpointError::Form)?;
+            Endpoint { listen: false, protos, host: host(h)?, port: port(p)? }
+        };
+        if words.next().is_some() {
+            return Err(EndpointError::Form);
+        }
+        Ok(e)
+    }
+
+    /// `name` (any case, a final dot allowed) is `want`, or under it.
+    fn name_is(name: &str, want: &str) -> bool {
+        let name = name.strip_suffix('.').unwrap_or(name);
+        name.eq_ignore_ascii_case(want)
+    }
+
+    fn name_under(name: &str, parent: &str) -> bool {
+        let name = name.strip_suffix('.').unwrap_or(name);
+        name.len() > parent.len() + 1
+            && name.as_bytes()[name.len() - parent.len() - 1] == b'.'
+            && name[name.len() - parent.len()..].eq_ignore_ascii_case(parent)
+    }
+
+    impl Endpoint<'_> {
+        /// Is it for `udp` (else TCP) and `port`?
+        pub fn covers(&self, udp: bool, port: u16) -> bool {
+            self.protos & if udp { UDP } else { TCP } != 0 && self.port.map_or(true, |p| p == port)
+        }
+
+        /// Does it let the app listen on `port` (a UDP socket bound there,
+        /// for `udp`)?
+        pub fn allows_listen(&self, udp: bool, port: u16) -> bool {
+            self.listen && self.covers(udp, port)
+        }
+
+        /// Does it let the app reach `ip:port` by its address? (A name
+        /// endpoint reaches the addresses its name was looked up as: see
+        /// [`Endpoint::names`] and [`Endpoint::allows_named`].)
+        pub fn allows_addr(&self, udp: bool, ip: [u8; 4], port: u16) -> bool {
+            !self.listen
+                && self.covers(udp, port)
+                && match self.host {
+                    Host::Any => true,
+                    Host::Net { ip: net, prefix } => u32::from_be_bytes(ip) & mask(prefix) == u32::from_be_bytes(net),
+                    Host::Name(_) | Host::Under(_) => false,
+                }
+        }
+
+        /// Does it name the host `name` (so the app may look it up)? `*`
+        /// names every host.
+        pub fn names(&self, name: &str) -> bool {
+            !self.listen
+                && match self.host {
+                    Host::Any => true,
+                    Host::Name(n) => name_is(name, n),
+                    Host::Under(n) => name_under(name, n),
+                    Host::Net { .. } => false,
+                }
+        }
+
+        /// Does it let the app reach `port` at an address `name` was looked
+        /// up as?
+        pub fn allows_named(&self, udp: bool, name: &str, port: u16) -> bool {
+            self.names(name) && self.covers(udp, port)
+        }
+    }
+
+    /// The lines of an endpoint text (NUL-separated), empty ones skipped.
+    pub fn lines(text: &str) -> impl Iterator<Item = &str> {
+        text.split('\0').filter(|l| !l.trim().is_empty())
+    }
+}
+
 /// What a cell's function is given (in the cell's own memory).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1910,6 +2321,31 @@ typedef struct VeilMemStats {
     uint64_t reserved;
 } VeilMemStats;
 
+/* An IPv4 address and port for the veil_net_* calls. */
+typedef struct VeilNetAddr {
+    uint8_t ip[4];
+    uint16_t port;
+    uint16_t reserved;
+} VeilNetAddr;
+
+/* One socket for veil_net_poll. */
+typedef struct VeilNetPoll {
+    VeilHandle socket;
+    uint32_t wanted;         /* VEIL_NET_READ, VEIL_NET_WRITE */
+    uint32_t got;            /* written: those, VEIL_NET_ERROR, VEIL_NET_HUP */
+} VeilNetPoll;
+
+/* What veil_net_info writes. Set `size` to sizeof(VeilNetInfo) first. */
+typedef struct VeilNetInfo {
+    uint32_t size;
+    uint32_t flags;          /* VEIL_NET_RESTRICTED, VEIL_NET_FLOWS */
+    uint32_t endpoints;      /* how many the manifest declares */
+    uint32_t reserved;
+    uint64_t fast;           /* approved by a declared endpoint (perf.flows) */
+    uint64_t checked;        /* checked by the firewall */
+    uint64_t refused;        /* refused */
+} VeilNetInfo;
+
 /* What a cell's function is given: int32_t cell(VeilCellStart *start). */
 typedef struct VeilCellStart {
     uint32_t size;
@@ -2157,6 +2593,17 @@ const _: () = {
     assert!(offset_of!(MemStats, resident) == 8);
     assert!(offset_of!(MemStats, large) == 16);
     assert!(offset_of!(MemStats, faults) == 24);
+    assert!(size_of::<NetAddr>() == 8);
+    assert!(offset_of!(NetAddr, port) == 4);
+    assert!(offset_of!(NetAddr, reserved) == 6);
+    assert!(size_of::<NetPoll>() == 16);
+    assert!(offset_of!(NetPoll, wanted) == 8);
+    assert!(offset_of!(NetPoll, got) == 12);
+    assert!(size_of::<NetInfo>() == 40);
+    assert!(offset_of!(NetInfo, endpoints) == 8);
+    assert!(offset_of!(NetInfo, fast) == 16);
+    assert!(offset_of!(NetInfo, checked) == 24);
+    assert!(offset_of!(NetInfo, refused) == 32);
 };
 
 /// Every argument constant by its `veil.h` name.
@@ -2281,6 +2728,24 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_CELL_SIDE_APP", cell_side::APP as u64),
     ("VEIL_CELL_SIDE_CELL", cell_side::CELL as u64),
     ("VEIL_CELL_GONE", cell_state::GONE as u64),
+    ("VEIL_NET_TCP", net::TCP as u64),
+    ("VEIL_NET_UDP", net::UDP as u64),
+    ("VEIL_NET_READ", net::READ as u64),
+    ("VEIL_NET_WRITE", net::WRITE as u64),
+    ("VEIL_NET_ERROR", net::ERROR as u64),
+    ("VEIL_NET_HUP", net::HUP as u64),
+    ("VEIL_NET_SHUT_READ", net::SHUT_READ as u64),
+    ("VEIL_NET_SHUT_WRITE", net::SHUT_WRITE as u64),
+    ("VEIL_NET_SHUT_BOTH", net::SHUT_BOTH as u64),
+    ("VEIL_NET_LOCAL", net::LOCAL as u64),
+    ("VEIL_NET_PEER", net::PEER as u64),
+    ("VEIL_NET_RESTRICTED", net::RESTRICTED as u64),
+    ("VEIL_NET_FLOWS", net::FLOWS as u64),
+    ("VEIL_NET_SOCKETS_MAX", net::SOCKETS_MAX as u64),
+    ("VEIL_NET_BACKLOG_MAX", net::BACKLOG_MAX as u64),
+    ("VEIL_NET_POLL_MAX", net::POLL_MAX as u64),
+    ("VEIL_NET_NAME_MAX", net::NAME_MAX as u64),
+    ("VEIL_NET_ENDPOINTS_MAX", endpoint::MAX as u64),
     ("VEIL_CPU_FEATURE_SSE3", cpu_feature::SSE3),
     ("VEIL_CPU_FEATURE_SSSE3", cpu_feature::SSSE3),
     ("VEIL_CPU_FEATURE_SSE4_1", cpu_feature::SSE4_1),
@@ -2435,6 +2900,10 @@ pub mod manifest {
     pub const UI_MAX: usize = 1024;
     /// The most a manifest can hold.
     pub const MAX_SIZE: usize = 4096;
+    /// With [`super::manifest_flags::ENDPOINTS`] the header goes on for
+    /// [`super::ManifestExtension`]'s 8 bytes, and the strings start after
+    /// it.
+    pub const EXTENDED_SIZE: usize = HEADER_SIZE + 8;
 }
 
 /// The fixed part of the manifest, at the start of the section. Strings are
@@ -2481,7 +2950,38 @@ pub mod manifest_flags {
     /// starts, and `veil_console_write` goes to the kernel's log. For apps
     /// whose windows are all they show (`console = false` in `veil.toml`).
     pub const NO_CONSOLE: u32 = 1;
-    pub const ALL: u32 = NO_CONSOLE;
+    /// The header goes on with a [`super::ManifestExtension`]: where the
+    /// app's network endpoints ([`super::endpoint`]) are (ABI 1.10). A
+    /// kernel older than that refuses the manifest (an unknown flag), so it
+    /// never runs the app without the limits it declared.
+    pub const ENDPOINTS: u32 = 2;
+    pub const ALL: u32 = NO_CONSOLE | ENDPOINTS;
+}
+
+/// What follows the [`ManifestHeader`] when [`manifest_flags::ENDPOINTS`] is
+/// set, at byte 80.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestExtension {
+    /// 80, 84: the endpoint lines ([`endpoint`]), NUL-separated.
+    pub endpoints_off: u32,
+    pub endpoints_len: u32,
+}
+
+impl ManifestExtension {
+    pub fn read(b: &[u8]) -> Option<ManifestExtension> {
+        if b.len() < manifest::EXTENDED_SIZE {
+            return None;
+        }
+        Some(ManifestExtension { endpoints_off: u32_at(b, 80), endpoints_len: u32_at(b, 84) })
+    }
+
+    pub fn to_bytes(&self) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0..4].copy_from_slice(&self.endpoints_off.to_le_bytes());
+        b[4..8].copy_from_slice(&self.endpoints_len.to_le_bytes());
+        b
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<ManifestHeader>() == manifest::HEADER_SIZE);
@@ -2571,6 +3071,10 @@ pub enum ManifestError {
     BadId,
     /// A [`manifest_flags`] bit this ABI doesn't have.
     UnknownFlags(u32),
+    /// Endpoint line `n` (from 0) isn't one ([`endpoint`]).
+    BadEndpoint(usize, endpoint::EndpointError),
+    /// More than [`endpoint::MAX`] endpoints.
+    TooManyEndpoints,
 }
 
 impl ManifestError {
@@ -2585,6 +3089,8 @@ impl ManifestError {
             ManifestError::BadPlacement(_) => "unknown placement value",
             ManifestError::BadId => "the app id must be non-empty and use only a-z 0-9 . - _",
             ManifestError::UnknownFlags(_) => "the manifest sets a flag this ABI doesn't have",
+            ManifestError::BadEndpoint(_, e) => e.describe(),
+            ManifestError::TooManyEndpoints => "the manifest declares more endpoints than VEIL_NET_ENDPOINTS_MAX",
         }
     }
 }
@@ -2598,14 +3104,17 @@ pub struct Manifest<'a> {
     pub version: &'a str,
     /// NUL-separated paths (see [`Manifest::ui_scripts`]).
     pub ui: &'a str,
+    /// NUL-separated endpoint lines, each checked (see
+    /// [`Manifest::endpoints`]); empty without [`manifest_flags::ENDPOINTS`].
+    pub endpoints: &'a str,
 }
 
-fn string<'a>(b: &'a [u8], off: u32, len: u32, max: usize, what: &'static str) -> Result<&'a str, ManifestError> {
+fn string<'a>(b: &'a [u8], start: usize, off: u32, len: u32, max: usize, what: &'static str) -> Result<&'a str, ManifestError> {
     let (off, len) = (off as usize, len as usize);
     if len == 0 {
         return Ok("");
     }
-    if len > max || off < manifest::HEADER_SIZE {
+    if len > max || off < start {
         return Err(ManifestError::BadString(what));
     }
     let end = off.checked_add(len).ok_or(ManifestError::BadString(what))?;
@@ -2641,14 +3150,41 @@ impl<'a> Manifest<'a> {
         if !placement::NAMES.iter().any(|(p, _)| *p == h.placement) {
             return Err(ManifestError::BadPlacement(h.placement));
         }
-        let name = string(b, h.name_off, h.name_len, manifest::NAME_MAX, "name")?;
-        let id = string(b, h.id_off, h.id_len, manifest::ID_MAX, "id")?;
-        let version = string(b, h.version_off, h.version_len, manifest::VERSION_MAX, "version")?;
-        let ui = string(b, h.ui_off, h.ui_len, manifest::UI_MAX, "ui")?;
+        // Strings start after the header and its extension.
+        let (start, ext) = if h.flags & manifest_flags::ENDPOINTS != 0 {
+            if total < manifest::EXTENDED_SIZE {
+                return Err(ManifestError::BadSize);
+            }
+            (manifest::EXTENDED_SIZE, ManifestExtension::read(b))
+        } else {
+            (manifest::HEADER_SIZE, None)
+        };
+        let name = string(b, start, h.name_off, h.name_len, manifest::NAME_MAX, "name")?;
+        let id = string(b, start, h.id_off, h.id_len, manifest::ID_MAX, "id")?;
+        let version = string(b, start, h.version_off, h.version_len, manifest::VERSION_MAX, "version")?;
+        let ui = string(b, start, h.ui_off, h.ui_len, manifest::UI_MAX, "ui")?;
         if !valid_id(id) {
             return Err(ManifestError::BadId);
         }
-        Ok(Manifest { header: h, name, id, version, ui })
+        let endpoints = match ext {
+            Some(x) => string(b, start, x.endpoints_off, x.endpoints_len, endpoint::TEXT_MAX, "endpoints")?,
+            None => "",
+        };
+        let mut count = 0;
+        for (i, line) in endpoint::lines(endpoints).enumerate() {
+            endpoint::parse(line).map_err(|e| ManifestError::BadEndpoint(i, e))?;
+            count += 1;
+        }
+        if count > endpoint::MAX {
+            return Err(ManifestError::TooManyEndpoints);
+        }
+        Ok(Manifest { header: h, name, id, version, ui, endpoints })
+    }
+
+    /// The app's network endpoints, in the order declared (each already
+    /// checked by [`Manifest::parse`]).
+    pub fn endpoints(&self) -> impl Iterator<Item = endpoint::Endpoint<'a>> {
+        endpoint::lines(self.endpoints).filter_map(|l| endpoint::parse(l).ok())
     }
 
     /// The app's UI scripts, in load order.
@@ -2743,10 +3279,127 @@ mod tests {
         assert!(matches!(Manifest::parse(&b), Err(ManifestError::BadString("id"))));
 
         let mut b = sample();
-        b[76..80].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(Manifest::parse(&b).unwrap_err(), ManifestError::UnknownFlags(2));
+        b[76..80].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(Manifest::parse(&b).unwrap_err(), ManifestError::UnknownFlags(4));
+
+        // ENDPOINTS set on a manifest whose strings start at 80: the
+        // extension would overlap them.
+        let mut b = sample();
+        b[76..80].copy_from_slice(&(manifest_flags::NO_CONSOLE | manifest_flags::ENDPOINTS).to_le_bytes());
+        assert!(matches!(Manifest::parse(&b), Err(ManifestError::BadString(_))));
 
         assert_eq!(Manifest::parse(&[0u8; 10]).unwrap_err(), ManifestError::TooShort);
+    }
+
+    fn with_endpoints(lines: &[&str]) -> Vec<u8> {
+        let text = lines.join("\0");
+        let strings: [&[u8]; 3] = [b"Net", b"org.example.net", text.as_bytes()];
+        let mut h = ManifestHeader {
+            magic: manifest::MAGIC,
+            abi_version: ABI_VERSION,
+            performance_grants: ability::PERF_FLOWS,
+            security_grants: ability::SEC_ENDPOINTS,
+            flags: manifest_flags::ENDPOINTS,
+            ..Default::default()
+        };
+        let mut off = manifest::EXTENDED_SIZE as u32;
+        let mut spans = [(0u32, 0u32); 3];
+        let mut body = Vec::new();
+        for (i, s) in strings.iter().enumerate() {
+            spans[i] = (off, s.len() as u32);
+            body.extend_from_slice(s);
+            off += s.len() as u32;
+        }
+        (h.name_off, h.name_len) = spans[0];
+        (h.id_off, h.id_len) = spans[1];
+        h.total_size = off;
+        let x = ManifestExtension { endpoints_off: spans[2].0, endpoints_len: spans[2].1 };
+        let mut out = h.to_bytes().to_vec();
+        out.extend_from_slice(&x.to_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn endpoints_in_the_manifest() {
+        let b = with_endpoints(&["tcp example.com:443", "udp 10.0.2.0/24:any", "listen tcp 8080"]);
+        let m = Manifest::parse(&b).unwrap();
+        let e: Vec<_> = m.endpoints().collect();
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0].host, endpoint::Host::Name("example.com"));
+        assert_eq!(e[1].host, endpoint::Host::Net { ip: [10, 0, 2, 0], prefix: 24 });
+        assert!(e[2].listen);
+
+        let b = with_endpoints(&["tcp example.com:443", "tcp example.com:0"]);
+        assert_eq!(Manifest::parse(&b).unwrap_err(), ManifestError::BadEndpoint(1, endpoint::EndpointError::Port));
+
+        let many: Vec<String> = (1..=33).map(|p| format!("tcp 10.0.0.1:{p}")).collect();
+        let refs: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        assert_eq!(Manifest::parse(&with_endpoints(&refs)).unwrap_err(), ManifestError::TooManyEndpoints);
+
+        // A string reaching back into the extension is refused.
+        let mut b = with_endpoints(&["tcp *:80"]);
+        b[44..48].copy_from_slice(&84u32.to_le_bytes());
+        assert!(matches!(Manifest::parse(&b), Err(ManifestError::BadString("name"))));
+    }
+
+    #[test]
+    fn endpoint_lines() {
+        use endpoint::{parse, EndpointError as E, Host};
+        let e = parse("tcp 192.168.1.10:443").unwrap();
+        assert!(e.allows_addr(false, [192, 168, 1, 10], 443));
+        assert!(!e.allows_addr(true, [192, 168, 1, 10], 443));
+        assert!(!e.allows_addr(false, [192, 168, 1, 10], 444));
+        assert!(!e.allows_addr(false, [192, 168, 1, 11], 443));
+        assert!(!e.allows_listen(false, 443));
+
+        let e = parse("any 10.0.0.0/8:any").unwrap();
+        assert!(e.allows_addr(true, [10, 200, 3, 4], 53));
+        assert!(e.allows_addr(false, [10, 0, 0, 1], 1));
+        assert!(!e.allows_addr(false, [11, 0, 0, 1], 1));
+        let e = parse("udp 0.0.0.0/0:53").unwrap();
+        assert!(e.allows_addr(true, [8, 8, 8, 8], 53));
+
+        let e = parse("tcp *.example.com:443").unwrap();
+        assert!(e.names("api.example.com"));
+        assert!(e.names("A.B.Example.COM."));
+        assert!(!e.names("example.com"));
+        assert!(!e.names("badexample.com"));
+        assert!(e.allows_named(false, "api.example.com", 443));
+        assert!(!e.allows_named(false, "api.example.com", 80));
+        assert!(!e.allows_addr(false, [1, 2, 3, 4], 443));
+
+        let e = parse("tcp example.com:any").unwrap();
+        assert!(e.names("example.com") && e.names("EXAMPLE.com.") && !e.names("www.example.com"));
+
+        let e = parse("  listen   udp   any ").unwrap();
+        assert!(e.allows_listen(true, 5000) && !e.allows_listen(false, 5000));
+        assert!(!e.allows_addr(true, [1, 1, 1, 1], 5000));
+        assert!(!e.names("anything"));
+
+        let e = parse("tcp *:any").unwrap();
+        assert_eq!(e.host, Host::Any);
+        assert!(e.names("x.org") && e.allows_addr(false, [1, 1, 1, 1], 9));
+
+        assert_eq!(parse(""), Err(E::Form));
+        assert_eq!(parse("tcp"), Err(E::Form));
+        assert_eq!(parse("tcp example.com"), Err(E::Form));
+        assert_eq!(parse("tcp example.com:443 extra"), Err(E::Form));
+        assert_eq!(parse("listen tcp"), Err(E::Form));
+        assert_eq!(parse("icmp 1.2.3.4:1"), Err(E::Proto));
+        assert_eq!(parse("TCP 1.2.3.4:1"), Err(E::Proto));
+        assert_eq!(parse("tcp Example.com:1"), Err(E::Host));
+        assert_eq!(parse("tcp 1.2.3:1"), Err(E::Host));
+        assert_eq!(parse("tcp 256.1.1.1:1"), Err(E::Host));
+        assert_eq!(parse("tcp 01.1.1.1:1"), Err(E::Host));
+        assert_eq!(parse("tcp 10.0.0.1/8:1"), Err(E::HostBits));
+        assert_eq!(parse("tcp 10.0.0.0/33:1"), Err(E::Host));
+        assert_eq!(parse("tcp -a.com:1"), Err(E::Host));
+        assert_eq!(parse("tcp a..com:1"), Err(E::Host));
+        assert_eq!(parse("tcp *.*.com:1"), Err(E::Host));
+        assert_eq!(parse("tcp a.com:65536"), Err(E::Port));
+        assert_eq!(parse("tcp a.com:+1"), Err(E::Port));
+        assert_eq!(parse("listen tcp 0"), Err(E::Port));
     }
 
     #[test]

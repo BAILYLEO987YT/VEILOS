@@ -1277,7 +1277,13 @@ impl Firewall {
         if crate::security::policy::performance_of(pid) {
             return FirewallAction::Allow;
         }
+        self.evaluate_rules(pid, program, dir, proto, port)
+    }
 
+    /// The rules alone, whatever mode the program runs in.
+    pub fn evaluate_rules(
+        &self, pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16,
+    ) -> FirewallAction {
         // Walk rules in reverse so last-added wins.
         for rule in self.rules.iter().rev() {
             if let Some(rpid) = rule.pid {
@@ -1384,11 +1390,19 @@ pub fn set_user_rules(rules: Vec<FirewallRule>) -> Result<(), &'static str> {
 /// May program `pid` (`program`, its file name) do this? A refusal is
 /// logged, audited and shown once per program, direction and port.
 pub fn program_allowed(pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16) -> bool {
-    if crate::security::policy::performance_of(pid) {
+    program_allowed_by_rules(pid, program, dir, proto, port, crate::security::policy::performance_of(pid))
+}
+
+/// `program_allowed`, with the Performance Mode bypass only if `bypass`. A
+/// native app (or bridged Windows program) that declares perf.flows has no
+/// blanket bypass: its declared endpoints skip the firewall instead
+/// (native/net.rs), and everything else it does is checked here.
+pub fn program_allowed_by_rules(pid: u32, program: &str, dir: Direction, proto: SocketProto, port: u16, bypass: bool) -> bool {
+    if bypass {
         return true;
     }
     load_user_rules();
-    if FIREWALL.lock().evaluate_for(pid, program, dir, proto, port) == FirewallAction::Allow {
+    if FIREWALL.lock().evaluate_rules(pid, program, dir, proto, port) == FirewallAction::Allow {
         return true;
     }
     static SHOWN: Mutex<alloc::collections::BTreeSet<(u32, bool, u16)>> = Mutex::new(alloc::collections::BTreeSet::new());

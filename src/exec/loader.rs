@@ -1155,6 +1155,7 @@ fn read_manifest(
         placement: manifest.header.placement,
         exe: String::from(path),
         cell: None,
+        endpoints: alloc::sync::Arc::new(crate::native::net::Endpoints::from_manifest(&manifest)),
     };
     Ok(Some(app))
 }

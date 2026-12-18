@@ -54,6 +54,20 @@ EXPORTS
     veil_cell_start
     veil_cell_wait
     veil_cell_close
+    veil_net_open
+    veil_net_bind
+    veil_net_connect
+    veil_net_listen
+    veil_net_accept
+    veil_net_send
+    veil_net_send_to
+    veil_net_recv
+    veil_net_shutdown
+    veil_net_close
+    veil_net_address
+    veil_net_resolve
+    veil_net_poll
+    veil_net_info
     veil_crew_for_each
     veil_crew_spawn
     veil_crew_wait

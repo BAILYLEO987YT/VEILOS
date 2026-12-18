@@ -9,7 +9,8 @@
 //!   hardware view and placement, [`mode`] for Security/Performance Mode
 //!   and its switches, [`ability`] for giving abilities up, [`ring`] for
 //!   many requests in one system call or none, [`cell`] for running part
-//!   of the app as a process with fewer abilities, and [`crew`] for
+//!   of the app as a process with fewer abilities, [`net`] for sockets,
+//!   and [`crew`] for
 //!   running work on every CPU);
 //! - with the default `runtime` feature, a heap allocator (so `alloc`'s
 //!   `Vec`, `String` and `Box` work) and a panic handler that prints the
@@ -42,7 +43,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, NetAddr, NetInfo, NetPoll, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -80,6 +81,20 @@ pub mod ffi {
         pub fn veil_cell_close(cell: Handle) -> Status;
         pub fn veil_cell_send(channel: *mut CellChannel, tag: u32, data: *const u8, len: u64, timeout_ms: u64) -> Status;
         pub fn veil_cell_recv(channel: *mut CellChannel, tag: *mut u32, buf: *mut u8, cap: u64, len: *mut u64, timeout_ms: u64) -> Status;
+        pub fn veil_net_open(kind: u32, out: *mut Handle) -> Status;
+        pub fn veil_net_bind(sock: Handle, addr: *const NetAddr) -> Status;
+        pub fn veil_net_connect(sock: Handle, addr: *const NetAddr, timeout_ms: u64) -> Status;
+        pub fn veil_net_listen(sock: Handle, backlog: u32) -> Status;
+        pub fn veil_net_accept(sock: Handle, timeout_ms: u64, out: *mut Handle, peer: *mut NetAddr) -> Status;
+        pub fn veil_net_send(sock: Handle, data: *const u8, len: u64, timeout_ms: u64) -> Status;
+        pub fn veil_net_send_to(sock: Handle, data: *const u8, len: u64, to: *const NetAddr) -> Status;
+        pub fn veil_net_recv(sock: Handle, buf: *mut u8, cap: u64, timeout_ms: u64, from: *mut NetAddr) -> Status;
+        pub fn veil_net_shutdown(sock: Handle, how: u32) -> Status;
+        pub fn veil_net_close(sock: Handle) -> Status;
+        pub fn veil_net_address(sock: Handle, which: u32, out: *mut NetAddr) -> Status;
+        pub fn veil_net_resolve(name: *const u8, name_len: u64, out: *mut NetAddr, max: u32) -> Status;
+        pub fn veil_net_poll(list: *mut NetPoll, count: u32, timeout_ms: u64) -> Status;
+        pub fn veil_net_info(out: *mut NetInfo) -> Status;
         pub fn veil_console_write(text: *const u8, len: u64) -> Status;
         pub fn veil_thread_start(entry: ThreadFn, arg: *mut u8, cpu: u32, out: *mut Handle) -> Status;
         pub fn veil_thread_exit(code: u32) -> Status;
@@ -1066,6 +1081,129 @@ pub mod mem {
     /// pages) faults.
     pub unsafe fn protect(base: *mut u8, size: usize, protect: u32) -> Result<()> {
         check(unsafe { super::ffi::veil_mem_protect(base, size as u64, protect) }).map(|_| ())
+    }
+}
+
+/// Sockets: TCP and UDP over IPv4 (`veil_net_*`). Reaching past this
+/// machine needs `net.connect` (connecting, sending, looking names up) or
+/// `net.bind` (listening); with `sec.endpoints` in force only the endpoints
+/// the manifest declares (`endpoints` in `veil.toml`) can be reached, and
+/// with `perf.flows` in force those endpoints skip the firewall's rules.
+pub mod net {
+    use super::{check, ffi, Result};
+    pub use veil_abi::{net, NetAddr, NetInfo, NetPoll};
+    use veil_abi::Handle;
+
+    /// `ip:port`.
+    pub const fn addr(ip: [u8; 4], port: u16) -> NetAddr {
+        NetAddr { ip, port, reserved: 0 }
+    }
+
+    /// An open socket, closed when dropped.
+    #[derive(Debug)]
+    pub struct Socket(Handle);
+
+    impl Socket {
+        fn open(kind: u32) -> Result<Socket> {
+            let mut h = 0;
+            check(unsafe { ffi::veil_net_open(kind, &mut h) })?;
+            Ok(Socket(h))
+        }
+
+        pub fn tcp() -> Result<Socket> {
+            Self::open(net::TCP)
+        }
+
+        pub fn udp() -> Result<Socket> {
+            Self::open(net::UDP)
+        }
+
+        pub fn handle(&self) -> Handle {
+            self.0
+        }
+
+        pub fn bind(&self, at: NetAddr) -> Result<()> {
+            check(unsafe { ffi::veil_net_bind(self.0, &at) }).map(|_| ())
+        }
+
+        /// Connects, waiting up to `timeout_ms` (0: start it and return
+        /// `VEIL_TIMEOUT` while it goes on; call again to wait for it).
+        pub fn connect(&self, to: NetAddr, timeout_ms: u64) -> Result<()> {
+            check(unsafe { ffi::veil_net_connect(self.0, &to, timeout_ms) }).map(|_| ())
+        }
+
+        pub fn listen(&self, backlog: u32) -> Result<()> {
+            check(unsafe { ffi::veil_net_listen(self.0, backlog) }).map(|_| ())
+        }
+
+        /// The next connection and where it is from.
+        pub fn accept(&self, timeout_ms: u64) -> Result<(Socket, NetAddr)> {
+            let (mut h, mut peer) = (0, NetAddr::default());
+            check(unsafe { ffi::veil_net_accept(self.0, timeout_ms, &mut h, &mut peer) })?;
+            Ok((Socket(h), peer))
+        }
+
+        /// How many bytes went (TCP: all, unless the time ran out).
+        pub fn send(&self, data: &[u8], timeout_ms: u64) -> Result<usize> {
+            check(unsafe { ffi::veil_net_send(self.0, data.as_ptr(), data.len() as u64, timeout_ms) }).map(|n| n as usize)
+        }
+
+        /// One datagram to `to` (UDP).
+        pub fn send_to(&self, data: &[u8], to: NetAddr) -> Result<usize> {
+            check(unsafe { ffi::veil_net_send_to(self.0, data.as_ptr(), data.len() as u64, &to) }).map(|n| n as usize)
+        }
+
+        /// How many bytes were read into `buf` (TCP: 0 at the end of the
+        /// stream), and from where.
+        pub fn recv(&self, buf: &mut [u8], timeout_ms: u64) -> Result<(usize, NetAddr)> {
+            let mut from = NetAddr::default();
+            let n = check(unsafe { ffi::veil_net_recv(self.0, buf.as_mut_ptr(), buf.len() as u64, timeout_ms, &mut from) })?;
+            Ok((n as usize, from))
+        }
+
+        /// `how`: `net::SHUT_READ`, `net::SHUT_WRITE`, `net::SHUT_BOTH`.
+        pub fn shutdown(&self, how: u32) -> Result<()> {
+            check(unsafe { ffi::veil_net_shutdown(self.0, how) }).map(|_| ())
+        }
+
+        pub fn local(&self) -> Result<NetAddr> {
+            self.address(net::LOCAL)
+        }
+
+        pub fn peer(&self) -> Result<NetAddr> {
+            self.address(net::PEER)
+        }
+
+        fn address(&self, which: u32) -> Result<NetAddr> {
+            let mut a = NetAddr::default();
+            check(unsafe { ffi::veil_net_address(self.0, which, &mut a) })?;
+            Ok(a)
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            unsafe { ffi::veil_net_close(self.0) };
+        }
+    }
+
+    /// The addresses of `name` (at most `out.len()`, 16): how many.
+    pub fn resolve(name: &str, out: &mut [NetAddr]) -> Result<usize> {
+        let max = out.len().min(16) as u32;
+        check(unsafe { ffi::veil_net_resolve(name.as_ptr(), name.len() as u64, out.as_mut_ptr(), max) }).map(|n| n as usize)
+    }
+
+    /// Waits up to `timeout_ms` until one of `list` is ready (its `got`
+    /// set): how many are.
+    pub fn poll(list: &mut [NetPoll], timeout_ms: u64) -> Result<usize> {
+        check(unsafe { ffi::veil_net_poll(list.as_mut_ptr(), list.len() as u32, timeout_ms) }).map(|n| n as usize)
+    }
+
+    /// The app's network rules and what they did.
+    pub fn info() -> Result<NetInfo> {
+        let mut i = NetInfo { size: core::mem::size_of::<NetInfo>() as u32, ..NetInfo::default() };
+        check(unsafe { ffi::veil_net_info(&mut i) })?;
+        Ok(i)
     }
 }
 

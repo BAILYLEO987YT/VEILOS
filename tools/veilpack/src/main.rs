@@ -346,6 +346,10 @@ fn print_manifest(m: &Manifest) {
     if !ui.is_empty() {
         println!("    UI scripts: {}", ui.join(", "));
     }
+    let endpoints: Vec<&str> = veil_abi::endpoint::lines(m.endpoints).collect();
+    if !endpoints.is_empty() {
+        println!("    endpoints: {}", endpoints.join(", "));
+    }
 }
 
 fn ability_list(set: u64) -> String {
@@ -417,6 +421,9 @@ struct AppToml {
     flags: u32,
     /// The file has a `console` key (a Windows program's can't).
     console_key: bool,
+    /// `endpoints`: the network endpoints perf.flows and sec.endpoints use
+    /// (veil_abi::endpoint lines, lowercased).
+    endpoints: Vec<String>,
 }
 
 fn string_list(v: &toml::Value, key: &str) -> Result<Vec<String>> {
@@ -489,6 +496,18 @@ impl AppToml {
                     }
                 }
                 "dlls" => app.dlls = string_list(v, key)?,
+                "endpoints" => {
+                    for e in string_list(v, key)? {
+                        // Host names compare without case; the manifest
+                        // holds them lowercase, words one space apart.
+                        let line = e.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                        veil_abi::endpoint::parse(&line).map_err(|err| format!("`endpoints`: \"{e}\": {}", err.describe()))?;
+                        if app.endpoints.contains(&line) {
+                            return Err(format!("`endpoints`: \"{e}\" is listed twice"));
+                        }
+                        app.endpoints.push(line);
+                    }
+                }
                 "mode" => {
                     let modes = v.as_table().ok_or("`mode` must be a table ([mode.security], [mode.performance])")?;
                     for (mode, t) in modes {
@@ -538,6 +557,26 @@ impl AppToml {
         if app.ui.iter().any(|u| u.is_empty() || u.contains('\0')) {
             return Err("`ui` entries must be non-empty paths".into());
         }
+        // Endpoints mean something only to the two grants, and the grants
+        // nothing without endpoints (sec.endpoints would leave the app no
+        // network at all: leave out net.connect and net.bind for that).
+        let declared = app.abilities | app.security_grants | app.performance_grants;
+        let uses = declared & (ability::PERF_FLOWS | ability::SEC_ENDPOINTS);
+        if uses != 0 && app.endpoints.is_empty() {
+            return Err(format!("{} needs `endpoints`: the hosts and ports the app uses", ability_list(uses)));
+        }
+        if uses == 0 && !app.endpoints.is_empty() {
+            return Err("`endpoints` are used only with perf.flows or sec.endpoints: declare one of them".into());
+        }
+        if app.endpoints.len() > veil_abi::endpoint::MAX {
+            return Err(format!("`endpoints` lists more than {}", veil_abi::endpoint::MAX));
+        }
+        if !app.endpoints.is_empty() {
+            if app.abi < (1 << 16 | 10) {
+                return Err("`endpoints` need `abi` 1.10 or later".into());
+            }
+            app.flags |= manifest_flags::ENDPOINTS;
+        }
         Ok(app)
     }
 
@@ -547,6 +586,12 @@ impl AppToml {
         if ui.len() > manifest::UI_MAX {
             return Err(format!("`ui` lists more than {} bytes of paths", manifest::UI_MAX));
         }
+        let endpoints = self.endpoints.join("\0");
+        if endpoints.len() > veil_abi::endpoint::TEXT_MAX {
+            return Err(format!("`endpoints` are more than {} bytes", veil_abi::endpoint::TEXT_MAX));
+        }
+        // The strings start after the header, and its extension if any.
+        let start = if self.flags & manifest_flags::ENDPOINTS != 0 { manifest::EXTENDED_SIZE } else { manifest::HEADER_SIZE };
         let mut h = ManifestHeader {
             magic: manifest::MAGIC,
             abi_version: self.abi,
@@ -559,7 +604,7 @@ impl AppToml {
         };
         let mut body = Vec::new();
         let mut put = |s: &str| {
-            let off = (manifest::HEADER_SIZE + body.len()) as u32;
+            let off = (start + body.len()) as u32;
             body.extend_from_slice(s.as_bytes());
             (if s.is_empty() { 0 } else { off }, s.len() as u32)
         };
@@ -567,11 +612,15 @@ impl AppToml {
         (h.id_off, h.id_len) = put(&self.id);
         (h.version_off, h.version_len) = put(&self.version);
         (h.ui_off, h.ui_len) = put(&ui);
-        h.total_size = (manifest::HEADER_SIZE + body.len()) as u32;
+        let (endpoints_off, endpoints_len) = put(&endpoints);
+        h.total_size = (start + body.len()) as u32;
         if h.total_size as usize > manifest::MAX_SIZE {
             return Err(format!("the manifest is bigger than {} bytes", manifest::MAX_SIZE));
         }
         let mut out = h.to_bytes().to_vec();
+        if start == manifest::EXTENDED_SIZE {
+            out.extend_from_slice(&veil_abi::ManifestExtension { endpoints_off, endpoints_len }.to_bytes());
+        }
         out.extend_from_slice(&body);
         Ok(out)
     }
@@ -716,6 +765,37 @@ grants = ["perf.writeback"]
 [mode.security]
 grants = ["sec.drop"]
 "#;
+
+    #[test]
+    fn endpoints_round_trip() {
+        let text = r#"
+name = "Net"
+id = "org.example.net"
+abi = "1.10"
+abilities = ["net.connect"]
+endpoints = ["TCP  Example.COM:443", "udp 10.0.2.0/24:any", "listen tcp 8080"]
+[mode.performance]
+grants = ["perf.flows"]
+[mode.security]
+grants = ["sec.endpoints"]
+"#;
+        let app = AppToml::parse(text).unwrap();
+        let bytes = app.encode().unwrap();
+        let m = Manifest::parse(&bytes).unwrap();
+        assert_eq!(m.header.flags & manifest_flags::ENDPOINTS, manifest_flags::ENDPOINTS);
+        assert_eq!(veil_abi::endpoint::lines(m.endpoints).collect::<Vec<_>>(), ["tcp example.com:443", "udp 10.0.2.0/24:any", "listen tcp 8080"]);
+        assert_eq!(m.name, "Net");
+        assert_eq!(m.endpoints().count(), 3);
+
+        // Too old an ABI, no grant, a grant with none, a bad line.
+        assert!(AppToml::parse(&text.replace("\"1.10\"", "\"1.9\"")).is_err());
+        assert!(AppToml::parse(&text.replace("perf.flows", "perf.memory").replace("sec.endpoints", "sec.drop")).is_err());
+        assert!(AppToml::parse(&text.replace("endpoints = [", "endpoints2 = [")).is_err());
+        assert!(AppToml::parse(&text.replace("8080", "0")).is_err());
+        // Without endpoints the manifest is as before (no extension).
+        let plain = AppToml::parse(SAMPLE).unwrap().encode().unwrap();
+        assert_eq!(Manifest::parse(&plain).unwrap().header.flags & manifest_flags::ENDPOINTS, 0);
+    }
 
     #[test]
     fn toml_to_manifest_round_trip() {

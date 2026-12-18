@@ -1,6 +1,6 @@
 # VEILOS Native App ABI: design plan
 
-Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells` and `perf.memory` built** (2026-12-17): the ABI crates, `veil.dll`, the SDK
+Status: **N0 to N7, N8's CPU part, and N9's modes part, first grants, `perf.rings`, `sec.cells`, `perf.memory`, `perf.flows` and `sec.endpoints` built** (2026-12-18): the ABI crates, `veil.dll`, the SDK
 and `veilpack`, native apps with files, memory and the console (§3), threads
 and crews (§4), VSH-defined windows with shapes and frames of their own (§6),
 mesh trust: pairing, node keys and encrypted connections (§5), and mesh
@@ -1256,7 +1256,7 @@ programs or the kernel. Each must be declared, and the user can refuse any.
 | `perf.slice` | Longer slices or none on reserved cores | `FOREGROUND_SLICE_MS` today applies to one process; this makes it per crew |
 | `perf.memory` | Memory committed and mapped up front (no demand-zero faults while running), and 2 MiB pages | the demand-zero path in `nt/demand.rs`; 2 MiB user pages (built in N9: `mm/memory.rs`, `nt/memory.rs`) |
 | `perf.writeback` | The app's files written back instead of through, with `veil_file_sync` for the moments it needs durability. In Security Mode an app may still mark its own scratch and cache folders write-back, because it knows they're disposable | the write-back cache in `fs/block.rs`, made per file instead of global |
-| `perf.flows` | Network connections to endpoints the app declared are approved once, then skip per-packet rule checks. This replaces the global firewall bypass for native apps | `net/network.rs` firewall |
+| `perf.flows` | Network connections to endpoints the app declared are approved once, then skip per-packet rule checks. This replaces the global firewall bypass for native apps | `net/network.rs` firewall (built in N9: `native/net.rs`, `nt/socket.rs`) |
 | `perf.gpu` | Direct submission to the GPU queues of its device set (§9), without going through the kernel per command | WDDM W5 (contexts, fences); later, with the native compute API |
 | `perf.prefetch` | The app tells the kernel what it will read next (`veil_hint`) so it's read ahead | the block cache; the adaptive scheduler's profiles (`sched/scheduler.rs`) |
 
@@ -1271,7 +1271,7 @@ cooperation:
 | `sec.secret` | Mark memory as secret: never written to the crash log or a dump, not readable by debugging or cross-process access even in Performance Mode, wiped on free and on a switch to Security Mode | frames are already zeroed when freed (`mm/memory.rs` `deallocate_frame`); exclusion from `sys/crash.rs` and `ProcTrace` is new |
 | `sec.seal` | Seal regions of its own memory so their protection can't change again (code stays read-only and executable, data never executable), even in Performance Mode where W^X is off | the VAD (`nt/memory.rs`) |
 | `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which has to be fixed first |
-| `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process |
+| `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process (built in N9: `native/net.rs`) |
 | `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop | the desktop's input routing; `distributed.rs`'s remote desktop |
 | `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified | package signing (needs the native package format, N10) |
 
@@ -1746,8 +1746,87 @@ other mode's profile, or given up with `sec.drop`.
     "600 KiB" was 10 KiB. Security Mode's on-demand check showed it (2
     faults, not about 150); the array's indices are now read at run time.
 
-**Left for N9:** `perf.flows` with `sec.endpoints`, `sec.vault` (after
-the key-saving fix) and `sec.input`.
+**As built in N9, `perf.flows` and `sec.endpoints`** (2026-12-18, ABI 1.10):
+- *Endpoints in the manifest*: `veilpack`'s `endpoints` key, one per line,
+  `tcp|udp|any <host>:<port|any>` to reach out and
+  `listen tcp|udp|any <port|any>` to be reached. A host is an address, a
+  network (`10.0.0.0/8`), a name (`echo.test`), `*.name` (names under it,
+  not the name itself) or `any`. At most 32, in a manifest extension after
+  the 80-byte header (`VEIL_MANIFEST_ENDPOINTS`, strings then start at
+  88). `veil_abi::endpoint` parses them, and the kernel, `veilpack` and the
+  loader use the same parser; `veilpack` refuses endpoints without either
+  grant, either grant without endpoints, duplicates and ABI under 1.10.
+- *Who is checked*: every operation that reaches past this machine, once:
+  a TCP connect, a TCP listen, a UDP socket bound to a port of its own, each
+  datagram sent to an address, and a name lookup. Loopback (127.0.0.0/8) is
+  never checked. This is the same path for native apps (`veil_net_*`) and
+  for Windows programs through ws2_32 (`nt/socket.rs` calls
+  `native::net::check`); a program with no manifest goes to the firewall
+  exactly as before.
+- *`sec.endpoints` in force* (the profile in force has it; a drop or a
+  cell's mask doesn't lift it): anything that isn't a declared endpoint is
+  refused before the firewall sees it (`VEIL_DENIED`, WSAEACCES through
+  Winsock), logged to the security log and the app's activity log, and
+  counted.
+- *`perf.flows` in force*: a declared endpoint skips the firewall's rules
+  (`fast`). Everything else the app does is checked by the rules with no
+  Performance Mode bypass, as the user chose: an app that declares
+  `perf.flows` gets its bypass only where it said it needs one. Apps
+  without the grant, and programs with no manifest, keep the old
+  Performance Mode bypass.
+- *Names*: an endpoint naming a host matches the addresses the process's
+  own lookups of that name found (`veil_net_resolve`, or `getaddrinfo`/
+  `gethostbyname` through the bridge), kept per process (256 addresses, the
+  oldest first out). Under `sec.endpoints` a name no endpoint names isn't
+  looked up at all, so the DNS server never hears of it. Not recorded:
+  names the app looks up itself with its own DNS packets (which under
+  `sec.endpoints` needs UDP 53 declared anyway).
+- *Datagrams*: each UDP socket remembers up to 16 destinations approved as
+  fast, while the app's abilities and the profile in force are the ones
+  they were approved under; a switch or a drop forgets them, and the next
+  datagram is checked again.
+- *Not re-checked*: a TCP connection or a connected UDP socket made before a
+  switch or a drop stays; the check is when it is made. New connections
+  follow the new mode.
+- *Native sockets*: `veil_net_open`, `bind`, `connect`, `listen`,
+  `accept`, `send`, `send_to`, `recv`, `shutdown`, `close`, `address`,
+  `resolve`, `poll` and `info` (14 calls, `area::NET`). They need
+  `net.connect` or `net.bind`, as the abilities always said. Every wait has
+  a timeout in milliseconds (0 = don't wait). A connect that runs out of
+  the caller's time goes on (VEIL_TIMEOUT); calling again waits for the same
+  attempt. New statuses: `VEIL_REFUSED`, `VEIL_UNREACHABLE`, `VEIL_IN_USE`,
+  `VEIL_RESET`, `VEIL_NOT_CONNECTED`. `veil_net_info` gives the flags
+  (`RESTRICTED`, `FLOWS`), the endpoint count and the fast, checked and
+  refused counts. Built on the kernel socket core that Winsock already
+  used (`nt/socket.rs`, split into calls both sides share), so sockets
+  stay in the kernel's smoltcp stack and a native app's sockets are handles
+  like its files. The Rust SDK has `veil::net` (`Socket`, `resolve`,
+  `poll`, `info`).
+- *Fixed on the way*: a UDP datagram bigger than the buffer given to
+  `recv` was dropped with WSAENOBUFS through Winsock; it now gives what fits
+  and WSAEMSGSIZE, as Windows does.
+- *Tested in QEMU* (4 CPUs, QEMU user networking, the host answering TCP
+  echo on 7001 and 7002, UDP echo on 7003, nothing on 7004, a DNS server for
+  `echo.test` and `other.test`, and a client to the guest's forwarded port
+  7005), all with 0 failures:
+  - `sdk/tests/net_test` (native, started in Security Mode): loopback
+    passes unchecked; 7001 is checked, not fast; `echo.test:7002` is refused
+    until `echo.test` is looked up, then connects; `other.test` isn't
+    looked up; UDP 7003 echoes; 7004 (TCP and UDP) and listening on 7006 are
+    refused by the endpoints, listening on 7005 by the firewall (Security
+    Mode denies it); a connect with no wait goes on and is waited for.
+  - The same app switched with `MODE APP pid PERFORMANCE`: 7001 and three
+    datagrams to 7003 are fast; 7004 goes through the firewall's rules
+    (and the host refuses it); listening on 7006 is denied by the firewall
+    even in Performance Mode; listening on 7005 is fast, and the host's
+    connection is accepted and echoed. `perf.flows` dropped with
+    `sec.drop`: 7001 and the datagram to 7003 are checked again.
+  - `sdk/tests/net_bridge` (a Windows program through ws2_32 and the
+    bridge): the same refusals as WSAEACCES in Security Mode, the lookup of
+    `other.test` refused before any DNS packet; in Performance Mode 7001 is
+    fast and 7004 is checked by the rules.
+
+**Left for N9:** `sec.vault` (after the key-saving fix) and `sec.input`.
 
 ## Proposed order
 
@@ -1765,7 +1844,7 @@ Win32 plans.
 | **N6** (done) | Mesh kernels: new capsule kind, module-by-hash fetch, ability-less remote process, local fallback, `for_each_mesh`. | A job split across two paired VMs gives the same result as local; killing one VM mid-job still finishes. |
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
-| **N9** (modes part, first grants, perf.rings, sec.cells and perf.memory done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
+| **N9** (modes part, first grants, perf.rings, sec.cells, perf.memory, perf.flows and sec.endpoints done) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
 | **N10** | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 

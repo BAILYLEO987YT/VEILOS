@@ -93,6 +93,20 @@ veil_stubs! {
     veil_cell_start => CELL_START;
     veil_cell_wait => CELL_WAIT;
     veil_cell_close => CELL_CLOSE;
+    veil_net_open => NET_OPEN;
+    veil_net_bind => NET_BIND;
+    veil_net_connect => NET_CONNECT;
+    veil_net_listen => NET_LISTEN;
+    veil_net_accept => NET_ACCEPT;
+    veil_net_send => NET_SEND;
+    veil_net_send_to => NET_SEND_TO;
+    veil_net_recv => NET_RECV;
+    veil_net_shutdown => NET_SHUTDOWN;
+    veil_net_close => NET_CLOSE;
+    veil_net_address => NET_ADDRESS;
+    veil_net_resolve => NET_RESOLVE;
+    veil_net_poll => NET_POLL;
+    veil_net_info => NET_INFO;
 }
 
 /// The calls the runtime makes itself, through the stubs above (typed:

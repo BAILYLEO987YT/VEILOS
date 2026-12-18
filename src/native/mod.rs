@@ -24,7 +24,9 @@
 // every call in the VEIL_BASE block. It gets crews, threads, wait/wake,
 // memory, system information, app windows and the mesh calls, with the same
 // ability checks and log; its files and console stay Win32's (`BRIDGE_LEAVES`),
-// and its mesh pieces run on this machine (mesh.rs).
+// and its mesh pieces run on this machine (mesh.rs). Its own network goes
+// through Winsock, checked by net.rs as a native app's sockets are; it may
+// open native sockets too.
 
 pub mod log;
 pub mod cell;
@@ -33,6 +35,7 @@ pub mod grants;
 pub mod hw;
 pub mod mesh;
 pub mod mode;
+pub mod net;
 mod process;
 mod ring;
 mod thread;
@@ -82,6 +85,9 @@ pub struct App {
     /// A cell (cell.rs, sec.cells): what its app gave it, which is all it
     /// ever has. None for an app.
     pub cell: Option<CellLimit>,
+    /// The network endpoints its manifest declares (net.rs: perf.flows and
+    /// sec.endpoints). A cell has its app's.
+    pub endpoints: Arc<net::Endpoints>,
 }
 
 /// A cell's abilities: it shares its app's `AppMode` (so a switch or a drop
@@ -183,6 +189,7 @@ impl App {
         self.security_grants = 0;
         self.performance_grants = 0;
         self.mode = Self::mode_for(0, 0, 0, self.performance());
+        self.endpoints = Arc::new(net::Endpoints::default());
     }
 
     /// What to call it in a message: its name, else its id.
@@ -211,6 +218,7 @@ pub enum Object {
     MeshJob(Arc<crate::net::mesh_kernel::Job>),
     Ring(Arc<ring::Ring>),
     Cell(Arc<cell::Cell>),
+    Socket(Arc<crate::nt::socket::SocketObj>),
 }
 
 /// The most handles an app has at once.
@@ -284,6 +292,9 @@ pub struct VeilSubsystem {
     /// Its rings (ring.rs, perf.rings), until each has stopped and its
     /// poller has left: whether or not a handle still names it.
     rings: spin::Mutex<Vec<Arc<ring::Ring>>>,
+    /// What its lookups of declared names found, and what its network rules
+    /// did (net.rs).
+    flows: net::FlowState,
 }
 
 impl VeilSubsystem {
@@ -304,6 +315,7 @@ impl VeilSubsystem {
             modes: mode::ModeQueue::new(),
             scratch: spin::Mutex::new(Vec::new()),
             rings: spin::Mutex::new(Vec::new()),
+            flows: net::FlowState::default(),
         }
     }
 
@@ -429,6 +441,20 @@ const IMPLEMENTED: &[u64] = &[
     call::CELL_START,
     call::CELL_WAIT,
     call::CELL_CLOSE,
+    call::NET_OPEN,
+    call::NET_BIND,
+    call::NET_CONNECT,
+    call::NET_LISTEN,
+    call::NET_ACCEPT,
+    call::NET_SEND,
+    call::NET_SEND_TO,
+    call::NET_RECV,
+    call::NET_SHUTDOWN,
+    call::NET_CLOSE,
+    call::NET_ADDRESS,
+    call::NET_RESOLVE,
+    call::NET_POLL,
+    call::NET_INFO,
 ];
 
 /// What a Windows program does through Win32 instead (§8): its files and its
@@ -495,7 +521,7 @@ impl Subsystem for VeilSubsystem {
         // The fifth argument is on the app's stack: read it before anything
         // can wait (the CPU's saved user RSP is then another thread's).
         let a4 = match id {
-            call::FILE_READ | call::FILE_WRITE => crate::arch::interrupts::syscall_stack_arg(4),
+            call::FILE_READ | call::FILE_WRITE | call::NET_RECV => crate::arch::interrupts::syscall_stack_arg(4),
             _ => Some(0),
         };
         let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else {
@@ -568,6 +594,23 @@ impl Subsystem for VeilSubsystem {
             call::CELL_START => cell::start(self, proc, a0, a1),
             call::CELL_WAIT => cell::wait(self, a0, a1, a2),
             call::CELL_CLOSE => cell::close(self, proc, a0),
+            call::NET_OPEN => net::open(self, a0 as u32, a1),
+            call::NET_BIND => net::bind(self, proc, a0, a1),
+            call::NET_CONNECT => net::connect(self, proc, a0, a1, a2),
+            call::NET_LISTEN => net::listen(self, proc, a0, a1 as u32),
+            call::NET_ACCEPT => net::accept(self, a0, a1, a2, a3),
+            call::NET_SEND => net::send(self, a0, a1, a2, a3),
+            call::NET_SEND_TO => net::send_to(self, proc, a0, a1, a2, a3),
+            call::NET_RECV => match a4 {
+                Some(from) => net::recv(self, a0, a1, a2, a3, from),
+                None => Err(status::BAD_POINTER),
+            },
+            call::NET_SHUTDOWN => net::shutdown(self, a0, a1 as u32),
+            call::NET_CLOSE => net::close(self, a0),
+            call::NET_ADDRESS => net::address(self, a0, a1 as u32, a2),
+            call::NET_RESOLVE => net::resolve(self, proc, a0, a1, a2, a3 as u32),
+            call::NET_POLL => net::poll(self, a0, a1 as u32, a2),
+            call::NET_INFO => net::info(self, a0),
             _ => Err(status::UNKNOWN_CALL),
         })
     }
