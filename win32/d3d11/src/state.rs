@@ -121,12 +121,39 @@ impl SamplerDesc {
     }
 }
 
+/// A state object: its description, and on a GPU device (hw/) the
+/// driver's.
+pub struct StateBox {
+    pub s: StateObj,
+    pub hw: Option<crate::hw::Obj>,
+}
+
+/// `s`, made on the driver too on a GPU device.
+fn boxed(this: *mut Com, s: StateObj) -> Result<Box<StateBox>, i32> {
+    let hw = match crate::device::of(main_of(this)).hw.as_deref_mut() {
+        Some(hd) => Some(crate::hw::Obj::state(hd, &s)?),
+        None => None,
+    };
+    Ok(Box::new(StateBox { s, hw }))
+}
+
 pub fn state<'a>(p: *mut Com) -> Option<&'a StateObj> {
     if p.is_null() {
         return None;
     }
     match body(p) {
-        Body::State(s) => Some(s),
+        Body::State(s) => Some(&s.s),
+        _ => None,
+    }
+}
+
+/// A state object's driver handle (on a GPU device).
+pub fn state_hw(p: *mut Com) -> Option<crate::hw::H> {
+    if p.is_null() {
+        return None;
+    }
+    match body(p) {
+        Body::State(s) => s.hw.as_ref().map(|o| o.h()),
         _ => None,
     }
 }
@@ -148,7 +175,11 @@ pub unsafe extern "system" fn Dev_CreateBlendState(this: *mut Com, d: *const Ble
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11BLENDSTATE, &BS_IIDS, main_of(this), Body::State(Box::new(StateObj::Blend(d)))) };
+    let b = match boxed(this, StateObj::Blend(d)) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    unsafe { *out = Com::new(&ID3D11BLENDSTATE, &BS_IIDS, main_of(this), Body::State(b)) };
     S_OK
 }
 
@@ -159,7 +190,11 @@ pub unsafe extern "system" fn Dev_CreateDepthStencilState(this: *mut Com, d: *co
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11DEPTHSTENCILSTATE, &DSS_IIDS, main_of(this), Body::State(Box::new(StateObj::DepthStencil(*d)))) };
+    let b = match boxed(this, StateObj::DepthStencil(*d)) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    unsafe { *out = Com::new(&ID3D11DEPTHSTENCILSTATE, &DSS_IIDS, main_of(this), Body::State(b)) };
     S_OK
 }
 
@@ -174,7 +209,11 @@ pub unsafe extern "system" fn Dev_CreateRasterizerState(this: *mut Com, d: *cons
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11RASTERIZERSTATE, &RS_IIDS, main_of(this), Body::State(Box::new(StateObj::Rasterizer(r)))) };
+    let b = match boxed(this, StateObj::Rasterizer(r)) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    unsafe { *out = Com::new(&ID3D11RASTERIZERSTATE, &RS_IIDS, main_of(this), Body::State(b)) };
     S_OK
 }
 
@@ -185,7 +224,11 @@ pub unsafe extern "system" fn Dev_CreateSamplerState(this: *mut Com, d: *const S
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11SAMPLERSTATE, &SAMP_IIDS, main_of(this), Body::State(Box::new(StateObj::Sampler(*d)))) };
+    let b = match boxed(this, StateObj::Sampler(*d)) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    unsafe { *out = Com::new(&ID3D11SAMPLERSTATE, &SAMP_IIDS, main_of(this), Body::State(b)) };
     S_OK
 }
 
@@ -242,12 +285,14 @@ pub struct Element {
 
 pub struct InputLayout {
     pub elems: Vec<Element>,
+    /// On a GPU device (hw/): the driver's.
+    pub hw: Option<crate::hw::Obj>,
 }
 
 static IL_IIDS: [Guid; 2] = [IID_ID3D11DEVICECHILD, IID_ID3D11INPUTLAYOUT];
 
 /// D3D11_APPEND_ALIGNED_ELEMENT offsets follow the slot's last element.
-pub unsafe extern "system" fn Dev_CreateInputLayout(this: *mut Com, descs: *const ElementDesc, n: u32, _code: *const u8, _len: usize, out: *mut *mut Com) -> i32 {
+pub unsafe extern "system" fn Dev_CreateInputLayout(this: *mut Com, descs: *const ElementDesc, n: u32, code: *const u8, len: usize, out: *mut *mut Com) -> i32 {
     if (descs.is_null() && n != 0) || n > 32 {
         return E_INVALIDARG;
     }
@@ -265,10 +310,26 @@ pub unsafe extern "system" fn Dev_CreateInputLayout(this: *mut Com, descs: *cons
         elems.push(Element { name, index: d.index, format: d.format, slot: d.slot, offset, instanced: d.class == 1, step: d.step });
     }
     let _ = CString::default();
+    // On a GPU device: matched to the vertex shader's inputs (the code's
+    // signature) for the driver.
+    let mut hw = None;
+    if let Some(hd) = crate::device::of(main_of(this)).hw.as_deref_mut() {
+        if code.is_null() || len < 32 {
+            return E_INVALIDARG;
+        }
+        let Some(sh) = crate::dxbc::parse(unsafe { core::slice::from_raw_parts(code, len) }) else { return E_INVALIDARG };
+        if out.is_null() {
+            return S_FALSE;
+        }
+        match crate::hw::Obj::element_layout(hd, &elems, &sh.isgn) {
+            Ok(o) => hw = Some(o),
+            Err(e) => return e,
+        }
+    }
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11INPUTLAYOUT, &IL_IIDS, main_of(this), Body::InputLayout(Box::new(InputLayout { elems }))) };
+    unsafe { *out = Com::new(&ID3D11INPUTLAYOUT, &IL_IIDS, main_of(this), Body::InputLayout(Box::new(InputLayout { elems, hw }))) };
     S_OK
 }
 

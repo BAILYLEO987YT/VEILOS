@@ -746,12 +746,15 @@ pub struct View {
     pub flags: u32,
     /// GetDesc's answer.
     pub desc: [u32; 6],
-    /// Of a GPU resource (hw/): the driver's view (render targets so far).
+    /// Of a GPU resource (hw/): the driver's view (all but unordered
+    /// access views so far).
     pub hw: Option<crate::hw::View>,
 }
 
 impl Drop for View {
     fn drop(&mut self) {
+        // The driver's view goes first: its resource must outlive it.
+        self.hw = None;
         unsafe { release(self.res) };
     }
 }
@@ -866,12 +869,19 @@ unsafe fn make_view(dev: *mut Com, kind: u32, res: *mut Com, desc: *const [u32; 
                 Ok(v) => hw = Some(v),
                 Err(e) => return e,
             }
-        } else {
+        } else if kind == VIEW_UAV {
             crate::hw::log(alloc::format!("view kind {} isn't on the GPU yet: a software view", kind));
         }
     }
     unsafe { add_ref(res) };
-    let v = View { kind, res: main_of(res), format, dim: d[1], mip, mips, first, slices: slices.max(1), flags, desc: d, hw };
+    let mut v = View { kind, res: main_of(res), format, dim: d[1], mip, mips, first, slices: slices.max(1), flags, desc: d, hw };
+    if let (Some(h), true) = (r.hw.as_ref(), kind == VIEW_SRV || kind == VIEW_DSV) {
+        let made = if kind == VIEW_SRV { crate::hw::Obj::shader_resource(h, &v) } else { crate::hw::Obj::depth_stencil(h, &v) };
+        match made {
+            Ok(o) => v.hw = Some(o),
+            Err(e) => return e,
+        }
+    }
     let (iids, o): (&'static [Guid], *mut Com) = match kind {
         VIEW_SRV => (&SRV_IIDS, core::ptr::null_mut()),
         VIEW_RTV => (&RTV_IIDS, core::ptr::null_mut()),
@@ -1206,6 +1216,10 @@ pub unsafe extern "system" fn Ctx_ClearDepthStencilView(this: *mut Com, dsv: *mu
         return;
     }
     let Some(v) = view(dsv) else { return };
+    if let Some(h) = v.hw.as_ref() {
+        h.clear_dsv(flags, depth, stencil);
+        return;
+    }
     crate::device::of(main_of(this)).flush();
     let r = resource(v.res);
     let s = v.sub();
@@ -1238,6 +1252,10 @@ pub unsafe extern "system" fn Ctx_GenerateMips(this: *mut Com, srv: *mut Com) {
         return;
     }
     let Some(v) = view(srv) else { return };
+    if let Some(h) = v.hw.as_ref() {
+        h.gen_mips();
+        return;
+    }
     let r = resource(v.res);
     if r.dim != DIM_TEXTURE2D || is_bc(r.format) {
         return;

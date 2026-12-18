@@ -126,7 +126,7 @@ pub unsafe fn create(
     // HARDWARE (1) on the GPU when the program asks for it (hw/): if
     // that device can't be made, nothing is.
     let hw = if driver == 1 && crate::hw::wanted() {
-        match crate::hw::Device::open() {
+        match crate::hw::Device::open(lv) {
             Ok(h) => Some(h),
             Err(e) => {
                 crate::hw::log(alloc::format!("no device on the GPU: {}", e));

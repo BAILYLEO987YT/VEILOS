@@ -1140,8 +1140,30 @@ fn deferred(this: *mut Com, op: crate::deferred::Op) -> bool {
     }
 }
 
+/// On a GPU device: drawn by the driver (hw/).
+fn gpu(this: *mut Com, call: crate::hw::Draw) -> bool {
+    let d = crate::device::of(main_of(this));
+    if d.hw.is_none() {
+        return false;
+    }
+    crate::hw::draw(d, call);
+    true
+}
+
+fn unsupported_on_gpu(this: *mut Com, what: &str) -> bool {
+    let d = crate::device::of(main_of(this));
+    if d.hw.is_none() {
+        return false;
+    }
+    crate::hw::unsupported(d, what);
+    true
+}
+
 pub unsafe extern "system" fn Ctx_Draw(this: *mut Com, count: u32, start: u32) {
     if deferred(this, crate::deferred::Op::Draw(count, 1, start, 0)) {
+        return;
+    }
+    if gpu(this, crate::hw::Draw::Plain { count, start }) {
         return;
     }
     draw(this, count, 1, 0, &|i| Some(Some(start as usize + i)));
@@ -1149,6 +1171,9 @@ pub unsafe extern "system" fn Ctx_Draw(this: *mut Com, count: u32, start: u32) {
 
 pub unsafe extern "system" fn Ctx_DrawInstanced(this: *mut Com, count: u32, instances: u32, start: u32, start_instance: u32) {
     if deferred(this, crate::deferred::Op::Draw(count, instances, start, start_instance)) {
+        return;
+    }
+    if gpu(this, crate::hw::Draw::Instanced { count, instances, start, start_instance }) {
         return;
     }
     draw(this, count, instances, start_instance, &|i| Some(Some(start as usize + i)));
@@ -1189,12 +1214,18 @@ pub unsafe extern "system" fn Ctx_DrawIndexed(this: *mut Com, count: u32, start:
     if deferred(this, crate::deferred::Op::DrawIndexed(count, 1, start, base, 0)) {
         return;
     }
+    if gpu(this, crate::hw::Draw::Indexed { count, start, base }) {
+        return;
+    }
     let Some(ib) = indices(this) else { return };
     draw(this, count, 1, 0, &|i| read_index(ib, start as usize + i, base));
 }
 
 pub unsafe extern "system" fn Ctx_DrawIndexedInstanced(this: *mut Com, count: u32, instances: u32, start: u32, base: i32, start_instance: u32) {
     if deferred(this, crate::deferred::Op::DrawIndexed(count, instances, start, base, start_instance)) {
+        return;
+    }
+    if gpu(this, crate::hw::Draw::IndexedInstanced { count, instances, start, base, start_instance }) {
         return;
     }
     let Some(ib) = indices(this) else { return };
@@ -1204,6 +1235,9 @@ pub unsafe extern "system" fn Ctx_DrawIndexedInstanced(this: *mut Com, count: u3
 /// As many vertices as stream output wrote into vertex buffer 0.
 pub unsafe extern "system" fn Ctx_DrawAuto(this: *mut Com) {
     if deferred(this, crate::deferred::Op::DrawAuto) {
+        return;
+    }
+    if unsupported_on_gpu(this, "DrawAuto") {
         return;
     }
     let d = crate::device::of(main_of(this));
@@ -1230,12 +1264,18 @@ pub unsafe extern "system" fn Ctx_DrawInstancedIndirect(this: *mut Com, b: *mut 
     if deferred(this, crate::deferred::Op::DrawIndirect(false, main_of(b), off)) {
         return;
     }
+    if unsupported_on_gpu(this, "DrawInstancedIndirect") {
+        return;
+    }
     let Some([n, inst, start, si]) = indirect_args::<4>(b, off) else { return };
     unsafe { Ctx_DrawInstanced(this, n, inst, start, si) };
 }
 
 pub unsafe extern "system" fn Ctx_DrawIndexedInstancedIndirect(this: *mut Com, b: *mut Com, off: u32) {
     if deferred(this, crate::deferred::Op::DrawIndirect(true, main_of(b), off)) {
+        return;
+    }
+    if unsupported_on_gpu(this, "DrawIndexedInstancedIndirect") {
         return;
     }
     let Some([n, inst, start, base, si]) = indirect_args::<5>(b, off) else { return };

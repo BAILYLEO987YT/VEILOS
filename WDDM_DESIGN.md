@@ -988,6 +988,71 @@ through colours for 3 seconds.
   gives `ff4080ff`). The driver made 100 submissions, 98 on the 3D engine
   and 2 on the copy engine, and all completed.
 
+### W6b: shaders, states and draws on the GPU (2026-12-18)
+
+On the GPU path, `d3d11.dll` now gives the driver the program's whole
+pipeline, so draws run on the GPU too. `win32/d3d11/src/hw/pipe.rs` holds
+it:
+
+- vertex and pixel shaders, from the program's own bytecode, with their
+  signatures built from its declarations;
+- input layouts;
+- blend, depth-stencil, rasterizer and sampler states;
+- shader resource and depth-stencil views;
+- Draw, DrawIndexed, DrawInstanced and DrawIndexedInstanced, plus depth
+  and stencil clears and GenerateMips.
+
+The pipeline is only brought up to date at a draw. VEILOS keeps what it
+last set on the driver and sends only what differs, as the runtime does.
+Where the program set no state, VEILOS's own default state objects stand in.
+
+Not on the GPU yet: geometry, hull, domain and compute shaders, unordered
+access views, stream output, DrawAuto and indirect draws, and cube
+textures. A draw that needs one of them is left out, with a line in the
+log, rather than drawn wrongly.
+
+What the GTX 745 showed about how the driver expects to be used:
+
+- **Never unbind what the program didn't.** Clearing all 128 texture
+  slots, or slots the driver never had a view in, makes NVIDIA's driver
+  fault. VEILOS now only sends the slots in use.
+- **Objects the driver has set stay until a draw replaces them.** A
+  released view, buffer or state that is still bound is destroyed after
+  the next draw has set something else in its place.
+- **A view keeps its resource.** A texture is only destroyed after every
+  view of it is gone, and a view's driver object goes before it lets go
+  of its texture. Otherwise the driver, unbinding the old view, reads the
+  destroyed texture.
+- **The WDDM 2.0 table takes the WDDM 2.0 view struct.**
+  `pfnCreateShaderResourceView` there takes
+  `D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW`, whose 2D part ends with a
+  plane number. With the older, shorter struct the driver read junk as
+  the plane, which only mattered for depth/stencil textures.
+
+`VEIL_D3D11` options for diagnosis: `trace` (every driver call and
+callback), `threads` (let the driver make its own threads), `level0` (no
+pipeline level) and `nohazard` (no read-after-write calls). `dx2 gpu OPTS
+FILE` passes OPTS on, counts differences when OPTS has `stats`, and
+writes what it drew as FILE.
+
+Tested with `dx2` (`win32/tests/w29`). It draws 12 panels and compares them
+with what WARP, Windows' software renderer, draws:
+
+- **Windows:** `dx2` and `dx2 gpu` pass 12 of 12 on the host's GPU.
+- **QEMU:** `dx1` and `dx2` pass 24 of 24 on the software renderer. The GPU
+  path fails cleanly with no GPU, and with K4.
+- **GTX 745 (2026-12-18):** `dx2 gpu` runs to the end, and 11 of 12 panels
+  match. Panel 2, a mipmapped texture on a quad in perspective, doesn't:
+  1,164 of its pixels differ by more than 4, by up to 68.
+
+Panel 2 is the GPU's own difference, not VEILOS's. `dxq` (`win32/tests/w29`)
+draws that quad ten ways and saves the picture. On the GTX 745 its texture
+coordinates and their screen derivatives match WARP's exactly. Only the mip
+level the GPU works out from them differs: up to 0.4 levels higher where the
+texture is most stretched. Direct3D leaves that calculation some leeway.
+The difference is the same whichever way the quad is split or its triangles
+ordered.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

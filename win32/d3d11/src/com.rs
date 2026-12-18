@@ -53,7 +53,7 @@ pub enum Body {
     Context,
     Resource(Box<crate::res::Resource>),
     View(Box<crate::res::View>),
-    State(Box<crate::state::StateObj>),
+    State(Box<crate::state::StateBox>),
     Shader(Box<crate::shader::ShaderObj>),
     InputLayout(Box<crate::state::InputLayout>),
     Query(u32),

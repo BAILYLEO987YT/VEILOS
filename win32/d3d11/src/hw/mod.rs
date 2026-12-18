@@ -9,10 +9,11 @@
 //! structures are Windows', laid out from the WDK's headers by
 //! `ddi/gen.sh` (layout.rs).
 //!
-//! W6a, this slice: resources (buffers and 2D textures), render target
-//! views, clears, copies, updates, Map, and the back buffer read back for
-//! Present (the GPU draws; the window gets the pixels as GDI does). The
-//! rest of a device still runs on the software path.
+//! W6a: resources (buffers and 2D textures), render target views, clears,
+//! copies, updates, Map, and the back buffer read back for Present (the GPU
+//! draws; the window gets the pixels as GDI does). W6b (pipe.rs): vertex
+//! and pixel shaders, input layouts, states, samplers, shader resource and
+//! depth-stencil views, and draws.
 //!
 //! For now a program asks for it: `VEIL_D3D11=gpu` in its environment and
 //! a HARDWARE device. Then a device that can't be made on the GPU fails
@@ -100,6 +101,14 @@ fn zeroed(n: usize) -> Vec<u64> {
 // -----| the log (kernel log, through OutputDebugString) |-----
 
 static TRACE: AtomicU32 = AtomicU32::new(0);
+/// Diagnosis options (VEIL_D3D11): `threads` lets the driver make threads
+/// of its own (OPT_THREADS), `level0` gives it no pipeline level
+/// (OPT_LEVEL0), `nohazard` leaves out read-after-write calls
+/// (OPT_NOHAZARD).
+pub(crate) static OPTS: AtomicU32 = AtomicU32::new(0);
+const OPT_THREADS: u32 = 1;
+const OPT_LEVEL0: u32 = 2;
+pub(crate) const OPT_NOHAZARD: u32 = 4;
 
 pub fn log(s: String) {
     let mut b = String::from("d3d11 gpu: ");
@@ -129,6 +138,11 @@ pub fn wanted() -> bool {
     }
     if v.contains("trace") {
         TRACE.store(1, Ordering::Relaxed);
+    }
+    let opts = (if v.contains("threads") { OPT_THREADS } else { 0 }) | (if v.contains("level0") { OPT_LEVEL0 } else { 0 }) | (if v.contains("nohazard") { OPT_NOHAZARD } else { 0 });
+    OPTS.store(opts, Ordering::Relaxed);
+    if opts != 0 {
+        log(format!("options: {}", v));
     }
     true
 }
@@ -307,11 +321,21 @@ pub struct Device {
     /// Errors the driver reported (SetErrorCb): the last one and how many.
     pub error: i32,
     pub errors: u32,
+    /// What's set on the driver (pipe.rs), the default states, and how
+    /// many draws were left out.
+    bound: pipe::Bound,
+    defaults: Option<Box<pipe::Defaults>>,
+    /// Objects gone from the program the driver still has set: (handle,
+    /// destroy slot, memory, a view's resource) until a draw sets something
+    /// else, and resources until their views have gone.
+    pending: Vec<(H, usize, Vec<u64>, H)>,
+    skipped: u32,
 }
 
 macro_rules! ddi {
     ($self:ident, $slot:expr, fn($($t:ty),*) -> $r:ty, $($a:expr),*) => {{
         let f = $self.funcs[$slot];
+        trace(|| format!("calling slot {}", $slot));
         if f == 0 {
             log(format!("the driver has no function in slot {}", $slot));
             None
@@ -323,7 +347,8 @@ macro_rules! ddi {
 
 impl Device {
     /// A device on the adapter's driver.
-    pub fn open() -> Result<Box<Device>, String> {
+    /// `level`: the device's feature level (D3D_FEATURE_LEVEL).
+    pub fn open(level: u32) -> Result<Box<Device>, String> {
         let mut a = ADAPTER.lock();
         if a.is_none() {
             *a = Some(open_adapter());
@@ -352,6 +377,10 @@ impl Device {
             resources: Vec::new(),
             error: 0,
             errors: 0,
+            bound: pipe::Bound::default(),
+            defaults: None,
+            pending: Vec::new(),
+            skipped: 0,
         });
         for (i, s) in d.kt.iter_mut().enumerate() {
             *s = KT_STUBS[i] as usize;
@@ -421,6 +450,19 @@ impl Device {
             w64(p, CD_RTCORELAYER, me);
             w64(p, CD_CORE_CALLBACKS, d.core.as_ptr() as u64);
             w64(p, CD_RETRIEVE, &mut *d.retrieve as *mut usize as u64);
+            // The pipeline the device has (its feature level), and no
+            // threads of the driver's own: this DLL calls it from the
+            // program's threads only, and answers its callbacks unlocked.
+            let pipeline = match level {
+                0xA000 => PIPELINE_10_0,
+                0xA100 => PIPELINE_10_1,
+                _ => PIPELINE_11_0,
+            };
+            let opts = OPTS.load(Ordering::Relaxed);
+            let threads = if opts & OPT_THREADS != 0 { 0 } else { CREATEDEVICE_NO_EXTRA_THREADS };
+            let pipeline = if opts & OPT_LEVEL0 != 0 { 0 } else { pipeline << PIPELINE_SHIFT };
+            w32(p, CD_FLAGS, threads | pipeline);
+            trace(|| format!("CreateDevice flags {:#x}", threads | pipeline));
         }
         let hr = unsafe { core::mem::transmute::<usize, unsafe extern "system" fn(H, *mut u8) -> i32>(create)(ad.drv, p) };
         if hr < 0 {
@@ -434,6 +476,16 @@ impl Device {
             return Err(format!("CreateDevice: {:#x}", hr));
         }
         log(format!("device made (interface 11.{}, {} bytes for the driver)", ad.version.0 & 0xFFFF, size));
+        if TRACE.load(Ordering::Relaxed) != 0 {
+            let all: Vec<(usize, usize)> = d.funcs.iter().copied().enumerate().filter(|f| f.1 != 0).collect();
+            for part in all.chunks(8) {
+                let mut s = String::from("functions:");
+                for (i, f) in part {
+                    s.push_str(&format!(" {}={:#x}", i, f));
+                }
+                log(s);
+            }
+        }
         Ok(d)
     }
 
@@ -460,6 +512,12 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if !self.mem.is_empty() {
+            // Everything left goes, set or not: the device goes next.
+            self.bound = pipe::Bound::default();
+            self.defaults = None;
+            self.reap(true);
+        }
         if !self.mem.is_empty() {
             let drv = self.drv();
             ddi!(self, DF_DESTROY_DEVICE, fn(H) -> (), drv);
@@ -1145,72 +1203,12 @@ impl Drop for Res {
         if !self.made {
             return;
         }
-        let d = self.device();
-        let drv = d.drv();
         let h = self.h();
-        ddi!(d, DF_DESTROY_RESOURCE, fn(H, H) -> (), drv, h);
-        d.resources.retain(|r| r.0 != h);
-    }
-}
-
-// -----| views |-----
-
-/// A render target view on the driver.
-pub struct View {
-    dev: *mut Device,
-    mem: Vec<u64>,
-    made: bool,
-}
-
-impl View {
-    pub fn h(&self) -> H {
-        self.mem.as_ptr() as H
-    }
-
-    /// A render target view of `res` (`dim`: the resource's API
-    /// dimension): mip `mip`, slices `first`.. `first + count` (a buffer:
-    /// elements).
-    pub fn render_target(res: &Res, dim: u32, format: u32, mip: u32, first: u32, count: u32) -> Result<View, i32> {
-        use crate::res::{DIM_BUFFER, DIM_TEXTURE1D, DIM_TEXTURE3D};
-        let d = res.device();
-        let mut a = [0u8; RTV_SIZE];
-        let p = a.as_mut_ptr();
-        let rd = match dim {
-            DIM_BUFFER => RES_BUFFER,
-            DIM_TEXTURE1D => RES_TEXTURE1D,
-            DIM_TEXTURE3D => RES_TEXTURE3D,
-            _ => RES_TEXTURE2D,
-        };
-        unsafe {
-            w64(p, RTV_RESOURCE, res.h() as u64);
-            w32(p, RTV_FORMAT, format);
-            w32(p, RTV_DIM, rd);
-            if rd == RES_BUFFER {
-                w32(p, RTV_BUF_FIRST, first);
-                w32(p, RTV_BUF_NUM, count);
-            } else {
-                w32(p, RTV_T2_MIP, mip);
-                w32(p, RTV_T2_FIRST, first);
-                w32(p, RTV_T2_ARRAY, count.max(1));
-            }
-        }
-        let drv = d.drv();
-        let size = ddi!(d, DF_CALC_RTV_SIZE, fn(H, *const u8) -> usize, drv, p).ok_or(E_NOTIMPL)?;
-        let mut v = View { dev: d, mem: zeroed(size), made: false };
-        let h = v.h();
-        d.checked("CreateRenderTargetView", |d| ddi!(d, DF_CREATE_RTV, fn(H, *const u8, H, H) -> (), drv, p, h, h))?.ok_or(E_NOTIMPL)?;
-        v.made = true;
-        Ok(v)
-    }
-}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        if !self.made {
-            return;
-        }
+        let mem = core::mem::take(&mut self.mem);
         let d = unsafe { &mut *self.dev };
-        let drv = d.drv();
-        ddi!(d, DF_DESTROY_RTV, fn(H, H) -> (), drv, self.h());
+        d.retire(h, DF_DESTROY_RESOURCE, mem, 0);
     }
 }
+
+mod pipe;
+pub use pipe::*;
