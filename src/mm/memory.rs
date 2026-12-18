@@ -94,7 +94,6 @@ pub fn map_page_checked(
     mapper: &mut impl x86_64::structures::paging::Mapper<Size4KiB>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<(), &'static str> {
-    use x86_64::structures::paging::mapper::MapToError;
 
     // A user page in a slot shared with the kernel would appear in the kernel
     // and in every process (see address_space).
@@ -108,6 +107,36 @@ pub fn map_page_checked(
         return Err("user mapping in a kernel-shared slot");
     }
 
+    // One CPU at a time: map_to makes a missing page table by reading the
+    // parent entry, then writing a new table there. Two CPUs mapping in the
+    // same new 2 MiB region at once each made one, and the later write
+    // dropped the other's mapping (two threads of a program started on two
+    // CPUs faulted zeroing their TEBs).
+    with_mapping_lock(|| map_locked(page, frame, flags, mapper, frame_allocator))
+}
+
+/// Run `f` holding the lock every change to a page-table entry above the
+/// last level takes (a new table made for a 4 KiB mapping, a 2 MiB page put
+/// in or an empty table taken out): each reads the parent entry and then
+/// writes it, so two at once in the same region could lose one's write.
+/// Interrupts off while it's held, so an interrupt that maps on this CPU
+/// can't wait on it.
+fn with_mapping_lock<R>(f: impl FnOnce() -> R) -> R {
+    static MAPPING: spin::Mutex<()> = spin::Mutex::new(());
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _one = MAPPING.lock();
+        f()
+    })
+}
+
+fn map_locked(
+    page: x86_64::structures::paging::Page<Size4KiB>,
+    frame: PhysFrame<Size4KiB>,
+    flags: x86_64::structures::paging::PageTableFlags,
+    mapper: &mut impl x86_64::structures::paging::Mapper<Size4KiB>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<(), &'static str> {
+    use x86_64::structures::paging::mapper::MapToError;
     let res = unsafe { mapper.map_to_with_table_flags(page, frame, flags, table_flags(flags), frame_allocator) };
     match res {
         Ok(flush) => { flush.flush(); Ok(()) }
@@ -376,13 +405,17 @@ pub fn map_large(addr: u64, phys: u64, flags: x86_64::structures::paging::PageTa
     let mut mapper = unsafe { get_mapper() };
     let page = Page::<Size2MiB>::containing_address(VirtAddr::new(addr));
     let frame = PhysFrame::<Size2MiB>::containing_address(x86_64::PhysAddr::new(phys));
-    match unsafe { mapper.map_to_with_table_flags(page, frame, flags, table_flags(flags), &mut GlobalFrameAllocator) } {
-        Ok(flush) => {
-            flush.flush();
-            Ok(())
+    // Under the mapping lock: a 4 KiB mapping made in the range at the same
+    // time could otherwise put a page table where this puts the 2 MiB page.
+    with_mapping_lock(|| {
+        match unsafe { mapper.map_to_with_table_flags(page, frame, flags, table_flags(flags), &mut GlobalFrameAllocator) } {
+            Ok(flush) => {
+                flush.flush();
+                Ok(())
+            }
+            Err(_) => Err("something is mapped there"),
         }
-        Err(_) => Err("something is mapped there"),
-    }
+    })
 }
 
 /// The page table for the 2 MiB at `addr` (active tables), if it maps
@@ -392,6 +425,12 @@ pub fn map_large(addr: u64, phys: u64, flags: x86_64::structures::paging::PageTa
 /// still hold the entry in its paging-structure caches; INVLPG of any
 /// address clears those).
 pub fn take_empty_table(addr: u64) -> Option<PhysFrame> {
+    // Under the mapping lock: a 4 KiB mapping made in the table between the
+    // check that it is empty and taking it out would be lost with it.
+    with_mapping_lock(|| take_empty_table_locked(addr))
+}
+
+fn take_empty_table_locked(addr: u64) -> Option<PhysFrame> {
     use x86_64::structures::paging::PageTableFlags as F;
     let offset = phys_mem_offset()?;
     let va = VirtAddr::new(addr);

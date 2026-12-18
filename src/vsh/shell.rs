@@ -1141,7 +1141,7 @@ pub fn pump(ms: u64) -> bool {
         let fonts = if fonts_guard.is_empty() { None } else { Some(&*fonts_guard) };
         let mut sh = SHELL.lock();
         let scopes = sh.scopes();
-        let mut ev = Eval { interp: &mut **eng, scopes, now };
+        let mut ev = Eval::new(&mut **eng, scopes, now);
         changed = sh.refresh(&mut ev, now_sec);
         // On the main display: the taskbar, Start and the panels go there.
         let (mx, mw, mh) = crate::gui::desktop::main_display();

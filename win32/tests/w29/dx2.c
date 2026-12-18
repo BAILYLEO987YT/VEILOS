@@ -10,7 +10,11 @@
  *
  *   dx2                 compare with dx2.ref next to the program
  *   dx2 record FILE     write what WARP draws as FILE (a PPM)
- *   dx2 gpu             compare, drawn on the GPU
+ *   dx2 gpu [OPTS [FILE]]  compare, drawn on the GPU (on VEILOS: its GPU
+ *                       path, VEIL_D3D11="gpu OPTS": trace logs the
+ *                       driver's calls); OPTS with "stats" counts as
+ *                       dx2 stats does, and what was drawn is written
+ *                       as FILE (a PPM) if one's given
  *   dx2 stats           as dx2, with each panel's differences counted
  *
  * In each panel at most 1% of pixels (40) may differ by more than 4.
@@ -550,8 +554,15 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     stats = argc > 1 && strcmp(argv[1], "stats") == 0;
-    if (argc > 1 && strcmp(argv[1], "gpu") == 0)
+    if (argc > 1 && strcmp(argv[1], "gpu") == 0) {
         driver = D3D_DRIVER_TYPE_HARDWARE;
+        // VEILOS's d3d11.dll draws on the GPU when asked (`dx2 gpu trace`:
+        // with every driver callback in the log); Windows ignores it.
+        char opts[64] = "gpu";
+        if (argc > 2) snprintf(opts, sizeof opts, "gpu %s", argv[2]);
+        stats = argc > 2 && strstr(argv[2], "stats") != NULL;
+        SetEnvironmentVariableA("VEIL_D3D11", opts);
+    }
     hr = D3D11CreateDevice(NULL, driver, NULL, 0, want, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
     printf("device: %s, feature level 0x%x\n", SUCCEEDED(hr) ? "created" : "FAILED", (int)got);
     if (FAILED(hr))
@@ -602,17 +613,19 @@ int main(int argc, char **argv)
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
 
-    if (argc > 2 && strcmp(argv[1], "record") == 0) {
-        FILE *fo = fopen(argv[2], "wb");
+    if ((argc > 2 && strcmp(argv[1], "record") == 0) || (argc > 3 && driver == D3D_DRIVER_TYPE_HARDWARE)) {
+        const char *to = argv[argc > 3 && driver == D3D_DRIVER_TYPE_HARDWARE ? 3 : 2];
+        FILE *fo = fopen(to, "wb");
         if (!fo) {
-            printf("can't write %s\n", argv[2]);
+            printf("can't write %s\n", to);
             return 1;
         }
         fprintf(fo, "P6\n384 128\n255\n");
         fwrite(img, 1, sizeof img, fo);
         fclose(fo);
         printf("recorded\n");
-        return 0;
+        if (driver != D3D_DRIVER_TYPE_HARDWARE)
+            return 0;
     }
     GetModuleFileNameA(NULL, path, sizeof path);
     slash = strrchr(path, '\\');

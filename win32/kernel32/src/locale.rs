@@ -437,6 +437,22 @@ pub unsafe extern "system" fn LCIDToLocaleName(_lcid: u32, out: *mut u16, cap: i
     unsafe { locale_out("en-US", false, out, cap) }
 }
 
+/// The locales there are: en-US, the invariant locale ("") and the
+/// system default's alias.
+#[no_mangle]
+pub unsafe extern "system" fn IsValidLocaleName(name: *const u16) -> Bool {
+    if name.is_null() {
+        return 0;
+    }
+    let mut n = 0;
+    while n < 86 && unsafe { *name.add(n) } != 0 {
+        n += 1;
+    }
+    let s = unsafe { core::slice::from_raw_parts(name, n) };
+    let is = |t: &str| s.len() == t.len() && s.iter().zip(t.bytes()).all(|(&u, b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b));
+    (s.is_empty() || is("en-US") || is("!x-sys-default-locale")) as Bool
+}
+
 #[no_mangle]
 pub extern "system" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32 {
     LOCALE_EN_US

@@ -154,14 +154,24 @@ pub extern "win64" fn KeInitializeEvent(ev: *mut u8, kind: u32, state: u8) {
 }
 
 pub extern "win64" fn KeSetEvent(ev: *mut u8, _increment: i32, _wait: u8) -> i32 {
-    signal(ev).swap(1, Ordering::AcqRel)
+    let was = signal(ev).swap(1, Ordering::AcqRel);
+    if let Some(e) = super::ob::tied_event(ev) {
+        e.set(); // a program's event (ob.rs)
+    }
+    was
 }
 
 pub extern "win64" fn KeResetEvent(ev: *mut u8) -> i32 {
+    if let Some(e) = super::ob::tied_event(ev) {
+        e.reset();
+    }
     signal(ev).swap(0, Ordering::AcqRel)
 }
 
 pub extern "win64" fn KeClearEvent(ev: *mut u8) {
+    if let Some(e) = super::ob::tied_event(ev) {
+        e.reset();
+    }
     signal(ev).store(0, Ordering::Release);
 }
 

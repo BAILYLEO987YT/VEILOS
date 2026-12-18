@@ -16,6 +16,7 @@ win32/tests/*/build/
 
 # Release builds (tools/package_release.sh)
 /dist/
+win32/d3d11/ddi/build/
 
 # Native SDK examples: build output
 sdk/examples/*/out/

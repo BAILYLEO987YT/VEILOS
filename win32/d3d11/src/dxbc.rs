@@ -468,6 +468,12 @@ fn dsts(o: u16) -> u8 {
     }
 }
 
+/// The program: the SHEX or SHDR chunk's tokens (what drivers are given).
+pub fn program(b: &[u8]) -> Option<Vec<u32>> {
+    let c = chunk(b, b"SHEX").or_else(|| chunk(b, b"SHDR"))?;
+    Some(c.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+}
+
 fn chunk<'a>(b: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
     if b.len() < 32 || &b[..4] != b"DXBC" {
         return None;

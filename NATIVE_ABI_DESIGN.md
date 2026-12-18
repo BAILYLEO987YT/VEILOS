@@ -1880,7 +1880,7 @@ other mode's profile, or given up with `sec.drop`.
     A Windows password edit isn't covered: it shows only its password
     characters.
 - *Windows password edits*: user32's edit control tells the kernel
-  (`VEIL_USER_SECURE`, `BASE+97`) when a password edit gains or loses the
+  (`VEIL_USER_SECURE`, `BASE+98`) when a password edit gains or loses the
   focus, has its password character set or cleared (`EM_SETPASSWORDCHAR`),
   or is destroyed. The kernel takes it only for the caller's own windows
   (`ACCESS_DENIED` otherwise) and only while that window has the focus, so

@@ -3466,10 +3466,11 @@ mod tests {
         assert!(!is_veil_call(nt_like_last()));
     }
 
-    /// The last NT number VEILOS's ntdll uses (nt_abi::sys::END is
-    /// BASE + 97 = 0x0200_0061); the native block starts well above it.
+    /// The last NT number VEILOS's ntdll uses (BASE + 98 = 0x0200_0062,
+    /// nt_abi::sys::END being BASE + 99); the native block starts well
+    /// above it.
     fn nt_like_last() -> u64 {
-        0x0200_0061
+        0x0200_0062
     }
 
     #[test]

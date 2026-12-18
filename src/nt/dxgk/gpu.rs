@@ -165,6 +165,39 @@ pub(super) fn fence_done(id: usize) -> u32 {
     with_adapter(id, |a| a.fast).and_then(|f| fast_of(f as u64)).map_or(0, |f| f.fence_done.load(core::sync::atomic::Ordering::Acquire) as u32)
 }
 
+/// One submission at a time on an adapter: the present engines' and
+/// programs' (submit.rs).
+pub(super) static SUBMIT: Mutex<()> = Mutex::new(());
+
+/// The last fence `node` reported done.
+pub(super) fn node_fence_done(id: usize, node: u32) -> u32 {
+    with_adapter(id, |a| a.fast)
+        .and_then(|f| fast_of(f as u64))
+        .map_or(0, |f| f.node_fence_done[(node as usize).min(15)].load(core::sync::atomic::Ordering::Acquire) as u32)
+}
+
+/// The fence an engine on `node` goes by: its node's, once the driver has
+/// reported one there, else the adapter's (as before nodes were counted).
+pub(super) fn engine_fence_done(id: usize, node: u32) -> u32 {
+    match node_fence_done(id, node) {
+        0 => fence_done(id),
+        f => f,
+    }
+}
+
+pub(super) fn wait_node_fence(id: usize, node: u32, fence: u32, ms: u64) -> bool {
+    let end = crate::arch::time::now_ms() + ms;
+    loop {
+        if engine_fence_done(id, node).wrapping_sub(fence) as i32 >= 0 {
+            return true;
+        }
+        if crate::arch::time::now_ms() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 pub(super) fn wait_fence(id: usize, fence: u32, ms: u64) -> bool {
     let end = crate::arch::time::now_ms() + ms;
     loop {
@@ -569,6 +602,180 @@ pub(super) fn log_instance(id: usize, when: &str) {
 /// Channels 16-19's control words (PCCSR 0x800080+: instance, then bit 0
 /// enable, 22 PBDMA faulted, 23 engine faulted, 24-27 status, 28 busy) and
 /// PBDMA 1's status, while tracing.
+/// Where NVIDIA's engines are (Maxwell registers, from nouveau's public
+/// documentation): FIFO engine status (0x2640 + 8i: bits 0-11 the current
+/// channel, 13-15 context-switch state, 16-27 the next, 31 busy), each
+/// PBDMA's status, channel, GP get/put and last method/data (0x40000 +
+/// 0x2000i: +0x100, +0x120, +0x14/+0, +0xC0/+0xC4), PGRAPH's status and
+/// interrupts (0x400700, 0x400100), FECS's current and next context
+/// (0x409B00, 0x409B04) and mailbox (0x409800), and the enabled channels
+/// (0x800000 + 8n: instance, state).
+pub(super) fn log_engines(id: usize, when: &str) {
+    let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
+    let read = |off: u64| -> u32 {
+        let page = off & !0xFFF;
+        let va = ntos::mm::MmMapIoSpace(bar0 + page, 0x1000, 0);
+        if va == 0 {
+            return 0xDEAD_DEAD;
+        }
+        let v = unsafe { core::ptr::read_volatile((va + (off & 0xFFF)) as *const u32) };
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
+        v
+    };
+    let engines: Vec<String> = (0..4u64).map(|i| format!("{:08x}", read(0x2640 + 8 * i))).collect();
+    let pbdmas: Vec<String> = (0..3u64).map(|i| {
+        let b = 0x40000 + 0x2000 * i;
+        format!("{}: status {:08x} channel {:08x} GP {:#x}/{:#x} method {:08x} data {:08x}",
+            i, read(b + 0x100), read(b + 0x120), read(b + 0x14), read(b), read(b + 0xC0), read(b + 0xC4))
+    }).collect();
+    note(id, format!("engines {}: FIFO engine status {}; PBDMA {}; PGRAPH status {:08x} interrupts {:08x}; FECS context {:08x} next {:08x} mailbox {:08x}",
+        when, engines.join(" "), pbdmas.join("; "), read(0x400700), read(0x400100), read(0x409B00), read(0x409B04), read(0x409800)));
+    // Raw, for reading against nouveau's register documentation: PBDMA 0
+    // (0x40000-0x401FF), PFIFO's interrupts, runlist and scheduler
+    // registers, PGRAPH's access, exceptions and status words, and FECS's
+    // control, status and mailboxes.
+    let dump = |from: u64, n: u64| -> String {
+        (0..n).map(|i| format!("{:08x}", read(from + 4 * i))).collect::<Vec<_>>().join(" ")
+    };
+    log_pbdma_position(id, 0, &read);
+    for i in 0..2u64 {
+        log_instance_block(id, (read(0x40000 + 0x2000 * i + 0x120) & 0xFFF) as u64, &read);
+    }
+    note(id, format!("  FIFO engine status and debug 0x2640: {}; PGRAPH 0x400380: {}; 0x404000: {}; 0x404490: {}; 0x400088: {}; FECS 0x409400: {}; 0x409c00: {}",
+        dump(0x2640, 8), dump(0x400380, 8), dump(0x404000, 8), dump(0x404490, 4), dump(0x400088, 2), dump(0x409400, 8), dump(0x409c00, 8)));
+    note(id, format!("  PBDMA 0 registers 0x40000: {}", dump(0x40000, 64)));
+    note(id, format!("  PBDMA 0 registers 0x40100: {}", dump(0x40100, 64)));
+    note(id, format!("  PFIFO 0x2100: {}; 0x2250: {}; 0x2620: {}; 0x2a30: {}",
+        dump(0x2100, 4), dump(0x2250, 12), dump(0x2620, 8), dump(0x2a30, 2)));
+    note(id, format!("  PGRAPH 0x400100: {}; 0x400500: {}; 0x400700: {}; FECS 0x409100: {}; 0x409800: {}; 0x409b00: {}; 0x409c18: {}",
+        dump(0x400100, 4), dump(0x400500, 2), dump(0x400700, 8), dump(0x409100, 2), dump(0x409800, 8), dump(0x409b00, 4), dump(0x409c18, 2)));
+    // The enabled channels (one page of the channel table at a time).
+    let mut on = Vec::new();
+    for page in 0..4u64 {
+        let va = ntos::mm::MmMapIoSpace(bar0 + 0x800000 + page * 0x1000, 0x1000, 0);
+        if va == 0 {
+            break;
+        }
+        for n in 0..512u64 {
+            let (inst, state) = unsafe {
+                (core::ptr::read_volatile((va + n * 8) as *const u32), core::ptr::read_volatile((va + n * 8 + 4) as *const u32))
+            };
+            if state & 1 != 0 && on.len() < 24 {
+                on.push(format!("{} {:08x} {:08x}", page * 512 + n, inst, state));
+            }
+        }
+        ntos::mm::MmUnmapIoSpace(va, 0x1000);
+    }
+    note(id, format!("  enabled channels: {}", if on.is_empty() { String::from("none") } else { on.join(", ") }));
+}
+
+/// `n` bytes at GPU address `va` in the address space whose root page
+/// table is at video memory `dir`, as the GPU would read them: the root
+/// (64 MiB an entry; high dword (leaf >> 8) | 1 for a 4 KiB-page table in
+/// video memory) and the leaf (low dword (address >> 8) | 1, high dword's
+/// low bits 0 for video memory, else system memory) walked through PRAMIN,
+/// as procmmu.rs writes them. Err: where the walk stopped.
+pub(super) fn gpu_read(id: usize, dir: u64, va: u64, n: usize) -> Result<Vec<u8>, String> {
+    let word = |a: u64| {
+        let b = pramin_read(id, a, 4);
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    };
+    let mut out = Vec::with_capacity(n);
+    let mut at = va;
+    while out.len() < n {
+        let ri = at >> 26;
+        let (rlo, rhi) = (word(dir + ri * 8), word(dir + ri * 8 + 4));
+        if rhi & 0xF != 1 {
+            return Err(format!("root entry {} (for {:#x}) is {:08x} {:08x}", ri, at, rlo, rhi));
+        }
+        let leaf = ((rhi & !0xF) as u64) << 8;
+        let li = (at >> 12) & 0x3FFF;
+        let (lo, hi) = (word(leaf + li * 8), word(leaf + li * 8 + 4));
+        if lo & 1 == 0 {
+            return Err(format!("the page entry for {:#x} (table at {:#x}) is {:08x} {:08x}", at, leaf, lo, hi));
+        }
+        let page = ((lo & !0xF) as u64) << 8;
+        let off = at & 0xFFF;
+        let take = ((4096 - off) as usize).min(n - out.len());
+        if hi & 7 == 0 {
+            out.extend(pramin_read(id, page + off, take));
+        } else {
+            let p = (crate::mm::memory::get_phys_mem_offset().as_u64() + page + off) as *const u8;
+            out.extend_from_slice(unsafe { core::slice::from_raw_parts(p, take) });
+        }
+        at += take as u64;
+    }
+    Ok(out)
+}
+
+/// Channel `ch`'s instance block, for comparing a stuck channel with one
+/// that runs: RAMFC (its first 0x100 bytes, what the PBDMA is loaded
+/// from) and 0x200-0x27F (page directory, then the engine context
+/// pointers; graphics at 0x210/0x214, nouveau's gk104 layout), and the
+/// first words at the graphics context pointer, read through the
+/// channel's own page tables.
+fn log_instance_block(id: usize, ch: u64, read: &dyn Fn(u64) -> u32) {
+    let inst = read(0x800000 + ch * 8);
+    if inst >> 28 & 3 != 0 || ch >= 0x1000 {
+        note(id, format!("  channel {}'s instance {:08x} isn't in video memory", ch, inst));
+        return;
+    }
+    let block = (inst as u64 & 0x0FFF_FFFF) << 12;
+    let hex = |v: &[u8]| v.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+    let low = pramin_read(id, block, 0x100);
+    let high = pramin_read(id, block + 0x200, 0x80);
+    let w = |v: &[u8], i: usize| u32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
+    let dir = ((w(&high, 4) as u64) << 32 | w(&high, 0) as u64) & !0xFFF;
+    let gr = (w(&high, 0x14) as u64) << 32 | (w(&high, 0x10) & !0xFFF) as u64;
+    let ctx = if gr == 0 {
+        String::from("no pointer")
+    } else {
+        match gpu_read(id, dir, gr, 0x80) {
+            Ok(v) => hex(&v),
+            Err(why) => why,
+        }
+    };
+    note(id, format!(
+        "  channel {} instance at {:#x}: RAMFC {}; 0x200: {}; graphics context at GPU {:#x}: {}",
+        ch, block, hex(&low), hex(&high), gr, ctx
+    ));
+}
+
+/// The commands PBDMA `i`'s channel is at: its page directory (from its
+/// instance block), the GP entries around GP_GET (GP base 0x48/0x4C) and
+/// the push buffer at GET (0x18/0x1C), read through its page tables.
+fn log_pbdma_position(id: usize, i: u64, read: &dyn Fn(u64) -> u32) {
+    let b = 0x40000 + 0x2000 * i;
+    let ch = (read(b + 0x120) & 0xFFF) as u64;
+    let inst = read(0x800000 + ch * 8);
+    if inst >> 28 & 3 != 0 {
+        note(id, format!("  PBDMA {}'s channel {}: instance {:08x} isn't in video memory", i, ch, inst));
+        return;
+    }
+    let block = (inst as u64 & 0x0FFF_FFFF) << 12;
+    let w = |a: u64| {
+        let v = pramin_read(id, a, 4);
+        u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+    };
+    let dir = ((w(block + 0x204) as u64) << 32 | w(block + 0x200) as u64) & !0xFFF;
+    let hex = |v: &[u8]| v.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+    let gp_base = ((read(b + 0x4C) & 0xFF) as u64) << 32 | (read(b + 0x48) & !7) as u64;
+    let gp_get = read(b + 0x14) as u64;
+    let gp = match gpu_read(id, dir, gp_base + gp_get.saturating_sub(1) * 8, 24) {
+        Ok(v) => hex(&v),
+        Err(why) => why,
+    };
+    let get = ((read(b + 0x1C) & 0xFF) as u64) << 32 | read(b + 0x18) as u64;
+    let pb = match gpu_read(id, dir, get, 0x80) {
+        Ok(v) => hex(&v),
+        Err(why) => why,
+    };
+    note(id, format!(
+        "  PBDMA {}'s channel {}: instance at {:#x}, page directory {:#x}; GP base {:#x}, entries {}-{}: {}; push buffer at GET {:#x}: {}",
+        i, ch, block, dir, gp_base, gp_get.saturating_sub(1), gp_get + 1, gp, get, pb
+    ));
+}
+
 pub(super) fn log_channels(id: usize, when: &str) {
     let Some(bar0) = with_adapter(id, |a| a.memory.first().map(|m| m.0)).flatten() else { return };
     let va = ntos::mm::MmMapIoSpace(bar0 + 0x800000, 0x1000, 0);

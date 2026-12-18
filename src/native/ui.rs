@@ -1339,7 +1339,7 @@ pub fn pump(_ms: u64) -> bool {
             }
             // 2. Live properties.
             let scopes = ui.shell.scopes();
-            let mut ev = Eval { interp: &mut ui.interp, scopes, now };
+            let mut ev = Eval::new(&mut ui.interp, scopes, now);
             changed |= ui.shell.refresh(&mut ev, now_sec);
         }
         // 3. Layout in the content box (FONTS before the window, as paint).

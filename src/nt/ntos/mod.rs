@@ -69,6 +69,7 @@ pub mod mm;
 pub mod ob;
 pub mod pnp;
 pub mod pool;
+pub mod probe;
 pub mod ps;
 pub mod rtl;
 pub mod rtlx;

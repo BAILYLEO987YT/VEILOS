@@ -45,6 +45,8 @@ pub extern "win64" fn PsCreateSystemThread(
     let obj = obj as usize;
     let id = crate::sched::kthread::spawn("driver thread", move || {
         x86_64::instructions::interrupts::without_interrupts(|| RUNNING.lock().insert(crate::sched::kthread::current_id(), obj));
+        // KeGetCurrentThread in it is the object its handle names.
+        crate::sched::kthread::set_nt_thread_object(obj as u64);
         ke::set_irql(0);
         start(context);
         finish(obj)
