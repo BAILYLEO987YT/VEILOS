@@ -17,6 +17,8 @@ pub struct ShaderObj {
     pub kernel: u64,
     /// Stream output: its declaration.
     pub so: Option<StreamOut>,
+    /// On a GPU device (hw/): the driver's shader.
+    pub hw: Option<crate::hw::Obj>,
 }
 
 /// One D3D11_SO_DECLARATION_ENTRY: (stream, semantic (None: a gap), its
@@ -67,6 +69,30 @@ unsafe fn make(this: *mut Com, code: *const u8, len: usize, kind: u32, out: *mut
     if sh.major >= 5 && crate::device::of(dev).level < 0xB000 {
         return E_INVALIDARG;
     }
+    // On a GPU device the driver compiles the program; the software
+    // path's translations aren't needed.
+    if let Some(hd) = crate::device::of(dev).hw.as_deref_mut() {
+        if kind >= 3 && crate::device::of(dev).level < 0xB000 {
+            return E_INVALIDARG;
+        }
+        let hw = match crate::hw::Obj::shader(hd, kind, &bytes, &sh) {
+            Ok(o) => Some(o),
+            Err(e) if kind <= 1 => return e,
+            Err(_) => None,
+        };
+        if out.is_null() {
+            return S_FALSE;
+        }
+        let (vt, iids): (&'static Vtbl<7>, &'static [Guid]) = match kind {
+            0 => (&ID3D11PIXELSHADER, &PS_IIDS),
+            1 => (&ID3D11VERTEXSHADER, &VS_IIDS),
+            3 => (&ID3D11HULLSHADER, &HS_IIDS),
+            4 => (&ID3D11DOMAINSHADER, &DS_IIDS),
+            _ => (&ID3D11GEOMETRYSHADER, &GS_IIDS),
+        };
+        unsafe { *out = Com::new(vt, iids, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps: None, kernel: 0, so: None, hw }))) };
+        return S_OK;
+    }
     if (kind >= 3 && crate::device::of(dev).level < 0xB000) || (kind >= 1 && crate::vm::Vm::new(&sh).is_none()) {
         return E_INVALIDARG;
     }
@@ -95,7 +121,7 @@ unsafe fn make(this: *mut Com, code: *const u8, len: usize, kind: u32, out: *mut
         4 => (&ID3D11DOMAINSHADER, &DS_IIDS),
         _ => (&ID3D11GEOMETRYSHADER, &GS_IIDS),
     };
-    unsafe { *out = Com::new(vt, iids, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps, kernel, so: None }))) };
+    unsafe { *out = Com::new(vt, iids, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps, kernel, so: None, hw: None }))) };
     S_OK
 }
 
@@ -173,6 +199,6 @@ pub unsafe extern "system" fn Dev_CreateGeometryShaderWithStreamOutput(
     }
     let dev = main_of(this);
     let so = Some(StreamOut { entries, strides: st, rasterized });
-    unsafe { *out = Com::new(&ID3D11GEOMETRYSHADER, &GS_IIDS, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps: None, kernel: 0, so }))) };
+    unsafe { *out = Com::new(&ID3D11GEOMETRYSHADER, &GS_IIDS, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps: None, kernel: 0, so, hw: None }))) };
     S_OK
 }

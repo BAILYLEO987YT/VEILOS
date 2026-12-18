@@ -483,6 +483,576 @@ the order the PC showed it (commits on `claude/wddm-w4`):
 Runtime mode changes still need the desktop to change size after boot,
 which it can't yet (`src/gui/ui.rs` fixes it at boot).
 
+## W5 progress
+
+### W5a, first slice: D3DKMT adapter calls (2026-12-06)
+
+Programs reach dxgkrnl the way a user-mode display driver does on
+Windows: gdi32's `D3DKMT*` exports pass their Windows structure, layout
+unchanged, to one system call, `VEIL_D3DKMT(op, args*)` (`win32/nt_abi`,
+`kmt::*` ops). The kernel side is `src/nt/dxgk/kmt.rs`. It copies the
+structure and any private data into kernel buffers before the driver sees
+them, and keeps adapter handles per process, dropped when the process ends.
+
+- Done: `EnumAdapters`, `EnumAdapters2` and `EnumAdapters3` (each adapter
+  listed is opened, as on Windows); `OpenAdapterFromLuid`,
+  `OpenAdapterFromGdiDisplayName` and `OpenAdapterFromDeviceName`;
+  `CloseAdapter`; driver-private `Escape` (to `DxgkDdiEscape`, no device yet).
+- `QueryAdapterInfo` types done:
+  - `UMDRIVERPRIVATE`, passed to the driver's `DxgkDdiQueryAdapterInfo`;
+  - `UMDRIVERNAME`, from the driver key's `UserModeDriverName`, one entry
+    per D3D version; the package directory (`%13%`) is given as a
+    `C:\` path;
+  - `UMOPENGLINFO`, `GETSEGMENTSIZE`, `ADAPTERADDRESS`,
+    `ADAPTERREGISTRYINFO`, `DRIVERVERSION`, `ADAPTERTYPE`,
+    `PHYSICALADAPTERCOUNT` and `WDDM_2_7_CAPS`.
+  - Other types are logged as "not done".
+- The rest of what NVIDIA's `nvwgf2umx.dll` looks up (devices,
+  allocations, synchronization objects, keyed mutexes) is exported but
+  logs "isn't done yet" and fails: that is the next slice.
+- K4 answers `UMDRIVERPRIVATE` and a test escape, and its .inf names a
+  user-mode driver.
+
+Tested with `kmt1.exe` (`win32/tests/w41`), which lists the adapters, queries
+each one, passes K4's escape and checks that a closed handle is refused:
+
+- **Windows:** passes against Windows' own dxgkrnl, which checks the
+  layouts.
+- **QEMU, K4:** the user-mode driver is `C:\tests\k4umd11.dll`, and the
+  private data and the escape go through the driver.
+- **Test PC, NVIDIA 581.80 on the GTX 745 (UEFI):** one adapter with
+  2 sources, render and display, WDDM 3.2, PCI 01:00.0, 4044 MiB of video
+  memory, and the user-mode driver `C:\tests\nvldumdx.dll`. NVIDIA
+  refuses `UMDRIVERPRIVATE` with an all-zero buffer
+  (`STATUS_INVALID_PARAMETER`): its user-mode driver fills in a request
+  first, which is seen once `nvldumdx.dll` runs.
+
+### W5a, second slice: NVIDIA's user-mode driver opens (2026-12-06)
+
+`kmt2.exe` (`win32/tests/w42`, C against the WDK's D3D DDI headers)
+loads the adapter's D3D11 user-mode driver as the D3D runtime does: it calls
+`OpenAdapter10_2`, answers the adapter callbacks through D3DKMT, then calls
+`GetSupportedVersions` and `CloseAdapter`.
+
+Getting NVIDIA's loader (`nvldumdx.dll`) to hand over to its driver took
+the following:
+
+- **Missing imports.** Added the ones `nvldumdx.dll`, `nvwgf2umx.dll` and
+  `nvgpucomp64.dll` need: power queries (a new `powrprof.dll`), ETW trace
+  registration, boundary descriptors and private namespaces, processor
+  topology, `GetCursorInfo` and friends, display-config queries (which
+  answer `ERROR_NOT_SUPPORTED`), `GetCurrentPackageId` (no package) and
+  `IsValidLocaleName`.
+- **Signature checks.** The loader checks that the shader compiler,
+  `nvgpucomp64.dll`, is signed by NVIDIA. It does this with crypt32:
+  `CryptQueryObject` on the file's embedded signature, the signer info,
+  `CertFindCertificateInStore`, and a test that the signer's name starts
+  "NVIDIA ". It resolves `WinVerifyTrust` but doesn't call it.
+  - Both are real now, in secur32 (`certs.rs`, `trust.rs`); crypt32.dll and
+    a new `wintrust.dll` forward there.
+  - `WinVerifyTrust` checks the Authenticode image hash, the signer's
+    signature over its attributes, and the chain to a code-signing root, for
+    code signing. The roots are two DigiCert roots shipped in
+    `win32/secur32/src/roots`, plus a few from Mozilla's list.
+  - Not yet: timestamps (a certificate that expired after signing fails),
+    revocation, catalogs, and Microsoft's roots.
+  - `trust1.exe` compares the two implementations. For NVIDIA's DLLs, a
+    tampered copy and unsigned files, every crypt32 answer and every
+    `WinVerifyTrust` result matches Windows'. Windows' reported chain is one
+    certificate longer: it goes through a cross-signed DigiCert root.
+- **TLS for forwarder targets.** A DLL reached only through another DLL's
+  forwarders was loaded without a TLS index or a DllMain: secur32, reached
+  through crypt32. Its TLS then shared slot 0 with `nvgpucomp64.dll`, whose
+  C++ runtime read the wrong per-thread epoch, skipped a static mutex's
+  constructor and crashed on it. A module's forwarder targets are now
+  loaded as its dependencies (`load_forward_targets`). `tls1.exe` checks a
+  LoadLibrary'd DLL's TLS slot and a thread-safe static, on Windows and
+  VEILOS.
+
+In QEMU (the K4 test driver standing in for the GPU), `nvwgf2umx.dll` is
+loaded, opens the adapter and sends its first private request
+(`NVDA`-tagged, 49429 bytes) through `pfnQueryAdapterInfoCb`. K4 can't
+answer it, so `OpenAdapter10_2` returns `E_NOTIMPL`, as expected there. On
+the test PC, `nvlddmkm.sys` answers it.
+
+**On the test PC (2026-12-06):** `OpenAdapter10_2` succeeds on the GTX 745
+after its one `QueryAdapterInfo` callback (49393 bytes back), and
+`GetSupportedVersions` lists 67 DDIs: D3D10.1 to 11.45 and D3D12 up to
+12.80. `CloseAdapter` returns 0.
+
+**Unloading the display driver.** `DRIVER UNLOAD` now runs on a kernel
+thread on the driver CPU, as `DRIVER LOAD` does, with the 15 s log saves.
+Each stop step is logged, and the log is saved before the driver is asked
+to hand the display back and before `DxgkDdiStopDevice`. An unload is
+traced: the saves run on a kernel thread on a third CPU, sample the
+desktop's and the driver's CPUs and list long waits, and read no GPU
+registers (the GPU may be powering down).
+
+On the PC (2026-12-10) NVIDIA now unloads cleanly and the desktop comes
+back. It took two fixes:
+
+- **Thread objects.** `KeGetCurrentThread` (KPRCB.CurrentThread) pointed
+  at VEILOS's own thread record. NVIDIA's stop waits on its worker
+  threads' `KeGetCurrentThread` to end, so that wait never finished (only
+  when freed memory happened to be reused). Every kernel thread now has a
+  Windows thread object (type 6), signalled when it ends and kept a while
+  after; a system thread's is the object its handle names. K1 tests this.
+- **The framebuffer handed back.** NVIDIA returns its own 1920x1080
+  framebuffer (0xC4000000, pitch 7680), not the firmware's. `give_back`
+  wrote to it unmapped and page-faulted. It's now identity-mapped
+  (write-combining) first, if it lies in a display device's memory BAR.
+
+After that `DxgkDdiStopDevice`, `DxgkDdiRemoveDevice` and the PnP remove
+return 0, and the image is freed.
+
+### W5b, first slice: programs' devices, contexts and paging queues (2026-12-10)
+
+`src/nt/dxgk/kmt.rs`, through gdi32's `D3DKMT*`:
+
+- **Devices.** `CreateDevice` and `DestroyDevice`. A program's first
+  device on an adapter makes its process object in the driver
+  (`DxgkDdiCreateProcess`, not the system one); the object goes with its
+  last device. The WDDM 1 command buffer and lists come back empty.
+- **Contexts.** `CreateContextVirtual` and `DestroyContext`
+  (`DxgkDdiCreateContext` with VirtualAddressing; the driver's private data
+  is copied in and back).
+- **Paging queues.** `CreatePagingQueue` and `DestroyPagingQueue`. Each
+  queue's monitored fence is a kernel page mapped read-only in the program
+  (`FenceValueCPUVirtualAddress`). Nothing pages yet, so it stays 0.
+- **Escapes** may name the program's device and context.
+- Everything goes when the program ends or the adapter stops (queues and
+  fences, contexts, devices, process objects, in that order).
+
+`kmt2.exe` now makes a kernel device, then the user-mode driver's own
+device on the WDDM 2.0 interface (11.32): `CalcPrivateDeviceSize`,
+`CreateDevice`, `DestroyDevice`. It answers the context, paging-queue and
+escape callbacks through D3DKMT. Every other slot of the three callback
+tables prints its name when called, so each run shows what a driver needs
+next. K4 has a user-mode driver for this, `k4umd11.dll`
+(`win32/tests/w42`).
+
+- **Windows (Arc, Windows' dxgkrnl):** Intel's driver makes a paging
+  queue, escapes, then asks for allocations (`AllocateCb`).
+- **QEMU, K4:** device, paging queue (fence read through a read-only page),
+  context with private data and a device escape, then teardown. Passes
+  twice in a row, and K4 unloads after.
+- **Test PC, NVIDIA:**
+  - The driver process, device, two device escapes and the paging queue
+    work.
+  - `CreateSynchronizationObject2Cb` (four monitored fences) and
+    `CreateSynchronizationObjectCb` aren't answered yet, which NVIDIA
+    survives.
+  - `CreateContextVirtual` (node 0, 3569 bytes private) fails:
+    `DxgkDdiCreateContext` calls a `DxgkCb` callback VEILOS lacks and
+    returns `STATUS_NO_MEMORY`. That is most likely
+    `DxgkCbCreateContextAllocation` (a program context's own GPU memory).
+  - Unload is clean after.
+
+### W5b, second slice: context allocations and synchronization objects (2026-12-10)
+
+- **Missing callbacks are named.** Each `DxgkCb` slot VEILOS doesn't fill
+  has a stub of its own, which logs the callback by name the first time
+  (no `DRIVER TRACE` needed).
+- **Context allocations** (`src/nt/dxgk/ctxalloc.rs`):
+  - `DxgkCbCreateContextAllocation` places one in the segment the driver
+    prefers. In video memory that's the first fit clear of the primary and
+    the present engine's page tables; in an aperture segment, cleared
+    contiguous system pages.
+  - `DxgkCbMapContextAllocation` takes a range of the owner's GPU address
+    space. The owner is the process the device or context belongs to,
+    recorded before the driver is asked to make it.
+  - `DxgkCbDestroyContextAllocation` frees one, and so does the adapter
+    stopping.
+  - Not yet: page tables behind the mapping, paging the allocation in
+    (`INIT_CONTEXT_RESOURCE`) and `DxgkCbUpdateContextAllocation`.
+- **Synchronization objects** (`D3DKMTCreateSynchronizationObject`, `...2`
+  and `DestroySynchronizationObject`):
+  - A monitored fence is a fence page mapped read-only in the program,
+    starting at the value asked. Its GPU address is reserved but not
+    mapped for the GPU yet.
+  - Mutexes, semaphores, fences and CPU notifications are recorded only.
+- When a program that made a device ends, the kernel log is saved (a
+  thread of its own), so its run is on disk without a driver unload.
+
+Tests:
+
+- **QEMU, K4:** `k4umd11.dll` makes a monitored fence (read back as 5)
+  and a semaphore. K4 gives each program context a 64 KiB context
+  allocation, mapped in the program's GPU space, and destroys it with the
+  context.
+- **Test PC, NVIDIA:** `CreateDevice` gets much further.
+  - Four monitored fences and eight mutexes are made.
+  - The context is made: `DxgkDdiCreateContext` makes three context
+    allocations (0x17000, 0x11000 and 0x3000 bytes) in video memory,
+    placed after the primary, and doesn't map them. The context's DMA
+    buffers are 0x3000 bytes in segment 1.
+  - Two device escapes (`0x01000090`) are refused by the driver
+    (`STATUS_INVALID_PARAMETER`). Its kernel side also asked
+    `ZwQueryInformationProcess` about another process, which VEILOS
+    doesn't answer yet; the two may be related.
+  - `AllocateCb` isn't answered, so `CreateDevice` fails
+    (`E_NOTIMPL`), and everything it made is destroyed cleanly.
+
+Next: allocations (`D3DKMTCreateAllocation2`, `DxgkDdiCreateAllocation`,
+placement, `MapGpuVirtualAddress`), with the page tables for a program's
+GPU address space.
+
+### W5b, third slice: programs' allocations (2026-12-11)
+
+- **Allocations** (`src/nt/dxgk/allocation.rs`, D3DKMT ops 17–26 and their
+  gdi32 exports):
+  - `D3DKMTCreateAllocation(2)` asks the driver
+    (`DxgkDdiCreateAllocation`) with the program's private data, places
+    each allocation, then opens them on the driver's device
+    (`DxgkDdiOpenAllocation`, Create set). A resource's allocations are
+    made together, and later ones can join it.
+  - `DestroyAllocation(2)` closes and destroys them (`DxgkDdiCloseAllocation`,
+    `DxgkDdiDestroyAllocation`), and so does the device or the program
+    going away.
+  - Placement is shared with context allocations (`vram.rs`): first fit in
+    video memory, or cleared contiguous pages for an aperture segment.
+    Video memory the CPU reaches is cleared; other video memory isn't yet.
+  - `ReserveGpuVirtualAddress`, `MapGpuVirtualAddress` and
+    `FreeGpuVirtualAddress` hand out ranges of the program's GPU address
+    space. The page tables behind them aren't written yet.
+  - `MakeResident` and `Evict` succeed with paging fence 0: everything is
+    resident from creation until it's destroyed.
+  - `Lock2` maps an allocation into the program (system memory, or video
+    memory the CPU reaches); `Unlock2` takes it back.
+  - Not yet: the allocation flags VEILOS can't honour (bits 1, 5, 11, 12,
+    16 and 17) and `pSystemMem`, which are refused with
+    `STATUS_NOT_SUPPORTED`.
+- **Callbacks for handles:** `DxgkCbGetHandleData`, `AcquireHandleData`
+  and `ReleaseHandleData`, `GetHandleParent` and `EnumHandleChildren`.
+- **D3DKMT calls run with interrupts on.** A driver call that waits on its
+  own interrupts, DPCs or work items no longer stops the CPUs that need
+  them.
+- **Finding a freeze:**
+  - From a program's first D3DKMT call, a thread on another CPU (not the
+    program's, the driver's or the desktop's) saves the kernel log every
+    3 s while it has changed.
+  - If a call has run for 8 s, that thread samples the program's CPU (the
+    watchdog's NMI) and logs where it is, at what IRQL, and the driver
+    functions on its stack.
+  - When the program ends, its exit code is logged and the log is saved.
+
+The freeze on the test PC: NVIDIA's `DxgkDdiOpenAllocation` calls
+`DxgkCbAcquireHandleData`, which VEILOS didn't have yet. Its placeholder
+returned `STATUS_NOT_SUPPORTED`, but this callback returns a pointer, so
+the driver used `0xC00000BB` as its allocation's data and hung. The
+placeholder's "missing callback" line never reached the log, because it is
+written after the call. The log saved one step at a time while the
+driver's calls were traced showed the callback as the last thing called.
+
+Tests:
+
+- **QEMU, K4:** `k4umd11.dll` makes a resource of two allocations (8 KiB
+  in the aperture, 64 KiB of video memory) and one more allocation, makes
+  them resident, reserves 1 MiB of GPU space and maps each allocation (the
+  video one inside the reserved range), writes and reads each back
+  through `Lock2`, evicts them, and frees everything with the device. K4
+  opens the first allocation through `AcquireHandleData` and
+  `ReleaseHandleData`, as NVIDIA's driver does, and the rest through
+  `GetHandleData`. Video memory reads back as zero. A 10 s escape checks
+  the stuck-call sampler. Both runs pass and K4 unloads.
+- **Test PC, NVIDIA:** `CreateDevice` gets to its first command
+  submission.
+  - 38 allocations are made, opened, mapped in the program's GPU space
+    and freed. Most are 16–128 KiB in segment 1 (system memory); one,
+    768 KiB, is in video memory.
+  - 22 `Lock2`s, 28 `MakeResident`s, two contexts and 113 synchronization
+    objects succeed.
+  - `pfnSubmitCommandCb` is called twice and kmt2 doesn't answer it yet,
+    so `CreateDevice` fails (`E_NOTIMPL`). Everything is destroyed cleanly
+    and kmt2 exits with 0.
+  - Also unanswered: `pfnPerformAmortizedProcessingCb` and
+    `QueryAdapterInfo2` type 1.
+
+Next: command submission (`pfnSubmitCommandCb`, then `D3DKMTSubmitCommand`
+to `DxgkDdiSubmitCommandVirtual`), with page tables for the program's GPU
+address space so the GPU can reach what it's given.
+
+### W5b, fourth slice: programs' page tables (2026-12-12)
+
+`src/nt/dxgk/procmmu.rs` writes the page tables behind a program's GPU
+address space, for a GpuMmu driver where the present engine runs (NVIDIA):
+
+- Each program's process gets a root table (8192 entries, 64 MiB each) in
+  video memory, written through PRAMIN in the present engine's format.
+  Leaf tables (4 KiB pages, 64 MiB each) are added as ranges are mapped.
+- `MapGpuVirtualAddress` and `DxgkCbMapContextAllocation` write the
+  entries: video memory (memory kind 0, pitch), or system memory as
+  non-coherent (7) or, for cached memory, coherent (5).
+- Each of the program's contexts gets the root through
+  `DxgkDdiSetRootPageTable` as soon as it's made.
+- Entries are cleared when an allocation or a range is freed, and the
+  tables go back with the process or the adapter.
+- Not yet: TLB flushes after entries change (`DXGK_OPERATION_FLUSH_TLB`).
+  Entries are only added before first use, so nothing is remapped while
+  the GPU may hold it.
+
+Tests:
+
+- **QEMU, K4:** not GpuMmu, so no tables; the allocation test passes as
+  before.
+- **Test PC, NVIDIA:** the program's root went in video memory, both
+  contexts took it, and all 38 mappings read back as written (two root
+  entries, the 8–9 GiB range). `CreateDevice` stops at `pfnSubmitCommandCb`
+  as before, nothing faulted, and kmt2 exits with 0.
+
+Next: submission (`pfnSubmitCommandCb` through `D3DKMTSubmitCommand` to
+`DxgkDdiSubmitCommandVirtual` on the program's context).
+
+### W5b, fifth slice: programs' command buffers reach the GPU (2026-12-12)
+
+`D3DKMTSubmitCommand` (D3DKMT op 27, `src/nt/dxgk/submit.rs`) hands a
+program's command buffer to the driver's `DxgkDdiSubmitCommandVirtual`
+on the context's node. The user-mode driver's private data is copied into
+a buffer of the context's size, and fences come from one sequence per node,
+which the present engine (gpummu.rs) shares. Completion is the node's own
+`DMA_COMPLETED` notification (node at +0xC), never the adapter-wide count.
+
+What it took on the GTX 745, in order:
+
+- **Thread start race** (`mm::memory::map_page`): seven of NVIDIA's
+  user-mode driver threads started at once, and two lost their TEB pages
+  when two CPUs made the same new page table. Mapping now holds a lock.
+- **Programs' event handles in drivers** (`ntos/ob.rs`): right after making
+  a context, NVIDIA's user-mode driver sends escape `0x01000090` with its
+  events, and the kernel driver references them with
+  `ObReferenceObjectByHandle(UserMode, ExEventObjectType)`. VEILOS knew
+  only kernel handles, the escape was refused, the context was never
+  registered, and NVIDIA refused every command buffer (its handler takes an
+  unregistered context's buffers only as kernel paging work). A program's
+  event now gives a pool KEVENT tied to it: `KeSetEvent`/`KeResetEvent`/
+  `KeClearEvent` reach the program's event.
+- **`QueryAdapterInfo2` type 2** (an application-specific driver blob, kept
+  by the runtime): answered "none" (the buffer back as it came). Answering
+  "not implemented" made `CreateDevice` fail with that code.
+- **Monitored fences for the GPU** (kmt.rs): each fence page is mapped
+  (cache-coherent) at its GPU address in the program's space.
+
+Result on the PC: NVIDIA's D3D11 user-mode driver makes its device; its
+copy-engine buffer (node 5) completes in 1 ms and the GPU writes the
+program's monitored fences. Its graphics-engine buffers (node 0) are
+accepted but don't complete within a second, and write no fences: next.
+
+While submission is new, a refused buffer is tried once more with the
+user-mode driver's own private data size (one buffer was refused with the
+context's size and accepted with the user-mode driver's).
+
+**The graphics engine (2026-12-12, later).** Its first buffer raised a GPU
+page fault (`DMA_PAGE_FAULTED`, kept by the interrupt callback and reported
+with the submission): a write to GPU address 0. NVIDIA's graphics contexts
+make three context allocations with `MapGpuVirtualAddress`, which asks
+dxgkrnl to map each one in the context's GPU space and hand the address to
+the driver in an `INIT_CONTEXT_RESOURCE` paging operation. VEILOS now does
+that before the context's first submission (`ctxalloc::init_for_context`,
+`gpummu::init_context_resource`): no fault since, and the refusal with the
+context's private data size went with it.
+
+The graphics buffers still don't complete. When one doesn't, the engines'
+registers are logged (`gpu::log_engines`; meanings from nouveau's
+documentation). On the PC: the graphics engine has the program's channel
+context loaded (FECS's current context is its instance) and is idle with
+no exceptions; PBDMA 0 has the channel with no interrupts, stopped at GP
+entry 0x73 of 0xf9 with the buffer's first graphics methods queued (bind
+0xA140 on subchannel 2, 0x902D on 3); the scheduler is enabled. Nothing is
+in error: the handover from PBDMA to the graphics engine is waiting.
+
+**Graphics buffers complete (2026-12-13).** The waiting was an empty
+graphics context. NVIDIA's graphics context allocation sets
+`ExplicitResidencyNotification` (DXGK_ALLOCATIONINFOFLAGS 0x10000): dxgkrnl
+must tell the driver where it is resident (`NOTIFY_RESIDENCY`, paging
+operation 15) before using it. VEILOS didn't, so at `INIT_CONTEXT_RESOURCE`
+NVIDIA asked its resource manager (a deferred `0x2080012d` call) to
+initialize the context at physical address 0, and FECS loaded a context
+nobody had written. VEILOS now sends `NOTIFY_RESIDENCY` (segment and offset)
+first (`gpummu::notify_residency`): the context gets its image and both of
+kmt2's graphics buffers complete in a millisecond. Still to do: notify
+non-residency before such an allocation is freed.
+
+Found with breakpoint probes (`src/nt/ntos/probe.rs`): with `DRIVER TRACE`
+on, an int3 at each listed address in a driver; a hit logs the registers
+and memory the probe asks for, puts the byte back and resumes. The list is
+kept empty between investigations, since addresses belong to one build.
+
+**First picture from the GPU (2026-12-14).** `kmt2 render` uses NVIDIA's
+D3D11 driver the way a program would. It makes a 64x64 R8G8B8A8 render
+target, clears it to (1, 0.5, 0.25, 1), copies it to a staging texture,
+flushes, maps it and checks every pixel. On the test PC all 4096 pixels
+read `ff407fff`. Both submissions completed: the 3D engine's (node 0) and
+the copy engine's (node 5). D3D lets 0.5 round to 127 or 128, so the test
+allows each channel to be one off. Three things were missing:
+
+- **Memory kinds.** VEILOS mapped every video memory page as pitch (kind 0).
+  The 3D engine writes NVIDIA's render targets block-linear, so it stopped
+  with "3D-C MEMLAYOUT Violation". Now, when a program maps a video memory
+  allocation, VEILOS has the driver build an `UPDATE_PAGE_TABLE` paging
+  buffer (operation 11) for it, with the allocation's handle and the
+  driver's process object, and doesn't submit it. NVIDIA's buffer starts
+  with the entries it would write, so VEILOS writes those
+  (`procmmu::use_driver_entries`). The render target got kind 0xfe; other
+  allocations got 0. Naming dxgkrnl's process handle instead of the
+  driver's object stopped the PC.
+- **Fence signals and waits.** These D3DKMT calls are now implemented
+  (ops 28-31): `SignalSynchronizationObjectFromGpu2`,
+  `WaitForSynchronizationObjectFromCpu`, `WaitForSynchronizationObjectFromGpu`
+  and `SignalSynchronizationObjectFromCpu`. A program's command buffer has
+  finished by the time `SubmitCommand` returns, so a signal "from the GPU"
+  takes effect at once, and a wait checks the values. NVIDIA passes a
+  value (0) where an array of values is expected, and it signals its
+  mutexes too (a no-op here). When the signal failed, NVIDIA treated its
+  device as removed.
+- **kmt2's callbacks.** kmt2 now answers `SetPriorityCb` (a hint) and
+  `SetErrorCb`.
+
+**First triangle (2026-12-16).** `kmt2 triangle` also draws over the
+cleared target, the way a D3D11 program does:
+
+- It makes shaders: `tri_vs.hlsl` builds the three corners from
+  `SV_VertexID`, so there's no vertex buffer or input layout, and
+  `tri_ps.hlsl` returns a constant colour. fxc compiles them, and
+  `shaderhdr.py` extracts the program tokens the driver takes.
+- It makes D3D11's default rasterizer, blend and depth states, with
+  culling off.
+- It sets the viewport, the render target and a triangle list, then
+  calls `Draw(3)`.
+
+The triangle covers the upper-left half. Every pixel is checked against
+what Windows' WARP rasterizer draws for the same shaders; pixels on the
+diagonal are skipped. It passed on the test PC the first time: all 1953
+inside pixels were `ffffbf40`, the rest were the clear colour, and the
+3D engine's buffer completed in under a millisecond. VEILOS needed no
+changes for the draw.
+
+## W6 progress
+
+### W6a: Direct3D 11 programs on the GPU through d3d11.dll (2026-12-17)
+
+VEILOS's `d3d11.dll` can now make its device on the adapter's own D3D11
+user-mode driver, as Windows' runtime does, so an ordinary program's
+calls reach the GPU. `win32/d3d11/src/hw/` is the C test `kmt2` redone in
+the DLL:
+
+- it opens the adapter's driver (`OpenAdapter10_2`);
+- it makes a kernel device and the driver's device on the WDDM 2.0
+  interface (11.32);
+- it answers the driver's callbacks through gdi32's D3DKMT calls.
+
+The structures are Windows'. `win32/d3d11/ddi/layout.c` prints every
+offset, size and function-table slot MSVC gives them from the WDK's
+headers, and `ddi/gen.sh` writes that into `hw/layout.rs`. Nothing is
+copied by hand.
+
+On the GPU so far:
+
+- buffers and 2D textures, including initial data;
+- render target views;
+- clears, CopyResource, CopySubresourceRegion and UpdateSubresource;
+- Map, through the function the runtime would pick: staging, dynamic
+  vertex/index buffer, dynamic constant buffer, other dynamic, or the
+  generic one.
+
+Present copies the back buffer into a staging texture on the GPU and the
+CPU puts it in the window, as GDI does. Shaders, states and draws still go
+through the software path: next.
+
+For now a program opts in with `VEIL_D3D11=gpu` (`gpu trace` logs every
+callback) and a HARDWARE device. If the GPU device can't be made, device
+creation fails (`DXGI_ERROR_UNSUPPORTED`) rather than quietly falling back
+to software.
+
+Two things that `kmt2`'s globals had hidden:
+
+- **The runtime's handles are memory.** NVIDIA reads through the
+  runtime's adapter handle during `CreateDevice`. The adapter, device and
+  core-layer handles are now zeroed blocks; the device's first word points
+  to VEILOS's device.
+- **`pfnEscapeCb` takes the adapter.** Its first parameter is the
+  runtime's adapter, unlike the other device callbacks; the device is the
+  structure's `hDevice`.
+
+Tested with `dxg1.exe` (`win32/tests/w43`). It makes a HARDWARE device and
+swap chain, then checks five things, each read back through a staging
+texture: a clear, an upload, an update plus a region copy, a dynamic buffer
+written through Map, and the back buffer. Then it cycles its window
+through colours for 3 seconds.
+
+- **Windows:** passes with Windows' own D3D11, which checks the test.
+- **QEMU:** passes on the software renderer (`dxg1 soft`). The GPU path
+  fails cleanly with no GPU, and with K4, whose driver has no resource
+  functions.
+- **GTX 745 (2026-12-17):** passes. The window cycled colours on screen.
+  The clear reads `ff407fff`, the GPU's rounding (the software renderer
+  gives `ff4080ff`). The driver made 100 submissions, 98 on the 3D engine
+  and 2 on the copy engine, and all completed.
+
+### W6b: shaders, states and draws on the GPU (2026-12-18)
+
+On the GPU path, `d3d11.dll` now gives the driver the program's whole
+pipeline, so draws run on the GPU too. `win32/d3d11/src/hw/pipe.rs` holds
+it:
+
+- vertex and pixel shaders, from the program's own bytecode, with their
+  signatures built from its declarations;
+- input layouts;
+- blend, depth-stencil, rasterizer and sampler states;
+- shader resource and depth-stencil views;
+- Draw, DrawIndexed, DrawInstanced and DrawIndexedInstanced, plus depth
+  and stencil clears and GenerateMips.
+
+The pipeline is only brought up to date at a draw. VEILOS keeps what it
+last set on the driver and sends only what differs, as the runtime does.
+Where the program set no state, VEILOS's own default state objects stand in.
+
+Not on the GPU yet: geometry, hull, domain and compute shaders, unordered
+access views, stream output, DrawAuto and indirect draws, and cube
+textures. A draw that needs one of them is left out, with a line in the
+log, rather than drawn wrongly.
+
+What the GTX 745 showed about how the driver expects to be used:
+
+- **Never unbind what the program didn't.** Clearing all 128 texture
+  slots, or slots the driver never had a view in, makes NVIDIA's driver
+  fault. VEILOS now only sends the slots in use.
+- **Objects the driver has set stay until a draw replaces them.** A
+  released view, buffer or state that is still bound is destroyed after
+  the next draw has set something else in its place.
+- **A view keeps its resource.** A texture is only destroyed after every
+  view of it is gone, and a view's driver object goes before it lets go
+  of its texture. Otherwise the driver, unbinding the old view, reads the
+  destroyed texture.
+- **The WDDM 2.0 table takes the WDDM 2.0 view struct.**
+  `pfnCreateShaderResourceView` there takes
+  `D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW`, whose 2D part ends with a
+  plane number. With the older, shorter struct the driver read junk as
+  the plane, which only mattered for depth/stencil textures.
+
+`VEIL_D3D11` options for diagnosis: `trace` (every driver call and
+callback), `threads` (let the driver make its own threads), `level0` (no
+pipeline level) and `nohazard` (no read-after-write calls). `dx2 gpu OPTS
+FILE` passes OPTS on, counts differences when OPTS has `stats`, and
+writes what it drew as FILE.
+
+Tested with `dx2` (`win32/tests/w29`). It draws 12 panels and compares them
+with what WARP, Windows' software renderer, draws:
+
+- **Windows:** `dx2` and `dx2 gpu` pass 12 of 12 on the host's GPU.
+- **QEMU:** `dx1` and `dx2` pass 24 of 24 on the software renderer. The GPU
+  path fails cleanly with no GPU, and with K4.
+- **GTX 745 (2026-12-18):** `dx2 gpu` runs to the end, and 11 of 12 panels
+  match. Panel 2, a mipmapped texture on a quad in perspective, doesn't:
+  1,164 of its pixels differ by more than 4, by up to 68.
+
+Panel 2 is the GPU's own difference, not VEILOS's. `dxq` (`win32/tests/w29`)
+draws that quad ten ways and saves the picture. On the GTX 745 its texture
+coordinates and their screen derivatives match WARP's exactly. Only the mip
+level the GPU works out from them differs: up to 0.4 levels higher where the
+texture is most stretched. Direct3D leaves that calculation some leeway.
+The difference is the same whichever way the quad is split or its triangles
+ordered.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

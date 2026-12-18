@@ -38,6 +38,9 @@ pub struct Device {
     /// The colour target drawn into when only depth is bound: its size
     /// and handle.
     pub scratch: ((u32, u32), u64),
+    /// On the GPU (hw/, W6): the driver's device. Resources and views made
+    /// on it are the driver's too.
+    pub hw: Option<Box<crate::hw::Device>>,
 }
 
 pub fn of<'a>(dev: *mut Com) -> &'a mut Device {
@@ -120,7 +123,20 @@ pub unsafe fn create(
     if !adapter.is_null() {
         unsafe { add_ref(ad) };
     }
-    let d = Device { level: lv, flags, ctx: core::ptr::null_mut(), state: Default::default(), batch: Batch::default(), scratch: ((0, 0), 0) };
+    // HARDWARE (1) on the GPU when the program asks for it (hw/): if
+    // that device can't be made, nothing is.
+    let hw = if driver == 1 && crate::hw::wanted() {
+        match crate::hw::Device::open(lv) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                crate::hw::log(alloc::format!("no device on the GPU: {}", e));
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+        }
+    } else {
+        None
+    };
+    let d = Device { level: lv, flags, ctx: core::ptr::null_mut(), state: Default::default(), batch: Batch::default(), scratch: ((0, 0), 0), hw };
     let dev = Com::new(&ID3D11DEVICE, &DEVICE_IIDS, ad, Body::Device(Box::new(d)));
     unsafe { release(ad) };
     let c = alias(&ID3D11DEVICECONTEXT, &CONTEXT_IIDS);

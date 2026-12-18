@@ -23,6 +23,7 @@ mod draw;
 #[allow(dead_code)]
 mod font;
 mod font_data;
+mod kmt;
 mod pixfmt;
 mod render2d;
 mod text;

@@ -57,7 +57,7 @@
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
-use super::gpu::{call, fence_done, pramin_read, pramin_write, wait_fence, Dma};
+use super::gpu::{call, engine_fence_done, pramin_read, pramin_write, wait_node_fence, Dma};
 use super::{ddi, note, rd, with_adapter, wr, Ddi};
 use crate::nt::ntos::{self, NtStatus};
 
@@ -65,6 +65,9 @@ const DDI_BUILD_PAGING_BUFFER: Ddi = Ddi(0, 0xE0);
 const DDI_SUBMIT_COMMAND_VIRTUAL: Ddi = Ddi(0, 0x2D0);
 const DDI_SET_ROOT_PAGE_TABLE: Ddi = Ddi(0, 0x2D8);
 const OP_VIRTUAL_TRANSFER: u32 = 8;
+const OP_INIT_CONTEXT_RESOURCE: u32 = 10;
+const OP_UPDATE_PAGE_TABLE: u32 = 11;
+const OP_NOTIFY_RESIDENCY: u32 = 15;
 const SYSTEM_TO_LOCAL: u32 = 1;
 const SUBMIT_PAGING: u32 = 1;
 const STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: NtStatus = 0xC01E_0001u32 as i32;
@@ -212,7 +215,7 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
         height: h,
         primary: primary.primary.h_allocation,
         vram: primary.address,
-        fence: fence_done(id),
+        fence: engine_fence_done(id, sys.node),
         chunk: gobs,
         pending: None,
         presents: 0,
@@ -222,6 +225,12 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
 
 pub fn running(id: usize) -> bool {
     ENGINES.lock().contains_key(&id)
+}
+
+/// The video memory the engine's page tables take while it runs: (segment,
+/// start, end).
+pub fn video_in_use(id: usize) -> Option<(u32, u64, u64)> {
+    running(id).then_some((2, ROOT, LEAF + LEAF_ENTRIES as u64 * 8))
 }
 
 /// The desktop changed [x, x+w) x [y, y+h) of the shadow `src` (pitch
@@ -272,7 +281,7 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
         // The next slot, once the copy it last held is done (with SLOTS of
         // them, normally long since).
         let k = slot_of(e.fence.wrapping_add(1).max(1));
-        if !wait_fence(id, e.slot_fence[k], WAIT_MS) {
+        if !wait_node_fence(id, e.node, e.slot_fence[k], WAIT_MS) {
             e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
             e.skipped += 1;
             break;
@@ -300,11 +309,11 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
     e.presents += 1;
     if e.presents == 1 || e.presents % 500 == 0 {
         note(id, format!("GpuMmu present {}: ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, up to {} block(s) a copy",
-            e.presents, x0, y0, x1, y1, e.fence, fence_done(id), e.skipped, e.chunk));
+            e.presents, x0, y0, x1, y1, e.fence, engine_fence_done(id, e.node), e.skipped, e.chunk));
         if e.presents == 1 && ntos::tracing() {
             // Whether the copy arrived: the primary's first changed GOB,
             // read back through PRAMIN, beside the staging surface's.
-            let done = wait_fence(id, e.fence, 500);
+            let done = wait_node_fence(id, e.node, e.fence, 500);
             let at = gob_offset(x0 * 4, y0, e.gobs) as u64;
             let vram = pramin_read(id, e.vram + at, 16);
             let sys = unsafe { core::slice::from_raw_parts((e.staging.va + at) as *const u8, 16) };
@@ -312,6 +321,169 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
                 if done { "done" } else { "NOT done in 500 ms" }, y0, vram, sys));
             super::gpu::log_channels(id, "after the first present");
         }
+    }
+}
+
+/// A context allocation's first contents: the driver's INIT_CONTEXT_RESOURCE
+/// paging buffer for it (at `address` in segment `segment`, mapped at GPU
+/// `va` in its process's space), run on the paging engine and waited for.
+/// Ok: its fence.
+///
+/// DXGK_BUILDPAGINGBUFFER_INITCONTEXTRESOURCE (at 0x28, checked with MSVC
+/// against the WDK): hAllocation 0x28, Destination.SegmentId 0x30,
+/// SegmentAddress 0x38, VirtualAddress 0x40 (no CPU mapping: 0),
+/// GpuVirtualAddress 0x48.
+pub fn init_context_resource(id: usize, driver: u64, segment: u32, address: u64, va: u64) -> Result<u32, String> {
+    paging_op(id, OP_INIT_CONTEXT_RESOURCE, "init context resource", &|q| unsafe {
+        wr::<u64>(q, 0x28, driver);
+        wr::<u32>(q, 0x30, segment);
+        wr::<u64>(q, 0x38, address);
+        wr::<u64>(q, 0x48, va);
+    })
+}
+
+/// Tell the driver an allocation it asked to hear about
+/// (ExplicitResidencyNotification) is resident at `address` in segment
+/// `segment`, or no longer is: NOTIFY_RESIDENCY, whose paging buffer (if
+/// any) is run and waited for. NVIDIA learns its graphics context's
+/// physical address this way, and hands it to its resource manager to
+/// initialize the context there.
+///
+/// DXGK_BUILDPAGINGBUFFER_NOTIFYRESIDENCY (MSVC-checked): hAllocation 0x28,
+/// PhysicalAddress.SegmentId 0x30, .SegmentOffset 0x38, Resident bit 0 of 0x40.
+pub fn notify_residency(id: usize, driver: u64, segment: u32, address: u64, resident: bool) -> Result<u32, String> {
+    paging_op(id, OP_NOTIFY_RESIDENCY, "notify residency", &|q| unsafe {
+        wr::<u64>(q, 0x28, driver);
+        wr::<u32>(q, 0x30, segment);
+        wr::<u64>(q, 0x38, address);
+        wr::<u32>(q, 0x40, resident as u32);
+    })
+}
+
+/// The driver's own leaf entries for `pages` video memory pages of its
+/// allocation `driver` (from `offset` bytes in it, at `address`), as
+/// written at index `start` of the leaf at video memory `leaf`: an
+/// UPDATE_PAGE_TABLE paging buffer is built, not submitted, and NVIDIA's
+/// starts with the entries it would write, 8 bytes each. That's how the
+/// allocation's memory kind (block-linear layouts) reaches the tables.
+///
+/// DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (at 0x28): PageTableLevel 0,
+/// hAllocation 8, PageTableAddress 0x10 (SegmentId, then SegmentOffset at
+/// 0x18), pPageTableEntries 0x20, StartIndex 0x28, NumPageTableEntries
+/// 0x2C, Flags 0x34, DriverProtection 0x38, AllocationOffsetInBytes 0x40,
+/// hProcess 0x48, UpdateMode 0x50, pPageTableEntries64KB 0x58,
+/// FirstPteVirtualAddress 0x60. DXGK_PTE (0x10): flags (Valid 0, Segment
+/// 5-9), then PageAddress (>> 12).
+pub fn encode_video_entries(id: usize, driver: u64, process: u64, offset: u64, address: u64, pages: u32, leaf: u64, start: u32, va: u64) -> Result<Vec<u64>, String> {
+    const SEGMENT: u64 = 2;
+    let mut engines = ENGINES.lock();
+    let e = engines.get_mut(&id).ok_or_else(|| String::from("no paging engine running"))?;
+    let k = slot_of(e.fence.wrapping_add(1).max(1));
+    if !wait_node_fence(id, e.node, e.slot_fence[k], 500) {
+        return Err(format!("the paging buffer slot's last copy (fence {}) isn't done", e.slot_fence[k]));
+    }
+    if pages as usize * 8 > e.slot {
+        return Err(format!("{} entries don't fit a paging buffer slot", pages));
+    }
+    let base = e.dma.va + (k * e.slot) as u64;
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages as usize * 8) };
+    let mut ptes = vec![0u8; pages as usize * 0x10];
+    for i in 0..pages as usize {
+        let flags: u64 = 1 | (SEGMENT << 5);
+        ptes[i * 0x10..i * 0x10 + 8].copy_from_slice(&flags.to_le_bytes());
+        ptes[i * 0x10 + 8..i * 0x10 + 16].copy_from_slice(&((address >> 12) + i as u64).to_le_bytes());
+    }
+    // The 64 KiB-page entries beside them: none valid (NVIDIA reads them).
+    let mut big = vec![0u8; ptes.len()];
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, base);
+        wr::<u32>(q, 8, e.slot as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u32>(q, 0x1C, OP_UPDATE_PAGE_TABLE);
+        let u = q.add(0x28);
+        wr::<u32>(u, 0, 0);
+        wr::<u64>(u, 8, driver);
+        wr::<u32>(u, 0x10, SEGMENT as u32);
+        wr::<u64>(u, 0x18, leaf);
+        wr::<u64>(u, 0x20, ptes.as_mut_ptr() as u64);
+        wr::<u32>(u, 0x28, start);
+        wr::<u32>(u, 0x2C, pages);
+        wr::<u64>(u, 0x40, offset);
+        wr::<u64>(u, 0x48, process);
+        wr::<u32>(u, 0x50, 2); // DXGK_PAGETABLEUPDATE_GPU_PHYSICAL
+        wr::<u64>(u, 0x58, big.as_mut_ptr() as u64);
+        wr::<u64>(u, 0x60, va);
+        wr::<u64>(q, 0x128, e.context);
+        wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);
+    }
+    let st = ntos::with_kernel_gs(|| call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr()))?;
+    if st < 0 {
+        return Err(format!("DxgkDdiBuildPagingBuffer (update page table) -> {:#010x}", st as u32));
+    }
+    let used = unsafe { rd::<u64>(a.as_ptr(), 0) }.wrapping_sub(base);
+    if used < pages as u64 * 8 {
+        return Err(format!("its paging buffer is {} bytes, short of {} entries", used, pages));
+    }
+    Ok((0..pages as u64).map(|i| unsafe { core::ptr::read_volatile((base + i * 8) as *const u64) }).collect())
+}
+
+/// One of the driver's paging operations: the arguments (`set` fills in
+/// the operation's own fields), its paging buffer built in an engine slot,
+/// submitted and waited for (a second at most). Ok(0): the driver did it
+/// without the GPU.
+fn paging_op(id: usize, op: u32, what: &str, set: &dyn Fn(*mut u8)) -> Result<u32, String> {
+    let mut engines = ENGINES.lock();
+    let e = engines.get_mut(&id).ok_or_else(|| String::from("no paging engine running"))?;
+    let k = slot_of(e.fence.wrapping_add(1).max(1));
+    if !wait_node_fence(id, e.node, e.slot_fence[k], 500) {
+        return Err(format!("the paging buffer slot's last copy (fence {}) isn't done", e.slot_fence[k]));
+    }
+    let base = e.dma.va + (k * e.slot) as u64;
+    let mut a = vec![0u8; 0x140];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, base);
+        wr::<u32>(q, 8, e.slot as u32);
+        wr::<u64>(q, 0x10, e.private.as_mut_ptr() as u64);
+        wr::<u32>(q, 0x18, e.private.len() as u32);
+        wr::<u32>(q, 0x1C, op);
+        set(q);
+        wr::<u64>(q, 0x128, e.context);
+        wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);
+    }
+    let st = ntos::with_kernel_gs(|| call(id, DDI_BUILD_PAGING_BUFFER, None, a.as_mut_ptr()))?;
+    if st < 0 {
+        return Err(format!("DxgkDdiBuildPagingBuffer ({}) -> {:#010x}", what, st as u32));
+    }
+    let (dma_end, priv_end): (u64, u64) = unsafe { (rd(a.as_ptr(), 0), rd(a.as_ptr(), 0x10)) };
+    let used = dma_end.wrapping_sub(base);
+    let pused = priv_end.wrapping_sub(e.private.as_ptr() as u64);
+    if used == 0 {
+        // Nothing for the GPU to do: the driver did it itself.
+        return Ok(0);
+    }
+    if used > e.slot as u64 {
+        return Err(format!("its paging buffer is {} bytes", used));
+    }
+    // While this is new: what the driver asked the GPU to do for it.
+    let words: Vec<String> = (0..(used / 4).min(48))
+        .map(|i| format!("{:08x}", unsafe { core::ptr::read_volatile((base + i * 4) as *const u32) }))
+        .collect();
+    super::note(id, format!("  {} paging buffer ({} bytes, {} private): {}", what, used, pused, words.join(" ")));
+    let fence = submit(id, e, k, used, pused)?;
+    e.slot_fence[k] = fence;
+    let start = crate::arch::time::now_ms();
+    loop {
+        if super::gpu::node_fence_done(id, e.node).wrapping_sub(fence) as i32 >= 0 {
+            return Ok(fence);
+        }
+        if crate::arch::time::now_ms() - start > 1000 {
+            return Err(format!("its paging buffer ({} bytes, fence {}) wasn't done in a second", used, fence));
+        }
+        core::hint::spin_loop();
     }
 }
 
@@ -371,7 +543,10 @@ fn build_transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -
 /// has one buffer (NVIDIA's transfers use none): when there is some, the
 /// copy is waited for before it's reused.
 fn submit(id: usize, e: &mut Engine, k: usize, used: u64, pused: u64) -> Result<u32, String> {
-    let fence = e.fence.wrapping_add(1).max(1);
+    // From the node's one sequence, taken and submitted under one lock:
+    // programs' contexts can be on this node too (submit.rs).
+    let one = super::gpu::SUBMIT.lock();
+    let fence = super::submit::next_fence(id, e.node);
     let mut v = [0u8; 0x40];
     unsafe {
         let q = v.as_mut_ptr();
@@ -384,13 +559,15 @@ fn submit(id: usize, e: &mut Engine, k: usize, used: u64, pused: u64) -> Result<
         wr::<u32>(q, 0x34, SUBMIT_PAGING);
         wr::<u32>(q, 0x3C, e.node);
     }
-    let st = ntos::with_kernel_gs(|| call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()))?;
+    let st = ntos::with_kernel_gs(|| call(id, DDI_SUBMIT_COMMAND_VIRTUAL, None, v.as_mut_ptr()));
+    drop(one);
+    let st = st?;
     if st < 0 {
         return Err(format!("DxgkDdiSubmitCommandVirtual -> {:#010x}", st as u32));
     }
     e.fence = fence;
     if pused > 0 {
-        wait_fence(id, fence, WAIT_MS);
+        wait_node_fence(id, e.node, fence, WAIT_MS);
     }
     Ok(fence)
 }
@@ -411,7 +588,7 @@ fn gob_offset(xb: usize, y: usize, gobs: usize) -> usize {
 /// the system context goes with the device.)
 pub fn stop(id: usize) {
     let Some(e) = ENGINES.lock().remove(&id) else { return };
-    let done = wait_fence(id, e.fence, 1000);
+    let done = wait_node_fence(id, e.node, e.fence, 1000);
     note(id, format!("GpuMmu present engine stopped: {} present(s), {} waited, fence {} {}", e.presents, e.skipped, e.fence, if done { "done" } else { "NOT done" }));
     if !done {
         // The GPU may still read them.

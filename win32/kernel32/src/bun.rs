@@ -123,6 +123,16 @@ pub extern "system" fn Process32NextW(_snap: Handle, _entry: *mut u8) -> Bool {
 }
 
 #[no_mangle]
+pub extern "system" fn Module32First(_snap: Handle, _entry: *mut u8) -> Bool {
+    no_more()
+}
+
+#[no_mangle]
+pub extern "system" fn Module32Next(_snap: Handle, _entry: *mut u8) -> Bool {
+    no_more()
+}
+
+#[no_mangle]
 pub extern "system" fn Thread32First(_snap: Handle, _entry: *mut u8) -> Bool {
     no_more()
 }
@@ -132,17 +142,30 @@ pub extern "system" fn Thread32Next(_snap: Handle, _entry: *mut u8) -> Bool {
     no_more()
 }
 
-/// The modules of this process: its EXE (DLLs aren't listed yet).
+/// The modules of this process (this process only): the EXE, then its DLLs
+/// in load order.
 #[no_mangle]
 pub unsafe extern "system" fn K32EnumProcessModules(_process: Handle, modules: *mut Handle, bytes: u32, needed: *mut u32) -> Bool {
-    let exe = unsafe { crate::module::GetModuleHandleW(core::ptr::null()) };
+    let room = bytes as usize / 8;
+    let mut n = 0usize;
+    crate::module::modules(|base, _, _, _| {
+        if n < room && !modules.is_null() {
+            unsafe { *modules.add(n) = base };
+        }
+        n += 1;
+        true
+    });
     if !needed.is_null() {
-        unsafe { *needed = 8 };
-    }
-    if bytes >= 8 && !modules.is_null() {
-        unsafe { *modules = exe };
+        unsafe { *needed = (n * 8) as u32 };
     }
     1
+}
+
+/// The filter (32-bit, 64-bit or all) changes nothing: every module here
+/// is 64-bit.
+#[no_mangle]
+pub unsafe extern "system" fn K32EnumProcessModulesEx(process: Handle, modules: *mut Handle, bytes: u32, needed: *mut u32, _filter: u32) -> Bool {
+    unsafe { K32EnumProcessModules(process, modules, bytes, needed) }
 }
 
 /// A module's file name without its folder.

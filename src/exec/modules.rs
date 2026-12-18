@@ -554,7 +554,47 @@ impl Linker {
         let idx = self.push_module(String::from(name), path, base, size, entry, false, pe);
         // Registered before its imports bind, so an import cycle ends here.
         self.bind_imports(mem, idx)?;
+        self.load_forward_targets(mem, idx)?;
         Ok(Some(idx))
+    }
+
+    /// The DLLs module `idx`'s exports forward to, loaded now as its
+    /// dependencies: then they're linked, given TLS indexes and initialized
+    /// with it, rather than turning up unprepared when GetProcAddress
+    /// follows a forwarder (crypt32 to secur32, whose Rust runtime uses TLS).
+    fn load_forward_targets<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, idx: usize) -> Result<(), &'static str> {
+        let (base, dir, range) = {
+            let m = &self.modules[idx];
+            (m.base, m.pe.export_dir, m.pe.export_dir_range)
+        };
+        let Some((lo, hi)) = range else { return Ok(()) };
+        if dir == 0 {
+            return Ok(());
+        }
+        let count = read_u32(base + dir as u64 + 0x14) as u64;
+        let functions = base + read_u32(base + dir as u64 + 0x1C) as u64;
+        let mut targets: Vec<String> = Vec::new();
+        for i in 0..count.min(0x1_0000) {
+            let rva = read_u32(functions + i * 4);
+            if rva < lo || rva >= hi {
+                continue;
+            }
+            let target = read_cstr(base + rva as u64);
+            if let Some(dot) = target.rfind('.') {
+                let dll = normalize(&target[..dot]);
+                if dll != self.modules[idx].name && !targets.contains(&dll) {
+                    targets.push(dll);
+                }
+            }
+        }
+        for dll in targets {
+            if let Some(dep) = self.provider(mem, &dll)?.real {
+                if dep != idx && !self.modules[idx].deps.contains(&dep) {
+                    self.modules[idx].deps.push(dep);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Can an image of `size` go at `base`? Not below 4 GiB, nor in the

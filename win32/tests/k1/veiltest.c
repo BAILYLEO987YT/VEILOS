@@ -996,6 +996,16 @@ static VOID WtThread(PVOID ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+// A system thread's KeGetCurrentThread, which a driver stopping may wait on
+// for the thread to end (NVIDIA's display driver does).
+static PKTHREAD volatile g_wt_self;
+
+static VOID WtSelfThread(PVOID ctx) {
+    UNREFERENCED_PARAMETER(ctx);
+    g_wt_self = KeGetCurrentThread();
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 static VOID WtWork(PDEVICE_OBJECT dev, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev); UNREFERENCED_PARAMETER(ctx);
     KeSetEvent(&g_wt_event, IO_NO_INCREMENT, FALSE);
@@ -1023,6 +1033,27 @@ static ULONG WaitTest(PDEVICE_OBJECT dev) {
             if (st == STATUS_SUCCESS && g_thread_value == 9) mask |= 1;
             ObDereferenceObject(obj);
             ZwClose(th);
+        }
+    }
+
+    // Its KeGetCurrentThread is the object its handle names, and waiting on
+    // it ends when the thread does.
+    {
+        HANDLE th;
+        PVOID obj;
+        g_wt_self = NULL;
+        if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, WtSelfThread, NULL)) &&
+            NT_SUCCESS(ObReferenceObjectByHandle(th, SYNCHRONIZE, NULL, KernelMode, &obj, NULL))) {
+            ZwClose(th);
+            for (int i = 0; i < 200 && !g_wt_self; i++) {
+                LARGE_INTEGER ms;
+                ms.QuadPart = -10000LL;
+                KeDelayExecutionThread(KernelMode, FALSE, &ms);
+            }
+            st = g_wt_self ? KeWaitForSingleObject(g_wt_self, Executive, KernelMode, FALSE, &two_s) : STATUS_UNSUCCESSFUL;
+            DbgPrint("veiltest: a system thread's own object %p, its handle's %p, wait %08lx\n", g_wt_self, obj, st);
+            if (st == STATUS_SUCCESS && (PVOID)g_wt_self == obj) mask |= 0x40;
+            ObDereferenceObject(obj);
         }
     }
 
@@ -1059,7 +1090,7 @@ static ULONG WaitTest(PDEVICE_OBJECT dev) {
 
     // GS inside a program's request (after the system call's swapgs).
     if (KeGetCurrentThread() && KeGetCurrentThread() != g_sys_kthread && KeGetPcr()->Self == KeGetPcr()) mask |= 0x20;
-    DbgPrint("veiltest: waits inside a request: %lx of 3f\n", mask);
+    DbgPrint("veiltest: waits inside a request: %lx of 7f\n", mask);
     return mask;
 }
 

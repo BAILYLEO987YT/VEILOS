@@ -132,6 +132,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_GPU3D => crate::nt::gpu3d::call(&proc, a0, a1, a2, a3),
         sys::VEIL_SOUND => crate::nt::sound::call(&proc, a0, a1, a2, a3),
         sys::VEIL_CRED => crate::security::credentials::call(&proc, a0, a1, a2, a3),
+        sys::VEIL_D3DKMT => crate::nt::dxgk::kmt::call(&proc, a0, a1),
         sys::VEIL_CREATE_THREAD => crate::nt::process::create_thread(&proc, a0, a1, a2, a3),
         sys::VEIL_CREATE_PROCESS => crate::nt::process::create_process(&proc, a0, a1),
         sys::VEIL_CREATE_PIPE => crate::nt::process::create_pipe(&proc, a0, a1, a2),
