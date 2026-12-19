@@ -2222,6 +2222,9 @@ to `veil_abi`).
   linked by `rust-lld` and by `lld-link` differs only in its timestamps,
   debug-info signature and checksum, so the committed test binaries were
   left as they are.
+  On a Windows machine in Git Bash, `win_bridge` (clang, `lld-link`,
+  `llvm-lib`, `veilpack pack --windows`) and `hello_native` (C, and Rust
+  with `rust-lld`) built and passed `veilpack check`.
 
 ## Proposed order
 
