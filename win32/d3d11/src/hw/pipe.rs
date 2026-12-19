@@ -53,25 +53,30 @@ impl Obj {
         let d = res.device();
         let mut a = [0u8; RTV_SIZE];
         let p = a.as_mut_ptr();
+        // A cube texture's views are of the cube kind (faces as slices).
         let rd = match dim {
             DIM_BUFFER => RES_BUFFER,
             DIM_TEXTURE1D => RES_TEXTURE1D,
             DIM_TEXTURE3D => RES_TEXTURE3D,
+            _ if res.cube => RES_TEXTURECUBE,
             _ => RES_TEXTURE2D,
         };
         unsafe {
             w64(p, RTV_RESOURCE, res.h() as u64);
             w32(p, RTV_FORMAT, format);
             w32(p, RTV_DIM, rd);
-            if rd == RES_BUFFER {
-                w32(p, RTV_BUF_FIRST, first);
-                w32(p, RTV_BUF_NUM, count);
-            } else {
-                // Tex1D, Tex2D and Tex3D views: (mip, first, count) alike.
-                w32(p, RTV_T2_MIP, mip);
-                w32(p, RTV_T2_FIRST, first);
-                w32(p, RTV_T2_ARRAY, count.max(1));
+            let (m, f, n) = match rd {
+                RES_BUFFER => (usize::MAX, RTV_BUF_FIRST, RTV_BUF_NUM),
+                RES_TEXTURE1D => (RTV_T1_MIP, RTV_T1_FIRST, RTV_T1_ARRAY),
+                RES_TEXTURE3D => (RTV_T3_MIP, RTV_T3_FIRST, RTV_T3_SIZE),
+                RES_TEXTURECUBE => (RTV_CUBE_MIP, RTV_CUBE_FIRST, RTV_CUBE_ARRAY),
+                _ => (RTV_T2_MIP, RTV_T2_FIRST, RTV_T2_ARRAY),
+            };
+            if m != usize::MAX {
+                w32(p, m, mip);
             }
+            w32(p, f, first);
+            w32(p, n, if rd == RES_BUFFER { count } else { count.max(1) });
         }
         let drv = d.drv();
         let size = ddi!(d, DF_CALC_RTV_SIZE, fn(H, *const u8) -> usize, drv, p);
@@ -130,6 +135,14 @@ impl Obj {
                     w32(p, SRV_T3_MIP, v.mip);
                     w32(p, SRV_T3_MIPS, v.mips);
                 }
+                // A cube, a cube array (its first face and how many cubes).
+                9 | 10 => {
+                    w32(p, SRV_DIM, RES_TEXTURECUBE);
+                    w32(p, SRV_CUBE_MIP, v.mip);
+                    w32(p, SRV_CUBE_MIPS, v.mips);
+                    w32(p, SRV_CUBE_FIRST, if v.dim == 10 { v.first } else { 0 });
+                    w32(p, SRV_CUBE_NUM, if v.dim == 10 { v.slices } else { 1 });
+                }
                 _ => {
                     log(format!("shader resource views of dimension {} aren't on the GPU yet", v.dim));
                     return Err(E_NOTIMPL);
@@ -145,6 +158,22 @@ impl Obj {
         })
     }
 
+    /// A query (D3D11_QUERY `kind`, D3D11_QUERY_MISC `misc`) on the driver.
+    pub fn query(d: &mut Device, kind: u32, misc: u32) -> Result<Obj, i32> {
+        let mut a = [0u8; CQ_SIZE];
+        let p = a.as_mut_ptr();
+        unsafe {
+            // The API's pipeline statistics are Direct3D 11's (with the
+            // hull, domain and compute counts); the rest number alike.
+            w32(p, CQ_QUERY, if kind == 4 { QUERY_PIPELINESTATS_11 } else { kind });
+            w32(p, CQ_MISC, misc);
+            w32(p, CQ_CONTEXT_TYPE, 0);
+        }
+        let drv = d.drv();
+        let size = ddi!(d, DF_CALC_QUERY_SIZE, fn(H, *const u8) -> usize, drv, p);
+        Obj::make(d, "CreateQuery", size, DF_DESTROY_QUERY, |d, drv, h| ddi!(d, DF_CREATE_QUERY, fn(H, *const u8, H, H) -> (), drv, p, h, h))
+    }
+
     /// A depth-stencil view of `res`, as `v` describes it.
     pub fn depth_stencil(res: &Res, v: &crate::res::View) -> Result<Obj, i32> {
         let d = res.device();
@@ -153,8 +182,13 @@ impl Obj {
         unsafe {
             w64(p, DSV_RESOURCE, res.h() as u64);
             w32(p, DSV_FORMAT, v.format);
-            // D3D11_DSV_DIMENSION: 1, 2 1D (array); 3-6 2D (array, MS).
-            w32(p, DSV_DIM, if v.dim <= 2 { RES_TEXTURE1D } else { RES_TEXTURE2D });
+            // D3D11_DSV_DIMENSION: 1, 2 1D (array); 3-6 2D (array, MS); a
+            // cube texture's are of the cube kind. Their (mip, first slice,
+            // count) sit alike in each.
+            let dim = if v.dim <= 2 { RES_TEXTURE1D } else if res.cube { RES_TEXTURECUBE } else { RES_TEXTURE2D };
+            w32(p, DSV_DIM, dim);
+            const _: () = assert!(DSV_CUBE_MIP == DSV_T2_MIP && DSV_CUBE_FIRST == DSV_T2_FIRST && DSV_CUBE_ARRAY == DSV_T2_ARRAY);
+            const _: () = assert!(DSV_T1_MIP == DSV_T2_MIP && DSV_T1_FIRST == DSV_T2_FIRST && DSV_T1_ARRAY == DSV_T2_ARRAY);
             w32(p, DSV_FLAGS, (if v.flags & 1 != 0 { DSV_READ_ONLY_DEPTH } else { 0 }) | (if v.flags & 2 != 0 { DSV_READ_ONLY_STENCIL } else { 0 }));
             w32(p, DSV_T2_MIP, v.mip);
             w32(p, DSV_T2_FIRST, v.first);
@@ -388,6 +422,8 @@ pub struct Bound {
     scissors: Vec<[i32; 4]>,
     rtvs: Vec<H>,
     dsv: H,
+    /// The predicate and the value that skips draws.
+    predicate: (H, i32),
     /// Resources drawn into since they were last read through a view
     /// (the driver's told before they are: a read-after-write hazard).
     pub(super) written: Vec<H>,
@@ -407,6 +443,7 @@ impl Bound {
             || self.dss.0 == h
             || self.rtvs.contains(&h)
             || self.dsv == h
+            || self.predicate.0 == h
     }
 }
 
@@ -446,6 +483,13 @@ fn view_h(p: *mut Com) -> Result<H, String> {
 /// The resource a view is of: its driver handle.
 fn view_res_h(p: *mut Com) -> H {
     crate::res::view(p).and_then(|v| crate::res::resource(v.res).hw.as_ref().map(|r| r.h())).unwrap_or(0)
+}
+
+fn query_h(p: *mut Com) -> Result<H, String> {
+    if p.is_null() {
+        return Ok(0);
+    }
+    crate::state::query_hw(p).ok_or_else(|| String::from("a predicate that isn't on the GPU"))
 }
 
 fn state_h(p: *mut Com) -> Result<Option<H>, String> {
@@ -576,6 +620,11 @@ impl Device {
         if s.topology != self.bound.topology {
             ddi!(self, DF_IA_SET_TOPOLOGY, fn(H, u32) -> (), drv, s.topology);
             self.bound.topology = s.topology;
+        }
+        let predicate = (query_h(s.predicate.0)?, s.predicate.1);
+        if predicate != self.bound.predicate {
+            ddi!(self, DF_SET_PREDICATION, fn(H, H, i32) -> (), drv, predicate.0, predicate.1);
+            self.bound.predicate = predicate;
         }
 
         // Render targets (before the views read: their resources are then
@@ -722,6 +771,36 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
         }
     };
     trace(|| String::from("draw"));
+}
+
+impl Device {
+    pub fn query_begin(&mut self, q: &Obj) {
+        let drv = self.drv();
+        ddi!(self, DF_QUERY_BEGIN, fn(H, H) -> (), drv, q.h());
+    }
+
+    pub fn query_end(&mut self, q: &Obj) {
+        let drv = self.drv();
+        ddi!(self, DF_QUERY_END, fn(H, H) -> (), drv, q.h());
+    }
+
+    /// GetData: S_OK with the data, S_FALSE while the GPU's still on it
+    /// (the driver says so through SetErrorCb), or the driver's error.
+    pub fn query_data(&mut self, q: &Obj, data: *mut u8, size: u32, flags: u32) -> i32 {
+        let drv = self.drv();
+        let before = self.errors;
+        let f = if flags & 1 != 0 { GET_DATA_DO_NOT_FLUSH } else { 0 };
+        ddi!(self, DF_QUERY_GET_DATA, fn(H, H, *mut u8, u32, u32) -> (), drv, q.h(), data, size, f);
+        if self.errors == before {
+            S_OK
+        } else if self.error as u32 == ERR_WAS_STILL_DRAWING {
+            // Not an error the program sees: it asks again.
+            self.errors = before;
+            1
+        } else {
+            self.error
+        }
+    }
 }
 
 /// A draw that isn't on the GPU path yet (DrawAuto, indirect draws).

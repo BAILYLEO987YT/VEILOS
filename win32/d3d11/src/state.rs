@@ -351,18 +351,36 @@ fn data_size(q: u32) -> u32 {
     }
 }
 
+/// A query: its D3D11_QUERY and, on a GPU device, the driver's query.
+pub struct QueryBox {
+    kind: u32,
+    hw: Option<crate::hw::Obj>,
+}
+
+/// On a GPU device, the driver's query (`Err`: the driver's refusal).
+fn hw_query(this: *mut Com, d: &[u32; 2]) -> Result<Option<crate::hw::Obj>, i32> {
+    match crate::device::of(main_of(this)).hw.as_mut() {
+        Some(h) => crate::hw::Obj::query(h, d[0], d[1]).map(Some),
+        None => Ok(None),
+    }
+}
+
 pub unsafe extern "system" fn Dev_CreateQuery(this: *mut Com, d: *const [u32; 2], out: *mut *mut Com) -> i32 {
     if d.is_null() {
         return E_INVALIDARG;
     }
-    let q = unsafe { (*d)[0] };
-    if q > 7 {
+    let d = unsafe { *d };
+    if d[0] > 7 {
         return E_INVALIDARG;
     }
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11QUERY, &QUERY_IIDS, main_of(this), Body::Query(q)) };
+    let hw = match hw_query(this, &d) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    unsafe { *out = Com::new(&ID3D11QUERY, &QUERY_IIDS, main_of(this), Body::Query(Box::new(QueryBox { kind: d[0], hw }))) };
     S_OK
 }
 
@@ -370,22 +388,38 @@ pub unsafe extern "system" fn Dev_CreatePredicate(this: *mut Com, d: *const [u32
     if d.is_null() {
         return E_INVALIDARG;
     }
-    let q = unsafe { (*d)[0] };
-    if q != 5 && q != 7 {
+    let d = unsafe { *d };
+    if d[0] != 5 && d[0] != 7 {
         return E_INVALIDARG;
     }
     if out.is_null() {
         return S_FALSE;
     }
-    unsafe { *out = Com::new(&ID3D11PREDICATE, &PRED_IIDS, main_of(this), Body::Query(q)) };
+    let hw = match hw_query(this, &d) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    unsafe { *out = Com::new(&ID3D11PREDICATE, &PRED_IIDS, main_of(this), Body::Query(Box::new(QueryBox { kind: d[0], hw }))) };
     S_OK
 }
 
 fn query_kind(p: *mut Com) -> u32 {
     match body(p) {
-        Body::Query(q) => *q,
+        Body::Query(q) => q.kind,
         _ => 0,
     }
+}
+
+fn query_of<'a>(p: *mut Com) -> Option<&'a crate::hw::Obj> {
+    match body(p) {
+        Body::Query(q) => q.hw.as_ref(),
+        _ => None,
+    }
+}
+
+/// A predicate's driver query (hw/).
+pub fn query_hw(p: *mut Com) -> Option<crate::hw::H> {
+    query_of(p).map(|o| o.h())
 }
 
 pub unsafe extern "system" fn Async_GetDataSize(this: *mut Com) -> u32 {
@@ -401,6 +435,12 @@ pub unsafe extern "system" fn Query_GetDesc(this: *mut Com, out: *mut [u32; 2]) 
 pub unsafe extern "system" fn Ctx_Begin(this: *mut Com, q: *mut Com) {
     if let Some(d) = crate::deferred::of(this) {
         d.record(crate::deferred::Op::Begin(main_of(q)), false);
+        return;
+    }
+    // Events and timestamps have no beginning.
+    let k = query_kind(q);
+    if let (Some(o), Some(h), false) = (query_of(q), crate::device::of(main_of(this)).hw.as_mut(), k == 0 || k == 2) {
+        h.query_begin(o);
     }
 }
 
@@ -409,16 +449,29 @@ pub unsafe extern "system" fn Ctx_End(this: *mut Com, q: *mut Com) {
         d.record(crate::deferred::Op::End(main_of(q)), false);
         return;
     }
-    crate::device::of(main_of(this)).flush();
+    let dev = crate::device::of(main_of(this));
+    if let (Some(o), Some(h)) = (query_of(q), dev.hw.as_mut()) {
+        h.query_end(o);
+        return;
+    }
+    dev.flush();
 }
 
-/// Everything is done once flushed: events have happened, occlusion
-/// counts as visible, predicates pass, timestamps count microseconds.
-pub unsafe extern "system" fn Ctx_GetData(_this: *mut Com, q: *mut Com, data: *mut u8, size: u32, _flags: u32) -> i32 {
+/// On a GPU device, the driver's answer. Otherwise everything is done once
+/// flushed: events have happened, occlusion counts as visible, predicates
+/// pass, timestamps count microseconds.
+pub unsafe extern "system" fn Ctx_GetData(this: *mut Com, q: *mut Com, data: *mut u8, size: u32, flags: u32) -> i32 {
     if q.is_null() {
         return E_INVALIDARG;
     }
     let k = query_kind(q);
+    if let (Some(o), Some(h)) = (query_of(q), crate::device::of(main_of(this)).hw.as_mut()) {
+        if !data.is_null() && size != 0 && size < data_size(k) {
+            return E_INVALIDARG;
+        }
+        let n = if data.is_null() { 0 } else { data_size(k).min(size) };
+        return h.query_data(o, data, n, flags);
+    }
     if data.is_null() || size == 0 {
         return S_OK;
     }

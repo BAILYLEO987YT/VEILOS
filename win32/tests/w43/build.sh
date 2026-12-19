@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build the W43 test (W6a, WDDM_DESIGN.md): dxg1.exe, Direct3D 11 through
-# d3d11.dll on the GPU, copied to storage/tests. Then it runs on Windows,
+# Build the W43 tests (W6, WDDM_DESIGN.md): dxg1.exe (W6a) and dxg2.exe
+# (W6c, queries), Direct3D 11 through d3d11.dll on the GPU, copied to
+# storage/tests. Then it runs on Windows,
 # where Windows' D3D11 uses this machine's GPU: that checks the test itself
 # (output in build/, not kept: it describes this machine). Needs MSVC and
 # the Windows SDK. Run from anywhere.
@@ -16,6 +17,14 @@ export INCLUDE="$VC/include;$KITS/Include/$VER/ucrt;$KITS/Include/$VER/um;$KITS/
 export LIB="$VC/lib/x64;$KITS/Lib/$VER/ucrt/x64;$KITS/Lib/$VER/um/x64"
 "$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /D_CRT_SECURE_NO_WARNINGS dxg1.c /Fobuild/dxg1.obj /Febuild/dxg1.exe /link d3d11.lib dxguid.lib user32.lib /SUBSYSTEM:CONSOLE
 cp build/dxg1.exe "$OUT/"
+"$KITS/bin/$VER/x64/fxc.exe" /nologo /T vs_4_0 /E vs40_main /Fh build/dxg2_vs40_main.h /Vn vs40_main dxg2.hlsl >/dev/null
+"$KITS/bin/$VER/x64/fxc.exe" /nologo /T ps_4_0 /E ps40_main /Fh build/dxg2_ps40_main.h /Vn ps40_main dxg2.hlsl >/dev/null
+"$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /D_CRT_SECURE_NO_WARNINGS dxg2.c /Fobuild/dxg2.obj /Febuild/dxg2.exe /link d3d11.lib dxguid.lib user32.lib /SUBSYSTEM:CONSOLE
+cp build/dxg2.exe "$OUT/"
 (timeout 60 ./build/dxg1.exe >build/dxg1.out 2>&1; echo "exit $?" >>build/dxg1.out) || true
 grep -q "^dxg1: pass" build/dxg1.out || { echo "dxg1 fails on Windows:"; cat build/dxg1.out; exit 1; }
-echo "built: dxg1.exe (passes on Windows)"
+for m in "" warp; do
+    (timeout 60 ./build/dxg2.exe $m >build/dxg2$m.out 2>&1; echo "exit $?" >>build/dxg2$m.out) || true
+    grep -q "^dxg2: pass" build/dxg2$m.out || { echo "dxg2 $m fails on Windows:"; cat build/dxg2$m.out; exit 1; }
+done
+echo "built: dxg1.exe and dxg2.exe (pass on Windows)"

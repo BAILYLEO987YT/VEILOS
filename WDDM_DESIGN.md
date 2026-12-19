@@ -1053,6 +1053,57 @@ texture is most stretched. Direct3D leaves that calculation some leeway.
 The difference is the same whichever way the quad is split or its triangles
 ordered.
 
+### W6c: cube textures, queries and the CPU host aperture (2026-12-19)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Cube textures:** cube and cube-array textures, their shader resource
+  views, and render target and depth-stencil views of their faces. On the
+  driver a cube is its own kind of resource (`D3D10DDIRESOURCE_TEXTURECUBE`)
+  whose array size counts faces, and its views are of the cube kind too.
+- **Queries on the GPU:** events, occlusion counts, timestamps (with their
+  disjoint query) and pipeline statistics come from the driver
+  (`pfnCreateQuery`, `pfnQueryBegin`/`End`, `pfnQueryGetData`). A query
+  that isn't ready yet is reported through SetErrorCb as
+  `DXGI_DDI_ERR_WASSTILLDRAWING`, which becomes `S_FALSE` for the program.
+  The API's pipeline statistics query (4) is the DDI's Direct3D 11 one (8).
+- **Predication:** `SetPredication` goes to the driver at the next draw.
+  The predicate counts as bound, so it isn't destroyed while it's set.
+
+The kernel's VidMm gained the **CPU host aperture**. On the GTX 745,
+segment 2 is video memory the CPU can't address directly: it reaches it
+through a window on the card (BAR1; 3,584 pages at CPU 0xc02c0000), whose
+pages the driver points at video memory on request
+(`DxgkDdiMapCpuHostAperture`). `D3DKMTLock2` of a CPU-visible allocation
+in such a segment now takes aperture pages, has the driver map the
+allocation there, and gives the program those pages. They're unmapped
+(`DxgkDdiUnmapCpuHostAperture`) when the allocation goes. Before this,
+Lock2 refused, and NVIDIA's user-mode driver crashed on the refusal.
+Programs' new video-memory allocations are also cleared through the
+aperture now, so no program sees what another left there. Context
+allocations aren't cleared yet.
+
+Tests:
+
+- `dxg2` (`win32/tests/w43`, new) checks an event, exact occlusion counts
+  (4,096 and 2,048 samples), a predicated draw skipped and one drawn,
+  pipeline statistics and timestamps. It passes on Windows (the host GPU
+  and WARP).
+- `dx1 gpu` and `dx3 gpu` now really select VEILOS's GPU path (they set
+  `VEIL_D3D11` as `dx2` does; before, they ran on the software renderer).
+  `dx1`'s panel 10 now gives its second buffer zeroed data, since a buffer
+  made without data has undefined contents (on the GTX 745, NVIDIA's
+  reused memory read as 0xff). A failing `dx1` panel now prints where it
+  differs.
+- **QEMU:** `dx1`, `dx2` and `dx3` pass 36 of 36 on the software renderer.
+  The GPU path fails cleanly with no GPU, and with K4.
+- **GTX 745 (2026-12-19):** `dx1 gpu` and `dx3 gpu` pass 12 of 12, `dxg2`
+  passes, and `dx2 gpu` is 11 of 12 as in W6b (panel 2).
+
+Still not on the GPU: geometry, hull, domain and compute shaders, unordered
+access views, stream output, DrawAuto and indirect draws, and deferred
+contexts.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

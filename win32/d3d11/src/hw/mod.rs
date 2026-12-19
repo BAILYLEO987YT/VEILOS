@@ -985,7 +985,8 @@ unsafe extern "system" fn set_error_cb(rt: usize, hr: i32) {
     let d = dev(rt);
     d.error = hr;
     d.errors += 1;
-    if d.errors <= 20 {
+    // A query not ready yet isn't worth a line.
+    if d.errors <= 20 && hr as u32 != ERR_WAS_STILL_DRAWING {
         log(format!("the driver reports {:#x}", hr));
     }
 }
@@ -1004,6 +1005,8 @@ pub struct Res {
     bind: u32,
     /// The driver made it (so it's destroyed with it).
     made: bool,
+    /// A cube texture (its views are of the cube kind on the driver).
+    pub(crate) cube: bool,
     /// The Unmap function of the Map in effect.
     unmap: core::cell::Cell<usize>,
     /// For reading back (Present): a staging copy of subresource 0.
@@ -1051,11 +1054,11 @@ impl Res {
     /// subresource (the DDI's D3D10_DDIARG_SUBRESOURCE_UP: the same layout).
     pub fn new(d: &mut Device, desc: &Desc, init: *const u8) -> Result<Res, i32> {
         use crate::res::{DIM_BUFFER, DIM_TEXTURE1D, DIM_TEXTURE3D};
-        if desc.misc & 4 != 0 {
-            log(String::from("cube textures aren't on the GPU path yet"));
-            return Err(E_NOTIMPL);
-        }
+        // A cube texture is its own kind of resource on the driver, its
+        // array size counting faces (6 a cube), as Direct3D's does.
+        let cube = desc.misc & 4 != 0;
         let dim = match desc.dim {
+            _ if cube => RES_TEXTURECUBE,
             DIM_BUFFER => RES_BUFFER,
             DIM_TEXTURE1D => RES_TEXTURE1D,
             DIM_TEXTURE3D => RES_TEXTURE3D,
@@ -1090,7 +1093,7 @@ impl Res {
         }
         let drv = d.drv();
         let size = ddi!(d, DF_CALC_RESOURCE_SIZE, fn(H, *const u8) -> usize, drv, p).ok_or(E_NOTIMPL)?;
-        let mut r = Res { dev: d, mem: zeroed(size), usage: desc.usage, bind: ddi_bind(desc.bind), made: false, unmap: core::cell::Cell::new(0), readback: None };
+        let mut r = Res { dev: d, mem: zeroed(size), usage: desc.usage, bind: ddi_bind(desc.bind), made: false, cube, unmap: core::cell::Cell::new(0), readback: None };
         let h = r.h();
         let what = format!("CreateResource ({}x{} format {} usage {} bind {:#x})", desc.w, desc.h, desc.format, desc.usage, desc.bind);
         d.checked(&what, |d| ddi!(d, DF_CREATE_RESOURCE, fn(H, *const u8, H, H) -> (), drv, p, h, h))?.ok_or(E_NOTIMPL)?;
