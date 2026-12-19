@@ -44,8 +44,7 @@ if [ -z "$VEILPACK" ]; then
     fi
 fi
 if ! command -v "$VEILPACK" >/dev/null 2>&1; then
-    echo "veilpack wasn't found. Build it from the VEILOS repository (from outside it):" >&2
-    echo "  cargo build --release --manifest-path <VEILOS>/tools/veilpack/Cargo.toml" >&2
+    echo "veilpack wasn't found. Build it with:  sh $(cd "$VEIL_SDK" && pwd)/build_veilpack.sh" >&2
     echo "or set VEILPACK to it." >&2
     exit 1
 fi

@@ -3,24 +3,23 @@
 # storage/tests/vault_test/: vault_test.exe (the grant in its Security
 # profile), other/vault_test.exe (the same program and manifest in another
 # place: an exe claiming the id it isn't bound to) and vault_plain.exe (no
-# grant). Runs on Linux (clang, lld-link) and on Windows (Git Bash with LLVM
-# on the PATH).
+# grant). Runs on Linux and in Git Bash on Windows, with LLVM (clang, lld-link).
 #
-# Needs veilpack built first, from outside the repo (the repo's
-# .cargo/config.toml targets the kernel):
-#   cargo build --release --manifest-path tools/veilpack/Cargo.toml
+# Needs veilpack, built once with: sh sdk/build_veilpack.sh
 set -e
 cd "$(dirname "$0")"
 ROOT=../../..
 SDK=$ROOT/sdk
-VEILPACK=${VEILPACK:-$ROOT/tools/veilpack/target/release/veilpack}
+. "$ROOT/sdk/build_env.sh"
+CLANG=$(llvm_tool clang)
+LLD_LINK=$(llvm_tool lld-link)
 OUT=$ROOT/storage/tests/vault_test
 mkdir -p build "$OUT/other"
 CFLAGS="--target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall"
 
-clang $CFLAGS -I"$SDK/include" -c vault_test.c -o build/vault_test.obj
-lld-link /nologo /NODEFAULTLIB /ENTRY:veil_start /SUBSYSTEM:CONSOLE \
-    build/vault_test.obj "$SDK/lib/veil.lib" /OUT:build/vault_test.linked.exe
+"$CLANG" $CFLAGS -I"$SDK/include" -c vault_test.c -o build/vault_test.obj
+"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+    build/vault_test.obj "$SDK/lib/veil.lib" -out:build/vault_test.linked.exe
 "$VEILPACK" pack build/vault_test.linked.exe --manifest vault_test.toml -o "$OUT/vault_test.exe"
 cp "$OUT/vault_test.exe" "$OUT/other/vault_test.exe"
 "$VEILPACK" pack build/vault_test.linked.exe --manifest vault_plain.toml -o "$OUT/vault_plain.exe"

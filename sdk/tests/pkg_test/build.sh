@@ -10,17 +10,17 @@
 #                  hold.txt naming the installed app's notes.txt (tester's):
 #                  it keeps that file open for 60 s (see pkg_test.c)
 # The two keys are made fresh in build/ each time (never committed: they
-# are test keys, and a key is a secret). Runs on Linux (clang, lld-link)
-# and on Windows (Git Bash with LLVM on the PATH).
+# are test keys, and a key is a secret). Runs on Linux
+# and in Git Bash on Windows, with LLVM (clang, lld-link).
 #
-# Needs veilpack built first, from outside the repo (the repo's
-# .cargo/config.toml targets the kernel):
-#   cargo build --release --manifest-path tools/veilpack/Cargo.toml
+# Needs veilpack, built once with: sh sdk/build_veilpack.sh
 set -e
 cd "$(dirname "$0")"
 ROOT=../../..
 SDK=$ROOT/sdk
-VEILPACK=${VEILPACK:-$ROOT/tools/veilpack/target/release/veilpack}
+. "$ROOT/sdk/build_env.sh"
+CLANG=$(llvm_tool clang)
+LLD_LINK=$(llvm_tool lld-link)
 OUT=$ROOT/storage/tests/pkg_test
 CFLAGS="--target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall"
 rm -rf build
@@ -29,9 +29,9 @@ mkdir -p build/v1 build/v2 build/v3 "$OUT"
 for v in 1 2 3; do
     exe=pkg_test.exe
     [ $v = 3 ] && exe=pkg_main.exe
-    clang $CFLAGS -DPKG_VERSION="\"$v.0\"" -DPKG_EXE="\"$exe\"" -I"$SDK/include" -c pkg_test.c -o build/v$v/pkg_test.obj
-    lld-link /nologo /NODEFAULTLIB /ENTRY:veil_start /SUBSYSTEM:CONSOLE \
-        build/v$v/pkg_test.obj "$SDK/lib/veil.lib" /OUT:build/v$v/linked.exe
+    "$CLANG" $CFLAGS -DPKG_VERSION="\"$v.0\"" -DPKG_EXE="\"$exe\"" -I"$SDK/include" -c pkg_test.c -o build/v$v/pkg_test.obj
+    "$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+        build/v$v/pkg_test.obj "$SDK/lib/veil.lib" -out:build/v$v/linked.exe
 done
 "$VEILPACK" pack build/v1/linked.exe --manifest pkg_test_v1.toml -o build/v1/pkg_test.exe
 "$VEILPACK" pack build/v2/linked.exe --manifest pkg_test_v2.toml -o build/v2/pkg_test.exe

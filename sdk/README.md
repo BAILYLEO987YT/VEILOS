@@ -13,6 +13,8 @@ What is in this folder:
 |---|---|
 | [`templates/c`](templates/c), [`templates/rust`](templates/rust) | The same small app in each language, ready to copy: a window from a VSH script, a counter kept in a file, a build script that makes the package |
 | [`new_app.sh`](new_app.sh) | Copies a template to a new folder with your app's ID and name |
+| [`build_veilpack.sh`](build_veilpack.sh) | Builds `veilpack`, the packaging tool, once |
+| [`build_env.sh`](build_env.sh) | What the build scripts in `tests` and `examples` share: finding LLVM and veilpack, and Git Bash's path rules |
 | [`include/veil.h`](include/veil.h) | The C interface: every call, struct and constant, each documented |
 | [`lib/veil.lib`](lib/veil.lib), [`lib/veil.def`](lib/veil.def) | The import library C programs link with |
 | [`veil`](veil) | The Rust crate: safe wrappers over every call, a heap, a panic handler, `veil::main!` |
@@ -43,17 +45,19 @@ run every command in this guide from a Git Bash window there. You need:
   installer also asks for the Visual Studio C++ Build Tools: install them,
   since cargo links its build scripts (and `veilpack`) as ordinary Windows
   programs.
-- **veilpack**, the VEILOS packaging tool. Build it once from the VEILOS
-  repository, from a folder *outside* the repository (the repository's
-  `.cargo/config.toml` builds for the kernel's target):
+- **veilpack**, the VEILOS packaging tool. Build it once, in the VEILOS
+  folder:
 
   ```bash
-  cd /tmp && cargo build --release --manifest-path <VEILOS>/tools/veilpack/Cargo.toml
+  sh sdk/build_veilpack.sh
   ```
 
-  (In Git Bash, `cd ~` in place of `cd /tmp` works as well.) The build
-  scripts find it there (`veilpack`, or `veilpack.exe` on Windows), or on
-  your `PATH`, or wherever the `VEILPACK` environment variable says.
+  It runs cargo from a temporary folder outside the repository. Run inside
+  it, cargo would read the repository's `.cargo/config.toml`, which builds
+  for the kernel's bare-metal target, and fail with `can't find crate for
+  core`. The build scripts find veilpack where this puts it
+  (`tools/veilpack/target/release/`), or on your `PATH`, or wherever the
+  `VEILPACK` environment variable says.
 
 On Windows, keep the scripts' line endings as they are: a `.sh` file with
 Windows (CRLF) line endings stops with errors such as `$'\r': command not

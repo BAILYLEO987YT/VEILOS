@@ -2202,6 +2202,26 @@ to `veil_abi`).
   so building veilpack from inside the repository builds it for the
   kernel's target and fails with `can't find crate for core`; the guide's
   command runs it from outside.
+- *The rest of the SDK's build scripts on Windows.* The scripts under
+  `sdk/tests` and `sdk/examples` had the same faults as the templates:
+  slash flags for `lld-link` and `llvm-lib`, and LLVM by bare name. They
+  now take dash flags and source `sdk/build_env.sh`, which holds what they
+  share: Git Bash's path rewriting off, `llvm_tool` (LLVM in `LLVM_BIN`, on
+  `PATH` or in Program Files) and the veilpack lookup. Their paths are all
+  relative, which Windows programs take as they are, so none needed
+  converting. The Rust tests and `hello-rust` link with `rust-lld`, like
+  the template. `sdk/build_veilpack.sh` builds veilpack from an empty
+  folder outside the repository, so the trap above can't happen, and every
+  "veilpack wasn't found" message names it. `ui_demo` no longer compiled
+  (sec.input added `Event::Field`, and its `match` didn't cover it); it now
+  ignores that event, as it has no field elements.
+  *Checked*: every script built on Linux and under the simulated Git Bash
+  (now with `llvm-lib` and cargo wrapped as Windows programs too, and LLVM
+  off `PATH`), where the old scripts fail on `/nologo`. Slash and dash
+  flags give byte-identical links (`-timestamp:1`), and `hello_native_rs`
+  linked by `rust-lld` and by `lld-link` differs only in its timestamps,
+  debug-info signature and checksum, so the committed test binaries were
+  left as they are.
 
 ## Proposed order
 
