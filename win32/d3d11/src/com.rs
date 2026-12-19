@@ -56,7 +56,7 @@ pub enum Body {
     State(Box<crate::state::StateBox>),
     Shader(Box<crate::shader::ShaderObj>),
     InputLayout(Box<crate::state::InputLayout>),
-    Query(u32),
+    Query(Box<crate::state::QueryBox>),
     ClassLinkage,
     Deferred(Box<crate::deferred::Deferred>),
     CommandList(Box<alloc::vec::Vec<crate::deferred::Cmd>>),

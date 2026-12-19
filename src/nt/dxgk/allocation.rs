@@ -70,7 +70,7 @@ use spin::Mutex;
 use nt_abi::{status, NtStatus};
 
 use super::kmt::{new_handle, put32, put64, read_args, u32_at, u64_at, write_user, MAX_PRIVATE};
-use super::{ddi, note, rd, vram, wr, Ddi, DDI_CREATE_ALLOCATION, DDI_DESTROY_ALLOCATION, STATUS_NOT_SUPPORTED};
+use super::{ddi, note, rd, vram, with_adapter, wr, Ddi, DDI_CREATE_ALLOCATION, DDI_DESTROY_ALLOCATION, STATUS_NOT_SUPPORTED};
 use crate::nt::ntos::ke;
 
 const DDI_OPEN_ALLOCATION: Ddi = Ddi(0, 0x198);
@@ -112,6 +112,9 @@ struct Allocation {
     flags: u32,
     /// Where Lock2 mapped it in the program (0: not yet).
     user: u64,
+    /// The CPU host aperture pages Lock2 had the driver map it at (first,
+    /// count).
+    aperture: Option<(u32, u32)>,
     /// GPU virtual ranges taken for it (MapGpuVirtualAddress).
     gpu: Vec<u64>,
 }
@@ -196,6 +199,9 @@ fn release(a: &Allocation) {
     super::procmmu::unmap_owner(a.adapter, a.handle as u64);
     if a.user != 0 {
         crate::nt::ntos::mm::unmap_from_program(a.user);
+    }
+    if let Some((first, count)) = a.aperture {
+        unmap_aperture(a.adapter, a.segment, first, count);
     }
     for va in &a.gpu {
         super::gpuva::release(a.process, *va);
@@ -331,11 +337,20 @@ pub(super) fn create(pid: u32, p: u64, v2: bool) -> NtStatus {
             size,
             flags: aflags,
             user: 0,
+            aperture: None,
             gpu: Vec::new(),
         });
     }
     if new_resource {
         RESOURCES.lock().push(Resource { pid, handle: resource, device, adapter: id, driver: driver_resource });
+    }
+
+    // Cleared, so no program sees what another left in video memory (what
+    // VidMm does on Windows; D3D11 programs count on it).
+    for m in &made {
+        if let vram::Place::Video { address, cpu: 0 } = m.place {
+            clear_video(id, m.segment, m.driver, address, m.size);
+        }
     }
 
     // The device opens them: the driver may look their handles up while it
@@ -573,6 +588,99 @@ pub(super) fn evict(pid: u32, p: u64) -> NtStatus {
     if write_user(p, &a) { status::SUCCESS } else { status::ACCESS_VIOLATION }
 }
 
+/// DxgkDdiMapCpuHostAperture and DxgkDdiUnmapCpuHostAperture.
+const DDI_MAP_CPU_HOST_APERTURE: Ddi = Ddi(0, 0x2E8);
+const DDI_UNMAP_CPU_HOST_APERTURE: Ddi = Ddi(0, 0x2F0);
+
+/// Have the driver map `pages` pages of video memory at segment address
+/// `address` (the driver's allocation `driver`) into the segment's CPU host
+/// aperture: the aperture's first page, and the CPU page numbers.
+fn map_aperture(id: usize, seg: u32, driver: u64, address: u64, pages: u32, log: bool) -> Option<(u32, Vec<u64>)> {
+    let (f, ctx) = ddi(id, DDI_MAP_CPU_HOST_APERTURE);
+    if f == 0 {
+        note(id, String::from("the driver has no DxgkDdiMapCpuHostAperture"));
+        return None;
+    }
+    let base = with_adapter(id, |a| a.segments.get(seg as usize - 1).map(|s| s.base)).flatten()?;
+    let Some((first, cpu)) = vram::aperture_take(id, seg, pages) else {
+        note(id, format!("no room for {} pages in segment {}'s CPU host aperture", pages, seg));
+        return None;
+    };
+    let ap: Vec<u32> = (first..first + pages).collect();
+    let vid: Vec<u64> = (0..pages as u64).map(|i| (address - base) / 4096 + i).collect();
+    let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+    let mut a = [0u8; 0x28];
+    unsafe {
+        let q = a.as_mut_ptr();
+        wr::<u64>(q, 0, driver);
+        wr::<u16>(q, 8, seg as u16);
+        wr::<u64>(q, 0x10, pages as u64);
+        wr::<u64>(q, 0x18, ap.as_ptr() as u64);
+        wr::<u64>(q, 0x20, vid.as_ptr() as u64);
+    }
+    let st = f(ctx, a.as_ptr());
+    ke::set_irql(0);
+    if log || st < 0 {
+        note(id, format!("DxgkDdiMapCpuHostAperture ({} pages of segment {} at {:#x} to aperture page {}) -> {:#010x}", pages, seg, address, first, st as u32));
+    }
+    if st < 0 {
+        vram::aperture_give(id, seg, first);
+        return None;
+    }
+    Some((first, ap.iter().map(|&p| cpu / 4096 + p as u64).collect()))
+}
+
+/// Pages cleared through the CPU host aperture at a time.
+const CLEAR_PAGES: u64 = 512;
+
+/// Zero `size` bytes of video memory at segment address `address` (the
+/// driver's allocation `driver`) through the segment's CPU host aperture,
+/// if it has one.
+fn clear_video(id: usize, seg: u32, driver: u64, address: u64, size: u64) {
+    let has = with_adapter(id, |a| a.segments.get(seg as usize - 1).map(|s| s.aperture.1 != 0)).flatten().unwrap_or(false);
+    if !has {
+        return;
+    }
+    let pages = size / 4096;
+    let mut done = 0;
+    while done < pages {
+        let n = (pages - done).min(CLEAR_PAGES) as u32;
+        let Some((first, pfns)) = map_aperture(id, seg, driver, address + done * 4096, n, false) else {
+            note(id, format!("video memory at {:#x} ({:#x} bytes) not cleared", address, size));
+            return;
+        };
+        let bytes = n as usize * 4096;
+        let va = crate::nt::ntos::mm::MmMapIoSpace(pfns[0] * 4096, bytes, WRITE_COMBINED);
+        if va != 0 {
+            unsafe { core::ptr::write_bytes(va as *mut u8, 0, bytes) };
+            crate::nt::ntos::mm::MmUnmapIoSpace(va, bytes);
+        }
+        unmap_aperture(id, seg, first, n);
+        done += n as u64;
+    }
+}
+
+fn unmap_aperture(id: usize, seg: u32, first: u32, pages: u32) {
+    let (f, ctx) = ddi(id, DDI_UNMAP_CPU_HOST_APERTURE);
+    if f != 0 {
+        let ap: Vec<u32> = (first..first + pages).collect();
+        let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+        let mut a = [0u8; 0x18];
+        unsafe {
+            let q = a.as_mut_ptr();
+            wr::<u64>(q, 0, pages as u64);
+            wr::<u64>(q, 8, ap.as_ptr() as u64);
+            wr::<u16>(q, 0x10, seg as u16);
+        }
+        let st = f(ctx, a.as_ptr());
+        ke::set_irql(0);
+        if st < 0 {
+            note(id, format!("DxgkDdiUnmapCpuHostAperture ({} pages at {}) -> {:#010x}", pages, first, st as u32));
+        }
+    }
+    vram::aperture_give(id, seg, first);
+}
+
 /// D3DKMTLock2: the allocation's memory in the program.
 pub(super) fn lock2(pid: u32, p: u64) -> NtStatus {
     let Some(mut a) = read_args(p, 0x18) else { return status::ACCESS_VIOLATION };
@@ -584,6 +692,33 @@ pub(super) fn lock2(pid: u32, p: u64) -> NtStatus {
         let (first, cache) = match x.place {
             vram::Place::System { phys, cached, .. } => (phys / 4096, if cached { CACHED } else { WRITE_COMBINED }),
             vram::Place::Video { cpu, .. } if cpu != 0 && x.flags & CPU_VISIBLE != 0 => (cpu / 4096, WRITE_COMBINED),
+            // Video memory the CPU reaches through the segment's host
+            // aperture, once the driver maps it there (outside the lock:
+            // the driver may call back).
+            vram::Place::Video { address, .. } if x.flags & CPU_VISIBLE != 0 && x.aperture.is_none() => {
+                let (id, seg, driver) = (x.adapter, x.segment, x.driver);
+                drop(list);
+                let Some((at, pfns)) = map_aperture(id, seg, driver, address, pages as u32, true) else {
+                    note(id, format!("Lock2 of allocation {:#x}: video memory the CPU can't reach (flags {:#x})", handle, CPU_VISIBLE));
+                    return status::INVALID_PARAMETER;
+                };
+                let user = crate::nt::ntos::mm::map_pfns_into_program(&pfns, true, WRITE_COMBINED);
+                let mut list = ALLOCATIONS.lock();
+                let Some(x) = list.iter_mut().find(|x| x.pid == pid && x.device == device && x.handle == handle) else {
+                    drop(list);
+                    if let Some(u) = user {
+                        crate::nt::ntos::mm::unmap_from_program(u);
+                    }
+                    unmap_aperture(id, seg, at, pages as u32);
+                    return status::INVALID_HANDLE;
+                };
+                x.aperture = Some((at, pages as u32));
+                let Some(user) = user else { return status::NO_MEMORY };
+                x.user = user;
+                put64(&mut a, 0x10, user);
+                drop(list);
+                return if write_user(p, &a) { status::SUCCESS } else { status::ACCESS_VIOLATION };
+            }
             vram::Place::Video { .. } => {
                 note(x.adapter, format!("Lock2 of allocation {:#x}: video memory the CPU can't reach (flags {:#x})", handle, x.flags));
                 return status::INVALID_PARAMETER;
