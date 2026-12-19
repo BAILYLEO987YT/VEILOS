@@ -2157,8 +2157,41 @@ to `veil_abi`).
   asked because the shipped `config.vsh` turns window tiling on
   (`WINDOW_TILES = (2,2)`, `WINDOW_STACK = False`): the guide says the size
   is a request.
-- Not done: the templates' `build.sh` were run on Linux only, not in Git
-  Bash on Windows.
+- *Windows (Git Bash).* Reading the scripts against how Git Bash runs
+  Windows programs (and against `win32/build.sh`, which works there) found
+  five things that would have broken, each now fixed:
+  1. Git Bash (MSYS) rewrites an argument that looks like a Unix path when
+     it starts a Windows program, so `lld-link /nologo /entry:...` became
+     file paths. The C script now gives `lld-link` dash flags
+     (`-nologo -entry:veil_start ...`), and both scripts set
+     `MSYS_NO_PATHCONV=1` and `MSYS2_ARG_CONV_EXCL='*'` when `cygpath` is
+     present, so no argument is rewritten.
+  2. With rewriting off, paths handed to Windows programs (`-I` for clang,
+     `veil.lib` for lld-link, `--key` for veilpack) must be Windows paths:
+     they go through `cygpath -m` (`winpath`), while the shell's own tests
+     and `mkdir` keep the Unix form. (`new_app.sh` likewise keeps `$SDK`
+     for the shell and gives cargo `pwd -W`.)
+  3. LLVM's installer does not put it on `PATH` by default (`win32` calls
+     it by full path for this reason). The C script looks in `LLVM_BIN`,
+     then `PATH`, then `%ProgramFiles%\LLVM\bin`, and says how to install
+     it when none has it.
+  4. The Rust template linked with `lld-link`, so it needed LLVM too. It
+     now uses `linker = "rust-lld"`, which every Rust toolchain carries
+     (rustc runs it in its `lld-link` flavour); the Visual Studio C++ Build
+     Tools rustup asks for are still needed to link cargo's build scripts
+     (`build-std` builds `compiler_builtins`' build script for the host).
+  5. A template copied out of the repository lost the repository's
+     `*.sh text eol=lf`, so Git on Windows could check `build.sh` out with
+     CRLF, which `sh` refuses. Each template now has its own
+     `.gitattributes`, and `new_app.sh` copies it.
+
+  These were checked on Linux by running every script under a simulated
+  Git Bash: a minimal `PATH`, a `cygpath` that maps `/x/...` to `X:/...`,
+  and `clang`, `lld-link` and `veilpack` wrappers that fail on any argument
+  beginning with `/` or holding a Unix path, as Git Bash would hand them.
+  Both templates and a `new_app.sh` copy of each built and packaged under
+  it, and with no LLVM to be found the C build stops with the install
+  message. Not done: a run on a real Windows machine.
 
 ## Proposed order
 

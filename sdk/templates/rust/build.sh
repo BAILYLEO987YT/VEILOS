@@ -5,8 +5,9 @@
 #                   to try a build without installing it.
 #   build/counter.vpk  the signed package: what you give people to install.
 #
-# Needs cargo with the nightly rust-toolchain.toml names (rustup installs
-# it), lld-link (LLVM) and veilpack, on Linux or in Git Bash on Windows.
+# Runs on Linux, and on Windows in Git Bash. Needs rustup (it installs the
+# nightly rust-toolchain.toml names on first use; on Windows, with the
+# Visual Studio C++ build tools its installer asks for) and veilpack.
 # Settings, from the environment:
 #   VEILPACK  the veilpack program. Default: veilpack on the PATH, else the
 #             one built in the VEILOS repository the SDK is in.
@@ -22,6 +23,17 @@ cd "$(dirname "$0")"
 APP=counter
 VEIL_SDK=${VEIL_SDK:-../..}
 VEIL_KEY=${VEIL_KEY:-$HOME/.veilos/developer.key}
+
+# Git Bash (MSYS) rewrites arguments that look like Unix paths when it runs
+# a Windows program, a flag like /nologo included. Turn that off; the script
+# keeps its own paths in Unix form and hands Windows programs theirs in
+# Windows form (winpath: C:/...). Elsewhere winpath changes nothing.
+if command -v cygpath >/dev/null 2>&1; then
+    export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+    winpath() { cygpath -m "$1"; }
+else
+    winpath() { printf '%s' "$1"; }
+fi
 
 if [ -z "$VEILPACK" ]; then
     if command -v veilpack >/dev/null 2>&1; then
@@ -51,8 +63,8 @@ cp ui.vsh build/app/
 # 3. Package: the program and the files its manifest names (ui.vsh), signed.
 if [ ! -f "$VEIL_KEY" ]; then
     mkdir -p "$(dirname "$VEIL_KEY")"
-    "$VEILPACK" keygen -o "$VEIL_KEY"
+    "$VEILPACK" keygen -o "$(winpath "$VEIL_KEY")"
     echo "A new developer key is in $VEIL_KEY. Keep a copy somewhere safe:" >&2
     echo "updates of your apps must be signed with it." >&2
 fi
-"$VEILPACK" package --key "$VEIL_KEY" build/app/$APP.exe -o build/$APP.vpk
+"$VEILPACK" package --key "$(winpath "$VEIL_KEY")" build/app/$APP.exe -o build/$APP.vpk

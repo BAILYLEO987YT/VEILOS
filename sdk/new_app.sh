@@ -28,8 +28,11 @@ case $NAME in
 esac
 [ ! -e "$DEST" ] || { echo "$DEST exists already" >&2; exit 1; }
 
-# This SDK, as an absolute path (Git Bash on Windows: C:/... for cargo).
-SDK=$(cd "$(dirname "$0")" && (pwd -W 2>/dev/null || pwd))
+# This SDK, as an absolute path: in the shell's form for build.sh, and in
+# Windows form (C:/...) for Cargo.toml in Git Bash, cargo being a Windows
+# program there.
+SDK=$(cd "$(dirname "$0")" && pwd)
+SDK_CARGO=$(cd "$(dirname "$0")" && (pwd -W 2>/dev/null || pwd))
 # The program's name: the ID's last part, as a file and crate name.
 PROG=$(printf '%s' "${ID##*.}" | tr -c 'a-z0-9_\n' '_')
 case $PROG in [a-z]*) ;; *) PROG=app_$PROG ;; esac
@@ -38,7 +41,7 @@ case $PROG in [a-z]*) ;; *) PROG=app_$PROG ;; esac
 esc() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
 
 mkdir -p "$DEST"
-for f in "$SDK/templates/$LANG_"/* "$SDK/templates/$LANG_"/.gitignore "$SDK/templates/$LANG_"/.cargo; do
+for f in "$SDK/templates/$LANG_"/* "$SDK/templates/$LANG_"/.gitignore "$SDK/templates/$LANG_"/.gitattributes "$SDK/templates/$LANG_"/.cargo; do
     [ -e "$f" ] || continue
     case ${f##*/} in build|target|Cargo.lock) continue ;; esac
     cp -R "$f" "$DEST/"
@@ -48,7 +51,7 @@ sed -i.orig -e "s|^name = .*|name = \"$(esc "$NAME")\"|" -e "s|^id = .*|id = \"$
 sed -i.orig -e "s|^APP=counter\$|APP=$PROG|" -e "s|^VEIL_SDK=\${VEIL_SDK:-../..}\$|VEIL_SDK=\${VEIL_SDK:-$(esc "$SDK")}|" "$DEST/build.sh"
 if [ "$LANG_" = rust ]; then
     sed -i.orig -e "s|^name = \"counter\"\$|name = \"$PROG\"|" \
-        -e "s|^veil = { path = .*|veil = { path = \"$(esc "$SDK")/veil\" }|" "$DEST/Cargo.toml"
+        -e "s|^veil = { path = .*|veil = { path = \"$(esc "$SDK_CARGO")/veil\" }|" "$DEST/Cargo.toml"
 fi
 rm -f "$DEST"/*.orig
 

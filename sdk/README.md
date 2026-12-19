@@ -24,14 +24,25 @@ What is in this folder:
 
 ## 1. Tools
 
-You need, on Linux or on Windows:
+The build scripts are `sh` scripts. They run on Linux, and on Windows in
+**Git Bash** (it comes with [Git for Windows](https://git-scm.com/download/win));
+run every command in this guide from a Git Bash window there. You need:
 
-- **LLVM**: `clang` (for C) and `lld-link`, the linker. On Windows, install
-  LLVM and use Git Bash for the build scripts.
-- **Rust with rustup**, for Rust apps and for `veilpack`. Rust apps build on
-  a nightly toolchain (the standard library's `core` and `alloc` are built
-  from source); the Rust template's `rust-toolchain.toml` names the one
-  VEILOS is tested with, and rustup installs it on first use.
+- **For C apps, LLVM**: `clang` and `lld-link`. On Windows,
+  `winget install LLVM.LLVM` or the installer from the
+  [LLVM releases](https://github.com/llvm/llvm-project/releases). The
+  C build script looks for them in the folder the `LLVM_BIN` environment
+  variable names, then on your `PATH`, then in `C:\Program Files\LLVM\bin`,
+  so the installer's "add to PATH" option is not needed.
+- **For Rust apps, and for `veilpack`, Rust with
+  [rustup](https://rustup.rs)**. Rust apps build on a nightly toolchain (the
+  standard library's `core` and `alloc` are built from source); the Rust
+  template's `rust-toolchain.toml` names the one VEILOS is tested with, and
+  rustup installs it on first use. Rust apps are linked with `rust-lld`,
+  which comes with Rust, so they don't need LLVM. On Windows, rustup's
+  installer also asks for the Visual Studio C++ Build Tools: install them,
+  since cargo links its build scripts (and `veilpack`) as ordinary Windows
+  programs.
 - **veilpack**, the VEILOS packaging tool. Build it once from the VEILOS
   repository, from a folder *outside* the repository (the repository's
   `.cargo/config.toml` builds for the kernel's target):
@@ -40,8 +51,14 @@ You need, on Linux or on Windows:
   cd /tmp && cargo build --release --manifest-path <VEILOS>/tools/veilpack/Cargo.toml
   ```
 
-  The build scripts find it there, or on your `PATH`, or wherever the
-  `VEILPACK` environment variable says.
+  (In Git Bash, `cd ~` in place of `cd /tmp` works as well.) The build
+  scripts find it there (`veilpack`, or `veilpack.exe` on Windows), or on
+  your `PATH`, or wherever the `VEILPACK` environment variable says.
+
+On Windows, keep the scripts' line endings as they are: a `.sh` file with
+Windows (CRLF) line endings stops with errors such as `$'\r': command not
+found`. The repository and each template carry a `.gitattributes` that keeps
+`.sh` files LF when they are checked out with Git.
 
 ## 2. Your first app
 
