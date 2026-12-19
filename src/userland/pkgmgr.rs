@@ -45,9 +45,8 @@
 //
 //   BuildScript
 //     In-kernel build script runner. A .vbuild file describes the compile
-//     steps for a VEILOS-native app. The runner reads the script, invokes
-//     the toolchain module's syscall dispatcher, and writes the output .vex
-//     file to the VFS.
+//     steps for a VEILOS-native app. (Native apps are now PE files packed
+//     by veilpack, NATIVE_ABI_DESIGN.md; this runner predates that.)
 
 #![allow(dead_code)]
 

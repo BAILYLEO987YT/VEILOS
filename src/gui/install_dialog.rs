@@ -1,0 +1,166 @@
+// -----| The package install dialog |-----
+//
+// Shown when the user opens a `.vpk` (gui/open_with.rs): the package has
+// been checked and its files staged (native/package.rs `prepare`), and this
+// asks whether to install it. It shows the app's name, version and ID,
+// what it may do, the developer key's fingerprint, and whether it's a new
+// app (the key is pinned now) or an update signed by the pinned key. A
+// package signed by another key never gets here: `prepare` refuses it.
+//
+// Not modal, like the pairing dialog: the desktop works underneath.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use alloc::format;
+use alloc::string::String;
+
+use crate::gfx::graphics::Color;
+use crate::gui::desktop::{main_display, notify, NotifCategory};
+use crate::gui::gui_toolkit::{Rect, ACTIVE_THEME};
+use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
+use crate::native::package::{self, Kind, Offer};
+
+const W: i32 = 480;
+const H: i32 = 222;
+const BTN_W: i32 = 120;
+const BTN_H: i32 = 26;
+const PAD: i32 = 16;
+
+static SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// True once each time what the dialog shows has changed (main loop:
+/// repaint).
+pub fn changed() -> bool {
+    let g = package::GENERATION.load(Ordering::Relaxed);
+    SEEN.swap(g, Ordering::Relaxed) != g
+}
+
+pub fn visible() -> bool {
+    package::pending().is_some()
+}
+
+/// Open the package at `path`: check and stage it, then ask. A package
+/// that fails its checks only says why.
+pub fn open(path: &str) {
+    match package::prepare(path) {
+        Ok(offer) => package::offer(offer),
+        Err(e) => {
+            notify(NotifCategory::Warning, "Can't install", &e);
+        }
+    }
+}
+
+fn origin() -> (i32, i32) {
+    let (mx, mw, mh) = main_display();
+    (mx + (mw as i32 - W) / 2, (mh as i32 - H) / 3)
+}
+
+/// (cancel, install)
+fn buttons() -> (Rect, Rect) {
+    let (x, y) = origin();
+    let by = y + H - BTN_H - 12;
+    (
+        Rect::new(x + W - 2 * BTN_W - 24, by, BTN_W as u32, BTN_H as u32),
+        Rect::new(x + W - BTN_W - 14, by, BTN_W as u32, BTN_H as u32),
+    )
+}
+
+fn text(s: &str, x: i32, y: i32, c: Color) {
+    crate::gui::text::draw(crate::gui::text::Face::Ui, s, x, y, c);
+}
+
+/// `s`, cut to fit in `w` pixels.
+fn fit(s: &str, w: i32) -> String {
+    let measure = |t: &str| crate::gui::text::measure(crate::gui::text::Face::Ui, t);
+    if measure(s) <= w {
+        return String::from(s);
+    }
+    let mut out = String::from(s);
+    while !out.is_empty() && measure(&format!("{}...", out)) > w {
+        out.pop();
+    }
+    format!("{}...", out)
+}
+
+fn button(r: &Rect, label: &str, fill: Color, fg: Color) {
+    draw_rect_atomic(r.x as usize, r.y as usize, r.w as usize, r.h as usize, fill);
+    let tw = crate::gui::text::measure(crate::gui::text::Face::Ui, label).max(0);
+    text(label, r.x + (r.w as i32 - tw) / 2, r.y + 6, fg);
+}
+
+fn verb(o: &Offer) -> &'static str {
+    match o.kind {
+        Kind::Update { .. } => "Update",
+        _ => "Install",
+    }
+}
+
+pub fn paint() {
+    let Some(o) = package::pending() else { return };
+    let p = ACTIVE_THEME.lock().palette;
+    let (x, y) = origin();
+    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
+    draw_rect_atomic(ux, uy, W as usize, H as usize, p.surface);
+    draw_rect_atomic(ux, uy, W as usize, 2, p.accent);
+    draw_rect_atomic(ux, uy + H as usize - 1, W as usize, 1, p.border);
+    draw_rect_atomic(ux, uy, 1, H as usize, p.border);
+    draw_rect_atomic(ux + W as usize - 1, uy, 1, H as usize, p.border);
+
+    let tx = x + PAD;
+    let tw = W - 2 * PAD;
+    let title = match &o.kind {
+        Kind::Update { .. } => "Update an app",
+        _ => "Install an app",
+    };
+    text(title, tx, y + 12, p.accent);
+    text(&fit(&format!("{}  {}", o.name, o.version), tw), tx, y + 36, p.text_primary);
+    text(&fit(&format!("{}, {} file(s), {} KiB", o.id, o.files(), o.bytes.div_ceil(1024)), tw), tx, y + 56, p.text_secondary);
+    text(&format!("Developer key  {}", o.fingerprint), tx, y + 80, p.text_primary);
+    let (line, colour) = match &o.kind {
+        Kind::New => (String::from("New app: this key is pinned to it; its updates must be signed by it."), p.text_secondary),
+        // The same version again (a rebuild, or a repair): its files are
+        // replaced all the same.
+        Kind::Update { from } if *from == o.version => (format!("{} is installed: its files are replaced; same developer key.", from), p.success),
+        Kind::Update { from } => (format!("Update from {}, signed by the same developer key.", from), p.success),
+        Kind::Reinstall => (String::from("Installed before and removed; signed by the same developer key."), p.success),
+    };
+    text(&fit(&line, tw), tx, y + 100, colour);
+    text(&fit(&format!("May use: {}", o.abilities), tw), tx, y + 126, p.text_secondary);
+    let grants = format!("Security Mode: {}.  Performance Mode: {}.", o.security_grants, o.performance_grants);
+    text(&fit(&grants, tw), tx, y + 146, p.text_secondary);
+
+    let (cancel, install) = buttons();
+    button(&cancel, "Cancel", p.background, p.text_primary);
+    button(&install, verb(&o), p.accent, p.titlebar_text);
+    commit_dirty_rect(ux, uy, W as usize, H as usize);
+}
+
+/// A press at (mx, my): true if the dialog took it.
+pub fn handle_click(mx: i32, my: i32) -> bool {
+    if package::pending().is_none() {
+        return false;
+    }
+    let (cancel, install) = buttons();
+    if install.contains(mx, my) {
+        if let Some(o) = package::take_pending() {
+            let name = o.name.clone();
+            match package::commit(o) {
+                Ok(msg) => {
+                    notify(NotifCategory::Success, "Installed", &format!("{}: {}", name, msg));
+                }
+                Err(e) => {
+                    notify(NotifCategory::Warning, "Not installed", &format!("{}: {}", name, e));
+                }
+            }
+        }
+        crate::gui::ui::request_full_repaint();
+        return true;
+    }
+    if cancel.contains(mx, my) {
+        package::discard();
+        crate::gui::ui::request_full_repaint();
+        return true;
+    }
+    let (x, y) = origin();
+    Rect::new(x, y, W as u32, H as u32).contains(mx, my)
+}

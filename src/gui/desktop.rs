@@ -185,6 +185,18 @@ pub struct DesktopWindow {
     /// The built-in app it's a window of ("terminal"), whose last place
     /// the next one opens at (gui::window_places); empty for others.
     pub app: &'static str,
+    /// Its frame's colours, when not the theme's (a native app's
+    /// APP_THEME, native/ui.rs).
+    pub palette: Option<crate::gui::gui_toolkit::ColorPalette>,
+    /// Its outline (gui::shape): a rectangle, rounded corners or a mask. A
+    /// maximized window is a rectangle whatever this is (effective_shape).
+    pub shape: crate::gui::shape::WindowShape,
+    /// No title bar, border or buttons from the desktop: the window's
+    /// content is all of it, and draws its own (a native app's
+    /// WINDOW_FRAME = "none" or "script"). Unlike `frameless`, it is an
+    /// ordinary window otherwise: a taskbar button, focus, Alt+F4, resizing
+    /// from its edges.
+    pub scripted_frame: bool,
 }
 
 impl DesktopWindow {
@@ -194,7 +206,39 @@ impl DesktopWindow {
             id, title: String::from(title), rect, saved_rect: rect,
             state: WindowState::Normal, z_order: 0, resizable: true,
             owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true, app: "",
+            palette: None,
+            shape: crate::gui::shape::WindowShape::Rect,
+            scripted_frame: false,
         }
+    }
+
+    /// Where its content goes: inside the border and below the title bar,
+    /// or all of it for a frameless window or one that draws its own frame.
+    pub fn content_rect(&self) -> Rect {
+        if self.frameless || self.scripted_frame {
+            return self.rect;
+        }
+        let title_h = ACTIVE_THEME.lock().titlebar_height;
+        Rect::new(self.rect.x + 1, self.rect.y + title_h as i32, self.rect.w.saturating_sub(2), self.rect.h.saturating_sub(title_h))
+    }
+
+    /// The shape it's drawn and hit-tested with, if it isn't a rectangle: a
+    /// maximized window fills its display edge to edge, as a rectangle.
+    pub fn effective_shape(&self) -> Option<&crate::gui::shape::WindowShape> {
+        if self.frameless || self.state == WindowState::Maximized || self.shape.is_rect() {
+            None
+        } else {
+            Some(&self.shape)
+        }
+    }
+
+    /// How much of its own height stays on screen when it's dragged, so it
+    /// can be grabbed again: the title bar, or for a window that draws its
+    /// own frame (whose drag areas are its own), up to the same height of
+    /// its top.
+    pub fn grip_height(&self) -> i32 {
+        let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+        if self.scripted_frame { title_h.min(self.rect.h as i32) } else { title_h }
     }
 
     pub fn set_content(&mut self, widget: Box<dyn Widget>) {
@@ -205,7 +249,7 @@ impl DesktopWindow {
     pub fn paint(&self, r: &Renderer) {
         if self.state == WindowState::Minimized { return; }
         let t = ACTIVE_THEME.lock();
-        let p = t.palette;
+        let p = self.palette.unwrap_or(t.palette);
         let title_h = t.titlebar_height;
         drop(t);
 
@@ -215,9 +259,21 @@ impl DesktopWindow {
             return;
         }
 
-        // Shadow
-        r.fill_rect(Rect::new(self.rect.x + 4, self.rect.y + 4, self.rect.w, self.rect.h),
-            Color { r: 0, g: 0, b: 0 });
+        // Shadow: a shaped window's is drawn in its shape, after it
+        // (gui::shape::composite, from paint_desktop).
+        let shaped = self.effective_shape().is_some();
+        if !shaped {
+            r.fill_rect(Rect::new(self.rect.x + 4, self.rect.y + 4, self.rect.w, self.rect.h),
+                Color { r: 0, g: 0, b: 0 });
+        }
+
+        // A window that draws its own frame: its content is all of it.
+        if self.scripted_frame {
+            r.fill_rect(self.rect, p.background);
+            crate::nt::user::set_content_rect(self.id, self.rect.x, self.rect.y, self.rect.w, self.rect.h);
+            if let Some(ref root) = self.root { root.paint(r); }
+            return;
+        }
 
         // Frame border
         r.stroke_rect(self.rect, p.border);
@@ -290,6 +346,13 @@ impl DesktopWindow {
             }
             return WindowHit::None;
         }
+        // A point its shape doesn't cover (less than half of the pixel) isn't
+        // the window's: the click goes to what shows through there.
+        if let Some(shape) = self.effective_shape() {
+            if shape.coverage(x - self.rect.x, y - self.rect.y, self.rect.w, self.rect.h) < 128 {
+                return WindowHit::None;
+            }
+        }
         let t = ACTIVE_THEME.lock();
         let title_h = t.titlebar_height as i32;
         drop(t);
@@ -298,7 +361,9 @@ impl DesktopWindow {
         let max_x   = close_x - 26;
         let min_x   = max_x   - 26;
 
-        if y >= btn_y && y < btn_y + 20 {
+        // A window that draws its own frame has no buttons or title bar
+        // from the desktop (its scripts' elements are its own).
+        if !self.scripted_frame && y >= btn_y && y < btn_y + 20 {
             if x >= close_x && x < close_x + 20 { return WindowHit::Close; }
             if x >= max_x   && x < max_x + 20   { return WindowHit::MaximizeRestore; }
             if x >= min_x   && x < min_x + 20   { return WindowHit::Minimize; }
@@ -325,7 +390,7 @@ impl DesktopWindow {
             if near_bottom { return WindowHit::ResizeBottom; }
         }
 
-        if y >= self.rect.y && y < self.rect.y + title_h { return WindowHit::TitleBar; }
+        if !self.scripted_frame && y >= self.rect.y && y < self.rect.y + title_h { return WindowHit::TitleBar; }
         WindowHit::Content
     }
 }
@@ -455,6 +520,19 @@ pub fn displays_changed() {
         w.dirty = true;
     }
     wm.z_order_dirty = true;
+}
+
+/// Put window `w` in tile `t`: filling it, or, for a window of a fixed size
+/// (a masked one), its own size, centred in the tile (from its top left if
+/// it is bigger).
+fn place_in_tile(w: &mut DesktopWindow, t: Rect) {
+    if w.resizable {
+        w.rect = t;
+    } else {
+        w.rect.x = t.x + ((t.w as i32 - w.rect.w as i32) / 2).max(0);
+        w.rect.y = t.y + ((t.h as i32 - w.rect.h as i32) / 2).max(0);
+    }
+    w.dirty = true;
 }
 
 /// `r` on display `d`: smaller if it's bigger (when it may be resized),
@@ -732,9 +810,25 @@ impl DesktopWindowManager {
         let id = NEXT_WIN_ID.fetch_add(1, Ordering::Relaxed);
         let max_z = self.windows.iter().map(|w| w.z_order).max().unwrap_or(0);
         let mut win = DesktopWindow::new(id, title, x, y, w, h, pid);
-        win.z_order = max_z + 1;
-        self.windows.push(win);
-        self.focused_id = Some(id);
+        // While another program's password is being typed, a new window
+        // opens behind the one it's typed in, without the focus
+        // (security/secure_input.rs).
+        let focused_z = self.focused_id.and_then(|f| self.windows.iter().find(|w| w.id == f)).map(|w| w.z_order);
+        match focused_z {
+            Some(fz) if !crate::security::secure_input::may_take_focus(pid) => {
+                for w in self.windows.iter_mut().filter(|w| w.z_order >= fz) {
+                    w.z_order += 1;
+                }
+                win.z_order = fz;
+                self.windows.push(win);
+                crate::security::secure_input::refused(pid, "taking the focus with a new window");
+            }
+            _ => {
+                win.z_order = max_z + 1;
+                self.windows.push(win);
+                self.focused_id = Some(id);
+            }
+        }
         self.z_order_dirty = true;
         id
     }
@@ -756,6 +850,11 @@ impl DesktopWindowManager {
             if let Some(win) = self.windows.iter().find(|w| w.id == id) {
                 crate::nt::win32_user::watch_close(win.owner_pid);
             }
+            return;
+        }
+        // A native app's window (native/ui.rs): a Close event, and the app
+        // decides; pressed again before it has read that, the app is ended.
+        if crate::native::ui::close_requested(id) {
             return;
         }
         // A Text Editor with unsaved changes asks first (Save, Don't save,
@@ -802,7 +901,7 @@ impl DesktopWindowManager {
                 // Non-Win32 window: just terminate the owning process.
                 if pid > 0 {
                     if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                        proc.terminate(0);
+                        crate::nt::process::kill_process(&proc, 0);
                     }
                 }
             }
@@ -892,6 +991,11 @@ impl DesktopWindowManager {
 
     pub fn maximize_restore(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+            // A window of a fixed size (a masked one: its mask is its size)
+            // isn't maximized.
+            if !w.resizable && w.state == WindowState::Normal {
+                return;
+            }
             match w.state {
                 WindowState::Maximized => {
                     w.rect  = w.saved_rect;
@@ -953,13 +1057,7 @@ impl DesktopWindowManager {
                         return PendingClick::None;
                     }
                     self.last_title_press = Some((id, now, x, y));
-                    // Read drag offsets BEFORE calling self.focus() which mutates z_order.
-                    let rect_x = self.windows[i].rect.x;
-                    let rect_y = self.windows[i].rect.y;
-                    self.focus(id);
-                    self.dragging_id   = Some(id);
-                    self.drag_offset_x = x - rect_x;
-                    self.drag_offset_y = y - rect_y;
+                    self.start_drag(id, x, y);
                     return PendingClick::None;
                 }
                 WindowHit::ResizeLeft | WindowHit::ResizeRight | WindowHit::ResizeTop | WindowHit::ResizeBottom |
@@ -982,6 +1080,39 @@ impl DesktopWindowManager {
             }
         }
         PendingClick::None
+    }
+
+    /// Window `id` follows the pointer from (x, y) until the button is let
+    /// go, focused.
+    fn start_drag(&mut self, id: u32, x: i32, y: i32) {
+        // Read drag offsets BEFORE calling self.focus() which mutates z_order.
+        let Some(w) = self.windows.iter().find(|w| w.id == id) else { return };
+        let (rect_x, rect_y) = (w.rect.x, w.rect.y);
+        self.focus(id);
+        self.dragging_id   = Some(id);
+        self.drag_offset_x = x - rect_x;
+        self.drag_offset_y = y - rect_y;
+    }
+
+    /// A press at (x, y) on a part of window `id` that its own scripts made
+    /// a drag area (a native app's frame drawn by script: native/ui.rs). It
+    /// does what a press on a title bar does: drags the window, and a second
+    /// press soon after at the same spot maximizes or restores it.
+    pub fn begin_drag(&mut self, id: u32, x: i32, y: i32) {
+        if self.windows.iter().all(|w| w.id != id) {
+            return;
+        }
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        let double = self.last_title_press.is_some_and(|(wid, at, px, py)|
+            wid == id && now.saturating_sub(at) < 500 && (x - px).abs() <= 4 && (y - py).abs() <= 4);
+        if double {
+            self.last_title_press = None;
+            self.focus(id);
+            self.maximize_restore(id);
+            return;
+        }
+        self.last_title_press = Some((id, now, x, y));
+        self.start_drag(id, x, y);
     }
 
     /// The left button let go at (x, y): ends a drag or resize, and carries
@@ -1056,8 +1187,7 @@ impl DesktopWindowManager {
             // Already at the grid's edge that way: fill the cell it's in (a
             // window dragged or resized loose used to stay as it was).
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-                w.rect = Rect::new(old_tx, old_ty, old_tw, old_th);
-                w.dirty = true;
+                place_in_tile(w, Rect::new(old_tx, old_ty, old_tw, old_th));
             }
             return true;
         }
@@ -1081,21 +1211,13 @@ impl DesktopWindowManager {
             }
             if let Some(sid) = swap_id {
                 if let Some(sw) = self.windows.iter_mut().find(|w| w.id == sid) {
-                    sw.rect.x = old_tx;
-                    sw.rect.y = old_ty;
-                    sw.rect.w = old_tw;
-                    sw.rect.h = old_th;
-                    sw.dirty = true;
+                    place_in_tile(sw, Rect::new(old_tx, old_ty, old_tw, old_th));
                 }
             }
         }
 
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.rect.x = tx;
-            w.rect.y = ty;
-            w.rect.w = tw;
-            w.rect.h = th;
-            w.dirty = true;
+            place_in_tile(w, Rect::new(tx, ty, tw, th));
         }
         
         true
@@ -1155,11 +1277,11 @@ impl DesktopWindowManager {
                 
                 // Keep enough of the title bar on screen to grab it again.
                 const GRIP: i32 = 48;
-                let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+                let grip_h = w.grip_height();
                 let max_x = (screen_w() as i32 - GRIP).max(0);
                 let min_x = (GRIP - w.rect.w as i32).min(max_x);
                 w.rect.x = nx.clamp(min_x, max_x);
-                w.rect.y = ny.min(bottom - title_h).max(top);
+                w.rect.y = ny.min(bottom - grip_h).max(top);
                 w.dirty  = true;
             }
         } else if let Some(id) = self.resizing_id {
@@ -2159,6 +2281,12 @@ pub enum ContextAction {
     /// Settings' Personalise page.
     SetWallpaper(alloc::string::String),
     Personalise,
+    /// A program's menu: run it held in the other mode than the system's
+    /// (native::mode, NATIVE_ABI_DESIGN.md §10).
+    OpenInMode(alloc::string::String, crate::security::policy::PolicyMode),
+    /// Open a file, folder or program by its path, as a double-click does
+    /// (a Start pin's menu).
+    OpenPath(alloc::string::String),
 }
 
 pub struct ContextMenuItem {
@@ -2900,16 +3028,10 @@ fn clip_to_window(window_id: u32) {
     let wm = DESKTOP_WM.lock();
     if let Some(win) = wm.windows.iter().find(|w| w.id == window_id) {
         if win.state == WindowState::Minimized { return; }
-        let t = crate::gui::gui_toolkit::ACTIVE_THEME.lock();
-        let title_h = t.titlebar_height as i32;
-        drop(t);
-        // Content rect: inset 1px for frame, below title bar.
-        let cx = win.rect.x + 1;
-        let cy = win.rect.y + title_h;
-        let cw = win.rect.w.saturating_sub(2);
-        let ch = win.rect.h.saturating_sub(title_h as u32);
+        // Inside the border and below the title bar (DesktopWindow::content_rect).
+        let c = win.content_rect();
         drop(wm);
-        crate::gui::ui::clip_set(cx, cy, cw, ch);
+        crate::gui::ui::clip_set(c.x, c.y, c.w, c.h);
     }
 }
 
@@ -2941,6 +3063,15 @@ pub fn dispatch_pending_click(click: PendingClick) {
         PendingClick::AppContent { window_id, x, y } => (window_id, x, y, false),
         PendingClick::RightClick { window_id, x, y } => (window_id, x, y, true),
     };
+
+    // A native app's window (native/ui.rs): its elements take the press;
+    // it has no Copy/Cut/Paste menu of the desktop's.
+    if crate::native::ui::owns(window_id) {
+        if !is_right {
+            crate::native::ui::press(window_id, x, y);
+        }
+        return;
+    }
 
     let button = if is_right { crate::nt::user::WM_RBUTTONDOWN } else { crate::nt::user::WM_LBUTTONDOWN };
     if crate::nt::user::deliver(window_id, button, 0, (y as u16 as u64) << 16 | x as u16 as u64) {
@@ -3011,6 +3142,11 @@ fn run_context_action(action: ContextAction, source: Option<u32>) {
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
         ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
         ContextAction::Personalise => return crate::vsh::shell::open_settings_page("personalise"),
+        ContextAction::OpenInMode(path, mode) => return crate::gui::open_with::open_in_mode(path, *mode),
+        ContextAction::OpenPath(path) => {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            return crate::userland::apps::open_file_absolute(path, name);
+        }
         _ => {}
     }
     // The desktop's own menus.
@@ -3082,6 +3218,9 @@ pub fn poll_input() {
     let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
         || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
+    // Native apps' windows (native/ui.rs): hover, and a held press's moves
+    // and release, before anything below can return.
+    crate::native::ui::pointer_tick(mx as i32, my as i32, held_l);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
     let last_mx = LAST_MX.load(Ordering::Relaxed);
@@ -3164,6 +3303,10 @@ pub fn poll_input() {
     if crate::vsh::shell::pointer_hook(mx as i32, my as i32, mb, last_mb) {
         return;
     }
+    // A right press on one of them (a Start pin's menu) too.
+    if rmb && !last_rmb && crate::vsh::shell::right_pointer_hook(mx as i32, my as i32) {
+        return;
+    }
 
     // 1. Clicks and window buttons.
     let pending_click = if rmb && !last_rmb {
@@ -3200,6 +3343,18 @@ pub fn poll_input() {
             PendingClick::None
         }
     } else if mb && !last_mb {
+            // A mesh pairing's dialog takes presses on itself.
+            if crate::gui::pair_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does a package's install dialog.
+            if crate::gui::install_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does the follow-or-stay popup after a mode switch.
+            if crate::gui::mode_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
             // Check pending role dialog first (it captures all clicks when visible)
             if PENDING_ROLE_DIALOG.lock().visible {
                 if let Some(mut dlg) = PENDING_ROLE_DIALOG.try_lock() {
@@ -3636,6 +3791,10 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
             if crate::nt::user::owns(id) {
                 return;
             }
+            // A native app's window: a KEY event (native/ui.rs).
+            if crate::native::ui::raw_key(id, key) {
+                return;
+            }
             // The focused app's own keys: arrows, Home/End, Page Up/Down,
             // Delete. (Moving windows between tiles is Win+arrows.)
             if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
@@ -3799,6 +3958,10 @@ pub fn dispatch_key(ch: char) {
                 if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                     // Typing a new name, answering the delete question, Delete.
                     crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    return;
+                }
+                // A native app's window: a KEY event (native/ui.rs).
+                if crate::native::ui::key(id, ch) {
                     return;
                 }
                 if crate::nt::user::deliver(id, crate::nt::user::WM_CHAR, ch as u64, 0) {
@@ -4032,12 +4195,24 @@ pub fn paint_desktop(ms: u64) {
 
                 for win_id in sorted_ids {
                     // 1. Draw window chrome (frame, title bar, background).
-                    {
+                    //    A shaped window (gui::shape): what is under the parts
+                    //    it covers only partly is kept first.
+                    let shaped = {
                         let wm = DESKTOP_WM.lock();
+                        let mut shaped = None;
                         if let Some(win) = wm.windows.iter().find(|w| w.id == win_id) {
+                            if let Some(shape) = win.effective_shape() {
+                                // A system frame's border follows the corners.
+                                let border = (!win.scripted_frame).then(|| {
+                                    win.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette).border
+                                });
+                                crate::gui::shape::save(win.rect, shape);
+                                shaped = Some((win.rect, shape.clone(), border));
+                            }
                             win.paint(&wm.renderer);
                         }
-                    }
+                        shaped
+                    };
 
                     // 2. Draw app content clipped to the window's content area.
                     clip_to_window(win_id);
@@ -4059,8 +4234,14 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if crate::native::ui::paint(win_id) {
+                        // A native app's window, drawn from its scripts.
                     }
                     crate::gui::ui::clip_reset();
+                    // 3. A shaped window's edge, cut-away parts and shadow.
+                    if let Some((rect, shape, border)) = shaped {
+                        crate::gui::shape::composite(rect, &shape, border);
+                    }
                 }
             }
             // Everything else in the shell: above windows, below notifications/menus.
@@ -4107,6 +4288,12 @@ pub fn paint_desktop(ms: u64) {
                 PENDING_ROLE_DIALOG.lock().check_timeout();
                 PENDING_ROLE_DIALOG.lock().paint();
             }
+            // A mesh pairing's code (gui::pair_dialog).
+            crate::gui::pair_dialog::paint();
+            // A package's install dialog (gui::install_dialog).
+            crate::gui::install_dialog::paint();
+            // The follow-or-stay popup after a mode switch.
+            crate::gui::mode_dialog::paint();
 
             // Drag and drop visual indicator
             {

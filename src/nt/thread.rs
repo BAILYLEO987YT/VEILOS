@@ -688,14 +688,22 @@ pub fn dispatch_nt_thread_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
         // ---- DeleteFiber — Win32 / VEILOS custom 0x3013 ----
         0x3013 => {
             let fid = arg0 as FiberId;
-            match FIBER_TABLE.lock().find(fid) {
+            // The table's lock is let go here: the shootdown below waits
+            // holding none.
+            let fiber = FIBER_TABLE.lock().find(fid);
+            match fiber {
                 Some(f) => {
                     f.terminated.store(true, Ordering::Release);
-                    // Free the fiber's stack.
+                    // Free the fiber's stack, once the process's threads on
+                    // other CPUs have forgotten its pages (and with the VAD's
+                    // lock released, at the end of the `let`).
                     if f.stack_size > 0 {
-                        let _ = process.vad.lock().virtual_free(
+                        let freed = process.vad.lock().virtual_free(
                             f.stack_base, 0, crate::nt::memory::MEM_RELEASE,
                         );
+                        if let Ok(stale) = freed {
+                            stale.finish(crate::mm::address_space::active());
+                        }
                     }
                     println!("[NTTHRD] DeleteFiber: fid={}", fid);
                     STATUS_SUCCESS

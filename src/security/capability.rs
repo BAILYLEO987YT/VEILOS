@@ -445,15 +445,19 @@ impl CapabilityChecker {
     /// This is the function called from every syscall dispatcher.
     pub fn gate(pid: u32, required: Capability) -> Result<(), &'static str> {
         use crate::sched::process::PROCESSOR;
-        use crate::security::policy::POLICY;
 
-        // Performance Mode: bypass all capability checks.
-        if POLICY.lock().get_mode() == crate::security::policy::PolicyMode::Performance {
+        let proc = PROCESSOR.lock().find(pid);
+        // Performance Mode, the program's own (a program held in Security
+        // Mode is checked on a Performance system): every check skipped.
+        // Never for a native app (NATIVE_ABI_DESIGN.md §10): what it may do
+        // is checked in both modes. (A Windows program with a manifest is a
+        // Windows program here: only its native calls are the bridge's.)
+        let native = proc.as_ref().is_some_and(|p| p.subsystem.veil().is_some_and(|v| !v.is_bridge()));
+        if crate::security::policy::performance_of(pid) && !native {
             return Ok(());
         }
 
-        let proc = PROCESSOR.lock().find(pid)
-            .ok_or("process not found for capability check")?;
+        let proc = proc.ok_or("process not found for capability check")?;
         let caps = proc.capabilities.lock();
         Self::check(&caps, required)
     }

@@ -1,0 +1,18 @@
+[package]
+name = "shape_demo"
+version = "1.0.0"
+edition = "2021"
+description = "Step N4's sample app: a rounded window with a frame of its own, and a masked window"
+
+[dependencies]
+veil = { path = "../../../veil" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+# Not part of the kernel's or win32's build.
+[workspace]

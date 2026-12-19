@@ -737,7 +737,8 @@ pub fn primary() -> Option<Arc<GpuDevice>> {
 
 /// Submit a command to the primary GPU, honouring the current policy mode.
 pub fn submit(pid: u32, cmd: GpuCommand) {
-    let mode = crate::security::policy::POLICY.lock().get_mode();
+    // The submitting program's own mode (NATIVE_ABI_DESIGN.md §10).
+    let mode = crate::security::policy::mode_of(pid);
     match mode {
         PolicyMode::Performance => {
             if let Some(gpu) = primary() {

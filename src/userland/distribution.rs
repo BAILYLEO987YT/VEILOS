@@ -133,8 +133,6 @@ impl Installer {
                 }
                 InstallerStage::KernelCopy => {
                     self.log("  Copying veilos kernel binary to /boot/");
-                    let target_json = crate::userland::toolchain::target_spec_json();
-                    self.log(&alloc::format!("  Target spec: {} bytes", target_json.len()));
                     true
                 }
                 InstallerStage::FsSetup => {
@@ -796,12 +794,12 @@ VEILOS SUBSYSTEM ARCHITECTURE
 Layer diagram (top = user, bottom = hardware):
 
   ┌─────────────────────────────────────────────────────┐
-  │  Native Apps (.vex)    │  Windows Apps (.exe/.dll)  │
+  │  Native Apps (PE)      │  Windows Apps (.exe/.dll)  │
   ├─────────────────────────────────────────────────────┤
-  │  VEILOS SDK (veilos_std, veilos_libc, headers)      │
+  │  veil.dll (native ABI) │  Windows DLLs (ntdll ...)  │
   ├───────────────────┬─────────────────────────────────┤
   │  NativeSubsystem  │  WindowsSubsystem                │
-  │  (syscall 0x5xxx) │  (NT Object/Memory/Thread/User) │
+  │  (veil_abi calls) │  (NT Object/Memory/Thread/User) │
   ├───────────────────┴─────────────────────────────────┤
   │  Process Manager  │  Capability System  │ Policy Eng │
   ├───────────────────┴─────────────────────┴───────────┤
@@ -825,7 +823,7 @@ KEY MODULES
   gui_toolkit.rs  — Widgets, layout, theming, GPU-accelerated rendering
   desktop.rs      — DWM, panel/taskbar, notifications, settings UI
   apps.rs         — File manager, terminal emulator, app launcher
-  toolchain.rs    — Target spec, native syscalls, C ABI, system headers
+  toolchain.rs    — What the kernel reports about the native app SDK
   debugger.rs     — Kernel debugger, userland ptrace, trace log, profiler
   pkgmgr.rs       — Package manifest, dependency resolution, signing
   stability.rs    — Kernel fuzzer, syscall fuzzer, memory auditor, driver stress

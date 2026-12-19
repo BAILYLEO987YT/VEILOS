@@ -1,0 +1,10 @@
+# ring_test: step N9's test of perf.rings. The grant is in its Performance
+# profile only.
+name = "ring_test (C)"
+id = "org.veilos.tests.ring_test"
+version = "1.0"
+abi = "1.7"
+abilities = ["files.read", "files.write", "crew"]
+
+[mode.performance]
+grants = ["perf.rings"]

@@ -2905,6 +2905,9 @@ impl FileManagerState {
             if single.is_some_and(|i| crate::gui::open_with::can_choose(&self.entry_path(i))) {
                 items.push(item("Open with...", A::OpenWith, true));
             }
+            if let Some(i) = single {
+                items.extend(crate::gui::open_with::mode_item(&self.entry_path(i)));
+            }
             if let Some(i) = single.filter(|&i| !self.entries[i].is_dir && crate::gui::personal::is_wallpaper(&self.entries[i].name)) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(self.entry_path(i)), true));
             }
@@ -3401,8 +3404,20 @@ pub fn open_file_absolute(path: &str, name: &str) {
 /// command line; `label` names it in the notifications. A console program
 /// gets a terminal window for its output. False if it couldn't start.
 pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
+    run_program_in(exe, args, label, None)
+}
+
+/// The same, held in `mode` (Open in Security/Performance Mode); None: in
+/// the system's mode. Performance Mode needs the right to enter it.
+pub fn run_program_in(exe: &str, args: &str, label: &str, mode: Option<crate::security::policy::PolicyMode>) -> bool {
+    if mode == Some(crate::security::policy::PolicyMode::Performance) {
+        if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+            notify(NotifCategory::Warning, "Couldn't start", &alloc::format!("{} in Performance Mode: {}", label, e));
+            return false;
+        }
+    }
     let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-    match crate::exec::loader::load_and_spawn_pe_with_args(exe, args, &mut frame_allocator) {
+    match crate::exec::loader::load_and_spawn_pe_in(exe, args, mode, &mut frame_allocator) {
         Ok(process) => {
             notify(NotifCategory::Success, "Started", label);
             // A console program's window: its output appears here. The
@@ -3652,14 +3667,22 @@ impl TerminalEmulator {
     /// RUN: start a Windows program. A console program runs in this
     /// terminal (its output appears here, typed lines go to it); a GUI
     /// program opens its own window.
-    fn run_program(&mut self, path: &str, args: &str) {
+    /// RUN [SECURITY|PERFORMANCE] path args: `mode` held in that mode (as
+    /// Open in Security/Performance Mode), else the system's.
+    fn run_program(&mut self, path: &str, args: &str, mode: Option<crate::security::policy::PolicyMode>) {
         if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
             self.history.push(alloc::format!("ERROR: '{}': permission denied", path));
             return;
         }
+        if mode == Some(crate::security::policy::PolicyMode::Performance) {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+                self.history.push(alloc::format!("  RUN PERFORMANCE: {}", e));
+                return;
+            }
+        }
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-        match crate::exec::loader::load_and_spawn_pe_with_args(path, args, &mut frame_allocator) {
+        match crate::exec::loader::load_and_spawn_pe_in(path, args, mode, &mut frame_allocator) {
             Ok(process) => match &process.console {
                 // It hasn't run yet (it's queued on the executor this runs
                 // on), so nothing it writes is missed.
@@ -4169,9 +4192,19 @@ impl TerminalEmulator {
                 self.history.push(alloc::format!("> {}", echo));
                 if first == "RUN" && cmd.len() > 4 {
                     // As typed: arguments keep their case.
-                    let rest = String::from(self.input_buf.trim()[4..].trim());
+                    let mut rest = String::from(self.input_buf.trim()[4..].trim());
+                    // RUN SECURITY|PERFORMANCE path: held in that mode.
+                    use crate::security::policy::PolicyMode;
+                    let mut mode = None;
+                    for (word, m) in [("SECURITY", PolicyMode::Security), ("PERFORMANCE", PolicyMode::Performance)] {
+                        let first = rest.split_whitespace().next().unwrap_or("");
+                        if first.eq_ignore_ascii_case(word) && rest.len() > word.len() {
+                            mode = Some(m);
+                            rest = String::from(rest[word.len()..].trim());
+                        }
+                    }
                     let (path, args) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
-                    self.run_program(&path.to_ascii_lowercase(), args.trim());
+                    self.run_program(&path.to_ascii_lowercase(), args.trim(), mode);
                 } else {
                     crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
                 }
@@ -4946,10 +4979,10 @@ impl AppLauncher {
                         notify(NotifCategory::Info, "Profiler", if state { "Started" } else { "Stopped" });
                     }
                     "Packages" => {
-                        let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
-                        let n   = reg.list_installed().len();
-                        drop(reg);
-                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} installed", n));
+                        let n = crate::native::package::list()
+                            .map(|l| l.iter().filter(|r| r.installed).count())
+                            .unwrap_or(0);
+                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} app(s) installed for you", n));
                     }
                     "Clipboard" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);
@@ -5223,9 +5256,13 @@ impl MeshManagerState {
         r.fill_rect(btn_type_t, p.accent);
         r.draw_text("Set Tenant", btn_type_t.x + (btn_type_t.w as i32 - r.text_width("Set Tenant")) / 2, btn_type_t.y + 8, p.text_primary);
 
+        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
+        r.fill_rect(btn_pair, p.accent);
+        r.draw_text("Pair", btn_pair.x + (btn_pair.w as i32 - r.text_width("Pair")) / 2, btn_pair.y + 8, p.text_primary);
+
         let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
         let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
-        r.draw_text(mode_str, cx + 10, cy + 244, p.text_secondary);
+        r.draw_text(mode_str, cx + 10, cy + 280, p.text_secondary);
 
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
@@ -5277,6 +5314,8 @@ impl MeshManagerState {
             };
 
             r.draw_text(type_str, pr.x + 5, pr.y + 5, p.text_primary);
+            let (trust, tc) = if peer.paired { ("paired", p.success) } else { ("not paired", p.warning) };
+            r.draw_text(trust, pr.x + pr.w as i32 - r.text_width(trust) - 5, pr.y + 5, tc);
             r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 20, p.text_secondary);
             r.draw_text(&alloc::format!("Caps: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
             
@@ -5298,6 +5337,22 @@ impl MeshManagerState {
         let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
         let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
         let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
+        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
+
+        if btn_pair.contains(mx, my) {
+            // Pair with the selected node (net/mesh_pair.rs): both machines
+            // then show a code (gui/pair_dialog.rs).
+            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| n.ip));
+            match ip {
+                None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
+                Some(ip) => {
+                    if let Err(e) = crate::net::mesh_pair::start(ip) {
+                        notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
+                    }
+                }
+            }
+            return;
+        }
 
         if btn_scan.contains(mx, my) {
             let count = crate::net::distributed::NODE_MESH.lock().peer_count();
