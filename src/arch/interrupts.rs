@@ -469,7 +469,16 @@ extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u
 
     if let Some(proc) = proc_opt {
         let pid = proc.pid;
-        let result = proc.handle_syscall(id, a0, a1, a2, a3);
+        // The reference is parked in the thread's record for the call
+        // (kthread::UserCtx::syscall_proc), not kept on this stack: a call
+        // that ends by return_from_usermode never comes back here to drop
+        // it. The thread's own start routine holds the process too, so it
+        // outlives the call either way.
+        let user = crate::sched::kthread::current_user();
+        let process: *const crate::sched::process::Process = alloc::sync::Arc::as_ptr(&proc);
+        let outer = unsafe { (*user).syscall_proc.replace(proc) };
+        let result = unsafe { &*process }.handle_syscall(id, a0, a1, a2, a3);
+        drop(unsafe { core::mem::replace(&mut (*user).syscall_proc, outer) });
         if trace {
             let tid = unsafe { (*crate::sched::kthread::current_user()).tid };
             crate::serial_println!("[SYSCALL] pid {} tid {} id={:#08x}  -> ret={:#010x}", pid, tid, id, result);

@@ -109,6 +109,17 @@ pub struct Process {
     pub exit_code: Mutex<Option<i32>>,
 }
 
+/// The process whose system call the running thread is in: the reference
+/// interrupts::syscall_dispatch holds for the call in the thread's record
+/// (kthread::UserCtx::syscall_proc). Valid until the call returns or leaves
+/// by loader::return_from_usermode: a subsystem's handler borrows it rather
+/// than taking a reference of its own, which a call that doesn't return
+/// (an exit) would never let go. None outside a system call.
+pub fn syscall_process<'a>() -> Option<&'a Arc<Process>> {
+    // Only this thread writes the slot, and not while the call runs.
+    unsafe { (*crate::sched::kthread::current_user()).syscall_proc.as_ref() }
+}
+
 impl Process {
     /// The console the process is attached to now (FreeConsole, AllocConsole).
     pub fn current_console(&self) -> Option<alloc::sync::Arc<crate::nt::console::Console>> {

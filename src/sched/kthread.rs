@@ -149,11 +149,20 @@ pub struct UserCtx {
     /// How the disk writes it makes now go (`with_write_policy`): one of
     /// the WRITE_* values. Only this thread reads or writes it.
     pub write_policy: u8,
+    /// The process whose system call this thread is in, held for the
+    /// call's length (interrupts::syscall_dispatch) here, not on the call's
+    /// stack: a call that leaves by `loader::return_from_usermode` (an
+    /// exit, a kill seen while waiting, a fault) abandons its stack with no
+    /// Drop run, and a reference left there would keep the ended process,
+    /// its subsystem and its open files (the exe of a native app) for the
+    /// rest of the boot. return_from_usermode lets go of this one. Only
+    /// this thread reads or writes it.
+    pub syscall_proc: Option<alloc::sync::Arc<crate::sched::process::Process>>,
 }
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0, write_policy: WRITE_BY_MODE }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
     }
 }
 

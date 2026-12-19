@@ -530,10 +530,12 @@ impl Subsystem for VeilSubsystem {
             call::FILE_READ | call::FILE_WRITE | call::NET_RECV | call::UI_FIELD_SET => crate::arch::interrupts::syscall_stack_arg(4),
             _ => Some(0),
         };
-        let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else {
+        // Borrowed from the thread's record, where the dispatcher holds it
+        // for the call: veil_exit and veil_thread_exit don't return, and a
+        // reference of this frame's own would never be let go.
+        let Some(proc) = crate::sched::process::syscall_process() else {
             return status::INVALID_ARGUMENT as u64;
         };
-        let proc: &Arc<Process> = &proc;
         ret(match id {
             call::EXIT => process::exit(proc, &self.app, a0 as u32 as i32),
             call::MEM_ALLOC => if a1 as u32 & veil_abi::prot::SECRET != 0 {

@@ -1384,6 +1384,10 @@ pub unsafe fn return_from_usermode() -> ! {
     lock_guard::release_all_for_cpu(cpu_id);
 
     let user = crate::sched::kthread::current_user();
+    // ...and the process a system call held (kthread::UserCtx::syscall_proc).
+    // Never its last reference: the thread's start routine holds another
+    // until it has run thread_stopped.
+    drop(unsafe { (*user).syscall_proc.take() });
     if crate::sched::kthread::current_pid() == 0 || !unsafe { (*user).jump_valid } {
         // Nothing to return to.  Jumping would be worse than stopping.
         crate::trace_println!(
