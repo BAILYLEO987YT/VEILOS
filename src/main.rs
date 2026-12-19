@@ -1422,6 +1422,10 @@ async fn gui_refresh_task() {
         if crate::gui::pair_dialog::changed() {
             ui_dirty = true;
         }
+        // A package's install dialog (gui::install_dialog).
+        if crate::gui::install_dialog::changed() {
+            ui_dirty = true;
+        }
         // The follow-or-stay popup after a mode switch (gui::mode_dialog).
         if crate::gui::mode_dialog::changed() {
             ui_dirty = true;

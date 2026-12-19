@@ -3347,6 +3347,10 @@ pub fn poll_input() {
             if crate::gui::pair_dialog::handle_click(mx as i32, my as i32) {
                 return;
             }
+            // So does a package's install dialog.
+            if crate::gui::install_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
             // So does the follow-or-stay popup after a mode switch.
             if crate::gui::mode_dialog::handle_click(mx as i32, my as i32) {
                 return;
@@ -4286,6 +4290,8 @@ pub fn paint_desktop(ms: u64) {
             }
             // A mesh pairing's code (gui::pair_dialog).
             crate::gui::pair_dialog::paint();
+            // A package's install dialog (gui::install_dialog).
+            crate::gui::install_dialog::paint();
             // The follow-or-stay popup after a mode switch.
             crate::gui::mode_dialog::paint();
 

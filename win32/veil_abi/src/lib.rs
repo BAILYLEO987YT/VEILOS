@@ -3255,9 +3255,426 @@ pub fn valid_id(id: &str) -> bool {
         && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_'))
 }
 
+
+/// The native package format (`.vpk`, NATIVE_ABI_DESIGN.md §11): what the
+/// kernel's installer and `veilpack` both read. Only the layout and its
+/// checks are here; the signature (Ed25519) and the file hashes (BLAKE3)
+/// are checked by whoever has the crypto.
+///
+/// Layout, little-endian:
+///
+/// | offset | size | field |
+/// |---|---|---|
+/// | 0 | 8 | [`package::MAGIC`] |
+/// | 8 | 4 | header size: where the first file's bytes start |
+/// | 12 | 4 | [`package::FORMAT`] |
+/// | 16 | 32 | the developer's Ed25519 public key |
+/// | 48 | 4 | file count |
+/// | 52 | 4 | bytes of paths |
+/// | 56 | 64 each | index entries ([`PackageEntry`]) |
+/// | | | the paths, UTF-8, then zeros to a multiple of 8 |
+/// | header size − 64 | 64 | Ed25519 signature of bytes 0 .. header size − 64 |
+///
+/// The files' bytes follow in index order, with no gaps, to the end of the
+/// package. Each index entry holds its file's hash, so the signature
+/// covers every byte.
+pub mod package {
+    pub const MAGIC: [u8; 8] = *b"VPK1\0\0\0\0";
+    pub const FORMAT: u32 = 1;
+    /// Bytes before the index.
+    pub const FIXED_SIZE: usize = 56;
+    pub const ENTRY_SIZE: usize = 64;
+    pub const SIGNATURE_SIZE: usize = 64;
+    /// The largest header, index and signature together.
+    pub const MAX_HEADER: usize = 1 << 20;
+    pub const MAX_FILES: usize = 1024;
+    pub const MAX_PATH: usize = 200;
+    /// The largest file in a package, and the largest package.
+    pub const MAX_FILE: u64 = 1 << 30;
+    pub const MAX_TOTAL: u64 = 4 << 30;
+    /// An entry's `encoding`: stored as it is (the only one in format 1).
+    pub const STORED: u32 = 0;
+    /// An entry's `flags`: the program that runs (exactly one, a `.exe`
+    /// at the top of the package).
+    pub const ENTRY: u32 = 1;
+    /// The file extension, lower case, without the dot.
+    pub const EXTENSION: &str = "vpk";
+}
+
+/// One file in a package's index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageEntry<'a> {
+    /// 0: where its bytes start in the package.
+    pub offset: u64,
+    /// 8: how many there are.
+    pub size: u64,
+    /// 16, 20: its path in the package (an offset into the paths, a length).
+    pub path: &'a str,
+    /// 24: [`package::STORED`].
+    pub encoding: u32,
+    /// 28: [`package::ENTRY`] or 0.
+    pub flags: u32,
+    /// 32: BLAKE3 of its bytes.
+    pub hash: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageError {
+    TooShort,
+    BadMagic,
+    /// A format this code doesn't read.
+    BadFormat(u32),
+    /// The header size doesn't match the index, or is over the limit.
+    BadHeaderSize,
+    TooManyFiles,
+    /// File `n`'s path is out of range, not UTF-8 or not allowed
+    /// ([`valid_package_path`]).
+    BadPath(usize),
+    /// Files `a` and `b` have the same path (case aside), or one is inside
+    /// the other.
+    PathClash(usize, usize),
+    /// File `n` isn't where it should be (right after the one before), or
+    /// is too big.
+    BadOffset(usize),
+    /// The files don't end where the package does, or add up to too much.
+    BadLength,
+    UnknownEncoding(usize),
+    UnknownFlags(usize),
+    /// No entry program, more than one, or not a `.exe` at the top.
+    BadEntry,
+    /// The padding after the paths isn't zeros.
+    BadPadding,
+}
+
+impl PackageError {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            PackageError::TooShort => "the file is too short to be a package",
+            PackageError::BadMagic => "not a VEILOS package (bad magic)",
+            PackageError::BadFormat(_) => "a package format this VEILOS doesn't read",
+            PackageError::BadHeaderSize => "the package's header size is wrong",
+            PackageError::TooManyFiles => "the package has too many files",
+            PackageError::BadPath(_) => "a path in the package isn't allowed",
+            PackageError::PathClash(_, _) => "two files in the package have the same path",
+            PackageError::BadOffset(_) => "a file in the package isn't where its index says",
+            PackageError::BadLength => "the package's length doesn't match its files",
+            PackageError::UnknownEncoding(_) => "a file in the package is stored in a way this VEILOS doesn't read",
+            PackageError::UnknownFlags(_) => "a file in the package has flags this VEILOS doesn't know",
+            PackageError::BadEntry => "the package needs exactly one program to run, a .exe at its top",
+            PackageError::BadPadding => "the package's header has bytes where zeros belong",
+        }
+    }
+}
+
+/// A path inside a package: relative, `/`-separated, at most
+/// [`package::MAX_PATH`] bytes; each part non-empty, not `.` or `..`, with
+/// no control character or any of `\ : * ? " < > |`, and not ending in a
+/// dot or a space (which FAT drops).
+pub fn valid_package_path(p: &str) -> bool {
+    if p.is_empty() || p.len() > package::MAX_PATH {
+        return false;
+    }
+    p.split('/').all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.ends_with('.')
+            && !part.ends_with(' ')
+            && part.bytes().all(|c| c >= 0x20 && c != 0x7F && !matches!(c, b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
+    })
+}
+
+/// The header size for `files` files with `paths_len` bytes of paths.
+pub const fn package_header_size(files: usize, paths_len: usize) -> usize {
+    let index_end = package::FIXED_SIZE + files * package::ENTRY_SIZE + paths_len;
+    ((index_end + 7) & !7) + package::SIGNATURE_SIZE
+}
+
+/// A package's header, checked: everything but the signature and the
+/// files' hashes.
+#[derive(Clone, Copy, Debug)]
+pub struct Package<'a> {
+    header: &'a [u8],
+    count: usize,
+    paths: &'a [u8],
+}
+
+impl<'a> Package<'a> {
+    /// The header size a package says it has, from its first 12 bytes (to
+    /// know how much to read before [`Package::parse`]).
+    pub fn header_size(start: &[u8]) -> Result<usize, PackageError> {
+        if start.len() < 12 {
+            return Err(PackageError::TooShort);
+        }
+        if start[0..8] != package::MAGIC {
+            return Err(PackageError::BadMagic);
+        }
+        let n = u32_at(start, 8) as usize;
+        if n < package_header_size(0, 0) || n > package::MAX_HEADER {
+            return Err(PackageError::BadHeaderSize);
+        }
+        Ok(n)
+    }
+
+    /// Check `header` (exactly the header's bytes) for a package of
+    /// `total` bytes.
+    pub fn parse(header: &'a [u8], total: u64) -> Result<Package<'a>, PackageError> {
+        let size = Package::header_size(header)?;
+        if header.len() != size || (total as u128) < size as u128 {
+            return Err(PackageError::BadHeaderSize);
+        }
+        let format = u32_at(header, 12);
+        if format != package::FORMAT {
+            return Err(PackageError::BadFormat(format));
+        }
+        let count = u32_at(header, 48) as usize;
+        let paths_len = u32_at(header, 52) as usize;
+        if count > package::MAX_FILES {
+            return Err(PackageError::TooManyFiles);
+        }
+        if paths_len > package::MAX_HEADER || package_header_size(count, paths_len) != size {
+            return Err(PackageError::BadHeaderSize);
+        }
+        let paths_at = package::FIXED_SIZE + count * package::ENTRY_SIZE;
+        let paths = &header[paths_at..paths_at + paths_len];
+        if header[paths_at + paths_len..size - package::SIGNATURE_SIZE].iter().any(|&b| b != 0) {
+            return Err(PackageError::BadPadding);
+        }
+        let pkg = Package { header, count, paths };
+
+        let mut next = size as u64;
+        let mut entries = 0;
+        for i in 0..count {
+            let e = pkg.raw(i)?;
+            if !valid_package_path(e.path) {
+                return Err(PackageError::BadPath(i));
+            }
+            if e.offset != next || e.size > package::MAX_FILE {
+                return Err(PackageError::BadOffset(i));
+            }
+            next = next.checked_add(e.size).ok_or(PackageError::BadLength)?;
+            if e.encoding != package::STORED {
+                return Err(PackageError::UnknownEncoding(i));
+            }
+            if e.flags & !package::ENTRY != 0 {
+                return Err(PackageError::UnknownFlags(i));
+            }
+            if e.flags & package::ENTRY != 0 {
+                let exe = e.path.len() > 4 && e.path[e.path.len() - 4..].eq_ignore_ascii_case(".exe");
+                if !exe || e.path.contains('/') {
+                    return Err(PackageError::BadEntry);
+                }
+                entries += 1;
+            }
+            for j in 0..i {
+                let other = pkg.raw(j)?.path;
+                if clash(e.path, other) {
+                    return Err(PackageError::PathClash(j, i));
+                }
+            }
+        }
+        if entries != 1 {
+            return Err(PackageError::BadEntry);
+        }
+        if next != total || next > package::MAX_TOTAL {
+            return Err(PackageError::BadLength);
+        }
+        Ok(pkg)
+    }
+
+    fn raw(&self, i: usize) -> Result<PackageEntry<'a>, PackageError> {
+        let b = &self.header[package::FIXED_SIZE + i * package::ENTRY_SIZE..][..package::ENTRY_SIZE];
+        let off = u32_at(b, 16) as usize;
+        let len = u32_at(b, 20) as usize;
+        let bytes = off.checked_add(len).and_then(|end| self.paths.get(off..end)).ok_or(PackageError::BadPath(i))?;
+        let path = core::str::from_utf8(bytes).map_err(|_| PackageError::BadPath(i))?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&b[32..64]);
+        Ok(PackageEntry { offset: u64_at(b, 0), size: u64_at(b, 8), path, encoding: u32_at(b, 24), flags: u32_at(b, 28), hash })
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// File `i` (checked by `parse`).
+    pub fn entry(&self, i: usize) -> PackageEntry<'a> {
+        self.raw(i).expect("checked by parse")
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = PackageEntry<'a>> + '_ {
+        (0..self.count).map(move |i| self.entry(i))
+    }
+
+    /// The program that runs.
+    pub fn entry_program(&self) -> PackageEntry<'a> {
+        self.entries().find(|e| e.flags & package::ENTRY != 0).expect("checked by parse")
+    }
+
+    pub fn key(&self) -> &'a [u8; 32] {
+        self.header[16..48].try_into().expect("32 bytes")
+    }
+
+    /// What the signature signs.
+    pub fn signed(&self) -> &'a [u8] {
+        &self.header[..self.header.len() - package::SIGNATURE_SIZE]
+    }
+
+    pub fn signature(&self) -> &'a [u8; 64] {
+        self.header[self.header.len() - package::SIGNATURE_SIZE..].try_into().expect("64 bytes")
+    }
+
+    /// The sum of the files' sizes.
+    pub fn content_size(&self) -> u64 {
+        self.entries().map(|e| e.size).sum()
+    }
+}
+
+/// Same path, case aside, or one a folder the other is in.
+fn clash(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.len() >= short.len()
+        && long.as_bytes()[..short.len()].eq_ignore_ascii_case(short.as_bytes())
+        && (long.len() == short.len() || long.as_bytes()[short.len()] == b'/')
+}
+
+/// A key's fingerprint as people read it: `fp` (the first 16 bytes of the
+/// key's BLAKE3 hash) as eight groups of four hex digits.
+pub fn format_fingerprint(fp: &[u8; 16]) -> [u8; 39] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [b' '; 39];
+    for (i, pair) in fp.chunks(2).enumerate() {
+        let at = i * 5;
+        out[at] = HEX[(pair[0] >> 4) as usize];
+        out[at + 1] = HEX[(pair[0] & 15) as usize];
+        out[at + 2] = HEX[(pair[1] >> 4) as usize];
+        out[at + 3] = HEX[(pair[1] & 15) as usize];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package of `files` (path, bytes, flags): header and data.
+    fn vpk(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let paths: Vec<u8> = files.iter().flat_map(|f| f.0.bytes()).collect();
+        let size = package_header_size(files.len(), paths.len());
+        let mut h = vec![0u8; size];
+        h[0..8].copy_from_slice(&package::MAGIC);
+        h[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        h[12..16].copy_from_slice(&package::FORMAT.to_le_bytes());
+        h[16..48].copy_from_slice(&[7u8; 32]);
+        h[48..52].copy_from_slice(&(files.len() as u32).to_le_bytes());
+        h[52..56].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+        let (mut off, mut path_off) = (size as u64, 0u32);
+        for (i, (path, data, flags)) in files.iter().enumerate() {
+            let e = &mut h[package::FIXED_SIZE + i * package::ENTRY_SIZE..][..package::ENTRY_SIZE];
+            e[0..8].copy_from_slice(&off.to_le_bytes());
+            e[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            e[16..20].copy_from_slice(&path_off.to_le_bytes());
+            e[20..24].copy_from_slice(&(path.len() as u32).to_le_bytes());
+            e[28..32].copy_from_slice(&flags.to_le_bytes());
+            e[32..64].copy_from_slice(&[i as u8; 32]);
+            off += data.len() as u64;
+            path_off += path.len() as u32;
+        }
+        let at = package::FIXED_SIZE + files.len() * package::ENTRY_SIZE;
+        h[at..at + paths.len()].copy_from_slice(&paths);
+        h[size - 64..].copy_from_slice(&[9u8; 64]);
+        for f in files {
+            h.extend_from_slice(f.1);
+        }
+        h
+    }
+
+    fn parse_vpk(b: &[u8]) -> Result<(), PackageError> {
+        let n = Package::header_size(b)?;
+        Package::parse(&b[..n], b.len() as u64).map(|_| ())
+    }
+
+    #[test]
+    fn package_reads_back() {
+        let b = vpk(&[("app.exe", b"MZ program", package::ENTRY), ("ui/main.vsh", b"window {}", 0), ("empty", b"", 0)]);
+        let n = Package::header_size(&b).unwrap();
+        assert_eq!(n % 8, 0);
+        let p = Package::parse(&b[..n], b.len() as u64).unwrap();
+        assert_eq!(p.len(), 3);
+        assert_eq!(p.entry_program().path, "app.exe");
+        let ui = p.entry(1);
+        assert_eq!((ui.path, ui.size, ui.hash), ("ui/main.vsh", 9, [1u8; 32]));
+        assert_eq!(&b[ui.offset as usize..][..9], b"window {}");
+        assert_eq!(p.key(), &[7u8; 32]);
+        assert_eq!(p.signature(), &[9u8; 64]);
+        assert_eq!(p.signed().len(), n - 64);
+        assert_eq!(p.content_size(), 19);
+    }
+
+    #[test]
+    fn package_structure_is_checked() {
+        let good = vpk(&[("app.exe", b"MZ", package::ENTRY)]);
+        let mut b = good.clone();
+        b[0] = b'X';
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadMagic));
+        let mut b = good.clone();
+        b[12] = 2;
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadFormat(2)));
+        // A byte more or less than the files.
+        let mut b = good.clone();
+        b.push(0);
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadLength));
+        assert_eq!(parse_vpk(&good[..good.len() - 1]), Err(PackageError::BadLength));
+        // The header size not matching the index.
+        let mut b = good.clone();
+        b[48] = 2;
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadHeaderSize));
+        // Padding that isn't zeros ("app.exe" is 7 bytes: one of padding).
+        let mut b = good.clone();
+        let pad = package::FIXED_SIZE + package::ENTRY_SIZE + 7;
+        b[pad] = 1;
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadPadding));
+        // A gap between files.
+        let mut b = vpk(&[("app.exe", b"MZ", package::ENTRY), ("b", b"x", 0)]);
+        let e1 = package::FIXED_SIZE + package::ENTRY_SIZE;
+        b[e1] += 1;
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadOffset(1)));
+        let mut b = good.clone();
+        b[package::FIXED_SIZE + 24] = 1;
+        assert_eq!(parse_vpk(&b), Err(PackageError::UnknownEncoding(0)));
+        let mut b = good.clone();
+        b[package::FIXED_SIZE + 28] = 3;
+        assert_eq!(parse_vpk(&b), Err(PackageError::UnknownFlags(0)));
+    }
+
+    #[test]
+    fn package_paths_and_entry() {
+        for bad in ["", "/abs", "a//b", "../x", "a/./b", "dir/", "a\\b", "c:x", "dot.", "sp ", "a\u{1}b"] {
+            assert!(!valid_package_path(bad), "{bad:?}");
+        }
+        assert!(valid_package_path("ui/main.vsh"));
+        assert!(valid_package_path(".config/x"));
+        assert!(!valid_package_path(&"a".repeat(package::MAX_PATH + 1)));
+        let e = package::ENTRY;
+        assert_eq!(parse_vpk(&vpk(&[("app.exe", b"", e), ("../x", b"", 0)])), Err(PackageError::BadPath(1)));
+        assert_eq!(parse_vpk(&vpk(&[("app.exe", b"", e), ("App.EXE", b"", 0)])), Err(PackageError::PathClash(0, 1)));
+        assert_eq!(parse_vpk(&vpk(&[("app.exe", b"", e), ("d", b"", 0), ("D/f", b"", 0)])), Err(PackageError::PathClash(1, 2)));
+        assert!(parse_vpk(&vpk(&[("app.exe", b"", e), ("d", b"", 0), ("db", b"", 0)])).is_ok());
+        assert_eq!(parse_vpk(&vpk(&[("lib.dll", b"", 0)])), Err(PackageError::BadEntry));
+        assert_eq!(parse_vpk(&vpk(&[("a.exe", b"", e), ("b.exe", b"", e)])), Err(PackageError::BadEntry));
+        assert_eq!(parse_vpk(&vpk(&[("bin/a.exe", b"", e)])), Err(PackageError::BadEntry));
+        assert_eq!(parse_vpk(&vpk(&[("a.txt", b"", e)])), Err(PackageError::BadEntry));
+    }
+
+    #[test]
+    fn fingerprint_groups() {
+        let fp: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        assert_eq!(&format_fingerprint(&fp), b"0011 2233 4455 6677 8899 aabb ccdd eeff");
+    }
 
     fn sample() -> Vec<u8> {
         let strings: [&[u8]; 4] = [b"Hello", b"org.example.hello", b"1.0", b"ui.vsh\0more.vsh"];

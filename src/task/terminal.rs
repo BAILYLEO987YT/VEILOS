@@ -881,7 +881,7 @@ pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
 /// in here, an admin included.
 const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
-    "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
+    "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
 ];
@@ -1293,7 +1293,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
-            history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
+            history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
             history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE|APP pid SECURITY|PERFORMANCE|FOLLOW|DONE]"));
             history.push(String::from(" Firewall: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n"));
@@ -1511,37 +1511,65 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
 
-        // -----| package manager |-----
+        // -----| native packages (native/package.rs, NATIVE_ABI_DESIGN.md §11) |-----
+        // PKG [LIST]: the apps installed for you, and IDs whose key stays
+        // pinned. PKG INFO <file.vpk>: check a package and say what
+        // installing it would do. PKG INSTALL <file.vpk>: install or update.
+        // PKG REMOVE <id> [ALL]: the package's files (ALL: the folder).
+        // PKG FORGET <id>: drop a removed app's pinned key.
         "PKG" => {
             let sub = parts.get(1).copied().unwrap_or("LIST");
+            let arg = typed.get(2).copied().unwrap_or("");
             match sub {
-                "LIST" => {
-                    history.push(String::from("  Installed packages:"));
-                    let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
-                    for pkg in reg.list_installed() {
-                        history.push(alloc::format!("    {} v{}.{}.{}  {}",
-                            pkg.manifest.name,
-                            pkg.manifest.version.major,
-                            pkg.manifest.version.minor,
-                            pkg.manifest.version.patch,
-                            pkg.manifest.description));
+                "LIST" => match crate::native::package::list() {
+                    Ok(list) if list.is_empty() => history.push(String::from("  No apps installed for you (PKG INSTALL <file.vpk>).")),
+                    Ok(list) => {
+                        for r in list {
+                            if r.installed {
+                                history.push(alloc::format!("  {}  \"{}\" {}  {} file(s)  key {}", r.id, r.name, r.version, r.files(), r.fingerprint));
+                            } else {
+                                history.push(alloc::format!("  {}  (removed; key {} still pinned)", r.id, r.fingerprint));
+                            }
+                        }
+                    }
+                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
+                },
+                "INFO" | "INSTALL" if !arg.starts_with('/') => {
+                    history.push(alloc::format!("Usage: PKG {} <file.vpk, path from />", sub));
+                }
+                "INFO" => match crate::native::package::prepare(arg) {
+                    Ok(o) => {
+                        let kind = match &o.kind {
+                            crate::native::package::Kind::New => String::from("a new app: installing pins this key to it"),
+                            crate::native::package::Kind::Update { from } if *from == o.version => alloc::format!("{} is installed: installing replaces its files; same key", from),
+                            crate::native::package::Kind::Update { from } => alloc::format!("an update from {}, signed by the same key", from),
+                            crate::native::package::Kind::Reinstall => String::from("installed before and removed; same key"),
+                        };
+                        history.push(alloc::format!("  \"{}\" ({}) version {}: {}", o.name, o.id, o.version, kind));
+                        history.push(alloc::format!("  {} file(s), {} bytes; key {}", o.files(), o.bytes, o.fingerprint));
+                        history.push(alloc::format!("  abilities: {}", o.abilities));
+                        history.push(alloc::format!("  Security Mode grants: {}; Performance Mode grants: {}", o.security_grants, o.performance_grants));
+                        crate::native::package::offer(o);
+                        crate::native::package::discard();
+                    }
+                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
+                },
+                "INSTALL" => match crate::native::package::install(arg) {
+                    Ok(m) => history.push(alloc::format!("PKG: {}", m)),
+                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
+                },
+                "REMOVE" if !arg.is_empty() => {
+                    let all = parts.get(3).copied() == Some("ALL");
+                    match crate::native::package::remove(arg, all) {
+                        Ok(m) => history.push(alloc::format!("PKG: {}", m)),
+                        Err(e) => history.push(alloc::format!("PKG: {}", e)),
                     }
                 }
-                "INSTALL" => {
-                    let name = typed.get(2).copied().unwrap_or("");
-                    if name.is_empty() { history.push(String::from("Usage: PKG INSTALL [name]")); return; }
-                    match crate::userland::pkgmgr::PACKAGE_REGISTRY.lock().install(name) {
-                        Ok(_)  => history.push(alloc::format!("Installed {}", name)),
-                        Err(e) => history.push(alloc::format!("Error: {}", e)),
-                    }
-                }
-                "REMOVE" => {
-                    let name = typed.get(2).copied().unwrap_or("");
-                    if name.is_empty() { history.push(String::from("Usage: PKG REMOVE [name]")); return; }
-                    crate::userland::pkgmgr::PACKAGE_REGISTRY.lock().remove(name);
-                    history.push(alloc::format!("Removed {}", name));
-                }
-                _ => history.push(String::from("Usage: PKG [LIST|INSTALL|REMOVE] [name]")),
+                "FORGET" if !arg.is_empty() => match crate::native::package::forget(arg) {
+                    Ok(m) => history.push(alloc::format!("PKG: {}", m)),
+                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
+                },
+                _ => history.push(String::from("Usage: PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>")),
             }
         }
 

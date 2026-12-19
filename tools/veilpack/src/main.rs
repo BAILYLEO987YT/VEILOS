@@ -17,6 +17,16 @@
 //!   veilpack check-dll veil.dll
 //!       Checks veil.dll exports exactly the calls in veil_abi (and its
 //!       runtime exports).
+//!   veilpack keygen -o KEY
+//!       Makes a developer key: it signs packages, and an app's updates
+//!       must be signed by the key that signed its first install.
+//!   veilpack package --key KEY PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
+//!       Makes a signed package (NATIVE_ABI_DESIGN.md §11) of a packed
+//!       program, the UI scripts its manifest names and its own DLLs (all
+//!       from the program's folder), and any other files given.
+//!   veilpack inspect APP.vpk
+//!       Checks a package as the kernel will (layout, signature, every
+//!       file's hash, the program's manifest) and lists it.
 //!   veilpack header [-o veil.h]      veilpack def [-o veil.def]
 //!       Writes the C header or the module-definition file (for an import
 //!       library: `llvm-lib /def:veil.def /machine:x64 /out:veil.lib`).
@@ -24,6 +34,7 @@
 //! Whatever compiled the program, C, C++ or Rust, this is the one step that
 //! turns it into a native app.
 
+mod package;
 mod pe;
 
 use std::collections::BTreeSet;
@@ -37,6 +48,9 @@ const USAGE: &str = "\
 usage: veilpack pack [--windows] PROGRAM.exe --manifest veil.toml -o OUT.exe
        veilpack check FILE
        veilpack check-dll veil.dll
+       veilpack keygen -o KEY
+       veilpack package --key KEY PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
+       veilpack inspect APP.vpk
        veilpack header [-o veil.h]
        veilpack def [-o veil.def]";
 
@@ -46,6 +60,9 @@ fn main() -> ExitCode {
         Some("pack") => pack(&args[1..]),
         Some("check") => check(&args[1..]),
         Some("check-dll") => check_dll(&args[1..]),
+        Some("keygen") => package::keygen(&args[1..]),
+        Some("package") => package::build(&args[1..]),
+        Some("inspect") => package::inspect(&args[1..]),
         Some("header") => write_out(&args[1..], header()),
         Some("def") => write_out(&args[1..], def()),
         _ => Err(USAGE.to_string()),

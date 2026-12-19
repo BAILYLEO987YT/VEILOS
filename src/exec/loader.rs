@@ -1077,6 +1077,23 @@ fn native_app(
     Ok(app)
 }
 
+/// The app the program at `path` would start as, its `.veil` manifest read
+/// and checked as a start checks it, without starting it: for the package
+/// installer (native/package.rs). A Windows program without a manifest
+/// isn't an app.
+pub fn app_of(path: &str) -> Result<crate::native::App, &'static str> {
+    let file = crate::nt::file::open_mapped(path).map_err(|_| "can't read the program")?;
+    let data = crate::exec::modules::read_headers(&file)?;
+    let pe = PeFile::parse(&data)?;
+    let opt = u32::from_le_bytes(data.get(0x3C..0x40).ok_or("truncated PE")?.try_into().map_err(|_| "truncated PE")?) as usize + 24;
+    let subsystem = data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        native_app(path, &file, &data, &pe, false)
+    } else {
+        windows_app(path, &file, &pe, false, false)?.ok_or("the program has no .veil manifest (veilpack pack)")
+    }
+}
+
 /// A Windows program's manifest, if it has one (`veilpack pack --windows`):
 /// what it may do through the bridge (NATIVE_ABI_DESIGN.md §8), fixed for
 /// the mode it starts in. None without a `.veil` section; a bad manifest

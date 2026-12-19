@@ -382,6 +382,11 @@ fn handler_for(path: &str, name: &str) -> Option<Handler> {
 /// Open the file at `path` (named `name`; not a folder): a program runs,
 /// anything else opens in what opens its kind, or the user is asked.
 pub fn open(path: &str, name: &str) {
+    // A native package: checked, then the install dialog asks.
+    if ext_of(name).eq_ignore_ascii_case(veil_abi::package::EXTENSION) {
+        crate::gui::install_dialog::open(path);
+        return;
+    }
     if is_program(path) {
         apps::run_program(path, "", name);
         return;

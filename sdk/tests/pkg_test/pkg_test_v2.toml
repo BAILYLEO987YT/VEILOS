@@ -1,0 +1,10 @@
+# pkg_test version 2: step N10's package test. sec.vault in the Security
+# profile, so the vault can be seen to follow the program across updates.
+name = "Package test"
+id = "org.veilos.tests.pkg_test"
+version = "2.0"
+abi = "1.12"
+abilities = ["files.read", "files.write"]
+
+[mode.security]
+grants = ["sec.vault"]

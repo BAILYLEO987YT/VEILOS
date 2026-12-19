@@ -13,3 +13,6 @@ description = "Turns a linked PE into a native VEILOS app, checks one, and gener
 [dependencies]
 veil_abi = { path = "../../win32/veil_abi" }
 toml = "0.8"
+ed25519-dalek = "2"
+blake3 = "1"
+getrandom = "0.2"

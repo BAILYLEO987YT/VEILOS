@@ -4979,10 +4979,10 @@ impl AppLauncher {
                         notify(NotifCategory::Info, "Profiler", if state { "Started" } else { "Stopped" });
                     }
                     "Packages" => {
-                        let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
-                        let n   = reg.list_installed().len();
-                        drop(reg);
-                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} installed", n));
+                        let n = crate::native::package::list()
+                            .map(|l| l.iter().filter(|r| r.installed).count())
+                            .unwrap_or(0);
+                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} app(s) installed for you", n));
                     }
                     "Clipboard" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);

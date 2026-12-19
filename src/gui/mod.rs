@@ -10,6 +10,7 @@ pub mod thumbs;
 pub mod gui_toolkit;
 pub mod login;
 pub mod open_with;
+pub mod install_dialog;
 pub mod pair_dialog;
 pub mod mode_dialog;
 pub mod screenshot;

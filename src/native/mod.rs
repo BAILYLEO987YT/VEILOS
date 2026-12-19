@@ -40,6 +40,7 @@ mod process;
 mod ring;
 mod thread;
 pub mod ui;
+pub mod package;
 pub mod vault;
 
 use alloc::collections::BTreeMap;

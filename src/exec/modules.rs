@@ -398,6 +398,12 @@ fn data_dir(base: u64, index: usize) -> (u32, u32) {
 }
 
 impl Linker {
+    /// Where each of its modules was loaded from (the files it runs, which
+    /// must not change under it: the package installer checks).
+    pub fn module_paths(&self) -> Vec<String> {
+        self.modules.iter().map(|m| m.path.clone()).collect()
+    }
+
     pub fn new(exe_path: &str) -> Self {
         let exe_dir = match exe_path.rfind('/') {
             Some(0) | None => String::from("/"),

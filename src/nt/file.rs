@@ -140,6 +140,16 @@ pub fn in_use(path: &str) -> bool {
     find_open(path).is_some()
 }
 
+/// A file open at or under folder `dir` (a running image, or a file a
+/// program has open): its path, the first found.
+pub fn open_under(dir: &str) -> Option<String> {
+    let prefix = alloc::format!("{}/", open_key(dir.trim_end_matches('/')));
+    let open = OPEN_FILES.lock();
+    open.iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .find_map(|(_, w)| w.upgrade().map(|s| s.path.lock().clone()))
+}
+
 /// Open `path` to map it.
 pub fn open_mapped(path: &str) -> Result<Arc<SharedFile>, crate::fs::vfs::VfsError> {
     open_shared(path)
