@@ -1274,7 +1274,7 @@ cooperation:
 | `sec.vault` | A private folder encrypted with a key only this app, for this user, can open | `security/encryption.rs` (`cen_generate_key`, `cen_encrypt`); the October audit found its keys aren't saved, which had to be fixed first (it was, by Accounts A0 and A2: see the as-built notes) |
 | `sec.endpoints` | The app's network reach limited to the hosts it declared, enforced by the kernel | the firewall, per process (built in N9: `native/net.rs`) |
 | `sec.input` | Secure input: while a marked field of the app has focus, keystrokes go only to the app (no other program, overlay or the clipboard history sees them), and marked elements are left out of screenshots and remote desktop. Every Windows program's password edit (`ES_PASSWORD`) gets the same keyboard protection with no manifest at all (see the as-built notes) | the desktop's input routing; `distributed.rs`'s remote desktop |
-| `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified | package signing (needs the native package format, N10) |
+| `sec.self_check` | Ask the kernel whether its image matches its signed package, to refuse to handle secrets if it was modified (built in N10b: see §11) | package signing (the native package format, N10a) |
 
 Where the CPU supports it, native apps also run with **shadow stacks**
 (Intel CET / AMD shadow stack) in Security Mode, which protects return
@@ -2010,8 +2010,9 @@ other mode's profile, or given up with `sec.drop`.
     went, and the next run made a new vault (0 failures).
 
 **Left for N9:** nothing that doesn't wait on something else
-(`perf.gpu` waits for WDDM W5, `sec.self_check` for the package format,
-shadow stacks for CET support).
+(`perf.gpu` waits for WDDM W5, shadow stacks for CET support;
+`sec.self_check` waited for the package format and was built in N10b,
+§11).
 
 ### 11. Packages
 
@@ -2070,6 +2071,55 @@ for the account that installs it.
   `PKG` is one of the commands a paired machine can't run here.
 - *Start menu*: an installed app is pinned to its user's Start menu.
 
+**Built in N10b: `sec.self_check`** (ABI 1.13: `veil_self_check`,
+`VeilSelfCheck`, `VEIL_SELF_INTACT`/`_CHANGED`/`_NOT_INSTALLED`;
+`src/native/selfcheck.rs`). The app asks; the kernel answers from its
+install record, never from anything the app or the package says.
+
+- *Which install*: the exe the app was started from must be the entry
+  program of the app installed under the app's own ID in the apps folder
+  it is in (`/home/<user>/apps/<id>/<entry>`). A copy run from anywhere
+  else, another app's folder, or a removed app is NOT_INSTALLED.
+- *What's compared*: every file in the record is read again and its
+  BLAKE3 hash compared with the one the signed package gave it (a missing
+  file or another size counts as changed). And every file code runs from
+  in the process (its exe, its DLLs, file views mapped executable) must be
+  one of those files, the very one open at that path, or /SYSTEM's. So a
+  program file moved away while it runs (to the Recycle Bin, say) and the
+  genuine one put back in its place is still CHANGED: what runs is no
+  longer the package's file. The answer gives the counts, the bytes
+  hashed and the signing key's fingerprint; CHANGED names the files in
+  the activity log and the security log.
+- *Sealed while running*: this needed a fix first. Writes into a running
+  program's file weren't refused (only emptying and deleting it were),
+  and image pages are read from the file as they are touched, so code
+  could be changed under a running program, after any check. Now a file
+  is sealed in the VFS (`fs/vfs.rs`, `Seal`) from the moment the loader
+  opens it, before its headers and manifest are read, until the last
+  process running it ends: every write, resize, overwrite and delete of
+  it is refused, whichever way it comes (a native or Windows handle, the
+  file manager, `CP`, `RM`, the installer). Native apps get `VEIL_BUSY`,
+  Windows programs `STATUS_ACCESS_DENIED`. Renaming stays allowed, as on
+  Windows, and the seal and the open-file table follow any rename (before,
+  only the Windows rename call moved the table's entry, so a file renamed
+  by the file manager could be taken for a new one made at its old path).
+  So INTACT holds for the program's code until it ends; its other files
+  can still change after the call.
+- *Not covered*: code an app generates at run time (Performance Mode's
+  writable and executable memory), and /SYSTEM's DLLs, which only root
+  changes.
+- *Checked in QEMU* (`pkg_test` now calls it, in its Security profile):
+  installed v1 was INTACT (3 files, 6182 bytes) and writing a byte of its
+  own exe gave `VEIL_BUSY`; the copy in `holder/` was NOT_INSTALLED and
+  got `VEIL_BUSY` too, while `CP` over it and `RM` of it said "a program
+  is running from it"; after `CP` over the installed `notes.txt` the next
+  run was CHANGED (1 file, named in the security log); v2 and v3 (renamed
+  program) were INTACT after their updates; with the installed app
+  running, its exe moved to the Recycle Bin in the file manager and the
+  genuine one copied back, its next check was CHANGED, naming
+  `/home/tester/.recycle/R0000001 (runs, not from the package)`. Windows
+  `avx1` (four DLLs) and `hello_native_c` ran as before.
+
 ## Proposed order
 
 Each step ends with something that boots and can be checked, like the HAL and
@@ -2087,7 +2137,7 @@ Win32 plans.
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** (modes part and every grant done but those that wait: perf.gpu, sec.self_check, shadow stacks) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix, done), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
-| **N10** (package format done: N10a) | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
+| **N10** (package format done: N10a; `sec.self_check`: N10b) | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
 N9 needs N1 and the event rings of N3; its grants can land one at a time.

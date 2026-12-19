@@ -38,6 +38,7 @@ pub mod mode;
 pub mod net;
 mod process;
 mod ring;
+mod selfcheck;
 mod thread;
 pub mod ui;
 pub mod package;
@@ -401,6 +402,7 @@ const IMPLEMENTED: &[u64] = &[
     call::MEM_SEAL,
     call::MEM_STATS,
     call::ABILITY_DROP,
+    call::SELF_CHECK,
     call::FILE_OPEN,
     call::FILE_READ,
     call::FILE_WRITE,
@@ -550,6 +552,7 @@ impl Subsystem for VeilSubsystem {
                 .and_then(|_| process::mem_seal(proc, &self.app, a0, a1)),
             call::MEM_STATS => process::mem_stats(proc, &self.app, a0),
             call::ABILITY_DROP => grants::drop_abilities(self, proc, a0),
+            call::SELF_CHECK => selfcheck::call(self, proc, a0),
             call::MEM_FREE => process::mem_free(proc, self.budget.as_deref(), a0),
             call::MEM_PROTECT => process::mem_protect(proc, &self.app, a0, a1, a2 as u32),
             call::FILE_OPEN => file::open(self, proc, a0, a1, a2 as u32, a3),

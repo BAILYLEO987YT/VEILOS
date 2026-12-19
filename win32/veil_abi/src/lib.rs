@@ -57,8 +57,9 @@ pub const fn is_veil_call(id: u64) -> bool {
 /// `VEIL_UNREACHABLE`, `VEIL_IN_USE`, `VEIL_RESET`, `VEIL_NOT_CONNECTED`).
 /// 1.11: sec.input (the `field` element's FIELD event,
 /// `veil_ui_field_set`). 1.12: sec.vault (`vault:` paths, [`VAULT_PREFIX`];
-/// `VEIL_DAMAGED`).
-pub const ABI_VERSION: u32 = 1 << 16 | 12;
+/// `VEIL_DAMAGED`). 1.13: sec.self_check (`veil_self_check`,
+/// `VeilSelfCheck`, `VEIL_SELF_*`).
+pub const ABI_VERSION: u32 = 1 << 16 | 13;
 
 /// The PE optional header's `Subsystem` value of a native app. Windows uses
 /// 0 to 17; this is "VE".
@@ -105,8 +106,9 @@ pub mod status {
     /// The path is a folder where a file is needed.
     pub const IS_FOLDER: Status = -12;
     /// The file is in use in a way that rules the call out: a running
-    /// program's image can't be emptied, and a deleted file's name can't be
-    /// used again until its last handle closes.
+    /// program's image can't be written to, resized, emptied or deleted,
+    /// and a deleted file's name can't be used again until its last handle
+    /// closes.
     pub const BUSY: Status = -13;
     /// The time a wait allowed ran out first.
     pub const TIMEOUT: Status = -14;
@@ -475,6 +477,16 @@ veil_calls! {
     /// files.write once its files are loaded). Handles already open lose
     /// what the dropped abilities allowed. Needs the sec.drop grant.
     ABILITY_DROP = ABILITY + 0x00, "veil_ability_drop", "VeilStatus", ("uint64_t abilities", 1);
+
+    /// Asks the kernel whether the app is the package it was installed from
+    /// (set `out->size` to sizeof(VeilSelfCheck) first): every file in its
+    /// install record hashed again and compared, and every program file
+    /// running in the process (its exe and DLLs; not /SYSTEM's) one of them.
+    /// The answer is in `out->result` (VEIL_SELF_*). Program files can't be
+    /// changed while they run, so VEIL_SELF_INTACT holds for them until
+    /// the app ends; its other files can change after the call. Needs the
+    /// sec.self_check grant.
+    SELF_CHECK = ABILITY + 0x01, "veil_self_check", "VeilStatus", ("VeilSelfCheck *out", 1);
 
     /// Makes a submission and completion ring shared with the kernel
     /// (`*spec`; set `spec->size` first) and describes it in `*out` (set
@@ -1775,6 +1787,41 @@ pub struct MemStats {
     pub reserved: u64,
 }
 
+/// What [`call::SELF_CHECK`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelfCheck {
+    /// `size_of::<SelfCheck>()`, set by the caller.
+    pub size: u32,
+    /// [`self_check::INTACT`], [`self_check::CHANGED`] or
+    /// [`self_check::NOT_INSTALLED`].
+    pub result: u32,
+    /// Files in the install record.
+    pub files: u32,
+    /// Of them, and of the program files running, how many didn't match:
+    /// changed, missing, or running from outside the package.
+    pub changed: u32,
+    /// Bytes read and hashed.
+    pub bytes: u64,
+    /// The first 16 bytes of the BLAKE3 hash of the developer key the
+    /// package was signed with (what `PKG INFO` shows). Zero unless
+    /// installed.
+    pub fingerprint: [u8; 16],
+    pub reserved: u64,
+}
+
+/// [`SelfCheck::result`].
+pub mod self_check {
+    /// Every file is as the signed package installed it.
+    pub const INTACT: u32 = 0;
+    /// At least one isn't: the kernel's activity log names them.
+    pub const CHANGED: u32 = 1;
+    /// The app isn't running as an installed package: its exe isn't the
+    /// entry program of an app installed (with this ID) in the apps folder
+    /// it is in.
+    pub const NOT_INSTALLED: u32 = 2;
+}
+
 /// [`MemStats::flags`].
 pub mod mem_stats {
     /// perf.memory is in force: memory comes in up front, and big
@@ -2364,6 +2411,17 @@ typedef struct VeilMemStats {
     uint64_t reserved;
 } VeilMemStats;
 
+/* What veil_self_check writes. Set `size` to sizeof(VeilSelfCheck) first. */
+typedef struct VeilSelfCheck {
+    uint32_t size;
+    uint32_t result;         /* VEIL_SELF_INTACT, _CHANGED or _NOT_INSTALLED */
+    uint32_t files;          /* files in the install record */
+    uint32_t changed;        /* files that didn't match (or ran from outside it) */
+    uint64_t bytes;          /* bytes hashed */
+    uint8_t fingerprint[16]; /* the signing key's, as PKG INFO shows it */
+    uint64_t reserved;
+} VeilSelfCheck;
+
 /* An IPv4 address and port for the veil_net_* calls. */
 typedef struct VeilNetAddr {
     uint8_t ip[4];
@@ -2636,6 +2694,11 @@ const _: () = {
     assert!(offset_of!(MemStats, resident) == 8);
     assert!(offset_of!(MemStats, large) == 16);
     assert!(offset_of!(MemStats, faults) == 24);
+    assert!(size_of::<SelfCheck>() == 48);
+    assert!(offset_of!(SelfCheck, files) == 8);
+    assert!(offset_of!(SelfCheck, bytes) == 16);
+    assert!(offset_of!(SelfCheck, fingerprint) == 24);
+    assert!(offset_of!(SelfCheck, reserved) == 40);
     assert!(size_of::<NetAddr>() == 8);
     assert!(offset_of!(NetAddr, port) == 4);
     assert!(offset_of!(NetAddr, reserved) == 6);
@@ -2656,6 +2719,9 @@ pub const C_CONSTANTS: &[(&str, u64)] = &[
     ("VEIL_PROT_EXECUTE", prot::EXECUTE as u64),
     ("VEIL_MEM_SECRET", prot::SECRET as u64),
     ("VEIL_MEM_UP_FRONT", mem_stats::UP_FRONT as u64),
+    ("VEIL_SELF_INTACT", self_check::INTACT as u64),
+    ("VEIL_SELF_CHANGED", self_check::CHANGED as u64),
+    ("VEIL_SELF_NOT_INSTALLED", self_check::NOT_INSTALLED as u64),
     ("VEIL_OPEN_READ", open::READ as u64),
     ("VEIL_OPEN_WRITE", open::WRITE as u64),
     ("VEIL_OPEN_CREATE", open::CREATE as u64),

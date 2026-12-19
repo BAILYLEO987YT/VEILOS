@@ -11,7 +11,8 @@
 //! - What was installed is recorded in `/etc/packages/<user>/<id>.rec`,
 //!   which only the kernel writes: the key, the app's name and version, the
 //!   entry program, and each file's path and hash. Updates and removal go
-//!   by it, and sec.self_check will compare the files against it.
+//!   by it, and sec.self_check compares the files against it
+//!   (native/selfcheck.rs).
 //! - Only the user installs, from the terminal (`PKG`) or the dialog shown
 //!   when a `.vpk` is opened (gui/install_dialog.rs). No app can.
 //!
@@ -311,6 +312,33 @@ fn write_record(user: &str, r: &Record) -> Result<(), String> {
 pub fn record(id: &str) -> Option<Record> {
     let user = session_user().ok()?;
     read_record(&user, &id.to_ascii_lowercase())
+}
+
+/// What sec.self_check compares an app against (native/selfcheck.rs).
+pub struct Installed {
+    /// The app's folder.
+    pub folder: String,
+    /// The entry program, relative to it.
+    pub entry: String,
+    /// The first 16 bytes of the BLAKE3 hash of the signing key.
+    pub fingerprint: [u8; 16],
+    /// Each file: its path relative to the folder, size and BLAKE3 hash.
+    pub files: Vec<(String, u64, [u8; 32])>,
+}
+
+/// The record of app `id` installed for `user` (not removed), if any. Read
+/// without `IO`: a record changes only by an install, an update, a removal
+/// or `forget`, and each of them is refused while the app runs.
+pub fn installed(user: &str, id: &str) -> Option<Installed> {
+    let id = id.to_ascii_lowercase();
+    let r = read_record(user, &id).filter(|r| r.installed)?;
+    let fingerprint = blake3::hash(&r.key).as_bytes()[..16].try_into().expect("16 bytes");
+    Some(Installed {
+        folder: app_folder(user, &id),
+        entry: r.entry,
+        fingerprint,
+        files: r.files.into_iter().map(|f| (f.path, f.size, f.hash)).collect(),
+    })
 }
 
 /// The signed-in user's records: apps installed, and IDs whose key stays

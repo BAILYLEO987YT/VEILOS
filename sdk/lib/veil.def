@@ -49,6 +49,7 @@ EXPORTS
     veil_mode_next_event
     veil_mode_ready
     veil_ability_drop
+    veil_self_check
     veil_ring_create
     veil_ring_enter
     veil_ring_destroy

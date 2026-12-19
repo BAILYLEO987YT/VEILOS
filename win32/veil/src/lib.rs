@@ -88,6 +88,7 @@ veil_stubs! {
     veil_mode_next_event => MODE_NEXT_EVENT;
     veil_mode_ready => MODE_READY;
     veil_ability_drop => ABILITY_DROP;
+    veil_self_check => SELF_CHECK;
     veil_ring_create => RING_CREATE;
     veil_ring_enter => RING_ENTER;
     veil_ring_destroy => RING_DESTROY;

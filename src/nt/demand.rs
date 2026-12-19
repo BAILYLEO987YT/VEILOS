@@ -172,6 +172,24 @@ fn bring_in_all(s: &Space) {
     crate::trace_println!("[DEMAND] brought in up front: {} pages", pages);
 }
 
+/// The files code runs from in the address space at `cr3`: its images (the
+/// exe and DLLs) and file views mapped executable. One entry per file.
+pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
+    let Some(s) = SPACES.lock().get(&cr3).cloned() else { return Vec::new() };
+    let mut out: Vec<Arc<SharedFile>> = Vec::new();
+    for r in s.regions.lock().iter() {
+        let file = match &r.backing {
+            Backing::Image { hold, .. } => hold.file(),
+            Backing::View { file, flags, .. } if !flags.contains(PageTableFlags::NO_EXECUTE) => file,
+            _ => continue,
+        };
+        if !out.iter().any(|f| Arc::ptr_eq(f, file)) {
+            out.push(file.clone());
+        }
+    }
+    out
+}
+
 /// Add an image at `base` to the active address space.
 pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) {
     let hold = ImageHold::new(file.clone());

@@ -43,7 +43,7 @@ mod runtime;
 
 /// The functions `veil.dll` exports (`veil.h` declares the same ones for C).
 pub mod ffi {
-    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, NetAddr, NetInfo, NetPoll, PlaceRequest, Placement, RingInfo, RingSpec, Status, Topology, UiEvent, Value, WindowSpec};
+    use veil_abi::{Bytes, CanvasInfo, CellChannel, CellInfo, CellSpec, CrewGroup, CrewSpec, FileInfo, Handle, HwDevice, Image, MemStats, MeshJob, MeshResult, MeshSink, ModeEvent, ModeInfo, NetAddr, NetInfo, NetPoll, PlaceRequest, Placement, RingInfo, RingSpec, SelfCheck, Status, Topology, UiEvent, Value, WindowSpec};
 
     /// `uint32_t entry(void *arg, uint32_t worker)`.
     pub type ThreadFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
@@ -73,6 +73,7 @@ pub mod ffi {
         pub fn veil_file_sync(file: Handle) -> Status;
         pub fn veil_file_scratch(path: *const u8, path_len: u64) -> Status;
         pub fn veil_ability_drop(abilities: u64) -> Status;
+        pub fn veil_self_check(out: *mut SelfCheck) -> Status;
         pub fn veil_ring_create(spec: *const RingSpec, out: *mut RingInfo) -> Status;
         pub fn veil_ring_enter(ring: Handle, min_complete: u32, timeout_ms: u64) -> Status;
         pub fn veil_ring_destroy(ring: Handle) -> Status;
@@ -295,6 +296,18 @@ pub mod ability {
     /// loaded. Needs the `sec.drop` grant (which can drop itself).
     pub fn drop(abilities: u64) -> Result<()> {
         check(unsafe { super::ffi::veil_ability_drop(abilities) }).map(|_| ())
+    }
+
+    pub use veil_abi::{self_check, SelfCheck};
+
+    /// Asks the kernel whether the app is the package it was installed
+    /// from: `result` is `self_check::INTACT`, `CHANGED` or
+    /// `NOT_INSTALLED`. An app that keeps secrets refuses them unless it is
+    /// INTACT. Needs the `sec.self_check` grant.
+    pub fn self_check() -> Result<SelfCheck> {
+        let mut s = SelfCheck { size: core::mem::size_of::<SelfCheck>() as u32, ..SelfCheck::default() };
+        check(unsafe { super::ffi::veil_self_check(&mut s) })?;
+        Ok(s)
     }
 }
 

@@ -27,7 +27,9 @@ rm -rf build
 mkdir -p build/v1 build/v2 build/v3 "$OUT"
 
 for v in 1 2 3; do
-    clang $CFLAGS -DPKG_VERSION="\"$v.0\"" -I"$SDK/include" -c pkg_test.c -o build/v$v/pkg_test.obj
+    exe=pkg_test.exe
+    [ $v = 3 ] && exe=pkg_main.exe
+    clang $CFLAGS -DPKG_VERSION="\"$v.0\"" -DPKG_EXE="\"$exe\"" -I"$SDK/include" -c pkg_test.c -o build/v$v/pkg_test.obj
     lld-link /nologo /NODEFAULTLIB /ENTRY:veil_start /SUBSYSTEM:CONSOLE \
         build/v$v/pkg_test.obj "$SDK/lib/veil.lib" /OUT:build/v$v/linked.exe
 done

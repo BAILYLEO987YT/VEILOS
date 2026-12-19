@@ -4,6 +4,12 @@
  *
  * Each run prints:
  *  - its version;
+ *  - what veil_self_check says (sec.self_check, in its Security
+ *    profile): intact when run as installed, changed once one of its
+ *    files is, not installed when run from a copy elsewhere;
+ *  - what writing a byte of its own exe gives: VEIL_BUSY, as a running
+ *    program's files are sealed (the byte written is the one read, so
+ *    nothing would change if the write went through);
  *  - which of the packaged files are in its folder (notes.txt, and
  *    data/old.txt in version 1 or data/new.txt in versions 2 and 3), and
  *    the first line of notes.txt;
@@ -16,13 +22,20 @@
  *
  * With a file hold.txt beside it, it does only this instead: opens the
  * file named on hold.txt's first line and keeps it open for 60 seconds,
- * then exits. The installer must refuse to change the app's files
- * meanwhile: when this runs from the app's folder (it's running), and when
- * a copy elsewhere holds one of the app's files (the file is open). */
+ * checks itself again and exits. The installer must refuse to change the
+ * app's files meanwhile: when this runs from the app's folder (it's
+ * running), and when a copy elsewhere holds one of the app's files (the
+ * file is open). And if its exe is moved away meanwhile (to the Recycle
+ * Bin) and a genuine copy put in its place, the second check must say
+ * CHANGED: what runs is no longer the package's file. */
 #include <veil.h>
 
 #ifndef PKG_VERSION
 #define PKG_VERSION "?"
+#endif
+/* Its own file name (version 3's differs). */
+#ifndef PKG_EXE
+#define PKG_EXE "pkg_test.exe"
 #endif
 
 static uint64_t text_len(const char *s) {
@@ -39,6 +52,8 @@ static const char *name(VeilStatus s) {
     case VEIL_DENIED: return "VEIL_DENIED";
     case VEIL_NOT_FOUND: return "VEIL_NOT_FOUND";
     case VEIL_DAMAGED: return "VEIL_DAMAGED";
+    case VEIL_BUSY: return "VEIL_BUSY";
+    case VEIL_TOO_SMALL: return "VEIL_TOO_SMALL";
     default: return "another status";
     }
 }
@@ -104,6 +119,60 @@ static void keep(const char *path, const char *text) {
     }
 }
 
+static void number(uint64_t n) {
+    char b[24];
+    int i = 23;
+    b[i] = 0;
+    do { b[--i] = (char)('0' + n % 10); n /= 10; } while (n);
+    put(b + i);
+}
+
+/* veil_self_check, and what it said. */
+static void self_check(void) {
+    VeilSelfCheck c = {0};
+    c.size = sizeof c;
+    VeilStatus s = veil_self_check(&c);
+    put("pkg_test: self check: ");
+    if (s != VEIL_OK) {
+        put(name(s));
+        put("\n");
+        return;
+    }
+    put(c.result == VEIL_SELF_INTACT ? "intact" : c.result == VEIL_SELF_CHANGED ? "CHANGED" : c.result == VEIL_SELF_NOT_INSTALLED ? "not installed" : "?");
+    put(", files ");
+    number(c.files);
+    put(", changed ");
+    number(c.changed);
+    put(", bytes ");
+    number(c.bytes);
+    put(", key ");
+    static const char hex[] = "0123456789abcdef";
+    char fp[33];
+    for (int i = 0; i < 16; i++) {
+        fp[2 * i] = hex[c.fingerprint[i] >> 4];
+        fp[2 * i + 1] = hex[c.fingerprint[i] & 15];
+    }
+    fp[32] = 0;
+    put(fp);
+    put("\n");
+}
+
+/* Write its own exe's first byte back over itself. */
+static void write_self(void) {
+    VeilHandle h;
+    uint8_t b;
+    uint64_t done = 0;
+    put("pkg_test: writing " PKG_EXE ": ");
+    VeilStatus s = open_file(PKG_EXE, VEIL_OPEN_READ | VEIL_OPEN_WRITE, &h);
+    if (s == VEIL_OK) {
+        s = veil_file_read(h, 0, &b, 1, &done);
+        if (s == VEIL_OK && done == 1) s = veil_file_write(h, 0, &b, 1, &done);
+        veil_file_close(h);
+    }
+    put(s == VEIL_OK ? "written (it should have been refused)" : name(s));
+    put("\n");
+}
+
 /* hold.txt: keep the file it names open for 60 seconds. 1 if it was there. */
 static int hold(void) {
     char path[64];
@@ -129,11 +198,16 @@ static int hold(void) {
     } while (now - start < 60000ull * 1000000);
     veil_file_close(h);
     put("pkg_test: let go\n");
+    /* Again: its exe may have been moved away meanwhile (and another put
+     * in its place), which the check must see. */
+    self_check();
     return 1;
 }
 
 int pkg_test(void) {
     put("pkg_test: version " PKG_VERSION "\n");
+    self_check();
+    write_self();
     if (hold()) return 0;
     show("notes.txt");
     show("data/old.txt");
