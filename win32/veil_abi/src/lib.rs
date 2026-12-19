@@ -309,8 +309,9 @@ veil_calls! {
     /// what the app can make again (caches, temporary files), so they are
     /// written back, not through, even in Security Mode. Needs files.write.
     FILE_SCRATCH = FILE + 0x06, "veil_file_scratch", "VeilStatus", ("const char *path, uint64_t path_len", 2);
-    /// Writes `len` bytes of UTF-8 text to the app's console (its terminal
-    /// window, or the log when it has none).
+    /// Writes `len` bytes of UTF-8 text to the app's console: its terminal
+    /// window, or, for an app with none (`console = false`), the kernel log
+    /// as `[NATIVE <pid>] text` (DMESG in the terminal shows it).
     CONSOLE_WRITE = FILE + 0x80, "veil_console_write", "VeilStatus", ("const char *text, uint64_t len", 2);
 
     /// Starts a thread running `entry(arg, 0)` and writes its handle to

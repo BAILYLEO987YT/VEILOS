@@ -2120,6 +2120,46 @@ install record, never from anything the app or the package says.
   `/home/tester/.recycle/R0000001 (runs, not from the package)`. Windows
   `avx1` (four DLLs) and `hello_native_c` ran as before.
 
+**Built in N10c: the SDK guide and templates.** `sdk/README.md` is the
+guide (the crate's documentation already pointed there): tools on Linux
+and on Windows, a first app, the program and its manifest (every
+`veil.toml` key), abilities and what each lets an app do, the two modes
+and every grant, windows from `ui.vsh`, threads, crews and the network in
+brief, packages, keys, installing, updating and `sec.self_check`, finding
+problems, and the status codes. Each statement was checked against the
+code it describes; that turned up two things that are now said plainly:
+`proc.start`, `ui.launch`, `ui.clipboard`, `perf.gpu` and `perf.prefetch`
+are accepted in a manifest but nothing checks them yet, and what an app
+with `console = false` prints goes to the kernel log (`DMESG`), not the
+activity log (`veil.h`'s "the log" now says so, a documentation-only change
+to `veil_abi`).
+
+- `sdk/templates/c` and `sdk/templates/rust`: one app in each language, a
+  window from `ui.vsh` with a counter the app keeps in `count.txt` in its
+  folder (`files.read`, `files.write`), `abi` 1.2, `console = false`. Each
+  has a `build.sh` that compiles, packs and packages it into `build/`
+  (`build/app/`, the folder as installed, and `build/<app>.vpk`), and signs
+  with `VEIL_KEY`, by default `~/.veilos/developer.key`, made on the first
+  build: outside the project, so a template copied into a repository
+  never carries the key into it (their `.gitignore` leaves out `*.key`
+  too). The Rust one pins the nightly VEILOS is tested with in
+  `rust-toolchain.toml`.
+- `sdk/new_app.sh c|rust FOLDER ID [NAME]` copies a template, sets the ID
+  and name, names the program after the ID's last part, and points the
+  copy at the SDK by absolute path (`pwd -W` in Git Bash, for cargo).
+- `sdk/examples` stay as the smallest console apps.
+- *Checked*: both templates and a `new_app.sh` copy of each (a folder with
+  a space, a name with `&`) built on Linux with no warnings. In QEMU both
+  `.vpk`s installed with `PKG INSTALL`; each window counted, saved, came
+  back with its count after being closed and started again, and reset;
+  the C build also ran in place from its `build/app` copy, and `APPLOG`
+  showed each start and its exit code 0. The windows came up larger than
+  asked because the shipped `config.vsh` turns window tiling on
+  (`WINDOW_TILES = (2,2)`, `WINDOW_STACK = False`): the guide says the size
+  is a request.
+- Not done: the templates' `build.sh` were run on Linux only, not in Git
+  Bash on Windows.
+
 ## Proposed order
 
 Each step ends with something that boots and can be checked, like the HAL and
@@ -2137,7 +2177,7 @@ Win32 plans.
 | **N7** (done) | The Windows bridge (§8): `VEIL_BASE` routed from `WindowsSubsystem`, manifests on Windows exes. | A Windows test exe runs a crew job and is refused a call it didn't declare. |
 | **N8** (CPU part done) | Hardware view (§9), CPU part: `veil_hw_list` / `veil_hw_place` for CPUs (topology, SMT, performance/efficiency cores), crews on a CPU set, placement in the manifest, user override in VSH, `hw.inspect`. GPU sets follow as each piece exists: listing GPUs after WDDM W4, placement on one GPU with MG1 (after W7), split across a set with MG2. | `crew_bench` pinned to a CPU set uses only those CPUs; an `efficiency` app lands on efficiency cores on a hybrid test PC; the user's override beats the app's request. |
 | **N9** (modes part and every grant done but those that wait: perf.gpu, sec.self_check, shadow stacks) | Modes (§10): a mode per process in the kernel (the global-flag checks asking about the process instead), Open in Security/Performance Mode in the right-click menus, the follow-or-stay popup on a switch, the per-mode profiles in the manifest, the switch protocol with deadline and forced revocation, `veil_mode_get`. Then the grants, cheapest and most useful first: `sec.drop`, `perf.writeback`, `perf.rings`, `sec.cells`, `sec.secret`, `sec.seal`, `perf.cores` and `perf.slice`, `perf.memory`, `perf.flows` and `sec.endpoints`, `sec.vault` (after the key-saving fix, done), `sec.input`. `perf.gpu` waits for WDDM W5, `sec.self_check` for the package format, shadow stacks for CET support. | An app opened in Security Mode on a Performance system gets write-through files, the firewall and W^X while other programs don't; a test app answers a switch within its deadline and one that doesn't still loses its Performance grants; a crew on reserved cores shows no other thread on them; secret memory is absent from a forced crash log. |
-| **N10** (package format done: N10a; `sec.self_check`: N10b) | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
+| **N10** (done: package format N10a, `sec.self_check` N10b, SDK guide and templates N10c) | SDK and docs: `veil.dll`, `veil.h` and the `veil` crate documented, C and Rust template apps, the native package format (feeds the `pkgmgr.rs` item in `V1_CHECKLIST.md`). | Someone else can build a native app in either language from the docs alone. |
 | **Later** | Native-only means native apps need their own versions of what Windows programs get from DLLs: 2D/3D graphics on the GPU command model (`gfx/gpu_driver.rs`), the vendor-neutral compute and ray-tracing API (§9), audio, sockets, file dialogs. Each gets its own plan when it's next. | |
 
 N9 needs N1 and the event rings of N3; its grants can land one at a time.

@@ -1005,7 +1005,9 @@ macro_rules! mesh_kernel {
 pub mod console {
     use super::{check, Result};
 
-    /// Writes text to the app's console.
+    /// Writes text to the app's console: its terminal window, or, for an
+    /// app with none (`console = false`), the kernel log as
+    /// `[NATIVE <pid>] text` (DMESG in the terminal shows it).
     pub fn write(text: &str) -> Result<()> {
         check(unsafe { super::ffi::veil_console_write(text.as_ptr(), text.len() as u64) }).map(|_| ())
     }

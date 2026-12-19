@@ -821,8 +821,9 @@ VEIL_IMPORT VeilStatus veil_file_sync(VeilHandle file);
 VEIL_IMPORT VeilStatus veil_file_scratch(const char *path, uint64_t path_len);
 
 /*
- * Writes `len` bytes of UTF-8 text to the app's console (its terminal
- * window, or the log when it has none).
+ * Writes `len` bytes of UTF-8 text to the app's console: its terminal
+ * window, or, for an app with none (`console = false`), the kernel log
+ * as `[NATIVE <pid>] text` (DMESG in the terminal shows it).
  */
 VEIL_IMPORT VeilStatus veil_console_write(const char *text, uint64_t len);
 
