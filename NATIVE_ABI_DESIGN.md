@@ -2191,7 +2191,17 @@ to `veil_abi`).
   beginning with `/` or holding a Unix path, as Git Bash would hand them.
   Both templates and a `new_app.sh` copy of each built and packaged under
   it, and with no LLVM to be found the C build stops with the install
-  message. Not done: a run on a real Windows machine.
+  message.
+- *Checked on Windows*: in Git Bash on a Windows machine (rustup with the
+  Visual Studio C++ Build Tools, LLVM from its installer), veilpack built
+  on stable Rust, and a `new_app.sh` copy of each template built and
+  packaged: the C one with `clang` and `lld-link`, the Rust one with
+  `rust-lld` after rustup fetched the pinned nightly and `rust-src`. The
+  first build made the developer key in `~/.veilos/`. One trap showed up
+  on the way: cargo reads `.cargo/config.toml` from the folder it runs in,
+  so building veilpack from inside the repository builds it for the
+  kernel's target and fails with `can't find crate for core`; the guide's
+  command runs it from outside.
 
 ## Proposed order
 
