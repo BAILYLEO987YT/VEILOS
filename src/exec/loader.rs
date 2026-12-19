@@ -199,6 +199,10 @@ fn load_and_spawn_pe_inner(
 
     // 1. Read binary data from VFS
     let file = crate::nt::file::open_mapped(path).map_err(|_| "Failed to read PE file from VFS")?;
+    // Sealed (fs/vfs.rs) before its headers and manifest are read, until the
+    // load ends; by then its mapping holds it for as long as it runs. What
+    // runs, and the abilities it gets, are what's on the disk.
+    let _sealed = crate::nt::file::ImageHold::new(file.clone());
     let data = crate::exec::modules::read_headers(&file)?;
 
     // 2. Parse PE Headers

@@ -1434,6 +1434,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 }
                 Err(crate::fs::vfs::VfsError::FileNotFound) =>
                     history.push(alloc::format!("cp: cannot write '{}': its folder does not exist", to)),
+                Err(crate::fs::vfs::VfsError::InUse) =>
+                    history.push(alloc::format!("cp: cannot write '{}': a program is running from it", to)),
                 Err(_) =>
                     history.push(alloc::format!("cp: cannot write '{}': filesystem is read-only or unsupported", to)),
             }
@@ -1448,6 +1450,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("rm: cannot remove '{}': no such file", path)),
                 Err(crate::fs::vfs::VfsError::IsDirectory) =>
                     history.push(alloc::format!("rm: cannot remove '{}': directory not empty", path)),
+                Err(crate::fs::vfs::VfsError::InUse) =>
+                    history.push(alloc::format!("rm: cannot remove '{}': a program is running from it", path)),
                 Err(_) =>
                     history.push(alloc::format!("rm: cannot remove '{}': filesystem is read-only or unsupported", path)),
             }

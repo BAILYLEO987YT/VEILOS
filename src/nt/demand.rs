@@ -174,8 +174,8 @@ fn bring_in_all(s: &Space) {
 
 /// Add an image at `base` to the active address space.
 pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) {
+    let hold = ImageHold::new(file.clone());
     let relocs = if delta != 0 { index_relocs(&file, &sections, reloc_dir) } else { BTreeMap::new() };
-    let hold = ImageHold::new(file);
     let backing = Backing::Image { hold, headers, sections, delta, relocs, linked: AtomicBool::new(false) };
     let r = Region { base, size, backing };
     let s = space(crate::mm::address_space::active());

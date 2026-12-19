@@ -333,6 +333,8 @@ fn io_checked(sub: &VeilSubsystem, proc: &Process, handle: Handle, offset: u64, 
 fn vfs_status(e: crate::fs::vfs::VfsError) -> Status {
     match e {
         crate::fs::vfs::VfsError::ReadOnly => status::DENIED,
+        // A running program's image: sealed while it runs.
+        crate::fs::vfs::VfsError::InUse => status::BUSY,
         _ => status::IO_ERROR,
     }
 }

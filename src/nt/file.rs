@@ -115,16 +115,19 @@ pub fn native_stat(path: &str) -> Option<(bool, u64, i64)> {
     Some((is_dir, len, mtime))
 }
 
-/// The file is running as an image for as long as this lives.
-pub struct ImageHold(Arc<SharedFile>);
+/// The file is running as an image for as long as this lives: it's sealed
+/// (fs/vfs.rs), so nothing can change the bytes the program's pages are
+/// read from while it runs.
+pub struct ImageHold(Arc<SharedFile>, #[allow(dead_code)] crate::fs::vfs::Seal);
 
 impl ImageHold {
     pub fn new(file: Arc<SharedFile>) -> Self {
         file.images.fetch_add(1, Ordering::AcqRel);
-        Self(file)
+        let seal = file.file.seal();
+        Self(file, seal)
     }
 
-    pub fn file(&self) -> &SharedFile {
+    pub fn file(&self) -> &Arc<SharedFile> {
         &self.0
     }
 }
@@ -148,6 +151,42 @@ pub fn open_under(dir: &str) -> Option<String> {
     open.iter()
         .filter(|(k, _)| k.starts_with(&prefix))
         .find_map(|(_, w)| w.upgrade().map(|s| s.path.lock().clone()))
+}
+
+/// `from` is about to be renamed (VfsManager::rename calls this): if it's
+/// open, its size and directory entry go to the disk first, as `moved`
+/// then reads them again from the entry's new place.
+pub fn before_rename(from: &str) {
+    if let Some(s) = find_open(from.trim_end_matches('/')) {
+        let _ = s.file.sync();
+    }
+}
+
+/// `from` was renamed to `to` (VfsManager::rename calls this, whoever
+/// renamed it): whatever is open at or under the old path follows it, so a
+/// new file made at the old path isn't taken for the open one.
+pub fn follow_rename(from: &str, to: &str) {
+    let from = from.trim_end_matches('/');
+    let to = to.trim_end_matches('/');
+    let prefix = alloc::format!("{}/", open_key(from));
+    let mut held = Vec::new();
+    let mut table = OPEN_FILES.lock();
+    let moved: Vec<String> = table.keys().filter(|k| **k == open_key(from) || k.starts_with(&prefix)).cloned().collect();
+    for key in moved {
+        let Some(weak) = table.remove(&key) else { continue };
+        let Some(shared) = weak.upgrade() else { continue };
+        let new = alloc::format!("{}{}", to, &key[from.len()..]);
+        // Files under a moved directory keep their entries.
+        if key.len() == from.len() {
+            let _ = shared.file.moved(&new);
+        }
+        *shared.path.lock() = new.clone();
+        table.insert(open_key(&new), weak);
+        // Not dropped under the lock: the last reference's drop takes it.
+        held.push(shared);
+    }
+    drop(table);
+    drop(held);
 }
 
 /// Open `path` to map it.
@@ -553,9 +592,11 @@ pub fn write(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: 
     }
     let start = start_offset(f, offset_ptr, shared.file.len());
     let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) };
-    if shared.file.write_at(start, data).is_err() {
-        write_iosb(iosb, status::DISK_FULL, 0);
-        return status::DISK_FULL;
+    if let Err(e) = shared.file.write_at(start, data) {
+        // A running program's image is sealed (ImageHold).
+        let st = if e == crate::fs::vfs::VfsError::InUse { status::ACCESS_DENIED } else { status::DISK_FULL };
+        write_iosb(iosb, st, 0);
+        return st;
     }
     *f.position.lock() = start + length as u64;
     write_iosb(iosb, status::SUCCESS, length as u64);
@@ -706,8 +747,10 @@ pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, clas
                 return status::ACCESS_DENIED;
             }
             let Some(shared) = f.file() else { return status::INVALID_PARAMETER };
-            if shared.file.set_len(unsafe { *(info as *const u64) }).is_err() {
-                return status::DISK_FULL;
+            match shared.file.set_len(unsafe { *(info as *const u64) }) {
+                Ok(()) => {}
+                Err(crate::fs::vfs::VfsError::InUse) => return status::ACCESS_DENIED,
+                Err(_) => return status::DISK_FULL,
             }
         }
         file::DISPOSITION_INFORMATION => {
@@ -779,31 +822,13 @@ fn rename(f: &FileObject, info: u64, length: usize) -> NtStatus {
             }
         }
     }
-    if let Some(s) = f.file() {
-        let _ = s.file.sync();
-    }
     // Windows reports a move between volumes this way; callers then copy.
     match VFS.rename(&from, &to) {
         Ok(()) => {}
         Err(crate::fs::vfs::VfsError::GenericError) => return STATUS_NOT_SAME_DEVICE,
         Err(_) => return status::ACCESS_DENIED,
     }
-    // Whatever is open at or under the old path follows it.
-    let prefix = alloc::format!("{}/", open_key(&from));
-    let mut table = OPEN_FILES.lock();
-    let moved: Vec<String> = table.keys().filter(|k| **k == open_key(&from) || k.starts_with(&prefix)).cloned().collect();
-    for key in moved {
-        let Some(weak) = table.remove(&key) else { continue };
-        let Some(shared) = weak.upgrade() else { continue };
-        let new = alloc::format!("{}{}", to, &key[from.len()..]);
-        // Files under a moved directory keep their entries.
-        if key.len() == from.len() {
-            let _ = shared.file.moved(&new);
-        }
-        *shared.path.lock() = new.clone();
-        table.insert(open_key(&new), weak);
-    }
-    drop(table);
+    // What's open at or under `from` has followed it (follow_rename).
     *f.path.lock() = to;
     status::SUCCESS
 }

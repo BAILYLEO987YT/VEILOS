@@ -50,7 +50,7 @@ use crate::exec::executable::PeFile;
 use crate::mm::memory;
 use alloc::sync::Arc;
 use crate::nt::demand::Sec;
-use crate::nt::file::SharedFile;
+use crate::nt::file::{ImageHold, SharedFile};
 
 /// DLL images, bump-allocated, 64 KiB aligned.
 const DLL_REGION: u64 = 0x2_0000_0000;
@@ -518,7 +518,7 @@ impl Linker {
     /// The DLL file for `name`: /SYSTEM first, then the EXE's folder. A
     /// native app gets veil.dll from /SYSTEM and nothing else there (the
     /// Windows DLLs live there too), and its own DLLs from its folder.
-    fn find_dll_file(&self, name: &str) -> Option<(String, Arc<SharedFile>, Vec<u8>)> {
+    fn find_dll_file(&self, name: &str) -> Option<(String, Arc<SharedFile>, Vec<u8>, ImageHold)> {
         let system_only = ["/SYSTEM"];
         let own_only = [self.exe_dir.as_str()];
         let both = ["/SYSTEM", self.exe_dir.as_str()];
@@ -530,8 +530,10 @@ impl Linker {
         for &dir in dirs {
             let path = if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
             if let Ok(file) = crate::nt::file::open_mapped(&path) {
+                // Sealed before anything is read from it (load_found).
+                let sealed = ImageHold::new(file.clone());
                 if let Ok(headers) = read_headers(&file) {
-                    return Some((path, file, headers));
+                    return Some((path, file, headers, sealed));
                 }
             }
         }
@@ -543,8 +545,8 @@ impl Linker {
         if let Some(i) = self.modules.iter().position(|m| m.name == name) {
             return Ok(Some(i));
         }
-        let Some((path, file, data)) = self.find_dll_file(name) else { return Ok(None) };
-        self.load_found(mem, name, path, file, data)
+        let Some((path, file, data, sealed)) = self.find_dll_file(name) else { return Ok(None) };
+        self.load_found(mem, name, path, file, data, sealed)
     }
 
     /// Load the DLL at exactly `path`, as LoadLibrary does when given a full
@@ -557,12 +559,15 @@ impl Linker {
             return Ok(Some(i));
         }
         let Ok(file) = crate::nt::file::open_mapped(path) else { return Ok(None) };
+        let sealed = ImageHold::new(file.clone());
         let Ok(data) = read_headers(&file) else { return Ok(None) };
-        self.load_found(mem, name, String::from(path), file, data)
+        self.load_found(mem, name, String::from(path), file, data, sealed)
     }
 
-    /// Map the DLL file that was found, and bind what it imports.
-    fn load_found<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str, path: String, file: Arc<SharedFile>, data: Vec<u8>) -> Result<Option<usize>, &'static str> {
+    /// Map the DLL file that was found, and bind what it imports. `_sealed`
+    /// has kept the file from changing since its headers were read, until
+    /// its mapping holds it (nt/demand.rs): what runs is what was read.
+    fn load_found<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str, path: String, file: Arc<SharedFile>, data: Vec<u8>, _sealed: ImageHold) -> Result<Option<usize>, &'static str> {
         let mut pe = match PeFile::parse(&data) {
             Ok(pe) => pe,
             Err(e) => {
