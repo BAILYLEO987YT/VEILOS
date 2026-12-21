@@ -29,6 +29,13 @@ if [ "$AUDIO" = pa ] && [ -z "${VEILOS_AUDIO:-}" ] && [ -z "${PULSE_SERVER:-}" ]
     AUDIO=none
 fi
 
+# The "shared" folder next to this script is a second disk in VEILOS,
+# read-only, at /mnt/d1p0: put files there (an app's .vpk, say) before
+# starting VEILOS. QEMU presents it as a FAT disk ("fat:rw:" because its
+# hard-disk device takes no read-only drive; VEILOS writes only to its own
+# volume), so it must stay under 516 MB (QEMU stops with "Directory does
+# not fit in FAT16" otherwise).
+mkdir -p shared
 echo "Starting VEILOS. The first boot can take a minute or two."
 echo 'Log in as "admin" with password "veilos" (or "root" with no password).'
 # shellcheck disable=SC2086
@@ -37,6 +44,7 @@ exec "$QEMU" -cpu qemu64 -smp 4 -m 1G $ACCEL \
     -device usb-ehci,id=usb -device usb-tablet,bus=usb.0 \
     -drive id=disk,file=veilos.img,if=none,format=raw \
     -device ahci,id=ahci -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
+    -drive id=shared,file=fat:rw:shared,if=none,format=raw -device ide-hd,drive=shared,bus=ahci.1 \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -audiodev "$AUDIO",id=snd0 -device intel-hda -device hda-output,audiodev=snd0 \
     -serial file:serial.log \

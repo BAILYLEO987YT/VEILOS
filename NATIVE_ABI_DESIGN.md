@@ -2225,6 +2225,20 @@ to `veil_abi`).
   On a Windows machine in Git Bash, `win_bridge` (clang, `lld-link`,
   `llvm-lib`, `veilpack pack --windows`) and `hello_native` (C, and Rust
   with `rust-lld`) built and passed `veilpack check`.
+- *Getting an app into VEILOS without building VEILOS.* The guide's ways
+  in were `tools/run.sh` (the whole kernel build, and QEMU on `PATH`, which
+  its Windows installer doesn't do) or `mcopy` into an image (not on
+  Windows). The release launchers (`run-windows.bat`, `run.sh`) now make a
+  `shared` folder next to them and attach it as a second disk (QEMU's
+  `fat:rw:`, AHCI port 1: `ide-hd` takes no read-only drive, and VEILOS
+  mounts every disk but its own read-only, refusing writes outside the root
+  volume), so it is always `/mnt/d1p0`. *Checked* in QEMU: the shipped
+  `run.sh` makes the folder and VEILOS mounts it (empty) beside its own
+  disk; with the C template's `.vpk` in it, `PKG INSTALL /mnt/d1p0/...`
+  installed it and the installed app ran; the host folder was unchanged
+  afterwards. Over 516 MB, QEMU refuses to start ("Directory does not fit
+  in FAT16"), which the release README says. Not checked: QEMU for Windows
+  with the folder (the `.bat` is untested here).
 
 ## Proposed order
 

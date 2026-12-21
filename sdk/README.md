@@ -79,23 +79,42 @@ publish anything. The build leaves:
   `ui.vsh`);
 - `build/notes.vpk`: the signed package.
 
-To get them onto VEILOS, copy them into its disk. `sh tools/run.sh` boots
-QEMU with the repository's `storage/` folder as the disk, so after
+To get them onto VEILOS, the simplest way, on Windows, macOS or Linux, is
+the released VEILOS (`VEILOS.zip` from the repository's releases, with
+QEMU installed as its `README.txt` says). Its launch scripts make a folder
+called `shared` next to them, which VEILOS sees, read-only, as `/mnt/d1p0`.
+Copy the package there *before* starting VEILOS (the folder is read when
+QEMU starts; keep it under 500 MB, or QEMU stops with "Directory does not
+fit in FAT16"):
+
+```bash
+cp ~/src/notes/build/notes.vpk <VEILOS.zip folder>/shared/
+```
+
+then start VEILOS (`run-windows.bat`, or `sh run.sh`), sign in, and in the
+terminal:
+
+```
+PKG INSTALL /mnt/d1p0/notes.vpk   install it for you
+```
+
+If you build VEILOS itself from the repository, `sh tools/run.sh` boots
+QEMU with the repository's `storage/` folder as VEILOS's own disk, which
+is writable, so you can also try a build in place without installing it:
 
 ```bash
 mkdir -p <VEILOS>/storage/dev
 cp -R ~/src/notes/build/app ~/src/notes/build/notes.vpk <VEILOS>/storage/dev/
 ```
 
-they are at `/dev/app/` and `/dev/notes.vpk`. On a disk image, `mcopy` (from
-mtools) copies into its FAT volume.
-
-Then, in VEILOS's terminal:
-
 ```
 RUN /dev/app/notes.exe            try the build in place, without installing
-PKG INSTALL /dev/notes.vpk        install it for you (or open the .vpk in the file manager)
+PKG INSTALL /dev/notes.vpk        or install it
 ```
+
+(`RUN /mnt/d1p0/app/notes.exe` also starts a build in place, but that
+disk is read-only, so whatever the app writes to its own folder fails: the
+template counts, and says "Not saved" with the status each time.)
 
 Installing puts the app in `/home/<you>/apps/org.example.notes/` and on the
 Start menu. The template is a window with a number and three buttons; the

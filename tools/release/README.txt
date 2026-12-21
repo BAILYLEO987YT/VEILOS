@@ -21,6 +21,15 @@ The first boot can take a minute or two; VEILOS runs emulated, so it's slower
 than it would be on real hardware. VirtualBox and VMware aren't supported yet:
 VEILOS only has a driver for QEMU's display.
 
+Sharing files with VEILOS
+   The launch scripts make a folder called "shared" next to them. Whatever is
+   in it when VEILOS starts appears inside VEILOS at /mnt/d1p0 (read-only).
+   To install an app you built (a .vpk file), put it in "shared", start
+   VEILOS, open a terminal and type:  PKG INSTALL /mnt/d1p0/yourapp.vpk
+   Files added while VEILOS is running show up after a restart. Keep the
+   folder under 500 MB: with more, QEMU stops at once with "Directory does
+   not fit in FAT16" (empty the folder and start again).
+
 Files you make inside VEILOS are saved in veilos.img, which is the whole
 system on one disk. To start over, unzip a fresh copy. If something goes wrong, serial.log in this folder has the
 boot messages; send it along with your report.
