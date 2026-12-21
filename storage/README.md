@@ -1,13 +1,21 @@
 VEILOS - Virtual Environment Integrated Lightweight Operating System
 Version 0.1.0
 
-This is a test file for the VEILOS file explorer.
-You can view this file by double-clicking it in the
-File Manager or using CAT README.TXT in the terminal.
+This is the VEILOS system disk.
 
-Features:
-- Custom 8x8 bitmap font rendering
-- Window manager with drag and resize
-- FAT16 filesystem driver
-- Terminal emulator with shell commands
-- File explorer with file viewing
+  /desktop    what a new user's desktop starts with
+  /home       each user's own files
+  /system     VEILOS's own Windows DLLs
+  /tests      test programs and drivers
+  /FONTS      the fonts, with their licences
+  /THEMES     colour themes
+  /pictures   wallpapers and pictures
+
+To change how VEILOS looks and behaves, read these scripts:
+
+  /config.vsh      system settings, such as tiling and the clipboard
+  /SHELL.VSH       the taskbar, menus and the rest of the shell
+  /SETTINGS.VSH    the Settings panel
+
+Start with /desktop/Welcome.txt for the basics, or type HELP in the
+Terminal for its commands.

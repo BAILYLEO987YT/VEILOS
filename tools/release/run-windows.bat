@@ -18,7 +18,7 @@ exit /b 1
 
 :run
 echo Starting VEILOS. The first boot can take a minute or two.
-echo Log in as "admin" with password "veilos" (or "root" with no password).
+echo It asks you to create your account the first time.
 "%QEMU%" -cpu qemu64 -smp 4 -m 1G -accel tcg,thread=multi ^
   -vga std ^
   -device usb-ehci,id=usb -device usb-tablet,bus=usb.0 ^

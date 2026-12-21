@@ -2,7 +2,8 @@
 
 **What 1.0 means here:** someone could install VEILOS on an ordinary PC and use it every day (browse, write, manage files, listen to music, install software, shut down) without going back to Windows for routine things. It doesn't need polish, just the basics.
 
-Status is as of 2026-11-10, worked out from the code and the design docs. Nothing was run to check it.
+Updated 2026-12-21 from the code, the commit history and the design docs. Dates in the notes say when each thing was done and checked; nothing was run again for this update.
+"The test PC" is an i7-6700 with a GTX 745, an Intel 7265 Wi-Fi/Bluetooth card and a Realtek NIC.
 ✅ done · ⚠️ partly done / only in a VM · ❌ missing.
 **1.0** marks items that block a 1.0. The others are nice to have.
 
@@ -12,9 +13,9 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | UEFI boot | ⚠️ | Since 2026-11-18 VEILOS boots through `bootloader` 0.11 (`tools/build.sh` makes `veilos-bios.img` and `veilos-uefi.img` from one build). Both reach the desktop in QEMU (UEFI with OVMF under WHPX, BIOS with SeaBIOS). Not tried on a real PC yet. Since 2026-11-18 `tools/build.sh --disk SIZE` also makes one bootable disk (bootloader partition, then the VEILOS volume as a GPT partition of VEILOS's own type, or MBR slot 3), and `--ramdisk SIZE` an image whose volume the firmware loads into memory with the kernel, so a USB stick works before VEILOS drives USB storage (changes are lost at restart). Both boot to the desktop in QEMU, BIOS and UEFI. |
-| **1.0** | Boots and runs on at least one real machine | ⚠️ | Only QEMU (TCG/WHPX) is tested so far. |
-| **1.0** | Installer: partition a disk, copy the system, set up boot | ❌ | Today it runs from a disk image built by `tools/mkdisk.py`. |
+| **1.0** | UEFI boot | ✅ | Since 2026-11-18 VEILOS boots through `bootloader` 0.11 (`tools/build.sh` makes `veilos-bios.img` and `veilos-uefi.img` from one build). Both reach the desktop in QEMU (UEFI with OVMF, BIOS with SeaBIOS), and the test PC boots through UEFI. `tools/build.sh --disk SIZE` makes one bootable disk (bootloader partition, then the VEILOS volume as a GPT partition of VEILOS's own type, or MBR slot 3). `--ramdisk SIZE` makes an image whose volume the firmware loads into memory with the kernel (changes are lost at restart). |
+| **1.0** | Boots and runs on at least one real machine | ✅ | The test PC, since 2026-11-19: desktop, USB input, Wi-Fi, sound, Bluetooth audio, sleep, and the GPU through NVIDIA's own driver. It is the only PC the project's notes record; others are untried. |
+| **1.0** | Installer: partition a disk, copy the system, set up boot | ⚠️ | Since 2026-11-21 (`sys/install.rs`): `INSTALL` in the terminal lists the disks, and `INSTALL <disk> ERASE` (administrators) erases one and installs the running system on it, with its users and settings. Checked in QEMU: installed to a SATA disk, which then booted alone. Not yet: a graphical installer, BIOS (MBR) boot disks, installing beside another system. |
 | **1.0** | Graphics from the firmware framebuffer (GOP/VBE) on any GPU | ⚠️ | Since 2026-11-18: boot messages draw on the firmware's framebuffer (no VGA text mode needed), and with no driver for the adapter the desktop runs on it at the firmware's mode (`graphics::bind_firmware_framebuffer`). Only 32-bit BGRX modes carry the desktop; a 24-bit VBE mode keeps the text console. The mode can't be changed. |
 | | Recovery / safe boot when something breaks | ❌ | |
 
@@ -22,16 +23,18 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | USB (xHCI) with HID keyboard and mouse | ⚠️ | Since 2026-11-18 (`src/drivers/usb/`): an xHCI driver (firmware handoff, reset, rings, every root port), and boot-protocol keyboards and mice, whose reports become the same scancodes and mouse state as PS/2. Polled from the BSP's timer tick. Checked in QEMU (`qemu-xhci`, `usb-kbd`, `usb-mouse`) with the PS/2 controller removed (`i8042=off`): signing in, the mouse and the terminal all work through USB. Not yet: devices behind hubs, hot-plug, EHCI-only machines, I2C touchpads, a real PC. |
-| **1.0** | USB mass storage (flash drives) | ⚠️ | Since 2026-11-18: bulk-only transport with SCSI commands (`usb/msc.rs`), a block transport like AHCI, so a stick's VEILOS volume can be `/` and other sticks mount read-only. Checked in QEMU (`usb-storage` on xHCI) as the root volume, running Win32 programs from it. Not yet: 4 KiB-sector drives, UAS, a real stick. |
+| **1.0** | USB (xHCI) with HID keyboard and mouse | ⚠️ | Since 2026-11-18 (`src/drivers/usb/`): an xHCI driver (firmware handoff, reset, rings, every root port), and boot-protocol keyboards and mice, whose reports become the same scancodes and mouse state as PS/2. Checked in QEMU (`qemu-xhci`, `usb-kbd`, `usb-mouse`) with the PS/2 controller removed (`i8042=off`): signing in, the mouse and the terminal all work through USB. Since 2026-11-20/21 also devices behind hubs (up to 5 tiers), hot-plug, recovery of a failed endpoint, and MSI/MSI-X interrupts instead of polling every tick. Used on the test PC. Not yet: EHCI-only machines, I2C touchpads. |
+| **1.0** | USB mass storage (flash drives) | ⚠️ | Since 2026-11-18: bulk-only transport with SCSI commands (`usb/msc.rs`), a block transport like AHCI, so a stick's VEILOS volume can be `/` and other sticks mount read-only. Checked in QEMU (`usb-storage` on xHCI) as the root volume, running Win32 programs from it. Sticks can be plugged in and pulled out while running (2026-11-20), and the test PC has run with `/` on a real one. Not yet: 4 KiB-sector drives, UAS. |
 | **1.0** | NVMe | ⚠️ | Since 2026-11-19 (`nvme.rs`): admin queue, Identify, one I/O queue pair, polled reads, writes and cache flushes (at power-off and FlushFileBuffers), as a block transport. Checked in QEMU (UEFI, booting from an emulated NVMe drive with the one-disk image): `/` on its VEILOS partition, all 20 Win32 regression programs match Windows. Not yet: namespaces other than 1, 4 KiB-sector formats, a real drive. |
-| ✅ | SATA (AHCI), several disks, GPT/MBR | ✅ | Since 2026-11-18 also what real controllers need: AHCI mode enabled, BIOS/OS handoff, staggered spin-up and COMRESET for a link that isn't up, waking a sleeping link, waiting for a busy device, and skipping optical drives and port multipliers. Checked in QEMU only, which needs none of it. |
-| **1.0** | A common real Ethernet NIC (Intel e1000e/I219 and/or Realtek r8169) | ⚠️ | Since 2026-11-19 (`e1000.rs`): Intel e1000 (8254x), e1000e (82571-82574, 82583) and the chipset LAN of Intel PCs since 2010 (82577-82579, I217, I218, I219 through Meteor Lake), polled, joining the logical NIC beside virtio-net. Checked in QEMU with `e1000` and `e1000e` alone and beside virtio-net: DHCP, and git, sockets and TLS (to example.com too) match Windows. The chipset-LAN steps (PHY semaphore, LANPHYPC power-cycle) have no QEMU model and are untried. No Realtek driver yet: QEMU can't emulate an RTL8111. |
-| | Wi-Fi | ❌ | No Wi-Fi driver. Since 2026-11-17 Quick Settings' network panel shows what's really there (the wired connection, its address and adapters) and says there's no Wi-Fi adapter, instead of four made-up networks. |
-| **1.0** | Audio output (Intel HD Audio) | ⚠️ | Done 2026-11-11 in QEMU (`intel-hda` + `hda-output`): `audio.rs` drives the controller and its codec and mixes any number of streams at 48 kHz. The volume slider and the `SOUND` command set the master volume. Real codecs (Realtek etc.) are untested, and there's no input or headphone-jack switching. |
+| ✅ | SATA (AHCI), several disks, GPT/MBR | ✅ | Since 2026-11-18 also what real controllers need: AHCI mode enabled, BIOS/OS handoff, staggered spin-up and COMRESET for a link that isn't up, waking a sleeping link, waiting for a busy device, and skipping optical drives and port multipliers. The first writes on a real Intel controller failed (the write bit was set in the wrong place, which QEMU ignores): fixed 2026-11-21. |
+| **1.0** | A common real Ethernet NIC (Intel e1000e/I219 and/or Realtek r8169) | ⚠️ | Since 2026-11-19 (`e1000.rs`): Intel e1000 (8254x), e1000e (82571-82574, 82583) and the chipset LAN of Intel PCs since 2010 (82577-82579, I217, I218, I219 through Meteor Lake), polled, joining the logical NIC beside virtio-net. Checked in QEMU with `e1000` and `e1000e` alone and beside virtio-net: DHCP, and git, sockets and TLS (to example.com too) match Windows. The chipset-LAN steps (PHY semaphore, LANPHYPC power-cycle) have no QEMU model and are untried. Realtek RTL8111/8168 (`r8169.rs`) since 2026-11-19, written for the test PC's NIC because QEMU can't emulate one; no successful link is recorded for it yet. |
+| | Wi-Fi | ⚠️ | Since 2026-11-19 (`iwlwifi.rs`, `wpa.rs`): Intel 7265 and 3165 cards, scanning and joining open and WPA2-Personal networks from the terminal (`WIFI SCAN`, `WIFI CONNECT <ssid>`), online over DHCP on the test PC. The tray's network flyout shows its state. Not yet: other cards, WPA3, 802.11n/ac speeds (legacy rates only), joining a network from the desktop. |
+| | Bluetooth | ⚠️ | Since 2026-12-03 (`usb/bt.rs`, `a2dp.rs`, `sbc.rs`): USB adapters, scanning, pairing with code confirmation, saved link keys, and sound to headphones (`BT SCAN`, `BT PAIR`, `BT PLAY`). Checked on the test PC with headphones. Terminal only; no keyboards, mice, microphones or file transfer. |
+| **1.0** | Audio output (Intel HD Audio) | ⚠️ | Done 2026-11-11 in QEMU (`intel-hda` + `hda-output`): `audio.rs` drives the controller and its codec and mixes any number of streams at 48 kHz. The volume slider and the `SOUND` command set the master volume. The test PC's own codec plays (2026-12-02). Since 2026-12-07 outputs are named and chosen, headphones take over from the speakers when plugged in (not checked on a real jack), there's a test tone, and the volume is kept. There's no input. |
 | | Laptop: battery, brightness, lid, touchpad | ❌ | Since 2026-11-11 the brightness slider dims the picture on its way to the screen (`ui.rs`, never below 10%, on every CPU). There's still no backlight control, and nothing for battery, lid or touchpad. |
-| ✅ | Several displays, runtime resolution | ✅ | In a VM. Settings (System) and `DISPLAYS`: each display's mode, their order and the main display (taskbar, Start, sign-in), changed at run time and undone in 15 s unless kept, kept in `/etc/display.cfg`. Windows programs see each monitor. Scaling isn't there yet (the DPI item). |
-| | Interrupt-driven drivers (MSI) rather than polling | ⚠️ | Wastes power and CPU. Fine for 1.0. Looked at 2026-11-12 and left: `pci.rs` reads MSI/MSI-X, but no driver could use an interrupt yet. Kernel code switches threads only cooperatively, and the storage path holds spinlocks across a command, so AHCI can't block or yield while it waits (another thread on that CPU would spin on the same lock forever). It could only halt until the interrupt, which must then be sent to the waiting CPU, or each command waits up to a timer tick (1 ms). The network is polled from the main loop every millisecond, and sound from the timer. Doing it right needs sleeping locks in the storage stack first. |
+| ✅ | Several displays, runtime resolution | ✅ | In a VM. Settings (System) and `DISPLAYS`: each display's mode, their order and the main display (taskbar, Start, sign-in), changed at run time and undone in 15 s unless kept, kept in `/etc/display.cfg`. Windows programs see each monitor. Scaling is the DPI item in section 6. |
+| | GPU acceleration through the vendor's own Windows driver | ⚠️ | [WDDM_DESIGN.md](WDDM_DESIGN.md). On the test PC NVIDIA's driver sets the mode and shows the desktop (2026-12-02), and Direct3D 11 programs that opt in (`VEIL_D3D11=gpu`) draw on the GTX 745 (2026-12-19). Not yet: geometry, hull and domain shaders and stream output on the GPU, D3D12, vendor OpenGL and Vulkan, recovery from a GPU hang, AMD and Intel cards. Without it everything is drawn on the CPU. |
+| | Interrupt-driven drivers (MSI) rather than polling | ⚠️ | USB (xHCI) and Windows drivers' devices use MSI/MSI-X since 2026-11-21/24. Storage, network and sound still poll, which wastes power and CPU but is fine for 1.0. Why (looked at 2026-11-12): kernel code switches threads only cooperatively, and the storage path holds spinlocks across a command, so AHCI can't block or yield while it waits (another thread on that CPU would spin on the same lock forever). It could only halt until the interrupt, which must then be sent to the waiting CPU, or each command waits up to a timer tick (1 ms). The network is polled from the main loop every millisecond, and sound from the timer. Doing it right needs sleeping locks in the storage stack first. |
 
 ## 3. Kernel and system core
 
@@ -41,8 +44,8 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 | **1.0** | Starts on a modern PC's CPU and timers: x2APIC, no 8254, AMD, many cores | ✅ | Done 2026-11-18 (`smp.rs`, `time.rs`). x2APIC mode when the firmware hands over in it or an APIC ID needs it (MADT type-9 entries, 32-bit IDs); up to 64 CPUs (was 8). With no 8254 the TSC rate comes from CPUID 0x15/0x16 or the HPET and the BSP ticks from its LAPIC timer. Checked in QEMU under TCG with 4 CPUs: `pit=off`, an AMD EPYC model, and x2APIC (forced with `VEILOS_X2APIC=1`, as no QEMU firmware hands over in it). |
 | ✅ | Per-process address spaces, memory protection | ✅ | |
 | ✅ | A crashing program doesn't take the OS down | ✅ | Win32 exceptions end the process. |
-| **1.0** | ACPI: real power-off, reboot, power button | ✅ | In QEMU. Since 2026-11-19 (`power.rs`): power-off is ACPI S5, its sleep type read from the DSDT's `\_S5` package and written with SLP_EN to the FADT's PM1a/PM1b control registers (the firmware put in ACPI mode first if needed); the emulator ports stay as a fallback. The power button's status bit is polled and shuts down after saving, as Windows does. Restart since 2026-11-18: the FADT's reset register, then port 0xCF9, the 8042's reset line, and a triple fault; `REBOOT` in the terminal (`REBOOT ACPI|CF9|KBD|TRIPLE` tries one), Restart in the Start menu, and any key on the crash screen or the no-system-volume screen. All checked in QEMU, BIOS and UEFI (restarts under TCG: WHPX stops QEMU on any guest reset). No sleep (S3), which needs an AML interpreter; untried on a real PC. |
-| | Sleep / resume (S3) | ❌ | Needs an AML interpreter. |
+| **1.0** | ACPI: real power-off, reboot, power button | ✅ | In QEMU. Since 2026-11-19 (`power.rs`): power-off is ACPI S5, its sleep type read from the DSDT's `\_S5` package and written with SLP_EN to the FADT's PM1a/PM1b control registers (the firmware put in ACPI mode first if needed); the emulator ports stay as a fallback. The power button's status bit is polled and shuts down after saving, as Windows does. Restart since 2026-11-18: the FADT's reset register, then port 0xCF9, the 8042's reset line, and a triple fault; `REBOOT` in the terminal (`REBOOT ACPI|CF9|KBD|TRIPLE` tries one), Restart in the Start menu, and any key on the crash screen or the no-system-volume screen. All checked in QEMU, BIOS and UEFI (restarts under TCG: WHPX stops QEMU on any guest reset). Not recorded as checked on a real PC. |
+| | Sleep / resume (S3) | ✅ | Since 2026-12-05 (`sys/sleep.rs`, `wakevga.rs`): Sleep in the menu or `SLEEP`, and the power button wakes it, with no AML interpreter. The screen comes back by running the card's video BIOS again, after a UEFI boot too. Checked on the test PC (UEFI, GTX 745) and in QEMU (OVMF and SeaBIOS). |
 | | Swap / pagefile, demand-zero memory | ⚠️ | Images page in from disk. Nothing pages out. |
 | **1.0** | Runs for days without leaking or hanging (soak test) | ⚠️ | Never measured. |
 | **1.0** | Fast enough to use on one CPU / a normal PC | ⚠️ | The S6 notes say building in the VM is too slow, and a small `hello.rs` takes about 36 s. Measure this on real hardware. |
@@ -56,15 +59,15 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 | **1.0** | Never writes to a volume that isn't VEILOS's (an ESP, Windows, a USB stick) | ✅ | Done 2026-11-18 (`block.rs`). Only a volume with `VEILOS.VOL` at its root becomes `/` and is writable; every other filesystem mounts read-only at `/mnt/d<port>p<n>`, and each disk refuses writes outside the root volume's partition. With no VEILOS volume, boot stops on a screen listing what it found and writes nothing. `tools/mkdisk.py` and `storage/` carry the marker. Checked in QEMU with `tools/mkwindisk.py` (a GPT disk with an ESP, MSR and NTFS, attached before the VEILOS disk): signed in as admin, `MKDIR`/`RM` on both Windows volumes fail in Security and Performance Mode, reads work, and the image's SHA-256 is unchanged. Older disk images need `VEILOS.VOL` copied to their root. |
 | **1.0** | Survives a power cut without corrupting the disk | ❌ | FAT has no journal. Needs a journaled or copy-on-write native FS, or at least fsck-on-boot. |
 | | Write NTFS / exFAT (read Windows disks *and* USB sticks) | ⚠️ | Both are read-only. |
-| **1.0** | File ownership and permissions between users | ❌ | FAT stores none ("everything is the user's"). |
+| **1.0** | File ownership and permissions between users | ✅ | Done 2026-11-28 (`security/access.rs`, [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) A3). FAT stores no owners, so they are kept in `/etc/owners.vdb`. One check covers the terminal, the desktop, scripts and Windows programs, in both modes; `OWNER`, `CHOWN` and `GRANT` in the terminal. Another OS writing to the disk doesn't see or update them. |
 | | Backups / versioning (your 3-phase ledger) | ❌ | See wishlist. |
 
 ## 5. Users and security
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| ✅ | Login with hashed passwords, lock screen, sign out | ✅ | PBKDF-SHA256 with 100k rounds. |
-| **1.0** | Security Mode actually enforced on Win32 programs | ✅ | Done 2026-11-12 (`src/security/mode.rs`; WIN32_DESIGN.md A3). Each Windows program gets the signed-in user's role capabilities, and its children get its own. The NT services check them: writing, creating and deleting files, starting programs, ending another program or touching its memory outside its own family, the network beyond loopback, windows and 3D. Denials answer ERROR_ACCESS_DENIED / WSAEACCES and show a notification. Checked in QEMU with `win32/tests/w26/sec1.c`: as admin the output is identical to Windows (only an unrelated program's memory is refused), and as guest writes, deletes, new processes and the network are refused while reading and loopback work. git (add, commit, rm, log, status through cmd) runs as admin with no denials. Git Bash's fork wasn't run (no Git Bash on the test disk). Files have no owners yet, so this is per role, not per folder. |
+| ✅ | Login with hashed passwords, lock screen, sign out | ✅ | PBKDF-SHA256 with 100k rounds. Since 2026-11-28 ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)): a first-boot wizard instead of built-in accounts, account tiles, PINs, several sign-in steps, growing delays instead of a lockout, and a security log. Since 2026-11-29 admins can add sign-in methods as drivers. |
+| **1.0** | Security Mode actually enforced on Win32 programs | ✅ | Done 2026-11-12 (`src/security/mode.rs`; WIN32_DESIGN.md A3). Each Windows program gets the signed-in user's role capabilities, and its children get its own. The NT services check them: writing, creating and deleting files, starting programs, ending another program or touching its memory outside its own family, the network beyond loopback, windows and 3D. Denials answer ERROR_ACCESS_DENIED / WSAEACCES and show a notification. Checked in QEMU with `win32/tests/w26/sec1.c`: as admin the output is identical to Windows (only an unrelated program's memory is refused), and as guest writes, deletes, new processes and the network are refused while reading and loopback work. git (add, commit, rm, log, status through cmd) runs as admin with no denials. Git Bash's fork wasn't run (no Git Bash on the test disk). Files have had owners since 2026-11-28 (section 4), checked beside the role. Since 2026-12-12 programs' data pages can't be executed (DEP), in both modes. |
 | **1.0** | Credential storage (`CredWriteW` etc.) | ✅ | Done 2026-11-17: the Credential Manager functions and DPAPI, sealed by the signed-in user's master key from the key ledger (WIN32_DESIGN.md A5). Checked against Windows 11 and across a reboot. claude.exe still keeps its login in a plain file, as it does on Windows; Git Credential Manager and programs using DPAPI now have somewhere safe. |
 | | Encrypted keys persist across reboots | ✅ | Done 2026-11-12. Rechecked first: `cen_persist_key` did write, but `cen_init` was never called (so there was no master key and every save failed). The master key was also re-derived from a timer at each boot, `cen_load_keys` parsed nothing, keys and nonces came from counters (predictable keys, and nonces that repeat after a reboot) and nothing ever saved a key. Now each user has a random master key in `/etc/keys/<user>/master.vmk`, encrypted with a key derived from their sign-in password. It's unlocked at sign-in, when their saved keys load, and forgotten at sign-out. A password change re-wraps it; an admin reset removes that user's saved keys, which can't be opened any more. Keys, salts and nonces come from a new kernel random pool (`entropy.rs`). Checked in QEMU with the `KEYS TEST` / `KEYS CHECK` terminal commands: a key saved in one boot decrypts its file after a reboot, and again after a password change. No feature saves keys yet: the clipboard's keys are per entry and stay in memory. |
 | | Firewall / per-app network permission | ❌ | |
@@ -74,17 +77,17 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| ✅ | Window manager, taskbar, launcher, snapping/tiling | ✅ | |
-| ✅ | Notifications (toasts) | ✅ | |
-| ✅ | Terminal, cmd.exe, Git Bash | ✅ | |
-| ✅ | Text editor (own + Windows Notepad), image viewer | ✅ | |
-| **1.0** | File manager that can copy, move, rename, delete, make folders, and drag-and-drop | ⚠️ | Browses and opens files only. Everything else is done in the terminal. |
-| **1.0** | Settings app with working controls (display, network, sound, users, date/time) | ⚠️ | Mostly `config.vsh` edits. Since 2026-11-17 the network panel shows the real wired connection (no made-up Wi-Fi list); the power button powers off since 2026-11-11. |
+| ✅ | Window manager, taskbar, launcher, snapping/tiling | ✅ | Also Alt+Tab, Windows-key shortcuts, a Start menu with pins, Search, tray flyouts, and windows that reopen where they were (2026-12-07). |
+| ✅ | Notifications (toasts) | ✅ | Since 2026-12-07 with a notification centre: history, a calendar and Do not disturb. |
+| ✅ | Terminal, cmd.exe, Git Bash | ✅ | The terminal has line editing, history and Tab completion since 2026-12-07. |
+| ✅ | Text editor (own + Windows Notepad), image viewer | ✅ | The editor has undo, find and replace, line numbers, word wrap, and UTF-8, UTF-16 and ANSI files (2026-12-07). |
+| **1.0** | File manager that can copy, move, rename, delete, make folders, and drag-and-drop | ✅ | Done 2026-12-05/06: all of it, with sorting, an icon view and thumbnails, typed paths, a Recycle Bin, a sidebar with pinned folders, Open with, and copying in the background with progress and Cancel. The desktop's icons do the same. |
+| **1.0** | Settings app with working controls (display, network, sound, users, date/time) | ✅ | Done 2026-12-08 (`SETTINGS.VSH`): Account, Personalise, Time & keys, Apps, System (displays, network, mode, storage, About) and Admin pages. Sound is in the tray's volume flyout and `SOUND`. Window tiling and the clipboard are still set in `config.vsh`. Joining Wi-Fi is terminal only. |
 | **1.0** | Keyboard layouts other than US | ✅ | US, UK, German, French AZERTY, Japanese, Dvorak, Programmer Dvorak, Colemak (`sys/keyboard_layout.rs`): a list per user and one for the sign-in screen, Win+Space and the tray switch, dead keys, AltGr, and Windows programs get each layout's virtual keys, HKL and KLID. |
-| **1.0** | Time zone / local time | ⚠️ | The CMOS clock is treated as UTC. |
+| **1.0** | Time zone / local time | ✅ | Done 2026-12-07: 35 zones with daylight saving, whether the clock chip keeps UTC or local time, and setting the clock; Windows programs get the same answers. There's no automatic clock setting from the internet. |
 | **1.0** | Unicode text: box drawing, symbols, accents, emoji fallback | ✅ | Since 2026-12-10. Fallback fonts in `/FONTS/FALLBACK` (Droid Sans Fallback for Chinese and Japanese, NanumGothic for Korean, Noto Color Emoji, Symbola; licences in `/FONTS/LICENSES.txt`), loaded on the first character the main fonts lack, by the kernel and by gdi32 (`C:\FONTS\FALLBACK`), character by character (`gfx/font.rs` `face_for`). Colour emoji from CBDT/CBLC bitmaps (PNG). East Asian wide characters take two cells in the terminal, the Text Editor and the console (`COMMON_LVB_LEADING_BYTE`/`TRAILING_BYTE`). Not done: VS16 colour emoji in the console, ligatures and complex scripts (Arabic, Indic shaping). |
 | | Task manager: CPU and memory per program, end a hung program | ✅ | Since 2026-12-10 (`userland/task_manager.rs`; Ctrl+Shift+Esc, Start, `taskmgr`). CPU from per-process TSC accounting at each switch (`sched/kthread.rs`), memory from resident user pages, sortable columns, End task (your own programs, others need admin; logged). A window whose thread hasn't fetched waiting messages for 5 s shows "(Not responding)", and closing it asks End now / Wait. `KILL` uses the same path. Checked in QEMU with `win32/tests/w39` (hang1.exe). |
-| | Screenshots | ❌ | |
+| | Screenshots | ✅ | Since 2026-12-07: Print Screen saves the screen and Alt+Print Screen the window, as a PNG in Pictures/Screenshots; since 2026-12-10 the picture also goes on the clipboard. |
 | | DPI scaling | ✅ | Since 2026-12-10. 100%, 200% or 300% (Settings, System; `DISPLAYS SCALE`; `scale=` in `/etc/display.cfg`), automatic by default: 200% from 1600 pixels high, 300% from 3200, never under 480 logical pixels. The desktop is drawn at the logical size and each display shows it enlarged (`gui/magnifier.rs` `Show`, with the magnifier on top); the pointer is drawn as big, and its speed on the display stays the same. Windows programs see the logical size (DPI-unaware, as Windows scales them). Not done: fractional scales (125%, 150%), scaling per display, drawing at the display's full resolution (the desktop is enlarged pixel for pixel, so text and pictures have the detail of 100%, only bigger). |
 | | Basic accessibility (zoom, high contrast, keyboard-only navigation) | ⚠️ | Since 2026-12-10. Keyboard: Start, Settings and the taskbar with Tab, the arrows, Home/End, Enter, Space and Esc, with a focus ring (`gui/ui_runtime.rs`), once the Windows key opens Start or a shell element is clicked. High contrast: `/THEMES/HIGH_CONTRAST.VSH` (`high_contrast: true` outlines everything clickable, and Windows programs get its colours from `GetSysColor`, with `SPI_GETHIGHCONTRAST` on and `WM_SYSCOLORCHANGE` sent). Magnifier (`gui/magnifier.rs`): full-screen 2x to 8x around the pointer (Win+Plus, Win+Minus, Win+Esc, Settings), also on the sign-in screen. Text size (Settings, Personalise): 100% to 200%, offered only up to what the main display holds at the shell's 1024x768 design. It applies to the shell and to the fonts Windows programs get (`SPI_GETNONCLIENTMETRICS`). The kernel's own apps (File Manager, Task Manager, ...) keep their size: that comes with DPI scaling. No screen reader, sticky keys or caret-following magnifier.
 
@@ -97,8 +100,8 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 | | PDF viewer, zip/unzip in the GUI | ❌ | SumatraPDF or 7-Zip through Win32 would cover them. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
 | **1.0** | Install software: run common Windows installers (NSIS/Inno setup.exe, MSI) or a package manager that works | ⚠️ | Portable copy-and-run works. Installers are untested. `pkgmgr.rs` (checked 2026-11-17): nothing calls its build-script runner; compile and link already failed honestly, and sign (it signed the path of a missing file) and run (it said it started the program) now fail too. Installing a package only marks it installed in a list: no payload is unpacked, the five "built-in" SDK packages it lists don't exist on disk, and signing uses a key written in the source. A real one needs the native package format decided first. |
-| **1.0** | Update VEILOS itself | ❌ | GitHub builds a release zip. Nothing updates from inside the OS. |
-| | Games (D3D/OpenGL) | ❌ | G5, next on the Win32 plan. |
+| **1.0** | Update VEILOS itself | ⚠️ | Since 2026-11-21 `UPDATE <disk>` upgrades an installed VEILOS from a newer one started from a stick (UEFI disks), keeping users, homes and settings. Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` have no server behind them. |
+| | Games (D3D/OpenGL) | ⚠️ | Direct3D 9, Direct3D 11 (feature level 11_0) and OpenGL 1.1 are done on the CPU's multi-core renderer (WIN32_DESIGN.md G5, 2026-11-17), and OpenTTD 15.3 runs unchanged. Demanding games need the GPU: see the GPU row in section 2. |
 
 ## 8. Networking
 
@@ -107,24 +110,21 @@ Status is as of 2026-11-10, worked out from the code and the design docs. Nothin
 | ✅ | DHCP, TCP/UDP, DNS, TLS (rustls + Schannel) | ✅ | |
 | | IPv6 | ❌ | |
 | | Overlapped sockets, `AcceptEx`/`ConnectEx` | ❌ | Browsers and Node/libuv want them. |
-| | Network settings UI that's real | ❌ | |
+| | Network settings UI that's real | ✅ | Done 2026-12-07: DHCP or a static address, DNS servers and status, in Settings, the tray's flyout and `NET`. IPv4 only; joining Wi-Fi is terminal only. |
 
 ---
 
 ## Shortest path to 1.0, roughly in order
 
-1. **UEFI boot + GOP framebuffer.** Without these it won't start on most PCs.
-2. **xHCI + USB HID + mass storage.** Without these, real machines have no keyboard or mouse.
-3. **NVMe** and **one real NIC** (pick the one in your own PC).
-4. **ACPI power-off/reboot** (a minimal AML interpreter, or the `acpi`/`aml` crates).
-5. **Installer.**
-6. **Crash-safe filesystem** (journal on your own FS, or fsck for FAT as a stopgap).
-7. **HD Audio** + Win32 audio APIs. *(HD Audio and waveOut done in QEMU 2026-11-11; WASAPI/DirectSound left.)*
-8. **A browser running.** This will drag in a lot of the remaining Win32 work.
-9. **Settings and file manager made real**, keyboard layouts, time zone.
-10. **Soak test on real hardware** and an update mechanism.
+Done since the first version of this list: UEFI boot, USB, a real PC, power-off and sleep, sound, the settings, the file manager, keyboard layouts and time zones. What's left:
 
-Steps 1-4 can be tested in QEMU (OVMF for UEFI, `-device qemu-xhci`, `-device nvme`, `-device e1000e`, `-device intel-hda`) before touching real hardware.
+1. **Crash-safe filesystem** (a journal on VEILOS's own FS, or fsck for FAT as a stopgap).
+2. **A browser running.** This will drag in a lot of the remaining Win32 work.
+3. **Installing software**: common Windows installers, or a package manager that works.
+4. **Finish installing and updating VEILOS**: BIOS disks, a graphical installer, updates from inside the OS.
+5. **WASAPI/DirectSound**, for Windows media players.
+6. **More real hardware**: NVMe and the Ethernet drivers on real devices, and a second PC.
+7. **Soak test and speed** on real hardware.
 
 ---
 
@@ -145,18 +145,18 @@ Steps 1-4 can be tested in QEMU (OVMF for UEFI, `-device qemu-xhci`, `-device nv
 ## ideas.txt master list
 
 **Core UX foundations**
-- [x] Unified Settings Hub *(you marked it done; it works through `config.vsh` plus the settings panel. Some controls are still fake, see §6)*
+- [x] Unified Settings Hub *(Settings, with search through the Search box; window tiling and the clipboard are in `config.vsh`)*
 - [x] Consistent window manager: tile snapping, snap lines, magnetic edges *(`WindowSnapMode` Magnetic/Sticky/Slippery/Off, `WINDOW_TILES`)*
-- [ ] Global search palette
-- [~] Notification centre *(toasts with categories exist; no grouped history or per-app controls)*
+- [x] Global search palette *(Search, or Win+S: apps, settings, files and commands, 2026-12-07)*
+- [~] Notification centre *(toasts with categories and a history, 2026-12-07; no grouping or per-app controls)*
 - [~] Package manager GUI *(`pkgmgr.rs`/`app_repo.rs` keep a list of packages but install nothing; see §8, "Install software")*
 - [~] User profiles and permissions *(users, roles and login are real; per-app permissions aren't enforced on Win32)*
 
 **Premium UX**
-- [ ] Universal command palette
+- [~] Universal command palette *(Search runs terminal commands and opens settings; not every OS action)*
 - [~] Adaptive theming engine *(VScript themes, `THEMES/DARK.VSH`; no dynamic or per-app themes)*
 - [~] Unified file dialogs *(comdlg32 Open/Save for Win32 apps; no native dialog for VEILOS apps)*
-- [ ] Quick actions bar (screenshots, clipboard history, screen recording) *(the clipboard history exists, the bar doesn't)*
+- [ ] Quick actions bar (screenshots, clipboard history, screen recording) *(clipboard history and screenshots exist; the bar and screen recording don't)*
 - [ ] Multi-desktop workspaces
 - [~] Smart window layouts *(ratio tiles via `WINDOW_TILE_SIZE_RATIO`; no golden-ratio/70-30 presets)*
 
@@ -171,12 +171,12 @@ Steps 1-4 can be tested in QEMU (OVMF for UEFI, `-device qemu-xhci`, `-device nv
 - [x] Unified clipboard timeline *(history log, `CLIPBOARD_LOG_SIZE`; previews are text only)*
 - [~] VEIL-MESH *(see above)*
 - [ ] 3-phase ledger (directory ledger, directory metadata ledger, system ledger) *(no ledger code in the FS; the only "ledger" is the encryption key ledger)*
-- [~] Custom VEIL file types with native encryption *(`encryption.rs` exists; no file type, and the audit found keys not persisted)*
+- [~] Custom VEIL file types with native encryption *(`encryption.rs` exists, and its keys persist since 2026-11-12; no file type)*
 
 **Developer-focused**
 - [~] Syscall inspector *(serial logging, `debugger.rs`; nothing live)*
 - [x] Rust tooling integration *(cargo and rustc run on VEILOS, S2; no native debugger)*
-- [~] Unified logging framework *(one serial log; no viewer)*
+- [~] Unified logging framework *(Logs shows the security and audit logs, crash reports and hardware errors since 2026-12-07; the kernel log is `DMESG`, and apps have no shared log)*
 - [~] Virtualised test environments *(`hypervisor.rs` scaffold)*
 - [ ] Custom file format integration (previews, metadata, encryption)
 
@@ -228,4 +228,4 @@ Steps 1-4 can be tested in QEMU (OVMF for UEFI, `-device qemu-xhci`, `-device nv
 - [ ] Adaptive UI density
 - [ ] Intent-based notifications
 
-**Tally (ideas.txt list):** 6 of 62 done, 15 partly done, 41 not started.
+**Tally (ideas.txt list):** 7 of 62 done, 16 partly done, 39 not started.

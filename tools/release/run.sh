@@ -30,7 +30,7 @@ if [ "$AUDIO" = pa ] && [ -z "${VEILOS_AUDIO:-}" ] && [ -z "${PULSE_SERVER:-}" ]
 fi
 
 echo "Starting VEILOS. The first boot can take a minute or two."
-echo 'Log in as "admin" with password "veilos" (or "root" with no password).'
+echo 'It asks you to create your account the first time.'
 # shellcheck disable=SC2086
 exec "$QEMU" -cpu qemu64 -smp 4 -m 1G $ACCEL \
     -vga std \

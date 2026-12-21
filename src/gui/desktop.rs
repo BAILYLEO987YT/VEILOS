@@ -4147,7 +4147,6 @@ pub fn paint_desktop(ms: u64) {
 // -----| Bug Condition Exploration Tests — Property 1 |-----
 //
 // Task 1: Write bug condition exploration test
-// Spec:   .kiro/specs/win32-input-restore
 //
 // These tests encode the EXPECTED behavior after the fix.
 // They FAIL on unfixed code (bare `return` in Settings branch, no
