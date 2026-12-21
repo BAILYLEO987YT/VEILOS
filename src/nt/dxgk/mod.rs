@@ -152,6 +152,9 @@ pub struct Segment {
     pub cpu: u64,
     pub size: u64,
     pub flags: u32,
+    /// Its CPU host aperture (WDDM 2: video memory the CPU reaches through
+    /// pages the driver maps on request): CPU address and 4 KiB pages.
+    pub aperture: (u64, u32),
 }
 
 unsafe impl Send for Adapter {}
@@ -1074,10 +1077,13 @@ fn adapter_info(id: usize) {
     let mut segs = Vec::new();
     for d in descs.chunks_exact(dsize) {
         segs.push(if kind == QAITYPE_QUERYSEGMENT3 {
-            Segment { flags: u32::from_le_bytes(d[0..4].try_into().unwrap()), base: q(d, 8), cpu: q(d, 0x10), size: q(d, 0x18) }
+            Segment { flags: u32::from_le_bytes(d[0..4].try_into().unwrap()), base: q(d, 8), cpu: q(d, 0x10), size: q(d, 0x18), aperture: (0, 0) }
         } else {
-            Segment { base: q(d, 0), cpu: q(d, 8), size: q(d, 0x10), flags: u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()) }
+            Segment { base: q(d, 0), cpu: q(d, 8), size: q(d, 0x10), flags: u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()), aperture: (0, 0) }
         });
+    }
+    if version >= WDDM_2_0 {
+        host_apertures(id, &mut segs);
     }
     let rd32 = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
     let paging = (rd32(0x10), rd32(0x14), rd32(0x18));
@@ -1091,6 +1097,33 @@ fn adapter_info(id: usize) {
     });
     if version >= WDDM_2_0 && ntos::tracing() {
         probe_gpummu(id);
+    }
+}
+
+/// DXGK_SEGMENTFLAGS.SupportsCpuHostAperture.
+const SEGMENT_HOST_APERTURE: u32 = 1 << 13;
+
+/// Each segment's CPU host aperture, from QUERYSEGMENT4
+/// (DXGK_SEGMENTDESCRIPTOR4: flags 0, CpuHostAperture at 0x28, its pages
+/// at 0x30).
+fn host_apertures(id: usize, segs: &mut [Segment]) {
+    let mut input = [0u8; 4];
+    let mut out = [0u8; 0x28];
+    let n = segs.len();
+    let stride = 0x60;
+    let mut descs = vec![0u8; n * stride];
+    out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+    out[8..16].copy_from_slice(&(descs.as_mut_ptr() as u64).to_le_bytes());
+    out[0x20..0x28].copy_from_slice(&(stride as u64).to_le_bytes());
+    if query_adapter_info(id, 11, &mut input, &mut out) < 0 {
+        return;
+    }
+    for (sg, d) in segs.iter_mut().zip(descs.chunks_exact(stride)) {
+        let flags = u32::from_le_bytes(d[0..4].try_into().unwrap());
+        if flags & SEGMENT_HOST_APERTURE != 0 {
+            sg.aperture = (u64::from_le_bytes(d[0x28..0x30].try_into().unwrap()), u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()));
+            note(id, format!("  a CPU host aperture: {} pages at CPU {:#x}", sg.aperture.1, sg.aperture.0));
+        }
     }
 }
 

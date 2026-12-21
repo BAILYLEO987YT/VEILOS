@@ -210,13 +210,16 @@ static void panels(void)
         D3D11_BUFFER_DESC bd;
         D3D11_SUBRESOURCE_DATA sd;
         ID3D11Buffer *b1, *b2, *st;
-        static DWORD words[64 * 64];
+        static DWORD words[64 * 64], zeros[64 * 64];
+        D3D11_SUBRESOURCE_DATA zd = {zeros, 0, 0};
         memset(&bd, 0, sizeof bd);
         bd.ByteWidth = sizeof words; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         for (x = 0; x < 64 * 64; x++) words[x] = 0xFF000000 | (DWORD)x * 0x010203;
         sd.pSysMem = words; sd.SysMemPitch = 0; sd.SysMemSlicePitch = 0;
         ID3D11Device_CreateBuffer(dev, &bd, &sd, &b1);
-        ID3D11Device_CreateBuffer(dev, &bd, NULL, &b2);
+        /* Zeros: a buffer made with no data holds anything (NVIDIA's
+         * reused memory reads as 0xff). */
+        ID3D11Device_CreateBuffer(dev, &bd, &zd, &b2);
         box.left = 1024; box.right = 8192; box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
         ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)b2, 0, 4096, 0, 0, (ID3D11Resource *)b1, 0, &box);
         bd.Usage = D3D11_USAGE_STAGING; bd.BindFlags = 0; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -364,7 +367,7 @@ static int compare(const unsigned char *img)
 {
     int n, bad = 0;
     for (n = 0; n < PANELS; n++) {
-        int x0 = (n % 6) * 64, y0 = (n / 6) * 64, x, y, off = 0, worst = 0, any = 0;
+        int x0 = (n % 6) * 64, y0 = (n / 6) * 64, x, y, off = 0, worst = 0, any = 0, top = -1, bottom = -1, fx = 0, fy = 0;
         for (y = y0; y < y0 + 64; y++)
             for (x = x0; x < x0 + 64; x++) {
                 int i = (y * W + x) * 3, k, d = 0;
@@ -373,10 +376,19 @@ static int compare(const unsigned char *img)
                     if (e > d) d = e;
                 }
                 if (d > 0) any++;
-                if (d > 4) off++;
+                if (d > 4) {
+                    if (top < 0) { top = y - y0; fx = x; fy = y; }
+                    bottom = y - y0;
+                    off++;
+                }
                 if (d > worst) worst = d;
             }
         printf("panel %d: %s\n", n, off <= 40 ? "ok" : "FAIL");
+        if (off > 40) {
+            int i = (fy * W + fx) * 3;
+            printf("  %d pixels differ by more than 4, in rows %d-%d; first at (%d, %d): %02x%02x%02x, expected %02x%02x%02x\n", off, top, bottom,
+                fx - x0, fy - y0, img[i], img[i + 1], img[i + 2], ref[i], ref[i + 1], ref[i + 2]);
+        }
         if (off > 40) bad++;
         if (stats)
             printf("  %d pixels differ, %d by more than 4, largest difference %d\n", any, off, worst);
@@ -415,8 +427,14 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     stats = argc > 1 && strcmp(argv[1], "stats") == 0;
-    if (argc > 1 && strcmp(argv[1], "gpu") == 0)
+    if (argc > 1 && strcmp(argv[1], "gpu") == 0) {
         driver = D3D_DRIVER_TYPE_HARDWARE;
+        // VEILOS's d3d11.dll draws on the GPU when asked (`gpu trace`:
+        // with every driver callback in the log); Windows ignores it.
+        char opts[64] = "gpu";
+        if (argc > 2) snprintf(opts, sizeof opts, "gpu %s", argv[2]);
+        SetEnvironmentVariableA("VEIL_D3D11", opts);
+    }
     hwnd = CreateWindowExA(0, "STATIC", "dx1", WS_POPUP, 0, 0, W, H, NULL, NULL, NULL, NULL);
     printf("CreateDXGIFactory1: %s\n", SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)) ? "ok" : "FAILED");
     memset(&sd, 0, sizeof sd);

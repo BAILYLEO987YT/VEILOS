@@ -53,25 +53,30 @@ impl Obj {
         let d = res.device();
         let mut a = [0u8; RTV_SIZE];
         let p = a.as_mut_ptr();
+        // A cube texture's views are of the cube kind (faces as slices).
         let rd = match dim {
             DIM_BUFFER => RES_BUFFER,
             DIM_TEXTURE1D => RES_TEXTURE1D,
             DIM_TEXTURE3D => RES_TEXTURE3D,
+            _ if res.cube => RES_TEXTURECUBE,
             _ => RES_TEXTURE2D,
         };
         unsafe {
             w64(p, RTV_RESOURCE, res.h() as u64);
             w32(p, RTV_FORMAT, format);
             w32(p, RTV_DIM, rd);
-            if rd == RES_BUFFER {
-                w32(p, RTV_BUF_FIRST, first);
-                w32(p, RTV_BUF_NUM, count);
-            } else {
-                // Tex1D, Tex2D and Tex3D views: (mip, first, count) alike.
-                w32(p, RTV_T2_MIP, mip);
-                w32(p, RTV_T2_FIRST, first);
-                w32(p, RTV_T2_ARRAY, count.max(1));
+            let (m, f, n) = match rd {
+                RES_BUFFER => (usize::MAX, RTV_BUF_FIRST, RTV_BUF_NUM),
+                RES_TEXTURE1D => (RTV_T1_MIP, RTV_T1_FIRST, RTV_T1_ARRAY),
+                RES_TEXTURE3D => (RTV_T3_MIP, RTV_T3_FIRST, RTV_T3_SIZE),
+                RES_TEXTURECUBE => (RTV_CUBE_MIP, RTV_CUBE_FIRST, RTV_CUBE_ARRAY),
+                _ => (RTV_T2_MIP, RTV_T2_FIRST, RTV_T2_ARRAY),
+            };
+            if m != usize::MAX {
+                w32(p, m, mip);
             }
+            w32(p, f, first);
+            w32(p, n, if rd == RES_BUFFER { count } else { count.max(1) });
         }
         let drv = d.drv();
         let size = ddi!(d, DF_CALC_RTV_SIZE, fn(H, *const u8) -> usize, drv, p);
@@ -130,6 +135,14 @@ impl Obj {
                     w32(p, SRV_T3_MIP, v.mip);
                     w32(p, SRV_T3_MIPS, v.mips);
                 }
+                // A cube, a cube array (its first face and how many cubes).
+                9 | 10 => {
+                    w32(p, SRV_DIM, RES_TEXTURECUBE);
+                    w32(p, SRV_CUBE_MIP, v.mip);
+                    w32(p, SRV_CUBE_MIPS, v.mips);
+                    w32(p, SRV_CUBE_FIRST, if v.dim == 10 { v.first } else { 0 });
+                    w32(p, SRV_CUBE_NUM, if v.dim == 10 { v.slices } else { 1 });
+                }
                 _ => {
                     log(format!("shader resource views of dimension {} aren't on the GPU yet", v.dim));
                     return Err(E_NOTIMPL);
@@ -145,6 +158,89 @@ impl Obj {
         })
     }
 
+    /// An unordered access view of `res`, as `v` (res.rs) describes it
+    /// (D3D11_UAV_DIMENSION; a buffer's first element, count and flags in
+    /// desc[2..5]).
+    pub fn unordered_access(res: &Res, v: &crate::res::View) -> Result<Obj, i32> {
+        let d = res.device();
+        let mut a = [0u8; UAV_SIZE];
+        let p = a.as_mut_ptr();
+        unsafe {
+            w64(p, UAV_RESOURCE, res.h() as u64);
+            w32(p, UAV_FORMAT, v.format);
+            match v.dim {
+                1 => {
+                    w32(p, UAV_DIM, RES_BUFFER);
+                    w32(p, UAV_BUF_FIRST, v.desc[2]);
+                    w32(p, UAV_BUF_NUM, v.desc[3]);
+                    w32(p, UAV_BUF_FLAGS, v.desc[4] & (BUFFER_UAV_RAW | BUFFER_UAV_APPEND | BUFFER_UAV_COUNTER));
+                }
+                2 | 3 => {
+                    w32(p, UAV_DIM, RES_TEXTURE1D);
+                    w32(p, UAV_T1_MIP, v.mip);
+                    w32(p, UAV_T1_FIRST, v.first);
+                    w32(p, UAV_T1_ARRAY, v.slices);
+                }
+                4 | 5 => {
+                    w32(p, UAV_DIM, RES_TEXTURE2D);
+                    w32(p, UAV_T2_MIP, v.mip);
+                    w32(p, UAV_T2_FIRST, v.first);
+                    w32(p, UAV_T2_ARRAY, v.slices);
+                    w32(p, UAV_T2_PLANE, 0);
+                }
+                8 => {
+                    w32(p, UAV_DIM, RES_TEXTURE3D);
+                    w32(p, UAV_T3_MIP, v.mip);
+                    w32(p, UAV_T3_FIRST, v.first);
+                    // -1: every depth slice from the first.
+                    w32(p, UAV_T3_SIZE, v.desc[4]);
+                }
+                _ => {
+                    log(format!("unordered access views of dimension {} aren't on the GPU yet", v.dim));
+                    return Err(E_NOTIMPL);
+                }
+            }
+        }
+        let drv = d.drv();
+        let size = ddi!(d, DF_CALC_UAV_SIZE, fn(H, *const u8) -> usize, drv, p);
+        let o = Obj::make(d, "CreateUnorderedAccessView", size, DF_DESTROY_UAV, |d, drv, h| ddi!(d, DF_CREATE_UAV, fn(H, *const u8, H, H) -> (), drv, p, h, h));
+        o.map(|mut o| {
+            o.of = res.h();
+            o
+        })
+    }
+
+    /// ClearUnorderedAccessViewUint (`float` false: the values' bits) or
+    /// ...Float.
+    pub fn clear_uav(&self, v: &[u32; 4], float: bool) {
+        let d = unsafe { &mut *self.dev };
+        let drv = d.drv();
+        if float {
+            ddi!(d, DF_CLEAR_UAV_FLOAT, fn(H, H, *const u32) -> (), drv, self.h(), v.as_ptr());
+        } else {
+            ddi!(d, DF_CLEAR_UAV_UINT, fn(H, H, *const u32) -> (), drv, self.h(), v.as_ptr());
+        }
+        if !d.bound.written.contains(&self.of) {
+            d.bound.written.push(self.of);
+        }
+    }
+
+    /// A query (D3D11_QUERY `kind`, D3D11_QUERY_MISC `misc`) on the driver.
+    pub fn query(d: &mut Device, kind: u32, misc: u32) -> Result<Obj, i32> {
+        let mut a = [0u8; CQ_SIZE];
+        let p = a.as_mut_ptr();
+        unsafe {
+            // The API's pipeline statistics are Direct3D 11's (with the
+            // hull, domain and compute counts); the rest number alike.
+            w32(p, CQ_QUERY, if kind == 4 { QUERY_PIPELINESTATS_11 } else { kind });
+            w32(p, CQ_MISC, misc);
+            w32(p, CQ_CONTEXT_TYPE, 0);
+        }
+        let drv = d.drv();
+        let size = ddi!(d, DF_CALC_QUERY_SIZE, fn(H, *const u8) -> usize, drv, p);
+        Obj::make(d, "CreateQuery", size, DF_DESTROY_QUERY, |d, drv, h| ddi!(d, DF_CREATE_QUERY, fn(H, *const u8, H, H) -> (), drv, p, h, h))
+    }
+
     /// A depth-stencil view of `res`, as `v` describes it.
     pub fn depth_stencil(res: &Res, v: &crate::res::View) -> Result<Obj, i32> {
         let d = res.device();
@@ -153,8 +249,13 @@ impl Obj {
         unsafe {
             w64(p, DSV_RESOURCE, res.h() as u64);
             w32(p, DSV_FORMAT, v.format);
-            // D3D11_DSV_DIMENSION: 1, 2 1D (array); 3-6 2D (array, MS).
-            w32(p, DSV_DIM, if v.dim <= 2 { RES_TEXTURE1D } else { RES_TEXTURE2D });
+            // D3D11_DSV_DIMENSION: 1, 2 1D (array); 3-6 2D (array, MS); a
+            // cube texture's are of the cube kind. Their (mip, first slice,
+            // count) sit alike in each.
+            let dim = if v.dim <= 2 { RES_TEXTURE1D } else if res.cube { RES_TEXTURECUBE } else { RES_TEXTURE2D };
+            w32(p, DSV_DIM, dim);
+            const _: () = assert!(DSV_CUBE_MIP == DSV_T2_MIP && DSV_CUBE_FIRST == DSV_T2_FIRST && DSV_CUBE_ARRAY == DSV_T2_ARRAY);
+            const _: () = assert!(DSV_T1_MIP == DSV_T2_MIP && DSV_T1_FIRST == DSV_T2_FIRST && DSV_T1_ARRAY == DSV_T2_ARRAY);
             w32(p, DSV_FLAGS, (if v.flags & 1 != 0 { DSV_READ_ONLY_DEPTH } else { 0 }) | (if v.flags & 2 != 0 { DSV_READ_ONLY_STENCIL } else { 0 }));
             w32(p, DSV_T2_MIP, v.mip);
             w32(p, DSV_T2_FIRST, v.first);
@@ -176,6 +277,7 @@ impl Obj {
         let create = match kind {
             0 => DF_CREATE_PS,
             1 => DF_CREATE_VS,
+            5 => DF_CREATE_CS,
             _ => {
                 log(format!("{} shaders aren't on the GPU yet", ["", "", "geometry", "hull", "domain", "compute"][kind.min(5) as usize]));
                 return Err(E_NOTIMPL);
@@ -211,6 +313,10 @@ impl Obj {
         let drv = d.drv();
         let c = program.as_ptr();
         let size = ddi!(d, DF_CALC_SHADER_SIZE, fn(H, *const u32, *const u8) -> usize, drv, c, s);
+        if kind == 5 {
+            // A compute shader has no signatures to pass.
+            return Obj::make(d, "CreateComputeShader", size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, create, fn(H, *const u32, H, H) -> (), drv, c, h, h));
+        }
         let what = if kind == 0 { "CreatePixelShader" } else { "CreateVertexShader" };
         Obj::make(d, what, size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, create, fn(H, *const u32, H, H, *const u8) -> (), drv, c, h, h, s))
     }
@@ -380,6 +486,8 @@ pub struct Bound {
     /// Vertex and pixel shaders' constant buffers, views and samplers.
     cbs: [[H; 14]; 2],
     srvs: [Vec<H>; 2],
+    /// Each of those views' resource.
+    srv_res: [Vec<H>; 2],
     samplers: [[H; 16]; 2],
     rs: H,
     blend: (H, [u32; 4], u32),
@@ -388,6 +496,16 @@ pub struct Bound {
     scissors: Vec<[i32; 4]>,
     rtvs: Vec<H>,
     dsv: H,
+    /// The predicate and the value that skips draws.
+    predicate: (H, i32),
+    /// The compute shader, its constant buffers, views, samplers and
+    /// unordered access views (with each one's resource).
+    cs: H,
+    cs_cbs: [H; 14],
+    cs_srvs: Vec<H>,
+    cs_samplers: [H; 16],
+    cs_uavs: [H; 8],
+    cs_uav_res: [H; 8],
     /// Resources drawn into since they were last read through a view
     /// (the driver's told before they are: a read-after-write hazard).
     pub(super) written: Vec<H>,
@@ -407,6 +525,12 @@ impl Bound {
             || self.dss.0 == h
             || self.rtvs.contains(&h)
             || self.dsv == h
+            || self.predicate.0 == h
+            || self.cs == h
+            || self.cs_cbs.contains(&h)
+            || self.cs_srvs.contains(&h)
+            || self.cs_samplers.contains(&h)
+            || self.cs_uavs.contains(&h)
     }
 }
 
@@ -425,6 +549,9 @@ pub enum Draw {
     Indexed { count: u32, start: u32, base: i32 },
     Instanced { count: u32, instances: u32, start: u32, start_instance: u32 },
     IndexedInstanced { count: u32, instances: u32, start: u32, base: i32, start_instance: u32 },
+    /// DrawInstancedIndirect (`indexed`: DrawIndexedInstancedIndirect): the
+    /// arguments in a buffer at an offset.
+    Indirect { indexed: bool, args: *mut Com, offset: u32 },
 }
 
 
@@ -446,6 +573,13 @@ fn view_h(p: *mut Com) -> Result<H, String> {
 /// The resource a view is of: its driver handle.
 fn view_res_h(p: *mut Com) -> H {
     crate::res::view(p).and_then(|v| crate::res::resource(v.res).hw.as_ref().map(|r| r.h())).unwrap_or(0)
+}
+
+fn query_h(p: *mut Com) -> Result<H, String> {
+    if p.is_null() {
+        return Ok(0);
+    }
+    crate::state::query_hw(p).ok_or_else(|| String::from("a predicate that isn't on the GPU"))
 }
 
 fn state_h(p: *mut Com) -> Result<Option<H>, String> {
@@ -494,19 +628,27 @@ impl Device {
         }
     }
 
+    /// Direct3D's default states, made on the driver.
+    fn make_defaults(&mut self) -> Result<(), String> {
+        use crate::state::StateObj;
+        let blend = Obj::state(self, &StateObj::Blend(crate::state::BlendDesc::default_state()));
+        let dss = Obj::state(self, &StateObj::DepthStencil(crate::state::DepthStencilDesc::default_state()));
+        let rs = Obj::state(self, &StateObj::Rasterizer(crate::state::RasterizerDesc::default_state()));
+        let sampler = Obj::state(self, &StateObj::Sampler(crate::state::SamplerDesc::default_state()));
+        match (blend, dss, rs, sampler) {
+            (Ok(blend), Ok(dss), Ok(rs), Ok(sampler)) => {
+                self.defaults = Some(Box::new(Defaults { blend, dss, rs, sampler }));
+                Ok(())
+            }
+            _ => Err(String::from("the default states couldn't be made")),
+        }
+    }
+
     /// Set the pipeline `s` on the driver: what differs from what it has.
     fn apply(&mut self, s: &Bindings) -> Result<(), String> {
         use crate::context::{STAGE_PS, STAGE_VS};
-        use crate::state::StateObj;
         if self.defaults.is_none() {
-            let blend = Obj::state(self, &StateObj::Blend(crate::state::BlendDesc::default_state()));
-            let dss = Obj::state(self, &StateObj::DepthStencil(crate::state::DepthStencilDesc::default_state()));
-            let rs = Obj::state(self, &StateObj::Rasterizer(crate::state::RasterizerDesc::default_state()));
-            let sampler = Obj::state(self, &StateObj::Sampler(crate::state::SamplerDesc::default_state()));
-            match (blend, dss, rs, sampler) {
-                (Ok(blend), Ok(dss), Ok(rs), Ok(sampler)) => self.defaults = Some(Box::new(Defaults { blend, dss, rs, sampler })),
-                _ => return Err(String::from("the default states couldn't be made")),
-            }
+            self.make_defaults()?;
         }
         if s.uavs.iter().any(|u| !u.is_null()) {
             return Err(String::from("unordered access views in draws aren't on the GPU yet"));
@@ -577,6 +719,11 @@ impl Device {
             ddi!(self, DF_IA_SET_TOPOLOGY, fn(H, u32) -> (), drv, s.topology);
             self.bound.topology = s.topology;
         }
+        let predicate = (query_h(s.predicate.0)?, s.predicate.1);
+        if predicate != self.bound.predicate {
+            ddi!(self, DF_SET_PREDICATION, fn(H, H, i32) -> (), drv, predicate.0, predicate.1);
+            self.bound.predicate = predicate;
+        }
 
         // Render targets (before the views read: their resources are then
         // known to have been drawn into).
@@ -641,11 +788,27 @@ impl Device {
                 }
             }
             if srvs != self.bound.srvs[k] {
+                // A resource read here that compute shaders have as an
+                // unordered access view: unbound there first.
+                let res: Vec<H> = stage.srvs.iter().take(srvs.len()).map(|&v| view_res_h(v)).collect();
+                if res.iter().any(|r| *r != 0 && self.bound.cs_uav_res.contains(r)) {
+                    let mut uavs = self.bound.cs_uavs;
+                    for i in 0..8 {
+                        if self.bound.cs_uav_res[i] != 0 && res.contains(&self.bound.cs_uav_res[i]) {
+                            uavs[i] = 0;
+                            self.bound.cs_uav_res[i] = 0;
+                        }
+                    }
+                    let keep = [u32::MAX; 8];
+                    ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, 8, uavs.as_ptr(), keep.as_ptr());
+                    self.bound.cs_uavs = uavs;
+                }
                 let n = srvs.len().max(self.bound.srvs[k].len());
                 let mut all = srvs.clone();
                 all.resize(n, 0);
                 ddi!(self, set_srv, fn(H, u32, u32, *const H) -> (), drv, 0, n as u32, all.as_ptr());
                 self.bound.srvs[k] = srvs;
+                self.bound.srv_res[k] = res;
             }
             // Samplers: the default one where the shader samples through
             // a slot nothing's set in.
@@ -711,6 +874,19 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
     }
     d.reap(false);
     let drv = d.drv();
+    if let Draw::Indirect { indexed, args, offset } = call {
+        let h = match res_h(args) {
+            Ok(h) if h != 0 => h,
+            _ => {
+                log(String::from("a draw left out: its arguments aren't in a buffer on the GPU"));
+                return;
+            }
+        };
+        let f = if indexed { DF_DRAW_INDEXED_INSTANCED_INDIRECT } else { DF_DRAW_INSTANCED_INDIRECT };
+        ddi!(d, f, fn(H, H, u32) -> (), drv, h, offset);
+        trace(|| String::from("draw"));
+        return;
+    }
     match call {
         Draw::Plain { count, start } => ddi!(d, DF_DRAW, fn(H, u32, u32) -> (), drv, count, start),
         Draw::Indexed { count, start, base } => ddi!(d, DF_DRAW_INDEXED, fn(H, u32, u32, i32) -> (), drv, count, start, base),
@@ -720,8 +896,199 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
         Draw::IndexedInstanced { count, instances, start, base, start_instance } => {
             ddi!(d, DF_DRAW_INDEXED_INSTANCED, fn(H, u32, u32, u32, i32, u32) -> (), drv, count, instances, start, base, start_instance)
         }
+        Draw::Indirect { .. } => None,
     };
     trace(|| String::from("draw"));
+}
+
+impl Device {
+    /// Set the compute pipeline of `s` on the driver: what differs.
+    fn apply_compute(&mut self, s: &Bindings) -> Result<(), String> {
+        use crate::context::STAGE_CS;
+        if self.defaults.is_none() {
+            return Err(String::from("nothing drawn yet: no default states"));
+        }
+        let drv = self.drv();
+        let stage = &s.stages[STAGE_CS];
+        let cs = crate::shader::of(stage.shader).and_then(|o| o.hw.as_ref()).map(|o| o.h()).ok_or_else(|| String::from("no compute shader on the GPU"))?;
+        if cs != self.bound.cs {
+            ddi!(self, DF_CS_SET_SHADER, fn(H, H) -> (), drv, cs);
+            self.bound.cs = cs;
+        }
+        let mut cbs = [0; 14];
+        for (i, &b) in stage.cbs.iter().enumerate() {
+            cbs[i] = res_h(b)?;
+        }
+        if cbs != self.bound.cs_cbs {
+            let n = 1 + (0..14).rev().find(|&i| cbs[i] != 0 || self.bound.cs_cbs[i] != 0).unwrap_or(0);
+            ddi!(self, DF_CS_SET_CBS, fn(H, u32, u32, *const H, *const u32, *const u32) -> (), drv, 0, n as u32, cbs.as_ptr(), core::ptr::null(), core::ptr::null());
+            self.bound.cs_cbs = cbs;
+        }
+        // Unordered access views, each one's resource also unbound from the
+        // vertex and pixel stages' views (Direct3D never binds one both
+        // ways at once).
+        let mut uavs = [0; 8];
+        let mut uav_res = [0; 8];
+        for (i, &v) in s.cs_uavs.iter().enumerate() {
+            uavs[i] = view_h(v)?;
+            uav_res[i] = view_res_h(v);
+        }
+        for k in 0..2 {
+            let set_srv = if k == 0 { DF_VS_SET_SRVS } else { DF_PS_SET_SRVS };
+            let clash = self.bound.srv_res[k].iter().any(|r| *r != 0 && uav_res.contains(r));
+            if clash {
+                let mut all = self.bound.srvs[k].clone();
+                for (i, r) in self.bound.srv_res[k].iter().enumerate() {
+                    if *r != 0 && uav_res.contains(r) {
+                        all[i] = 0;
+                    }
+                }
+                ddi!(self, set_srv, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
+                for (i, r) in self.bound.srv_res[k].iter_mut().enumerate() {
+                    if *r != 0 && uav_res.contains(r) {
+                        *r = 0;
+                        self.bound.srvs[k][i] = 0;
+                    }
+                }
+            }
+        }
+        // Views read: told first if written since (by a draw or dispatch).
+        let mut srvs = Vec::new();
+        for &v in &stage.srvs {
+            srvs.push(view_h(v)?);
+        }
+        while srvs.last() == Some(&0) {
+            srvs.pop();
+        }
+        for (i, &v) in stage.srvs.iter().enumerate().take(srvs.len()) {
+            let r = view_res_h(v);
+            if r != 0 && !uav_res.contains(&r) {
+                if let Some(at) = self.bound.written.iter().position(|&w| w == r) {
+                    self.bound.written.swap_remove(at);
+                    if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
+                        ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), drv, srvs[i], r);
+                    }
+                }
+            }
+        }
+        // Unbind views of what's about to be written before the views go on.
+        if uavs != self.bound.cs_uavs {
+            let n = 1 + (0..8).rev().find(|&i| uavs[i] != 0 || self.bound.cs_uavs[i] != 0).unwrap_or(0);
+            let keep = [u32::MAX; 8];
+            if srvs != self.bound.cs_srvs {
+                // Views that read a resource now written go first.
+                let mut all = self.bound.cs_srvs.clone();
+                let mut changed = false;
+                for (i, h) in all.iter_mut().enumerate() {
+                    if *h != 0 && !srvs.get(i).is_some_and(|&x| x == *h) {
+                        *h = 0;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    ddi!(self, DF_CS_SET_SRVS, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
+                    self.bound.cs_srvs = all;
+                }
+            }
+            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, n as u32, uavs.as_ptr(), keep.as_ptr());
+            self.bound.cs_uavs = uavs;
+            self.bound.cs_uav_res = uav_res;
+        }
+        if srvs != self.bound.cs_srvs {
+            let n = srvs.len().max(self.bound.cs_srvs.len());
+            let mut all = srvs.clone();
+            all.resize(n, 0);
+            ddi!(self, DF_CS_SET_SRVS, fn(H, u32, u32, *const H) -> (), drv, 0, n as u32, all.as_ptr());
+            self.bound.cs_srvs = srvs;
+        }
+        let sampler = self.defaults.as_ref().map(|d| d.sampler.h()).unwrap_or(0);
+        let mut smps = [0; 16];
+        for (i, &p) in stage.samplers.iter().enumerate() {
+            smps[i] = state_h(p)?.unwrap_or(0);
+        }
+        if let Some(sh) = crate::shader::of(stage.shader) {
+            for &(r, _) in &sh.sh.samplers {
+                if (r as usize) < 16 && smps[r as usize] == 0 {
+                    smps[r as usize] = sampler;
+                }
+            }
+        }
+        if smps != self.bound.cs_samplers {
+            let n = 1 + (0..16).rev().find(|&i| smps[i] != 0 || self.bound.cs_samplers[i] != 0).unwrap_or(0);
+            ddi!(self, DF_CS_SET_SAMPLERS, fn(H, u32, u32, *const H) -> (), drv, 0, n as u32, smps.as_ptr());
+            self.bound.cs_samplers = smps;
+        }
+        Ok(())
+    }
+
+    pub fn query_begin(&mut self, q: &Obj) {
+        let drv = self.drv();
+        ddi!(self, DF_QUERY_BEGIN, fn(H, H) -> (), drv, q.h());
+    }
+
+    pub fn query_end(&mut self, q: &Obj) {
+        let drv = self.drv();
+        ddi!(self, DF_QUERY_END, fn(H, H) -> (), drv, q.h());
+    }
+
+    /// GetData: S_OK with the data, S_FALSE while the GPU's still on it
+    /// (the driver says so through SetErrorCb), or the driver's error.
+    pub fn query_data(&mut self, q: &Obj, data: *mut u8, size: u32, flags: u32) -> i32 {
+        let drv = self.drv();
+        let before = self.errors;
+        let f = if flags & 1 != 0 { GET_DATA_DO_NOT_FLUSH } else { 0 };
+        ddi!(self, DF_QUERY_GET_DATA, fn(H, H, *mut u8, u32, u32) -> (), drv, q.h(), data, size, f);
+        if self.errors == before {
+            S_OK
+        } else if self.error as u32 == ERR_WAS_STILL_DRAWING {
+            // Not an error the program sees: it asks again.
+            self.errors = before;
+            1
+        } else {
+            self.error
+        }
+    }
+}
+
+/// Dispatch on the driver (`indirect`: its arguments in a buffer at an
+/// offset), `dev`'s compute pipeline set first. One it can't do is left out
+/// and said in the log.
+pub fn dispatch(dev: &mut crate::device::Device, groups: [u32; 3], indirect: Option<(*mut Com, u32)>) {
+    let state = &dev.state;
+    let Some(d) = dev.hw.as_deref_mut() else { return };
+    // The default states are made with the first draw's pipeline.
+    if d.defaults.is_none() {
+        if let Err(e) = d.make_defaults() {
+            log(format!("a dispatch left out: {}", e));
+            return;
+        }
+    }
+    if let Err(e) = d.apply_compute(state) {
+        d.skipped += 1;
+        if d.skipped <= 20 {
+            log(format!("a dispatch left out: {}", e));
+        }
+        return;
+    }
+    d.reap(false);
+    let drv = d.drv();
+    match indirect {
+        Some((b, offset)) => match res_h(b) {
+            Ok(h) if h != 0 => ddi!(d, DF_DISPATCH_INDIRECT, fn(H, H, u32) -> (), drv, h, offset),
+            _ => {
+                log(String::from("a dispatch left out: its arguments aren't in a buffer on the GPU"));
+                return;
+            }
+        },
+        None => ddi!(d, DF_DISPATCH, fn(H, u32, u32, u32) -> (), drv, groups[0], groups[1], groups[2]),
+    };
+    // What it wrote is read through views after a hazard call.
+    for r in d.bound.cs_uav_res {
+        if r != 0 && !d.bound.written.contains(&r) {
+            d.bound.written.push(r);
+        }
+    }
+    trace(|| String::from("dispatch"));
 }
 
 /// A draw that isn't on the GPU path yet (DrawAuto, indirect draws).

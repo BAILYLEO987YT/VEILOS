@@ -101,7 +101,7 @@ pub fn dispatch(vector: u8) {
     if n == 0 {
         return;
     }
-    super::with_kernel_gs(|| {
+    super::with_saved_sse(|| super::with_kernel_gs(|| {
         let old = ke::irql();
         ke::set_irql(irql_of(vector));
         for &k in &list[..n] {
@@ -122,7 +122,7 @@ pub fn dispatch(vector: u8) {
             spin_release(k.lock);
         }
         ke::set_irql(old);
-    });
+    }));
 }
 
 fn spin_acquire(lock: *mut u64) {

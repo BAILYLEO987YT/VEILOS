@@ -29,7 +29,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
 (cd win32 && cargo +nightly-2026-05-11 check)    # Windows DLLs, ~20 s cold
 ```
 
-- The kernel currently builds with about 18 warnings. Don't treat them as
+- The kernel currently builds with about 21 warnings. Don't treat them as
   failures, and don't add new ones.
 - There is no host-side unit test suite: `cargo test` doesn't apply to the
   bare-metal target. Runtime verification is a QEMU boot to the desktop:
@@ -39,21 +39,24 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
 - `win32/build.sh` (the real DLL build) needs Git Bash on Windows with LLVM's
-  `lld-link`/`clang-cl`. It can't run on Linux. The prebuilt DLLs in
+  `lld-link`/`clang-cl`. The script can't run on Linux, though single
+  Rust DLLs have been rebuilt there with `lld-link` as the linker (commit
+  `dd70140` says how). The prebuilt DLLs in
   `storage/system/` are committed. If you change `win32/` code and can't
   rebuild, say so: the committed DLLs will be out of date until someone runs
   the script on Windows.
 
 ## Reading the repo efficiently
 
-- Many source files are 70–140 KB (for example `src/gui/desktop.rs`,
+- Many source files are 70–250 KB (for example `src/userland/apps.rs`,
+  `src/gui/desktop.rs`,
   `src/nt/subsystem.rs`, `src/drivers/net/iwlwifi.rs`, `src/gfx/raster3d.rs`,
   `src/net/distributed.rs`, `src/task/terminal.rs`, `src/vsh/vsh_lang.rs`,
   `win32/opengl32/src/lib.rs`). Search them for the function you need and read
   that range, rather than reading the whole file.
 - The design docs are large and some have very long lines (`WIN32_DESIGN.md`
-  is ~127 KB on ~108 lines, and `WDDM_DESIGN.md` and `ACCOUNTS_DESIGN.md` are
-  33–52 KB). Search them for the relevant heading; only open the doc for the
+  is ~130 KB on ~108 lines, `WDDM_DESIGN.md` is ~100 KB, and
+  `NATIVE_ABI_DESIGN.md` and `ACCOUNTS_DESIGN.md` are 34–40 KB). Search them for the relevant heading; only open the doc for the
   area you're changing:
   - Windows programs, NT syscalls, DLLs, GDI → `WIN32_DESIGN.md`
   - Windows display/kernel drivers, dxgkrnl → `WDDM_DESIGN.md`
@@ -61,7 +64,8 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
   - native app ABI → `NATIVE_ABI_DESIGN.md`
-  - what's left for v1 → `V1_CHECKLIST.md`
+  - what's left for v1 → `V1_CHECKLIST.md` (update its row when a change
+    finishes or alters one)
 - Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in
   `win32/nt_abi`. Change both sides together.
 - The native app ABI lives in `win32/veil_abi` (call numbers, manifest), used

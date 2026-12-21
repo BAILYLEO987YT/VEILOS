@@ -185,7 +185,26 @@ unsafe fn replay(this: *mut Com, op: &Op) {
             CopyRegion(d, ds, [x, y, z], s, ss, b) => crate::res::Ctx_CopySubresourceRegion(this, d, ds, x, y, z, s, ss, b.as_ref().map_or(core::ptr::null(), |b| b as *const Box3)),
             Update(r, sub, b, ref data, pitch, dp) => crate::res::Ctx_UpdateSubresource(this, r, sub, b.as_ref().map_or(core::ptr::null(), |b| b as *const Box3), data.as_ptr(), pitch, dp),
             Write(r, sub, ref data) => {
-                if is_resource(r) {
+                // A GPU resource: written through the driver's Map.
+                if is_resource(r) && resource(r).hw.is_some() {
+                    let res = resource(r);
+                    let s = res.subs.get(sub as usize).copied();
+                    let buffer = res.dim == crate::res::DIM_BUFFER;
+                    let mut m = crate::res::Mapped { data: core::ptr::null_mut(), row: 0, depth: 0 };
+                    if let (Some(s), true) = (s, crate::res::Ctx_Map(this, r, sub, 4, 0, &mut m) >= 0 && !m.data.is_null()) {
+                        if buffer || s.pitch == 0 {
+                            core::ptr::copy_nonoverlapping(data.as_ptr(), m.data, data.len());
+                        } else {
+                            // Row by row: the recorded rows are s.pitch apart.
+                            let row = (s.pitch as usize).min(m.row as usize);
+                            for (i, src) in data.chunks(s.pitch as usize).enumerate() {
+                                let n = row.min(src.len());
+                                core::ptr::copy_nonoverlapping(src.as_ptr(), m.data.add(i * m.row as usize), n);
+                            }
+                        }
+                        crate::res::Ctx_Unmap(this, r, sub);
+                    }
+                } else if is_resource(r) {
                     let res = resource(r);
                     if let Some(s) = res.subs.get(sub as usize).copied() {
                         let n = data.len().min(res.data.len().saturating_sub(s.at));

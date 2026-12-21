@@ -7,11 +7,15 @@ PCI devices with their resources and message-signaled interrupts, one stack
 per device (see [W2 summary](#w2-summary)). **W3 done (2026-11-24, QEMU):**
 VEILOS has its own dxgkrnl; a display-only driver takes the POST display
 and VEILOS's desktop presents through it (see [W3 summary](#w3-summary)).
-**W4 in progress (2026-11-25):** a vendor driver's .inf is installed
-before it loads, and NVIDIA 581.80's `DriverEntry` succeeds and registers
-as a full WDDM driver; full WDDM adapters get their interrupt and are
-asked for their capabilities and memory segments (see [W4
-progress](#w4-progress)). Next: the test PC, and the primary surface.
+**W4: the desktop runs through NVIDIA's driver on the test PC (2026-12-02,
+GTX 745, 581.80):** it sets the mode and its copy engine presents the
+desktop; choosing the mode at run time through it isn't done (see [W4
+progress](#w4-progress)). **W5: programs' command buffers complete on the
+GPU (2026-12-13),** a first triangle included; recovery from a GPU hang
+(TDR) isn't done (see [W5 progress](#w5-progress)). **W6 in progress
+(2026-12-19):** Direct3D 11 programs that opt in draw and run compute
+shaders on the GTX 745 (see [W6 progress](#w6-progress)). Next: geometry,
+hull and domain shaders, and stream output.
 
 ## Goal
 
@@ -30,12 +34,13 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
 
 ## Where VEILOS is today (honestly)
 
-- **No GPU is driven.** The display is the framebuffer the firmware set up
-  (UEFI GOP or VBE) at the firmware's mode, or the Bochs/QEMU adapter. The GPU
-  only scans that memory out to the monitor. Since W3 a Windows display-only
-  driver can take that framebuffer over and the desktop presents through it,
-  but that is still the CPU copying pixels, not the GPU drawing.
-- **All drawing is on the CPU.** The desktop, `src/gfx/gpu_driver.rs`'s
+- **One GPU is driven, once its driver is loaded.** With NVIDIA's driver
+  loaded (`DRIVER LOAD`), the GTX 745 shows the desktop and runs Direct3D 11
+  programs that ask for it (`VEIL_D3D11=gpu`). No other card has been tried.
+  Without a driver the display is the framebuffer the firmware set up (UEFI
+  GOP or VBE) at the firmware's mode, or the Bochs/QEMU adapter, and the GPU
+  only scans that memory out to the monitor.
+- **All other drawing is on the CPU.** The desktop, `src/gfx/gpu_driver.rs`'s
   command queue and `src/gfx/lgpu.rs` (the "logical GPU": a renderer that
   splits pixel work over every core) run on the CPU. So do Win32 Direct3D
   9/11 and OpenGL (`win32/d3d9`, `win32/d3d11`, `win32/opengl32` →
@@ -57,7 +62,8 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
   registration through displib, adapter PnP, the DxgkCb callbacks, the VidPN
   objects, and presenting. Since W4 a driver package's .inf is installed
   before the driver loads, and NVIDIA's `nvlddmkm.sys` `DriverEntry`
-  succeeds; starting it on a GTX 745 is the next test.
+  and `StartDevice` succeed on a GTX 745. W5 added programs' devices,
+  allocations, GPU address spaces and command submission through D3DKMT.
 
 ## What a Windows display driver needs
 
@@ -1052,6 +1058,115 @@ level the GPU works out from them differs: up to 0.4 levels higher where the
 texture is most stretched. Direct3D leaves that calculation some leeway.
 The difference is the same whichever way the quad is split or its triangles
 ordered.
+
+### W6c: cube textures, queries and the CPU host aperture (2026-12-19)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Cube textures:** cube and cube-array textures, their shader resource
+  views, and render target and depth-stencil views of their faces. On the
+  driver a cube is its own kind of resource (`D3D10DDIRESOURCE_TEXTURECUBE`)
+  whose array size counts faces, and its views are of the cube kind too.
+- **Queries on the GPU:** events, occlusion counts, timestamps (with their
+  disjoint query) and pipeline statistics come from the driver
+  (`pfnCreateQuery`, `pfnQueryBegin`/`End`, `pfnQueryGetData`). A query
+  that isn't ready yet is reported through SetErrorCb as
+  `DXGI_DDI_ERR_WASSTILLDRAWING`, which becomes `S_FALSE` for the program.
+  The API's pipeline statistics query (4) is the DDI's Direct3D 11 one (8).
+- **Predication:** `SetPredication` goes to the driver at the next draw.
+  The predicate counts as bound, so it isn't destroyed while it's set.
+
+The kernel's VidMm gained the **CPU host aperture**. On the GTX 745,
+segment 2 is video memory the CPU can't address directly: it reaches it
+through a window on the card (BAR1; 3,584 pages at CPU 0xc02c0000), whose
+pages the driver points at video memory on request
+(`DxgkDdiMapCpuHostAperture`). `D3DKMTLock2` of a CPU-visible allocation
+in such a segment now takes aperture pages, has the driver map the
+allocation there, and gives the program those pages. They're unmapped
+(`DxgkDdiUnmapCpuHostAperture`) when the allocation goes. Before this,
+Lock2 refused, and NVIDIA's user-mode driver crashed on the refusal.
+Programs' new video-memory allocations are also cleared through the
+aperture now, so no program sees what another left there. Context
+allocations aren't cleared yet.
+
+Tests:
+
+- `dxg2` (`win32/tests/w43`, new) checks an event, exact occlusion counts
+  (4,096 and 2,048 samples), a predicated draw skipped and one drawn,
+  pipeline statistics and timestamps. It passes on Windows (the host GPU
+  and WARP).
+- `dx1 gpu` and `dx3 gpu` now really select VEILOS's GPU path (they set
+  `VEIL_D3D11` as `dx2` does; before, they ran on the software renderer).
+  `dx1`'s panel 10 now gives its second buffer zeroed data, since a buffer
+  made without data has undefined contents (on the GTX 745, NVIDIA's
+  reused memory read as 0xff). A failing `dx1` panel now prints where it
+  differs.
+- **QEMU:** `dx1`, `dx2` and `dx3` pass 36 of 36 on the software renderer.
+  The GPU path fails cleanly with no GPU, and with K4.
+- **GTX 745 (2026-12-19):** `dx1 gpu` and `dx3 gpu` pass 12 of 12, `dxg2`
+  passes, and `dx2 gpu` is 11 of 12 as in W6b (panel 2).
+
+Still not on the GPU: geometry, hull, domain and compute shaders, unordered
+access views, stream output, DrawAuto and indirect draws, and deferred
+contexts.
+
+### W6d: compute shaders, unordered access views and indirect draws (2026-12-19)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Compute shaders:** `CreateComputeShader` makes the driver's shader
+  (`pfnCreateComputeShader`). `Dispatch` and `DispatchIndirect` set the
+  compute stage's shader, constant buffers, shader resource views,
+  samplers and unordered access views, sending only what changed, then call
+  `pfnDispatch` or `pfnDispatchIndirect`.
+- **Unordered access views** of buffers (including raw, append and counter
+  buffers) and of 1D, 2D and 3D textures (`pfnCreateUnorderedAccessView`),
+  with `ClearUnorderedAccessViewUint` and `ClearUnorderedAccessViewFloat`.
+  A resource the driver can't have bound twice at once is unbound first:
+  before it's set as a compute UAV, its shader resource views on the
+  vertex and pixel shader stages go, and the reverse. Compute views are
+  bound to the compute stage only; graphics-stage UAVs still aren't
+  supported on the GPU.
+- **Indirect draws:** `DrawInstancedIndirect` and
+  `DrawIndexedInstancedIndirect` (`pfnDrawInstancedIndirect`,
+  `pfnDrawIndexedInstancedIndirect`).
+- **Deferred contexts on the GPU:** VEILOS records a deferred context's
+  calls and replays them through the immediate context. A replayed
+  `Map(WRITE_DISCARD)` now maps the resource on the driver and copies the
+  data in. Before, the data reached only VEILOS's software copy, so the
+  GPU drew without it (`dx7` panel 2).
+
+A kernel fix came out of the PC test. VEILOS runs Windows drivers'
+interrupt routines and DPCs (including timer DPCs, on the 1 ms tick)
+straight from its interrupt handlers. Those save only the general
+registers, because the kernel itself uses no SSE. Drivers are MSVC code
+that uses XMM0-5 freely, which Windows allows because its interrupt entry
+saves those registers. So an interrupt landing in a program could give it
+back with another value in an XMM register. On the GTX 745 that made
+NVIDIA's shader compiler build a string with a 72 GB capacity, and `dx4`
+crashed at random. `ntos::with_saved_sse` now keeps the interrupted code's
+x87/SSE state (`fxsave`/`fxrstor`) around `intr::dispatch` and the DPC
+queue. Only legacy SSE is kept, as on Windows: a driver using AVX must call
+`KeSaveExtendedProcessorState`.
+
+Tests:
+
+- `dx4` (compute: structured, raw and typed buffers, a shared-memory
+  reduction, atomics) and `dx7` (deferred contexts, UAV clears) now set
+  `VEIL_D3D11` for `gpu`, as `dx1`-`dx3` do. So do `dx5` and `dx6`. A
+  failing panel prints where it differs. `dx4`'s `order` buffer and `dx7`'s
+  raw buffer get zeroed data, since a buffer made without data is undefined
+  (`InterlockedMax` kept NVIDIA's leftover 0xFFFFFFFF words).
+- **Windows:** `dx1`-`dx7 gpu` pass 12 of 12 on the host GPU.
+- **QEMU:** `dx1`, `dx2`, `dx3`, `dx4` and `dx7` pass 60 of 60 on the
+  software renderer, and `dxg1` passes. The GPU path fails cleanly with no
+  GPU, and with K4.
+- **GTX 745 (2026-12-19):** `dx4 gpu` and `dx7 gpu` pass 12 of 12, with
+  their buffer values equal to WARP's. `dx2 gpu` is 11 of 12 as before
+  (panel 2).
+
+Still not on the GPU: geometry, hull and domain shaders, stream output,
+DrawAuto, and unordered access views on the graphics stages.
 
 ## W1 record
 

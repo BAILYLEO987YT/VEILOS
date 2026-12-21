@@ -416,8 +416,14 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     stats = argc > 1 && strcmp(argv[1], "stats") == 0;
-    if (argc > 1 && strcmp(argv[1], "gpu") == 0)
+    if (argc > 1 && strcmp(argv[1], "gpu") == 0) {
         driver = D3D_DRIVER_TYPE_HARDWARE;
+        // VEILOS's d3d11.dll draws on the GPU when asked (`gpu trace`:
+        // with every driver callback in the log); Windows ignores it.
+        char opts[64] = "gpu";
+        if (argc > 2) snprintf(opts, sizeof opts, "gpu %s", argv[2]);
+        SetEnvironmentVariableA("VEIL_D3D11", opts);
+    }
     hr = D3D11CreateDevice(NULL, driver, NULL, 0, want, 1, D3D11_SDK_VERSION, &dev, &got, &ctx);
     printf("device: %s, feature level 0x%x\n", SUCCEEDED(hr) ? "created" : "FAILED", (int)got);
     if (FAILED(hr))

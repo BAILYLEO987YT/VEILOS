@@ -1,6 +1,6 @@
 # VEILOS: accounts, sign-in and permissions
 
-**Status:** in progress on one branch, merged when every stage is done.
+**Status:** done. Every stage, A0 to A7, is built and merged (2026-11-29).
 **A0 done (2026-11-28):** idle lock counts all input; account commands,
 Performance Mode and the admin tasks go through `users::authorize`; mesh
 commands can't run them; saved keys are never silently replaced
@@ -19,7 +19,7 @@ also closes the user's windows. **A3 done (2026-11-28):** file owners
 (`security/access.rs`, `/etc/owners.vdb`), one `may_access` for every way
 in and in both modes, processes run as a uid, `OWNER`/`CHOWN`/`GRANT`, the
 security log (`/etc/log/security.log`), a per-user clipboard, the guest's
-home emptied at sign-out. Next: A4 (VSH interface).
+home emptied at sign-out.
 
 **Changed from the plan in A3:** "system" files outside `/system` and `/etc`
 can be changed by admins, not only by root. With root-only, admins could
@@ -45,8 +45,7 @@ terminal and text editor in a monospaced face (Cascadia Mono) sized to their
 9-pixel character cell. Widths are measured (carets, centring, labels fitted
 with an ellipsis); `THEME[font_family]` and `font_size` now apply. Fonts load
 when the desktop starts, so the login screen has them; the bitmap font is
-the fallback (no fonts, early boot, the panic screen). Next: A6 (login and
-lock screens, looks, first-boot wizard).
+the fallback (no fonts, early boot, the panic screen).
 
 **Changed from the plan in A4:**
 - Scripts act with the signed-in account's rights (every call goes through
@@ -185,7 +184,7 @@ secret). It is for testing only: its checks are a toy, not cryptography.
 - Settings live in VSH, not in a settings app. VEILOS ships a premade VSH
   settings window as a convenience; it uses only the public VSH interface.
 
-## Where VEILOS is today (honestly)
+## Where VEILOS was before this work (2026-11-26)
 
 ### Login and lock screens (`src/gui/desktop.rs:1888–2274`)
 

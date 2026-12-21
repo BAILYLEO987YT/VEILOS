@@ -13,13 +13,13 @@ Rust or anything else; this folder has everything except QEMU itself.
    Windows  double-click run-windows.bat
    macOS / Linux  open a terminal in this folder and type:  sh run.sh
 
-3. Log in
-   admin   password: veilos
-   root    no password
+3. Create your account
+   The first boot opens a setup wizard: choose a username, and a password or
+   PIN (or none). There are no built-in logins. It also offers a recovery key:
+   write it down, as it's shown only once.
 
 The first boot can take a minute or two; VEILOS runs emulated, so it's slower
-than it would be on real hardware. VirtualBox and VMware aren't supported yet:
-VEILOS only has a driver for QEMU's display.
+than it would be on real hardware. VirtualBox and VMware aren't supported yet.
 
 Sharing files with VEILOS
    The launch scripts make a folder called "shared" next to them. Whatever is
@@ -31,8 +31,8 @@ Sharing files with VEILOS
    not fit in FAT16" (empty the folder and start again).
 
 Files you make inside VEILOS are saved in veilos.img, which is the whole
-system on one disk. To start over, unzip a fresh copy. If something goes wrong, serial.log in this folder has the
-boot messages; send it along with your report.
+system on one disk. To start over, unzip a fresh copy. If something goes wrong,
+serial.log in this folder has the boot messages; send it along with your report.
 
 veilos-uefi.img is the same disk for UEFI firmware (QEMU with OVMF, or a PC);
 veilos.img boots through the BIOS. The launch scripts use veilos.img.

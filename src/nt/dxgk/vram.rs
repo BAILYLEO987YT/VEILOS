@@ -86,7 +86,9 @@ pub fn take(id: usize, seg: u32, size: u64, align: u64) -> Option<Place> {
     drop(list);
     let cpu = if d.flags & SEGMENT_CPU_VISIBLE != 0 && d.cpu != 0 { d.cpu + (address - d.base) } else { 0 };
     // Cleared, so no program sees what the last one left there. Video
-    // memory the CPU can't reach would need the GPU to clear it: not yet.
+    // memory reached only through a CPU host aperture is cleared once the
+    // driver has made the allocation (allocation.rs, programs' ones; not yet
+    // the context allocations).
     if cpu != 0 {
         let va = crate::nt::ntos::mm::MmMapIoSpace(cpu, size as usize, WRITE_COMBINED);
         if va != 0 {
@@ -95,6 +97,36 @@ pub fn take(id: usize, seg: u32, size: u64, align: u64) -> Option<Place> {
         }
     }
     Some(Place::Video { address, cpu })
+}
+
+/// CPU host aperture pages taken: (adapter, segment, first, count).
+static APERTURE: Mutex<Vec<(usize, u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// `pages` pages of segment `seg`'s CPU host aperture: the first, and the
+/// CPU address of page 0 of the aperture.
+pub fn aperture_take(id: usize, seg: u32, pages: u32) -> Option<(u32, u64)> {
+    let (cpu, total) = with_adapter(id, |a| a.segments.get(seg as usize - 1).map(|s| s.aperture)).flatten()?;
+    if cpu == 0 || pages == 0 || pages > total {
+        return None;
+    }
+    let mut list = APERTURE.lock();
+    let busy: Vec<(u32, u32)> = list.iter().filter(|t| t.0 == id && t.1 == seg).map(|t| (t.2, t.2 + t.3)).collect();
+    let mut at = 0;
+    loop {
+        if at + pages > total {
+            return None;
+        }
+        match busy.iter().filter(|&&(s, e)| at < e && s < at + pages).map(|&(_, e)| e).max() {
+            Some(after) => at = after,
+            None => break,
+        }
+    }
+    list.push((id, seg, at, pages));
+    Some((at, cpu))
+}
+
+pub fn aperture_give(id: usize, seg: u32, first: u32) {
+    APERTURE.lock().retain(|t| !(t.0 == id && t.1 == seg && t.2 == first));
 }
 
 /// Give back what `take` gave.

@@ -7,18 +7,25 @@
 
 [![OctoCounts](https://api.octocounts.com/badge/BAILYLEO987YT/VEILOS/branch/main)](https://octocounts.com/github/BAILYLEO987YT/VEILOS/tree/main)
 
-> [!WARNING]
-> VEILOS is an early, experimental project. It has checks and general case boundary's to not cause damage or harm to a test device and any already populated drives, though not every possibility is yet tested so it is advised when booting on hardware please ensure this hardware is designated test hardware or all data is backed up and replaceable.
+![The VEILOS desktop: the File Manager, the terminal, and Windows' own Notepad](docs/images/desktop.png)
+
+*VEILOS in QEMU: its File Manager and terminal, with Windows' own `notepad.exe` below.*
+
+[Try it](#try-it) · [What works](#what-works) · [Building](#building-from-source) · [Repository layout](#repository-layout) · [Documentation](#documentation) · [Roadmap](#roadmap)
 
 > [!WARNING]
-> VEILOS is currently under rapid development and there is no current version of a version update software so software versions can become outdated quickly and will require a re-install for an update, though files and data won't be lost each version with isolate you to that version until a self-update program is created at a later date.
+> **VEILOS is early and experimental.** It has checks to avoid harming the PC it runs on or the drives already in it (it only writes to its own volumes, unless you tell `INSTALL` to erase a disk), but not every case has been tested. On real hardware, use a test machine, or one whose data is backed up and replaceable.
+
+> [!NOTE]
+> **It changes quickly, and it can't update itself yet.** To get a newer version, download it again. On an installed copy, `UPDATE <disk>` from a newer VEILOS on a USB stick keeps your users, files and settings.
 
 ## Why VEILOS?
 
-- **Security and speed, switchable at runtime.** *Security Mode* (the default) enforces every capability check, keeps a full audit trail, writes through to disk and enforces W^X. *Performance Mode* uses a write-back disk cache, quieter logging and a longer time slice for the focused program, and measures about 2x faster at file creation and 6x faster at starting programs in QEMU. ASLR, SMEP and SMAP are on in both modes. Switch live, without rebooting, with `MODE SECURITY` or `MODE PERFORMANCE` in the terminal. A single program can also run in the other mode: *Open in Security Mode* / *Open in Performance Mode* in the right-click menus of the desktop, the file manager and Start pins, `RUN SECURITY file` in the terminal, or `MODE APP pid SECURITY|PERFORMANCE|FOLLOW`. When the system switches, a popup asks for each running program whether it follows or stays. Windows programs' own connections go through the firewall (`FIREWALL`, `/etc/firewall.txt`) in Security Mode.
-- **Windows programs run natively.** There's no virtual machine and no Linux underneath. VEILOS implements the Windows NT interface itself, as user-mode DLLs written in Rust, in the same spirit as Wine and ReactOS.
+- **Security and speed, switchable at runtime.** *Security Mode* (the default) enforces every capability check, keeps a full audit trail, writes through to disk and enforces W^X. *Performance Mode* uses a write-back disk cache, quieter logging and a longer time slice for the focused program, and measured about 2x faster at file creation and 6x faster at starting programs in QEMU. ASLR, DEP, SMEP and SMAP are on in both modes. Switch without rebooting, from Settings or with `MODE SECURITY` and `MODE PERFORMANCE` in the terminal. A single program can also run in the other mode: *Open in Security Mode* / *Open in Performance Mode* in the right-click menus, or `RUN SECURITY file` in the terminal.
+- **Windows programs run natively.** There's no virtual machine and no Linux underneath. VEILOS implements the Windows NT interface itself, with user-mode DLLs written in Rust, in the same spirit as Wine and ReactOS.
+- **Windows drivers too.** VEILOS loads Windows kernel drivers, and NVIDIA's own display driver runs its desktop on a real GTX 745.
 - **Customisable all the way down.** Behaviour, not just colours. The shell, window snapping, themes and policy are driven by scripts you can edit.
-- **Rust all the way down.** The kernel, drivers, network stack, and Windows DLLs are all Rust.
+- **Rust all the way down.** The kernel, drivers, network stack and Windows DLLs are all Rust.
 
 For the full vision, see [VEILOS_DESIGN.md](VEILOS_DESIGN.md).
 
@@ -31,28 +38,39 @@ You don't need Rust. Every push to `main` is built and boot-tested in CI, then p
 3. Run it:
    - **Windows:** double-click `run-windows.bat`
    - **macOS / Linux:** `sh run.sh`
-4. On the first boot, the setup wizard creates your account: a username, a password or PIN (recommended, but you can skip it and turn on auto-login), and whether to keep the guest account. After that you sign in from the account tiles. A disk from an older VEILOS keeps its accounts and asks which one becomes the first admin.
+4. On the first boot, a setup wizard creates your account: a username, a password or PIN (recommended, but you can skip it and turn on auto-login), a recovery key for your saved keys, and whether to keep the guest account. After that you sign in from the account tiles. A disk from an older VEILOS keeps its accounts and asks which one becomes the first admin.
 
-The first boot can take a minute or two, because VEILOS runs emulated. VirtualBox and VMware aren't supported yet: the only display driver is for QEMU's. Files you create are kept in `veilos-storage.img`, and the boot messages go to `serial.log`.
+The first boot can take a minute or two, because VEILOS runs emulated. VirtualBox and VMware aren't supported yet. Everything you do is kept in `veilos.img`, and the boot messages go to `serial.log`.
 
-## Status
+**Some things to try:** press the Windows key for the menu, or Win+S to search. Win+arrow keys tile windows. Type `HELP` in the terminal for its commands. Right-click a file for *Open with*, and double-click an `.exe` to run it.
 
-VEILOS can currently do the following, in QEMU:
+To run it on a real PC, see [Trying a change on a real PC](#trying-a-change-on-a-real-pc).
+
+## What works
+
+Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700, GTX 745, Intel 7265 Wi-Fi and Bluetooth). [V1_CHECKLIST.md](V1_CHECKLIST.md) says what was checked where, and what's missing.
 
 | Area | What works |
 |---|---|
-| **Desktop** | Window manager with snapping and tiling, taskbar, launcher, notifications, terminal, file manager (browse and open), text editor, image viewer, multiple displays and runtime resolution |
-| **Windows compatibility** | Console and classic GUI programs: `cmd.exe`, Notepad, regedit, Git Bash, git, cargo, curl, and more. A real registry, GDI with TrueType text, common controls, dialogs and menus. Direct3D 9 / 11 and OpenGL are in progress. Windows kernel drivers (`.sys`) load, answer programs' requests and run PCI devices with their interrupts (Plug and Play), and a Windows display-only driver can present the desktop through VEILOS's own dxgkrnl: the first steps toward running the GPU vendors' own drivers ([WDDM_DESIGN.md](WDDM_DESIGN.md)) |
-| **Kernel** | Preemptive multitasking, SMP, per-process address spaces, threads |
-| **Accounts** | A first-boot wizard, account tiles and a lock screen (their look customisable from VSH, their behaviour not), passwords, PINs and several sign-in steps, sign-in delays instead of lockouts, plug-in sign-in methods that admins install as `.sys` drivers (`SIGNIN`), saved keys with a recovery key, file ownership, and a security log ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
-| **Hardware** | SATA (AHCI) with GPT/MBR, FAT32 read/write, NTFS and exFAT read-only, virtio-net (with NIC bonding), Intel HD Audio, PCIe hot-plug |
-| **Networking** | DHCP, TCP/UDP, DNS and TLS |
+| **Desktop** | Window snapping and tiling, Alt+Tab, a Start menu with pins, search, a notification centre, themes, per-user personalisation, several displays, 100/200/300% scaling, and a magnifier and high contrast |
+| **Apps** | File Manager (copy, move, drag and drop, thumbnails, Recycle Bin, *Open with*), Text Editor, Terminal, Task Manager, Settings, image viewer, clipboard history, screenshots and a log viewer |
+| **Windows programs** | `cmd.exe`, Notepad, regedit, Git Bash, git, cargo, curl, OpenTTD and more, unchanged. A real registry, GDI with TrueType text, common controls, dialogs, sockets and TLS, and clipboard and drag and drop with the desktop |
+| **3D graphics** | Direct3D 9, Direct3D 11 (feature level 11_0) and OpenGL 1.1 on a multi-core CPU renderer. Direct3D 11 on the GPU through NVIDIA's own driver is **in progress**: programs opt in, on the test PC ([WDDM_DESIGN.md](WDDM_DESIGN.md)) |
+| **Native apps** | Programs written for VEILOS in C or Rust ([`sdk/README.md`](sdk/README.md)): a manifest saying what each may do, threads and crews across every CPU, windows laid out by VSH scripts, a Security or Performance mode per program with its own grants, work sent to paired machines, and signed packages each user installs |
+| **Windows drivers** | Kernel drivers (`.sys`) load, answer programs' requests and run PCI devices, isolated by the IOMMU (VT-d) where there is one |
+| **Kernel** | Preemptive multitasking on up to 64 CPUs, per-process address spaces, AVX, S3 sleep and wake, and a crash screen with saved reports |
+| **Accounts and security** | A first-boot wizard, account tiles and a lock screen, passwords, PINs, plug-in sign-in methods, saved keys with a recovery key, file ownership, and security and audit logs ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
+| **Storage** | SATA (AHCI), NVMe and USB drives, GPT and MBR, FAT32 read/write, NTFS and exFAT read-only, `INSTALL` to an internal disk (UEFI) |
+| **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
+| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net and Intel Ethernet, with NIC bonding, and WPA2 Wi-Fi on Intel 7265/3165 cards. A Realtek RTL8111/8168 driver is there but unproven |
+
+**The biggest gaps:** no web browser yet, no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
 
 ## Building from source
 
 You'll need:
 
-- **Rust nightly** with `rust-src` and `llvm-tools-preview`. [`rust-toolchain.toml`](rust-toolchain.toml) installs it automatically through `rustup`. CI pins `nightly-2026-05-11`; see [`release.yml`](.github/workflows/release.yml).
+- **Rust nightly** with `rust-src` and `llvm-tools-preview`. Use the version CI pins, `nightly-2026-05-11` (see [`release.yml`](.github/workflows/release.yml)): `rustup toolchain install nightly-2026-05-11 --component rust-src,llvm-tools-preview`, then `export RUSTUP_TOOLCHAIN=nightly-2026-05-11`. [`rust-toolchain.toml`](rust-toolchain.toml) only says `nightly`, and the newest ones fail to compile the `x86_64` dependency.
 - **A second, newer nightly for the boot image builder** (`tools/mkimage`, bootloader 0.11): `rustup toolchain install nightly-2026-11-01 --component rust-src,llvm-tools-preview`. The bootloader's own stages need nightly-2026-07-10 or later; `MKIMAGE_TOOLCHAIN` picks another.
 - **QEMU** (`qemu-system-x86_64`)
 - **Python 3**, used by the disk-image tools
@@ -67,7 +85,7 @@ sh tools/build.sh
 
 # One bootable disk (bootloader, kernel and a 1 GB VEILOS volume from storage/):
 # veilos-{bios,uefi}-disk.img. Or the volume loaded into memory with the kernel,
-# for a USB stick until VEILOS drives USB storage: veilos-{bios,uefi}-ram.img.
+# for when VEILOS can't reach the disk it started from: veilos-{bios,uefi}-ram.img.
 sh tools/build.sh --disk 1G
 sh tools/build.sh --ramdisk 64M
 
@@ -82,7 +100,7 @@ To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two V
 ### Trying a change on a real PC
 
 > [!WARNING]
-> Test versions are not assured to work, though being double checked and used to test features it may or may not be stable for regular use. It is not advised to run a test build as a normal every day version.
+> Test builds are for trying out changes. They may not work or be stable, so don't use one as your everyday version.
 
 Every push to a branch other than `main` builds test disk images: the **Test images** workflow ([`test-images.yml`](.github/workflows/test-images.yml)), which also runs by hand from the Actions tab for any branch. Open the run, download the artifact under *Artifacts* (or `gh run download -R BAILYLEO987YT/VEILOS <run-id>`), and write one image to a USB stick with Rufus (DD mode) or `dd`:
 
@@ -94,19 +112,19 @@ Nothing reaches `main` or the release until the branch is merged. To build the s
 
 ### Windows system DLLs
 
-VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It's written for Git Bash on Windows and needs LLVM (`clang-cl`, `lld-link`) installed. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (some tests are designed to cause errors to where if they do they count as passed, though its best to assume no errors is a pass).
+VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It's written for Git Bash on Windows and needs LLVM (`clang-cl`, `lld-link`) installed. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (a few tests cause an error on purpose and pass when it happens; for the rest, no errors is a pass).
 
-Native VEILOS apps (the plan is in [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md); steps N1 to N4 run them with files, memory, the console, threads, crews and windows defined by VSH scripts, rounded or masked and with frames of their own, so far, N5 made the mesh paired-only and encrypted, and N6 lets them send pure functions of their own exe, *mesh kernels*, to paired machines, running a piece here again whenever a machine fails; N7 opens crews, system information and app windows to Windows programs that carry a manifest; N8 shows them the CPUs behind the logical one, performance and efficiency cores, SMT and caches, and places them on a set of CPUs, which the user's `APP_PLACEMENT` overrides) are PE programs that import only `veil.dll`. Build one with any compiler that targets `x86_64-pc-windows-msvc`, from Rust with [`sdk/veil`](sdk/veil) or from C and C++ with [`sdk/include/veil.h`](sdk/include/veil.h) and [`sdk/lib/veil.lib`](sdk/lib/veil.lib), then mark it native with `veilpack pack APP.exe --manifest veil.toml -o APP.exe`. A Windows program can use the same calls through the bridge: link it with `veil.lib` as well and pack it with `veilpack pack --windows PROGRAM.exe --manifest veil.toml -o PROGRAM.exe`, which keeps it a Windows program and adds the manifest (without one, every native call is refused). [`sdk/examples`](sdk/examples) has both kinds. **To write an app, start with [`sdk/README.md`](sdk/README.md)**, the guide: `sh sdk/new_app.sh c|rust FOLDER APP_ID` copies a template ([`sdk/templates`](sdk/templates): a window app in C or in Rust whose `build.sh` makes the signed `.vpk`). The build scripts run on Linux and in Git Bash on Windows: C apps need LLVM (`clang`, `lld-link`), Rust apps link with Rust's own `rust-lld`. Build `veilpack` once with:
+### Native VEILOS apps
+
+Native apps are programs written for VEILOS itself, in C or C++ ([`sdk/include/veil.h`](sdk/include/veil.h), [`sdk/lib/veil.lib`](sdk/lib/veil.lib)) or Rust ([`sdk/veil`](sdk/veil)): PE files that import only `veil.dll`, carry a manifest saying what they may do, and ship as signed packages (`.vpk`) that each user installs. Windows programs can use the same calls through a bridge. **To write one, start with [`sdk/README.md`](sdk/README.md)**, the guide:
 
 ```bash
-sh sdk/build_veilpack.sh
+sh sdk/build_veilpack.sh                                  # once: builds veilpack, the packager
+sh sdk/new_app.sh c ~/src/notes org.example.notes "Notes"  # or rust: a template app
+sh ~/src/notes/build.sh                                   # build/notes.vpk, signed
 ```
 
-(It runs cargo from outside the repository: run inside it, cargo would pick up the repository's `.cargo/config.toml`, which builds for the kernel's target.)
-
-The native test apps are in [`sdk/tests`](sdk/tests): `sh sdk/tests/hello_native/build.sh` builds `hello_native` in C and in Rust into `storage/tests/` (run them with `RUN /tests/hello_native_c.exe` in the terminal; `APPLOG` shows what they did), and `sh sdk/tests/crew_bench/build.sh` builds `crew_bench` in C and Rust (threads, `veil_wait`/`veil_wake`, crews and a speedup benchmark) and `tlb_probe` (which must end with an access violation: it reads a page another CPU freed). `sh sdk/tests/ui_demo/build.sh` builds `ui_demo` (Rust) into `storage/tests/ui_demo/`, an app whose window comes from its `ui.vsh`: run it, then copy its `example_override.vsh` to `/home/<you>/apps/org.veilos.tests.ui_demo.vsh` with `CP` and `APPUI RELOAD ui_demo` to see a user override restyle it. `sh sdk/tests/shape_demo/build.sh` builds `shape_demo` (Rust) into `storage/tests/shape_demo/`: a rounded window whose title bar its script draws, and a window in the outline of a PNG mask (`WINDOW_SHAPE`, `WINDOW_FRAME`); its `system_frame_override.vsh`, copied to `/home/<you>/apps/org.veilos.tests.shape_demo.vsh`, gives the rounded one the desktop's frame back. `sh sdk/tests/win_bridge/build.sh` builds `win_bridge`, a Windows console program (it imports `kernel32.dll`) that runs a crew job through the bridge and is refused a call its manifest doesn't declare, and `win_bridge_bare.exe`, the same program without a manifest, which is refused every native call. `sh sdk/tests/hw_place/build.sh` builds `hw_place`, an app whose manifest asks for efficiency cores: it lists the CPUs and checks that its threads and crew stay on the CPUs it was placed on. `HW` in the terminal shows the CPUs as apps see them and `HW APPS` where placed apps run; a CPU without performance and efficiency cores (any VM) can be given simulated ones with `HW SIMULATE 2-3` (administrators). To place an app yourself, put a list like `var APP_PLACEMENT = [ { app: "org.veilos.tests.crew_bench_c", cpus: "2-3" }, { app: "org.example.indexer", placement: "efficiency" } ];` in your `/home/<you>/user.vsh`: it beats what the app asks for. `sh sdk/tests/mode_test/build.sh` builds `mode_answer` and `mode_late`, native apps that answer a mode switch within its deadline or don't (both lose write access to their writable code on leaving Performance Mode), and `mode_win`, a Windows program that tries a writable and executable page, listens on port 47100 and writes a file: run it with `RUN SECURITY /tests/mode_win.exe` on a Performance system and `MODE` shows it written through while other programs cache. `sh sdk/tests/grants_test/build.sh` builds the grant tests: `grant_perf` reserves CPUs for a crew (`HW CORES` in a second terminal shows nothing else runs there), drops abilities and writes through or back; `grant_secret` (a Windows program with the bridge) holds secret memory and seals pages, and `secret_reader` tries to read it. `sh sdk/tests/ring_test/build.sh` builds `ring_test`, the `perf.rings` test: file reads and writes, wake-ups and errors through a ring, then a polled ring that makes no system call; run it in Performance Mode and, when it asks, switch it with `MODE APP <pid> SECURITY` and back. `sh sdk/tests/cell_test/build.sh` builds `cell_test`, the `sec.cells` test: parts of the app run as cells (processes of their own with fewer abilities), messages through their channels, a hostile cell, memory limits and the most cells there are; run it in Performance Mode and, when it asks, switch it the same way (a cell follows its app, and `MODE APP` on a cell's pid is refused). `sh sdk/tests/mem_test/build.sh` builds `mem_test`, the `perf.memory` test: 2 MiB pages, memory brought in up front, protection changes on part of a 2 MiB page, and `veil_mem_stats`; run it in Performance Mode and switch it the same way when it asks. `sh sdk/tests/net_test/build.sh` builds `net_test` and `sh sdk/tests/net_bridge/build.sh` builds `net_bridge`, the `perf.flows` and `sec.endpoints` tests: native sockets (`veil_net_*`) and Winsock through the bridge, reaching only the endpoints they declare, and in Performance Mode skipping the firewall for those alone. They need the host to answer (TCP echo on 7001 and 7002, UDP echo on 7003, nothing on 7004, a DNS server for `echo.test`); start `net_test` in Security Mode and switch it with `MODE APP <pid> PERFORMANCE` when it asks. `sh sdk/tests/input_test/build.sh` builds the `sec.input` tests into `storage/tests/input_test/`: `input_test`, a sign-in window with a `field` for the user name, a `secure` password field and a `private` recovery code (it prints what its fields send it), `input_plain`, the same app without the grant, and three Windows programs: `keyspy`, which polls GetAsyncKeyState and opens a window asking for the focus every 15 seconds, `pwedit`, a window with a Windows password edit, and `winpoke`, which goes for another program's window through ntdll (start it, then `pwedit` from a second terminal: it tries everything while the password edit has the focus, then again after Alt+Tab, and logs each result as `winpoke:` on the serial log). Run `input_test` in one terminal and `keyspy` in another, then type into the password field: `keyspy` sees none of those keys, its windows open behind, and Print Screen covers the field and the code. `sh sdk/tests/vault_test/build.sh` builds the `sec.vault` test into `storage/tests/vault_test/`: `vault_test` (run it twice, with a reboot between: the first run writes its vault, the next reads it back), the same exe in `other/` (refused: the vault is bound to the first), and `vault_plain`, without the grant. `VAULT` in the terminal lists your app vaults; `VAULT BIND` and `VAULT DELETE` move or remove one. `sh sdk/tests/pkg_test/build.sh` builds the package test into `storage/tests/pkg_test/`: three versions of one app as `.vpk` packages (the third renames its program), the second signed by another key, a tampered copy, and `holder/`, a copy that keeps the installed app's `notes.txt` open; it makes two throwaway developer keys in its `build/` folder each time. Each run also prints what `veil_self_check` (`sec.self_check`) says: intact as installed, not installed from `holder/`, changed once you `CP` something over one of the installed files.
-
-To ship an app, sign it into a package (`.vpk`, NATIVE_ABI_DESIGN.md §11): `veilpack keygen -o dev.key` once (keep that file private and backed up: updates must be signed by the same key), then `veilpack package --key dev.key APP.exe [--dir assets] [--file README.txt] -o APP.vpk`, which adds the manifest's UI scripts and the app's own DLLs itself; `veilpack inspect APP.vpk` checks one. On VEILOS, opening a `.vpk` (or `PKG INSTALL /path/APP.vpk` in the terminal) installs it for the signed-in user in `/home/<you>/apps/<id>/` and pins it to the Start menu; `PKG LIST`, `PKG INFO`, `PKG REMOVE <id> [ALL]` and `PKG FORGET <id>` manage them. An installed app with the `sec.self_check` grant can ask the kernel whether its files are still the ones its signed package installed (`veil_self_check`), and refuse secrets if they aren't.
+The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust links with its own `rust-lld`). To try the package, put it in the `shared` folder next to the release's launch scripts and run `PKG INSTALL /mnt/d1p0/notes.vpk` in VEILOS's terminal. The design, with the reasons, is in [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md); the test apps for each feature are in [`sdk/tests`](sdk/tests).
 
 `veil.h`, `veil.def` and `veil.lib` are generated from [`win32/veil_abi`](win32/veil_abi) by `veilpack header`, `veilpack def` and `llvm-lib /def:sdk/lib/veil.def /machine:x64 /out:sdk/lib/veil.lib`; regenerate them when that crate changes.
 
@@ -117,8 +135,9 @@ To ship an app, sign it into a package (`.vpk`, NATIVE_ABI_DESIGN.md §11): `vei
 | [`src/`](src) | The kernel (layout below) |
 | [`win32/`](win32) | The Windows system DLLs (Rust, built as real PE DLLs) and the Win32 test programs |
 | [`storage/`](storage) | The disk contents VEILOS boots with: system DLLs, config and themes, fonts, wallpapers, test programs |
-| [`sdk/`](sdk) | The native app SDK: the `veil` Rust crate, `veil.h` and `veil.lib` for C and C++, examples |
-| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, launcher scripts that ship in the zip, `veilpack` |
+| [`sdk/`](sdk) | The native app SDK: the guide, C and Rust templates, the `veil` Rust crate, `veil.h` and `veil.lib`, examples and test apps |
+| [`docs/`](docs) | Pictures for this page |
+| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, launcher scripts that ship in the zip, `veilpack` (the native app packager) |
 | [`.github/workflows/`](.github/workflows) | CI: builds, boots the result in QEMU, and publishes the latest release |
 
 ### The kernel (`src/`)
@@ -126,43 +145,46 @@ To ship an app, sign it into a package (`.vpk`, NATIVE_ABI_DESIGN.md §11): `vei
 | Path | Contents |
 |---|---|
 | [`main.rs`](src/main.rs) | Entry point, boot sequence, the print and serial macros |
-| [`arch/`](src/arch) | GDT, interrupts, I/O APIC, SMP bring-up, the timebase |
+| [`arch/`](src/arch) | GDT, interrupts, I/O APIC, SMP bring-up, CPU power and temperature, the timebase |
 | [`mm/`](src/mm) | Physical memory, the kernel heap, per-process address spaces, ASLR |
 | [`sched/`](src/sched) | Processes, kernel threads, the scheduler, the worker pool |
-| [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug |
-| [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, WPA2), USB, audio |
+| [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |
+| [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, WPA2), USB (storage, input, Bluetooth), audio |
 | [`fs/`](src/fs) | The VFS, the block layer, FAT, exFAT, NTFS |
-| [`net/`](src/net) | The network stack, TLS, the distributed mesh (task capsules, checkpoints) |
-| [`security/`](src/security) | Security Mode, execution policy, capabilities, sandboxing, users, credentials, encryption |
+| [`net/`](src/net) | The network stack and its settings, TLS, the distributed mesh (task capsules, checkpoints) |
+| [`security/`](src/security) | Security Mode, execution policy, capabilities, sandboxing, users, file ownership, sign-in methods, credentials, encryption |
 | [`exec/`](src/exec) | PE parsing, the loaders, the DLL registry |
 | [`nt/`](src/nt) | The Windows NT personality: system services, objects, memory, threads, files, registry, consoles, `ntos/` (the kernel interface for Windows drivers), `dxgk/` (dxgkrnl, the display port driver Windows display drivers register with) |
 | [`gfx/`](src/gfx) | Framebuffers, the GPU command model, 2D and 3D rendering, fonts, image decoders |
-| [`gui/`](src/gui) | Windows and the UI runtime, the widget toolkit, the compositor, the desktop, the clipboard |
+| [`gui/`](src/gui) | Windows and the UI runtime, the widget toolkit, the compositor, the desktop, sign-in screens, search, notifications, the clipboard |
 | [`vsh/`](src/vsh) | The VSH shell and its language |
-| [`sys/`](src/sys) | Kernel log, crash screen, power, profiler, debugger, stability tests, hypervisor, installer, compression |
-| [`userland/`](src/userland) | Native apps, the app repository, the package manager, SDKs, the native runtime, distribution |
+| [`sys/`](src/sys) | Kernel log, crash screen, power and sleep, time zones, keyboard layouts, profiler, debugger, stability tests, hypervisor, installer, compression |
+| [`userland/`](src/userland) | Built-in apps (File Manager, Text Editor, Task Manager, Logs), the app repository, the package manager, SDKs, the native runtime, distribution |
 | [`task/`](src/task) | The async executor, keyboard and mouse input, the terminal |
 
 ## Documentation
 
-| Document | What it covers |
-|---|---|
-| [VEILOS_DESIGN.md](VEILOS_DESIGN.md) | Philosophy and long-term vision: the Security/Performance duality, Windows compatibility, customisation, the Adaptive Resource Engine, Cluster Mode |
-| [WIN32_DESIGN.md](WIN32_DESIGN.md) | How Windows programs run: the loader, the NT syscall ABI, the DLLs and the graphics stack |
-| [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) | Accounts, sign-in and permissions: the wizard, login and lock screens, sign-in methods, saved keys, file ownership, the security log |
-| [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md) | The plan for the native app ABI: named versioned system calls, crews (all-CPU work splitting), mesh offload, apps styled and laid out by VSH |
-| [HAL_DESIGN.md](HAL_DESIGN.md) | The hardware abstraction layer: device registry, multi-CPU and multi-device rendering, hot-plug, power states |
-| [V1_CHECKLIST.md](V1_CHECKLIST.md) | What's left before VEILOS could be someone's everyday system |
-| [AUDIT_2026-10.md](AUDIT_2026-10.md) | A code audit from October 2026 |
-| [goal.md](goal.md), [ideas.txt](ideas.txt) | The original goals and the idea backlog |
-| [SHELL.vsh](storage/SHELL.VSH), [config.vsh](storage/config.vsh), [DARK.vsh](storage/THEMES/DARK.VSH) | documented examples of how to use the custom scripting language to control the OS customisation |
+| Document | What it covers | State |
+|---|---|---|
+| [VEILOS_DESIGN.md](VEILOS_DESIGN.md) | Philosophy and long-term vision: the Security/Performance duality, Windows compatibility, customisation, the Adaptive Resource Engine, Cluster Mode | Vision |
+| [V1_CHECKLIST.md](V1_CHECKLIST.md) | What works and what's left before VEILOS could be someone's everyday system, and the idea list's progress | Kept current |
+| [WIN32_DESIGN.md](WIN32_DESIGN.md) | How Windows programs run: the loader, the NT syscall ABI, the DLLs and the graphics stack | Built |
+| [WDDM_DESIGN.md](WDDM_DESIGN.md) | Running the GPU vendors' own Windows drivers: the kernel driver host, dxgkrnl, video memory, Direct3D on the GPU | In progress |
+| [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) | Accounts, sign-in and permissions: the wizard, login and lock screens, sign-in methods, saved keys, file ownership, the security log | Built |
+| [HAL_DESIGN.md](HAL_DESIGN.md) | The hardware abstraction layer: device registry, multi-CPU and multi-device rendering, hot-plug, power states | Built; several GPUs planned |
+| [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md) | The native app ABI: named versioned system calls, crews (all-CPU work splitting), mesh offload, apps styled and laid out by VSH, a mode and grants per program, signed packages | Built; GPU placement and `perf.gpu` wait for WDDM, shadow stacks for CET |
+| [AUDIT_2026-10.md](AUDIT_2026-10.md) | A code audit from October 2026, with notes on what was fixed soon after | Snapshot |
+| [goal.md](goal.md), [ideas.txt](ideas.txt) | The original goals and the idea backlog | Reference |
+| [AGENTS.md](AGENTS.md) | Checking a change, reading the repository and its conventions, written for AI coding agents | Kept current |
+
+To customise VEILOS, start from the commented scripts it ships with: [SHELL.VSH](storage/SHELL.VSH) (the shell), [config.vsh](storage/config.vsh) (settings) and [DARK.VSH](storage/THEMES/DARK.VSH) (a theme).
 
 ## Roadmap
 
-In rough priority order (details in the design document and checklist):
+In rough priority order (details in the [design document](VEILOS_DESIGN.md) and the [checklist](V1_CHECKLIST.md)):
 
-1. **Single-machine excellence.** UEFI boot, USB, NVMe, a real network card, ACPI, an installer, a crash-safe filesystem, and a web browser, so VEILOS can be used on a normal PC.
-2. **Developer platform.** A native, capability-secure target for Rust programs.
+1. **Single-machine excellence.** A crash-safe filesystem, a web browser, running ordinary Windows installers, updates from inside VEILOS, and games on the GPU, so VEILOS can be used on a normal PC.
+2. **Developer platform.** A native, capability-secure target for Rust and C programs: built ([`sdk/README.md`](sdk/README.md)); its GPU parts wait for the WDDM work.
 3. **Cluster Mode.** Share work between trusted VEILOS machines.
 4. **Distributed and cloud features.**
 

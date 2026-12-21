@@ -21,7 +21,7 @@ rem The "shared" folder next to this file is a second disk in VEILOS, read-only,
 rem at /mnt/d1p0: put files there (an app's .vpk, say) before starting VEILOS.
 if not exist shared mkdir shared
 echo Starting VEILOS. The first boot can take a minute or two.
-echo Log in as "admin" with password "veilos" (or "root" with no password).
+echo It asks you to create your account the first time.
 "%QEMU%" -cpu qemu64 -smp 4 -m 1G -accel tcg,thread=multi ^
   -vga std ^
   -device usb-ehci,id=usb -device usb-tablet,bus=usb.0 ^

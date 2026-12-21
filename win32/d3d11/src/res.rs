@@ -869,14 +869,16 @@ unsafe fn make_view(dev: *mut Com, kind: u32, res: *mut Com, desc: *const [u32; 
                 Ok(v) => hw = Some(v),
                 Err(e) => return e,
             }
-        } else if kind == VIEW_UAV {
-            crate::hw::log(alloc::format!("view kind {} isn't on the GPU yet: a software view", kind));
         }
     }
     unsafe { add_ref(res) };
     let mut v = View { kind, res: main_of(res), format, dim: d[1], mip, mips, first, slices: slices.max(1), flags, desc: d, hw };
-    if let (Some(h), true) = (r.hw.as_ref(), kind == VIEW_SRV || kind == VIEW_DSV) {
-        let made = if kind == VIEW_SRV { crate::hw::Obj::shader_resource(h, &v) } else { crate::hw::Obj::depth_stencil(h, &v) };
+    if let (Some(h), true) = (r.hw.as_ref(), kind != VIEW_RTV) {
+        let made = match kind {
+            VIEW_SRV => crate::hw::Obj::shader_resource(h, &v),
+            VIEW_UAV => crate::hw::Obj::unordered_access(h, &v),
+            _ => crate::hw::Obj::depth_stencil(h, &v),
+        };
         match made {
             Ok(o) => v.hw = Some(o),
             Err(e) => return e,
@@ -1293,6 +1295,10 @@ pub unsafe extern "system" fn Ctx_GenerateMips(this: *mut Com, srv: *mut Com) {
 /// set (raw and structured buffers: every word to the first value).
 fn clear_uav(this: *mut Com, uav: *mut Com, v: [u32; 4], float: bool) {
     let Some(vw) = view(uav) else { return };
+    if let Some(h) = vw.hw.as_ref() {
+        h.clear_uav(&v, float);
+        return;
+    }
     let Some(m) = crate::compute::view_mem(vw) else { return };
     crate::device::of(main_of(this)).flush();
     let r = resource(vw.res);

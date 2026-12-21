@@ -143,6 +143,25 @@ pub fn with_kernel_gs<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Run `f` (driver code reached from an interrupt: an ISR or DPCs) with
+/// the interrupted code's x87/SSE state kept aside. VEILOS's interrupt
+/// handlers save only the general registers (the kernel has no SSE), but
+/// drivers are MSVC code that uses XMM0-5 freely, as Windows lets them at
+/// these IRQLs because its interrupt entry saves those registers. Without
+/// this an interrupt landing in a program could hand it back with another
+/// value in an XMM register (NVIDIA's shader compiler got a 72 GB string
+/// capacity that way). Legacy SSE only, as on Windows: AVX state in a
+/// driver needs KeSaveExtendedProcessorState.
+pub fn with_saved_sse<R>(f: impl FnOnce() -> R) -> R {
+    #[repr(C, align(16))]
+    struct Area([u8; 512]);
+    let mut area = Area([0; 512]);
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) area.0.as_mut_ptr(), options(nostack, preserves_flags)) };
+    let r = f();
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) area.0.as_ptr(), options(nostack, preserves_flags)) };
+    r
+}
+
 /// From the BSP's 1 ms timer interrupt: due timers and queued DPCs.
 pub fn tick(now_ms: u64) {
     dpc::tick(now_ms);
