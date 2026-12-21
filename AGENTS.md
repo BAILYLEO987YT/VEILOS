@@ -60,6 +60,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   area you're changing:
   - Windows programs, NT syscalls, DLLs, GDI → `WIN32_DESIGN.md`
   - Windows display/kernel drivers, dxgkrnl → `WDDM_DESIGN.md`
+  - running Chromium-based browsers (plan) → `BROWSER_DESIGN.md`
   - accounts, sign-in, permissions, security log → `ACCOUNTS_DESIGN.md`
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`

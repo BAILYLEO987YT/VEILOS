@@ -154,6 +154,7 @@ VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built fr
 | [V1_CHECKLIST.md](V1_CHECKLIST.md) | What works and what's left before VEILOS could be someone's everyday system, and the idea list's progress | Kept current |
 | [WIN32_DESIGN.md](WIN32_DESIGN.md) | How Windows programs run: the loader, the NT syscall ABI, the DLLs and the graphics stack | Built |
 | [WDDM_DESIGN.md](WDDM_DESIGN.md) | Running the GPU vendors' own Windows drivers: the kernel driver host, dxgkrnl, video memory, Direct3D on the GPU | In progress |
+| [BROWSER_DESIGN.md](BROWSER_DESIGN.md) | Running Chrome, Edge and Brave: what was measured, the blockers, and the stages | Plan |
 | [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) | Accounts, sign-in and permissions: the wizard, login and lock screens, sign-in methods, saved keys, file ownership, the security log | Built |
 | [HAL_DESIGN.md](HAL_DESIGN.md) | The hardware abstraction layer: device registry, multi-CPU and multi-device rendering, hot-plug, power states | Built; several GPUs planned |
 | [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md) | The native app ABI: named versioned system calls, crews (all-CPU work splitting), mesh offload, apps styled and laid out by VSH | Plan |

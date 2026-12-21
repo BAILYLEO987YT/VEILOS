@@ -95,7 +95,7 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | **A web browser** | ❌ | The biggest single gap. The realistic route is running a Windows browser (Firefox or a Chromium build) with software rendering. That needs more Win32 (DirectWrite/D2D or GDI fallbacks, COM, more of `ws2_32` overlapped I/O) and is a good target to drive the work. |
+| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. The largest missing pieces are DirectWrite (Chromium has no GDI fallback), per-page memory commit, and completion ports and named pipes that behave as Windows' do. |
 | **1.0** | Play music/video | ⚠️ | Sound and `winmm` (waveOut, PlaySound, Beep, MessageBeep) work since 2026-11-11. A Windows player (e.g. VLC or mpv) would also want WASAPI or DirectSound, which aren't there yet. |
 | | PDF viewer, zip/unzip in the GUI | ❌ | SumatraPDF or 7-Zip through Win32 would cover them. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
