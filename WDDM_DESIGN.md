@@ -7,11 +7,15 @@ PCI devices with their resources and message-signaled interrupts, one stack
 per device (see [W2 summary](#w2-summary)). **W3 done (2026-11-24, QEMU):**
 VEILOS has its own dxgkrnl; a display-only driver takes the POST display
 and VEILOS's desktop presents through it (see [W3 summary](#w3-summary)).
-**W4 in progress (2026-11-25):** a vendor driver's .inf is installed
-before it loads, and NVIDIA 581.80's `DriverEntry` succeeds and registers
-as a full WDDM driver; full WDDM adapters get their interrupt and are
-asked for their capabilities and memory segments (see [W4
-progress](#w4-progress)). Next: the test PC, and the primary surface.
+**W4: the desktop runs through NVIDIA's driver on the test PC (2026-12-02,
+GTX 745, 581.80):** it sets the mode and its copy engine presents the
+desktop; choosing the mode at run time through it isn't done (see [W4
+progress](#w4-progress)). **W5: programs' command buffers complete on the
+GPU (2026-12-13),** a first triangle included; recovery from a GPU hang
+(TDR) isn't done (see [W5 progress](#w5-progress)). **W6 in progress
+(2026-12-19):** Direct3D 11 programs that opt in draw and run compute
+shaders on the GTX 745 (see [W6 progress](#w6-progress)). Next: geometry,
+hull and domain shaders, and stream output.
 
 ## Goal
 
@@ -30,12 +34,13 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
 
 ## Where VEILOS is today (honestly)
 
-- **No GPU is driven.** The display is the framebuffer the firmware set up
-  (UEFI GOP or VBE) at the firmware's mode, or the Bochs/QEMU adapter. The GPU
-  only scans that memory out to the monitor. Since W3 a Windows display-only
-  driver can take that framebuffer over and the desktop presents through it,
-  but that is still the CPU copying pixels, not the GPU drawing.
-- **All drawing is on the CPU.** The desktop, `src/gfx/gpu_driver.rs`'s
+- **One GPU is driven, once its driver is loaded.** With NVIDIA's driver
+  loaded (`DRIVER LOAD`), the GTX 745 shows the desktop and runs Direct3D 11
+  programs that ask for it (`VEIL_D3D11=gpu`). No other card has been tried.
+  Without a driver the display is the framebuffer the firmware set up (UEFI
+  GOP or VBE) at the firmware's mode, or the Bochs/QEMU adapter, and the GPU
+  only scans that memory out to the monitor.
+- **All other drawing is on the CPU.** The desktop, `src/gfx/gpu_driver.rs`'s
   command queue and `src/gfx/lgpu.rs` (the "logical GPU": a renderer that
   splits pixel work over every core) run on the CPU. So do Win32 Direct3D
   9/11 and OpenGL (`win32/d3d9`, `win32/d3d11`, `win32/opengl32` →
@@ -57,7 +62,8 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
   registration through displib, adapter PnP, the DxgkCb callbacks, the VidPN
   objects, and presenting. Since W4 a driver package's .inf is installed
   before the driver loads, and NVIDIA's `nvlddmkm.sys` `DriverEntry`
-  succeeds; starting it on a GTX 745 is the next test.
+  and `StartDevice` succeed on a GTX 745. W5 added programs' devices,
+  allocations, GPU address spaces and command submission through D3DKMT.
 
 ## What a Windows display driver needs
 

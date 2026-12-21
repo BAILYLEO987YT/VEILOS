@@ -9,7 +9,7 @@
 2. **One-device software uses many devices.** Software written for a single device (most Windows
    software, which assumes one GPU) transparently gets the work of several.
 
-## What exists today (after steps 1–6)
+## What existed at the start (after steps 1–6, 2026-10-28)
 
 | Area | State |
 |---|---|
@@ -85,8 +85,8 @@ work over are **CPU cores acting as software rasterisers** and **remote mesh nod
 
 ## Several GPUs of different makes (planned)
 
-**Agreed 2026-11-24; nothing built yet.** Builds on WDDM, whose stage W1 is done
-([WDDM_DESIGN.md](WDDM_DESIGN.md)).
+**Agreed 2026-11-24; nothing built yet.** Builds on WDDM, where one NVIDIA GPU
+now runs Direct3D 11 programs ([WDDM_DESIGN.md](WDDM_DESIGN.md), W6).
 
 The aim: a PC with GPUs of different makes uses each for what it's good at, for example an
 Intel Arc for rendering, an NVIDIA card for CUDA and simulation, and a low-power card for light
