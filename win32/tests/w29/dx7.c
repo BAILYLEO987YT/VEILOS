@@ -230,9 +230,11 @@ static void panels(ID3D11RenderTargetView *rtv)
     }
     /* A buffer cleared through a raw UAV. */
     {
-        UINT vals[16], i;
+        UINT vals[16] = {0}, i;
         UINT cu[4] = {0xA5A5u, 1, 2, 3};
-        ID3D11Buffer *b = buffer(D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, NULL, sizeof vals);
+        /* Zeros first: a buffer made with no data holds anything outside
+         * what's cleared. */
+        ID3D11Buffer *b = buffer(D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, vals, sizeof vals);
         ID3D11UnorderedAccessView *bu = NULL;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud;
         memset(&ud, 0, sizeof ud);
@@ -260,7 +262,7 @@ static int compare(const unsigned char *img)
 {
     int n, bad = 0;
     for (n = 0; n < PANELS; n++) {
-        int x0 = (n % 6) * 64, y0 = (n / 6) * 64, x, y, off = 0, worst = 0, any = 0;
+        int x0 = (n % 6) * 64, y0 = (n / 6) * 64, x, y, off = 0, worst = 0, any = 0, top = -1, bottom = -1, fx = 0, fy = 0;
         for (y = y0; y < y0 + 64; y++)
             for (x = x0; x < x0 + 64; x++) {
                 int i = (y * W + x) * 3, k, d = 0;
@@ -269,10 +271,19 @@ static int compare(const unsigned char *img)
                     if (e > d) d = e;
                 }
                 if (d > 0) any++;
-                if (d > 4) off++;
+                if (d > 4) {
+                    if (top < 0) { top = y - y0; fx = x; fy = y; }
+                    bottom = y - y0;
+                    off++;
+                }
                 if (d > worst) worst = d;
             }
         printf("panel %d: %s\n", n, off <= 40 ? "ok" : "FAIL");
+        if (off > 40) {
+            int i = (fy * W + fx) * 3;
+            printf("  %d pixels differ by more than 4, in rows %d-%d; first at (%d, %d): %02x%02x%02x, expected %02x%02x%02x\n", off, top, bottom,
+                fx - x0, fy - y0, img[i], img[i + 1], img[i + 2], ref[i], ref[i + 1], ref[i + 2]);
+        }
         if (off > 40) bad++;
         if (stats)
             printf("  %d pixels differ, %d by more than 4, largest difference %d\n", any, off, worst);
@@ -317,8 +328,14 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     stats = argc > 1 && strcmp(argv[1], "stats") == 0;
-    if (argc > 1 && strcmp(argv[1], "gpu") == 0)
+    if (argc > 1 && strcmp(argv[1], "gpu") == 0) {
         driver = D3D_DRIVER_TYPE_HARDWARE;
+        // VEILOS's d3d11.dll draws on the GPU when asked (`gpu trace`:
+        // with every driver callback in the log); Windows ignores it.
+        char opts[64] = "gpu";
+        if (argc > 2) snprintf(opts, sizeof opts, "gpu %s", argv[2]);
+        SetEnvironmentVariableA("VEIL_D3D11", opts);
+    }
     hr = D3D11CreateDevice(NULL, driver, NULL, 0, want, 1, D3D11_SDK_VERSION, &dev, &got, &ctx);
     printf("device: %s, feature level 0x%x\n", SUCCEEDED(hr) ? "created" : "FAILED", (int)got);
     if (FAILED(hr))

@@ -1264,7 +1264,7 @@ pub unsafe extern "system" fn Ctx_DrawInstancedIndirect(this: *mut Com, b: *mut 
     if deferred(this, crate::deferred::Op::DrawIndirect(false, main_of(b), off)) {
         return;
     }
-    if unsupported_on_gpu(this, "DrawInstancedIndirect") {
+    if gpu(this, crate::hw::Draw::Indirect { indexed: false, args: main_of(b), offset: off }) {
         return;
     }
     let Some([n, inst, start, si]) = indirect_args::<4>(b, off) else { return };
@@ -1275,7 +1275,7 @@ pub unsafe extern "system" fn Ctx_DrawIndexedInstancedIndirect(this: *mut Com, b
     if deferred(this, crate::deferred::Op::DrawIndirect(true, main_of(b), off)) {
         return;
     }
-    if unsupported_on_gpu(this, "DrawIndexedInstancedIndirect") {
+    if gpu(this, crate::hw::Draw::Indirect { indexed: true, args: main_of(b), offset: off }) {
         return;
     }
     let Some([n, inst, start, base, si]) = indirect_args::<5>(b, off) else { return };

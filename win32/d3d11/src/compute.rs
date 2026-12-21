@@ -221,12 +221,22 @@ pub unsafe extern "system" fn Ctx_Dispatch(this: *mut Com, x: u32, y: u32, z: u3
         d.record(crate::deferred::Op::Dispatch(x, y, z), true);
         return;
     }
-    dispatch(crate::device::of(main_of(this)), [x, y, z]);
+    let d = crate::device::of(main_of(this));
+    if d.hw.is_some() {
+        crate::hw::dispatch(d, [x, y, z], None);
+        return;
+    }
+    dispatch(d, [x, y, z]);
 }
 
 pub unsafe extern "system" fn Ctx_DispatchIndirect(this: *mut Com, args: *mut Com, offset: u32) {
     if let Some(d) = crate::deferred::of(this) {
         d.record(crate::deferred::Op::DispatchIndirect(main_of(args), offset), true);
+        return;
+    }
+    let d = crate::device::of(main_of(this));
+    if d.hw.is_some() {
+        crate::hw::dispatch(d, [0; 3], Some((main_of(args), offset)));
         return;
     }
     if !crate::res::is_resource(args) {
@@ -248,7 +258,18 @@ pub unsafe extern "system" fn Dev_CreateComputeShader(this: *mut Com, code: *con
     let bytes = unsafe { core::slice::from_raw_parts(code, len) }.to_vec();
     let Some(sh) = crate::dxbc::parse(&bytes) else { return E_INVALIDARG };
     let dev = main_of(this);
-    if sh.kind != 5 || crate::device::of(dev).level < 0xB000 || crate::vm::Vm::new(&sh).is_none() {
+    if sh.kind != 5 || crate::device::of(dev).level < 0xB000 {
+        return E_INVALIDARG;
+    }
+    // On a GPU device the driver compiles it.
+    let hw = match crate::device::of(dev).hw.as_deref_mut() {
+        Some(hd) => match crate::hw::Obj::shader(hd, 5, &bytes, &sh) {
+            Ok(o) => Some(o),
+            Err(e) => return e,
+        },
+        None => None,
+    };
+    if hw.is_none() && crate::vm::Vm::new(&sh).is_none() {
         return E_INVALIDARG;
     }
     let [x, y, z] = sh.group;
@@ -258,7 +279,7 @@ pub unsafe extern "system" fn Dev_CreateComputeShader(this: *mut Com, code: *con
     if out.is_null() {
         return S_FALSE;
     }
-    let obj = crate::shader::ShaderObj { code: bytes, sh, ps: None, kernel: 0, so: None, hw: None };
+    let obj = crate::shader::ShaderObj { code: bytes, sh, ps: None, kernel: 0, so: None, hw };
     unsafe { *out = Com::new(&crate::vtbl::ID3D11COMPUTESHADER, &CS_IIDS, dev, Body::Shader(Box::new(obj))) };
     S_OK
 }

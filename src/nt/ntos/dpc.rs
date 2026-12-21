@@ -123,7 +123,9 @@ pub extern "win64" fn KeFlushQueuedDpcs() {
 
 /// Run queued DPCs at DISPATCH_LEVEL until the queue is empty.
 fn drain() {
-    super::with_kernel_gs(drain_inner)
+    // From interrupts too (the DPC vector, the timer tick): keep the
+    // interrupted code's SSE state from the drivers' DPCs.
+    super::with_saved_sse(|| super::with_kernel_gs(drain_inner))
 }
 
 fn drain_inner() {

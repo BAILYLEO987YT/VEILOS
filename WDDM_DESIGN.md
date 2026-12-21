@@ -1104,6 +1104,64 @@ Still not on the GPU: geometry, hull, domain and compute shaders, unordered
 access views, stream output, DrawAuto and indirect draws, and deferred
 contexts.
 
+### W6d: compute shaders, unordered access views and indirect draws (2026-12-19)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Compute shaders:** `CreateComputeShader` makes the driver's shader
+  (`pfnCreateComputeShader`). `Dispatch` and `DispatchIndirect` set the
+  compute stage's shader, constant buffers, shader resource views,
+  samplers and unordered access views, sending only what changed, then call
+  `pfnDispatch` or `pfnDispatchIndirect`.
+- **Unordered access views** of buffers (including raw, append and counter
+  buffers) and of 1D, 2D and 3D textures (`pfnCreateUnorderedAccessView`),
+  with `ClearUnorderedAccessViewUint` and `ClearUnorderedAccessViewFloat`.
+  A resource the driver can't have bound twice at once is unbound first:
+  before it's set as a compute UAV, its shader resource views on the
+  vertex and pixel shader stages go, and the reverse. Compute views are
+  bound to the compute stage only; graphics-stage UAVs still aren't
+  supported on the GPU.
+- **Indirect draws:** `DrawInstancedIndirect` and
+  `DrawIndexedInstancedIndirect` (`pfnDrawInstancedIndirect`,
+  `pfnDrawIndexedInstancedIndirect`).
+- **Deferred contexts on the GPU:** VEILOS records a deferred context's
+  calls and replays them through the immediate context. A replayed
+  `Map(WRITE_DISCARD)` now maps the resource on the driver and copies the
+  data in. Before, the data reached only VEILOS's software copy, so the
+  GPU drew without it (`dx7` panel 2).
+
+A kernel fix came out of the PC test. VEILOS runs Windows drivers'
+interrupt routines and DPCs (including timer DPCs, on the 1 ms tick)
+straight from its interrupt handlers. Those save only the general
+registers, because the kernel itself uses no SSE. Drivers are MSVC code
+that uses XMM0-5 freely, which Windows allows because its interrupt entry
+saves those registers. So an interrupt landing in a program could give it
+back with another value in an XMM register. On the GTX 745 that made
+NVIDIA's shader compiler build a string with a 72 GB capacity, and `dx4`
+crashed at random. `ntos::with_saved_sse` now keeps the interrupted code's
+x87/SSE state (`fxsave`/`fxrstor`) around `intr::dispatch` and the DPC
+queue. Only legacy SSE is kept, as on Windows: a driver using AVX must call
+`KeSaveExtendedProcessorState`.
+
+Tests:
+
+- `dx4` (compute: structured, raw and typed buffers, a shared-memory
+  reduction, atomics) and `dx7` (deferred contexts, UAV clears) now set
+  `VEIL_D3D11` for `gpu`, as `dx1`-`dx3` do. So do `dx5` and `dx6`. A
+  failing panel prints where it differs. `dx4`'s `order` buffer and `dx7`'s
+  raw buffer get zeroed data, since a buffer made without data is undefined
+  (`InterlockedMax` kept NVIDIA's leftover 0xFFFFFFFF words).
+- **Windows:** `dx1`-`dx7 gpu` pass 12 of 12 on the host GPU.
+- **QEMU:** `dx1`, `dx2`, `dx3`, `dx4` and `dx7` pass 60 of 60 on the
+  software renderer, and `dxg1` passes. The GPU path fails cleanly with no
+  GPU, and with K4.
+- **GTX 745 (2026-12-19):** `dx4 gpu` and `dx7 gpu` pass 12 of 12, with
+  their buffer values equal to WARP's. `dx2 gpu` is 11 of 12 as before
+  (panel 2).
+
+Still not on the GPU: geometry, hull and domain shaders, stream output,
+DrawAuto, and unordered access views on the graphics stages.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the
