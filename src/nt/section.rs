@@ -110,7 +110,7 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
         return STATUS_INVALID_VIEW_SIZE;
     }
     let size = if view == 0 { sec.size - offset } else { view };
-    if offset + size > sec.size.next_multiple_of(4096) {
+    if offset.checked_add(size).is_none_or(|end| end > sec.size.next_multiple_of(4096)) {
         return STATUS_INVALID_VIEW_SIZE;
     }
     let size = size.next_multiple_of(4096);

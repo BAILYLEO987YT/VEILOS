@@ -197,7 +197,8 @@ pub fn is_mapped(addr: u64) -> bool {
     let offset = match phys_mem_offset() { Some(o) => o, None => return false };
     let l4 = unsafe { active_level_4_table(offset) };
     let mapper = unsafe { OffsetPageTable::new(l4, offset) };
-    mapper.translate_addr(VirtAddr::new(addr)).is_some()
+    // `addr` can be anything a program or driver had in a register.
+    VirtAddr::try_new(addr).is_ok_and(|va| mapper.translate_addr(va).is_some())
 }
 
 /// Where `addr` is mapped in the active tables: its physical address and
@@ -207,11 +208,14 @@ pub fn translate_with_flags(addr: u64) -> Option<(u64, x86_64::structures::pagin
     let offset = phys_mem_offset()?;
     let l4 = unsafe { active_level_4_table(offset) };
     let mapper = unsafe { OffsetPageTable::new(l4, offset) };
-    match mapper.translate(VirtAddr::new(addr)) {
+    match mapper.translate(VirtAddr::try_new(addr).ok()?) {
         TranslateResult::Mapped { frame, offset, flags } => Some((frame.start_address().as_u64() + offset, flags)),
         _ => None,
     }
 }
+
+/// One past the last canonical address of the lower (user) half.
+pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
 /// Validate a user-mode buffer before the kernel dereferences it.
 ///
@@ -224,8 +228,9 @@ pub fn user_ptr_ok(ptr: u64, len: usize) -> bool {
     if ptr == 0 || len == 0 { return false; }
     if ptr < 0x1000 { return false; }                      // null page
     let end = match ptr.checked_add(len as u64) { Some(e) => e, None => return false };
-    // Reject non-canonical / kernel-half addresses outright.
-    if end >= 0xFFFF_8000_0000_0000 { return false; }
+    // User memory is the lower half. Above it are the non-canonical addresses,
+    // which `VirtAddr::new` panics on, then the kernel's half.
+    if end > USER_HALF_END { return false; }
 
     let offset = match phys_mem_offset() { Some(o) => o, None => return false };
 

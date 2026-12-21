@@ -551,6 +551,14 @@ fn vm_target(proc: &Arc<Process>, h: u64) -> Option<Arc<Process>> {
     }
 }
 
+/// The size an allocation of `size` bytes asked for at `base` has, given it is
+/// at `addr`: whole pages, from the start of the one `base` is in. `base` is
+/// only a wish and can be any number, so it counts only where it was honoured.
+fn region_size(base: u64, addr: u64, size: u64) -> u64 {
+    let lead = if base & !0xFFF == addr { base & 0xFFF } else { 0 };
+    lead.saturating_add(size).saturating_add(0xFFF) & !0xFFF
+}
+
 /// NtAllocateVirtualMemory(ProcessHandle, BaseAddress*, ZeroBits,
 /// RegionSize*, AllocationType, Protect).
 fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtStatus {
@@ -563,9 +571,8 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     }
     match r {
         Ok(addr) => {
-            let end = (base.max(addr) + size + 0xFFF) & !0xFFF;
             write_u64(base_ptr, addr);
-            write_u64(size_ptr, end - addr);
+            write_u64(size_ptr, region_size(base, addr, size));
             status::SUCCESS
         }
         Err(e) => st(e),
@@ -615,9 +622,8 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
     }
     match r {
         Ok(addr) => {
-            let end = (base.max(addr) + size + 0xFFF) & !0xFFF;
             write_u64(base_ptr, addr);
-            write_u64(size_ptr, end - addr);
+            write_u64(size_ptr, region_size(base, addr, size));
             status::SUCCESS
         }
         Err(e) => st(e),
@@ -681,6 +687,10 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
     let old_ptr = stack(4).unwrap_or(0);
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let r = crate::mm::address_space::with(target.cr3, || {
+        // Before the walk below: a size gone wrong would keep it going for good.
+        if !target.vad.lock().may_protect(base, size as usize) {
+            return Err(status::INVALID_PARAMETER as u32 as u64);
+        }
         // Pages not read from their file yet would lose the new protection.
         crate::nt::demand::fault_range(base, size);
         target.vad.lock().virtual_protect(base, size as usize, new as u32)

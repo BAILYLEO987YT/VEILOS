@@ -334,6 +334,8 @@ impl Subsystem for WindowsSubsystem {
                 // VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)
                 let size = arg1 as usize;
                 if size == 0 { return 0; }
+                // An address the program chose: never the kernel's.
+                if arg0 != 0 && !crate::nt::memory::user_may_map(arg0, size) { return 0; }
                 let mut mapper = unsafe { crate::mm::memory::get_mapper() };
                 let mut fa     = crate::mm::memory::GlobalFrameAllocator;
                 let num_pages = core::cmp::max((size + 4095) / 4096, 1);

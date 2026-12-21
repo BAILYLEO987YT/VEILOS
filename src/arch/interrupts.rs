@@ -742,7 +742,8 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
 {
     use x86_64::registers::control::Cr2;
 
-    let faulting_addr = Cr2::read();
+    // Raw: `Cr2::read` panics on a non-canonical address (see exception.rs).
+    let faulting_addr = Cr2::read_raw();
     let in_user_mode = (stack_frame.code_segment & 0x3) == 3;
     // SMAP (smp.rs): kernel code reading or writing a present user page with
     // RFLAGS.AC clear. Logged. In Security Mode, with a program to blame, it
@@ -756,10 +757,10 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         && error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
         && !error_code.contains(PageFaultErrorCode::USER_MODE)
         && !error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH)
-        && faulting_addr.as_u64() < 0x0000_8000_0000_0000
+        && faulting_addr < 0x0000_8000_0000_0000
         && stack_frame.cpu_flags & (1 << 18) == 0
     {
-        crate::arch::smp::smap_violation(stack_frame.instruction_pointer.as_u64(), faulting_addr.as_u64());
+        crate::arch::smp::smap_violation(stack_frame.instruction_pointer.as_u64(), faulting_addr);
         if !enforce {
             unsafe { stack_frame.as_mut().update(|f| f.cpu_flags |= 1 << 18) };
             return;
@@ -768,8 +769,8 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     }
     // The kernel touching a page of an image or view that isn't in yet.
     if !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
-        && faulting_addr.as_u64() < 0x0000_8000_0000_0000
-        && crate::nt::demand::fault_in(faulting_addr.as_u64())
+        && faulting_addr < 0x0000_8000_0000_0000
+        && crate::nt::demand::fault_in(faulting_addr)
     {
         return;
     }
@@ -786,7 +787,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     let recoverable = in_user_mode || crate::exec::loader::has_exec_context();
 
     crate::serial_println!("EXCEPTION: PAGE FAULT");
-    crate::serial_println!("Accessed Address: {:?}", faulting_addr);
+    crate::serial_println!("Accessed Address: {:#x}", faulting_addr);
     crate::serial_println!("Error Code: {:?}", error_code);
     crate::serial_println!("User Mode: {}  Recoverable: {}", in_user_mode, recoverable);
     crate::serial_println!("{:#?}", stack_frame);
@@ -801,7 +802,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         // The serial log above gives us the crash address (RIP) and the
         // faulting address (CR2) so we can diagnose what the process was
         // trying to access.
-        crate::serial_println!("[FAULT] PAGE FAULT at RIP={:#X} accessing {:#X?}  (in_user_mode={})",
+        crate::serial_println!("[FAULT] PAGE FAULT at RIP={:#X} accessing {:#X}  (in_user_mode={})",
             stack_frame.instruction_pointer.as_u64(), faulting_addr, in_user_mode);
         
         let rip = stack_frame.instruction_pointer.as_u64();
@@ -830,7 +831,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     // clock alive — the difference between a debuggable "something is dead"
     // state and a totally unresponsive black box.
     println!("EXCEPTION: PAGE FAULT (no active process — fatal)");
-    println!("Accessed Address: {:?}", faulting_addr);
+    println!("Accessed Address: {:#x}", faulting_addr);
     println!("Error Code: {:?}", error_code);
     println!("{:#?}", stack_frame);
     unsafe { core::arch::asm!("sti"); }

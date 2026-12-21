@@ -180,6 +180,36 @@ const USER_SPACE_START: u64 = 0x0001_0000_0000;
 const GRANULARITY: u64 = 0x1_0000;
 const USER_SPACE_END:   u64 = 0x0000_7FFF_FFFF_F000; // Top of user address space
 
+/// True if any of [base, base + size) is in a slot shared with the kernel.
+/// The range must be in the user half.
+fn spans_kernel_slot(base: u64, size: u64) -> bool {
+    let mut p = base & !0x3FFF_FFFF;
+    while p < base + size {
+        if crate::mm::address_space::is_kernel_slot(p) {
+            return true;
+        }
+        p += 0x4000_0000;
+    }
+    false
+}
+
+/// `base` rounded down and `size` up to whole pages (as a program gave them),
+/// if that range is inside the user address space.
+fn user_range(base: u64, size: usize) -> Option<(u64, usize)> {
+    if base >= USER_SPACE_END || size as u64 > USER_SPACE_END {
+        return None;
+    }
+    let (base, size) = (align_down(base, 0x1000), align_up(size, 0x1000));
+    (base + size as u64 <= USER_SPACE_END).then_some((base, size))
+}
+
+/// True if a program may have [base, base + size) mapped, going by the
+/// address alone: in the user address space, and in no slot shared with the
+/// kernel.
+pub fn user_may_map(base: u64, size: usize) -> bool {
+    user_range(base, size).is_some_and(|(b, s)| !spans_kernel_slot(b, s as u64))
+}
+
 impl VadSpace {
     pub fn new() -> Self {
         Self { entries: Vec::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START }
@@ -242,18 +272,32 @@ impl VadSpace {
         self.entries.retain(|e| e.base != base);
     }
 
+    /// True if [addr, addr + size), as a program gave it, may be protected.
+    pub fn may_protect(&self, addr: u64, size: usize) -> bool {
+        user_range(addr, size).is_some_and(|(b, s)| self.may_change(b, s))
+    }
+
+    /// Whether a program may commit, decommit or protect [base, base + size),
+    /// whole pages in the user address space: all in one of its regions, or
+    /// at least nowhere the kernel is.
+    fn may_change(&self, base: u64, size: usize) -> bool {
+        self.find(base).is_some_and(|e| base + size as u64 <= e.end()) || !spans_kernel_slot(base, size as u64)
+    }
+
     // ----- Address selection -----
 
     /// Find a free region of at least `size` bytes.
     /// Honours a hint if supplied; otherwise bump-allocates from `next_alloc`.
     fn find_free_region(&mut self, hint: u64, size: usize) -> Option<u64> {
+        if size == 0 || size as u64 > USER_SPACE_END { return None; }
         let size_aligned = align_up(size, 0x1000);
 
         // Try the hint first (must be page-aligned and free).
         let hint_aligned = align_down(hint, 0x1000);
         if hint_aligned >= USER_SPACE_START
-            && hint_aligned + size_aligned as u64 <= USER_SPACE_END
+            && hint_aligned.checked_add(size_aligned as u64).is_some_and(|end| end <= USER_SPACE_END)
             && self.is_free(hint_aligned, size_aligned)
+            && !spans_kernel_slot(hint_aligned, size_aligned as u64)
         {
             return Some(hint_aligned);
         }
@@ -283,6 +327,9 @@ impl VadSpace {
     /// regions, which grow as DLLs load.
     pub fn find_free_within(&self, low: u64, high: u64, align: u64, size: usize, top_down: bool) -> Option<u64> {
         const ABOVE_LOADER: u64 = 0x7_0000_0000;
+        if size as u64 > USER_SPACE_END {
+            return None;
+        }
         let size = align_up(size, 0x1000) as u64;
         let align = align.max(GRANULARITY);
         if !align.is_power_of_two() {
@@ -291,25 +338,15 @@ impl VadSpace {
         let lowest = if low == 0 { ABOVE_LOADER } else { low.max(USER_SPACE_START) };
         // HighestEndingAddress is inclusive.
         let limit = if high == 0 { USER_SPACE_END } else { high.saturating_add(1).min(USER_SPACE_END) };
-        if limit < size {
+        if limit < size || lowest > limit - size {
             return None;
         }
-        let kernel = |base: u64| {
-            let mut p = base & !0x3FFF_FFFF;
-            while p < base + size {
-                if crate::mm::address_space::is_kernel_slot(p) {
-                    return true;
-                }
-                p += 0x4000_0000;
-            }
-            false
-        };
         let mut at = if top_down { (limit - size) & !(align - 1) } else { align_up_u64(lowest, align) };
         loop {
             if at < lowest || at + size > limit {
                 return None;
             }
-            if self.is_free(at, size as usize) && !kernel(at) {
+            if self.is_free(at, size as usize) && !spans_kernel_slot(at, size) {
                 return Some(at);
             }
             let blockers = self.entries.iter().filter(|e| e.overlaps(at, size as usize));
@@ -332,7 +369,7 @@ impl VadSpace {
         alloc_type: u32,
         protect: u32,
     ) -> Result<u64, u64> {
-        if size == 0 { return Err(STATUS_INVALID_PARAMETER); }
+        if size == 0 || size as u64 > USER_SPACE_END { return Err(STATUS_INVALID_PARAMETER); }
         // MEM_RESET / MEM_RESET_UNDO: the contents may be dropped, or are
         // wanted again. Nothing is ever swapped, so keeping them does for both.
         const MEM_RESET_UNDO: u32 = 0x0100_0000;
@@ -364,7 +401,8 @@ impl VadSpace {
 
         // ---- MEM_COMMIT only (must target an existing RESERVED range) ----
         if alloc_type & MEM_COMMIT != 0 {
-            let addr = align_down(addr_hint, 0x1000);
+            let (addr, size) = user_range(addr_hint, size).ok_or(STATUS_INVALID_PARAMETER)?;
+            if !self.may_change(addr, size) { return Err(STATUS_INVALID_PARAMETER); }
 
             // If the address is completely free, auto-reserve + commit (Win32 behaviour).
             if self.is_free(addr, size) {
@@ -439,7 +477,9 @@ impl VadSpace {
         }
 
         if free_type & MEM_DECOMMIT != 0 {
-            let size = align_up(size, 0x1000);
+            // Not checked, this would unmap (and free) the kernel's own pages.
+            let (addr, size) = user_range(addr, size).ok_or(STATUS_INVALID_PARAMETER)?;
+            if !self.may_change(addr, size) { return Err(STATUS_INVALID_PARAMETER); }
             self.decommit_range(addr, size);
             if let Some(vad) = self.find_mut(addr) {
                 vad.state = VadState::Reserved;
@@ -479,8 +519,8 @@ impl VadSpace {
         size: usize,
         new_protect: u32,
     ) -> Result<u32, u64> {
-        let addr = align_down(addr, 0x1000);
-        let size = align_up(size, 0x1000);
+        let (addr, size) = user_range(addr, size).ok_or(STATUS_INVALID_PARAMETER)?;
+        if !self.may_change(addr, size) { return Err(STATUS_INVALID_PARAMETER); }
 
         let vad = self.find_mut(addr).ok_or(STATUS_INVALID_PARAMETER)?;
         if vad.state != VadState::Committed { return Err(STATUS_INVALID_PARAMETER); }
@@ -583,9 +623,10 @@ impl VadSpace {
 
     /// Record a section view at `base` (which must be free) or anywhere.
     pub fn record_view(&mut self, base: u64, size: usize, protect: u32, section: Arc<SectionObject>, offset: u64) -> Result<u64, u64> {
+        if size as u64 > USER_SPACE_END { return Err(STATUS_NO_MEMORY); }
         let size = align_up(size, 0x1000);
         let base = if base != 0 {
-            if base & 0xFFF != 0 || !self.is_free(base, size) { return Err(0xC000_0018); } // STATUS_CONFLICTING_ADDRESSES
+            if base & 0xFFF != 0 || !user_may_map(base, size) || !self.is_free(base, size) { return Err(0xC000_0018); } // STATUS_CONFLICTING_ADDRESSES
             base
         } else {
             self.find_free_region(0, size).ok_or(STATUS_NO_MEMORY)?

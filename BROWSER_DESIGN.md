@@ -39,7 +39,7 @@ Run unmodified 64-bit Windows Chrome, Edge and Brave. All three are built on Chr
 
 | # | Problem | Evidence | Stage |
 |---|---|---|---|
-| 1 | **Any program can panic the kernel** by passing a non-canonical pointer (`0xaaaa…`, Chromium's fill for uninitialised memory) to a system call. `user_ptr_ok` rejects only the kernel half, then `VirtAddr::new` panics. | Reproduced with a 16-byte `WriteFile`. A two-line fix was tried and works. | B0 |
+| 1 | **Done.** Any program could panic the kernel by passing a non-canonical pointer (`0xaaaa…`, Chromium's fill for uninitialised memory) to a system call, or ask for memory to be committed, freed or mapped at a kernel address. | Fixed and tested by `win32/tests/w44` (`ptr1.exe`). | B0 |
 | 2 | `PEB.LoaderLock` (+0x110) is null | Crash in `chrome_elf.dll` at RVA 0x8f6d4, disassembled | B1 |
 | 3 | No window station or desktop objects | Last call before `content_shell` gives up | B1 |
 | 4 | **Commit state is kept per region, not per page** (`nt/memory.rs`). Committing 8 KiB of a 16 MiB reservation makes `VirtualQuery` call all of it committed. Decommitting one page marks all of it reserved, so a later release skips freeing the rest. | Reproduced; the leak is from reading `virtual_free` | B2 |
@@ -69,7 +69,7 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 
 | Stage | Work | Done when | Guess |
 |---|---|---|---|
-| **B0: test rig** | Fix #1. A debug-only way to start a program at boot and log its output and exit code. A script that makes a browser disk and runs one target. | One command prints how far each target got, and bad pointers give an error | 1-2 days |
+| **B0: test rig** | Fix #1 (done). A debug-only way to start a program at boot and log its output and exit code. A script that makes a browser disk and runs one target. | One command prints how far each target got, and bad pointers give an error | 1-2 days |
 | **B1: starts** | #2, #3, #15; `RtlFormatCurrentUserKeyPath`, `NtOpenKeyEx`, `NtDeleteKey` and a real `NtCreateKey`; the 18 absent `chrome.exe` imports (three are timer calls `winmm.dll` already has: `api_set_host` sends `api-ms-win-mm-time` to `kernel32`); the `ntdll` exports the sandbox looks up | `chrome.exe --version` exits 0; `content_shell` gets past sandbox set-up | 2-4 days |
 | **B2: memory and IPC** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures. | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. Pending socket I/O, `GetAdaptersAddresses`. The absent load-time imports. | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |

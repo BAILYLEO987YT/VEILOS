@@ -265,7 +265,9 @@ fn describe(t: &Trap, fx: &[u8; 512]) -> (u32, u64, [u64; 2], u32) {
             }
         }
         14 => {
-            let cr2 = x86_64::registers::control::Cr2::read().as_u64();
+            // Raw: `Cr2::read` panics on a non-canonical address, which a
+            // program can touch (QEMU's TCG reports those as page faults).
+            let cr2 = x86_64::registers::control::Cr2::read_raw();
             // Read 0, write 1, execute (DEP) 8.
             let kind = if t.error & 0x10 != 0 {
                 8
