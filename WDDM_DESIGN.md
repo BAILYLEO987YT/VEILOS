@@ -1162,6 +1162,55 @@ Tests:
 Still not on the GPU: geometry, hull and domain shaders, stream output,
 DrawAuto, and unordered access views on the graphics stages.
 
+### W6e: geometry shaders, stream output and tessellation (2026-12-21)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Geometry shaders** (`pfnCreateGeometryShader`), with their signatures
+  taken from the shader's signature chunks.
+- **Stream output** (`pfnCreateGeometryShaderWithStreamOutput`). Each
+  declaration entry becomes the register holding its semantic (in its
+  stream) and those components, counted from the element's first
+  component as the software path does. A gap is
+  `D3D10_SO_DDI_REGISTER_INDEX_DENOTING_GAP`. A vertex shader's code is
+  given as no program, meaning a geometry shader that passes vertices on,
+  as the runtime does. `SOSetTargets` goes to the driver at the next draw
+  (`pfnSoSetTargets`). An offset the program set is sent once; after that
+  draw the targets go on from where it left them. `DrawAuto` is
+  `pfnDrawAuto`.
+- **Hull and domain shaders** (`pfnCreateHullShader`,
+  `pfnCreateDomainShader`, sized by `pfnCalcPrivateTessellationShaderSize`),
+  with input, output and patch constant signatures. The parser now reads
+  the patch constant signature (PCSG/PSG1) and each output element's
+  stream (OSG5).
+- **Every graphics stage's bindings:** constant buffers, shader resource
+  views and samplers are now set for the hull, domain and geometry stages
+  as well as the vertex and pixel ones. Each stage gets the default sampler
+  where its shader samples an empty slot.
+
+The PC test found one mistake. A signature chunk names a tessellation
+factor by its kind, with the semantic index telling the edges apart
+(`D3D_NAME_FINAL_TRI_EDGE_TESSFACTOR` is 13 for all three). The DDI uses
+the bytecode's names, one for each factor (`D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR`
+and the rest, 17-19). Passed through unchanged, they left the driver with
+no tessellation factors, and it dropped every patch. `sig_entries` now maps
+them by semantic index: quad edges 11-14, quad insides 15-16, triangle
+edges 17-19, triangle inside 20, line detail and density 21 and 22.
+
+Tests:
+
+- **QEMU:** `dx1`-`dx7` pass 84 of 84 on the software renderer, and `dxg1`
+  passes. `dx5`'s streamed values are WARP's. The GPU path fails cleanly
+  with no GPU, and with K4.
+- **GTX 745 (2026-12-21):** `dx5 gpu` (point sprites, exploded triangles,
+  adjacency, stream output from a vertex shader and from a geometry shader,
+  DrawAuto, appending across draws) and `dx6 gpu` (triangle and quad
+  patches, integer and fractional odd partitioning, factors from a constant
+  buffer) pass 12 of 12. Both of `dx5`'s streamed buffers equal WARP's.
+  `dx4 gpu` also passes 12 of 12 again, with no crash after W6d's SSE fix.
+
+Still not on the GPU: unordered access views on the graphics stages.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the
