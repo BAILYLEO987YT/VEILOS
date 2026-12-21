@@ -2237,8 +2237,10 @@ to `veil_abi`).
   disk; with the C template's `.vpk` in it, `PKG INSTALL /mnt/d1p0/...`
   installed it and the installed app ran; the host folder was unchanged
   afterwards. Over 516 MB, QEMU refuses to start ("Directory does not fit
-  in FAT16"), which the release README says. Not checked: QEMU for Windows
-  with the folder (the `.bat` is untested here).
+  in FAT16"), which the release README says. *Checked on Windows*:
+  `run-windows.bat` with QEMU for Windows attached the folder (Disk d1p0 in
+  the file manager), and a `.vpk` built in Git Bash from the C template
+  installed from `/mnt/d1p0`, ran and saved its count.
 
 ## Proposed order
 
