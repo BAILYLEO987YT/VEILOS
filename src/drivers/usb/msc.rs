@@ -275,4 +275,20 @@ impl crate::fs::block::Transport for UsbMsc {
         }
         true
     }
+
+    fn present(&mut self) -> bool {
+        self.ctrl.lock().slot_alive(self.slot, self.generation)
+    }
+
+    /// SYNCHRONIZE CACHE (10), the whole disk.
+    fn flush(&mut self) -> bool {
+        let Err(e) = self.scsi(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, true, None) else { return true };
+        // Many sticks have no cache and don't know the command: ILLEGAL
+        // REQUEST. Anything else is a failure to write.
+        if self.scsi_in(&[0x03, 0, 0, 0, 18, 0], 18).is_ok_and(|s| s.get(2).is_some_and(|k| k & 0x0F == 5)) {
+            return true;
+        }
+        crate::serial_println!("[USB] flushing the write cache: {}", e);
+        false
+    }
 }

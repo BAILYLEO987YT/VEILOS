@@ -2,6 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // -----| vfs types |-----
 
@@ -60,6 +61,8 @@ pub struct FileState {
     pub whole: Option<Vec<u8>>,
     /// Written since the last `sync`.
     pub dirty: bool,
+    /// Whatever else its filesystem keeps for an open file (exFAT).
+    pub private: Option<Box<dyn core::any::Any + Send>>,
 }
 
 // -----| traits |-----
@@ -186,6 +189,24 @@ pub trait FileSystem: Send + Sync {
         self.write_file(device, to, &data)?;
         self.delete_file(device, from)
     }
+    /// Get ready to change a volume that isn't VEILOS's, `sectors` long, which
+    /// an administrator turned writing on for (fs::volume_writes): check it,
+    /// changing nothing. Refused by every filesystem that doesn't have this.
+    fn begin_writes(&self, device: &dyn BlockDevice, sectors: u64) -> Result<(), &'static str> {
+        let _ = (device, sectors);
+        Err("VEILOS only writes to other disks if they are exFAT")
+    }
+    /// Mark such a volume as clean again if it has been idle for a moment,
+    /// or now (`force`). False once a write has failed.
+    fn settle(&self, device: &dyn BlockDevice, force: bool) -> bool {
+        let _ = (device, force);
+        true
+    }
+    /// Finish writing to such a volume. False if it needs checking.
+    fn end_writes(&self, device: &dyn BlockDevice) -> bool {
+        let _ = device;
+        true
+    }
 }
 
 // -----| vfs manager |-----
@@ -203,13 +224,17 @@ pub struct MountedFileSystem {
     pub path: String,
     pub fs: Box<dyn FileSystem>,
     pub device: Box<dyn BlockDevice>,
-    /// Nothing may change on it.
-    pub read_only: bool,
+    /// Nothing may change on it. (fs::volume_writes can turn this off, and
+    /// on again, for an exFAT volume.)
+    pub read_only: AtomicBool,
 }
 
 impl MountedFileSystem {
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
     fn writable(&self) -> Result<(), VfsError> {
-        if self.read_only { Err(VfsError::ReadOnly) } else { Ok(()) }
+        if self.is_read_only() { Err(VfsError::ReadOnly) } else { Ok(()) }
     }
 }
 
@@ -239,7 +264,7 @@ impl VfsFile {
         self.mount.fs.set_len(&*self.mount.device, &mut self.state.lock(), len)
     }
     pub fn sync(&self) -> Result<(), VfsError> {
-        if self.mount.read_only {
+        if self.mount.is_read_only() {
             return Ok(()); // nothing was written
         }
         self.mount.fs.sync(&*self.mount.device, &mut self.state.lock())
@@ -273,7 +298,7 @@ impl VfsManager {
     }
 
     pub fn mount(&self, path: String, fs: Box<dyn FileSystem>, device: Box<dyn BlockDevice>, read_only: bool) {
-        self.mounts.lock().push(Arc::new(MountedFileSystem { path, fs, device, read_only }));
+        self.mounts.lock().push(Arc::new(MountedFileSystem { path, fs, device, read_only: AtomicBool::new(read_only) }));
     }
 
     /// The filesystem mounted at `/`.
@@ -281,9 +306,19 @@ impl VfsManager {
         self.mounts.lock().iter().find(|m| m.path == "/").cloned()
     }
 
+    /// Every mount, and the one at exactly `path`.
+    pub fn all_mounts(&self) -> Vec<Arc<MountedFileSystem>> {
+        self.mounts.lock().clone()
+    }
+    pub fn mount_at(&self, path: &str) -> Option<Arc<MountedFileSystem>> {
+        self.mounts.lock().iter().find(|m| m.path.eq_ignore_ascii_case(path)).cloned()
+    }
+
     /// Forget every mount on disk `name` (the installer, before it erases
     /// it). Returns how many there were.
     pub fn unmount_disk(&self, name: &str) -> usize {
+        // Files open on it must not write to it any more.
+        crate::fs::volume_writes::end_disk(name);
         let mut mounts = self.mounts.lock();
         let before = mounts.len();
         mounts.retain(|m| !m.device.on_disk().is_some_and(|(d, _)| d.name == name));
@@ -346,7 +381,7 @@ impl VfsManager {
     /// The disk and absolute sectors holding `path`'s bytes (crash.rs).
     pub fn file_sectors(&self, path: &str) -> Option<(alloc::sync::Arc<crate::fs::block::Disk>, Vec<u64>)> {
         let (m, rel) = self.resolve(path)?;
-        if m.read_only {
+        if m.is_read_only() {
             return None;
         }
         let (disk, start) = m.device.on_disk()?;
@@ -432,7 +467,7 @@ impl VfsManager {
     /// Is `path` on a volume mounted read-only (another disk's, or a
     /// read-only root)?
     pub fn is_read_only(&self, path: &str) -> bool {
-        self.resolve(path).is_some_and(|(m, _)| m.read_only)
+        self.resolve(path).is_some_and(|(m, _)| m.is_read_only())
     }
 
     /// Are `a` and `b` on the same volume?
@@ -451,8 +486,8 @@ impl VfsManager {
             path: m.path.clone(),
             fs: m.fs.fs_name(),
             total: m.fs.total_bytes(),
-            free: if m.read_only { None } else { m.fs.free_bytes(&*m.device) },
-            read_only: m.read_only,
+            free: if m.is_read_only() { None } else { m.fs.free_bytes(&*m.device) },
+            read_only: m.is_read_only(),
         }).collect()
     }
 
@@ -460,7 +495,7 @@ impl VfsManager {
     /// (no such volume, or its filesystem doesn't know); 0 if read-only.
     pub fn free_bytes(&self, path: &str) -> Option<u64> {
         let (m, _) = self.resolve(path)?;
-        if m.read_only {
+        if m.is_read_only() {
             return Some(0);
         }
         m.fs.free_bytes(&*m.device)

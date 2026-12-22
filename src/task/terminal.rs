@@ -883,7 +883,7 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
     "CHOWN", "GRANT", "ELEVATE", "SIGNIN",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH",
+    "DRIVER", "INSTALL", "UPDATE", "CRASH", "VOLUME",
 ];
 
 /// A command sent by another machine on the mesh (net/distributed.rs exec
@@ -915,7 +915,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "VOLUME",
 ];
 
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
@@ -934,6 +934,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "HELP" => {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  RM [file]  PWD"));
+            history.push(String::from(" Disks:   VOLUME  VOLUME <path> WRITE ON|OFF  (exFAT sticks; administrators)"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
@@ -1939,6 +1940,34 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(String::from("         INSTALL STATUS"));
                 }
             }
+        }
+        "VOLUME" => {
+            // VOLUME: what is mounted. VOLUME <path> WRITE ON|OFF: let an
+            // exFAT stick be written to, until then (fs/volume_writes.rs).
+            use crate::fs::volume_writes;
+            let done = match (typed.get(1), parts.get(2).copied(), parts.get(3).copied()) {
+                (None, ..) => {
+                    history.extend(volume_writes::describe());
+                    history.push(String::from("  Usage: VOLUME <path> WRITE ON|OFF   (exFAT only)"));
+                    return;
+                }
+                (Some(p), Some("WRITE"), Some(on @ ("ON" | "OFF"))) => {
+                    let path = normalize_path(p);
+                    if on == "ON" {
+                        users::authorize(Action::AdminTask)
+                            .map_err(String::from)
+                            .and_then(|_| volume_writes::turn_on(&path))
+                            .map(|p| alloc::format!("{} can be written to now. Before unplugging it: VOLUME {} WRITE OFF", p, p))
+                    } else {
+                        // Anyone may: it only takes rights away.
+                        volume_writes::turn_off(&path).map(|p| alloc::format!("{} is read-only again: safe to unplug", p))
+                    }
+                }
+                _ => Err(String::from("usage: VOLUME <path> WRITE ON|OFF")),
+            };
+            let line = done.unwrap_or_else(|e| e);
+            crate::serial_println!("[VOLUME] {}", line);
+            history.extend(wrap_lines(&alloc::format!("VOLUME: {}", line)));
         }
         "DRIVER" => {
             // Windows kernel drivers (ntos, WDDM_DESIGN.md W1).
