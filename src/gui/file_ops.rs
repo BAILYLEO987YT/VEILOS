@@ -252,6 +252,8 @@ fn access(text: String) -> Fail {
 fn unwritable(job: &Job, path: &str, e: VfsError) -> Fail {
     if e == VfsError::NoSpace {
         Fail::Problem(job.title, format!("There isn't enough space on the disk for {}", name_of(path)))
+    } else if e == VfsError::InUse {
+        Fail::Problem(job.title, format!("{} is a running program: close it first", name_of(path)))
     } else {
         Fail::Problem(job.title, format!("{} couldn't be written", path))
     }

@@ -880,8 +880,8 @@ pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
 /// machine on the mesh must not run them: it would act as whoever is signed
 /// in here, an admin included.
 const LOCAL_ONLY: &[&str] = &[
-    "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
-    "CHOWN", "GRANT", "ELEVATE", "SIGNIN",
+    "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
+    "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
 ];
@@ -910,13 +910,370 @@ pub const COMMANDS: &[&str] = &[
     "HELP", "LS", "CAT", "HEAD", "PWD", "MKDIR", "RM", "PS", "KILL", "CAPS", "POLICY", "PKG",
     "TRACE", "PROFILE", "DBG", "SDK", "FUZZ", "AUDIT", "STRESS", "UPDATE", "DOCS", "VSH",
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
-    "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
-    "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
+    "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
+    "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "VAULT", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL",
 ];
+
+/// MESH: this node's identity, pairing, and the paired list
+/// (net/mesh_trust.rs, net/mesh_pair.rs).
+/// HW: the CPUs as native apps see them (NATIVE_ABI_DESIGN.md §9): kind
+/// (performance or efficiency core), SMT and cache siblings. HW APPS: where
+/// each placed app runs, and the user's APP_PLACEMENT. HW CORES: each
+/// CPU's threads and which CPUs are reserved (perf.cores). HW SIMULATE <cpus> |
+/// OFF (admins): treat those CPUs as efficiency cores and the rest as
+/// performance cores, to try placement on a CPU without hybrid cores.
+/// MODE: the system's mode and every program's (native/mode.rs).
+fn mode_status(history: &mut Vec<String>) {
+    use crate::security::policy::{self, mode_name};
+    history.push(alloc::format!("  The system is in {} Mode.", mode_name(policy::system())));
+    for (pid, name, m, held, switching) in crate::native::mode::programs() {
+        let how = if switching { "switching" } else if held { "held" } else { "follows the system" };
+        let (through, back) = crate::fs::block::writes_of(pid);
+        let disk = if through + back == 0 {
+            String::new()
+        } else {
+            alloc::format!("  disk: {} KiB written through, {} KiB cached", through / 2, back / 2)
+        };
+        history.push(alloc::format!("  {:>5}  {:<28} {:<12} {}{}", pid, name, mode_name(m), how, disk));
+    }
+    if let Some(p) = crate::native::mode::popup() {
+        history.push(alloc::format!("  Waiting for a choice after the switch to {} Mode ({} program(s)): MODE APP pid ..., or MODE DONE.", mode_name(p.to), p.rows.len()));
+    }
+    history.push(String::from("  Usage: MODE [SECURITY|PERFORMANCE]  MODE APP pid SECURITY|PERFORMANCE|FOLLOW  MODE DONE"));
+}
+
+/// MODE APP pid SECURITY|PERFORMANCE|FOLLOW: one program in its own mode,
+/// or back to following the system.
+fn mode_app_command(parts: &[&str], history: &mut Vec<String>) {
+    use crate::security::policy::PolicyMode;
+    let pid = parts.get(2).and_then(|p| p.parse::<u32>().ok());
+    let target = match parts.get(3).copied() {
+        Some("SECURITY") => Some(Some(PolicyMode::Security)),
+        Some("PERFORMANCE") => Some(Some(PolicyMode::Performance)),
+        Some("FOLLOW") => Some(None),
+        _ => None,
+    };
+    let (Some(pid), Some(target)) = (pid, target) else {
+        history.push(String::from("  Usage: MODE APP pid SECURITY|PERFORMANCE|FOLLOW"));
+        return;
+    };
+    // Into Performance Mode (held there, or following a system in it)
+    // relaxes its checks: the right to enter Performance Mode.
+    if target.unwrap_or_else(crate::security::policy::system) == PolicyMode::Performance {
+        if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+            history.push(alloc::format!("  mode: {}", e));
+            return;
+        }
+    }
+    match crate::native::mode::set_program(pid, target) {
+        Ok(msg) => {
+            crate::security::access::seclog(&alloc::format!("MODE APP {}: {}", pid, msg));
+            history.push(alloc::format!("  {}", msg));
+        }
+        Err(e) => history.push(alloc::format!("  mode: {}", e)),
+    }
+}
+
+/// FIREWALL: the user's rules for programs' connections in Security Mode
+/// (net/network.rs). Changing them is an admin task.
+fn firewall_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
+    use crate::net::network::{self, FirewallRule};
+    match parts.get(1).copied() {
+        None | Some("LIST") => {
+            let rules = network::user_rules();
+            history.push(String::from("  In Security Mode, programs may connect out and may not listen on the network unless a rule says otherwise."));
+            history.push(String::from("  Programs in Performance Mode aren't checked. Later rules win."));
+            if rules.is_empty() {
+                history.push(String::from("  No rules (/etc/firewall.txt)."));
+            }
+            for (i, r) in rules.iter().enumerate() {
+                history.push(alloc::format!("  {:>3}  {}", i + 1, r.to_line()));
+            }
+        }
+        Some("ALLOW") | Some("DENY") => {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::AdminTask) {
+                history.push(alloc::format!("  firewall: {}", e));
+                return;
+            }
+            let line = typed[1..].join(" ").to_ascii_lowercase();
+            match FirewallRule::parse_line(&line) {
+                Ok(r) => {
+                    let text = r.to_line();
+                    let mut rules = network::user_rules();
+                    rules.push(r);
+                    match network::set_user_rules(rules) {
+                        Ok(()) => history.push(alloc::format!("  Added: {}", text)),
+                        Err(e) => history.push(alloc::format!("  Added (in force, but {}): {}", e, text)),
+                    }
+                    crate::security::access::seclog(&alloc::format!("firewall rule added: {}", text));
+                }
+                Err(e) => history.push(alloc::format!("  firewall: {}", e)),
+            }
+        }
+        Some("REMOVE") => {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::AdminTask) {
+                history.push(alloc::format!("  firewall: {}", e));
+                return;
+            }
+            let mut rules = network::user_rules();
+            let Some(n) = parts.get(2).and_then(|n| n.parse::<usize>().ok()).filter(|&n| n >= 1 && n <= rules.len()) else {
+                history.push(String::from("  Usage: FIREWALL REMOVE n (the rule's number in FIREWALL)"));
+                return;
+            };
+            let gone = rules.remove(n - 1).to_line();
+            match network::set_user_rules(rules) {
+                Ok(()) => history.push(alloc::format!("  Removed: {}", gone)),
+                Err(e) => history.push(alloc::format!("  Removed (in force, but {}): {}", e, gone)),
+            }
+            crate::security::access::seclog(&alloc::format!("firewall rule removed: {}", gone));
+        }
+        _ => history.push(String::from("  Usage: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n")),
+    }
+}
+
+fn hw_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
+    use crate::arch::cpuinfo;
+    match parts.get(1).copied() {
+        None => {
+            let v = cpuinfo::vendor();
+            let b = cpuinfo::brand();
+            let name = core::str::from_utf8(&b).unwrap_or("").trim_end_matches('\0');
+            let (family, model, stepping) = cpuinfo::signature();
+            let (base, max) = cpuinfo::mhz();
+            history.push(alloc::format!("  {} ({}), family {:#x} model {:#x} stepping {}, base {} MHz, max {} MHz",
+                name, core::str::from_utf8(&v).unwrap_or("?"), family, model, stepping, base, max));
+            let (p, e) = cpuinfo::kinds();
+            history.push(if p | e == 0 {
+                String::from("  Every core is the same kind (no performance and efficiency cores).")
+            } else {
+                alloc::format!("  Performance cores: CPUs {}; efficiency cores: CPUs {}{}", cpuinfo::format_cpus(p), cpuinfo::format_cpus(e),
+                    if cpuinfo::simulated() { " (SIMULATED by HW SIMULATE)" } else { "" })
+            });
+            for c in cpuinfo::cpus().into_iter().flatten() {
+                history.push(alloc::format!(
+                    "  CPU {}: {}, package {} core {} thread {}, SMT {}, L2 {} KiB with {}, L3 {} KiB with {}",
+                    c.cpu, cpuinfo::kind_name(c.kind), c.package, c.core, c.thread,
+                    cpuinfo::format_cpus(c.smt_siblings), c.l2_kib, cpuinfo::format_cpus(c.l2_siblings),
+                    c.l3_kib, cpuinfo::format_cpus(c.l3_siblings)));
+            }
+            if let Some(c) = cpuinfo::cpus().into_iter().flatten().next() {
+                let names: Vec<&str> = veil_abi::cpu_feature::NAMES.iter().filter(|(b, _)| c.features & b != 0).map(|(_, n)| *n).collect();
+                history.extend(wrap_lines(&alloc::format!("  Features (CPU 0): {}", names.join(" "))));
+            }
+        }
+        Some("APPS") => {
+            let pm = crate::sched::process::PROCESSOR.lock();
+            let mut any = false;
+            for p in pm.processes.iter().filter(|p| p.is_alive()) {
+                let set = p.placed_cpus.load(Ordering::Acquire);
+                if set != 0 {
+                    history.push(alloc::format!("  pid {} {}: CPUs {}", p.pid, p.name, cpuinfo::format_cpus(set)));
+                    any = true;
+                }
+            }
+            drop(pm);
+            if !any {
+                history.push(String::from("  No running app has a placement (they run on every CPU)."));
+            }
+            let rules = crate::native::hw::rules_text();
+            if rules.is_empty() {
+                history.push(String::from("  APP_PLACEMENT: none (set it in your user.vsh)"));
+            } else {
+                history.push(String::from("  APP_PLACEMENT:"));
+                for r in rules {
+                    history.push(alloc::format!("    {}", r));
+                }
+            }
+        }
+        Some("CORES") => {
+            // Every CPU's threads, and which are reserved (perf.cores). Also
+            // on the serial line, for checking a reservation from outside.
+            let names: Vec<(u32, String)> = {
+                let pm = crate::sched::process::PROCESSOR.lock();
+                pm.processes.iter().map(|p| (p.pid, p.name.clone())).collect()
+            };
+            let name_of = |pid: u32| names.iter().find(|(p, _)| *p == pid).map_or("?", |(_, n)| n.as_str());
+            let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire);
+            for cpu in (0..crate::arch::smp::MAX_CPUS).filter(|c| online & (1u64 << c) != 0) {
+                let by = crate::arch::smp::reserved_by(cpu);
+                let head = if by != 0 {
+                    alloc::format!("CPU {}: reserved for pid {} ({})", cpu, by, name_of(by))
+                } else {
+                    alloc::format!("CPU {}:", cpu)
+                };
+                let mut line = String::new();
+                for t in crate::sched::kthread::threads_on(cpu) {
+                    let who = if t.boot {
+                        String::from(if cpu == 0 { "boot" } else { "park" })
+                    } else if t.pid == 0 {
+                        alloc::format!("{} (kernel)", t.name)
+                    } else {
+                        alloc::format!("{} (pid {} {})", t.name, t.pid, name_of(t.pid))
+                    };
+                    line.push_str(&alloc::format!(" [{} {} {}]", t.id, who, t.state));
+                }
+                crate::serial_println!("[HW] CORES {}{}", head, line);
+                history.extend(wrap_lines(&alloc::format!("  {}{}", head, line)));
+            }
+        }
+        Some("SIMULATE") => {
+            if let Err(e) = users::authorize(Action::AdminTask) {
+                history.push(alloc::format!("HW SIMULATE: {}", e));
+                return;
+            }
+            match typed.get(2).copied() {
+                Some(w) if w.eq_ignore_ascii_case("OFF") => {
+                    cpuinfo::simulate(None);
+                    crate::serial_println!("[HW] simulated core kinds off");
+                    history.push(String::from("  Core kinds are the CPU's own again."));
+                }
+                Some(w) => match cpuinfo::parse_cpus(w) {
+                    Some(m) => {
+                        cpuinfo::simulate(Some(m));
+                        crate::serial_println!("[HW] SIMULATED: efficiency cores {}, performance cores the rest", cpuinfo::format_cpus(m));
+                        history.push(alloc::format!("  SIMULATED: CPUs {} count as efficiency cores, the rest as performance cores,", cpuinfo::format_cpus(m)));
+                        history.push(String::from("  for apps placed from now on (HW SIMULATE OFF to stop). The hardware is unchanged."));
+                    }
+                    None => history.push(String::from("  HW SIMULATE: give CPUs like 2-3 or 1,3, or OFF")),
+                },
+                None => history.push(String::from("Usage: HW SIMULATE <cpus>|OFF")),
+            }
+        }
+        _ => history.push(String::from("Usage: HW | HW APPS | HW CORES | HW SIMULATE <cpus>|OFF")),
+    }
+}
+
+fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
+    use crate::net::{mesh_pair, mesh_trust};
+    let sub = parts.get(1).copied().unwrap_or("STATUS");
+    match sub {
+        "STATUS" => {
+            match mesh_trust::identity() {
+                Ok(id) => history.push(alloc::format!("  This node: {}", id.fingerprint())),
+                Err(e) => history.push(alloc::format!("  This node has no identity: {}", e)),
+            }
+            history.push(alloc::format!("  Paired with {} node(s) (MESH PAIRED to list them).", mesh_trust::paired_list().len()));
+            match mesh_pair::view() {
+                None => history.push(String::from("  No pairing under way.")),
+                Some(v) => mesh_pair_view(&v, history),
+            }
+        }
+        "PAIR" => match parts.get(2).copied() {
+            None | Some("STATUS") => match mesh_pair::view() {
+                None => history.push(String::from("  No pairing under way. Usage: MESH PAIR [peerN|ip]")),
+                Some(v) => mesh_pair_view(&v, history),
+            },
+            Some("CONFIRM") | Some("YES") => match mesh_pair::confirm() {
+                Ok(()) => history.push(String::from("  Confirmed here. The other machine must confirm too.")),
+                Err(e) => history.push(alloc::format!("Error: {}", e)),
+            },
+            Some("CANCEL") | Some("NO") => {
+                mesh_pair::reject();
+                history.push(String::from("  Pairing cancelled."));
+            }
+            Some(target) => {
+                let ip = {
+                    let mesh = crate::net::distributed::NODE_MESH.lock();
+                    mesh.resolve_target(target).and_then(|id| mesh.peers.get(&id).map(|p| p.ip))
+                };
+                let ip = ip.or_else(|| {
+                    let o: Vec<u8> = target.split('.').filter_map(|x| x.parse().ok()).collect();
+                    (o.len() == 4).then(|| smoltcp::wire::Ipv4Address::new(o[0], o[1], o[2], o[3]))
+                });
+                let Some(ip) = ip else {
+                    history.push(String::from("Error: unknown node (a peerN alias or id from PEERS, or an IP address)"));
+                    return;
+                };
+                match mesh_pair::start(ip) {
+                    Ok(()) => {
+                        history.push(alloc::format!("  Pairing with {}... Both machines will show a code.", ip));
+                        history.push(String::from("  If the codes match, confirm on both (the dialog, or MESH PAIR CONFIRM)."));
+                    }
+                    Err(e) => history.push(alloc::format!("Error: {}", e)),
+                }
+            }
+        },
+        "PAIRED" => {
+            let list = mesh_trust::paired_list();
+            if list.is_empty() {
+                history.push(String::from("  No paired nodes."));
+            }
+            for p in list {
+                let id: String = p.node.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+                history.push(alloc::format!("  {}  {}  (id {} when paired)", p.id.fingerprint(), p.name, id));
+            }
+        }
+        "UNPAIR" => {
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            let Some(fp) = typed.get(2) else {
+                history.push(String::from("Usage: MESH UNPAIR [fingerprint] (see MESH PAIRED; the first 4+ characters will do)"));
+                return;
+            };
+            match mesh_trust::remove_paired(fp) {
+                Ok(p) => {
+                    crate::security::access::seclog(&alloc::format!("mesh: unpaired {} ({})", p.name, p.id.fingerprint()));
+                    history.push(alloc::format!("  Unpaired {} ({}). It can no longer connect to this node.", p.name, p.id.fingerprint()));
+                }
+                Err(e) => history.push(alloc::format!("Error: {}", e)),
+            }
+        }
+        "JOBS" => {
+            for line in crate::net::mesh_kernel::status_lines() {
+                history.push(line);
+            }
+        }
+        "ALLOW" | "DENY" => {
+            // Someone at this machine, signed in: the app's work leaving it
+            // is the user's call (pairing the nodes was an administrator's).
+            if crate::security::access::REMOTE.load(core::sync::atomic::Ordering::Acquire) {
+                history.push(String::from("Error: this can't be done from another machine"));
+                return;
+            }
+            if !crate::security::users::SESSION.lock().logged_in {
+                history.push(String::from("Error: sign in first"));
+                return;
+            }
+            let Some(id) = typed.get(2) else {
+                history.push(alloc::format!("Usage: MESH {} [app id] (MESH JOBS lists the apps that asked)", sub));
+                return;
+            };
+            if sub == "ALLOW" {
+                crate::net::mesh_kernel::allow(id);
+                crate::security::access::seclog(&alloc::format!("mesh: {} may send work to paired nodes this boot", id));
+                history.push(alloc::format!("  {} may send work to paired nodes until this machine restarts.", id));
+            } else if crate::net::mesh_kernel::deny(id) {
+                crate::security::access::seclog(&alloc::format!("mesh: {} may no longer send work to paired nodes", id));
+                history.push(alloc::format!("  {}'s work stays on this machine again.", id));
+            } else {
+                history.push(alloc::format!("  {} wasn't allowed.", id));
+            }
+        }
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH JOBS | MESH ALLOW|DENY [app id]")),
+    }
+}
+
+fn mesh_pair_view(v: &crate::net::mesh_pair::View, history: &mut Vec<String>) {
+    use crate::net::mesh_pair::{format_code, Phase};
+    let who = v.peer.as_ref().map(|p| alloc::format!("{} ({})", p.name, p.id.fingerprint())).unwrap_or_else(|| alloc::format!("{}", v.ip));
+    match v.phase {
+        Phase::Handshake => history.push(alloc::format!("  Pairing with {}: connecting...", v.ip)),
+        Phase::Confirm => {
+            history.push(alloc::format!("  Pairing with {}", who));
+            history.push(alloc::format!("  Code: {}", format_code(v.code.unwrap_or(0))));
+            history.push(alloc::format!("  Confirmed here: {}   on the other machine: {}",
+                if v.local_ok { "yes" } else { "no (MESH PAIR CONFIRM)" }, if v.remote_ok { "yes" } else { "not yet" }));
+        }
+        Phase::Paired => history.push(alloc::format!("  Paired with {}.", who)),
+        Phase::Failed => history.push(alloc::format!("  Pairing with {} didn't finish: {}.", who, v.why)),
+    }
+}
 
 fn execute_command(cmd: &str, history: &mut Vec<String>) {
     // `parts`: the words in capitals, for the command word and keywords
@@ -933,23 +1290,26 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         // -----| help |-----
         "HELP" => {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
-            history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  RM [file]  PWD"));
+            history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
-            history.push(String::from(" Pkg:     PKG LIST  PKG INSTALL [name]  PKG REMOVE [name]"));
+            history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
             history.push(String::from(" Debug:   TRACE [n]  PROFILE [START|STOP|REPORT]  DBG [ATTACH|BP] [pid/addr]"));
-            history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE]"));
-            history.push(String::from(" SDK:     SDK INFO  SDK HEADERS"));
+            history.push(String::from(" Policy:  POLICY  POLICY SET [profile] [pid]  MODE [SECURITY|PERFORMANCE|APP pid SECURITY|PERFORMANCE|FOLLOW|DONE]"));
+            history.push(String::from(" Firewall: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n"));
+            history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  HW [APPS|SIMULATE cpus|OFF]  (native apps' log, windows, CPUs)"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
-            history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
+            history.push(String::from(" Dist:    UPDATE [disk|STATUS]  DOCS [LIST|READ path]"));
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
+            history.push(String::from(" Vaults:  VAULT  VAULT BIND <app id> <exe>  VAULT DELETE <app id> CONFIRM"));
             history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
+            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
@@ -1046,6 +1406,40 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("mkdir: cannot create '{}': filesystem is read-only or unsupported", path)),
             }
         }
+        // CP <from> <to>: a file's copy (a folder as <to>: into it, same name).
+        "CP" => {
+            if parts.len() < 3 { history.push(String::from("Usage: CP [from] [to]")); return; }
+            let from = normalize_path(typed[1]);
+            let mut to = normalize_path(typed[2]);
+            if VFS.stat(&to).is_some_and(|s| s.is_dir) {
+                let name = from.rsplit('/').next().unwrap_or("");
+                to = alloc::format!("{}/{}", to.trim_end_matches('/'), name);
+            }
+            if !may(&from, Op::Read, history) || !may(&to, Op::Write, history) { return; }
+            if VFS.stat(&from).is_some_and(|s| s.is_dir) {
+                history.push(alloc::format!("cp: '{}' is a folder (CP copies files)", from));
+                return;
+            }
+            let data = match VFS.read_file(&from) {
+                Ok(d) => d,
+                Err(_) => { history.push(alloc::format!("cp: cannot read '{}'", from)); return; }
+            };
+            let new = VFS.stat(&to).is_none();
+            match VFS.write_file(&to, &data) {
+                Ok(()) => {
+                    if new {
+                        crate::security::access::note_created(crate::security::access::session_uid(), &to);
+                    }
+                    history.push(alloc::format!("cp: copied {} bytes to '{}'", data.len(), to));
+                }
+                Err(crate::fs::vfs::VfsError::FileNotFound) =>
+                    history.push(alloc::format!("cp: cannot write '{}': its folder does not exist", to)),
+                Err(crate::fs::vfs::VfsError::InUse) =>
+                    history.push(alloc::format!("cp: cannot write '{}': a program is running from it", to)),
+                Err(_) =>
+                    history.push(alloc::format!("cp: cannot write '{}': filesystem is read-only or unsupported", to)),
+            }
+        }
         "RM" => {
             if parts.len() < 2 { history.push(String::from("Usage: RM [file]")); return; }
             let path = normalize_path(typed[1]);
@@ -1056,6 +1450,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("rm: cannot remove '{}': no such file", path)),
                 Err(crate::fs::vfs::VfsError::IsDirectory) =>
                     history.push(alloc::format!("rm: cannot remove '{}': directory not empty", path)),
+                Err(crate::fs::vfs::VfsError::InUse) =>
+                    history.push(alloc::format!("rm: cannot remove '{}': a program is running from it", path)),
                 Err(_) =>
                     history.push(alloc::format!("rm: cannot remove '{}': filesystem is read-only or unsupported", path)),
             }
@@ -1119,37 +1515,51 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
 
-        // -----| package manager |-----
+        // -----| native packages (native/package.rs, NATIVE_ABI_DESIGN.md §11) |-----
+        // PKG [LIST]: the apps installed for you, and IDs whose key stays
+        // pinned. PKG INFO <file.vpk>: check a package and say what
+        // installing it would do. PKG INSTALL <file.vpk>: install or update.
+        // PKG REMOVE <id> [ALL]: the package's files (ALL: the folder).
+        // PKG FORGET <id>: drop a removed app's pinned key.
         "PKG" => {
             let sub = parts.get(1).copied().unwrap_or("LIST");
+            let arg = typed.get(2).copied().unwrap_or("");
             match sub {
-                "LIST" => {
-                    history.push(String::from("  Installed packages:"));
-                    let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
-                    for pkg in reg.list_installed() {
-                        history.push(alloc::format!("    {} v{}.{}.{}  {}",
-                            pkg.manifest.name,
-                            pkg.manifest.version.major,
-                            pkg.manifest.version.minor,
-                            pkg.manifest.version.patch,
-                            pkg.manifest.description));
+                "LIST" => match crate::native::package::list() {
+                    Ok(list) if list.is_empty() => history.push(String::from("  No apps installed for you (PKG INSTALL <file.vpk>).")),
+                    Ok(list) => {
+                        for r in list {
+                            if r.installed {
+                                history.push(alloc::format!("  {}  \"{}\" {}  {} file(s)  key {}", r.id, r.name, r.version, r.files(), r.fingerprint));
+                            } else {
+                                history.push(alloc::format!("  {}  (removed; key {} still pinned)", r.id, r.fingerprint));
+                            }
+                        }
+                    }
+                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
+                },
+                "INFO" | "INSTALL" if !arg.starts_with('/') => {
+                    history.push(alloc::format!("Usage: PKG {} <file.vpk, path from />", sub));
+                }
+                "INFO" | "INSTALL" => {
+                    let then = if sub == "INFO" { crate::native::package::Then::Describe } else { crate::native::package::Then::Install };
+                    match crate::native::package::check_in_background(arg, then) {
+                        Ok(()) => history.push(String::from("  checking the package in the background; the desktop stays usable and the result comes here")),
+                        Err(e) => history.push(alloc::format!("PKG: {}", e)),
                     }
                 }
-                "INSTALL" => {
-                    let name = typed.get(2).copied().unwrap_or("");
-                    if name.is_empty() { history.push(String::from("Usage: PKG INSTALL [name]")); return; }
-                    match crate::userland::pkgmgr::PACKAGE_REGISTRY.lock().install(name) {
-                        Ok(_)  => history.push(alloc::format!("Installed {}", name)),
-                        Err(e) => history.push(alloc::format!("Error: {}", e)),
+                "REMOVE" if !arg.is_empty() => {
+                    let all = parts.get(3).copied() == Some("ALL");
+                    match crate::native::package::remove(arg, all) {
+                        Ok(m) => history.push(alloc::format!("PKG: {}", m)),
+                        Err(e) => history.push(alloc::format!("PKG: {}", e)),
                     }
                 }
-                "REMOVE" => {
-                    let name = typed.get(2).copied().unwrap_or("");
-                    if name.is_empty() { history.push(String::from("Usage: PKG REMOVE [name]")); return; }
-                    crate::userland::pkgmgr::PACKAGE_REGISTRY.lock().remove(name);
-                    history.push(alloc::format!("Removed {}", name));
-                }
-                _ => history.push(String::from("Usage: PKG [LIST|INSTALL|REMOVE] [name]")),
+                "FORGET" if !arg.is_empty() => match crate::native::package::forget(arg) {
+                    Ok(m) => history.push(alloc::format!("PKG: {}", m)),
+                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
+                },
+                _ => history.push(String::from("Usage: PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>")),
             }
         }
 
@@ -1239,25 +1649,62 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "SDK" => {
             let sub = parts.get(1).copied().unwrap_or("INFO");
             match sub {
-                "INFO" => {
-                    let t = &crate::userland::toolchain::VEILOS_TARGET;
-                    history.push(alloc::format!("  Target:  {}", t.triple));
-                    history.push(alloc::format!("  CPU:     {}", t.cpu));
-                    history.push(alloc::format!("  ABI:     {}", t.abi));
-                    history.push(alloc::format!("  Linker:  {}", t.linker));
-                    for c in crate::userland::toolchain::SDK_COMPONENTS {
-                        history.push(alloc::format!("  {:?}: {} v{}", c.kind, c.name, c.version));
-                    }
-                }
-                "HEADERS" => {
-                    history.push(String::from("  VEILOS SDK headers:"));
-                    for h in crate::userland::toolchain::HEADERS {
-                        history.push(alloc::format!("    {}", h.path));
-                    }
-                }
-                _ => history.push(String::from("Usage: SDK [INFO|HEADERS]")),
+                "INFO" => history.extend(crate::userland::toolchain::info_lines()),
+                "CALLS" => history.extend(crate::userland::toolchain::call_lines()),
+                _ => history.push(String::from("Usage: SDK [INFO|CALLS]")),
             }
         }
+
+        // Native apps' activity log (native/log.rs): APPLOG [app id, or its
+        // last part], the latest 40 lines.
+        "APPLOG" => {
+            let app = typed.get(1).copied().unwrap_or("");
+            let lines = crate::native::log::lines_for(app, 40);
+            if lines.is_empty() {
+                history.push(if app.is_empty() {
+                    String::from("No native app has run yet.")
+                } else {
+                    alloc::format!("Nothing logged for {} (APPLOG with no name lists every app).", app)
+                });
+            }
+            // "<time> <app>" on a line, then the rest wrapped to the window.
+            for l in &lines {
+                match l.find(" pid ") {
+                    Some(i) => {
+                        history.push(String::from(&l[..i]));
+                        history.extend(wrap_lines(&l[i + 1..]));
+                    }
+                    None => history.extend(wrap_lines(l)),
+                }
+            }
+        }
+
+        // Native apps' windows (native/ui.rs): APPUI lists them; APPUI
+        // RELOAD <app id, its last part, or a window number> loads their
+        // scripts again (the app's and the user's override).
+        "APPUI" => match parts.get(1).copied() {
+            None => {
+                let lines = crate::native::ui::list();
+                if lines.is_empty() {
+                    history.push(String::from("No native app has a window open."));
+                }
+                for l in &lines {
+                    history.extend(wrap_lines(l));
+                }
+            }
+            Some("RELOAD") => match typed.get(2) {
+                Some(what) => {
+                    let n = crate::native::ui::reload_matching(what);
+                    history.push(if n == 0 {
+                        alloc::format!("No app window matches {} (APPUI lists them).", what)
+                    } else {
+                        alloc::format!("Reloaded {} window{}.", n, if n == 1 { "" } else { "s" })
+                    });
+                }
+                None => history.push(String::from("Usage: APPUI RELOAD <app or window number>")),
+            },
+            _ => history.push(String::from("Usage: APPUI [RELOAD <app or window number>]")),
+        },
 
         // -----| stability |-----
         "FUZZ" => {
@@ -1306,17 +1753,21 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // UPDATE <DISK>: upgrade the VEILOS installed on another disk
             // from this one, keeping its users and data (install.rs).
             // UPDATE STATUS: how far that is (the installer's status), and
-            // the update channel's. UPDATE alone: the disks it could update.
-            // CHECK, APPLY and ENROLL-LTS: the update channel (distribution.rs).
+            // UPDATE alone: the disks it could update. CHECK, APPLY and
+            // ENROLL-LTS once claimed to check, apply and subscribe to an
+            // update channel with nothing behind them; they now say so.
             let admin = users::authorize(Action::AdminTask).is_ok();
             match parts.get(1).copied() {
-                Some("CHECK")      => { crate::userland::distribution::UPDATE_SYSTEM.lock().check(); history.push(String::from("Update check complete")); }
-                Some("APPLY")      => { crate::userland::distribution::UPDATE_SYSTEM.lock().apply(); history.push(String::from("Update applied")); }
-                Some("ENROLL-LTS") => { crate::userland::distribution::LTS_CHANNEL.lock().enroll(); history.push(String::from("Enrolled in LTS")); }
+                Some("CHECK" | "APPLY" | "ENROLL-LTS") => {
+                    history.extend(wrap_lines(
+                        "UPDATE: there is no update server yet, so VEILOS can't check for, download or apply an update \
+                         by itself. To update, download a newer VEILOS, start it (from a stick), and run UPDATE <disk> \
+                         there; UPDATE alone lists the disks it can update.",
+                    ));
+                }
                 Some("STATUS") => {
                     let s = crate::sys::install::state();
                     if s.is_empty() { history.push(String::from("  No install or update has run.")) } else { history.extend(wrap_lines(&s)) }
-                    crate::userland::distribution::LTS_CHANNEL.lock().status();
                 }
                 Some(_) if !admin => history.push(String::from("UPDATE: administrators only")),
                 Some(disk) => match crate::sys::install::start_update(disk) {
@@ -1337,7 +1788,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     }
                     history.extend(t);
                     history.push(String::from("  Usage: UPDATE <disk>   (e.g. UPDATE D0)"));
-                    history.push(String::from("         UPDATE STATUS    UPDATE [CHECK|APPLY|ENROLL-LTS]"));
+                    history.push(String::from("         UPDATE STATUS"));
                 }
             }
         }
@@ -1358,11 +1809,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     match crate::userland::distribution::get_doc(path) {
                         Some(doc) => {
                             history.push(alloc::format!("=== {} ===", doc.title));
-                            for line in doc.content.lines().take(15) {
+                            // The whole page: the terminal scrolls back (it
+                            // used to stop after 15 lines, pointing at "full
+                            // docs" there was no way to reach).
+                            for line in doc.content.lines() {
                                 history.push(String::from(line));
-                            }
-                            if doc.content.lines().count() > 15 {
-                                history.push(String::from("... (truncated, see full docs)"));
                             }
                         }
                         None => history.push(alloc::format!("No such page: '{}'", path)),
@@ -1690,6 +2141,49 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 history.push(l);
             }
         }
+        "VAULT" => {
+            // VAULT: the signed-in user's app vaults (sec.vault,
+            // native/vault.rs). VAULT BIND <app id> <exe>: the vault opens for
+            // that exe from now on (the app moved). VAULT DELETE <app id>
+            // CONFIRM: its key and files go for good.
+            use crate::native::vault;
+            let arg = |i: usize| typed.get(i).map(|s| String::from(*s));
+            let mut out: Vec<String> = Vec::new();
+            match parts.get(1).copied() {
+                Some("BIND") => match (arg(2), arg(3)) {
+                    (Some(id), Some(exe)) if exe.starts_with('/') => {
+                        out.push(match vault::bind(&id.to_ascii_lowercase(), &exe) {
+                            Ok(()) => alloc::format!("vault: {} now opens for {}", id, exe),
+                            Err(e) => alloc::format!("vault: not bound: {}", e),
+                        });
+                    }
+                    _ => out.push(String::from("Usage: VAULT BIND <app id> <exe path from />")),
+                },
+                Some("DELETE") => match (arg(2), parts.get(3).copied()) {
+                    (Some(id), Some("CONFIRM")) => out.push(match vault::delete(&id.to_ascii_lowercase()) {
+                        Ok(n) => alloc::format!("vault: {}'s vault deleted ({} files)", id, n),
+                        Err(e) => alloc::format!("vault: not deleted: {}", e),
+                    }),
+                    _ => out.push(String::from("Usage: VAULT DELETE <app id> CONFIRM   (its files can't be read again)")),
+                },
+                _ => match vault::list() {
+                    Ok(list) => {
+                        for v in &list {
+                            match &v.exe {
+                                Ok(exe) => out.push(alloc::format!("  {}  {} file(s), opens for {}", v.id, v.files, exe)),
+                                Err(why) => out.push(alloc::format!("  {}  {} file(s), {}", v.id, v.files, why)),
+                            }
+                        }
+                        out.push(alloc::format!("vault: {} app vault(s)", list.len()));
+                    }
+                    Err(e) => out.push(alloc::format!("vault: {}", e)),
+                },
+            }
+            for l in out {
+                crate::serial_println!("[VAULT] {}", l);
+                history.push(l);
+            }
+        }
         "KEYBOARD" => {
             // KEYBOARD: the layouts (the first in use at sign-in) and the
             // one in use; KEYBOARD LIST: those there are; KEYBOARD SET de,us:
@@ -1772,15 +2266,35 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(alloc::format!("  {}", audio::describe()));
         }
         "RUN" => {
-            // RUN <path>: start a Windows program (as double-clicking it does).
-            let Some(arg) = parts.get(1) else {
-                history.push(String::from("Usage: RUN [path]  e.g. RUN /tests/w1test.exe"));
+            // RUN [SECURITY|PERFORMANCE] <path>: start a Windows program (as
+            // double-clicking it does), or with the word first, held in that
+            // mode (as Open in Security/Performance Mode does).
+            use crate::security::policy::PolicyMode;
+            let (mode, at) = match parts.get(1).copied() {
+                Some("SECURITY") => (Some(PolicyMode::Security), 2),
+                Some("PERFORMANCE") => (Some(PolicyMode::Performance), 2),
+                _ => (None, 1),
+            };
+            let Some(arg) = parts.get(at) else {
+                history.push(String::from("Usage: RUN [SECURITY|PERFORMANCE] [path]  e.g. RUN /tests/w1test.exe"));
                 return;
             };
             let path = arg.to_ascii_lowercase();
             let name = String::from(path.rsplit('/').next().unwrap_or(&path));
-            history.push(alloc::format!("  starting {}", path));
-            crate::userland::apps::open_file_absolute(&path, &name);
+            match mode {
+                None => {
+                    history.push(alloc::format!("  starting {}", path));
+                    crate::userland::apps::open_file_absolute(&path, &name);
+                }
+                Some(m) => {
+                    if !crate::security::access::user_may(&path, crate::security::access::Op::Read) {
+                        history.push(alloc::format!("  {}: not allowed", path));
+                        return;
+                    }
+                    history.push(alloc::format!("  starting {} in {} Mode", path, crate::security::policy::mode_name(m)));
+                    crate::userland::apps::run_program_in(&path, "", &name, Some(m));
+                }
+            }
         }
         "BT" | "BLUETOOTH" => {
             // BT: the Bluetooth adapter, connections, paired devices and
@@ -2140,6 +2654,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 _ => history.push(String::from("Usage: NET [STATUS] | NET SET DHCP | NET SET STATIC <ip/prefix> [gw] | NET DNS AUTO|<servers>")),
             }
         }
+        "MESH" => mesh_command(&parts, &typed, history),
+        "HW" => hw_command(&parts, &typed, history),
         "PEERS" => {
             let mesh = crate::net::distributed::NODE_MESH.lock();
             if mesh.peers.is_empty() {
@@ -2149,10 +2665,15 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
                 for (i, (id, p)) in mesh.peers.iter().enumerate() {
                     let age_ms = now.saturating_sub(p.last_seen);
-                    history.push(alloc::format!("    peer{}  {}  id:{}  ip:{}  caps:{:#x}  seen:{}ms ago",
-                        i + 1, p.hostname, id.to_hex(), p.ip, p.capabilities, age_ms));
+                    let trust = match (p.paired, p.identity) {
+                        (true, Some(k)) => alloc::format!("paired {}", k.fingerprint()),
+                        (false, Some(k)) => alloc::format!("NOT paired (key {})", k.fingerprint()),
+                        _ => String::from("NOT paired (unsigned)"),
+                    };
+                    history.push(alloc::format!("    peer{}  {}  id:{}  ip:{}  caps:{:#x}  seen:{}ms ago  {}",
+                        i + 1, p.hostname, id.to_hex(), p.ip, p.capabilities, age_ms, trust));
                 }
-                history.push(String::from("  (use \"peerN\" as a shortcut for the full id in EXEC/DFSGET/DFSPUT)"));
+                history.push(String::from("  (use \"peerN\" as a shortcut for the full id in EXEC/DFSGET/DFSPUT; MESH PAIR peerN to pair)"));
             }
         }
         "DIAG" => {
@@ -2255,14 +2776,15 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         Err(_) => history.push(alloc::format!("  [{} bytes, not valid UTF-8]", stdout.len())),
                     }
                 }
-                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
+                Err(e) => history.push(alloc::format!("Error: {}", e.describe())),
             }
         }
         "DFSGET" => {
             // DFSGET <node_id_or_alias> <remote_path> [local_path]
             if parts.len() < 3 {
                 history.push(String::from("Usage: DFSGET [node_id_or_alias] [remote_path] [local_path]"));
-                history.push(String::from("  Reads REMOTE_PATH from the given node. Prints it if LOCAL_PATH is omitted."));
+                history.push(String::from("  Reads REMOTE_PATH from the given node's shared folder (/mesh there: /notes.txt is its /mesh/notes.txt)."));
+                history.push(String::from("  Prints it if LOCAL_PATH is omitted."));
                 history.push(String::from("  NODE_ID_OR_ALIAS can be the full hex ID or a short alias like peer1 — see PEERS."));
                 return;
             }
@@ -2288,14 +2810,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         }
                     }
                 }
-                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
+                Err(e) => history.push(alloc::format!("Error: {}", e.describe())),
             }
         }
         "DFSPUT" => {
             // DFSPUT <local_path> <node_id_hex> <remote_path>
             if parts.len() < 4 {
                 history.push(String::from("Usage: DFSPUT [local_path] [node_id_or_alias] [remote_path]"));
-                history.push(String::from("  Uploads LOCAL_PATH to REMOTE_PATH on the given node."));
+                history.push(String::from("  Uploads LOCAL_PATH to REMOTE_PATH in the given node's shared folder (/mesh there)."));
                 history.push(String::from("  NODE_ID_OR_ALIAS can be the full hex ID or a short alias like peer1 — see PEERS."));
                 return;
             }
@@ -2312,7 +2834,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), typed[3].trim_start_matches('/'));
             match crate::net::distributed::DistributedFs::write_file(&net_path, &data) {
                 Ok(()) => history.push(alloc::format!("  Sent {} bytes to {}", data.len(), net_path)),
-                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
+                Err(e) => history.push(alloc::format!("Error: {}", e.describe())),
             }
         }
         "MODE" => {
@@ -2335,13 +2857,21 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         Err(e) => history.push(alloc::format!("mode: {}", e)),
                     }
                 }
-                _ => {
-                    let mode = crate::security::policy::POLICY.lock().get_mode();
-                    history.push(alloc::format!("  Current mode: {:?}", mode));
-                    history.push(String::from("  Usage: MODE [SECURITY|PERFORMANCE]"));
+                "APP" => mode_app_command(&parts, history),
+                "DONE" => {
+                    // The follow-or-stay popup's Done (gui::mode_dialog).
+                    let lines = crate::native::mode::finish_popup();
+                    if lines.is_empty() {
+                        history.push(String::from("  No mode choice is waiting."));
+                    }
+                    for l in lines {
+                        history.push(alloc::format!("  {}", l));
+                    }
                 }
+                _ => mode_status(history),
             }
         }
+        "FIREWALL" => firewall_command(&parts, &typed, history),
         "WIFI" => {
             // The Intel 7265 Wi-Fi card (iwlwifi.rs).
             history.extend(crate::drivers::net::iwlwifi::command(&typed[1..]));

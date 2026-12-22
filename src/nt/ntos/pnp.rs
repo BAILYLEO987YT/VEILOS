@@ -80,6 +80,9 @@ pub struct PnpDevice {
     /// The device's interrupt vector, and whether it is message-signaled.
     pub vector: Option<u8>,
     pub message: Option<(u64, u32)>,
+    /// Where its MSI-X vector table is mapped, when the message is an MSI-X
+    /// entry (0 for MSI): `steer_interrupts_off` rewrites the entry there.
+    pub msix_table: u64,
     pub driver: String,
     pub driver_object: usize,
     /// "PCI\VEN_xxxx&DEV_xxxx&SUBSYS_xxxxxxxx&REV_xx".
@@ -332,16 +335,21 @@ fn list_size(list: *const u8) -> usize {
     CM_LIST_DESCRIPTORS + unsafe { rd::<u32>(list, 0x10) } as usize * CM_DESCRIPTOR_SIZE
 }
 
-/// Point the device's MSI, or MSI-X entry 0, at `vector` on this CPU.
-/// The message's (address, data), or None if it has neither.
-fn route_msi(pci: &PciDevice, vector: u8) -> Option<(u64, u32)> {
+/// Point the device's MSI, or MSI-X entry 0, at `vector` on this CPU, or
+/// the least busy CPU nothing is reserved on if this one is reserved
+/// (perf.cores). The message's (address, data) and where the MSI-X table is
+/// mapped (0 for MSI), or None if it has neither.
+fn route_msi(pci: &PciDevice, vector: u8) -> Option<((u64, u32), u64)> {
     if crate::arch::smp::LAPIC_BASE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
         return None;
     }
-    let apic = u8::try_from(crate::arch::smp::current_apic_id()).ok()?;
+    let here = crate::arch::smp::cpu_index();
+    let cpu = crate::arch::smp::unreserved_or(here, 0);
+    let apic = crate::arch::smp::apic_id_of(cpu).unwrap_or_else(crate::arch::smp::current_apic_id);
+    let apic = u8::try_from(apic).ok()?;
     let addr = 0xFEE0_0000u64 | (apic as u64) << 12;
     if pci.enable_msi(vector, apic) {
-        return Some((addr, vector as u32));
+        return Some(((addr, vector as u32), 0));
     }
     let m = pci.msix()?;
     let table = pci.bar(m.table_bar as usize).mem_base()? + m.table_offset as u64;
@@ -349,7 +357,49 @@ fn route_msi(pci: &PciDevice, vector: u8) -> Option<(u64, u32)> {
     if page == 0 {
         return None;
     }
-    pci.enable_msix(page + (table & 0xFFF), vector, apic).then_some((addr, vector as u32))
+    let va = page + (table & 0xFFF);
+    pci.enable_msix(va, vector, apic).then_some(((addr, vector as u32), va))
+}
+
+/// Move every Windows driver's device interrupt that goes to a CPU in
+/// `avoid` (CPUs just reserved for an app, perf.cores) to the least busy
+/// CPU nothing is reserved on. The handler's vector is the same on every
+/// CPU (the IDT is shared), so only the message's destination changes. How
+/// many were moved.
+pub fn steer_interrupts_off(avoid: u64) -> usize {
+    use crate::arch::smp;
+    let mut moved = 0;
+    for d in DEVICES.lock().iter_mut() {
+        let Some((addr, data)) = d.message else { continue };
+        let apic = ((addr >> 12) & 0xFF) as u32;
+        let Some(cpu) = (0..smp::MAX_CPUS).find(|&c| smp::apic_id_of(c) == Some(apic)) else { continue };
+        if avoid & (1u64 << cpu) == 0 {
+            continue;
+        }
+        let to = smp::unreserved_or(cpu, 0);
+        let Some(new_apic) = smp::apic_id_of(to).and_then(|a| u8::try_from(a).ok()) else { continue };
+        let new_addr = 0xFEE0_0000u64 | (new_apic as u64) << 12;
+        let a = d.pci.address();
+        if d.msix_table == 0 {
+            // MSI: the address is one dword; the data (the vector) stays.
+            let Some(m) = d.pci.msi() else { continue };
+            a.write_u32(m.offset + 4, new_addr as u32);
+        } else {
+            // MSI-X entry 0: masked while its address is written.
+            let e = d.msix_table as *mut u32;
+            unsafe {
+                let ctl = e.add(3).read_volatile();
+                e.add(3).write_volatile(ctl | 1);
+                e.add(0).write_volatile(new_addr as u32);
+                e.add(1).write_volatile(0);
+                e.add(3).write_volatile(ctl);
+            }
+        }
+        d.message = Some((new_addr, data));
+        crate::serial_println!("[PNP] {} ({}): interrupt moved from CPU {} to CPU {} (CPU {} reserved)", d.pdo_name, d.driver, cpu, to, cpu);
+        moved += 1;
+    }
+    moved
 }
 
 fn unroute_msi(pci: &PciDevice) {
@@ -437,6 +487,7 @@ fn new_pdo(hal_id: usize, pci: &PciDevice) -> Result<*mut u8, String> {
         pdo_name,
         vector: None,
         message: None,
+        msix_table: 0,
         driver: String::new(),
         driver_object: 0,
         device_id,
@@ -760,7 +811,9 @@ fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice
     // A Windows driver's device reaches only memory granted for its DMA.
     crate::hal::vtd::isolate(pci.bus, pci.device, pci.function);
     let vector = super::intr::alloc_vector();
-    let message = vector.and_then(|v| route_msi(pci, v));
+    let routed = vector.and_then(|v| route_msi(pci, v));
+    let message = routed.map(|r| r.0);
+    let msix_table = routed.map_or(0, |r| r.1);
     let vector = match (vector, message) {
         (Some(v), None) => {
             super::intr::free_vector(v);
@@ -773,6 +826,7 @@ fn add_device(name: &str, drv: *mut u8, add: u64, hal_id: usize, pci: &PciDevice
     with_device(pdo, |d| {
         d.vector = vector;
         d.message = message;
+        d.msix_table = msix_table;
         d.driver = String::from(name);
         d.driver_object = drv as usize;
         d.device_id = device_id;
@@ -853,6 +907,7 @@ fn remove_record(pdo: *mut u8) {
         let r = (d.hal_id, d.pci.clone(), d.vector, d.raw, d.translated);
         d.vector = None;
         d.message = None;
+        d.msix_table = 0;
         d.driver = String::new();
         d.driver_object = 0;
         d.raw = 0;

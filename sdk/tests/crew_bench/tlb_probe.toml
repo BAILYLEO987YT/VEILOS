@@ -1,0 +1,7 @@
+# tlb_probe (C): pins its reader thread, CPU 0 included if need be.
+name = "tlb_probe"
+id = "org.veilos.tests.tlb_probe"
+version = "1.0"
+abi = "1.1"
+abilities = ["crew", "crew.all_cpus"]
+placement = "default"

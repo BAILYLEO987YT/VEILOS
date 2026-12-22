@@ -1,0 +1,8 @@
+# crew_bench (C): a worker on every CPU, CPU 0 included (crew.all_cpus),
+# for step N2's ≥3.5× on 4 CPUs.
+name = "crew_bench (C)"
+id = "org.veilos.tests.crew_bench_c"
+version = "1.0"
+abi = "1.1"
+abilities = ["crew", "crew.all_cpus"]
+placement = "default"

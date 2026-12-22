@@ -13,8 +13,8 @@
 //   [20..24] thread_id:           u32
 //   [24..28] step_index:          u32
 //   [28]     is_native:           u8  (1 = native, 0 = Win32)
-//   [29..31] _pad:                [u8; 2]
-//   [31..32] _pad:                u8
+//   [29]     kind:                u8  (0 = a terminal command, 1 = a mesh kernel)
+//   [30..32] _pad:                [u8; 2]
 //   [32..40] timeout_ms:          u64
 //   [40..48] capability_requirements: u64
 //   [48..52] input_data_len:      u32
@@ -24,19 +24,27 @@
 //     for each path:
 //       path_len:                 u16
 //       path_bytes:               [u8; path_len]
+//   then, for a mesh kernel (kind 1, NATIVE_ABI_DESIGN.md §5):
+//     module_hash:                [u8; 32]  (SHA-256 of the module, a native exe)
+//     module_len:                 u32
+//     export_len:                 u16
+//     export:                     [u8; export_len]  (the kernel's export)
 //
 // TaskResult wire format:
 //   [0..8]   magic:               u64 = 0x564C_5241_5355_0001  ("VLRASU\x00\x01")
 //   [8..16]  job_id:              u64
 //   [16..20] step_index:          u32
 //   [20]     success:             u8
-//   [21..23] _pad:                [u8; 2]
-//   [23..24] _pad:                u8
+//   [21]     has_failure:         u8  (1: the reason and code below follow)
+//   [22..24] _pad:                [u8; 2]
 //   [24..28] output_data_len:     u32
 //   [28..]   output_data:         [u8; output_data_len]
 //   after output_data:
 //     error_msg_len:              u16
 //     error_msg:                  [u8; error_msg_len]  (empty when success==1)
+//   then, if has_failure (a mesh kernel's result):
+//     reason:                     u32  (veil_abi::mesh_fail)
+//     code:                       i32  (what the kernel returned)
 
 #![allow(dead_code)]
 
@@ -83,7 +91,22 @@ pub struct TaskCapsule {
     /// Bitfield of distributed::CAP_* flags the receiving node must
     /// advertise in its capability mask.
     pub capability_requirements: u64,
+    /// A mesh kernel (kind 1); None: a terminal command (kind 0), the
+    /// `REMOTE` shell command's capsule.
+    pub kernel: Option<KernelSpec>,
 }
+
+/// What a mesh kernel capsule runs: `export` of the module whose SHA-256 is
+/// `module_hash`, on `input_data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelSpec {
+    pub module_hash: [u8; 32],
+    pub module_len: u32,
+    pub export: String,
+}
+
+pub const KIND_COMMAND: u8 = 0;
+pub const KIND_KERNEL: u8 = 1;
 
 impl TaskCapsule {
     /// Create a new capsule.  `job_id` is assigned by the OffloadBroker.
@@ -108,6 +131,7 @@ impl TaskCapsule {
             asset_paths,
             timeout_ms,
             capability_requirements: cap_reqs,
+            kernel: None,
         }
     }
 
@@ -135,7 +159,8 @@ impl TaskCapsule {
         out.extend_from_slice(&self.thread_id.to_le_bytes());      // [20..24]
         out.extend_from_slice(&self.step_index.to_le_bytes());     // [24..28]
         out.push(if self.is_native { 1 } else { 0 });              // [28]
-        out.extend_from_slice(&[0u8; 3]);                          // [29..32] pad
+        out.push(if self.kernel.is_some() { KIND_KERNEL } else { KIND_COMMAND }); // [29]
+        out.extend_from_slice(&[0u8; 2]);                          // [30..32] pad
         out.extend_from_slice(&self.timeout_ms.to_le_bytes());     // [32..40]
         out.extend_from_slice(                                      // [40..48]
             &self.capability_requirements.to_le_bytes());
@@ -154,6 +179,15 @@ impl TaskCapsule {
             out.extend_from_slice(&pb[..plen as usize]);
         }
 
+        if let Some(k) = &self.kernel {
+            let eb = k.export.as_bytes();
+            let elen = eb.len().min(u16::MAX as usize);
+            out.extend_from_slice(&k.module_hash);
+            out.extend_from_slice(&k.module_len.to_le_bytes());
+            out.extend_from_slice(&(elen as u16).to_le_bytes());
+            out.extend_from_slice(&eb[..elen]);
+        }
+
         out
     }
 
@@ -170,7 +204,8 @@ impl TaskCapsule {
         let thread   = u32::from_le_bytes(data[20..24].try_into().ok()?);
         let step     = u32::from_le_bytes(data[24..28].try_into().ok()?);
         let native   = data[28] != 0;
-        // [29..32] padding — skip
+        let kind     = data[29];
+        // [30..32] padding — skip
         let timeout  = u64::from_le_bytes(data[32..40].try_into().ok()?);
         let cap_reqs = u64::from_le_bytes(data[40..48].try_into().ok()?);
         let inp_len  = u32::from_le_bytes(data[48..52].try_into().ok()?) as usize;
@@ -199,6 +234,22 @@ impl TaskCapsule {
             cursor += plen;
         }
 
+        let kernel = match kind {
+            KIND_COMMAND => None,
+            KIND_KERNEL => {
+                if data.len() < cursor + 38 { return None; }
+                let module_hash: [u8; 32] = data[cursor..cursor + 32].try_into().ok()?;
+                let module_len = u32::from_le_bytes(data[cursor + 32..cursor + 36].try_into().ok()?);
+                let elen = u16::from_le_bytes(data[cursor + 36..cursor + 38].try_into().ok()?) as usize;
+                cursor += 38;
+                if data.len() < cursor + elen { return None; }
+                let export = String::from(core::str::from_utf8(&data[cursor..cursor + elen]).ok()?);
+                Some(KernelSpec { module_hash, module_len, export })
+            }
+            // A kind this node doesn't know: not something to run.
+            _ => return None,
+        };
+
         Some(Self {
             job_id,
             owner_pid: owner,
@@ -209,6 +260,7 @@ impl TaskCapsule {
             asset_paths,
             timeout_ms: timeout,
             capability_requirements: cap_reqs,
+            kernel,
         })
     }
 
@@ -240,11 +292,14 @@ pub struct TaskResult {
     pub output_data: Vec<u8>,
     /// Human-readable error message when `success == false`.
     pub error_msg:   Option<String>,
+    /// A mesh kernel's failure: (veil_abi::mesh_fail reason, the kernel's
+    /// code).
+    pub failure:     Option<(u32, i32)>,
 }
 
 impl TaskResult {
     pub fn ok(job_id: u64, step_index: u32, output: Vec<u8>) -> Self {
-        Self { job_id, step_index, success: true, output_data: output, error_msg: None }
+        Self { job_id, step_index, success: true, output_data: output, error_msg: None, failure: None }
     }
 
     pub fn err(job_id: u64, step_index: u32, msg: &str) -> Self {
@@ -252,7 +307,14 @@ impl TaskResult {
             job_id, step_index, success: false,
             output_data: Vec::new(),
             error_msg: Some(String::from(msg)),
+            failure: None,
         }
+    }
+
+    /// A mesh kernel that didn't give an output: why (veil_abi::mesh_fail),
+    /// and what it returned.
+    pub fn kernel_failed(job_id: u64, reason: u32, code: i32, msg: &str) -> Self {
+        Self { failure: Some((reason, code)), ..Self::err(job_id, 0, msg) }
     }
 
     // ----------------------------------------------------------------
@@ -270,11 +332,16 @@ impl TaskResult {
         out.extend_from_slice(&self.job_id.to_le_bytes());          // [8..16]
         out.extend_from_slice(&self.step_index.to_le_bytes());      // [16..20]
         out.push(if self.success { 1 } else { 0 });                 // [20]
-        out.extend_from_slice(&[0u8; 3]);                           // [21..24] pad
+        out.push(self.failure.is_some() as u8);                     // [21]
+        out.extend_from_slice(&[0u8; 2]);                           // [22..24] pad
         out.extend_from_slice(&out_len.to_le_bytes());              // [24..28]
         out.extend_from_slice(&self.output_data);
         out.extend_from_slice(&err_len.to_le_bytes());
         out.extend_from_slice(&err_bytes[..err_len as usize]);
+        if let Some((reason, code)) = self.failure {
+            out.extend_from_slice(&reason.to_le_bytes());
+            out.extend_from_slice(&code.to_le_bytes());
+        }
         out
     }
 
@@ -286,7 +353,8 @@ impl TaskResult {
         let job_id     = u64::from_le_bytes(data[8..16].try_into().ok()?);
         let step_index = u32::from_le_bytes(data[16..20].try_into().ok()?);
         let success    = data[20] != 0;
-        // [21..24] padding
+        let has_failure = data[21] != 0;
+        // [22..24] padding
         let out_len    = u32::from_le_bytes(data[24..28].try_into().ok()?) as usize;
 
         let mut cursor = 28usize;
@@ -303,8 +371,18 @@ impl TaskResult {
         } else {
             None
         };
+        cursor += err_len;
 
-        Some(Self { job_id, step_index, success, output_data, error_msg })
+        let failure = if has_failure {
+            if data.len() < cursor + 8 { return None; }
+            let reason = u32::from_le_bytes(data[cursor..cursor + 4].try_into().ok()?);
+            let code = i32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().ok()?);
+            Some((reason, code))
+        } else {
+            None
+        };
+
+        Some(Self { job_id, step_index, success, output_data, error_msg, failure })
     }
 }
 

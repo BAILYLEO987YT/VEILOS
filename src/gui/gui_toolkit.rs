@@ -94,7 +94,7 @@ pub enum WidgetEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeKind { Dark, Light, HighContrast, Veil }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
     pub background:    Color,   // Main window / panel background
     pub surface:       Color,   // Raised surfaces (cards, inputs)

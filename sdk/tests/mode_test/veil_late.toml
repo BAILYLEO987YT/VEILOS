@@ -1,0 +1,12 @@
+# mode_late: step N9's switch test, the app that never answers.
+name = "mode_late (C)"
+id = "org.veilos.tests.mode_late"
+version = "1.0"
+abi = "1.5"
+abilities = ["crew"]
+
+[mode.security]
+grants = ["sec.drop"]
+
+[mode.performance]
+grants = ["perf.writeback"]
