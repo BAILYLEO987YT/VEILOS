@@ -530,6 +530,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::sys::timezone::load();
     // The volume, mute and output kept (audio.rs).
     crate::drivers::audio::load_settings();
+    crate::net::distributed::load_pairs();
     // The network's settings kept: DHCP or an address given, DNS.
     crate::net::netconfig::load();
     // The sign-in screen's keyboard layouts (each user's come at sign-in).

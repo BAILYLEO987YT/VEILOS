@@ -46,7 +46,6 @@ use crate::gui::ui::screen_w;
 use crate::gfx::graphics::Color;
 use crate::gui::gui_toolkit::{Widget, Renderer, Rect, ThemeKind, ACTIVE_THEME};
 use crate::net::distributed::NodeId;
-use smoltcp::wire::Ipv4Address;
 
 // Tracking for input state when the executor is frozen.
 static LAST_MB: AtomicBool = AtomicBool::new(false);
@@ -2500,8 +2499,6 @@ pub struct PendingRoleDialog {
     pub visible: bool,
     /// The ID of the node that initiated the request.
     pub requestor_id: NodeId,
-    /// The IP address the response should be sent to.
-    pub target_ip: Ipv4Address,
     /// The role type being requested.
     pub proposed_type: crate::net::distributed::NodeType,
     /// When the request expires (tick in ms). 10 minute timeout.
@@ -2513,16 +2510,14 @@ impl PendingRoleDialog {
         Self {
             visible: false,
             requestor_id: crate::net::distributed::NodeId([0; 8]),
-            target_ip: Ipv4Address::new(0, 0, 0, 0),
             proposed_type: crate::net::distributed::NodeType::Unknown,
             expires: 0,
         }
     }
 
-    pub fn show_request(&mut self, requestor: crate::net::distributed::NodeId, responder_ip: Ipv4Address, proposed: crate::net::distributed::NodeType) {
+    pub fn show_request(&mut self, requestor: crate::net::distributed::NodeId, proposed: crate::net::distributed::NodeType) {
         self.visible = true;
         self.requestor_id = requestor;
-        self.target_ip = responder_ip;
         self.proposed_type = proposed;
         // 10 minute timeout (600000 ms)
         self.expires = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + 600_000;
@@ -2542,14 +2537,14 @@ impl PendingRoleDialog {
             let mut mesh = crate::net::distributed::NODE_MESH.lock();
             if mesh.local_type != crate::net::distributed::NodeType::Controller {
                 drop(mesh);
-                crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, false);
+                crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(&self.requestor_id, false);
                 crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Can't concede — you're not the Controller anymore.");
                 return;
             }
             mesh.local_type = crate::net::distributed::NodeType::Tenant;
             mesh.update_capabilities_for_type();
             drop(mesh);
-            crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, true);
+            crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(&self.requestor_id, true);
             crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
             crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Ceded Controller role — demoted to Tenant.");
             return;
@@ -2557,7 +2552,6 @@ impl PendingRoleDialog {
 
         // Normal case: we're being asked to adopt a role ourselves.
         crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(
-            self.target_ip,
             &self.requestor_id,
             true,
         );
@@ -2572,7 +2566,6 @@ impl PendingRoleDialog {
         self.visible = false;
         // Send denial to the requester
         crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(
-            self.target_ip,
             &self.requestor_id,
             false,
         );
