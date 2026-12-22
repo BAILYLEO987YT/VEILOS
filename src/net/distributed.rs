@@ -66,7 +66,6 @@ use core::sync::atomic::Ordering;
 use crate::println;
 use crate::net::network::{NETWORK, is_ready, NetResult, NetError, NetworkStack};
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
-use crate::net::pairing::{self, Guest, Host, Me, Pair};
 
 // =====================================================================
 // -----| Part 1 — Constants & Ports |-----
@@ -162,9 +161,6 @@ pub enum MessageType {
     NodeBye           = 0x03,
     RelayRegister     = 0x04,
     RelayForward      = 0x05,
-    /// "I'm here", to the whole network: the only message that is neither
-    /// sealed nor part of pairing. Trusted for nothing.
-    Beacon            = 0x06,
 
     // Distributed filesystem
     DfsReadRequest    = 0x10,
@@ -212,13 +208,6 @@ pub enum MessageType {
     ClusterRoleRequest   = 0x68,
     ClusterRoleResponse  = 0x69,
 
-    // Pairing (pairing.rs)
-    PairStart            = 0x70,
-    PairAnswer           = 0x71,
-    PairConfirm          = 0x72,
-    PairDone             = 0x73,
-    Refused              = 0x74,
-
     Unknown           = 0xFF,
 }
 
@@ -230,7 +219,6 @@ impl MessageType {
             0x03 => Self::NodeBye,
             0x04 => Self::RelayRegister,
             0x05 => Self::RelayForward,
-            0x06 => Self::Beacon,
             0x10 => Self::DfsReadRequest,
             0x11 => Self::DfsReadResponse,
             0x12 => Self::DfsWriteRequest,
@@ -265,11 +253,6 @@ impl MessageType {
             0x67 => Self::ClusterTypeUpdate,
             0x68 => Self::ClusterRoleRequest,
             0x69 => Self::ClusterRoleResponse,
-            0x70 => Self::PairStart,
-            0x71 => Self::PairAnswer,
-            0x72 => Self::PairConfirm,
-            0x73 => Self::PairDone,
-            0x74 => Self::Refused,
             _    => Self::Unknown,
         }
     }
@@ -437,142 +420,6 @@ fn encode_relay_register(node_id: &NodeId, node_type: NodeType, caps: u32, hostn
 // -----| Part 6 — Node Mesh Manager |-----
 // =====================================================================
 
-/// A PC showing a pairing code, by its beacon.
-struct Nearby {
-    id: NodeId,
-    ip: Ipv4Address,
-}
-
-/// Bytes a request or an answer may have.
-const MAX_FRAME: usize = 16 << 20;
-/// Without progress for this long, a connection is given up.
-const STALLED_MS: u64 = 15_000;
-/// The same for one that hasn't said who it is.
-const STRANGER_MS: u64 = 3_000;
-
-/// One listening port. It serves one connection at a time: a request in, its
-/// answer out, both as [length u32][frame]. Another waits in `next`: a PC's
-/// second request may come before the first one's connection is put away.
-struct Server {
-    port: u16,
-    tag: &'static str,
-    handle: Option<smoltcp::iface::SocketHandle>,
-    next: Option<smoltcp::iface::SocketHandle>,
-    warned: bool,
-    /// When something last arrived or left.
-    progress: u64,
-    inbox: Vec<u8>,
-    /// A request was handed out and is being worked on.
-    busy: bool,
-    reply: Option<Vec<u8>>,
-    sent: usize,
-}
-
-impl Server {
-    const fn new(port: u16, tag: &'static str) -> Self {
-        Server { port, tag, handle: None, next: None, warned: false, progress: 0, inbox: Vec::new(), busy: false, reply: None, sent: 0 }
-    }
-
-    /// Done with this connection: on to the next.
-    fn close(&mut self, stack: &mut NetworkStack) {
-        if let Some(h) = self.handle.take() {
-            stack.close_socket(h);
-        }
-        self.handle = self.next.take();
-        self.progress = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-        self.inbox = Vec::new();
-        self.reply = None;
-        self.busy = false;
-        self.sent = 0;
-    }
-
-    fn listen(&mut self, stack: &mut NetworkStack) -> Option<smoltcp::iface::SocketHandle> {
-        let opened = stack.open_tcp(0).and_then(|h| stack.tcp_listen(h, self.port).map(|_| h).inspect_err(|_| stack.close_socket(h)));
-        if let (Err(e), false) = (&opened, self.warned) {
-            self.warned = true;
-            crate::serial_println!("[DIST/{}] can't listen on port {}: {:?}", self.tag, self.port, e);
-        }
-        opened.ok()
-    }
-
-    fn answer(&mut self, frame: &[u8]) {
-        let mut r = (frame.len() as u32).to_le_bytes().to_vec();
-        r.extend_from_slice(frame);
-        self.reply = Some(r);
-        self.busy = false;
-        self.sent = 0;
-        self.progress = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-    }
-
-    /// Move things along; a whole request if one has arrived. `known`: is it
-    /// from a PC we are paired with (by what it says: `pairing::open` tells)?
-    fn poll(&mut self, stack: &mut NetworkStack, now: u64, known: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
-        use smoltcp::socket::tcp::State;
-        if self.handle.is_none() {
-            self.handle = self.listen(stack);
-        }
-        let h = self.handle?;
-        let state = stack.tcp_state(h);
-        if state != State::Listen && self.next.is_none() {
-            self.next = self.listen(stack);
-        }
-        if state == State::Listen {
-            self.progress = now;
-            return None;
-        }
-        if self.busy {
-            return None;
-        }
-        let friend = self.reply.is_some() || self.inbox.len() >= 17 && known(&self.inbox[4..]);
-        if !stack.tcp_is_active(h) || now.saturating_sub(self.progress) > if friend { STALLED_MS } else { STRANGER_MS } {
-            self.close(stack);
-            return None;
-        }
-        if let Some(reply) = &self.reply {
-            if self.sent < reply.len() {
-                if let Ok(n) = stack.tcp_send(h, &reply[self.sent..]) {
-                    if n > 0 {
-                        self.sent += n;
-                        self.progress = now;
-                    }
-                }
-            } else if stack.tcp_send_queue_len(h) == 0 {
-                // It has all arrived.
-                self.close(stack);
-            }
-            return None;
-        }
-        if state != State::Established {
-            return None;
-        }
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stack.tcp_recv(h, &mut buf) {
-            if n == 0 {
-                break;
-            }
-            self.inbox.extend_from_slice(&buf[..n]);
-            self.progress = now;
-        }
-        if self.inbox.len() < 4 + 13 {
-            return None;
-        }
-        // A stranger may say little: what pairing takes.
-        let len = u32::from_le_bytes(self.inbox[..4].try_into().unwrap()) as usize;
-        if len > if known(&self.inbox[4..]) { MAX_FRAME } else { 256 } {
-            crate::serial_println!("[DIST/{}] {:?} isn't paired with this PC: refused", self.tag, stack.tcp_remote_endpoint(h));
-            self.answer(&encode_message(MessageType::Refused, &[]));
-            return None;
-        }
-        if self.inbox.len() < 4 + len {
-            return None;
-        }
-        self.busy = true;
-        let frame = self.inbox[4..4 + len].to_vec();
-        self.inbox = Vec::new();
-        Some(frame)
-    }
-}
-
 pub struct NodeMesh {
     pub local_id:      NodeId,
     pub local_type:    NodeType,
@@ -594,20 +441,31 @@ pub struct NodeMesh {
     /// Set while we have an outstanding "make me Controller" request awaiting
     /// a response from whoever we currently believe is the Controller.
     pending_promotion: bool,
-    /// This start of this PC, and the last number its messages used
-    /// (pairing.rs).
-    boot: [u8; 16],
-    seq: u64,
-    /// The PCs this one is paired with: the only ones it answers. With none,
-    /// and no pairing going on, the mesh is off: no socket, not a word.
-    pairs: Vec<Pair>,
-    /// Showing a code.
-    host: Option<Host>,
-    /// Looking for a PC that shows one, until then.
-    listen_until: u64,
-    nearby: Vec<Nearby>,
-    /// Files, then commands.
-    servers: [Server; 2],
+    /// Listening TCP sockets for the DFS and remote-exec servers. Each
+    /// handles one connection at a time — plenty for a hobby mesh — and gets
+    /// torn down and reopened (back into Listen state) after each request.
+    dfs_listen_handle:  Option<smoltcp::iface::SocketHandle>,
+    exec_listen_handle: Option<smoltcp::iface::SocketHandle>,
+    dfs_listen_warned:  bool,
+    exec_listen_warned: bool,
+    /// What each listener's state line (DFS, EXEC) last said: a line is
+    /// logged when its state or remote end changes, not on a timer.
+    listener_logged: [Option<(smoltcp::socket::tcp::State, Option<IpEndpoint>)>; 2],
+    /// Tick at which the *current connection* on this listener left the
+    /// Listen state, if any — None while it's just sitting idle waiting
+    /// for a connection. Used to detect a connection that's genuinely
+    /// stuck (accepted but never produces a request), without punishing a
+    /// listener that simply sat idle in Listen for a long time before a
+    /// perfectly normal connection finally arrived.
+    dfs_conn_started_at:  Option<u64>,
+    exec_conn_started_at: Option<u64>,
+    /// Set once a response has been queued via tcp_send() and we're
+    /// waiting for it to actually drain out of the send buffer before
+    /// calling close_socket() — closing immediately after tcp_send()
+    /// destroys the socket before smoltcp gets a chance to transmit
+    /// whatever was still queued, silently discarding the response.
+    dfs_awaiting_close:  bool,
+    exec_awaiting_close: bool,
 }
 
 
@@ -630,18 +488,20 @@ impl NodeMesh {
             sockets_initialized: false,
             mac_updated: false,
             pending_promotion: false,
-            boot: [0; 16],
-            seq: 0,
-            pairs: Vec::new(),
-            host: None,
-            listen_until: 0,
-            nearby: Vec::new(),
-            servers: [Server::new(DFS_PORT, "DFS"), Server::new(EXEC_PORT, "EXEC")],
+            dfs_listen_handle: None,
+            exec_listen_handle: None,
+            dfs_listen_warned: false,
+            exec_listen_warned: false,
+            listener_logged: [None; 2],
+            dfs_conn_started_at: None,
+            exec_conn_started_at: None,
+            dfs_awaiting_close: false,
+            exec_awaiting_close: false,
         }
     }
 
     pub fn init_sockets(&mut self) {
-        crate::security::entropy::fill(&mut self.boot);
+        println!("[DIST] init_sockets: sockets will be created on first tick");
         self.sockets_initialized = true;
     }
 
@@ -651,7 +511,6 @@ impl NodeMesh {
     pub fn update_mac(&mut self, mac: &[u8; 6]) {
         if self.mac_updated { return; }
         self.local_id = NodeId::from_mac(mac);
-        self.hostname = alloc::format!("VEILOS-{:02X}{:02X}", mac[4], mac[5]);
         self.mac_updated = true;
         // serial_println! (not println!) so this is visible in the
         // vm*_serial.log capture, not just the in-VM VGA console.
@@ -683,7 +542,7 @@ impl NodeMesh {
                 }
             }
         }
-        self.pairs.iter().find(|p| p.name.eq_ignore_ascii_case(s)).map(|p| NodeId(p.id)).or_else(|| NodeId::from_hex(s))
+        NodeId::from_hex(s)
     }
 
     pub fn find_controller_peer(&self) -> Option<NodeId> {
@@ -843,15 +702,6 @@ impl NodeMesh {
         // Update capabilities based on node type (resource advertisement)
         self.update_capabilities_for_type();
 
-        if self.host.as_ref().is_some_and(|h| h.over(current_tick)) {
-            self.host = None;
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "The pairing code is no longer good.");
-        }
-        if !self.active(current_tick) {
-            self.close_sockets();
-            return;
-        }
-
         // Send LAN announcement broadcast.
         if current_tick.wrapping_sub(self.last_announce) >= ANNOUNCE_INTERVAL {
             self.send_lan_announcement();
@@ -898,6 +748,7 @@ impl NodeMesh {
                     match stack.udp_recv(handle, &mut buf) {
                         Ok((len, endpoint)) => {
                             if let smoltcp::wire::IpAddress::Ipv4(ip) = endpoint.addr {
+                                crate::serial_println!("[DIST] Received {} bytes from {}", len, ip);
                                 packets.push((buf[..len].to_vec(), ip));
                             }
                         }
@@ -907,173 +758,364 @@ impl NodeMesh {
             }
         }
 
-        for (pkt, ip) in packets {
-            self.handle_udp_packet(&pkt, ip);
-        }
-    }
-
-    /// Paired, pairing or looking for a PC to pair with?
-    fn active(&self, now: u64) -> bool {
-        self.sockets_initialized && (!self.pairs.is_empty() || self.host.is_some() || now < self.listen_until)
-    }
-
-    fn close_sockets(&mut self) {
-        if self.udp_listen_handle.is_none() && self.announce_handle.is_none() && self.servers.iter().all(|s| s.handle.is_none()) {
-            return;
-        }
-        if let Some(stack) = NETWORK.lock().as_mut() {
-            for h in [self.udp_listen_handle.take(), self.announce_handle.take()].into_iter().flatten() {
-                stack.close_socket(h);
+            for (pkt, ip) in packets {
+                crate::serial_println!("[DIST] TICK processing incoming packet from {} ({} bytes)", ip, pkt.len());
+                if pkt.len() >= 12 {
+                    let magic = u32::from_le_bytes(pkt[0..4].try_into().unwrap_or([0;4]));
+                    let length = u32::from_le_bytes(pkt[4..8].try_into().unwrap_or([0;4]));
+                    let msg_type = u32::from_le_bytes(pkt[8..12].try_into().unwrap_or([0;4]));
+                    crate::serial_println!("[DIST]   magic={:#x} len={} type={:#x}", magic, length, msg_type);
+                }
+                self.handle_udp_packet(&pkt, ip);
             }
-            for s in self.servers.iter_mut() {
-                s.close(stack);
-                s.close(stack); // (and the one waiting)
-            }
-        }
-        self.peers.clear();
-        crate::serial_println!("[DIST] not paired with any PC: the mesh is off");
     }
 
-    fn me(&self) -> Me {
-        Me { id: self.local_id.0, boot: self.boot }
-    }
-
-    fn seal(&mut self, to: &NodeId, channel: u8, plain: &[u8]) -> Option<(u64, Vec<u8>)> {
-        self.seq += 1;
-        let pair = self.pairs.iter().find(|p| p.id == to.0)?;
-        Some((self.seq, pairing::seal(&self.me(), pair, channel, self.seq, plain)?))
-    }
-
-    /// A whole request on one of the servers, if there is one: which, and
-    /// the frame. It isn't worked on here: a command may lock NODE_MESH
-    /// itself (DIAG, PEERS), so that is for after this lock
-    /// (`service_mesh_once`).
-    fn poll_servers(&mut self) -> Option<(usize, Vec<u8>)> {
-        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-        if !is_ready() || !self.active(now) {
-            return None;
-        }
+    /// Accept and service one pending DFS or exec request per tick, on each
+    /// of the two listening sockets. Each socket is single-connection: after
+    /// handling a request it's torn down and reopened into Listen state so
+    /// the next caller can connect. That's plenty of throughput for the
+    /// occasional remote file/exec request this mesh handles.
+    /// Services listener bookkeeping (open/reopen, flush-then-close,
+    /// stuck-connection recovery) and, if a request has fully arrived,
+    /// reads and returns its raw bytes — but does NOT process it. Processing
+    /// (running it through DistributedFs::handle_request / handle_exec_request)
+    /// must happen *after* the caller drops the NODE_MESH lock this method
+    /// was called under, since exec'd commands can themselves need to lock
+    /// NODE_MESH (e.g. DIAG, PEERS) — doing that here, still inside this
+    /// method's implicit lock, deadlocks the whole node solid (this is
+    /// exactly what happened before this was split out: the log just stops
+    /// dead mid-request, because tick() itself never returns again). Use
+    /// `service_mesh_once()` rather than calling this directly.
+    fn poll_dfs_exec_servers(&mut self) -> Option<(bool, smoltcp::iface::SocketHandle, Vec<u8>)> {
+        if !is_ready() { return None; }
         let mut net = NETWORK.lock();
         let stack = net.as_mut()?;
-        let pairs = &self.pairs;
-        let known = |frame: &[u8]| pairing::sender(frame).is_some_and(|id| pairs.iter().any(|p| p.id == id));
-        self.servers.iter_mut().enumerate().find_map(|(i, s)| Some((i, s.poll(stack, now, &known)?)))
-    }
+        {
+            // Finish closing a connection whose response has fully drained
+            // out of the send buffer. Checked first, before anything else,
+            // so a listener that's just waiting to flush isn't mistaken
+            // for one that needs (re)opening.
+            if self.dfs_awaiting_close {
+                if let Some(h) = self.dfs_listen_handle {
+                    if stack.tcp_send_queue_len(h) == 0 || !stack.tcp_is_active(h) {
+                        crate::serial_println!("[DIST/DFS] Response flushed, closing connection");
+                        stack.close_socket(h);
+                        self.dfs_listen_handle = None;
+                        self.dfs_awaiting_close = false;
+                        self.dfs_conn_started_at = None;
+                    }
+                } else {
+                    self.dfs_awaiting_close = false;
+                }
+            }
+            if self.exec_awaiting_close {
+                if let Some(h) = self.exec_listen_handle {
+                    if stack.tcp_send_queue_len(h) == 0 || !stack.tcp_is_active(h) {
+                        crate::serial_println!("[DIST/EXEC] Response flushed, closing connection");
+                        stack.close_socket(h);
+                        self.exec_listen_handle = None;
+                        self.exec_awaiting_close = false;
+                        self.exec_conn_started_at = None;
+                    }
+                } else {
+                    self.exec_awaiting_close = false;
+                }
+            }
 
-    /// "I'm here": id, boot, whether a code is shown, name.
-    pub fn beacon(&self) -> Vec<u8> {
-        let mut b = self.local_id.0.to_vec();
-        b.extend_from_slice(&self.boot);
-        b.push(self.host.is_some() as u8);
-        b.extend_from_slice(self.hostname.as_bytes());
-        encode_message(MessageType::Beacon, &b)
-    }
+            // (Re)open the DFS listener if needed.
+            if self.dfs_listen_handle.is_none() {
+                match stack.open_tcp(0) {
+                    Ok(h) => {
+                        match stack.tcp_listen(h, DFS_PORT) {
+                            Ok(()) => {
+                                crate::serial_println!("[DIST/DFS] Listening on port {} (handle={:?})", DFS_PORT, h);
+                                self.dfs_listen_handle = Some(h);
+                                self.dfs_conn_started_at = None;
+                            }
+                            Err(e) => {
+                                if !self.dfs_listen_warned {
+                                    crate::serial_println!("[DIST/DFS] tcp_listen on port {} failed: {:?}", DFS_PORT, e);
+                                    self.dfs_listen_warned = true;
+                                }
+                                stack.close_socket(h);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !self.dfs_listen_warned {
+                            crate::serial_println!("[DIST/DFS] open_tcp failed: {:?}", e);
+                            self.dfs_listen_warned = true;
+                        }
+                    }
+                }
+            }
+            // (Re)open the exec listener if needed.
+            if self.exec_listen_handle.is_none() {
+                match stack.open_tcp(0) {
+                    Ok(h) => {
+                        match stack.tcp_listen(h, EXEC_PORT) {
+                            Ok(()) => {
+                                crate::serial_println!("[DIST/EXEC] Listening on port {} (handle={:?})", EXEC_PORT, h);
+                                self.exec_listen_handle = Some(h);
+                                self.exec_conn_started_at = None;
+                            }
+                            Err(e) => {
+                                if !self.exec_listen_warned {
+                                    crate::serial_println!("[DIST/EXEC] tcp_listen on port {} failed: {:?}", EXEC_PORT, e);
+                                    self.exec_listen_warned = true;
+                                }
+                                stack.close_socket(h);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !self.exec_listen_warned {
+                            crate::serial_println!("[DIST/EXEC] open_tcp failed: {:?}", e);
+                            self.exec_listen_warned = true;
+                        }
+                    }
+                }
+            }
 
-    fn describe_self(&self) -> Vec<u8> {
-        encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size())
-    }
+            // Each listener's state, logged when it changes, so we can see
+            // whether an incoming connection ever actually reaches/progresses
+            // either listener, even if it never produces a full request.
+            // (It was logged every 5 s whatever it was: two lines that said
+            // "Listen" over and over, most of the serial log.)
+            for (i, (tag, handle)) in [("DFS", self.dfs_listen_handle), ("EXEC", self.exec_listen_handle)].into_iter().enumerate() {
+                let Some(h) = handle else { continue };
+                let seen = (stack.tcp_state(h), stack.tcp_remote_endpoint(h));
+                if self.listener_logged[i] != Some(seen) {
+                    self.listener_logged[i] = Some(seen);
+                    crate::serial_println!("[DIST/{}] listener (handle={:?}) state: {:?} remote: {:?}", tag, h, seen.0, seen.1);
+                }
+            }
+            let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
 
-    /// Send a paired PC a message, sealed.
-    fn send_to(&mut self, to: &NodeId, ip: Ipv4Address, msg_type: MessageType, payload: &[u8]) -> bool {
-        let Some((_, m)) = self.seal(to, pairing::DATAGRAM, &encode_message(msg_type, payload)) else { return false };
-        let Some(handle) = self.ensure_announce_socket() else { return false };
-        let ok = NETWORK.lock().as_mut().is_some_and(|s| s.udp_send(handle, &m, IpEndpoint::new(IpAddress::Ipv4(ip), DISCOVERY_PORT)).is_ok());
-        if !ok {
-            crate::serial_println!("[DIST] couldn't send {:?} to {}", msg_type, ip);
-        }
-        ok
-    }
+            // If a connection has been sitting non-Listen (i.e. it was
+            // accepted) for too long without us successfully servicing a
+            // request on it, force it closed and reopen — otherwise a peer
+            // that connects and then stalls/aborts can permanently wedge
+            // that listener for every future caller. Tracked from the
+            // moment the connection actually left Listen, not from when
+            // the listener socket was originally created — a listener can
+            // legitimately sit idle in Listen for a long time before a
+            // perfectly normal connection arrives, and that shouldn't count
+            // against it.
+            const STUCK_LISTENER_TIMEOUT_MS: u64 = 15_000;
+            if let Some(h) = self.dfs_listen_handle {
+                let state = stack.tcp_state(h);
+                if state == smoltcp::socket::tcp::State::Listen {
+                    self.dfs_conn_started_at = None;
+                } else {
+                    let started = *self.dfs_conn_started_at.get_or_insert(now);
+                    if now.saturating_sub(started) > STUCK_LISTENER_TIMEOUT_MS {
+                        crate::serial_println!("[DIST/DFS] Connection stuck in {:?} for >{}ms, forcing reset", state, STUCK_LISTENER_TIMEOUT_MS);
+                        stack.close_socket(h);
+                        self.dfs_listen_handle = None;
+                        self.dfs_conn_started_at = None;
+                    }
+                }
+            }
+            if let Some(h) = self.exec_listen_handle {
+                let state = stack.tcp_state(h);
+                if state == smoltcp::socket::tcp::State::Listen {
+                    self.exec_conn_started_at = None;
+                } else {
+                    let started = *self.exec_conn_started_at.get_or_insert(now);
+                    if now.saturating_sub(started) > STUCK_LISTENER_TIMEOUT_MS {
+                        crate::serial_println!("[DIST/EXEC] Connection stuck in {:?} for >{}ms, forcing reset", state, STUCK_LISTENER_TIMEOUT_MS);
+                        stack.close_socket(h);
+                        self.exec_listen_handle = None;
+                        self.exec_conn_started_at = None;
+                    }
+                }
+            }
 
-    /// The same, to a PC that is online.
-    fn send_to_peer(&mut self, to: &NodeId, msg_type: MessageType, payload: &[u8]) -> bool {
-        let Some(ip) = self.peers.get(to).map(|p| p.ip) else { return false };
-        self.send_to(to, ip, msg_type, payload)
-    }
+            // Read a pending DFS request, if any — return it for the caller
+            // to process outside our lock. Gate on Established (see notes
+            // on the equivalent exec branch below; same reasoning applies).
+            if let Some(h) = self.dfs_listen_handle {
+                if !self.dfs_awaiting_close && stack.tcp_state(h) == smoltcp::socket::tcp::State::Established {
+                    let mut buf = vec![0u8; 65536];
+                    if let Ok(n) = stack.tcp_recv(h, &mut buf) {
+                        if n > 0 {
+                            crate::serial_println!("[DIST/DFS] Read request ({} bytes), handing off for processing", n);
+                            buf.truncate(n);
+                            return Some((true, h, buf));
+                        }
+                    }
+                }
+            }
 
-    fn send_to_all(&mut self, msg_type: MessageType, payload: &[u8]) {
-        let ids: Vec<NodeId> = self.peers.keys().copied().collect();
-        for id in ids {
-            self.send_to_peer(&id, msg_type, payload);
-        }
-    }
-
-    /// A beacon for the network, and our state for each paired PC.
-    pub fn send_lan_announcement(&mut self) {
-        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-        if !is_ready() || !self.active(now) { return; }
-        let beacon = self.beacon();
-        let subnet = crate::net::network::NETWORK_CONFIG.lock().ip.broadcast();
-        if let Some(handle) = self.ensure_announce_socket() {
-            if let Some(stack) = NETWORK.lock().as_mut() {
-                // Some access points pass on only one of the two.
-                for ip in [Some(Ipv4Address::BROADCAST), subnet].into_iter().flatten() {
-                    let _ = stack.udp_send(handle, &beacon, IpEndpoint::new(IpAddress::Ipv4(ip), DISCOVERY_PORT));
+            // Read a pending exec request, if any. (Same reasoning. Gating
+            // on Established rather than tcp_can_recv() — unreliable right
+            // after Listen->Established — or an unconditional recv, which
+            // was found to interfere with the socket's own handshake
+            // processing when hammered from the client busy-wait loops.)
+            if let Some(h) = self.exec_listen_handle {
+                if !self.exec_awaiting_close && stack.tcp_state(h) == smoltcp::socket::tcp::State::Established {
+                    let mut buf = vec![0u8; 65536];
+                    if let Ok(n) = stack.tcp_recv(h, &mut buf) {
+                        if n > 0 {
+                            crate::serial_println!("[DIST/EXEC] Read request ({} bytes), handing off for processing", n);
+                            buf.truncate(n);
+                            return Some((false, h, buf));
+                        }
+                    }
                 }
             }
         }
-        let state = self.describe_self();
-        self.send_to_all(MessageType::NodeAnnouncement, &state);
+        None
+    }
+
+    /// Queue a response for a request previously returned by
+    /// poll_dfs_exec_servers(), and mark that connection to be closed once
+    /// the response has actually finished draining out.
+    pub fn deliver_response(&mut self, is_dfs: bool, handle: smoltcp::iface::SocketHandle, resp: &[u8]) {
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.tcp_send(handle, resp);
+        }
+        if is_dfs { self.dfs_awaiting_close = true; } else { self.exec_awaiting_close = true; }
+    }
+
+    pub fn send_lan_announcement(&mut self) {
+        if !is_ready() { return; }
+        
+        let payload  = encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let msg      = encode_message(MessageType::NodeAnnouncement, &payload);
+
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            // Ensure we have a socket handle
+            let handle = match self.ensure_announce_socket_locked(stack) {
+                Some(h) => h,
+                None => return,
+            };
+
+            // Strategy 1: Send to each known peer directly (most reliable)
+            for (_id, peer) in self.peers.iter() {
+                let dst = IpEndpoint::new(IpAddress::Ipv4(peer.ip), DISCOVERY_PORT);
+                match stack.udp_send(handle, &msg, dst) {
+                    Ok(()) => crate::serial_println!("[DIST] Sent announcement to peer at {}", peer.ip),
+                    Err(_) => crate::serial_println!("[DIST] FAILED to send announcement to peer at {} (TX buffer full?)", peer.ip),
+                }
+            }
+
+            // Strategy 2: Subnet broadcast, for discovering new peers.
+            // On a raw socket netdev (point-to-point Ethernet-over-UDP, as used
+            // by run_dual.ps1) broadcast is delivered natively — there's no NAT
+            // or SLIRP layer to defeat it, so a blind per-address unicast sweep
+            // (previously "Strategy 4", 19 sends to 10.0.2.2..20 every single
+            // call) is unnecessary. It was also actively harmful: those extra
+            // sends went to addresses with no real host behind them, could never
+            // resolve via ARP, and permanently occupied slots in the UDP
+            // socket's fixed 16-slot TX buffer (see open_udp() in network.rs) —
+            // wedging it solid after the first tick or two and silently
+            // dropping every future send, including the ones to the real peer.
+            let subnet_bcast = IpEndpoint::new(
+                IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 255)),
+                DISCOVERY_PORT,
+            );
+            if stack.udp_send(handle, &msg, subnet_bcast).is_err() {
+                crate::serial_println!("[DIST] FAILED to send subnet broadcast (TX buffer full?)");
+            }
+
+            // Strategy 3: Limited broadcast, as a fallback discovery path.
+            let limited_bcast = IpEndpoint::new(
+                IpAddress::Ipv4(Ipv4Address::BROADCAST),
+                DISCOVERY_PORT,
+            );
+            if stack.udp_send(handle, &msg, limited_bcast).is_err() {
+                crate::serial_println!("[DIST] FAILED to send limited broadcast (TX buffer full?)");
+            }
+        }
+    }
+
+    /// Return the persistent announcement socket handle, creating it if needed.
+    /// This version takes an already-locked stack reference to avoid deadlock.
+    fn ensure_announce_socket_locked(&mut self, stack: &mut NetworkStack) -> Option<smoltcp::iface::SocketHandle> {
+        if let Some(h) = self.announce_handle {
+            return Some(h);
+        }
+        if let Ok(handle) = stack.open_udp(0) {
+            if stack.udp_bind(handle, ANNOUNCE_PORT).is_ok() {
+                self.announce_handle = Some(handle);
+                return Some(handle);
+            }
+            stack.close_socket(handle);
+        }
+        None
     }
 
     /// Process an incoming UDP packet on DISCOVERY_PORT.
     pub fn handle_udp_packet(&mut self, data: &[u8], src: Ipv4Address) {
-        if pairing::sender(data).is_some() {
-            let me = self.me();
-            // Not from a paired PC, changed, or a replay: not a word.
-            let Some((at, _, plain)) = pairing::open(&me, &mut self.pairs, pairing::DATAGRAM, data) else { return };
-            let from = NodeId(self.pairs[at].id);
-            if let Some((msg_type, payload)) = decode_message(&plain) {
-                self.handle_message(from, src, msg_type, payload);
-            }
+        // Debug: show raw packet header for unrecognized packets
+        if data.len() < 12 || u32::from_le_bytes(data[0..4].try_into().unwrap_or([0;4])) != WIRE_MAGIC {
+            crate::serial_println!("[DIST] Dropping packet from {}: len={} magic={:#x}",
+                src, data.len(), if data.len() >= 4 { u32::from_le_bytes(data[0..4].try_into().unwrap_or([0;4])) } else { 0 });
             return;
         }
-        let Some((MessageType::Beacon, b)) = decode_message(data) else { return };
-        if b.len() < 25 || b[..8] == self.local_id.0 {
-            return;
-        }
-        let id = NodeId(b[..8].try_into().unwrap());
-        let boot: [u8; 16] = b[8..24].try_into().unwrap();
-        // Anyone can send a beacon. For a paired PC it says where to find it
-        // and what to seal messages for; if that's a lie, they can't be read.
-        if let Some(p) = self.pairs.iter_mut().find(|p| p.id == id.0) {
-            if p.boot != boot || !self.peers.contains_key(&id) {
-                p.boot = boot;
-                self.send_hello(&id, src);
-            }
-        }
-        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-        if b[24] & 1 != 0 && now < self.listen_until && self.nearby.len() < 16 && !self.nearby.iter().any(|n| n.id == id && n.ip == src) {
-            self.nearby.push(Nearby { id, ip: src });
-        }
-    }
+        let (msg_type, payload) = match decode_message(data) {
+            Some(m) => m,
+            None    => return,
+        };
 
-    /// The Controller may change others.
-    fn is_controller(&self, id: &NodeId) -> bool {
-        self.peers.get(id).is_some_and(|p| p.node_type == NodeType::Controller)
-    }
-
-    /// A message from the paired PC `from`.
-    fn handle_message(&mut self, from: NodeId, src: Ipv4Address, msg_type: MessageType, payload: &[u8]) {
         match msg_type {
-            MessageType::NodeAnnouncement | MessageType::NodeHello
-            | MessageType::ClusterSearchRequest | MessageType::ClusterResourceOffer => {
-                let Some(node) = decode_announcement(payload, src).filter(|n| n.id == from) else { return };
-                let (peer_type, peer_mesh_size) = (node.node_type, node.mesh_size);
-                if msg_type == MessageType::ClusterSearchRequest {
-                    let state = self.describe_self();
-                    self.send_to(&from, src, MessageType::ClusterResourceOffer, &state);
+            MessageType::NodeAnnouncement => {
+                if let Some(node) = decode_announcement(payload, src) {
+                    if node.id != self.local_id {
+                        let is_new = !self.peers.contains_key(&node.id);
+                        if is_new {
+                            println!("[DIST] New peer: {} ({}) caps={:#b}",
+                                node.hostname, src, node.capabilities);
+                            // Send hello reply (will lock NETWORK separately)
+                            self.send_hello(src);
+                        }
+                        let (peer_id, peer_type, peer_mesh_size) = (node.id, node.node_type, node.mesh_size);
+                        self.peers.insert(node.id, node);
+                        self.resolve_controller_conflict(peer_id, peer_type, peer_mesh_size);
+                    }
                 }
-                let name = node.hostname.clone();
-                if self.peers.insert(from, node).is_none() {
-                    crate::serial_println!("[DIST] {} ({}) is online at {}", name, from.to_hex(), src);
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", &alloc::format!("{} is online.", name));
-                    // It may not know us yet.
-                    self.send_hello(&from, src);
+            }
+            MessageType::NodeHello => {
+                if let Some(node) = decode_announcement(payload, src) {
+                    if node.id != self.local_id {
+                        let (peer_id, peer_type, peer_mesh_size) = (node.id, node.node_type, node.mesh_size);
+                        self.peers.insert(node.id, node);
+                        self.resolve_controller_conflict(peer_id, peer_type, peer_mesh_size);
+                    }
                 }
-                self.resolve_controller_conflict(from, peer_type, peer_mesh_size);
             }
             MessageType::NodeBye => {
-                self.peers.remove(&from);
+                // Payload is just the 8-byte NodeId.
+                if payload.len() >= 8 {
+                    let id_bytes: [u8; 8] = payload[0..8].try_into().unwrap_or([0;8]);
+                    self.peers.remove(&NodeId(id_bytes));
+                }
+            }
+            MessageType::ClusterSearchRequest => {
+                crate::serial_println!("[DIST] RECV ClusterSearchRequest from {}", src);
+                if let Some(node) = decode_announcement(payload, src) {
+                    if node.id != self.local_id {
+                        let (peer_id, peer_type, peer_mesh_size) = (node.id, node.node_type, node.mesh_size);
+                        self.peers.insert(node.id, node);
+                        self.resolve_controller_conflict(peer_id, peer_type, peer_mesh_size);
+                    }
+                }
+                // Always acknowledge a cluster search to build the mesh
+                self.send_resource_offer(src);
+            }
+            MessageType::ClusterResourceOffer => {
+                crate::serial_println!("[DIST] RECV ClusterResourceOffer from {}", src);
+                println!("[DIST] Received cluster resource offer from {}", src);
+                if let Some(node) = decode_announcement(payload, src) {
+                    if node.id != self.local_id {
+                        self.peers.insert(node.id, node.clone());
+                        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", "New peer discovered!");
+                        crate::serial_println!("[DIST] New peer discovered! {:?}", node);
+                        self.resolve_controller_conflict(node.id, node.node_type, node.mesh_size);
+                    }
+                }
             }
             MessageType::ResourceSurrender => {
                 println!("[DIST] Peer {} surrendered resources to the cluster", src);
@@ -1082,14 +1124,14 @@ impl NodeMesh {
                 println!("[DIST] Received remote cluster disconnect from {}", src);
                 // Real implementation would gracefully yield cluster tasks here
             }
-            MessageType::ClusterCapUpdate if self.is_controller(&from) => {
+            MessageType::ClusterCapUpdate => {
                 if payload.len() >= 4 {
                     let caps = u32::from_le_bytes(payload[0..4].try_into().unwrap_or([0;4]));
                     println!("[DIST] Received cluster capability update from {}: {:#010x}", src, caps);
                     self.local_caps = caps;
                 }
             }
-            MessageType::ClusterTypeUpdate if self.is_controller(&from) => {
+            MessageType::ClusterTypeUpdate => {
                 if payload.len() >= 1 {
                     let new_type = NodeType::from_u8(payload[0]);
                     println!("[DIST] Received cluster type update from {}: {:?}", src, new_type);
@@ -1101,9 +1143,11 @@ impl NodeMesh {
             }
             MessageType::ClusterRoleRequest => {
                 // Payload: [requestor_id(8)] + [proposed_type(1)]
-                if payload.len() >= 9 && payload[..8] == from.0 {
+                if payload.len() >= 9 {
+                    let req_id: [u8; 8] = payload[0..8].try_into().unwrap_or([0;8]);
+                    let requestor = NodeId(req_id);
                     let proposed = NodeType::from_u8(payload[8]);
-                    println!("[DIST] Role request from {}: {:?}", from.to_hex(), proposed);
+                    println!("[DIST] Role request from {}: {:?}", requestor.to_hex(), proposed);
 
                     // Authorization: a request to reassign *someone else's*
                     // role (proposed != Controller, i.e. "you become X") is
@@ -1115,15 +1159,19 @@ impl NodeMesh {
                     // actually granted is checked again on confirm (see
                     // PendingRoleDialog::confirm), which refuses unless we
                     // genuinely are the Controller right now.
-                    if proposed != NodeType::Controller && !self.is_controller(&from) {
+                    let is_promotion = proposed == NodeType::Controller;
+                    let sender_is_controller = self.peers.get(&requestor)
+                        .map(|p| p.node_type == NodeType::Controller)
+                        .unwrap_or(false);
+                    if !is_promotion && !sender_is_controller {
                         crate::serial_println!(
                             "[DIST] Ignoring role request from {} (not the Controller, proposed non-promotion change)",
-                            from.to_hex()
+                            requestor.to_hex()
                         );
                         return;
                     }
 
-                    crate::gui::desktop::PENDING_ROLE_DIALOG.lock().show_request(from, proposed);
+                    crate::gui::desktop::PENDING_ROLE_DIALOG.lock().show_request(requestor, src, proposed);
                 }
             }
             MessageType::ClusterRoleResponse => {
@@ -1165,40 +1213,17 @@ impl NodeMesh {
         }
     }
 
-    // -----| pairs |-----
-
-    /// The code shown now, if one is.
-    pub fn pairing_code(&self) -> Option<&str> {
-        self.host.as_ref().map(|h| h.code.as_str())
-    }
-
-    /// The paired PCs: (id, name).
-    pub fn paired(&self) -> impl Iterator<Item = (NodeId, &str)> {
-        self.pairs.iter().map(|p| (NodeId(p.id), p.name.as_str()))
-    }
-
-    fn add_pair(&mut self, pair: Pair) {
-        crate::serial_println!("[DIST] paired with {} ({})", pair.name, NodeId(pair.id).to_hex());
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", &alloc::format!("Paired with {}.", pair.name));
-        self.peers.remove(&NodeId(pair.id));
-        self.pairs.retain(|p| p.id != pair.id);
-        self.pairs.push(pair);
-        self.last_announce = 0; // tell it we're here
-        self.save_pairs();
-    }
-
-    fn save_pairs(&self) {
-        let vfs = &crate::fs::vfs::VFS;
-        let _ = vfs.create_dir("/etc");
-        let _ = vfs.create_dir("/etc/keys");
-        if let Err(e) = vfs.write_file(PAIRS_PATH, pairing::save(&self.pairs).as_bytes()) {
-            crate::serial_println!("[DIST] the pairs couldn't be saved: {:?}", e);
+    fn send_hello(&mut self, dst_ip: Ipv4Address) {
+        let payload = encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let msg     = encode_message(MessageType::NodeHello, &payload);
+        let dst     = IpEndpoint::new(IpAddress::Ipv4(dst_ip), DISCOVERY_PORT);
+        let handle = match self.ensure_announce_socket() {
+            Some(h) => h,
+            None => return,
+        };
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.udp_send(handle, &msg, dst);
         }
-    }
-
-    fn send_hello(&mut self, to: &NodeId, ip: Ipv4Address) {
-        let state = self.describe_self();
-        self.send_to(to, ip, MessageType::NodeHello, &state);
     }
 
     fn connect_relay(&mut self, ip: Ipv4Address, port: u16) {
@@ -1221,57 +1246,166 @@ impl NodeMesh {
         }
     }
 
-    /// Ask the paired PCs on this network to answer now.
-    pub fn search_cluster(&mut self) {
-        self.send_lan_announcement();
-        let state = self.describe_self();
-        self.send_to_all(MessageType::ClusterSearchRequest, &state);
+    /// Broadcast a search request across the local mesh network to find available resources.
+    pub fn search_cluster(&self) {
+        if !is_ready() { return; }
+        let payload = encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let msg = encode_message(MessageType::ClusterSearchRequest, &payload);
+
+        let local_ip = crate::net::network::NETWORK_CONFIG.lock().ip.address();
+
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            if let Ok(handle) = stack.open_udp(0) {
+                let _ = stack.udp_bind(handle, 0);
+
+                // Subnet broadcast.
+                let subnet_bcast = IpEndpoint::new(
+                    IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 255)),
+                    DISCOVERY_PORT,
+                );
+                let _ = stack.udp_send(handle, &msg, subnet_bcast);
+
+                // Directed unicast sweep.
+                for last_octet in 2u8..=20 {
+                    let ip = Ipv4Address::new(10, 0, 2, last_octet);
+                    if ip == local_ip { continue; }
+                    let dst = IpEndpoint::new(IpAddress::Ipv4(ip), DISCOVERY_PORT);
+                    let _ = stack.udp_send(handle, &msg, dst);
+                }
+
+                stack.close_socket(handle);
+            }
+        }
         println!("[DIST] Searching cluster for available resources...");
     }
 
     /// Announce the surrender of resources to the local mesh network.
-    pub fn surrender_resources(&mut self) {
-        let state = self.describe_self();
-        self.send_to_all(MessageType::ResourceSurrender, &state);
+    pub fn surrender_resources(&self) {
+        if !is_ready() { return; }
+        let payload = encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let msg = encode_message(MessageType::ResourceSurrender, &payload);
+        let bcast = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::BROADCAST), DISCOVERY_PORT);
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            if let Ok(handle) = stack.open_udp(0) {
+                let _ = stack.udp_bind(handle, 0);
+                let _ = stack.udp_send(handle, &msg, bcast);
+                stack.close_socket(handle);
+            }
+        }
         println!("[DIST] Surrendered local resources to the cluster.");
     }
 
-    pub fn send_cluster_disconnect(&mut self, target: &NodeId) {
-        if self.send_to_peer(target, MessageType::ClusterDisconnect, &[]) {
-            println!("[DIST] Sent cluster disconnect to node {}", target.to_hex());
+    fn send_resource_offer(&mut self, dst_ip: Ipv4Address) {
+        let payload = encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let msg = encode_message(MessageType::ClusterResourceOffer, &payload);
+        let dst = IpEndpoint::new(IpAddress::Ipv4(dst_ip), DISCOVERY_PORT);
+        let handle = match self.ensure_announce_socket() {
+            Some(h) => h,
+            None => return,
+        };
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.udp_send(handle, &msg, dst);
         }
+    }
+
+    pub fn send_cluster_disconnect(&mut self, target: &NodeId) {
+        let (msg, dst) = match self.peers.get(target) {
+            Some(node) => (
+                encode_message(MessageType::ClusterDisconnect, &[]),
+                IpEndpoint::new(IpAddress::Ipv4(node.ip), DISCOVERY_PORT),
+            ),
+            None => return,
+        };
+        let handle = match self.ensure_announce_socket() {
+            Some(h) => h,
+            None => return,
+        };
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.udp_send(handle, &msg, dst);
+        }
+        println!("[DIST] Sent cluster disconnect to node {}", target.to_hex());
     }
 
     pub fn send_cluster_type_update(&mut self, target: &NodeId, new_type: NodeType) {
-        if self.send_to_peer(target, MessageType::ClusterTypeUpdate, &[new_type as u8]) {
-            println!("[DIST] Sent cluster type update to node {}", target.to_hex());
+        let (msg, dst) = match self.peers.get(target) {
+            Some(node) => (
+                encode_message(MessageType::ClusterTypeUpdate, &[new_type as u8]),
+                IpEndpoint::new(IpAddress::Ipv4(node.ip), DISCOVERY_PORT),
+            ),
+            None => return,
+        };
+        let handle = match self.ensure_announce_socket() {
+            Some(h) => h,
+            None => return,
+        };
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.udp_send(handle, &msg, dst);
         }
+        println!("[DIST] Sent cluster type update to node {}", target.to_hex());
     }
 
     pub fn send_cluster_cap_update(&mut self, target: &NodeId, new_caps: u32) {
-        if self.send_to_peer(target, MessageType::ClusterCapUpdate, &new_caps.to_le_bytes()) {
-            println!("[DIST] Sent cluster capability update to node {}", target.to_hex());
+        let (msg, dst) = match self.peers.get(target) {
+            Some(node) => (
+                encode_message(MessageType::ClusterCapUpdate, &new_caps.to_le_bytes()),
+                IpEndpoint::new(IpAddress::Ipv4(node.ip), DISCOVERY_PORT),
+            ),
+            None => return,
+        };
+        let handle = match self.ensure_announce_socket() {
+            Some(h) => h,
+            None => return,
+        };
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.udp_send(handle, &msg, dst);
         }
+        println!("[DIST] Sent cluster capability update to node {}", target.to_hex());
     }
 
     /// Send a role request to a target node (initiator side).
     /// Payload: [local_id(8)] + [proposed_type(1)]
     pub fn send_cluster_role_request(&mut self, target: &NodeId, proposed_type: NodeType) {
-        let mut payload = self.local_id.0.to_vec();
-        payload.push(proposed_type as u8);
-        if self.send_to_peer(target, MessageType::ClusterRoleRequest, &payload) {
-            println!("[DIST] Sent role request to node {}: {:?}", target.to_hex(), proposed_type);
+        let (msg, dst) = match self.peers.get(target) {
+            Some(node) => {
+                let mut payload = Vec::with_capacity(9);
+                payload.extend_from_slice(self.local_id.as_bytes());
+                payload.push(proposed_type as u8);
+                (encode_message(MessageType::ClusterRoleRequest, &payload),
+                 IpEndpoint::new(IpAddress::Ipv4(node.ip), DISCOVERY_PORT))
+            },
+            None => return,
+        };
+        crate::serial_println!("[DIST] Sending role request to {} at {}", target.to_hex(), dst);
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let handle = match self.ensure_announce_socket_locked(stack) {
+                Some(h) => h,
+                None => return,
+            };
+            if stack.udp_send(handle, &msg, dst).is_err() {
+                crate::serial_println!("[DIST] Failed to send role request");
+            } else {
+                crate::serial_println!("[DIST] Role request sent successfully to {}", target.to_hex());
+            }
         }
+        println!("[DIST] Sent role request to node {}: {:?}", target.to_hex(), proposed_type);
     }
 
     /// Send a role response to an initiator (target side).
     /// Payload: [requestor_id(8)] + [accepted(1)]
-    pub fn send_cluster_role_response(&mut self, requestor_id: &NodeId, accepted: bool) {
-        let mut payload = requestor_id.0.to_vec();
-        payload.push(accepted as u8);
-        if self.send_to_peer(requestor_id, MessageType::ClusterRoleResponse, &payload) {
-            println!("[DIST] Sent role response to {}: {}", requestor_id.to_hex(), if accepted { "accepted" } else { "denied" });
+    pub fn send_cluster_role_response(&mut self, target_ip: Ipv4Address, requestor_id: &NodeId, accepted: bool) {
+        let mut payload = Vec::with_capacity(9);
+        payload.extend_from_slice(requestor_id.as_bytes());
+        payload.push(if accepted { 1 } else { 0 });
+        let msg = encode_message(MessageType::ClusterRoleResponse, &payload);
+        let dst = IpEndpoint::new(IpAddress::Ipv4(target_ip), DISCOVERY_PORT);
+        let handle = match self.ensure_announce_socket() {
+            Some(h) => h,
+            None => return,
+        };
+        if let Some(ref mut stack) = *NETWORK.lock() {
+            let _ = stack.udp_send(handle, &msg, dst);
         }
+        println!("[DIST] Sent role response to {}: {}", target_ip, if accepted { "accepted" } else { "denied" });
     }
 
     /// Find the first peer with a given capability.
@@ -1354,101 +1488,33 @@ fn wait_for_tcp_connect(handle: smoltcp::iface::SocketHandle) -> Result<(), DfsE
     }
 }
 
-/// Connect, send `frame` and take the answer.
-fn exchange(ip: Ipv4Address, port: u16, frame: &[u8]) -> Result<Vec<u8>, DfsError> {
-    let handle = {
-        let mut net = NETWORK.lock();
-        let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
-        let h = stack.open_tcp(0).map_err(|_| DfsError::NetworkError)?;
-        if stack.tcp_connect(h, IpEndpoint::new(IpAddress::Ipv4(ip), port), next_ephemeral_port()).is_err() {
-            stack.close_socket(h);
-            return Err(DfsError::NetworkError);
-        }
-        h
-    };
-    let r = wait_for_tcp_connect(handle).and_then(|_| send_and_wait(handle, frame));
-    if let Some(s) = NETWORK.lock().as_mut() {
-        s.close_socket(handle);
-    }
-    r
-}
-
-fn send_and_wait(handle: smoltcp::iface::SocketHandle, frame: &[u8]) -> Result<Vec<u8>, DfsError> {
-    let mut out = (frame.len() as u32).to_le_bytes().to_vec();
-    out.extend_from_slice(frame);
-    let (mut sent, mut got) = (0, Vec::new());
-    let mut progress = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-    let mut buf = vec![0u8; 8192];
+fn wait_for_tcp_data(handle: smoltcp::iface::SocketHandle) -> Result<(), DfsError> {
+    let start = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    let mut iterations: u32 = 0;
     loop {
-        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
         {
             let mut net = NETWORK.lock();
             let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
             stack.poll();
-            if sent < out.len() {
-                let n = stack.tcp_send(handle, &out[sent..]).unwrap_or(0);
-                if n > 0 {
-                    sent += n;
-                    progress = now;
-                }
-            }
-            while let Ok(n) = stack.tcp_recv(handle, &mut buf) {
-                if n == 0 {
-                    break;
-                }
-                got.extend_from_slice(&buf[..n]);
-                progress = now;
-            }
-            if got.len() >= 4 {
-                let len = u32::from_le_bytes(got[..4].try_into().unwrap()) as usize;
-                if len > MAX_FRAME {
-                    return Err(DfsError::ProtocolError);
-                }
-                if got.len() >= 4 + len {
-                    got.truncate(4 + len);
-                    got.drain(..4);
-                    return Ok(got);
-                }
+            if stack.tcp_can_recv(handle) {
+                crate::serial_println!("[DIST/TCP] Data ready after {} poll iterations", iterations);
+                return Ok(());
             }
             if !stack.tcp_is_active(handle) {
+                crate::serial_println!("[DIST/TCP] Wait-for-data failed: socket went inactive after {} poll iterations (peer closed without responding?)", iterations);
                 return Err(DfsError::NetworkError);
             }
         }
-        if now.saturating_sub(progress) > STALLED_MS {
+        // Same reason as in wait_for_tcp_connect above — keep servicing
+        // incoming requests while we wait for our own.
+        service_mesh_once();
+        iterations += 1;
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        if now.saturating_sub(start) > TCP_WAIT_TIMEOUT_MS {
+            crate::serial_println!("[DIST/TCP] Wait-for-data timed out after {}ms ({} poll iterations)", TCP_WAIT_TIMEOUT_MS, iterations);
             return Err(DfsError::NetworkError);
         }
-        service_mesh_once(); // as in wait_for_tcp_connect
     }
-}
-
-/// Ask the paired PC `node`: its answer. Both ways sealed.
-fn request(node: &NodeId, port: u16, msg_type: MessageType, payload: &[u8]) -> Result<(MessageType, Vec<u8>), DfsError> {
-    let message = encode_message(msg_type, payload);
-    if message.len() > MAX_FRAME - 1024 {
-        return Err(DfsError::TooBig);
-    }
-    let (ip, seq, frame) = {
-        let mut mesh = NODE_MESH.lock();
-        if !mesh.pairs.iter().any(|p| p.id == node.0) {
-            return Err(DfsError::NotPaired);
-        }
-        let ip = mesh.peers.get(node).map(|n| n.ip).ok_or(DfsError::NodeNotFound)?;
-        let (seq, frame) = mesh.seal(node, pairing::REQUEST, &message).ok_or(DfsError::ProtocolError)?;
-        (ip, seq, frame)
-    };
-    let answer = exchange(ip, port, &frame)?;
-    if matches!(decode_message(&answer), Some((MessageType::Refused, _))) {
-        return Err(DfsError::Refused);
-    }
-    let mut mesh = NODE_MESH.lock();
-    let me = mesh.me();
-    let (at, _, plain) = pairing::open(&me, &mut mesh.pairs, pairing::RESPONSE, &answer).ok_or(DfsError::ProtocolError)?;
-    // From the PC asked, and to this question.
-    if mesh.pairs[at].id != node.0 || plain.len() < 8 || plain[..8] != seq.to_le_bytes() {
-        return Err(DfsError::ProtocolError);
-    }
-    let (t, p) = decode_message(&plain[8..]).ok_or(DfsError::ProtocolError)?;
-    Ok((t, p.to_vec()))
 }
 
 impl DistributedFs {
@@ -1470,66 +1536,121 @@ impl DistributedFs {
 
     /// Read a file from a remote node.
     pub fn read_file(path: &str) -> Result<Vec<u8>, DfsError> {
-        let (node_id, remote_path) = Self::parse_path(path).ok_or(DfsError::InvalidPath)?;
-        let (msg_type, payload) = request(&node_id, DFS_PORT, MessageType::DfsReadRequest, remote_path.as_bytes())?;
+        let (node_id, remote_path) = Self::parse_path(path)
+            .ok_or(DfsError::InvalidPath)?;
+
+        let node_ip = NODE_MESH.lock()
+            .peers.get(&node_id)
+            .map(|n| n.ip)
+            .ok_or(DfsError::NodeNotFound)?;
+
+        let path_bytes = remote_path.as_bytes();
+        let payload    = path_bytes.to_vec();
+        let msg        = encode_message(MessageType::DfsReadRequest, &payload);
+
+        let remote = IpEndpoint::new(IpAddress::Ipv4(node_ip), DFS_PORT);
+        let handle = {
+            let mut net = NETWORK.lock();
+            let stack   = net.as_mut().ok_or(DfsError::NetworkError)?;
+            let handle = stack.open_tcp(0).map_err(|_| DfsError::NetworkError)?;
+            stack.tcp_connect(handle, remote, next_ephemeral_port()).map_err(|_| DfsError::NetworkError)?;
+            handle
+        };
+
+        // Wait for the handshake to actually complete before sending.
+        if let Err(e) = wait_for_tcp_connect(handle) {
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
+            return Err(e);
+        }
+
+        // Send request.
+        {
+            let mut net = NETWORK.lock();
+            let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+            stack.tcp_send(handle, &msg).map_err(|_| DfsError::NetworkError)?;
+        }
+
+        // Wait for the response to actually arrive before reading it.
+        if let Err(e) = wait_for_tcp_data(handle) {
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
+            return Err(e);
+        }
+
+        // Read response (wait for full framed message).
+        let mut buf = vec![0u8; 65536];
+        let n = {
+            let mut net = NETWORK.lock();
+            let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+            stack.tcp_recv(handle, &mut buf).map_err(|_| DfsError::NetworkError)?
+        };
+
+        {
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
+        }
+
+        let (msg_type, payload) = decode_message(&buf[..n])
+            .ok_or(DfsError::ProtocolError)?;
+
         if msg_type != MessageType::DfsReadResponse {
             return Err(DfsError::ProtocolError);
         }
-        Self::status(&payload)?;
-        Ok(payload[4..].to_vec())
+
+        // First 4 bytes of payload: status (0 = OK).
+        if payload.len() < 4 { return Err(DfsError::ProtocolError); }
+        let status = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        if status != 0 { return Err(DfsError::RemoteError(status)); }
+
+        let data = payload[4..].to_vec();
+        Ok(data)
     }
 
     /// Write a file to a remote node.
     pub fn write_file(path: &str, data: &[u8]) -> Result<(), DfsError> {
-        let (node_id, remote_path) = Self::parse_path(path).ok_or(DfsError::InvalidPath)?;
-        let mut payload = Vec::with_capacity(2 + remote_path.len() + data.len());
-        payload.extend_from_slice(&(remote_path.len() as u16).to_le_bytes());
-        payload.extend_from_slice(remote_path.as_bytes());
+        let (node_id, remote_path) = Self::parse_path(path)
+            .ok_or(DfsError::InvalidPath)?;
+
+        let node_ip = NODE_MESH.lock()
+            .peers.get(&node_id)
+            .map(|n| n.ip)
+            .ok_or(DfsError::NodeNotFound)?;
+
+        let path_bytes = remote_path.as_bytes();
+        let mut payload = Vec::with_capacity(2 + path_bytes.len() + data.len());
+        payload.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(path_bytes);
         payload.extend_from_slice(data);
-        let (msg_type, payload) = request(&node_id, DFS_PORT, MessageType::DfsWriteRequest, &payload)?;
-        if msg_type != MessageType::DfsWriteResponse {
-            return Err(DfsError::ProtocolError);
-        }
-        Self::status(&payload)
-    }
+        let msg = encode_message(MessageType::DfsWriteRequest, &payload);
 
-    /// The first 4 bytes of an answer: 0 is fine.
-    fn status(payload: &[u8]) -> Result<(), DfsError> {
-        match payload.get(..4).map(|s| u32::from_le_bytes(s.try_into().unwrap())) {
-            Some(0) => Ok(()),
-            Some(Self::DENIED) => Err(DfsError::Denied),
-            Some(Self::NO_FILE) => Err(DfsError::NoFile),
-            Some(Self::NO_SPACE) => Err(DfsError::NoSpace),
-            Some(n) => Err(DfsError::RemoteError(n)),
-            None => Err(DfsError::ProtocolError),
-        }
-    }
+        let remote = IpEndpoint::new(IpAddress::Ipv4(node_ip), DFS_PORT);
+        let handle = {
+            let mut net = NETWORK.lock();
+            let stack   = net.as_mut().ok_or(DfsError::NetworkError)?;
+            let handle  = stack.open_tcp(0).map_err(|_| DfsError::NetworkError)?;
+            stack.tcp_connect(handle, remote, next_ephemeral_port()).map_err(|_| DfsError::NetworkError)?;
+            handle
+        };
 
-    const DENIED: u32 = 3;
-    const NO_FILE: u32 = 4;
-    const NO_SPACE: u32 = 5;
+        if let Err(e) = wait_for_tcp_connect(handle) {
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
+            return Err(e);
+        }
 
-    fn code(e: crate::fs::vfs::VfsError) -> u32 {
-        use crate::fs::vfs::VfsError;
-        match e {
-            VfsError::FileNotFound | VfsError::IsDirectory | VfsError::NotADirectory => Self::NO_FILE,
-            VfsError::NoSpace => Self::NO_SPACE,
-            _ => 1,
-        }
-    }
+        let result = {
+            let mut net = NETWORK.lock();
+            let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+            stack.tcp_send(handle, &msg).map_err(|_| DfsError::NetworkError)
+        };
 
-    /// What a paired PC may do with files here: read what everyone may, and
-    /// put files where everyone may (/tmp, /desktop). It has no account.
-    fn may(path: &str, write: bool) -> bool {
-        use crate::security::access::{may_access, Actor, Op};
-        let p = path.replace('\\', "/").to_ascii_lowercase();
-        if !p.starts_with('/') || p.split('/').any(|part| part == ".." || part == ".") {
-            return false;
+        {
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
         }
-        if write {
-            return (p.starts_with("/tmp/") && !p.starts_with("/tmp/guest")) || p.starts_with("/desktop/");
-        }
-        may_access(Actor::NOBODY, path, Op::Read)
+
+        result.map(|_| ())
     }
 
     /// Handle an incoming DFS request on the server side.
@@ -1544,16 +1665,13 @@ impl DistributedFs {
         match msg_type {
             MessageType::DfsReadRequest => {
                 let path = core::str::from_utf8(payload).unwrap_or("/");
-                if !Self::may(path, false) {
-                    return encode_message(MessageType::DfsReadResponse, &Self::DENIED.to_le_bytes());
-                }
                 match crate::fs::vfs::VFS.read_file(path) {
                     Ok(data) => {
                         let mut resp = vec![0u8; 4];
                         resp.extend_from_slice(&data);
                         encode_message(MessageType::DfsReadResponse, &resp)
                     }
-                    Err(e) => encode_message(MessageType::DfsReadResponse, &Self::code(e).to_le_bytes()),
+                    Err(_) => encode_message(MessageType::DfsReadResponse, &[1,0,0,0]),
                 }
             }
             MessageType::DfsWriteRequest => {
@@ -1566,12 +1684,9 @@ impl DistributedFs {
                 }
                 let path = core::str::from_utf8(&payload[2..2+path_len]).unwrap_or("/");
                 let data = &payload[2+path_len..];
-                if !Self::may(path, true) {
-                    return encode_message(MessageType::DfsWriteResponse, &Self::DENIED.to_le_bytes());
-                }
                 match crate::fs::vfs::VFS.write_file(path, data) {
                     Ok(_)  => encode_message(MessageType::DfsWriteResponse, &[0,0,0,0]),
-                    Err(e) => encode_message(MessageType::DfsWriteResponse, &Self::code(e).to_le_bytes()),
+                    Err(_) => encode_message(MessageType::DfsWriteResponse, &[1,0,0,0]),
                 }
             }
             _ => encode_message(MessageType::DfsReadResponse, &[2,0,0,0]), // unknown
@@ -1586,30 +1701,6 @@ pub enum DfsError {
     NetworkError,
     ProtocolError,
     RemoteError(u32),
-    NotPaired,
-    Refused,
-    Denied,
-    NoFile,
-    NoSpace,
-    TooBig,
-}
-
-impl core::fmt::Display for DfsError {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::InvalidPath => "that isn't a path on a paired PC",
-            Self::NodeNotFound => "that PC isn't online (see MESH)",
-            Self::NetworkError => "the connection failed or timed out",
-            Self::ProtocolError => "the answer made no sense",
-            Self::RemoteError(n) => return write!(f, "the other PC couldn't do it (error {})", n),
-            Self::NotPaired => "this PC isn't paired with that one (see MESH)",
-            Self::Refused => "the other PC refused: is it still paired with this one?",
-            Self::Denied => "the other PC doesn't allow that file",
-            Self::NoFile => "the other PC has no file with that name",
-            Self::NoSpace => "the other PC's disk is full",
-            Self::TooBig => "too big to send (16 MB at most)",
-        })
-    }
 }
 
 // =====================================================================
@@ -1667,11 +1758,92 @@ impl RemoteTask {
 
 /// Submit a task to a remote node. Returns stdout bytes.
 pub fn remote_exec(node_id: &NodeId, task: RemoteTask) -> Result<Vec<u8>, DfsError> {
-    match request(node_id, EXEC_PORT, MessageType::ExecRequest, &task.serialise())? {
-        (MessageType::ExecComplete, out) => Ok(out),
-        (MessageType::ExecError, _) => Err(DfsError::RemoteError(1)),
-        _ => Err(DfsError::ProtocolError),
+    let node_ip = NODE_MESH.lock()
+        .peers.get(node_id)
+        .map(|n| n.ip)
+        .ok_or(DfsError::NodeNotFound)?;
+
+    let payload = task.serialise();
+    let msg     = encode_message(MessageType::ExecRequest, &payload);
+    let remote  = IpEndpoint::new(IpAddress::Ipv4(node_ip), EXEC_PORT);
+
+    let handle = {
+        let mut net = NETWORK.lock();
+        let stack   = net.as_mut().ok_or(DfsError::NetworkError)?;
+        let handle  = match stack.open_tcp(0) {
+            Ok(h) => h,
+            Err(e) => { crate::serial_println!("[DIST/EXEC] open_tcp failed: {:?}", e); return Err(DfsError::NetworkError); }
+        };
+        if let Err(e) = stack.tcp_connect(handle, remote, next_ephemeral_port()) {
+            crate::serial_println!("[DIST/EXEC] tcp_connect to {:?} failed: {:?}", remote, e);
+            stack.close_socket(handle);
+            return Err(DfsError::NetworkError);
+        }
+        crate::serial_println!("[DIST/EXEC] tcp_connect to {:?} initiated, handle={:?}", remote, handle);
+        handle
+    };
+
+    if let Err(e) = wait_for_tcp_connect(handle) {
+        let mut net = NETWORK.lock();
+        if let Some(s) = net.as_mut() { s.close_socket(handle); }
+        return Err(e);
     }
+
+    {
+        let mut net = NETWORK.lock();
+        let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+        if let Err(e) = stack.tcp_send(handle, &msg) {
+            crate::serial_println!("[DIST/EXEC] tcp_send failed: {:?}", e);
+            drop(net);
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
+            return Err(DfsError::NetworkError);
+        }
+        crate::serial_println!("[DIST/EXEC] Sent {} bytes", msg.len());
+    }
+
+    // Accumulate stdout chunks until ExecComplete. Our own server currently
+    // sends the whole result as a single ExecComplete (no separate
+    // ExecStdout chunks), so its payload is captured too, not just skipped —
+    // this also keeps it correct against any future server that does chunk.
+    let mut stdout = Vec::new();
+    loop {
+        if let Err(e) = wait_for_tcp_data(handle) {
+            let mut net = NETWORK.lock();
+            if let Some(s) = net.as_mut() { s.close_socket(handle); }
+            return Err(e);
+        }
+
+        let mut buf = vec![0u8; 8192];
+        let n = {
+            let mut net = NETWORK.lock();
+            let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+            stack.tcp_recv(handle, &mut buf).map_err(|_| DfsError::NetworkError)?
+        };
+        if n == 0 { break; }
+
+        if let Some((msg_type, payload)) = decode_message(&buf[..n]) {
+            match msg_type {
+                MessageType::ExecStdout => stdout.extend_from_slice(payload),
+                MessageType::ExecComplete => {
+                    stdout.extend_from_slice(payload);
+                    break;
+                }
+                MessageType::ExecError => {
+                    let mut net = NETWORK.lock();
+                    if let Some(s) = net.as_mut() { s.close_socket(handle); }
+                    return Err(DfsError::RemoteError(1));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    {
+        let mut net = NETWORK.lock();
+        if let Some(s) = net.as_mut() { s.close_socket(handle); }
+    }
+    Ok(stdout)
 }
 
 /// Handle an incoming remote execution request on the server side.
@@ -1887,12 +2059,67 @@ pub fn remote_exec_capsule(
     node_id: &NodeId,
     capsule: &crate::net::task_capsule::TaskCapsule,
 ) -> Result<crate::net::task_capsule::TaskResult, DfsError> {
-    match request(node_id, EXEC_PORT, MessageType::TaskOffloadRequest, &capsule.serialise())? {
-        // A capsule's answer is a serialised TaskResult.
-        (MessageType::ExecComplete, r) => crate::net::task_capsule::TaskResult::deserialise(&r).ok_or(DfsError::ProtocolError),
-        (MessageType::ExecError, _) => Err(DfsError::RemoteError(1)),
-        _ => Err(DfsError::ProtocolError),
+    use crate::net::task_capsule::TaskResult;
+
+    let node_ip = NODE_MESH.lock()
+        .peers.get(node_id)
+        .map(|n| n.ip)
+        .ok_or(DfsError::NodeNotFound)?;
+
+    let capsule_bytes = capsule.serialise();
+    let msg = encode_message(MessageType::TaskOffloadRequest, &capsule_bytes);
+    let remote = IpEndpoint::new(IpAddress::Ipv4(node_ip), EXEC_PORT);
+
+    let handle = {
+        let mut net = NETWORK.lock();
+        let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+        let h = stack.open_tcp(0).map_err(|_| DfsError::NetworkError)?;
+        stack.tcp_connect(h, remote, next_ephemeral_port())
+            .map_err(|_| { DfsError::NetworkError })?;
+        h
+    };
+
+    if let Err(e) = wait_for_tcp_connect(handle) {
+        let mut net = NETWORK.lock();
+        if let Some(s) = net.as_mut() { s.close_socket(handle); }
+        return Err(e);
     }
+
+    {
+        let mut net = NETWORK.lock();
+        let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+        stack.tcp_send(handle, &msg).map_err(|_| DfsError::NetworkError)?;
+    }
+
+    if let Err(e) = wait_for_tcp_data(handle) {
+        let mut net = NETWORK.lock();
+        if let Some(s) = net.as_mut() { s.close_socket(handle); }
+        return Err(e);
+    }
+
+    let mut buf = vec![0u8; 65536];
+    let n = {
+        let mut net = NETWORK.lock();
+        let stack = net.as_mut().ok_or(DfsError::NetworkError)?;
+        stack.tcp_recv(handle, &mut buf).map_err(|_| DfsError::NetworkError)?
+    };
+    {
+        let mut net = NETWORK.lock();
+        if let Some(s) = net.as_mut() { s.close_socket(handle); }
+    }
+
+    let (resp_type, resp_payload) = decode_message(&buf[..n])
+        .ok_or(DfsError::ProtocolError)?;
+
+    if resp_type == MessageType::ExecError {
+        return Err(DfsError::RemoteError(1));
+    }
+    if resp_type != MessageType::ExecComplete {
+        return Err(DfsError::ProtocolError);
+    }
+
+    // The ExecComplete payload for a capsule response is a serialised TaskResult.
+    TaskResult::deserialise(resp_payload).ok_or(DfsError::ProtocolError)
 }
 
 // =====================================================================
@@ -1906,9 +2133,11 @@ pub fn remote_gpu_submit(
     commands: &[crate::gfx::gpu_driver::GpuCommand],
     width: u32, height: u32,
 ) -> Result<Vec<u8>, DfsError> {
-    if !NODE_MESH.lock().peers.get(node_id).is_some_and(|n| n.capabilities & CAP_GPU != 0) {
-        return Err(DfsError::NodeNotFound);
-    }
+    let node_ip = NODE_MESH.lock()
+        .peers.get(node_id)
+        .filter(|n| n.capabilities & CAP_GPU != 0)
+        .map(|n| n.ip)
+        .ok_or(DfsError::NodeNotFound)?;
 
     // Serialise commands as (type_u8, param_u64 × 6) per command.
     let mut payload = Vec::with_capacity(4 + commands.len() * 49 + 8);
@@ -1981,10 +2210,25 @@ pub fn remote_gpu_submit(
         }
     }
 
-    match request(node_id, GPU_PORT, MessageType::GpuSubmitBatch, &payload)? {
-        (MessageType::GpuFrameResult, frame) => Ok(frame),
-        _ => Err(DfsError::ProtocolError),
+    let msg    = encode_message(MessageType::GpuSubmitBatch, &payload);
+    let remote = IpEndpoint::new(IpAddress::Ipv4(node_ip), GPU_PORT);
+    let mut net = NETWORK.lock();
+    let stack   = net.as_mut().ok_or(DfsError::NetworkError)?;
+    let handle  = stack.open_tcp(0).map_err(|_| DfsError::NetworkError)?;
+    stack.tcp_connect(handle, remote, next_ephemeral_port()).map_err(|_| DfsError::NetworkError)?;
+    stack.tcp_send(handle, &msg).map_err(|_| DfsError::NetworkError)?;
+
+    // Receive the rendered frame.
+    let mut frame_buf = vec![0u8; (width * height * 4) as usize + 16];
+    let n = stack.tcp_recv(handle, &mut frame_buf).map_err(|_| DfsError::NetworkError)?;
+    stack.close_socket(handle);
+
+    let (msg_type, frame_data) = decode_message(&frame_buf[..n])
+        .ok_or(DfsError::ProtocolError)?;
+    if msg_type != MessageType::GpuFrameResult {
+        return Err(DfsError::ProtocolError);
     }
+    Ok(frame_data.to_vec())
 }
 
 // =====================================================================
@@ -2194,11 +2438,43 @@ impl CloudVmManager {
         println!("[DIST/VM] Fetching image '{}' from node {}",
             image_name, source_node.to_hex());
 
-        let path = alloc::format!("/net/{}/{}", source_node.to_hex(), image_name.trim_start_matches('/'));
-        let image_data = DistributedFs::read_file(&path).map_err(|e| match e {
-            DfsError::NodeNotFound | DfsError::NotPaired => CloudVmError::NodeNotFound,
-            _ => CloudVmError::NetworkError,
-        })?;
+        // Build fetch request.
+        let msg = encode_message(
+            MessageType::VmImageFetch,
+            image_name.as_bytes(),
+        );
+
+        let node_ip = NODE_MESH.lock()
+            .peers.get(source_node)
+            .map(|n| n.ip)
+            .ok_or(CloudVmError::NodeNotFound)?;
+
+        let remote = IpEndpoint::new(IpAddress::Ipv4(node_ip), DFS_PORT);
+        let mut net = NETWORK.lock();
+        let stack   = net.as_mut().ok_or(CloudVmError::NetworkError)?;
+        let handle  = stack.open_tcp(0).map_err(|_| CloudVmError::NetworkError)?;
+        stack.tcp_connect(handle, remote, next_ephemeral_port())
+            .map_err(|_| CloudVmError::NetworkError)?;
+        stack.tcp_send(handle, &msg)
+            .map_err(|_| CloudVmError::NetworkError)?;
+
+        // Receive image chunks.
+        let mut image_data: Vec<u8> = Vec::new();
+        let mut chunk_buf = vec![0u8; 65536];
+        loop {
+            let n = stack.tcp_recv(handle, &mut chunk_buf)
+                .map_err(|_| CloudVmError::NetworkError)?;
+            if n == 0 { break; }
+            if let Some((msg_type, payload)) = decode_message(&chunk_buf[..n]) {
+                match msg_type {
+                    MessageType::VmImageChunk    => image_data.extend_from_slice(payload),
+                    MessageType::VmImageComplete => break,
+                    _ => {}
+                }
+            }
+        }
+        stack.close_socket(handle);
+        drop(net);
 
         println!("[DIST/VM] Image received: {} bytes", image_data.len());
 
@@ -2243,184 +2519,21 @@ lazy_static! {
 }
 
 /// Periodic tick — call from the timer background task or scheduler.
-/// Read one pending request (if any) and answer it. The work is done with
-/// NODE_MESH unlocked, since it may need that lock itself.
+/// Read one pending DFS/exec request (if any) and process it — deliberately
+/// two separate NODE_MESH locks with the actual processing happening in
+/// between, unlocked. Processing a request can itself need to lock
+/// NODE_MESH (DIAG, PEERS, etc. all do), so doing it while still holding
+/// the lock from reading the request would deadlock the node solid.
 pub fn service_mesh_once() {
-    let pending = NODE_MESH.lock().poll_servers();
-    if let Some((which, frame)) = pending {
-        let reply = answer(which, &frame).unwrap_or_else(|| encode_message(MessageType::Refused, &[]));
-        NODE_MESH.lock().servers[which].answer(&reply);
-    }
-}
-
-/// The answer to a request on server `which`; None refuses it.
-fn answer(which: usize, frame: &[u8]) -> Option<Vec<u8>> {
-    if pairing::sender(frame).is_none() {
-        return if which == 0 { answer_pairing(frame) } else { None };
-    }
-    let (from, seq, plain) = {
-        let mut mesh = NODE_MESH.lock();
-        let me = mesh.me();
-        let Some((at, seq, plain)) = pairing::open(&me, &mut mesh.pairs, pairing::REQUEST, frame) else {
-            crate::serial_println!("[DIST] a request that isn't from a paired PC, was changed or is a repeat: refused");
-            return None;
+    let pending = NODE_MESH.lock().poll_dfs_exec_servers();
+    if let Some((is_dfs, handle, data)) = pending {
+        let resp = if is_dfs {
+            DistributedFs::handle_request(&data)
+        } else {
+            handle_exec_request(&data)
         };
-        (NodeId(mesh.pairs[at].id), seq, plain)
-    };
-    let result = if which == 0 { DistributedFs::handle_request(&plain) } else { handle_exec_request(&plain) };
-    let mut out = seq.to_le_bytes().to_vec();
-    out.extend_from_slice(&if result.len() > MAX_FRAME - 1024 { encode_message(MessageType::ExecError, b"too big") } else { result });
-    Some(NODE_MESH.lock().seal(&from, pairing::RESPONSE, &out)?.1)
-}
-
-fn answer_pairing(frame: &[u8]) -> Option<Vec<u8>> {
-    let (msg_type, m) = decode_message(frame)?;
-    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-    let mut mesh = NODE_MESH.lock();
-    let (me, name) = (mesh.local_id.0, mesh.hostname.clone());
-    let host = mesh.host.as_mut()?;
-    match msg_type {
-        MessageType::PairStart => {
-            let a = host.start(&me, &name, m, now, &mut |b| crate::security::entropy::fill(b));
-            crate::serial_println!("[DIST] pairing: another PC tries the code{}", if a.is_none() { ": refused" } else { "" });
-            Some(encode_message(MessageType::PairAnswer, &a?))
-        }
-        MessageType::PairConfirm => {
-            let Some((done, pair)) = host.confirm(m, now) else {
-                crate::serial_println!("[DIST] pairing: wrong code");
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "A PC tried to pair with a wrong code.");
-                return None;
-            };
-            mesh.host = None;
-            let name = pair.name.clone();
-            mesh.add_pair(pair);
-            drop(mesh);
-            crate::security::access::seclog(&alloc::format!("mesh: paired with {}", name));
-            Some(encode_message(MessageType::PairDone, &done))
-        }
-        _ => None,
+        NODE_MESH.lock().deliver_response(is_dfs, handle, &resp);
     }
-}
-
-// -----| pairing, for the terminal and the mesh manager |-----
-
-const PAIRS_PATH: &str = "/etc/keys/mesh.vmp";
-
-/// After the disks mount: the PCs paired with.
-pub fn load_pairs() {
-    if !pairing::self_test() {
-        // Never pair with arithmetic that is wrong.
-        crate::serial_println!("[DIST] the pairing self-test FAILED: the mesh stays off");
-        NODE_MESH.lock().sockets_initialized = false;
-        return;
-    }
-    let pairs = crate::fs::vfs::VFS.read_file(PAIRS_PATH).ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|t| pairing::load(&t))
-        .unwrap_or_default();
-    crate::serial_println!("[DIST] paired with {} PC(s){}", pairs.len(), if pairs.is_empty() { ": the mesh is off" } else { "" });
-    NODE_MESH.lock().pairs = pairs;
-}
-
-fn may_pair() -> Result<(), String> {
-    crate::security::users::authorize(crate::security::users::Action::AdminTask).map_err(String::from)?;
-    if !is_ready() {
-        return Err(String::from("this PC isn't on a network yet (see NET STATUS)"));
-    }
-    if !NODE_MESH.lock().sockets_initialized {
-        return Err(String::from("the mesh is off: its self-test failed"));
-    }
-    Ok(())
-}
-
-/// Show a code: it, as people read it.
-pub fn show_code() -> Result<String, String> {
-    may_pair()?;
-    let code = pairing::new_code(&mut |b| crate::security::entropy::fill(b));
-    let shown = alloc::format!("{} {}", &code[..4], &code[4..]);
-    let mut mesh = NODE_MESH.lock();
-    mesh.host = Some(Host::new(code, crate::arch::interrupts::TICKS.load(Ordering::Relaxed)));
-    mesh.last_announce = 0;
-    Ok(shown)
-}
-
-/// The code of another PC was typed here: find that PC and pair with it (its
-/// name). With `ip`, ask that PC and no other.
-pub fn pair_with_code(typed: &str, ip: Option<Ipv4Address>) -> Result<String, String> {
-    may_pair()?;
-    let code = pairing::typed_code(typed).ok_or("a code is 8 digits")?;
-    let start = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-    {
-        let mut mesh = NODE_MESH.lock();
-        mesh.nearby.clear();
-        mesh.listen_until = start + 13_000;
-    }
-    let (mut tried, mut last) = (Vec::new(), None);
-    let r = loop {
-        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-        if let Some(stack) = NETWORK.lock().as_mut() {
-            stack.poll();
-        }
-        NODE_MESH.lock().tick(now);
-        service_mesh_once();
-        let next = match ip {
-            Some(ip) => Some(ip).filter(|_| tried.is_empty()),
-            None => NODE_MESH.lock().nearby.iter().map(|n| n.ip).find(|ip| !tried.contains(ip)),
-        };
-        if let Some(ip) = next {
-            tried.push(ip);
-            match pair_at(ip, &code) {
-                Ok(name) => break Ok(name),
-                Err(e) => last = Some(e),
-            }
-        } else if ip.is_some() || now > start + 12_000 {
-            break Err(last.unwrap_or_else(|| String::from("no PC showing a code was found")));
-        }
-        crate::arch::time::delay_ms(1);
-    };
-    let mut mesh = NODE_MESH.lock();
-    mesh.listen_until = 0;
-    mesh.nearby.clear();
-    r
-}
-
-fn pair_at(ip: Ipv4Address, code: &str) -> Result<String, String> {
-    let (me, name) = { let m = NODE_MESH.lock(); (m.local_id.0, m.hostname.clone()) };
-    let ask = |t: MessageType, m: &[u8], expect: MessageType| -> Result<Vec<u8>, String> {
-        let a = exchange(ip, DFS_PORT, &encode_message(t, m)).map_err(|e| alloc::format!("{}: {}", ip, e))?;
-        match decode_message(&a) {
-            Some((t, m)) if t == expect => Ok(m.to_vec()),
-            _ => Err(String::from("wrong code, or too old. Get a new one")),
-        }
-    };
-    let (guest, start) = Guest::new(me, &name, code, &mut |b| crate::security::entropy::fill(b));
-    let a = ask(MessageType::PairStart, &start, MessageType::PairAnswer)?;
-    let (confirm, pair, expected) = guest.answer(&a).ok_or("the other PC's answer made no sense")?;
-    let d = ask(MessageType::PairConfirm, &confirm, MessageType::PairDone)?;
-    if !pairing::done(&d, &expected) {
-        return Err(String::from("the other PC doesn't know its own code: it may be a fake"));
-    }
-    let name = pair.name.clone();
-    NODE_MESH.lock().add_pair(pair);
-    crate::security::access::seclog(&alloc::format!("mesh: paired with {}", name));
-    Ok(name)
-}
-
-/// Forget a paired PC (its id, or its name): its name.
-pub fn unpair(which: &str) -> Result<String, String> {
-    crate::security::users::authorize(crate::security::users::Action::AdminTask).map_err(String::from)?;
-    let mut mesh = NODE_MESH.lock();
-    let by_id = mesh.resolve_target(which);
-    let at = mesh.pairs.iter().position(|p| Some(NodeId(p.id)) == by_id)
-        .ok_or("no paired PC has that name or id (see MESH)")?;
-    let id = NodeId(mesh.pairs[at].id);
-    mesh.send_to_peer(&id, MessageType::NodeBye, &[]);
-    let name = mesh.pairs.remove(at).name;
-    mesh.peers.remove(&id);
-    mesh.save_pairs();
-    drop(mesh);
-    crate::security::access::seclog(&alloc::format!("mesh: no longer paired with {}", name));
-    Ok(name)
 }
 
 pub fn tick() {

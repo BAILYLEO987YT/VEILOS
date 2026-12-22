@@ -5227,10 +5227,6 @@ impl MeshManagerState {
         let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
         r.draw_text(mode_str, cx + 10, cy + 244, p.text_secondary);
 
-        let btn_pair = Rect::new(cx + 10, cy + 264, 100, 24);
-        r.fill_rect(btn_pair, p.accent);
-        r.draw_text("Pair a PC", btn_pair.x + (btn_pair.w as i32 - r.text_width("Pair a PC")) / 2, btn_pair.y + 8, p.text_primary);
-
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
         let mc_y = cy;
@@ -5255,14 +5251,6 @@ impl MeshManagerState {
         r.stroke_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.border);
         r.draw_text(&alloc::format!("Local: {}", local_type_str), mc_x + 15, mc_y + 45, p.text_primary);
         r.draw_text(&l_id, mc_x + 15, mc_y + 60, p.text_secondary);
-        if let Some(c) = mesh.pairing_code() {
-            r.draw_text("On the other PC, type:", mc_x + 170, mc_y + 45, p.text_secondary);
-            r.draw_text(&alloc::format!("mesh pair {} {}", &c[..4], &c[4..]), mc_x + 170, mc_y + 60, p.text_primary);
-        } else {
-            let paired = mesh.paired().count();
-            r.draw_text(&if paired == 0 { alloc::string::String::from("Not paired: the mesh is off") }
-                else { alloc::format!("Paired with {}, {} online", paired, mesh.peers.len()) }, mc_x + 170, mc_y + 45, p.text_secondary);
-        }
 
         // Draw Peers
         let mut py = mc_y + 100;
@@ -5310,13 +5298,6 @@ impl MeshManagerState {
         let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
         let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
         let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
-
-        if Rect::new(cx + 10, cy + 264, 100, 24).contains(mx, my) {
-            if let Err(e) = crate::net::distributed::show_code() {
-                notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}", e));
-            }
-            return;
-        }
 
         if btn_scan.contains(mx, my) {
             let count = crate::net::distributed::NODE_MESH.lock().peer_count();

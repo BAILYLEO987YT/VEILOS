@@ -883,9 +883,7 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS",
     "CHOWN", "GRANT", "ELEVATE", "SIGNIN",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH", "WIFI",
-    // A paired PC is trusted by this one, not by the others it is paired with.
-    "MESH", "EXEC", "DFSGET", "DFSPUT",
+    "DRIVER", "INSTALL", "UPDATE", "CRASH",
 ];
 
 /// A command sent by another machine on the mesh (net/distributed.rs exec
@@ -914,7 +912,7 @@ pub const COMMANDS: &[&str] = &[
     "CLEAR", "GFXTEST", "FONTS", "WHOAMI", "LOGOUT", "USERADD", "PASSWD", "USERDEL", "UNLOCK",
     "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
-    "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "MESH", "PEERS", "DIAG", "PING", "EXEC",
+    "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
     "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL",
@@ -951,7 +949,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
-            history.push(String::from(" Mesh:    MESH  MESH PAIR [code]  MESH UNPAIR [name]  PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
+            history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
@@ -2149,52 +2147,6 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 _ => history.push(String::from("Usage: NET [STATUS] | NET SET DHCP | NET SET STATIC <ip/prefix> [gw] | NET DNS AUTO|<servers>")),
             }
         }
-        "MESH" => {
-            // MESH; MESH PAIR (show a code); MESH PAIR <code> [ip] (the code
-            // another PC shows); MESH UNPAIR <name or id>.
-            use crate::net::distributed as mesh;
-            match parts.get(1).copied() {
-                None | Some("STATUS") => {
-                    let m = mesh::NODE_MESH.lock();
-                    history.push(alloc::format!("  This PC: {} (id {})", m.hostname, m.local_id.to_hex()));
-                    if let Some(c) = m.pairing_code() {
-                        history.push(alloc::format!("  Pairing code: {} {}", &c[..4], &c[4..]));
-                    }
-                    let mut any = false;
-                    for (id, name) in m.paired() {
-                        any = true;
-                        let state = m.peers.get(&id).map_or_else(|| String::from("offline"), |p| alloc::format!("online at {}", p.ip));
-                        history.push(alloc::format!("  {} (id {}): {}", name, id.to_hex(), state));
-                    }
-                    if !any {
-                        history.push(String::from("  Not paired: the mesh is off. MESH PAIR starts it."));
-                    }
-                }
-                Some("PAIR") if parts.len() == 2 => match mesh::show_code() {
-                    Ok(code) => {
-                        // (Short lines: a terminal in half the screen cuts them off.)
-                        history.push(String::from("  On the other PC, within 5 minutes, type:"));
-                        history.push(alloc::format!("    MESH PAIR {}", code));
-                        history.push(String::from("  Once paired, each can run commands on the other"));
-                        history.push(String::from("  and read its shared files."));
-                    }
-                    Err(e) => history.push(alloc::format!("  Can't pair: {}", e)),
-                },
-                Some("PAIR") => {
-                    let ip = parts.last().and_then(|w| w.parse::<smoltcp::wire::Ipv4Address>().ok());
-                    let code = parts[2..parts.len() - ip.is_some() as usize].concat();
-                    match mesh::pair_with_code(&code, ip) {
-                        Ok(name) => history.push(alloc::format!("  Paired with {}.", name)),
-                        Err(e) => history.push(alloc::format!("  Not paired: {}", e)),
-                    }
-                }
-                Some("UNPAIR") if parts.len() == 3 => match mesh::unpair(parts[2]) {
-                    Ok(name) => history.push(alloc::format!("  No longer paired with {}. Do the same on it.", name)),
-                    Err(e) => history.push(alloc::format!("  {}", e)),
-                },
-                _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR | MESH PAIR <code> [ip] | MESH UNPAIR <name>")),
-            }
-        }
         "PEERS" => {
             let mesh = crate::net::distributed::NODE_MESH.lock();
             if mesh.peers.is_empty() {
@@ -2253,10 +2205,24 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 return;
             }
             // Send a test announcement to the target
-            let msg = crate::net::distributed::NODE_MESH.lock().beacon();
             if let Some(ref mut stack) = *crate::net::network::NETWORK.lock() {
                 if let Ok(handle) = stack.open_udp(0) {
                     let _ = stack.udp_bind(handle, 0);
+                    let (local_id, mesh_size) = {
+                        let mesh = crate::net::distributed::NODE_MESH.lock();
+                        (mesh.local_id, mesh.local_mesh_size())
+                    };
+                    let payload = crate::net::distributed::encode_announcement(
+                        &local_id,
+                        crate::net::distributed::NodeType::Controller,
+                        0,
+                        "PING",
+                        mesh_size,
+                    );
+                    let msg = crate::net::distributed::encode_message(
+                        crate::net::distributed::MessageType::NodeAnnouncement,
+                        &payload,
+                    );
                     let dst = smoltcp::wire::IpEndpoint::new(
                         smoltcp::wire::IpAddress::Ipv4(target_ip),
                         crate::net::distributed::DISCOVERY_PORT,
@@ -2296,7 +2262,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         Err(_) => history.push(alloc::format!("  [{} bytes, not valid UTF-8]", stdout.len())),
                     }
                 }
-                Err(e) => history.push(alloc::format!("Error: {}", e)),
+                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
             }
         }
         "DFSGET" => {
@@ -2329,7 +2295,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         }
                     }
                 }
-                Err(e) => history.push(alloc::format!("Error: {}", e)),
+                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
             }
         }
         "DFSPUT" => {
@@ -2353,7 +2319,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             let net_path = alloc::format!("/net/{}/{}", node_id.to_hex(), typed[3].trim_start_matches('/'));
             match crate::net::distributed::DistributedFs::write_file(&net_path, &data) {
                 Ok(()) => history.push(alloc::format!("  Sent {} bytes to {}", data.len(), net_path)),
-                Err(e) => history.push(alloc::format!("Error: {}", e)),
+                Err(e) => history.push(alloc::format!("Error: {:?}", e)),
             }
         }
         "MODE" => {

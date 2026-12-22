@@ -96,8 +96,6 @@ The kernel targets `x86_64-unknown-none` with `build-std`, linked in the top 2 G
 
 To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two VEILOS VMs connected by a socket network (Windows PowerShell).
 
-PCs have to be paired before the mesh does anything: type `mesh pair` in a terminal on one, then the `mesh pair <code>` it shows on the other. From then on each can run commands on the other (`exec`) and read its shared files (`dfsget`), encrypted. `mesh` lists the paired PCs and `mesh unpair <name>` forgets one.
-
 ### Trying a change on a real PC
 
 > [!WARNING]
@@ -137,7 +135,7 @@ VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built fr
 | [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |
 | [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, ath10k, WPA2), USB (storage, input, Bluetooth), audio |
 | [`fs/`](src/fs) | The VFS, the block layer, FAT, exFAT, NTFS |
-| [`net/`](src/net) | The network stack and its settings, TLS, the distributed mesh (pairing, task capsules, checkpoints) |
+| [`net/`](src/net) | The network stack and its settings, TLS, the distributed mesh (task capsules, checkpoints) |
 | [`security/`](src/security) | Security Mode, execution policy, capabilities, sandboxing, users, file ownership, sign-in methods, credentials, encryption |
 | [`exec/`](src/exec) | PE parsing, the loaders, the DLL registry |
 | [`nt/`](src/nt) | The Windows NT personality: system services, objects, memory, threads, files, registry, consoles, `ntos/` (the kernel interface for Windows drivers), `dxgk/` (dxgkrnl, the display port driver Windows display drivers register with) |

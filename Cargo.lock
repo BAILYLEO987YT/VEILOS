@@ -21,7 +21,6 @@ dependencies = [
  "lz4_flex",
  "nt_abi",
  "orion",
- "p256",
  "pbkdf2",
  "pc-keyboard",
  "pic8259",
