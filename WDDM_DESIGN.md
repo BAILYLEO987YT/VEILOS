@@ -1215,7 +1215,48 @@ Tests:
   buffer) pass 12 of 12. Both of `dx5`'s streamed buffers equal WARP's.
   `dx4 gpu` also passes 12 of 12 again, with no crash after W6d's SSE fix.
 
-Still not on the GPU: unordered access views on the graphics stages.
+Left for W6f: unordered access views on the graphics stages.
+
+### W6f: unordered access views in draws, and append buffers' counts (2026-12-22)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Unordered access views on the drawing stages.** They go to the driver
+  with the render targets (`pfnSetRenderTargets`), in the slots after them:
+  the views set, their starting counts, and the range of slots that
+  changed, emptied ones included. A draw may have no render target at all.
+- **Starting counts** for append and counter views, for draws and
+  dispatches. Like a stream output offset, a count goes to the driver once,
+  with the next draw or dispatch, and the view then goes on from there. On
+  a deferred context only the first command recorded after the call has it.
+- **CopyStructureCount** (`pfnCopyStructureCount`), also on deferred
+  contexts.
+- **Windows' binding rules**, checked against Windows itself:
+  `OMSetRenderTargets` takes every drawing-stage view off, and the longer
+  call empties the slots outside its range. Setting an unordered access
+  view takes off shader resource views, and the other pipeline's unordered
+  access views, that share a subresource with it. A shader resource view of
+  something set for writing isn't set.
+
+Two mistakes in earlier slices came up on the way:
+
+- A draw or dispatch that read one level of a texture and wrote another
+  didn't tell the driver that the level it read had just been written
+  (`pfnShaderResourceViewReadAfterWriteHazard`).
+- Setting the same stream output offset twice in a row, with a draw
+  between, was taken as no change, so the second draw appended.
+
+The software renderer still has no unordered access views in draws, and
+its append buffers no counts.
+
+Tests:
+
+- **`dxg3`** (`win32/tests/w43`), for GPUs only. It passes on Windows, on a
+  GPU and on WARP.
+- **QEMU:** `dx1`-`dx7` pass 84 of 84 on the software renderer, and `dxg1`
+  passes. `dxg3` fails cleanly with no GPU, and with K4, which unloads.
+- **GTX 745 (2026-12-22):** `dxg3` passes all nine checks, and `dx4 gpu` and
+  `dx5 gpu` pass 12 of 12 again.
 
 ## W1 record
 

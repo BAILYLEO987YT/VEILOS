@@ -650,3 +650,4 @@ pub const TSIGS_PC: usize = 0x20;
 pub const TSIGS_NUM_PC: usize = 0x28;
 pub const TSIGS_SIZE: usize = 0x30;
 pub const SO_REGISTER_GAP: u32 = 0xffffffff;
+pub const DF_COPY_STRUCTURE_COUNT: usize = 145;
