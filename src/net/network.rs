@@ -666,7 +666,12 @@ impl NetworkStack {
 
     pub fn start_dhcp(&mut self) {
         if self.dhcp_handle.is_some() { return; }
-        let dhcp_socket = dhcpv4::Socket::new();
+        let mut dhcp_socket = dhcpv4::Socket::new();
+        // The first request is easily lost on a link that has just come up:
+        // ask again well before the fallback address (`process_dhcp`).
+        let mut retry = dhcpv4::RetryConfig::default();
+        retry.discover_timeout = smoltcp::time::Duration::from_secs(2);
+        dhcp_socket.set_retry_config(retry);
         let handle = self.sockets.add(dhcp_socket);
         self.dhcp_handle = Some(handle);
         self.dhcp_start_tick = Some(crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
@@ -696,6 +701,8 @@ impl NetworkStack {
                         let fallback_ip = Ipv4Address::new(10, 0, 2, last_octet);
                         println!("[NET] DHCP timeout. Falling back to static IP: {}", fallback_ip);
                         crate::serial_println!("[NET] DHCP timeout. Falling back to static IP: {}", fallback_ip);
+                        // Still asking, less often.
+                        self.sockets.get_mut::<dhcpv4::Socket>(handle).set_retry_config(dhcpv4::RetryConfig::default());
                         
                         self.iface.update_ip_addrs(|addrs| {
                             if let Some(a) = addrs.iter_mut().next() {
