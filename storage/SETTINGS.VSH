@@ -327,6 +327,7 @@ var DispKeepBtn:      element.button = { ...SettingsButton, label: "Keep changes
 var DispUndoBtn:      element.button = { ...SettingsButton, label: "Undo", on_click: settings_display_undo };
 var PersonalBtn:      element.button = { ...SettingsSmall, on_click: settings_personal_click };
 var ModeBtn:          element.button = { ...SettingsButton, label: if(S_MODE == "Security", "Switch to Performance...", "Switch to Security"), on_click: settings_mode_switch };
+var InstallBtn:       element.button = { ...SettingsButton, label: "Install VEILOS on a disk...", visible: S_ADMIN, on_click: settings_install };
 var AppResetBtn:      element.button = { ...SettingsButton, label: "Reset", on_click: settings_app_reset };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
 
@@ -560,6 +561,11 @@ function settings_app_reset(self) {
 }
 
 // The dialogs are terminal windows: close the panel so it doesn't cover them.
+function settings_install() {
+    SETTINGS_OPEN = false;
+    launch("installer");
+}
+
 function settings_password() {
     SETTINGS_OPEN = false;
     request_password_change();
@@ -817,7 +823,9 @@ function settings_build(parent) {
     add element.label(RamText, parent: sys);
     add element.label(DisplayText, parent: sys);
     add element.label(UptimeText, parent: sys);
-    add element.label(SettingsTitle, parent: sys, text: "Storage");
+    var st: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(SettingsText, parent: st, font_weight: 700, text: "Storage");
+    add element.button(InstallBtn, parent: st);
     settings_storage_ref = add element.column(ChoiceList, parent: sys);
 
     // Admin: the system's rules, the network, the accounts.

@@ -31,6 +31,8 @@ pub struct UsbMsc {
     /// Where it is plugged in, and its size: after sleep, the device found
     /// there with this size is this disk again (`attach_after_wake`).
     path: String,
+    /// Vendor and product, for sys::disk_info.
+    model: String,
     sectors: u64,
     tag: u32,
     /// CBW at +0, CSW at +512.
@@ -95,6 +97,7 @@ fn attach_named(ctrl: Arc<Mutex<Controller>>, found: MscFound, name: String) {
         Ok((dev, sectors)) => {
             KNOWN.lock().push((dev.path.clone(), sectors));
             crate::println!("     - USB disk {}: {} MiB", name, sectors / 2048);
+            crate::sys::disk_info::note(&name, &dev.model);
             crate::fs::block::mount_disk(crate::fs::block::Disk::new(Box::new(dev), name, sectors));
         }
         Err(e) => crate::serial_println!("[USB] {}: {}", name, e),
@@ -105,7 +108,7 @@ impl UsbMsc {
     fn new(ctrl: Arc<Mutex<Controller>>, f: MscFound) -> Result<(Self, u64), String> {
         let (cmd_phys, cmd) = crate::mm::memory::DmaRegion::new(1024).ok_or("no DMA memory")?.leak();
         let (buf_phys, buf) = crate::mm::memory::DmaRegion::new(CHUNK).ok_or("no DMA memory")?.leak();
-        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf };
+        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, model: String::new(), sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf };
 
         let inq = dev.scsi_in(&[0x12, 0, 0, 0, 36, 0], 36)?;
         let text = |r: core::ops::Range<usize>| String::from_utf8_lossy(&inq[r.start.min(inq.len())..r.end.min(inq.len())]).trim().into();
@@ -147,6 +150,7 @@ impl UsbMsc {
         if block as usize != SECTOR {
             return Err(format!("{}-byte sectors aren't supported yet", block));
         }
+        dev.model = format!("{} {}", vendor, product);
         dev.sectors = last + 1;
         Ok((dev, last + 1))
     }

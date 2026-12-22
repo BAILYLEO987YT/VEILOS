@@ -4,6 +4,7 @@ pub mod app_repo;
 pub mod apps;
 pub mod distribution;
 pub mod game_sdk;
+pub mod installer;
 pub mod pkgmgr;
 pub mod quick_access;
 pub mod log_viewer;

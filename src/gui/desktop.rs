@@ -2988,6 +2988,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::installer::owns(window_id) {
+        crate::userland::installer::INSTALLER_POOL[0].lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -3650,6 +3652,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::installer::owns(id) {
+                crate::userland::installer::INSTALLER_POOL[0].lock().on_raw(key);
             }
         }
     }
@@ -3782,6 +3786,10 @@ pub fn dispatch_key(ch: char) {
                 }
                 if crate::userland::task_manager::owns(id) {
                     crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if crate::userland::installer::owns(id) {
+                    crate::userland::installer::INSTALLER_POOL[0].lock().on_key(ch);
                     return;
                 }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
@@ -4059,6 +4067,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if crate::userland::installer::owns(win_id) {
+                        crate::userland::installer::INSTALLER_POOL[0].lock().paint();
                     }
                     crate::gui::ui::clip_reset();
                 }

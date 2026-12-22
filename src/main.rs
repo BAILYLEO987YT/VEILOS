@@ -1367,6 +1367,10 @@ async fn gui_refresh_task() {
         if crate::userland::task_manager::tick(ms) {
             ui_dirty = true;
         }
+        // Install VEILOS: what was asked for there, and its progress.
+        if crate::userland::installer::tick(ms) {
+            ui_dirty = true;
+        }
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
         crate::drivers::audio::poll(ms);

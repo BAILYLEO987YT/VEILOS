@@ -85,6 +85,7 @@ const APPS: &[(&str, &str, &str)] = &[
     ("clipboard", "Clipboard", "clipboard history paste copy"),
     ("logs", "Logs", "event viewer log security audit crash"),
     ("taskmgr", "Task Manager", "task manager processes programs end kill cpu memory not responding hung"),
+    ("installer", "Install VEILOS", "install installer setup disk ssd drive update upgrade erase"),
     ("mesh", "Mesh Manager", "mesh cluster peers network"),
     ("launcher", "App Launcher", "apps launcher start programs"),
 ];

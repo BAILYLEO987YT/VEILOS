@@ -504,6 +504,12 @@ impl Disk {
         d.write_disk(lba, buf)
     }
 
+    /// The device's own write cache to the medium (install.rs, after its
+    /// `write_through`s). False if the device refused.
+    pub fn flush_device(&self) -> bool {
+        self.inner.lock().transport.flush()
+    }
+
     /// (hits, misses) of the sector cache, for diagnostics.
     pub fn cache_stats(&self) -> (u64, u64) {
         let d = self.inner.lock();
