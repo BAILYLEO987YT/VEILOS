@@ -1296,6 +1296,34 @@ Tests (2026-12-22):
   `SetTimingsFromVidPn` and the present engine's second output have never
   run on hardware, and QEMU doesn't reach them.
 
+## HDMI and DisplayPort sound
+
+A graphics card's sound is an HD Audio function of its own (01:00.1 on the
+GTX 745), which VEILOS's own driver plays on (`drivers/audio.rs`):
+
+- **When.** Once a full WDDM driver has set its mode (`gpu_display_started`),
+  the GUI loop wakes the function and binds it. Until then it's left asleep,
+  so the display driver's start is as it was without it. It stops before the
+  display driver does.
+- **Which monitor.** The display driver tells the card's codec about the
+  monitor (the ELD: its name, how it's connected, the formats it takes). An
+  output is listed only while a monitor that takes sound is there.
+- **Playing.** 48 kHz 16-bit stereo, with the audio infoframe set by the
+  codec's HDMI verbs.
+- **Choosing.** Sound goes to one device at a time, the onboard one unless
+  another is chosen (`SOUND OUTPUT`, or the volume flyout). The choice is
+  kept by the output's name, so it's used again when that monitor is back.
+
+Tests (2026-12-22):
+
+- **GTX 745:** `SOUND TEST` was heard from the headphone jack of an HDMI
+  monitor (Lenovo T24i-2L), and the log shows the card playing at 48 kHz.
+- **QEMU:** with two sound cards, each recorded to a file, the test tone is
+  only in the chosen one's, left then right.
+- **Not tried yet:** DisplayPort, plugging the monitor in or out while
+  running, unloading NVIDIA's driver and sleep with HDMI sound on. Surround
+  sound and compressed formats aren't there.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the
