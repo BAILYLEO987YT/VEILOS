@@ -1258,6 +1258,44 @@ Tests:
 - **GTX 745 (2026-12-22):** `dxg3` passes all nine checks, and `dx4 gpu` and
   `dx5 gpu` pass 12 of 12 again.
 
+## A second monitor
+
+A Windows display driver can show up to two outputs of its adapter
+(`MAX_OUTPUTS`, `dxgk/mod.rs`), each with its own part of the desktop:
+
+- **Which outputs.** The monitors connected when the driver loads, no more
+  than the driver has sources. The one whose EDID prefers the firmware's
+  mode is source 0 and keeps that mode. The next is source 1, in the mode
+  its own EDID prefers, or 1920x1080 if that needs over 16 MiB (a 4K TV). A
+  second monitor without an EDID isn't shown. There is no hot-plug yet.
+- **Mode set** (`vidpn.rs`, `vidmm.rs`). One VidPN has a path per output.
+  Each path's modes are pinned in turn, since one can narrow the next, and
+  `SetTimingsFromVidPn` gets all the paths at once (`CommitVidPn` is called
+  once per source). Each source has its own primary, one after the other in
+  video memory. If two outputs don't work together, the first is shown
+  alone.
+- **Presents** (`gpummu.rs`). Each output has its own staging surface and
+  primary in the present engine's address space, now two leaf tables.
+- **Desktop** (`gfx/graphics.rs`). Source 1 is a new head, placed right of
+  the others unless `/etc/display.cfg` says otherwise. The GUI loop adds it
+  and takes it away when the driver stops, as it does a change made in
+  Settings.
+
+WDDM 1.x drivers (`gpu.rs`) still show one output.
+
+Tests (2026-12-22):
+
+- **QEMU:** `k3two.sys` is K3 built with a second, 800x600 output, whose
+  picture goes to a spare part of QEMU's video memory where a test can read
+  it. The desktop spans both outputs, `DISPLAYS` lists both, and unloading
+  leaves one display. Loading it again works. K3 and K4 still load, show the
+  desktop and unload.
+- **GTX 745 with one monitor:** works as before; `dxg3` passes 9 of 9 and
+  `dx4 gpu` 12 of 12.
+- **Not tried yet:** two monitors on the GTX 745. The two-path
+  `SetTimingsFromVidPn` and the present engine's second output have never
+  run on hardware, and QEMU doesn't reach them.
+
 ## W1 record
 
 The notes written while W1 was built, in order. The summary above is the

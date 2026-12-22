@@ -201,8 +201,9 @@ pub struct Placed {
 }
 
 /// Where the primary goes: the segment the driver prefers (else the first
-/// it can write), at the segment's start rounded up to its alignment.
-fn place(id: usize, p: &Primary) -> Result<(u32, u64), String> {
+/// it can write), at the segment's start, or after the other outputs'
+/// (`before`: segment, address, size), rounded up to its alignment.
+fn place(id: usize, p: &Primary, before: &[(u32, u64, u64)]) -> Result<(u32, u64), String> {
     let segs = with_adapter(id, |a| a.segments.clone()).unwrap_or_default();
     let preferred = p.preferred_segment & 0x1F;
     let seg = if preferred != 0 && p.write_segments & (1 << (preferred - 1)) != 0 {
@@ -216,7 +217,8 @@ fn place(id: usize, p: &Primary) -> Result<(u32, u64), String> {
         return Err(format!("segment {} wasn't described", seg));
     };
     let align = (p.alignment as u64).max(4096);
-    let address = d.base.div_ceil(align) * align;
+    let free = before.iter().filter(|b| b.0 == seg).map(|b| b.1 + b.2).max().unwrap_or(d.base);
+    let address = free.div_ceil(align) * align;
     if address + p.size > d.base + d.size {
         return Err(format!("segment {} ({:#x} bytes) is too small", seg, d.size));
     }
@@ -362,54 +364,65 @@ fn set_visible(id: usize, source: u32, visible: bool) {
     note(id, format!("DxgkDdiSetVidPnSourceVisibility({}, {}) -> {:#010x}", source, visible, st as u32));
 }
 
-/// A full WDDM driver's mode set: the VidPN (source 0 -> `target`) pinned
-/// at `w`x`h`, its primary created in the pinned source mode's size and
-/// format and placed, the VidPN committed with it, the source pointed at
-/// it and made visible. On failure the primary is destroyed.
-pub fn show_primary(id: usize, target: u32, w: u32, h: u32, hz: u32, context: u64) -> Result<Placed, String> {
-    let mut made: Option<(Primary, u32, u64)> = None;
-    let mut dims = (w, h);
-    let r = super::vidpn::commit(id, target, w, h, &mut |sw, sh, format| {
-        dims = (sw, sh);
-        let primary = create_primary(id, sw, sh, format, hz, 0)?;
-        let handle = primary.h_allocation;
-        match place(id, &primary) {
+/// A full WDDM driver's mode set: the VidPN (a source for each of `wants`)
+/// pinned, each source's primary created in its pinned mode's size and
+/// format and placed, the VidPN committed with them, each source pointed at
+/// its own and made visible. The first output must work, else all the
+/// primaries are destroyed; one after it that can't be shown is left off.
+pub fn show_primaries(id: usize, wants: &[super::vidpn::Want], hz: u32, context: u64) -> Result<Vec<Placed>, String> {
+    let mut made: Vec<(Placed, (u32, u32))> = Vec::new();
+    let committed = super::vidpn::commit(id, wants, &mut |source, sw, sh, format| {
+        let primary = create_primary(id, sw, sh, format, hz, source)?;
+        let before: Vec<_> = made.iter().map(|(p, _)| (p.segment, p.address, p.primary.size)).collect();
+        match place(id, &primary, &before) {
             Ok((segment, address)) => {
-                note(id, format!("primary placed in segment {} at {:#x}", segment, address));
-                made = Some((primary, segment, address));
-                Ok(handle)
+                note(id, format!("source {}'s primary placed in segment {} at {:#x}", source, segment, address));
+                made.push((Placed { primary, segment, address }, (sw, sh)));
+                Ok(primary.h_allocation)
             }
             Err(why) => {
                 destroy_primary(id, &primary);
                 Err(why)
             }
         }
-    })
-    .and_then(|()| {
-        let (primary, segment, address) = made.as_ref().ok_or("the primary wasn't made")?;
+    });
+    let shown = committed.and_then(|()| {
         if context == 0 {
             // NVIDIA reads the flip's context without checking: none, no call.
             return Err(String::from("no system context: the scan-out address isn't set"));
         }
-        // A WDDM 2.3+ driver with the MPO3 DDI gets its flips through it
-        // (NVIDIA's SetVidPnSourceAddress read through an unregistered
-        // per-head object on the PC); SetVidPnSourceAddress otherwise.
-        if ddi(id, DDI_SET_SOURCE_ADDRESS_MPO3).0 != 0 {
-            set_source_address_mpo3(id, 0, dims, *segment, *address, primary.h_allocation, context)?;
-        } else {
-            set_source_address(id, 0, *segment, *address, primary.h_allocation, true, context)?;
-        }
-        set_visible(id, 0, true);
-        Ok(())
-    });
-    match (r, made) {
-        (Ok(()), Some((primary, segment, address))) => Ok(Placed { primary, segment, address }),
-        (r, made) => {
-            if let Some((primary, _, _)) = made {
-                destroy_primary(id, &primary);
+        let mut shown = 0;
+        for (source, (p, dims)) in made.iter().enumerate() {
+            let (source, h) = (source as u32, p.primary.h_allocation);
+            // A WDDM 2.3+ driver with the MPO3 DDI gets its flips through it
+            // (NVIDIA's SetVidPnSourceAddress read through an unregistered
+            // per-head object on the PC); SetVidPnSourceAddress otherwise.
+            let r = if ddi(id, DDI_SET_SOURCE_ADDRESS_MPO3).0 != 0 {
+                set_source_address_mpo3(id, source, *dims, p.segment, p.address, h, context)
+            } else {
+                set_source_address(id, source, p.segment, p.address, h, true, context)
+            };
+            match r {
+                Ok(()) => set_visible(id, source, true),
+                Err(why) if source == 0 => return Err(why),
+                Err(why) => {
+                    note(id, format!("source {} left off: {}", source, why));
+                    set_visible(id, source, false);
+                    break;
+                }
             }
-            Err(r.err().unwrap_or_else(|| String::from("the primary wasn't made")))
+            shown += 1;
         }
+        Ok(shown)
+    });
+    let keep = *shown.as_ref().unwrap_or(&0);
+    for (p, _) in made.drain(keep..) {
+        destroy_primary(id, &p.primary);
     }
+    with_adapter(id, |a| a.modes.truncate(keep));
+    shown?;
+    if made.is_empty() {
+        return Err(String::from("no primary was made"));
+    }
+    Ok(made.into_iter().map(|(p, _)| p).collect())
 }
-
