@@ -69,8 +69,8 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 
 | Stage | Work | Done when | Guess |
 |---|---|---|---|
-| **B0: test rig** | Fix #1 (done). A debug-only way to start a program at boot and log its output and exit code. A script that makes a browser disk and runs one target. | One command prints how far each target got, and bad pointers give an error | 1-2 days |
-| **B1: starts** | #2, #3, #15; `RtlFormatCurrentUserKeyPath`, `NtOpenKeyEx`, `NtDeleteKey` and a real `NtCreateKey`; the 18 absent `chrome.exe` imports (three are timer calls `winmm.dll` already has: `api_set_host` sends `api-ms-win-mm-time` to `kernel32`); the `ntdll` exports the sandbox looks up | `chrome.exe --version` exits 0; `content_shell` gets past sandbox set-up | 2-4 days |
+| **B0: test rig ✅** | Fix #1. A way to start a program at boot and log its output and exit code, in test builds only (`src/sys/autorun.rs`). A script that makes a browser disk and runs the targets (`tools/test_rig.py`). | One command prints how far each target got, and bad pointers give an error | 1-2 days |
+| **B1: starts** | #2, #3, #15; `RtlFormatCurrentUserKeyPath`, `NtOpenKeyEx`, `NtDeleteKey` and a real `NtCreateKey`; the 18 absent `chrome.exe` imports (three are timer calls `winmm.dll` already has: `api_set_host` sends `api-ms-win-mm-time` to `kernel32`); the `ntdll` exports the sandbox looks up | The rig's `chrome` gets to "chrome.dll loaded"; `content_shell` gets past sandbox set-up | 2-4 days |
 | **B2: memory and IPC** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures. | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. Pending socket I/O, `GetAdaptersAddresses`. The absent load-time imports. | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
 | **B4: a window** | #11, `UpdateLayeredWindow`, regions, `dwmapi`, `uxtheme`, `shlwapi`, raw input, the COM classes it asks for | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
@@ -91,6 +91,23 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 - **Emulation is slow** and may trip Chromium's own hang timers. From B3 on, check on the test PC too.
 
 ## Measuring again
+
+How far each target gets, and what stops it (`--list` names them, `--help` says the rest):
+
+```bash
+python3 tools/test_rig.py
+```
+
+It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
+
+| Target | Result |
+|---|---|
+| `ptr1` | Passes |
+| `node` | 5 of 9: JIT, wasm, files, timers and workers work; `console.log`, 127.0.0.1, named pipes and `fork` don't |
+| `content_shell` | Stops at `timeGetTime`. With `--zero`, at the sandbox check (`sandbox.cc:69`) |
+| `chrome` | Stops at `RtlFormatCurrentUserKeyPath`. With `--zero`, an access violation in `chrome_elf.dll` |
+
+The imports:
 
 ```bash
 python3 tools/import_census.py chrome-win/chrome.dll

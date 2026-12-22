@@ -88,6 +88,8 @@ pub struct LaunchOptions {
     pub current_dir: Option<String>,
     /// Its environment block (default: the system's).
     pub environment: Option<Vec<u16>>,
+    /// "NAME=value"s added to the system's block (not to `environment`).
+    pub extra_env: Vec<String>,
     pub console: ConsoleChoice,
     /// The objects its standard handles refer to (default: its console's).
     pub std_objects: Option<[Option<crate::nt::objects::KernelObjectRef>; 3]>,
@@ -558,7 +560,7 @@ fn load_and_spawn_pe_inner(
                     let _ = crate::fs::vfs::VFS.create_dir(dir);
                 }
             }
-            for v in vars.iter() {
+            for v in vars.iter().chain(&options.extra_env) {
                 for u in v.encode_utf16() {
                     *at = u;
                     at = at.add(1);

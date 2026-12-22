@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Baily Hyslop"]
 
+[features]
+# Start the program QEMU names at boot (src/sys/autorun.rs): for
+# tools/test_rig.py only, never for an image anyone else runs.
+autorun = []
+
 # -----| dependencies |-----
 [dependencies]
 # The kernel's side of bootloader 0.11 (BIOS and UEFI); the disk images are

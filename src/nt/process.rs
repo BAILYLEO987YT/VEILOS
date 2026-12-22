@@ -844,6 +844,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         command_line: read_wide(p.command_line, 32_000),
         current_dir: read_wide(p.current_directory, 520),
         environment: read_environment(p.environment),
+        extra_env: Vec::new(),
         console,
         std_objects,
         suspended: p.flags & CREATE_SUSPENDED != 0,

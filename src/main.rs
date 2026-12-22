@@ -653,6 +653,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Spawn core kernel tasks
     executor.spawn(task::Task::new(task::mouse::mouse_tick()));
     executor.spawn(task::Task::new(gui_refresh_task()));
+    #[cfg(feature = "autorun")]
+    executor.spawn(task::Task::new(crate::sys::autorun::task()));
     executor.spawn(task::Task::new(crate::sched::scheduler::reaper_task()));
     executor.spawn(task::Task::new(crate::drivers::usb::hotplug_task()));
     executor.spawn(task::Task::new(crate::arch::cpupower::watch_task()));

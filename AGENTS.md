@@ -36,6 +36,10 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   `bash tools/boot_test.sh DIR tcg` (CI does this after
   `bash tools/package_release.sh`). This is slow, so run it only when a change
   affects boot or runtime behaviour.
+- To run one Windows program in QEMU and get its output, exit code and a
+  screenshot: `python3 tools/test_rig.py --run /tests/w1test.exe` (a path on the
+  VEILOS disk). With no arguments it runs the browser targets
+  (`BROWSER_DESIGN.md`), which downloads about 720 MB the first time.
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
 - `win32/build.sh` (the real DLL build) needs Git Bash on Windows with LLVM's

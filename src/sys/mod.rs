@@ -1,5 +1,7 @@
 //! Kernel services: logging, crash handling, power, diagnostics, install.
 
+#[cfg(feature = "autorun")]
+pub mod autorun;
 pub mod compression;
 pub mod crash;
 pub mod timezone;

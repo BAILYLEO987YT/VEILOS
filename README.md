@@ -121,7 +121,7 @@ VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built fr
 | [`win32/`](win32) | The Windows system DLLs (Rust, built as real PE DLLs) and the Win32 test programs |
 | [`storage/`](storage) | The disk contents VEILOS boots with: system DLLs, config and themes, fonts, wallpapers, test programs |
 | [`docs/`](docs) | Pictures for this page |
-| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, launcher scripts that ship in the zip |
+| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, the rig that runs Windows programs in QEMU and says how far they got (`test_rig.py`), launcher scripts that ship in the zip |
 | [`.github/workflows/`](.github/workflows) | CI: builds, boots the result in QEMU, and publishes the latest release |
 
 ### The kernel (`src/`)
