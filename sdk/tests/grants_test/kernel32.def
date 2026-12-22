@@ -1,0 +1,17 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetStdHandle
+    WriteFile
+    ReadFile
+    CreateFileA
+    CloseHandle
+    VirtualAlloc
+    VirtualProtect
+    VirtualFree
+    GetCurrentProcessId
+    GetCommandLineA
+    OpenProcess
+    ReadProcessMemory
+    GetLastError
+    Sleep
+    ExitProcess

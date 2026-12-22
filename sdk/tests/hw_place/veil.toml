@@ -1,0 +1,9 @@
+# hw_place: step N8's test app (the hardware view, CPU part). Starts on
+# efficiency cores where the CPU has them; may pin threads and inspect the
+# CPUs, but not use CPU 0 (no crew.all_cpus).
+name = "hw_place (C)"
+id = "org.veilos.tests.hw_place"
+version = "1.0"
+abi = "1.4"
+abilities = ["crew", "hw.inspect"]
+placement = "efficiency"

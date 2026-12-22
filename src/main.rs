@@ -19,6 +19,7 @@ pub mod net;       // network stack, TLS, distributed mesh
 pub mod security;  // capabilities, sandboxing, policy, users, crypto
 pub mod exec;      // PE images and loaders
 pub mod nt;        // the Windows NT personality
+pub mod native;    // native VEILOS apps (NATIVE_ABI_DESIGN.md)
 pub mod gfx;       // framebuffers and rendering
 pub mod gui;       // windows, widgets, desktop
 pub mod vsh;       // the shell and its language
@@ -434,6 +435,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Write-combining memory type for framebuffers (same PAT on every CPU).
     crate::arch::smp::init_pat();
     crate::arch::cpupower::init_cpu(true);
+    crate::arch::cpuinfo::record(0);
     crate::serial_println!("[INIT] SSE enabled (CR4.OSFXSR+OSXMMEXCPT, CR0.EM/TS cleared)");
 
     // Calibrate the TSC against the PIT: the clock for delay_us and driver timeouts.
@@ -604,8 +606,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::userland::toolchain::init();
     serial_println!("[BOOT] >> sys::debugger::init ...");
     crate::sys::debugger::init();
-    serial_println!("[BOOT] >> userland::pkgmgr::init ...");
-    crate::userland::pkgmgr::init();
     serial_println!("[BOOT] >> security::users::init ...");
     crate::security::users::init();
     // Installed sign-in methods, before the login screen needs them.
@@ -623,8 +623,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::userland::distribution::init();
     serial_println!("[BOOT] >> userland::vnr::init ...");
     crate::userland::vnr::init();
-    serial_println!("[BOOT] >> userland::app_repo::init ...");
-    crate::userland::app_repo::init();
     serial_println!("[BOOT] >> userland::game_sdk::init ...");
     crate::userland::game_sdk::init();
     serial_println!("[BOOT] >> sys::compression::init ...");
@@ -1055,6 +1053,14 @@ async fn gui_refresh_task() {
                         // taskbar): Tab, the arrows, Home/End, Enter, Space.
                         SHORTCUT_KEY.store(code, Relaxed);
                         true
+                    } else if !ctrl && !alt && !crate::gui::desktop::dialog_has_keys()
+                        && !crate::gui::search::is_open() && crate::native::ui::nav_key(code, shift)
+                    {
+                        // A native app's window: Tab between its elements;
+                        // the arrows, Home/End, Enter and Space while one has
+                        // the focus (native/ui.rs).
+                        SHORTCUT_KEY.store(code, Relaxed);
+                        true
                     } else if !ctrl && !alt && code == 0x01 && !crate::gui::desktop::dialog_has_keys()
                         && crate::vsh::shell::escape()
                     {
@@ -1093,6 +1099,9 @@ async fn gui_refresh_task() {
                 }
 
                 if let Some(ev) = maybe_event {
+                    // Who has secure input, for this key (the field with
+                    // the keyboard may have changed since the last).
+                    crate::security::secure_input::refresh();
                     // The lock keys' lights on USB keyboards follow the
                     // decoder's toggles.
                     if ev.state == pc_keyboard::KeyState::Down {
@@ -1128,7 +1137,9 @@ async fn gui_refresh_task() {
                     let on_desktop = crate::gui::desktop::DesktopPhase::from_u8(
                         crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire),
                     ) == crate::gui::desktop::DesktopPhase::Desktop;
-                    if on_desktop {
+                    // Nor while a password is typed into a secure field
+                    // (security/secure_input.rs).
+                    if on_desktop && !crate::security::secure_input::on() {
                         let mut eng = crate::vsh::vscript::GLOBAL_ENGINE.lock();
                         let _ = eng.trigger_event("key_event", Some(&filters));
                     }
@@ -1250,6 +1261,10 @@ async fn gui_refresh_task() {
         crate::fs::block::tick(crate::arch::time::now_ms());
         crate::sched::scheduler::flush_if_due(crate::arch::time::now_ms());
         crate::security::mode::flush_audit(crate::arch::time::now_ms());
+        crate::native::log::flush(crate::arch::time::now_ms());
+        // The user's APP_PLACEMENT, copied for the loader and veil_hw_place.
+        crate::native::hw::poll_policy();
+        crate::native::mode::poll(crate::arch::time::now_ms());
         
         // Drive the distributed mesh layer — sends LAN announcements,
         // polls the discovery UDP socket, and processes incoming packets.
@@ -1375,6 +1390,13 @@ async fn gui_refresh_task() {
         if crate::vsh::shell::pump(ms) {
             ui_dirty = true;
         }
+        // Native apps' windows: their handlers, live values and layout.
+        if crate::native::ui::pump(ms) {
+            ui_dirty = true;
+        }
+        // Who has secure input (sec.input), as the frame leaves things: a
+        // click may have moved the focus.
+        crate::security::secure_input::refresh();
         // Where the apps' windows are, for the next to open there.
         crate::gui::window_places::tick(ms);
         // Once a second: windows not responding, the Task Manager's figures.
@@ -1404,6 +1426,18 @@ async fn gui_refresh_task() {
         }
 
         if crate::gui::ui::take_full_repaint() {
+            ui_dirty = true;
+        }
+        // A mesh pairing moved on (gui::pair_dialog).
+        if crate::gui::pair_dialog::changed() {
+            ui_dirty = true;
+        }
+        // A package's install dialog (gui::install_dialog).
+        if crate::gui::install_dialog::changed() {
+            ui_dirty = true;
+        }
+        // The follow-or-stay popup after a mode switch (gui::mode_dialog).
+        if crate::gui::mode_dialog::changed() {
             ui_dirty = true;
         }
         // Advance animations for focused windows or wallpaper

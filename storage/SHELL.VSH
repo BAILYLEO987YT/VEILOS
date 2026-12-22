@@ -563,7 +563,8 @@ var PinList: element.column = {
 // when it is added.
 var PinButton: element.button = {
     ...MenuItem,
-    on_click: handle_pin_click,
+    on_click:       handle_pin_click,
+    on_right_click: handle_pin_menu,
 };
 
 var MenuSettings: element.button = {
@@ -787,6 +788,12 @@ function handle_open(path) {
 
 function handle_pin_click(self) {
     handle_open(self[pin_target]);
+}
+
+// Right-click: Open, Open in Security/Performance Mode (a program),
+// Unpin from Start. The Start menu stays open behind it.
+function handle_pin_menu(self) {
+    pin_menu(self[pin_target]);
 }
 
 // The pinned list: destroy and add again (structural change).

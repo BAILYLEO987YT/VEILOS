@@ -1,6 +1,10 @@
 //! Threads after the first (W6): where they start and how they end.
 //!
-//! The kernel starts a thread at `RtlUserThreadStart(start, param)`. Before
+//! The kernel starts a thread at `RtlUserThreadStart(start, param, extra)`.
+//! `extra` is 0 for CreateThread's threads, whose routine takes one argument
+//! and never reads the second register; a crew worker of a Windows program
+//! using the native bridge (NATIVE_ABI_DESIGN.md §8) gets its worker number
+//! there, as its entry is `entry(arg, worker)`. Before
 //! the start routine runs, the thread gets its own copy of every module's
 //! static TLS (`__declspec(thread)` data), and each module's TLS callbacks
 //! and each DLL's DllMain hear DLL_THREAD_ATTACH, in initialisation order.
@@ -206,10 +210,10 @@ fn notify(reason: u32, backwards: bool) {
 
 /// Where the kernel starts every thread after the first.
 #[no_mangle]
-pub unsafe extern "system" fn RtlUserThreadStart(start: u64, param: u64) -> ! {
+pub unsafe extern "system" fn RtlUserThreadStart(start: u64, param: u64, extra: u64) -> ! {
     attach();
-    let f: unsafe extern "system" fn(u64) -> u32 = unsafe { core::mem::transmute(start) };
-    let code = unsafe { f(param) };
+    let f: unsafe extern "system" fn(u64, u64) -> u32 = unsafe { core::mem::transmute(start) };
+    let code = unsafe { f(param, extra) };
     unsafe { RtlExitUserThread(code) }
 }
 
