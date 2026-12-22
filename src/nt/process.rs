@@ -821,6 +821,8 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
 }
 
 pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, out: u64) -> NtStatus {
+    use crate::nt::section;
+    let asked = stack(4).unwrap_or(0) as u32;
     let attributes = stack(5).unwrap_or(0) as u32;
     let options = stack(6).unwrap_or(0) as u32;
     // From this process, or another this one has a handle to (a forked MSYS2
@@ -843,6 +845,20 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
             _ => return status::INVALID_HANDLE,
         }
     };
+    // DUPLICATE_SAME_ACCESS, or the access asked for. More than the source has
+    // is a new opening of the object, which a guarded section refuses.
+    let had = source.handles.lock().access(src as u32).unwrap_or(0x001F_FFFF);
+    let access = match &obj {
+        _ if options & 2 != 0 => had,
+        KernelObjectRef::Section(s) => {
+            let asked = section::map_generic(asked);
+            if asked & !had != 0 && s.guarded {
+                return status::ACCESS_DENIED;
+            }
+            asked
+        }
+        _ => 0x001F_FFFF,
+    };
     // DUPLICATE_SAME_ATTRIBUTES keeps the source's; otherwise OBJ_INHERIT says.
     let inherit = if options & 4 != 0 {
         source.handles.lock().inheritable(src as u32).unwrap_or(false)
@@ -850,7 +866,7 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
         attributes & 2 != 0
     };
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
-    let h = target.handles.lock().allocate_ref(obj, 0x001F_FFFF, kept);
+    let h = target.handles.lock().allocate_ref(obj, access, kept);
     if options & 1 != 0 && src != CURRENT_PROCESS && src != CURRENT_THREAD {
         // DUPLICATE_CLOSE_SOURCE
         source.close_handle(src as u32);

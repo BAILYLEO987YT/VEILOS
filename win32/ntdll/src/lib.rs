@@ -141,6 +141,8 @@ syscall_stubs! {
     NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile => sys::NT_CANCEL_SYNCHRONOUS_IO_FILE;
     NtFsControlFile, ZwFsControlFile => sys::NT_FS_CONTROL_FILE;
     VeilIoDone, ZwVeilIoDone => sys::VEIL_IO_DONE;
+    VeilToken, ZwVeilToken => sys::VEIL_TOKEN;
+    NtCompareObjects, ZwCompareObjects => sys::NT_COMPARE_OBJECTS;
 }
 
 #[unsafe(naked)]

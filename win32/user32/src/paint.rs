@@ -1085,6 +1085,55 @@ pub extern "system" fn GetMonitorInfoA(mon: u64, out: *mut u8) -> Bool {
     monitor_info(mon, out, false)
 }
 
+/// The display adapter's outputs, by number: one for each monitor. Given an
+/// output's name, the monitor on it.
+#[no_mangle]
+pub unsafe extern "system" fn EnumDisplayDevicesW(device: *const u16, index: u32, out: *mut u8, _flags: u32) -> Bool {
+    const SIZE: usize = 840; // DISPLAY_DEVICEW
+    const ACTIVE: u32 = 1;
+    const PRIMARY: u32 = 4;
+    if out.is_null() || (unsafe { *(out as *const u32) } as usize) < SIZE {
+        return 0;
+    }
+    let ms = monitors();
+    let output = |n: usize| alloc::format!("\\\\.\\DISPLAY{}", n + 1);
+    let (name, text, state) = if device.is_null() {
+        let Some(m) = ms.get(index as usize) else { return 0 };
+        (output(index as usize), "VEILOS Display", ACTIVE | if m.primary { PRIMARY } else { 0 })
+    } else {
+        let mut n = 0;
+        while unsafe { *device.add(n) } != 0 {
+            n += 1;
+        }
+        let given = alloc::string::String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(device, n) });
+        if index != 0 || !(0..ms.len()).any(|n| output(n).eq_ignore_ascii_case(&given)) {
+            return 0;
+        }
+        (alloc::format!("{given}\\Monitor0"), "Generic PnP Monitor", ACTIVE)
+    };
+    unsafe {
+        core::ptr::write_bytes(out.add(4), 0, SIZE - 4);
+        // DeviceName, DeviceString, StateFlags; the ID and key stay empty.
+        for (at, s) in [(4, &name[..]), (68, text)] {
+            for (i, u) in s.encode_utf16().enumerate() {
+                *(out.add(at + 2 * i) as *mut u16) = u;
+            }
+        }
+        *(out.add(324) as *mut u32) = state;
+    }
+    1
+}
+
+/// AR_NOSENSOR: the display doesn't turn by itself.
+#[no_mangle]
+pub unsafe extern "system" fn GetAutoRotationState(state: *mut u32) -> Bool {
+    if state.is_null() {
+        return 0;
+    }
+    unsafe { *state = 0x10 };
+    1
+}
+
 /// Each monitor (the part of it in `clip`, if one is given), until the
 /// callback returns FALSE.
 #[no_mangle]

@@ -113,6 +113,12 @@ pub extern "system" fn MapVirtualKeyW(code: u32, kind: u32) -> u32 {
     ask(query::MAP_VK | kind << 8 | code << 16)[0] as u32
 }
 
+/// With the layout in use, whichever is given.
+#[no_mangle]
+pub extern "system" fn MapVirtualKeyExW(code: u32, kind: u32, _layout: u64) -> u32 {
+    MapVirtualKeyW(code, kind)
+}
+
 #[no_mangle]
 pub extern "system" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
     MapVirtualKeyW(code, kind)

@@ -9,6 +9,10 @@
 // MSYS2/Cygwin runtime's shared regions need. A section over a file reads the
 // file once per page; writes to it aren't carried back.
 //
+// A section handle carries the access it was opened with, and mapping checks it:
+// a program that gives another a read-only handle to its memory relies on that
+// (Chromium does for every read-only region, and checks that it holds).
+//
 // NtWriteVirtualMemory, for a process starting a child (Cygwin's fork copies
 // its memory into the child this way), writes through the physical map, so a
 // read-only page takes the write as Windows' does.
@@ -29,6 +33,54 @@ const STATUS_NOT_MAPPED_VIEW: NtStatus = 0xC000_0019u32 as NtStatus;
 const STATUS_MAPPED_ALIGNMENT: NtStatus = 0xC000_0220u32 as NtStatus;
 const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as NtStatus;
 const STATUS_PARTIAL_COPY: NtStatus = 0x8000_000Du32 as NtStatus;
+
+pub const SECTION_QUERY: u32 = 1;
+pub const SECTION_MAP_WRITE: u32 = 2;
+pub const SECTION_MAP_READ: u32 = 4;
+pub const SECTION_MAP_EXECUTE: u32 = 8;
+const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
+
+/// The access asked for, with GENERIC_* and MAXIMUM_ALLOWED as what they
+/// mean for a section.
+pub fn map_generic(access: u32) -> u32 {
+    let standard = 0x0002_0000; // READ_CONTROL
+    let mut specific = access & 0x01FF_FFFF;
+    for (bit, means) in [
+        (0x8000_0000u32, standard | SECTION_QUERY | SECTION_MAP_READ),
+        (0x4000_0000, standard | SECTION_MAP_WRITE),
+        (0x2000_0000, standard | SECTION_MAP_EXECUTE),
+        (0x1000_0000, SECTION_ALL_ACCESS),
+        (0x0200_0000, SECTION_ALL_ACCESS),
+    ] {
+        if access & bit != 0 {
+            specific |= means;
+        }
+    }
+    specific
+}
+
+/// Whether OBJECT_ATTRIBUTES `attrs` has a security descriptor whose DACL
+/// is there and empty, which grants nobody anything. (Other lists of an
+/// object's aren't looked at.)
+fn grants_nobody(attrs: u64) -> bool {
+    const SE_DACL_PRESENT: u16 = 4;
+    const SE_SELF_RELATIVE: u16 = 0x8000;
+    if attrs == 0 {
+        return false;
+    }
+    let Some(sd) = read_u64(attrs + 32).filter(|&sd| sd != 0 && ptr_ok(sd, 20)) else { return false };
+    let control = unsafe { core::ptr::read_unaligned((sd + 2) as *const u16) };
+    let dacl = if control & SE_SELF_RELATIVE != 0 {
+        match unsafe { core::ptr::read_unaligned((sd + 16) as *const u32) } {
+            0 => 0,
+            offset => sd + offset as u64,
+        }
+    } else {
+        read_u64(sd + 32).unwrap_or(0)
+    };
+    // A DACL that's there but null lets everybody in.
+    control & SE_DACL_PRESENT != 0 && dacl != 0 && ptr_ok(dacl, 8) && unsafe { core::ptr::read_unaligned((dacl + 4) as *const u16) } == 0
+}
 
 fn read_u64(p: u64) -> Option<u64> {
     ptr_ok(p, 8).then(|| unsafe { core::ptr::read_unaligned(p as *const u64) })
@@ -66,8 +118,11 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     if size == 0 {
         return if shared.is_some() { 0xC000_011Eu32 as NtStatus } else { status::INVALID_PARAMETER }; // STATUS_MAPPED_FILE_SIZE_ZERO
     }
-    crate::nt::ipc::create_named(proc, out, access, attrs, crate::nt::ipc::KIND_SECTION, move || {
-        KernelObjectRef::Section(Arc::new(SectionObject::new(size, protect, shared)))
+    let guarded = grants_nobody(attrs);
+    crate::nt::ipc::create_named(proc, out, map_generic(access as u32) as u64, attrs, crate::nt::ipc::KIND_SECTION, move || {
+        let mut section = SectionObject::new(size, protect, shared);
+        section.guarded = guarded;
+        KernelObjectRef::Section(Arc::new(section))
     })
 }
 
@@ -82,6 +137,9 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         Some(_) => return status::OBJECT_TYPE_MISMATCH,
         None => return status::INVALID_HANDLE,
     };
+    if !allows(proc, h, SECTION_QUERY) {
+        return status::ACCESS_DENIED;
+    }
     match class as u32 {
         0 => {}
         1 => return 0xC000_0049u32 as NtStatus, // SectionImageInformation: STATUS_SECTION_NOT_IMAGE
@@ -101,6 +159,21 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         }
     }
     status::SUCCESS
+}
+
+fn allows(proc: &Process, h: u64, access: u32) -> bool {
+    proc.handles.lock().access(h as u32).is_some_and(|a| a & access == access)
+}
+
+/// The access a view of this protection takes.
+fn view_access(protect: u32) -> u32 {
+    match protect & 0xFF {
+        0x04 => SECTION_MAP_WRITE,                               // PAGE_READWRITE
+        0x10 => SECTION_MAP_EXECUTE,                             // PAGE_EXECUTE
+        0x20 | 0x80 => SECTION_MAP_EXECUTE | SECTION_MAP_READ,   // PAGE_EXECUTE_READ, _WRITECOPY
+        0x40 => SECTION_MAP_EXECUTE | SECTION_MAP_WRITE,         // PAGE_EXECUTE_READWRITE
+        _ => SECTION_MAP_READ,                                   // PAGE_READONLY, _WRITECOPY, _NOACCESS
+    }
 }
 
 /// Page flags for a view's protection, and whether it's copy-on-write.
@@ -129,6 +202,9 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
         Some(_) => return status::OBJECT_TYPE_MISMATCH,
         None => return status::INVALID_HANDLE,
     };
+    if !allows(proc, section, view_access(protect)) {
+        return status::ACCESS_DENIED;
+    }
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
     let (Some(want), Some(view)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let offset = if offset_ptr != 0 { read_u64(offset_ptr).ok_or(status::ACCESS_VIOLATION).unwrap_or(u64::MAX) } else { 0 };

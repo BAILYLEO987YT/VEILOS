@@ -10,7 +10,13 @@ fn main() {
     }
     // Security descriptors on windows, desktops and window stations: these
     // fail plainly (FALSE, ERROR_NOT_SUPPORTED).
-    for f in ["GetUserObjectSecurity", "SetUserObjectSecurity"] {
+    // Nor are programs told of devices and of power coming and going.
+    for f in [
+        "GetUserObjectSecurity", "SetUserObjectSecurity", "RegisterDeviceNotificationW", "UnregisterDeviceNotification", "RegisterPowerSettingNotification",
+        "UnregisterPowerSettingNotification", "RegisterSuspendResumeNotification", "UnregisterSuspendResumeNotification", "AllowSetForegroundWindow", "GetGuiResources",
+        // Touch and pen devices: none.
+        "GetPointerDevices",
+    ] {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{f}=kernel32.VeilCryptUnsupported");
     }
 }

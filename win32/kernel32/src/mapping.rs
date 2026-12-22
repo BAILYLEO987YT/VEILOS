@@ -26,6 +26,10 @@ unsafe extern "system" {
 }
 
 const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
+const SECTION_MAP_READ: u32 = 4;
+const SECTION_MAP_EXECUTE: u32 = 8;
+const FILE_MAP_COPY: u32 = 1;
+const FILE_MAP_EXECUTE: u32 = 0x20;
 const OBJ_OPENIF: u32 = 0x80;
 const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
 
@@ -37,16 +41,15 @@ struct Attrs {
 }
 
 impl Attrs {
-    fn new(name: *const u16, flags: u32) -> Option<Self> {
-        if name.is_null() {
-            return None;
-        }
-        let n = unsafe { crate::util::wlen(name) };
-        Some(Self { us: [((n * 2) as u64) | ((n * 2 + 2) as u64) << 16, name as u64], oa: [48, 0, 0, flags as u64, 0, 0] })
+    /// `name` may be null; `sa` is a SECURITY_ATTRIBUTES, or null.
+    fn new(name: *const u16, flags: u32, sa: usize) -> Self {
+        let n = if name.is_null() { 0 } else { unsafe { crate::util::wlen(name) } };
+        let descriptor = if sa == 0 { 0 } else { unsafe { *((sa + 8) as *const u64) } };
+        Self { us: [((n * 2) as u64) | ((n * 2 + 2) as u64) << 16, name as u64], oa: [48, 0, 0, flags as u64, descriptor, 0] }
     }
 
     fn ptr(&mut self) -> *const u8 {
-        self.oa[2] = self.us.as_ptr() as u64;
+        self.oa[2] = if self.us[1] == 0 { 0 } else { self.us.as_ptr() as u64 };
         self.oa.as_ptr() as *const u8
     }
 }
@@ -95,7 +98,7 @@ fn file_size(h: Handle) -> u64 {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateFileMappingW(file: Handle, _sa: usize, protect: u32, hi: u32, lo: u32, _name: *const u16) -> Handle {
+pub unsafe extern "system" fn CreateFileMappingW(file: Handle, sa: usize, protect: u32, hi: u32, lo: u32, name: *const u16) -> Handle {
     let writable = matches!(protect & 0xFF, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE);
     let requested = (hi as u64) << 32 | lo as u64;
     let paged = file == INVALID_HANDLE_VALUE || file == 0;
@@ -113,11 +116,11 @@ pub unsafe extern "system" fn CreateFileMappingW(file: Handle, _sa: usize, prote
     }
     if paged {
         // A section of its own: shared with whoever opens the name.
-        let mut attrs = Attrs::new(_name, OBJ_OPENIF);
+        let mut attrs = Attrs::new(name, OBJ_OPENIF, sa);
         let size = requested as i64;
         let mut h: Handle = 0;
         let prot = protect & 0xFF;
-        let s = unsafe { NtCreateSection(&mut h, SECTION_ALL_ACCESS, attrs.as_mut().map_or(core::ptr::null(), |a| a.ptr()), &size, prot, 0x0800_0000, 0) };
+        let s = unsafe { NtCreateSection(&mut h, SECTION_ALL_ACCESS, attrs.ptr(), &size, prot, 0x0800_0000, 0) };
         if !status::is_success(s) {
             crate::fail(s);
             return 0;
@@ -164,13 +167,20 @@ pub unsafe extern "system" fn CreateFileMappingA(file: Handle, sa: usize, protec
 /// Named mappings are sections (paging-file ones; named file mappings
 /// aren't kept).
 #[no_mangle]
-pub unsafe extern "system" fn OpenFileMappingW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    let Some(mut attrs) = Attrs::new(name, 0) else {
+pub unsafe extern "system" fn OpenFileMappingW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    if name.is_null() {
         crate::SetLastError(87);
         return 0;
+    }
+    let mut attrs = Attrs::new(name, 0, 0);
+    // The FILE_MAP_* bits are the SECTION_* ones, but for these two.
+    let access = match access {
+        FILE_MAP_COPY => SECTION_MAP_READ,
+        a if a & FILE_MAP_EXECUTE != 0 => a & !FILE_MAP_EXECUTE | SECTION_MAP_EXECUTE,
+        a => a,
     };
     let mut h: Handle = 0;
-    let s = unsafe { NtOpenSection(&mut h, SECTION_ALL_ACCESS, attrs.ptr()) };
+    let s = unsafe { NtOpenSection(&mut h, access, attrs.ptr()) };
     if !status::is_success(s) {
         crate::fail(s);
         return 0;
@@ -190,8 +200,6 @@ pub unsafe extern "system" fn OpenFileMappingA(access: u32, inherit: Bool, name:
 
 /// A view of a section (what isn't one of this table's mappings).
 fn section_view(h: Handle, access: u32, offset: u64, bytes: usize, at: usize) -> Option<usize> {
-    const FILE_MAP_COPY: u32 = 1;
-    const FILE_MAP_EXECUTE: u32 = 0x20;
     let mut protect = if access & FILE_MAP_COPY != 0 && access & FILE_MAP_WRITE == 0 {
         PAGE_WRITECOPY
     } else if access & FILE_MAP_WRITE != 0 {
@@ -257,8 +265,6 @@ pub unsafe extern "system" fn MapViewOfFileEx(h: Handle, access: u32, hi: u32, l
     // A file view nobody writes back comes in from the file as it's touched,
     // however large the file. A view of a read-only mapping can only be that.
     if m.file != 0 && !m.writable {
-        const FILE_MAP_COPY: u32 = 1;
-        const FILE_MAP_EXECUTE: u32 = 0x20;
         let aligned = offset & !0xFFF;
         let size = (if bytes != 0 { bytes as u64 } else { m.size - offset }) + (offset - aligned);
         let flags = (access & FILE_MAP_COPY != 0) as u64 | ((access & FILE_MAP_EXECUTE != 0) as u64) << 1;

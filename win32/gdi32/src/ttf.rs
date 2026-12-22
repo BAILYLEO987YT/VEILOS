@@ -35,6 +35,9 @@ struct Library {
     faces: Vec<Face>,
     /// Each face is monospaced.
     fixed: Vec<bool>,
+    /// Faces of C:\FONTS\LIBERATION, read when a program names the family
+    /// they stand in for: never picked for one that isn't here.
+    stand_ins: Vec<usize>,
     /// Faces a program added (AddFontResourceEx): their file, upper-cased,
     /// and which face.
     added: Vec<(Vec<u16>, usize)>,
@@ -43,7 +46,7 @@ struct Library {
     fallback_tried: bool,
 }
 
-static LIB: Lock<Library> = Lock::new(Library { loaded: false, faces: Vec::new(), fixed: Vec::new(), added: Vec::new(), fallback: Vec::new(), fallback_tried: false });
+static LIB: Lock<Library> = Lock::new(Library { loaded: false, faces: Vec::new(), fixed: Vec::new(), stand_ins: Vec::new(), added: Vec::new(), fallback: Vec::new(), fallback_tried: false });
 
 /// A laid-out glyph: its face (FALLBACK | index into the fallback faces,
 /// else an index into the faces) above, its glyph id below.
@@ -60,6 +63,30 @@ impl Library {
         }
         let f = g >> 16;
         if f & FALLBACK != 0 { self.fallback.get((f & !FALLBACK) as usize) } else { self.faces.get(f as usize) }
+    }
+
+    /// The Liberation family that is as wide as `name` (Arial, Times New Roman
+    /// or Courier New): its faces, read the first time.
+    fn stand_in(&mut self, name: &str) -> Vec<usize> {
+        let family = match crate::font::stand_in(name) {
+            Some(f) if matches!(name, "arial" | "times new roman" | "courier new" | "helvetica" | "times" | "courier") => f,
+            _ => return Vec::new(),
+        };
+        let of_it = |lib: &Library| lib.stand_ins.iter().copied().filter(|&i| lib.faces[i].family == family).collect::<Vec<usize>>();
+        let have = of_it(self);
+        if !have.is_empty() {
+            return have;
+        }
+        let file: String = family.chars().filter(|c| *c != ' ').collect();
+        for style in ["Regular", "Bold", "Italic", "BoldItalic"] {
+            let path = wide(&alloc::format!("C:\\FONTS\\LIBERATION\\{file}-{style}.ttf"));
+            if let Some(face) = read_file(&path).and_then(|d| Face::parse(d).ok()) {
+                self.stand_ins.push(self.faces.len());
+                self.fixed.push(face.advance(face.glyph_index('i')) == face.advance(face.glyph_index('W')));
+                self.faces.push(face);
+            }
+        }
+        of_it(self)
     }
 
     /// Read C:\FONTS\FALLBACK's faces (once).
@@ -216,11 +243,13 @@ pub fn realize(log: &[u8; 92]) -> Option<Realized> {
     // A face of the family asked for, else one of the right kind; the
     // closest weight and slant among them.
     let named: Vec<usize> = (0..lib.faces.len()).filter(|&i| !name.is_empty() && lower(&lib.faces[i].family) == name).collect();
+    let named = if named.is_empty() { lib.stand_in(&name) } else { named };
     let pool: Vec<usize> = if !named.is_empty() {
         named
     } else {
-        let kind: Vec<usize> = (0..lib.faces.len()).filter(|&i| lib.fixed[i] == want_fixed).collect();
-        if kind.is_empty() { (0..lib.faces.len()).collect() } else { kind }
+        let ours = |i: &usize| !lib.stand_ins.contains(i);
+        let kind: Vec<usize> = (0..lib.faces.len()).filter(ours).filter(|&i| lib.fixed[i] == want_fixed).collect();
+        if kind.is_empty() { (0..lib.faces.len()).filter(ours).collect() } else { kind }
     };
     let face = *pool
         .iter()

@@ -1116,6 +1116,7 @@ pub fn query(proc: &Process, h: u64, iosb: u64, out: u64, length: usize, class: 
     let KernelObjectRef::Pipe(end) = crate::nt::process::object(proc, h)? else { return None };
     let conn = end.conn();
     let mut info: Vec<u8> = Vec::new();
+    let mut st = status::SUCCESS;
     let mut put = |v: u32| info.extend_from_slice(&v.to_le_bytes());
     match class {
         nf::PIPE_INFORMATION => {
@@ -1146,6 +1147,23 @@ pub fn query(proc: &Process, h: u64, iosb: u64, out: u64, length: usize, class: 
             info.extend_from_slice(&1u32.to_le_bytes()); // NumberOfLinks
             info.extend_from_slice(&[0, 0, 0, 0]); // DeletePending, Directory
         }
+        nf::NAME_INFORMATION => {
+            // FileNameLength, then the name within the pipe file system
+            // ("\name"): as much as fits. One with no name has a length of 0.
+            let mut units: Vec<u16> = Vec::new();
+            // (Kept as programs give it, "\\.\pipe\name".)
+            if let Some(name) = end.named.name.get(8..) {
+                units.extend(name.encode_utf16());
+            }
+            put(units.len() as u32 * 2);
+            for u in units {
+                info.extend_from_slice(&u.to_le_bytes());
+            }
+            if length >= 4 && info.len() > length {
+                info.truncate(length);
+                st = status::BUFFER_OVERFLOW;
+            }
+        }
         _ => return Some(status::INVALID_INFO_CLASS),
     }
     if length < info.len() {
@@ -1154,8 +1172,8 @@ pub fn query(proc: &Process, h: u64, iosb: u64, out: u64, length: usize, class: 
     if !ptr_ok(out, info.len()) || !crate::arch::usercopy::write(out, &info) {
         return Some(status::ACCESS_VIOLATION);
     }
-    put_iosb(iosb, status::SUCCESS, info.len() as u64);
-    Some(status::SUCCESS)
+    put_iosb(iosb, st, info.len() as u64);
+    Some(st)
 }
 
 /// NtSetInformationFile(FilePipeInformation): { read mode, completion mode }.

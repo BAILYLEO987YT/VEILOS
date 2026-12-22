@@ -93,7 +93,34 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             }
             None => status::INVALID_HANDLE,
         },
+        // The network adapter.
+        5 if size as usize == core::mem::size_of::<nt_abi::net::Adapter>() => {
+            let adapter = crate::net::network::adapter();
+            unsafe { core::ptr::write_unaligned(out as *mut nt_abi::net::Adapter, adapter) };
+            status::SUCCESS
+        }
+        // The account it runs as, and that one's home.
+        6 => {
+            let Some(p) = crate::sched::process::PROCESSOR.lock().get_active() else { return status::INVALID_HANDLE };
+            let (name, home) = profile_of(p.uid.load(core::sync::atomic::Ordering::Relaxed));
+            let text: Vec<u16> = alloc::format!("{}\0{}\0", name, home).encode_utf16().collect();
+            if text.len() * 2 > size as usize {
+                return 0xC000_0023u32 as NtStatus; // STATUS_BUFFER_TOO_SMALL
+            }
+            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr() as *const u8, out as *mut u8, text.len() * 2) };
+            status::SUCCESS
+        }
         _ => status::INVALID_PARAMETER,
+    }
+}
+
+/// An account's name and home folder, as Windows programs see them. Programs
+/// started with nobody signed in have the folder all homes are in.
+pub fn profile_of(uid: u32) -> (String, String) {
+    let db = crate::security::users::USER_DB.lock();
+    match db.users.iter().find(|u| u.uid == uid && uid != 0) {
+        Some(u) => (u.username.clone(), alloc::format!("C:{}", u.home_dir.replace('/', "\\"))),
+        None => (String::from("user"), String::from("C:\\home")),
     }
 }
 
@@ -209,6 +236,11 @@ pub fn attr_name(proc: &Process, attrs: u64) -> Result<(Option<String>, u32), Nt
     Ok((Some(canonical(&full)), flags))
 }
 
+/// Whether its security descriptor lets nobody open it.
+fn guarded(o: &KernelObjectRef) -> bool {
+    matches!(o, KernelObjectRef::Section(s) if s.guarded)
+}
+
 /// Create an object of `kind` (made by `make`), named as `attrs` say. A name
 /// in use: with OBJ_OPENIF the object there (STATUS_OBJECT_NAME_EXISTS),
 /// otherwise STATUS_OBJECT_NAME_COLLISION.
@@ -225,7 +257,12 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
         Some(name) if !name.is_empty() => {
             table.retain(|_, (_, o)| still_held(o));
             match table.get(&name) {
-                Some((k, o)) if *k == kind && flags & OBJ_OPENIF != 0 => (o.clone(), STATUS_OBJECT_NAME_EXISTS),
+                Some((k, o)) if *k == kind && flags & OBJ_OPENIF != 0 => {
+                    if guarded(o) {
+                        return status::ACCESS_DENIED;
+                    }
+                    (o.clone(), STATUS_OBJECT_NAME_EXISTS)
+                }
                 Some(_) => return STATUS_OBJECT_NAME_COLLISION,
                 None => {
                     let o = make();
@@ -285,9 +322,11 @@ pub fn open_by_attrs(proc: &Process, out: u64, access: u64, attrs: u64, kind: u3
         match table.get(&name) {
             None => return STATUS_OBJECT_NAME_NOT_FOUND,
             Some((k, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
+            Some((_, o)) if guarded(o) => return status::ACCESS_DENIED,
             Some((_, o)) => o.clone(),
         }
     };
+    let access = if kind == KIND_SECTION { crate::nt::section::map_generic(access as u32) as u64 } else { access };
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
     unsafe { *(out as *mut u64) = h as u64 };
     status::SUCCESS

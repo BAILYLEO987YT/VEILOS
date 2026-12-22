@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>VEILOS test rig: type</title>
+<style>
+body { margin: 0; font: 20px sans-serif; color: #000; background: #fff }
+div { position: absolute; left: 20px; white-space: pre }
+#box { left: 700px; top: 20px; width: 60px; height: 60px; background: #c00000 }
+</style></head><body>
+<div id="box"></div>
+<div style="top: 20px; font-size: 40px" id="title">Handgloves 0123</div>
+<div style="top: 90px">Sans: the quick brown fox jumps over the lazy dog.</div>
+<div style="top: 130px; font-family: serif">Serif: the quick brown fox jumps over the lazy dog.</div>
+<div style="top: 170px; font-family: monospace">Mono: the quick brown fox | iiii | WWWW |</div>
+<div style="top: 210px; font-weight: bold">Bold: the quick brown fox jumps.</div>
+<div style="top: 250px; font-style: italic">Italic: the quick brown fox jumps.</div>
+<div style="top: 290px; font-family: 'Segoe UI'">Segoe UI, <span style="font-family: Arial">Arial, </span><span style="font-family: 'Times New Roman'">Times New Roman, </span><span style="font-family: 'Courier New'">Courier New</span></div>
+<div style="top: 330px">Àéîõü ß ñ €  Ελληνικά  Русский  AVAWAY fi ffi</div>
+<div style="top: 370px; font-size: 11px">Small print at eleven pixels, which has to stay readable.</div>
+<div style="top: 400px">漢字 かな 한국어 ✓ → 😀</div>
+<div style="top: 450px" id="p"></div>
+<script>
+const p = document.getElementById("p");
+p.textContent = location.protocol + " secure " + isSecureContext + ", sum " + 6 * 7;
+console.log("rig type " + p.textContent);
+</script></body></html>

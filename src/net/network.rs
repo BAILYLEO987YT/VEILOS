@@ -1552,6 +1552,32 @@ pub fn poll() {
     }
 }
 
+/// What Windows programs are told of the logical NIC (GetAdaptersAddresses).
+pub fn adapter() -> nt_abi::net::Adapter {
+    let mut a = nt_abi::net::Adapter { mtu: MTU as u32 - 14, ..Default::default() };
+    {
+        let net = NETWORK.lock();
+        let Some(nic) = net.as_ref().map(|s| &s.device) else { return a };
+        let Some(active) = nic.members.get(nic.active) else { return a };
+        a.present = 1;
+        a.up = active.link_up() as u8;
+        a.wifi = (active.kind() == "iwlwifi") as u8;
+        a.mac.copy_from_slice(active.mac().as_bytes());
+    }
+    let cfg = NETWORK_CONFIG.lock();
+    a.dhcp = (cfg.source != AddrSource::Static) as u8;
+    if cfg.source != AddrSource::None {
+        a.address = cfg.ip.address().octets();
+        a.prefix = cfg.ip.prefix_len();
+        a.gateway = cfg.gateway.map_or([0; 4], |g| g.octets());
+    }
+    for (to, from) in a.dns.iter_mut().zip(&cfg.dns) {
+        *to = from.octets();
+        a.dns_count += 1;
+    }
+    a
+}
+
 /// The logical NIC's members, one line each (terminal `NET STATUS`).
 pub fn nic_status() -> Vec<alloc::string::String> {
     NETWORK.lock().as_ref().map(|s| s.device.describe()).unwrap_or_default()

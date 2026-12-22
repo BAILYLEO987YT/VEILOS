@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dwrite"
+version = "0.1.0"
+
+[[package]]
 name = "gdi32"
 version = "0.1.0"
 dependencies = [

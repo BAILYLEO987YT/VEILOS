@@ -42,13 +42,12 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   (`BROWSER_DESIGN.md`), which downloads about 720 MB the first time.
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
-- `win32/build.sh` (the real DLL build) needs Git Bash on Windows with LLVM's
-  `lld-link`/`clang-cl`. The script can't run on Linux, though single
-  Rust DLLs have been rebuilt there with `lld-link` as the linker (commit
-  `dd70140` says how). The prebuilt DLLs in
-  `storage/system/` are committed. If you change `win32/` code and can't
-  rebuild, say so: the committed DLLs will be out of date until someone runs
-  the script on Windows.
+- `sh win32/build.sh` builds the DLLs into `storage/system/`, where the
+  prebuilt ones are committed. It runs on Linux (`clang`, `lld-link`,
+  `llvm-objdump`, `python3`), and on Windows in Git Bash. Only `sspicli.dll`
+  (`win32/secur32`: Schannel, crypt32) needs the Windows SDK; elsewhere the
+  committed one is kept, so say so if you change it. `VEILOS_SYSTEM=DIR` builds
+  into another folder: then copy only the DLLs you meant to change.
 
 ## Reading the repo efficiently
 

@@ -71,6 +71,41 @@ pub unsafe extern "system" fn CharLowerA(p: *mut u8) -> *mut u8 {
     unsafe { convert_a(p, low) }
 }
 
+/// The OEM and ANSI code pages are both UTF-8: a copy.
+#[no_mangle]
+pub unsafe extern "system" fn OemToCharBuffA(from: *const u8, to: *mut u8, n: u32) -> i32 {
+    if from.is_null() || to.is_null() {
+        return 0;
+    }
+    unsafe { core::ptr::copy(from, to, n as usize) };
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn OemToCharA(from: *const u8, to: *mut u8) -> i32 {
+    if from.is_null() {
+        return 0;
+    }
+    let mut n = 0;
+    while unsafe { *from.add(n) } != 0 {
+        n += 1;
+    }
+    unsafe { OemToCharBuffA(from, to, n as u32 + 1) }
+}
+
+/// To the OEM code page, a character at a time, which is UTF-8 (GetOEMCP):
+/// what takes more than a byte there becomes "?".
+#[no_mangle]
+pub unsafe extern "system" fn CharToOemBuffW(from: *const u16, to: *mut u8, n: u32) -> i32 {
+    if from.is_null() || to.is_null() {
+        return 0;
+    }
+    for i in 0..n as usize {
+        unsafe { *to.add(i) = u8::try_from(*from.add(i)).ok().filter(u8::is_ascii).unwrap_or(b'?') };
+    }
+    1
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn CharUpperBuffW(p: *mut u16, n: u32) -> u32 {
     for i in 0..n as usize {

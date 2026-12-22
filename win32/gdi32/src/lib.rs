@@ -25,6 +25,7 @@ mod font;
 mod font_data;
 mod kmt;
 mod pixfmt;
+mod region;
 mod render2d;
 mod text;
 mod ttf;
@@ -43,6 +44,7 @@ const OBJ_DC: u32 = 3;
 const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
+const OBJ_REGION: u32 = 8;
 const OBJ_MEMDC: u32 = 10;
 
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
@@ -166,6 +168,7 @@ pub(crate) enum Obj {
     Bitmap(Bitmap),
     /// Colors as pixels.
     Palette(Vec<u32>),
+    Region(Vec<region::Rect>),
     Dc(Box<Dc>),
 }
 
@@ -177,6 +180,7 @@ impl Obj {
             Obj::Font(_) => OBJ_FONT,
             Obj::Bitmap(_) => OBJ_BITMAP,
             Obj::Palette(_) => OBJ_PAL,
+            Obj::Region(_) => OBJ_REGION,
             Obj::Dc(_) => OBJ_DC,
         }
     }
@@ -1229,18 +1233,6 @@ pub extern "system" fn IntersectClipRect(hdc: Handle, l: i32, t: i32, r: i32, b:
             dc.s.clip = Some(c);
             if c.0 >= c.2 || c.1 >= c.3 { 1 } else { 2 } // NULLREGION, SIMPLEREGION
         }
-        None => 0,
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn SelectClipRgn(hdc: Handle, rgn: Handle) -> i32 {
-    match TABLE.lock().dc(hdc) {
-        Some(dc) if rgn == 0 => {
-            dc.s.clip = None;
-            2
-        }
-        Some(_) => 2,
         None => 0,
     }
 }

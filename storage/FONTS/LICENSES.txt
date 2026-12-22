@@ -17,6 +17,17 @@ Fonts in /FONTS and their licences
                         published by Microsoft under the SIL Open Font
                         License 1.1 (github.com/microsoft/cascadia-code).
 
+/FONTS/LIBERATION (for Windows programs that ask for Arial, Times New Roman or
+Courier New, whose letters are as wide)
+
+  LiberationSans-*.ttf, LiberationSerif-*.ttf, LiberationMono-*.ttf
+                        Liberation Fonts 2.1.5
+                        Digitized data copyright (c) 2010 Google Corporation
+                        with Reserved Font Arimo, Tinos and Cousine.
+                        Copyright (c) 2012 Red Hat, Inc. with Reserved Font
+                        Name Liberation. SIL Open Font License 1.1 (below).
+                        From Debian's fonts-liberation, unchanged.
+
 /FONTS/FALLBACK (only for characters the faces above lack; read the first
 time such a character is shown)
 

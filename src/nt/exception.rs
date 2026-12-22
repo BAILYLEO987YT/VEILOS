@@ -403,6 +403,16 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
     t.rflags &= !0x100;
 }
 
+/// Do the bytes before `at` make a call instruction (E8 and a distance, or
+/// FF /2 with its operand)?
+fn after_call(at: u64) -> bool {
+    if at < 8 || !crate::mm::memory::user_ptr_ok(at - 7, 7) {
+        return false;
+    }
+    let b = unsafe { core::slice::from_raw_parts((at - 7) as *const u8, 7) };
+    b[2] == 0xE8 || [5, 4, 3, 1, 0].iter().any(|&k| b[k] == 0xFF && b[k + 1] & 0x38 == 0x10)
+}
+
 /// The registers and the stack around a delivered exception, for the log.
 fn log_context(t: &Trap, data: u64) {
     let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { *(t.rsp as *const u64) } } else { 0 };
@@ -410,16 +420,21 @@ fn log_context(t: &Trap, data: u64) {
         "[EXCEPTION]   data {:#x} error {:#x} rsp {:#x} [rsp] {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r11 {:#x}",
         data, t.error, t.rsp, top, t.rax, t.rcx, t.rdx, t.r8, t.r11
     );
-    // Likely return addresses (in an image) further up the stack.
+    // Return addresses further up the stack: in a module, after a call.
     {
         let mut trail = alloc::string::String::new();
-        for i in 1..2048 {
-            if !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
+        let mut found = 0;
+        let proc = crate::sched::process::PROCESSOR.try_lock().and_then(|p| p.get_active());
+        let linker = proc.as_ref().and_then(|p| p.linker.try_lock());
+        for i in 0..2048 {
+            if found == 40 || !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
                 break;
             }
             let v = unsafe { *((t.rsp + i * 8) as *const u64) };
-            if (0x1_4000_0000..0x1_5000_0000).contains(&v) || (0x2_0000_0000..0x3_0000_0000).contains(&v) {
-                trail.push_str(&alloc::format!(" {:#x}", v));
+            let Some((name, offset)) = linker.as_ref().and_then(|l| l.as_ref()).and_then(|l| l.module_at(v)) else { continue };
+            if after_call(v) {
+                trail.push_str(&alloc::format!(" {}+{:#x}", name, offset));
+                found += 1;
             }
         }
         crate::serial_println!("[EXCEPTION]   stack:{}", trail);

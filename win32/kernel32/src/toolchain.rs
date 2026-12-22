@@ -251,6 +251,50 @@ pub extern "system" fn VeilHresultNotImpl() -> i32 {
     0x8000_4001u32 as i32
 }
 
+/// The same for calls that hand out a handle: INVALID_HANDLE_VALUE.
+#[no_mangle]
+pub extern "system" fn VeilNoHandle() -> usize {
+    crate::SetLastError(50);
+    usize::MAX
+}
+
+/// The configuration manager's (cfgmgr32's CM_*): CR_CALL_NOT_IMPLEMENTED.
+#[no_mangle]
+pub extern "system" fn VeilNoConfigManager() -> u32 {
+    0x20
+}
+
+/// The TPM's: TBS_E_TPM_NOT_FOUND.
+#[no_mangle]
+pub extern "system" fn VeilNoTpm() -> u32 {
+    0x8028_400F
+}
+
+/// Key storage (ncrypt): NTE_NOT_SUPPORTED.
+#[no_mangle]
+pub extern "system" fn VeilNoKeyStorage() -> i32 {
+    0x8009_0029u32 as i32
+}
+
+/// The ESE database's Jet*: JET_errFeatureNotAvailable.
+#[no_mangle]
+pub extern "system" fn VeilNoDatabase() -> i32 {
+    -1001
+}
+
+/// Calls that answer -1 for an error (DeviceCapabilities).
+#[no_mangle]
+pub extern "system" fn VeilMinusOne() -> i32 {
+    crate::SetLastError(50);
+    -1
+}
+
+/// Media Foundation's clock: 100 ns since the system started.
+#[no_mangle]
+pub extern "system" fn MFGetSystemTime() -> i64 {
+    crate::time::GetTickCount64() as i64 * 10_000
+}
+
 /// Freeing what a call that isn't supported never handed out: nothing to do.
 #[no_mangle]
 pub extern "system" fn VeilNothingToFree() -> u32 {
@@ -396,21 +440,22 @@ pub extern "system" fn WSASetLastError(e: i32) {
 
 // -----| the profile folder |-----
 
-/// userenv: the one user's home.
+/// userenv: the user's home.
 #[no_mangle]
 pub unsafe extern "system" fn GetUserProfileDirectoryW(_token: Handle, out: *mut u16, size: *mut u32) -> Bool {
-    const HOME: &[u8] = b"C:\\home";
-    let need = HOME.len() as u32 + 1;
+    if size.is_null() {
+        crate::SetLastError(87);
+        return 0;
+    }
+    let mut home = [0u16; 260];
+    let need = unsafe { crate::support::VeilHomeFolder(home.as_mut_ptr()) } + 1;
     let cap = unsafe { *size };
     unsafe { *size = need };
     if out.is_null() || cap < need {
         crate::SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    for (i, &b) in HOME.iter().enumerate() {
-        unsafe { *out.add(i) = b as u16 };
-    }
-    unsafe { *out.add(HOME.len()) = 0 };
+    unsafe { core::ptr::copy_nonoverlapping(home.as_ptr(), out, need as usize) };
     1
 }
 
@@ -431,6 +476,55 @@ pub unsafe extern "system" fn SysAllocStringLen(s: *const u16, len: u32) -> *mut
         *out.add(len as usize) = 0;
         out
     }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SysAllocString(s: *const u16) -> *mut u16 {
+    if s.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { SysAllocStringLen(s, crate::util::wlen(s) as u32) }
+}
+
+/// A BSTR of bytes, any number of them.
+#[no_mangle]
+pub unsafe extern "system" fn SysAllocStringByteLen(s: *const u8, len: u32) -> *mut u16 {
+    let out = unsafe { SysAllocStringLen(core::ptr::null(), len.div_ceil(2)) };
+    if !out.is_null() {
+        unsafe {
+            if len & 1 != 0 {
+                *out.add(len as usize / 2) = 0; // The odd byte's neighbour.
+            }
+            if !s.is_null() {
+                core::ptr::copy_nonoverlapping(s, out as *mut u8, len as usize);
+            }
+            *((out as *mut u8).sub(4) as *mut u32) = len;
+        }
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SysStringByteLen(s: *const u16) -> u32 {
+    if s.is_null() { 0 } else { unsafe { *((s as *const u8).sub(4) as *const u32) } }
+}
+
+/// VARCMP_LT, _EQ or _GT (0, 1, 2); NULL is the empty string. NORM_IGNORECASE
+/// (1) is the one flag that's kept.
+#[no_mangle]
+pub unsafe extern "system" fn VarBstrCmp(a: *const u16, b: *const u16, _locale: u32, flags: u32) -> i32 {
+    let text = |s: *const u16| if s.is_null() { &[][..] } else { unsafe { core::slice::from_raw_parts(s, SysStringLen(s) as usize) } };
+    let fold = |&c: &u16| if flags & 1 != 0 && (65..=90).contains(&c) { c + 32 } else { c };
+    text(a).iter().map(fold).cmp(text(b).iter().map(fold)) as i32 + 1
+}
+
+/// No type libraries are registered: TYPE_E_LIBNOTREGISTERED.
+#[no_mangle]
+pub unsafe extern "system" fn LoadRegTypeLib(_id: *const u8, _major: u16, _minor: u16, _locale: u32, out: *mut usize) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    0x8002_801Du32 as i32
 }
 
 #[no_mangle]
@@ -467,19 +561,85 @@ pub unsafe extern "system" fn VariantInit(v: *mut u8) {
     }
 }
 
-/// Frees what a VARIANT holds (a BSTR is the only kind made here) and
-/// leaves it empty.
+const VT_BSTR: u16 = 8;
+const VT_DISPATCH: u16 = 9;
+const VT_UNKNOWN: u16 = 13;
+const DISP_E_BADVARTYPE: i32 = 0x8002_0008u32 as i32;
+
+/// Does a VARIANT of this type hold its value itself? (Empty, null, numbers,
+/// dates, errors, booleans, decimals.) So does one that points to another's
+/// (VT_BYREF).
+fn plain(kind: u16) -> bool {
+    kind & 0x4000 != 0 || matches!(kind, 0..=7 | 10 | 11 | 14 | 16..=23)
+}
+
+/// AddRef (1) or Release (2) an object.
+pub unsafe fn count(object: *mut *const [usize; 3], method: usize) {
+    if !object.is_null() {
+        unsafe { core::mem::transmute::<usize, extern "system" fn(*mut *const [usize; 3]) -> u32>((**object)[method])(object) };
+    }
+}
+
+const VT_ARRAY: u16 = 0x2000;
+
+/// Frees what a VARIANT holds and leaves it empty.
 #[no_mangle]
 pub unsafe extern "system" fn VariantClear(v: *mut u8) -> i32 {
     if v.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
     unsafe {
-        if *(v as *const u16) == 8 {
-            // VT_BSTR
-            SysFreeString(*(v.add(8) as *const *mut u16));
+        match *(v as *const u16) {
+            VT_BSTR => SysFreeString(*(v.add(8) as *const *mut u16)),
+            VT_DISPATCH | VT_UNKNOWN => count(*(v.add(8) as *const *mut _), 2),
+            k if plain(k) => {}
+            k if k & VT_ARRAY != 0 => {
+                let e = crate::safearray::SafeArrayDestroy(*(v.add(8) as *const *mut _));
+                if e != 0 {
+                    return e;
+                }
+            }
+            _ => return DISP_E_BADVARTYPE,
         }
         core::ptr::write_bytes(v, 0, 8);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn VariantCopy(to: *mut u8, from: *const u8) -> i32 {
+    if core::ptr::eq(to, from) {
+        return 0;
+    }
+    unsafe {
+        let kind = *(from as *const u16);
+        if !plain(kind) && kind & VT_ARRAY == 0 && !matches!(kind, VT_BSTR | VT_DISPATCH | VT_UNKNOWN) {
+            return DISP_E_BADVARTYPE;
+        }
+        let e = VariantClear(to);
+        if e != 0 {
+            return e;
+        }
+        core::ptr::copy_nonoverlapping(from, to, 24);
+        let value = to.add(8) as *mut *mut u16;
+        match kind {
+            VT_BSTR if !(*value).is_null() => {
+                *value = SysAllocStringByteLen(*value as *const u8, SysStringByteLen(*value));
+                if (*value).is_null() {
+                    core::ptr::write_bytes(to, 0, 8);
+                    return 0x8007_000Eu32 as i32; // E_OUTOFMEMORY
+                }
+            }
+            VT_DISPATCH | VT_UNKNOWN => count(*value as *mut _, 1),
+            k if !plain(k) && k & VT_ARRAY != 0 => {
+                let e = crate::safearray::SafeArrayCopy(*value as *const _, value as *mut *mut _);
+                if e != 0 {
+                    core::ptr::write_bytes(to, 0, 8);
+                    return e;
+                }
+            }
+            _ => {}
+        }
     }
     0
 }
@@ -571,4 +731,39 @@ pub unsafe extern "system" fn LsaQueryInformationPolicy(h: usize, class: u32, ou
         *out = p;
     }
     0
+}
+
+/// propsys: which of two values comes first (-1, 0, 1). Of the same type, and
+/// numbers, booleans or strings; anything else is -1, as Windows answers for
+/// what can't be compared.
+#[no_mangle]
+pub unsafe extern "system" fn VariantCompare(a: *const u8, b: *const u8) -> i32 {
+    use core::cmp::Ordering;
+    unsafe {
+        let kind = *(a as *const u16);
+        if kind != *(b as *const u16) {
+            return -1;
+        }
+        let (a, b) = (a.add(8), b.add(8));
+        macro_rules! order {
+            ($t:ty) => {
+                (*(a as *const $t)).partial_cmp(&*(b as *const $t)).unwrap_or(Ordering::Less) as i32
+            };
+        }
+        match kind {
+            0 | 1 => 0,                                        // VT_EMPTY, VT_NULL
+            2 | 11 => order!(i16),                             // VT_I2, VT_BOOL
+            3 | 10 | 22 => order!(i32),                        // VT_I4, VT_ERROR, VT_INT
+            4 => order!(f32),                                  // VT_R4
+            5 | 7 => order!(f64),                              // VT_R8, VT_DATE
+            6 | 20 => order!(i64),                             // VT_CY, VT_I8
+            8 => VarBstrCmp(*(a as *const *const u16), *(b as *const *const u16), 0, 0) - 1, // VT_BSTR: VARCMP_LT, _EQ, _GT are 0, 1, 2
+            16 => order!(i8),
+            17 => order!(u8),
+            18 => order!(u16),
+            19 | 23 => order!(u32),
+            21 => order!(u64),
+            _ => -1,
+        }
+    }
 }

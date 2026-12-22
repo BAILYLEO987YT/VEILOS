@@ -112,7 +112,7 @@ Nothing reaches `main` or the release until the branch is merged. To build the s
 
 ### Windows system DLLs
 
-VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It's written for Git Bash on Windows and needs LLVM (`clang-cl`, `lld-link`) installed. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (a few tests cause an error on purpose and pass when it happens; for the rest, no errors is a pass).
+VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It needs LLVM (`clang`, `lld-link`) and runs on Linux, or in Git Bash on Windows; only `sspicli.dll` needs the Windows SDK, and the committed one is kept without it. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (a few tests cause an error on purpose and pass when it happens; for the rest, no errors is a pass).
 
 ### Native VEILOS apps
 

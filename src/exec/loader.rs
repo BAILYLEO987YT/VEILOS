@@ -682,13 +682,16 @@ fn load_and_spawn_pe_inner(
         *(pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64) = line_base;
 
         // Environment: "NAME=value\0" ... "\0".
+        let (user, home) = crate::nt::ipc::profile_of(process.uid.load(core::sync::atomic::Ordering::Relaxed));
         let cpus = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
         let vars = [
             String::from("ALLUSERSPROFILE=C:\\ProgramData"),
+            alloc::format!("APPDATA={}\\AppData\\Roaming", home),
             String::from("COMPUTERNAME=VEILOS"),
             String::from("ComSpec=C:\\cmd.exe"),
             String::from("HOMEDRIVE=C:"),
-            String::from("HOMEPATH=\\home"),
+            alloc::format!("HOMEPATH={}", &home[2..]),
+            alloc::format!("LOCALAPPDATA={}\\AppData\\Local", home),
             alloc::format!("NUMBER_OF_PROCESSORS={}", cpus),
             String::from("OS=Windows_NT"),
             String::from("Path=C:\\SYSTEM;C:\\"),
@@ -699,8 +702,8 @@ fn load_and_spawn_pe_inner(
             String::from("SystemRoot=C:\\"),
             String::from("TEMP=C:\\tmp"),
             String::from("TMP=C:\\tmp"),
-            String::from("USERNAME=user"),
-            String::from("USERPROFILE=C:\\home"),
+            alloc::format!("USERNAME={}", user),
+            alloc::format!("USERPROFILE={}", home),
             String::from("windir=C:\\"),
         ];
         let mut at = env_base as *mut u16;

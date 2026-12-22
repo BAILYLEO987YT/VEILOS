@@ -316,8 +316,8 @@ pub unsafe extern "system" fn BuildTrusteeWithSidW(trustee: *mut Trustee, sid: *
 }
 
 /// SetEntriesInAclW(count, entries, old, new*): a list with the entries made
-/// in `old` (NULL: an empty one), for LocalFree. Trustees by SID only: names
-/// aren't looked up. In the order Windows keeps: denied, allowed, inherited.
+/// in `old` (NULL: an empty one), for LocalFree. Trustees by SID, or by a
+/// name `sid_of_name` knows. In the order Windows keeps: denied, allowed, inherited.
 #[no_mangle]
 pub unsafe extern "system" fn SetEntriesInAclW(count: u32, entries: *const ExplicitAccess, old: *const u8, new: *mut *mut u8) -> u32 {
     const GRANT: u32 = 1;
@@ -338,13 +338,11 @@ pub unsafe extern "system" fn SetEntriesInAclW(count: u32, entries: *const Expli
     let is = |a: &[u8], kind: u8, sid: &[u8]| a[0] == kind && a[1] & INHERITED_ACE == 0 && a.len() >= 8 + sid.len() && a[8..8 + sid.len()] == *sid;
     for i in 0..count as usize {
         let e = unsafe { &*entries.add(i) };
-        if e.trustee.form != 0 || e.trustee.multiple != 0 {
-            return if e.trustee.form == 1 { ERROR_NONE_MAPPED } else { ERROR_NOT_SUPPORTED };
-        }
-        if unsafe { IsValidSid(e.trustee.name) } == 0 {
-            return ERROR_INVALID_SID;
-        }
-        let sid = unsafe { core::slice::from_raw_parts(e.trustee.name, sid_len(e.trustee.name)) };
+        let sid = match unsafe { trustee_sid(&e.trustee) } {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let sid = &sid[..];
         let flags = e.inheritance as u8 & 0x0F;
         let kind = match e.mode {
             GRANT => ACCESS_ALLOWED,
@@ -388,6 +386,118 @@ pub unsafe extern "system" fn SetEntriesInAclW(count: u32, entries: *const Expli
         *new = acl;
     }
     0
+}
+
+/// BuildExplicitAccessWithNameW(entry*, name, mask, mode, inheritance).
+#[no_mangle]
+pub unsafe extern "system" fn BuildExplicitAccessWithNameW(entry: *mut ExplicitAccess, name: *const u16, mask: u32, mode: u32, inheritance: u32) {
+    if !entry.is_null() {
+        let trustee = Trustee { multiple: 0, operation: 0, form: 1, kind: 0, name: name as *const u8 };
+        unsafe { *entry = ExplicitAccess { mask, mode, inheritance, trustee } };
+    }
+}
+
+/// BuildSecurityDescriptorW: a self-relative descriptor for LocalFree, from
+/// trustees and entries, over what `old` has. Not for auditing.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn BuildSecurityDescriptorW(
+    owner: *const Trustee, group: *const Trustee, count: u32, entries: *const ExplicitAccess, audits: u32, _audit: *const ExplicitAccess,
+    old: *const u8, size: *mut u32, out: *mut *mut u8,
+) -> u32 {
+    if size.is_null() || out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if audits != 0 {
+        return ERROR_NOT_SUPPORTED;
+    }
+    let (mut o, mut g, mut dacl): (*mut u8, *mut u8, *mut u8) = (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+    let (mut present, mut defaulted) = (0, 0);
+    unsafe {
+        if !old.is_null() && (GetSecurityDescriptorOwner(old, &mut o, &mut defaulted) == 0
+            || GetSecurityDescriptorGroup(old, &mut g, &mut defaulted) == 0
+            || GetSecurityDescriptorDacl(old, &mut present, &mut dacl, &mut defaulted) == 0)
+        {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let who = |given: *const Trustee, had: *const u8| match (given.is_null(), had.is_null()) {
+            (false, _) => trustee_sid(&*given).map(Some),
+            (true, false) => Ok(Some(core::slice::from_raw_parts(had, sid_len(had)).to_vec())),
+            (true, true) => Ok(None),
+        };
+        let (owner, group) = match (who(owner, o), who(group, g)) {
+            (Ok(o), Ok(g)) => (o, g),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        let mut made: *mut u8 = core::ptr::null_mut();
+        if count != 0 {
+            let e = SetEntriesInAclW(count, entries, dacl, &mut made);
+            if e != 0 {
+                return e;
+            }
+            (present, dacl) = (1, made);
+        }
+        // Revision, control, offsets of the owner, group, SACL and DACL.
+        let mut sd: Vec<u8> = alloc::vec![0; 20];
+        let mut control = 0x8000u16; // Self-relative.
+        for (at, sid) in [(4, &owner), (8, &group)] {
+            if let Some(s) = sid {
+                let here = sd.len() as u32;
+                sd[at..at + 4].copy_from_slice(&here.to_le_bytes());
+                sd.extend_from_slice(s);
+            }
+        }
+        if present != 0 {
+            control |= 4;
+            if !dacl.is_null() {
+                let here = sd.len() as u32;
+                sd[16..20].copy_from_slice(&here.to_le_bytes());
+                sd.extend_from_slice(core::slice::from_raw_parts(dacl, read_unaligned(dacl.add(2) as *const u16) as usize));
+            }
+        }
+        crate::mem::LocalFree(made as _);
+        sd[0] = 1;
+        sd[2..4].copy_from_slice(&control.to_le_bytes());
+        match crate::sddl::local(&sd) {
+            Some(p) => {
+                *out = p;
+                *size = sd.len() as u32;
+                0
+            }
+            None => ERROR_NOT_ENOUGH_MEMORY,
+        }
+    }
+}
+
+/// A trustee's SID: given, or by name.
+unsafe fn trustee_sid(t: &Trustee) -> Result<Vec<u8>, u32> {
+    match t.form {
+        _ if t.multiple != 0 => Err(ERROR_NOT_SUPPORTED),
+        0 if unsafe { IsValidSid(t.name) } == 0 => Err(ERROR_INVALID_SID),
+        0 => Ok(unsafe { core::slice::from_raw_parts(t.name, sid_len(t.name)) }.to_vec()),
+        1 => sid_of_name(unsafe { crate::util::wstr(t.name as *const u16) }).ok_or(ERROR_NONE_MAPPED),
+        _ => Err(ERROR_NOT_SUPPORTED),
+    }
+}
+
+/// The groups every Windows has, by name (in English), and this account
+/// (CURRENT_USER, or its name). A SID's text is a name for it too.
+fn sid_of_name(name: &[u16]) -> Option<Vec<u8>> {
+    let name = alloc::string::String::from_utf16(name).ok()?;
+    let bare = ["BUILTIN\\", "NT AUTHORITY\\"].iter().find_map(|p| name.get(..p.len()).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &name[p.len()..])).unwrap_or(&name);
+    let mut user = [0u16; 257];
+    let mut n = user.len() as u32;
+    let own = unsafe { crate::support::GetUserNameW(user.as_mut_ptr(), &mut n) } != 0;
+    if bare.eq_ignore_ascii_case("CURRENT_USER") || own && alloc::string::String::from_utf16_lossy(&user[..n as usize - 1]).eq_ignore_ascii_case(bare) {
+        return Some(nt_abi::USER_SID.to_vec());
+    }
+    const NAMES: &[(&str, &str)] = &[
+        ("Everyone", "WD"), ("CREATOR OWNER", "CO"), ("CREATOR GROUP", "CG"), ("SYSTEM", "SY"), ("LOCAL SERVICE", "LS"), ("NETWORK SERVICE", "NS"),
+        ("Authenticated Users", "AU"), ("INTERACTIVE", "IU"), ("NETWORK", "NU"), ("SERVICE", "SU"), ("ANONYMOUS LOGON", "AN"), ("RESTRICTED", "RC"),
+        ("Administrators", "BA"), ("Users", "BU"), ("Guests", "BG"),
+    ];
+    let known = NAMES.iter().find(|k| k.0.eq_ignore_ascii_case(bare)).map(|k| k.1);
+    crate::sddl::sid(known.or(name.starts_with("S-1-").then_some(&name[..]))?.as_bytes()).ok()
 }
 
 // -----| on objects |-----

@@ -876,6 +876,39 @@ pub unsafe extern "system" fn MsgWaitForMultipleObjects(n: u32, handles: *const 
     unsafe { MsgWaitForMultipleObjectsEx(n, handles, ms, mask, all as u32 & 1) }
 }
 
+/// Milliseconds; `double_click` goes by it.
+#[no_mangle]
+pub extern "system" fn GetDoubleClickTime() -> u32 {
+    500
+}
+
+/// Drivers' extra information about input: none is kept.
+#[no_mangle]
+pub extern "system" fn GetMessageExtraInfo() -> i64 {
+    0
+}
+
+/// What kinds of message (QS_*) wait for the calling thread, without taking or
+/// answering any: in the high half those there are, in the low half those
+/// that came since it last looked, which aren't told apart.
+#[no_mangle]
+pub extern "system" fn GetQueueStatus(flags: u32) -> u32 {
+    let has = |min: u32, max: u32| kernel_get(&mut Msg::default(), 0, 0, 0, min, max);
+    let posted = || has(1, 0x00FF) || has(0x010A, 0x0112) || has(0x0114, WM_MOUSEFIRST - 1) || has(WM_MOUSELAST + 1, 0x0311) || has(0x0313, 0xFFFF);
+    let kinds: [(u32, &dyn Fn() -> bool); 8] = [
+        (0x01, &|| has(WM_KEYDOWN, 0x0109)),
+        (0x02, &|| has(WM_MOUSEFIRST, WM_MOUSEFIRST)),
+        (0x04, &|| has(WM_MOUSEFIRST + 1, WM_MOUSELAST)),
+        (0x08, &posted),
+        (0x10, &|| has(WM_TIMER, WM_TIMER)),
+        (0x20, &|| paint_due(0).is_some()),
+        (0x40, &|| has(VEIL_WAKE, VEIL_MOUSE_LEFT)),
+        (0x80, &|| has(0x0312, 0x0312)), // WM_HOTKEY
+    ];
+    let there = kinds.iter().filter(|k| flags & k.0 != 0 && k.1()).fold(0, |s, k| s | k.0);
+    there << 16 | there
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetTickCount() -> u32;

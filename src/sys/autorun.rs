@@ -13,6 +13,8 @@
 //!                            error; for a GUI program, which has neither
 //!   mode=performance         hold it in Performance Mode (default: it
 //!                            follows the system's)
+//!   get=/home/rig/x.png      log this file when the program has ended, as
+//!                            "[GET path] base64" lines, then "[GET path] end"
 //!
 //! It logs "[AUTORUN] pid N", or "[AUTORUN] failed: why", then
 //! "[AUTORUN] exit N" when the program is gone.
@@ -74,12 +76,13 @@ pub async fn task() {
     // The desktop first, as when someone starts a program.
     SleepFuture::new(1500).await;
 
-    let (mut program, mut args, mut env, mut log_output, mut mode) = ("", "", Vec::new(), false, None);
+    let (mut program, mut args, mut env, mut log_output, mut mode, mut get) = ("", "", Vec::new(), false, None, Vec::new());
     for line in request.lines() {
         match line.split_once('=') {
             Some(("run", v)) => program = v,
             Some(("args", v)) => args = v,
             Some(("env", v)) => env.push(String::from(v)),
+            Some(("get", v)) => get.push(v),
             Some(("stdout", "log")) => log_output = true,
             Some(("mode", "performance")) => mode = Some(crate::security::policy::PolicyMode::Performance),
             _ => {
@@ -124,6 +127,35 @@ pub async fn task() {
     if let Some(c) = &console {
         c.to_serial("\n");
     }
+    for path in get {
+        send(path).await;
+    }
     let code = process.exit_code.lock().unwrap_or(0);
     crate::serial_println!("[AUTORUN] exit {:#x}", code as u32);
+}
+
+/// Log the file at `path` in base64, slowly enough that the log keeps up.
+async fn send(path: &str) {
+    let bytes = match crate::fs::vfs::VFS.read_file(path) {
+        Ok(b) => b,
+        Err(e) => {
+            crate::serial_println!("[GET {}] failed: {:?}", path, e);
+            return;
+        }
+    };
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (i, line) in bytes.chunks(150).enumerate() {
+        let mut text = String::with_capacity(200);
+        for three in line.chunks(3) {
+            let n = three.iter().fold(0u32, |n, &b| n << 8 | b as u32) << (8 * (3 - three.len()));
+            for k in 0..4 {
+                text.push(if k <= three.len() { DIGITS[(n >> (18 - 6 * k)) as usize & 63] as char } else { '=' });
+            }
+        }
+        crate::serial_println!("[GET {}] {}", path, text);
+        if i % 16 == 15 {
+            crate::arch::interrupts::SleepFuture::new(10).await;
+        }
+    }
+    crate::serial_println!("[GET {}] end", path);
 }

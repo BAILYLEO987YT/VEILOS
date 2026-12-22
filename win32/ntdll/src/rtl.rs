@@ -590,11 +590,22 @@ pub extern "system" fn NtOpenThreadTokenEx(thread: u64, access: u32, as_self: u8
 
 // -----| the token: one user, the same everywhere |-----
 //
-// The process token is a pseudo handle (-5), as kernel32's OpenProcessToken
-// gives; every token call answers for the one user, S-1-5-21-1000-1000-1000-1001,
-// whose primary group is ...-513, at medium integrity.
+// Every token call answers for the one user, S-1-5-21-1000-1000-1000-1001,
+// whose primary group is ...-513, at medium integrity. A token is a handle
+// from NtOpenProcessToken, or a pseudo handle: the process's (-4), the
+// thread's (-5, which has none of its own) or whichever counts (-6).
 
-const TOKEN: u64 = (-5i64) as u64;
+/// Is it a token?
+fn token_status(token: u64) -> NtStatus {
+    match token as i64 {
+        -4 | -6 => status::SUCCESS,
+        -5 => STATUS_NO_TOKEN,
+        _ => {
+            let check = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
+            unsafe { check(1, token, core::ptr::null_mut()) }
+        }
+    }
+}
 const STATUS_BUFFER_TOO_SMALL_: NtStatus = 0xC000_0023u32 as i32;
 
 use nt_abi::USER_SID;
@@ -606,11 +617,8 @@ const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
 
 #[no_mangle]
 pub extern "system" fn NtOpenProcessToken(_process: u64, _access: u32, token: *mut u64) -> NtStatus {
-    if token.is_null() {
-        return status::ACCESS_VIOLATION;
-    }
-    unsafe { *token = TOKEN };
-    status::SUCCESS
+    let open = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
+    unsafe { open(0, 0, token) }
 }
 
 #[no_mangle]
@@ -647,8 +655,9 @@ impl Answer {
 
 #[no_mangle]
 pub unsafe extern "system" fn NtQueryInformationToken(token: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
-    if token != TOKEN {
-        return status::INVALID_HANDLE;
+    let s = token_status(token);
+    if s != status::SUCCESS {
+        return s;
     }
     let a = match class {
         // TokenUser, TokenIntegrityLevel: a SID_AND_ATTRIBUTES.

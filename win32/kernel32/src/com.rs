@@ -24,26 +24,144 @@ const REGDB_E_CLASSNOTREG: HResult = 0x8004_0154u32 as i32;
 
 // -----| COM |-----
 
+const RPC_E_CHANGED_MODE: HResult = 0x8001_0106u32 as i32;
+const CO_E_NOTINITIALIZED: HResult = 0x8004_01F0u32 as i32;
+const COINIT_APARTMENTTHREADED: u32 = 2;
+
+/// The first thread to have an apartment of its own (0: none yet), and how
+/// many threads share the multithreaded one.
+static MAIN_STA: AtomicU64 = AtomicU64::new(0);
+static IN_MTA: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread's apartment, in TEB.ReservedForOle: how many times it
+/// has been entered, and (bit 32) that it's the thread's own.
+fn apartment() -> *mut u64 {
+    let teb: u64;
+    unsafe { core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly)) };
+    (teb + 0x1758) as *mut u64
+}
+const OWN: u64 = 1 << 32;
+
 #[no_mangle]
-pub extern "system" fn CoInitializeEx(_reserved: usize, _model: u32) -> HResult {
+pub extern "system" fn CoInitializeEx(_reserved: usize, model: u32) -> HResult {
+    let at = apartment();
+    let now = unsafe { *at };
+    let own = model & COINIT_APARTMENTTHREADED != 0;
+    if now != 0 {
+        if (now & OWN != 0) != own {
+            return RPC_E_CHANGED_MODE;
+        }
+        unsafe { *at = now + 1 };
+        return S_FALSE;
+    }
+    unsafe { *at = 1 | if own { OWN } else { 0 } };
+    if own {
+        let _ = MAIN_STA.compare_exchange(0, crate::GetCurrentThreadId() as u64, Ordering::Relaxed, Ordering::Relaxed);
+    } else {
+        IN_MTA.fetch_add(1, Ordering::Relaxed);
+    }
     S_OK
 }
 
 #[no_mangle]
-pub extern "system" fn CoInitialize(_reserved: usize) -> HResult {
-    S_OK
+pub extern "system" fn CoInitialize(reserved: usize) -> HResult {
+    CoInitializeEx(reserved, COINIT_APARTMENTTHREADED)
 }
 
 #[no_mangle]
-pub extern "system" fn OleInitialize(_reserved: usize) -> HResult {
-    S_OK
+pub extern "system" fn OleInitialize(reserved: usize) -> HResult {
+    CoInitialize(reserved)
 }
 
 #[no_mangle]
-pub extern "system" fn CoUninitialize() {}
+pub extern "system" fn CoUninitialize() {
+    let at = apartment();
+    let now = unsafe { *at };
+    match now & (OWN - 1) {
+        0 => {}
+        1 => {
+            unsafe { *at = 0 };
+            if now & OWN == 0 {
+                IN_MTA.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                let _ = MAIN_STA.compare_exchange(crate::GetCurrentThreadId() as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+        _ => unsafe { *at = now - 1 },
+    }
+}
 
 #[no_mangle]
-pub extern "system" fn OleUninitialize() {}
+pub extern "system" fn OleUninitialize() {
+    CoUninitialize();
+}
+
+/// APTTYPE_STA (0), MTA (1) or MAINSTA (3); a thread with none is in the
+/// multithreaded one if there is one (qualifier 1).
+#[no_mangle]
+pub unsafe extern "system" fn CoGetApartmentType(kind: *mut u32, qualifier: *mut u32) -> HResult {
+    if kind.is_null() || qualifier.is_null() {
+        return E_INVALIDARG;
+    }
+    let now = unsafe { *apartment() };
+    let (k, q) = if now & OWN != 0 {
+        (if MAIN_STA.load(Ordering::Relaxed) == crate::GetCurrentThreadId() as u64 { 3 } else { 0 }, 0)
+    } else if now != 0 {
+        (1, 0)
+    } else if IN_MTA.load(Ordering::Relaxed) != 0 {
+        (1, 1)
+    } else {
+        unsafe { (*kind, *qualifier) = (u32::MAX, 0) }; // APTTYPE_CURRENT
+        return CO_E_NOTINITIALIZED;
+    };
+    unsafe { (*kind, *qualifier) = (k, q) };
+    S_OK
+}
+
+/// "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}"; names of programs aren't
+/// registered, so aren't looked up.
+#[no_mangle]
+pub unsafe extern "system" fn CLSIDFromString(s: *const u16, out: *mut [u8; 16]) -> HResult {
+    const CO_E_CLASSSTRING: HResult = 0x8004_01F3u32 as i32;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *out = [0; 16] };
+    if s.is_null() {
+        return S_OK;
+    }
+    let s = unsafe { crate::util::wstr(s) };
+    // Which two characters each byte is; the first three fields are numbers.
+    const AT: [usize; 16] = [7, 5, 3, 1, 12, 10, 17, 15, 20, 22, 25, 27, 29, 31, 33, 35];
+    let marks = [(0, b'{'), (9, b'-'), (14, b'-'), (19, b'-'), (24, b'-'), (37, b'}')];
+    if s.len() != 38 || marks.iter().any(|&(i, c)| s[i] != c as u16) {
+        return CO_E_CLASSSTRING;
+    }
+    let digit = |i: usize| char::from_u32(s[i] as u32).and_then(|c| c.to_digit(16));
+    let mut g = [0u8; 16];
+    for (b, &i) in g.iter_mut().zip(&AT) {
+        match (digit(i), digit(i + 1)) {
+            (Some(h), Some(l)) => *b = (h << 4 | l) as u8,
+            _ => return CO_E_CLASSSTRING,
+        }
+    }
+    unsafe { *out = g };
+    S_OK
+}
+
+/// StringFromGUID2, in memory for CoTaskMemFree.
+#[no_mangle]
+pub unsafe extern "system" fn StringFromCLSID(g: *const [u8; 16], out: *mut *mut u16) -> HResult {
+    let s = CoTaskMemAlloc(39 * 2) as *mut u16;
+    if s.is_null() {
+        return 0x8007_000Eu32 as i32;
+    }
+    unsafe {
+        StringFromGUID2(g, s, 39);
+        *out = s;
+    }
+    S_OK
+}
 
 #[no_mangle]
 pub unsafe extern "system" fn CoCreateInstance(_clsid: *const u8, _outer: usize, _ctx: u32, _iid: *const u8, out: *mut usize) -> HResult {
@@ -628,4 +746,37 @@ pub unsafe extern "system" fn PropVariantToStringVectorAlloc(_pv: *const u8, out
         }
     }
     E_NOTIMPL
+}
+
+/// Does the file name fit one of `spec`'s patterns ("*.txt;a?.c")?
+#[no_mangle]
+pub unsafe extern "system" fn PathMatchSpecW(name: *const u16, spec: *const u16) -> Bool {
+    let fold = |c: u16| if (65..=90).contains(&c) { c + 32 } else { c };
+    let (star, any) = (b'*' as u16, b'?' as u16);
+    let fits = |mut s: &[u16], mut p: &[u16]| {
+        // Where to try again from: after the last *, one character further on.
+        let mut retry: Option<(&[u16], &[u16])> = None;
+        loop {
+            match (p.split_first(), s.split_first()) {
+                (Some((&c, rest)), _) if c == star => {
+                    retry = Some((s, rest));
+                    p = rest;
+                }
+                (None, None) => return true,
+                (Some((&c, p2)), Some((&d, s2))) if c == any || fold(c) == fold(d) => (p, s) = (p2, s2),
+                _ => match retry {
+                    Some(([_, more @ ..], after)) => {
+                        (s, p) = (more, after);
+                        retry = Some((more, after));
+                    }
+                    _ => return false,
+                },
+            }
+        }
+    };
+    let (name, spec) = unsafe { (crate::util::wstr(name), crate::util::wstr(spec)) };
+    spec.split(|&c| c == b';' as u16).any(|p| {
+        let start = p.iter().position(|&c| c != b' ' as u16).unwrap_or(p.len());
+        fits(name, &p[start..])
+    }) as Bool
 }

@@ -21,19 +21,26 @@ and last screen are in target/rig/runs/TARGET/.
 Needs QEMU, Python 3.9 and the Rust toolchains in README.md.
 """
 import argparse
+import base64
 import concurrent.futures
 import dataclasses
+import functools
 import hashlib
+import http.server
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
+import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RIG = os.path.join(REPO, "target", "rig")
@@ -65,6 +72,10 @@ class Target:
     # A GUI program has no standard output; give it one, and log it.
     stdout: bool = False
     timeout: int = 120
+    # Files the program leaves, which end up in the run's folder, and what to
+    # make of them: a function of that folder, giving what's wrong.
+    files: tuple = ()
+    check: object = None
 
 
 # The account the programs run as: an ordinary user with no password, signed in
@@ -74,6 +85,8 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Standard\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
+# What Chrome does by itself once it's up has nothing to do with the page.
+CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
 
 TARGETS = {
@@ -85,15 +98,25 @@ TARGETS = {
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
         expect=tuple(r"rig: %s ok" % re.escape(c) for c in NODE_CHECKS),
         steps=(("JavaScript running", r"rig: jit ok"),)),
+    "page1": Target(
+        "what Chromium needs of Windows to show a page (win32/tests/w47)",
+        "/tests/page1.exe", expect=(r"page1: pass",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
         needs="content_shell", stdout=True, expect=(r"rig page 42",)),
     "chrome": Target(
         "Chromium, headless: load a page and print it",
-        "/rig/chrome/chrome.exe", "--headless --dump-dom " + BROWSER_FLAGS + " file:///C:/rig/page.html",
-        needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",),
+        "/rig/chrome/chrome.exe", "--headless --dump-dom " + CHROME_FLAGS + " file:///C:/rig/page.html",
+        needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-https": Target(
+        "Chromium, headless: load a page over HTTPS, and draw it",
+        "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + CHROME_FLAGS
+        + " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}/type.html",
+        needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
+        files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
 }
 
 EXIT_NAMES = {
@@ -188,6 +211,94 @@ def make_disk(needs, adds):
     return disk
 
 
+# -----| an HTTPS site on this side |-----
+
+def serve_https():
+    """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
+    certificate is made anew each time, and Chrome is told of this one key:
+    with any other it would refuse the page."""
+    key, cert = os.path.join(RIG, "https.key"), os.path.join(RIG, "https.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+                    "-subj", "/CN=VEILOS test rig", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    public = subprocess.run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], check=True, stdout=subprocess.PIPE).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public, check=True, stdout=subprocess.PIPE).stdout
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=SOURCES))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], base64.b64encode(hashlib.sha256(der).digest()).decode()
+
+
+# -----| pictures |-----
+
+def read_png(path):
+    """(width, height, rows of (r, g, b)) of an 8-bit RGB or RGBA PNG."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    at, packed = 8, b""
+    while at < len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        body = data[at + 8:at + 8 + size]
+        if kind == b"IHDR":
+            width, height, depth, colour, _, _, interlaced = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            packed += body
+        at += size + 12
+    if depth != 8 or colour not in (2, 6) or interlaced:
+        raise ValueError("a kind of PNG this doesn't read")
+    n = 4 if colour == 6 else 3
+    raw, above, rows = zlib.decompress(packed), bytes(width * n), []
+    for y in range(height):
+        start = y * (width * n + 1)
+        how, line = raw[start], bytearray(raw[start + 1:start + 1 + width * n])
+        for i in range(len(line)):
+            a, b, c = line[i - n] if i >= n else 0, above[i], above[i - n] if i >= n else 0
+            if how == 4:
+                p = a + b - c
+                a = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+            line[i] = (line[i] + (0, a, b, (a + b) // 2, a)[how]) & 255
+        above = line
+        rows.append([tuple(line[i:i + 3]) for i in range(0, len(line), n)])
+    return width, height, rows
+
+
+def drawn(path):
+    """What's wrong with a picture of tools/rig/type.html."""
+    if not os.path.exists(path):
+        return ["no picture"]
+    try:
+        width, height, rows = read_png(path)
+    except (ValueError, KeyError, IndexError, zlib.error, struct.error) as e:
+        return ["the picture can't be read: %s" % e]
+    if width < 780 or height < 500:
+        return ["the picture is %dx%d" % (width, height)]
+    wrong = []
+    if rows[50][730] != (0xC0, 0, 0):
+        wrong.append("the red box is %s" % (rows[50][730],))
+    # Each line of text puts ink where it is, and leaves the gap above it.
+    for name, top, bottom in (("title", 20, 66), ("sans", 90, 114), ("serif", 130, 154), ("mono", 170, 194), ("bold", 210, 234),
+                              ("italic", 250, 274), ("families", 290, 314), ("scripts", 330, 354), ("small", 370, 384)):
+        ink = sum(sum(p) < 384 for row in rows[top:bottom] for p in row[20:600])
+        if not 100 < ink < 0.4 * 580 * (bottom - top):
+            wrong.append("%s: %d dark pixels" % (name, ink))
+    # Where these lines end, going by the widths in Liberation Sans, Serif
+    # and Mono: Arial's, Times New Roman's and Courier New's.
+    for name, top, bottom, want in (("sans", 90, 114, 471), ("serif", 130, 154, 433), ("mono", 170, 194, 507)):
+        ends = max((x for row in rows[top:bottom] for x in range(20, 690) if sum(row[x]) < 384), default=0)
+        if abs(ends - want) > 8:
+            wrong.append("%s: the line ends at %d, not %d" % (name, ends, want))
+    return wrong
+
+
 # -----| one run |-----
 
 def screenshot(qmp, name):
@@ -215,7 +326,10 @@ def boot(name, target, disk, options):
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
     serial = os.path.join(home, "serial.log")
-    request = ["run=" + target.run, "args=" + target.args]
+    args = target.args
+    if "{port}" in args:
+        args = args.format(**dict(zip(("port", "key"), serve_https())))
+    request = ["run=" + target.run, "args=" + args] + ["get=" + path for path in target.files]
     if target.stdout:
         request.append("stdout=log")
     if options.trace:
@@ -265,7 +379,14 @@ def boot(name, target, disk, options):
         if os.path.exists(os.path.join(home, "qmp")):
             os.remove(os.path.join(home, "qmp"))
     with open(serial, encoding="utf-8", errors="replace") as f:
-        return f.read(), timed_out
+        text = f.read()
+    for path in target.files:
+        sign = "[GET %s] " % path
+        lines = [line[len(sign):] for line in text.splitlines() if line.startswith(sign)]
+        if lines and lines[-1] == "end":
+            with open(os.path.join(home, os.path.basename(path)), "wb") as f:
+                f.write(b"".join(base64.b64decode(line) for line in lines[:-1]))
+    return text, timed_out
 
 
 def place(text, address):
@@ -291,6 +412,15 @@ def why_stopped(text, timed_out):
         else:
             why = "ended with %#x (%s)" % (code, EXIT_NAMES.get(code, "an NTSTATUS"))
             # Many exceptions are handled; the last one with this code wasn't.
+            # Chrome's own handler exits with a code of its own, and logs these.
+            chrome = re.findall(r'"DelayLoad-(?:ProcName|ProcOrdinal|ModuleName)" = "([^"]+)"', text)
+            if chrome:
+                why += ", without " + "!".join(reversed(chrome[-2:]))
+            if code in (0xC06D007E, 0xC06D007F):
+                # Its delay-load helper: a DLL or a function that isn't there.
+                name = re.findall(r"GetProcAddress\((\S+, \S+)\) not found|LoadLibrary (\S+)[^\n]*(?:not found|failed)", text)
+                if name:
+                    why += ", without " + "".join(name[-1]).replace(", ", "!")
             at = re.findall(r"^\[EXCEPTION\] pid \d+ 0x%08x at 0x([0-9a-f]+)" % code, text, re.M)
             if at:
                 why += " at " + place(text, int(at[-1], 16))
@@ -320,6 +450,8 @@ def judge(name, target, text, timed_out):
     ok = bool(target.expect) and len(met) == len(target.expect) and not panicked
     if not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked
+    wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
+    ok = ok and not wrong
 
     reached = "nothing"
     for label, sign in (("the desktop", r"^\[AUTORUN\] \S+"), ("the program started", r"^\[AUTORUN\] pid"), *target.steps):
@@ -332,6 +464,7 @@ def judge(name, target, text, timed_out):
         if len(target.expect) > 1:
             lines.append("  checks:   %d of %d" % (len(met), len(target.expect)))
             lines += ["            not seen: " + re.sub(r"\\(.)", r"\1", e) for e in target.expect if e not in met]
+        lines += ["  wrong:    " + w for w in wrong]
         for line in telling(what_it_said(text)):
             lines.append("  it said:  " + line[:200])
     zeroed = sorted(set(re.findall(r"called unresolved import (\S+) \(returns 0", text)))

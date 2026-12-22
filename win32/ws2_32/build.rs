@@ -18,6 +18,12 @@ fn main() {
     for (name, n) in ordinals {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{n}");
     }
-    // Not offered yet: sharing a socket with another process.
-    println!("cargo:rustc-cdylib-link-arg=/EXPORT:WSADuplicateSocketW=kernel32.VeilSocketUnsupported");
+    // Not offered yet: sharing a socket with another process, looking a name
+    // up in the background, and asking about providers and name spaces.
+    for f in [
+        "WSADuplicateSocketW", "GetAddrInfoExW", "GetAddrInfoExCancel", "FreeAddrInfoExW", "WSAEnumProtocolsW", "WSAEnumNameSpaceProvidersW",
+        "WSALookupServiceBeginW", "WSALookupServiceNextW", "WSALookupServiceEnd", "WSASetServiceW", "WSCEnumProtocols", "WSCGetProviderPath",
+    ] {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{f}=kernel32.VeilSocketUnsupported");
+    }
 }

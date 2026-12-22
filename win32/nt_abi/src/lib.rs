@@ -41,6 +41,31 @@ pub mod colour_query {
     pub const TEXT_SIZE: u32 = 12;
 }
 
+/// The network adapter (VEIL_SYSINFO op 5).
+pub mod net {
+    pub const MAX_DNS: usize = 4;
+
+    /// The one adapter programs see, whichever card is behind it. No address
+    /// yet: `address` is 0.0.0.0. The same for the gateway.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Adapter {
+        /// Is there a network card at all?
+        pub present: u8,
+        /// Is its cable in, or its Wi-Fi joined?
+        pub up: u8,
+        pub wifi: u8,
+        pub dhcp: u8,
+        pub mac: [u8; 6],
+        pub prefix: u8,
+        pub dns_count: u8,
+        pub address: [u8; 4],
+        pub gateway: [u8; 4],
+        pub dns: [[u8; 4]; MAX_DNS],
+        pub mtu: u32,
+    }
+}
+
 /// The clipboard and drag-and-drop between programs (VEIL_CLIP_*, VEIL_DRAG).
 ///
 /// Data goes in Windows clipboard formats, as bytes: a standard format by
@@ -172,6 +197,7 @@ pub mod status {
     pub const NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
     pub const PARTIAL_COPY: NtStatus = 0x8000_000Du32 as i32;
     pub const NOT_IMPLEMENTED: NtStatus = 0xC000_0002u32 as i32;
+    pub const INFO_LENGTH_MISMATCH: NtStatus = 0xC000_0004u32 as i32;
     pub const INVALID_INFO_CLASS: NtStatus = 0xC000_0003u32 as i32;
     pub const ACCESS_VIOLATION: NtStatus = 0xC000_0005u32 as i32;
     pub const INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
@@ -343,6 +369,9 @@ pub mod sys {
     /// VEIL_MUTEX(op, a, b): create (owned, out*) or release (handle).
     pub const VEIL_MUTEX: u32 = BASE + 59;
     /// VEIL_SYSINFO(op, out*, size). Op 0: random bytes. Op 1: [total, free] memory.
+    /// Op 5: the network adapter (net::Adapter). Op 6: the account the program
+    /// runs as, "name\0home folder\0" in UTF-16 (the folder as C:\...), if
+    /// that fits.
     pub const VEIL_SYSINFO: u32 = BASE + 60;
     /// NtOpenProcess(handle*, access, attributes*, client_id*).
     pub const NT_OPEN_PROCESS: u32 = BASE + 61;
@@ -483,7 +512,12 @@ pub mod sys {
     /// returning: the event is set and the file's completion port told, as
     /// for one the kernel did.
     pub const VEIL_IO_DONE: u32 = BASE + 110;
-    pub const END: u32 = BASE + 111;
+    /// VEIL_TOKEN(op, handle, out*). Op 0: a handle to the process token in
+    /// `out`. Op 1: is `handle` a token?
+    pub const VEIL_TOKEN: u32 = BASE + 111;
+    /// NtCompareObjects(first, second): SUCCESS or NOT_SAME_OBJECT.
+    pub const NT_COMPARE_OBJECTS: u32 = BASE + 112;
+    pub const END: u32 = BASE + 113;
 }
 
 /// The one user's SID, as text (the registry's name for their keys).

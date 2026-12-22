@@ -60,6 +60,8 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_CANCEL_IO_FILE_EX => crate::nt::io::cancel_io(&proc, a0, a1, a2, false),
         sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => crate::nt::io::cancel_synchronous(&proc, a0, a1, a2),
         sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
+        sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
+        sys::VEIL_TOKEN => crate::nt::objects::token(&proc, a0, a1, a2),
         sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_CLOSE => close(&proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),
@@ -186,22 +188,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             },
             _ => status::INVALID_HANDLE,
         },
-        sys::NT_QUERY_OBJECT => {
-            if a1 as u32 != 4 || (a3 as u32) < 2 || !ptr_ok(a2, 2) {
-                status::INVALID_PARAMETER
-            } else {
-                match u32::try_from(a0).ok().and_then(|h| proc.handles.lock().inheritable(h)) {
-                    Some(inherit) => {
-                        unsafe {
-                            *(a2 as *mut u8) = inherit as u8;
-                            *((a2 + 1) as *mut u8) = 0;
-                        }
-                        status::SUCCESS
-                    }
-                    None => status::INVALID_HANDLE,
-                }
-            }
-        }
+        sys::NT_QUERY_OBJECT => crate::nt::objects::query(&proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
         sys::VEIL_DEBUG_PRINT => {
             let n = (a1 as usize).min(1024);
             // Not from a program holding secret memory (sec.secret): the
@@ -938,8 +925,8 @@ fn get_proc_address(proc: &Process, base: u64, name: u64, out: u64) -> NtStatus 
         None => {
             // Rare, and the name is what's needed to add it.
             crate::trace_println!(
-                "[MODULES] pid {}: GetProcAddress({:#x}, {}) not found",
-                proc.pid, base, symbol.as_deref().map_or(alloc::format!("#{}", name), |s| alloc::string::String::from(s))
+                "[MODULES] pid {}: GetProcAddress({}, {}) not found",
+                proc.pid, linker.module_at(base).map_or(alloc::format!("{:#x}", base), |m| alloc::string::String::from(m.0)), symbol.as_deref().map_or(alloc::format!("#{}", name), |s| alloc::string::String::from(s))
             );
             status::PROCEDURE_NOT_FOUND
         }
