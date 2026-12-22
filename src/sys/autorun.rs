@@ -11,6 +11,8 @@
 //!   env=NAME=value           added to its environment (any number)
 //!   stdout=log               log what it writes to its standard output and
 //!                            error; for a GUI program, which has neither
+//!   mode=performance         hold it in Performance Mode (default: it
+//!                            follows the system's)
 //!
 //! It logs "[AUTORUN] pid N", or "[AUTORUN] failed: why", then
 //! "[AUTORUN] exit N" when the program is gone.
@@ -72,13 +74,14 @@ pub async fn task() {
     // The desktop first, as when someone starts a program.
     SleepFuture::new(1500).await;
 
-    let (mut program, mut args, mut env, mut log_output) = ("", "", Vec::new(), false);
+    let (mut program, mut args, mut env, mut log_output, mut mode) = ("", "", Vec::new(), false, None);
     for line in request.lines() {
         match line.split_once('=') {
             Some(("run", v)) => program = v,
             Some(("args", v)) => args = v,
             Some(("env", v)) => env.push(String::from(v)),
             Some(("stdout", "log")) => log_output = true,
+            Some(("mode", "performance")) => mode = Some(crate::security::policy::PolicyMode::Performance),
             _ => {
                 crate::serial_println!("[AUTORUN] failed: don't know the line {:?}", line);
                 return;
@@ -102,6 +105,7 @@ pub async fn task() {
         command_line: Some(alloc::format!("\"{}\" {}", dos_path, args)),
         extra_env: env,
         std_objects,
+        mode,
         ..Default::default()
     };
     let process = match crate::exec::loader::load_and_spawn_pe_with(program, options, &mut crate::mm::memory::GlobalFrameAllocator) {

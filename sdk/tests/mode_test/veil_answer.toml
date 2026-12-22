@@ -1,0 +1,12 @@
+# mode_answer: step N9's switch test, the app that answers in time.
+name = "mode_answer (C)"
+id = "org.veilos.tests.mode_answer"
+version = "1.0"
+abi = "1.5"
+abilities = ["crew"]
+
+[mode.security]
+grants = ["sec.drop"]
+
+[mode.performance]
+grants = ["perf.writeback"]

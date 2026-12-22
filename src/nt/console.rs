@@ -106,7 +106,13 @@ impl BufferObj {
                     pty.render(&console);
                     return;
                 }
-                console.to_serial(&String::from_utf16_lossy(units));
+                // Output from a program holding secret memory (sec.secret)
+                // isn't copied to the kernel log, which crash reports keep:
+                // it may be the secret.
+                let writer = unsafe { (*crate::sched::kthread::current_user()).pid };
+                if !crate::native::grants::holds_secret(writer) {
+                    console.to_serial(&String::from_utf16_lossy(units));
+                }
                 crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
             }
         }

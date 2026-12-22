@@ -28,7 +28,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::{page_table::PageTableEntry, Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::VirtAddr;
@@ -103,6 +103,14 @@ struct Space {
     /// The committed private pages. Its lock is also held by whoever changes
     /// a user page's entry in this space's page tables.
     private: Mutex<Runs>,
+    /// Memory comes up front (perf.memory, native/grants.rs): private memory
+    /// as it's committed, and the rest at the next fault (`pending`).
+    up_front: AtomicBool,
+    /// Bring in everything there is at the next fault.
+    pending: AtomicBool,
+    /// Pages brought in by a fault (a program's touch, or the kernel's on
+    /// its behalf), not by bringing everything in.
+    faults: AtomicU64,
 }
 
 impl Space {
@@ -114,7 +122,11 @@ impl Space {
 /// Put a region at `base` of the active address space.
 fn add(base: u64, size: u64, backing: Backing) {
     let r = Region { base, size, backing, gone: AtomicBool::new(false) };
-    space(address_space::active()).regions.lock().insert(base, Arc::new(r));
+    let s = space(address_space::active());
+    s.regions.lock().insert(base, Arc::new(r));
+    if s.up_front.load(Ordering::Acquire) {
+        s.pending.store(true, Ordering::Release);
+    }
 }
 
 /// By page-table root.
@@ -128,6 +140,82 @@ fn current() -> Option<Arc<Space>> {
     SPACES.lock().get(&address_space::active()).cloned()
 }
 
+/// Memory comes up front in the address space at `cr3`, or no longer
+/// does (perf.memory, native/grants.rs). Turned on, everything not in yet
+/// comes in at its next fault, in one go, and private memory committed later
+/// (a stack, say) comes in then. Turned off, what is in stays.
+pub fn set_up_front(cr3: u64, on: bool) {
+    let s = space(cr3);
+    if s.up_front.swap(on, Ordering::AcqRel) != on {
+        s.pending.store(on, Ordering::Release);
+    }
+}
+
+/// Memory comes up front in the address space at `cr3`.
+pub fn up_front(cr3: u64) -> bool {
+    SPACES.lock().get(&cr3).is_some_and(|s| s.up_front.load(Ordering::Acquire))
+}
+
+/// Pages brought in by a fault in the address space at `cr3` so far.
+pub fn faults(cr3: u64) -> u64 {
+    SPACES.lock().get(&cr3).map_or(0, |s| s.faults.load(Ordering::Relaxed))
+}
+
+/// Frames to leave free when bringing a program's memory in up front: below
+/// this the rest stays on demand, so one program can't take the last of it.
+fn reserve_frames() -> usize {
+    (memory::total_frame_count() / 32).max(4096)
+}
+
+/// Bring in every page of `s`, the active address space, that isn't in yet
+/// (`pending`).
+fn bring_in_all(s: &Space) {
+    let mut ranges: Vec<(u64, u64)> = s.regions.lock().values().map(|r| (r.base, r.base + r.size)).collect();
+    ranges.extend(s.private.lock().within(0, memory::USER_HALF_END).iter().map(|&(a, b, _)| (a, b)));
+    let mut pages = 0u64;
+    for (start, end) in ranges {
+        let (n, all) = bring_in_range(s, start, end);
+        pages += n;
+        if !all {
+            crate::serial_println!("[DEMAND] memory is short: the rest of this program's comes in on demand");
+            break;
+        }
+    }
+    crate::trace_println!("[DEMAND] brought in up front: {} pages", pages);
+}
+
+/// Bring in [start, end) of `s`: how many pages came in, and false if it
+/// stopped because memory is short.
+fn bring_in_range(s: &Space, start: u64, end: u64) -> (u64, bool) {
+    let mut pages = 0;
+    let mut p = start;
+    while p < end {
+        if memory::free_frame_count() < reserve_frames() {
+            return (pages, false);
+        }
+        pages += (bring_in(s, p, false).1) as u64;
+        p += PAGE;
+    }
+    (pages, true)
+}
+
+/// The files code runs from in the address space at `cr3`: its images (the
+/// exe and DLLs) and file views mapped executable. One entry per file.
+pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
+    let Some(s) = SPACES.lock().get(&cr3).cloned() else { return Vec::new() };
+    let mut out: Vec<Arc<SharedFile>> = Vec::new();
+    for r in s.regions.lock().values() {
+        let file = match &r.backing {
+            Backing::Image { hold, .. } => hold.file(),
+            Backing::View { file, flags, .. } if !flags.contains(PageTableFlags::NO_EXECUTE) => file,
+            _ => continue,
+        };
+        if !out.iter().any(|f| Arc::ptr_eq(f, file)) {
+            out.push(file.clone());
+        }
+    }
+    out
+}
 /// Add an image at `base` to the active address space.
 pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) {
     let relocs = if delta != 0 { index_relocs(&file, &sections, reloc_dir) } else { BTreeMap::new() };
@@ -201,6 +289,20 @@ fn take_pages(cr3: u64, start: u64, end: u64, owned_only: bool) {
     // A batch at a time: no page may go to anyone else while a CPU remembers
     // it, and asking them all once a page would take for ever.
     const BATCH: usize = 512;
+    // The 2 MiB pages first (perf.memory). `split` has split any that's only
+    // partly in the range.
+    let mut large: Vec<u64> = Vec::new();
+    address_space::for_each_large(cr3, start, end, |at, e| {
+        if at >= start && at + memory::LARGE_PAGE <= end && e.flags().contains(OWNED) {
+            large.push(e.addr().as_u64());
+            e.set_unused();
+        }
+    });
+    if !large.is_empty() && address_space::flush_everywhere(cr3) {
+        for phys in large {
+            memory::deallocate_contiguous(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), (memory::LARGE_PAGE / PAGE) as usize);
+        }
+    }
     let mut frames: Vec<PhysFrame<Size4KiB>> = Vec::new();
     let mut from = Some(start);
     while let Some(at) = from {
@@ -248,6 +350,11 @@ fn entry_flags(protect: u32) -> PageTableFlags {
 fn set_entries(cr3: u64, start: u64, end: u64, protect: u32) {
     let flags = entry_flags(protect);
     let mut changed = false;
+    address_space::for_each_large(cr3, start, end, |_, e| {
+        // Only one wholly in the range, and never without PRESENT (`split`).
+        e.set_flags(flags | OWNED | PageTableFlags::HUGE_PAGE);
+        changed = true;
+    });
     address_space::for_each_entry(cr3, start, end, |_, e| {
         let new = flags | (e.flags() & OWNED);
         if e.flags() - PageTableFlags::ACCESSED - PageTableFlags::DIRTY != new {
@@ -272,7 +379,102 @@ pub fn commit(start: u64, end: u64, protect: u32) -> bool {
     }
     runs.set(start, end, protect);
     set_entries(cr3, start, end, protect);
+    drop(runs);
+    if s.up_front.load(Ordering::Acquire) {
+        bring_in_range(&s, start, end); // What doesn't fit comes in on demand.
+    }
     true
+}
+
+/// `commit` for fresh pages, all of them in memory before it returns, in
+/// 2 MiB pages where `large` and there are frames for them: how many bytes are
+/// in those. None, and nothing committed, if there isn't the memory.
+pub fn commit_now(start: u64, end: u64, protect: u32, large: bool) -> Option<u64> {
+    const LARGE: u64 = memory::LARGE_PAGE;
+    let cr3 = address_space::active();
+    let s = space(cr3);
+    let mut in_large = 0;
+    {
+        let mut runs = s.private.lock();
+        if !commit::charge(end - start - runs.committed_in(start, end)) {
+            return None;
+        }
+        runs.set(start, end, protect);
+        let flags = entry_flags(protect) | OWNED;
+        let mut at = start.next_multiple_of(LARGE);
+        while large && at + LARGE <= end {
+            let Some(phys) = memory::allocate_large_frames() else { break };
+            unsafe { core::ptr::write_bytes((memory::get_phys_mem_offset().as_u64() + phys) as *mut u8, 0, LARGE as usize) };
+            // A page table left empty by memory freed before is in the way.
+            if let Some(table) = memory::take_empty_table(at) {
+                if address_space::flush_everywhere(cr3) {
+                    memory::deallocate_frame(table);
+                }
+            }
+            if memory::map_large(at, phys, flags).is_ok() {
+                in_large += LARGE;
+            } else {
+                memory::deallocate_contiguous(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), (LARGE / PAGE) as usize);
+            }
+            at += LARGE;
+        }
+    }
+    let mut p = start;
+    while p < end {
+        if memory::large_page_at(p).is_some() {
+            p = (p | (LARGE - 1)) + 1;
+            continue;
+        }
+        if bring_in(&s, p, false).0 != Touch::Mapped {
+            decommit(start, end);
+            return None;
+        }
+        p += PAGE;
+    }
+    Some(in_large)
+}
+
+/// Before the pages of [start, end) change to `protect` (None: go): split the
+/// 2 MiB pages only partly in it, and, if `protect` allows no access, all of
+/// them (an entry for 2 MiB is always PRESENT). False if there was no frame
+/// for a page table; nothing a program sees has changed then.
+#[must_use]
+pub fn split(start: u64, end: u64, protect: Option<u32>) -> bool {
+    let all = protect.is_some_and(|p| !entry_flags(p).contains(PageTableFlags::PRESENT));
+    let mut which: Vec<u64> = Vec::new();
+    address_space::for_each_large(address_space::active(), start, end, |at, _| {
+        if all || at < start || at + memory::LARGE_PAGE > end {
+            which.push(at);
+        }
+    });
+    if which.is_empty() {
+        return true;
+    }
+    let Some(s) = current() else { return false };
+    let _entries = s.private.lock();
+    which.iter().all(|&at| memory::split_large(at).is_ok())
+}
+
+/// Every page of [start, end) is committed private memory.
+pub fn is_committed(start: u64, end: u64) -> bool {
+    current().is_some_and(|s| s.private.lock().committed_in(start, end) == end - start)
+}
+
+/// All private memory that's writable and executable loses write access, on
+/// every CPU: the ranges changed.
+pub fn revoke_writable_code() -> Vec<(u64, u64)> {
+    let Some(s) = current() else { return Vec::new() };
+    let mut runs = s.private.lock();
+    let mut changed = Vec::new();
+    for (start, end, protect) in runs.within(0, memory::USER_HALF_END) {
+        if protect & 0xFF == crate::nt::objects::PAGE_EXECUTE_RW {
+            let new = protect & !0xFF | crate::nt::memory::PAGE_EXECUTE_READ;
+            runs.set(start, end, new);
+            set_entries(address_space::active(), start, end, new);
+            changed.push((start, end));
+        }
+    }
+    changed
 }
 
 /// [start, end) is only reserved from now on; its contents are gone.
@@ -303,9 +505,13 @@ pub fn protect(start: u64, end: u64, new: u32) -> Option<u32> {
 /// committed.
 pub fn discard(start: u64, end: u64) -> bool {
     let Some(s) = current() else { return false };
+    let whole = split(start, end, None);
     let runs = s.private.lock();
     if runs.committed_in(start, end) != end - start {
         return false;
+    }
+    if !whole {
+        return true; // They may go; they needn't.
     }
     take_pages(address_space::active(), start, end, false);
     true
@@ -320,6 +526,9 @@ pub fn all_there(start: u64, end: u64) -> bool {
     address_space::for_each_entry(address_space::active(), start, end, |_, _| {
         n += 0x1000;
         true
+    });
+    address_space::for_each_large(address_space::active(), start, end, |at, _| {
+        n += (at + memory::LARGE_PAGE).min(end) - at.max(start);
     });
     n == end - start
 }
@@ -436,16 +645,33 @@ fn held(e: &mut PageTableEntry, take_guard: bool) -> Touch {
 /// A thread (or the kernel for it) touched `addr`, which wasn't there.
 /// `take_guard`: a guard page there has done its work.
 pub fn touch(addr: u64, take_guard: bool) -> Touch {
-    let cr3 = address_space::active();
     if addr >= memory::USER_HALF_END {
         return Touch::Refused;
     }
     let Some(s) = current() else { return Touch::Refused };
-    let page = addr & !(PAGE - 1);
+    let (t, new) = bring_in(&s, addr & !(PAGE - 1), take_guard);
+    if new {
+        s.faults.fetch_add(1, Ordering::Relaxed);
+    }
+    // Memory came up front since (perf.memory): the rest comes in now, once.
+    if t == Touch::Mapped && s.pending.swap(false, Ordering::AcqRel) {
+        bring_in_all(&s);
+    }
+    t
+}
+
+/// `touch` for the page at `page` of `s`, the active address space; and
+/// whether this call is what brought it in.
+fn bring_in(s: &Space, page: u64, take_guard: bool) -> (Touch, bool) {
+    const REFUSED: (Touch, bool) = (Touch::Refused, false);
+    let cr3 = address_space::active();
     let mut mapper = unsafe { memory::get_mapper() };
     let mut map = |frame, flags| memory::map_page_checked(Page::<Size4KiB>::containing_address(VirtAddr::new(page)), frame, flags, &mut mapper, &mut GlobalFrameAllocator).is_ok();
     {
         let mut runs = s.private.lock();
+        if memory::large_page_at(page).is_some() {
+            return (Touch::Mapped, false);
+        }
         if let Some(e) = entry(cr3, page) {
             let t = held(e, take_guard);
             if t == Touch::Guard {
@@ -453,42 +679,42 @@ pub fn touch(addr: u64, take_guard: bool) -> Touch {
                     runs.set(page, page + PAGE, protect & !crate::nt::memory::PAGE_GUARD);
                 }
             }
-            return t;
+            return (t, false);
         }
         if let Some((_, _, protect)) = runs.get(page) {
             if protect & crate::nt::memory::PAGE_GUARD != 0 {
                 if !take_guard {
-                    return Touch::Refused;
+                    return REFUSED;
                 }
                 runs.set(page, page + PAGE, protect & !crate::nt::memory::PAGE_GUARD);
-                return Touch::Guard;
+                return (Touch::Guard, false);
             }
             let flags = entry_flags(protect);
             if !flags.contains(PageTableFlags::PRESENT) {
-                return Touch::Refused;
+                return REFUSED;
             }
-            let Some(frame) = zeroed_frame(page) else { return Touch::Refused };
+            let Some(frame) = zeroed_frame(page) else { return REFUSED };
             if !map(frame, flags | OWNED) {
                 memory::deallocate_frame(frame);
-                return Touch::Refused;
+                return REFUSED;
             }
-            return Touch::Mapped;
+            return (Touch::Mapped, true);
         }
     }
-    let Some(r) = s.region(page) else { return Touch::Refused };
+    let Some(r) = s.region(page) else { return REFUSED };
     if let Backing::Section { section, offset, flags, private: false } = &r.backing {
         let index = ((offset + (page - r.base)) / PAGE) as usize;
-        let Some(phys) = section.frame(index) else { return Touch::Refused };
+        let Some(phys) = section.frame(index) else { return REFUSED };
         let _entries = s.private.lock(); // one thread maps it
         if let Some(e) = entry(cr3, page) {
-            return held(e, false);
+            return (held(e, false), false);
         }
         if r.gone.load(Ordering::Acquire) || !map(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), *flags) {
-            return Touch::Refused;
+            return REFUSED;
         }
-        return Touch::Mapped;
+        return (Touch::Mapped, true);
     }
-    let Some(frame) = zeroed_frame(page) else { return Touch::Refused };
+    let Some(frame) = zeroed_frame(page) else { return REFUSED };
     let phys = memory::get_phys_mem_offset().as_u64() + frame.start_address().as_u64();
     let bytes = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, PAGE as usize) };
     let flags = fill(&r, page, bytes);
@@ -496,13 +722,13 @@ pub fn touch(addr: u64, take_guard: bool) -> Touch {
     let _entries = s.private.lock();
     if let Some(e) = entry(cr3, page) {
         memory::deallocate_frame(frame);
-        return held(e, false);
+        return (held(e, false), false);
     }
     if r.gone.load(Ordering::Acquire) || !map(frame, flags | OWNED) {
         memory::deallocate_frame(frame);
-        return Touch::Refused;
+        return REFUSED;
     }
-    Touch::Mapped
+    (Touch::Mapped, true)
 }
 
 /// A frame of zeros for the page at `page`.
@@ -626,8 +852,11 @@ pub fn working_set_page(addr: u64) -> u64 {
         return 0;
     }
     let page = addr & !(PAGE - 1);
-    let Some(e) = entry(address_space::active(), page) else { return 0 };
-    let flags = e.flags();
+    let flags = match (entry(address_space::active(), page), memory::large_page_at(page)) {
+        (Some(e), _) => e.flags(),
+        (None, Some((_, flags))) => flags,
+        (None, None) => return 0,
+    };
     if !flags.contains(USER) {
         return 0;
     }

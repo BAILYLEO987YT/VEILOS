@@ -100,6 +100,10 @@ pub const KMDDOD_SIZE: usize = 0x150;
 /// since VEILOS only calls entries a driver of its DDI version has).
 const FULL_INIT_KEEP: usize = 0x608;
 
+/// The most outputs shown at once: gpummu's address space has room for
+/// two, and so many has the GTX 745's driver sources.
+pub const MAX_OUTPUTS: usize = 2;
+
 /// A display adapter a Windows display driver runs.
 pub struct Adapter {
     pub id: usize,
@@ -119,8 +123,9 @@ pub struct Adapter {
     pub children: Vec<Child>,
     /// The POST display, if the driver acquired it: what VEILOS showed.
     pub post: Option<Display>,
-    /// The committed mode of source 0, and the head showing it.
-    pub mode: Option<Display>,
+    /// The committed mode of each source shown, and the head of the first
+    /// (the POST display's; the others are heads of the driver's own).
+    pub modes: Vec<Display>,
     pub head: Option<usize>,
     /// Memory ranges of the device (from its resources): which head is its.
     pub memory: Vec<(u64, u64)>,
@@ -138,8 +143,9 @@ pub struct Adapter {
     /// QUERYSEGMENT's paging buffers: their segment (0: system memory),
     /// size and private data's size.
     pub paging: (u32, u32, u32),
-    /// Full WDDM: the primary surface the head scans out, where it was put.
-    pub primary: Option<vidmm::Placed>,
+    /// Full WDDM: the primary surface each source scans out, where it was
+    /// put.
+    pub primaries: Vec<vidmm::Placed>,
     /// dxgkrnl's system device and context on the driver (full WDDM).
     pub system: Option<device::System>,
 }
@@ -422,7 +428,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         sources: 0,
         children: Vec::new(),
         post: None,
-        mode: None,
+        modes: Vec::new(),
         head: None,
         memory: Vec::new(),
         presents: 0,
@@ -433,7 +439,7 @@ extern "win64" fn dpi_add_device(drv: *mut u8, pdo: *mut u8) -> NtStatus {
         paging_node: 0,
         segments: Vec::new(),
         paging: (0, 0, 0),
-        primary: None,
+        primaries: Vec::new(),
         system: None,
     });
     let (add, _) = ddi(id, DDI_ADD_DEVICE);
@@ -1267,24 +1273,40 @@ fn bring_up(id: usize, children: u32) {
         c.connected = st >= 0 && s[8] != 0;
     }
     with_adapter(id, |a| a.children = found.clone());
-    let Some(target) = found.iter().find(|c| c.kind == 1 && c.connected).map(|c| c.uid) else {
+    // The monitors: each one's EDID's preferred mode, if the driver has one.
+    let mut monitors: Vec<(u32, Option<(u32, u32)>)> =
+        found.iter().filter(|c| c.kind == 1 && c.connected).map(|c| (c.uid, vidpn::query_edid(id, c.uid))).collect();
+    if monitors.is_empty() {
         note(id, String::from("no connected video output: nothing to show"));
         return;
-    };
-
-    // The monitor: its EDID's preferred mode, if the driver has one.
-    let edid = vidpn::query_edid(id, target);
-    // The mode to show: the POST display's, if the driver took it over (the
-    // desktop's size can't change after boot), else the EDID's.
+    }
+    // The first shows the POST display's mode, if the driver took it over
+    // (that head's size can't change), else its EDID's: the monitor whose
+    // own mode that is goes first, as the firmware showed it there.
     let post = with_adapter(id, |a| a.post).flatten();
-    let want = post.map(|p| (p.width, p.height)).or(edid.map(|e| (e.0, e.1)));
-    note(id, format!("monitor on target {}: EDID {}, showing {:?}", target,
-        match edid { Some((w, h)) => format!("prefers {}x{}", w, h), None => String::from("none") }, want));
-    let Some((w, h)) = want else {
-        note(id, String::from("no mode to show"));
-        return;
-    };
-    if !with_adapter(id, |a| a.display_only).unwrap_or(false) {
+    let post_size = post.map(|p| (p.width, p.height));
+    if let Some(at) = monitors.iter().position(|m| post_size.is_some() && m.1 == post_size) {
+        monitors[..=at].rotate_right(1);
+    }
+    let (display_only, wddm, sources) = with_adapter(id, |a| (a.display_only, a.wddm_version, a.sources)).unwrap_or_default();
+    // The WDDM 1 present path (gpu.rs) has one output.
+    let most = if display_only || wddm >= WDDM_2_0 { (sources.max(1) as usize).min(MAX_OUTPUTS) } else { 1 };
+    let mut wants: Vec<vidpn::Want> = Vec::new();
+    for (i, &(target, edid)) in monitors.iter().enumerate() {
+        let want = if i == 0 { post_size.or(edid) } else { edid.map(second_mode) };
+        let shown = want.is_some() && wants.len() < most;
+        note(id, format!("monitor on target {}: EDID {}, {}", target,
+            match edid { Some((w, h)) => format!("prefers {}x{}", w, h), None => String::from("none") },
+            match want { Some((w, h)) if shown => format!("showing {}x{}", w, h), _ => String::from("not shown") }));
+        if let (Some((w, h)), true) = (want, shown) {
+            wants.push(vidpn::Want { target, w, h });
+        }
+        if i == 0 && wants.is_empty() {
+            note(id, String::from("no mode to show"));
+            return;
+        }
+    }
+    if !display_only {
         // The POST framebuffer is the driver's once it has started (its
         // mode set may remap the memory behind it): the desktop draws into
         // a copy in system memory from here on. Nothing reaches the screen
@@ -1297,9 +1319,11 @@ fn bring_up(id: usize, children: u32) {
         let (f, ctx) = ddi(id, DDI_SET_POWER_STATE);
         if f != 0 {
             let f: extern "win64" fn(u64, u32, u32, u32) -> NtStatus = unsafe { core::mem::transmute(f) };
-            let st = f(ctx, target, 1, 0);
-            ke::set_irql(0);
-            note(id, format!("DxgkDdiSetPowerState(target {}, D0) -> {:#010x}", target, st as u32));
+            for t in &wants {
+                let st = f(ctx, t.target, 1, 0);
+                ke::set_irql(0);
+                note(id, format!("DxgkDdiSetPowerState(target {}, D0) -> {:#010x}", t.target, st as u32));
+            }
         }
         // A full WDDM driver scans out an allocation VidMm placed. So far
         // dxgkrnl only has the driver describe the primary surface (and
@@ -1328,7 +1352,11 @@ fn bring_up(id: usize, children: u32) {
                 0
             }
         };
-        let shown = vidmm::show_primary(id, target, w, h, 60, context);
+        let mut shown = vidmm::show_primaries(id, &wants, 60, context);
+        if let (Err(why), true) = (&shown, wants.len() > 1) {
+            note(id, format!("full WDDM: {} outputs together: {}; the first alone", wants.len(), why));
+            shown = vidmm::show_primaries(id, &wants[..1], 60, context);
+        }
         MODE_SET_DONE.store(true, Ordering::Release);
         if nvidia {
             crate::task::terminal::save_kernel_log_now("after the mode set");
@@ -1339,52 +1367,79 @@ fn bring_up(id: usize, children: u32) {
             crate::task::terminal::save_kernel_log_now("2 s after the mode set");
         }
         match shown {
-            Ok(p) => {
-                note(id, format!(
-                    "full WDDM: {}x{} committed, scanning out the primary at segment {} address {:#x} ({:#x} bytes)",
-                    w, h, p.segment, p.address, p.primary.size
-                ));
+            Ok(placed) => {
+                let modes = with_adapter(id, |a| a.modes.clone()).unwrap_or_default();
+                let outputs: Vec<_> = placed.iter().zip(&modes).map(|(p, m)| (*p, m.width, m.height)).collect();
+                for (i, (p, w, h)) in outputs.iter().enumerate() {
+                    note(id, format!(
+                        "full WDDM: source {}: {}x{} committed, scanning out the primary at segment {} address {:#x} ({:#x} bytes)",
+                        i, w, h, p.segment, p.address, p.primary.size
+                    ));
+                }
+                with_adapter(id, |a| a.primaries = placed);
                 // Presents through the driver's engine, if it can (gpu.rs).
                 if let Some(sys) = with_adapter(id, |a| a.system).flatten() {
-                    let (pw, ph) = with_adapter(id, |a| a.mode.map(|m| (m.width, m.height))).flatten().unwrap_or((w, h));
-                    if with_adapter(id, |a| a.wddm_version >= WDDM_2_0).unwrap_or(false) {
-                        gpummu::start(id, &sys, &p, pw, ph);
-                    } else {
-                        gpu::start(id, &sys, &p, pw, ph);
+                    if wddm >= WDDM_2_0 {
+                        gpummu::start(id, &sys, &outputs);
+                    } else if let Some((p, w, h)) = outputs.first() {
+                        gpu::start(id, &sys, p, *w, *h);
                     }
                 }
-                with_adapter(id, |a| a.primary = Some(p));
                 if gpu::running(id) || gpummu::running(id) {
-                    present_all(id);
+                    present_all(id, 0);
+                }
+                if gpummu::outputs(id) > 1 {
+                    add_head(id, 1);
                 }
             }
             Err(why) => note(id, format!("full WDDM: no mode committed: {}", why)),
         }
         return;
     }
-    match vidpn::commit(id, target, w, h, &mut |_, _, _| Ok(0)) {
-        Ok(()) => {}
-        Err(why) => {
-            note(id, format!("VidPN not committed: {}", why));
-            return;
-        }
+    let mut committed = vidpn::commit(id, &wants, &mut |_, _, _, _| Ok(0));
+    if let (Err(why), true) = (&committed, wants.len() > 1) {
+        note(id, format!("{} outputs together: {}; the first alone", wants.len(), why));
+        wants.truncate(1);
+        committed = vidpn::commit(id, &wants, &mut |_, _, _, _| Ok(0));
     }
-    // The source visible.
+    if let Err(why) = committed {
+        note(id, format!("VidPN not committed: {}", why));
+        return;
+    }
+    // The sources visible.
     let (f, ctx) = ddi(id, DDI_SET_VIDPN_SOURCE_VISIBILITY);
     if f != 0 {
-        let mut v = [0u8; 8];
-        v[4] = 1;
         let f: extern "win64" fn(u64, *const u8) -> NtStatus = unsafe { core::mem::transmute(f) };
-        let st = f(ctx, v.as_ptr());
-        ke::set_irql(0);
-        note(id, format!("DxgkDdiSetVidPnSourceVisibility(0, visible) -> {:#010x}", st as u32));
+        for source in 0..wants.len() {
+            let mut v = [0u8; 8];
+            v[0] = source as u8;
+            v[4] = 1;
+            let st = f(ctx, v.as_ptr());
+            ke::set_irql(0);
+            note(id, format!("DxgkDdiSetVidPnSourceVisibility({}, visible) -> {:#010x}", source, st as u32));
+        }
     }
     // The desktop now presents through the driver.
-    let display_only = with_adapter(id, |a| a.display_only).unwrap_or(false);
-    if display_only {
-        take_head(id);
-        present_all(id);
+    take_head(id);
+    present_all(id, 0);
+    if wants.len() > 1 {
+        add_head(id, 1);
     }
+}
+
+/// The mode a second monitor shows: the one its EDID prefers, or 1920x1080
+/// if that's more than a present surface holds (a 4K TV, which takes it).
+fn second_mode((w, h): (u32, u32)) -> (u32, u32) {
+    if gpummu::surface_bytes(w as usize, h as usize) > gpummu::SURFACE_MAX { (1920, 1080) } else { (w, h) }
+}
+
+/// Source `source` (not the first) becomes a display of the desktop's.
+fn add_head(id: usize, source: usize) {
+    let Some(m) = with_adapter(id, |a| a.modes.get(source).copied()).flatten() else { return };
+    crate::gfx::graphics::add_driver_head(id, source, m.width as usize, m.height as usize);
+    // All of it once: what the driver's surface holds isn't the desktop's.
+    present_all(id, source);
+    note(id, format!("source {} ({}x{}) is a display of the desktop", source, m.width, m.height));
 }
 
 /// Make the head this adapter shows present through the driver. From
@@ -1405,10 +1460,10 @@ pub(crate) fn take_head(id: usize) {
     }
 }
 
-/// Present the whole of the adapter's head (after taking it over).
-fn present_all(id: usize) {
-    if let Some(m) = with_adapter(id, |a| a.mode).flatten() {
-        present(id, 0, 0, m.width as usize, m.height as usize);
+/// Present the whole of the head `source` shows (after taking it over).
+fn present_all(id: usize, source: usize) {
+    if let Some(m) = with_adapter(id, |a| a.modes.get(source).copied()).flatten() {
+        present(id, source, 0, 0, m.width as usize, m.height as usize);
     }
 }
 
@@ -1416,18 +1471,18 @@ fn present_all(id: usize) {
 // BytesPerPixel 0x10, Pitch 0x14, Flags 0x18, NumMoves 0x1C, pMoves 0x20,
 // NumDirtyRects 0x28, pDirtyRect 0x30.
 
-/// The desktop changed [x, x+w) x [y, y+h) of the head adapter `id` shows
-/// (head coordinates): DxgkDdiPresentDisplayOnly from its system-memory
+/// The desktop changed [x, x+w) x [y, y+h) of the head adapter `id`'s
+/// `source` shows (head coordinates): DxgkDdiPresentDisplayOnly from its system-memory
 /// copy. Called with the heads locked (graphics.rs), so this mustn't lock
 /// them.
-pub fn present(id: usize, x: usize, y: usize, w: usize, h: usize) {
-    let Some((src, stride)) = crate::gfx::graphics::shadow_of(id) else { return };
-    if gpu::running(id) {
+pub fn present(id: usize, source: usize, x: usize, y: usize, w: usize, h: usize) {
+    let Some((src, stride)) = crate::gfx::graphics::shadow_of(id, source) else { return };
+    if gpu::running(id) && source == 0 {
         gpu::present(id, src, stride, x, y, w, h);
         return;
     }
     if gpummu::running(id) {
-        gpummu::present(id, src, stride, x, y, w, h);
+        gpummu::present(id, source, src, stride, x, y, w, h);
         return;
     }
     let (f, ctx) = ddi(id, DDI_PRESENT_DISPLAY_ONLY);
@@ -1438,7 +1493,7 @@ pub fn present(id: usize, x: usize, y: usize, w: usize, h: usize) {
     let mut args = [0u8; 0x40];
     unsafe {
         let p = args.as_mut_ptr();
-        wr::<u32>(p, 0, 0);
+        wr::<u32>(p, 0, source as u32);
         wr::<u64>(p, 8, src);
         wr::<u32>(p, 0x10, 4);
         wr::<u32>(p, 0x14, (stride * 4) as u32);
@@ -1468,10 +1523,11 @@ fn stop(id: usize) {
         // surface: the driver shows its own POST display again once it's
         // released.
         note(id, String::from("stopping: the present engine first"));
+        crate::gfx::graphics::remove_driver_heads(id);
         gpu::stop(id);
         gpummu::stop(id);
         kmt::adapter_stopping(id);
-        if let Some(p) = with_adapter(id, |a| a.primary.take()).flatten() {
+        for p in with_adapter(id, |a| core::mem::take(&mut a.primaries)).unwrap_or_default() {
             vidmm::destroy_primary(id, &p.primary);
         }
         if let Some(sys) = with_adapter(id, |a| a.system.take()).flatten() {
@@ -1517,6 +1573,7 @@ fn stop(id: usize) {
     with_adapter(id, |a| {
         a.started = false;
         a.head = None;
+        a.modes.clear();
     });
 }
 
@@ -1551,9 +1608,9 @@ pub fn describe() -> Vec<String> {
             a.id,
             ntos::image::name_of(a.driver_object as *mut u8).unwrap_or_default(),
             if a.display_only { String::from("display-only") } else { format!("full WDDM {:#x}", a.wddm_version) },
-            match a.mode {
-                Some(m) => format!("{}x{}", m.width, m.height),
-                None => String::from("none"),
+            match a.modes.is_empty() {
+                true => String::from("none"),
+                false => a.modes.iter().map(|m| format!("{}x{}", m.width, m.height)).collect::<Vec<_>>().join(" and "),
             },
             a.presents
         ));

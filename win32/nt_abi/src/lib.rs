@@ -426,17 +426,22 @@ pub mod sys {
     /// Windows structure of that call, layout unchanged (src/nt/dxgk/kmt.rs).
     /// Ops: `kmt::*`.
     pub const VEIL_D3DKMT: u32 = BASE + 97;
+    /// VEIL_USER_SECURE(hwnd, on): a password edit in top-level window
+    /// `hwnd` (the caller's own) has the keyboard focus (on 1) or lost it
+    /// (on 0). While that window is the desktop's focused one, the kernel
+    /// keeps the keys from other programs (security/secure_input.rs).
+    pub const VEIL_USER_SECURE: u32 = BASE + 98;
     /// VEIL_WINSTA(op, a, b, c, d, e): window stations and desktops
     /// (src/nt/winsta.rs). Ops: `winsta::*`; returns a Win32 error.
-    pub const VEIL_WINSTA: u32 = BASE + 98;
+    pub const VEIL_WINSTA: u32 = BASE + 99;
     /// NtOpenThread(handle*, access, attributes*, client_id*).
-    pub const NT_OPEN_THREAD: u32 = BASE + 99;
+    pub const NT_OPEN_THREAD: u32 = BASE + 100;
     /// NtQuerySection(section, class, info*, length, return_length*).
-    pub const NT_QUERY_SECTION: u32 = BASE + 100;
+    pub const NT_QUERY_SECTION: u32 = BASE + 101;
     /// VEIL_PROCESS_INFO(op, handle, out*, size, arg): what's asked about a
     /// process or thread with no NtQuery class of its own here. Ops: `pinfo::*`.
-    pub const VEIL_PROCESS_INFO: u32 = BASE + 101;
-    pub const END: u32 = BASE + 102;
+    pub const VEIL_PROCESS_INFO: u32 = BASE + 102;
+    pub const END: u32 = BASE + 103;
 }
 
 /// The one user's SID, as text (the registry's name for their keys).

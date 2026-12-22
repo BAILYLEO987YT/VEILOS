@@ -375,12 +375,23 @@ pub unsafe extern "C" fn syscall_entry() {
 }
 
 /// Reached instead of SYSRET when the saved user RIP is non-canonical.
+/// A fault the running thread's process can't recover from ends the whole
+/// process, not just this thread: its exit code is set, it is marked dying
+/// and every other thread is asked to stop (nt::process::kill_process), so
+/// the last one out tears it down. Setting the exit code alone left the other
+/// threads running in a process the reaper then dropped, where every system
+/// call they made failed (no active process).
+fn end_faulting_process(code: i32) {
+    let proc = crate::sched::process::PROCESSOR.lock().get_active();
+    if let Some(proc) = proc {
+        crate::nt::process::kill_process(&proc, code);
+    }
+}
+
 /// Kills the process the same way a fault would.
 extern "C" fn syscall_bad_return() -> ! {
     crate::serial_println!("[SYSCALL] non-canonical return RIP — terminating process");
-    if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-        proc.terminate(-1);
-    }
+    end_faulting_process(-1);
     USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
     unsafe { crate::exec::loader::return_from_usermode() }
 }
@@ -456,11 +467,25 @@ extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u
 
     if let Some(proc) = proc_opt {
         let pid = proc.pid;
-        let result = proc.handle_syscall(id, a0, a1, a2, a3);
+        // The reference is parked in the thread's record for the call
+        // (kthread::UserCtx::syscall_proc), not kept on this stack: a call
+        // that ends by return_from_usermode never comes back here to drop
+        // it. The thread's own start routine holds the process too, so it
+        // outlives the call either way.
+        let user = crate::sched::kthread::current_user();
+        let process: *const crate::sched::process::Process = alloc::sync::Arc::as_ptr(&proc);
+        let outer = unsafe { (*user).syscall_proc.replace(proc) };
+        let result = unsafe { &*process }.handle_syscall(id, a0, a1, a2, a3);
+        drop(unsafe { core::mem::replace(&mut (*user).syscall_proc, outer) });
         if trace {
             let tid = unsafe { (*crate::sched::kthread::current_user()).tid };
             crate::serial_println!("[SYSCALL] pid {} tid {} id={:#08x}  -> ret={:#010x}", pid, tid, id, result);
         }
+        // A thread asked to stop (its process is ending: another thread
+        // faulted or exited it) doesn't go back to running the program. A
+        // call can end normally after the request, e.g. a join woken because
+        // the thread it waited for was the one that died.
+        crate::exec::loader::kill_if_requested();
         result
     } else {
         crate::println!("\n[SYSCALL] ERROR: No active process for dispatch (id={})!", id);
@@ -501,9 +526,7 @@ macro_rules! user_recoverable_handler {
             in_user, recoverable
         );
         if recoverable {
-            if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                proc.terminate(-1);
-            }
+            end_faulting_process(-1);
             USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
             // Longjmp back to the kernel context that launched the process.
             // This skips the faulting instruction entirely and resumes the
@@ -607,9 +630,7 @@ extern "x86-interrupt" fn segment_not_present_handler(frame: InterruptStackFrame
     crate::serial_println!("[EXCEPTION] #NP segment-not-present  error={:#X}  RIP={:#X}  user={}  recoverable={}",
         error, frame.instruction_pointer.as_u64(), in_user, recoverable);
     if recoverable {
-        if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-            proc.terminate(-1);
-        }
+        end_faulting_process(-1);
         USER_PROCESS_ACTIVE.store(false, Ordering::Relaxed);
         // Previously this just `return`ed, which resumes the interrupted
         // ring-3 instruction — the CPU immediately re-raises #NP on the same
@@ -632,9 +653,7 @@ extern "x86-interrupt" fn stack_segment_fault_handler(frame: InterruptStackFrame
     crate::serial_println!("[EXCEPTION] #SS stack-fault  error={:#X}  RIP={:#X}  RSP={:#X}  user={}  recoverable={}",
         error, frame.instruction_pointer.as_u64(), frame.stack_pointer.as_u64(), in_user, recoverable);
     if recoverable {
-        if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-            proc.terminate(-1);
-        }
+        end_faulting_process(-1);
         USER_PROCESS_ACTIVE.store(false, Ordering::Relaxed);
         // See segment_not_present_handler: `return` here resumes the same
         // faulting instruction and loops forever instead of terminating.
@@ -668,9 +687,7 @@ pub(crate) extern "x86-interrupt" fn simd_fp_handler(frame: InterruptStackFrame)
         mxcsr, frame.instruction_pointer.as_u64(), in_user);
     let recoverable = in_user || crate::exec::loader::has_exec_context();
     if recoverable {
-        if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-            proc.terminate(-1);
-        }
+        end_faulting_process(-1);
         USER_PROCESS_ACTIVE.store(false, Ordering::Relaxed);
         unsafe { crate::exec::loader::return_from_usermode() }
     }
@@ -752,8 +769,10 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     // goes on to the fault handling below, which ends that program. Otherwise
     // (Performance Mode, or kernel threads) it's allowed: the flag is set in
     // the interrupted context and the access runs again, so a place not yet
-    // marked can't stop the OS.
-    let enforce = !crate::security::policy::performance() && crate::exec::loader::has_exec_context();
+    // marked can't stop the OS. The mode is the running program's (§10 of
+    // NATIVE_ABI_DESIGN.md): one held in Security Mode is ended on a
+    // Performance system too. Asked only here, on a SMAP fault: the kernel
+    // touching user memory holds no scheduler lock.
     if !in_user_mode
         && crate::arch::smp::SMAP_ON.load(Ordering::Relaxed)
         && error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
@@ -763,6 +782,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         && stack_frame.cpu_flags & (1 << 18) == 0
     {
         crate::arch::smp::smap_violation(stack_frame.instruction_pointer.as_u64(), faulting_addr);
+        let enforce = crate::exec::loader::has_exec_context() && !crate::security::policy::performance_here();
         if !enforce {
             unsafe { stack_frame.as_mut().update(|f| f.cpu_flags |= 1 << 18) };
             return;
@@ -775,6 +795,15 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         && crate::nt::demand::fault_in(faulting_addr)
     {
         return;
+    }
+    // A copy to or from an app's memory (arch/usercopy.rs) that met a page
+    // another of the app's threads unmapped after the pointer was checked:
+    // the copy returns an error instead.
+    if !in_user_mode && faulting_addr < 0x0000_8000_0000_0000 {
+        if let Some(fixup) = crate::arch::usercopy::fixup_for(stack_frame.instruction_pointer.as_u64()) {
+            unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fixup)) };
+            return;
+        }
     }
     // See user_recoverable_handler! in this file: a syscall handler runs at
     // CPL=0 even while it's dereferencing a pointer a user-mode Win32 app
@@ -815,9 +844,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
             error_code.contains(PageFaultErrorCode::USER_MODE));
         let _ = rip;
 
-        if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-            proc.terminate(-1);
-        }
+        end_faulting_process(-1);
         USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
 
         // Longjmp back to the kernel context that launched the process.
@@ -862,9 +889,7 @@ pub(crate) extern "x86-interrupt" fn general_protection_fault_handler(
                 (error_code >> 2) & 1, (error_code >> 3) & 0x1FFF, error_code & 1);
         }
 
-        if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-            proc.terminate(-1);
-        }
+        end_faulting_process(-1);
         USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
         // Longjmp back to the kernel context that launched the process.
         unsafe { crate::exec::loader::return_from_usermode() }

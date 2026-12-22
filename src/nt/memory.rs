@@ -145,6 +145,20 @@ pub struct VadSpace {
     next_alloc: u64,
     /// Where it began (USER_SPACE_START, or above it in Security Mode).
     start: u64,
+    /// Ranges [start, end) the program sealed (veil_mem_seal, sec.seal):
+    /// their protection can't change and they can't be freed or unmapped
+    /// until it ends, in either mode.
+    sealed: Vec<(u64, u64)>,
+    /// Ranges of secret memory (VEIL_MEM_SECRET, sec.secret): no other
+    /// program reads or writes them (nt/process.rs, nt/section.rs), logs
+    /// leave them out, and a switch to Security Mode wipes them
+    /// (native/grants.rs).
+    secret: Vec<(u64, u64)>,
+}
+
+/// `[a, b)` meets one of `list`'s ranges.
+fn meets(list: &[(u64, u64)], a: u64, b: u64) -> bool {
+    list.iter().any(|&(s, e)| a < e && b > s)
 }
 
 // Starts at 4 GiB: the low 4 GiB holds the kernel image (GiB 0) and
@@ -186,7 +200,96 @@ pub fn user_may_map(base: u64, size: usize) -> bool {
 
 impl VadSpace {
     pub fn new() -> Self {
-        Self { entries: BTreeMap::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START }
+        Self { entries: BTreeMap::new(), next_alloc: USER_SPACE_START, start: USER_SPACE_START, sealed: Vec::new(), secret: Vec::new() }
+    }
+
+    // ----- Sealed and secret memory (NATIVE_ABI_DESIGN.md §10) -----
+
+    /// Some page of `[base, base + size)` is sealed.
+    pub fn is_sealed(&self, base: u64, size: u64) -> bool {
+        meets(&self.sealed, base, base.saturating_add(size))
+    }
+
+    /// Seal `[base, base + size)` (page-aligned, inside one committed
+    /// private allocation or image, every page mapped and none writable
+    /// and executable). In the active tables.
+    pub fn seal(&mut self, base: u64, size: u64) -> Result<(), u64> {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        use x86_64::structures::paging::Translate;
+        if size == 0 || base & 0xFFF != 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let end = base.checked_add(align_up_u64(size, 0x1000)).ok_or(STATUS_INVALID_PARAMETER)?;
+        if !self.can_seal(base, end) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mapper = unsafe { crate::mm::memory::get_mapper() };
+        let mut page = base;
+        while page < end {
+            match mapper.translate(x86_64::VirtAddr::new(page)) {
+                TranslateResult::Mapped { flags, .. } => {
+                    if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(PageTableFlags::NO_EXECUTE) {
+                        return Err(STATUS_ACCESS_DENIED);
+                    }
+                }
+                _ => return Err(STATUS_INVALID_PARAMETER),
+            }
+            page += 0x1000;
+        }
+        self.sealed.push((base, end));
+        Ok(())
+    }
+
+    /// `[base, end)` lies inside one private allocation, all of it committed,
+    /// or an image: what `seal` accepts. In the active tables.
+    pub fn can_seal(&self, base: u64, end: u64) -> bool {
+        self.find(base).is_some_and(|e| {
+            end <= e.end()
+                && match e.vad_type {
+                    VadType::Private => demand::is_committed(base, end),
+                    VadType::Image => true,
+                    VadType::Mapped => false,
+                }
+        })
+    }
+
+    /// The region holding `addr` has a sealed page (it can't be unmapped).
+    pub fn sealed_region_at(&self, addr: u64) -> bool {
+        self.find(addr).is_some_and(|e| meets(&self.sealed, e.base, e.end()))
+    }
+
+    /// Note `[base, base + size)` (a private allocation just made) as secret.
+    pub fn mark_secret(&mut self, base: u64, size: u64) {
+        self.secret.push((base, base + align_up_u64(size, 0x1000)));
+    }
+
+    /// Some byte of `[addr, addr + len)` is secret.
+    pub fn is_secret(&self, addr: u64, len: u64) -> bool {
+        meets(&self.secret, addr, addr.saturating_add(len.max(1)))
+    }
+
+    /// The program has secret memory at all.
+    pub fn has_secret(&self) -> bool {
+        !self.secret.is_empty()
+    }
+
+    /// Its secret ranges.
+    pub fn secret_ranges(&self) -> Vec<(u64, u64)> {
+        self.secret.clone()
+    }
+
+    /// `[a, b)` was freed: none of it is secret any more.
+    fn forget_secret(&mut self, a: u64, b: u64) {
+        let mut kept = Vec::new();
+        for &(s, e) in &self.secret {
+            if b <= s || a >= e {
+                kept.push((s, e));
+            } else {
+                if s < a { kept.push((s, a)); }
+                if e > b { kept.push((b, e)); }
+            }
+        }
+        self.secret = kept;
     }
 
     /// Where bottom-up allocations (heaps, VirtualAlloc with no address)
@@ -353,6 +456,7 @@ impl VadSpace {
         if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0 {
             let (base, end) = self.inside(addr, size)?;
             if alloc_type & MEM_RESET != 0 {
+                if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
                 // The contents may go; the pages come back as zeros.
                 if !demand::discard(base, end) { return Err(STATUS_NOT_COMMITTED); }
             } else if !demand::all_there(base, end) {
@@ -387,6 +491,9 @@ impl VadSpace {
             let (base, end) = self.inside(addr, size)?;
             match self.find(base).map(|e| e.vad_type) {
                 Some(VadType::Private) => {
+                    // Pages already committed would change protection.
+                    if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
+                    if !demand::split(base, end, Some(protect)) { return Err(STATUS_NO_MEMORY); }
                     if !demand::commit(base, end, protect) { return Err(STATUS_COMMITMENT_LIMIT); }
                 }
                 // A view's pages are committed from the start.
@@ -416,6 +523,68 @@ impl VadSpace {
         }
     }
 
+    // ----- Native apps' memory (native/process.rs) -----
+    //
+    // Only private allocations, by the address they were given, so a native
+    // app can't free or re-protect what the loader mapped (its image, stack,
+    // TEB): those pages belong to the loader's list and would be freed twice.
+    // A native app's memory is all there when it gets it: it never finds out
+    // later, at a touch, that there was none left.
+
+    /// Commit `size` bytes anywhere with `protect`. Nothing is left behind if
+    /// it fails.
+    pub fn alloc_private(&mut self, size: usize, protect: u32) -> Result<u64, u64> {
+        if size == 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let size = align_up(size, 0x1000);
+        let base = self.find_free_region(size).ok_or(STATUS_NO_MEMORY)?;
+        if demand::commit_now(base, base + size as u64, protect, false).is_none() {
+            self.room_at(base);
+            return Err(STATUS_NO_MEMORY);
+        }
+        self.insert(VadEntry::new(base, size, VadType::Private, protect));
+        Ok(base)
+    }
+
+    /// `alloc_private`, with 2 MiB pages (perf.memory): the allocation starts
+    /// on a 2 MiB boundary, and each whole 2 MiB of it is one 2 MiB page
+    /// where an aligned run of 512 free frames is there to be had, 4 KiB
+    /// pages where not (and for what is left past the last whole 2 MiB).
+    /// The base and how many of its bytes are in 2 MiB pages.
+    pub fn alloc_private_large(&mut self, size: usize, protect: u32) -> Result<(u64, u64), u64> {
+        if size == 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let size = align_up(size, 0x1000);
+        let base = self.find_free_within(0, 0, crate::mm::memory::LARGE_PAGE, size, false).ok_or(STATUS_NO_MEMORY)?;
+        let large = demand::commit_now(base, base + size as u64, protect, true).ok_or(STATUS_NO_MEMORY)?;
+        self.insert(VadEntry::new(base, size, VadType::Private, protect));
+        Ok((base, large))
+    }
+
+    /// Free the private allocation that starts at `base`: its size.
+    pub fn free_private(&mut self, base: u64) -> Result<usize, u64> {
+        let e = self.entries.get(&base).filter(|e| e.vad_type == VadType::Private).ok_or(STATUS_INVALID_PARAMETER)?;
+        let (size, end) = (e.size, e.end());
+        if meets(&self.sealed, base, end) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        demand::decommit(base, end);
+        self.forget_secret(base, end);
+        self.forget(base);
+        Ok(size)
+    }
+
+    /// Give `addr .. addr + size`, which must lie inside one private
+    /// allocation and be committed, `protect`.
+    pub fn protect_private(&mut self, addr: u64, size: usize, protect: u32) -> Result<(), u64> {
+        if size == 0 || addr & 0xFFF != 0 { return Err(STATUS_INVALID_PARAMETER); }
+        let end = addr.checked_add(align_up(size, 0x1000) as u64).ok_or(STATUS_INVALID_PARAMETER)?;
+        if meets(&self.sealed, addr, end) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        self.find(addr).filter(|e| e.vad_type == VadType::Private && end <= e.end()).ok_or(STATUS_INVALID_PARAMETER)?;
+        if !demand::split(addr, end, Some(protect)) { return Err(STATUS_NO_MEMORY); }
+        demand::protect(addr, end, protect).map(|_| ()).ok_or(STATUS_INVALID_PARAMETER)
+    }
+
     // ----- VirtualFree -----
 
     /// VirtualFree: where and how much was freed.
@@ -432,6 +601,9 @@ impl VadSpace {
         } else {
             self.inside(addr, size).map_err(|_| STATUS_UNABLE_TO_FREE_VM)?
         };
+        if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
+        if !demand::split(base, end, None) { return Err(STATUS_NO_MEMORY); }
+        self.forget_secret(base, end);
         demand::decommit(base, end);
         if free_type == MEM_RELEASE {
             // What's before and after the part released stays.
@@ -454,6 +626,8 @@ impl VadSpace {
     /// Process exit: nothing is allocated any more. The pages themselves go
     /// with the address space (demand::release_active).
     pub fn release_all(&mut self) {
+        self.sealed.clear();
+        self.secret.clear();
         self.entries.clear();
     }
 
@@ -465,6 +639,8 @@ impl VadSpace {
         if size == 0 { return Err(STATUS_INVALID_PARAMETER); }
         if !valid_protection(new_protect) { return Err(STATUS_INVALID_PAGE_PROTECTION); }
         let (base, end) = self.inside(addr, size)?;
+        if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
+        if !demand::split(base, end, Some(new_protect)) { return Err(STATUS_NO_MEMORY); }
         let e = self.find(base).ok_or(STATUS_CONFLICTING_ADDRESSES)?;
         let old = if e.vad_type == VadType::Private {
             if matches!(new_protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY) { return Err(STATUS_INVALID_PAGE_PROTECTION); }

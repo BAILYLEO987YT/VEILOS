@@ -1121,13 +1121,156 @@ pub static AP_WORK_QUEUE: spin::Mutex<alloc::vec::Vec<ApWorkItem>> = spin::Mutex
 pub static USER_THREADS: [core::sync::atomic::AtomicU32; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
 
-/// True if no online AP runs fewer user threads than `cpu`.
+/// True if `cpu` isn't reserved and no other online AP that isn't runs
+/// fewer user threads than it: the AP that takes the next queued thread.
 fn least_loaded_ap(cpu: usize) -> bool {
-    let online = CPU_ONLINE.load(Ordering::Acquire);
+    let free = CPU_ONLINE.load(Ordering::Acquire) & !reserved_mask();
+    if free & (1u64 << cpu) == 0 {
+        return false;
+    }
     let mine = USER_THREADS[cpu].load(Ordering::Acquire);
     (1..MAX_CPUS)
-        .filter(|&c| online & (1u64 << c) != 0)
+        .filter(|&c| free & (1u64 << c) != 0)
         .all(|c| USER_THREADS[c].load(Ordering::Acquire) >= mine)
+}
+
+// -----| reserved CPUs (NATIVE_ABI_DESIGN.md §10, perf.cores) |-----
+//
+// A native app with the perf.cores grant can have CPUs to itself
+// (native/hw.rs reserve): while one is reserved, no other process's thread
+// starts there (nt::process::run_thread_on and start_thread, the AP queue
+// below), kernel threads asked for it go elsewhere (kthread::spawn_on), its
+// park loop doesn't help with `workers` batches, and device interrupts are
+// moved off it (nt::ntos::pnp; the I/O APIC and the USB controller already
+// go to CPU 0, which is never reserved). Threads never move, so only a CPU
+// nothing else runs on can be reserved: deciding that and starting a thread
+// on a CPU happen under `PLACING`, so neither can slip past the other.
+
+/// Who each CPU is reserved for (a pid; 0: nobody).
+static RESERVED_BY: [core::sync::atomic::AtomicU32; MAX_CPUS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
+/// The same as a mask.
+static RESERVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Held while a thread is put on a CPU (choosing it and adding it to the
+/// CPU's list) and while CPUs are reserved. Kernel code isn't preempted, so
+/// whoever holds it doesn't wait on a thread that can't run.
+pub static PLACING: spin::Mutex<()> = spin::Mutex::new(());
+
+/// The pid `cpu` is reserved for, 0 for none.
+pub fn reserved_by(cpu: usize) -> u32 {
+    if cpu < MAX_CPUS { RESERVED_BY[cpu].load(Ordering::Acquire) } else { 0 }
+}
+
+/// Every reserved CPU.
+pub fn reserved_mask() -> u64 {
+    RESERVED.load(Ordering::Acquire)
+}
+
+/// The online CPUs process `pid` may run threads on: not reserved for
+/// another.
+pub fn usable_by(pid: u32) -> u64 {
+    let mut m = CPU_ONLINE.load(Ordering::Acquire);
+    let r = reserved_mask();
+    for c in 0..MAX_CPUS {
+        if r & (1u64 << c) != 0 && RESERVED_BY[c].load(Ordering::Acquire) != pid {
+            m &= !(1u64 << c);
+        }
+    }
+    m
+}
+
+/// `cpu`, or where else work meant for it goes if it is reserved for
+/// someone other than `pid` (0: kernel work): the least busy CPU nothing
+/// reserved, an AP before CPU 0.
+pub fn unreserved_or(cpu: usize, pid: u32) -> usize {
+    let by = reserved_by(cpu);
+    if by == 0 || by == pid {
+        return cpu;
+    }
+    let free = CPU_ONLINE.load(Ordering::Acquire) & !reserved_mask();
+    least_loaded_in(free & !1).or_else(|| least_loaded_in(free)).unwrap_or(0)
+}
+
+/// Reserve `cpu` for `pid` (PLACING held): false if it is reserved already.
+pub fn reserve(_placing: &spin::MutexGuard<'_, ()>, cpu: usize, pid: u32) -> bool {
+    if cpu == 0 || cpu >= MAX_CPUS || pid == 0 {
+        return false;
+    }
+    if RESERVED_BY[cpu].compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    RESERVED.fetch_or(1u64 << cpu, Ordering::AcqRel);
+    true
+}
+
+/// Reserve for `pid` the CPUs of `cand` it may have (`one`: just one of
+/// them), in place of those it has: a CPU that is online, not 0, not
+/// another's, and where `free` says nothing else runs. At least one AP
+/// is left to everyone else. Nothing changes if none qualifies. The CPUs
+/// it has now; 0 if none qualified.
+pub fn reserve_set(pid: u32, cand: u64, one: bool, free: impl Fn(usize) -> bool) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    let g = PLACING.lock();
+    let online = CPU_ONLINE.load(Ordering::Acquire);
+    let mine = |c: usize| RESERVED_BY[c].load(Ordering::Acquire) == pid;
+    let others = reserved_mask() & !(0..MAX_CPUS).filter(|&c| mine(c)).fold(0u64, |m, c| m | 1u64 << c);
+    let mut picked = 0u64;
+    for c in 1..MAX_CPUS {
+        let bit = 1u64 << c;
+        if cand & bit != 0 && online & bit != 0 && others & bit == 0 && free(c) {
+            picked |= bit;
+            if one {
+                break;
+            }
+        }
+    }
+    // The APs nobody else holds: one of them stays unreserved.
+    let aps = online & !1 & !others;
+    if picked != 0 && picked == aps {
+        picked &= !(1u64 << (63 - picked.leading_zeros()));
+    }
+    if picked == 0 {
+        return 0;
+    }
+    for c in 0..MAX_CPUS {
+        if mine(c) && picked & (1u64 << c) == 0 {
+            RESERVED.fetch_and(!(1u64 << c), Ordering::AcqRel);
+            RESERVED_BY[c].store(0, Ordering::Release);
+        }
+    }
+    for c in 0..MAX_CPUS {
+        if picked & (1u64 << c) != 0 && !mine(c) {
+            reserve(&g, c, pid);
+        }
+    }
+    picked
+}
+
+/// Give back every CPU reserved for `pid`; the mask of those it had.
+pub fn release_reserved(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    let _g = PLACING.lock();
+    let mut freed = 0u64;
+    for c in 0..MAX_CPUS {
+        if RESERVED_BY[c].load(Ordering::Acquire) == pid {
+            RESERVED.fetch_and(!(1u64 << c), Ordering::AcqRel);
+            RESERVED_BY[c].store(0, Ordering::Release);
+            freed |= 1u64 << c;
+        }
+    }
+    freed
+}
+
+/// The online CPU in `mask` running the fewest user threads (ties: not CPU
+/// 0, then the lowest number); None if none in it is online.
+pub fn least_loaded_in(mask: u64) -> Option<usize> {
+    let online = CPU_ONLINE.load(Ordering::Acquire) & mask;
+    (0..MAX_CPUS)
+        .filter(|&c| online & (1u64 << c) != 0)
+        .min_by_key(|&c| (USER_THREADS[c].load(Ordering::Acquire), c == 0, c))
 }
 
 /// An AP's boot thread: the CPU's worker loop (HAL step 7B).
@@ -1148,7 +1291,9 @@ pub fn park_and_wait_for_work() -> ! {
             crate::sys::sleep::freeze_here(cpu);
             continue;
         }
-        if crate::sched::workers::help() {
+        // A reserved CPU runs only its app's threads: no batches.
+        let reserved = reserved_by(cpu) != 0;
+        if !reserved && crate::sched::workers::help() {
             continue;
         }
         if least_loaded_ap(cpu) {
@@ -1167,7 +1312,7 @@ pub fn park_and_wait_for_work() -> ! {
             continue;
         }
         x86_64::instructions::interrupts::disable();
-        if crate::sched::workers::pending() || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
+        if (!reserved && crate::sched::workers::pending()) || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
             x86_64::instructions::interrupts::enable();
         } else {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
@@ -1189,6 +1334,62 @@ pub fn wake_aps() {
     x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         send_icr(0, icr);
     });
+}
+
+/// Wake CPU `cpu` from `hlt` (the same IPI as `wake_aps`, to that CPU
+/// only): a thread there has become ready to run (kthread::unblock).
+pub fn wake_cpu(cpu: usize) {
+    if cpu >= MAX_CPUS || LAPIC_BASE.load(Ordering::Relaxed) == 0 || CPU_ONLINE.load(Ordering::Acquire) & (1u64 << cpu) == 0 {
+        return;
+    }
+    let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+    // Physical destination, level assert, fixed delivery.
+    let icr = 0x0000_4000 | crate::arch::interrupts::AP_TIMER_VECTOR as u32;
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        send_icr(id, icr);
+    });
+}
+
+/// CPU `cpu`'s local APIC id, if it is online.
+pub fn apic_id_of(cpu: usize) -> Option<u32> {
+    (cpu < MAX_CPUS && CPU_ONLINE.load(Ordering::Acquire) & (1u64 << cpu) != 0)
+        .then(|| unsafe { (*percpu_ptr(cpu)).apic_id } as u32)
+}
+
+/// How an APIC id splits into package, core and hardware thread: the low
+/// `smt_bits` number the threads of a core, the bits up to `package_shift`
+/// the core within its package, the rest the package. From CPUID leaf 0x1F
+/// (V2 extended topology), else 0x0B; the widths are the same on every CPU.
+/// Without either, each CPU counts as its own core of one package.
+pub struct TopologyBits {
+    pub smt_bits: u32,
+    pub package_shift: u32,
+    /// Neither leaf was there: the split is a guess.
+    pub guessed: bool,
+}
+
+pub fn topology_bits() -> TopologyBits {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let max = __cpuid(0).eax;
+    let leaf = [0x1Fu32, 0x0B].into_iter().find(|&l| max >= l && __cpuid_count(l, 0).ebx & 0xFFFF != 0);
+    let Some(leaf) = leaf else {
+        return TopologyBits { smt_bits: 0, package_shift: 32, guessed: true };
+    };
+    let (mut smt_bits, mut package_shift) = (0, 0);
+    for sub in 0..8 {
+        let r = __cpuid_count(leaf, sub);
+        let kind = (r.ecx >> 8) & 0xFF;
+        if kind == 0 {
+            break;
+        }
+        let shift = r.eax & 0x1F;
+        if kind == 1 {
+            smt_bits = shift;
+        }
+        // The last level's shift is the package's.
+        package_shift = shift;
+    }
+    TopologyBits { smt_bits, package_shift: package_shift.max(smt_bits), guessed: false }
 }
 
 /// At a kernel panic: an NMI to every other CPU, whose handler halts it for
@@ -1244,6 +1445,11 @@ pub fn flush_others(cr3: u64) -> bool {
         while FLUSH_DONE[cpu].load(Ordering::Acquire) < ticket[cpu] {
             core::hint::spin_loop();
             spins += 1;
+            // A CPU that went offline (S3) answers nothing, and comes back
+            // with nothing remembered.
+            if CPU_ONLINE.load(Ordering::Relaxed) & (1 << cpu) == 0 {
+                break;
+            }
             if spins % 0x10_0000 == 0 && crate::arch::time::now_ms().saturating_sub(start) > 5000 {
                 crate::serial_println!("[SMP] CPU {} didn't answer a TLB flush", cpu);
                 return false;
@@ -1313,6 +1519,7 @@ pub extern "C" fn ap_entry(cpu_index: u32) -> ! {
     enable_sse();
     init_pat();
     crate::arch::cpupower::init_cpu(false);
+    crate::arch::cpuinfo::record(cpu_index as usize);
     crate::sys::mce::enable();
 
     // 3. Enable the LAPIC and configure the timer on this core.

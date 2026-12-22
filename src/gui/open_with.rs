@@ -382,6 +382,11 @@ fn handler_for(path: &str, name: &str) -> Option<Handler> {
 /// Open the file at `path` (named `name`; not a folder): a program runs,
 /// anything else opens in what opens its kind, or the user is asked.
 pub fn open(path: &str, name: &str) {
+    // A native package: checked, then the install dialog asks.
+    if ext_of(name).eq_ignore_ascii_case(veil_abi::package::EXTENSION) {
+        crate::gui::install_dialog::open(path);
+        return;
+    }
     if is_program(path) {
         apps::run_program(path, "", name);
         return;
@@ -390,6 +395,34 @@ pub fn open(path: &str, name: &str) {
         Some(h) => open_as(path, name, &h),
         None => ask(path, name, false),
     }
+}
+
+/// A program's "Open in Security Mode" (on a system in Performance Mode) or
+/// "Open in Performance Mode" (in Security Mode): None for anything else.
+pub fn mode_item(path: &str) -> Option<crate::gui::desktop::ContextMenuItem> {
+    use crate::security::policy::{self, PolicyMode};
+    if !is_program(path) {
+        return None;
+    }
+    let mode = match policy::system() {
+        PolicyMode::Performance => PolicyMode::Security,
+        PolicyMode::Security => PolicyMode::Performance,
+    };
+    Some(crate::gui::desktop::ContextMenuItem {
+        label: alloc::format!("Open in {} Mode", policy::mode_name(mode)),
+        action: crate::gui::desktop::ContextAction::OpenInMode(String::from(path), mode),
+        enabled: true,
+    })
+}
+
+/// Run the program at `path` held in `mode` (its menu's Open in ... Mode).
+pub fn open_in_mode(path: &str, mode: crate::security::policy::PolicyMode) {
+    if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
+        return;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    crate::userland::apps::FREQUENT_FILES.lock().record(path);
+    apps::run_program_in(path, "", name, Some(mode));
 }
 
 /// Open the file at `path` with `h`.

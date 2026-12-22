@@ -61,9 +61,20 @@ pub fn load_and_spawn_pe_with_args(
     args: &str,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Arc<Process>, &'static str> {
+    load_and_spawn_pe_in(path, args, None, frame_allocator)
+}
+
+/// The same, held in `mode` ("Open in Security Mode", RUN SECURITY), or
+/// (None) in the system's mode.
+pub fn load_and_spawn_pe_in(
+    path: &str,
+    args: &str,
+    mode: Option<crate::security::policy::PolicyMode>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<Arc<Process>, &'static str> {
     let dos_path = alloc::format!("C:{}", path.replace('/', "\\"));
     let command_line = if args.is_empty() { alloc::format!("\"{}\"", dos_path) } else { alloc::format!("\"{}\" {}", dos_path, args) };
-    let options = LaunchOptions { command_line: Some(command_line), ..LaunchOptions::default() };
+    let options = LaunchOptions { command_line: Some(command_line), mode, ..LaunchOptions::default() };
     load_and_spawn_pe_with(path, options, frame_allocator)
 }
 
@@ -103,6 +114,19 @@ pub struct LaunchOptions {
     pub runtime_data: Vec<u8>,
     /// Its window station and desktop (default: what's on the screen).
     pub place: Option<crate::nt::winsta::Place>,
+    /// Run a mesh kernel of this native module for another node
+    /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
+    /// kernel's export with its input instead of at the entry point.
+    pub kernel: Option<crate::native::mesh::KernelLaunch>,
+    /// Run it as a cell of a native app (native/cell.rs, sec.cells): the
+    /// app's own exe, started at an export, with the abilities, memory
+    /// limit and channel the app gave it, in the app's mode.
+    pub cell: Option<crate::native::cell::CellLaunch>,
+    /// Run it in this mode whatever the system's ("Open in Security Mode",
+    /// NATIVE_ABI_DESIGN.md §10): it is held there until the user lets it
+    /// follow. None: its parent's mode if the parent is held, else it
+    /// follows the system's.
+    pub mode: Option<crate::security::policy::PolicyMode>,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -175,10 +199,14 @@ fn load_and_spawn_pe_inner(
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     mapped_pages: &mut Vec<u64>,
 ) -> Result<Arc<Process>, &'static str> {
-    crate::serial_println!("\n[LOADER] >>> LOADING WINDOWS EXECUTABLE: {}", path);
+    crate::serial_println!("\n[LOADER] >>> LOADING EXECUTABLE: {}", path);
 
     // 1. Read binary data from VFS
     let file = crate::nt::file::open_mapped(path).map_err(|_| "Failed to read PE file from VFS")?;
+    // Sealed (fs/vfs.rs) before its headers and manifest are read, until the
+    // load ends; by then its mapping holds it for as long as it runs. What
+    // runs, and the abilities it gets, are what's on the disk.
+    let _sealed = crate::nt::file::ImageHold::new(file.clone());
     let data = crate::exec::modules::read_headers(&file)?;
 
     // 2. Parse PE Headers
@@ -188,17 +216,84 @@ fn load_and_spawn_pe_inner(
     };
     pe.print_info();
 
-    // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
-    // terminal window to show it (apps::open_file_absolute).
-    let is_console = {
+    let subsystem = {
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
-        data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]])) == Some(3)
+        data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]]))
     };
+    // The mode it runs in (NATIVE_ABI_DESIGN.md §10): the one asked for, or
+    // its parent's if the parent is held in one (a program held in Security
+    // Mode can't start a helper that escapes it), else the system's. Decided
+    // now: the manifest's profile, the stack's and heap's places and the
+    // first disk writes depend on it. A mesh kernel run follows the system.
+    // A cell is in its app's mode, whatever that becomes (follow_app below).
+    let held_mode = match (&options.kernel, &options.cell) {
+        (Some(_), _) | (_, Some(_)) => None,
+        (None, None) => options.mode.or_else(|| crate::security::policy::held(options.parent_pid)),
+    };
+    let performance = match &options.cell {
+        Some(c) => c.app.performance(),
+        None => held_mode.map_or_else(crate::security::policy::performance, |m| m == crate::security::policy::PolicyMode::Performance),
+    };
+    // A native VEILOS app (veilpack, NATIVE_ABI_DESIGN.md): its manifest
+    // says what it may do, fixed now for the mode it starts in.
+    let native = if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        let mut app = native_app(path, &file, &data, &pe, performance)?;
+        if options.kernel.is_some() {
+            // A mesh kernel run has no abilities at all, whatever its
+            // manifest declares (NATIVE_ABI_DESIGN.md §5): memory, its input
+            // and its output only. No console and no windows either.
+            app.strip();
+            app.console = false;
+            app.ui_scripts.clear();
+        }
+        if let Some(c) = &options.cell {
+            // A cell runs the very file its app was loaded from (one renamed
+            // away and replaced since is refused), as the app it is part
+            // of, with only what the app gave it (native/cell.rs).
+            if !Arc::ptr_eq(&file, &c.exe) {
+                return Err(CELL_EXE_CHANGED);
+            }
+            app = c.app.clone();
+        }
+        Some(app)
+    } else {
+        None
+    };
+    if (options.kernel.is_some() || options.cell.is_some()) && native.is_none() {
+        return Err("a mesh kernel's or a cell's module must be a native app");
+    }
+    // A Windows program packed with `veilpack pack --windows`: its manifest
+    // says which native calls it may make, through the bridge
+    // (NATIVE_ABI_DESIGN.md §8). Without one it makes none.
+    let bridged = if native.is_none() && matches!(subsystem, Some(2) | Some(3)) {
+        windows_app(path, &file, &pe, subsystem == Some(3), performance)?
+    } else {
+        None
+    };
+    // IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program gets a console, and a
+    // terminal window to show it (apps::open_file_absolute). A native app
+    // (its subsystem is veilpack's SUBSYSTEM_VEIL) has one unless its
+    // manifest says it has none (`console = false`: its windows are all it
+    // shows, native/ui.rs).
+    let is_console = match &native {
+        Some(app) => app.console,
+        None => subsystem == Some(3),
+    };
+    // perf.memory in force from the start: its memory comes in up front
+    // (nt/demand.rs), the image and stack included. A switch or a drop turns
+    // it on or off later (native/grants.rs).
+    if native.as_ref().or(bridged.as_ref()).is_some_and(|a| a.abilities() & veil_abi::ability::PERF_MEMORY != 0) {
+        crate::nt::demand::set_up_front(crate::mm::address_space::active(), true);
+    }
 
     // 3. Map the EXE (headers + sections, relocated). Its DLLs are loaded and
     //    every import bound once the NT environment exists (3c below).
     let exe_entry_rva = pe.entry_point;
-    let mut linker = crate::exec::modules::Linker::new(path);
+    let mut linker = if native.is_some() {
+        crate::exec::modules::Linker::new_native(path)
+    } else {
+        crate::exec::modules::Linker::new(path)
+    };
     let mapped_image_base = {
         linker.load_exe(path, &file, &data, pe)?
     };
@@ -219,8 +314,22 @@ fn load_and_spawn_pe_inner(
         r.clamp(0x10_0000, 0x400_0000).next_multiple_of(0x1_0000)
     };
     let stack_size = reserve;
+    // A mesh kernel run's or a cell's image and stack come out of its
+    // memory budget first (its .bss is in SizeOfImage).
+    let budget = match (&options.kernel, &options.cell) {
+        (Some(k), _) => Some(k.run.budget.clone()),
+        (None, Some(c)) => Some(c.budget.clone()),
+        (None, None) => None,
+    };
+    if let Some(b) = &budget {
+        let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
+        let image = data.get(opt + 56..opt + 60).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) as u64;
+        if !b.charge(image.next_multiple_of(4096) + reserve) {
+            return Err(OVER_MEMORY_LIMIT);
+        }
+    }
     // Security Mode: a random place in the slot (aslr.rs).
-    let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size);
+    let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size, performance);
     // The process itself comes later, and takes the range into its VAD then.
     let mut stack = crate::nt::memory::VadSpace::new();
     if !stack.record_stack(stack_base, stack_size as usize) {
@@ -275,10 +384,55 @@ fn load_and_spawn_pe_inner(
 
     // 5. Create Process
     let pid = PROCESSOR.lock().alloc_pid();
+    // Held in its mode from now (security::policy), before anything checks
+    // it; let go again if the start fails before the process is complete.
+    let mut hold = HoldGuard(None);
+    if let Some(c) = &options.cell {
+        crate::security::policy::follow_app(pid, c.cell.app_pid)?;
+        hold.0 = Some(pid);
+    }
+    if let Some(m) = held_mode {
+        crate::security::policy::hold(pid, Some(m))?;
+        hold.0 = Some(pid);
+        crate::serial_println!("[LOADER] {} runs in {} Mode (the system is in {} Mode)", path,
+            crate::security::policy::mode_name(m), crate::security::policy::mode_name(crate::security::policy::system()));
+    }
     // Named by its file ("notepad.exe"): PS, the Task Manager, and the
     // scheduler's per-program profiles (all were "WindowsApp").
     let image = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("WindowsApp");
-    let mut process_inner = Process::new(pid, image, Box::new(WindowsSubsystem));
+    // Where it starts (native/hw.rs): its manifest's placement inside the
+    // user's APP_PLACEMENT. A mesh kernel run has none.
+    let placed = match (&native, &options.kernel, &options.cell) {
+        (Some(app), None, None) => crate::native::hw::initial(app),
+        (None, _, _) => bridged.as_ref().and_then(crate::native::hw::initial),
+        _ => None,
+    };
+    let mut native_started = native.as_ref().map(|app| match (&options.kernel, &options.cell) {
+        (Some(k), _) => crate::native::log::kernel_note(app, &k.export, &k.from),
+        (None, Some(c)) => crate::native::log::cell_note(app, c.export(), c.cell.app_pid),
+        (None, None) => crate::native::log::start_note(app),
+    });
+    let mut bridge_started = bridged.as_ref().map(crate::native::log::start_note);
+    if let Some(p) = &placed {
+        let what = crate::native::hw::describe(p);
+        crate::serial_println!("[LOADER] {} placed on {}", path, what);
+        if let Some(note) = native_started.as_mut().or(bridge_started.as_mut()) {
+            crate::native::log::note_placement(note, &what);
+        }
+    }
+    let subsystem_box: Box<dyn crate::nt::subsystem::Subsystem> = match (native, &options.kernel) {
+        (Some(app), Some(k)) => Box::new(crate::native::VeilSubsystem::new_kernel(app, k.run.clone())),
+        (Some(app), None) => Box::new(match &options.cell {
+            Some(c) => crate::native::VeilSubsystem::new_cell(app, c.cell.clone(), c.budget.clone()),
+            None => crate::native::VeilSubsystem::new(app, placed).with_exe(file.clone()),
+        }),
+        (None, _) => Box::new(match bridged {
+            Some(app) => WindowsSubsystem::with_bridge(app, placed),
+            None => WindowsSubsystem::new(),
+        }),
+    };
+    let mut process_inner = Process::new(pid, image, subsystem_box);
+    process_inner.placed_cpus.store(placed.map_or(0, |p| p.cpus), core::sync::atomic::Ordering::Relaxed);
     // The startup routine runs TLS callbacks and DllMains, then jumps to the
     // EXE's own entry point (modules::Linker::link).
     process_inner.entry_point = crate::exec::modules::INIT_ENTRY;
@@ -304,6 +458,12 @@ fn load_and_spawn_pe_inner(
     // Security Mode: the parent's capabilities, or the signed-in user's (security/mode.rs).
     *process_inner.capabilities.lock() = crate::security::mode::caps_for_new(options.parent_pid);
     process_inner.uid.store(crate::security::access::uid_for_new(options.parent_pid), core::sync::atomic::Ordering::Relaxed);
+    if options.kernel.is_some() {
+        // A mesh kernel run is nobody's: no user here asked for it, and it
+        // holds no capability (its abilities are none as well).
+        *process_inner.capabilities.lock() = crate::security::capability::CapabilitySet::new(0);
+        process_inner.uid.store(crate::security::access::Actor::NOBODY.uid, core::sync::atomic::Ordering::Relaxed);
+    }
     // Security Mode: heaps and VirtualAlloc start at a random place, or
     // where the parent's did (aslr.rs).
     {
@@ -311,12 +471,12 @@ fn load_and_spawn_pe_inner(
             .then(|| PROCESSOR.lock().find(options.parent_pid))
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
-        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data));
+        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance);
         let mut vad = process_inner.vad.lock();
         *vad = stack;
         vad.set_bottom_up(offset);
     }
-    crate::security::mode::audit(options.parent_pid, &alloc::format!("starts pid {} ({})", pid, path));
+    crate::security::mode::audit_start(options.parent_pid, pid, &alloc::format!("starts pid {} ({})", pid, path));
     process_inner.stack_base = stack_base;
     // mapped_pages is transferred to the process at the very end of this
     // function, once nothing else can fail — until then the caller's rollback
@@ -333,7 +493,7 @@ fn load_and_spawn_pe_inner(
         THREAD_MANAGER.lock().spawn_worker(
             pid,
             short_name,
-            ThreadSubsystem::Win32,
+            if native_started.is_some() { ThreadSubsystem::Native } else { ThreadSubsystem::Win32 },
             process.entry_point,
             0x8000,
             node_caps,
@@ -737,6 +897,40 @@ fn load_and_spawn_pe_inner(
     // Runs HERE, after the NT environment is built: `_initterm`/`_initterm_e`
     // link against this process's own trampoline page, and TLS and PEB.Ldr
     // need the TEB and PEB. Also protects each section (read-only, NX).
+    // A mesh kernel run: its sink (veil_abi::MeshSink, `write` filled in
+    // once veil.dll is loaded) and its input, in pages of its own, charged
+    // to its budget; the startup routine calls the kernel with them.
+    let kernel_sink = match &options.kernel {
+        Some(k) => {
+            const INPUT_AT: u64 = 32;
+            let bytes = INPUT_AT as usize + k.input.len();
+            if !k.run.budget.charge((bytes as u64).next_multiple_of(4096)) {
+                return Err(OVER_MEMORY_LIMIT);
+            }
+            let at = extra_pages(bytes, mapper, frame_allocator, mapped_pages)?;
+            unsafe { core::ptr::copy_nonoverlapping(k.input.as_ptr(), (at + INPUT_AT) as *mut u8, k.input.len()) };
+            linker.set_kernel_entry(crate::exec::modules::KernelEntry {
+                export: k.export.clone(),
+                args: [at + INPUT_AT, k.input.len() as u64, at],
+            });
+            Some(at)
+        }
+        None => None,
+    };
+    // A cell: its start block (veil_abi::CellStart) in a page of its own,
+    // filled in once its channel is mapped (below, after the images are in
+    // the VAD, so the channel can't land on one).
+    let cell_start = match &options.cell {
+        Some(c) => {
+            if !c.budget.charge(4096) {
+                return Err(OVER_MEMORY_LIMIT);
+            }
+            let at = extra_pages(core::mem::size_of::<veil_abi::CellStart>(), mapper, frame_allocator, mapped_pages)?;
+            linker.set_kernel_entry(crate::exec::modules::KernelEntry { export: String::from(c.export()), args: [at, 0, 0] });
+            Some(at)
+        }
+        None => None,
+    };
     linker.set_user_mode_overrides(crate::exec::modules::UserModeOverrides {
         initterm: env.initterm,
         initterm_e: env.initterm_e,
@@ -748,15 +942,25 @@ fn load_and_spawn_pe_inner(
         // and where its threads after the first start (nt/process.rs).
         let dispatcher = linker.module_export(&mut mem, "ntdll.dll", "KiUserExceptionDispatcher").unwrap_or(0);
         process.exception_dispatcher.store(dispatcher, core::sync::atomic::Ordering::Release);
-        let thread_start = linker.module_export(&mut mem, "ntdll.dll", "RtlUserThreadStart").unwrap_or(0);
+        // A native app's threads start in veil.dll (native/thread.rs).
+        let thread_start = if native_started.is_some() {
+            linker.module_export(&mut mem, veil_abi::DLL_NAME, veil_abi::THREAD_START_EXPORT).unwrap_or(0)
+        } else {
+            linker.module_export(&mut mem, "ntdll.dll", "RtlUserThreadStart").unwrap_or(0)
+        };
         process.thread_entry.store(thread_start, core::sync::atomic::Ordering::Release);
+        if let Some(sink) = kernel_sink {
+            let write = linker.module_export(&mut mem, veil_abi::DLL_NAME, veil_abi::MESH_OUTPUT_EXPORT)
+                .ok_or("this node's veil.dll can't take a mesh kernel's output (it's older than the kernel)")?;
+            unsafe { *(sink as *mut veil_abi::MeshSink) = veil_abi::MeshSink { write, ctx: 0 } };
+        }
     }
     *process.place.lock() = options.place.clone();
     // Its first thread (its stack and TEB belong to the process).
     process.threads.lock().push(Arc::new(crate::nt::process::ThreadObj::new(
         pid,
         main_tid,
-        crate::nt::process::Start { rip: crate::exec::modules::INIT_ENTRY, rsp: launch_rsp, teb: teb_base, rcx: 0, rdx: 0 },
+        crate::nt::process::Start { rip: crate::exec::modules::INIT_ENTRY, rsp: launch_rsp, teb: teb_base, rcx: 0, rdx: 0, r8: 0 },
         options.suspended,
         Vec::new(),
     )));
@@ -766,6 +970,22 @@ fn load_and_spawn_pe_inner(
         for (base, size) in linker.regions() {
             vad.record_image(base, size);
         }
+    }
+    // A cell's end of its channel, shared with its app.
+    if let (Some(c), Some(at)) = (&options.cell, cell_start) {
+        const PAGE_READWRITE: u32 = 0x04;
+        let section = c.section();
+        let mapped = c.cell.mapped;
+        let view = process.vad.lock().record_view(0, mapped as usize, PAGE_READWRITE, section.clone(), 0).map_err(|_| OVER_MEMORY_LIMIT)?;
+        crate::nt::demand::add_section_view(
+            view,
+            mapped,
+            section,
+            0,
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+            false,
+        );
+        unsafe { *(at as *mut veil_abi::CellStart) = c.start_block(view) };
     }
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);
@@ -778,6 +998,12 @@ fn load_and_spawn_pe_inner(
         owned.extend_from_slice(mapped_pages);
     }
     mapped_pages.clear();
+    if let Some(note) = native_started.or(bridge_started) {
+        crate::native::log::started(&process, note);
+        // What follows its grants in force (perf.slice) applies from its
+        // first thread.
+        crate::native::grants_started(&process);
+    }
 
     // 8. Spawn the Process Execution Task onto the Async Executor.
     crate::trace_println!("[LOADER] Spawning Execution Fiber for Pid={}...", pid);
@@ -787,7 +1013,172 @@ fn load_and_spawn_pe_inner(
     }
 
     crate::trace_println!("[LOADER] Successfully prepared Windows executable at {:#X}", mapped_image_base + exe_entry_rva);
+    // The process exists now: its hold ends when it is reaped
+    // (native::mode::process_gone).
+    hold.0 = None;
     Ok(process)
+}
+
+/// Why a start failed, for the native call that asked for it.
+pub const OVER_MEMORY_LIMIT: &str = "the module needs more than its memory limit";
+pub const CELL_EXE_CHANGED: &str = "the app's exe was replaced since it started";
+
+/// A failed start (load_and_spawn_pe_with's error) as a native status.
+pub fn launch_status(e: &str) -> veil_abi::Status {
+    use veil_abi::status;
+    match e {
+        crate::exec::modules::NO_SUCH_EXPORT | crate::exec::modules::EXPORT_NOT_CODE => status::NOT_FOUND,
+        OVER_MEMORY_LIMIT | "Out of memory for page tables" | "No frames for stack" | "No frame for process parameters" => status::NO_MEMORY,
+        CELL_EXE_CHANGED => status::BUSY,
+        _ => status::IO_ERROR,
+    }
+}
+
+/// A new process's hold (security::policy::hold), let go if its start fails.
+struct HoldGuard(Option<u32>);
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = crate::security::policy::hold(pid, None);
+        }
+    }
+}
+
+/// The native app at `path` as the kernel runs it: its `.veil` manifest
+/// read and checked, and the abilities it has for the mode it starts in
+/// (NATIVE_ABI_DESIGN.md §7, §9), fixed from now on. Refused: no manifest or
+/// a bad one, a newer ABI than this kernel's, delay-loaded imports (a native
+/// app has no loader of its own to resolve them with).
+fn native_app(
+    path: &str,
+    file: &crate::nt::file::SharedFile,
+    headers: &[u8],
+    pe: &PeFile,
+    performance: bool,
+) -> Result<crate::native::App, &'static str> {
+    let opt = u32::from_le_bytes(headers[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
+    if headers.get(opt..opt + 2) != Some(&[0x0B, 0x02][..]) {
+        return Err("a native app must be a 64-bit (PE32+) image");
+    }
+    // Data directory 13: delay-load imports.
+    let count = headers.get(opt + 108..opt + 112).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    if count > 13 {
+        let at = opt + 112 + 13 * 8;
+        let dir = headers.get(at..at + 8).map_or([0u8; 8], |b| b.try_into().unwrap());
+        if dir != [0u8; 8] {
+            return Err("a native app can't have delay-loaded imports");
+        }
+    }
+
+    let app = read_manifest(path, file, pe, "this native app has no .veil manifest section (pack it with veilpack)", performance)?
+        .ok_or("this native app has more than one .veil section")?;
+    crate::serial_println!(
+        "[LOADER] native app {} ({}), {} Mode, abilities: {}",
+        app.id, path, if app.performance() { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities())
+    );
+    Ok(app)
+}
+
+/// The app the program at `path` would start as, its `.veil` manifest read
+/// and checked as a start checks it, without starting it: for the package
+/// installer (native/package.rs). A Windows program without a manifest
+/// isn't an app.
+pub fn app_of(path: &str) -> Result<crate::native::App, &'static str> {
+    let file = crate::nt::file::open_mapped(path).map_err(|_| "can't read the program")?;
+    let data = crate::exec::modules::read_headers(&file)?;
+    let pe = PeFile::parse(&data)?;
+    let opt = u32::from_le_bytes(data.get(0x3C..0x40).ok_or("truncated PE")?.try_into().map_err(|_| "truncated PE")?) as usize + 24;
+    let subsystem = data.get(opt + 68..opt + 70).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if subsystem == Some(veil_abi::SUBSYSTEM_VEIL) {
+        native_app(path, &file, &data, &pe, false)
+    } else {
+        windows_app(path, &file, &pe, false, false)?.ok_or("the program has no .veil manifest (veilpack pack)")
+    }
+}
+
+/// A Windows program's manifest, if it has one (`veilpack pack --windows`):
+/// what it may do through the bridge (NATIVE_ABI_DESIGN.md §8), fixed for
+/// the mode it starts in. None without a `.veil` section; a bad manifest
+/// refuses the start, as for a native app. Its console comes from its PE
+/// subsystem (`console`), not from the manifest.
+fn windows_app(
+    path: &str,
+    file: &crate::nt::file::SharedFile,
+    pe: &PeFile,
+    console: bool,
+    performance: bool,
+) -> Result<Option<crate::native::App>, &'static str> {
+    if !pe.sections.iter().any(|s| s.name == veil_abi::SECTION_NAME) {
+        return Ok(None);
+    }
+    let mut app = read_manifest(path, file, pe, "", performance)?.ok_or("this program has more than one .veil section")?;
+    app.console = console;
+    crate::serial_println!(
+        "[LOADER] Windows program {} ({}) uses the native bridge, {} Mode, abilities: {}",
+        app.id, path, if app.performance() { "Performance" } else { "Security" },
+        crate::native::ability_names(app.abilities())
+    );
+    Ok(Some(app))
+}
+
+/// The `.veil` manifest of the program at `path`, read and checked, as the
+/// app it describes: both of its profiles, the one for `performance` (the
+/// mode it starts in) in force. Err(`missing`) without a `.veil` section,
+/// Ok(None) with more than one.
+fn read_manifest(
+    path: &str,
+    file: &crate::nt::file::SharedFile,
+    pe: &PeFile,
+    missing: &'static str,
+    performance: bool,
+) -> Result<Option<crate::native::App>, &'static str> {
+    let mut found = pe.sections.iter().filter(|s| s.name == veil_abi::SECTION_NAME);
+    let section = found.next().ok_or(missing)?;
+    if found.next().is_some() {
+        return Ok(None);
+    }
+    let size = (section.size_of_raw_data as usize).min(veil_abi::manifest::MAX_SIZE);
+    let mut bytes = alloc::vec![0u8; size];
+    let n = file.read_at(section.pointer_to_raw_data as u64, &mut bytes).map_err(|_| "can't read the native app's manifest")?;
+    bytes.truncate(n);
+    let manifest = veil_abi::Manifest::parse(&bytes).map_err(|e| {
+        crate::serial_println!("[LOADER] {}: bad manifest: {:?}", path, e);
+        e.describe()
+    })?;
+    let wanted = manifest.header.abi_version;
+    if wanted >> 16 != veil_abi::ABI_VERSION >> 16 || wanted > veil_abi::ABI_VERSION {
+        crate::serial_println!("[LOADER] {}: needs native ABI {:#x}, this kernel has {:#x}", path, wanted, veil_abi::ABI_VERSION);
+        return Err("this program's manifest needs a newer VEILOS");
+    }
+
+    let folder = match path.rsplit_once('/') {
+        Some(("", _)) | None => String::from("/"),
+        Some((dir, _)) => String::from(dir),
+    };
+    let app = crate::native::App {
+        id: String::from(manifest.id),
+        name: String::from(manifest.name),
+        version: String::from(manifest.version),
+        folder,
+        base: manifest.header.abilities,
+        security_grants: manifest.header.security_grants,
+        performance_grants: manifest.header.performance_grants,
+        mode: crate::native::App::mode_for(
+            manifest.header.abilities,
+            manifest.header.security_grants,
+            manifest.header.performance_grants,
+            performance,
+        ),
+        console: manifest.header.flags & veil_abi::manifest_flags::NO_CONSOLE == 0,
+        ui_scripts: manifest.ui_scripts().map(String::from).collect(),
+        placement: manifest.header.placement,
+        exe: String::from(path),
+        cell: None,
+        endpoints: alloc::sync::Arc::new(crate::native::net::Endpoints::from_manifest(&manifest)),
+    };
+    Ok(Some(app))
 }
 
 async fn process_execution_task(process: Arc<Process>, teb_base: u64) {
@@ -878,6 +1269,8 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if let Some(console) = process.console.as_ref().filter(|c| c.pid() == process.pid) {
         console.finish(*process.exit_code.lock());
     }
+    // A native app's files (native/file.rs) are closed and written back.
+    process.subsystem.on_exit(process);
     match process.handles.try_lock() {
         Some(mut h) => { h.close_all(); }
         None => crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid),
@@ -886,10 +1279,15 @@ pub fn on_process_exit(process: &Arc<Process>) {
     process.linker.lock().take();
 
     // 5. Re-focus the boot terminal so keyboard/mouse input is routed to a
-    //    live kernel window rather than landing on the Settings window.
-    let term_vid = crate::userland::apps::TERMINAL_POOL[0].try_lock()
-        .map(|t| t.window_id)
-        .unwrap_or(0);
+    //    live kernel window rather than landing on the Settings window
+    //    (not for a process nobody saw: a mesh kernel run).
+    // Not while another program's password is being typed
+    // (security/secure_input.rs).
+    let term_vid = if process.subsystem.is_background() || !crate::security::secure_input::may_take_focus(process.pid) { 0 } else {
+        crate::userland::apps::TERMINAL_POOL[0].try_lock()
+            .map(|t| t.window_id)
+            .unwrap_or(0)
+    };
     if term_vid != 0 {
         if let Some(mut wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
             if wm.windows.iter().any(|w| w.id == term_vid) {
@@ -981,15 +1379,16 @@ pub fn has_exec_context() -> bool {
 /// locked forever — so we force-release the tracked ones first.  See
 /// `lock_guard`.
 /// End process `pid` from outside: its thread stops the next time a timer
-/// interrupt finds it in user mode (within a tick), or when a blocking
-/// syscall it's waiting in checks (`kill_if_requested`). Its exit code must
+/// interrupt finds it in user mode (within a tick), when a blocking syscall
+/// it's waiting in checks, or as any syscall returns (`kill_if_requested`). Its exit code must
 /// already be set.
 pub fn request_kill(pid: u32) {
     crate::sched::kthread::kill_pid(pid);
 }
 
-/// Called with the running thread in ring 3 (timer ISRs) or waiting in a
-/// syscall: carries out a pending `request_kill` the way ExitProcess would.
+/// Called with the running thread in ring 3 (timer ISRs), waiting in a
+/// syscall, or at the end of any syscall (interrupts::syscall_dispatch):
+/// carries out a pending `request_kill` the way ExitProcess would.
 /// Returns if nothing is pending.
 pub fn kill_if_requested() {
     if crate::sched::kthread::current_pid() != 0 && crate::sched::kthread::take_kill() {
@@ -1007,6 +1406,10 @@ pub unsafe fn return_from_usermode() -> ! {
     lock_guard::release_all_for_cpu(cpu_id);
 
     let user = crate::sched::kthread::current_user();
+    // ...and the process a system call held (kthread::UserCtx::syscall_proc).
+    // Never its last reference: the thread's start routine holds another
+    // until it has run thread_stopped.
+    drop(unsafe { (*user).syscall_proc.take() });
     if crate::sched::kthread::current_pid() == 0 || !unsafe { (*user).jump_valid } {
         // Nothing to return to.  Jumping would be worse than stopping.
         crate::trace_println!(
@@ -1170,12 +1573,12 @@ pub fn alloc_teb_range(pages: u64) -> u64 {
 
 /// Transition from ring 0 to ring 3.
 pub unsafe fn launch_into_usermode(entry: u64, stack_top: u64, teb_base: u64) {
-    unsafe { launch_into_usermode_with(entry, stack_top, teb_base, 0, 0) }
+    unsafe { launch_into_usermode_with(entry, stack_top, teb_base, 0, 0, 0) }
 }
 
 /// Enter ring 3 at `entry` with RSP `stack_top`, GS_BASE `teb_base`, and
-/// RCX/RDX holding the first two arguments.
-pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64) {
+/// RCX/RDX/R8 holding the first three arguments.
+pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64, arg2: u64) {
     unsafe {
     let sel = crate::arch::gdt::get_selectors();
     let ucs = sel.user_code_selector.0 as u64;
@@ -1213,20 +1616,20 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "lea rax, [rip + 2f]",
         "mov [rdi + 56], rax",
         
-        "mov ds, r8w",
-        "mov es, r8w",
-        "mov gs, r8w",
+        "mov ds, si",
+        "mov es, si",
+        "mov gs, si",
         
         "mov ecx, 0xC0000101",
         "mov eax, r14d",
         "mov rdx, r14",
         "shr rdx, 32",
         "wrmsr",
-        // The entry point's first two arguments.
+        // The entry point's first three arguments (r8 is already the third).
         "mov rcx, r12",
         "mov rdx, r13",
 
-        "push r8",
+        "push rsi",
         "push r10",
         "push 0x202",
         "push r9",
@@ -1234,7 +1637,8 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "iretq",
         "2:",
         in("rdi") ctx_ptr,
-        in("r8") uds,
+        in("rsi") uds,
+        in("r8") arg2,
         in("r9") ucs,
         in("r10") stack_top,
         in("r11") entry,

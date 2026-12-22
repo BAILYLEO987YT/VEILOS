@@ -209,6 +209,31 @@ pub fn for_each_entry(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mu
     None
 }
 
+/// The 2 MiB pages with any of [start, end) in the tables at `cr3`: where each
+/// starts, and its entry. Slots shared with the kernel are left out.
+pub fn for_each_large(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mut PageTableEntry)) {
+    const LARGE: u64 = crate::mm::memory::LARGE_PAGE;
+    let l4 = table(cr3);
+    let mut va = start & !(LARGE - 1);
+    while va < end {
+        let e4 = &l4[((va >> 39) & 511) as usize];
+        if !e4.flags().contains(PageTableFlags::PRESENT) {
+            va = (va | ((1 << 39) - 1)) + 1;
+            continue;
+        }
+        let e3 = &table(e4.addr().as_u64())[((va >> 30) & 511) as usize];
+        if !e3.flags().contains(PageTableFlags::PRESENT) || e3.flags().contains(PageTableFlags::HUGE_PAGE) || is_kernel_slot(va) {
+            va = (va | ((1 << 30) - 1)) + 1;
+            continue;
+        }
+        let e2 = &mut table(e3.addr().as_u64())[((va >> 21) & 511) as usize];
+        if e2.flags().contains(PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE) {
+            f(va, e2);
+        }
+        va += LARGE;
+    }
+}
+
 pub fn active() -> u64 {
     Cr3::read().0.start_address().as_u64()
 }

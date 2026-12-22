@@ -220,6 +220,8 @@ def boot(name, target, disk, options):
         request.append("stdout=log")
     if options.trace:
         request.append("env=VEILOS_TRACE_SYSCALLS=1")
+    if options.performance:
+        request.append("mode=performance")
     if options.zero:
         request.append("env=VEILOS_MISSING_CALLS=zero")
     with open(os.path.join(home, "request"), "w") as f:
@@ -350,6 +352,7 @@ def main():
     ap.add_argument("--stdout", action="store_true", help="it's a GUI program: log what it writes to standard output")
     ap.add_argument("--add", action="append", default=[], metavar="HOST=GUEST", help="also put this file or folder on the disk")
     ap.add_argument("--trace", action="store_true", help="log its system calls")
+    ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
     ap.add_argument("--cpus", type=int, default=2, help="each VM's (default 2: programs run on all but the first)")

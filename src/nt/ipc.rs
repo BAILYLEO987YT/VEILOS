@@ -255,7 +255,10 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
         // Who asked: code addresses among the caller's first stack words.
         let rsp = crate::arch::smp::current_syscall_user_rsp();
         let mut trail = String::new();
-        for i in 0..40u64 {
+        // Not for a program with secret memory (sec.secret): its stack may
+        // hold copies.
+        let words = if proc.vad.lock().has_secret() { 0 } else { 40u64 };
+        for i in 0..words {
             let a = rsp + i * 8;
             if !ptr_ok(a, 8) {
                 break;

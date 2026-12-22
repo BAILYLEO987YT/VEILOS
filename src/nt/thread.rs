@@ -688,7 +688,10 @@ pub fn dispatch_nt_thread_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
         // ---- DeleteFiber — Win32 / VEILOS custom 0x3013 ----
         0x3013 => {
             let fid = arg0 as FiberId;
-            match FIBER_TABLE.lock().find(fid) {
+            // The table's lock is let go here: the shootdown below waits
+            // holding none.
+            let fiber = FIBER_TABLE.lock().find(fid);
+            match fiber {
                 Some(f) => {
                     f.terminated.store(true, Ordering::Release);
                     // Free the fiber's stack.
