@@ -19,6 +19,7 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use spin::Mutex;
 use crate::println;
+use crate::sched::futex;
 
 // =====================================================================
 // -----| Object Types |-----
@@ -37,6 +38,7 @@ pub enum ObjectType {
     Console,
     WindowStation,
     Desktop,
+    IoCompletion,
 }
 
 // =====================================================================
@@ -75,6 +77,12 @@ impl EventObject {
     /// Signal the event. If auto_reset, exactly one waiter will observe the signal.
     pub fn set(&self) {
         self.signaled.store(true, Ordering::Release);
+        futex::wake(self.key(), u32::MAX);
+    }
+
+    /// What a wait for it sleeps on.
+    pub fn key(&self) -> futex::Key {
+        crate::nt::io::key_of(self)
     }
 
     /// Manually reset the event to non-signaled.
@@ -168,8 +176,14 @@ impl MutexObject {
             // Last release — unlock completely.
             self.owner_pid.store(0, Ordering::Release);
             self.locked.store(false, Ordering::Release);
+            futex::wake(self.key(), u32::MAX);
         }
         Ok(prev_count)
+    }
+
+    /// What a wait for it sleeps on.
+    pub fn key(&self) -> futex::Key {
+        crate::nt::io::key_of(self)
     }
 
     pub fn is_locked(&self) -> bool { self.locked.load(Ordering::Acquire) }
@@ -221,7 +235,13 @@ impl SemaphoreObject {
             self.count.fetch_sub(release_count, Ordering::Relaxed);
             return Err("NtReleaseSemaphore: count would exceed maximum");
         }
+        futex::wake(self.key(), u32::MAX);
         Ok(prev)
+    }
+
+    /// What a wait for it sleeps on.
+    pub fn key(&self) -> futex::Key {
+        crate::nt::io::key_of(self)
     }
 
     pub fn current_count(&self) -> i32 { self.count.load(Ordering::Acquire) }
@@ -355,9 +375,11 @@ impl KernelObject for SectionObject {
 // -----| Handle Table |-----
 // =====================================================================
 //
-// Each process owns a HandleTable. A Handle is just a u32. Handle 0 is
-// always INVALID_HANDLE_VALUE. All other values are 1-based indices into
-// the process's private entry array.
+// Each process owns a HandleTable. A Handle is just a u32: 0 is never one,
+// and the others are four times an index (from 1) into the process's private
+// entry array. As on Windows, a handle's low two bits are the program's own:
+// they're ignored here. (OVERLAPPED.hEvent's low bit asks for no completion
+// packet, so a handle of ours must have it clear.)
 //
 // We avoid the `Any` / `downcast` pattern (which requires std) by storing
 // the concrete object type as a `KernelObjectRef` enum alongside the
@@ -377,8 +399,10 @@ pub enum KernelObjectRef {
     File(Arc<crate::nt::file::FileObject>),
     Process(Arc<crate::sched::process::Process>),
     Thread(Arc<crate::nt::process::ThreadObj>),
-    Pipe(Arc<crate::nt::process::PipeEnd>),
-    Duplex(Arc<crate::nt::ipc::DuplexEnd>),
+    /// An end of a pipe, named or not (nt/pipe.rs).
+    Pipe(Arc<crate::nt::pipe::PipeEnd>),
+    /// A completion port (nt/io.rs).
+    Port(Arc<crate::nt::io::PortHandle>),
     /// The NUL device: reads end at once, writes go nowhere.
     Null,
     /// A Winsock socket (nt/socket.rs).
@@ -411,7 +435,7 @@ impl KernelObjectRef {
             Self::Process(_)   => ObjectType::Process,
             Self::Thread(_)    => ObjectType::Thread,
             Self::Pipe(_)      => ObjectType::File,
-            Self::Duplex(_)    => ObjectType::File,
+            Self::Port(_)      => ObjectType::IoCompletion,
             Self::Null         => ObjectType::File,
             Self::Socket(_)    => ObjectType::File,
             Self::ConsoleBuffer(_) => ObjectType::Console,
@@ -450,15 +474,19 @@ impl HandleTable {
         Self { entries }
     }
 
+    fn index(handle: Handle) -> usize {
+        (handle >> 2) as usize
+    }
+
     /// Allocate a new handle for the given object. Returns the opaque handle value.
     pub fn allocate_ref(&mut self, object: KernelObjectRef, access_mask: u32, attributes: u32) -> Handle {
         for (i, slot) in self.entries.iter_mut().enumerate().skip(1) {
             if slot.is_none() {
                 *slot = Some(HandleEntry { object, access_mask, attributes });
-                return i as Handle;
+                return (i * 4) as Handle;
             }
         }
-        let handle = self.entries.len() as Handle;
+        let handle = (self.entries.len() * 4) as Handle;
         self.entries.push(Some(HandleEntry { object, access_mask, attributes }));
         handle
     }
@@ -497,12 +525,12 @@ impl HandleTable {
 
     /// Whether children get a copy of `handle` (HANDLE_FLAG_INHERIT).
     pub fn inheritable(&self, handle: Handle) -> Option<bool> {
-        let e = self.entries.get(handle as usize)?.as_ref()?;
+        let e = self.entries.get(Self::index(handle))?.as_ref()?;
         Some(e.attributes & HANDLE_NO_INHERIT == 0)
     }
 
     pub fn set_inheritable(&mut self, handle: Handle, inherit: bool) -> bool {
-        match self.entries.get_mut(handle as usize).and_then(|e| e.as_mut()) {
+        match self.entries.get_mut(Self::index(handle)).and_then(|e| e.as_mut()) {
             Some(e) => {
                 if inherit {
                     e.attributes &= !HANDLE_NO_INHERIT;
@@ -517,7 +545,7 @@ impl HandleTable {
 
     /// Get the raw enum ref for any handle.
     pub fn get_ref(&self, handle: Handle) -> Option<&KernelObjectRef> {
-        let idx = handle as usize;
+        let idx = Self::index(handle);
         if idx == 0 || idx >= self.entries.len() { return None; }
         self.entries[idx].as_ref().map(|e| &e.object)
     }
@@ -555,31 +583,27 @@ impl HandleTable {
 
     /// Check if a handle grants a specific access right.
     pub fn check_access(&self, handle: Handle, required: u32) -> bool {
-        let idx = handle as usize;
+        let idx = Self::index(handle);
         if idx == 0 || idx >= self.entries.len() { return false; }
         self.entries[idx].as_ref().map_or(false, |e| e.access_mask & required == required)
     }
 
-    /// Close a handle, dropping the Arc and decrementing the refcount.
-    pub fn close(&mut self, handle: Handle) -> bool {
-        let idx = handle as usize;
-        if idx == 0 || idx >= self.entries.len() { return false; }
-        let was_some = self.entries[idx].is_some();
-        self.entries[idx] = None;
-        was_some
+    /// Take a handle out. Let the table's lock go before dropping what it
+    /// referred to (`Process::close_handle` does): the last handle to an
+    /// object can end other programs' requests, or write a file back.
+    pub fn take(&mut self, handle: Handle) -> Option<HandleEntry> {
+        let idx = Self::index(handle);
+        if idx == 0 || idx >= self.entries.len() { return None; }
+        self.entries[idx].take()
     }
 
-    /// Close every handle in the table.
+    /// Take every handle out of the table, to be dropped without its lock.
     ///
     /// Called during process teardown — without it the object manager kept a
     /// reference to every kernel object the dead process ever opened, so
     /// events/mutants/sections were never actually released.
-    pub fn close_all(&mut self) -> usize {
-        let mut closed = 0usize;
-        for slot in self.entries.iter_mut() {
-            if slot.take().is_some() { closed += 1; }
-        }
-        closed
+    pub fn take_all(&mut self) -> Vec<HandleEntry> {
+        self.entries.iter_mut().filter_map(|e| e.take()).collect()
     }
 
     pub fn live_count(&self) -> usize {
@@ -1117,7 +1141,7 @@ pub fn dispatch_nt_object_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
         // ----- NtClose -----
         0x0F => {
             let handle = arg0 as Handle;
-            let closed = process_arc.handles.lock().close(handle);
+            let closed = process_arc.close_handle(handle);
             if closed {
                 println!("[OBJMGR] NtClose: handle {} freed", handle);
                 STATUS_SUCCESS

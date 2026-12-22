@@ -193,6 +193,27 @@ pub mod status {
     pub const PROCEDURE_NOT_FOUND: NtStatus = 0xC000_007Au32 as i32;
     pub const PENDING: NtStatus = 0x0000_0103;
     pub const PIPE_BROKEN: NtStatus = 0xC000_014Bu32 as i32;
+    pub const ABANDONED_WAIT_0: NtStatus = 0x0000_0080;
+    pub const BUFFER_OVERFLOW: NtStatus = 0x8000_0005u32 as i32;
+    pub const INVALID_DEVICE_REQUEST: NtStatus = 0xC000_0010u32 as i32;
+    pub const INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
+    pub const INSTANCE_NOT_AVAILABLE: NtStatus = 0xC000_00ABu32 as i32;
+    pub const PIPE_NOT_AVAILABLE: NtStatus = 0xC000_00ACu32 as i32;
+    pub const INVALID_PIPE_STATE: NtStatus = 0xC000_00ADu32 as i32;
+    pub const CONNECTION_RESET: NtStatus = 0xC000_020Du32 as i32;
+    pub const CONNECTION_REFUSED: NtStatus = 0xC000_0236u32 as i32;
+    pub const NETWORK_UNREACHABLE: NtStatus = 0xC000_023Cu32 as i32;
+    pub const INVALID_CONNECTION: NtStatus = 0xC000_0140u32 as i32;
+    pub const PIPE_BUSY: NtStatus = 0xC000_00AEu32 as i32;
+    pub const PIPE_DISCONNECTED: NtStatus = 0xC000_00B0u32 as i32;
+    pub const PIPE_CLOSING: NtStatus = 0xC000_00B1u32 as i32;
+    pub const PIPE_CONNECTED: NtStatus = 0xC000_00B2u32 as i32;
+    pub const PIPE_LISTENING: NtStatus = 0xC000_00B3u32 as i32;
+    pub const INVALID_READ_MODE: NtStatus = 0xC000_00B4u32 as i32;
+    pub const IO_TIMEOUT: NtStatus = 0xC000_00B5u32 as i32;
+    pub const PIPE_EMPTY: NtStatus = 0xC000_00D9u32 as i32;
+    pub const CANCELLED: NtStatus = 0xC000_0120u32 as i32;
+    pub const NOT_FOUND: NtStatus = 0xC000_0225u32 as i32;
     pub const INVALID_IMAGE_FORMAT: NtStatus = 0xC000_007Bu32 as i32;
 
     /// True for success and informational codes.
@@ -317,7 +338,7 @@ pub mod sys {
     pub const VEIL_WAIT_ADDRESS: u32 = BASE + 56;
     /// VEIL_WAKE_ADDRESS(addr).
     pub const VEIL_WAKE_ADDRESS: u32 = BASE + 57;
-    /// VEIL_PIPE(op, a, b, c): named pipes (src/nt/ipc.rs).
+    /// VEIL_PIPE(op, a, b, c): named pipes (src/nt/pipe.rs).
     pub const VEIL_PIPE: u32 = BASE + 58;
     /// VEIL_MUTEX(op, a, b): create (owned, out*) or release (handle).
     pub const VEIL_MUTEX: u32 = BASE + 59;
@@ -441,7 +462,28 @@ pub mod sys {
     /// VEIL_PROCESS_INFO(op, handle, out*, size, arg): what's asked about a
     /// process or thread with no NtQuery class of its own here. Ops: `pinfo::*`.
     pub const VEIL_PROCESS_INFO: u32 = BASE + 102;
-    pub const END: u32 = BASE + 103;
+    /// NtCreateIoCompletion(handle*, access, attributes*, threads).
+    pub const NT_CREATE_IO_COMPLETION: u32 = BASE + 103;
+    /// NtSetIoCompletion(port, key, context, status, information).
+    pub const NT_SET_IO_COMPLETION: u32 = BASE + 104;
+    /// NtRemoveIoCompletionEx(port, entries*, count, removed*, timeout*,
+    /// alertable). Alertable waits are kernel32's (APCs are kept there).
+    pub const NT_REMOVE_IO_COMPLETION_EX: u32 = BASE + 105;
+    /// NtCancelIoFile(file, iosb*): the calling thread's requests.
+    pub const NT_CANCEL_IO_FILE: u32 = BASE + 106;
+    /// NtCancelIoFileEx(file, request iosb* (0: all), iosb*).
+    pub const NT_CANCEL_IO_FILE_EX: u32 = BASE + 107;
+    /// NtCancelSynchronousIoFile(thread, request iosb*, iosb*).
+    pub const NT_CANCEL_SYNCHRONOUS_IO_FILE: u32 = BASE + 108;
+    /// NtFsControlFile(file, event, apc, apc_context, iosb*, code, in*,
+    /// in_length, out*, out_length).
+    pub const NT_FS_CONTROL_FILE: u32 = BASE + 109;
+    /// VEIL_IO_DONE(file, event, context, status, information): an operation
+    /// a DLL did itself (a socket's, a file lock's) has finished before
+    /// returning: the event is set and the file's completion port told, as
+    /// for one the kernel did.
+    pub const VEIL_IO_DONE: u32 = BASE + 110;
+    pub const END: u32 = BASE + 111;
 }
 
 /// The one user's SID, as text (the registry's name for their keys).
@@ -549,6 +591,102 @@ pub mod kmt {
 pub const CURRENT_PROCESS: u64 = u64::MAX;
 /// The pseudo-handle for "this thread" (NtCurrentThread()).
 pub const CURRENT_THREAD: u64 = u64::MAX - 1;
+
+/// One completion a port hands out: FILE_IO_COMPLETION_INFORMATION, laid
+/// out as Win32's OVERLAPPED_ENTRY.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CompletionEntry {
+    pub key: u64,
+    /// The request's ApcContext (its OVERLAPPED).
+    pub context: u64,
+    pub status: u64,
+    pub information: u64,
+}
+
+/// VEIL_SOCKET's overlapped operations (src/nt/sockio.rs).
+pub mod socket {
+    /// The op: (socket, SocketIo*). STATUS_PENDING: it goes on.
+    pub const IO: u64 = 15;
+
+    pub const ACCEPT: u32 = 0;
+    pub const CONNECT: u32 = 1;
+    pub const RECV: u32 = 2;
+    pub const SEND: u32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SocketIo {
+        pub kind: u32,
+        /// MSG_* flags.
+        pub flags: u32,
+        /// WSABUFs: for CONNECT what to send once connected; for ACCEPT two
+        /// that get its own address and the client's.
+        pub buffers: u64,
+        pub count: u64,
+        /// sockaddr*: where to (CONNECT, SEND; 0: the peer), or what gets
+        /// where from (RECV; 0: not wanted), and its length (int*).
+        pub address: u64,
+        pub address_length: u64,
+        /// ACCEPT: the new socket that becomes the connection.
+        pub accept: u64,
+        pub iosb: u64,
+        pub event: u64,
+        pub context: u64,
+    }
+}
+
+/// Named pipes (src/nt/pipe.rs).
+pub mod pipe {
+    // VEIL_PIPE's operations.
+    /// (PipeCreate*, handle out*): a server end.
+    pub const CREATE: u64 = 0;
+    /// (name*, handle out*, access | options << 32): a client end.
+    pub const OPEN: u64 = 1;
+    /// (name*, milliseconds; 0: the pipe's own default, u64::MAX: for ever).
+    pub const WAIT: u64 = 5;
+    /// (server handle, handle out*, access | options << 32): a client end of
+    /// that very instance.
+    pub const OPEN_CLIENT_OF: u64 = 6;
+    /// (handle out*): the NUL device.
+    pub const NUL: u64 = 7;
+    /// (handle out*, 0: input or 1: output): the process's console.
+    pub const CONSOLE: u64 = 8;
+    /// (handle, pid out*, 0: the client's or 1: the server's).
+    pub const PROCESS_ID: u64 = 10;
+
+    /// What NtCreateNamedPipeFile is given.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct PipeCreate {
+        /// "\\\\.\\pipe\\name", NUL-terminated UTF-16; 0: a pipe with no name.
+        pub name: u64,
+        pub access: u32,
+        /// FILE_SHARE_READ: clients may read; FILE_SHARE_WRITE: they may write.
+        pub share: u32,
+        pub disposition: u32,
+        pub options: u32,
+        /// 1: messages; 0: bytes.
+        pub message_type: u32,
+        /// 1: the server's end reads whole messages.
+        pub message_read: u32,
+        /// 1: calls don't wait (PIPE_NOWAIT).
+        pub no_wait: u32,
+        /// u32::MAX: no limit.
+        pub max_instances: u32,
+        pub in_quota: u32,
+        pub out_quota: u32,
+        /// WaitNamedPipe's default, in 100 ns units.
+        pub timeout: u64,
+    }
+
+    // FSCTL_PIPE_*
+    pub const FSCTL_DISCONNECT: u32 = 0x11_0004;
+    pub const FSCTL_LISTEN: u32 = 0x11_0008;
+    pub const FSCTL_WAIT: u32 = 0x11_0018;
+    pub const FSCTL_PEEK: u32 = 0x11_400C;
+    pub const FSCTL_TRANSCEIVE: u32 = 0x11_C017;
+}
 
 /// VEIL_CREATE_THREAD's result.
 #[repr(C)]
@@ -746,6 +884,8 @@ pub mod file {
     // CreateOptions
     pub const DIRECTORY_FILE: u32 = 0x0001;
     pub const NON_DIRECTORY_FILE: u32 = 0x0040;
+    pub const SYNCHRONOUS_IO_ALERT: u32 = 0x0010;
+    pub const SYNCHRONOUS_IO_NONALERT: u32 = 0x0020;
     pub const DELETE_ON_CLOSE: u32 = 0x1000;
     // IO_STATUS_BLOCK.Information after a create
     pub const SUPERSEDED: u64 = 0;
@@ -777,6 +917,15 @@ pub mod file {
     pub const RENAME_INFORMATION: u32 = 10;
     pub const DISPOSITION_INFORMATION: u32 = 13;
     pub const POSITION_INFORMATION: u32 = 14;
+    pub const MODE_INFORMATION: u32 = 16;
+    pub const PIPE_INFORMATION: u32 = 23;
+    pub const PIPE_LOCAL_INFORMATION: u32 = 24;
+    /// { port handle, key }: bind the file to a completion port.
+    pub const COMPLETION_INFORMATION: u32 = 30;
+    /// SetFileCompletionNotificationModes' flags.
+    pub const IO_COMPLETION_NOTIFICATION_INFORMATION: u32 = 41;
+    /// The same as 30, but over a binding there is (or off, with port 0).
+    pub const REPLACE_COMPLETION_INFORMATION: u32 = 61;
     pub const ALLOCATION_INFORMATION: u32 = 19;
     pub const END_OF_FILE_INFORMATION: u32 = 20;
     /// FILE_DIRECTORY_INFORMATION's fixed part (the name follows at 64).

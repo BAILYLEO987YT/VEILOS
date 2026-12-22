@@ -18,7 +18,6 @@ fn main() {
     for (name, n) in ordinals {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{n}");
     }
-    // Not offered yet: sharing a socket with another process, overlapped results.
+    // Not offered yet: sharing a socket with another process.
     println!("cargo:rustc-cdylib-link-arg=/EXPORT:WSADuplicateSocketW=kernel32.VeilSocketUnsupported");
-    println!("cargo:rustc-cdylib-link-arg=/EXPORT:WSAGetOverlappedResult=kernel32.VeilCryptUnsupported");
 }

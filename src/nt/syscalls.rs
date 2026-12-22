@@ -42,8 +42,25 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     }
     let s = match id as u32 {
         sys::NT_TERMINATE_PROCESS => terminate_process(&proc, a0, a1 as NtStatus),
-        sys::NT_WRITE_FILE => io(&proc, a0, true),
-        sys::NT_READ_FILE => io(&proc, a0, false),
+        sys::NT_WRITE_FILE => io(&proc, a0, a1, a2, a3, true),
+        sys::NT_READ_FILE => io(&proc, a0, a1, a2, a3, false),
+        sys::NT_CREATE_IO_COMPLETION => {
+            if ptr_ok(a0, 8) {
+                let port = KernelObjectRef::Port(Arc::new(crate::nt::io::PortHandle::new()));
+                let h = proc.handles.lock().allocate_ref(port, a1 as u32, 0);
+                unsafe { *(a0 as *mut u64) = h as u64 };
+                status::SUCCESS
+            } else {
+                status::ACCESS_VIOLATION
+            }
+        }
+        sys::NT_SET_IO_COMPLETION => crate::nt::io::set_completion(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_REMOVE_IO_COMPLETION_EX => crate::nt::io::remove_completions(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_CANCEL_IO_FILE => crate::nt::io::cancel_io(&proc, a0, 0, a1, true),
+        sys::NT_CANCEL_IO_FILE_EX => crate::nt::io::cancel_io(&proc, a0, a1, a2, false),
+        sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => crate::nt::io::cancel_synchronous(&proc, a0, a1, a2),
+        sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
+        sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_CLOSE => close(&proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),
         sys::NT_ALLOCATE_VIRTUAL_MEMORY => allocate_vm(&proc, a0, a1, a3),
@@ -58,7 +75,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         sys::NT_QUERY_INFORMATION_FILE => {
             let class = stack(4).unwrap_or(0) as u32;
-            let r = match crate::nt::ipc::pipe_query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
+            let r = match crate::nt::pipe::query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
                 Some(r) => r,
                 None => with_file(&proc, a0, |f| crate::nt::file::query_information(f, a1, a2, a3 as u32 as usize, class)),
             };
@@ -67,9 +84,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
             r
         }
-        sys::NT_SET_INFORMATION_FILE => with_file(&proc, a0, |f| {
-            crate::nt::file::set_information(f, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32)
-        }),
+        sys::NT_SET_INFORMATION_FILE => set_file(&proc, a0, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32),
         sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, crate::nt::file::query_directory),
         sys::NT_QUERY_ATTRIBUTES_FILE => {
             let r = crate::nt::file::query_attributes(a0, a1);
@@ -77,7 +92,10 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             r
         }
         sys::NT_DELETE_FILE => crate::nt::file::delete(a0),
-        sys::NT_FLUSH_BUFFERS_FILE => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
+        sys::NT_FLUSH_BUFFERS_FILE => match object(&proc, a0) {
+            Some(KernelObjectRef::Pipe(end)) => crate::nt::pipe::flush(&proc, end, a1),
+            _ => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
+        },
         sys::NT_DEVICE_IO_CONTROL_FILE => match object(&proc, a0) {
             Some(KernelObjectRef::Device(d)) => crate::nt::ntos::io::program_device_control(
                 &d,
@@ -138,7 +156,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_D3DKMT => crate::nt::dxgk::kmt::call(&proc, a0, a1),
         sys::VEIL_CREATE_THREAD => crate::nt::process::create_thread(&proc, a0, a1, a2, a3),
         sys::VEIL_CREATE_PROCESS => crate::nt::process::create_process(&proc, a0, a1),
-        sys::VEIL_CREATE_PIPE => crate::nt::process::create_pipe(&proc, a0, a1, a2),
+        sys::VEIL_CREATE_PIPE => crate::nt::pipe::create_anonymous(&proc, a0, a1, a2),
         sys::NT_QUERY_VOLUME_INFORMATION_FILE => crate::nt::process::query_volume(&proc, a0, a1, a2, a3),
         sys::NT_SET_INFORMATION_OBJECT => {
             // ObjectHandleFlagInformation { Inherit: u8, ProtectFromClose: u8 }
@@ -224,9 +242,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_MAP_VIEW => map_view(&proc, a0, a1, a2, a3),
         sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2),
         sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2),
-        sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(a0, a1, a2, a3),
-        sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(a0),
-        sys::VEIL_PIPE => crate::nt::ipc::pipe_call(&proc, a0, a1, a2, a3),
+        sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
+        sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(&proc, a0),
+        sys::VEIL_PIPE => crate::nt::pipe::call(&proc, a0, a1, a2, a3),
         sys::VEIL_MUTEX => crate::nt::ipc::mutex_call(&proc, a0, a1, a2),
         sys::VEIL_SYSINFO => crate::nt::ipc::sys_info(a0, a1, a2),
         sys::VEIL_UNMAP_VIEW => unmap_view(&proc, a0),
@@ -375,14 +393,80 @@ fn with_file(proc: &Process, handle: u64, f: impl FnOnce(&crate::nt::file::FileO
     }
 }
 
-/// NtReadFile / NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext,
-/// IoStatusBlock, Buffer, Length, ByteOffset, Key). Synchronous.
-fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
-    // Stack arguments first: the per-CPU user RSP they're read through is
-    // another thread's once this one waits.
-    let (Some(iosb), Some(buffer), Some(length)) = (stack(4), stack(5), stack(6)) else {
+/// NtSetInformationFile: what's asked of the file's I/O (its completion
+/// port), then of the pipe or file itself.
+fn set_file(proc: &Process, h: u64, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
+    let Some(obj) = object(proc, h) else { return status::INVALID_HANDLE };
+    if let Some(s) = crate::nt::io::file_io(&obj).and_then(|io| io.set_information(proc, info, length, class)) {
+        if ptr_ok(iosb, 16) {
+            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: 0 } };
+        }
+        return s;
+    }
+    match obj {
+        KernelObjectRef::File(f) => crate::nt::file::set_information(&f, iosb, info, length, class),
+        KernelObjectRef::Pipe(p) if class == nt_abi::file::PIPE_INFORMATION => crate::nt::pipe::set_modes(&p, iosb, info, length),
+        KernelObjectRef::Pipe(_) => status::INVALID_PARAMETER,
+        _ => status::OBJECT_TYPE_MISMATCH,
+    }
+}
+
+/// NtFsControlFile(file, event, apc, apc_context, iosb*, code, in*,
+/// in_length, out*, out_length).
+fn fs_control(proc: &Process, h: u64, event: u64, apc: u64, context: u64) -> NtStatus {
+    let (Some(iosb), Some(code), Some(input), Some(in_len), Some(output), Some(out_len)) =
+        (stack(4), stack(5), stack(6), stack(7), stack(8), stack(9))
+    else {
         return status::ACCESS_VIOLATION;
     };
+    if apc != 0 {
+        return status::NOT_IMPLEMENTED;
+    }
+    let who = crate::nt::pipe::Caller { iosb, event, context };
+    crate::nt::pipe::control(proc, h, who, code as u32, (input, in_len as u32 as usize), (output, out_len as u32 as usize))
+}
+
+/// NtReadFile / NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext,
+/// IoStatusBlock, Buffer, Length, ByteOffset, Key). Only a pipe's can wait
+/// (nt/pipe.rs); everything else is done when this returns, and the event and
+/// the file's completion port are told so. Completion routines aren't run.
+fn io(proc: &Process, handle: u64, event: u64, apc: u64, context: u64, writing: bool) -> NtStatus {
+    // Stack arguments first: the per-CPU user RSP they're read through is
+    // another thread's once this one waits.
+    let Some(iosb) = stack(4) else { return status::ACCESS_VIOLATION };
+    if apc != 0 {
+        return status::NOT_IMPLEMENTED;
+    }
+    let obj = match object(proc, handle) {
+        Some(o) => o,
+        None => return status::INVALID_HANDLE,
+    };
+    if event == 0 && context == 0 || matches!(obj, KernelObjectRef::Pipe(_)) {
+        return io_on(proc, obj, handle, crate::nt::pipe::Caller { iosb, event, context }, writing);
+    }
+    let file = crate::nt::io::file_io(&obj);
+    let event = match crate::nt::io::begin_event(proc, event) {
+        Ok(e) => e,
+        Err(s) => return s,
+    };
+    let s = io_on(proc, obj, handle, crate::nt::pipe::Caller { iosb, event: 0, context: 0 }, writing);
+    let n = if ptr_ok(iosb, 16) { unsafe { (*(iosb as *const IoStatusBlock)).information } } else { 0 };
+    match file {
+        Some(f) => f.ended_now(event.as_deref(), context, s, n),
+        None => {
+            if let Some(e) = event {
+                e.set();
+            }
+        }
+    }
+    s
+}
+
+fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe::Caller, writing: bool) -> NtStatus {
+    // Stack arguments first: the per-CPU user RSP they're read through is
+    // another thread's once this one waits.
+    let iosb = who.iosb;
+    let (Some(buffer), Some(length)) = (stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let offset = stack(7).unwrap_or(0);
     let length = length as u32 as usize;
     if !ptr_ok(buffer, length) || !ptr_ok(iosb, core::mem::size_of::<IoStatusBlock>()) {
@@ -400,38 +484,29 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
         };
         crate::serial_println!("[IO] pid {}: write {:#x} {} bytes at {} {:?}", proc.pid, handle, length, at, text);
     }
-    match object(proc, handle) {
-        Some(KernelObjectRef::File(f)) if writing => crate::nt::file::write(&f, iosb, buffer, length, offset),
-        Some(KernelObjectRef::File(f)) => crate::nt::file::read(&f, iosb, buffer, length, offset),
-        Some(KernelObjectRef::Null) => {
+    match obj {
+        KernelObjectRef::File(f) if writing => crate::nt::file::write(&f, iosb, buffer, length, offset),
+        KernelObjectRef::File(f) => crate::nt::file::read(&f, iosb, buffer, length, offset),
+        KernelObjectRef::Null => {
             let (s, n) = if writing { (status::SUCCESS, length) } else { (status::END_OF_FILE, 0) };
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
             s
         }
-        Some(KernelObjectRef::Duplex(end)) => {
-            let (s, n) = end.io(buffer, length, writing);
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
-            s
-        }
-        Some(KernelObjectRef::Pipe(end)) => {
-            let (s, n) = crate::nt::process::pipe_io(&end, buffer, length, writing);
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
-            s
-        }
-        Some(KernelObjectRef::ConsoleBuffer(b)) if writing => {
+        KernelObjectRef::Pipe(end) => crate::nt::pipe::read_write(proc, end, who, buffer, length, writing),
+        KernelObjectRef::ConsoleBuffer(b) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
             b.write_utf8(&data);
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: length as u64 } };
             status::SUCCESS
         }
-        Some(KernelObjectRef::ConsoleBuffer(_)) => 0xC000_0010u32 as NtStatus, // STATUS_INVALID_DEVICE_REQUEST
-        Some(KernelObjectRef::Console(console)) if writing => {
+        KernelObjectRef::ConsoleBuffer(_) => 0xC000_0010u32 as NtStatus, // STATUS_INVALID_DEVICE_REQUEST
+        KernelObjectRef::Console(console) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
             console.write(&data);
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: length as u64 } };
             status::SUCCESS
         }
-        Some(KernelObjectRef::Console(console)) => {
+        KernelObjectRef::Console(console) => {
             if length == 0 {
                 return status::SUCCESS;
             }
@@ -455,8 +530,7 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
             }
             status::SUCCESS
         }
-        Some(_) => status::OBJECT_TYPE_MISMATCH,
-        None => status::INVALID_HANDLE,
+        _ => status::OBJECT_TYPE_MISMATCH,
     }
 }
 
@@ -481,9 +555,8 @@ fn delay_execution(interval: u64) -> NtStatus {
         }
         return status::SUCCESS;
     }
-    while crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) < until {
+    if let Err(crate::sched::futex::Waited::Stopped) = crate::sched::futex::wait_any(&[], || None::<()>, Some(until)) {
         crate::exec::loader::kill_if_requested();
-        wait_a_little();
     }
     status::SUCCESS
 }
@@ -503,6 +576,13 @@ pub struct WaitNote {
 impl WaitNote {
     pub fn new(what: &'static str) -> Self {
         Self { what, rsp: crate::arch::smp::current_syscall_user_rsp(), next_ms: crate::arch::time::now_ms() + 15_000, every_ms: 30_000 }
+    }
+
+    /// How long (in TICKS) to sleep at most: until the deadline, or the next note.
+    pub fn until(&self, deadline: Option<u64>) -> u64 {
+        let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let note = now + self.next_ms.saturating_sub(crate::arch::time::now_ms()).max(1);
+        deadline.map_or(note, |d| d.min(note))
     }
 
     pub fn tick(&mut self) {
@@ -548,7 +628,7 @@ fn close(proc: &Process, handle: u64) -> NtStatus {
         return if crate::nt::registry::close_handle(proc.pid, handle) { status::SUCCESS } else { status::INVALID_HANDLE };
     }
     match u32::try_from(handle) {
-        Ok(h) if proc.handles.lock().close(h) => status::SUCCESS,
+        Ok(h) if proc.close_handle(h) => status::SUCCESS,
         _ => status::INVALID_HANDLE,
     }
 }

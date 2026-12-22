@@ -13,7 +13,8 @@ extern crate alloc;
 mod dllrt;
 
 use alloc::vec::Vec;
-use nt_abi::NtStatus;
+use nt_abi::socket::{self as socket_abi, SocketIo};
+use nt_abi::{status, NtStatus};
 
 type Socket = u64;
 type Bool = i32;
@@ -33,6 +34,7 @@ unsafe extern "system" {
     fn CloseHandle(h: u64) -> Bool;
     fn SetHandleInformation(h: u64, mask: u32, flags: u32) -> Bool;
     fn CreateEventW(sa: usize, manual: Bool, initial: Bool, name: *const u16) -> u64;
+    fn GetOverlappedResult(file: u64, overlapped: *const u8, moved: *mut u32, wait: Bool) -> Bool;
     fn SetEvent(h: u64) -> Bool;
     fn ResetEvent(h: u64) -> Bool;
     fn WaitForMultipleObjectsEx(n: u32, handles: *const u64, all: Bool, ms: u32, alertable: Bool) -> u32;
@@ -56,6 +58,16 @@ const WSAEPROTONOSUPPORT: u32 = 10043;
 const WSAESOCKTNOSUPPORT: u32 = 10044;
 const WSAEOPNOTSUPP: u32 = 10045;
 const WSAEAFNOSUPPORT: u32 = 10047;
+const WSAEMSGSIZE: u32 = 10040;
+const WSAENETUNREACH: u32 = 10051;
+const WSAECONNRESET: u32 = 10054;
+const WSAENOBUFS: u32 = 10055;
+const WSAENOTCONN: u32 = 10057;
+const WSAESHUTDOWN: u32 = 10058;
+const WSAETIMEDOUT: u32 = 10060;
+const WSAECONNREFUSED: u32 = 10061;
+const WSA_IO_PENDING: u32 = 997;
+const MSG_PARTIAL: u32 = 0x8000;
 const WSAVERNOTSUPPORTED: u32 = 10092;
 const WSANOTINITIALISED: u32 = 10093;
 const WSATYPE_NOT_FOUND: u32 = 10109;
@@ -377,25 +389,182 @@ unsafe fn wsabuf(bufs: *const u8, i: usize) -> (u32, *mut u8) {
     unsafe { (*(bufs.add(i * 16) as *const u32), *(bufs.add(i * 16 + 8) as *const *mut u8)) }
 }
 
-/// Overlapped I/O isn't offered yet: these complete before returning, and
-/// say so through the OVERLAPPED too.
-unsafe fn finish_overlapped(overlapped: *mut u8, n: u32) {
-    if !overlapped.is_null() {
-        unsafe {
-            *(overlapped as *mut u64) = 0;
-            *(overlapped.add(8) as *mut u64) = n as u64;
-            let event = *(overlapped.add(24) as *const u64);
-            if event != 0 {
-                SetEvent(event & !1);
+/// An overlapped operation: how it began, as its functions say it: Ok (it
+/// has finished, `n` bytes) or an error, which may be WSA_IO_PENDING.
+unsafe fn begin(s: Socket, overlapped: *mut u8, mut io: SocketIo) -> Result<u32, u32> {
+    let o = overlapped as *mut u64;
+    unsafe {
+        *o = status::PENDING as u64;
+        *o.add(1) = 0;
+        // The low bit of the event asks for no packet.
+        let event = *o.add(3);
+        io.iosb = o as u64;
+        io.event = event & !1;
+        io.context = if event & 1 != 0 { 0 } else { o as u64 };
+    }
+    match unsafe { VeilSocket(socket_abi::IO, s, &io as *const SocketIo as u64, 0, 0, 0) } {
+        status::PENDING => {
+            unsafe { SetLastError(WSA_IO_PENDING) };
+            Err(WSA_IO_PENDING)
+        }
+        status::BUFFER_OVERFLOW => {
+            unsafe { SetLastError(WSAEMSGSIZE) };
+            Err(WSAEMSGSIZE)
+        }
+        r if r >= 0 => Ok(unsafe { *o.add(1) } as u32),
+        r => {
+            let e = error_of(r);
+            unsafe {
+                *o = 0xC000_0001; // it isn't pending
+                SetLastError(e);
             }
+            Err(e)
         }
     }
 }
+
+/// The same for the WSASend family: `moved` gets the bytes.
+unsafe fn transfer(s: Socket, overlapped: *mut u8, moved: *mut u32, io: SocketIo) -> i32 {
+    match unsafe { begin(s, overlapped, io) } {
+        Ok(n) => {
+            if !moved.is_null() {
+                unsafe { *moved = n };
+            }
+            0
+        }
+        Err(_) => SOCKET_ERROR,
+    }
+}
+
+/// A receive's flags are cleared if it finishes at once, and never after its
+/// call has returned: libuv keeps them on its stack.
+unsafe fn received(r: i32, flags: *mut u32) -> i32 {
+    if r == 0 && !flags.is_null() {
+        unsafe { *flags = 0 };
+    }
+    r
+}
+
+/// The Winsock error for the status an overlapped operation ended with.
+fn ended_error(s: NtStatus) -> u32 {
+    match s {
+        s if s >= 0 => 0,
+        status::CANCELLED => 995, // WSA_OPERATION_ABORTED
+        status::CONNECTION_RESET => WSAECONNRESET,
+        status::CONNECTION_REFUSED => WSAECONNREFUSED,
+        status::IO_TIMEOUT => WSAETIMEDOUT,
+        status::INVALID_CONNECTION => WSAENOTCONN,
+        status::PIPE_DISCONNECTED => WSAESHUTDOWN,
+        status::NETWORK_UNREACHABLE => WSAENETUNREACH,
+        status::INSUFFICIENT_RESOURCES => WSAENOBUFS,
+        status::ACCESS_VIOLATION => WSAEFAULT,
+        status::BUFFER_OVERFLOW => WSAEMSGSIZE,
+        _ => WSAEINVAL,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn WSAGetOverlappedResult(s: Socket, overlapped: *mut u8, moved: *mut u32, wait: Bool, flags: *mut u32) -> Bool {
+    if get_opt(s, OPT_TYPE).is_err() {
+        return 0;
+    }
+    if overlapped.is_null() || moved.is_null() || flags.is_null() {
+        unsafe { SetLastError(WSAEFAULT) };
+        return 0;
+    }
+    // (This leaves WSA_IO_INCOMPLETE if it's still going.)
+    unsafe { GetOverlappedResult(s, overlapped, moved, wait) };
+    let st = unsafe { core::ptr::read_volatile(overlapped as *const u64) } as u32 as NtStatus;
+    if st == status::PENDING {
+        return 0;
+    }
+    unsafe { *flags = if st == status::BUFFER_OVERFLOW { MSG_PARTIAL } else { 0 } };
+    match ended_error(st) {
+        0 => 1,
+        e => {
+            unsafe { SetLastError(e) };
+            0
+        }
+    }
+}
+
+// -----| Microsoft's extensions |-----
+//
+// Programs get these through WSAIoctl; there's no mswsock.dll here.
+
+/// `received`, if the call finishes at once, gets 0: the first data of the
+/// connection isn't waited for, so `room` for it must be 0.
+#[allow(non_snake_case)]
+unsafe extern "system" fn AcceptEx(s: Socket, accept: Socket, buffer: *mut u8, room: u32, own_len: u32, client_len: u32, received: *mut u32, overlapped: *mut u8) -> Bool {
+    if overlapped.is_null() || own_len < 32 || client_len < 32 {
+        unsafe { SetLastError(WSAEINVAL) };
+        return 0;
+    }
+    if room != 0 {
+        let _ = sys(OP_UNKNOWN, s, room as u64, 0, 0, 0);
+        unsafe { SetLastError(WSAEOPNOTSUPP) };
+        return 0;
+    }
+    let buffers = [(own_len as u64, buffer as u64), (client_len as u64, buffer as u64 + own_len as u64)];
+    let io = SocketIo { kind: socket_abi::ACCEPT, buffers: buffers.as_ptr() as u64, count: 2, accept, ..Default::default() };
+    (unsafe { transfer(s, overlapped, received, io) } == 0) as Bool
+}
+
+#[allow(non_snake_case)]
+unsafe extern "system" fn GetAcceptExSockaddrs(buffer: *mut u8, room: u32, own_len: u32, _client_len: u32, own: *mut *mut u8, own_size: *mut i32, client: *mut *mut u8, client_size: *mut i32) {
+    unsafe {
+        *own = buffer.add(room as usize);
+        *own_size = 16;
+        *client = buffer.add(room as usize + own_len as usize);
+        *client_size = 16;
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe extern "system" fn ConnectEx(s: Socket, name: *const u8, len: i32, buffer: *const u8, length: u32, sent: *mut u32, overlapped: *mut u8) -> Bool {
+    if overlapped.is_null() {
+        unsafe { SetLastError(WSAEINVAL) };
+        return 0;
+    }
+    if check_name(name, len).is_err() {
+        return 0;
+    }
+    let first = (length as u64, buffer as u64);
+    let io = SocketIo {
+        kind: socket_abi::CONNECT,
+        address: name as u64,
+        buffers: &first as *const _ as u64,
+        count: (!buffer.is_null()) as u64,
+        ..Default::default()
+    };
+    (unsafe { transfer(s, overlapped, sent, io) } == 0) as Bool
+}
+
+/// The function a GUID (in memory order) names, for
+/// SIO_GET_EXTENSION_FUNCTION_POINTER.
+fn extension(guid: &[u8; 16]) -> Option<usize> {
+    const TAIL: [u8; 14] = [0x36, 0xB5, 0xAC, 0xCB, 0xCF, 0x11, 0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92];
+    // {25A207B9-DDF3-4660-8EE9-76E58C74063E}
+    const CONNECT_EX: [u8; 16] = [0xB9, 0x07, 0xA2, 0x25, 0xF3, 0xDD, 0x60, 0x46, 0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E];
+    // {B5367DFx-CBAC-11CF-95CA-00805F48A192}
+    match (guid[0], guid[1] == 0x7D && guid[2..] == TAIL) {
+        (0xF1, true) => Some(AcceptEx as *const () as usize),
+        (0xF2, true) => Some(GetAcceptExSockaddrs as *const () as usize),
+        _ if *guid == CONNECT_EX => Some(ConnectEx as *const () as usize),
+        _ => None,
+    }
+}
+
+// -----| sending and receiving in pieces |-----
 
 #[no_mangle]
 pub unsafe extern "system" fn WSASend(s: Socket, bufs: *const u8, count: u32, sent: *mut u32, flags: u32, overlapped: *mut u8, routine: usize) -> i32 {
     if routine != 0 {
         return fail(WSAEOPNOTSUPP);
+    }
+    if !overlapped.is_null() {
+        let io = SocketIo { kind: socket_abi::SEND, flags, buffers: bufs as u64, count: count as u64, ..Default::default() };
+        return unsafe { transfer(s, overlapped, sent, io) };
     }
     let mut total = 0u32;
     for i in 0..count as usize {
@@ -412,7 +581,6 @@ pub unsafe extern "system" fn WSASend(s: Socket, bufs: *const u8, count: u32, se
     if !sent.is_null() {
         unsafe { *sent = total };
     }
-    unsafe { finish_overlapped(overlapped, total) };
     0
 }
 
@@ -420,6 +588,11 @@ pub unsafe extern "system" fn WSASend(s: Socket, bufs: *const u8, count: u32, se
 pub unsafe extern "system" fn WSARecv(s: Socket, bufs: *const u8, count: u32, got: *mut u32, flags: *mut u32, overlapped: *mut u8, routine: usize) -> i32 {
     if routine != 0 {
         return fail(WSAEOPNOTSUPP);
+    }
+    if !overlapped.is_null() {
+        let how = if flags.is_null() { 0 } else { unsafe { *flags } };
+        let io = SocketIo { kind: socket_abi::RECV, flags: how, buffers: bufs as u64, count: count as u64, ..Default::default() };
+        return unsafe { received(transfer(s, overlapped, got, io), flags) };
     }
     // One buffer at a time: a stream gives what it has into the first.
     let f = if flags.is_null() { 0 } else { (unsafe { *flags }) as i32 };
@@ -434,13 +607,22 @@ pub unsafe extern "system" fn WSARecv(s: Socket, bufs: *const u8, count: u32, go
     if !flags.is_null() {
         unsafe { *flags = 0 };
     }
-    unsafe { finish_overlapped(overlapped, n as u32) };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn WSASendTo(s: Socket, bufs: *const u8, count: u32, sent: *mut u32, flags: u32, to: *const u8, tolen: i32, overlapped: *mut u8, routine: usize) -> i32 {
-    if routine != 0 || count != 1 {
+    if routine != 0 {
+        return fail(WSAEOPNOTSUPP);
+    }
+    if !overlapped.is_null() {
+        if !to.is_null() && tolen < 16 {
+            return fail(WSAEFAULT);
+        }
+        let io = SocketIo { kind: socket_abi::SEND, flags, buffers: bufs as u64, count: count as u64, address: to as u64, ..Default::default() };
+        return unsafe { transfer(s, overlapped, sent, io) };
+    }
+    if count != 1 {
         return fail(WSAEOPNOTSUPP);
     }
     let (len, p) = unsafe { wsabuf(bufs, 0) };
@@ -451,13 +633,31 @@ pub unsafe extern "system" fn WSASendTo(s: Socket, bufs: *const u8, count: u32, 
     if !sent.is_null() {
         unsafe { *sent = n as u32 };
     }
-    unsafe { finish_overlapped(overlapped, n as u32) };
     0
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn WSARecvFrom(s: Socket, bufs: *const u8, count: u32, got: *mut u32, flags: *mut u32, from: *mut u8, fromlen: *mut i32, overlapped: *mut u8, routine: usize) -> i32 {
-    if routine != 0 || count != 1 {
+    if routine != 0 {
+        return fail(WSAEOPNOTSUPP);
+    }
+    if !overlapped.is_null() {
+        if !from.is_null() && (fromlen.is_null() || unsafe { *fromlen } < 16) {
+            return fail(WSAEFAULT);
+        }
+        let how = if flags.is_null() { 0 } else { unsafe { *flags } };
+        let io = SocketIo {
+            kind: socket_abi::RECV,
+            flags: how,
+            buffers: bufs as u64,
+            count: count as u64,
+            address: from as u64,
+            address_length: fromlen as u64,
+            ..Default::default()
+        };
+        return unsafe { received(transfer(s, overlapped, got, io), flags) };
+    }
+    if count != 1 {
         return fail(WSAEOPNOTSUPP);
     }
     let (len, p) = unsafe { wsabuf(bufs, 0) };
@@ -471,7 +671,6 @@ pub unsafe extern "system" fn WSARecvFrom(s: Socket, bufs: *const u8, count: u32
     if !flags.is_null() {
         unsafe { *flags = 0 };
     }
-    unsafe { finish_overlapped(overlapped, n as u32) };
     0
 }
 
@@ -680,8 +879,7 @@ pub unsafe extern "system" fn ioctlsocket(s: Socket, cmd: i32, arg: *mut u32) ->
     }
 }
 
-/// FIONBIO and FIONREAD as WSAIoctl. Extension functions (AcceptEx,
-/// ConnectEx) aren't offered yet: asking for them fails, saying so.
+const SIO_GET_EXTENSION_FUNCTION_POINTER: i32 = 0xC800_0006u32 as i32;
 const SIO_BASE_HANDLE: i32 = 0x4800_0022;
 const SIO_BSP_HANDLE_POLL: i32 = 0x4800_001D;
 /// Fails in the kernel, leaving the number in a syscall trace.
@@ -700,6 +898,24 @@ pub unsafe extern "system" fn WSAIoctl(s: Socket, code: u32, input: *const u8, i
                 unsafe { *returned = 4 };
             }
             r
+        }
+        SIO_GET_EXTENSION_FUNCTION_POINTER if in_len >= 16 && !input.is_null() && out_len >= 8 && !output.is_null() => {
+            if get_opt(s, OPT_TYPE).is_err() {
+                return SOCKET_ERROR;
+            }
+            let guid = unsafe { *(input as *const [u8; 16]) };
+            let Some(f) = extension(&guid) else {
+                // TransmitFile and the rest: the trace shows which.
+                let _ = sys(OP_UNKNOWN, s, code as u64, u64::from_le_bytes(guid[..8].try_into().unwrap()), 0, 0);
+                return fail(WSAEINVAL);
+            };
+            unsafe {
+                (output as *mut usize).write_unaligned(f);
+                if !returned.is_null() {
+                    *returned = 8;
+                }
+            }
+            0
         }
         // No layered providers here: a socket is its own base.
         SIO_BASE_HANDLE | SIO_BSP_HANDLE_POLL if out_len >= 8 && !output.is_null() => {

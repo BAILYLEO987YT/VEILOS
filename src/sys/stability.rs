@@ -166,7 +166,7 @@ impl KernelFuzzer {
                 if let Some(proc) = PROCESSOR.lock().get_active() {
                     let obj = OBJECT_MANAGER.lock().create_event(None, rng.next_bool(), rng.next_bool());
                     let h   = proc.handles.lock().allocate_event(obj, EVENT_ALL_ACCESS);
-                    let _ = proc.handles.lock().close(h);
+                    let _ = proc.close_handle(h);
                 }
             }
 

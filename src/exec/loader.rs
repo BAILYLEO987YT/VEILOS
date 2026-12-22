@@ -1271,10 +1271,13 @@ pub fn on_process_exit(process: &Arc<Process>) {
     }
     // A native app's files (native/file.rs) are closed and written back.
     process.subsystem.on_exit(process);
-    match process.handles.try_lock() {
-        Some(mut h) => { h.close_all(); }
-        None => crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid),
+    // Its unfinished I/O first: none of it ends in its memory from here on.
+    process.io.close();
+    let handles = process.handles.try_lock().map(|mut h| h.take_all());
+    if handles.is_none() {
+        crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid);
     }
+    drop(handles);
     if let Some(mut vad) = process.vad.try_lock() { vad.release_all(); }
     process.linker.lock().take();
 

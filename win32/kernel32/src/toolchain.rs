@@ -251,12 +251,6 @@ pub extern "system" fn VeilHresultNotImpl() -> i32 {
     0x8000_4001u32 as i32
 }
 
-/// Named pipe transactions: not here.
-#[no_mangle]
-pub extern "system" fn TransactNamedPipe(_pipe: usize, _in: *const u8, _in_len: u32, _out: *mut u8, _out_len: u32, _read: *mut u32, _ov: usize) -> i32 {
-    VeilCryptUnsupported() as i32
-}
-
 /// Freeing what a call that isn't supported never handed out: nothing to do.
 #[no_mangle]
 pub extern "system" fn VeilNothingToFree() -> u32 {
@@ -307,14 +301,12 @@ pub extern "system" fn UnlockFile(_h: Handle, _lo: u32, _hi: u32, _n_lo: u32, _n
 
 #[no_mangle]
 pub extern "system" fn LockFileEx(h: Handle, _flags: u32, _reserved: u32, _n_lo: u32, _n_hi: u32, overlapped: usize) -> Bool {
-    crate::iocp::complete(h, overlapped, 0, 0, true);
-    1
+    crate::iocp::done(h, overlapped, 0)
 }
 
 #[no_mangle]
 pub extern "system" fn UnlockFileEx(h: Handle, _reserved: u32, _n_lo: u32, _n_hi: u32, overlapped: usize) -> Bool {
-    crate::iocp::complete(h, overlapped, 0, 0, true);
-    1
+    crate::iocp::done(h, overlapped, 0)
 }
 
 /// Another handle to the same open file.
@@ -367,18 +359,6 @@ pub unsafe extern "system" fn GetDiskFreeSpaceA(root: *const u8, spc: *mut u32, 
 pub unsafe extern "system" fn GetDiskFreeSpaceExA(root: *const u8, avail: *mut u64, total: *mut u64, free: *mut u64) -> Bool {
     let w = unsafe { widen(root) };
     unsafe { crate::system::GetDiskFreeSpaceExW(if root.is_null() { core::ptr::null() } else { w.as_ptr() }, avail, total, free) }
-}
-
-// -----| named-pipe queries |-----
-
-#[no_mangle]
-pub unsafe extern "system" fn GetNamedPipeInfo(_h: Handle, flags: *mut u32, out_size: *mut u32, in_size: *mut u32, max: *mut u32) -> Bool {
-    for (p, v) in [(flags, 0), (out_size, 65536), (in_size, 65536), (max, 1)] {
-        if !p.is_null() {
-            unsafe { *p = v };
-        }
-    }
-    1
 }
 
 // -----| networking and security, until there are sockets (S4) |-----

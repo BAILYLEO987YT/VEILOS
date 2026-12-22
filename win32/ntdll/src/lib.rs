@@ -133,6 +133,14 @@ syscall_stubs! {
     VeilProcessInfo, ZwVeilProcessInfo => sys::VEIL_PROCESS_INFO;
     NtOpenThread, ZwOpenThread => sys::NT_OPEN_THREAD;
     NtQuerySection, ZwQuerySection => sys::NT_QUERY_SECTION;
+    NtCreateIoCompletion, ZwCreateIoCompletion => sys::NT_CREATE_IO_COMPLETION;
+    NtSetIoCompletion, ZwSetIoCompletion => sys::NT_SET_IO_COMPLETION;
+    NtRemoveIoCompletionEx, ZwRemoveIoCompletionEx => sys::NT_REMOVE_IO_COMPLETION_EX;
+    NtCancelIoFile, ZwCancelIoFile => sys::NT_CANCEL_IO_FILE;
+    NtCancelIoFileEx, ZwCancelIoFileEx => sys::NT_CANCEL_IO_FILE_EX;
+    NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile => sys::NT_CANCEL_SYNCHRONOUS_IO_FILE;
+    NtFsControlFile, ZwFsControlFile => sys::NT_FS_CONTROL_FILE;
+    VeilIoDone, ZwVeilIoDone => sys::VEIL_IO_DONE;
 }
 
 #[unsafe(naked)]
@@ -195,13 +203,22 @@ pub unsafe extern "system" fn ZwFreeVirtualMemory(_process: u64, _base: *mut usi
 pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
     match s {
         status::SUCCESS => 0,                   // ERROR_SUCCESS
-        status::TIMEOUT => 258,                 // WAIT_TIMEOUT
+        status::TIMEOUT => 1460,                // ERROR_TIMEOUT
         status::DISK_FULL => 112,               // ERROR_DISK_FULL
         s if s == 0xC000_00D4u32 as NtStatus => 17,  // STATUS_NOT_SAME_DEVICE
-        s if s == 0xC000_00ACu32 as NtStatus => 231, // STATUS_PIPE_NOT_AVAILABLE: ERROR_PIPE_BUSY
-        s if s == 0xC000_00B3u32 as NtStatus => 536, // STATUS_PIPE_LISTENING
-        s if s == 0xC000_00B2u32 as NtStatus => 535, // STATUS_PIPE_CONNECTED
-        s if s == 0xC000_00B5u32 as NtStatus => 121, // STATUS_IO_TIMEOUT: ERROR_SEM_TIMEOUT
+        status::PIPE_NOT_AVAILABLE | status::INSTANCE_NOT_AVAILABLE | status::PIPE_BUSY => 231, // ERROR_PIPE_BUSY
+        status::CONNECTION_RESET => 64,         // ERROR_NETNAME_DELETED
+        status::CONNECTION_REFUSED => 1225,     // ERROR_CONNECTION_REFUSED
+        status::NETWORK_UNREACHABLE => 1231,    // ERROR_NETWORK_UNREACHABLE
+        status::INVALID_CONNECTION => 1229,     // ERROR_CONNECTION_INVALID
+        status::PIPE_LISTENING => 536,          // ERROR_PIPE_LISTENING
+        status::PIPE_CONNECTED => 535,          // ERROR_PIPE_CONNECTED
+        status::PIPE_DISCONNECTED => 233,       // ERROR_PIPE_NOT_CONNECTED
+        status::PIPE_CLOSING | status::PIPE_EMPTY => 232, // ERROR_NO_DATA
+        status::INVALID_PIPE_STATE | status::INVALID_READ_MODE => 230, // ERROR_BAD_PIPE
+        status::IO_TIMEOUT => 121,              // ERROR_SEM_TIMEOUT
+        status::INSUFFICIENT_RESOURCES => 1450, // ERROR_NO_SYSTEM_RESOURCES
+        status::ABANDONED_WAIT_0 => 735,        // ERROR_ABANDONED_WAIT_0
         s if s == 0xC000_0046u32 as NtStatus => 288, // STATUS_MUTANT_NOT_OWNED: ERROR_NOT_OWNER
         s if s == 0xC000_0120u32 as NtStatus => 995, // STATUS_CANCELLED: ERROR_OPERATION_ABORTED
         s if s == 0xC000_0604u32 as NtStatus => 1655, // STATUS_DYNAMIC_CODE_BLOCKED (W^X)

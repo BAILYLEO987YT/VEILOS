@@ -41,6 +41,8 @@ pub struct Process {
 
     /// Per-process handle table (NT kernel objects).
     pub handles: Mutex<HandleTable>,
+    /// Its I/O that hasn't finished (nt/io.rs).
+    pub io: alloc::sync::Arc<crate::nt::io::ProcessIo>,
     /// Virtual Address Descriptor space (NT memory manager).
     pub vad: Mutex<VadSpace>,
     /// Capability set — defines what this process is allowed to do.
@@ -124,6 +126,12 @@ pub fn syscall_process<'a>() -> Option<&'a Arc<Process>> {
 }
 
 impl Process {
+    /// Close a handle: what it referred to is let go after the table's lock.
+    pub fn close_handle(&self, handle: crate::nt::objects::Handle) -> bool {
+        let entry = self.handles.lock().take(handle);
+        entry.is_some()
+    }
+
     /// The console the process is attached to now (FreeConsole, AllocConsole).
     pub fn current_console(&self) -> Option<alloc::sync::Arc<crate::nt::console::Console>> {
         match &*self.console_now.lock() {
@@ -147,6 +155,7 @@ impl Process {
             name: alloc::string::String::from(name),
             subsystem,
             handles:        Mutex::new(HandleTable::new()),
+            io:             crate::nt::io::ProcessIo::new(l4_frame.start_address().as_u64()),
             vad:            Mutex::new(VadSpace::new()),
             capabilities:   Mutex::new(caps),
             syscall_filter: Mutex::new(filter),
@@ -236,6 +245,7 @@ impl ProcessManager {
             name: alloc::string::String::from("kernel"),
             subsystem: Box::new(NoopSubsystem),
             handles: Mutex::new(HandleTable::new()),
+            io: crate::nt::io::ProcessIo::new(0),
             vad: Mutex::new(VadSpace::new()),
             capabilities: Mutex::new(CapabilitySet::new(CAP_KERNEL)),
             syscall_filter: Mutex::new(SyscallFilter::permissive()),
@@ -329,9 +339,8 @@ impl ProcessManager {
             // file closed here may still have data to write (its directory
             // entry is written at its last close): in the program's mode,
             // write-through if it ran in Security Mode, whatever the system's.
-            if let Some(mut h) = p.handles.try_lock() {
-                crate::sched::kthread::acting_for(p.pid, || h.close_all());
-            }
+            let handles = p.handles.try_lock().map(|mut h| h.take_all());
+            crate::sched::kthread::acting_for(p.pid, || drop(handles));
 
             // Its own mode, if it had one, and any switch it was in
             // (native::mode; takes no PROCESSOR lock). After the handles:

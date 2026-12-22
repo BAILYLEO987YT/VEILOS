@@ -298,7 +298,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             if with_place(proc, |p| p.station_handle == a as u32) {
                 return Err(ERROR_BUSY);
             }
-            proc.handles.lock().close(a as u32);
+            proc.close_handle(a as u32);
             ERROR_SUCCESS
         }
         op::CREATE_DESKTOP => {
@@ -338,7 +338,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             if desktop_in_use(proc, a as u32) {
                 return Err(ERROR_BUSY);
             }
-            proc.handles.lock().close(a as u32);
+            proc.close_handle(a as u32);
             ERROR_SUCCESS
         }
         op::THREAD_DESKTOP => {

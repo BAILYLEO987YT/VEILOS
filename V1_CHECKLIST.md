@@ -95,7 +95,7 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. The largest missing pieces are DirectWrite (Chromium has no GDI fallback), per-page memory commit, and completion ports and named pipes that behave as Windows' do. |
+| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. Since then, memory is committed per page, completion ports and pipes behave as Windows' do (stage B2, 2026-12-22), and all of the test rig's Node checks pass. The largest missing piece is DirectWrite (Chromium has no GDI fallback). |
 | **1.0** | Play music/video | ⚠️ | Sound and `winmm` (waveOut, PlaySound, Beep, MessageBeep) work since 2026-11-11. A Windows player (e.g. VLC or mpv) would also want WASAPI or DirectSound, which aren't there yet. |
 | | PDF viewer, zip/unzip in the GUI | ❌ | SumatraPDF or 7-Zip through Win32 would cover them. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
@@ -109,7 +109,7 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 |---|---|---|---|
 | ✅ | DHCP, TCP/UDP, DNS, TLS (rustls + Schannel) | ✅ | |
 | | IPv6 | ❌ | |
-| | Overlapped sockets, `AcceptEx`/`ConnectEx` | ❌ | Browsers and Node/libuv want them. |
+| | Overlapped sockets, `AcceptEx`/`ConnectEx` | ✅ | Done 2026-12-22 (`nt/sockio.rs`): they stay pending, and end at the event or completion port. Node listens and connects on 127.0.0.1 with them. Completion routines aren't supported yet. |
 | | Network settings UI that's real | ✅ | Done 2026-12-07: DHCP or a static address, DNS servers and status, in Settings, the tray's flyout and `NET`. IPv4 only; joining Wi-Fi is terminal only. |
 
 ---

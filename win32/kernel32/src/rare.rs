@@ -286,8 +286,6 @@ pub unsafe extern "system" fn QueryUnbiasedInterruptTime(out: *mut u64) -> Bool 
 #[no_mangle]
 pub extern "system" fn GetBinaryTypeW(_name: *const u16, _kind: *mut u32) -> Bool { unsupported() }
 #[no_mangle]
-pub extern "system" fn CallNamedPipeA(_name: *const u8, _in: *const u8, _in_len: u32, _out: *mut u8, _out_len: u32, _read: *mut u32, _timeout: u32) -> Bool { unsupported() }
-#[no_mangle]
 pub extern "system" fn SetComputerNameExW(_format: u32, _name: *const u16) -> Bool { unsupported() }
 #[no_mangle]
 pub extern "system" fn SetSystemTime(_time: *const u8) -> Bool {

@@ -266,23 +266,6 @@ pub extern "system" fn VirtualUnlock(_base: usize, _size: usize) -> Bool {
     1
 }
 
-// -----| named pipes: what isn't kept |-----
-
-#[no_mangle]
-pub extern "system" fn GetNamedPipeClientProcessId(_pipe: Handle, _pid: *mut u32) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
-pub extern "system" fn GetNamedPipeServerProcessId(_pipe: Handle, _pid: *mut u32) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
-pub extern "system" fn GetNamedPipeHandleStateA(_pipe: Handle, _state: *mut u32, _instances: *mut u32, _count: *mut u32, _timeout: *mut u32, _user: *mut u8, _size: u32) -> Bool {
-    unsupported()
-}
-
 // -----| resources: no updating, no enumerating |-----
 
 #[no_mangle]

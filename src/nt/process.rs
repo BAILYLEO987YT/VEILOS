@@ -21,11 +21,10 @@
 // then. CreateProcess loads the program with the loader's options (command
 // line, environment, current directory, console, standard handles).
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nt_abi::{status, NtStatus, ProcessParams, ProcessResult, ThreadResult, CURRENT_PROCESS, CURRENT_THREAD};
 use spin::Mutex;
 use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
@@ -163,6 +162,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
     };
     thread.cycles.store(crate::sched::kthread::thread_time(crate::sched::kthread::current_id()), Ordering::Release);
     crate::nt::user::thread_exited(thread.tid);
+    process.io.thread_stopped(thread.tid);
     *thread.desktop.lock() = None;
     let last = process.live_threads.fetch_sub(1, Ordering::AcqRel) == 1;
     if last {
@@ -181,6 +181,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         }
         crate::exec::loader::on_process_exit(process);
         process.ended.store(true, Ordering::Release);
+        crate::sched::futex::wake(crate::nt::io::key_of(&process.ended), u32::MAX);
     } else {
         // Its stack and TEB, while the process's other threads run on: they
         // may have those pages in their TLBs, so they forget them before the
@@ -474,13 +475,51 @@ fn signalled(obj: &KernelObjectRef, take: bool) -> bool {
         KernelObjectRef::Timer(t) => if take { t.take() } else { t.check() },
         // A console's input handle: signalled while input is waiting.
         KernelObjectRef::Console(c) => c.input_count() > 0,
+        // A file: once its last request has ended.
+        KernelObjectRef::Pipe(p) => p.file.signaled.load(Ordering::Acquire),
+        KernelObjectRef::File(f) => f.io.signaled.load(Ordering::Acquire),
+        KernelObjectRef::Socket(s) => s.io.signaled.load(Ordering::Acquire),
+        KernelObjectRef::Port(p) => p.0.has_packets(),
         _ => true,
     }
 }
 
+/// What a wait for `obj` sleeps on: woken when it's signalled. None: it has
+/// to be looked at now and then (a console's input, a timer).
+fn wait_key(obj: &KernelObjectRef) -> Option<crate::sched::futex::Key> {
+    use crate::nt::io::key_of;
+    Some(match obj {
+        KernelObjectRef::Event(e) => e.key(),
+        KernelObjectRef::Semaphore(s) => s.key(),
+        KernelObjectRef::Mutex(m) => m.key(),
+        KernelObjectRef::Process(p) => key_of(&p.ended),
+        KernelObjectRef::Thread(t) => done_key(t),
+        KernelObjectRef::Pipe(p) => key_of(&p.file.signaled),
+        KernelObjectRef::File(f) => key_of(&f.io.signaled),
+        KernelObjectRef::Socket(s) => key_of(&s.io.signaled),
+        KernelObjectRef::Port(p) => p.0.key(),
+        _ => return None,
+    })
+}
+
 /// Wait for one (`all` false) or all of `objs`. Returns the index of the
 /// signalled object (any), 0 (all), or STATUS_TIMEOUT.
-pub fn wait(objs: &[KernelObjectRef], all: bool, until: Option<u64>) -> NtStatus {
+pub fn wait(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>) -> NtStatus {
+    let look = |objs: &[KernelObjectRef]| {
+        if all {
+            objs.iter().all(|o| signalled(o, false)).then(|| {
+                for o in objs {
+                    signalled(o, true);
+                }
+                status::SUCCESS
+            })
+        } else {
+            objs.iter().position(|o| signalled(o, true)).map(|i| i as NtStatus)
+        }
+    };
+    if let Some(r) = look(&objs) {
+        return r;
+    }
     let mut note = crate::nt::syscalls::WaitNote::new(match objs.first() {
         Some(KernelObjectRef::Event(_)) => "a wait on an event",
         Some(KernelObjectRef::Semaphore(_)) => "a wait on a semaphore",
@@ -489,30 +528,32 @@ pub fn wait(objs: &[KernelObjectRef], all: bool, until: Option<u64>) -> NtStatus
         Some(KernelObjectRef::Process(_)) => "a wait on a process",
         _ => "a wait",
     });
+    let keys: Vec<_> = objs.iter().filter_map(wait_key).collect();
+    let polled = keys.len() < objs.len();
     loop {
-        if all {
-            if objs.iter().all(|o| signalled(o, false)) {
-                for o in objs {
-                    signalled(o, true);
-                }
-                return status::SUCCESS;
-            }
-        } else if let Some(i) = objs.iter().position(|o| signalled(o, true)) {
-            return i as NtStatus;
-        }
-        if until.is_some_and(|u| crate::arch::interrupts::TICKS.load(Ordering::Relaxed) >= u) {
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        if until.is_some_and(|u| now >= u) {
             return status::TIMEOUT;
         }
-        crate::exec::loader::kill_if_requested();
-        note.tick();
-        crate::nt::syscalls::wait_a_little();
+        let until = if polled { now + 1 } else { note.until(until) };
+        match crate::sched::futex::wait_any(&keys, || look(&objs), Some(until)) {
+            Ok(r) => return r,
+            Err(crate::sched::futex::Waited::Stopped) => {
+                // Let go of them first: a thread stopped here never would,
+                // and a pipe one of them is an end of would stay open.
+                drop((objs, keys));
+                crate::exec::loader::kill_if_requested();
+                return status::TIMEOUT;
+            }
+            Err(_) => note.tick(),
+        }
     }
 }
 
 /// NtWaitForSingleObject(handle, alertable, timeout*).
 pub fn wait_single(proc: &Arc<Process>, h: u64, timeout: u64) -> NtStatus {
     let Some(obj) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
-    wait(&[obj], false, crate::nt::syscalls::deadline(timeout))
+    wait(alloc::vec![obj], false, crate::nt::syscalls::deadline(timeout))
 }
 
 /// NtWaitForMultipleObjects(count, handles*, wait_type, alertable, timeout*).
@@ -530,7 +571,7 @@ pub fn wait_multiple(proc: &Arc<Process>, count: u64, handles: u64, kind: u64) -
             None => return status::INVALID_HANDLE,
         }
     }
-    wait(&objs, kind == 0, crate::nt::syscalls::deadline(timeout))
+    wait(objs, kind == 0, crate::nt::syscalls::deadline(timeout))
 }
 
 /// NtQueryInformationProcess(handle, ProcessBasicInformation, info*, length, return_length*).
@@ -812,149 +853,12 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
     let h = target.handles.lock().allocate_ref(obj, 0x001F_FFFF, kept);
     if options & 1 != 0 && src != CURRENT_PROCESS && src != CURRENT_THREAD {
         // DUPLICATE_CLOSE_SOURCE
-        source.handles.lock().close(src as u32);
+        source.close_handle(src as u32);
     }
     if ptr_ok(out, 8) {
         unsafe { *(out as *mut u64) = h as u64 };
     }
     status::SUCCESS
-}
-
-// -----| pipes |-----
-
-pub struct Pipe {
-    data: Mutex<VecDeque<u8>>,
-    readers: AtomicUsize,
-    writers: AtomicUsize,
-    capacity: usize,
-}
-
-impl Pipe {
-    /// Bytes waiting in it, and how many it holds.
-    pub fn fill(&self) -> (usize, usize) {
-        (self.data.lock().len(), self.capacity)
-    }
-
-    /// Has one side no handles left (so the other sees it closing)?
-    pub fn one_side_gone(&self) -> bool {
-        self.readers.load(Ordering::Acquire) == 0 || self.writers.load(Ordering::Acquire) == 0
-    }
-}
-
-/// One end of a pipe; the pipe breaks when all handles to an end are gone.
-pub struct PipeEnd {
-    pub pipe: Arc<Pipe>,
-    pub write: bool,
-}
-
-/// A pipe with no ends yet.
-pub fn new_pipe(capacity: u64) -> Arc<Pipe> {
-    Arc::new(Pipe {
-        data: Mutex::new(VecDeque::new()),
-        readers: AtomicUsize::new(0),
-        writers: AtomicUsize::new(0),
-        capacity: (capacity as u32 as usize).clamp(4096, 1 << 20),
-    })
-}
-
-/// Bytes waiting to be read.
-pub fn pipe_available(pipe: &Pipe) -> usize {
-    pipe.data.lock().len()
-}
-
-impl PipeEnd {
-    pub fn reader(pipe: Arc<Pipe>) -> Arc<Self> {
-        Arc::new(Self::new(pipe, false))
-    }
-
-    pub fn writer(pipe: Arc<Pipe>) -> Arc<Self> {
-        Arc::new(Self::new(pipe, true))
-    }
-
-    fn new(pipe: Arc<Pipe>, write: bool) -> Self {
-        let n = if write { &pipe.writers } else { &pipe.readers };
-        n.fetch_add(1, Ordering::AcqRel);
-        PipeEnd { pipe, write }
-    }
-}
-
-impl Drop for PipeEnd {
-    fn drop(&mut self) {
-        let n = if self.write { &self.pipe.writers } else { &self.pipe.readers };
-        n.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// VEIL_CREATE_PIPE(read_out*, write_out*, size).
-pub fn create_pipe(proc: &Process, read_out: u64, write_out: u64, size: u64) -> NtStatus {
-    if !ptr_ok(read_out, 8) || !ptr_ok(write_out, 8) {
-        return status::ACCESS_VIOLATION;
-    }
-    let pipe = new_pipe(size);
-    let mut handles = proc.handles.lock();
-    let r = handles.allocate_ref(KernelObjectRef::Pipe(Arc::new(PipeEnd::new(pipe.clone(), false))), 0x0012_019F, 0);
-    let w = handles.allocate_ref(KernelObjectRef::Pipe(Arc::new(PipeEnd::new(pipe, true))), 0x0012_019F, 0);
-    unsafe {
-        *(read_out as *mut u64) = r as u64;
-        *(write_out as *mut u64) = w as u64;
-    }
-    status::SUCCESS
-}
-
-/// Read or write a pipe end; returns (status, bytes).
-pub fn pipe_io(end: &PipeEnd, buffer: u64, length: usize, writing: bool) -> (NtStatus, usize) {
-    let pipe = &end.pipe;
-    let mut note = crate::nt::syscalls::WaitNote::new(if writing { "a pipe write" } else { "a pipe read" });
-    if writing {
-        if !end.write {
-            return (status::ACCESS_DENIED, 0);
-        }
-        let mut done = 0;
-        while done < length {
-            if pipe.readers.load(Ordering::Acquire) == 0 {
-                return (status::PIPE_BROKEN, done);
-            }
-            {
-                let mut data = pipe.data.lock();
-                let room = pipe.capacity.saturating_sub(data.len()).min(length - done);
-                for i in 0..room {
-                    data.push_back(unsafe { *((buffer as usize + done + i) as *const u8) });
-                }
-                done += room;
-            }
-            if done < length {
-                crate::exec::loader::kill_if_requested();
-                note.tick();
-                crate::nt::syscalls::wait_a_little();
-            }
-        }
-        (status::SUCCESS, done)
-    } else {
-        if end.write {
-            return (status::ACCESS_DENIED, 0);
-        }
-        loop {
-            {
-                let mut data = pipe.data.lock();
-                if !data.is_empty() {
-                    let n = data.len().min(length);
-                    for i in 0..n {
-                        unsafe { *((buffer as usize + i) as *mut u8) = data.pop_front().unwrap() };
-                    }
-                    return (status::SUCCESS, n);
-                }
-            }
-            if pipe.writers.load(Ordering::Acquire) == 0 {
-                return (status::PIPE_BROKEN, 0);
-            }
-            if length == 0 {
-                return (status::SUCCESS, 0);
-            }
-            crate::exec::loader::kill_if_requested();
-            note.tick();
-            crate::nt::syscalls::wait_a_little();
-        }
-    }
 }
 
 // -----| processes |-----
@@ -1113,7 +1017,6 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
     let length = length as usize;
     let obj = object(proc, h);
     let device: u32 = match &obj {
-        Some(KernelObjectRef::Duplex(_)) => 0x11,  // FILE_DEVICE_NAMED_PIPE
         Some(KernelObjectRef::Null) => 0x15,       // FILE_DEVICE_NULL
         Some(KernelObjectRef::File(_)) => 0x07,    // FILE_DEVICE_DISK
         Some(KernelObjectRef::Console(_)) | Some(KernelObjectRef::ConsoleBuffer(_)) => 0x50, // FILE_DEVICE_CONSOLE

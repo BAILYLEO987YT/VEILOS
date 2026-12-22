@@ -23,7 +23,7 @@ use spin::Mutex;
 
 use crate::nt::conbuf::{Cell, ScreenBuffer};
 use crate::nt::console::{key_record_scan, Console, InputRecord};
-use crate::nt::process::PipeEnd;
+use crate::nt::pipe::PipeEnd;
 
 pub struct Pty {
     input: Arc<PipeEnd>,
@@ -75,7 +75,7 @@ impl Pty {
         }
         let out = self.output.lock().clone();
         if let Some(out) = out {
-            let _ = crate::nt::process::pipe_io(&out, bytes.as_ptr() as u64, bytes.len(), true);
+            out.write_all(bytes);
         }
     }
 
@@ -131,13 +131,9 @@ impl Pty {
 
     /// Take what the host has written: key events for the console.
     pub fn pump(&self, console: &Console) {
-        let n = crate::nt::process::pipe_available(&self.input.pipe);
         let mut pending = self.pending.lock();
-        if n > 0 {
-            let start = pending.len();
-            pending.resize(start + n, 0);
-            let (_, got) = crate::nt::process::pipe_io(&self.input, pending[start..].as_mut_ptr() as u64, n, false);
-            pending.truncate(start + got);
+        if self.input.available() > 0 {
+            pending.extend_from_slice(&self.input.read_now());
         }
         if pending.is_empty() {
             return;

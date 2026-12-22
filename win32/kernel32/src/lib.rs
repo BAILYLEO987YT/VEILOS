@@ -37,6 +37,7 @@ mod mapping;
 mod mem;
 mod module;
 mod pool;
+mod pipe;
 mod process;
 mod profile;
 mod query;
@@ -209,20 +210,9 @@ pub extern "system" fn SetStdHandle(which: u32, handle: Handle) -> Bool {
 
 #[no_mangle]
 pub unsafe extern "system" fn WriteFile(file: Handle, buffer: *const u8, length: u32, written: *mut u32, overlapped: usize) -> Bool {
-    if !written.is_null() {
-        unsafe { *written = 0 };
-    }
-    let mut iosb = IoStatusBlock::default();
-    let offset = iocp::offset_of(overlapped);
-    let s = unsafe { NtWriteFile(file, 0, 0, 0, &mut iosb, buffer, length, offset_ptr(&offset), core::ptr::null()) };
-    iocp::complete(file, overlapped, s, iosb.information, true);
-    if !status::is_success(s) {
-        return fail(s);
-    }
-    if !written.is_null() {
-        unsafe { *written = iosb.information as u32 };
-    }
-    1
+    iocp::request(file, overlapped, written, |event, context, iosb, offset| unsafe {
+        NtWriteFile(file, event, 0, context, iosb, buffer, length, offset, core::ptr::null())
+    })
 }
 
 // -----| named objects |-----
@@ -273,44 +263,21 @@ pub(crate) fn open_named(name: *const u16, kind: u64) -> Handle {
     }
 }
 
-fn offset_ptr(offset: &Option<i64>) -> *const i64 {
-    offset.as_ref().map_or(core::ptr::null(), |o| o)
-}
-
 /// Files: from the handle's position. Consoles: waits for a whole typed line
 /// and returns it with its "\r\n" (or the first `length` bytes of it). End of
 /// file or input reads 0 bytes and returns TRUE.
 #[no_mangle]
 pub unsafe extern "system" fn ReadFile(file: Handle, buffer: *mut u8, length: u32, read: *mut u32, overlapped: usize) -> Bool {
-    if !read.is_null() {
-        unsafe { *read = 0 };
+    let r = iocp::request(file, overlapped, read, |event, context, iosb, offset| unsafe {
+        NtReadFile(file, event, 0, context, iosb, buffer, length, offset, core::ptr::null())
+    });
+    // With an OVERLAPPED the end of a file is an error; without, no bytes.
+    if r == 0 && overlapped == 0 && GetLastError() == 38 {
+        SetLastError(0);
+        return 1;
     }
-    // A pipe with nothing to read yet: pending, finished by a worker.
-    if let Some(r) = iocp::read_pending(file, buffer, length, overlapped) {
-        return r;
-    }
-    let mut iosb = IoStatusBlock::default();
-    let offset = iocp::offset_of(overlapped);
-    let s = unsafe { NtReadFile(file, 0, 0, 0, &mut iosb, buffer, length, offset_ptr(&offset), core::ptr::null()) };
-    iocp::complete(file, overlapped, s, iosb.information, true);
-    if s == status::END_OF_FILE {
-        // With an OVERLAPPED the end of a file is an error; without, no bytes.
-        return if overlapped != 0 { fail(s) } else { 1 };
-    }
-    if !status::is_success(s) {
-        return fail(s);
-    }
-    if !read.is_null() {
-        unsafe { *read = iosb.information as u32 };
-    }
-    1
+    r
 }
-
-
-
-
-
-
 
 #[no_mangle]
 pub extern "system" fn GetConsoleCP() -> u32 {
@@ -336,7 +303,6 @@ pub extern "system" fn SetConsoleOutputCP(_cp: u32) -> Bool {
 pub extern "system" fn CloseHandle(handle: Handle) -> Bool {
     // A file mapping lets go of its file (and contents) too.
     mapping::closed(handle);
-    iocp::closed(handle);
     check(unsafe { NtClose(handle) })
 }
 

@@ -3,6 +3,7 @@
 //! simply (no security tokens yet).
 
 use core::ptr::read_unaligned;
+use nt_abi::pipe as np;
 use nt_abi::{layout, status, NtStatus};
 
 /// A system call stub as the function it is.
@@ -318,7 +319,7 @@ type CreateFile = unsafe extern "system" fn(*mut u64, u32, *const u8, *mut u8, *
 #[no_mangle]
 pub unsafe extern "system" fn NtCreateFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, size: *const i64, file_attrs: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> NtStatus {
     if !attrs.is_null() {
-        if let Some(s) = unsafe { open_pipe(handle, attrs) } {
+        if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
             if s == 0 {
                 unsafe { apply_inherit(handle, attrs) };
             }
@@ -338,7 +339,7 @@ pub unsafe extern "system" fn ZwCreateFile(handle: *mut u64, access: u32, attrs:
 #[no_mangle]
 pub unsafe extern "system" fn NtOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
     // Opening the named-pipe folder, or a nameless pipe through its server.
-    if let Some(s) = unsafe { open_pipe(handle, attrs) } {
+    if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
         if s == 0 {
             unsafe { apply_inherit(handle, attrs) };
         }
@@ -497,11 +498,12 @@ unsafe fn apply_inherit(handle: *mut u64, attrs: *const u8) {
     unsafe { set(*handle, 4, info.as_ptr(), 2) };
 }
 
-unsafe fn open_pipe(handle: *mut u64, attrs: *const u8) -> Option<NtStatus> {
+unsafe fn open_pipe(handle: *mut u64, access: u32, options: u32, attrs: *const u8) -> Option<NtStatus> {
     let (root, name) = unsafe { pipe_attrs(attrs) };
+    let how = access as u64 | (options as u64) << 32;
     const NULL_DEVICE: &[u8] = b"\\Device\\Null";
     if root == 0 && name.len() == NULL_DEVICE.len() && name.iter().zip(NULL_DEVICE).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b)) {
-        return Some(unsafe { veil_pipe()(7, handle as u64, 0, 0) });
+        return Some(unsafe { veil_pipe()(np::NUL, handle as u64, 0, 0) });
     }
     if is_pipe_folder(name) {
         // Nothing to open: an event stands for the folder.
@@ -518,10 +520,10 @@ unsafe fn open_pipe(handle: *mut u64, attrs: *const u8) -> Option<NtStatus> {
     }
     // A named pipe's client end.
     if let Some(full) = pipe_full_name(root, name) {
-        return Some(unsafe { veil_pipe()(1, full.as_ptr() as u64, handle as u64, 0) });
+        return Some(unsafe { veil_pipe()(np::OPEN, full.as_ptr() as u64, handle as u64, how) });
     }
     if root != 0 && name.is_empty() {
-        let s = unsafe { veil_pipe()(6, root, handle as u64, 0) };
+        let s = unsafe { veil_pipe()(np::OPEN_CLIENT_OF, root, handle as u64, how) };
         // INVALID_HANDLE: the root wasn't a pipe, so it's an ordinary open.
         if s != nt_abi::status::INVALID_HANDLE {
             return Some(s);
@@ -530,24 +532,35 @@ unsafe fn open_pipe(handle: *mut u64, attrs: *const u8) -> Option<NtStatus> {
     None
 }
 
-/// A nameless pipe, reached through this handle (NtOpenFile with it as root),
-/// as Rust's standard library makes its pipes. Names under the folder aren't
-/// offered here: CreateNamedPipe is how those are made.
+/// Named (under the pipe folder, as the MSYS2 runtime makes its pipes) or
+/// nameless: then reached through this handle (NtOpenFile with it as root),
+/// as Rust's standard library makes its pipes.
 #[no_mangle]
-pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, _access: u32, attrs: *const u8, iosb: *mut u64, _share: u32, _disposition: u32, _options: u32, _pipe_type: u32, _read_mode: u32, _completion: u32, _max: u32, inbound: u32, outbound: u32, _timeout: *const i64) -> NtStatus {
-    // Named (under the pipe folder, as the MSYS2 runtime makes its pipes) or
-    // nameless.
+pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u64, share: u32, disposition: u32, options: u32, pipe_type: u32, read_mode: u32, completion: u32, max: u32, inbound: u32, outbound: u32, timeout: *const i64) -> NtStatus {
     let (root, name) = if attrs.is_null() { (0, &[][..]) } else { unsafe { pipe_attrs(attrs) } };
     let full = pipe_full_name(root, name);
-    let name_ptr = full.as_ref().map_or(0, |f| f.as_ptr() as u64);
-    let s = unsafe { veil_pipe()(0, name_ptr, handle as u64, inbound.max(outbound) as u64) };
+    let args = np::PipeCreate {
+        name: full.as_ref().map_or(0, |f| f.as_ptr() as u64),
+        access,
+        share,
+        disposition,
+        options,
+        message_type: pipe_type & 1, // (2: no clients from other machines)
+        message_read: read_mode & 1,
+        no_wait: completion & 1,
+        max_instances: max,
+        in_quota: inbound,
+        out_quota: outbound,
+        timeout: if timeout.is_null() { 500_000 } else { unsafe { *timeout }.unsigned_abs() },
+    };
+    let s = unsafe { veil_pipe()(np::CREATE, &args as *const np::PipeCreate as u64, handle as u64, 0) };
     if s == 0 {
         unsafe { apply_inherit(handle, attrs) };
-    }
-    if s == 0 && !iosb.is_null() {
-        unsafe {
-            *iosb = 0;
-            *iosb.add(1) = 2; // FILE_CREATED
+        if !iosb.is_null() {
+            unsafe {
+                *iosb = 0;
+                *iosb.add(1) = 2; // FILE_CREATED
+            }
         }
     }
     s
@@ -560,8 +573,6 @@ pub extern "system" fn RtlGetLastNtStatus() -> NtStatus {
 }
 
 const STATUS_NO_TOKEN: NtStatus = 0xC000_007Cu32 as i32;
-const STATUS_INVALID_DEVICE_REQUEST: NtStatus = 0xC000_0010u32 as i32;
-const STATUS_NOT_FOUND: NtStatus = 0xC000_0225u32 as i32;
 
 /// Threads don't impersonate, so they have no token.
 #[no_mangle]
@@ -731,14 +742,27 @@ pub extern "system" fn NtSetInformationProcess(_process: u64, _class: u32, _info
     status::SUCCESS
 }
 
+/// One packet: NtRemoveIoCompletionEx's, in its older form.
 #[no_mangle]
-pub extern "system" fn NtFsControlFile(_h: u64, _ev: u64, _apc: usize, _ctx: usize, _iosb: *mut u8, _code: u32, _in: usize, _in_len: u32, _out: usize, _out_len: u32) -> NtStatus {
-    STATUS_INVALID_DEVICE_REQUEST
+pub unsafe extern "system" fn NtRemoveIoCompletion(port: u64, key: *mut u64, context: *mut u64, iosb: *mut nt_abi::IoStatusBlock, timeout: *const i64) -> NtStatus {
+    type Remove = unsafe extern "system" fn(u64, *mut nt_abi::CompletionEntry, u32, *mut u32, *const i64, u8) -> NtStatus;
+    let remove: Remove = unsafe { core::mem::transmute(crate::NtRemoveIoCompletionEx as *const ()) };
+    let mut e = nt_abi::CompletionEntry::default();
+    let mut n = 0;
+    let s = unsafe { remove(port, &mut e, 1, &mut n, timeout, 0) };
+    if s == status::SUCCESS {
+        unsafe {
+            *key = e.key;
+            *context = e.context;
+            *iosb = nt_abi::IoStatusBlock { status: e.status, information: e.information };
+        }
+    }
+    s
 }
 
 #[no_mangle]
-pub extern "system" fn NtCancelSynchronousIoFile(_thread: u64, _request: *mut u8, _iosb: *mut u8) -> NtStatus {
-    STATUS_NOT_FOUND
+pub unsafe extern "system" fn ZwRemoveIoCompletion(port: u64, key: *mut u64, context: *mut u64, iosb: *mut nt_abi::IoStatusBlock, timeout: *const i64) -> NtStatus {
+    unsafe { NtRemoveIoCompletion(port, key, context, iosb, timeout) }
 }
 
 // -----| what Bun-built programs (claude.exe) reach for |-----

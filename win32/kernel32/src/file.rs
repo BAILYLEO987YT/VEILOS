@@ -179,8 +179,8 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share:
         crate::SetLastError(0);
         return h;
     }
-    if crate::fiber::pipe_name(name) {
-        return crate::fiber::pipe_client(name.as_ptr(), security);
+    if crate::pipe::is_name(name) {
+        return crate::pipe::open(name.as_ptr(), access, flags, security);
     }
     if is_ascii_name(name, "NUL") || is_ascii_name(name, "\\\\.\\NUL") || is_ascii_name(name, "\\\\?\\NUL") {
         let mut h: Handle = 0;
@@ -232,6 +232,7 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share:
         }
     };
     let mut options = if flags & FILE_FLAG_BACKUP_SEMANTICS != 0 { 0 } else { nf::NON_DIRECTORY_FILE };
+    options |= crate::pipe::sync_option(flags);
     if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
         options |= nf::DELETE_ON_CLOSE;
     }

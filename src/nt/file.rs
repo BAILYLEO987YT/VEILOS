@@ -248,6 +248,8 @@ pub struct FileObject {
     delete_on_close: AtomicBool,
     /// Directory listing for NtQueryDirectoryFile: entries and next index.
     listing: Mutex<Option<(Vec<ListEntry>, usize)>>,
+    /// Its completion port and whether its calls wait (nt/io.rs).
+    pub io: Arc<crate::nt::io::FileIo>,
 }
 
 #[derive(Clone)]
@@ -545,6 +547,7 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
         position: Mutex::new(0),
         delete_on_close: AtomicBool::new(options & file::DELETE_ON_CLOSE != 0),
         listing: Mutex::new(None),
+        io: crate::nt::io::FileIo::with_options(options),
     });
     let inherit = unsafe { (*(oa as *const ObjectAttributes)).attributes } & 2 != 0; // OBJ_INHERIT
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
@@ -683,7 +686,8 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
         file::BASIC_INFORMATION => info.extend_from_slice(&basic),
         file::STANDARD_INFORMATION => info.extend_from_slice(&standard),
         file::INTERNAL_INFORMATION => info.extend_from_slice(&id.to_le_bytes()),
-        EA | MODE | ALIGNMENT => info.extend_from_slice(&0u32.to_le_bytes()),
+        MODE => info.extend_from_slice(&if f.io.sync { file::SYNCHRONOUS_IO_NONALERT } else { 0 }.to_le_bytes()),
+        EA | ALIGNMENT => info.extend_from_slice(&0u32.to_le_bytes()),
         ACCESS => info.extend_from_slice(&specific_access(f.access).to_le_bytes()),
         file::POSITION_INFORMATION => info.extend_from_slice(&position),
         file::NAME_INFORMATION => with_name = true,
