@@ -21,9 +21,14 @@
 //     endpoints; the WMI endpoint has transmit credits.
 //   * WMI: commands and events, made of tagged structures (TLV).
 //
-// So far: the card starts and lists networks (a passive scan: it only
-// listens, so it needs no knowledge of the country's rules). Joining one is
-// next.
+//   * HTT: the data path. Frames to send stay in our memory, described by a
+//     short message; received ones land in a ring of buffers and a message
+//     says which. The firmware chooses rates, encrypts and puts frames back
+//     in order.
+//
+// Scans are passive: the card only listens, so it needs no knowledge of the
+// country's rules. A network is joined without QoS or 802.11n (54 Mb/s at
+// most), as on the Intel card.
 //
 // Interrupts are off at the PCI level; everything is polled. The firmware is
 // read from /lib/firmware/ath10k (Qualcomm's licence is beside it). QEMU
@@ -33,6 +38,7 @@ use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use spin::Mutex;
 
 use super::iwlwifi::{mac_text, Bss};
+use super::wpa::Handshake;
 use crate::arch::time::{delay_ms, delay_us, now_ms};
 
 const FW_PATH: &str = "/lib/firmware/ath10k/QCA9377/hw1.0/firmware-6.bin";
@@ -84,7 +90,7 @@ const HOST_CE: [(usize, usize, usize); 8] = [
     (0, 2048, 128), // the same and HTT, from the card
     (0, 2048, 128), // WMI events
     (32, 2048, 0),  // WMI commands
-    (64, 256, 0),   // HTT, to the card
+    (256, 256, 0),  // HTT, to the card
     (0, 0, 0),
     (0, 0, 0),      // the card's own
     (2, 2048, 2),   // reads and writes of the card's memory
@@ -161,13 +167,31 @@ const CMD_SCAN_CHAN_LIST: u32 = grp(3) + 2;
 const CMD_PDEV_SET_PARAM: u32 = grp(4) + 2;
 const CMD_VDEV_CREATE: u32 = grp(5);
 const CMD_VDEV_DELETE: u32 = grp(5) + 1;
+const CMD_VDEV_START: u32 = grp(5) + 2;
+const CMD_VDEV_UP: u32 = grp(5) + 4;
+const CMD_VDEV_STOP: u32 = grp(5) + 5;
+const CMD_VDEV_DOWN: u32 = grp(5) + 6;
+const CMD_VDEV_SET_PARAM: u32 = grp(5) + 7;
+const CMD_VDEV_INSTALL_KEY: u32 = grp(5) + 8;
+const CMD_VDEV_SET_WMM: u32 = grp(5) + 12;
+const CMD_PEER_CREATE: u32 = grp(6);
+const CMD_PEER_DELETE: u32 = grp(6) + 1;
+const CMD_PEER_SET_PARAM: u32 = grp(6) + 3;
+const CMD_PEER_ASSOC: u32 = grp(6) + 4;
+const CMD_MGMT_TX_SEND: u32 = grp(7) + 7;
+const CMD_STA_POWERSAVE: u32 = grp(9);
 
 const EV_SERVICE_READY: u32 = 1;
 const EV_READY: u32 = 2;
 const EV_SERVICE_AVAILABLE: u32 = 3;
 const EV_SCAN: u32 = grp(3);
 const EV_CHAN_INFO: u32 = grp(4) + 1;
+const EV_VDEV_STARTED: u32 = grp(5);
+const EV_VDEV_STOPPED: u32 = grp(5) + 1;
+const EV_KEY_INSTALLED: u32 = grp(5) + 2;
+const EV_KICKOUT: u32 = grp(6);
 const EV_MGMT_RX: u32 = grp(7);
+const EV_ROAM: u32 = grp(0xB);
 
 const TAG_ARRAY_U32: u16 = 16;
 const TAG_ARRAY_BYTE: u16 = 17;
@@ -186,6 +210,27 @@ const TAG_CHANNEL: u16 = 80;
 const TAG_PDEV_SET_PARAM: u16 = 82;
 const TAG_VDEV_CREATE: u16 = 86;
 const TAG_VDEV_DELETE: u16 = 87;
+const TAG_VDEV_STARTED: u16 = 40;
+const TAG_ROAM: u16 = 48;
+const TAG_VDEV_START: u16 = 88;
+const TAG_VDEV_UP: u16 = 92;
+const TAG_VDEV_STOP: u16 = 93;
+const TAG_VDEV_DOWN: u16 = 94;
+const TAG_VDEV_SET_PARAM: u16 = 95;
+const TAG_INSTALL_KEY: u16 = 96;
+const TAG_PEER_CREATE: u16 = 97;
+const TAG_PEER_DELETE: u16 = 98;
+const TAG_PEER_SET_PARAM: u16 = 100;
+const TAG_PEER_ASSOC: u16 = 101;
+const TAG_VHT_RATES: u16 = 102;
+const TAG_STA_POWERSAVE: u16 = 108;
+const TAG_VDEV_SET_WMM: u16 = 199;
+const TAG_MGMT_TX: u16 = 422;
+
+const VDEV_NSS: u32 = 34;
+const VDEV_TX_ENCAP: u32 = 48;
+const PEER_AUTHORIZE: u32 = 3;
+const CIPHER_CCM: u32 = 4;
 
 const PDEV_TX_CHAIN_MASK: u32 = 1;
 const PDEV_RX_CHAIN_MASK: u32 = 2;
@@ -194,10 +239,21 @@ const ABI: [u32; 6] = [1 << 24, 53, 0x5F41_4351, 0x4C4D, 0, 0];
 const NUM_VDEVS: u32 = 4;
 const NUM_PEERS: u32 = 33;
 const SVC_BIT_RX_FULL_REORDER: usize = 65;
+const SVC_BIT_MGMT_TX_WMI: usize = 76;
 const NOISE_FLOOR: i32 = -95;
 
 const RX_RING: usize = 2048;
 const RX_FILL: usize = RX_RING / 2 - 1;
+/// What the card writes before a received frame: its descriptor, of which
+/// word 1 has the flags and word 59 on the start of the frame as it was sent.
+const RX_DESC: usize = 300;
+const RX_RAW_HEADER: usize = 59 * 4;
+
+/// Buffers for frames being sent: data frames, then a few for management.
+const TX_DATA: usize = 256;
+const TX_MGMT: usize = 32;
+/// Where in a buffer the list of the frame's pieces is.
+const TX_PIECES: usize = 2016;
 
 pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     name: "ath10k",
@@ -246,6 +302,7 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
 fn suspend(_dev: &crate::hal::pci::PciDevice) {
     if let Some(ath) = WIFI.lock().as_mut() {
         ath.running = false;
+        ath.link = None;
         ath.state = String::from("off since the PC slept (WIFI UP starts it)");
     }
 }
@@ -325,6 +382,17 @@ struct Firmware {
     board: Vec<u8>,
 }
 
+/// The network we are on, or joining.
+struct Link {
+    bss: Bss,
+    aid: u16,
+    associated: bool,
+    /// Data may flow: an open network associated, or WPA2 keys installed.
+    authorized: bool,
+    wpa: bool,
+    keys: Handshake,
+}
+
 pub struct Ath {
     base: u64,
     subsystem: (u16, u16),
@@ -351,8 +419,30 @@ pub struct Ath {
     htt: VecDeque<Vec<u8>>,
     htt_version: (u8, u8),
     rx_ring: Option<(Dma, Dma, Vec<Dma>)>,
+    /// Where the next buffer goes in the receive ring.
+    rx_next: usize,
+    tx_bufs: Vec<Dma>,
+    tx_free: Vec<u16>,
+    tx_mgmt_next: usize,
+    /// Management frames go as commands rather than on the data path.
+    mgmt_by_wmi: bool,
     pub scan_results: Vec<Bss>,
     mgmt_frames: u64,
+    // The network
+    link: Option<Link>,
+    /// The firmware has our station on a channel.
+    vdev_started: bool,
+    /// The firmware has the access point as a peer.
+    peer_mapped: bool,
+    /// Why the link is to be given up, noted while taking messages in.
+    lost: Option<String>,
+    mgmt_rx: VecDeque<Vec<u8>>,
+    eapol_rx: VecDeque<Vec<u8>>,
+    eth_rx: VecDeque<Vec<u8>>,
+    tx_ok: u64,
+    tx_failed: u64,
+    rx_data: u64,
+    rx_dropped: u64,
 }
 
 // The pointers are the driver's own DMA memory.
@@ -417,7 +507,11 @@ impl Ath {
             base, subsystem, pipes, diag: Dma::new(BUF)?, fw: None, running: false, state: String::from("not started"),
             chip_id: 0, control: VecDeque::new(), wmi_ep: 0, htt_ep: 0, credits: 0, credit_size: 0, seq: [0; 16],
             events: VecDeque::new(), full_reorder: false, chunks: Vec::new(), mac: [0; 6], chains: 1,
-            htt: VecDeque::new(), htt_version: (0, 0), rx_ring: None, scan_results: Vec::new(), mgmt_frames: 0,
+            htt: VecDeque::new(), htt_version: (0, 0), rx_ring: None, rx_next: 0,
+            tx_bufs: Vec::new(), tx_free: Vec::new(), tx_mgmt_next: 0, mgmt_by_wmi: false,
+            scan_results: Vec::new(), mgmt_frames: 0, link: None, vdev_started: false, peer_mapped: false, lost: None,
+            mgmt_rx: VecDeque::new(), eapol_rx: VecDeque::new(), eth_rx: VecDeque::new(),
+            tx_ok: 0, tx_failed: 0, rx_data: 0, rx_dropped: 0,
         })
     }
 
@@ -967,8 +1061,14 @@ impl Ath {
             self.control.push_back(body.to_vec());
         } else if ep == self.wmi_ep {
             self.event(le32(body, 0) & 0xFF_FFFF, &body[4.min(body.len())..]);
-        } else if ep == self.htt_ep && self.htt.len() < 64 {
-            self.htt.push_back(body.to_vec());
+        } else if ep == self.htt_ep {
+            match body[0] {
+                0x03 if body.len() >= 10 => self.peer_mapped |= self.link.as_ref().is_some_and(|l| body[4..10] == l.bss.bssid),
+                0x07 => self.sent(body),
+                0x12 => self.received_data(body),
+                _ if self.htt.len() < 64 => self.htt.push_back(body.to_vec()),
+                _ => {}
+            }
         }
     }
 
@@ -1022,7 +1122,14 @@ impl Ath {
         match id {
             EV_MGMT_RX => self.management_frame(body),
             EV_CHAN_INFO => {}
-            EV_SERVICE_READY | EV_READY | EV_SERVICE_AVAILABLE | EV_SCAN if self.events.len() < 64 => {
+            EV_KICKOUT => self.lost = Some(String::from("the access point stopped answering")),
+            EV_ROAM => {
+                let parts = elements(body, true);
+                if find(&parts, TAG_ROAM).is_some_and(|r| le32(r, 4) == 2) {
+                    self.lost = Some(String::from("no more beacons from the access point"));
+                }
+            }
+            EV_SERVICE_READY | EV_READY | EV_SERVICE_AVAILABLE | EV_SCAN | EV_VDEV_STARTED | EV_VDEV_STOPPED | EV_KEY_INSTALLED if self.events.len() < 64 => {
                 self.events.push_back((id, body.to_vec()))
             }
             _ => {}
@@ -1060,10 +1167,11 @@ impl Ath {
         let map = find(&parts, TAG_ARRAY_U32).unwrap_or(&[]);
         let bit = |n: usize| le32(map, n / 4 * 4) >> (n % 4) & 1 != 0;
         self.full_reorder = bit(SVC_BIT_RX_FULL_REORDER);
+        self.mgmt_by_wmi = bit(SVC_BIT_MGMT_TX_WMI);
         let reg = find(&parts, TAG_REG_CAPS).unwrap_or(&[]);
-        wlog!("firmware build {:#x}, {} antenna(s), PHY {:#x}, system {:#x}, region {:#x}, 2.4 GHz {}-{}, 5 GHz {}-{} MHz, reorder {}",
+        wlog!("firmware build {:#x}, {} antenna(s), PHY {:#x}, system {:#x}, region {:#x}, 2.4 GHz {}-{}, 5 GHz {}-{} MHz, reorder {}, management by {}",
             le32(s, 0), le32(s, 36), le32(s, 28), le32(s, 60), le32(reg, 0),
-            le32(reg, 20), le32(reg, 24), le32(reg, 28), le32(reg, 32), self.full_reorder);
+            le32(reg, 20), le32(reg, 24), le32(reg, 28), le32(reg, 32), self.full_reorder, if self.mgmt_by_wmi { "command" } else { "data path" });
         let wanted = find(&parts, TAG_ARRAY_STRUCT).unwrap_or(&[]);
         let old = core::mem::take(&mut self.chunks);
         for (_, q) in elements(wanted, true).iter().take(le32(s, 72) as usize).filter(|(_, q)| q.len() >= 16) {
@@ -1164,8 +1272,13 @@ impl Ath {
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         index.w32(0, RX_FILL as u32);
+        self.rx_next = RX_FILL;
         let (ring, index) = (ring.phys, index.phys);
 
+        while self.tx_bufs.len() < (TX_DATA + TX_MGMT) / 32 {
+            self.tx_bufs.push(Dma::new(32 * BUF)?);
+        }
+        self.tx_free = (0..TX_DATA as u16).collect();
         self.htt.clear();
         self.send(4, self.htt_ep, &[0, 0, 0, 0])?;
         let end = now_ms() + 3000;
@@ -1200,6 +1313,8 @@ impl Ath {
 
     pub fn up(&mut self) -> Result<(), String> {
         self.running = false;
+        self.link = None;
+        (self.vdev_started, self.peer_mapped) = (false, false);
         let r = self.start();
         match &r {
             Ok(()) => {
@@ -1271,6 +1386,14 @@ impl Ath {
         self.set_param(PDEV_RX_CHAIN_MASK, self.chains)?;
         self.send_channels()?;
         self.create_vdev()?;
+        self.vdev_param(VDEV_TX_ENCAP, 1)?; // we send frames in 802.11 form
+        self.vdev_param(VDEV_NSS, self.chains.count_ones())?;
+        // Contention per class: best effort, background, video, voice.
+        let mut b = words(&[0]);
+        for (min, max, gap, burst) in [(15, 1023, 3, 0), (15, 1023, 7, 0), (7, 15, 2, 3008), (3, 7, 2, 1504)] {
+            b.extend_from_slice(&words(&[0, min, max, gap, burst, 0, 0]));
+        }
+        self.simple_command(CMD_VDEV_SET_WMM, TAG_VDEV_SET_WMM, &b)?;
         delay_ms(20);
         self.poll();
         if self.crash_check() {
@@ -1289,13 +1412,21 @@ impl Ath {
         self.mgmt_frames += 1;
         let frame = &frame[..frame.len().min(le32(h, 16) as usize)];
         // Failed its checksum, or couldn't be decrypted.
-        if le32(h, 20) & 0x29 != 0 || frame.len() < 36 {
+        if le32(h, 20) & 0x29 != 0 || frame.len() < 26 {
             return;
         }
         let (ty, sub) = (frame[0] >> 2 & 3, frame[0] >> 4);
-        if ty == 0 && (sub == 8 || sub == 5) {
+        if ty == 0 && (sub == 8 || sub == 5) && frame.len() >= 36 {
             let signal = (NOISE_FLOOR + le32(h, 4) as i32).clamp(-128, 0) as i8;
             super::iwlwifi::note_bss(&mut self.scan_results, Bss::from_frame(frame, signal, le32(h, 0) as u8));
+        } else if ty == 0 && frame[4..10] == self.mac && self.link.as_ref().is_some_and(|l| frame[10..16] == l.bss.bssid) {
+            if sub == 10 || sub == 12 {
+                let reason = le16(frame, 24);
+                self.lost = Some(format!("the access point ended it (reason {}{})", reason,
+                    if matches!(reason, 2 | 15) { ": wrong password?" } else { "" }));
+            } else if matches!(sub, 1 | 11) && self.mgmt_rx.len() < 16 {
+                self.mgmt_rx.push_back(frame.to_vec());
+            }
         }
     }
 
@@ -1350,6 +1481,481 @@ impl Ath {
         Ok(self.scan_results.len())
     }
 
+    // ---- frames -------------------------------------------------------------
+
+    /// Send an 802.11 frame: a management frame, or a data frame in the
+    /// card's plain form (24-byte header, then LLC). The firmware adds the
+    /// sequence number, the encryption and the rate.
+    fn tx_frame(&mut self, frame: &[u8], mgmt: bool, encrypt: bool) -> Result<(), String> {
+        if frame.len() > TX_PIECES {
+            return Err(String::from("frame too long"));
+        }
+        let id = if mgmt {
+            self.tx_mgmt_next = (self.tx_mgmt_next + 1) % TX_MGMT;
+            TX_DATA + self.tx_mgmt_next
+        } else {
+            self.tx_free.pop().ok_or("too many frames waiting")? as usize
+        };
+        let (mem, at) = (self.tx_bufs[id / 32], id % 32 * BUF);
+        let phys = mem.phys + at as u32;
+        mem.put(at, frame);
+        if mgmt && self.mgmt_by_wmi {
+            // The command holds the start of it; the card reads the rest.
+            let mut body = frame[..frame.len().min(64)].to_vec();
+            body.resize(body.len().next_multiple_of(4), 0);
+            let mut m = Vec::new();
+            tlv(&mut m, TAG_MGMT_TX, &words(&[0, id as u32, 0, phys, 0, frame.len() as u32, body.len() as u32]));
+            tlv(&mut m, TAG_ARRAY_BYTE, &body);
+            return self.command(CMD_MGMT_TX_SEND, &m);
+        }
+        for (i, w) in [phys, frame.len() as u32, 0, 0].iter().enumerate() {
+            mem.w32(at + TX_PIECES + i * 4, *w);
+        }
+        // The frame's kind (3 management, 1 plain 802.11), with its header.
+        let flags0 = 1 | if mgmt { 3 << 5 } else { 1 << 5 } | if mgmt || encrypt { 0 } else { 1 << 2 };
+        let flags1: u16 = if mgmt { 17 } else { 16 } << 6 | 1 << 11;
+        let mut m = vec![1u8, flags0];
+        m.extend_from_slice(&flags1.to_le_bytes());
+        m.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+        m.extend_from_slice(&(id as u16).to_le_bytes());
+        m.extend_from_slice(&if mgmt { phys } else { phys + TX_PIECES as u32 }.to_le_bytes());
+        m.extend_from_slice(&0x0000_FFFFu32.to_le_bytes()); // no peer named, this channel
+        // The start of the frame, for the firmware to sort it by.
+        m.extend_from_slice(&frame[..frame.len().min(52)]);
+        m.resize(m.len().next_multiple_of(4), 0);
+        let r = self.send(4, self.htt_ep, &m);
+        if r.is_err() && !mgmt {
+            self.tx_free.push(id as u16);
+        }
+        r
+    }
+
+    /// The firmware is done with some frames.
+    fn sent(&mut self, m: &[u8]) {
+        if m.len() < 4 {
+            return;
+        }
+        for i in 0..m[2] as usize {
+            if m.len() < 6 + i * 2 {
+                break;
+            }
+            let id = le16(m, 4 + i * 2);
+            if m[1] & 7 == 0 {
+                self.tx_ok += 1;
+            } else {
+                self.tx_failed += 1;
+            }
+            if (id as usize) < TX_DATA && !self.tx_free.contains(&id) {
+                self.tx_free.push(id);
+            }
+        }
+    }
+
+    /// The firmware says which receive buffers hold frames, in order.
+    fn received_data(&mut self, m: &[u8]) {
+        let offload = m.get(1).is_some_and(|i| i & 0x20 != 0);
+        for d in m.get(8..).unwrap_or(&[]).chunks_exact(8).take(le16(m, 6) as usize) {
+            let (phys, len) = (le32(d, 0), le16(d, 4) as usize);
+            let Some((ring, index, bufs)) = self.rx_ring.as_ref() else { return };
+            let Some(buf) = bufs.iter().find(|b| (b.phys..b.phys + (32 * BUF) as u32).contains(&phys)) else {
+                self.rx_dropped += 1;
+                continue;
+            };
+            let (ring, index, buf, at) = (*ring, *index, *buf, (phys - buf.phys) as usize);
+            if at % BUF != 0 {
+                self.rx_dropped += 1;
+                continue;
+            }
+            // Bit 31: the card has written all of it.
+            let mut flags = buf.r32(at + 4);
+            for _ in 0..100 {
+                if flags & 1 << 31 != 0 {
+                    break;
+                }
+                delay_us(1);
+                flags = buf.r32(at + 4);
+            }
+            // Too long, or failed its length, MIC, decryption or checksum.
+            let good = !offload && flags & 1 << 31 != 0 && flags & (1 << 17 | 7 << 27 | 1 << 30) == 0 && len <= BUF - RX_DESC;
+            let frame = if good { Some((buf.get(at + RX_RAW_HEADER, 24), buf.get(at + RX_DESC, len))) } else { None };
+            // The buffer goes back to the card.
+            buf.w32(at + 4, 0);
+            ring.w32(self.rx_next * 4, phys);
+            self.rx_next = (self.rx_next + 1) % RX_RING;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            index.w32(0, self.rx_next as u32);
+            match frame {
+                Some((raw, f)) => self.data_frame(&raw, &f),
+                None => self.rx_dropped += 1,
+            }
+        }
+    }
+
+    /// A data frame: `raw` is the start of it as it was sent, `f` what the
+    /// firmware made of it (decrypted, no QoS field, header padded to 4).
+    fn data_frame(&mut self, raw: &[u8], f: &[u8]) {
+        let Some(link) = self.link.as_ref() else { return };
+        let fc = le16(f, 0);
+        let hdr = if fc & 0x300 == 0x300 { 32 } else { 24 };
+        if raw[10..16] != link.bss.bssid || f.len() < hdr + 8 || f[hdr..hdr + 6] != [0xAA, 0xAA, 3, 0, 0, 0] {
+            self.rx_dropped += 1;
+            return;
+        }
+        let (to, from) = match fc >> 8 & 3 {
+            0 => (4, 10),
+            1 => (16, 10),
+            2 => (4, 16),
+            _ => (16, 24),
+        };
+        let payload = &f[hdr + 8..];
+        if f[hdr + 6..hdr + 8] == [0x88, 0x8E] {
+            if self.eapol_rx.len() < 8 {
+                self.eapol_rx.push_back(payload.to_vec());
+            }
+            return;
+        }
+        // Until the keys are in, only the handshake; after, nothing that was
+        // sent unencrypted.
+        if !link.authorized || (link.wpa && raw[1] & 0x40 == 0) {
+            self.rx_dropped += 1;
+            return;
+        }
+        if f[from..from + 6] == self.mac {
+            return; // our own broadcast, relayed back
+        }
+        let mut eth = Vec::with_capacity(payload.len() + 14);
+        eth.extend_from_slice(&f[to..to + 6]);
+        eth.extend_from_slice(&f[from..from + 6]);
+        eth.extend_from_slice(&f[hdr + 6..]);
+        self.rx_data += 1;
+        if self.eth_rx.len() >= 256 {
+            self.eth_rx.pop_front();
+        }
+        self.eth_rx.push_back(eth);
+    }
+
+    fn send_data(&mut self, dst: &[u8; 6], ethertype: [u8; 2], payload: &[u8], encrypt: bool) -> Result<(), String> {
+        let bssid = self.link.as_ref().ok_or("no link")?.bss.bssid;
+        let mut f = Vec::with_capacity(payload.len() + 32);
+        f.extend_from_slice(&[0x08, 0x01 | if encrypt { 0x40 } else { 0 }, 0, 0]); // data, to the access point
+        f.extend_from_slice(&bssid);
+        f.extend_from_slice(&self.mac);
+        f.extend_from_slice(dst);
+        f.extend_from_slice(&[0, 0, 0xAA, 0xAA, 3, 0, 0, 0]);
+        f.extend_from_slice(&ethertype);
+        f.extend_from_slice(payload);
+        self.tx_frame(&f, false, encrypt)
+    }
+
+    // ---- joining ------------------------------------------------------------
+
+    fn vdev_param(&mut self, param: u32, value: u32) -> Result<(), String> {
+        self.simple_command(CMD_VDEV_SET_PARAM, TAG_VDEV_SET_PARAM, &words(&[0, param, value]))
+    }
+
+    /// A command body that starts with our station and the access point.
+    fn peer_command(&mut self, id: u32, tag: u16, bssid: &[u8; 6], rest: &[u32]) -> Result<(), String> {
+        let mut b = words(&[0]);
+        b.extend_from_slice(&wmi_mac(bssid));
+        b.extend_from_slice(&words(rest));
+        self.simple_command(id, tag, &b)
+    }
+
+    /// Join `ssid`: open, or WPA2-Personal with `pass`. Returns when data can
+    /// flow, or with why it can't.
+    pub fn connect(&mut self, ssid: &[u8], pass: Option<&[u8]>) -> Result<(), String> {
+        if !self.running {
+            return Err(format!("the card is {}", self.state));
+        }
+        self.disconnect("joining another network");
+        let mut found = super::iwlwifi::best_bss(&self.scan_results, ssid);
+        if found.is_none() {
+            self.scan()?;
+            found = super::iwlwifi::best_bss(&self.scan_results, ssid);
+        }
+        let bss = found.ok_or_else(|| format!("no network '{}' found by the scan", String::from_utf8_lossy(ssid)))?;
+        let (wpa, pmk, rsn_ie) = super::iwlwifi::security_for(&bss, pass)?;
+        let mut snonce = [0u8; 32];
+        crate::security::entropy::fill(&mut snonce);
+        wlog!("joining '{}' ch {} {} dBm, {}", bss.ssid_text(), bss.channel, bss.signal, if wpa { "WPA2-PSK" } else { "open" });
+        self.state = format!("joining {}", bss.ssid_text());
+        (self.lost, self.peer_mapped) = (None, false);
+        self.mgmt_rx.clear();
+        self.eapol_rx.clear();
+        self.eth_rx.clear();
+        self.events.clear();
+        self.link = Some(Link {
+            keys: Handshake::new(pmk, bss.bssid, self.mac, snonce, rsn_ie.clone()),
+            bss: bss.clone(), aid: 0, associated: false, authorized: false, wpa,
+        });
+        let begun = now_ms();
+        let r = self.join(&bss, &rsn_ie);
+        match &r {
+            Ok(()) => {
+                self.state = format!("connected to {}", bss.ssid_text());
+                wlog!("connected to '{}' in {} ms", bss.ssid_text(), now_ms() - begun);
+            }
+            Err(e) => {
+                wlog!("join failed: {} (sent {} failed {}, received {} dropped {})", e, self.tx_ok, self.tx_failed, self.rx_data, self.rx_dropped);
+                self.disconnect("join failed");
+            }
+        }
+        r
+    }
+
+    fn management(&self, subtype: u8, bssid: &[u8; 6], body: &[u8]) -> Vec<u8> {
+        let mut f = vec![subtype << 4, 0, 0, 0];
+        f.extend_from_slice(bssid);
+        f.extend_from_slice(&self.mac);
+        f.extend_from_slice(bssid);
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(body);
+        f
+    }
+
+    /// Send a management frame until the access point answers with `reply`.
+    fn ask(&mut self, frame: &[u8], reply: u8) -> Result<Vec<u8>, String> {
+        for attempt in 1..=4 {
+            self.tx_frame(frame, true, false)?;
+            let end = now_ms() + 400;
+            while now_ms() < end {
+                self.poll();
+                while let Some(f) = self.mgmt_rx.pop_front() {
+                    if f[0] >> 4 == reply && f.len() >= 30 {
+                        return Ok(f);
+                    }
+                }
+                if let Some(why) = self.lost.take() {
+                    return Err(why);
+                }
+                delay_us(200);
+            }
+            wlog!("no answer (try {}; sent {} failed {})", attempt, self.tx_ok, self.tx_failed);
+            if self.crash_check() {
+                return Err(String::from("the firmware crashed"));
+            }
+        }
+        Err(String::from("the access point doesn't answer"))
+    }
+
+    fn join(&mut self, bss: &Bss, rsn_ie: &[u8]) -> Result<(), String> {
+        let mhz = match bss.channel as u32 {
+            14 => 2484,
+            c @ 1..=13 => 2407 + 5 * c,
+            c => 5000 + 5 * c,
+        };
+        let mode = if mhz < 3000 { 1 } else { 0 }; // 11g or 11a
+        // Our station on the network's channel, and the access point as its
+        // peer.
+        let mut start = words(&[0, 0, bss.beacon_int as u32, 1, 0]);
+        start.extend_from_slice(&[0; 36]); // a network name, for access points
+        start.extend_from_slice(&words(&[0, 0, 0, 0]));
+        let mut m = Vec::new();
+        tlv(&mut m, TAG_VDEV_START, &start);
+        tlv(&mut m, TAG_CHANNEL, &words(&[mhz, mhz, 0, mode, 40 << 8 | 40 << 16, 40 << 8]));
+        tlv(&mut m, TAG_ARRAY_STRUCT, &[]);
+        self.command(CMD_VDEV_START, &m)?;
+        let ev = self.wait_event(EV_VDEV_STARTED, 5000)?;
+        let status = find(&elements(&ev, true), TAG_VDEV_STARTED).map_or(u32::MAX, |r| le32(r, 12));
+        if status != 0 {
+            return Err(format!("the firmware refused channel {} (status {})", bss.channel, status));
+        }
+        self.vdev_started = true;
+        self.peer_command(CMD_PEER_CREATE, TAG_PEER_CREATE, &bss.bssid, &[0])?;
+        let end = now_ms() + 3000;
+        while !self.peer_mapped {
+            self.poll();
+            if self.crash_check() || now_ms() > end {
+                return Err(String::from("the firmware didn't take the access point"));
+            }
+            delay_us(200);
+        }
+        self.simple_command(CMD_STA_POWERSAVE, TAG_STA_POWERSAVE, &words(&[0, 0]))?; // stay awake
+
+        // Open-system authentication, then association.
+        let f = self.management(11, &bss.bssid, &[0, 0, 1, 0, 0, 0]);
+        let a = self.ask(&f, 11).map_err(|e| format!("authentication: {}", e))?;
+        if le16(&a, 28) != 0 {
+            return Err(format!("authentication refused (status {})", le16(&a, 28)));
+        }
+        wlog!("authenticated");
+        let f = self.management(0, &bss.bssid, &super::iwlwifi::assoc_request(bss, rsn_ie));
+        let a = self.ask(&f, 1).map_err(|e| format!("association: {}", e))?;
+        if le16(&a, 26) != 0 {
+            return Err(format!("association refused (status {})", le16(&a, 26)));
+        }
+        let (capability, aid) = (le16(&a, 24), le16(&a, 28) & 0x3FFF);
+        wlog!("associated, AID {}", aid);
+
+        // Rates in 500 kb/s; the old 2.4 GHz ones are marked with bit 7.
+        let mut rates: Vec<u8> = bss.rates.iter().map(|r| r & 0x7F).filter_map(|r| match r {
+            2 | 4 | 11 | 22 => Some(r | 0x80),
+            12 | 18 | 24 | 36 | 48 | 72 | 96 | 108 => Some(r),
+            _ => None,
+        }).collect();
+        rates.sort();
+        rates.dedup();
+        if rates.is_empty() {
+            rates = vec![12, 24, 48];
+        }
+        let wpa = self.link.as_ref().is_some_and(|l| l.wpa);
+        let mut b = wmi_mac(&bss.bssid).to_vec();
+        b.extend_from_slice(&words(&[
+            0, 1, aid as u32,
+            1 | if wpa { 4 } else { 0 }, // may send; the handshake comes first
+            capability as u32, 1, 0, 0, 0, 0, 1, 0, mode, 0, 0, rates.len() as u32, 0,
+        ]));
+        rates.resize(rates.len().next_multiple_of(4), 0);
+        let mut m = Vec::new();
+        tlv(&mut m, TAG_PEER_ASSOC, &b);
+        tlv(&mut m, TAG_ARRAY_BYTE, &rates);
+        tlv(&mut m, TAG_ARRAY_BYTE, &[]);
+        tlv(&mut m, TAG_VHT_RATES, &[0; 16]);
+        self.command(CMD_PEER_ASSOC, &m)?;
+        let mut b = words(&[0, aid as u32]);
+        b.extend_from_slice(&wmi_mac(&bss.bssid));
+        self.simple_command(CMD_VDEV_UP, TAG_VDEV_UP, &b)?;
+        if let Some(l) = self.link.as_mut() {
+            (l.aid, l.associated, l.authorized) = (aid, true, !wpa);
+        }
+
+        // The 4-way handshake: the access point starts it.
+        let end = now_ms() + 8000;
+        while !self.link.as_ref().is_some_and(|l| l.authorized) {
+            self.poll();
+            self.handshake()?;
+            if let Some(why) = self.lost.take() {
+                return Err(why);
+            }
+            if self.crash_check() {
+                return Err(String::from("the firmware crashed"));
+            }
+            if now_ms() > end {
+                return Err(String::from(if self.link.as_ref().is_some_and(|l| l.keys.begun()) {
+                    "the handshake didn't finish (wrong password?)"
+                } else {
+                    "no WPA2 handshake from the access point"
+                }));
+            }
+            delay_us(200);
+        }
+        Ok(())
+    }
+
+    /// Answer the access point's key messages and install its keys.
+    fn handshake(&mut self) -> Result<(), String> {
+        while let Some(e) = self.eapol_rx.pop_front() {
+            let Some(link) = self.link.as_mut() else { return Ok(()) };
+            let bssid = link.bss.bssid;
+            let Some(step) = link.keys.handle(&e) else { continue };
+            wlog!("WPA2: {}", step.what);
+            if let Some(reply) = &step.reply {
+                let before = self.tx_ok + self.tx_failed;
+                self.send_data(&bssid, [0x88, 0x8E], reply, step.encrypt)?;
+                // Let it leave before a new key would encrypt it.
+                let end = now_ms() + 50;
+                while step.tk.is_some() && self.tx_ok + self.tx_failed == before && now_ms() < end {
+                    self.poll();
+                    delay_us(100);
+                }
+            }
+            if let Some(tk) = step.tk {
+                self.install_key(&bssid, 0, &tk, false)?;
+                self.peer_command(CMD_PEER_SET_PARAM, TAG_PEER_SET_PARAM, &bssid, &[PEER_AUTHORIZE, 1])?;
+            }
+            if let Some((id, key)) = step.gtk {
+                self.install_key(&bssid, id, &key, true)?;
+                if let Some(l) = self.link.as_mut() {
+                    l.authorized = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn install_key(&mut self, bssid: &[u8; 6], id: u8, key: &[u8], group: bool) -> Result<(), String> {
+        let mut b = words(&[0]);
+        b.extend_from_slice(&wmi_mac(bssid));
+        b.extend_from_slice(&words(&[id as u32, group as u32, CIPHER_CCM]));
+        b.extend_from_slice(&[0; 56]); // packet numbers start at 0
+        b.extend_from_slice(&words(&[key.len() as u32, 0, 0]));
+        let mut m = Vec::new();
+        tlv(&mut m, TAG_INSTALL_KEY, &b);
+        tlv(&mut m, TAG_ARRAY_BYTE, key);
+        self.command(CMD_VDEV_INSTALL_KEY, &m)?;
+        self.wait_event(EV_KEY_INSTALLED, 3000).map(|_| ()).map_err(|e| format!("{} key: {}", if group { "group" } else { "pairwise" }, e))
+    }
+
+    /// Leave the network, if on one.
+    pub fn disconnect(&mut self, why: &str) {
+        let Some(link) = self.link.as_ref() else { return };
+        let (bssid, associated) = (link.bss.bssid, link.associated);
+        wlog!("leaving the network ({})", why);
+        if self.running {
+            if associated {
+                let f = self.management(12, &bssid, &3u16.to_le_bytes());
+                let _ = self.tx_frame(&f, true, false);
+                delay_ms(20);
+                let _ = self.simple_command(CMD_VDEV_DOWN, TAG_VDEV_DOWN, &words(&[0]));
+            }
+            // Only what was set up: the firmware crashes on anything else.
+            if self.peer_mapped {
+                let _ = self.peer_command(CMD_PEER_DELETE, TAG_PEER_DELETE, &bssid, &[]);
+            }
+            if self.vdev_started {
+                let _ = self.simple_command(CMD_VDEV_STOP, TAG_VDEV_STOP, &words(&[0]));
+                if let Err(e) = self.wait_event(EV_VDEV_STOPPED, 1000) {
+                    wlog!("leaving: {}", e);
+                }
+            }
+        }
+        self.link = None;
+        self.lost = None;
+        (self.vdev_started, self.peer_mapped) = (false, false);
+        self.eth_rx.clear();
+        self.eapol_rx.clear();
+        if self.running {
+            self.state = String::from("ready (not connected)");
+        }
+    }
+
+    /// Keep things moving (called from the network poll).
+    fn service(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.poll();
+        if self.crash_check() {
+            self.running = false;
+            self.link = None;
+            return;
+        }
+        if let Err(e) = self.handshake() {
+            wlog!("WPA2: {}", e);
+        }
+        if let Some(why) = self.lost.take() {
+            if self.link.is_some() {
+                self.disconnect(&why);
+                self.state = format!("disconnected: {}", why);
+            }
+        }
+    }
+
+    fn transmit_eth(&mut self, eth: &[u8]) {
+        let Some(link) = self.link.as_ref().filter(|l| l.authorized && self.running) else { return };
+        if eth.len() < 14 {
+            return;
+        }
+        let (wpa, dst) = (link.wpa, eth[..6].try_into().unwrap());
+        if self.send_data(&dst, [eth[12], eth[13]], &eth[14..], wpa).is_err() {
+            self.tx_failed += 1;
+        }
+    }
+
+    fn link_up(&self) -> bool {
+        self.running && self.link.as_ref().is_some_and(|l| l.authorized)
+    }
+
     fn status_lines(&self) -> Vec<String> {
         let mut v = vec![format!("  Qualcomm QCA9377 (sub {:04x}:{:04x}), chip {:#x}", self.subsystem.0, self.subsystem.1, self.chip_id)];
         v.push(format!("  state: {}", self.state));
@@ -1359,6 +1965,11 @@ impl Ath {
         if self.mac != [0; 6] {
             v.push(format!("  MAC {}, data path version {}.{}", mac_text(&self.mac), self.htt_version.0, self.htt_version.1));
         }
+        if let Some(l) = &self.link {
+            v.push(format!("  network '{}' ch {} {} dBm, {}, AID {}, {}", l.bss.ssid_text(), l.bss.channel, l.bss.signal,
+                if l.wpa { "WPA2" } else { "open" }, l.aid, if l.authorized { "link UP" } else { "joining" }));
+        }
+        v.push(format!("  frames: sent {} failed {}, received {} dropped {}", self.tx_ok, self.tx_failed, self.rx_data, self.rx_dropped));
         v
     }
 }
@@ -1366,8 +1977,10 @@ impl Ath {
 /// For the network flyout: as `iwlwifi::summary`.
 pub fn summary() -> Option<Option<(bool, String)>> {
     let guard = WIFI.try_lock()?;
-    Some(guard.as_ref().map(|a| {
-        (false, String::from(if a.running { "Qualcomm QCA9377: can list networks, not join yet" } else { "Qualcomm QCA9377: not started" }))
+    Some(guard.as_ref().map(|a| match &a.link {
+        Some(l) if l.authorized => (true, format!("Connected to {}", l.bss.ssid_text())),
+        Some(l) => (false, format!("Joining {}", l.bss.ssid_text())),
+        None => (false, format!("Qualcomm QCA9377: {}", if a.running { "not connected" } else { "not started" })),
     }))
 }
 
@@ -1387,8 +2000,102 @@ pub fn command(args: &[&str]) -> Option<Vec<String>> {
             Ok(_) => super::iwlwifi::list_networks(&ath.scan_results, &mut out),
             Err(e) => out.push(format!("  Scan failed: {}", e)),
         },
-        "CONNECT" => out.push(String::from("  Joining a network isn't possible with this card yet.")),
-        _ => out.push(String::from("Usage: WIFI [STATUS|UP|SCAN]")),
+        "CONNECT" => {
+            let words = super::iwlwifi::quoted_words(&args[1..].join(" "));
+            let Some(ssid) = words.first() else {
+                out.push(String::from("Usage: WIFI CONNECT <ssid> [password]   (\"quotes\" around an SSID with spaces)"));
+                return Some(out);
+            };
+            match ath.connect(ssid.as_bytes(), words.get(1).map(|p| p.as_bytes())) {
+                Ok(()) => {
+                    out.push(format!("  Connected to {}. Getting an address (DHCP): see NET STATUS.", ssid));
+                    let (mac, base) = (ath.mac, ath.base);
+                    drop(guard);
+                    attach_to_network(mac, base);
+                }
+                Err(e) => out.push(format!("  Connect failed: {}", e)),
+            }
+        }
+        "DISCONNECT" => {
+            ath.disconnect("by request");
+            out.push(String::from("  Disconnected."));
+        }
+        _ => out.push(String::from("Usage: WIFI [STATUS|UP|SCAN|CONNECT <ssid> [password]|DISCONNECT]")),
     }
     Some(out)
+}
+
+// ---- the network stack's view ---------------------------------------------------
+
+static ATTACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The first time a network is joined, the card joins the network stack.
+fn attach_to_network(mac: [u8; 6], base: u64) {
+    if !ATTACHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        crate::net::network::attach_nic(alloc::boxed::Box::new(AthNic { mac, base, rx: 0, tx: 0, up: true }));
+    }
+}
+
+/// The card as a `network::Nic`. If the driver is busy (a scan or a join in
+/// the terminal), a poll skips it.
+struct AthNic {
+    mac: [u8; 6],
+    base: u64,
+    rx: u64,
+    tx: u64,
+    up: bool,
+}
+
+impl crate::net::network::Nic for AthNic {
+    fn mac(&self) -> smoltcp::wire::EthernetAddress {
+        smoltcp::wire::EthernetAddress(self.mac)
+    }
+
+    fn link_up(&self) -> bool {
+        WIFI.try_lock().map_or(self.up, |w| w.as_ref().is_some_and(|a| a.link_up()))
+    }
+
+    fn poll_rx(&mut self, out: &mut Vec<crate::drivers::net::virtio_net::PacketBuf>) {
+        let Some(mut guard) = WIFI.try_lock() else { return };
+        let Some(ath) = guard.as_mut() else { return };
+        ath.service();
+        self.up = ath.link_up();
+        while let Some(f) = ath.eth_rx.pop_front() {
+            let mut pkt = crate::drivers::net::virtio_net::PacketBuf::new();
+            let n = f.len().min(crate::drivers::net::virtio_net::MTU);
+            pkt.data[..n].copy_from_slice(&f[..n]);
+            pkt.len = n;
+            out.push(pkt);
+            self.rx += 1;
+        }
+    }
+
+    fn transmit(&mut self, frame: &[u8]) {
+        if let Some(ath) = WIFI.lock().as_mut() {
+            ath.transmit_eth(frame);
+            self.tx += 1;
+        }
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        (self.rx, self.tx)
+    }
+
+    fn key(&self) -> u64 {
+        self.base
+    }
+
+    fn kind(&self) -> &'static str {
+        "ath10k"
+    }
+
+    fn detail(&self) -> String {
+        let Some(guard) = WIFI.try_lock() else { return String::from("Wi-Fi (busy)") };
+        let Some(ath) = guard.as_ref() else { return String::new() };
+        match &ath.link {
+            Some(l) => format!("Wi-Fi '{}' ch {} {} dBm, sent {} failed {}, received {} dropped {}", l.bss.ssid_text(),
+                l.bss.channel, l.bss.signal, ath.tx_ok, ath.tx_failed, ath.rx_data, ath.rx_dropped),
+            None => format!("Wi-Fi not connected ({})", ath.state),
+        }
+    }
 }
