@@ -26,3 +26,4 @@ pub mod sysprof;
 pub mod thread;
 pub mod user;
 pub mod win32_user;
+pub mod winsta;

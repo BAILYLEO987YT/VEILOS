@@ -127,6 +127,10 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_RESUME_THREAD => crate::nt::process::resume_thread(&proc, a0, a1),
         sys::NT_DUPLICATE_OBJECT => crate::nt::process::duplicate(&proc, a0, a1, a2, a3),
         sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a2, a3),
+        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a2, a3),
+        sys::NT_QUERY_SECTION => crate::nt::section::query_section(&proc, a0, a1, a2, a3),
+        sys::VEIL_PROCESS_INFO => crate::nt::process::process_info(&proc, a0, a1, a2, a3),
+        sys::VEIL_WINSTA => crate::nt::winsta::call(&proc, a0, a1, a2, a3),
         sys::VEIL_SOCKET => crate::nt::socket::call(&proc, a0, a1, a2, a3),
         sys::VEIL_CONSOLE => crate::nt::console_calls::call(&proc, a0, a1, a2, a3),
         sys::VEIL_GPU3D => crate::nt::gpu3d::call(&proc, a0, a1, a2, a3),
@@ -195,7 +199,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
             status::SUCCESS
         }
-        sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(&proc, a0, a1),
         sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(a0),
         sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(a0, a1),
         sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(a0, a1),
@@ -292,6 +296,17 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         sys::VEIL_CREATE_PROCESS => require(proc, C::ProcFork, "starting a program"),
         sys::NT_TERMINATE_PROCESS => match other(a0) {
             Some(pid) => require_on(proc, pid, C::ProcKill, "ending another program"),
+            None => Ok(()),
+        },
+        // A thread another process's id led to (NtOpenThread).
+        sys::NT_TERMINATE_THREAD | sys::NT_RESUME_THREAD => match object(proc, a0) {
+            Some(KernelObjectRef::Thread(t)) if t.pid != proc.pid => {
+                require_on(proc, t.pid, C::ProcKill, "ending or starting another program's thread")
+            }
+            _ => Ok(()),
+        },
+        sys::VEIL_PROCESS_INFO if matches!(a0, nt_abi::pinfo::MAPPED_FILE | nt_abi::pinfo::WORKING_SET) => match other(a1) {
+            Some(pid) => require_on(proc, pid, C::ProcTrace, "another program's memory"),
             None => Ok(()),
         },
         sys::NT_ALLOCATE_VIRTUAL_MEMORY
@@ -522,6 +537,9 @@ pub fn wait_a_little() {
 
 /// NtClose(Handle). Closing a file's last handle writes it back.
 fn close(proc: &Process, handle: u64) -> NtStatus {
+    if crate::nt::registry::is_key_handle(handle) {
+        return if crate::nt::registry::close_handle(proc.pid, handle) { status::SUCCESS } else { status::INVALID_HANDLE };
+    }
     match u32::try_from(handle) {
         Ok(h) if proc.handles.lock().close(h) => status::SUCCESS,
         _ => status::INVALID_HANDLE,

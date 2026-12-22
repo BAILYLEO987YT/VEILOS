@@ -336,6 +336,40 @@ pub fn page_flags(addr: u64) -> Option<PageTableFlags> {
     })
 }
 
+/// The file whose pages are at `addr` in the active address space, if any.
+pub fn mapped_file(addr: u64) -> Option<alloc::string::String> {
+    let s = current()?;
+    let r = s.regions.lock().iter().find(|r| addr >= r.base && addr < r.base + r.size).cloned()?;
+    match &r.backing {
+        Backing::Image { hold, .. } => Some(hold.path()),
+        Backing::View { file, .. } => Some(file.path()),
+        Backing::Section { section, .. } => section.file.as_ref().map(|f| f.path()),
+        Backing::Zero => None,
+    }
+}
+
+/// PSAPI_WORKING_SET_EX_BLOCK for the page at `addr` in the active address
+/// space: valid (bit 0) if it's in memory now, how many share it (1-3), its
+/// protection (4-14), and whether it's shareable (15). 0 if it isn't there.
+pub fn working_set_page(addr: u64) -> u64 {
+    use x86_64::structures::paging::mapper::TranslateResult;
+    if addr >= 0x0000_8000_0000_0000 {
+        return 0;
+    }
+    let page = addr & !(PAGE - 1);
+    let mapper = unsafe { memory::get_mapper() };
+    let TranslateResult::Mapped { flags, .. } = mapper.translate(VirtAddr::new(page)) else { return 0 };
+    if !flags.contains(USER) {
+        return 0;
+    }
+    // Images and file views are copied into each process; only a section's
+    // pages are the same ones everywhere.
+    let shared = current().is_some_and(|s| {
+        s.regions.lock().iter().any(|r| page >= r.base && page < r.base + r.size && matches!(r.backing, Backing::Section { private: false, .. }))
+    });
+    1 | 1 << 1 | (crate::nt::memory::flags_to_protect(flags) as u64 & 0x7FF) << 4 | (shared as u64) << 15
+}
+
 fn rva_to_file(sections: &[Sec], rva: u32) -> Option<u64> {
     sections.iter().find(|s| rva >= s.va && rva < s.va + s.raw_size).map(|s| s.raw_ptr as u64 + (rva - s.va) as u64)
 }

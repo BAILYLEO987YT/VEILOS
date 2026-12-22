@@ -9,7 +9,6 @@ use crate::util::{wstr, WBuf};
 use crate::{check, fail, Bool, Handle};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 
@@ -713,20 +712,8 @@ pub extern "system" fn GetFileSecurityW(_name: *const u16, _info: u32, _sd: *mut
 }
 
 #[no_mangle]
-pub extern "system" fn GetSecurityDescriptorOwner(_sd: *const u8, _owner: *mut usize, _defaulted: *mut Bool) -> Bool {
-    crate::SetLastError(ERROR_NOT_SUPPORTED);
-    0
-}
-
-#[no_mangle]
 pub extern "system" fn RevertToSelf() -> Bool {
     1
-}
-
-#[no_mangle]
-pub extern "system" fn OpenThread(_access: u32, _inherit: Bool, _tid: u32) -> Handle {
-    crate::SetLastError(ERROR_ACCESS_DENIED);
-    0
 }
 
 /// Every process is in the one processor group, group 0.

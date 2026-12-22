@@ -441,6 +441,7 @@ pub unsafe extern "system" fn CreateProcessW(
         runtime_data: if startup.is_null() { 0 } else { unsafe { *(startup.add(72) as *const u64) } },
         runtime_size: if startup.is_null() { 0 } else { (unsafe { *(startup.add(66) as *const u16) }) as u64 },
         console: pseudo,
+        desktop: if startup.is_null() { 0 } else { unsafe { *(startup.add(16) as *const u64) } }, // lpDesktop
     };
     let mut result = ProcessResult::default();
     let s = unsafe { VeilCreateProcess(&params, &mut result) };
@@ -481,6 +482,23 @@ pub unsafe extern "system" fn CreateProcessA(
     let app = (!application.is_null()).then(|| unsafe { crate::util::widen(application) });
     let mut line = (!command_line.is_null()).then(|| unsafe { crate::util::widen(command_line) });
     let dir = (!current_dir.is_null()).then(|| unsafe { crate::util::widen(current_dir) });
+    // STARTUPINFOA is STARTUPINFOW but for its strings; of those lpDesktop, at
+    // 16, is the one that's used. (An EX one is 112 bytes.)
+    let desktop;
+    let mut info_w = [0u64; 14];
+    let startup = if startup.is_null() {
+        startup
+    } else {
+        unsafe {
+            let size = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 { 112 } else { 104 };
+            core::ptr::copy_nonoverlapping(startup, info_w.as_mut_ptr() as *mut u8, size);
+            if info_w[2] != 0 {
+                desktop = crate::util::widen(info_w[2] as *const u8);
+                info_w[2] = desktop.as_ptr() as u64;
+            }
+        }
+        info_w.as_ptr() as *const u8
+    };
     unsafe {
         CreateProcessW(
             app.as_ref().map_or(core::ptr::null(), |a| a.as_ptr()),

@@ -274,7 +274,7 @@ pub fn user_may_change(path: &str, deleting: bool) -> bool {
 const DYNAMIC_CODE_BLOCKED: NtStatus = 0xC000_0604u32 as i32;
 const WX_EXEMPT: &[&str] = &[
     "claude.exe", "node.exe", "bun.exe", "deno.exe", "java.exe", "javaw.exe", "dotnet.exe",
-    "firefox.exe", "chrome.exe", "msedge.exe", "electron.exe", "code.exe",
+    "firefox.exe", "chrome.exe", "msedge.exe", "brave.exe", "content_shell.exe", "electron.exe", "code.exe",
 ];
 static WX_FILE: Mutex<Option<alloc::vec::Vec<alloc::string::String>>> = Mutex::new(None);
 

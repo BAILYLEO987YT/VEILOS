@@ -101,6 +101,8 @@ pub struct LaunchOptions {
     /// STARTUPINFO's dwFlags and lpReserved2 bytes, for GetStartupInfo.
     pub startup_flags: u32,
     pub runtime_data: Vec<u8>,
+    /// Its window station and desktop (default: what's on the screen).
+    pub place: Option<crate::nt::winsta::Place>,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -753,6 +755,7 @@ fn load_and_spawn_pe_inner(
         let thread_start = linker.module_export(&mut mem, "ntdll.dll", "RtlUserThreadStart").unwrap_or(0);
         process.thread_entry.store(thread_start, core::sync::atomic::Ordering::Release);
     }
+    *process.place.lock() = options.place.clone();
     // Its first thread (its stack and TEB belong to the process).
     process.threads.lock().push(Arc::new(crate::nt::process::ThreadObj::new(
         pid,
@@ -768,7 +771,6 @@ fn load_and_spawn_pe_inner(
             vad.record_image(base, size);
         }
     }
-    *process.unresolved_imports.lock() = linker.unresolved.iter().map(|n| (n.clone(), false)).collect();
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);
 
@@ -860,6 +862,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
 
     crate::nt::user::process_exited(process.pid);
     crate::nt::registry::process_exited(process.pid as u32);
+    crate::nt::winsta::process_exited(process);
     crate::nt::dxgk::kmt::process_exited(process.pid as u32, process.exit_code.try_lock().and_then(|c| *c));
 
     // The adaptive scheduler learns from the session that started at launch

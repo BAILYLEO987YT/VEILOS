@@ -57,8 +57,13 @@ pub struct ThreadObj {
     pub exit_code: Mutex<Option<u32>>,
     /// Stopped: its handles are signalled.
     pub done: AtomicBool,
+    /// Once stopped: the time stamp counter cycles it ran for.
+    pub cycles: AtomicU64,
     /// Its stack and TEB pages (the first thread's belong to the process).
     pub pages: Mutex<Vec<u64>>,
+    /// Its desktop and the handle it was set by, if not its process's
+    /// (nt/winsta.rs).
+    pub desktop: Mutex<Option<(Arc<crate::nt::winsta::Desktop>, u32)>>,
 }
 
 static NEXT_TID: AtomicU32 = AtomicU32::new(1);
@@ -79,7 +84,9 @@ impl ThreadObj {
             kthread: AtomicU64::new(0),
             exit_code: Mutex::new(None),
             done: AtomicBool::new(false),
+            cycles: AtomicU64::new(0),
             pages: Mutex::new(pages),
+            desktop: Mutex::new(None),
         }
     }
 }
@@ -129,7 +136,9 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         let mut c = thread.exit_code.lock();
         *c.get_or_insert_with(|| process.exit_code.lock().map_or(0, |c| c as u32))
     };
+    thread.cycles.store(crate::sched::kthread::thread_time(crate::sched::kthread::current_id()), Ordering::Release);
     crate::nt::user::thread_exited(thread.tid);
+    *thread.desktop.lock() = None;
     let last = process.live_threads.fetch_sub(1, Ordering::AcqRel) == 1;
     if last {
         if process.is_alive() {
@@ -561,6 +570,104 @@ pub fn open_process(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u
     status::SUCCESS
 }
 
+/// NtOpenThread: a running thread by its id (and its process's, if given).
+pub fn open_thread(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u64) -> NtStatus {
+    const STATUS_INVALID_CID: NtStatus = 0xC000_000Bu32 as NtStatus;
+    if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
+        return status::ACCESS_VIOLATION;
+    }
+    let [pid, tid] = unsafe { core::ptr::read_unaligned(client_id as *const [u64; 2]) };
+    let all = crate::sched::process::PROCESSOR.lock().all();
+    let found = all.iter().filter(|p| pid == 0 || p.pid as u64 == pid).find_map(|p| {
+        p.threads.lock().iter().find(|t| t.tid as u64 == tid && !t.done.load(Ordering::Acquire)).cloned()
+    });
+    let Some(thread) = found else { return STATUS_INVALID_CID };
+    let inherit = ptr_ok(attributes, 48) && unsafe { core::ptr::read_unaligned((attributes + 24) as *const u32) } & 2 != 0;
+    let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
+    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(thread), 0x001F_FFFF, kept);
+    unsafe { core::ptr::write_unaligned(out as *mut u64, h as u64) };
+    status::SUCCESS
+}
+
+/// VEIL_PROCESS_INFO(op, handle, out*, size, arg): nt_abi::pinfo.
+pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -> NtStatus {
+    use nt_abi::pinfo;
+    let arg = stack(4).unwrap_or(0);
+    let numbers = |v: &[u64]| {
+        if size < v.len() as u64 * 8 {
+            return status::BUFFER_TOO_SMALL;
+        }
+        if !ptr_ok(out, v.len() * 8) {
+            return status::ACCESS_VIOLATION;
+        }
+        for (i, &v) in v.iter().enumerate() {
+            unsafe { core::ptr::write_unaligned((out as *mut u64).add(i), v) };
+        }
+        status::SUCCESS
+    };
+    let text = |s: &str| {
+        let units: Vec<u16> = s.encode_utf16().chain(core::iter::once(0)).collect();
+        if (size as usize) < units.len() * 2 {
+            return status::BUFFER_TOO_SMALL;
+        }
+        if !ptr_ok(out, units.len() * 2) {
+            return status::ACCESS_VIOLATION;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, out as *mut u8, units.len() * 2) };
+        status::SUCCESS
+    };
+    if op == pinfo::TOTALS {
+        let all = crate::sched::process::PROCESSOR.lock().all();
+        let all: Vec<_> = all.iter().filter(|p| p.is_alive()).collect();
+        let handles: usize = all.iter().map(|p| p.handles.lock().live_count()).sum();
+        let threads: usize = all.iter().map(|p| p.live_threads.load(Ordering::Acquire)).sum();
+        return numbers(&[handles as u64, all.len() as u64, threads as u64]);
+    }
+    let target = match object_or_self(proc, h) {
+        Some(KernelObjectRef::Thread(t)) if op == pinfo::THREAD_CYCLES => {
+            let ran = match t.cycles.load(Ordering::Acquire) {
+                0 => crate::sched::kthread::thread_time(t.kthread.load(Ordering::Acquire)),
+                n => n,
+            };
+            return numbers(&[ran]);
+        }
+        Some(KernelObjectRef::Process(p)) if op != pinfo::THREAD_CYCLES => p,
+        Some(_) => return status::OBJECT_TYPE_MISMATCH,
+        None => return status::INVALID_HANDLE,
+    };
+    match op {
+        pinfo::HANDLE_COUNT => numbers(&[target.handles.lock().live_count() as u64]),
+        pinfo::PROCESS_CYCLES => numbers(&[crate::sched::kthread::cpu_time(target.pid)]),
+        pinfo::MAPPED_FILE => {
+            let path = crate::mm::address_space::with(target.cr3, || crate::nt::demand::mapped_file(arg));
+            match path {
+                Some(p) => text(&p),
+                None => 0xC000_0098u32 as NtStatus, // STATUS_FILE_INVALID
+            }
+        }
+        pinfo::IMAGE_FILE => {
+            let path = target.linker.lock().as_ref().and_then(|l| l.exe_path());
+            match path {
+                Some(p) => text(&p),
+                None => status::OBJECT_NAME_NOT_FOUND,
+            }
+        }
+        pinfo::WORKING_SET => {
+            if size % 16 != 0 || !ptr_ok(out, size as usize) {
+                return if size % 16 != 0 { status::INVALID_PARAMETER } else { status::ACCESS_VIOLATION };
+            }
+            for i in 0..size as usize / 16 {
+                let at = (out as usize + i * 16) as *mut u64;
+                let addr = unsafe { core::ptr::read_unaligned(at) };
+                let attrs = crate::mm::address_space::with(target.cr3, || crate::nt::demand::working_set_page(addr));
+                unsafe { core::ptr::write_unaligned(at.add(1), attrs) };
+            }
+            status::SUCCESS
+        }
+        _ => status::INVALID_INFO_CLASS,
+    }
+}
+
 pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, out: u64) -> NtStatus {
     let attributes = stack(5).unwrap_or(0) as u32;
     let options = stack(6).unwrap_or(0) as u32;
@@ -840,6 +947,13 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         Vec::new()
     };
     let inherited = (p.inherit_handles != 0).then(|| proc.handles.lock().duplicate_all());
+    // Its window station and desktop. Windows starts a program told of one that
+    // isn't there and ends it as user32 loads; here it isn't started.
+    let desktop = read_wide(p.desktop, 520);
+    let Some(place) = crate::nt::winsta::place_for_child(proc, desktop.as_deref()) else {
+        crate::serial_println!("[NT] CreateProcess {}: no desktop {:?}", path, desktop.unwrap_or_default());
+        return status::OBJECT_NAME_NOT_FOUND;
+    };
     let options = crate::exec::loader::LaunchOptions {
         command_line: read_wide(p.command_line, 32_000),
         current_dir: read_wide(p.current_directory, 520),
@@ -852,6 +966,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         inherited,
         startup_flags: p.startup_flags as u32,
         runtime_data,
+        place: Some(place),
     };
     let mut fa = crate::mm::memory::GlobalFrameAllocator;
     let child = match crate::exec::loader::load_and_spawn_pe_with(&path, options, &mut fa) {

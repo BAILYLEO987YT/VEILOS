@@ -38,6 +38,10 @@ impl SharedFile {
     pub fn len(&self) -> u64 {
         self.file.len()
     }
+    /// Where it is now.
+    pub fn path(&self) -> String {
+        self.path.lock().clone()
+    }
 }
 
 /// The file is running as an image for as long as this lives.
@@ -47,6 +51,9 @@ impl ImageHold {
     pub fn new(file: Arc<SharedFile>) -> Self {
         file.images.fetch_add(1, Ordering::AcqRel);
         Self(file)
+    }
+    pub fn path(&self) -> String {
+        self.0.path()
     }
 
     pub fn file(&self) -> &SharedFile {

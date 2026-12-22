@@ -5,6 +5,13 @@
 use core::ptr::read_unaligned;
 use nt_abi::{layout, status, NtStatus};
 
+/// A system call stub as the function it is.
+macro_rules! stub {
+    ($name:ident : $ty:ty) => {
+        unsafe { core::mem::transmute::<*const (), $ty>(crate::$name as *const ()) }
+    };
+}
+
 #[repr(C)]
 pub struct UnicodeString {
     pub(crate) length: u16,
@@ -57,7 +64,7 @@ pub unsafe extern "system" fn RtlInitAnsiString(s: *mut UnicodeString, text: *co
 }
 
 /// A heap copy of `units` as a UNICODE_STRING (NUL-terminated).
-unsafe fn make(s: *mut UnicodeString, units: impl Iterator<Item = u16> + Clone) -> bool {
+pub(crate) unsafe fn make(s: *mut UnicodeString, units: impl Iterator<Item = u16> + Clone) -> bool {
     let n = units.clone().count();
     let buf = unsafe { crate::RtlAllocateHeap(heap(), 0, (n + 1) * 2) } as *mut u16;
     if buf.is_null() {
@@ -346,6 +353,82 @@ pub unsafe extern "system" fn ZwOpenFile(handle: *mut u64, access: u32, attrs: *
     unsafe { NtOpenFile(handle, access, attrs, iosb, share, options) }
 }
 
+/// NtQueryFullAttributesFile(attrs*, info*): FILE_NETWORK_OPEN_INFORMATION
+/// (times, sizes and attributes) of a file by name.
+#[no_mangle]
+pub unsafe extern "system" fn NtQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SYNCHRONIZE: u32 = 0x10_0000;
+    const SHARE_ALL: u32 = 7;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
+    let query = stub!(NtQueryInformationFile: unsafe extern "system" fn(u64, *mut u8, *mut u8, u32, u32) -> NtStatus);
+    let close = stub!(NtClose: unsafe extern "system" fn(u64) -> NtStatus);
+    let mut file = 0u64;
+    let mut iosb = [0u64; 2];
+    let iosb = iosb.as_mut_ptr() as *mut u8;
+    unsafe {
+        let s = NtOpenFile(&mut file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, attrs, iosb, SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT);
+        if s != status::SUCCESS {
+            return s;
+        }
+        let s = query(file, iosb, info, 56, FILE_NETWORK_OPEN_INFORMATION);
+        close(file);
+        s
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn ZwQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
+    unsafe { NtQueryFullAttributesFile(attrs, info) }
+}
+
+/// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*): an event
+/// set, a mutex released or a semaphore's count raised by one, then the wait.
+/// Two steps here: another thread can run between them.
+#[no_mangle]
+pub unsafe extern "system" fn NtSignalAndWaitForSingleObject(signal: u64, wait: u64, alertable: u8, timeout: *const i64) -> NtStatus {
+    const RELEASE: u64 = 1;
+    let set = stub!(NtSetEvent: unsafe extern "system" fn(u64, *mut i32) -> NtStatus);
+    let mutex = stub!(VeilMutex: unsafe extern "system" fn(u64, u64, u64) -> NtStatus);
+    let semaphore = stub!(NtReleaseSemaphore: unsafe extern "system" fn(u64, i32, *mut i32) -> NtStatus);
+    let wait_for = stub!(NtWaitForSingleObject: unsafe extern "system" fn(u64, u8, *const i64) -> NtStatus);
+    let not_that = |s: NtStatus| matches!(s, status::INVALID_HANDLE | status::OBJECT_TYPE_MISMATCH);
+    unsafe {
+        let mut s = set(signal, core::ptr::null_mut());
+        if not_that(s) {
+            s = mutex(RELEASE, signal, 0);
+        }
+        if not_that(s) {
+            s = semaphore(signal, 1, core::ptr::null_mut());
+        }
+        if s != status::SUCCESS { s } else { wait_for(wait, alertable, timeout) }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn ZwSignalAndWaitForSingleObject(signal: u64, wait: u64, alertable: u8, timeout: *const i64) -> NtStatus {
+    unsafe { NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout) }
+}
+
+// Threads can't be stopped where they are and started again yet
+// (BROWSER_DESIGN.md, 13), and there are no ALPC ports.
+
+#[no_mangle]
+pub extern "system" fn NtSuspendProcess(_process: u64) -> NtStatus {
+    status::NOT_IMPLEMENTED
+}
+
+#[no_mangle]
+pub extern "system" fn NtResumeProcess(_process: u64) -> NtStatus {
+    status::NOT_IMPLEMENTED
+}
+
+#[no_mangle]
+pub extern "system" fn NtAlpcConnectPort(_port: *mut u64, _name: *const u8, _attrs: *const u8, _port_attrs: *const u8, _flags: u32, _sid: *const u8, _message: *mut u8, _length: *mut usize, _out: *mut u8, _in: *mut u8, _timeout: *const i64) -> NtStatus {
+    status::NOT_IMPLEMENTED
+}
+
 /// OBJECT_ATTRIBUTES: Length, RootDirectory at 8, ObjectName at 16.
 unsafe fn pipe_attrs(attrs: *const u8) -> (u64, &'static [u16]) {
     unsafe {
@@ -503,7 +586,7 @@ pub extern "system" fn NtOpenThreadTokenEx(thread: u64, access: u32, as_self: u8
 const TOKEN: u64 = (-5i64) as u64;
 const STATUS_BUFFER_TOO_SMALL_: NtStatus = 0xC000_0023u32 as i32;
 
-const USER_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0];
+use nt_abi::USER_SID;
 const GROUP_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0x01, 2, 0, 0];
 const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 const USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
@@ -671,12 +754,6 @@ fn peb_u32(offset: u64) -> u32 {
 }
 
 /// The address a syscall stub (crate root) is at, as a typed function.
-macro_rules! stub {
-    ($name:ident : $ty:ty) => {
-        unsafe { core::mem::transmute::<*const (), $ty>(crate::$name as *const ()) }
-    };
-}
-
 /// NtQuerySystemInformation: basic information (0) and per-processor times
 /// (8, all zero: no accounting yet). Other classes aren't kept.
 #[no_mangle]

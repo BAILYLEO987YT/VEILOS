@@ -245,12 +245,6 @@ pub extern "system" fn WriteFileEx(_h: Handle, _buf: *const u8, _len: u32, _ov: 
 }
 
 #[no_mangle]
-pub extern "system" fn QueryDosDeviceW(_name: *const u16, _out: *mut u16, _size: u32) -> u32 {
-    unsupported();
-    0
-}
-
-#[no_mangle]
 pub extern "system" fn FindFirstVolumeW(_out: *mut u16, _size: u32) -> Handle {
     unsupported();
     INVALID_HANDLE_VALUE

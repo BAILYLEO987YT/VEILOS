@@ -71,6 +71,38 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     })
 }
 
+/// NtQuerySection(section, class, info*, length, return_length*):
+/// SectionBasicInformation (base, allocation attributes, size).
+pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u64) -> NtStatus {
+    const SEC_FILE: u64 = 0x0080_0000;
+    const SEC_COMMIT: u64 = 0x0800_0000;
+    let ret = stack(4).unwrap_or(0);
+    let sec = match crate::nt::process::object(proc, h) {
+        Some(KernelObjectRef::Section(s)) => s,
+        Some(_) => return status::OBJECT_TYPE_MISMATCH,
+        None => return status::INVALID_HANDLE,
+    };
+    match class as u32 {
+        0 => {}
+        1 => return 0xC000_0049u32 as NtStatus, // SectionImageInformation: STATUS_SECTION_NOT_IMAGE
+        _ => return status::INVALID_INFO_CLASS,
+    }
+    if length < 24 {
+        return 0xC000_0004u32 as NtStatus; // STATUS_INFO_LENGTH_MISMATCH
+    }
+    if !ptr_ok(out, 24) || (ret != 0 && !ptr_ok(ret, 8)) {
+        return status::ACCESS_VIOLATION;
+    }
+    let attributes = if sec.file.is_some() { SEC_FILE } else { SEC_COMMIT };
+    unsafe {
+        core::ptr::write_unaligned(out as *mut [u64; 3], [0, attributes, sec.size]);
+        if ret != 0 {
+            core::ptr::write_unaligned(ret as *mut u64, 24);
+        }
+    }
+    status::SUCCESS
+}
+
 /// Page flags for a view's protection, and whether it's copy-on-write.
 fn view_flags(protect: u32) -> (PageTableFlags, bool) {
     let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;

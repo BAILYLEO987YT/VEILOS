@@ -132,6 +132,8 @@ struct Thread {
     /// ...or the one its handle names, for a driver's system thread
     /// (PsCreateSystemThread sets it): the two are one object on Windows.
     nt_override: u64,
+    /// TSC cycles it has run for, up to when it was last switched away from.
+    cycles: u64,
 }
 
 /// A Windows thread object: a dispatcher header (type 6, size 0x10 dwords,
@@ -219,6 +221,7 @@ impl CpuThreads {
                 seen: 0,
                 nt: NtThread::new(),
                 nt_override: 0,
+                cycles: 0,
             }));
             self.current = 0;
         }
@@ -306,6 +309,26 @@ pub fn cpu_time(pid: u32) -> u64 {
         });
     }
     t
+}
+
+/// Program thread `id`'s time on the CPUs so far, in TSC cycles (0: no such
+/// thread, or it has ended).
+pub fn thread_time(id: u64) -> u64 {
+    if id == 0 {
+        return 0;
+    }
+    for cpu in CPUS.iter() {
+        let t = without_interrupts(|| {
+            let ct = cpu.lock();
+            let i = ct.threads.iter().position(|t| t.id == id)?;
+            let now = if i == ct.current && ct.switched_tsc != 0 { rdtsc().saturating_sub(ct.switched_tsc) } else { 0 };
+            Some(ct.threads[i].cycles + now)
+        });
+        if let Some(t) = t {
+            return t;
+        }
+    }
+    0
 }
 
 /// The process has ended: its slot is free for another.
@@ -432,7 +455,9 @@ unsafe fn reschedule(cpu: usize, becomes: State, idle: bool) -> bool {
         let tsc = rdtsc();
         let pid = ct.threads[cur].user.pid;
         if pid != 0 && ct.switched_tsc != 0 {
-            add_cpu_time(pid, tsc.wrapping_sub(ct.switched_tsc));
+            let ran = tsc.wrapping_sub(ct.switched_tsc);
+            add_cpu_time(pid, ran);
+            ct.threads[cur].cycles += ran;
         }
         ct.switched_tsc = tsc;
         ct.threads[cur].state = becomes;
@@ -568,6 +593,7 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         seen: 0,
         nt: NtThread::new(),
         nt_override: 0,
+        cycles: 0,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };

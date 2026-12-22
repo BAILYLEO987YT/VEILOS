@@ -8,10 +8,9 @@ fn main() {
     for f in ["LoadStringW", "LoadStringA"] {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{f}=kernel32.{f}");
     }
-    // Desktops and window stations aren't kept: these fail plainly
-    // (FALSE or NULL, ERROR_NOT_SUPPORTED).
-    for f in ["CloseDesktop", "CreateDesktopW", "GetProcessWindowStation", "GetThreadDesktop",
-              "GetUserObjectInformationW", "GetUserObjectSecurity", "SetUserObjectSecurity"] {
+    // Security descriptors on windows, desktops and window stations: these
+    // fail plainly (FALSE, ERROR_NOT_SUPPORTED).
+    for f in ["GetUserObjectSecurity", "SetUserObjectSecurity"] {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{f}=kernel32.VeilCryptUnsupported");
     }
 }

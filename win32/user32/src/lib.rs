@@ -28,6 +28,7 @@
 //!               system menu, accelerators
 //!   clipboard.rs registered names, window properties, the clipboard
 //!   text.rs     character helpers, wsprintf
+//!   winsta.rs   window stations and desktops
 
 #![no_std]
 
@@ -50,6 +51,7 @@ mod paint;
 mod scroll;
 mod text;
 mod window;
+mod winsta;
 
 use alloc::vec::Vec;
 use dllrt::Lock;

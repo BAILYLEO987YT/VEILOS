@@ -65,10 +65,10 @@ unsup() {
 ' "$f" "$target"; done
 }
 # advapi32.dll: the registry, tokens, ETW and the rest kernel32 implements.
-# Not kept: ACL editing, restricted tokens, services, LSA (claude.exe's sandbox).
-EXTRA="$(unsup VeilCryptUnsupported AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW ConvertStringSecurityDescriptorToSecurityDescriptorW ConvertStringSecurityDescriptorToSecurityDescriptorA     ConvertStringSidToSidW CreateProcessWithLogonW CreateRestrictedToken DuplicateTokenEx GetAce GetAclInformation     GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
+# Not kept: adding to an ACL in place, restricted tokens, services, LSA (claude.exe's sandbox).
+EXTRA="$(unsup VeilCryptUnsupported AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW ConvertStringSecurityDescriptorToSecurityDescriptorW ConvertStringSecurityDescriptorToSecurityDescriptorA     ConvertStringSidToSidW CreateProcessWithLogonW CreateRestrictedToken DuplicateTokenEx     GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
 $(unsup VeilNothingToFree GetSecurityDescriptorLength)
-$(unsup VeilErrorNotSupported SetEntriesInAclA SetEntriesInAclW)
+$(unsup VeilErrorNotSupported SetEntriesInAclA)
 $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaNtStatusToWinError=kernel32.LsaNtStatusToWinError
     LsaOpenPolicy=kernel32.LsaOpenPolicy
@@ -77,7 +77,8 @@ $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaFreeMemory=kernel32.LsaFreeMemory
 " fwd advapi32.dll CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom \
     CryptCreateHash CryptHashData CryptGetHashParam CryptDestroyHash CreateProcessAsUserW DecryptFileW DuplicateEncryptionInfoFile GetFileSecurityW     GetSecurityDescriptorOwner GetTokenInformation GetUserNameA GetUserNameW IsTextUnicode OpenProcessToken     OpenThreadToken RevertToSelf AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA LookupAccountSidW InitializeAcl \
-    InitializeSecurityDescriptor IsValidSecurityDescriptor GetSecurityDescriptorControl GetSecurityDescriptorDacl \
+    InitializeSecurityDescriptor IsValidAcl GetAce GetAclInformation AddMandatoryAce BuildTrusteeWithSidW SetEntriesInAclW RegDisablePredefinedCache \
+    IsValidSecurityDescriptor GetSecurityDescriptorControl GetSecurityDescriptorDacl \
     GetSecurityDescriptorGroup GetSecurityDescriptorSacl SetSecurityDescriptorDacl SetSecurityDescriptorGroup \
     SetSecurityDescriptorOwner SetSecurityDescriptorSacl GetSidSubAuthority GetSidSubAuthorityCount MapGenericMask \
     GetNamedSecurityInfoW SetNamedSecurityInfoW GetSecurityInfo SetSecurityInfo RegFlushKey RegSetValueExA \

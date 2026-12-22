@@ -133,7 +133,7 @@ pub unsafe extern "system" fn GetStringTypeW(kind: u32, s: *const u16, len: i32,
 // -----| memory |-----
 
 /// (total, free) bytes of memory, from the kernel.
-fn memory() -> (u64, u64) {
+pub(crate) fn memory() -> (u64, u64) {
     let mut m = [0u64; 2];
     unsafe { crate::VeilSysInfo(1, m.as_mut_ptr() as u64, 16) };
     (m[0], m[1])

@@ -64,9 +64,9 @@ pub struct Process {
     /// Per-process NT environment (TEB/PEB/_initterm trampolines).
     /// These used to be `static mut` globals shared by every process.
     pub nt_env: Mutex<crate::exec::loader::NtEnv>,
-    /// "dll!name" of each import nothing provided (modules.rs), and whether
-    /// a call to it has been logged yet.
-    pub unresolved_imports: Mutex<Vec<(alloc::string::String, bool)>>,
+    /// The missing imports (by syscall id, modules.rs) it has called: with
+    /// `missing_calls_return_zero`, each is logged once.
+    pub missing_calls_seen: Mutex<alloc::collections::BTreeSet<u64>>,
     /// VEILOS_MISSING_CALLS=zero in its environment: a call to an import
     /// nothing provides returns 0 (and is logged) instead of ending it.
     pub missing_calls_return_zero: core::sync::atomic::AtomicBool,
@@ -106,6 +106,9 @@ pub struct Process {
 
     // -----| Lifecycle |-----
     pub exit_code: Mutex<Option<i32>>,
+
+    /// Its window station and first desktop (nt/winsta.rs), once it matters.
+    pub place: Mutex<Option<crate::nt::winsta::Place>>,
 }
 
 impl Process {
@@ -144,7 +147,7 @@ impl Process {
             registers:   Mutex::new(Registers::zeroed()),
             mapped_pages: Mutex::new(alloc::vec::Vec::new()),
             nt_env:      Mutex::new(crate::exec::loader::NtEnv::default()),
-            unresolved_imports: Mutex::new(alloc::vec::Vec::new()),
+            missing_calls_seen: Mutex::new(alloc::collections::BTreeSet::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             trace_net: core::sync::atomic::AtomicBool::new(false),
@@ -161,6 +164,7 @@ impl Process {
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code:   Mutex::new(None),
+            place:       Mutex::new(None),
         }
     }
 
@@ -227,7 +231,7 @@ impl ProcessManager {
             registers: Mutex::new(Registers::zeroed()),
             mapped_pages: Mutex::new(alloc::vec::Vec::new()),
             nt_env: Mutex::new(crate::exec::loader::NtEnv::default()),
-            unresolved_imports: Mutex::new(alloc::vec::Vec::new()),
+            missing_calls_seen: Mutex::new(alloc::collections::BTreeSet::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
             trace_net: core::sync::atomic::AtomicBool::new(false),
@@ -244,6 +248,7 @@ impl ProcessManager {
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code: Mutex::new(None),
+            place: Mutex::new(None),
         });
         self.processes.push(kernel_process);
         crate::println!("[PROC] Kernel process (PID 0) registered with CAP_KERNEL");

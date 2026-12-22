@@ -37,7 +37,7 @@ const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 const NAME_MAX: usize = 520;
 
 /// A NUL-terminated UTF-16 string from the caller.
-fn read_name(p: u64) -> Option<String> {
+pub fn read_name(p: u64) -> Option<String> {
     let mut units = Vec::new();
     while units.len() < NAME_MAX {
         let a = p + units.len() as u64 * 2;

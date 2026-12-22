@@ -399,6 +399,12 @@ pub extern "system" fn FlsGetValue(index: u32) -> usize {
     TlsGetValue(index)
 }
 
+/// FlsGetValue that leaves the last error alone (Windows 11 24H2).
+#[no_mangle]
+pub extern "system" fn FlsGetValue2(index: u32) -> usize {
+    if index as usize >= layout::TLS_MINIMUM_AVAILABLE { 0 } else { unsafe { *slot(index) } }
+}
+
 #[no_mangle]
 pub extern "system" fn FlsSetValue(index: u32, value: usize) -> Bool {
     TlsSetValue(index, value)

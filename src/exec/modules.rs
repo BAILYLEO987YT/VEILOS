@@ -232,6 +232,8 @@ pub fn api_set_host(name: &str) -> Option<&'static str> {
     } else if n.starts_with("ext-ms-win-") {
         // Optional extensions (branding, shell helpers): not provided yet.
         return None;
+    } else if n.starts_with("api-ms-win-mm-time-") {
+        "winmm.dll"
     } else {
         "kernel32.dll"
     })
@@ -455,6 +457,11 @@ impl Linker {
     /// The program's own file name ("w1test.exe").
     pub fn exe_name(&self) -> Option<String> {
         self.modules.iter().find(|m| m.is_exe).map(|m| m.name.clone())
+    }
+
+    /// Where the program was loaded from ("/tests/w1test.exe").
+    pub fn exe_path(&self) -> Option<String> {
+        self.modules.iter().find(|m| m.is_exe).map(|m| m.path.clone())
     }
 
     /// Is a module of this (lower-case) name loaded?
@@ -916,6 +923,12 @@ impl Linker {
                 calls += 1;
             }
         }
+        // The loader lock ntdll's DllMain took is let go.
+        if let Some(done) = self.module_export(mem, "ntdll.dll", "LdrVeilStartupDone") {
+            code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+            code.extend_from_slice(&done.to_le_bytes());
+            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        }
         // APCs queued during the DllMains run now, before the entry point, as
         // Windows' loader runs them (Cygwin starts its signal thread so).
         if let Some(run_apcs) = self.module_export(mem, "kernel32.dll", "VeilRunApcs") {
@@ -1240,23 +1253,20 @@ pub fn apply_base_relocations(pe: &PeFile, data: &[u8], actual_base: u64) -> usi
     fixups
 }
 
-/// `dll!name` of unresolved stub `id` for the current process, the first time
-/// it is called (later calls return None, so each is logged once).
-/// The "dll!name" behind a missing import's syscall, whether or not it was
-/// called before.
+/// The "dll!name" behind a missing import's syscall in the current process,
+/// from the linker's own list: DLLs loaded while it runs add to it.
 pub fn unresolved_name(id: u64) -> Option<String> {
     let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
-    let names = proc.unresolved_imports.lock();
-    names.get((id - UNRESOLVED_SYSCALL_BASE) as usize).map(|e| e.0.clone())
+    let linker = proc.linker.lock();
+    linker.as_ref()?.unresolved.get((id - UNRESOLVED_SYSCALL_BASE) as usize).cloned()
 }
 
+/// The same the first time it's called; later calls return None, so each is
+/// logged once.
 pub fn unresolved_call(id: u64) -> Option<String> {
     let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
-    let mut names = proc.unresolved_imports.lock();
-    let entry = names.get_mut((id - UNRESOLVED_SYSCALL_BASE) as usize)?;
-    if entry.1 {
+    if !proc.missing_calls_seen.lock().insert(id) {
         return None;
     }
-    entry.1 = true;
-    Some(entry.0.clone())
+    unresolved_name(id)
 }

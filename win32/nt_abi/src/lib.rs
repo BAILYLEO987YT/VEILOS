@@ -426,7 +426,82 @@ pub mod sys {
     /// Windows structure of that call, layout unchanged (src/nt/dxgk/kmt.rs).
     /// Ops: `kmt::*`.
     pub const VEIL_D3DKMT: u32 = BASE + 97;
-    pub const END: u32 = BASE + 98;
+    /// VEIL_WINSTA(op, a, b, c, d, e): window stations and desktops
+    /// (src/nt/winsta.rs). Ops: `winsta::*`; returns a Win32 error.
+    pub const VEIL_WINSTA: u32 = BASE + 98;
+    /// NtOpenThread(handle*, access, attributes*, client_id*).
+    pub const NT_OPEN_THREAD: u32 = BASE + 99;
+    /// NtQuerySection(section, class, info*, length, return_length*).
+    pub const NT_QUERY_SECTION: u32 = BASE + 100;
+    /// VEIL_PROCESS_INFO(op, handle, out*, size, arg): what's asked about a
+    /// process or thread with no NtQuery class of its own here. Ops: `pinfo::*`.
+    pub const VEIL_PROCESS_INFO: u32 = BASE + 101;
+    pub const END: u32 = BASE + 102;
+}
+
+/// The one user's SID, as text (the registry's name for their keys).
+pub const USER_SID_TEXT: &str = "S-1-5-21-1000-1000-1000-1001";
+/// The same in binary: revision 1, five sub-authorities, authority 5.
+pub const USER_SID: [u8; 28] = [
+    1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0,
+];
+
+/// VEIL_WINSTA's ops. Names are NUL-terminated UTF-16; `inherit` is whether
+/// child processes get the handle.
+pub mod winsta {
+    /// (out*): the calling process's window station.
+    pub const PROCESS_STATION: u64 = 1;
+    /// (station).
+    pub const SET_PROCESS_STATION: u64 = 2;
+    /// (name* or 0, only_new, inherit, out*: [handle, existed]).
+    pub const CREATE_STATION: u64 = 3;
+    /// (name*, inherit, out*).
+    pub const OPEN_STATION: u64 = 4;
+    /// (station).
+    pub const CLOSE_STATION: u64 = 5;
+    /// (name*, inherit, out*: [handle, existed]): in the process's station.
+    pub const CREATE_DESKTOP: u64 = 6;
+    /// (name*, inherit, out*): in the process's station.
+    pub const OPEN_DESKTOP: u64 = 7;
+    /// (inherit, out*): the one that gets the user's input.
+    pub const OPEN_INPUT_DESKTOP: u64 = 8;
+    /// (desktop).
+    pub const CLOSE_DESKTOP: u64 = 9;
+    /// (thread_id, out*).
+    pub const THREAD_DESKTOP: u64 = 10;
+    /// (desktop): the calling thread's from now on.
+    pub const SET_THREAD_DESKTOP: u64 = 11;
+    /// (object, UOI_* class, out*, size, needed*).
+    pub const INFO: u64 = 12;
+    /// (object, out*, size, needed*): the self-relative security descriptor
+    /// SET_SECURITY kept; needs 0 bytes if none was.
+    pub const GET_SECURITY: u64 = 13;
+    /// (object, descriptor*, size): kept, not enforced.
+    pub const SET_SECURITY: u64 = 14;
+    /// (station or 0, index, out*, units): the name of a station's desktop,
+    /// or of a station; ERROR_NO_MORE_ITEMS past the last.
+    pub const ENUM: u64 = 15;
+    /// (desktop).
+    pub const SWITCH_DESKTOP: u64 = 16;
+}
+
+/// VEIL_PROCESS_INFO's ops.
+pub mod pinfo {
+    /// u64: the handles process `handle` has open.
+    pub const HANDLE_COUNT: u64 = 1;
+    /// u64: the time stamp counter cycles process `handle` has run for.
+    pub const PROCESS_CYCLES: u64 = 2;
+    /// u64: the same for thread `handle`.
+    pub const THREAD_CYCLES: u64 = 3;
+    /// UTF-16, NUL-terminated: the file mapped at address `arg` in process
+    /// `handle`, as a path in the VEILOS tree.
+    pub const MAPPED_FILE: u64 = 4;
+    /// [address, attributes] pairs, filled in: PSAPI_WORKING_SET_EX_INFORMATION.
+    pub const WORKING_SET: u64 = 5;
+    /// [handles, processes, threads], u64 each, over the whole system.
+    pub const TOTALS: u64 = 6;
+    /// UTF-16, NUL-terminated: process `handle`'s program, as MAPPED_FILE.
+    pub const IMAGE_FILE: u64 = 7;
 }
 
 /// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.
@@ -508,6 +583,8 @@ pub struct ProcessParams {
     /// A pseudo-console (the caller's handle to it, from CreatePseudoConsole;
     /// 0: none): the program's console, instead of the caller's.
     pub console: u64,
+    /// STARTUPINFO's lpDesktop ("station\\desktop"), or 0: the caller's.
+    pub desktop: u64,
 }
 
 /// VEIL_USER_CREATE_WINDOW's parameters: the window's title, screen
@@ -544,6 +621,8 @@ pub mod reg {
     pub const INFO: u32 = 10;
     pub const FLUSH: u32 = 11;
     pub const RENAME: u32 = 12;
+    /// CREATE's `flags` going in: only the path's last key may be made.
+    pub const CREATE_LAST_ONLY: u32 = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]

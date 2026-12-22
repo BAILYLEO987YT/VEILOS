@@ -32,16 +32,16 @@ Run unmodified 64-bit Windows Chrome, Edge and Brave. All three are built on Chr
 | Program | Result |
 |---|---|
 | Node 26.15.1 (V8, as in Chromium) | Compiled JavaScript, WebAssembly, worker threads, timers and file access work. `child_process.fork`, a listener on 127.0.0.1 and `console.log` output fail. |
-| `chrome.exe` | Stops at its first missing call, `RtlFormatCurrentUserKeyPath`. With a probe `ntdll` that has it, stops on a null `PEB.LoaderLock`. |
-| `content_shell.exe` (Chromium's engine with a minimal window) | Reaches the sandbox set-up, then ends itself: `GetProcessWindowStation` answers 0. `--no-sandbox` doesn't avoid this. |
+| `chrome.exe` | Before B1, stopped at its first missing call, `RtlFormatCurrentUserKeyPath`. Since B1, `chrome.dll` loads and runs; the next missing call is `GetThreadPriorityBoost`. |
+| `content_shell.exe` (Chromium's engine with a minimal window) | Before B1, ended itself in the sandbox set-up, which `--no-sandbox` doesn't avoid: `GetProcessWindowStation` answered 0. Since B1 it makes its window station and desktop, and stops when it asks for the user's languages. |
 
 ### Blockers found
 
 | # | Problem | Evidence | Stage |
 |---|---|---|---|
 | 1 | **Done.** Any program could panic the kernel by passing a non-canonical pointer (`0xaaaa…`, Chromium's fill for uninitialised memory) to a system call, or ask for memory to be committed, freed or mapped at a kernel address. | Fixed and tested by `win32/tests/w44` (`ptr1.exe`). | B0 |
-| 2 | `PEB.LoaderLock` (+0x110) is null | Crash in `chrome_elf.dll` at RVA 0x8f6d4, disassembled | B1 |
-| 3 | No window station or desktop objects | Last call before `content_shell` gives up | B1 |
+| 2 | **Done.** `PEB.LoaderLock` (+0x110) was null. `chrome_elf.dll` reads its owner to ask whether it's inside a `DllMain`, so it's a real lock now: held through startup, thread starts and `LoadLibrary`, and free when the program's entry runs. | Tested by `win32/tests/w45` (`start1.exe`) | B1 |
+| 3 | **Done.** No window station or desktop objects. They're the kernel's now (`nt/winsta.rs`): `WinSta0` with `Default` and `Winlogon`, others by name, and a process and its threads each on one. Security set on them is kept and given back, but **not enforced** until B6, and `SwitchDesktop` to another desktop fails. | `start1.exe` | B1 |
 | 4 | **Commit state is kept per region, not per page** (`nt/memory.rs`). Committing 8 KiB of a 16 MiB reservation makes `VirtualQuery` call all of it committed. Decommitting one page marks all of it reserved, so a later release skips freeing the rest. | Reproduced; the leak is from reading `virtual_free` | B2 |
 | 5 | Releasing a region walks every page of it. 1 GiB with one page committed took 77 ms, so a 1 TiB V8 reservation would take over a minute at exit (extrapolated, under TCG). | Measured | B2 |
 | 6 | Committed memory gets its frames at once: 256 MiB untouched took 465 ms and used 256 MiB | Measured | B2 |
@@ -53,7 +53,7 @@ Run unmodified 64-bit Windows Chrome, Edge and Brave. All three are built on Chr
 | 12 | COM has no classes, and image pages aren't shared between processes, so each renderer has its own copy of what it touches of a 257 MB DLL | `kernel32/com.rs`, `nt/demand.rs` | B4, B5 |
 | 13 | File locks, job objects, `SuspendThread` and thread contexts are stubs, some of which report success | `kernel32` | B5, B6 |
 | 14 | `ntdll`'s stubs encode `mov r10, rcx` as `49 89 CA`; Windows uses `4C 8B D1`. Chromium's sandbox patches these stubs by matching their bytes. | Disassembled; the sandbox's check is from knowledge of its source, not yet seen failing | B6 |
-| 15 | `brave.exe` and `content_shell.exe` aren't in Security Mode's W^X exemptions (`chrome.exe` and `msedge.exe` are) | `security/mode.rs` | B1 |
+| 15 | **Done.** `brave.exe` and `content_shell.exe` weren't in Security Mode's W^X exemptions (`chrome.exe` and `msedge.exe` were) | `security/mode.rs` | B1 |
 
 ## Approach
 
@@ -70,9 +70,9 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | Stage | Work | Done when | Guess |
 |---|---|---|---|
 | **B0: test rig ✅** | Fix #1. A way to start a program at boot and log its output and exit code, in test builds only (`src/sys/autorun.rs`). A script that makes a browser disk and runs the targets (`tools/test_rig.py`). | One command prints how far each target got, and bad pointers give an error | 1-2 days |
-| **B1: starts** | #2, #3, #15; `RtlFormatCurrentUserKeyPath`, `NtOpenKeyEx`, `NtDeleteKey` and a real `NtCreateKey`; the 18 absent `chrome.exe` imports (three are timer calls `winmm.dll` already has: `api_set_host` sends `api-ms-win-mm-time` to `kernel32`); the `ntdll` exports the sandbox looks up | The rig's `chrome` gets to "chrome.dll loaded"; `content_shell` gets past sandbox set-up | 2-4 days |
+| **B1: starts ✅** | #2, #3, #15. The registry through `ntdll` (`NtOpenKeyEx`, `NtCreateKey`, `NtDeleteKey`, values, `RtlFormatCurrentUserKeyPath`). The 18 absent `chrome.exe` imports; those for things VEILOS doesn't have (ending a job, thread power hints, crash modules) fail and say so. Access lists and security descriptors that are really built and read (`kernel32/acl.rs`); the old calls reported success and did nothing. | The rig's `chrome` gets to "chrome.dll loaded"; `content_shell` gets past sandbox set-up | 2-4 days |
 | **B2: memory and IPC** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures. | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
-| **B3: a page, no window** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. Pending socket I/O, `GetAdaptersAddresses`. The absent load-time imports. | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
+| **B3: a page, no window** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. Pending socket I/O, `GetAdaptersAddresses`. The absent load-time imports, and security descriptors from text (SDDL). | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
 | **B4: a window** | #11, `UpdateLayeredWindow`, regions, `dwmapi`, `uxtheme`, `shlwapi`, raw input, the COM classes it asks for | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
 | **B5: daily use** | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, shared image pages. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
@@ -102,10 +102,10 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 
 | Target | Result |
 |---|---|
-| `ptr1` | Passes |
+| `ptr1` | Passes, and so does `--run /tests/start1.exe` (B1's test) |
 | `node` | 5 of 9: JIT, wasm, files, timers and workers work; `console.log`, 127.0.0.1, named pipes and `fork` don't |
-| `content_shell` | Stops at `timeGetTime`. With `--zero`, at the sandbox check (`sandbox.cc:69`) |
-| `chrome` | Stops at `RtlFormatCurrentUserKeyPath`. With `--zero`, an access violation in `chrome_elf.dll` |
+| `content_shell` | Stops at `GetThreadPreferredUILanguages`. With `--zero`, at the check that there's a language (`l10n_util_win.cc:88`) |
+| `chrome` | Loads `chrome.dll`, then stops at `GetThreadPriorityBoost`. On the way its crash reporter fails: `ConvertStringSecurityDescriptorToSecurityDescriptorW` and `TransactNamedPipe` (#8) aren't there. With `--zero`, it ends because its crash server didn't start |
 
 The imports:
 

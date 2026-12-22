@@ -17,6 +17,9 @@
 
 mod apc;
 mod atom;
+extern crate alloc;
+
+mod acl;
 mod bun;
 mod com;
 mod crypt;
@@ -36,6 +39,7 @@ mod module;
 mod pool;
 mod process;
 mod profile;
+mod query;
 mod rare;
 mod registry;
 mod resource;
@@ -101,6 +105,8 @@ unsafe extern "system" {
     pub(crate) fn NtResetEvent(event: Handle, previous: *mut i32) -> NtStatus;
     pub(crate) fn NtWaitForSingleObject(handle: Handle, alertable: u8, timeout: *const i64) -> NtStatus;
     pub(crate) fn NtYieldExecution() -> NtStatus;
+    pub(crate) fn LdrLockLoaderLock(flags: u32, disposition: *mut u32, cookie: *mut u64) -> NtStatus;
+    pub(crate) fn LdrUnlockLoaderLock(flags: u32, cookie: u64) -> NtStatus;
     pub(crate) fn LdrVeilTlsBegin();
     pub(crate) fn LdrVeilTlsEnd();
     pub(crate) fn VeilLoadDll(name: *const u16, chars: usize, base: *mut u64, inits: *mut nt_abi::InitCall, capacity: usize, count: *mut u32) -> NtStatus;
@@ -398,6 +404,25 @@ pub unsafe extern "C" fn __chkstk() {
 /// Normally from the MSVC C runtime: marks that floating point is used.
 #[no_mangle]
 static _fltused: i32 = 0;
+
+/// `alloc`'s collections, from the process heap. Its blocks are 16-byte
+/// aligned; nothing here asks for more.
+struct ProcessHeap;
+
+unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if layout.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        unsafe { RtlAllocateHeap(mem::GetProcessHeap() as usize, 0, layout.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _layout: core::alloc::Layout) {
+        unsafe { RtlFreeHeap(mem::GetProcessHeap() as usize, 0, p) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: ProcessHeap = ProcessHeap;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

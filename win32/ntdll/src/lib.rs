@@ -10,6 +10,7 @@
 
 mod exception;
 mod heap;
+mod registry;
 mod rtl;
 mod sec;
 mod thread;
@@ -127,6 +128,10 @@ syscall_stubs! {
     VeilSound, ZwVeilSound => sys::VEIL_SOUND;
     VeilCred, ZwVeilCred => sys::VEIL_CRED;
     VeilD3dkmt, ZwVeilD3dkmt => sys::VEIL_D3DKMT;
+    VeilWinsta, ZwVeilWinsta => sys::VEIL_WINSTA;
+    VeilProcessInfo, ZwVeilProcessInfo => sys::VEIL_PROCESS_INFO;
+    NtOpenThread, ZwOpenThread => sys::NT_OPEN_THREAD;
+    NtQuerySection, ZwQuerySection => sys::NT_QUERY_SECTION;
 }
 
 #[unsafe(naked)]
@@ -207,6 +212,9 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::NOT_IMPLEMENTED => 1,           // ERROR_INVALID_FUNCTION
         s if s == 0xC000_0010u32 as NtStatus => 1,   // STATUS_INVALID_DEVICE_REQUEST (a driver refused the IOCTL)
         s if s == 0x8000_0005u32 as NtStatus => 234, // STATUS_BUFFER_OVERFLOW: ERROR_MORE_DATA
+        s if s == 0xC000_000Bu32 as NtStatus => 87,  // STATUS_INVALID_CID (no such thread)
+        s if s == 0xC000_0098u32 as NtStatus => 1006, // STATUS_FILE_INVALID
+        s if s == 0xC000_017Cu32 as NtStatus => 1018, // STATUS_KEY_DELETED
         status::INVALID_INFO_CLASS => 87,       // ERROR_INVALID_PARAMETER
         status::INVALID_HANDLE => 6,            // ERROR_INVALID_HANDLE
         status::OBJECT_TYPE_MISMATCH => 6,      // ERROR_INVALID_HANDLE
@@ -290,6 +298,22 @@ pub extern "system" fn RtlValidateHeap(_heap: *mut Heap, _flags: u32, _p: *mut u
     1
 }
 
+/// The process heap.
+pub(crate) fn process_heap() -> *mut Heap {
+    unsafe { *((*(teb().add(layout::TEB_PEB) as *const *mut u8)).add(layout::PEB_PROCESS_HEAP) as *const *mut Heap) }
+}
+
+/// RtlGetProcessHeaps(count, heaps*): how many heaps the process has, and as
+/// many of them as fit.
+#[no_mangle]
+pub unsafe extern "system" fn RtlGetProcessHeaps(count: u32, heaps: *mut *mut Heap) -> u32 {
+    Heap::each(|i, h| {
+        if i < count {
+            unsafe { *heaps.add(i as usize) = h };
+        }
+    })
+}
+
 /// This thread's TEB.
 fn teb() -> *mut u8 {
     let t: *mut u8;
@@ -307,6 +331,10 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
             *(peb.add(layout::PEB_PROCESS_HEAP) as *mut *mut Heap) = Heap::create(0);
             // PEB.FastPebLock: ntdll's own, as on Windows (sec.rs).
             *(peb.add(0x38) as *mut *mut u8) = sec::fast_peb_lock();
+            // PEB.LoaderLock, held until the startup routine is done with the
+            // DllMains (LdrVeilStartupDone).
+            *(peb.add(0x110) as *mut *mut u8) = thread::loader_lock();
+            sec::RtlEnterCriticalSection(thread::loader_lock());
         }
     }
     1

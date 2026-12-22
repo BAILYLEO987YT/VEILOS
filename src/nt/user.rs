@@ -83,6 +83,9 @@ pub struct UserWindow {
     pub alive: AtomicBool,
     /// No desktop frame (WINDOW_POPUP).
     pub popup: bool,
+    /// Made on a desktop that isn't the one on the screen (nt/winsta.rs):
+    /// never shown.
+    off_screen: bool,
 }
 
 static WINDOWS: Mutex<Vec<Arc<UserWindow>>> = Mutex::new(Vec::new());
@@ -142,6 +145,11 @@ pub fn owns(vid: u32) -> bool {
 /// only acts on a no.)
 pub fn has_windows(pid: u32) -> bool {
     WINDOWS.try_lock().map_or(true, |ws| ws.iter().any(|w| w.pid == pid && w.alive.load(Ordering::Acquire)))
+}
+
+/// Has thread `tid` a window?
+pub fn thread_has_windows(tid: u32) -> bool {
+    WINDOWS.lock().iter().any(|w| w.tid == tid && w.alive.load(Ordering::Acquire))
 }
 
 // -----| message queues |-----
@@ -911,10 +919,12 @@ fn current_tid() -> u32 {
 }
 
 /// VEIL_USER_CREATE_WINDOW(params*, hwnd_out*).
-pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
+pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u64) -> NtStatus {
     if !ptr_ok(params, core::mem::size_of::<WindowParams>()) || !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
+    let pid = proc.pid;
+    let off_screen = !crate::nt::winsta::current_desktop(proc).on_screen();
     let p = unsafe { core::ptr::read_unaligned(params as *const WindowParams) };
     let (cw, ch) = (p.client_w.clamp(1, 4096), p.client_h.clamp(1, 4096));
     let title = read_title(p.title);
@@ -931,9 +941,11 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
                 dw.resizable = false;
                 dw.rect = crate::gui::gui_toolkit::Rect::new(p.x, p.y, cw, ch);
             }
+        }
+        if popup || off_screen {
             wm.focused_id = focused;
         }
-        if p.flags & nt_abi::WINDOW_OWNED != 0 {
+        if p.flags & nt_abi::WINDOW_OWNED != 0 || off_screen {
             if let Some(dw) = wm.windows.iter_mut().find(|w| w.id == vid) {
                 dw.taskbar = false;
             }
@@ -951,6 +963,7 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
         reported: Mutex::new(WindowPlace { x: p.x + border as i32, y: p.y + title_h as i32, w: cw, h: ch }),
         alive: AtomicBool::new(true),
         popup,
+        off_screen,
     });
     {
         let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
@@ -961,7 +974,7 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
                 flags: crate::gui::gui_toolkit::WidgetFlags::active(),
                 window: win.clone(),
             }));
-            if p.flags & nt_abi::WINDOW_VISIBLE == 0 {
+            if p.flags & nt_abi::WINDOW_VISIBLE == 0 || off_screen {
                 dw.state = crate::gui::desktop::WindowState::Minimized;
             }
         }
@@ -987,6 +1000,9 @@ pub fn destroy_window(hwnd: u64) -> NtStatus {
 
 pub fn show_window(hwnd: u64, show: u64) -> NtStatus {
     let Some(win) = by_hwnd(hwnd) else { return status::INVALID_HANDLE };
+    if win.off_screen {
+        return status::SUCCESS; // Shown, where nobody can see it.
+    }
     use crate::gui::desktop::WindowState;
     let mut wm = crate::gui::desktop::DESKTOP_WM.lock();
     if let Some(dw) = wm.windows.iter_mut().find(|w| w.id == win.vid) {

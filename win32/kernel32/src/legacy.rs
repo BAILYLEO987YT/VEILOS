@@ -8,7 +8,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::util::{widen, wstr};
 use crate::{Bool, Handle};
 
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NONE_MAPPED: u32 = 1332;
@@ -393,107 +392,7 @@ pub unsafe extern "system" fn QISearch(this: *mut u8, table: *const [usize; 2], 
 }
 
 /// ERROR_NO_MORE_ITEMS (no subkeys).
-// -----| security: blank descriptors, no ACLs |-----
-
-#[no_mangle]
-pub unsafe extern "system" fn InitializeSecurityDescriptor(sd: *mut u8, rev: u32) -> Bool {
-    if sd.is_null() || rev != 1 {
-        crate::SetLastError(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    unsafe {
-        core::ptr::write_bytes(sd, 0, 40);
-        *sd = 1;
-    }
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn IsValidSecurityDescriptor(sd: *const u8) -> Bool {
-    (!sd.is_null()) as Bool
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn GetSecurityDescriptorControl(_sd: *const u8, control: *mut u16, rev: *mut u32) -> Bool {
-    unsafe {
-        if !control.is_null() {
-            *control = 0;
-        }
-        if !rev.is_null() {
-            *rev = 1;
-        }
-    }
-    1
-}
-
-/// (present, dacl, defaulted): no list.
-#[no_mangle]
-pub unsafe extern "system" fn GetSecurityDescriptorDacl(_sd: *const u8, present: *mut Bool, acl: *mut usize, defaulted: *mut Bool) -> Bool {
-    unsafe {
-        if !present.is_null() {
-            *present = 0;
-        }
-        if !acl.is_null() {
-            *acl = 0;
-        }
-        if !defaulted.is_null() {
-            *defaulted = 0;
-        }
-    }
-    1
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn GetSecurityDescriptorSacl(sd: *const u8, present: *mut Bool, acl: *mut usize, defaulted: *mut Bool) -> Bool {
-    unsafe { GetSecurityDescriptorDacl(sd, present, acl, defaulted) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn GetSecurityDescriptorGroup(_sd: *const u8, sid: *mut usize, defaulted: *mut Bool) -> Bool {
-    unsafe {
-        if !sid.is_null() {
-            *sid = 0;
-        }
-        if !defaulted.is_null() {
-            *defaulted = 0;
-        }
-    }
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn SetSecurityDescriptorDacl(_sd: *mut u8, _present: Bool, _acl: *const u8, _defaulted: Bool) -> Bool {
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn SetSecurityDescriptorSacl(_sd: *mut u8, _present: Bool, _acl: *const u8, _defaulted: Bool) -> Bool {
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn SetSecurityDescriptorOwner(_sd: *mut u8, _sid: *const u8, _defaulted: Bool) -> Bool {
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn SetSecurityDescriptorGroup(_sd: *mut u8, _sid: *const u8, _defaulted: Bool) -> Bool {
-    1
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn InitializeAcl(acl: *mut u8, len: u32, rev: u32) -> Bool {
-    if acl.is_null() || len < 8 {
-        crate::SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    unsafe {
-        core::ptr::write_bytes(acl, 0, 8);
-        *acl = rev as u8;
-        core::ptr::write_unaligned(acl.add(2) as *mut u16, len as u16);
-    }
-    1
-}
+// -----| security: SIDs, privileges and names (lists: acl.rs) |-----
 
 #[no_mangle]
 pub unsafe extern "system" fn MapGenericMask(mask: *mut u32, map: *const [u32; 4]) {
@@ -551,16 +450,6 @@ pub extern "system" fn LookupAccountSidW(_system: *const u16, _sid: *const u8, _
 
 #[no_mangle]
 pub extern "system" fn SetNamedSecurityInfoW(_name: *const u16, _kind: u32, _info: u32, _o: *const u8, _g: *const u8, _d: *const u8, _s: *const u8) -> u32 {
-    ERROR_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub extern "system" fn GetSecurityInfo(_h: Handle, _kind: u32, _info: u32, _o: *mut usize, _g: *mut usize, _d: *mut usize, _s: *mut usize, _sd: *mut usize) -> u32 {
-    ERROR_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub extern "system" fn SetSecurityInfo(_h: Handle, _kind: u32, _info: u32, _o: *const u8, _g: *const u8, _d: *const u8, _s: *const u8) -> u32 {
     ERROR_NOT_SUPPORTED
 }
 

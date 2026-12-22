@@ -35,6 +35,8 @@ pub enum ObjectType {
     Process,
     Thread,
     Console,
+    WindowStation,
+    Desktop,
 }
 
 // =====================================================================
@@ -392,6 +394,9 @@ pub enum KernelObjectRef {
     Sound(Arc<crate::nt::sound::SoundHandle>),
     /// A device a Windows driver made, opened by name (ntos/io.rs).
     Device(Arc<crate::nt::ntos::io::DeviceHandle>),
+    /// A window station, and a desktop in one (nt/winsta.rs).
+    Station(Arc<crate::nt::winsta::Station>),
+    Desktop(Arc<crate::nt::winsta::Desktop>),
 }
 
 impl KernelObjectRef {
@@ -416,6 +421,8 @@ impl KernelObjectRef {
             Self::Gpu3d(_)     => ObjectType::File,
             Self::Sound(_)     => ObjectType::File,
             Self::Device(_)    => ObjectType::File,
+            Self::Station(_)   => ObjectType::WindowStation,
+            Self::Desktop(_)   => ObjectType::Desktop,
         }
     }
 }

@@ -26,6 +26,7 @@ const MAX_NAME: usize = 16383;
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_KEY_DELETED: i32 = 1018;
 const ERROR_INVALID_HANDLE: i32 = 6;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_MORE_DATA: i32 = 234;
@@ -107,7 +108,21 @@ struct Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
-static NEXT_HANDLE: AtomicU32 = AtomicU32::new(0x1000);
+/// Key handles are in a range of their own, between a process's other handles
+/// (small numbers, objects.rs) and the predefined keys (0x8000_0000 up), so
+/// that NtClose knows one when it's given it.
+const HANDLES: core::ops::Range<u32> = 0x4000_0000..0x8000_0000;
+static NEXT_HANDLE: AtomicU32 = AtomicU32::new(0);
+
+/// A key handle nobody has.
+fn new_handle(used: &BTreeMap<u32, Handle>) -> u32 {
+    loop {
+        let h = HANDLES.start | (NEXT_HANDLE.fetch_add(4, Ordering::Relaxed) & (HANDLES.end - HANDLES.start - 1));
+        if !used.contains_key(&h) {
+            return h;
+        }
+    }
+}
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static CHANGED_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -318,6 +333,38 @@ fn root_path(key: u64) -> Option<Vec<Vec<u16>>> {
     Some(split(&w(p)))
 }
 
+/// HKEY_USERS has the user's keys under their SID, which is how ntdll names
+/// HKEY_CURRENT_USER (RtlFormatCurrentUserKeyPath). They're kept under
+/// .DEFAULT, and the user's classes with the machine's.
+fn user_alias(path: &mut Vec<Vec<u16>>) {
+    if path.len() < 2 || !same(&path[0], &w("HKU")) {
+        return;
+    }
+    let sid = w(nt_abi::USER_SID_TEXT);
+    if same(&path[1], &sid) {
+        path[1] = w(".DEFAULT");
+    } else if path[1].len() == sid.len() + 8 && same(&path[1][..sid.len()], &sid) && same(&path[1][sid.len()..], &w("_Classes")) {
+        path.splice(..2, split(&w(r"HKLM\SOFTWARE\Classes")));
+    }
+}
+
+/// Is `handle` in the range key handles are given from?
+pub fn is_key_handle(handle: u64) -> bool {
+    u32::try_from(handle).is_ok_and(|h| HANDLES.contains(&h))
+}
+
+/// NtClose on a key handle: whether `pid` had it.
+pub fn close_handle(pid: u32, handle: u64) -> bool {
+    REGISTRY.lock().as_mut().is_some_and(|r| {
+        let h = handle as u32;
+        let mine = r.handles.get(&h).is_some_and(|k| k.pid == pid);
+        if mine {
+            r.handles.remove(&h);
+        }
+        mine
+    })
+}
+
 fn key_path(r: &Registry, pid: u32, key: u64) -> Option<Vec<Vec<u16>>> {
     if let Some(p) = root_path(key) {
         return Some(p);
@@ -411,7 +458,12 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
         reg::OPEN | reg::CREATE => {
             let mut path = base;
             path.extend(split(&name));
+            user_alias(&mut path);
             if c.op == reg::CREATE {
+                // NtCreateKey makes one key; RegCreateKeyEx makes them all.
+                if c.flags & reg::CREATE_LAST_ONLY != 0 && r.root.walk(&path[..path.len().saturating_sub(1)]).is_none() {
+                    return ERROR_FILE_NOT_FOUND;
+                }
                 // Every missing piece along the way.
                 let mut k = &mut r.root;
                 let mut created = false;
@@ -429,13 +481,13 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
             } else if r.root.walk(&path).is_none() {
                 return ERROR_FILE_NOT_FOUND;
             }
-            let h = NEXT_HANDLE.fetch_add(4, Ordering::Relaxed);
+            let h = new_handle(&r.handles);
             r.handles.insert(h, Handle { pid, path });
             c.out_key = h as u64;
             ERROR_SUCCESS
         }
         reg::QUERY_VALUE => {
-            let Some(k) = r.root.walk(&base) else { return ERROR_INVALID_HANDLE };
+            let Some(k) = r.root.walk(&base) else { return ERROR_KEY_DELETED };
             match k.values.iter().find(|v| same(&v.name, &name)) {
                 Some(v) => {
                     let (kind, data) = (v.kind, v.data.clone());
@@ -449,13 +501,13 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
                 return ERROR_INVALID_PARAMETER;
             }
             let data = if c.data_len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(c.data as *const u8, c.data_len as usize) }.to_vec() };
-            let Some(k) = r.root.walk_mut(&base) else { return ERROR_INVALID_HANDLE };
+            let Some(k) = r.root.walk_mut(&base) else { return ERROR_KEY_DELETED };
             k.set(&name, c.kind, data);
             changed();
             ERROR_SUCCESS
         }
         reg::DELETE_VALUE => {
-            let Some(k) = r.root.walk_mut(&base) else { return ERROR_INVALID_HANDLE };
+            let Some(k) = r.root.walk_mut(&base) else { return ERROR_KEY_DELETED };
             let before = k.values.len();
             k.values.retain(|v| !same(&v.name, &name));
             if k.values.len() == before {
@@ -468,6 +520,7 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
         reg::DELETE_KEY => {
             let mut path = base;
             path.extend(split(&name));
+            user_alias(&mut path);
             let Some(last) = path.pop() else { return ERROR_ACCESS_DENIED };
             if path.is_empty() {
                 return ERROR_ACCESS_DENIED; // A hive.
@@ -482,7 +535,7 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
             ERROR_SUCCESS
         }
         reg::ENUM_KEY => {
-            let Some(k) = r.root.walk(&base) else { return ERROR_INVALID_HANDLE };
+            let Some(k) = r.root.walk(&base) else { return ERROR_KEY_DELETED };
             match k.subkeys.get(c.index as usize) {
                 Some(s) => {
                     let n = s.name.clone();
@@ -492,7 +545,7 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
             }
         }
         reg::ENUM_VALUE => {
-            let Some(k) = r.root.walk(&base) else { return ERROR_INVALID_HANDLE };
+            let Some(k) = r.root.walk(&base) else { return ERROR_KEY_DELETED };
             match k.values.get(c.index as usize) {
                 Some(v) => {
                     let (n, kind, data) = (v.name.clone(), v.kind, v.data.clone());
@@ -506,7 +559,7 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
             }
         }
         reg::INFO => {
-            let Some(k) = r.root.walk(&base) else { return ERROR_INVALID_HANDLE };
+            let Some(k) = r.root.walk(&base) else { return ERROR_KEY_DELETED };
             c.info = [
                 k.subkeys.len() as u32,
                 k.subkeys.iter().map(|s| s.name.len()).max().unwrap_or(0) as u32,
@@ -521,6 +574,7 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
             let Some(new) = read_str(c.data, c.data_len) else { return ERROR_NOACCESS };
             let mut path = base;
             path.extend(split(&name));
+            user_alias(&mut path);
             let Some(last) = path.pop() else { return ERROR_ACCESS_DENIED };
             if path.is_empty() || new.is_empty() {
                 return ERROR_ACCESS_DENIED;

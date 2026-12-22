@@ -11,7 +11,6 @@ use crate::{Bool, Handle};
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_TOKEN: u32 = 1008;
-const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -93,7 +92,7 @@ pub unsafe extern "system" fn OpenThreadToken(_thread: Handle, _access: u32, _se
 }
 
 /// The user's SID: S-1-5-21-1000-1000-1000-1001, as a local account.
-const USER_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0];
+use nt_abi::USER_SID;
 /// Medium integrity: S-1-16-8192.
 const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
 
@@ -387,21 +386,6 @@ pub unsafe extern "system" fn GetFileInformationByHandle(h: Handle, out: *mut u8
     1
 }
 
-/// Another process's modules aren't visible: this process's only.
-#[no_mangle]
-pub unsafe extern "system" fn K32GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, size: u32) -> u32 {
-    if process != u64::MAX && process != 0 {
-        crate::SetLastError(ERROR_ACCESS_DENIED);
-        return 0;
-    }
-    unsafe { crate::module::GetModuleFileNameW(module, out, size) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, size: u32) -> u32 {
-    unsafe { K32GetModuleFileNameExW(process, module, out, size) }
-}
-
 /// No encrypting file system.
 #[no_mangle]
 pub extern "system" fn DecryptFileW(_name: *const u16, _r: u32) -> Bool {
@@ -482,7 +466,7 @@ pub extern "system" fn DocumentPropertiesW(_hwnd: u64, _h: Handle, _name: *const
 
 /// A SID's parts: revision, sub-authority count, six authority bytes, then the
 /// sub-authorities.
-unsafe fn sid_len(sid: *const u8) -> usize {
+pub(crate) unsafe fn sid_len(sid: *const u8) -> usize {
     8 + 4 * unsafe { *sid.add(1) } as usize
 }
 
@@ -657,6 +641,11 @@ pub unsafe extern "system" fn GetNamedSecurityInfoW(name: *const u16, kind: u32,
     if unsafe { crate::file::GetFileAttributesW(name) } == u32::MAX {
         return crate::GetLastError();
     }
+    unsafe { user_descriptor(owner, group, dacl, sacl, descriptor) }
+}
+
+/// A security descriptor owned by the user with no DACL, and pointers into it.
+pub(crate) unsafe fn user_descriptor(owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
     // A self-relative SECURITY_DESCRIPTOR: revision, control, then offsets to
     // owner, group, SACL and DACL.
     let size = 20 + USER_SID.len();
