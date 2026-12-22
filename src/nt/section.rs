@@ -104,6 +104,8 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     let shared = if file != 0 {
         match crate::nt::process::object(proc, file) {
             Some(KernelObjectRef::File(f)) => match f.shared() {
+                // Views that write to the file take a handle that can.
+                Some(_) if !file_allows(proc, file, protect) => return status::ACCESS_DENIED,
                 Some(s) => Some(s),
                 None => return status::INVALID_PARAMETER,
             },
@@ -159,6 +161,13 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         }
     }
     status::SUCCESS
+}
+
+/// Whether the file's handle `h` can back a section of this protection.
+fn file_allows(proc: &Process, h: u64, protect: u32) -> bool {
+    let access = proc.handles.lock().access(h as u32).unwrap_or(0);
+    let writes = matches!(protect & 0xFF, 0x04 | 0x40); // PAGE_READWRITE, PAGE_EXECUTE_READWRITE
+    crate::nt::file::can_read(access) && (!writes || access & nt_abi::file::WRITE_DATA != 0)
 }
 
 fn allows(proc: &Process, h: u64, access: u32) -> bool {

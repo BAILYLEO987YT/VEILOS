@@ -59,6 +59,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 16 | **Done.** `CommandLineToArgvW` wasn't found under the API set Chromium asks (`api-ms-win-downlevel-shell32`), which it takes for an empty command line: `--no-sandbox` and every other switch was dropped without a word. | `page1.exe` | B3 |
 | 17 | **Done.** `NtQueryObject` knew only a handle's flags. Chrome's children check that the shared memory they're given is a `Section`, and ended themselves. | `page1.exe` | B3 |
 | 18 | **Done.** Section handles had no access of their own, so one duplicated to read could still write. Chromium tests this before it trusts one. | `page1.exe` | B3 |
+| 19 | **Done.** A file's access was kept by the open file, not by each handle, so one duplicated only to read said it could write, and could. Chrome ended itself over it when it shared a cache database, on the first real site. Each file and pipe handle goes by its own access now: for reading, writing, cutting short, renaming, deleting, mapping, and being passed on. | `page1.exe` | B3 |
 
 ## Approach
 
@@ -111,7 +112,7 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `node` | All 9 checks: `console.log`, JIT, wasm, files, timers, workers, 127.0.0.1, named pipes and `fork` |
 | `content_shell` | Loads a page from a file and runs its script, in one process |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
-| `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end |
+| `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |
 
 Both Chrome targets take 2 to 4 minutes; `--cpus 4` helps. Each logs what it goes without, among them: sandbox access lists on its profile folders and restricted tokens (B6), sound devices (B5), changes to the network and to the hosts file, the system proxy settings, and USB and touch devices.
 

@@ -113,6 +113,14 @@ pub unsafe extern "system" fn CreateFileMappingW(file: Handle, sa: usize, protec
         if unsafe { crate::process::DuplicateHandle(me, file, me, &mut own, 0, 0, 2) } == 0 {
             return 0;
         }
+        // As NtCreateSection has it: a file is read by a handle that can,
+        // and one that changes it takes a handle that can write.
+        let needed = if matches!(protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) { 3 } else { 1 };
+        if crate::file::access_of(own) & needed != needed {
+            crate::CloseHandle(own);
+            crate::SetLastError(5); // ERROR_ACCESS_DENIED
+            return 0;
+        }
     }
     if paged {
         // A section of its own: shared with whoever opens the name.

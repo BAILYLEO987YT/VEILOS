@@ -28,6 +28,11 @@ IMP H CreateFileMappingW(H, SA *, U32, U32, U32, const W *);
 IMP void *MapViewOfFile(H, U32, U32, U32, U64);
 IMP int UnmapViewOfFile(const void *);
 IMP int DuplicateHandle(H, H, H, H *, U32, int, U32);
+IMP H CreateFileW(const W *, U32, U32, void *, U32, U32, H);
+IMP int ReadFile(H, void *, U32, U32 *, void *);
+IMP U32 SetFilePointer(H, I32, I32 *, U32);
+IMP int SetEndOfFile(H);
+IMP int SetFileInformationByHandle(H, U32, void *, U32);
 IMP H CreateEventW(void *, int, int, const W *);
 IMP H CreateNamedPipeW(const W *, U32, U32, U32, U32, U32, U32, void *);
 IMP int GetFileInformationByHandleEx(H, U32, void *, U32);
@@ -127,6 +132,48 @@ static void handles(void) {
     int s = NtQueryObject(section, 2, small, 8, &need);
     check("a type with no room for it", s == (int)0xC0000004 && need == 104 + 16, (U32)s);
     check("a type of no handle", NtQueryObject((H)0x7ffc, 2, big, 200, 0) == (int)0xC0000008, 0);
+
+    // Chromium won't pass on a file it means to be read only if the handle
+    // says it can write (0x116: data, more at the end, attributes).
+    H file = CreateFileW(L"C:\\tests\\page1.exe", 0x80000000, 7, 0, 3, 0x80, 0);
+    check("a file opened to read", (access_of(file) & 0x117) == 1, access_of(file));
+    check("and is no good for writing by a view", !CreateFileMappingW(file, 0, 4, 0, 0, 0) && GetLastError() == 5, GetLastError());
+    H view = CreateFileMappingW(file, 0, 2, 0, 0, 0);
+    check("but is for reading by one", view != 0, GetLastError());
+    CloseHandle(view);
+    CloseHandle(file);
+
+    // A handle may be passed on with less than it has, which is then all
+    // it's good for. (Chromium gives its other processes files so.)
+    W temp[300];
+    U32 at = GetEnvironmentVariableW(L"TEMP", temp, 280);
+    const W *leaf = L"\\page1.tmp";
+    for (U32 k = 0; k <= 10; k++) temp[at + k] = leaf[k];
+    char text[4] = {0};
+    U32 did = 0;
+    H less = 0, more = 0;
+    file = CreateFileW(temp, 0xC0010000, 7, 0, 2, 0x80, 0); // read, write, DELETE
+    WriteFile(file, "abc", 3, &did, 0);
+    check("a file to read from", did == 3 && DuplicateHandle(SELF, file, SELF, &less, 0x80000000, 0, 0), GetLastError());
+    check("only reads", access_of(less) == 0x120089, access_of(less));
+    SetFilePointer(less, 0, 0, 0);
+    check("reads", ReadFile(less, text, 3, &did, 0) && did == 3 && text[2] == 'c', did);
+    check("doesn't write", !WriteFile(less, "x", 1, &did, 0) && GetLastError() == 5, GetLastError());
+    SetFilePointer(less, 1, 0, 0);
+    check("isn't cut short", !SetEndOfFile(less) && GetLastError() == 5, GetLastError());
+    char gone = 1;
+    check("isn't deleted", !SetFileInformationByHandle(less, 4, &gone, 1) && GetLastError() == 5, GetLastError());
+    check("doesn't get back what it lost", !DuplicateHandle(SELF, less, SELF, &more, 0xC0000000, 0, 0) && GetLastError() == 5, GetLastError());
+    check("the first still writes", WriteFile(file, "de", 2, &did, 0) && did == 2, GetLastError());
+    CloseHandle(less);
+    check("and one with write alone", DuplicateHandle(SELF, file, SELF, &less, 0x40000000, 0, 0) && !ReadFile(less, text, 1, &did, 0) && GetLastError() == 5, GetLastError());
+    CloseHandle(less);
+    check("a pipe to read from", DuplicateHandle(SELF, pipe, SELF, &less, 0x80000000, 0, 0) && !WriteFile(less, "x", 1, &did, 0) && GetLastError() == 5, GetLastError());
+    CloseHandle(less);
+    check("deleted by one that may", SetFileInformationByHandle(file, 4, &gone, 1), GetLastError());
+    CloseHandle(file);
+    check("and gone", GetFileAttributesW(temp) == 0xFFFFFFFF, 0);
+    check("a pipe that goes both ways", (access_of(pipe) & 3) == 3, access_of(pipe));
 
     struct { U32 bytes; W name[40]; } n;
     check("a pipe's name", GetFileInformationByHandleEx(pipe, 2, &n, sizeof n) && n.bytes == 12 && same(n.name, L"\\page1", 6), n.bytes);

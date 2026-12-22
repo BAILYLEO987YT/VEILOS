@@ -1137,7 +1137,7 @@ pub fn query(proc: &Process, h: u64, iosb: u64, out: u64, length: usize, class: 
             put(s.phase as u32);
             put(end.is_server() as u32);
         }
-        8 => put(granted(&end)),
+        8 => put(proc.handles.lock().access(h as u32).unwrap_or(0)),
         nf::MODE_INFORMATION => put(if end.file.sync { nf::SYNCHRONOUS_IO_NONALERT } else { 0 }),
         nf::STANDARD_INFORMATION => {
             let s = conn.state.lock();

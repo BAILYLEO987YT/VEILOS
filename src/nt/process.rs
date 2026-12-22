@@ -857,6 +857,14 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
             }
             asked
         }
+        // A file's or a pipe's can't have more than the source.
+        KernelObjectRef::File(_) | KernelObjectRef::Pipe(_) => {
+            let asked = if asked & 0x0200_0000 != 0 { had } else { crate::nt::file::specific_access(asked) }; // MAXIMUM_ALLOWED
+            if asked & !had != 0 {
+                return status::ACCESS_DENIED;
+            }
+            asked
+        }
         _ => 0x001F_FFFF,
     };
     // DUPLICATE_SAME_ATTRIBUTES keeps the source's; otherwise OBJ_INHERIT says.
@@ -960,15 +968,15 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         }
     };
     let std_objects = (p.use_std_handles != 0).then(|| {
-        p.std_handles.map(|h| if h == 0 { None } else { object(proc, h) })
+        p.std_handles.map(|h| if h == 0 { None } else { object(proc, h).zip(proc.handles.lock().access(h as u32)) })
     });
     // In a pseudo-console, standard handles left empty are its own (as on
     // Windows, where a host gives none so its own redirected ones don't pass on).
     let std_objects = match (&pseudo, std_objects) {
         (Some(c), Some(objects)) => Some([
-            objects[0].clone().or_else(|| Some(KernelObjectRef::Console(c.clone()))),
-            objects[1].clone().or_else(|| Some(KernelObjectRef::ConsoleBuffer(c.active()))),
-            objects[2].clone().or_else(|| Some(KernelObjectRef::ConsoleBuffer(c.active()))),
+            objects[0].clone().or_else(|| Some((KernelObjectRef::Console(c.clone()), 0x001F_01FF))),
+            objects[1].clone().or_else(|| Some((KernelObjectRef::ConsoleBuffer(c.active()), 0x001F_01FF))),
+            objects[2].clone().or_else(|| Some((KernelObjectRef::ConsoleBuffer(c.active()), 0x001F_01FF))),
         ]),
         (_, objects) => objects,
     };

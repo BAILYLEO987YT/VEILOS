@@ -79,7 +79,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             let class = stack(4).unwrap_or(0) as u32;
             let r = match crate::nt::pipe::query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
                 Some(r) => r,
-                None => with_file(&proc, a0, |f| crate::nt::file::query_information(f, a1, a2, a3 as u32 as usize, class)),
+                None => with_file(&proc, a0, |f| crate::nt::file::query_information(f, access_of(&proc, a0), a1, a2, a3 as u32 as usize, class)),
             };
             if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
                 crate::serial_println!("[FILE] pid {}: query {:#x} class {} -> {:#x}", proc.pid, a0, class, r as u32);
@@ -372,6 +372,11 @@ fn object(proc: &Process, handle: u64) -> Option<KernelObjectRef> {
     proc.handles.lock().get_ref(h).cloned()
 }
 
+/// The access `handle` was given.
+fn access_of(proc: &Process, handle: u64) -> u32 {
+    u32::try_from(handle).ok().and_then(|h| proc.handles.lock().access(h)).unwrap_or(0)
+}
+
 fn with_file(proc: &Process, handle: u64, f: impl FnOnce(&crate::nt::file::FileObject) -> NtStatus) -> NtStatus {
     match object(proc, handle) {
         Some(KernelObjectRef::File(file)) => f(&file),
@@ -391,7 +396,7 @@ fn set_file(proc: &Process, h: u64, iosb: u64, info: u64, length: usize, class: 
         return s;
     }
     match obj {
-        KernelObjectRef::File(f) => crate::nt::file::set_information(&f, iosb, info, length, class),
+        KernelObjectRef::File(f) => crate::nt::file::set_information(&f, access_of(proc, h), iosb, info, length, class),
         KernelObjectRef::Pipe(p) if class == nt_abi::file::PIPE_INFORMATION => crate::nt::pipe::set_modes(&p, iosb, info, length),
         KernelObjectRef::Pipe(_) => status::INVALID_PARAMETER,
         _ => status::OBJECT_TYPE_MISMATCH,
@@ -471,14 +476,18 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
         };
         crate::serial_println!("[IO] pid {}: write {:#x} {} bytes at {} {:?}", proc.pid, handle, length, at, text);
     }
+    let access = access_of(proc, handle);
     match obj {
-        KernelObjectRef::File(f) if writing => crate::nt::file::write(&f, iosb, buffer, length, offset),
-        KernelObjectRef::File(f) => crate::nt::file::read(&f, iosb, buffer, length, offset),
+        KernelObjectRef::File(f) if writing => crate::nt::file::write(&f, access, iosb, buffer, length, offset),
+        KernelObjectRef::File(f) => crate::nt::file::read(&f, access, iosb, buffer, length, offset),
         KernelObjectRef::Null => {
             let (s, n) = if writing { (status::SUCCESS, length) } else { (status::END_OF_FILE, 0) };
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
             s
         }
+        // (A pipe opened the other way answers for itself.)
+        KernelObjectRef::Pipe(end) if access & if writing { nt_abi::file::WRITE_DATA } else { nt_abi::file::READ_DATA } == 0
+            && if writing { end.writable } else { end.readable } => status::ACCESS_DENIED,
         KernelObjectRef::Pipe(end) => crate::nt::pipe::read_write(proc, end, who, buffer, length, writing),
         KernelObjectRef::ConsoleBuffer(b) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
@@ -747,6 +756,9 @@ fn map_view(proc: &Process, file: u64, offset: u64, size: u64, out: u64) -> NtSt
     let flags = stack(4).unwrap_or(0);
     if !ptr_ok(out, 8) || size == 0 || offset & 0xFFF != 0 {
         return if ptr_ok(out, 8) { status::INVALID_PARAMETER } else { status::ACCESS_VIOLATION };
+    }
+    if object(proc, file).is_some() && !crate::nt::file::can_read(access_of(proc, file)) {
+        return status::ACCESS_DENIED;
     }
     let shared = match proc.handles.lock().get_ref(file as u32) {
         Some(KernelObjectRef::File(f)) => f.shared(),

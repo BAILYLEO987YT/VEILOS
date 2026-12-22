@@ -100,7 +100,7 @@ pub async fn task() {
     // Kept until the program ends: its buffer logs only while the console exists.
     let console = log_output.then(|| crate::nt::console::Console::new(0));
     let std_objects = console.as_ref().map(|c| {
-        let out = || Some(crate::nt::objects::KernelObjectRef::ConsoleBuffer(c.active()));
+        let out = || Some((crate::nt::objects::KernelObjectRef::ConsoleBuffer(c.active()), 0x001F_01FF));
         [None, out(), out()]
     });
     let dos_path = alloc::format!("C:{}", program.replace('/', "\\"));

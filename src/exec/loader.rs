@@ -102,8 +102,9 @@ pub struct LaunchOptions {
     /// "NAME=value"s added to the system's block (not to `environment`).
     pub extra_env: Vec<String>,
     pub console: ConsoleChoice,
-    /// The objects its standard handles refer to (default: its console's).
-    pub std_objects: Option<[Option<crate::nt::objects::KernelObjectRef>; 3]>,
+    /// The objects its standard handles refer to, and the access each has to
+    /// its own (default: its console's).
+    pub std_objects: Option<[Option<(crate::nt::objects::KernelObjectRef, u32)>; 3]>,
     /// Its first thread waits for NtResumeThread.
     pub suspended: bool,
     pub parent_pid: u32,
@@ -766,11 +767,11 @@ fn load_and_spawn_pe_inner(
             let object = match (&options.std_objects, &process.console) {
                 (Some(objects), _) => objects[i].clone(),
                 // Input: the console; output and errors: its active screen buffer.
-                (None, Some(console)) if i == 0 => Some(crate::nt::objects::KernelObjectRef::Console(console.clone())),
-                (None, Some(console)) => Some(crate::nt::objects::KernelObjectRef::ConsoleBuffer(console.active())),
+                (None, Some(console)) if i == 0 => Some((crate::nt::objects::KernelObjectRef::Console(console.clone()), 0x001F_01FF)),
+                (None, Some(console)) => Some((crate::nt::objects::KernelObjectRef::ConsoleBuffer(console.active()), 0x001F_01FF)),
                 (None, None) => None,
             };
-            let h = object.map_or(0, |o| handles.allocate_ref(o, 0x001F_01FF, 0));
+            let h = object.map_or(0, |(o, access)| handles.allocate_ref(o, access, 0));
             unsafe { *((params_base as usize + offset) as *mut u64) = h as u64 };
         }
     }

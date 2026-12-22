@@ -240,7 +240,6 @@ pub struct FileObject {
     /// VFS path ("/dir/file.txt"), as opened.
     path: Mutex<String>,
     is_dir: bool,
-    access: u32,
     /// None for a directory.
     shared: Option<Arc<SharedFile>>,
     position: Mutex<u64>,
@@ -542,7 +541,6 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
     let obj = Arc::new(FileObject {
         path: Mutex::new(path),
         is_dir,
-        access,
         shared,
         position: Mutex::new(0),
         delete_on_close: AtomicBool::new(options & file::DELETE_ON_CLOSE != 0),
@@ -551,32 +549,41 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
     });
     let inherit = unsafe { (*(oa as *const ObjectAttributes)).attributes } & 2 != 0; // OBJ_INHERIT
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
-    let h = proc.handles.lock().allocate_ref(crate::nt::objects::KernelObjectRef::File(obj), access, kept);
+    let h = proc.handles.lock().allocate_ref(crate::nt::objects::KernelObjectRef::File(obj), specific_access(access), kept);
     unsafe { *(out as *mut u64) = h as u64 };
     write_iosb(iosb, status::SUCCESS, info);
     status::SUCCESS
 }
 
-fn can_write(f: &FileObject) -> bool {
-    f.access & (file::WRITE_DATA | file::APPEND_DATA | file::GENERIC_WRITE | 0x1000_0000) != 0
+/// Reading or writing by a handle with `access`. (What a file may be used
+/// for goes by the handle: a duplicate can have less than its source.)
+pub fn can_read(access: u32) -> bool {
+    access & file::READ_DATA != 0
+}
+
+pub fn can_write(access: u32) -> bool {
+    access & (file::WRITE_DATA | file::APPEND_DATA) != 0
 }
 
 /// The offset an I/O starts at: ByteOffset if given (-1 = end of file,
 /// -2 = current position), else the handle's position.
-fn start_offset(f: &FileObject, offset_ptr: u64, len: u64) -> u64 {
+fn start_offset(f: &FileObject, access: u32, offset_ptr: u64, len: u64) -> u64 {
     let given = (offset_ptr != 0 && ptr_ok(offset_ptr, 8)).then(|| unsafe { *(offset_ptr as *const i64) });
     match given {
         Some(-1) => len,
         Some(o) if o >= 0 => o as u64,
-        _ if f.access & file::APPEND_DATA != 0 && f.access & file::WRITE_DATA == 0 => len,
+        _ if access & file::APPEND_DATA != 0 && access & file::WRITE_DATA == 0 => len,
         _ => *f.position.lock(),
     }
 }
 
-pub fn read(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
+pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
     let Some(shared) = f.file() else { return status::FILE_IS_A_DIRECTORY };
+    if !can_read(access) {
+        return status::ACCESS_DENIED;
+    }
     let size = shared.file.len();
-    let start = start_offset(f, offset_ptr, size);
+    let start = start_offset(f, access, offset_ptr, size);
     if start >= size && length > 0 {
         write_iosb(iosb, status::END_OF_FILE, 0);
         return status::END_OF_FILE;
@@ -591,12 +598,12 @@ pub fn read(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: u
     status::SUCCESS
 }
 
-pub fn write(f: &FileObject, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
+pub fn write(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
     let Some(shared) = f.file() else { return status::FILE_IS_A_DIRECTORY };
-    if !can_write(f) {
+    if !can_write(access) {
         return status::ACCESS_DENIED;
     }
-    let start = start_offset(f, offset_ptr, shared.file.len());
+    let start = start_offset(f, access, offset_ptr, shared.file.len());
     let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) };
     if let Err(e) = shared.file.write_at(start, data) {
         // A running program's image is sealed (ImageHold).
@@ -632,7 +639,7 @@ fn put_basic(out: u64, is_dir: bool, t: i64) {
 
 /// An access mask as Windows keeps it: generic rights mapped to the file
 /// rights they stand for (MSYS2 checks FILE_WRITE_DATA on its std handles).
-fn specific_access(access: u32) -> u32 {
+pub fn specific_access(access: u32) -> u32 {
     let mut a = access & 0x00FF_FFFF;
     if access & 0x8000_0000 != 0 { a |= 0x0012_0089; } // GENERIC_READ
     if access & 0x4000_0000 != 0 { a |= 0x0012_0116; } // GENERIC_WRITE
@@ -645,7 +652,7 @@ fn specific_access(access: u32) -> u32 {
 /// Basic, standard, internal, EA, access, name, position, mode, alignment,
 /// all of those at once (FileAllInformation), network-open and
 /// attribute-tag information.
-pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, class: u32) -> NtStatus {
+pub fn query_information(f: &FileObject, access: u32, iosb: u64, out: u64, length: usize, class: u32) -> NtStatus {
     const EA: u32 = 7;
     const ACCESS: u32 = 8;
     const MODE: u32 = 16;
@@ -688,7 +695,7 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
         file::INTERNAL_INFORMATION => info.extend_from_slice(&id.to_le_bytes()),
         MODE => info.extend_from_slice(&if f.io.sync { file::SYNCHRONOUS_IO_NONALERT } else { 0 }.to_le_bytes()),
         EA | ALIGNMENT => info.extend_from_slice(&0u32.to_le_bytes()),
-        ACCESS => info.extend_from_slice(&specific_access(f.access).to_le_bytes()),
+        ACCESS => info.extend_from_slice(&access.to_le_bytes()),
         file::POSITION_INFORMATION => info.extend_from_slice(&position),
         file::NAME_INFORMATION => with_name = true,
         ALL => {
@@ -696,7 +703,7 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
             info.extend_from_slice(&standard);
             info.extend_from_slice(&id.to_le_bytes());
             info.extend_from_slice(&0u32.to_le_bytes()); // EaSize
-            info.extend_from_slice(&specific_access(f.access).to_le_bytes());
+            info.extend_from_slice(&access.to_le_bytes());
             info.extend_from_slice(&position);
             info.extend_from_slice(&0u32.to_le_bytes()); // Mode
             info.extend_from_slice(&0u32.to_le_bytes()); // AlignmentRequirement
@@ -743,16 +750,22 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
 }
 
 /// NtSetInformationFile(FileHandle, IoStatusBlock*, FileInformation*, Length, Class).
-pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
+pub fn set_information(f: &FileObject, access: u32, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
     if !ptr_ok(info, length) || length == 0 {
         return status::ACCESS_VIOLATION;
+    }
+    let needed = match class {
+        file::END_OF_FILE_INFORMATION | file::ALLOCATION_INFORMATION => file::WRITE_DATA,
+        file::DISPOSITION_INFORMATION | file::RENAME_INFORMATION => file::DELETE,
+        file::BASIC_INFORMATION => 0x100, // FILE_WRITE_ATTRIBUTES
+        _ => 0,
+    };
+    if access & needed != needed {
+        return status::ACCESS_DENIED;
     }
     match class {
         file::POSITION_INFORMATION if length >= 8 => *f.position.lock() = unsafe { *(info as *const u64) },
         file::END_OF_FILE_INFORMATION if length >= 8 => {
-            if !can_write(f) {
-                return status::ACCESS_DENIED;
-            }
             let Some(shared) = f.file() else { return status::INVALID_PARAMETER };
             match shared.file.set_len(unsafe { *(info as *const u64) }) {
                 Ok(()) => {}

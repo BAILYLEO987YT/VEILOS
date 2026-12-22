@@ -18,7 +18,9 @@ const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-const SYNCHRONIZE: u32 = 0x0010_0000;
+/// What CreateFile adds to the access asked for: SYNCHRONIZE and
+/// FILE_READ_ATTRIBUTES.
+const ALWAYS: u32 = 0x0010_0080;
 
 fn is_sep(u: u16) -> bool {
     u == b'\\' as u16 || u == b'/' as u16
@@ -112,7 +114,7 @@ fn open(name: &[u16], access: u32, disposition: u32, options: u32) -> Result<(Ha
         let mut h: Handle = 0;
         let mut iosb = IoStatusBlock::default();
         let s = unsafe {
-            crate::NtCreateFile(&mut h, access | SYNCHRONIZE, oa, &mut iosb, core::ptr::null(), 0, 7, disposition, options, 0, 0)
+            crate::NtCreateFile(&mut h, access | ALWAYS, oa, &mut iosb, core::ptr::null(), 0, 7, disposition, options, 0, 0)
         };
         if status::is_success(s) { Ok((h, iosb.information)) } else { Err(s) }
     })
@@ -211,7 +213,7 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share:
         };
         let mut h: Handle = 0;
         let mut iosb = IoStatusBlock::default();
-        let s = unsafe { crate::NtCreateFile(&mut h, access | SYNCHRONIZE, &oa, &mut iosb, core::ptr::null(), 0, 7, nf::OPEN, 0, 0, 0) };
+        let s = unsafe { crate::NtCreateFile(&mut h, access | ALWAYS, &oa, &mut iosb, core::ptr::null(), 0, 7, nf::OPEN, 0, 0, 0) };
         if !status::is_success(s) {
             fail(s);
             return INVALID_HANDLE_VALUE;
@@ -280,6 +282,14 @@ fn position(h: Handle) -> Result<u64, NtStatus> {
     let mut iosb = IoStatusBlock::default();
     let s = unsafe { crate::NtQueryInformationFile(h, &mut iosb, &mut pos as *mut u64 as *mut u8, 8, nf::POSITION_INFORMATION) };
     if status::is_success(s) { Ok(pos) } else { Err(s) }
+}
+
+/// The access a file's handle was given (FileAccessInformation).
+pub(crate) fn access_of(h: Handle) -> u32 {
+    let mut access = 0u32;
+    let mut iosb = IoStatusBlock::default();
+    let s = unsafe { crate::NtQueryInformationFile(h, &mut iosb, &mut access as *mut u32 as *mut u8, 4, 8) };
+    if status::is_success(s) { access } else { 0 }
 }
 
 fn set_info(h: Handle, class: u32, value: u64) -> NtStatus {
