@@ -262,7 +262,7 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     Ok(())
 }
 
-fn map_mmio(phys: u64, size: u64) {
+pub fn map_mmio(phys: u64, size: u64) {
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
     let mut mapper = unsafe { crate::mm::memory::get_mapper() };
     let mut frames = crate::mm::memory::GlobalFrameAllocator;
@@ -420,6 +420,33 @@ pub struct Bss {
 }
 
 impl Bss {
+    /// From a beacon or probe response (at least 36 bytes) heard on `phy_ch`.
+    pub fn from_frame(frame: &[u8], signal: i8, phy_ch: u8) -> Self {
+        let mut bssid = [0u8; 6];
+        bssid.copy_from_slice(&frame[16..22]);
+        let beacon_int = le16(frame, 32);
+        let capability = le16(frame, 34);
+        let mut bss = Bss {
+            bssid, ssid: Vec::new(), channel: phy_ch, signal, privacy: capability & 0x10 != 0,
+            rsn: None, wpa: false, beacon_int, capability, rates: Vec::new(), last_seen: crate::arch::time::now_ms(),
+        };
+        let mut o = 36;
+        while o + 2 <= frame.len() {
+            let (id, l) = (frame[o], frame[o + 1] as usize);
+            let Some(v) = frame.get(o + 2..o + 2 + l) else { break };
+            match id {
+                0 => bss.ssid = v.to_vec(),
+                1 | 50 => bss.rates.extend_from_slice(v),
+                3 if l >= 1 => bss.channel = v[0],
+                48 => bss.rsn = Some(v.to_vec()),
+                221 if v.starts_with(&[0x00, 0x50, 0xF2, 0x01]) => bss.wpa = true,
+                _ => {}
+            }
+            o += 2 + l;
+        }
+        bss
+    }
+
     pub fn security(&self) -> &'static str {
         match (&self.rsn, self.wpa, self.privacy) {
             (Some(rsn), _, _) if rsn_has_akm(rsn, 2) => "WPA2-PSK",
@@ -436,6 +463,17 @@ impl Bss {
             return String::from("(hidden)");
         }
         self.ssid.iter().map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect()
+    }
+}
+
+/// Add a network to scan results, or bring what is known of it up to date.
+pub fn note_bss(results: &mut Vec<Bss>, bss: Bss) {
+    if let Some(old) = results.iter_mut().find(|b| b.bssid == bss.bssid) {
+        if old.ssid.is_empty() || !bss.ssid.is_empty() {
+            *old = Bss { signal: old.signal.max(bss.signal), ..bss };
+        }
+    } else if results.len() < 128 {
+        results.push(bss);
     }
 }
 
@@ -1925,35 +1963,7 @@ impl Iwl {
     }
 
     fn add_bss(&mut self, frame: &[u8], signal: i8, phy_ch: u8) {
-        let mut bssid = [0u8; 6];
-        bssid.copy_from_slice(&frame[16..22]);
-        let beacon_int = le16(frame, 32);
-        let capability = le16(frame, 34);
-        let mut bss = Bss {
-            bssid, ssid: Vec::new(), channel: phy_ch, signal, privacy: capability & 0x10 != 0,
-            rsn: None, wpa: false, beacon_int, capability, rates: Vec::new(), last_seen: crate::arch::time::now_ms(),
-        };
-        let mut o = 36;
-        while o + 2 <= frame.len() {
-            let (id, l) = (frame[o], frame[o + 1] as usize);
-            let Some(v) = frame.get(o + 2..o + 2 + l) else { break };
-            match id {
-                0 => bss.ssid = v.to_vec(),
-                1 | 50 => bss.rates.extend_from_slice(v),
-                3 if l >= 1 => bss.channel = v[0],
-                48 => bss.rsn = Some(v.to_vec()),
-                221 if v.starts_with(&[0x00, 0x50, 0xF2, 0x01]) => bss.wpa = true,
-                _ => {}
-            }
-            o += 2 + l;
-        }
-        if let Some(old) = self.scan_results.iter_mut().find(|b| b.bssid == bssid) {
-            if old.ssid.is_empty() || !bss.ssid.is_empty() {
-                *old = Bss { signal: old.signal.max(signal), ..bss };
-            }
-        } else if self.scan_results.len() < 128 {
-            self.scan_results.push(bss);
-        }
+        note_bss(&mut self.scan_results, Bss::from_frame(frame, signal, phy_ch));
     }
 
     pub fn status_lines(&self) -> Vec<String> {
@@ -2932,12 +2942,11 @@ pub fn mac_text(m: &[u8; 6]) -> String {
 
 // ---- terminal ---------------------------------------------------------------------
 
-/// The terminal's WIFI command.
 /// The Wi-Fi card in a few words, for the network flyout: None with no
 /// card; Some((connected, text)). None also if it's busy right now.
 pub fn summary() -> Option<Option<(bool, String)>> {
     let guard = WIFI.try_lock()?;
-    let Some(iwl) = guard.as_ref() else { return Some(None) };
+    let Some(iwl) = guard.as_ref() else { return super::ath10k::summary() };
     Some(Some(match &iwl.link {
         Some(l) if l.authorized => (true, format!("Connected to {}", l.bss.ssid_text())),
         Some(l) => (false, format!("Joining {}", l.bss.ssid_text())),
@@ -2974,13 +2983,25 @@ pub fn bluetooth_audio(on: bool) -> Option<String> {
     })
 }
 
+/// The networks heard, for WIFI SCAN.
+pub fn list_networks(results: &[Bss], out: &mut Vec<String>) {
+    out.push(format!("  {} network(s):", results.len()));
+    out.push(String::from("  SIGNAL  CH   SECURITY  BSSID              SSID"));
+    for b in results {
+        out.push(format!("  {:4} dBm {:3}  {:9} {}  {}", b.signal, b.channel, b.security(),
+            mac_text(&b.bssid), b.ssid_text()));
+    }
+}
+
+/// The terminal's WIFI command.
 pub fn command(args: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let sub = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| String::from("STATUS"));
     let mut guard = WIFI.lock();
     let Some(iwl) = guard.as_mut() else {
-        out.push(String::from("  No supported Wi-Fi card (Intel 7265) found."));
-        return out;
+        drop(guard);
+        return super::ath10k::command(args)
+            .unwrap_or_else(|| vec![String::from("  No supported Wi-Fi card (Intel 7265, Qualcomm QCA9377) found.")]);
     };
     match sub.as_str() {
         "STATUS" => out.extend(iwl.status_lines()),
@@ -2992,14 +3013,7 @@ pub fn command(args: &[&str]) -> Vec<String> {
             Err(e) => out.push(format!("  Wi-Fi start failed: {}", e)),
         },
         "SCAN" => match iwl.scan() {
-            Ok(n) => {
-                out.push(format!("  {} network(s):", n));
-                out.push(String::from("  SIGNAL  CH   SECURITY  BSSID              SSID"));
-                for b in &iwl.scan_results {
-                    out.push(format!("  {:4} dBm {:3}  {:9} {}  {}", b.signal, b.channel, b.security(),
-                        mac_text(&b.bssid), b.ssid_text()));
-                }
-            }
+            Ok(_) => list_networks(&iwl.scan_results, &mut out),
             Err(e) => out.push(format!("  Scan failed: {}", e)),
         },
         "CONNECT" => {

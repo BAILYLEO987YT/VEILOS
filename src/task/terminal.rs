@@ -2350,7 +2350,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             }
         }
         "WIFI" => {
-            // The Intel 7265 Wi-Fi card (iwlwifi.rs).
+            // The Wi-Fi card: Intel 7265 (iwlwifi.rs) or Qualcomm QCA9377 (ath10k.rs).
             history.extend(crate::drivers::net::iwlwifi::command(&typed[1..]));
         }
         "DMESG" => {
