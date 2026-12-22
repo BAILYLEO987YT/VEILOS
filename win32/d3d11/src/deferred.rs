@@ -26,6 +26,7 @@ pub enum Op {
     ClearDsv(*mut Com, u32, f32, u8),
     ClearUavUint(*mut Com, [u32; 4]),
     ClearUavFloat(*mut Com, [f32; 4]),
+    CopyCount(*mut Com, u32, *mut Com),
     Copy(*mut Com, *mut Com),
     CopyRegion(*mut Com, u32, [u32; 3], *mut Com, u32, Option<Box3>),
     Update(*mut Com, u32, Option<Box3>, Vec<u8>, u32, u32),
@@ -43,7 +44,7 @@ impl Op {
         use Op::*;
         match self {
             DrawIndirect(_, a, _) | DispatchIndirect(a, _) | ClearRtv(a, _) | ClearDsv(a, ..) | ClearUavUint(a, _) | ClearUavFloat(a, _) | Update(a, ..) | Write(a, ..) | GenerateMips(a) | Begin(a) | End(a) | Execute(a, _) => alloc::vec![*a],
-            Copy(a, b) | CopyRegion(a, _, _, b, ..) | Resolve(a, _, b, ..) => alloc::vec![*a, *b],
+            Copy(a, b) | CopyCount(a, _, b) | CopyRegion(a, _, _, b, ..) | Resolve(a, _, b, ..) => alloc::vec![*a, *b],
             _ => Vec::new(),
         }
     }
@@ -98,6 +99,12 @@ impl Deferred {
             unsafe { add_ref(p) };
         }
         let state = with_state.then(|| self.state.snapshot());
+        // Offsets and counts are given to the first draw or dispatch only.
+        match op {
+            Op::Dispatch(..) | Op::DispatchIndirect(..) => self.state.dispatched(),
+            _ if with_state => self.state.drawn(),
+            _ => {}
+        }
         self.cmds.push(Cmd { state, op });
     }
 }
@@ -181,6 +188,7 @@ unsafe fn replay(this: *mut Com, op: &Op) {
             ClearDsv(v, f, z, s) => crate::res::Ctx_ClearDepthStencilView(this, v, f, z, s),
             ClearUavUint(v, c) => crate::res::Ctx_ClearUnorderedAccessViewUint(this, v, &c),
             ClearUavFloat(v, c) => crate::res::Ctx_ClearUnorderedAccessViewFloat(this, v, &c),
+            CopyCount(d, off, v) => crate::res::Ctx_CopyStructureCount(this, d, off, v),
             Copy(d, s) => crate::res::Ctx_CopyResource(this, d, s),
             CopyRegion(d, ds, [x, y, z], s, ss, b) => crate::res::Ctx_CopySubresourceRegion(this, d, ds, x, y, z, s, ss, b.as_ref().map_or(core::ptr::null(), |b| b as *const Box3)),
             Update(r, sub, b, ref data, pitch, dp) => crate::res::Ctx_UpdateSubresource(this, r, sub, b.as_ref().map_or(core::ptr::null(), |b| b as *const Box3), data.as_ptr(), pitch, dp),
