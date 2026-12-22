@@ -606,8 +606,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::userland::toolchain::init();
     serial_println!("[BOOT] >> sys::debugger::init ...");
     crate::sys::debugger::init();
-    serial_println!("[BOOT] >> userland::pkgmgr::init ...");
-    crate::userland::pkgmgr::init();
     serial_println!("[BOOT] >> security::users::init ...");
     crate::security::users::init();
     // Installed sign-in methods, before the login screen needs them.
@@ -625,8 +623,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::userland::distribution::init();
     serial_println!("[BOOT] >> userland::vnr::init ...");
     crate::userland::vnr::init();
-    serial_println!("[BOOT] >> userland::app_repo::init ...");
-    crate::userland::app_repo::init();
     serial_println!("[BOOT] >> userland::game_sdk::init ...");
     crate::userland::game_sdk::init();
     serial_println!("[BOOT] >> sys::compression::init ...");

@@ -1299,7 +1299,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Firewall: FIREWALL  FIREWALL ALLOW|DENY IN|OUT|BOTH TCP|UDP|ANY port|ANY [program.exe]  FIREWALL REMOVE n"));
             history.push(String::from(" SDK:     SDK INFO  SDK CALLS  APPLOG [app]  APPUI [RELOAD app]  HW [APPS|SIMULATE cpus|OFF]  (native apps' log, windows, CPUs)"));
             history.push(String::from(" Tests:   FUZZ [KERNEL|SYSCALL]  AUDIT  STRESS DRIVERS"));
-            history.push(String::from(" Dist:    UPDATE [CHECK|APPLY|STATUS]  DOCS [LIST|READ path]"));
+            history.push(String::from(" Dist:    UPDATE [disk|STATUS]  DOCS [LIST|READ path]"));
             history.push(String::from(" Users:   WHOAMI  USERS  USERADD  USERDEL  USERMOD  PASSWD  UNLOCK  GUEST ON|OFF  ELEVATE  SIGNIN  LOGOUT"));
             history.push(String::from(" Owners:  OWNER <path>  CHOWN <path> <user|SHARED|SYSTEM>  GRANT <path> <user> <R|RW|NONE>"));
             history.push(String::from(" Keys:    KEYS STATUS  KEYS RECOVERY ON|OFF  KEYS ADMINSLOT ON|OFF  KEYS RECOVER  KEYS RELINK"));
@@ -1753,17 +1753,21 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // UPDATE <DISK>: upgrade the VEILOS installed on another disk
             // from this one, keeping its users and data (install.rs).
             // UPDATE STATUS: how far that is (the installer's status), and
-            // the update channel's. UPDATE alone: the disks it could update.
-            // CHECK, APPLY and ENROLL-LTS: the update channel (distribution.rs).
+            // UPDATE alone: the disks it could update. CHECK, APPLY and
+            // ENROLL-LTS once claimed to check, apply and subscribe to an
+            // update channel with nothing behind them; they now say so.
             let admin = users::authorize(Action::AdminTask).is_ok();
             match parts.get(1).copied() {
-                Some("CHECK")      => { crate::userland::distribution::UPDATE_SYSTEM.lock().check(); history.push(String::from("Update check complete")); }
-                Some("APPLY")      => { crate::userland::distribution::UPDATE_SYSTEM.lock().apply(); history.push(String::from("Update applied")); }
-                Some("ENROLL-LTS") => { crate::userland::distribution::LTS_CHANNEL.lock().enroll(); history.push(String::from("Enrolled in LTS")); }
+                Some("CHECK" | "APPLY" | "ENROLL-LTS") => {
+                    history.extend(wrap_lines(
+                        "UPDATE: there is no update server yet, so VEILOS can't check for, download or apply an update \
+                         by itself. To update, download a newer VEILOS, start it (from a stick), and run UPDATE <disk> \
+                         there; UPDATE alone lists the disks it can update.",
+                    ));
+                }
                 Some("STATUS") => {
                     let s = crate::sys::install::state();
                     if s.is_empty() { history.push(String::from("  No install or update has run.")) } else { history.extend(wrap_lines(&s)) }
-                    crate::userland::distribution::LTS_CHANNEL.lock().status();
                 }
                 Some(_) if !admin => history.push(String::from("UPDATE: administrators only")),
                 Some(disk) => match crate::sys::install::start_update(disk) {
@@ -1784,7 +1788,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     }
                     history.extend(t);
                     history.push(String::from("  Usage: UPDATE <disk>   (e.g. UPDATE D0)"));
-                    history.push(String::from("         UPDATE STATUS    UPDATE [CHECK|APPLY|ENROLL-LTS]"));
+                    history.push(String::from("         UPDATE STATUS"));
                 }
             }
         }
@@ -1805,11 +1809,11 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     match crate::userland::distribution::get_doc(path) {
                         Some(doc) => {
                             history.push(alloc::format!("=== {} ===", doc.title));
-                            for line in doc.content.lines().take(15) {
+                            // The whole page: the terminal scrolls back (it
+                            // used to stop after 15 lines, pointing at "full
+                            // docs" there was no way to reach).
+                            for line in doc.content.lines() {
                                 history.push(String::from(line));
-                            }
-                            if doc.content.lines().count() > 15 {
-                                history.push(String::from("... (truncated, see full docs)"));
                             }
                         }
                         None => history.push(alloc::format!("No such page: '{}'", path)),

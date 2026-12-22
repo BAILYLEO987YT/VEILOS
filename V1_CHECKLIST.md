@@ -99,8 +99,8 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 | **1.0** | Play music/video | ⚠️ | Sound and `winmm` (waveOut, PlaySound, Beep, MessageBeep) work since 2026-11-11. A Windows player (e.g. VLC or mpv) would also want WASAPI or DirectSound, which aren't there yet. |
 | | PDF viewer, zip/unzip in the GUI | ❌ | SumatraPDF or 7-Zip through Win32 would cover them. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
-| **1.0** | Install software: run common Windows installers (NSIS/Inno setup.exe, MSI) or a package manager that works | ⚠️ | Portable copy-and-run works. Installers are untested. `pkgmgr.rs` (checked 2026-11-17): nothing calls its build-script runner; compile and link already failed honestly, and sign (it signed the path of a missing file) and run (it said it started the program) now fail too. Installing a package only marks it installed in a list: no payload is unpacked, the five "built-in" SDK packages it lists don't exist on disk, and signing uses a key written in the source. The native package format (`.vpk`, NATIVE_ABI_DESIGN.md §11) now installs signed apps per user with `PKG` or by opening the file (and an installed app can check itself against its install record: `sec.self_check`); `pkgmgr.rs` itself is still the old list. |
-| **1.0** | Update VEILOS itself | ⚠️ | Since 2026-11-21 `UPDATE <disk>` upgrades an installed VEILOS from a newer one started from a stick (UEFI disks), keeping users, homes and settings. Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` have no server behind them. |
+| **1.0** | Install software: run common Windows installers (NSIS/Inno setup.exe, MSI) or a package manager that works | ⚠️ | Portable copy-and-run works. Installers are untested. The old `pkgmgr.rs`/`app_repo.rs` (a list of packages that installed nothing, with a keyless "signature") were removed on 2026-12-22. The native package format (`.vpk`, NATIVE_ABI_DESIGN.md §11) now installs signed apps per user with `PKG` or by opening the file (and an installed app can check itself against its install record: `sec.self_check`). |
+| **1.0** | Update VEILOS itself | ⚠️ | Since 2026-11-21 `UPDATE <disk>` upgrades an installed VEILOS from a newer one started from a stick (UEFI disks), keeping users, homes and settings. Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` say there is no update server (until 2026-12-22 they claimed to check and apply updates, with a keyless "signature", and changed nothing). |
 | | Games (D3D/OpenGL) | ⚠️ | Direct3D 9, Direct3D 11 (feature level 11_0) and OpenGL 1.1 are done on the CPU's multi-core renderer (WIN32_DESIGN.md G5, 2026-11-17), and OpenTTD 15.3 runs unchanged. Demanding games need the GPU: see the GPU row in section 2. |
 
 ## 8. Networking
@@ -149,7 +149,7 @@ Done since the first version of this list: UEFI boot, USB, a real PC, power-off 
 - [x] Consistent window manager: tile snapping, snap lines, magnetic edges *(`WindowSnapMode` Magnetic/Sticky/Slippery/Off, `WINDOW_TILES`)*
 - [x] Global search palette *(Search, or Win+S: apps, settings, files and commands, 2026-12-07)*
 - [~] Notification centre *(toasts with categories and a history, 2026-12-07; no grouping or per-app controls)*
-- [~] Package manager GUI *(`pkgmgr.rs`/`app_repo.rs` keep a list of packages but install nothing; see §8, "Install software")*
+- [~] Package manager GUI *(native apps: the install dialog when a `.vpk` is opened, `PKG` in the terminal, and Start → Packages (only a count); no store or browser of available apps; see §8, "Install software")*
 - [~] User profiles and permissions *(users, roles and login are real; per-app permissions aren't enforced on Win32)*
 
 **Premium UX**
