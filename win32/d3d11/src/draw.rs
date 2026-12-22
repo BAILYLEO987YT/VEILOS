@@ -1150,15 +1150,6 @@ fn gpu(this: *mut Com, call: crate::hw::Draw) -> bool {
     true
 }
 
-fn unsupported_on_gpu(this: *mut Com, what: &str) -> bool {
-    let d = crate::device::of(main_of(this));
-    if d.hw.is_none() {
-        return false;
-    }
-    crate::hw::unsupported(d, what);
-    true
-}
-
 pub unsafe extern "system" fn Ctx_Draw(this: *mut Com, count: u32, start: u32) {
     if deferred(this, crate::deferred::Op::Draw(count, 1, start, 0)) {
         return;
@@ -1237,7 +1228,7 @@ pub unsafe extern "system" fn Ctx_DrawAuto(this: *mut Com) {
     if deferred(this, crate::deferred::Op::DrawAuto) {
         return;
     }
-    if unsupported_on_gpu(this, "DrawAuto") {
+    if gpu(this, crate::hw::Draw::Auto) {
         return;
     }
     let d = crate::device::of(main_of(this));
