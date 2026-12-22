@@ -294,7 +294,7 @@ impl Session {
             let (hash, rs) = (t.hash, t.remote_static);
             let peer = self.read_identity(&pt, &hash, &rs).ok_or("the other node's identity didn't check out")?;
             if mesh_trust::identity().map(|me| me == peer.id).unwrap_or(false) {
-                return Err("that's this node");
+                return Err("it has this PC's own identity (a copied disk?): MESH RESET on one of them");
             }
             crate::serial_println!("[MESH] pairing with {} ({}): code {}", peer.name, peer.id.fingerprint(), format_code(self.code.unwrap_or(0)));
             self.peer = Some(peer);

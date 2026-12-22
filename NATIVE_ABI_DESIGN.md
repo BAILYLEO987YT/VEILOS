@@ -485,7 +485,9 @@ data on another machine needs, before anything else:
     only from the paired Controller.
 - *Interface*:
   - Terminal: `MESH`, `MESH PAIR peerN|id|ip`,
-    `MESH PAIR CONFIRM|CANCEL|STATUS`, `MESH PAIRED`, `MESH UNPAIR <fp>`.
+    `MESH PAIR CONFIRM|CANCEL|STATUS`, `MESH PAIRED`, `MESH UNPAIR <fp>`,
+    `MESH RESET` (a new identity, pairings forgotten: for a copied disk;
+    INSTALL and UPDATE never copy the identity).
     `PEERS` shows paired or not, with the fingerprint.
   - A pairing dialog shows on both machines with the other's name,
     fingerprint and code (`src/gui/pair_dialog.rs`).

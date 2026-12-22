@@ -1226,6 +1226,19 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 Err(e) => history.push(alloc::format!("Error: {}", e)),
             }
         }
+        "RESET" => {
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            match mesh_trust::reset() {
+                Ok(id) => {
+                    crate::security::access::seclog(&alloc::format!("mesh: new identity {}, pairings forgotten", id.fingerprint()));
+                    history.push(alloc::format!("  New identity: {}. Pair again with your other PCs.", id.fingerprint()));
+                }
+                Err(e) => history.push(alloc::format!("Error: {}", e)),
+            }
+        }
         "JOBS" => {
             for line in crate::net::mesh_kernel::status_lines() {
                 history.push(line);
@@ -1257,7 +1270,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH JOBS | MESH ALLOW|DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH JOBS | MESH ALLOW|DENY [app id]")),
     }
 }
 
@@ -1311,7 +1324,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
-            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]"));
+            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
