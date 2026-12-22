@@ -11,6 +11,6 @@ LLD_LINK=$(llvm_tool lld-link)
 mkdir -p out
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector \
     -I"$SDK/include" -c hello.c -o out/hello.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     out/hello.obj "$SDK/lib/veil.lib" -out:out/hello-c.linked.exe
 "$VEILPACK" pack out/hello-c.linked.exe --manifest veil.toml -o out/hello-c.exe

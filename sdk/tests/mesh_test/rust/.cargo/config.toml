@@ -8,7 +8,12 @@ target = "x86_64-pc-windows-msvc"
 [unstable]
 build-std = ["core", "alloc", "compiler_builtins"]
 build-std-features = ["compiler-builtins-mem"]
+trim-paths = true
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
-rustflags = ["-Clink-arg=/ENTRY:veil_start", "-Clink-arg=/NODEFAULTLIB", "-Clink-arg=/SUBSYSTEM:CONSOLE"]
+rustflags = ["-Clink-arg=/ENTRY:veil_start", "-Clink-arg=/NODEFAULTLIB", "-Clink-arg=/SUBSYSTEM:CONSOLE",
+             "-Clink-arg=/Brepro", "-Clink-arg=/DEBUG:NONE"]
+
+[profile.release]
+trim-paths = "all"

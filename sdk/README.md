@@ -59,6 +59,13 @@ run every command in this guide from a Git Bash window there. You need:
   (`tools/veilpack/target/release/`), or on your `PATH`, or wherever the
   `VEILPACK` environment variable says.
 
+Builds are repeatable: the same sources and tools give the same bytes,
+on any machine. The C scripts link with `-Brepro` (no link time in the
+program), and the templates' `.cargo/config.toml` does the same for Rust,
+leaves out the PDB (its contents name a temporary folder, so they change
+on every build) and trims source paths, so panic messages say
+`veil-0.1.0/src/...` rather than a path on your computer.
+
 On Windows, keep the scripts' line endings as they are: a `.sh` file with
 Windows (CRLF) line endings stops with errors such as `$'\r': command not
 found`. The repository and each template carry a `.gitattributes` that keeps

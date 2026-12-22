@@ -16,7 +16,7 @@ mkdir -p build "$OUT"
 
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -Wall \
     -I"$SDK/include" -c hw_place.c -o build/hw_place.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/hw_place.obj "$SDK/lib/veil.lib" -out:build/hw_place.linked.exe
 "$VEILPACK" pack build/hw_place.linked.exe --manifest veil.toml -o "$OUT/hw_place.exe"
 "$VEILPACK" check "$OUT/hw_place.exe"

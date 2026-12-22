@@ -16,7 +16,7 @@ mkdir -p build "$OUT"
 CFLAGS="--target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall"
 
 "$CLANG" $CFLAGS -I"$SDK/include" -c mem_test.c -o build/mem_test.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/mem_test.obj "$SDK/lib/veil.lib" -out:build/mem_test.linked.exe
 "$VEILPACK" pack build/mem_test.linked.exe --manifest mem_test.toml -o "$OUT/mem_test.exe"
 "$VEILPACK" check "$OUT/mem_test.exe"

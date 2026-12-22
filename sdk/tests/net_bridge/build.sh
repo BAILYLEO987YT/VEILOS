@@ -23,7 +23,7 @@ mkdir -p build "$OUT"
 "$LLVM_LIB" -nologo -def:ws2_32.def -machine:x64 -out:build/ws2_32.lib
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall \
     -I"$SDK/include" -c net_bridge.c -o build/net_bridge.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:start -subsystem:console \
     build/net_bridge.obj build/kernel32.lib build/ws2_32.lib "$SDK/lib/veil.lib" -out:build/net_bridge.linked.exe
 "$VEILPACK" pack --windows build/net_bridge.linked.exe --manifest veil.toml -o "$OUT/net_bridge.exe"
 "$VEILPACK" check "$OUT/net_bridge.exe"

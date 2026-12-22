@@ -18,7 +18,7 @@ mkdir -p build "$OUT/other"
 CFLAGS="--target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall"
 
 "$CLANG" $CFLAGS -I"$SDK/include" -c vault_test.c -o build/vault_test.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/vault_test.obj "$SDK/lib/veil.lib" -out:build/vault_test.linked.exe
 "$VEILPACK" pack build/vault_test.linked.exe --manifest vault_test.toml -o "$OUT/vault_test.exe"
 cp "$OUT/vault_test.exe" "$OUT/other/vault_test.exe"

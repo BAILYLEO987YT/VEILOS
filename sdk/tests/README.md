@@ -1,6 +1,6 @@
 # Native test apps
 
-One app (or a few) for each feature of the native ABI, built into `storage/tests/` so they are on the disk `sh tools/run.sh` boots. Each `build.sh` runs on Linux and in Git Bash on Windows; build veilpack first with `sh sdk/build_veilpack.sh`. What each one checks, and what was seen when it ran, is in [NATIVE_ABI_DESIGN.md](../../NATIVE_ABI_DESIGN.md).
+One app (or a few) for each feature of the native ABI, built into `storage/tests/` so they are on the disk `sh tools/run.sh` boots. Each `build.sh` runs on Linux and in Git Bash on Windows; build veilpack first with `sh sdk/build_veilpack.sh`. The builds are repeatable (sdk/README.md, after "veilpack"): rebuilding changes only the programs whose sources, SDK or toolchain changed, except `pkg_test`'s packages, which are signed with new throwaway keys each time. What each one checks, and what was seen when it ran, is in [NATIVE_ABI_DESIGN.md](../../NATIVE_ABI_DESIGN.md).
 
 - `sh sdk/tests/hello_native/build.sh` builds `hello_native` in C and in Rust into `storage/tests/` (run them with `RUN /tests/hello_native_c.exe` in the terminal; `APPLOG` shows what they did).
 - `sh sdk/tests/crew_bench/build.sh` builds `crew_bench` in C and Rust (threads, `veil_wait`/`veil_wake`, crews and a speedup benchmark) and `tlb_probe` (which must end with an access violation: it reads a page another CPU freed).

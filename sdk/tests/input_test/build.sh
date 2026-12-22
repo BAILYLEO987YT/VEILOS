@@ -39,6 +39,6 @@ mkdir -p build
 for t in keyspy pwedit winpoke; do
     "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin -Wall \
         -c win/$t.c -o build/$t.obj
-    "$LLD_LINK" -nologo -nodefaultlib -entry:start -subsystem:console \
+    "$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:start -subsystem:console \
         build/$t.obj build/kernel32.lib build/user32.lib build/ntdll.lib -out:"$OUT/$t.exe"
 done

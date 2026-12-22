@@ -78,7 +78,7 @@ mkdir -p build/app
 #    (lld-link takes -flag as well as /flag.)
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -fno-builtin \
     -Wall -I"$(winpath "$VEIL_SDK/include")" -c app.c -o build/app.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/app.obj "$(winpath "$VEIL_SDK/lib/veil.lib")" -out:build/$APP.linked.exe
 
 # 2. Pack: veil.toml goes into the program, which makes it a native app.

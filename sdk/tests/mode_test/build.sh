@@ -25,7 +25,7 @@ for v in answer late; do
     def=""
     [ $v = late ] && def="-DLATE"
     "$CLANG" $CFLAGS $def -I"$SDK/include" -c mode_switch.c -o build/mode_$v.obj
-    "$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+    "$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
         build/mode_$v.obj "$SDK/lib/veil.lib" -out:build/mode_$v.linked.exe
     "$VEILPACK" pack build/mode_$v.linked.exe --manifest veil_$v.toml -o "$OUT/mode_$v.exe"
     "$VEILPACK" check "$OUT/mode_$v.exe"
@@ -35,6 +35,6 @@ done
 "$LLVM_LIB" -nologo -def:kernel32.def -machine:x64 -out:build/kernel32.lib
 "$LLVM_LIB" -nologo -def:ws2_32.def -machine:x64 -out:build/ws2_32.lib
 "$CLANG" $CFLAGS -c mode_win.c -o build/mode_win.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:start -subsystem:console \
     build/mode_win.obj build/kernel32.lib build/ws2_32.lib -out:"$OUT/mode_win.exe"
 echo "built: mode_answer.exe mode_late.exe mode_win.exe"

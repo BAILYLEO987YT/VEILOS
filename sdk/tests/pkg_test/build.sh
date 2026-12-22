@@ -30,7 +30,7 @@ for v in 1 2 3; do
     exe=pkg_test.exe
     [ $v = 3 ] && exe=pkg_main.exe
     "$CLANG" $CFLAGS -DPKG_VERSION="\"$v.0\"" -DPKG_EXE="\"$exe\"" -I"$SDK/include" -c pkg_test.c -o build/v$v/pkg_test.obj
-    "$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+    "$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
         build/v$v/pkg_test.obj "$SDK/lib/veil.lib" -out:build/v$v/linked.exe
 done
 "$VEILPACK" pack build/v1/linked.exe --manifest pkg_test_v1.toml -o build/v1/pkg_test.exe

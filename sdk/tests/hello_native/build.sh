@@ -20,7 +20,7 @@ mkdir -p build "$OUT"
 # C
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -Wall \
     -I"$SDK/include" -c hello_native.c -o build/hello_native.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/hello_native.obj "$SDK/lib/veil.lib" -out:build/hello_native_c.linked.exe
 "$VEILPACK" pack build/hello_native_c.linked.exe --manifest veil-c.toml -o "$OUT/hello_native_c.exe"
 

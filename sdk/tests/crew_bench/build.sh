@@ -21,12 +21,12 @@ mkdir -p build "$OUT"
 # C
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -Wall \
     -I"$SDK/include" -c crew_bench.c -o build/crew_bench.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/crew_bench.obj "$SDK/lib/veil.lib" -out:build/crew_bench_c.linked.exe
 "$VEILPACK" pack build/crew_bench_c.linked.exe --manifest veil-c.toml -o "$OUT/crew_bench_c.exe"
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -Wall \
     -I"$SDK/include" -c tlb_probe.c -o build/tlb_probe.obj
-"$LLD_LINK" -nologo -nodefaultlib -entry:veil_start -subsystem:console \
+"$LLD_LINK" -nologo -Brepro -nodefaultlib -entry:veil_start -subsystem:console \
     build/tlb_probe.obj "$SDK/lib/veil.lib" -out:build/tlb_probe.linked.exe
 "$VEILPACK" pack build/tlb_probe.linked.exe --manifest tlb_probe.toml -o "$OUT/tlb_probe.exe"
 
