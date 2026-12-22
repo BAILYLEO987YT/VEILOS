@@ -913,7 +913,7 @@ pub const COMMANDS: &[&str] = &[
     "USERMOD", "ELEVATE", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
-    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
+    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
     "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL",
 ];
@@ -948,7 +948,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
-            history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
+            history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
@@ -2374,6 +2374,20 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(l.chars().take(110).collect());
                 }
             }
+        }
+        // A laptop's battery, charger, lid and embedded controller (acpi.rs).
+        "BATTERY" => history.extend(crate::sys::acpi::report()),
+        "BRIGHTNESS" => {
+            if let Some(v) = parts.get(1) {
+                match v.trim_end_matches('%').parse::<i32>() {
+                    Ok(v) if (5..=100).contains(&v) => crate::gui::desktop::BRIGHTNESS.store(v, core::sync::atomic::Ordering::Relaxed),
+                    _ => {
+                        history.push(String::from("Usage: BRIGHTNESS [5-100]"));
+                        return;
+                    }
+                }
+            }
+            history.push(crate::gfx::backlight::describe());
         }
         "SLEEP" | "SUSPEND" => {
             // ACPI S3 (sleep.rs): the power button wakes the PC.

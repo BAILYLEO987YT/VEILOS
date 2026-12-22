@@ -76,6 +76,31 @@ work over are **CPU cores acting as software rasterisers** and **remote mesh nod
 | 7G ✅ | **Device power states** (PCI power management capability). `PciDevice::power_state` / `set_power_state` (D0, D3hot, with the 10 ms transition delay). A device is woken to D0 before its driver probes; once every class is bound, endpoints nobody drives go to D3hot, except display adapters (firmware console), USB/serial-bus controllers (firmware legacy keyboard emulation) and bridges. `DEVICES` shows the state. Runtime power management of driven devices (idle timeouts, D3cold, ASPM) isn't done. | Unbound `e1000e`: D3hot at boot |
 | 7E (mesh GPU backend) | Not built. Copy ops point at local memory, so a remote band would need its source pixels shipped (3 MiB for a wallpaper), and a TCP round trip per band breaks a 16 ms desktop frame. A mesh backend fits offscreen or batch rendering (latency-tolerant) better than the live desktop; the `Backend` trait is the seam. | — |
 
+## ACPI devices: battery, charger, lid, backlight
+
+Since 2026-12-22. `sys/aml.rs` runs the firmware's own code (AML) from the DSDT and SSDTs; it
+uses nothing of the kernel's, so the same file builds into a test program on another OS and can
+be tried there against a PC's saved tables. `sys/acpi.rs` is the kernel's side, one thread:
+
+- It loads the tables, and if they describe a battery, lid or embedded controller (EC) runs the
+  start-up methods (`_INI`, the EC's `_REG`). On other PCs none of the firmware's code runs.
+- The EC (two ports, from its `_CRS`): reads and writes for AML, and its events (`_Qxx`).
+- General-purpose events with a method are polled, except those that only wake the PC. The ACPI
+  interrupt isn't routed, so everything is looked at every 100 ms.
+- AML can't touch RAM VEILOS uses, runs for at most 10 s, and stops before its stack runs out.
+- `\_OSI` says yes to Windows versions up to 2019, as firmware expects.
+
+`gfx/backlight.rs` sets the panel's light through the Intel graphics card's PWM registers (Cannon
+Point chipsets, 8th to 10th generation Core), if the firmware left it on. Elsewhere the brightness
+slider still dims the picture.
+
+The tray shows the charge (a click: time left, charger, brightness), `BATTERY` and `BRIGHTNESS`
+work in the terminal, 10% left gives a warning, and `GetSystemPowerStatus` tells Windows programs.
+Closing the lid locks the desktop and turns the light off; it doesn't sleep.
+
+Not done: `Load`/`LoadTable`, the I2C touchpad (HID over I2C, for gestures; it works as a PS/2
+mouse meanwhile), `_PTS`/`_WAK` around sleep, and the ACPI interrupt.
+
 ## Decisions (agreed 2026-10-28)
 
 - **First class:** GPU / compute.

@@ -464,7 +464,8 @@ pub fn commit_dirty_rect(x: usize, y: usize, w: usize, h: usize) {
 /// Back buffer -> every head the rectangle touches, through the logical GPU:
 /// split into bands and copied on every CPU (lgpu, HAL step 7C).
 fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
-    let bright = crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32;
+    // A real backlight does the dimming where there is one.
+    let bright = if crate::gfx::backlight::present() { 100 } else { crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32 };
     let k = bright * 256 / 100;
     let (sw, sh) = (screen_w(), screen_h());
     let src = crate::gfx::lgpu::Surface { ptr: bb_ptr, width: sw, height: sh, stride: sw };
