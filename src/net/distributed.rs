@@ -1498,12 +1498,25 @@ impl DistributedFs {
         match payload.get(..4).map(|s| u32::from_le_bytes(s.try_into().unwrap())) {
             Some(0) => Ok(()),
             Some(Self::DENIED) => Err(DfsError::Denied),
+            Some(Self::NO_FILE) => Err(DfsError::NoFile),
+            Some(Self::NO_SPACE) => Err(DfsError::NoSpace),
             Some(n) => Err(DfsError::RemoteError(n)),
             None => Err(DfsError::ProtocolError),
         }
     }
 
     const DENIED: u32 = 3;
+    const NO_FILE: u32 = 4;
+    const NO_SPACE: u32 = 5;
+
+    fn code(e: crate::fs::vfs::VfsError) -> u32 {
+        use crate::fs::vfs::VfsError;
+        match e {
+            VfsError::FileNotFound | VfsError::IsDirectory | VfsError::NotADirectory => Self::NO_FILE,
+            VfsError::NoSpace => Self::NO_SPACE,
+            _ => 1,
+        }
+    }
 
     /// What a paired PC may do with files here: read what everyone may, and
     /// put files where everyone may (/tmp, /desktop). It has no account.
@@ -1540,7 +1553,7 @@ impl DistributedFs {
                         resp.extend_from_slice(&data);
                         encode_message(MessageType::DfsReadResponse, &resp)
                     }
-                    Err(_) => encode_message(MessageType::DfsReadResponse, &[1,0,0,0]),
+                    Err(e) => encode_message(MessageType::DfsReadResponse, &Self::code(e).to_le_bytes()),
                 }
             }
             MessageType::DfsWriteRequest => {
@@ -1558,7 +1571,7 @@ impl DistributedFs {
                 }
                 match crate::fs::vfs::VFS.write_file(path, data) {
                     Ok(_)  => encode_message(MessageType::DfsWriteResponse, &[0,0,0,0]),
-                    Err(_) => encode_message(MessageType::DfsWriteResponse, &[1,0,0,0]),
+                    Err(e) => encode_message(MessageType::DfsWriteResponse, &Self::code(e).to_le_bytes()),
                 }
             }
             _ => encode_message(MessageType::DfsReadResponse, &[2,0,0,0]), // unknown
@@ -1576,6 +1589,8 @@ pub enum DfsError {
     NotPaired,
     Refused,
     Denied,
+    NoFile,
+    NoSpace,
     TooBig,
 }
 
@@ -1590,6 +1605,8 @@ impl core::fmt::Display for DfsError {
             Self::NotPaired => "this PC isn't paired with that one (see MESH)",
             Self::Refused => "the other PC refused: is it still paired with this one?",
             Self::Denied => "the other PC doesn't allow that file",
+            Self::NoFile => "the other PC has no file with that name",
+            Self::NoSpace => "the other PC's disk is full",
             Self::TooBig => "too big to send (16 MB at most)",
         })
     }
