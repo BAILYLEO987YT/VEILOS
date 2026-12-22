@@ -71,6 +71,12 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             unsafe {
                 *(out as *mut u64) = total.max(free);
                 *(out as *mut u64).add(1) = free;
+                if size >= 40 {
+                    let own = crate::nt::demand::committed_bytes(crate::mm::address_space::active());
+                    *(out as *mut u64).add(2) = crate::nt::commit::limit();
+                    *(out as *mut u64).add(3) = crate::nt::commit::committed();
+                    *(out as *mut u64).add(4) = own;
+                }
             }
             status::SUCCESS
         }

@@ -4,6 +4,7 @@ pub mod clip;
 pub mod conbuf;
 pub mod console;
 pub mod console_calls;
+pub mod commit;
 pub mod demand;
 pub mod dxgk;
 pub mod exception;

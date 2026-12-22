@@ -688,6 +688,8 @@ pub(crate) extern "x86-interrupt" fn breakpoint_handler(
 /// An NMI: at a kernel panic, the panicking CPU stops every other one with
 /// it (smp::stop_others), and they halt here for good.
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    // Pages were taken away from the program this CPU runs (smp.rs).
+    crate::arch::smp::answer_flush();
     // A panic elsewhere stops this CPU, before anything the watchdog asked
     // for (a sample left pending would otherwise answer this NMI).
     if crate::sys::crash::stopping() {

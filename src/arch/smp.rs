@@ -1207,6 +1207,62 @@ pub fn stop_others() {
     }
 }
 
+// -----| pages taken away from a running program |-----
+//
+// The other CPUs a program runs on may still have a page in their TLBs. They
+// are told with an NMI: system calls run with interrupts off, and one could
+// be waiting for a lock the asking CPU holds, so an ordinary interrupt might
+// never be taken. NMIs that arrive together are merged, so each CPU has a
+// count of what it's been asked and one of what it has answered.
+static FLUSH_ASKED: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+static FLUSH_DONE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+/// Every other CPU on the page tables at `cr3` forgets what it remembers of
+/// them, before this returns. False if one never answered.
+#[must_use]
+pub fn flush_others(cr3: u64) -> bool {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let online = CPU_ONLINE.load(Ordering::Acquire);
+    if online.count_ones() <= 1 {
+        return true;
+    }
+    let me = cpu_index();
+    let mut waiting = 0u64;
+    let mut ticket = [0u64; MAX_CPUS];
+    for cpu in (0..MAX_CPUS).filter(|&c| c != me && online & (1 << c) != 0) {
+        if crate::mm::address_space::loaded_on(cpu, cr3) {
+            ticket[cpu] = FLUSH_ASKED[cpu].fetch_add(1, Ordering::SeqCst) + 1;
+            waiting |= 1 << cpu;
+            let id = unsafe { (*percpu_ptr(cpu)).apic_id } as u32;
+            // Physical destination, level assert, NMI delivery (100b).
+            x86_64::instructions::interrupts::without_interrupts(|| unsafe { send_icr(id, 0x0000_4400) });
+        }
+    }
+    let start = crate::arch::time::now_ms();
+    for cpu in (0..MAX_CPUS).filter(|&c| waiting & (1 << c) != 0) {
+        let mut spins = 0u64;
+        while FLUSH_DONE[cpu].load(Ordering::Acquire) < ticket[cpu] {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins % 0x10_0000 == 0 && crate::arch::time::now_ms().saturating_sub(start) > 5000 {
+                crate::serial_println!("[SMP] CPU {} didn't answer a TLB flush", cpu);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// In the NMI handler: do what `flush_others` asks of this CPU, if anything.
+pub fn answer_flush() {
+    let cpu = cpu_index();
+    let asked = FLUSH_ASKED[cpu].load(Ordering::SeqCst);
+    if FLUSH_DONE[cpu].load(Ordering::Relaxed) != asked {
+        crate::mm::address_space::flush_here();
+        FLUSH_DONE[cpu].store(asked, Ordering::Release);
+    }
+}
+
 /// An NMI to the BSP (CPU 0), from another CPU: the hang watchdog
 /// (sys/watchdog.rs). An NMI is taken whatever IRQL or interrupt flag the
 /// BSP is stuck at.

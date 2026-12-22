@@ -29,7 +29,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::{Cr3, Cr3Flags};
-use x86_64::structures::paging::{OffsetPageTable, PageTable, PageTableFlags, PhysFrame};
+use x86_64::structures::paging::{page_table::PageTableEntry, OffsetPageTable, PageTable, PageTableFlags, PhysFrame};
 use x86_64::{PhysAddr, VirtAddr};
 
 /// Physical address of the kernel's PML4 (the boot page tables).
@@ -136,9 +136,77 @@ pub fn activate(cr3: u64) {
     let cr3 = if cr3 == 0 { kernel_cr3() } else { cr3 };
     let (current, _) = Cr3::read();
     if current.start_address().as_u64() != cr3 {
+        // Before the load, so a CPU that changes these tables and then finds
+        // this one not in them knows the load will see the change.
+        LOADED[crate::arch::smp::cpu_index()].store(cr3, Ordering::SeqCst);
         let frame = PhysFrame::containing_address(PhysAddr::new(cr3));
         unsafe { Cr3::write(frame, Cr3Flags::empty()) };
     }
+}
+
+/// The tables each CPU runs on (0 until it first changes them: the kernel's).
+static LOADED: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+
+/// True if CPU `cpu` is on the tables at `cr3`, or about to be.
+pub fn loaded_on(cpu: usize, cr3: u64) -> bool {
+    LOADED[cpu].load(Ordering::SeqCst) == cr3
+}
+
+/// Forget what this CPU remembers of user pages: loads CR3 again.
+pub fn flush_here() {
+    let (frame, flags) = Cr3::read();
+    unsafe { Cr3::write(frame, flags) };
+}
+
+/// Pages of the address space at `cr3` were taken away or restricted: make
+/// every CPU running it forget them, this one too. Only then may the frames
+/// be given to anyone else. False if a CPU never answered.
+#[must_use]
+pub fn flush_everywhere(cr3: u64) -> bool {
+    if active() == cr3 {
+        flush_here();
+    }
+    crate::arch::smp::flush_others(cr3)
+}
+
+/// The page-table entries that hold something in [start, end) of the tables at
+/// `cr3`, in order, until `f` returns false. Tables that aren't there are
+/// stepped over whole, so an empty terabyte costs a thousand steps. Slots
+/// shared with the kernel and large pages are left out. Returns the address
+/// it stopped at.
+pub fn for_each_entry(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mut PageTableEntry) -> bool) -> Option<u64> {
+    let there = |e: &PageTableEntry| e.flags().contains(PageTableFlags::PRESENT) && !e.flags().contains(PageTableFlags::HUGE_PAGE);
+    let mut va = start & !0xFFF;
+    let l4 = table(cr3);
+    while va < end {
+        let index = |level: u32| ((va >> (12 + 9 * level)) & 511) as usize;
+        let after = |level: u32| (va | ((1u64 << (12 + 9 * level)) - 1)) + 1;
+        let e4 = &l4[index(3)];
+        if !there(e4) {
+            va = after(3);
+            continue;
+        }
+        let e3 = &table(e4.addr().as_u64())[index(2)];
+        if !there(e3) || is_kernel_slot(va) {
+            va = after(2);
+            continue;
+        }
+        let e2 = &table(e3.addr().as_u64())[index(1)];
+        if !there(e2) {
+            va = after(1);
+            continue;
+        }
+        let l1 = table(e2.addr().as_u64());
+        let stop = after(1).min(end);
+        while va < stop {
+            let e = &mut l1[((va >> 12) & 511) as usize];
+            if !e.is_unused() && !f(va, e) {
+                return Some(va);
+            }
+            va += 0x1000;
+        }
+    }
+    None
 }
 
 pub fn active() -> u64 {

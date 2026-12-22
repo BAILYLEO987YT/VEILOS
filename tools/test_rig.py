@@ -227,7 +227,7 @@ def boot(name, target, disk, options):
     open(serial, "w").close()
 
     qemu = subprocess.Popen(
-        ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand", "-smp", "2", "-m", options.memory,
+        ["qemu-system-x86_64", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand", "-smp", str(options.cpus), "-m", options.memory,
          "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none", "-no-reboot",
          # Snapshots: the images are shared, and every run starts from them.
          "-drive", "format=raw,snapshot=on,file=" + kernel_image(),
@@ -352,6 +352,7 @@ def main():
     ap.add_argument("--trace", action="store_true", help="log its system calls")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
+    ap.add_argument("--cpus", type=int, default=2, help="each VM's (default 2: programs run on all but the first)")
     ap.add_argument("--memory", default="4G", help="each VM's (default 4G)")
     ap.add_argument("--jobs", type=int, default=max(1, min(3, (os.cpu_count() or 2) // 2)), help="VMs at once (default %(default)s)")
     ap.add_argument("--no-build", action="store_true", help="use the kernel already built")

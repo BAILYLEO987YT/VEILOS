@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nt_abi::{status, NtStatus, ProcessParams, ProcessResult, ThreadResult, CURRENT_PROCESS, CURRENT_THREAD};
 use spin::Mutex;
-use x86_64::structures::paging::{Page, PageTableFlags};
+use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
 use x86_64::VirtAddr;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
@@ -59,8 +59,10 @@ pub struct ThreadObj {
     pub done: AtomicBool,
     /// Once stopped: the time stamp counter cycles it ran for.
     pub cycles: AtomicU64,
-    /// Its stack and TEB pages (the first thread's belong to the process).
+    /// Its TEB pages (the first thread's belong to the process).
     pub pages: Mutex<Vec<u64>>,
+    /// Its stack's lowest address, to free once it stops (0: the process's).
+    pub stack: AtomicU64,
     /// Its desktop and the handle it was set by, if not its process's
     /// (nt/winsta.rs).
     pub desktop: Mutex<Option<(Arc<crate::nt::winsta::Desktop>, u32)>>,
@@ -86,6 +88,7 @@ impl ThreadObj {
             done: AtomicBool::new(false),
             cycles: AtomicU64::new(0),
             pages: Mutex::new(pages),
+            stack: AtomicU64::new(0),
             desktop: Mutex::new(None),
         }
     }
@@ -156,6 +159,12 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         process.ended.store(true, Ordering::Release);
     } else {
         free_pages(&mut thread.pages.lock());
+        let stack = thread.stack.swap(0, Ordering::AcqRel);
+        if stack != 0 {
+            let mut vad = process.vad.lock();
+            let _ = vad.virtual_free(stack, 0, crate::nt::memory::MEM_RELEASE);
+            vad.forget(thread.teb);
+        }
         thread.done.store(true, Ordering::Release);
         crate::exec::loader::invalidate_exec_context();
         crate::serial_println!("[NT] pid {}: thread {} exited with {}", process.pid, thread.tid, code as i32);
@@ -168,8 +177,18 @@ fn free_pages(pages: &mut Vec<u64>) {
         return;
     }
     let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-    for addr in pages.drain(..) {
-        let _ = crate::mm::memory::unmap_and_free_page(Page::containing_address(VirtAddr::new(addr)), &mut mapper);
+    let frames: Vec<_> = pages
+        .drain(..)
+        .filter_map(|addr| {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+            mapper.unmap(page).ok().map(|(frame, flush)| {
+                flush.ignore(); // all at once below
+                frame
+            })
+        })
+        .collect();
+    if crate::mm::address_space::flush_everywhere(crate::mm::address_space::active()) {
+        frames.into_iter().for_each(crate::mm::memory::deallocate_frame);
     }
 }
 
@@ -253,7 +272,9 @@ pub fn spawn_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64) -> 
     // active one: the kernel starts threads from the terminal (Ctrl+C), and
     // GenerateConsoleCtrlEvent starts them in other processes.
     let mapped = crate::mm::address_space::with(proc.cr3, || {
-        crate::nt::demand::add_zero(stack_base, stack_size);
+        if !proc.vad.lock().record_stack(stack_base, stack_size as usize) {
+            return Err(status::NO_MEMORY);
+        }
         // TEB: like the first thread's (loader.rs), sharing its PEB.
         map_user(teb, 2, false, &mut pages)?;
         unsafe {
@@ -271,17 +292,17 @@ pub fn spawn_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64) -> 
         Ok(())
     });
     if let Err(s) = mapped {
-        crate::mm::address_space::with(proc.cr3, || free_pages(&mut pages));
+        crate::mm::address_space::with(proc.cr3, || {
+            free_pages(&mut pages);
+            let _ = proc.vad.lock().virtual_free(stack_base, 0, crate::nt::memory::MEM_RELEASE);
+        });
         return Err(s);
     }
-    {
-        let mut vad = proc.vad.lock();
-        vad.record_image(stack_base, stack_size as usize);
-        vad.record_image(teb, 0x2000);
-    }
+    proc.vad.lock().record_image(teb, 0x2000);
 
     let suspended = flags as u32 & 4 != 0; // CREATE_SUSPENDED
     let t = Arc::new(ThreadObj::new(proc.pid, tid, Start { rip: entry, rsp, teb, rcx: start, rdx: param }, suspended, pages));
+    t.stack.store(stack_base, Ordering::Release);
     proc.threads.lock().push(t.clone());
     if !suspended {
         proc.live_threads.fetch_add(1, Ordering::AcqRel);

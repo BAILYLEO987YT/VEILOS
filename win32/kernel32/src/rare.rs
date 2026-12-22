@@ -349,10 +349,18 @@ pub unsafe extern "system" fn VirtualAlloc2(process: Handle, address: usize, siz
     }
 }
 
-/// Discarded pages keep their contents here; that's allowed.
+/// The contents of these committed pages can go; the memory is free for others
+/// until they're written again.
 #[no_mangle]
-pub extern "system" fn DiscardVirtualMemory(_base: usize, _size: usize) -> u32 {
-    0
+pub unsafe extern "system" fn DiscardVirtualMemory(base: usize, size: usize) -> u32 {
+    const MEM_RESET: u32 = 0x8_0000;
+    const PAGE_READWRITE: u32 = 4;
+    if base & 0xFFF != 0 || size & 0xFFF != 0 || size == 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let (mut base, mut len) = (base, size);
+    let s = unsafe { crate::NtAllocateVirtualMemory(nt_abi::CURRENT_PROCESS, &mut base, 0, &mut len, MEM_RESET, PAGE_READWRITE) };
+    if status::is_success(s) { 0 } else { unsafe { crate::RtlNtStatusToDosError(s) } }
 }
 
 #[no_mangle]

@@ -1,9 +1,9 @@
 // =============================================================================
-// VEILOS: pages from files, on demand (WIN32_DESIGN.md, S1)
+// VEILOS: pages on demand (WIN32_DESIGN.md, S1 and "Virtual memory")
 // =============================================================================
 //
-// A program image, a read-only file view or a thread's stack is a `Region` of an
-// address space: nothing is read or mapped until a page is first touched. A fault (in ring 3,
+// A program image, a file view or a section view is a `Region` of an address
+// space: nothing is read or mapped until a page is first touched. A fault (in ring 3,
 // or the kernel touching user memory) reads that page's bytes from the file,
 // applies its base relocations if the image moved, and maps it. So a 338 MB
 // program costs what it uses, and no file passes through the kernel heap.
@@ -12,7 +12,17 @@
 // hands a user buffer to the disk has been through `user_ptr_ok`, which brings
 // in the pages it checks.
 //
-// Pages are private to each process, even read-only ones: nothing shares them
+// Private memory (VirtualAlloc, stacks) works the same way without a file: which
+// pages are committed, and with what protection, is in `Space::private`
+// (nt/commit.rs), and a committed page gets a frame of zeros when it's
+// touched. A page-table entry that isn't present but isn't empty either is a
+// page whose protection allows nothing for now (PAGE_NOACCESS, PAGE_GUARD):
+// its contents are kept.
+//
+// Taking pages away visits only the page tables there are, and every CPU
+// running the program forgets them before their frames go to anyone else.
+//
+// Pages of files are private to each process, even read-only ones: nothing shares them
 // yet, so N processes running one program read it N times.
 
 use alloc::collections::BTreeMap;
@@ -20,10 +30,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
-use x86_64::structures::paging::{Page, PageTableFlags, Size4KiB, Translate};
+use x86_64::structures::paging::{page_table::PageTableEntry, Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::VirtAddr;
 
+use crate::mm::address_space;
 use crate::mm::memory::{self, GlobalFrameAllocator};
+use crate::nt::commit::{self, Runs};
 use crate::nt::file::{ImageHold, SharedFile};
 
 const PAGE: u64 = 4096;
@@ -31,6 +43,12 @@ const SCN_CNT_CODE: u32 = 0x20;
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SCN_MEM_WRITE: u32 = 0x8000_0000;
 const USER: PageTableFlags = PageTableFlags::PRESENT.union(PageTableFlags::USER_ACCESSIBLE);
+/// In a page's entry: its frame is the address space's own, to free with it.
+/// (The loader's pages are on the process's list, and a shared section's are
+/// the section's.)
+pub const OWNED: PageTableFlags = PageTableFlags::BIT_9;
+/// And: the next touch raises STATUS_GUARD_PAGE_VIOLATION and clears this.
+const GUARDED: PageTableFlags = PageTableFlags::BIT_10;
 
 /// A section of an image.
 #[derive(Clone, Copy)]
@@ -60,8 +78,6 @@ enum Backing {
         offset: u64,
         flags: PageTableFlags,
     },
-    /// Pages of zeros.
-    Zero,
     /// A view of a section (nt/section.rs): `offset` into it. Shared views
     /// map the section's own pages; private ones (copy-on-write) get a copy.
     Section {
@@ -76,13 +92,29 @@ struct Region {
     base: u64,
     size: u64,
     backing: Backing,
+    /// Unmapped: a page read from the file meanwhile isn't wanted any more.
+    gone: AtomicBool,
 }
 
 #[derive(Default)]
 struct Space {
-    regions: Mutex<Vec<Arc<Region>>>,
-    /// Pages brought in, to free with the address space.
-    touched: Mutex<Vec<u64>>,
+    /// By base address.
+    regions: Mutex<BTreeMap<u64, Arc<Region>>>,
+    /// The committed private pages. Its lock is also held by whoever changes
+    /// a user page's entry in this space's page tables.
+    private: Mutex<Runs>,
+}
+
+impl Space {
+    fn region(&self, addr: u64) -> Option<Arc<Region>> {
+        self.regions.lock().range(..=addr).next_back().map(|(_, r)| r).filter(|r| addr < r.base + r.size).cloned()
+    }
+}
+
+/// Put a region at `base` of the active address space.
+fn add(base: u64, size: u64, backing: Backing) {
+    let r = Region { base, size, backing, gone: AtomicBool::new(false) };
+    space(address_space::active()).regions.lock().insert(base, Arc::new(r));
 }
 
 /// By page-table root.
@@ -93,7 +125,7 @@ fn space(cr3: u64) -> Arc<Space> {
 }
 
 fn current() -> Option<Arc<Space>> {
-    SPACES.lock().get(&crate::mm::address_space::active()).cloned()
+    SPACES.lock().get(&address_space::active()).cloned()
 }
 
 /// Add an image at `base` to the active address space.
@@ -101,14 +133,13 @@ pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sect
     let relocs = if delta != 0 { index_relocs(&file, &sections, reloc_dir) } else { BTreeMap::new() };
     let hold = ImageHold::new(file);
     let backing = Backing::Image { hold, headers, sections, delta, relocs, linked: AtomicBool::new(false) };
-    let r = Region { base, size, backing };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    add(base, size, backing);
 }
 
 /// All images linked: from now on their pages take their real protection.
 pub fn images_linked() {
     let Some(s) = current() else { return };
-    for r in s.regions.lock().iter() {
+    for r in s.regions.lock().values() {
         if let Backing::Image { linked, .. } = &r.backing {
             linked.store(true, Ordering::Release);
         }
@@ -124,74 +155,233 @@ pub fn add_view(base: u64, size: u64, file: Arc<SharedFile>, offset: u64, writab
     if !executable {
         flags |= PageTableFlags::NO_EXECUTE;
     }
-    let r = Region { base, size, backing: Backing::View { file, offset, flags } };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    add(base, size, Backing::View { file, offset, flags });
 }
 
 /// A view of `section` at `base` (in the active address space).
 pub fn add_section_view(base: u64, size: u64, section: Arc<crate::nt::objects::SectionObject>, offset: u64, flags: PageTableFlags, private: bool) {
-    let r = Region { base, size, backing: Backing::Section { section, offset, flags, private } };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    add(base, size, Backing::Section { section, offset, flags, private });
 }
 
 /// Take away the section view at `base`: its pages are unmapped (a private
 /// copy freed, the section's own left to it). Its size.
 pub fn remove_section_view(base: u64) -> Option<u64> {
-    let s = current()?;
-    let r = {
-        let mut regions = s.regions.lock();
-        let at = regions.iter().position(|r| matches!(r.backing, Backing::Section { .. }) && r.base == base)?;
-        regions.remove(at)
-    };
-    let mut mapper = unsafe { memory::get_mapper() };
-    let mut touched = s.touched.lock();
-    let mut p = r.base;
-    while p < r.base + r.size {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p));
-        if let Some(i) = touched.iter().position(|&t| t == p) {
-            touched.swap_remove(i);
-            let _ = memory::unmap_and_free_page(page, &mut mapper);
-        } else if let Ok((_, flush)) = x86_64::structures::paging::Mapper::unmap(&mut mapper, page) {
-            flush.flush();
-        }
-        p += PAGE;
-    }
-    Some(r.size)
-}
-
-/// Zero pages at `base`, as they're touched.
-pub fn add_zero(base: u64, size: u64) {
-    let r = Region { base, size, backing: Backing::Zero };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    remove(base, |r| r.base == base && matches!(r.backing, Backing::Section { .. })).map(|r| r.1)
 }
 
 /// Take away the view holding `addr`, and free its pages. Its (base, size).
 pub fn remove_view(addr: u64) -> Option<(u64, u64)> {
+    remove(addr, |r| matches!(r.backing, Backing::View { .. }))
+}
+
+fn remove(addr: u64, wanted: impl Fn(&Region) -> bool) -> Option<(u64, u64)> {
     let s = current()?;
-    let r = {
-        let mut regions = s.regions.lock();
-        let at = regions.iter().position(|r| matches!(r.backing, Backing::View { .. }) && addr >= r.base && addr < r.base + r.size)?;
-        regions.remove(at)
-    };
-    let mut mapper = unsafe { memory::get_mapper() };
-    s.touched.lock().retain(|&p| {
-        let inside = p >= r.base && p < r.base + r.size;
-        if inside {
-            let _ = memory::unmap_and_free_page(Page::containing_address(VirtAddr::new(p)), &mut mapper);
-        }
-        !inside
-    });
+    let r = s.region(addr).filter(|r| wanted(r))?;
+    s.regions.lock().remove(&r.base)?;
+    let _entries = s.private.lock();
+    r.gone.store(true, Ordering::Release);
+    take_pages(address_space::active(), r.base, r.base + r.size, false);
     Some((r.base, r.size))
 }
 
-/// The active address space is going: free every page brought in.
+/// The active address space is going, and nothing runs in it any more: free
+/// every page brought in.
 pub fn release_active() {
-    let Some(s) = SPACES.lock().remove(&crate::mm::address_space::active()) else { return };
-    let mut mapper = unsafe { memory::get_mapper() };
-    for &p in s.touched.lock().iter() {
-        let _ = memory::unmap_and_free_page(Page::containing_address(VirtAddr::new(p)), &mut mapper);
+    let cr3 = address_space::active();
+    let Some(s) = SPACES.lock().remove(&cr3) else { return };
+    let mut runs = s.private.lock();
+    commit::uncharge(runs.clear(0, memory::USER_HALF_END));
+    take_pages(cr3, 0, memory::USER_HALF_END, true);
+}
+
+/// Clear the page-table entries in [start, end) (only those of the address
+/// space's own pages, if `owned_only`) and free those pages. The caller holds
+/// the space's `private` lock, or nothing else can use the space.
+fn take_pages(cr3: u64, start: u64, end: u64, owned_only: bool) {
+    // A batch at a time: no page may go to anyone else while a CPU remembers
+    // it, and asking them all once a page would take for ever.
+    const BATCH: usize = 512;
+    let mut frames: Vec<PhysFrame<Size4KiB>> = Vec::new();
+    let mut from = Some(start);
+    while let Some(at) = from {
+        let mut cleared = false;
+        from = address_space::for_each_entry(cr3, at, end, |_, e| {
+            if frames.len() == BATCH {
+                return false;
+            }
+            let owned = e.flags().contains(OWNED);
+            if owned {
+                frames.push(PhysFrame::containing_address(e.addr()));
+            }
+            if owned || !owned_only {
+                e.set_unused();
+                cleared = true;
+            }
+            true
+        });
+        if cleared && !address_space::flush_everywhere(cr3) {
+            frames.clear(); // Lost, rather than shared with whoever is next.
+        }
+        for f in frames.drain(..) {
+            memory::deallocate_frame(f);
+        }
     }
 }
+
+// -----| private memory |-----
+//
+// In the active address space. The VAD (nt/memory.rs) has checked that the
+// range is whole pages inside one private allocation.
+
+/// The entry flags for a page with `protect`. A page that can't be touched
+/// for now keeps its place in the tables, without PRESENT.
+fn entry_flags(protect: u32) -> PageTableFlags {
+    let flags = crate::nt::memory::nt_protect_to_page_flags(protect);
+    if protect & crate::nt::memory::PAGE_GUARD != 0 {
+        return (flags - PageTableFlags::PRESENT) | GUARDED;
+    }
+    flags
+}
+
+/// Give the pages already in [start, end) the protection `protect`, on every
+/// CPU. The caller holds the space's `private` lock.
+fn set_entries(cr3: u64, start: u64, end: u64, protect: u32) {
+    let flags = entry_flags(protect);
+    let mut changed = false;
+    address_space::for_each_entry(cr3, start, end, |_, e| {
+        let new = flags | (e.flags() & OWNED);
+        if e.flags() - PageTableFlags::ACCESSED - PageTableFlags::DIRTY != new {
+            changed |= e.flags().contains(PageTableFlags::PRESENT);
+            e.set_flags(new);
+        }
+        true
+    });
+    if changed {
+        let _ = address_space::flush_everywhere(cr3);
+    }
+}
+
+/// Commit [start, end) with `protect`. Pages already committed keep their
+/// contents and take the protection. False if that's more memory than there is.
+pub fn commit(start: u64, end: u64, protect: u32) -> bool {
+    let cr3 = address_space::active();
+    let s = space(cr3);
+    let mut runs = s.private.lock();
+    if !commit::charge(end - start - runs.committed_in(start, end)) {
+        return false;
+    }
+    runs.set(start, end, protect);
+    set_entries(cr3, start, end, protect);
+    true
+}
+
+/// [start, end) is only reserved from now on; its contents are gone.
+pub fn decommit(start: u64, end: u64) {
+    let cr3 = address_space::active();
+    let Some(s) = current() else { return };
+    let mut runs = s.private.lock();
+    commit::uncharge(runs.clear(start, end));
+    take_pages(cr3, start, end, false);
+}
+
+/// Change the protection of [start, end): what its first page had, or None
+/// (and no change) if any of it isn't committed.
+pub fn protect(start: u64, end: u64, new: u32) -> Option<u32> {
+    let s = current()?;
+    let mut runs = s.private.lock();
+    let (_, _, old) = runs.get(start)?;
+    if runs.committed_in(start, end) != end - start {
+        return None;
+    }
+    runs.set(start, end, new);
+    set_entries(address_space::active(), start, end, new);
+    Some(old)
+}
+
+/// The contents of [start, end) aren't wanted any more: they read as zeros,
+/// and take no memory, until written again. False if any of it isn't
+/// committed.
+pub fn discard(start: u64, end: u64) -> bool {
+    let Some(s) = current() else { return false };
+    let runs = s.private.lock();
+    if runs.committed_in(start, end) != end - start {
+        return false;
+    }
+    take_pages(address_space::active(), start, end, false);
+    true
+}
+
+/// Whether every page of [start, end) is in memory (none was discarded, or
+/// never touched).
+pub fn all_there(start: u64, end: u64) -> bool {
+    let Some(s) = current() else { return false };
+    let _entries = s.private.lock();
+    let mut n = 0;
+    address_space::for_each_entry(address_space::active(), start, end, |_, _| {
+        n += 0x1000;
+        true
+    });
+    n == end - start
+}
+
+/// What's at `addr` of a private allocation that ends at `limit`: how far it
+/// goes the same way, and its protection if it's committed.
+pub fn private_run(addr: u64, limit: u64) -> (u64, Option<u32>) {
+    let Some(s) = current() else { return (limit, None) };
+    let runs = s.private.lock();
+    match runs.get(addr) {
+        Some((_, end, protect)) => (end.min(limit), Some(protect)),
+        None => (runs.next_after(addr).unwrap_or(limit).min(limit), None),
+    }
+}
+
+/// The committed runs in [start, end) of the address space at `cr3`:
+/// (start, end, protection).
+pub fn runs_in(cr3: u64, start: u64, end: u64) -> Vec<(u64, u64, u32)> {
+    let Some(s) = SPACES.lock().get(&cr3).cloned() else { return Vec::new() };
+    let runs = s.private.lock();
+    runs.within(start, end)
+}
+
+/// Bytes of private memory committed in the address space at `cr3`.
+pub fn committed_bytes(cr3: u64) -> u64 {
+    let s = SPACES.lock().get(&cr3).cloned();
+    s.map_or(0, |s| s.private.lock().total())
+}
+
+/// Change the protection of [start, end) of an image or a view, whose pages
+/// have been brought in.
+pub fn protect_mapped(start: u64, end: u64, new: u32, copy_shared: bool) {
+    use crate::nt::memory::{PAGE_EXECUTE_WRITECOPY, PAGE_WRITECOPY};
+    let Some(s) = current() else { return };
+    let cr3 = address_space::active();
+    let _entries = s.private.lock();
+    let write_copy = matches!(new & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
+    if write_copy && copy_shared {
+        // Writes to the section's own pages would reach everyone who maps it.
+        address_space::for_each_entry(cr3, start, end, |_, e| {
+            if !e.flags().contains(OWNED) {
+                if let Some(copy) = memory::allocate_frame() {
+                    let phys = memory::get_phys_mem_offset().as_u64();
+                    unsafe { core::ptr::copy_nonoverlapping((phys + e.addr().as_u64()) as *const u8, (phys + copy.start_address().as_u64()) as *mut u8, PAGE as usize) };
+                    let flags = e.flags() | OWNED;
+                    e.set_addr(copy.start_address(), flags);
+                }
+            }
+            true
+        });
+        let _ = address_space::flush_everywhere(cr3);
+    }
+    // The page is this process's own already, so copying on write is writing.
+    let new = match new & 0xFF {
+        PAGE_WRITECOPY => new & !0xFF | 0x04,
+        PAGE_EXECUTE_WRITECOPY => new & !0xFF | 0x40,
+        _ => new,
+    };
+    set_entries(cr3, start, end, new);
+}
+
+// -----| faults |-----
 
 /// Bring in every page of a range that has a region behind it.
 pub fn fault_range(base: u64, size: u64) {
@@ -203,52 +393,132 @@ pub fn fault_range(base: u64, size: u64) {
     }
 }
 
-/// Bring in the page holding `addr`: true if it's now mapped by this call or
-/// another thread's, false if no region has it (so the fault is a real one).
+/// What came of a touch of a page that wasn't there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    /// It's mapped now, by this call or another thread's: go on.
+    Mapped,
+    /// It was a guard page, and isn't any more.
+    Guard,
+    /// Nothing is there, or nothing may be done with it.
+    Refused,
+}
+
+/// Bring in the page holding `addr`: true if it's now mapped, false if there's
+/// none (so the fault is a real one). Leaves guard pages alone.
 pub fn fault_in(addr: u64) -> bool {
-    let Some(s) = current() else { return false };
-    let page = addr & !(PAGE - 1);
-    let Some(r) = s.regions.lock().iter().find(|r| page >= r.base && page < r.base + r.size).cloned() else { return false };
-    let mut mapper = unsafe { memory::get_mapper() };
-    if mapper.translate_addr(VirtAddr::new(page)).is_some() {
-        return true; // Another thread got here first; callers only ask about pages that weren't there.
+    touch(addr, false) == Touch::Mapped
+}
+
+/// The entry of the page at `addr`, if it holds something.
+fn entry(cr3: u64, page: u64) -> Option<&'static mut PageTableEntry> {
+    let mut found = None;
+    address_space::for_each_entry(cr3, page, page + PAGE, |_, e| {
+        found = Some(e as *mut PageTableEntry);
+        false
+    });
+    found.map(|e| unsafe { &mut *e })
+}
+
+/// What an entry that holds something means for a touch.
+fn held(e: &mut PageTableEntry, take_guard: bool) -> Touch {
+    let flags = e.flags();
+    if flags.contains(PageTableFlags::PRESENT) {
+        Touch::Mapped // Another thread got here first; callers only ask about pages that weren't there.
+    } else if take_guard && flags.contains(GUARDED) {
+        e.set_flags((flags - GUARDED) | PageTableFlags::PRESENT);
+        Touch::Guard
+    } else {
+        Touch::Refused
     }
+}
+
+/// A thread (or the kernel for it) touched `addr`, which wasn't there.
+/// `take_guard`: a guard page there has done its work.
+pub fn touch(addr: u64, take_guard: bool) -> Touch {
+    let cr3 = address_space::active();
+    if addr >= memory::USER_HALF_END {
+        return Touch::Refused;
+    }
+    let Some(s) = current() else { return Touch::Refused };
+    let page = addr & !(PAGE - 1);
+    let mut mapper = unsafe { memory::get_mapper() };
+    let mut map = |frame, flags| memory::map_page_checked(Page::<Size4KiB>::containing_address(VirtAddr::new(page)), frame, flags, &mut mapper, &mut GlobalFrameAllocator).is_ok();
+    {
+        let mut runs = s.private.lock();
+        if let Some(e) = entry(cr3, page) {
+            let t = held(e, take_guard);
+            if t == Touch::Guard {
+                if let Some((_, _, protect)) = runs.get(page) {
+                    runs.set(page, page + PAGE, protect & !crate::nt::memory::PAGE_GUARD);
+                }
+            }
+            return t;
+        }
+        if let Some((_, _, protect)) = runs.get(page) {
+            if protect & crate::nt::memory::PAGE_GUARD != 0 {
+                if !take_guard {
+                    return Touch::Refused;
+                }
+                runs.set(page, page + PAGE, protect & !crate::nt::memory::PAGE_GUARD);
+                return Touch::Guard;
+            }
+            let flags = entry_flags(protect);
+            if !flags.contains(PageTableFlags::PRESENT) {
+                return Touch::Refused;
+            }
+            let Some(frame) = zeroed_frame(page) else { return Touch::Refused };
+            if !map(frame, flags | OWNED) {
+                memory::deallocate_frame(frame);
+                return Touch::Refused;
+            }
+            return Touch::Mapped;
+        }
+    }
+    let Some(r) = s.region(page) else { return Touch::Refused };
     if let Backing::Section { section, offset, flags, private: false } = &r.backing {
         let index = ((offset + (page - r.base)) / PAGE) as usize;
-        let Some(phys) = section.frame(index) else { return false };
-        let frame = x86_64::structures::paging::PhysFrame::containing_address(x86_64::PhysAddr::new(phys));
-        let _guard = s.touched.lock(); // one thread maps it
-        if mapper.translate_addr(VirtAddr::new(page)).is_some() {
-            return true;
+        let Some(phys) = section.frame(index) else { return Touch::Refused };
+        let _entries = s.private.lock(); // one thread maps it
+        if let Some(e) = entry(cr3, page) {
+            return held(e, false);
         }
-        return memory::map_page_checked(Page::<Size4KiB>::containing_address(VirtAddr::new(page)), frame, *flags, &mut mapper, &mut GlobalFrameAllocator).is_ok();
+        if r.gone.load(Ordering::Acquire) || !map(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), *flags) {
+            return Touch::Refused;
+        }
+        return Touch::Mapped;
     }
-    let Some(frame) = memory::allocate_frame() else {
-        crate::serial_println!("[DEMAND] out of memory bringing in {:#x}", page);
-        return false;
-    };
+    let Some(frame) = zeroed_frame(page) else { return Touch::Refused };
     let phys = memory::get_phys_mem_offset().as_u64() + frame.start_address().as_u64();
     let bytes = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, PAGE as usize) };
-    bytes.fill(0);
     let flags = fill(&r, page, bytes);
     // Another thread may have got here while the disk was read.
-    let mut touched = s.touched.lock();
-    if mapper.translate_addr(VirtAddr::new(page)).is_some() {
+    let _entries = s.private.lock();
+    if let Some(e) = entry(cr3, page) {
         memory::deallocate_frame(frame);
-        return true;
+        return held(e, false);
     }
-    if memory::map_page_checked(Page::<Size4KiB>::containing_address(VirtAddr::new(page)), frame, flags, &mut mapper, &mut GlobalFrameAllocator).is_err() {
+    if r.gone.load(Ordering::Acquire) || !map(frame, flags | OWNED) {
         memory::deallocate_frame(frame);
-        return false;
+        return Touch::Refused;
     }
-    touched.push(page);
-    true
+    Touch::Mapped
+}
+
+/// A frame of zeros for the page at `page`.
+fn zeroed_frame(page: u64) -> Option<PhysFrame<Size4KiB>> {
+    let Some(frame) = memory::allocate_frame() else {
+        crate::serial_println!("[DEMAND] out of memory bringing in {:#x}", page);
+        return None;
+    };
+    let phys = memory::get_phys_mem_offset().as_u64() + frame.start_address().as_u64();
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, PAGE as usize) };
+    Some(frame)
 }
 
 /// The contents of `page` into `bytes`; the protection it should have.
 fn fill(r: &Region, page: u64, bytes: &mut [u8]) -> PageTableFlags {
     match &r.backing {
-        Backing::Zero => USER | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
         Backing::Section { section, offset, flags, .. } => {
             if let Some(phys) = section.frame(((offset + (page - r.base)) / PAGE) as usize) {
                 let src = unsafe { core::slice::from_raw_parts((memory::get_phys_mem_offset().as_u64() + phys) as *const u8, PAGE as usize) };
@@ -318,33 +588,33 @@ fn image_flags(sections: &[Sec], rva: u32, linked: bool) -> PageTableFlags {
     flags
 }
 
-/// The protection the page at `addr` has (in the active address space), or
-/// will have when it's brought in. None: nothing is there.
-pub fn page_flags(addr: u64) -> Option<PageTableFlags> {
-    use x86_64::structures::paging::mapper::TranslateResult;
+/// The PAGE_* protection the page of an image or view at `addr` has (in the
+/// active address space), or will have when it's brought in. None: nothing
+/// is there.
+pub fn page_protection(addr: u64) -> Option<u32> {
+    use crate::nt::memory::{flags_to_protect, PAGE_GUARD};
     let page = addr & !(PAGE - 1);
-    let mapper = unsafe { memory::get_mapper() };
-    if let TranslateResult::Mapped { flags, .. } = mapper.translate(VirtAddr::new(page)) {
-        return Some(flags);
+    if let Some(e) = entry(address_space::active(), page) {
+        let flags = e.flags();
+        if flags.contains(GUARDED) {
+            return Some(flags_to_protect(flags | PageTableFlags::PRESENT) | PAGE_GUARD);
+        }
+        return Some(flags_to_protect(flags));
     }
-    let s = current()?;
-    let r = s.regions.lock().iter().find(|r| page >= r.base && page < r.base + r.size).cloned()?;
-    Some(match &r.backing {
-        Backing::Zero => USER | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+    let r = current()?.region(page)?;
+    Some(flags_to_protect(match &r.backing {
         Backing::View { flags, .. } | Backing::Section { flags, .. } => *flags,
         Backing::Image { sections, linked, .. } => image_flags(sections, (page - r.base) as u32, linked.load(Ordering::Acquire)),
-    })
+    }))
 }
 
 /// The file whose pages are at `addr` in the active address space, if any.
 pub fn mapped_file(addr: u64) -> Option<alloc::string::String> {
-    let s = current()?;
-    let r = s.regions.lock().iter().find(|r| addr >= r.base && addr < r.base + r.size).cloned()?;
+    let r = current()?.region(addr)?;
     match &r.backing {
         Backing::Image { hold, .. } => Some(hold.path()),
         Backing::View { file, .. } => Some(file.path()),
         Backing::Section { section, .. } => section.file.as_ref().map(|f| f.path()),
-        Backing::Zero => None,
     }
 }
 
@@ -352,21 +622,19 @@ pub fn mapped_file(addr: u64) -> Option<alloc::string::String> {
 /// space: valid (bit 0) if it's in memory now, how many share it (1-3), its
 /// protection (4-14), and whether it's shareable (15). 0 if it isn't there.
 pub fn working_set_page(addr: u64) -> u64 {
-    use x86_64::structures::paging::mapper::TranslateResult;
-    if addr >= 0x0000_8000_0000_0000 {
+    if addr >= memory::USER_HALF_END {
         return 0;
     }
     let page = addr & !(PAGE - 1);
-    let mapper = unsafe { memory::get_mapper() };
-    let TranslateResult::Mapped { flags, .. } = mapper.translate(VirtAddr::new(page)) else { return 0 };
+    let Some(e) = entry(address_space::active(), page) else { return 0 };
+    let flags = e.flags();
     if !flags.contains(USER) {
         return 0;
     }
     // Images and file views are copied into each process; only a section's
     // pages are the same ones everywhere.
-    let shared = current().is_some_and(|s| {
-        s.regions.lock().iter().any(|r| page >= r.base && page < r.base + r.size && matches!(r.backing, Backing::Section { private: false, .. }))
-    });
+    let shared = !flags.contains(OWNED)
+        && current().and_then(|s| s.region(page)).is_some_and(|r| matches!(r.backing, Backing::Section { .. }));
     1 | 1 << 1 | (crate::nt::memory::flags_to_protect(flags) as u64 & 0x7FF) << 4 | (shared as u64) << 15
 }
 

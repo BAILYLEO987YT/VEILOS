@@ -322,7 +322,11 @@ pub fn map_pfns_into_program(pfns: &[u64], writable: bool, cache: u32) -> Option
 pub fn unmap_from_program(va: u64) -> bool {
     let base = va & !0xFFF;
     let Some((cr3, n)) = locked(|| USER_MAPS.lock().remove(&base)) else { return false };
-    crate::mm::address_space::with(cr3, || unmap(base, n));
+    // The driver may give the pages to someone else as soon as this returns.
+    crate::mm::address_space::with(cr3, || {
+        unmap(base, n);
+        let _ = crate::mm::address_space::flush_everywhere(cr3);
+    });
     if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active().filter(|p| p.cr3 == cr3) {
         proc.vad.lock().forget(base);
     }

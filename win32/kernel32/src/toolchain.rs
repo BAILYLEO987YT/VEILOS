@@ -134,25 +134,33 @@ pub unsafe extern "system" fn GetStringTypeW(kind: u32, s: *const u16, len: i32,
 
 /// (total, free) bytes of memory, from the kernel.
 pub(crate) fn memory() -> (u64, u64) {
-    let mut m = [0u64; 2];
-    unsafe { crate::VeilSysInfo(1, m.as_mut_ptr() as u64, 16) };
+    let m = memory_now();
     (m[0], m[1])
+}
+
+/// Memory: total and free bytes, then the most that can be committed, what is
+/// by every program, and what is by this one.
+fn memory_now() -> [u64; 5] {
+    let mut m = [0u64; 5];
+    unsafe { crate::VeilSysInfo(1, m.as_mut_ptr() as u64, 40) };
+    m
 }
 
 /// MEMORYSTATUSEX: dwLength, load, then physical, page file, virtual pairs.
 #[no_mangle]
 pub unsafe extern "system" fn GlobalMemoryStatusEx(out: *mut u64) -> Bool {
-    let (total, free) = memory();
+    let [total, free, limit, committed, own] = memory_now();
     let address_space = 1u64 << 47;
     unsafe {
         let load = if total == 0 { 0 } else { 100 - free.saturating_mul(100) / total };
         *(out as *mut u32).add(1) = load as u32;
         *out.add(1) = total;
         *out.add(2) = free;
-        *out.add(3) = total;
-        *out.add(4) = free;
+        // "Page file": how much can be committed, and how much more.
+        *out.add(3) = limit;
+        *out.add(4) = limit.saturating_sub(committed);
         *out.add(5) = address_space;
-        *out.add(6) = address_space - total.min(address_space);
+        *out.add(6) = address_space - own.min(address_space);
         *out.add(7) = 0;
     }
     1

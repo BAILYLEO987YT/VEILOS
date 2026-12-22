@@ -471,7 +471,7 @@ impl GpuDevice {
 
                 // Reserve a region in the process VAD.
                 let virt_base = proc.vad.lock()
-                    .virtual_alloc(self.bar1_phys, map_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    .virtual_alloc(0, map_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
                     .map_err(|_| "VAD allocation failed for VRAM")?;
 
                 // Now wire up the physical BAR1 pages (identity-mapped in the kernel).

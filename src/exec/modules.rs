@@ -97,8 +97,10 @@ impl<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>> Mem<'_, M, F> {
 
     fn protect(&mut self, va: u64, flags: PageTableFlags) {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+        // Whose the page is stays as it was (nt/demand.rs).
+        let owned = memory::translate_with_flags(va).map_or(PageTableFlags::empty(), |(_, f)| f & crate::nt::demand::OWNED);
         unsafe {
-            let _ = self.mapper.update_flags(page, flags).map(|f| f.flush());
+            let _ = self.mapper.update_flags(page, flags | owned).map(|f| f.flush());
         }
     }
 }

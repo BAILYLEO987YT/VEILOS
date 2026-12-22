@@ -699,7 +699,11 @@ pub fn preempt_from_timer() {
     let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
     let slice = if crate::security::policy::performance() && fg != 0 && current_pid() == fg { FOREGROUND_SLICE_MS } else { USER_SLICE_MS };
     let due = {
-        let ct = CPUS[cpu].lock();
+        let mut ct = CPUS[cpu].lock();
+        // Time has passed, so threads that sleep or wait may look again. A
+        // CPU that a program keeps busy never halts, and `woke` alone would
+        // leave them waiting for as long as it runs.
+        ct.wakes += 1;
         now_ms().wrapping_sub(ct.slice_start) >= slice
     };
     if due {

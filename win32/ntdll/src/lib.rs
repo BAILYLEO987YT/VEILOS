@@ -215,6 +215,13 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         s if s == 0xC000_000Bu32 as NtStatus => 87,  // STATUS_INVALID_CID (no such thread)
         s if s == 0xC000_0098u32 as NtStatus => 1006, // STATUS_FILE_INVALID
         s if s == 0xC000_017Cu32 as NtStatus => 1018, // STATUS_KEY_DELETED
+        // Virtual memory: STATUS_CONFLICTING_ADDRESSES, STATUS_NOT_COMMITTED,
+        // STATUS_FREE_VM_NOT_AT_BASE, STATUS_MEMORY_NOT_ALLOCATED: ERROR_INVALID_ADDRESS
+        s if [0xC000_0018u32, 0xC000_002D, 0xC000_009F, 0xC000_00A0].contains(&(s as u32)) => 487,
+        // STATUS_UNABLE_TO_FREE_VM, STATUS_INVALID_PAGE_PROTECTION: ERROR_INVALID_PARAMETER
+        s if [0xC000_001Au32, 0xC000_0045].contains(&(s as u32)) => 87,
+        s if s == 0xC000_0061u32 as NtStatus => 1314, // STATUS_PRIVILEGE_NOT_HELD
+        s if s == 0xC000_012Du32 as NtStatus => 1455, // STATUS_COMMITMENT_LIMIT
         status::INVALID_INFO_CLASS => 87,       // ERROR_INVALID_PARAMETER
         status::INVALID_HANDLE => 6,            // ERROR_INVALID_HANDLE
         status::OBJECT_TYPE_MISMATCH => 6,      // ERROR_INVALID_HANDLE

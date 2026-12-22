@@ -305,7 +305,7 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
     // SMAP (smp.rs): delivering reads the TEB and writes the record onto the
     // thread's stack. The interrupted context's flags come back with IRETQ.
     crate::arch::smp::user_access_begin();
-    // A page of an image or view not read from its file yet: try again.
+    // A page that isn't in yet (nt/demand.rs): try again.
     if t.vector == 14 && t.error & 1 == 0 && crate::nt::demand::fault_in(x86_64::registers::control::Cr2::read_raw()) {
         return;
     }
@@ -319,7 +319,15 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
         }
     }
     let dispatcher = proc.as_ref().map_or(0, |p| p.exception_dispatcher.load(Ordering::Acquire));
-    let (code, address, params, nparams) = describe(t, fx);
+    let (mut code, address, params, nparams) = describe(t, fx);
+    // A guard page's first touch is reported, once.
+    if t.vector == 14 && t.error & 1 == 0 {
+        match crate::nt::demand::touch(x86_64::registers::control::Cr2::read_raw(), true) {
+            crate::nt::demand::Touch::Mapped => return,
+            crate::nt::demand::Touch::Guard => code = 0x8000_0001, // STATUS_GUARD_PAGE_VIOLATION
+            crate::nt::demand::Touch::Refused => {}
+        }
+    }
     let pid = proc.as_ref().map_or(0, |p| p.pid);
 
     let base = (t.rsp.wrapping_sub(FRAME_SIZE)) & !0xF;

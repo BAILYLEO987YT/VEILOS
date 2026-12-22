@@ -127,8 +127,16 @@ fn map_locked(
     mapper: &mut impl x86_64::structures::paging::Mapper<Size4KiB>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<(), &'static str> {
-    use x86_64::structures::paging::mapper::MapToError;
-    let res = unsafe { mapper.map_to(page, frame, flags, frame_allocator) };
+    use x86_64::structures::paging::{mapper::MapToError, PageTableFlags as F};
+    // A user page's tables allow everything, and its own entry decides: made
+    // for a read-only page, they'd keep it read-only when its protection
+    // changes, and the pages around it.
+    let tables = if flags.contains(F::USER_ACCESSIBLE) {
+        F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE
+    } else {
+        flags & (F::PRESENT | F::WRITABLE)
+    };
+    let res = unsafe { mapper.map_to_with_table_flags(page, frame, flags, tables, frame_allocator) };
     match res {
         Ok(flush) => { flush.flush(); Ok(()) }
         Err(MapToError::PageAlreadyMapped(existing)) => {
@@ -146,7 +154,7 @@ fn map_locked(
                         frame.start_address().as_u64()
                     );
                 }
-                let retry = unsafe { mapper.map_to(page, frame, flags, frame_allocator) };
+                let retry = unsafe { mapper.map_to_with_table_flags(page, frame, flags, tables, frame_allocator) };
                 match retry {
                     Ok(flush) => { flush.flush(); Ok(()) }
                     Err(_)    => Err("remap after unmap failed"),

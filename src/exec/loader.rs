@@ -210,26 +210,21 @@ fn load_and_spawn_pe_inner(
     let proc_idx = PROC_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     
     // What the EXE reserves (SizeOfStackReserve; MSYS2 programs ask for 2 MiB),
-    // at least Windows' default 1 MiB, at most 64 MiB. The top 64 KiB is
-    // committed up front; the rest comes in as zero pages when touched.
+    // at least Windows' default 1 MiB, at most 64 MiB. It comes in as zero
+    // pages when touched.
     let reserve = {
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
         let pe32plus = data.get(opt..opt + 2) == Some(&[0x0B, 0x02][..]);
         let r = if pe32plus { data.get(opt + 72..opt + 80).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0) } else { 0 };
         r.clamp(0x10_0000, 0x400_0000).next_multiple_of(0x1_0000)
     };
-    const COMMITTED_PAGES: u64 = 16;
     let stack_size = reserve;
     // Security Mode: a random place in the slot (aslr.rs).
     let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size);
-    crate::nt::demand::add_zero(stack_base, stack_size - COMMITTED_PAGES * 4096);
-
-    for i in (stack_size / 4096 - COMMITTED_PAGES)..stack_size / 4096 {
-        let page = Page::containing_address(VirtAddr::new(stack_base + (i as u64 * 4096)));
-        let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-        let frame = memory::allocate_frame().ok_or("No frames for stack")?;
-        memory::map_page(page, frame, stack_flags, mapper, frame_allocator);
-        mapped_pages.push(page.start_address().as_u64());
+    // The process itself comes later, and takes the range into its VAD then.
+    let mut stack = crate::nt::memory::VadSpace::new();
+    if !stack.record_stack(stack_base, stack_size as usize) {
+        return Err("No memory for stack");
     }
     let stack_top = stack_base + stack_size;
 
@@ -317,7 +312,9 @@ fn load_and_spawn_pe_inner(
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
         let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data));
-        process_inner.vad.lock().set_bottom_up(offset);
+        let mut vad = process_inner.vad.lock();
+        *vad = stack;
+        vad.set_bottom_up(offset);
     }
     crate::security::mode::audit(options.parent_pid, &alloc::format!("starts pid {} ({})", pid, path));
     process_inner.stack_base = stack_base;
@@ -415,7 +412,6 @@ fn load_and_spawn_pe_inner(
     {
         let mut vad = process.vad.lock();
         vad.record_image(teb_base, (ENV_PAGES * 0x1000) as usize);
-        vad.record_image(stack_base, stack_size as usize);
     }
 
     // -----| TEB |-----
