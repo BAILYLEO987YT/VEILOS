@@ -339,6 +339,24 @@ user runs `PKG FORGET <id>`). So:
   `.gitignore` leaves out `*.key` too; `VEIL_KEY` points them at another;
 - `veilpack keygen` never overwrites a key file.
 
+**Changing keys, or giving an app away.** While you still have the old
+key, it can hand the app over to a new one:
+
+```bash
+veilpack handover --key OLD.key --to NEW.key --id org.example.notes -o notes-1.vho
+veilpack package --key NEW.key --handover notes-1.vho build/app/notes.exe -o notes.vpk
+```
+
+Users with the old key pinned take the package, and from then on the new
+key is pinned and the old one can't update the app there. The handover is
+for that one app; it holds no secret and goes into every package the new key
+signs. If you change keys again, give `package` every handover since the
+first key (`--handover` more than once), so a user who skipped releases can
+follow. To give an app to someone else, they send you their public key
+(`veilpack pubkey THEIR.key`) and you pass its hex digits to `--to`. A key
+that was stolen can hand your apps over as well as you can, so keep the old
+key as secret as the new one until your users have moved.
+
 **Installing** is the user's: `PKG INSTALL <file.vpk>` in the terminal, or
 opening the `.vpk` in the file manager, which shows what the app may do
 before asking. No app can install another. The package is checked (the

@@ -7,7 +7,9 @@
 //!   touched until all of it has passed.
 //! - The first install of an app ID pins the package's key to it for this
 //!   account; a package of that ID signed by another key is refused, after
-//!   removal too, until `forget`.
+//!   removal too, until `forget`, unless it carries a handover chain from
+//!   the pinned key to its own, each link signed by the key it leaves
+//!   (`veil_abi::Handover`): then the pin moves to the new key.
 //! - What was installed is recorded in `/etc/packages/<user>/<id>.rec`,
 //!   which only the kernel writes: the key, the app's name and version, the
 //!   entry program, and each file's path and hash. Updates and removal go
@@ -72,8 +74,14 @@ pub struct Offer {
     pub performance_grants: String,
     pub fingerprint: String,
     pub kind: Kind,
+    /// The pinned key's fingerprint when the package is signed by another
+    /// key that the pinned one handed the app over to: installing moves the
+    /// pin.
+    pub handover_from: Option<String>,
     pub bytes: u64,
     key: [u8; 32],
+    /// The pinned key the handover replaces.
+    replaces: Option<[u8; 32]>,
     entry: String,
     files: Vec<FileRec>,
 }
@@ -471,18 +479,43 @@ fn stage(user: &str, vpk: &str, staging: &str) -> Result<Offer, String> {
     let app = crate::exec::loader::app_of(&format!("{}/{}", staging, entry)).map_err(|e| format!("its program: {}", e))?;
     let id = app.id.to_ascii_lowercase();
     let fp = fingerprint(&key);
-    let kind = match read_record(user, &id) {
-        Some(r) if r.key != key => {
+    // Every handover the package carries, signed by the key it leaves for
+    // this app, whichever of them this account needs: a bad one means the
+    // package isn't what its developer made.
+    for h in pkg.handovers() {
+        let mut m = [0u8; veil_abi::package::HANDOVER_MESSAGE_MAX];
+        let signed = veil_abi::handover_message(&id, h.old, h.new, &mut m).is_some_and(|n| {
+            ed25519_dalek::VerifyingKey::from_bytes(h.old)
+                .is_ok_and(|k| k.verify_strict(&m[..n], &ed25519_dalek::Signature::from_bytes(h.signature)).is_ok())
+        });
+        if !signed {
+            return Err(tampered(&format!(
+                "the handover from key {} to key {} isn't signed by the old key for {}",
+                fingerprint(h.old),
+                fingerprint(h.new),
+                id
+            )));
+        }
+    }
+    let record = read_record(user, &id);
+    // A pinned key the package's handovers lead from, to its own key.
+    let replaces = record.as_ref().filter(|r| r.key != key && pkg.handovers_from(&r.key).is_some()).map(|r| r.key);
+    let kind = match record {
+        Some(r) if r.key != key && replaces.is_none() => {
             crate::security::access::seclog_line(
                 user,
                 &format!(
-                    "package: refused {} from {}: signed by key {}, not {} which is pinned to that app",
-                    id, vpk, fp, r.fingerprint
+                    "package: refused {} from {}: signed by key {}, not {} which is pinned to that app{}",
+                    id,
+                    vpk,
+                    fp,
+                    r.fingerprint,
+                    if pkg.handovers().next().is_some() { ", and no handover in it starts from the pinned key" } else { "" }
                 ),
             );
             return Err(format!(
-                "refused: {} is pinned to another developer key ({}); this package is signed by {}. \
-                 It isn't an update from the app's developer.",
+                "refused: {} is pinned to another developer key ({}); this package is signed by {} \
+                 and carries no handover from the pinned key. It isn't an update from the app's developer.",
                 id, r.fingerprint, fp
             ));
         }
@@ -490,6 +523,7 @@ fn stage(user: &str, vpk: &str, staging: &str) -> Result<Offer, String> {
         Some(_) => Kind::Reinstall,
         None => Kind::New,
     };
+    let handover_from = replaces.map(|k| fingerprint(&k));
     let offer = Offer {
         package: String::from(vpk),
         user: String::from(user),
@@ -501,8 +535,10 @@ fn stage(user: &str, vpk: &str, staging: &str) -> Result<Offer, String> {
         performance_grants: crate::native::ability_names(app.performance_grants),
         fingerprint: fp,
         kind,
+        handover_from,
         bytes: need,
         key,
+        replaces,
         entry,
         files,
     };
@@ -531,7 +567,7 @@ fn commit_staged(user: &str, offer: &Offer, staging: &str) -> Result<String, Str
     // is what decides.
     let old = read_record(user, &offer.id);
     if let Some(r) = &old {
-        if r.key != offer.key {
+        if r.key != offer.key && Some(r.key) != offer.replaces {
             return Err(String::from("the app's pinned key changed since the package was checked; open it again"));
         }
     }
@@ -606,6 +642,13 @@ fn commit_staged(user: &str, offer: &Offer, staging: &str) -> Result<String, Str
         Kind::Reinstall => format!("installed {} {} again (key {})", offer.id, offer.version, offer.fingerprint),
     };
     crate::security::access::seclog_line(user, &format!("package: {}", what));
+    if let Some(from) = &offer.handover_from {
+        crate::security::access::seclog_line(
+            user,
+            &format!("package: {} moved from key {} to key {}, which the old key handed it over to", offer.id, from, offer.fingerprint),
+        );
+        notes.insert(0, format!("its key moved from {} to this one, handed over by the old key", from));
+    }
     let mut msg = format!("{}: {} file(s) in {}", what, offer.files.len(), folder);
     if dropped > 0 {
         msg.push_str(&format!("; {} file(s) the old version had are gone", dropped));
@@ -619,18 +662,23 @@ fn commit_staged(user: &str, offer: &Offer, staging: &str) -> Result<String, Str
 
 /// What `PKG INFO` says about a checked package.
 pub fn describe(o: &Offer) -> Vec<String> {
+    let same = if o.handover_from.is_some() { "a new key the pinned one handed it over to" } else { "same key" };
     let kind = match &o.kind {
         Kind::New => String::from("a new app: installing pins this key to it"),
-        Kind::Update { from } if *from == o.version => format!("{} is installed: installing replaces its files; same key", from),
-        Kind::Update { from } => format!("an update from {}, signed by the same key", from),
-        Kind::Reinstall => String::from("installed before and removed; same key"),
+        Kind::Update { from } if *from == o.version => format!("{} is installed: installing replaces its files; {}", from, same),
+        Kind::Update { from } => format!("an update from {}; {}", from, same),
+        Kind::Reinstall => format!("installed before and removed; {}", same),
     };
-    alloc::vec![
+    let mut lines = alloc::vec![
         format!("  \"{}\" ({}) version {}: {}", o.name, o.id, o.version, kind),
         format!("  {} file(s), {} bytes; key {}", o.files(), o.bytes, o.fingerprint),
         format!("  abilities: {}", o.abilities),
         format!("  Security Mode grants: {}; Performance Mode grants: {}", o.security_grants, o.performance_grants),
-    ]
+    ];
+    if let Some(from) = &o.handover_from {
+        lines.push(format!("  the pinned key {} handed this app over to {}: installing pins the new key", from, o.fingerprint));
+    }
+    lines
 }
 
 /// Drop what `prepare` staged for `o`, without installing it.

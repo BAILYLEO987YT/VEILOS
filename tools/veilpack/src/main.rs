@@ -20,10 +20,18 @@
 //!   veilpack keygen -o KEY
 //!       Makes a developer key: it signs packages, and an app's updates
 //!       must be signed by the key that signed its first install.
-//!   veilpack package --key KEY PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
+//!   veilpack pubkey KEY
+//!       Prints a key's public half (and fingerprint): what someone taking
+//!       an app over from you sends you for `handover --to`.
+//!   veilpack handover --key OLD_KEY --to NEW_KEY|PUBLIC_HEX --id APP_ID -o FILE
+//!       The old key hands app APP_ID over to the new one: packages signed
+//!       by the new key that carry FILE update the app where the old key is
+//!       pinned (NATIVE_ABI_DESIGN.md §11, "Key handover").
+//!   veilpack package --key KEY [--handover FILE]... PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
 //!       Makes a signed package (NATIVE_ABI_DESIGN.md §11) of a packed
 //!       program, the UI scripts its manifest names and its own DLLs (all
-//!       from the program's folder), and any other files given.
+//!       from the program's folder), and any other files given, with the
+//!       handovers that lead from the app's earlier keys to KEY.
 //!   veilpack inspect APP.vpk
 //!       Checks a package as the kernel will (layout, signature, every
 //!       file's hash, the program's manifest) and lists it.
@@ -49,7 +57,9 @@ usage: veilpack pack [--windows] PROGRAM.exe --manifest veil.toml -o OUT.exe
        veilpack check FILE
        veilpack check-dll veil.dll
        veilpack keygen -o KEY
-       veilpack package --key KEY PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
+       veilpack pubkey KEY
+       veilpack handover --key OLD_KEY --to NEW_KEY|PUBLIC_HEX --id APP_ID -o FILE
+       veilpack package --key KEY [--handover FILE]... PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
        veilpack inspect APP.vpk
        veilpack header [-o veil.h]
        veilpack def [-o veil.def]";
@@ -61,6 +71,8 @@ fn main() -> ExitCode {
         Some("check") => check(&args[1..]),
         Some("check-dll") => check_dll(&args[1..]),
         Some("keygen") => package::keygen(&args[1..]),
+        Some("pubkey") => package::pubkey(&args[1..]),
+        Some("handover") => package::handover(&args[1..]),
         Some("package") => package::build(&args[1..]),
         Some("inspect") => package::inspect(&args[1..]),
         Some("header") => write_out(&args[1..], header()),

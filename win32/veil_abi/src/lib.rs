@@ -3342,14 +3342,33 @@ pub fn valid_id(id: &str) -> bool {
 /// | | | the paths, UTF-8, then zeros to a multiple of 8 |
 /// | header size − 64 | 64 | Ed25519 signature of bytes 0 .. header size − 64 |
 ///
+/// Format 2 is format 1 with key handovers ([`Handover`]): the fixed part
+/// grows to 64 bytes, with the handover count at 56 and 4 bytes of zeros at
+/// 60, and the handovers (128 bytes each) come between the index entries
+/// and the paths. A package with no handover is written as format 1, so
+/// older readers still take it.
+///
 /// The files' bytes follow in index order, with no gaps, to the end of the
 /// package. Each index entry holds its file's hash, so the signature
 /// covers every byte.
 pub mod package {
     pub const MAGIC: [u8; 8] = *b"VPK1\0\0\0\0";
+    /// Format 1: no handovers.
     pub const FORMAT: u32 = 1;
-    /// Bytes before the index.
+    /// Format 2: key handovers.
+    pub const FORMAT_HANDOVER: u32 = 2;
+    /// Bytes before the index (format 1).
     pub const FIXED_SIZE: usize = 56;
+    /// Bytes before the index (format 2).
+    pub const FIXED_SIZE_2: usize = 64;
+    /// One handover: the old key, the new key, the old key's signature.
+    pub const HANDOVER_SIZE: usize = 128;
+    /// The most handovers a package carries (a key changed that many times).
+    pub const MAX_HANDOVERS: usize = 16;
+    /// What every handover's signed message starts with.
+    pub const HANDOVER_DOMAIN: &[u8; 24] = b"VEILOS key handover 1\0\0\0";
+    /// The longest handover message ([`handover_message`]).
+    pub const HANDOVER_MESSAGE_MAX: usize = 24 + 1 + crate::manifest::ID_MAX + 64;
     pub const ENTRY_SIZE: usize = 64;
     pub const SIGNATURE_SIZE: usize = 64;
     /// The largest header, index and signature together.
@@ -3411,6 +3430,10 @@ pub enum PackageError {
     BadEntry,
     /// The padding after the paths isn't zeros.
     BadPadding,
+    /// Format 2 with no handover or too many, a reserved field that isn't
+    /// zero, or handovers that don't make one chain ending at the package's
+    /// key ([`Package::handovers`]).
+    BadHandovers,
 }
 
 impl PackageError {
@@ -3429,6 +3452,7 @@ impl PackageError {
             PackageError::UnknownFlags(_) => "a file in the package has flags this VEILOS doesn't know",
             PackageError::BadEntry => "the package needs exactly one program to run, a .exe at its top",
             PackageError::BadPadding => "the package's header has bytes where zeros belong",
+            PackageError::BadHandovers => "the package's key handovers don't lead from one key to the next and on to the key that signed it",
         }
     }
 }
@@ -3451,10 +3475,48 @@ pub fn valid_package_path(p: &str) -> bool {
     })
 }
 
-/// The header size for `files` files with `paths_len` bytes of paths.
+/// The header size for `files` files with `paths_len` bytes of paths
+/// (format 1).
 pub const fn package_header_size(files: usize, paths_len: usize) -> usize {
-    let index_end = package::FIXED_SIZE + files * package::ENTRY_SIZE + paths_len;
+    package_header_size_with(files, 0, paths_len)
+}
+
+/// The header size for `files` files, `handovers` handovers and
+/// `paths_len` bytes of paths: format 1 with no handover, else format 2.
+pub const fn package_header_size_with(files: usize, handovers: usize, paths_len: usize) -> usize {
+    let index_end = if handovers == 0 {
+        package::FIXED_SIZE + files * package::ENTRY_SIZE + paths_len
+    } else {
+        package::FIXED_SIZE_2 + files * package::ENTRY_SIZE + handovers * package::HANDOVER_SIZE + paths_len
+    };
     ((index_end + 7) & !7) + package::SIGNATURE_SIZE
+}
+
+/// A key handing an app over to another key: `old` signs
+/// [`handover_message`] for the app's ID, `old` and `new`. A package signed
+/// by `new` carries it, so a machine that pinned `old` to the app takes
+/// `new` from then on. Bound to one app ID: a developer moving several apps
+/// signs one for each, and can give a single app to someone else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handover<'a> {
+    pub old: &'a [u8; 32],
+    pub new: &'a [u8; 32],
+    pub signature: &'a [u8; 64],
+}
+
+/// What the old key signs: [`package::HANDOVER_DOMAIN`], the ID's length
+/// (one byte), the ID, the old key, the new key. Written into `out`; its
+/// length, or `None` for an ID that isn't valid ([`valid_id`]).
+pub fn handover_message(id: &str, old: &[u8; 32], new: &[u8; 32], out: &mut [u8; package::HANDOVER_MESSAGE_MAX]) -> Option<usize> {
+    if !valid_id(id) {
+        return None;
+    }
+    let mut n = 0;
+    for part in [&package::HANDOVER_DOMAIN[..], &[id.len() as u8], id.as_bytes(), old, new] {
+        out[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    Some(n)
 }
 
 /// A package's header, checked: everything but the signature and the
@@ -3462,7 +3524,11 @@ pub const fn package_header_size(files: usize, paths_len: usize) -> usize {
 #[derive(Clone, Copy, Debug)]
 pub struct Package<'a> {
     header: &'a [u8],
+    format: u32,
+    /// Where the index starts.
+    fixed: usize,
     count: usize,
+    handovers: usize,
     paths: &'a [u8],
 }
 
@@ -3491,23 +3557,50 @@ impl<'a> Package<'a> {
             return Err(PackageError::BadHeaderSize);
         }
         let format = u32_at(header, 12);
-        if format != package::FORMAT {
-            return Err(PackageError::BadFormat(format));
+        let fixed = match format {
+            package::FORMAT => package::FIXED_SIZE,
+            package::FORMAT_HANDOVER => package::FIXED_SIZE_2,
+            _ => return Err(PackageError::BadFormat(format)),
+        };
+        if header.len() < fixed + package::SIGNATURE_SIZE {
+            return Err(PackageError::BadHeaderSize);
         }
         let count = u32_at(header, 48) as usize;
         let paths_len = u32_at(header, 52) as usize;
+        let handovers = if format == package::FORMAT_HANDOVER {
+            if u32_at(header, 60) != 0 {
+                return Err(PackageError::BadHandovers);
+            }
+            match u32_at(header, 56) as usize {
+                n @ 1..=package::MAX_HANDOVERS => n,
+                _ => return Err(PackageError::BadHandovers),
+            }
+        } else {
+            0
+        };
         if count > package::MAX_FILES {
             return Err(PackageError::TooManyFiles);
         }
-        if paths_len > package::MAX_HEADER || package_header_size(count, paths_len) != size {
+        if paths_len > package::MAX_HEADER || package_header_size_with(count, handovers, paths_len) != size {
             return Err(PackageError::BadHeaderSize);
         }
-        let paths_at = package::FIXED_SIZE + count * package::ENTRY_SIZE;
+        let paths_at = fixed + count * package::ENTRY_SIZE + handovers * package::HANDOVER_SIZE;
         let paths = &header[paths_at..paths_at + paths_len];
         if header[paths_at + paths_len..size - package::SIGNATURE_SIZE].iter().any(|&b| b != 0) {
             return Err(PackageError::BadPadding);
         }
-        let pkg = Package { header, count, paths };
+        let pkg = Package { header, format, fixed, count, handovers, paths };
+
+        // The handovers make one chain, each key handing over to the next,
+        // the last to the key that signed the package, and no key twice
+        // (so the chain has one place to start from any key in it).
+        for i in 0..handovers {
+            let h = pkg.handover(i);
+            let next = if i + 1 < handovers { pkg.handover(i + 1).old } else { pkg.key() };
+            if h.new != next || (0..i).any(|j| pkg.handover(j).old == h.old) || h.old == pkg.key() {
+                return Err(PackageError::BadHandovers);
+            }
+        }
 
         let mut next = size as u64;
         let mut entries = 0;
@@ -3550,7 +3643,7 @@ impl<'a> Package<'a> {
     }
 
     fn raw(&self, i: usize) -> Result<PackageEntry<'a>, PackageError> {
-        let b = &self.header[package::FIXED_SIZE + i * package::ENTRY_SIZE..][..package::ENTRY_SIZE];
+        let b = &self.header[self.fixed + i * package::ENTRY_SIZE..][..package::ENTRY_SIZE];
         let off = u32_at(b, 16) as usize;
         let len = u32_at(b, 20) as usize;
         let bytes = off.checked_add(len).and_then(|end| self.paths.get(off..end)).ok_or(PackageError::BadPath(i))?;
@@ -3584,6 +3677,34 @@ impl<'a> Package<'a> {
 
     pub fn key(&self) -> &'a [u8; 32] {
         self.header[16..48].try_into().expect("32 bytes")
+    }
+
+    /// [`package::FORMAT`] or [`package::FORMAT_HANDOVER`].
+    pub fn format(&self) -> u32 {
+        self.format
+    }
+
+    /// Handover `i`, oldest first. Checked by `parse` to make one chain
+    /// ending at [`Package::key`]; their signatures are the reader's to
+    /// check, with [`handover_message`] and the app's ID.
+    pub fn handover(&self, i: usize) -> Handover<'a> {
+        let b = &self.header[self.fixed + self.count * package::ENTRY_SIZE + i * package::HANDOVER_SIZE..][..package::HANDOVER_SIZE];
+        Handover {
+            old: b[0..32].try_into().expect("32 bytes"),
+            new: b[32..64].try_into().expect("32 bytes"),
+            signature: b[64..128].try_into().expect("64 bytes"),
+        }
+    }
+
+    pub fn handovers(&self) -> impl Iterator<Item = Handover<'a>> + '_ {
+        (0..self.handovers).map(move |i| self.handover(i))
+    }
+
+    /// The handovers from `pinned` on to the package's key: those to check
+    /// on a machine where `pinned` is the app's key. `None` if `pinned`
+    /// isn't in the chain (or is the package's own key: nothing to follow).
+    pub fn handovers_from(&self, pinned: &[u8; 32]) -> Option<core::ops::Range<usize>> {
+        (0..self.handovers).find(|&i| self.handover(i).old == pinned).map(|i| i..self.handovers)
     }
 
     /// What the signature signs.
@@ -3689,8 +3810,8 @@ mod tests {
         b[0] = b'X';
         assert_eq!(parse_vpk(&b), Err(PackageError::BadMagic));
         let mut b = good.clone();
-        b[12] = 2;
-        assert_eq!(parse_vpk(&b), Err(PackageError::BadFormat(2)));
+        b[12] = 3;
+        assert_eq!(parse_vpk(&b), Err(PackageError::BadFormat(3)));
         // A byte more or less than the files.
         let mut b = good.clone();
         b.push(0);
@@ -3735,6 +3856,90 @@ mod tests {
         assert_eq!(parse_vpk(&vpk(&[("a.exe", b"", e), ("b.exe", b"", e)])), Err(PackageError::BadEntry));
         assert_eq!(parse_vpk(&vpk(&[("bin/a.exe", b"", e)])), Err(PackageError::BadEntry));
         assert_eq!(parse_vpk(&vpk(&[("a.txt", b"", e)])), Err(PackageError::BadEntry));
+    }
+
+    /// A format 2 package of one program, signed (in the header) by `key`,
+    /// carrying `chain` as (old, new) pairs.
+    fn vpk2(key: [u8; 32], chain: &[([u8; 32], [u8; 32])]) -> Vec<u8> {
+        let path = b"app.exe";
+        let size = package_header_size_with(1, chain.len(), path.len());
+        let mut h = vec![0u8; size];
+        h[0..8].copy_from_slice(&package::MAGIC);
+        h[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        h[12..16].copy_from_slice(&package::FORMAT_HANDOVER.to_le_bytes());
+        h[16..48].copy_from_slice(&key);
+        h[48..52].copy_from_slice(&1u32.to_le_bytes());
+        h[52..56].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        h[56..60].copy_from_slice(&(chain.len() as u32).to_le_bytes());
+        let e = &mut h[package::FIXED_SIZE_2..][..package::ENTRY_SIZE];
+        e[0..8].copy_from_slice(&(size as u64 + 0).to_le_bytes());
+        e[8..16].copy_from_slice(&2u64.to_le_bytes());
+        e[20..24].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        e[28..32].copy_from_slice(&package::ENTRY.to_le_bytes());
+        let mut at = package::FIXED_SIZE_2 + package::ENTRY_SIZE;
+        for (i, (old, new)) in chain.iter().enumerate() {
+            h[at..at + 32].copy_from_slice(old);
+            h[at + 32..at + 64].copy_from_slice(new);
+            h[at + 64..at + 128].copy_from_slice(&[i as u8 + 1; 64]);
+            at += package::HANDOVER_SIZE;
+        }
+        h[at..at + path.len()].copy_from_slice(path);
+        h.extend_from_slice(b"MZ");
+        h
+    }
+
+    #[test]
+    fn handover_chain() {
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let bytes = vpk2(c, &[(a, b), (b, c)]);
+        let n = Package::header_size(&bytes).unwrap();
+        let p = Package::parse(&bytes[..n], bytes.len() as u64).unwrap();
+        assert_eq!(p.format(), package::FORMAT_HANDOVER);
+        assert_eq!(p.entry_program().path, "app.exe");
+        let hs: Vec<_> = p.handovers().collect();
+        assert_eq!((hs[0].old, hs[0].new, hs[1].old, hs[1].new), (&a, &b, &b, &c));
+        assert_eq!(hs[1].signature, &[2u8; 64]);
+        assert_eq!(p.handovers_from(&a), Some(0..2));
+        assert_eq!(p.handovers_from(&b), Some(1..2));
+        assert_eq!(p.handovers_from(&c), None);
+        assert_eq!(p.handovers_from(&[9u8; 32]), None);
+        // The signature covers the handovers.
+        assert!(p.signed().len() > package::FIXED_SIZE_2 + package::ENTRY_SIZE + 2 * package::HANDOVER_SIZE);
+
+        // Not a chain: a gap, not ending at the package's key, a loop.
+        assert_eq!(parse_vpk(&vpk2(c, &[(a, b), (a, c)])), Err(PackageError::BadHandovers));
+        assert_eq!(parse_vpk(&vpk2(c, &[(a, b)])), Err(PackageError::BadHandovers));
+        assert_eq!(parse_vpk(&vpk2(c, &[(c, a), (a, c)])), Err(PackageError::BadHandovers));
+        assert_eq!(parse_vpk(&vpk2(c, &[(a, b), (b, a), (a, c)])), Err(PackageError::BadHandovers));
+        // Format 2 with none, too many, or the reserved field set.
+        assert_eq!(parse_vpk(&vpk2(c, &[])), Err(PackageError::BadHandovers));
+        let mut keys: Vec<[u8; 32]> = (0..=package::MAX_HANDOVERS as u8).map(|i| [100 + i; 32]).collect();
+        keys.push(c);
+        let long: Vec<_> = keys.windows(2).map(|w| (w[0], w[1])).collect();
+        assert_eq!(parse_vpk(&vpk2(c, &long)), Err(PackageError::BadHandovers));
+        assert!(parse_vpk(&vpk2(c, &long[1..])).is_ok());
+        let mut t = vpk2(c, &[(a, c)]);
+        t[60] = 1;
+        assert_eq!(parse_vpk(&t), Err(PackageError::BadHandovers));
+        // Format 1 has none.
+        let one = vpk(&[("app.exe", b"MZ", package::ENTRY)]);
+        let n = Package::header_size(&one).unwrap();
+        let p = Package::parse(&one[..n], one.len() as u64).unwrap();
+        assert_eq!((p.format(), p.handovers().count(), p.handovers_from(&a)), (package::FORMAT, 0, None));
+    }
+
+    #[test]
+    fn handover_message_layout() {
+        let mut m = [0u8; package::HANDOVER_MESSAGE_MAX];
+        let n = handover_message("org.example.app", &[1; 32], &[2; 32], &mut m).unwrap();
+        assert_eq!(n, 24 + 1 + 15 + 64);
+        assert_eq!(&m[..24], package::HANDOVER_DOMAIN);
+        assert_eq!(m[24], 15);
+        assert_eq!(&m[25..40], b"org.example.app");
+        assert_eq!((&m[40..72], &m[72..104]), (&[1u8; 32][..], &[2u8; 32][..]));
+        assert_eq!(handover_message("Bad.ID", &[1; 32], &[2; 32], &mut m), None);
+        let long = "a".repeat(manifest::ID_MAX);
+        assert_eq!(handover_message(&long, &[1; 32], &[2; 32], &mut m), Some(package::HANDOVER_MESSAGE_MAX));
     }
 
     #[test]

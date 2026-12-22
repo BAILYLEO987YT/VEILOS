@@ -2,14 +2,16 @@
 //! building and signing a package, and checking one as the kernel will.
 //!
 //!   veilpack keygen -o KEY
-//!   veilpack package --key KEY PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
+//!   veilpack pubkey KEY
+//!   veilpack handover --key OLD_KEY --to NEW_KEY|PUBLIC_HEX --id APP_ID -o FILE
+//!   veilpack package --key KEY [--handover FILE]... PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk
 //!   veilpack inspect APP.vpk
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use veil_abi::{package, package_header_size, valid_package_path, Manifest, Package};
+use veil_abi::{handover_message, package, package_header_size_with, valid_id, valid_package_path, Manifest, Package};
 
 use crate::pe::Pe;
 use crate::{is_windows_dll, is_windows_subsystem, print_manifest, read_pe, verify, verify_windows, Result};
@@ -81,6 +83,152 @@ fn read_key(path: &str) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&bytes.try_into().expect("32 bytes")))
 }
 
+// -----| key handover |-----
+
+/// The first line of a handover file.
+const HANDOVER_HEADER: &str = "VEILOS key handover 1";
+
+/// One key handing an app over to another, signed by the old key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HandoverFile {
+    id: String,
+    old: [u8; 32],
+    new: [u8; 32],
+    signature: [u8; 64],
+}
+
+/// Whether `old` signed the handover of `id` to `new`.
+fn handover_signed(id: &str, old: &[u8; 32], new: &[u8; 32], signature: &[u8; 64]) -> bool {
+    let mut m = [0u8; package::HANDOVER_MESSAGE_MAX];
+    let Some(n) = handover_message(id, old, new, &mut m) else { return false };
+    VerifyingKey::from_bytes(old).is_ok_and(|k| k.verify_strict(&m[..n], &Signature::from_bytes(signature)).is_ok())
+}
+
+pub fn pubkey(args: &[String]) -> Result<()> {
+    let [path] = args else { return Err("usage: veilpack pubkey KEY".into()) };
+    let key = read_key(path)?;
+    let public = key.verifying_key();
+    println!("public={}", hex(public.as_bytes()));
+    println!("fingerprint {}", fingerprint(public.as_bytes()));
+    Ok(())
+}
+
+/// A public key: 64 hex digits, or a key file's public half.
+fn read_public(spec: &str) -> Result<[u8; 32]> {
+    let bytes = match unhex(spec.trim()).filter(|b| b.len() == 32) {
+        Some(b) => b.try_into().expect("32 bytes"),
+        None if Path::new(spec).is_file() => return Ok(read_key(spec)?.verifying_key().to_bytes()),
+        None => return Err(format!("{spec}: neither a key file nor a public key (64 hex digits, from veilpack pubkey)")),
+    };
+    VerifyingKey::from_bytes(&bytes).map_err(|_| format!("{spec}: not a valid Ed25519 public key"))?;
+    Ok(bytes)
+}
+
+pub fn handover(args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: veilpack handover --key OLD_KEY --to NEW_KEY|PUBLIC_HEX --id APP_ID -o FILE";
+    let (mut key, mut to, mut id, mut output) = (None, None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "--key" => &mut key,
+            "--to" => &mut to,
+            "--id" => &mut id,
+            "-o" => &mut output,
+            _ => return Err(USAGE.into()),
+        };
+        *slot = Some(it.next().ok_or(USAGE)?.clone());
+    }
+    let (Some(key), Some(to), Some(id), Some(output)) = (key, to, id, output) else {
+        return Err(USAGE.into());
+    };
+    if !valid_id(&id) {
+        return Err(format!("{id}: not an app ID (lower case letters, digits, . - _), as in the app's veil.toml"));
+    }
+    let old = read_key(&key)?;
+    let new = read_public(&to)?;
+    if &new == old.verifying_key().as_bytes() {
+        return Err("that's the same key: nothing to hand over".into());
+    }
+    let old_public = old.verifying_key().to_bytes();
+    let mut m = [0u8; package::HANDOVER_MESSAGE_MAX];
+    let n = handover_message(&id, &old_public, &new, &mut m).expect("checked id");
+    let signature = old.sign(&m[..n]).to_bytes();
+    let text = format!(
+        "{HANDOVER_HEADER}\n\
+         # {id}: the key {} hands this app over to the key {}.\n\
+         # Give it to veilpack package --handover with every package the new\n\
+         # key signs; it holds no secret.\n\
+         id={id}\nold={}\nnew={}\nsignature={}\n",
+        fingerprint(&old_public),
+        fingerprint(&new),
+        hex(&old_public),
+        hex(&new),
+        hex(&signature)
+    );
+    std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
+    println!("{output}: {id} handed over from key {} to key {}", fingerprint(&old_public), fingerprint(&new));
+    Ok(())
+}
+
+fn read_handover(path: &str) -> Result<HandoverFile> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    if text.lines().next().map(str::trim) != Some(HANDOVER_HEADER) {
+        return Err(format!("{path} isn't a key handover (make one with veilpack handover)"));
+    }
+    let field = |name: &str| -> Result<String> {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name).and_then(|r| r.strip_prefix('=')))
+            .map(|v| v.trim().to_string())
+            .ok_or(format!("{path}: no {name}= line"))
+    };
+    let bytes = |name: &str, len: usize| -> Result<Vec<u8>> {
+        unhex(&field(name)?).filter(|b| b.len() == len).ok_or(format!("{path}: {name} isn't {} hex digits", len * 2))
+    };
+    let h = HandoverFile {
+        id: field("id")?,
+        old: bytes("old", 32)?.try_into().expect("32 bytes"),
+        new: bytes("new", 32)?.try_into().expect("32 bytes"),
+        signature: bytes("signature", 64)?.try_into().expect("64 bytes"),
+    };
+    if !handover_signed(&h.id, &h.old, &h.new, &h.signature) {
+        return Err(format!("{path}: its signature doesn't match its old key: changed since it was made"));
+    }
+    Ok(h)
+}
+
+/// Put `given` in order, oldest first, as one chain ending at `key`, for
+/// app `id`: every one of them must be on it.
+fn chain(id: &str, key: &[u8; 32], given: Vec<(String, HandoverFile)>) -> Result<Vec<HandoverFile>> {
+    if given.len() > package::MAX_HANDOVERS {
+        return Err(format!("{} handovers; a package carries at most {}", given.len(), package::MAX_HANDOVERS));
+    }
+    for (path, h) in &given {
+        if h.id != id {
+            return Err(format!("{path} hands over {}, not this app ({id})", h.id));
+        }
+    }
+    let mut left = given;
+    let mut out: Vec<HandoverFile> = Vec::new();
+    let mut to = *key;
+    while let Some(i) = left.iter().position(|(_, h)| h.new == to) {
+        let (_, h) = left.remove(i);
+        if h.old == *key || out.iter().any(|o| o.old == h.old) {
+            return Err(format!("the handovers go round in a circle at key {}", fingerprint(&h.old)));
+        }
+        to = h.old;
+        out.insert(0, h);
+    }
+    if let Some((path, h)) = left.first() {
+        return Err(format!(
+            "{path} (key {} to {}) doesn't lead to the key signing this package ({}): give every handover between them",
+            fingerprint(&h.old),
+            fingerprint(&h.new),
+            fingerprint(key)
+        ));
+    }
+    Ok(out)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -102,9 +250,10 @@ struct Item {
 }
 
 pub fn build(args: &[String]) -> Result<()> {
-    const USAGE: &str = "usage: veilpack package --key KEY PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk";
+    const USAGE: &str = "usage: veilpack package --key KEY [--handover FILE]... PROGRAM.exe [--file SRC[=DEST]]... [--dir DIR[=DEST]]... -o APP.vpk";
     let (mut key, mut program, mut output) = (None, None, None);
     let mut extra: Vec<(String, bool)> = Vec::new();
+    let mut handovers: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -112,6 +261,7 @@ pub fn build(args: &[String]) -> Result<()> {
             "-o" => output = it.next(),
             "--file" => extra.push((it.next().ok_or(USAGE)?.clone(), false)),
             "--dir" => extra.push((it.next().ok_or(USAGE)?.clone(), true)),
+            "--handover" => handovers.push(it.next().ok_or(USAGE)?.clone()),
             _ if program.is_none() && !a.starts_with('-') => program = Some(a),
             _ => return Err(USAGE.into()),
         }
@@ -132,6 +282,8 @@ pub fn build(args: &[String]) -> Result<()> {
     let section = image.section(&veil_abi::SECTION_NAME).ok_or(format!("{program}: no .veil section"))?;
     let manifest_bytes = image.section_data(section).map_err(|e| e.to_string())?.to_vec();
     let manifest = Manifest::parse(&manifest_bytes).map_err(|e| format!("{program}: {}", e.describe()))?;
+    let given = handovers.iter().map(|p| Ok((p.clone(), read_handover(p)?))).collect::<Result<Vec<_>>>()?;
+    let handovers = chain(&manifest.id, key.verifying_key().as_bytes(), given)?;
     let dir = Path::new(program).parent().map(Path::to_path_buf).unwrap_or_default();
     let name = Path::new(program).file_name().and_then(|n| n.to_str()).ok_or(format!("{program}: no file name"))?;
 
@@ -199,7 +351,7 @@ pub fn build(args: &[String]) -> Result<()> {
     for item in &items {
         data.push(std::fs::read(&item.src).map_err(|e| format!("{}: {e}", item.src.display()))?);
     }
-    let bytes = encode(&key, &items, &data)?;
+    let bytes = encode(&key, &handovers, &items, &data)?;
     // Read back exactly as the kernel will.
     let summary = check_bytes(&bytes).map_err(|e| format!("{output}: the package just made fails its own check: {e}"))?;
     std::fs::write(output, &bytes).map_err(|e| format!("{output}: {e}"))?;
@@ -214,6 +366,9 @@ pub fn build(args: &[String]) -> Result<()> {
     );
     for item in &items {
         println!("  {}{}", item.dest, if item.entry { "  (runs)" } else { "" });
+    }
+    for h in &handovers {
+        println!("  handover: key {} to key {}", fingerprint(&h.old), fingerprint(&h.new));
     }
     Ok(())
 }
@@ -239,28 +394,37 @@ fn add_dir(items: &mut Vec<Item>, dir: &Path, dest: &str) -> Result<()> {
 
 /// The package's bytes: the header (see veil_abi::package), signed, then
 /// the files.
-fn encode(key: &SigningKey, items: &[Item], data: &[Vec<u8>]) -> Result<Vec<u8>> {
+fn encode(key: &SigningKey, handovers: &[HandoverFile], items: &[Item], data: &[Vec<u8>]) -> Result<Vec<u8>> {
     if items.len() > package::MAX_FILES {
         return Err(format!("{} files; a package holds at most {}", items.len(), package::MAX_FILES));
     }
     let paths: Vec<u8> = items.iter().flat_map(|i| i.dest.bytes()).collect();
-    let size = package_header_size(items.len(), paths.len());
+    // Format 1 unless there are handovers, so older VEILOS reads it.
+    let (format, fixed) = if handovers.is_empty() {
+        (package::FORMAT, package::FIXED_SIZE)
+    } else {
+        (package::FORMAT_HANDOVER, package::FIXED_SIZE_2)
+    };
+    let size = package_header_size_with(items.len(), handovers.len(), paths.len());
     if size > package::MAX_HEADER {
         return Err(format!("the index is {size} bytes; at most {}", package::MAX_HEADER));
     }
     let mut out = vec![0u8; size];
     out[0..8].copy_from_slice(&package::MAGIC);
     out[8..12].copy_from_slice(&(size as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&package::FORMAT.to_le_bytes());
+    out[12..16].copy_from_slice(&format.to_le_bytes());
     out[16..48].copy_from_slice(key.verifying_key().as_bytes());
     out[48..52].copy_from_slice(&(items.len() as u32).to_le_bytes());
     out[52..56].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+    if !handovers.is_empty() {
+        out[56..60].copy_from_slice(&(handovers.len() as u32).to_le_bytes());
+    }
     let (mut offset, mut path_off) = (size as u64, 0u32);
     for (i, (item, bytes)) in items.iter().zip(data).enumerate() {
         if bytes.len() as u64 > package::MAX_FILE {
             return Err(format!("{} is over {} bytes", item.src.display(), package::MAX_FILE));
         }
-        let e = &mut out[package::FIXED_SIZE + i * package::ENTRY_SIZE..][..package::ENTRY_SIZE];
+        let e = &mut out[fixed + i * package::ENTRY_SIZE..][..package::ENTRY_SIZE];
         e[0..8].copy_from_slice(&offset.to_le_bytes());
         e[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         e[16..20].copy_from_slice(&path_off.to_le_bytes());
@@ -271,7 +435,13 @@ fn encode(key: &SigningKey, items: &[Item], data: &[Vec<u8>]) -> Result<Vec<u8>>
         offset += bytes.len() as u64;
         path_off += item.dest.len() as u32;
     }
-    let at = package::FIXED_SIZE + items.len() * package::ENTRY_SIZE;
+    let mut at = fixed + items.len() * package::ENTRY_SIZE;
+    for h in handovers {
+        out[at..at + 32].copy_from_slice(&h.old);
+        out[at + 32..at + 64].copy_from_slice(&h.new);
+        out[at + 64..at + 128].copy_from_slice(&h.signature);
+        at += package::HANDOVER_SIZE;
+    }
     out[at..at + paths.len()].copy_from_slice(&paths);
     let signature = key.sign(&out[..size - package::SIGNATURE_SIZE]);
     out[size - package::SIGNATURE_SIZE..].copy_from_slice(&signature.to_bytes());
@@ -288,6 +458,13 @@ fn encode(key: &SigningKey, items: &[Item], data: &[Vec<u8>]) -> Result<Vec<u8>>
 
 struct Summary {
     fingerprint: String,
+}
+
+/// The app ID in a program's manifest.
+fn app_id(image: &Pe) -> Result<String> {
+    let s = image.section(&veil_abi::SECTION_NAME).ok_or("no .veil section")?;
+    let m = Manifest::parse(image.section_data(s).map_err(|e| e.to_string())?).map_err(|e| e.describe().to_string())?;
+    Ok(m.id.to_ascii_lowercase())
 }
 
 /// Everything the kernel checks before installing: the layout, the
@@ -314,6 +491,17 @@ fn check_bytes(bytes: &[u8]) -> Result<Summary> {
         verify(&image, &[])
     }
     .map_err(|e| format!("{}: {e}", entry.path))?;
+    // Every handover signed by its old key, for this app.
+    let id = app_id(&image).map_err(|e| format!("{}: {e}", entry.path))?;
+    for h in pkg.handovers() {
+        if !handover_signed(&id, h.old, h.new, h.signature) {
+            return Err(format!(
+                "the handover from key {} to key {} isn't signed by the old key for {id}",
+                fingerprint(h.old),
+                fingerprint(h.new)
+            ));
+        }
+    }
     Ok(Summary { fingerprint: fingerprint(pkg.key()) })
 }
 
@@ -324,9 +512,12 @@ pub fn inspect(args: &[String]) -> Result<()> {
     // Print what can be read, valid or not.
     if let Ok(n) = Package::header_size(&bytes) {
         if let Some(Ok(pkg)) = bytes.get(..n).map(|h| Package::parse(h, bytes.len() as u64)) {
-            println!("{path}: package format {}, {} file(s), key fingerprint {}", package::FORMAT, pkg.len(), fingerprint(pkg.key()));
+            println!("{path}: package format {}, {} file(s), key fingerprint {}", pkg.format(), pkg.len(), fingerprint(pkg.key()));
             for e in pkg.entries() {
                 println!("  {:>10}  {}{}", e.size, e.path, if e.flags & package::ENTRY != 0 { "  (runs)" } else { "" });
+            }
+            for h in pkg.handovers() {
+                println!("  handover: key {} to key {}", fingerprint(h.old), fingerprint(h.new));
             }
             let entry = pkg.entry_program();
             if let Ok(image) = Pe::parse(bytes[entry.offset as usize..(entry.offset + entry.size) as usize].to_vec()) {
@@ -359,7 +550,7 @@ mod tests {
     fn files(list: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let items: Vec<Item> = list.iter().map(|(d, _, e)| Item { src: PathBuf::from(d), dest: d.to_string(), entry: *e }).collect();
         let data: Vec<Vec<u8>> = list.iter().map(|f| f.1.to_vec()).collect();
-        encode(&key(), &items, &data).unwrap()
+        encode(&key(), &[], &items, &data).unwrap()
     }
 
     fn verify_only(bytes: &[u8]) -> Result<()> {
@@ -395,6 +586,75 @@ mod tests {
         let other = SigningKey::from_bytes(&[7u8; 32]).sign(&t[..n - 64]);
         t[n - 64..n].copy_from_slice(&other.to_bytes());
         assert_eq!(verify_only(&t), Err("signature".into()));
+    }
+
+    fn signed_handover(id: &str, old: &SigningKey, new: &SigningKey) -> HandoverFile {
+        let (o, n) = (old.verifying_key().to_bytes(), new.verifying_key().to_bytes());
+        let mut m = [0u8; package::HANDOVER_MESSAGE_MAX];
+        let len = handover_message(id, &o, &n, &mut m).unwrap();
+        HandoverFile { id: id.into(), old: o, new: n, signature: old.sign(&m[..len]).to_bytes() }
+    }
+
+    #[test]
+    fn handovers_chain_and_sign() {
+        let (a, b, c) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]), SigningKey::from_bytes(&[3; 32]));
+        let id = "org.example.app";
+        let ab = signed_handover(id, &a, &b);
+        let bc = signed_handover(id, &b, &c);
+        assert!(handover_signed(id, &ab.old, &ab.new, &ab.signature));
+        // Bound to the app, the keys and the direction.
+        assert!(!handover_signed("org.example.other", &ab.old, &ab.new, &ab.signature));
+        assert!(!handover_signed(id, &ab.new, &ab.old, &ab.signature));
+        assert!(!handover_signed(id, &ab.old, &bc.new, &ab.signature));
+
+        // Given in any order, put oldest first.
+        let c_pub = c.verifying_key().to_bytes();
+        let got = chain(id, &c_pub, vec![("bc".into(), bc.clone()), ("ab".into(), ab.clone())]).unwrap();
+        assert_eq!(got, vec![ab.clone(), bc.clone()]);
+        // One that doesn't lead to the signing key, another app's, a gap.
+        assert!(chain(id, &c_pub, vec![("ab".into(), ab.clone())]).is_err());
+        assert!(chain("org.example.other", &c_pub, vec![("bc".into(), bc.clone())]).is_err());
+        assert!(chain(id, &b.verifying_key().to_bytes(), vec![("ab".into(), ab.clone()), ("bc".into(), bc.clone())]).is_err());
+
+        // Into a package and back: format 2, the same chain, the signature
+        // over all of it.
+        let items = vec![Item { src: PathBuf::from("app.exe"), dest: "app.exe".into(), entry: true }];
+        let bytes = encode(&c, &got, &items, &[b"MZ".to_vec()]).unwrap();
+        verify_only(&bytes).unwrap();
+        let n = Package::header_size(&bytes).unwrap();
+        let p = Package::parse(&bytes[..n], bytes.len() as u64).unwrap();
+        assert_eq!(p.format(), package::FORMAT_HANDOVER);
+        let back: Vec<_> = p.handovers().map(|h| (*h.old, *h.new, *h.signature)).collect();
+        assert_eq!(back, vec![(ab.old, ab.new, ab.signature), (bc.old, bc.new, bc.signature)]);
+        assert_eq!(p.handovers_from(&a.verifying_key().to_bytes()), Some(0..2));
+        // Without handovers it's format 1, as before.
+        let plain = encode(&c, &[], &items, &[b"MZ".to_vec()]).unwrap();
+        assert_eq!(u32::from_le_bytes(plain[12..16].try_into().unwrap()), package::FORMAT);
+    }
+
+    #[test]
+    fn handover_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!("veilpack-handover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+        keygen(&["-o".into(), p("old.key")]).unwrap();
+        keygen(&["-o".into(), p("new.key")]).unwrap();
+        let new_pub = hex(read_key(&p("new.key")).unwrap().verifying_key().as_bytes());
+        // To a key file, and to a public key given in hex.
+        handover(&["--key".into(), p("old.key"), "--to".into(), p("new.key"), "--id".into(), "org.example.app".into(), "-o".into(), p("a.vho")]).unwrap();
+        handover(&["--key".into(), p("old.key"), "--to".into(), new_pub, "--id".into(), "org.example.app".into(), "-o".into(), p("b.vho")]).unwrap();
+        let a = read_handover(&p("a.vho")).unwrap();
+        assert_eq!(a, read_handover(&p("b.vho")).unwrap());
+        assert_eq!(a.id, "org.example.app");
+        // Changed after it was made.
+        let text = std::fs::read_to_string(p("a.vho")).unwrap().replace("id=org.example.app", "id=org.example.evil");
+        std::fs::write(p("c.vho"), text).unwrap();
+        assert!(read_handover(&p("c.vho")).unwrap_err().contains("signature"));
+        // Not an ID; the same key.
+        assert!(handover(&["--key".into(), p("old.key"), "--to".into(), p("new.key"), "--id".into(), "Org.App".into(), "-o".into(), p("d.vho")]).is_err());
+        assert!(handover(&["--key".into(), p("old.key"), "--to".into(), p("old.key"), "--id".into(), "org.example.app".into(), "-o".into(), p("d.vho")]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

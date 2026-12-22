@@ -24,7 +24,7 @@ use crate::gui::ui::{commit_dirty_rect, draw_rect_atomic};
 use crate::native::package::{self, Kind, Offer};
 
 const W: i32 = 480;
-const H: i32 = 222;
+const H: i32 = 240;
 const BTN_W: i32 = 120;
 const BTN_H: i32 = 26;
 const PAD: i32 = 16;
@@ -157,15 +157,24 @@ pub fn paint() {
     text(&fit(&format!("{}  {}", o.name, o.version), tw), tx, y + 36, p.text_primary);
     text(&fit(&format!("{}, {} file(s), {} KiB", o.id, o.files(), o.bytes.div_ceil(1024)), tw), tx, y + 56, p.text_secondary);
     text(&format!("Developer key  {}", o.fingerprint), tx, y + 80, p.text_primary);
+    // Signed by the pinned key, or by a key it handed the app over to.
+    let (same, same_colour) = match o.handover_from {
+        Some(_) => ("a new developer key", p.warning),
+        None => ("same developer key", p.success),
+    };
     let (line, colour) = match &o.kind {
         Kind::New => (String::from("New app: this key is pinned to it; its updates must be signed by it."), p.text_secondary),
         // The same version again (a rebuild, or a repair): its files are
         // replaced all the same.
-        Kind::Update { from } if *from == o.version => (format!("{} is installed: its files are replaced; same developer key.", from), p.success),
-        Kind::Update { from } => (format!("Update from {}, signed by the same developer key.", from), p.success),
-        Kind::Reinstall => (String::from("Installed before and removed; signed by the same developer key."), p.success),
+        Kind::Update { from } if *from == o.version => (format!("{} is installed: its files are replaced; {}.", from, same), same_colour),
+        Kind::Update { from } => (format!("Update from {}, signed by {}.", from, same), same_colour),
+        Kind::Reinstall => (format!("Installed before and removed; signed by {}.", same), same_colour),
     };
     text(&fit(&line, tw), tx, y + 100, colour);
+    if let Some(from) = &o.handover_from {
+        // The pinned key, which signed the handover to the new one.
+        text(&fit(&format!("Handed over by  {}", from), tw), tx, y + 166, p.warning);
+    }
     text(&fit(&format!("May use: {}", o.abilities), tw), tx, y + 126, p.text_secondary);
     let grants = format!("Security Mode: {}.  Performance Mode: {}.", o.security_grants, o.performance_grants);
     text(&fit(&grants, tw), tx, y + 146, p.text_secondary);

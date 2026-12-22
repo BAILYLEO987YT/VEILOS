@@ -2042,12 +2042,49 @@ for the account that installs it.
 - *Keys*: `veilpack keygen` makes a developer key; `veilpack package` signs.
   The key's fingerprint is the first 16 bytes of its BLAKE3 hash, shown in
   groups of four hex digits. Losing the key means users can't update the
-  app (they remove it and install again); there is no key rotation yet.
+  app (they remove it and install again). A key that still exists can hand
+  an app over to a new one (*Key handover*, below).
 - *Pinning*: the first install of an ID for an account pins the package's
-  key to that ID. An update must be signed by the same key, or it is
-  refused and the security log says so. The pin outlives removal, so a
-  package claiming a removed app's ID under another key is refused too;
-  `PKG FORGET <id>` drops the pin of an app that isn't installed.
+  key to that ID. An update must be signed by the same key, or carry a
+  handover from it, or it is refused and the security log says so. The pin
+  outlives removal, so a package claiming a removed app's ID under another
+  key is refused too; `PKG FORGET <id>` drops the pin of an app that isn't
+  installed.
+- *Key handover* (format 2): to change keys, or give an app to another
+  developer, the old key signs a handover: `veilpack handover --key OLD
+  --to NEW --id <app id>` (`--to` takes a key file, or the 64 hex digits
+  `veilpack pubkey` prints, so the new owner keeps their key to
+  themselves). Packages signed by the new key carry it: `veilpack package
+  --key NEW --handover FILE ...`.
+  - What is signed: `"VEILOS key handover 1"` padded to 24 bytes, the app
+    ID's length (one byte), the ID, the old key, the new key
+    (`veil_abi::handover_message`). So a handover is good for one app
+    only, one way only.
+  - In the package: after the index, 128 bytes each (old key, new key,
+    the old key's signature), oldest first, at most 16. The layout check
+    requires one chain, each handover's new key the next one's old key,
+    the last one's new key the package's key, no key twice. The package's
+    own signature covers them too. A package without handovers is still
+    written as format 1.
+  - The kernel checks every handover's signature with the app's ID from
+    the program's manifest. One that fails refuses the package as changed
+    after signing. If the account's pinned key isn't the package's, the
+    package must carry a handover from the pinned key, and the chain
+    from there leads to the package's key. Then the install moves the pin
+    to the package's key, and the security log says from which key to
+    which. The dialog shows "signed by a new developer key" and the old
+    fingerprint; `PKG INFO` says the same.
+  - A chain, not just the last handover, so an account still on a key
+    two changes back can follow: keep giving every handover since the
+    first key to `--handover` (veilpack puts them in order and refuses
+    any that don't lead to the signing key).
+  - Once an account's pin has moved, the old key has no say over it: a
+    package signed by the old key, or by a key the old key hands over to
+    later, is refused there. Where the pin hasn't moved yet, whoever holds
+    the old key can still hand the app over. So a handover protects
+    against losing a key you retire, not against a key that was stolen
+    before the move. For a stolen key, users can only `PKG REMOVE`,
+    `PKG FORGET` and install from a source they trust.
 - *Where*: `/home/<user>/apps/<id>/`. The kernel keeps its record of each
   install in `/etc/packages/<user>/` (everyone reads `/etc`, only the
   kernel writes it): the pinned key, the version, and every file's path
