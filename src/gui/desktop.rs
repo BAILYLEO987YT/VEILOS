@@ -2924,6 +2924,7 @@ fn remove_contents(dir: &str) {
 pub fn sign_out() {
     // A copy still going was asked about (session_end); stop what's left.
     crate::gui::file_ops::cancel_all();
+    crate::native::package::cancel();
     // An Open with question is about this user's file.
     crate::gui::open_with::close();
     // Every window and the program behind it (pid 0: the kernel's own apps).

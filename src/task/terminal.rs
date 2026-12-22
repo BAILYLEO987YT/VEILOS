@@ -1541,27 +1541,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 "INFO" | "INSTALL" if !arg.starts_with('/') => {
                     history.push(alloc::format!("Usage: PKG {} <file.vpk, path from />", sub));
                 }
-                "INFO" => match crate::native::package::prepare(arg) {
-                    Ok(o) => {
-                        let kind = match &o.kind {
-                            crate::native::package::Kind::New => String::from("a new app: installing pins this key to it"),
-                            crate::native::package::Kind::Update { from } if *from == o.version => alloc::format!("{} is installed: installing replaces its files; same key", from),
-                            crate::native::package::Kind::Update { from } => alloc::format!("an update from {}, signed by the same key", from),
-                            crate::native::package::Kind::Reinstall => String::from("installed before and removed; same key"),
-                        };
-                        history.push(alloc::format!("  \"{}\" ({}) version {}: {}", o.name, o.id, o.version, kind));
-                        history.push(alloc::format!("  {} file(s), {} bytes; key {}", o.files(), o.bytes, o.fingerprint));
-                        history.push(alloc::format!("  abilities: {}", o.abilities));
-                        history.push(alloc::format!("  Security Mode grants: {}; Performance Mode grants: {}", o.security_grants, o.performance_grants));
-                        crate::native::package::offer(o);
-                        crate::native::package::discard();
+                "INFO" | "INSTALL" => {
+                    let then = if sub == "INFO" { crate::native::package::Then::Describe } else { crate::native::package::Then::Install };
+                    match crate::native::package::check_in_background(arg, then) {
+                        Ok(()) => history.push(String::from("  checking the package in the background; the desktop stays usable and the result comes here")),
+                        Err(e) => history.push(alloc::format!("PKG: {}", e)),
                     }
-                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
-                },
-                "INSTALL" => match crate::native::package::install(arg) {
-                    Ok(m) => history.push(alloc::format!("PKG: {}", m)),
-                    Err(e) => history.push(alloc::format!("PKG: {}", e)),
-                },
+                }
                 "REMOVE" if !arg.is_empty() => {
                     let all = parts.get(3).copied() == Some("ALL");
                     match crate::native::package::remove(arg, all) {

@@ -3992,7 +3992,9 @@ impl TerminalEmulator {
 
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
-        let done = crate::task::terminal::take_driver_output();
+        let mut done = crate::task::terminal::take_driver_output();
+        // A PKG INFO or INSTALL finished (native/package.rs).
+        done.extend(crate::native::package::take_lines());
         if !done.is_empty() {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
@@ -4979,10 +4981,15 @@ impl AppLauncher {
                         notify(NotifCategory::Info, "Profiler", if state { "Started" } else { "Stopped" });
                     }
                     "Packages" => {
-                        let n = crate::native::package::list()
-                            .map(|l| l.iter().filter(|r| r.installed).count())
-                            .unwrap_or(0);
-                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} app(s) installed for you", n));
+                        match crate::native::package::list() {
+                            Ok(l) => {
+                                let n = l.iter().filter(|r| r.installed).count();
+                                notify(NotifCategory::Info, "Packages", &alloc::format!("{} app(s) installed for you", n));
+                            }
+                            Err(e) => {
+                                notify(NotifCategory::Info, "Packages", &e);
+                            }
+                        }
                     }
                     "Clipboard" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);

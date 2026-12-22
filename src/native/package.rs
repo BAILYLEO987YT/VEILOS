@@ -16,13 +16,17 @@
 //! - Only the user installs, from the terminal (`PKG`) or the dialog shown
 //!   when a `.vpk` is opened (gui/install_dialog.rs). No app can.
 //!
-//! Everything runs where it is called (the desktop's task), one operation
-//! at a time.
+//! One operation at a time (`IO`). Checking and installing a package read,
+//! hash and write all of it, which takes seconds for a large one, so the
+//! dialog and `PKG INFO`/`INSTALL` run them on a kernel thread of their own
+//! (`check_in_background`, `install_in_background`) and the desktop stays
+//! usable; while one runs, the calls the desktop makes itself (`list`,
+//! `remove`, `forget`) are refused rather than waiting for it.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use spin::Mutex;
 use veil_abi::Package;
@@ -345,6 +349,7 @@ pub fn installed(user: &str, id: &str) -> Option<Installed> {
 /// pinned after removal.
 pub fn list() -> Result<Vec<Record>, String> {
     let user = session_user()?;
+    not_busy()?;
     let _io = IO.lock();
     let mut out = Vec::new();
     for e in VFS.list_dir(&format!("{}/{}", RECORDS, user)).unwrap_or_default() {
@@ -431,6 +436,7 @@ fn stage(user: &str, vpk: &str, staging: &str) -> Result<Offer, String> {
     }
 
     // Every file, hashed as it's copied.
+    TOTAL.store(need, Ordering::Release);
     make_dirs(staging)?;
     let mut files = Vec::new();
     let mut buf = alloc::vec![0u8; CHUNK];
@@ -444,11 +450,15 @@ fn stage(user: &str, vpk: &str, staging: &str) -> Result<Offer, String> {
         let mut hasher = blake3::Hasher::new();
         let mut done = 0u64;
         while done < e.size {
+            if CANCEL.load(Ordering::Acquire) {
+                return Err(String::from("cancelled"));
+            }
             let n = (e.size - done).min(CHUNK as u64) as usize;
             read_exact(&f, e.offset + done, &mut buf[..n])?;
             hasher.update(&buf[..n]);
             out.write_at(done, &buf[..n]).map_err(|err| format!("can't write {}: {:?}", e.path, err))?;
             done += n as u64;
+            advance(n as u64);
         }
         if hasher.finalize().as_bytes() != &e.hash {
             return Err(tampered(&format!("{} doesn't match its signed hash", e.path)));
@@ -607,10 +617,191 @@ fn commit_staged(user: &str, offer: &Offer, staging: &str) -> Result<String, Str
     Ok(msg)
 }
 
-/// Check, stage and install in one step (the terminal's `PKG INSTALL`).
-pub fn install(vpk: &str) -> Result<String, String> {
-    let offer = prepare(vpk)?;
-    commit(offer)
+/// What `PKG INFO` says about a checked package.
+pub fn describe(o: &Offer) -> Vec<String> {
+    let kind = match &o.kind {
+        Kind::New => String::from("a new app: installing pins this key to it"),
+        Kind::Update { from } if *from == o.version => format!("{} is installed: installing replaces its files; same key", from),
+        Kind::Update { from } => format!("an update from {}, signed by the same key", from),
+        Kind::Reinstall => String::from("installed before and removed; same key"),
+    };
+    alloc::vec![
+        format!("  \"{}\" ({}) version {}: {}", o.name, o.id, o.version, kind),
+        format!("  {} file(s), {} bytes; key {}", o.files(), o.bytes, o.fingerprint),
+        format!("  abilities: {}", o.abilities),
+        format!("  Security Mode grants: {}; Performance Mode grants: {}", o.security_grants, o.performance_grants),
+    ]
+}
+
+/// Drop what `prepare` staged for `o`, without installing it.
+fn unstage(o: &Offer) {
+    let _io = IO.lock();
+    remove_tree(&staging_dir(&o.user));
+}
+
+// -----| in the background |-----
+
+/// A check or install is running on its thread.
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// Asked to stop: the check stops before its next chunk. Putting the
+/// staged files in place (renames) isn't stopped.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Bytes of the package checked so far, of `TOTAL`.
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+/// What runs: (installing, not checking; shown in the dialog; label).
+static JOB: Mutex<Option<(bool, bool, String)>> = Mutex::new(None);
+/// Lines for the terminal that started the job (`take_lines`).
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the dialog shows while a job it started runs.
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub installing: bool,
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+/// Where a check's result goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Then {
+    /// The install dialog asks (a `.vpk` opened on the desktop).
+    Ask,
+    /// `PKG INFO`: what it is, nothing installed.
+    Describe,
+    /// `PKG INSTALL`: installed if it passes.
+    Install,
+}
+
+pub fn busy() -> bool {
+    BUSY.load(Ordering::Acquire)
+}
+
+/// Stop the check that's running, if one is (the dialog's Cancel; signing
+/// out).
+pub fn cancel() {
+    if busy() {
+        CANCEL.store(true, Ordering::Release);
+    }
+}
+
+fn not_busy() -> Result<(), String> {
+    if busy() {
+        Err(String::from("a package is being checked or installed; try again when it's done"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The job the dialog started, while it runs.
+pub fn progress() -> Option<Progress> {
+    let j = JOB.lock();
+    let (installing, shown, label) = j.as_ref()?;
+    shown.then(|| Progress {
+        installing: *installing,
+        label: label.clone(),
+        done: DONE.load(Ordering::Acquire),
+        total: TOTAL.load(Ordering::Acquire),
+    })
+}
+
+/// The result lines of a `PKG INFO`/`INSTALL` that finished (a terminal's
+/// tick).
+pub fn take_lines() -> Vec<String> {
+    x86_64::instructions::interrupts::without_interrupts(|| match LINES.try_lock() {
+        Some(mut l) if !l.is_empty() => core::mem::take(&mut *l),
+        _ => Vec::new(),
+    })
+}
+
+fn say(lines: impl IntoIterator<Item = String>) {
+    x86_64::instructions::interrupts::without_interrupts(|| LINES.lock().extend(lines));
+}
+
+/// `n` more bytes checked: the dialog repaints at each whole percent.
+fn advance(n: u64) {
+    let total = TOTAL.load(Ordering::Acquire).max(1);
+    let before = DONE.fetch_add(n, Ordering::AcqRel);
+    if before * 100 / total != (before + n) * 100 / total {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The last application processor online, so the desktop's CPU (the BSP)
+/// keeps drawing; the BSP itself when it's the only one.
+fn worker_cpu() -> usize {
+    let online = crate::arch::smp::CPU_ONLINE.load(Ordering::Acquire) & !1;
+    if online == 0 { 0 } else { 63 - online.leading_zeros() as usize }
+}
+
+fn start(installing: bool, shown: bool, label: String, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return Err(String::from("another package is being checked or installed; try again when it's done"));
+    }
+    CANCEL.store(false, Ordering::Release);
+    DONE.store(0, Ordering::Release);
+    TOTAL.store(0, Ordering::Release);
+    *JOB.lock() = Some((installing, shown, label));
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    let work = move || {
+        let t0 = crate::arch::time::now_ms();
+        crate::serial_println!("[PKG] {} on CPU {}", if installing { "installing" } else { "checking" }, crate::arch::smp::cpu_index());
+        job();
+        crate::serial_println!("[PKG] done in {} ms, {} bytes checked", crate::arch::time::now_ms().saturating_sub(t0), DONE.load(Ordering::Acquire));
+        *JOB.lock() = None;
+        BUSY.store(false, Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    };
+    match worker_cpu() {
+        0 => crate::sched::kthread::spawn("package", work),
+        cpu => crate::sched::kthread::spawn_on(cpu, "package", work),
+    };
+    Ok(())
+}
+
+/// Check and stage the package at `vpk` on a thread of its own; `then`
+/// says what follows. Refused while another job runs.
+pub fn check_in_background(vpk: &str, then: Then) -> Result<(), String> {
+    session_user()?;
+    not_busy()?;
+    // A package the dialog was asking about goes: the staging folder is
+    // the new one's now. Done here, not by `prepare` on the thread, so the
+    // dialog never offers it while the new one is checked.
+    discard();
+    let vpk = String::from(vpk);
+    let label = String::from(vpk.rsplit('/').next().unwrap_or(&vpk));
+    start(false, then == Then::Ask, label, move || {
+        let checked = prepare(&vpk);
+        match (then, checked) {
+            (Then::Ask, Ok(o)) => offer(o),
+            (Then::Ask, Err(e)) if e == "cancelled" => {}
+            (Then::Ask, Err(e)) => {
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Can't install", &e);
+            }
+            (Then::Describe, Ok(o)) => {
+                say(describe(&o));
+                unstage(&o);
+            }
+            (Then::Install, Ok(o)) => say([match commit(o) {
+                Ok(m) => format!("PKG: {}", m),
+                Err(e) => format!("PKG: {}", e),
+            }]),
+            (_, Err(e)) => say([format!("PKG: {}", e)]),
+        }
+    })
+}
+
+/// Install the package the dialog offered (its Install button) on a thread
+/// of its own; the result is a notification.
+pub fn install_in_background(o: Offer) -> Result<(), String> {
+    let name = o.name.clone();
+    start(true, true, name.clone(), move || {
+        match commit(o) {
+            Ok(msg) => crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Installed", &format!("{}: {}", name, msg)),
+            Err(e) => crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Not installed", &format!("{}: {}", name, e)),
+        };
+    })
 }
 
 /// Hand a staged package to the dialog.
@@ -650,6 +841,7 @@ pub fn remove(id: &str, all: bool) -> Result<String, String> {
     if !veil_abi::valid_id(&id) {
         return Err(String::from("that isn't an app id"));
     }
+    not_busy()?;
     let _io = IO.lock();
     let mut r = read_record(&user, &id).filter(|r| r.installed).ok_or(format!("{} isn't installed for you", id))?;
     let folder = app_folder(&user, &id);
@@ -697,6 +889,7 @@ pub fn remove(id: &str, all: bool) -> Result<String, String> {
 pub fn forget(id: &str) -> Result<String, String> {
     let user = session_user()?;
     let id = id.to_ascii_lowercase();
+    not_busy()?;
     let _io = IO.lock();
     let r = read_record(&user, &id).ok_or(format!("no key is pinned for {}", id))?;
     if r.installed {

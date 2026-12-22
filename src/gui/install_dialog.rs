@@ -7,7 +7,10 @@
 // app (the key is pinned now) or an update signed by the pinned key. A
 // package signed by another key never gets here: `prepare` refuses it.
 //
-// Not modal, like the pairing dialog: the desktop works underneath.
+// Not modal, like the pairing dialog: the desktop works underneath. The
+// check before it and the install after it run on a thread of their own
+// (package::check_in_background, install_in_background), and meanwhile
+// the dialog shows how far they've got, with Cancel while checking.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -36,17 +39,14 @@ pub fn changed() -> bool {
 }
 
 pub fn visible() -> bool {
-    package::pending().is_some()
+    package::progress().is_some() || package::pending().is_some()
 }
 
-/// Open the package at `path`: check and stage it, then ask. A package
-/// that fails its checks only says why.
+/// Open the package at `path`: check and stage it in the background, then
+/// ask. A package that fails its checks only says why.
 pub fn open(path: &str) {
-    match package::prepare(path) {
-        Ok(offer) => package::offer(offer),
-        Err(e) => {
-            notify(NotifCategory::Warning, "Can't install", &e);
-        }
+    if let Err(e) = package::check_in_background(path, package::Then::Ask) {
+        notify(NotifCategory::Warning, "Can't install", &e);
     }
 }
 
@@ -95,9 +95,7 @@ fn verb(o: &Offer) -> &'static str {
     }
 }
 
-pub fn paint() {
-    let Some(o) = package::pending() else { return };
-    let p = ACTIVE_THEME.lock().palette;
+fn frame(p: &crate::gui::gui_toolkit::ColorPalette) -> (i32, i32) {
     let (x, y) = origin();
     let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
     draw_rect_atomic(ux, uy, W as usize, H as usize, p.surface);
@@ -105,6 +103,49 @@ pub fn paint() {
     draw_rect_atomic(ux, uy + H as usize - 1, W as usize, 1, p.border);
     draw_rect_atomic(ux, uy, 1, H as usize, p.border);
     draw_rect_atomic(ux + W as usize - 1, uy, 1, H as usize, p.border);
+    (x, y)
+}
+
+/// A check or install the dialog started, while it runs.
+fn paint_progress(g: &package::Progress) {
+    let p = ACTIVE_THEME.lock().palette;
+    let (x, y) = frame(&p);
+    let tx = x + PAD;
+    let tw = W - 2 * PAD;
+    let title = if g.installing { "Installing" } else { "Checking the package" };
+    text(title, tx, y + 12, p.accent);
+    text(&fit(&g.label, tw), tx, y + 36, p.text_primary);
+    let line = if g.installing {
+        String::from("Putting its files in place.")
+    } else if g.total == 0 {
+        String::from("Checking its signature.")
+    } else {
+        format!("Every file against its signed hash: {} of {} KiB.", g.done.div_ceil(1024), g.total.div_ceil(1024))
+    };
+    text(&fit(&line, tw), tx, y + 60, p.text_secondary);
+    // The bar: how much of the package has been checked.
+    let (bx, by, bw) = (tx, y + 90, tw);
+    draw_rect_atomic(bx.max(0) as usize, by.max(0) as usize, bw as usize, 10, p.background);
+    let filled = if g.installing { bw } else if g.total == 0 { 0 } else { (bw as u64 * g.done.min(g.total) / g.total) as i32 };
+    if filled > 0 {
+        draw_rect_atomic(bx.max(0) as usize, by.max(0) as usize, filled as usize, 10, p.accent);
+    }
+    text(&fit("You can keep using the desktop meanwhile.", tw), tx, y + 116, p.text_secondary);
+    if !g.installing {
+        let (cancel, _) = buttons();
+        button(&cancel, "Cancel", p.background, p.text_primary);
+    }
+    commit_dirty_rect(x.max(0) as usize, y.max(0) as usize, W as usize, H as usize);
+}
+
+pub fn paint() {
+    if let Some(g) = package::progress() {
+        return paint_progress(&g);
+    }
+    let Some(o) = package::pending() else { return };
+    let p = ACTIVE_THEME.lock().palette;
+    let (x, y) = frame(&p);
+    let (ux, uy) = (x.max(0) as usize, y.max(0) as usize);
 
     let tx = x + PAD;
     let tw = W - 2 * PAD;
@@ -137,20 +178,22 @@ pub fn paint() {
 
 /// A press at (mx, my): true if the dialog took it.
 pub fn handle_click(mx: i32, my: i32) -> bool {
+    let (cancel, install) = buttons();
+    let (x, y) = origin();
+    if let Some(g) = package::progress() {
+        if !g.installing && cancel.contains(mx, my) {
+            package::cancel();
+        }
+        return Rect::new(x, y, W as u32, H as u32).contains(mx, my);
+    }
     if package::pending().is_none() {
         return false;
     }
-    let (cancel, install) = buttons();
-    if install.contains(mx, my) {
+    if install.contains(mx, my) && !package::busy() {
         if let Some(o) = package::take_pending() {
             let name = o.name.clone();
-            match package::commit(o) {
-                Ok(msg) => {
-                    notify(NotifCategory::Success, "Installed", &format!("{}: {}", name, msg));
-                }
-                Err(e) => {
-                    notify(NotifCategory::Warning, "Not installed", &format!("{}: {}", name, e));
-                }
+            if let Err(e) = package::install_in_background(o) {
+                notify(NotifCategory::Warning, "Not installed", &format!("{}: {}", name, e));
             }
         }
         crate::gui::ui::request_full_repaint();
@@ -161,6 +204,5 @@ pub fn handle_click(mx: i32, my: i32) -> bool {
         crate::gui::ui::request_full_repaint();
         return true;
     }
-    let (x, y) = origin();
     Rect::new(x, y, W as u32, H as u32).contains(mx, my)
 }

@@ -2070,6 +2070,26 @@ for the account that installs it.
   fingerprint, or "update, same developer"). No app can install one, and
   `PKG` is one of the commands a paired machine can't run here.
 - *Start menu*: an installed app is pinned to its user's Start menu.
+- *In the background*: checking a package (the signature, then every
+  file hashed as it is copied into the staging folder) and putting it in
+  place run on a kernel thread of their own, on the last CPU, not on the
+  desktop's task: a 40 MB package used to freeze the desktop for about
+  3.5 s. The dialog shows a progress bar meanwhile, with Cancel while the
+  package is checked (the copy stops at the next 64 KiB and the staging
+  folder is emptied); the terminal prints the result when it comes. One
+  package job runs at a time, and `PKG LIST`/`REMOVE`/`FORGET` are refused
+  until it ends. Signing out cancels a check; shutting down waits for an
+  install to finish (or cancels it when nobody is there to ask).
+  - Moving the work off the desktop's CPU first made it four times slower
+    (13 s against 3.2 s). Measured: the block cache allocates a 512-byte
+    box per sector, and with two CPUs allocating at once the kernel heap,
+    a first-fit free list walked under one lock, fragmented into thousands
+    of holes. 80,000 such boxes took 0.47 s on CPU 0 and 64 to 73 s on
+    CPU 3 while the desktop ran, almost all of it waiting on the heap's
+    lock. Blocks up to 2 KiB now come from a slab allocator
+    (`mm/allocator.rs`, `slab`): one lock per size class, 64 KiB chunks,
+    no walk. The same benchmark takes 0.12 s and 0.06 s; the package check
+    takes about 4 s on either CPU, and the desktop keeps drawing.
 
 **Built in N10b: `sec.self_check`** (ABI 1.13: `veil_self_check`,
 `VeilSelfCheck`, `VEIL_SELF_INTACT`/`_CHANGED`/`_NOT_INSTALLED`;
