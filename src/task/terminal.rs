@@ -2241,6 +2241,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         return;
                     }
                     history.push(String::from("  Test tone: left for 1 s, then right"));
+                    if audio::hdmi_present() {
+                        // What a graphics card's sound does, kept on disk.
+                        audio::log_hdmi();
+                        crate::arch::time::delay_ms(50);
+                        audio::log_hdmi();
+                        save_kernel_log_now("sound test with a graphics card's sound");
+                    }
                 }
                 Some("OUTPUT") => {
                     match parts.get(2).copied() {

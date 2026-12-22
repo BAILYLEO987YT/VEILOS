@@ -1388,6 +1388,8 @@ fn bring_up(id: usize, children: u32) {
                 if gpu::running(id) || gpummu::running(id) {
                     present_all(id, 0);
                 }
+                // The monitor's sound, if it takes any (HDMI, DisplayPort).
+                crate::drivers::audio::gpu_display_started();
                 if gpummu::outputs(id) > 1 {
                     add_head(id, 1);
                 }
@@ -1524,6 +1526,9 @@ fn stop(id: usize) {
         // released.
         note(id, String::from("stopping: the present engine first"));
         crate::gfx::graphics::remove_driver_heads(id);
+        if !display_only {
+            crate::drivers::audio::gpu_display_stopping();
+        }
         gpu::stop(id);
         gpummu::stop(id);
         kmt::adapter_stopping(id);
