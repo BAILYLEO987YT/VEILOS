@@ -1178,11 +1178,12 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(String::from("  Pairing cancelled."));
             }
             Some(target) => {
-                let ip = {
+                let node = {
                     let mesh = crate::net::distributed::NODE_MESH.lock();
-                    mesh.resolve_target(target).and_then(|id| mesh.peers.get(&id).map(|p| p.ip))
+                    mesh.resolve_target(target).and_then(|id| mesh.peers.get(&id).map(|p| (p.ip, p.identity.map(|k| k.dh))))
                 };
-                let ip = ip.or_else(|| {
+                let key = node.and_then(|n| n.1);
+                let ip = node.map(|n| n.0).or_else(|| {
                     let o: Vec<u8> = target.split('.').filter_map(|x| x.parse().ok()).collect();
                     (o.len() == 4).then(|| smoltcp::wire::Ipv4Address::new(o[0], o[1], o[2], o[3]))
                 });
@@ -1190,7 +1191,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                     history.push(String::from("Error: unknown node (a peerN alias or id from PEERS, or an IP address)"));
                     return;
                 };
-                match mesh_pair::start(ip) {
+                match mesh_pair::start(ip, key) {
                     Ok(()) => {
                         history.push(alloc::format!("  Pairing with {}... Both machines will show a code.", ip));
                         history.push(String::from("  If the codes match, confirm on both (the dialog, or MESH PAIR CONFIRM)."));
@@ -2709,8 +2710,16 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         (false, Some(k)) => alloc::format!("NOT paired (key {})", k.fingerprint()),
                         _ => String::from("NOT paired (unsigned)"),
                     };
+                    let ip = match p.via.and_then(|v| mesh.peers.get(&v)) {
+                        Some(v) => alloc::format!("through {}", v.hostname),
+                        None => alloc::format!("{}{}", p.ip, if crate::net::distributed::over_cable(p.ip) { " (cable)" } else { "" }),
+                    };
                     history.push(alloc::format!("    peer{}  {}  id:{}  ip:{}  caps:{:#x}  seen:{}ms ago  {}",
-                        i + 1, p.hostname, id.to_hex(), p.ip, p.capabilities, age_ms, trust));
+                        i + 1, p.hostname, id.to_hex(), ip, p.capabilities, age_ms, trust));
+                }
+                let (open, all) = crate::net::mesh_relay::carried();
+                if all > 0 {
+                    history.push(alloc::format!("  Passing {} connection(s) between other PCs ({} so far)", open, all));
                 }
                 history.push(String::from("  (use \"peerN\" or the name instead of the full id in EXEC/DFSGET/DFSPUT; MESH PAIR peerN to pair)"));
             }

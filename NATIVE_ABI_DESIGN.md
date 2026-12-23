@@ -455,6 +455,19 @@ data on another machine needs, before anything else:
     (`find_peer_with`, `sched::select_node`) and every DFS or exec call
     count paired nodes only. A node that loses the election becomes a
     Tenant with no capabilities, as before.
+- *Several networks* (2026-12-23): a node announces itself on each network
+  it's on, with a signed message for each, so others learn all its
+  addresses. They use one over a cable before one over Wi-Fi, and move to
+  another as soon as its network goes.
+- *Between networks* (`src/net/mesh_relay.rs`, port 7709): a node on two
+  networks repeats its paired nodes' signed announcements on the other one,
+  and passes connections along between them.
+  - Both ends must be paired with it, and only the DFS, exec, pairing and
+    kernel ports can be reached that way.
+  - The two ends do their own handshake through it, so it can't read or
+    change what it carries. They still have to be paired with each other,
+    which can be done through it too.
+  - Only one node may be in between.
 - *Shared folder* (decided 2026-12-16): a paired node's DFS reads and
   writes reach only `/mesh` (`access::MESH_SHARED`), not the whole disk.
   - `/mesh` is made at boot. It is shared in the ownership table, so every

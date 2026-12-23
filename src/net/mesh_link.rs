@@ -162,15 +162,31 @@ pub struct Link {
     sent_msg1: bool,
     /// (Server side) the paired node on the other end, once msg1 is read.
     pub peer: Option<Paired>,
+    /// Still being opened through another node (mesh_relay.rs).
+    opening: Option<alloc::boxed::Box<crate::net::mesh_relay::Opening>>,
 }
 
 impl Link {
     fn new(handle: SocketHandle, initiator: bool, hs: Option<Handshake>) -> Self {
-        Self { handle, initiator, hs, t: None, r: Records::new(handle), plain: Vec::new(), sent_msg1: false, peer: None }
+        Self { handle, initiator, hs, t: None, r: Records::new(handle), plain: Vec::new(), sent_msg1: false, peer: None, opening: None }
     }
 
-    /// Open a connection to a paired node's `remote_dh` key at `ip:port`.
+    /// Open a connection to a paired node's `remote_dh` key at `ip:port`,
+    /// or through another node, if that's the way to it (mesh_relay.rs).
     pub fn connect(stack: &mut NetworkStack, ip: Ipv4Address, port: u16, remote_dh: [u8; 32]) -> Result<Self, LinkError> {
+        let Some(via) = crate::net::mesh_relay::route(&remote_dh) else {
+            return Self::connect_direct(stack, ip, port, remote_dh);
+        };
+        let s = mesh_trust::static_keypair().map_err(|_| LinkError::NoKey)?;
+        let hs = Handshake::new(Pattern::IK, true, &prologue(port), s, Some(remote_dh), mesh_trust::random)
+            .map_err(|_| LinkError::NoKey)?;
+        let opening = crate::net::mesh_relay::Opening::connect(stack, via, remote_dh, port)?;
+        let mut l = Self::new(opening.handle(), true, Some(hs));
+        l.opening = Some(alloc::boxed::Box::new(opening));
+        Ok(l)
+    }
+
+    pub(crate) fn connect_direct(stack: &mut NetworkStack, ip: Ipv4Address, port: u16, remote_dh: [u8; 32]) -> Result<Self, LinkError> {
         let s = mesh_trust::static_keypair().map_err(|_| LinkError::NoKey)?;
         let hs = Handshake::new(Pattern::IK, true, &prologue(port), s, Some(remote_dh), mesh_trust::random)
             .map_err(|_| LinkError::NoKey)?;
@@ -192,7 +208,7 @@ impl Link {
     }
 
     /// A link that only says "refused" and closes.
-    fn refusal(handle: SocketHandle, reason: u8) -> Self {
+    pub(crate) fn refusal(handle: SocketHandle, reason: u8) -> Self {
         let mut l = Self::new(handle, false, None);
         let mut r = REFUSAL.to_vec();
         r.push(reason);
@@ -266,8 +282,23 @@ impl Link {
         Ok(())
     }
 
+    /// Bytes read and not used: what follows on a connection whose link
+    /// part is over (mesh_relay.rs).
+    pub(crate) fn take_unread(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.r.inbuf)
+    }
+
     /// Move bytes both ways and act on every whole record that has arrived.
     pub fn drive(&mut self, stack: &mut NetworkStack) -> Result<(), LinkError> {
+        if let Some(o) = self.opening.as_mut() {
+            let through = o.drive(stack)?;
+            self.r.last_progress = o.last_progress();
+            if !through {
+                return Ok(());
+            }
+            self.r.inbuf = o.rest();
+            self.opening = None;
+        }
         if self.initiator && !self.sent_msg1 && stack.tcp_may_send(self.handle) {
             let hs = self.hs.as_mut().ok_or(LinkError::Protocol)?;
             let m1 = hs.write_message(&[]).map_err(|_| LinkError::Protocol)?;

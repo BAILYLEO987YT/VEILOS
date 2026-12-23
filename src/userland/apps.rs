@@ -5411,11 +5411,11 @@ impl MeshManagerState {
         if btn_pair.contains(mx, my) {
             // Pair with the selected node (net/mesh_pair.rs): both machines
             // then show a code (gui/pair_dialog.rs).
-            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| n.ip));
+            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| (n.ip, n.identity.map(|k| k.dh))));
             match ip {
                 None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
-                Some(ip) => {
-                    if let Err(e) = crate::net::mesh_pair::start(ip) {
+                Some((ip, key)) => {
+                    if let Err(e) = crate::net::mesh_pair::start(ip, key) {
                         notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
                     }
                 }
