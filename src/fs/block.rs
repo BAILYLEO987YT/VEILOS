@@ -512,7 +512,6 @@ impl Disk {
             crate::sched::kthread::WRITE_BACK => true,
             _ => crate::security::policy::performance_here(),
         };
-        count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         let mut d = self.inner.lock();
         if !d.may_write(lba, count as u64) {
             drop(d);
@@ -520,6 +519,7 @@ impl Disk {
             return false;
         }
         let perf = perf && !d.volumes.iter().any(|&(s, e)| (s..e).contains(&lba));
+        count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         if perf {
             for i in 0..count as usize {
                 d.cache.put(lba + i as u64, &buf[i * SECTOR..(i + 1) * SECTOR], true, false);

@@ -161,7 +161,7 @@ class Vm:
         self.mark = 0
         command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "qemu64", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi",
                    "-vga", "std", "-display", "none", "-no-reboot", "-nic", "none",
-                   "-drive", "format=raw,snapshot=on,file=" + KERNEL,
+                   "-drive", "id=boot,if=none,format=raw,snapshot=on,file=" + KERNEL, "-device", "ide-hd,drive=boot,bus=ide.0,bootindex=0",
                    "-drive", "id=disk,if=none,format=raw,file=disk.img", "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
                    "-device", "qemu-xhci,id=xhci", "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"]
         for i, stick in enumerate(sticks):
@@ -217,9 +217,14 @@ class Vm:
         if self.process.poll() is None:
             self.qmp("screendump", filename=name + ".png", format="png")
 
-    def terminal(self):
+    def desktop(self):
+        self.wait(r"\S", 60)  # the kernel has started at all
         self.wait(r"gui_refresh_task started", 240)
         time.sleep(3)
+        self.terminal()
+
+    def terminal(self):
+        """A new terminal, with the keyboard."""
         self.key("meta_l", "s")
         time.sleep(2)
         self.type("terminal")
@@ -234,14 +239,12 @@ class Vm:
         self.type("run /tests/exfat1.exe")
         start = self.mark
         m = self.wait(r"exfat1: done, (\d+) failures", 400)
-        # Opening its window took the focus: back to the first terminal.
         said = [line for line in re.findall(r"^\[CONSOLE \d+\] (exfat1: .*\S)", self.log()[start:m.end()], re.M)]
         assert m.group(1) == "0", "\n".join(said)
         for e in expect:
             assert any(re.search(e, line) for line in said), "not said: %s\n%s" % (e, "\n".join(said))
-        time.sleep(1)
-        self.key("alt", "f4")
-        time.sleep(2)
+        # The program's window has the keyboard, or whatever was behind it.
+        self.terminal()
         return said
 
     def kill(self):
@@ -346,7 +349,7 @@ def admin(home, sticks):
     before = {s: digest(s) for s in sticks}
     vm = Vm(home, "Admin", sticks)
     try:
-        vm.terminal()
+        vm.desktop()
         w, f, e = mounts(vm, 3)
         fat = e[:-1] + "1"
         report = []
@@ -398,7 +401,7 @@ def admin(home, sticks):
 def performance(home, sticks):
     vm = Vm(home, "Admin", sticks)
     try:
-        vm.terminal()
+        vm.desktop()
         (w,) = mounts(vm, 1)
         vm.type("mode performance")
         time.sleep(2)
@@ -415,7 +418,7 @@ def user(home, sticks):
     before = digest(sticks[0])
     vm = Vm(home, "Standard", sticks)
     try:
-        vm.terminal()
+        vm.desktop()
         (w,) = mounts(vm, 1)
         vm.volume(w, True, r"permission denied")
         vm.program([r"all refused"])
@@ -458,7 +461,7 @@ def main():
             return False, name, [str(e)], time.monotonic() - start
 
     ok = True
-    with concurrent.futures.ThreadPoolExecutor(max(1, min(3, (os.cpu_count() or 2) // 2))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max(1, min(3, (os.cpu_count() or 2) - 1))) as pool:
         for passed, name, report, took in pool.map(one, names or list(tests)):
             ok &= passed
             print("%s %s (%d s)\n  %s" % ("PASS" if passed else "FAIL", name, took, "\n  ".join(report)), flush=True)
