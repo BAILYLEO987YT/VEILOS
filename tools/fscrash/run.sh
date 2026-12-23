@@ -53,12 +53,14 @@ jobs() {
         done
         echo "log . --seed ${s} --samples 60"
         echo "log . --seed ${s}0 --samples 60"
+        for i in f32 f16 small; do echo "fuzz $i.img --seed $s --rounds 3000"; done
         echo "damage f32.img --seed $s --rounds 1000"
         echo "damage f16.img --seed $s --rounds 1000"
     done
 }
 one() {
-    "$BIN" "$@" > "out.$$" 2>&1
+    # A crafted disk must not make the driver take all memory: a limit there.
+    ([ "$1" != fuzz ] || ulimit -v 1000000; exec "$BIN" "$@") > "out.$$" 2>&1
     local r=$?
     [ $r = 0 ] || echo "FAILED ($r): fscrash $*"
     tail -c 4000 "out.$$"

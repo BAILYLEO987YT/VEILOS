@@ -16,6 +16,7 @@
 //!   fscrash sim IMAGE [--perf] [--seed N] [--ops N] [--big] [--full]
 //!                     [--tight] [--unjournaled] [--every N] [--samples N] [--part I/N] [--verbose]
 //!   fscrash damage IMAGE [--seed N] [--rounds N]    random damage, repaired
+//!   fscrash fuzz IMAGE [--seed N] [--rounds N]      crafted boot sectors (fuzz.rs)
 //!   fscrash log DIR [--seed N] [--samples N]        the journal alone (logtest.rs)
 //!   fscrash replay IMAGE LOG [--points N] [--part I/N]   a run in QEMU (replay.rs)
 //!   fscrash recover IMAGE [--at SECTOR] [--tree]    what a start does
@@ -26,6 +27,8 @@ extern crate alloc;
 mod shims;
 mod disk;
 #[cfg(has_journal)]
+mod fuzz;
+#[cfg(has_journal)]
 mod logtest;
 #[cfg(has_journal)]
 mod replay;
@@ -34,6 +37,11 @@ pub use shims::{arch, drivers, gui, mm, net, nt, sched, security, sys, vsh};
 
 pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/fs.rs"));
+    /// Turning writing on for other disks: never here.
+    pub mod volume_writes {
+        pub fn settle(_: bool) -> bool { true }
+        pub fn end_disk(_: &str) {}
+    }
     macro_rules! none {
         ($($m:ident)*) => { $(pub mod $m {
             pub fn detect(_: &dyn crate::fs::vfs::BlockDevice) -> Option<Box<dyn crate::fs::vfs::FileSystem>> { None }
@@ -455,6 +463,8 @@ fn main() {
         "sim" => sim(image, &a),
         #[cfg(has_journal)]
         "damage" => damage(image, &a),
+        #[cfg(has_journal)]
+        "fuzz" => fuzz::run(image, &a),
         #[cfg(has_journal)]
         "log" => logtest::run(image, a.num("--seed", 1) as u64, a.num("--samples", 40)),
         #[cfg(has_journal)]

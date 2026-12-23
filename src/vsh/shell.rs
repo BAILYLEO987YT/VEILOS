@@ -1307,6 +1307,7 @@ pub fn save_for_power_off() {
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);
     crate::native::log::flush(0);
+    crate::fs::volume_writes::end_all("sleep, restart or power-off");
     crate::fs::block::flush_all();
     crate::fs::vfs::VFS.settle_all();
 }
