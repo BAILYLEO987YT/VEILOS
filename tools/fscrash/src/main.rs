@@ -16,6 +16,7 @@
 //!   fscrash sim IMAGE [--perf] [--seed N] [--ops N] [--big] [--full]
 //!                     [--tight] [--unjournaled] [--every N] [--samples N] [--part I/N] [--verbose]
 //!   fscrash damage IMAGE [--seed N] [--rounds N]    random damage, repaired
+//!   fscrash log DIR [--seed N] [--samples N]        the journal alone (logtest.rs)
 //!   fscrash recover IMAGE [--at SECTOR] [--tree]    what a start does
 //!   fscrash count IMAGE [--perf]                    writes and flushes per operation
 extern crate alloc;
@@ -23,6 +24,8 @@ extern crate alloc;
 #[macro_use]
 mod shims;
 mod disk;
+#[cfg(has_journal)]
+mod logtest;
 mod work;
 pub use shims::{drivers, gui, mm, nt, sched, security, sys, vsh};
 
@@ -100,10 +103,11 @@ fn same(w: &Work, got: &Tree, j: usize, lo: usize, hi: usize) -> Result<(), Stri
                 }
                 let versions: Vec<&Rc<Vec<u8>>> = (lo..=hi).flat_map(|k| w.after[k].values()).filter_map(|x| match x { Node::File(f, d) if f == id => Some(d), _ => None }).collect();
                 for (i, s) in b.chunks(512).enumerate() {
-// Past a version's end its last cluster is filled with zeros.
+// Past a version's end its last cluster holds zeros,
+                    // or what a longer version left there.
                     let known = versions.iter().any(|v| {
                         let x = &v[(i * 512).min(v.len())..(i * 512 + s.len()).min(v.len())];
-                        x == &s[..x.len()] && s[x.len()..].iter().all(|&b| b == 0)
+                        x == &s[..x.len()] && (x.len()..s.len()).all(|k| s[k] == 0 || versions.iter().any(|v| v.get(i * 512 + k) == Some(&s[k])))
                     });
                     if !known {
                         return Err(format!("{p}: sector {i} is from no version of it"));
@@ -437,6 +441,8 @@ fn main() {
         "sim" => sim(image, &a),
         #[cfg(has_journal)]
         "damage" => damage(image, &a),
+        #[cfg(has_journal)]
+        "log" => logtest::run(image, a.num("--seed", 1) as u64, a.num("--samples", 40)),
         "recover" => {
             shims::QUIET.store(a.flag("--quiet"), Ordering::Relaxed);
             let dev = Scratch::new(open(image), a.num("--at", 0) as u64);

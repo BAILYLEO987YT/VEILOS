@@ -48,6 +48,8 @@ jobs() {
             echo "sim tiny.img --seed ${s}6 --ops 100 --full --unjournaled --every $every $m"
             echo "sim f4k.img --seed ${s}5 --ops 150 --every $every $m"
         done
+        echo "log . --seed ${s} --samples 60"
+        echo "log . --seed ${s}0 --samples 60"
         echo "damage f32.img --seed $s --rounds 1000"
         echo "damage f16.img --seed $s --rounds 1000"
     done

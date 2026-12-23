@@ -230,8 +230,11 @@ pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool, tight: bool)
         w.names.push(what);
         // Time passes: the lazy writer, once a second.
         if rng.below(6) == 0 {
-            clock += 1000;
-            block::tick(clock);
+            // Sometimes nothing happens for a while: the log is emptied.
+            for _ in 0..[1, 3][rng.below(2)] {
+                clock += 1000;
+                block::tick(clock);
+            }
         }
         if rng.below(25) == 0 {
             let _ = block::flush_all();
