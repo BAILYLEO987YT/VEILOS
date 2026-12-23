@@ -15,9 +15,9 @@ def fail_boot(n,fw,img,inj=None,login=False,secs=0):
     else:
         m=v.wait('KERNEL PANIC',secs or 14); time.sleep(1.2)
     v.shot('fail'); p='PANIC' in v.log(); v.kill(); return p
-def to_recovery(n,fw,img,key=False,inj=None,**k):
+def to_recovery(n,fw,img,key=False,inj=None,load=40,**k):
     v=boot(n,fw,img,inj,**k)
-    if key: v.wait('SSE enabled',40); v.key('f8')
+    if key: assert v.wait('SSE enabled',load),(n,'kernel not reached'); v.key('f8')
     m=v.wait('recovery screen: .*|gui_refresh_task started|PANIC',40); assert m and 'recovery' in m.group(0),(n,fw,m and m.group(0)); time.sleep(1.2); v.shot('rec'); return v,m.group(0)
 def desktop(v,good=False,user=None):
     m=v.wait('gui_refresh_task started|PANIC',40); assert m and 'gui' in m.group(0),(v.name,m and m.group(0)); time.sleep(2.5); v.shot('login'); signin(v); r=v.wait(r'running: (\d+) elements',15); time.sleep(3); v.shot('desk')

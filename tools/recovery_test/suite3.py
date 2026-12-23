@@ -26,7 +26,7 @@ def c_full(fw):
     free=int(re.sub(r'[^0-9]','',subprocess.run(['mdir','-i',f'{img}@@{o}','::/'],capture_output=True,text=True).stdout.split('bytes free')[0].splitlines()[-1]))
     f=f'{img}.fill'; open(f,'wb').truncate(free-28*4096); r=subprocess.run(['mcopy','-i',f'{img}@@{o}',f,'::/FILL.BIN'],capture_output=True,text=True); os.remove(f)
     v,_=to_recovery(n,fw,img,key=True); restore(v,'full'); v.kill(); same=get(img,fw,'/THEMES/DARK.VSH')==bad
-    ok('disk full: the restore changes nothing',fw,filled=r.returncode==0,same=same); os.remove(img)
+    left=subprocess.run(['mdir','-/','-b','-i',f'{img}@@{off(fw,img)}','::/etc/recovery'],capture_output=True,text=True).stdout.strip(); ok('disk full: the restore changes nothing',fw,no_leftovers=left in('','::/etc/recovery/'),filled=r.returncode==0,same=same); os.remove(img)
 def c_guestsafe(fw):
     """Safe mode as the guest and as a standard account: same rights as ever."""
     n='gsafe-'+fw; img=disk(n,fw); v,_=to_recovery(n,fw,img,key=True); v.key('2'); v.key('ret'); v.wait('gui_refresh',40); time.sleep(2.5); v.key('left'); v.key('ret'); time.sleep(.7); v.key('ret'); v.wait('running:',15); time.sleep(2)

@@ -1,7 +1,7 @@
 import os; os.environ.setdefault('VKERN', os.environ['VEILOS_TEST_DIR']+'/new')
 from survey import *
 import vm as V
-def disk(name, fw, files={}, rm=(), fresh=False, kernel='new'):
+def disk(name, fw, files={}, rm=(), fresh=False, kernel=os.path.basename(os.environ['VKERN'])):
     """New kernel in front of the golden volume (accounts ann=admin, bob=standard)."""
     img=f'{OUT}/{name}.img'; new=f'{S}/{kernel}/veilos-{fw}-disk.img'; gold=f'{S}/base/gold-{fw}.img'
     subprocess.run(['cp','--sparse=always',new,img],check=True)
