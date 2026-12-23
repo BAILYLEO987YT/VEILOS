@@ -78,10 +78,13 @@ fn http<T>(s: impl Into<String>) -> Res<T> {
 #[derive(Debug)]
 struct Clock;
 
+/// The Unix time now.
 pub fn unix_now() -> Option<u64> {
+    /// The kernel's clock counts from 1601 (as Windows'), Unix time from 1970.
+    const SINCE_1601: i64 = 11_644_473_600;
     let local = crate::vsh::shell::wall_clock_cached()?;
     let utc = crate::sys::timezone::local_to_utc(crate::sys::timezone::secs_of(&local));
-    u64::try_from(utc).ok()
+    u64::try_from(utc - SINCE_1601).ok()
 }
 
 impl rustls::time_provider::TimeProvider for Clock {

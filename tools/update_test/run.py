@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""run.py BUILDS SCENARIO... [--work DIR] -- online updates in QEMU, against an
+HTTPS server on this machine. BUILDS is what build.sh made.
+
+  good      servers that can't be trusted, wrong and tampered files refused;
+            a download resumed after dropped connections and after a power cut;
+            then the update: data kept, and still there after another restart
+  panics    the new build crashes when it is tried
+  dead      the new kernel dies in its first instructions
+  hangs     the new kernel stops in its first instructions (and is reset)
+  cuts      the power goes at random moments while the update is put in place
+  full      no room to download; and the disk filled once it was ready
+  settings  the update started from Settings (pictures to look at)
+
+UEFI (OVMF), emulated CPU. Needs qemu-system-x86, ovmf, mtools, dosfstools and
+openssl. The PC's firmware can't reach GitHub here: only this server is tested.
+"""
+import argparse
+import hashlib
+import http.server
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+OVMF = "/usr/share/ovmf/OVMF.fd"
+OLD, NEW = ("aaaaaaa", 1700000000, "2023-11-14"), ("bbbbbbb", 1800000000, "2027-01-15")
+PANICS = ("ccccccc", 1800000000, "2027-01-15")
+KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus"}
+MARK = b"kept by the update test\n"
+
+
+class Bad(Exception):
+    pass
+
+
+def sh(*a):
+    r = subprocess.run(a, capture_output=True)
+    if r.returncode:
+        raise Bad("%s: %s" % (a[0], r.stderr.decode(errors="replace")))
+    return r.stdout
+
+
+# -----| the server |-----
+
+def certificates(d):
+    """A CA the guest trusts and one it doesn't; servers for each case."""
+    os.makedirs(d, exist_ok=True)
+    p = lambda n: os.path.join(d, n)
+    for ca, alg in (("ca", ["ec", "-pkeyopt", "ec_paramgen_curve:P-384"]), ("other", ["rsa:2048"])):
+        sh("openssl", "req", "-x509", "-newkey", *alg, "-nodes", "-keyout", p(ca + ".key"), "-out", p(ca + ".pem"), "-days", "3650",
+           "-subj", "/CN=VEILOS update test " + ca, "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+    sh("openssl", "x509", "-in", p("ca.pem"), "-outform", "DER", "-out", p("ca.der"))
+    for name, ca, alt, dates, alg in (
+            ("ok", "ca", "IP:10.0.2.2", [], ["ec", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+            ("ok-rsa", "ca", "IP:10.0.2.2", [], ["rsa:3072"]),
+            ("untrusted", "other", "IP:10.0.2.2", [], ["rsa:2048"]),
+            ("wrong-name", "ca", "DNS:github.com", [], ["rsa:2048"]),
+            ("expired", "ca", "IP:10.0.2.2", ["-startdate", "20200101000000Z", "-enddate", "20210101000000Z"], ["rsa:2048"])):
+        sh("openssl", "req", "-newkey", *alg, "-nodes", "-keyout", p(name + ".key"), "-out", p("csr"), "-subj", "/CN=10.0.2.2")
+        with open(p("ext"), "w") as f:
+            f.write("subjectAltName=%s\nbasicConstraints=CA:FALSE\n" % alt)
+        if dates:
+            # Only `openssl ca` takes dates (before OpenSSL 3.4).
+            with open(p("ca.cnf"), "w") as f:
+                f.write("[ca]\ndefault_ca=c\n[c]\nnew_certs_dir=%s\ndatabase=%s\nrand_serial=yes\ndefault_md=sha256\npolicy=y\n[y]\ncommonName=supplied\n" % (d, p("index")))
+            open(p("index"), "w").close()
+            sh("openssl", "ca", "-batch", "-notext", "-config", p("ca.cnf"), "-in", p("csr"), "-cert", p(ca + ".pem"), "-keyfile", p(ca + ".key"), "-out", p("crt"), "-extfile", p("ext"), *dates)
+        else:
+            sh("openssl", "x509", "-req", "-in", p("csr"), "-CA", p(ca + ".pem"), "-CAkey", p(ca + ".key"), "-out", p("crt"), "-extfile", p("ext"), "-days", "300")
+        with open(p(name + ".pem"), "wb") as f:
+            f.write(open(p("crt"), "rb").read() + open(p(ca + ".pem"), "rb").read())
+
+
+class Server:
+    """/latest/NAME redirects to /files/NAME, as GitHub does to another host."""
+
+    def __init__(self, certs):
+        self.files, self.cert = {}, "ok"
+        self.drop_every = 0  # cut the connection after this many bytes of a body
+        self.rate = 0        # bytes a second
+        self.plain = False   # redirect to http
+        self.log = []
+        contexts = {}
+        for n in ("ok", "ok-rsa", "untrusted", "wrong-name", "expired"):
+            c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            c.load_cert_chain(os.path.join(certs, n + ".pem"), os.path.join(certs, n + ".key"))
+            contexts[n] = c
+        me = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                self.request = contexts[me.cert].wrap_socket(self.request, server_side=True)
+                super().setup()
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                me.log.append((self.path, self.headers.get("Range")))
+                self.close_connection = True
+                if self.path.startswith("/latest/"):
+                    to = "/files/" + self.path[8:]
+                    self.send_response(302)
+                    self.send_header("Location", ("http://10.0.2.2:%d" % me.port if me.plain else "") + to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = me.files.get(self.path[7:])
+                if data is None:
+                    self.send_error(404)
+                    return
+                start = 0
+                if r := re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range") or ""):
+                    start = int(r[1])
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(data) - start))
+                self.end_headers()
+                sent = 0
+                while start + sent < len(data):
+                    if me.drop_every and sent >= me.drop_every:
+                        self.connection.unwrap = None
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        socket.socket(fileno=self.connection.detach()).close()
+                        return
+                    part = data[start + sent:start + sent + 65536]
+                    self.wfile.write(part)
+                    sent += len(part)
+                    if me.rate:
+                        time.sleep(len(part) / me.rate)
+
+        class Http(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, *a):
+                pass
+
+        self.http = Http(("127.0.0.1", 0), Handler)
+        self.port = self.http.server_port
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+# -----| the disk |-----
+
+class Disk:
+    def __init__(self, path):
+        self.path = path
+        with open(path, "rb") as f:
+            f.seek(1024)
+            table = f.read(128 * 128)
+        parts = [struct.unpack_from("<QQ", table, i * 128 + 32) for i in range(128) if any(table[i * 128:i * 128 + 16])]
+        self.at = max(parts)[0] * 512
+
+    def image(self):
+        return "%s@@%d" % (self.path, self.at)
+
+    def read(self, name):
+        r = subprocess.run(["mtype", "-i", self.image(), "::" + name], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+
+    def names(self, folder):
+        r = subprocess.run(["mdir", "-b", "-i", self.image(), "::" + folder], capture_output=True, text=True)
+        return {re.sub(r".*/", "", l.strip().rstrip("/")) for l in r.stdout.splitlines()} - {""}
+
+    def fsck(self):
+        part = self.path + ".part"
+        with open(self.path, "rb") as f, open(part, "wb") as o:
+            f.seek(self.at)
+            shutil.copyfileobj(f, o, 1 << 22)
+        r = subprocess.run(["fsck.fat", "-n", part], capture_output=True, text=True)
+        os.remove(part)
+        return [l for l in r.stdout.splitlines() if not l.startswith((part, "fsck.fat", "Free cluster summary", "Dirty bit is set.", " Automatically removing dirty bit."))]
+
+
+# -----| the PC |-----
+
+class Pc:
+    def __init__(self, t, name):
+        self.t, self.log = t, os.path.join(t.work, name + ".log")
+        self.sock = os.path.join(t.work, "qmp")
+        for f in (self.sock, self.log):
+            if os.path.exists(f):
+                os.remove(f)
+        self.p = subprocess.Popen(
+            ["qemu-system-x86_64", "-cpu", "qemu64", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none",
+             "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF, "-drive", "id=disk,if=none,format=raw,file=" + t.disk.path,
+             "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0,bootindex=0", "-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n,romfile=",
+             "-qmp", "unix:%s,server=on,wait=off" % self.sock, "-serial", "file:" + self.log], stdin=subprocess.DEVNULL)
+        self.f = None
+
+    def text(self):
+        return open(self.log, errors="replace").read() if os.path.exists(self.log) else ""
+
+    def wait(self, what, seconds=150, after=0, ok_panic=False):
+        """Until `what` (a regular expression) is in the log after `after`:
+        where it ends."""
+        end = time.monotonic() + seconds
+        while True:
+            t = self.text()
+            if m := re.search(what, t[after:]):
+                return after + m.end()
+            if "KERNEL PANIC" in t[after:] and not ok_panic:
+                raise Bad("a panic instead of %r: %s" % (what, self.log))
+            if time.monotonic() > end:
+                raise Bad("no %r in %d s: %s" % (what, seconds, self.log))
+            time.sleep(0.2)
+
+    def tell(self, execute, **arguments):
+        if not self.f:
+            self.s = socket.socket(socket.AF_UNIX)
+            self.s.connect(self.sock)
+            self.f = self.s.makefile()
+            self.f.readline()
+            self.tell("qmp_capabilities")
+        self.s.sendall(json.dumps({"execute": execute, "arguments": arguments}).encode())
+        while "event" in (a := json.loads(self.f.readline())):
+            pass
+        assert "error" not in a, a
+
+    def key(self, keys):
+        self.tell("send-key", keys=[{"type": "qcode", "data": k} for k in keys.split("-")], **{"hold-time": 40})
+        time.sleep(0.12)
+
+    def line(self, text):
+        for c in text:
+            self.key("shift-" + c.lower() if c.isupper() else KEYS.get(c, c))
+        self.key("ret")
+
+    def picture(self, name):
+        self.tell("screendump", filename=os.path.join(self.t.work, name + ".png"), format="png")
+
+    def desktop(self, after=0):
+        """Wait for the desktop (the account signs itself in)."""
+        at = self.wait("gui_refresh_task started", after=after)
+        time.sleep(12)
+        return at
+
+    def terminal(self):
+        self.key("meta_l-s")
+        time.sleep(2)
+        self.line("terminal")
+        time.sleep(4)
+
+    def update(self, what, expect, seconds=120):
+        """UPDATE `what`, and wait for what it says."""
+        after = len(self.text())
+        self.line("update " + what)
+        return self.wait(expect, seconds, after)
+
+    def cut(self):
+        self.p.kill()
+        self.p.wait()
+
+
+# -----| scenarios |-----
+
+class Test:
+    def __init__(self, builds, work, certs):
+        self.builds, self.work = builds, work
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        self.server = Server(certs)
+        self.storage = {"old": os.path.join(REPO, "storage"), "new": os.path.join(work, "storage")}
+        new = self.storage["new"]
+        shutil.copytree(self.storage["old"], new)
+        # What the new build changes: a file added, one replaced, many large
+        # ones (a byte past a font's end changes nothing it shows), and a
+        # setting that only a system without it gets.
+        os.makedirs(new + "/system/update-test")
+        open(new + "/system/update-test/added.txt", "wb").write(b"new\n")
+        open(new + "/LARGE.TXT", "ab").write(b"the new build's\n")
+        for n in sorted(os.listdir(new + "/FONTS"))[:40]:
+            if os.path.isfile(new + "/FONTS/" + n):
+                open(new + "/FONTS/" + n, "ab").write(b"\0")
+        os.makedirs(new + "/etc", exist_ok=True)
+        open(new + "/etc/update-test.txt", "wb").write(b"the build's\n")
+        open(new + "/config.vsh", "ab").write(b"\n// the new build's\n")
+        conf = os.path.join(work, "update.conf")
+        open(conf, "w").write("server=https://10.0.2.2:%d/latest/\nca=/etc/update-ca.der\n" % self.server.port)
+        users = os.path.join(work, "users2.vdb")
+        open(users, "w", newline="\n").write("# VEILOS users v2 - do not edit by hand\n@setup=done\nuser=rig\trole=Admin\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
+        mine = os.path.join(work, "mine.txt")
+        open(mine, "wb").write(MARK)
+        self.adds = [mine + "=/home/rig/mine.txt", mine + "=/etc/update-test.txt", conf + "=/etc/update.conf",
+                     os.path.join(certs, "ca.der") + "=/etc/update-ca.der", users + "=/etc/users2.vdb"]
+
+    def install(self, size="512M", adds=()):
+        path = os.path.join(self.work, "disk.img")
+        subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", path, "--size", size, "--boot", os.path.join(self.builds, "old/veilos-uefi.img")]
+                       + [a for s in (*self.adds, *adds) for a in ("--add", s)], check=True, stdout=subprocess.DEVNULL)
+        self.disk = Disk(path)
+        self.base_fsck = self.disk.fsck()
+
+    def release(self, who=NEW, build="new", kernel=None):
+        out = os.path.join(self.work, "release")
+        shutil.rmtree(out, ignore_errors=True)
+        b = os.path.join(self.builds, build)
+        subprocess.run([sys.executable, REPO + "/tools/mkupdate.py", out, "--kernel", kernel or b + "/VEIL-OS.boot", "--loader", b + "/loader.efi", "--commit", who[0],
+                        "--built", str(who[1]), "--date", who[2], "--storage", self.storage["new"]], check=True)
+        self.server.files = {n: open(os.path.join(out, n), "rb").read() for n in os.listdir(out)}
+        self.package = "VEILOS-update-%s.zip" % who[0]
+
+    def judge(self, new, slot=NEW[0]):
+        """Is the disk wholly the new system, or wholly the old one, the
+        people's files as they were and nothing left over?"""
+        bad, d = [], self.disk
+        have = self.storage["new" if new else "old"]
+        for folder, _, names in os.walk(self.storage["new"]):
+            for n in names:
+                rel = os.path.relpath(os.path.join(folder, n), self.storage["new"])
+                keep = rel.startswith(("etc", "config.vsh"))
+                want = os.path.join(self.storage["old"] if keep else have, rel)
+                want = open(want, "rb").read() if os.path.exists(want) else None
+                if keep and rel != "config.vsh":
+                    want = MARK
+                if d.read("/" + rel) != want:
+                    bad.append("/%s isn't the %s build's" % (rel, "new" if new else "old"))
+        if d.read("/home/rig/mine.txt") != MARK:
+            bad.append("/home/rig/mine.txt changed")
+        left = d.names("/var/update") - {"state.0", "state.1", "shipped"}
+        if left:
+            bad.append("left in /var/update: %s" % left)
+        slots = d.names("/boot")
+        if slots != ({slot} if new else set()):
+            bad.append("/boot has %s" % (slots or "nothing"))
+        bad += ["fsck.fat: " + l for l in d.fsck() if l not in self.base_fsck]
+        if bad:
+            raise Bad("; ".join(bad[:6]))
+
+    def ready(self, pc):
+        """From a terminal: find it, get it, ask for it."""
+        pc.update("check", "is available")
+        pc.update("download", r"\[UPDATE\] VEILOS \w+ \(.*\) is ready", 300)
+        pc.update("apply", "is installed when VEILOS next starts", 30)
+
+    def restart(self, pc):
+        after = len(pc.text())
+        pc.line("reboot")
+        return after
+
+    # ---
+
+    def good(self):
+        s = self.server
+        self.install()
+        self.release()
+        right = dict(s.files)
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        for cert, says in (("untrusted", "isn't from an authority"), ("wrong-name", "is for another server"), ("expired", "isn't valid at this PC's date")):
+            s.cert = cert
+            pc.update("check", "Failed: no safe connection.*" + says)
+            print("  refused:", cert)
+        s.cert, s.plain = "ok-rsa", True
+        pc.update("check", "Failed: not an https address")
+        s.plain = False
+        print("  refused: a redirect to http")
+        text = s.files["VEILOS-update.txt"]
+        s.files["VEILOS-update.txt"] = text.replace(b"built=%d" % NEW[1], b"built=1600000000")
+        pc.update("check", "is up to date")
+        print("  not offered: an older build")
+        s.files["VEILOS-update.txt"] = text
+        pc.update("check", "is available")
+        zip_ = bytearray(right[self.package])
+        zip_[len(zip_) // 2] ^= 1
+        s.files[self.package] = bytes(zip_)
+        pc.update("download", "Failed: .*SHA-256 is wrong", 300)
+        print("  refused: a tampered file (or a wrong hash: the two are the same to VEILOS)")
+        s.files[self.package] = right[self.package][:-1000]
+        pc.update("download", "Failed: the server's file is shorter", 300)
+        print("  refused: a short file")
+        # What came of the short file is a good beginning: thrown away here.
+        pc.update("cancel", "thrown away", 60)
+        s.files[self.package] = right[self.package]
+        size = len(right[self.package])
+        s.log.clear()
+        s.drop_every, s.rate = size // 4, 4 << 20
+        after = len(pc.text())
+        pc.line("update download")
+        pc.wait("connection dropped at [3-9]", 200, after)
+        print("  dropped connections, resumed:", [r for p, r in s.log if p.startswith("/files/") and p.endswith(".zip")])
+        time.sleep(1)
+        pc.cut()
+        s.drop_every = s.rate = 0
+        s.log.clear()
+        pc = Pc(self, "2")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        ranges = [r for p, r in s.log if p.startswith("/files/") and p.endswith(".zip")]
+        if not ranges[0]:
+            raise Bad("the download began again after the power cut")
+        print("  resumed after a power cut:", ranges)
+        after = self.restart(pc)
+        after = pc.wait("restarting into bbbbbbb", 200, after)
+        after = pc.wait("this is bbbbbbb from /boot/bbbbbbb", 200, after)
+        pc.wait("VEILOS was updated from aaaaaaa to bbbbbbb", 200, after)
+        time.sleep(5)
+        pc.picture("updated")
+        pc.terminal()
+        after = self.restart(pc)
+        after = pc.wait("/boot/bbbbbbb on disk .* holds the running kernel", 200, after)
+        pc.desktop(after)
+        pc.terminal()
+        pc.update("check", "is up to date: bbbbbbb")
+        pc.cut()
+        self.judge(True)
+
+    def fails(self, pc, after, why):
+        """The new build has had its try: the old one is back."""
+        after = pc.wait("VEILOS \\w+ wasn't installed: .*" + why, 400, after, ok_panic=True)
+        pc.wait("gui_refresh_task started", 200, after)
+        time.sleep(12)
+        pc.picture("back")
+        pc.cut()
+        self.judge(False)
+
+    def panics(self):
+        self.install()
+        self.release(PANICS, "panics")
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        self.fails(pc, self.restart(pc), "didn't get to a working desktop")
+
+    def broken_kernel(self, code):
+        """The new kernel, its first instructions replaced."""
+        k = bytearray(open(self.builds + "/new/VEIL-OS.boot", "rb").read())
+        entry, phoff = struct.unpack_from("<QQ", k, 24)
+        size, count = struct.unpack_from("<HH", k, 54)
+        for i in range(count):
+            kind, _, off, va, _, filesz = struct.unpack_from("<IIQQQQ", k, phoff + i * size)
+            if kind == 1 and va <= entry < va + filesz:
+                k[off + entry - va:off + entry - va + len(code)] = code
+        path = os.path.join(self.work, "broken")
+        open(path, "wb").write(k)
+        return path
+
+    def dead(self):
+        self.install()
+        self.release(kernel=self.broken_kernel(b"\x0f\x0b"))  # ud2, with no IDT: a triple fault
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        self.fails(pc, self.restart(pc), "didn't get to a working desktop")
+
+    def hangs(self):
+        self.install()
+        self.release(kernel=self.broken_kernel(b"\xeb\xfe"))  # jmp $
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = pc.wait("restarting into bbbbbbb", 200, self.restart(pc))
+        time.sleep(40)
+        if "wasn't installed" in pc.text()[after:]:
+            raise Bad("it didn't hang")
+        pc.tell("system_reset")
+        self.fails(pc, after, "didn't get to a working desktop")
+
+    def cuts(self, count=6):
+        self.install()
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = self.restart(pc)
+        pc.wait("Scheduled: aaaaaaa -> bbbbbbb", 200, after)
+        pc.cut()
+        ready = os.path.join(self.work, "ready.img")
+        shutil.copyfile(self.disk.path, ready)
+        ends = {"new": 0, "old": 0}
+        for i in range(count):
+            shutil.copyfile(ready, self.disk.path)
+            n = 0
+            # One or two cuts, then let it finish.
+            for _ in range(1 + i % 2):
+                n += 1
+                pc = Pc(self, "cut%d.%d" % (i, n))
+                pc.wait(r"(Scheduled|Applying): aaaaaaa -> bbbbbbb|\[UPDATE\] Trial", 200)
+                wait = random.uniform(0, 12)
+                time.sleep(wait)
+                state = re.findall(r"\[UPDATE\] .*", pc.text())[-1]
+                pc.cut()
+                print("  cut %d: %.1f s after the start of it (%s)" % (i, wait, state.strip()))
+            pc = Pc(self, "end%d" % i)
+            at = pc.wait("VEILOS was updated from|VEILOS \\w+ wasn't installed", 400)
+            new = "was updated" in pc.text()[at - 60:at]
+            pc.wait("gui_refresh_task started")
+            time.sleep(8)
+            pc.cut()
+            self.judge(new)
+            ends["new" if new else "old"] += 1
+        print("  every one ended whole:", ends)
+
+    def full(self):
+        filler = os.path.join(self.work, "filler")
+        with open(filler, "wb") as f:
+            f.truncate(380 << 20)
+        self.install(adds=[filler + "=/home/rig/filler"])
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        pc.update("check", "is available")
+        pc.update("download", "Failed: the disk is too full")
+        pc.cut()
+        self.judge(False)
+        print("  too full to download: refused, nothing changed")
+        # Ready, then the disk fills up before the restart.
+        self.install()
+        pc = Pc(self, "2")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        pc.tell("system_powerdown")
+        pc.wait("shutdown requested", 60)
+        time.sleep(5)
+        pc.cut()
+        free = int(re.sub(r"\D", "", re.search(r"([\d ]+) bytes free", sh("mdir", "-i", self.disk.image(), "::/").decode())[1]))
+        with open(filler, "wb") as f:
+            f.truncate(free - (1 << 20))
+        sh("mcopy", "-i", self.disk.image(), filler, "::/home/rig/filler")
+        pc = Pc(self, "3")
+        self.fails(pc, 0, "the disk is too full")
+        print("  full when it was to be installed: the old system goes on")
+
+    def settings(self):
+        self.install()
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.key("meta_l-i")
+        time.sleep(4)
+        pc.picture("settings")
+        pc.cut()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("builds")
+    ap.add_argument("scenario", nargs="+")
+    ap.add_argument("--work", default="update-test")
+    a = ap.parse_args()
+    certs = os.path.join(os.path.abspath(a.work), "certs-" + a.scenario[0])
+    shutil.rmtree(certs, ignore_errors=True)
+    certificates(certs)
+    failed = 0
+    for name in a.scenario:
+        print("== " + name, flush=True)
+        t = Test(os.path.abspath(a.builds), os.path.join(os.path.abspath(a.work), name), certs)
+        began = time.monotonic()
+        try:
+            getattr(t, name)()
+            print("%s: pass (%d s)" % (name, time.monotonic() - began), flush=True)
+        except Bad as e:
+            failed += 1
+            print("%s: FAILED: %s" % (name, e), flush=True)
+        finally:
+            subprocess.run(["pkill", "-9", "-f", os.path.join(t.work, "qmp")])
+    sys.exit(bool(failed))
+
+
+main()
