@@ -1,6 +1,6 @@
 # VEILOS browsers: getting Chromium running
 
-**Status:** B0 to B3 are done (2026-12-22): Chrome runs without a window, loads a page over HTTPS and draws it. The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
+**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It still needs `--no-sandbox`, so it isn't for everyday use (B6), and has no sound or file dialogs of its own (B5). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
 
 ## Goal
 
@@ -34,8 +34,8 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | Program | Result |
 |---|---|
 | Node 26.15.1 (V8, as in Chromium) | Before B2, compiled JavaScript, WebAssembly, worker threads, timers and file access worked; `child_process.fork`, a listener on 127.0.0.1 and `console.log` output failed. Since B2 all of them work. |
-| `chrome.exe` | Before B1, stopped at its first missing call, `RtlFormatCurrentUserKeyPath`. Since B3 it runs with its GPU, network and renderer processes, and `--headless` loads pages, runs their scripts, and prints or draws them. |
-| `content_shell.exe` (Chromium's engine with a minimal window) | Before B1, ended itself in the sandbox set-up, which `--no-sandbox` doesn't avoid: `GetProcessWindowStation` answered 0. Since B3 it shows a page, in one process. |
+| `chrome.exe` | Before B1, stopped at its first missing call, `RtlFormatCurrentUserKeyPath`. Since B3 it runs with its GPU, network and renderer processes, and `--headless` loads pages, runs their scripts, and prints or draws them. Since B4 it has its window. |
+| `content_shell.exe` (Chromium's engine with a minimal window) | Before B1, ended itself in the sandbox set-up, which `--no-sandbox` doesn't avoid: `GetProcessWindowStation` answered 0. Since B3 it shows a page, in one process, and since B4 in a window that can be used. |
 
 ### Blockers found
 
@@ -51,8 +51,8 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 8 | **Done.** Named pipe modes were ignored, and `TransactNamedPipe` and `GetNamedPipeHandleState` failed. Pipes have message mode, quotas, transactions, instance limits and disconnection (`nt/pipe.rs`). | `ipc1.exe`; Node's `fork` | B2 |
 | 9 | **Done early.** Overlapped `WSARecv` and `WSASend` finished at once or failed, and there was no `AcceptEx` or `ConnectEx`. They stay pending now (`nt/sockio.rs`). libuv can't listen without them, so this moved from B3 to B2. Still missing: completion routines, and `AcceptEx` with a first message. | `ipc1.exe`; Node's listener | B2 |
 | 10 | **Done.** There was no `dwrite.dll`, and Chromium removed its GDI text path. Now there is one, over the kernel's font engine (`win32/dwrite`), with Liberation Sans, Serif and Mono for Arial, Times New Roman and Courier New. | `win32/tests/w47` (`page1.exe`); the rig's `chrome-https` | B3 |
-| 11 | `CreateDIBSection` ignores its section argument. Chromium's software compositor shares pixels between processes this way, so windows would stay blank. | `gdi32/dib.rs` | B4 |
-| 12 | COM has no classes, and image pages aren't shared between processes, so each renderer has its own copy of what it touches of a 257 MB DLL | `kernel32/com.rs`, `nt/demand.rs` | B4, B5 |
+| 11 | **Done.** `CreateDIBSection` ignored its section argument. Chromium's software compositor shares pixels between processes this way, so windows would have stayed blank. | `win32/tests/w48` (`view1.exe`) | B4 |
+| 12 | Half done. Image pages are shared between processes now, until one is written to (`nt/demand.rs`). COM still has no classes; it names each that's asked for. Chrome goes without: sound devices, the network list, the firewall, virtual desktops, touch gestures and input methods. | The rig's logs, `[COM]` | B4, B5 |
 | 13 | File locks, job objects, `SuspendThread` and thread contexts are stubs, some of which report success | `kernel32` | B5, B6 |
 | 14 | `ntdll`'s stubs encode `mov r10, rcx` as `49 89 CA`; Windows uses `4C 8B D1`. Chromium's sandbox patches these stubs by matching their bytes. | Disassembled; the sandbox's check is from knowledge of its source, not yet seen failing | B6 |
 | 15 | **Done.** `brave.exe` and `content_shell.exe` weren't in Security Mode's W^X exemptions (`chrome.exe` and `msedge.exe` were) | `security/mode.rs` | B1 |
@@ -60,6 +60,14 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 17 | **Done.** `NtQueryObject` knew only a handle's flags. Chrome's children check that the shared memory they're given is a `Section`, and ended themselves. | `page1.exe` | B3 |
 | 18 | **Done.** Section handles had no access of their own, so one duplicated to read could still write. Chromium tests this before it trusts one. | `page1.exe` | B3 |
 | 19 | **Done.** A file's access was kept by the open file, not by each handle, so one duplicated only to read said it could write, and could. Chrome ended itself over it when it shared a cache database, on the first real site. Each file and pipe handle goes by its own access now: for reading, writing, cutting short, renaming, deleting, mapping, and being passed on. | `page1.exe` | B3 |
+| 20 | **Done.** Views of one file didn't see each other's writes, or a handle's. SQLite and LevelDB count on it. | `view1.exe` | B4 |
+| 21 | **Done.** Starting Chrome made about 20,000 disk reads of a sector or two: the relocations of `chrome.dll` were looked up again for each page, and the FAT was walked a sector at a time. Its network process gave up waiting for the browser after 15 seconds, sometimes for ever. The relocation table is kept with the image, and a long file's FAT chain is read ahead. | A page shows 17 to 22 s after Chrome starts in QEMU, and no process gave up in 6 runs | B4 |
+| 22 | **Done.** `DefWindowProc` acted on a caption button's release, which a program that draws its own frame also acts on: one click maximized Chrome and restored it. It follows the button from the press now, and the program doesn't see the release. | `win32/tests/w49` (`window1.exe`) | B4 |
+| 23 | **Done.** A window that was minimized while maximized came back at its normal size, `GetWindowPlacement` gave a maximized window's own place wrong, and `SW_RESTORE` did nothing to a maximized window. | `window1.exe` | B4 |
+| 24 | **Done.** A drag ended short of where the button was let go if the last move and the release came together, and never ended if the window manager was busy at that moment. | The rig's `chrome-window`, under load | B4 |
+| 25 | **Done.** `SetCursor`, `SetCursorPos` and `ClipCursor` reported success and did nothing, and `WM_SETCURSOR` was never sent. | `window1.exe`; pointer lock in the rig | B4 |
+| 26 | **Done.** A thread waiting for a message looked again at every timer tick, and `MsgWaitForMultipleObjectsEx` (Chrome's main loop) woke every 5 ms: an idle Chrome kept more than a CPU busy, nearly all of it in the kernel. Both sleep now until there's something, and so do waits on timers. | Idle in QEMU: from 1.28 CPUs to 0.38, for all of VEILOS | B4 |
+| 27 | **Done.** Looking for free pages side by side (each thread's stack, disk buffers) went through memory a page at a time from the bottom, with every other CPU waiting for it. With much memory in use it took more than one CPU, and Chrome's processes gave up waiting for each other. It goes 64 pages at a time. | The window showed after 17 to 18 s, now 8 to 10 | B4 |
 
 ## Approach
 
@@ -79,8 +87,8 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | **B1: starts ✅** | #2, #3, #15. The registry through `ntdll` (`NtOpenKeyEx`, `NtCreateKey`, `NtDeleteKey`, values, `RtlFormatCurrentUserKeyPath`). The 18 absent `chrome.exe` imports; those for things VEILOS doesn't have (ending a job, thread power hints, crash modules) fail and say so. Access lists and security descriptors that are really built and read (`kernel32/acl.rs`); the old calls reported success and did nothing. | The rig's `chrome` gets to "chrome.dll loaded"; `content_shell` gets past sandbox set-up | 2-4 days |
 | **B2: memory and IPC ✅** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures, which needed pending socket I/O (#9). | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window ✅** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. `GetAdaptersAddresses`. The absent load-time imports, and security descriptors from text (SDDL). | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
-| **B4: a window** | #11, `UpdateLayeredWindow`, regions, `dwmapi`, `uxtheme`, `shlwapi`, raw input, the COM classes it asks for | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
-| **B5: daily use** | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, shared image pages. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
+| **B4: a window ✅** | #11, #20 to #25, shared image pages. `UpdateLayeredWindow`, regions, frames that programs draw themselves, and which window takes the mouse. Drawing in another process's window. Pointer shapes, pointer lock, raw input, `ToUnicodeEx`. None of the COM classes Chrome asks for turned out to be needed. | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
+| **B5: daily use** | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
 | **B7: after** | An Electron app; compositing on the GPU; installers (`setup.exe`); Firefox | Each on its own | not sized |
 
@@ -92,9 +100,9 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 
 - **DirectWrite is as much as Chromium uses.** Text layout (`IDWriteTextLayout`) and the rest log their names and fail.
 - **The filesystem isn't crash-safe,** and a browser profile is many small databases written all the time. A power cut could damage more than the profile. Do the journal (V1_CHECKLIST.md) before calling B5 finished.
-- **Memory.** Up to 512 MB of kernel heap, 256 KiB of it per thread. A browser with ten tabs may have hundreds of threads. Measure in B4.
+- **Memory.** Up to 512 MB of kernel heap, 256 KiB of it per thread. A browser with ten tabs may have hundreds of threads. Measured in B4: with one page open (12 processes), the whole system uses 970 MB of 4 GB, and each further tab with a small page adds about 20 MB. Ten tabs of real sites are B5's test.
 - **Chromium changes every few weeks.** Pin one build per stage and move forward between stages.
-- **Emulation is slow** and trips Chromium's own timers: under QEMU without KVM, headless Chrome takes about two minutes to show a page, and with 2 CPUs its first network process can give up waiting (15 s) and be started again. Check on the test PC too.
+- **Emulation is slow** and trips Chromium's own timers: a process that isn't answered in 15 seconds ends itself and is started again. That was common under QEMU without KVM until #21 and #27; it hasn't been seen since, with 2 CPUs and another machine running beside it. Check on the test PC too.
 
 ## Measuring again
 
@@ -108,13 +116,17 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 
 | Target | Result |
 |---|---|
-| `ptr1` | Passes, and so do B1's to B3's tests: `--run /tests/start1.exe`, `mem1.exe`, `ipc1.exe`; `page1` is a target |
+| `ptr1` | Passes, and so do B1's to B3's tests: `--run /tests/start1.exe`, `mem1.exe`, `ipc1.exe`, and B4's, `view1.exe` and `window1.exe`; `page1` is a target |
 | `node` | All 9 checks: `console.log`, JIT, wasm, files, timers, workers, 127.0.0.1, named pipes and `fork` |
 | `content_shell` | Loads a page from a file and runs its script, in one process |
+| `content_shell-window` | The same in its window. The rig uses a mouse and keyboard as a person would, and the page says what reached it: typing, Enter, hovering, a click at the exact pixel, a link, the wheel, Page Down and Home, the pointer's shapes, and pointer lock, plain and with raw input. Closed by its button |
+| `chrome-window` | All of that in Chrome's own window, then a context menu, sizing by the corner, moving by the tab strip, maximizing and restoring, minimizing and back from the taskbar, and closing, each checked to the pixel |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |
 
-Both Chrome targets take 2 to 4 minutes; `--cpus 4` helps. Each logs what it goes without, among them: sandbox access lists on its profile folders and restricted tokens (B6), sound devices (B5), changes to the network and to the hosts file, the system proxy settings, and USB and touch devices.
+The Chrome targets take 1 to 4 minutes each; `--cpus 4` helps. Each logs what it goes without, among them: sandbox access lists on its profile folders and restricted tokens (B6), sound devices (B5), changes to the network and to the hosts file, the system proxy settings, and USB and touch devices.
+
+What a program's window still can't do, each failing and saying so: hot keys for the whole system (`RegisterHotKey`), input made up by a program (`SendInput`, which could press VEILOS's own buttons), touch and pens, a glass frame part of the way into a window, `RIDEV_NOLEGACY`, and hiding a window from screenshots. Only the program in front may move or hold the pointer.
 
 The imports:
 

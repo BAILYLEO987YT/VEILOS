@@ -44,11 +44,13 @@ mod edit;
 mod image;
 mod info;
 mod keyboard;
+mod layered;
 mod listbox;
 mod menu;
 mod message;
 mod ole;
 mod paint;
+mod rawinput;
 mod scroll;
 mod text;
 mod window;
@@ -86,6 +88,18 @@ unsafe extern "system" {
     pub(crate) fn VeilUserReply(token: u32, result: i64) -> i32;
     pub(crate) fn VeilUserDrop(token: u64, buf: *mut u16, cap: u64, chars: *mut u32) -> i32;
     pub(crate) fn VeilUserSecure(hwnd: u64, on: u32) -> i32;
+    pub(crate) fn VeilUserLook(hwnd: u64, look: *const nt_abi::WindowLook) -> i32;
+    pub(crate) fn VeilUserInfo(hwnd: u64, info: *mut nt_abi::WindowInfo) -> i32;
+    pub(crate) fn VeilUserSurface(hwnd: u64, surface: *const nt_abi::SurfaceRef) -> i32;
+    pub(crate) fn VeilUserOpenSurface(hwnd: u64, surface: *mut nt_abi::SurfaceRef) -> i32;
+    pub(crate) fn VeilUserDrag(hwnd: u64, hit: u32) -> i32;
+    pub(crate) fn VeilUserCursor(id: u64, image: *const nt_abi::cursors::CursorImage) -> i32;
+    pub(crate) fn VeilUserMouse(what: u32, at: *const [i32; 4]) -> i32;
+    pub(crate) fn VeilUserRaw(device: u64, how: u64, hwnd: u64) -> i32;
+    pub(crate) fn VeilUserWait(count: u32, handles: *const u64, all: u32, ms: u32) -> i32;
+    pub(crate) fn VeilUserAt(x: i32, y: i32, hwnd: *mut u64) -> i32;
+    pub(crate) fn VeilUserShape(hwnd: u64, rects: *const [i32; 4], count: u32) -> i32;
+    pub(crate) fn VeilUserLayer(hwnd: u64, flags: u32, alpha: u32, key: u32) -> i32;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -97,6 +111,10 @@ unsafe extern "system" {
     pub(crate) fn CreateSolidBrush(color: u32) -> u64;
     pub(crate) fn GetClipBox(hdc: u64, out: *mut [i32; 4]) -> i32;
     pub(crate) fn TextOutW(hdc: u64, x: i32, y: i32, s: *const u16, n: i32) -> Bool;
+    pub(crate) fn GdiAlphaBlend(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> Bool;
+    pub(crate) fn CombineRgn(dst: u64, a: u64, b: u64, mode: i32) -> i32;
+    pub(crate) fn GetRgnBox(rgn: u64, out: *mut [i32; 4]) -> i32;
+    pub(crate) fn GetRegionData(rgn: u64, bytes: u32, out: *mut u8) -> u32;
     pub(crate) fn GetTextExtentPoint32W(hdc: u64, s: *const u16, n: i32, out: *mut [i32; 2]) -> Bool;
     pub(crate) fn SetTextAlign(hdc: u64, align: u32) -> u32;
     pub(crate) fn GetTextMetricsW(hdc: u64, out: *mut u8) -> Bool;
@@ -259,6 +277,8 @@ pub(crate) struct Wnd {
     pub h: i32,
     /// The client area inside it: left, top, right and bottom margins.
     pub margins: [i32; 4],
+    /// What `frame` was when it was last neither minimized nor maximized.
+    pub normal_frame: [i32; 4],
     pub visible: bool,
     pub enabled: bool,
     pub minimized: bool,
@@ -279,10 +299,17 @@ pub(crate) struct Wnd {
     pub scroll: [ScrollBar; 2],
     /// A top-level window's menu bar.
     pub menu: u64,
-    /// A top-level window's client pixels (stride `stride`), and the part
-    /// drawn since it was last presented.
-    pub surface: Vec<u32>,
-    pub stride: usize,
+    /// SetLayeredWindowAttributes': LWA_* flags, alpha, colour key.
+    pub layer: Option<(u32, u8, u32)>,
+    /// Its pixels have alpha that counts (DwmExtendFrameIntoClientArea).
+    pub glass: bool,
+    /// SetWindowRgn's region (0: none), this window's to delete.
+    pub region: u64,
+    /// What the kernel was last told of it (window::publish).
+    pub look: nt_abi::WindowLook,
+    /// A top-level window's pixels, and the part drawn since it was last
+    /// presented.
+    pub surface: paint::Surface,
     pub dirty: Option<[i32; 4]>,
 }
 
@@ -310,8 +337,27 @@ impl Wnd {
         if !self.kernel || self.popup {
             return [0; 4];
         }
-        let f = crate::window::frame_margins(self.style, self.ex_style, true);
+        let mut f = crate::window::frame_margins(self.style, self.ex_style, true);
+        if self.bare() {
+            // Only the sizing borders, which on Windows nobody sees.
+            f[1] = f[0];
+        }
         [f[0].min(self.margins[0]), f[1].min(self.margins[1]), f[2].min(self.margins[2]), f[3].min(self.margins[3])]
+    }
+    /// The client area is where it's put: `normal_frame` follows.
+    pub fn set_margins(&mut self, m: [i32; 4]) {
+        self.margins = m;
+        if !self.minimized && !self.maximized {
+            self.normal_frame = self.frame();
+        }
+    }
+    /// Its client area takes in where its title bar would be
+    /// (WM_NCCALCSIZE), so it draws its own, as browsers do.
+    pub fn bare(&self) -> bool {
+        self.kernel
+            && !self.popup
+            && self.style & crate::window::WS_CAPTION == crate::window::WS_CAPTION
+            && self.margins[1] < crate::window::frame_margins(self.style, self.ex_style, true)[1]
     }
     /// Where the client area is inside the window's pixels: the non-client
     /// parts drawn there (left, top, right, bottom).
@@ -446,6 +492,14 @@ pub(crate) fn union(a: Option<[i32; 4]>, b: [i32; 4]) -> [i32; 4] {
 
 pub(crate) fn empty(r: [i32; 4]) -> bool {
     r[0] >= r[2] || r[1] >= r[3]
+}
+
+/// A POINT given by value: both halves in one register.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
 }
 
 pub(crate) fn state() -> dllrt::Guard<'static, State> {

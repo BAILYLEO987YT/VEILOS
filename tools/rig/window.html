@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VEILOS test rig: window</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #fff; height: 4000px }
+  #field { position: absolute; left: 40px; top: 30px; width: 300px; height: 30px; font-size: 16px }
+  #link { position: absolute; left: 400px; top: 35px }
+  #box { position: absolute; left: 40px; top: 120px; width: 200px; height: 100px; background: #c00000 }
+  #low { position: absolute; left: 0; top: 600px; width: 100%; height: 3000px; background: #0000c0 }
+</style>
+<input id="field"><a id="link" href="#there">a link</a><div id="box"></div><div id="low"></div>
+<script>
+  // Everything done to the page, for the rig to read in the log.
+  const say = (...a) => console.log('RIG', ...a);
+  const $ = id => document.getElementById(id);
+  const spot = id => { const r = $(id).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2].map(Math.round) };
+  // Where the page is on the screen, and its size, so the rig can point at
+  // things in it. (A browser's own parts are above the page.)
+  // Worked out from the sizes, as if its margins were the same at the sides
+  // and the bottom, until the mouse says exactly.
+  let exact;
+  addEventListener('mousemove', e => { exact = [e.screenX - e.clientX - screenX, e.screenY - e.clientY - screenY, outerWidth, outerHeight].map(Math.round) });
+  const corner = () => exact && exact[2] === outerWidth && exact[3] === outerHeight ? [screenX + exact[0], screenY + exact[1]] : [screenX + (outerWidth - innerWidth) / 2, screenY + outerHeight - innerHeight - (outerWidth - innerWidth) / 2].map(Math.round);
+  const place = why => say(why, ...corner(), innerWidth, innerHeight, 'window', screenX, screenY, outerWidth, outerHeight, 'field', ...spot('field'), 'link', ...spot('link'), 'box', ...spot('box'));
+  $('field').addEventListener('input', e => say('typed', JSON.stringify(e.target.value)));
+  $('field').addEventListener('keydown', e => { if (e.key === 'Enter') say('entered', JSON.stringify(e.target.value)) });
+  $('box').addEventListener('mousedown', e => say('down', e.button, e.offsetX, e.offsetY));
+  $('box').addEventListener('mouseup', e => say('up', e.button));
+  $('box').addEventListener('click', e => { $('box').style.background = '#00a000'; say('clicked', e.clientX, e.clientY) });
+  $('box').addEventListener('dblclick', () => say('double-clicked'));
+  $('box').addEventListener('mouseenter', () => say('over the box'));
+  $('box').addEventListener('mouseleave', () => say('off the box'));
+  addEventListener('contextmenu', () => say('context menu'));
+  addEventListener('hashchange', () => say('went to', location.hash));
+  let still;
+  addEventListener('scroll', () => { clearTimeout(still); still = setTimeout(() => say('scrolled to', Math.round(scrollY)), 200) });
+  let settled, was;
+  setInterval(() => {
+    const now = [...corner(), innerWidth, innerHeight, screenX, screenY].join();
+    // Once it's stayed the same for a moment.
+    if (now === settled && now !== was) { place('placed'); was = now }
+    settled = now;
+  }, 300);
+  // Pointer lock: L asks for it, R with the mouse's own movement (raw
+  // input), M says how far it went, U lets go.
+  let went = [0, 0], moves = 0;
+  addEventListener('mousemove', e => { if (document.pointerLockElement) { went[0] += e.movementX; went[1] += e.movementY; moves++ } });
+  document.addEventListener('pointerlockchange', () => { went = [0, 0]; moves = 0; say(document.pointerLockElement ? 'locked' : 'unlocked') });
+  document.addEventListener('pointerlockerror', () => say('no lock'));
+  addEventListener('keydown', e => {
+    if (document.activeElement === $('field')) return;
+    if (e.key === 'L') $('box').requestPointerLock();
+    if (e.key === 'R') $('box').requestPointerLock({ unadjustedMovement: true }).catch(e => say('no raw lock:', e.message));
+    if (e.key === 'M') say('moved', ...went, 'in', moves);
+    if (e.key === 'U') document.exitPointerLock();
+  });
+  addEventListener('focus', () => say('focus'));
+  addEventListener('blur', () => say('blur'));
+  document.addEventListener('visibilitychange', () => say(document.visibilityState));
+  say('ready');
+</script>

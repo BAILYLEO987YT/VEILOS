@@ -153,8 +153,7 @@ impl Look {
         match &self.shape {
             WindowShape::Mask(m) => {
                 if dw.state == WindowState::Maximized {
-                    dw.rect = dw.saved_rect;
-                    dw.state = WindowState::Normal;
+                    dw.restore();
                 }
                 dw.rect.w = m.w;
                 dw.rect.h = m.h;

@@ -613,6 +613,7 @@ pub fn set_timer(proc: &Process, h: u64, due: u64) -> NtStatus {
     let was = t.fired.swap(false, Ordering::AcqRel);
     t.period.store(period.max(0) as u32, Ordering::Release);
     t.due.store((now + ms).max(1), Ordering::Release);
+    crate::sched::futex::wake(crate::nt::io::key_of(&t.due), u32::MAX);
     if ptr_ok(prev, 1) {
         unsafe { *(prev as *mut u8) = was as u8 };
     }

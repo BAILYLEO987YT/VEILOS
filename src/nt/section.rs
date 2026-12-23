@@ -118,7 +118,17 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     let asked = if max_size != 0 { read_u64(max_size).unwrap_or(0) } else { 0 };
     let size = if asked != 0 { asked } else { shared.as_ref().map_or(0, |f| f.len()) };
     if size == 0 {
-        return if shared.is_some() { 0xC000_011Eu32 as NtStatus } else { status::INVALID_PARAMETER }; // STATUS_MAPPED_FILE_SIZE_ZERO
+        return if shared.is_some() { status::MAPPED_FILE_SIZE_ZERO } else { status::INVALID_PARAMETER };
+    }
+    if let Some(f) = shared.as_ref().filter(|f| size > f.len()) {
+        // One that can write makes its file as long as itself.
+        if !matches!(protect & 0xFF, 0x04 | 0x40) {
+            return status::SECTION_TOO_BIG;
+        }
+        let s = f.grow(size);
+        if s != status::SUCCESS {
+            return s;
+        }
     }
     let guarded = grants_nobody(attrs);
     crate::nt::ipc::create_named(proc, out, map_generic(access as u32) as u64, attrs, crate::nt::ipc::KIND_SECTION, move || {
@@ -185,6 +195,41 @@ fn view_access(protect: u32) -> u32 {
     }
 }
 
+/// Whether a section made with protection `section` can have a view with
+/// `view`: one can't write to a section that's only for reading, though it
+/// can have copies to write to.
+fn fits(section: u32, view: u32) -> bool {
+    let (section, view) = (section & 0xFF, view & 0xFF);
+    let executes = matches!(section, 0x10 | 0x20 | 0x40 | 0x80);
+    match view {
+        0x04 => matches!(section, 0x04 | 0x40),
+        0x40 => section == 0x40,
+        0x10 | 0x20 | 0x80 => executes,
+        _ => true,
+    }
+}
+
+/// NtFlushVirtualMemory(process, base*, size*, iosb*): what a view of a file
+/// changed goes to the file. A size of 0 is to the view's end.
+pub fn flush_view(proc: &Arc<Process>, process: u64, base_ptr: u64, size_ptr: u64, iosb: u64) -> NtStatus {
+    let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
+    let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !ptr_ok(iosb, 16) {
+        return status::ACCESS_VIOLATION;
+    }
+    let Some((section, from, end)) = crate::mm::address_space::with(target.cr3, || crate::nt::demand::section_at(base)) else {
+        return status::NOT_MAPPED_DATA;
+    };
+    let to = if size == 0 { end } else { from.saturating_add(size).min(end) };
+    // (Memory with no file behind it has nowhere to go.)
+    let s = match section.file.as_ref().map(|f| f.write_back(from, to)) {
+        Some(Err(_)) => status::DISK_FULL,
+        _ => status::SUCCESS,
+    };
+    unsafe { *(iosb as *mut nt_abi::IoStatusBlock) = nt_abi::IoStatusBlock { status: s as u32 as u64, information: 0 } };
+    s
+}
+
 /// Page flags for a view's protection, and whether it's copy-on-write.
 fn view_flags(protect: u32) -> (PageTableFlags, bool) {
     let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -213,6 +258,9 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
     };
     if !allows(proc, section, view_access(protect)) {
         return status::ACCESS_DENIED;
+    }
+    if !fits(sec.page_protection, protect) {
+        return status::SECTION_PROTECTION;
     }
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
     let (Some(want), Some(view)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
@@ -253,6 +301,10 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
 pub fn unmap_view(proc: &Arc<Process>, process: u64, base: u64) -> NtStatus {
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
     let base = base & !0xFFF;
+    // Sealed (veil_mem_seal): stays until the program ends.
+    if target.vad.lock().sealed_region_at(base) {
+        return status::ACCESS_DENIED;
+    }
     let removed = crate::mm::address_space::with(target.cr3, || crate::nt::demand::remove_section_view(base));
     match removed {
         Some(_) => {

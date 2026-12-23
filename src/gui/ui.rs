@@ -461,6 +461,27 @@ pub fn commit_dirty_rect(x: usize, y: usize, w: usize, h: usize) {
     }
 }
 
+/// What the screen shows there without the pointer, each pixel 0xRRGGBB (0
+/// off the desktop); None if the back buffer is being used.
+pub fn shown_at(x: i32, y: i32, w: i32, h: i32) -> Option<alloc::vec::Vec<u32>> {
+    let (sw, sh) = (screen_w() as i32, screen_h() as i32);
+    let k = crate::gui::desktop::BRIGHTNESS.load(AtomicOrd::Relaxed).clamp(10, 100) as u32 * 256 / 100;
+    let dim = |p: u32| (p & 0xFF_00FF) * k >> 8 & 0xFF_00FF | (p & 0xFF00) * k >> 8 & 0xFF00;
+    let read = |bb: *const u32| {
+        (0..w * h).map(|i| {
+            let (px, py) = (x + i % w, y + i / w);
+            if px < 0 || py < 0 || px >= sw || py >= sh { 0 } else { dim(unsafe { *bb.add((py * sw + px) as usize) }) }
+        }).collect()
+    };
+    if PAINTER_ACTIVE.load(AtomicOrd::Acquire) {
+        let bb = painter_ptr_flushed();
+        if !bb.is_null() {
+            return Some(read(bb));
+        }
+    }
+    BACK_BUFFER.try_lock()?.as_ref().map(|bb| read(bb.as_ptr()))
+}
+
 /// Back buffer -> every head the rectangle touches, through the logical GPU:
 /// split into bands and copied on every CPU (lgpu, HAL step 7C).
 fn commit_from(bb_ptr: *mut u32, x: usize, y: usize, w: usize, h: usize) {
@@ -785,6 +806,38 @@ pub fn draw_pixels_atomic(pixels: &[u32], w: u32, h: u32, x: i32, y: i32, cw: u3
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), bb_ptr.add(at), n) };
         } else if let Some(ref mut bb) = fallback {
             bb[at..at + n].copy_from_slice(src);
+        }
+    }
+}
+
+/// The same through `mix`: (the window's pixel, the one under it) to the one
+/// shown.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pixels_over(pixels: &[u32], w: u32, h: u32, x: i32, y: i32, cw: u32, ch: u32, mix: impl Fn(u32, u32) -> u32) {
+    let (w, cw, ch) = (w as usize, cw.min(w) as i32, ch.min(h) as i32);
+    if pixels.len() < w * h as usize { return; }
+    let x0 = x.max(CLIP_X.load(AtomicOrd::Relaxed).max(0));
+    let y0 = y.max(CLIP_Y.load(AtomicOrd::Relaxed).max(0));
+    let x1 = (x + cw).min(CLIP_X2.load(AtomicOrd::Relaxed)).min(screen_w() as i32);
+    let y1 = (y + ch).min(CLIP_Y2.load(AtomicOrd::Relaxed)).min(screen_h() as i32);
+    if x0 >= x1 || y0 >= y1 { return; }
+    let n = (x1 - x0) as usize;
+    let direct = PAINTER_ACTIVE.load(AtomicOrd::Acquire);
+    let ptr = if direct { painter_ptr_flushed() } else { core::ptr::null_mut() };
+    let mut lock = if !direct { Some(BACK_BUFFER.lock()) } else { None };
+    let mut fallback = lock.as_mut().and_then(|g| (**g).as_mut());
+    for py in y0..y1 {
+        let src = &pixels[(py - y) as usize * w + (x0 - x) as usize..][..n];
+        let at = py as usize * screen_w() + x0 as usize;
+        let row = if !ptr.is_null() {
+            unsafe { core::slice::from_raw_parts_mut(ptr.add(at), n) }
+        } else if let Some(ref mut bb) = fallback {
+            &mut bb[at..at + n]
+        } else {
+            return;
+        };
+        for (d, &s) in row.iter_mut().zip(src) {
+            *d = mix(s, *d);
         }
     }
 }

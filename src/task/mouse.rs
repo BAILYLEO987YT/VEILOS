@@ -137,8 +137,8 @@ pub fn add_byte_and_process(byte: u8) {
             let (dx, dy) = to_logical(dx, -dy); // PS/2 Y is inverted
             state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
             state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
-            // Not below a shorter display (desktop::clamp_to_displays).
-            (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
+            // Not below a shorter display, nor out of a program's clip.
+            (state.x, state.y) = confine(state.x, state.y);
             state.left_button  = left;
             state.right_button = right;
         } else {
@@ -168,8 +168,8 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         let (dx, dy) = to_logical(dx, dy);
         state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
         state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
-        // Not below a shorter display (desktop::clamp_to_displays).
-        (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
+        // Not below a shorter display, nor out of a program's clip.
+        (state.x, state.y) = confine(state.x, state.y);
         state.left_button = left;
         state.right_button = right;
     } else {
@@ -177,6 +177,51 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         PENDING_DY.fetch_add(-dy, Ordering::Relaxed);
         PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
+}
+
+/// The movement itself (screen directions), wherever the pointer could go:
+/// what raw input tells programs.
+static RAW_X: AtomicI32 = AtomicI32::new(0);
+static RAW_Y: AtomicI32 = AtomicI32::new(0);
+
+/// How far the mouse moved since last asked, in its own counts.
+pub fn take_raw() -> (i32, i32) {
+    (RAW_X.swap(0, Ordering::Relaxed), RAW_Y.swap(0, Ordering::Relaxed))
+}
+
+/// Where a program keeps the pointer in (ClipCursor): left, top, right,
+/// bottom. Atomics: the mouse interrupt reads it.
+static CLIP: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
+static CLIPPED: AtomicBool = AtomicBool::new(false);
+
+/// Keep the pointer inside `rect`, or let it go anywhere.
+pub fn set_clip(rect: Option<[i32; 4]>) {
+    CLIPPED.store(false, Ordering::Release);
+    let Some(r) = rect else { return };
+    for (c, v) in CLIP.iter().zip(r) {
+        c.store(v, Ordering::Relaxed);
+    }
+    CLIPPED.store(true, Ordering::Release);
+    let mut m = MOUSE_STATE.lock();
+    (m.x, m.y) = confine(m.x, m.y);
+}
+
+fn confine(x: i32, y: i32) -> (i32, i32) {
+    let (mut x, mut y) = (x, y);
+    if CLIPPED.load(Ordering::Acquire) {
+        let [l, t, r, b] = [0, 1, 2, 3].map(|i| CLIP[i].load(Ordering::Relaxed));
+        x = x.min(r - 1).max(l);
+        y = y.min(b - 1).max(t);
+    }
+    crate::gui::desktop::clamp_to_displays(x, y)
+}
+
+/// Put the pointer at (x, y), or as near as it may be.
+pub fn move_to(x: i32, y: i32) {
+    let mut m = MOUSE_STATE.lock();
+    let x = x.clamp(0, crate::gui::ui::screen_w() as i32 - 1);
+    let y = y.clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+    (m.x, m.y) = confine(x, y);
 }
 
 /// What's left over of the movement, in the mouse's own counts, below one
@@ -190,6 +235,8 @@ static REM_Y: AtomicI32 = AtomicI32::new(0);
 /// speed as at 100% (as Windows has it); the remainder carries over to the
 /// next report. ISR-safe (atomics only).
 fn to_logical(dx: i32, dy: i32) -> (i32, i32) {
+    RAW_X.fetch_add(dx, Ordering::Relaxed);
+    RAW_Y.fetch_add(dy, Ordering::Relaxed);
     let s = crate::gfx::graphics::scale() as i32;
     if s <= 1 {
         return (dx, dy);
@@ -475,8 +522,8 @@ fn process_packet(p: [u8; 3]) {
     let (mx, my) = to_logical(dx, -dy); // Y is inverted in PS/2
     state.x = (state.x + mx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
     state.y = (state.y + my).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
-    // Not below a shorter display (desktop::clamp_to_displays).
-    (state.x, state.y) = crate::gui::desktop::clamp_to_displays(state.x, state.y);
+    // Not below a shorter display, nor out of a program's clip.
+    (state.x, state.y) = confine(state.x, state.y);
     state.left_button  = left;
     state.right_button = right;
     state.dx = state.dx.saturating_add(dx);

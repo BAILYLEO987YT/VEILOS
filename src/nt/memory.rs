@@ -42,6 +42,7 @@ use crate::println;
 const STATUS_CONFLICTING_ADDRESSES: u64 = 0xC000_0018;
 const STATUS_UNABLE_TO_FREE_VM: u64 = 0xC000_001A;
 const STATUS_NOT_COMMITTED: u64 = 0xC000_002D;
+const STATUS_SECTION_PROTECTION: u64 = 0xC000_004E;
 const STATUS_INVALID_PAGE_PROTECTION: u64 = 0xC000_0045;
 const STATUS_PRIVILEGE_NOT_HELD: u64 = 0xC000_0061;
 const STATUS_FREE_VM_NOT_AT_BASE: u64 = 0xC000_009F;
@@ -650,7 +651,12 @@ impl VadSpace {
             // sections differ (MinGW's pseudo-relocations restore what this
             // returns on .data pages).
             let old = demand::page_protection(base).ok_or(STATUS_NOT_COMMITTED)?;
-            demand::protect_mapped(base, end, new_protect, e.vad_type == VadType::Mapped);
+            // A view can't be made to write to the pages it shares if it
+            // wasn't mapped to.
+            if e.vad_type == VadType::Mapped && matches!(new_protect & 0xFF, 0x04 | 0x40) && matches!(e.alloc_protect & 0xFF, 0x02 | 0x10 | 0x20) {
+                return Err(STATUS_SECTION_PROTECTION);
+            }
+            if !demand::protect_mapped(base, end, new_protect, e.vad_type != VadType::Mapped) { return Err(STATUS_NO_MEMORY); }
             old
         };
         Ok((old, base, end - base))

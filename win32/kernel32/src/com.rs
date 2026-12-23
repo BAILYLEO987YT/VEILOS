@@ -163,19 +163,51 @@ pub unsafe extern "system" fn StringFromCLSID(g: *const [u8; 16], out: *mut *mut
     S_OK
 }
 
+/// Say which class a program wanted, once for each.
+fn no_class(name: alloc::string::String) {
+    /// Hashes (FNV-1a) of those said; once full, every one is.
+    static SAID: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let hash = name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+    for slot in &SAID {
+        match slot.compare_exchange(0, hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Err(h) if h == hash => return,
+            Err(_) => {}
+            Ok(_) => break,
+        }
+    }
+    let line = alloc::format!("[COM] there is no class {name}\n\0");
+    unsafe { crate::process::OutputDebugStringA(line.as_ptr()) };
+}
+
+unsafe fn no_clsid(clsid: *const [u8; 16]) {
+    let mut text = [0u16; 39];
+    if !clsid.is_null() && unsafe { StringFromGUID2(clsid, text.as_mut_ptr(), 39) } == 39 {
+        no_class(alloc::string::String::from_utf16_lossy(&text[..38]));
+    }
+}
+
+/// The class named by an HSTRING.
+unsafe fn no_winrt_class(name: usize) {
+    let mut n = 0u32;
+    let p = unsafe { WindowsGetStringRawBuffer(name, &mut n) };
+    no_class(alloc::string::String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n as usize) }));
+}
+
 #[no_mangle]
-pub unsafe extern "system" fn CoCreateInstance(_clsid: *const u8, _outer: usize, _ctx: u32, _iid: *const u8, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn CoCreateInstance(clsid: *const [u8; 16], _outer: usize, _ctx: u32, _iid: *const u8, out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
+    unsafe { no_clsid(clsid) };
     REGDB_E_CLASSNOTREG
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn CoGetClassObject(_clsid: *const u8, _ctx: u32, _info: usize, _iid: *const u8, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn CoGetClassObject(clsid: *const [u8; 16], _ctx: u32, _info: usize, _iid: *const u8, out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
+    unsafe { no_clsid(clsid) };
     REGDB_E_CLASSNOTREG
 }
 
@@ -364,18 +396,20 @@ pub extern "system" fn RoUninitialize() {}
 
 /// No activatable classes.
 #[no_mangle]
-pub unsafe extern "system" fn RoGetActivationFactory(_class: usize, _iid: *const u8, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn RoGetActivationFactory(class: usize, _iid: *const u8, out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
+    unsafe { no_winrt_class(class) };
     REGDB_E_CLASSNOTREG
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn RoActivateInstance(_class: usize, out: *mut usize) -> HResult {
+pub unsafe extern "system" fn RoActivateInstance(class: usize, out: *mut usize) -> HResult {
     if !out.is_null() {
         unsafe { *out = 0 };
     }
+    unsafe { no_winrt_class(class) };
     REGDB_E_CLASSNOTREG
 }
 

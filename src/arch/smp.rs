@@ -542,6 +542,11 @@ pub fn reset_kernel_gs_base() {
 /// including interrupt handlers that interrupted ring 3.
 #[inline]
 pub fn cpu_index() -> usize {
+    // Reading the APIC's ID is a trip to a device (and in a virtual machine,
+    // out of it), and this is asked several times in every system call.
+    if let Some(cpu) = crate::arch::gdt::loaded_cpu() {
+        return cpu;
+    }
     let id = current_apic_id();
     if id < 256 {
         let idx = APIC_TO_CPU[id as usize].load(Ordering::Relaxed);

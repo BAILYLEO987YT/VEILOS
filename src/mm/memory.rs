@@ -580,26 +580,38 @@ impl FrameBitmap {
         None
     }
 
+    /// The first frame in `from .. to` that is free, or (`free` false) taken;
+    /// `to` if none is. Whole bitmap words at a time.
+    fn first(&self, free: bool, from: usize, to: usize) -> usize {
+        let mut at = from;
+        while at < to {
+            let word = if free { self.words[at / 64] } else { !self.words[at / 64] };
+            let rest = word >> (at % 64);
+            if rest != 0 {
+                return (at + rest.trailing_zeros() as usize).min(to);
+            }
+            at = (at / 64 + 1) * 64;
+        }
+        to
+    }
+
     /// First run of `count` free frames that starts on an `align`-frame
-    /// boundary and ends below `limit` (exclusive physical address).
+    /// boundary and ends below `limit` (exclusive physical address). The
+    /// lock is held meanwhile, and all of what's in use may lie before it.
     fn alloc_run(&mut self, count: usize, align: usize, limit: u64) -> Option<usize> {
         let max_frame = ((limit / 4096) as usize).min(self.frames);
         let mut start = 0;
-        while start + count <= max_frame {
-            if start % align != 0 {
-                start = (start / align + 1) * align;
-                continue;
+        loop {
+            start = self.first(true, start, max_frame).next_multiple_of(align);
+            let end = start.checked_add(count).filter(|&e| e <= max_frame)?;
+            let used = self.first(false, start, end);
+            if used == end {
+                for f in start..end { self.set_free(f, false); }
+                self.free -= count;
+                return Some(start);
             }
-            match (start..start + count).find(|&f| !self.is_free(f)) {
-                Some(used) => start = used + 1,
-                None => {
-                    for f in start..start + count { self.set_free(f, false); }
-                    self.free -= count;
-                    return Some(start);
-                }
-            }
+            start = used + 1;
         }
-        None
     }
 
     /// An aligned run of `LARGE_FRAMES` free frames (a 2 MiB page's) in

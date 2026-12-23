@@ -79,8 +79,6 @@ unsafe extern "system" {
     pub(crate) fn VeilPipe(op: u64, a: u64, b: u64, c: u64) -> i32;
     pub(crate) fn VeilMutex(op: u64, a: u64, b: u64) -> i32;
     pub(crate) fn VeilSysInfo(op: u64, out: u64, size: u64) -> i32;
-    pub(crate) fn VeilMapView(file: Handle, offset: u64, size: u64, out: *mut u64, flags: u64) -> i32;
-    pub(crate) fn VeilUnmapView(addr: u64) -> i32;
     pub(crate) fn NtTerminateProcess(process: Handle, status: NtStatus) -> NtStatus;
     pub(crate) fn NtWriteFile(file: Handle, event: Handle, apc: usize, apc_context: usize, iosb: *mut IoStatusBlock,
                               buffer: *const u8, length: u32, offset: *const i64, key: *const u32) -> NtStatus;
@@ -305,8 +303,6 @@ pub extern "system" fn SetConsoleOutputCP(_cp: u32) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn CloseHandle(handle: Handle) -> Bool {
-    // A file mapping lets go of its file (and contents) too.
-    mapping::closed(handle);
     check(unsafe { NtClose(handle) })
 }
 

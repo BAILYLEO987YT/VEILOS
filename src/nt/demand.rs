@@ -2,7 +2,7 @@
 // VEILOS: pages on demand (WIN32_DESIGN.md, S1 and "Virtual memory")
 // =============================================================================
 //
-// A program image, a file view or a section view is a `Region` of an address
+// A program image or a section view is a `Region` of an address
 // space: nothing is read or mapped until a page is first touched. A fault (in ring 3,
 // or the kernel touching user memory) reads that page's bytes from the file,
 // applies its base relocations if the image moved, and maps it. So a 338 MB
@@ -22,11 +22,13 @@
 // Taking pages away visits only the page tables there are, and every CPU
 // running the program forgets them before their frames go to anyone else.
 //
-// Pages of files are private to each process, even read-only ones: nothing shares them
-// yet, so N processes running one program read it N times.
+// An image's pages are read once, for every process that has it at the same
+// place (`SharedImage`): those it can't write to are the same frames in all of
+// them, and one it can, or that VirtualProtect makes writable, is copied when
+// it's touched. A view of a file maps the file's own pages (nt/file.rs).
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
@@ -60,23 +62,121 @@ pub struct Sec {
     pub chars: u32,
 }
 
+/// An image at one place in memory, for every process that has it there: its
+/// pages as they are before a program changes them, relocated.
+struct SharedImage {
+    hold: ImageHold,
+    headers: u32,
+    sections: Vec<Sec>,
+    /// How far the image moved from its preferred base.
+    delta: u64,
+    /// Empty if the image didn't move.
+    relocs: Relocs,
+    /// Frames by page RVA.
+    pages: Mutex<BTreeMap<u32, u64>>,
+    /// Held while pages are read, so each is read once.
+    reading: Mutex<()>,
+}
+
+/// Those there are, while any process has them.
+static IMAGES: Mutex<Vec<Weak<SharedImage>>> = Mutex::new(Vec::new());
+
+/// Pages read from an image's file at a time: programs run on to the next
+/// ones, and one large read takes hardly longer than a small one.
+const CLUSTER: u32 = 16;
+
+impl SharedImage {
+    /// The parts of the page at `rva` that are in the file: (where in the
+    /// page, where in the file, how many bytes).
+    fn in_file(&self, rva: u32) -> impl Iterator<Item = (usize, u64, usize)> + '_ {
+        let headers = (rva < self.headers).then(|| (0, rva as u64, self.headers.saturating_sub(rva).min(PAGE as u32) as usize));
+        headers.into_iter().chain(self.sections.iter().filter_map(move |s| {
+            // Only what's in the file; the rest is zero.
+            let raw = if s.vsize != 0 { s.raw_size.min(s.vsize) } else { s.raw_size };
+            let start = s.va.max(rva);
+            let end = s.va.saturating_add(raw).min(rva + PAGE as u32);
+            (start < end).then(|| ((start - rva) as usize, s.raw_ptr as u64 + (start - s.va) as u64, (end - start) as usize))
+        }))
+    }
+
+    /// The frame with the page at `rva`, read now if it isn't yet, with those
+    /// after it. None: memory is out.
+    fn frame(&self, rva: u32) -> Option<u64> {
+        if let Some(&phys) = self.pages.lock().get(&rva) {
+            return Some(phys);
+        }
+        let _reading = self.reading.lock();
+        let run = {
+            let pages = self.pages.lock();
+            if let Some(&phys) = pages.get(&rva) {
+                return Some(phys);
+            }
+            // Those that follow it in the file and in memory, to the end of
+            // the cluster.
+            let from = self.in_file(rva).next();
+            (1..CLUSTER - rva / PAGE as u32 % CLUSTER)
+                .take_while(|i| {
+                    let next = rva + i * PAGE as u32;
+                    !pages.contains_key(&next) && matches!((from, self.in_file(next).next()), (Some((0, a, 4096)), Some((0, b, _))) if a + *i as u64 * PAGE == b)
+                })
+                .count() as u32
+                + 1
+        };
+        let mut data = alloc::vec![0u8; (run as u64 * PAGE) as usize];
+        let file = self.hold.file();
+        if run > 1 {
+            let at = self.in_file(rva).next().map_or(0, |f| f.1);
+            let _ = file.read_at(at, &mut data);
+        }
+        let mut first = None;
+        for i in 0..run {
+            let page = rva + i * PAGE as u32;
+            let bytes = &mut data[(i as u64 * PAGE) as usize..][..PAGE as usize];
+            if run == 1 {
+                for (at, from, n) in self.in_file(page) {
+                    let _ = file.read_at(from, &mut bytes[at..at + n]);
+                }
+            } else {
+                // The read went on past what's the image's on its last page;
+                // and a page can hold two sections' ends.
+                let mut parts = self.in_file(page);
+                let end = parts.next().map_or(0, |f| f.0 + f.2);
+                bytes[end..].fill(0);
+                for (at, from, n) in parts {
+                    let _ = file.read_at(from, &mut bytes[at..at + n]);
+                }
+            }
+            if self.delta != 0 {
+                apply_relocs(file, &self.sections, &self.relocs, self.delta, page, bytes);
+            }
+            let Some(frame) = memory::allocate_frame() else { break };
+            let phys = frame.start_address().as_u64();
+            frame_bytes(phys).copy_from_slice(bytes);
+            self.pages.lock().insert(page, phys);
+            first.get_or_insert(phys);
+        }
+        first
+    }
+}
+
+impl Drop for SharedImage {
+    fn drop(&mut self) {
+        for &phys in self.pages.lock().values() {
+            memory::deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)));
+        }
+    }
+}
+
+#[allow(clippy::mut_from_ref)]
+fn frame_bytes(phys: u64) -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut((memory::get_phys_mem_offset().as_u64() + phys) as *mut u8, PAGE as usize) }
+}
+
 enum Backing {
     Image {
-        hold: ImageHold,
-        headers: u32,
-        sections: Vec<Sec>,
-        /// How far the image moved from its preferred base.
-        delta: u64,
-        /// Per page RVA: where its relocation entries are in the file, and
-        /// how many. Empty if the image didn't move.
-        relocs: BTreeMap<u32, (u64, u32)>,
+        image: Arc<SharedImage>,
         /// Linked: pages take their sections' protection, not read-write.
         linked: AtomicBool,
-    },
-    View {
-        file: Arc<SharedFile>,
-        offset: u64,
-        flags: PageTableFlags,
     },
     /// A view of a section (nt/section.rs): `offset` into it. Shared views
     /// map the section's own pages; private ones (copy-on-write) get a copy.
@@ -206,8 +306,11 @@ pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
     let mut out: Vec<Arc<SharedFile>> = Vec::new();
     for r in s.regions.lock().values() {
         let file = match &r.backing {
-            Backing::Image { hold, .. } => hold.file(),
-            Backing::View { file, flags, .. } if !flags.contains(PageTableFlags::NO_EXECUTE) => file,
+            Backing::Image { image, .. } => image.hold.file(),
+            Backing::Section { section, flags, .. } if !flags.contains(PageTableFlags::NO_EXECUTE) => match &section.file {
+                Some(f) => f.file(),
+                None => continue,
+            },
             _ => continue,
         };
         if !out.iter().any(|f| Arc::ptr_eq(f, file)) {
@@ -218,10 +321,28 @@ pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
 }
 /// Add an image at `base` to the active address space.
 pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) {
-    let relocs = if delta != 0 { index_relocs(&file, &sections, reloc_dir) } else { BTreeMap::new() };
-    let hold = ImageHold::new(file);
-    let backing = Backing::Image { hold, headers, sections, delta, relocs, linked: AtomicBool::new(false) };
-    add(base, size, backing);
+    let there = |images: &Vec<Weak<SharedImage>>| images.iter().filter_map(Weak::upgrade).find(|i| i.delta == delta && Arc::ptr_eq(i.hold.file(), &file));
+    let known = there(&IMAGES.lock());
+    let image = known.unwrap_or_else(|| {
+        let relocs = if delta != 0 { Relocs::read(&file, &sections, reloc_dir) } else { Relocs::default() };
+        let new = Arc::new(SharedImage {
+            hold: ImageHold::new(file.clone()),
+            headers,
+            sections,
+            delta,
+            relocs,
+            pages: Mutex::new(BTreeMap::new()),
+            reading: Mutex::new(()),
+        });
+        let mut images = IMAGES.lock();
+        // (Unless another process got here first meanwhile.)
+        there(&images).unwrap_or_else(|| {
+            images.retain(|i| i.strong_count() != 0);
+            images.push(Arc::downgrade(&new));
+            new
+        })
+    });
+    add(base, size, Backing::Image { image, linked: AtomicBool::new(false) });
 }
 
 /// All images linked: from now on their pages take their real protection.
@@ -232,18 +353,6 @@ pub fn images_linked() {
             linked.store(true, Ordering::Release);
         }
     }
-}
-
-/// A view of `file` from `offset` at `base`; what's past its end reads as zero.
-pub fn add_view(base: u64, size: u64, file: Arc<SharedFile>, offset: u64, writable: bool, executable: bool) {
-    let mut flags = USER;
-    if writable {
-        flags |= PageTableFlags::WRITABLE;
-    }
-    if !executable {
-        flags |= PageTableFlags::NO_EXECUTE;
-    }
-    add(base, size, Backing::View { file, offset, flags });
 }
 
 /// A view of `section` at `base` (in the active address space).
@@ -257,9 +366,14 @@ pub fn remove_section_view(base: u64) -> Option<u64> {
     remove(base, |r| r.base == base && matches!(r.backing, Backing::Section { .. })).map(|r| r.1)
 }
 
-/// Take away the view holding `addr`, and free its pages. Its (base, size).
-pub fn remove_view(addr: u64) -> Option<(u64, u64)> {
-    remove(addr, |r| matches!(r.backing, Backing::View { .. }))
+/// The section view holding `addr` in the active address space: its section,
+/// and where in that `addr` is, and the view's end.
+pub fn section_at(addr: u64) -> Option<(Arc<crate::nt::objects::SectionObject>, u64, u64)> {
+    let r = current()?.region(addr)?;
+    match &r.backing {
+        Backing::Section { section, offset, .. } => Some((section.clone(), offset + (addr - r.base), offset + r.size)),
+        _ => None,
+    }
 }
 
 fn remove(addr: u64, wanted: impl Fn(&Region) -> bool) -> Option<(u64, u64)> {
@@ -559,27 +673,35 @@ pub fn committed_bytes(cr3: u64) -> u64 {
 }
 
 /// Change the protection of [start, end) of an image or a view, whose pages
-/// have been brought in.
-pub fn protect_mapped(start: u64, end: u64, new: u32, copy_shared: bool) {
+/// have been brought in. False, and no change, if memory for copies is out.
+#[must_use]
+pub fn protect_mapped(start: u64, end: u64, new: u32, image: bool) -> bool {
     use crate::nt::memory::{PAGE_EXECUTE_WRITECOPY, PAGE_WRITECOPY};
-    let Some(s) = current() else { return };
+    let Some(s) = current() else { return false };
     let cr3 = address_space::active();
     let _entries = s.private.lock();
+    let mut enough = true;
     let write_copy = matches!(new & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
-    if write_copy && copy_shared {
-        // Writes to the section's own pages would reach everyone who maps it.
+    let writes = write_copy || matches!(new & 0xFF, 0x04 | 0x40);
+    if write_copy || image && writes {
+        // Writes to a section's own pages, or an image's, would reach
+        // everyone who has it.
         address_space::for_each_entry(cr3, start, end, |_, e| {
             if !e.flags().contains(OWNED) {
-                if let Some(copy) = memory::allocate_frame() {
-                    let phys = memory::get_phys_mem_offset().as_u64();
-                    unsafe { core::ptr::copy_nonoverlapping((phys + e.addr().as_u64()) as *const u8, (phys + copy.start_address().as_u64()) as *mut u8, PAGE as usize) };
-                    let flags = e.flags() | OWNED;
-                    e.set_addr(copy.start_address(), flags);
-                }
+                let Some(copy) = memory::allocate_frame() else {
+                    enough = false;
+                    return false;
+                };
+                frame_bytes(copy.start_address().as_u64()).copy_from_slice(frame_bytes(e.addr().as_u64()));
+                let flags = e.flags() | OWNED;
+                e.set_addr(copy.start_address(), flags);
             }
             true
         });
         let _ = address_space::flush_everywhere(cr3);
+    }
+    if !enough {
+        return false;
     }
     // The page is this process's own already, so copying on write is writing.
     let new = match new & 0xFF {
@@ -588,6 +710,7 @@ pub fn protect_mapped(start: u64, end: u64, new: u32, copy_shared: bool) {
         _ => new,
     };
     set_entries(cr3, start, end, new);
+    true
 }
 
 // -----| faults |-----
@@ -714,10 +837,28 @@ fn bring_in(s: &Space, page: u64, take_guard: bool) -> (Touch, bool) {
         }
         return (Touch::Mapped, true);
     }
+    // A page of an image that can't be written to is everyone's.
+    if let Backing::Image { image, linked } = &r.backing {
+        let rva = (page - r.base) as u32;
+        let flags = image_flags(&image.sections, rva, linked.load(Ordering::Acquire));
+        if !flags.contains(PageTableFlags::WRITABLE) {
+            let Some(phys) = image.frame(rva) else { return REFUSED };
+            let _entries = s.private.lock();
+            if let Some(e) = entry(cr3, page) {
+                return (held(e, false), false);
+            }
+            if r.gone.load(Ordering::Acquire) || !map(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)), flags) {
+                return REFUSED;
+            }
+            return (Touch::Mapped, true);
+        }
+    }
     let Some(frame) = zeroed_frame(page) else { return REFUSED };
-    let phys = memory::get_phys_mem_offset().as_u64() + frame.start_address().as_u64();
-    let bytes = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, PAGE as usize) };
-    let flags = fill(&r, page, bytes);
+    let bytes = frame_bytes(frame.start_address().as_u64());
+    let Some(flags) = fill(&r, page, bytes) else {
+        memory::deallocate_frame(frame);
+        return REFUSED;
+    };
     // Another thread may have got here while the disk was read.
     let _entries = s.private.lock();
     if let Some(e) = entry(cr3, page) {
@@ -742,48 +883,22 @@ fn zeroed_frame(page: u64) -> Option<PhysFrame<Size4KiB>> {
     Some(frame)
 }
 
-/// The contents of `page` into `bytes`; the protection it should have.
-fn fill(r: &Region, page: u64, bytes: &mut [u8]) -> PageTableFlags {
+/// This process's own copy of `page` into `bytes`; the protection it should
+/// have. None: memory is out.
+fn fill(r: &Region, page: u64, bytes: &mut [u8]) -> Option<PageTableFlags> {
     match &r.backing {
         Backing::Section { section, offset, flags, .. } => {
-            if let Some(phys) = section.frame(((offset + (page - r.base)) / PAGE) as usize) {
-                let src = unsafe { core::slice::from_raw_parts((memory::get_phys_mem_offset().as_u64() + phys) as *const u8, PAGE as usize) };
-                bytes.copy_from_slice(src);
-            }
-            *flags
+            let phys = section.frame(((offset + (page - r.base)) / PAGE) as usize)?;
+            bytes.copy_from_slice(frame_bytes(phys));
+            Some(*flags)
         }
-        Backing::View { file, offset, flags } => {
-            let _ = file.read_at(offset + (page - r.base), bytes);
-            *flags
-        }
-        Backing::Image { hold, headers, sections, delta, relocs, linked } => {
-            let file = hold.file();
+        Backing::Image { image, linked } => {
             let rva = (page - r.base) as u32;
-            let flags = image_flags(sections, rva, linked.load(Ordering::Acquire));
-            if rva < *headers {
-                let n = (*headers - rva).min(PAGE as u32) as usize;
-                let _ = file.read_at(rva as u64, &mut bytes[..n]);
+            // (Zeros need no copy.)
+            if image.in_file(rva).next().is_some() {
+                bytes.copy_from_slice(frame_bytes(image.frame(rva)?));
             }
-            for s in sections {
-                let span = s.vsize.max(s.raw_size);
-                let (lo, hi) = (s.va, s.va.saturating_add(span));
-                if rva + PAGE as u32 <= lo || rva >= (hi as u64).next_multiple_of(PAGE) as u32 {
-                    continue;
-                }
-                // Only what's in the file; the rest stays zero.
-                let raw = if s.vsize != 0 { s.raw_size.min(s.vsize) } else { s.raw_size };
-                let start = lo.max(rva);
-                let end = (lo + raw).min(rva + PAGE as u32);
-                if start < end {
-                    let at = (start - rva) as usize;
-                    let from = s.raw_ptr as u64 + (start - lo) as u64;
-                    let _ = file.read_at(from, &mut bytes[at..at + (end - start) as usize]);
-                }
-            }
-            if *delta != 0 {
-                apply_relocs(file, sections, relocs, *delta, rva, bytes);
-            }
-            flags
+            Some(image_flags(&image.sections, rva, linked.load(Ordering::Acquire)))
         }
     }
 }
@@ -829,8 +944,8 @@ pub fn page_protection(addr: u64) -> Option<u32> {
     }
     let r = current()?.region(page)?;
     Some(flags_to_protect(match &r.backing {
-        Backing::View { flags, .. } | Backing::Section { flags, .. } => *flags,
-        Backing::Image { sections, linked, .. } => image_flags(sections, (page - r.base) as u32, linked.load(Ordering::Acquire)),
+        Backing::Section { flags, .. } => *flags,
+        Backing::Image { image, linked } => image_flags(&image.sections, (page - r.base) as u32, linked.load(Ordering::Acquire)),
     }))
 }
 
@@ -838,9 +953,8 @@ pub fn page_protection(addr: u64) -> Option<u32> {
 pub fn mapped_file(addr: u64) -> Option<alloc::string::String> {
     let r = current()?.region(addr)?;
     match &r.backing {
-        Backing::Image { hold, .. } => Some(hold.path()),
-        Backing::View { file, .. } => Some(file.path()),
-        Backing::Section { section, .. } => section.file.as_ref().map(|f| f.path()),
+        Backing::Image { image, .. } => Some(image.hold.path()),
+        Backing::Section { section, .. } => section.file.as_ref().map(|f| f.file().path()),
     }
 }
 
@@ -860,10 +974,8 @@ pub fn working_set_page(addr: u64) -> u64 {
     if !flags.contains(USER) {
         return 0;
     }
-    // Images and file views are copied into each process; only a section's
-    // pages are the same ones everywhere.
-    let shared = !flags.contains(OWNED)
-        && current().and_then(|s| s.region(page)).is_some_and(|r| matches!(r.backing, Backing::Section { .. }));
+    // A section's pages and an image's, but for the copies.
+    let shared = !flags.contains(OWNED) && current().and_then(|s| s.region(page)).is_some();
     1 | 1 << 1 | (crate::nt::memory::flags_to_protect(flags) as u64 & 0x7FF) << 4 | (shared as u64) << 15
 }
 
@@ -871,65 +983,83 @@ fn rva_to_file(sections: &[Sec], rva: u32) -> Option<u64> {
     sections.iter().find(|s| rva >= s.va && rva < s.va + s.raw_size).map(|s| s.raw_ptr as u64 + (rva - s.va) as u64)
 }
 
-/// Walk the relocation table once for where each page's entries are.
-fn index_relocs(file: &SharedFile, sections: &[Sec], dir: Option<(u32, u32)>) -> BTreeMap<u32, (u64, u32)> {
-    let mut index = BTreeMap::new();
-    let Some((rva, size)) = dir else { return index };
-    let Some(start) = rva_to_file(sections, rva) else { return index };
-    let mut off = 0u64;
-    while off + 8 <= size as u64 {
-        let mut h = [0u8; 8];
-        if !matches!(file.read_at(start + off, &mut h), Ok(8)) {
-            break;
-        }
-        let page = u32::from_le_bytes(h[0..4].try_into().unwrap());
-        let block = u32::from_le_bytes(h[4..8].try_into().unwrap());
-        if block < 8 {
-            break;
-        }
-        index.insert(page, (start + off + 8, (block - 8) / 2));
-        off += block as u64;
-    }
-    index
+/// An image's relocation table, kept while the image is: every page brought
+/// in needs its own entries and those of the page before it, and reading them
+/// from the file each time made thousands of small reads of a large image.
+#[derive(Default)]
+struct Relocs {
+    table: Vec<u8>,
+    /// Per page RVA: where its entries start in the table, and how many bytes.
+    index: BTreeMap<u32, (usize, usize)>,
 }
 
-fn apply_relocs(file: &SharedFile, sections: &[Sec], relocs: &BTreeMap<u32, (u64, u32)>, delta: u64, rva: u32, bytes: &mut [u8]) {
+impl Relocs {
+    fn read(file: &SharedFile, sections: &[Sec], dir: Option<(u32, u32)>) -> Relocs {
+        let mut r = Relocs::default();
+        let Some((rva, size)) = dir else { return r };
+        let Some(start) = rva_to_file(sections, rva) else { return r };
+        // The header can claim any size: no more than the file has.
+        let size = (size as u64).min(file.len().saturating_sub(start)) as usize;
+        if r.table.try_reserve_exact(size).is_err() {
+            crate::serial_println!("[DEMAND] no memory for a relocation table of {} KiB", size / 1024);
+            return r;
+        }
+        r.table.resize(size, 0);
+        let got = file.read_at(start, &mut r.table).unwrap_or(0);
+        r.table.truncate(got);
+        let mut off = 0;
+        while let Some(h) = r.table.get(off..off + 8) {
+            let page = u32::from_le_bytes(h[0..4].try_into().unwrap());
+            let block = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+            if block < 8 {
+                break;
+            }
+            let end = (off + block).min(r.table.len());
+            r.index.insert(page, (off + 8, (end - off - 8) & !1));
+            off += block;
+        }
+        r
+    }
+
+    /// The entries of the page at `rva`: type << 12 | offset in the page.
+    fn of(&self, rva: u32) -> impl Iterator<Item = u16> + '_ {
+        let (at, n) = self.index.get(&rva).copied().unwrap_or((0, 0));
+        self.table[at..at + n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
+    }
+}
+
+fn apply_relocs(file: &SharedFile, sections: &[Sec], relocs: &Relocs, delta: u64, rva: u32, bytes: &mut [u8]) {
     const HIGHLOW: u16 = 3;
     const DIR64: u16 = 10;
-    if let Some(&(at, n)) = relocs.get(&rva) {
-        for e in entries(file, at, n) {
-            let off = (e & 0xFFF) as usize;
-            match e >> 12 {
-                DIR64 if off + 8 <= bytes.len() => {
-                    let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()).wrapping_add(delta);
-                    bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
-                }
-                // Starts here and ends on the next page: this page's part.
-                DIR64 => {
-                    if let Some(v) = moved_value(file, sections, rva + off as u32, delta) {
-                        let n = bytes.len() - off;
-                        bytes[off..].copy_from_slice(&v.to_le_bytes()[..n]);
-                    }
-                }
-                HIGHLOW if off + 4 <= bytes.len() => {
-                    let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()).wrapping_add(delta as u32);
-                    bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                _ => {}
+    for e in relocs.of(rva) {
+        let off = (e & 0xFFF) as usize;
+        match e >> 12 {
+            DIR64 if off + 8 <= bytes.len() => {
+                let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()).wrapping_add(delta);
+                bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
             }
+            // Starts here and ends on the next page: this page's part.
+            DIR64 => {
+                if let Some(v) = moved_value(file, sections, rva + off as u32, delta) {
+                    let n = bytes.len() - off;
+                    bytes[off..].copy_from_slice(&v.to_le_bytes()[..n]);
+                }
+            }
+            HIGHLOW if off + 4 <= bytes.len() => {
+                let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()).wrapping_add(delta as u32);
+                bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            _ => {}
         }
     }
     // Started on the page before and ends on this one: this page's part.
-    if rva >= PAGE as u32 {
-        if let Some(&(at, n)) = relocs.get(&(rva - PAGE as u32)) {
-            for e in entries(file, at, n) {
-                let off = (e & 0xFFF) as usize;
-                if e >> 12 == DIR64 && off + 8 > PAGE as usize {
-                    if let Some(v) = moved_value(file, sections, rva - PAGE as u32 + off as u32, delta) {
-                        let n = off + 8 - PAGE as usize;
-                        bytes[..n].copy_from_slice(&v.to_le_bytes()[8 - n..]);
-                    }
-                }
+    let Some(before) = rva.checked_sub(PAGE as u32) else { return };
+    for e in relocs.of(before) {
+        let off = (e & 0xFFF) as usize;
+        if e >> 12 == DIR64 && off + 8 > PAGE as usize {
+            if let Some(v) = moved_value(file, sections, before + off as u32, delta) {
+                let n = off + 8 - PAGE as usize;
+                bytes[..n].copy_from_slice(&v.to_le_bytes()[8 - n..]);
             }
         }
     }
@@ -940,10 +1070,4 @@ fn moved_value(file: &SharedFile, sections: &[Sec], rva: u32, delta: u64) -> Opt
     let mut b = [0u8; 8];
     let from = rva_to_file(sections, rva)?;
     matches!(file.read_at(from, &mut b), Ok(8)).then(|| u64::from_le_bytes(b).wrapping_add(delta))
-}
-
-fn entries(file: &SharedFile, at: u64, n: u32) -> Vec<u16> {
-    let mut raw = alloc::vec![0u8; n as usize * 2];
-    let _ = file.read_at(at, &mut raw);
-    raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }

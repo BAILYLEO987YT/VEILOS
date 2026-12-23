@@ -444,6 +444,18 @@ impl FatFileSystem {
 
     /// The clusters of the chain starting at `start` (empty for 0).
     fn chain(&self, dev: &dyn BlockDevice, start: u32) -> Result<Vec<u32>, VfsError> {
+        // A long chain (a large file's, not a folder's) runs on through the
+        // FAT: more than a sector of it read, and where it goes
+        // from one sector to the next, those that follow are read along, one
+        // command for what would take a hundred. (More at a time than the
+        // disk's cache takes: it would push out all the cache is for.)
+        const AHEAD: u32 = 128;
+        let width = match self.fat_type {
+            FatType::Fat12 => 0,
+            FatType::Fat16 => 2,
+            FatType::Fat32 => 4,
+        };
+        let (mut ahead, mut ahead_from, mut last) = (Vec::new(), 0u32, 0u32);
         let mut out = Vec::new();
         let mut c = start;
         while self.valid_cluster(c) {
@@ -452,7 +464,24 @@ impl FatFileSystem {
                 return Err(VfsError::ReadError);
             }
             out.push(c);
-            let next = self.fat_get(dev, c)?;
+            let off = c as usize * width;
+            let sector = (off / SECTOR) as u32;
+            let held = (ahead.len() / SECTOR) as u32;
+            if width != 0 && out.len() * width > SECTOR && sector == last + 1 && sector >= ahead_from + held && sector < self.sectors_per_fat {
+                let n = AHEAD.min(self.sectors_per_fat - sector);
+                ahead.resize(n as usize * SECTOR, 0u8);
+                if !dev.read_sectors((self.reserved + sector) as u64, n, ahead.as_mut_ptr() as u64) {
+                    return Err(VfsError::ReadError);
+                }
+                ahead_from = sector;
+            }
+            last = sector;
+            let i = off.wrapping_sub(ahead_from as usize * SECTOR);
+            let next = match ahead.get(i..i.saturating_add(width)) {
+                Some(e) if width == 2 => le16(e, 0) as u32,
+                Some(e) if width == 4 => le32(e, 0) & 0x0FFF_FFFF,
+                _ => self.fat_get(dev, c)?,
+            };
             if self.is_end(next) {
                 break;
             }

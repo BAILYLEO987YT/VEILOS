@@ -8,6 +8,8 @@
 
 #![no_std]
 
+pub mod cursors;
+pub mod raw;
 pub mod tz;
 pub mod kbd;
 
@@ -210,6 +212,15 @@ pub mod status {
     pub const OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
     pub const OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
     pub const OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
+    /// A section would be larger than its file, which it can't make longer.
+    pub const SECTION_TOO_BIG: NtStatus = 0xC000_0040u32 as i32;
+    /// A view would allow what its section doesn't.
+    pub const SECTION_PROTECTION: NtStatus = 0xC000_004Eu32 as i32;
+    /// The file has nothing to map.
+    pub const MAPPED_FILE_SIZE_ZERO: NtStatus = 0xC000_011Eu32 as i32;
+    pub const NOT_MAPPED_DATA: NtStatus = 0xC000_0088u32 as i32;
+    /// The file can't be cut short while it's mapped.
+    pub const USER_MAPPED_FILE: NtStatus = 0xC000_0243u32 as i32;
     pub const DISK_FULL: NtStatus = 0xC000_007Fu32 as i32;
     pub const OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
     pub const FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as i32;
@@ -318,7 +329,9 @@ pub mod sys {
     pub const VEIL_USER_CREATE_WINDOW: u32 = BASE + 36;
     /// VEIL_USER_DESTROY_WINDOW(hwnd).
     pub const VEIL_USER_DESTROY_WINDOW: u32 = BASE + 37;
-    /// VEIL_USER_SHOW_WINDOW(hwnd, show: 0 hide, 1 show, 2 minimize, 3 maximize, 4 show without focus).
+    /// VEIL_USER_SHOW_WINDOW(hwnd, show: 0 hide, 1 show, 2 minimize, 3 maximize,
+    /// 4 show without focus, 5 back to its own size and place). Shown again
+    /// (1, 4), a window that was maximized still is.
     pub const VEIL_USER_SHOW_WINDOW: u32 = BASE + 38;
     /// VEIL_USER_SET_TEXT(hwnd, title: *const u16).
     pub const VEIL_USER_SET_TEXT: u32 = BASE + 39;
@@ -351,11 +364,7 @@ pub mod sys {
     pub const VEIL_CLIP_GET: u32 = BASE + 50;
     /// VEIL_REG(call: *mut reg::RegCall): the registry; returns a Win32 error.
     pub const VEIL_REG: u32 = BASE + 51;
-    /// VEIL_MAP_VIEW(file, offset, size, out*, flags): a view of a file brought
-    /// in as it's touched. Flags: 1 private copy, writable; 2 executable.
-    pub const VEIL_MAP_VIEW: u32 = BASE + 52;
-    /// VEIL_UNMAP_VIEW(addr).
-    pub const VEIL_UNMAP_VIEW: u32 = BASE + 53;
+    // (52 and 53 were for views of files, which are sections' now.)
     /// VEIL_NAME_OBJECT(handle, name*, kind). Kinds: 1 event, 2 mutex, 3 semaphore.
     pub const VEIL_NAME_OBJECT: u32 = BASE + 54;
     /// VEIL_OPEN_NAMED(name*, kind, out*).
@@ -517,7 +526,51 @@ pub mod sys {
     pub const VEIL_TOKEN: u32 = BASE + 111;
     /// NtCompareObjects(first, second): SUCCESS or NOT_SAME_OBJECT.
     pub const NT_COMPARE_OBJECTS: u32 = BASE + 112;
-    pub const END: u32 = BASE + 113;
+    /// NtFlushVirtualMemory(process, base*, size*, iosb*): what a view changed
+    /// goes to its file.
+    pub const NT_FLUSH_VIRTUAL_MEMORY: u32 = BASE + 113;
+    /// VEIL_USER_LOOK(hwnd, look: *const WindowLook): what the desktop and
+    /// other programs should know of the caller's window.
+    pub const VEIL_USER_LOOK: u32 = BASE + 114;
+    /// VEIL_USER_INFO(hwnd, info: *mut WindowInfo): of any top-level window.
+    pub const VEIL_USER_INFO: u32 = BASE + 115;
+    /// VEIL_USER_SURFACE(hwnd, surface: *const SurfaceRef): the section the
+    /// caller's window's pixels are in.
+    pub const VEIL_USER_SURFACE: u32 = BASE + 116;
+    /// VEIL_USER_OPEN_SURFACE(hwnd, surface: *mut SurfaceRef): a handle to
+    /// it, for the window's program and those it started. `serial` going in
+    /// is the one already had (0: none): if it's still that, no handle.
+    pub const VEIL_USER_OPEN_SURFACE: u32 = BASE + 117;
+    /// VEIL_USER_DRAG(hwnd, hit): the desktop moves (HTCAPTION) or resizes
+    /// (HTLEFT to HTBOTTOMRIGHT) the caller's window with the pointer until
+    /// the button is let go. 0: is it still? (PENDING, or not SUCCESS.)
+    pub const VEIL_USER_DRAG: u32 = BASE + 118;
+    /// VEIL_USER_LAYER(hwnd, LAYER_* flags, alpha, colour key pixel): how the
+    /// caller's window is blended with what's under it.
+    pub const VEIL_USER_LAYER: u32 = BASE + 119;
+    /// VEIL_USER_SHAPE(hwnd, rects: *const [i32; 4], count): the parts of the
+    /// caller's window's pixels that show and take the mouse (null: all).
+    pub const VEIL_USER_SHAPE: u32 = BASE + 120;
+    /// VEIL_USER_AT(x, y, hwnd: *mut u64): the program window on top there on
+    /// the screen; 0 if none is, or something of the desktop's.
+    pub const VEIL_USER_AT: u32 = BASE + 121;
+    /// VEIL_USER_CURSOR(id, image: *const cursors::CursorImage): the pointer
+    /// over the calling thread's windows: a standard one, `image` if that's
+    /// given, or none (0).
+    pub const VEIL_USER_CURSOR: u32 = BASE + 122;
+    /// VEIL_USER_MOUSE(what, at: *const [i32; 4]): 0 puts the pointer at
+    /// at[0], at[1]; 1 keeps it inside the rectangle (null: anywhere). For
+    /// the program in front only.
+    pub const VEIL_USER_MOUSE: u32 = BASE + 123;
+    /// VEIL_USER_RAW(device: raw::MOUSE or KEYBOARD, how: raw::OFF, IN_FRONT
+    /// or ALWAYS, hwnd): WM_INPUT for the calling process, to `hwnd`, or (0)
+    /// to its window in front.
+    pub const VEIL_USER_RAW: u32 = BASE + 124;
+    /// VEIL_USER_WAIT(count, handles, all, timeout_ms): sleep until one of the
+    /// objects (or all of them) is signalled, as NtWaitForMultipleObjects
+    /// has it, or there's something in the thread's message queue (count).
+    pub const VEIL_USER_WAIT: u32 = BASE + 125;
+    pub const END: u32 = BASE + 126;
 }
 
 /// The one user's SID, as text (the registry's name for their keys).
@@ -842,6 +895,56 @@ pub struct WindowPlace {
     pub w: u32,
     pub h: u32,
 }
+
+/// What user32 knows of a top-level window and the kernel doesn't.
+#[repr(C)]
+#[derive(Default, Clone, Copy, PartialEq)]
+pub struct WindowLook {
+    /// Its window rectangle around its pixels, and its client area inside
+    /// them: left, top, right, bottom.
+    pub frame: [i32; 4],
+    pub inset: [i32; 4],
+    pub owner: u64,
+    pub style: u32,
+    pub ex_style: u32,
+    /// It draws its own title bar and borders: none from the desktop.
+    pub bare: u32,
+    pub reserved: u32,
+}
+
+/// A top-level window, for any program.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WindowInfo {
+    pub look: WindowLook,
+    /// Its pixels on the screen.
+    pub place: WindowPlace,
+    pub pid: u32,
+    pub tid: u32,
+    /// On the desktop: 0 normal, 1 minimized (or hidden), 2 maximized.
+    pub state: u32,
+    pub reserved: u32,
+    /// Where they are when it's neither minimized nor maximized.
+    pub normal: WindowPlace,
+}
+
+/// A window's pixels, 0xAARRGGBB, `stride` to a row, in a section.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct SurfaceRef {
+    pub section: u64,
+    pub stride: u32,
+    pub rows: u32,
+    /// Another one each time the window gets a new section.
+    pub serial: u32,
+    pub reserved: u32,
+}
+
+/// VEIL_USER_LAYER's flags, LWA_COLORKEY and LWA_ALPHA's values and one for
+/// UpdateLayeredWindow's ULW_ALPHA: pixels with alpha, premultiplied.
+pub const LAYER_KEY: u32 = 1;
+pub const LAYER_ALPHA: u32 = 2;
+pub const LAYER_PIXELS: u32 = 4;
 
 /// MSG, as Windows lays it out.
 #[repr(C)]

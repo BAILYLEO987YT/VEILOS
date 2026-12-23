@@ -140,7 +140,11 @@ impl KeyboardLayout for Active {
 
 /// What `key` types in layout `i` with Shift and AltGr as given.
 pub fn char_of(i: usize, key: KeyCode, shift: bool, altgr: bool) -> Option<char> {
-    let m = Modifiers { lshift: shift, alt_gr: altgr, ..Modifiers::default() };
+    char_with(i, key, shift, altgr, false)
+}
+
+fn char_with(i: usize, key: KeyCode, shift: bool, altgr: bool, caps: bool) -> Option<char> {
+    let m = Modifiers { lshift: shift, alt_gr: altgr, capslock: caps, ..Modifiers::default() };
     match fixed(i, key, &m, HandleControl::Ignore) {
         DecodedKey::Unicode(c) => Some(if c == '\n' { '\r' } else { c }),
         DecodedKey::RawKey(_) => None,
@@ -156,20 +160,6 @@ fn is_dead(i: usize, key: KeyCode, ch: char) -> bool {
         FR => matches!((key, ch), (KeyCode::Oem4, '^' | '¨') | (KeyCode::Key2, '~') | (KeyCode::Key7, '`')),
         _ => false,
     }
-}
-
-/// The accented letter a dead key makes with `base`.
-fn combine(dead: char, base: char) -> Option<char> {
-    let (from, to) = match dead {
-        '^' => ("aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
-        '´' => ("aeiouyAEIOUY", "áéíóúýÁÉÍÓÚÝ"),
-        '`' => ("aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
-        '¨' => ("aeiouyAEIOUY", "äëïöüÿÄËÏÖÜŸ"),
-        '~' => ("anoANO", "ãñõÃÑÕ"),
-        _ => return None,
-    };
-    let at = from.chars().position(|c| c == base)?;
-    to.chars().nth(at)
 }
 
 /// A character `key` typed, through the dead keys: what to type (none
@@ -193,7 +183,7 @@ pub fn typed(key: KeyCode, ch: char) -> (Option<char>, Option<char>) {
         Some(d) if ch == ' ' => (None, Some(d)),
         // Backspace, Enter, Esc: the dead key is let go.
         Some(_) if ch.is_control() => (None, Some(ch)),
-        Some(d) => match combine(d, ch) {
+        Some(d) => match nt_abi::kbd::combine(d, ch) {
             Some(c) => (None, Some(c)),
             None => (Some(d), Some(ch)),
         },
@@ -374,6 +364,26 @@ pub fn map_virtual_key(code: u32, kind: u32) -> u32 {
         }
         _ => 0,
     }
+}
+
+/// What virtual key `code` types in layout `i` (nt_abi::kbd::query::CHAR):
+/// the character, or 0, and whether it's a dead key.
+pub fn char_of_vk(i: usize, code: u32, shift: bool, altgr: bool, caps: bool) -> [i32; 2] {
+    let i = i.min(LAYOUTS.len() - 1);
+    for scan in 1u8..0x80 {
+        let Some(key) = key_of_scan(scan, false) else { continue };
+        if crate::nt::user::is_numpad(key) || crate::nt::user::physical_vk(key).map(|p| vk(i, key, p)) != Some(code) {
+            continue;
+        }
+        // (A key that types nothing with AltGr doesn't type what it does
+        // without.)
+        let Some(c) = char_with(i, key, shift, altgr, caps) else { return [0, 0] };
+        if altgr && Some(c) == char_with(i, key, shift, false, caps) {
+            return [0, 0];
+        }
+        return [c as i32, is_dead(i, key, c) as i32];
+    }
+    [0, 0]
 }
 
 /// VkKeyScan(ch) with the layout in use: the virtual key in the low byte,

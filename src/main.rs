@@ -1436,7 +1436,7 @@ async fn gui_refresh_task() {
         // The pointer's shape for what is under it (gui::pointer): worked
         // out again when it moves or something was drawn under it; a new
         // shape is drawn as a move would be.
-        let cursor_moved = if cursor_moved || ui_dirty {
+        let cursor_moved = if crate::gui::pointer::take_chosen() || cursor_moved || ui_dirty {
             crate::gui::pointer::update(mx as i32, my as i32) | cursor_moved
         } else {
             cursor_moved

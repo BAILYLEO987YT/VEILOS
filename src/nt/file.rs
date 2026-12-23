@@ -29,17 +29,158 @@ pub struct SharedFile {
     delete_pending: AtomicBool,
     /// Images running from it: it can't be deleted or emptied meanwhile.
     images: AtomicUsize,
+    /// How many sections there are of it (`MappedFile`).
+    sections: AtomicUsize,
+    /// The pages of it those sections' views have touched, by page number.
+    /// Every view in every process maps these, reads see them and writes go
+    /// to them too, so they all agree.
+    pages: Mutex<BTreeMap<u64, MappedPage>>,
+}
+
+struct MappedPage {
+    phys: u64,
+    /// A view that can write has it: it may differ from the file.
+    writable: bool,
+}
+
+impl MappedPage {
+    #[allow(clippy::mut_from_ref)]
+    fn bytes(&self) -> &mut [u8] {
+        let at = crate::mm::memory::get_phys_mem_offset().as_u64() + self.phys;
+        unsafe { core::slice::from_raw_parts_mut(at as *mut u8, PAGE as usize) }
+    }
+}
+
+const PAGE: u64 = 4096;
+
+/// For each of `pages` that [off, off + len) reaches: the page, where in it
+/// that starts, where in the range, and how many bytes.
+fn overlap(pages: &BTreeMap<u64, MappedPage>, off: u64, len: usize) -> impl Iterator<Item = (&MappedPage, usize, usize, usize)> {
+    let end = off.saturating_add(len as u64);
+    pages.range(off / PAGE..end.div_ceil(PAGE).max(off / PAGE)).map(move |(&n, p)| {
+        let from = off.max(n * PAGE);
+        let to = end.min((n + 1) * PAGE);
+        (p, (from - n * PAGE) as usize, (from - off) as usize, (to - from) as usize)
+    })
+}
+
+/// A section's hold on its file. The last to go writes back what views
+/// changed, and frees the pages.
+pub struct MappedFile(Arc<SharedFile>);
+
+impl MappedFile {
+    pub fn new(file: Arc<SharedFile>) -> Self {
+        {
+            let _pages = file.pages.lock();
+            file.sections.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(file)
+    }
+
+    pub fn file(&self) -> &Arc<SharedFile> {
+        &self.0
+    }
+
+    /// The physical page behind page `index`, brought in if it's the first
+    /// time. `writable`: views of this section may change it.
+    pub fn frame(&self, index: u64, writable: bool) -> Option<u64> {
+        let mut pages = self.0.pages.lock();
+        if let Some(p) = pages.get_mut(&index) {
+            p.writable |= writable;
+            return Some(p.phys);
+        }
+        let page = MappedPage { phys: crate::mm::memory::allocate_frame()?.start_address().as_u64(), writable };
+        page.bytes().fill(0);
+        let _ = self.0.file.read_at(index * PAGE, page.bytes());
+        let phys = page.phys;
+        pages.insert(index, page);
+        Some(phys)
+    }
+
+    /// Write what views changed in [from, to) of the file to it.
+    pub fn write_back(&self, from: u64, to: u64) -> Result<(), crate::fs::vfs::VfsError> {
+        self.0.write_back(&self.0.pages.lock(), from, to)
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        let mut pages = self.0.pages.lock();
+        if self.0.sections.load(Ordering::Acquire) == 1 {
+            if self.0.write_back(&pages, 0, u64::MAX).is_err() {
+                crate::serial_println!("[FILE] {}: could not write back what was changed in a view", self.0.path());
+            }
+            for (_, p) in core::mem::take(&mut *pages) {
+                crate::mm::memory::deallocate_frame(x86_64::structures::paging::PhysFrame::containing_address(x86_64::PhysAddr::new(p.phys)));
+            }
+        }
+        // Last: until then reads and writes wait for the pages.
+        self.0.sections.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl SharedFile {
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, crate::fs::vfs::VfsError> {
-        self.file.read_at(off, buf)
+        if self.sections.load(Ordering::Acquire) == 0 {
+            return self.file.read_at(off, buf);
+        }
+        let pages = self.pages.lock();
+        let n = self.file.read_at(off, buf)?;
+        for (p, in_page, at, len) in overlap(&pages, off, n) {
+            buf[at..at + len].copy_from_slice(&p.bytes()[in_page..in_page + len]);
+        }
+        Ok(n)
     }
+
+    /// The pages that may differ from the file, where they do.
+    fn write_back(&self, pages: &BTreeMap<u64, MappedPage>, from: u64, to: u64) -> Result<(), crate::fs::vfs::VfsError> {
+        let size = self.file.len();
+        let mut was = alloc::vec![0u8; PAGE as usize];
+        for (&n, p) in pages.range(from / PAGE..).take_while(|(n, _)| **n * PAGE < to.min(size)).filter(|(_, p)| p.writable) {
+            // (Not past the file's end: a view can't make it longer.)
+            let len = (size - n * PAGE).min(PAGE) as usize;
+            if self.file.read_at(n * PAGE, &mut was[..len])? != len || was[..len] != p.bytes()[..len] {
+                self.file.write_at(n * PAGE, &p.bytes()[..len])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make it `len` long, which an image can't be, nor a mapped file be cut
+    /// shorter.
+    fn set_len(&self, len: u64) -> NtStatus {
+        let _pages = self.pages.lock();
+        if self.images.load(Ordering::Acquire) != 0 {
+            return status::ACCESS_DENIED;
+        }
+        if self.sections.load(Ordering::Acquire) != 0 && len < self.file.len() {
+            return status::USER_MAPPED_FILE;
+        }
+        match self.file.set_len(len) {
+            Ok(()) => status::SUCCESS,
+            Err(crate::fs::vfs::VfsError::InUse) => status::ACCESS_DENIED,
+            Err(_) => status::DISK_FULL,
+        }
+    }
+
+    /// For a section larger than it.
+    pub fn grow(&self, len: u64) -> NtStatus {
+        if len > self.len() { self.set_len(len) } else { status::SUCCESS }
+    }
+
     pub fn len(&self) -> u64 {
         self.file.len()
     }
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), crate::fs::vfs::VfsError> {
-        self.file.write_at(off, data)
+        if self.sections.load(Ordering::Acquire) == 0 {
+            return self.file.write_at(off, data);
+        }
+        let pages = self.pages.lock();
+        self.file.write_at(off, data)?;
+        for (p, in_page, at, len) in overlap(&pages, off, data.len()) {
+            p.bytes()[in_page..in_page + len].copy_from_slice(&data[at..at + len]);
+        }
+        Ok(())
     }
     /// Its VFS path now (it follows a rename).
     pub fn path(&self) -> String {
@@ -87,10 +228,11 @@ pub fn native_open(path: &str, create: bool, exclusive: bool, truncate: bool) ->
         Some((false, _)) => {
             let s = open_shared(path).map_err(vfs_err)?;
             if truncate {
-                if s.images.load(Ordering::Acquire) != 0 {
-                    return Err(NativeOpenError::Busy);
+                match s.set_len(0) {
+                    status::SUCCESS => {}
+                    status::DISK_FULL => return Err(NativeOpenError::Io),
+                    _ => return Err(NativeOpenError::Busy),
                 }
-                s.file.set_len(0).map_err(vfs_err)?;
             }
             Ok((s, false))
         }
@@ -217,6 +359,8 @@ fn open_shared(path: &str) -> Result<Arc<SharedFile>, crate::fs::vfs::VfsError> 
         path: Mutex::new(String::from(path)),
         delete_pending: AtomicBool::new(false),
         images: AtomicUsize::new(0),
+        sections: AtomicUsize::new(0),
+        pages: Mutex::new(BTreeMap::new()),
     });
     OPEN_FILES.lock().insert(open_key(path), Arc::downgrade(&shared));
     Ok(shared)
@@ -514,8 +658,10 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            if s.images.load(Ordering::Acquire) != 0 || s.file.set_len(0).is_err() {
-                return status::ACCESS_DENIED;
+            match s.set_len(0) {
+                status::SUCCESS => {}
+                status::USER_MAPPED_FILE => return status::USER_MAPPED_FILE,
+                _ => return status::ACCESS_DENIED,
             }
             (false, Some(s), if disposition == file::SUPERSEDE { file::SUPERSEDED } else { file::OVERWRITTEN })
         }
@@ -589,7 +735,7 @@ pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, 
         return status::END_OF_FILE;
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length) };
-    let Ok(n) = shared.file.read_at(start, buf) else {
+    let Ok(n) = shared.read_at(start, buf) else {
         write_iosb(iosb, status::ACCESS_DENIED, 0);
         return status::ACCESS_DENIED;
     };
@@ -605,7 +751,7 @@ pub fn write(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize,
     }
     let start = start_offset(f, access, offset_ptr, shared.file.len());
     let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) };
-    if let Err(e) = shared.file.write_at(start, data) {
+    if let Err(e) = shared.write_at(start, data) {
         // A running program's image is sealed (ImageHold).
         let st = if e == crate::fs::vfs::VfsError::InUse { status::ACCESS_DENIED } else { status::DISK_FULL };
         write_iosb(iosb, st, 0);
@@ -767,10 +913,9 @@ pub fn set_information(f: &FileObject, access: u32, iosb: u64, info: u64, length
         file::POSITION_INFORMATION if length >= 8 => *f.position.lock() = unsafe { *(info as *const u64) },
         file::END_OF_FILE_INFORMATION if length >= 8 => {
             let Some(shared) = f.file() else { return status::INVALID_PARAMETER };
-            match shared.file.set_len(unsafe { *(info as *const u64) }) {
-                Ok(()) => {}
-                Err(crate::fs::vfs::VfsError::InUse) => return status::ACCESS_DENIED,
-                Err(_) => return status::DISK_FULL,
+            let s = shared.set_len(unsafe { *(info as *const u64) });
+            if s != status::SUCCESS {
+                return s;
             }
         }
         file::DISPOSITION_INFORMATION => {

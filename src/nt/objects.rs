@@ -261,18 +261,18 @@ impl KernelObject for SemaphoreObject {
 // What CreateFileMapping and NtCreateSection make: pages that belong to the
 // section itself, so every view of it, in any process, maps the same
 // physical memory (nt/demand.rs, nt/section.rs). A page is allocated the
-// first time a view touches it: zeros, or the file's bytes for a section
-// over a file (whose writes aren't carried back to the file). The pages go
-// when the last handle and view do.
+// first time a view touches it, and they go when the last handle and view do.
+// A section over a file maps the file's own pages (nt/file.rs), which reads,
+// writes and every other section of the file share.
 
 pub struct SectionObject {
     pub name: Option<String>,
     pub size: u64,
     pub page_protection: u32, // PAGE_READONLY (0x02), PAGE_READWRITE (0x04), etc.
-    /// Each page's physical address once touched (0: not yet).
+    /// Each page's physical address once touched (0: not yet). None for a
+    /// file's section: its pages are the file's (nt/file.rs).
     frames: Mutex<Vec<u64>>,
-    /// Where the pages come from the first time; zeros if none.
-    pub file: Option<Arc<crate::nt::file::SharedFile>>,
+    pub file: Option<crate::nt::file::MappedFile>,
     /// Made with a security descriptor that lets nobody open it: a handle
     /// can be duplicated with the access it has, or less, but no more.
     pub guarded: bool,
@@ -280,12 +280,21 @@ pub struct SectionObject {
 
 impl SectionObject {
     pub fn new(size: u64, page_protection: u32, file: Option<Arc<crate::nt::file::SharedFile>>) -> Self {
-        let pages = size.div_ceil(4096) as usize;
+        let pages = if file.is_some() { 0 } else { size.div_ceil(4096) as usize };
+        let file = file.map(crate::nt::file::MappedFile::new);
         Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false }
+    }
+
+    /// Whether views of it can write to its pages.
+    pub fn writable(&self) -> bool {
+        matches!(self.page_protection & 0xFF, 0x04 | 0x40) // PAGE_READWRITE, PAGE_EXECUTE_READWRITE
     }
 
     /// The physical page behind page `index`, brought in if it's the first time.
     pub fn frame(&self, index: usize) -> Option<u64> {
+        if let Some(file) = &self.file {
+            return file.frame(index as u64, self.writable());
+        }
         let mut frames = self.frames.lock();
         let slot = frames.get_mut(index)?;
         if *slot == 0 {
@@ -295,9 +304,6 @@ impl SectionObject {
                 core::slice::from_raw_parts_mut((crate::mm::memory::get_phys_mem_offset().as_u64() + phys) as *mut u8, 4096)
             };
             bytes.fill(0);
-            if let Some(file) = &self.file {
-                let _ = file.read_at(index as u64 * 4096, bytes);
-            }
             *slot = phys;
         }
         Some(*slot)

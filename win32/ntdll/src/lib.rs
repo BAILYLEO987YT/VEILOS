@@ -98,7 +98,7 @@ syscall_stubs! {
     VeilClipSet, ZwVeilClipSet => sys::VEIL_CLIP_SET;
     VeilClipGet, ZwVeilClipGet => sys::VEIL_CLIP_GET;
     VeilReg, ZwVeilReg => sys::VEIL_REG;
-    VeilMapView, ZwVeilMapView => sys::VEIL_MAP_VIEW;
+    NtFlushVirtualMemory, ZwFlushVirtualMemory => sys::NT_FLUSH_VIRTUAL_MEMORY;
     VeilNameObject, ZwVeilNameObject => sys::VEIL_NAME_OBJECT;
     VeilOpenNamed, ZwVeilOpenNamed => sys::VEIL_OPEN_NAMED;
     VeilWaitAddress, ZwVeilWaitAddress => sys::VEIL_WAIT_ADDRESS;
@@ -106,7 +106,6 @@ syscall_stubs! {
     VeilPipe, ZwVeilPipe => sys::VEIL_PIPE;
     VeilMutex, ZwVeilMutex => sys::VEIL_MUTEX;
     VeilSysInfo, ZwVeilSysInfo => sys::VEIL_SYSINFO;
-    VeilUnmapView, ZwVeilUnmapView => sys::VEIL_UNMAP_VIEW;
     VeilUserCreateWindow, ZwVeilUserCreateWindow => sys::VEIL_USER_CREATE_WINDOW;
     VeilUserDestroyWindow, ZwVeilUserDestroyWindow => sys::VEIL_USER_DESTROY_WINDOW;
     VeilUserShowWindow, ZwVeilUserShowWindow => sys::VEIL_USER_SHOW_WINDOW;
@@ -121,6 +120,18 @@ syscall_stubs! {
     VeilUserReply, ZwVeilUserReply => sys::VEIL_USER_REPLY;
     VeilUserDrop, ZwVeilUserDrop => sys::VEIL_USER_DROP;
     VeilUserSecure, ZwVeilUserSecure => sys::VEIL_USER_SECURE;
+    VeilUserLook, ZwVeilUserLook => sys::VEIL_USER_LOOK;
+    VeilUserInfo, ZwVeilUserInfo => sys::VEIL_USER_INFO;
+    VeilUserSurface, ZwVeilUserSurface => sys::VEIL_USER_SURFACE;
+    VeilUserOpenSurface, ZwVeilUserOpenSurface => sys::VEIL_USER_OPEN_SURFACE;
+    VeilUserDrag, ZwVeilUserDrag => sys::VEIL_USER_DRAG;
+    VeilUserShape, ZwVeilUserShape => sys::VEIL_USER_SHAPE;
+    VeilUserAt, ZwVeilUserAt => sys::VEIL_USER_AT;
+    VeilUserCursor, ZwVeilUserCursor => sys::VEIL_USER_CURSOR;
+    VeilUserMouse, ZwVeilUserMouse => sys::VEIL_USER_MOUSE;
+    VeilUserRaw, ZwVeilUserRaw => sys::VEIL_USER_RAW;
+    VeilUserWait, ZwVeilUserWait => sys::VEIL_USER_WAIT;
+    VeilUserLayer, ZwVeilUserLayer => sys::VEIL_USER_LAYER;
     VeilClipPublish, ZwVeilClipPublish => sys::VEIL_CLIP_PUBLISH;
     VeilClipFormats, ZwVeilClipFormats => sys::VEIL_CLIP_FORMATS;
     VeilClipRead, ZwVeilClipRead => sys::VEIL_CLIP_READ;
@@ -207,6 +218,11 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::SUCCESS => 0,                   // ERROR_SUCCESS
         status::TIMEOUT => 1460,                // ERROR_TIMEOUT
         status::DISK_FULL => 112,               // ERROR_DISK_FULL
+        status::SECTION_TOO_BIG => 8,           // ERROR_NOT_ENOUGH_MEMORY
+        status::SECTION_PROTECTION => 87,       // ERROR_INVALID_PARAMETER
+        status::MAPPED_FILE_SIZE_ZERO => 1006,  // ERROR_FILE_INVALID
+        status::NOT_MAPPED_DATA => 487,         // ERROR_INVALID_ADDRESS
+        status::USER_MAPPED_FILE => 1224,       // ERROR_USER_MAPPED_FILE
         s if s == 0xC000_00D4u32 as NtStatus => 17,  // STATUS_NOT_SAME_DEVICE
         status::PIPE_NOT_AVAILABLE | status::INSTANCE_NOT_AVAILABLE | status::PIPE_BUSY => 231, // ERROR_PIPE_BUSY
         status::CONNECTION_RESET => 64,         // ERROR_NETNAME_DELETED

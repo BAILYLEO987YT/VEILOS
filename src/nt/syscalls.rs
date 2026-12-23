@@ -60,6 +60,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_CANCEL_IO_FILE_EX => crate::nt::io::cancel_io(&proc, a0, a1, a2, false),
         sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => crate::nt::io::cancel_synchronous(&proc, a0, a1, a2),
         sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
+        sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(&proc, a0, a1, a2, a3),
         sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
         sys::VEIL_TOKEN => crate::nt::objects::token(&proc, a0, a1, a2),
         sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
@@ -217,6 +218,18 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_USER_TIMER => crate::nt::user::timer(proc.pid as u32, a0, a1, a2),
         sys::VEIL_USER_QUERY => crate::nt::user::query(proc.pid as u32, a0, a1),
         sys::VEIL_USER_SECURE => crate::nt::user::set_secure(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_LOOK => crate::nt::user::set_look(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_INFO => crate::nt::user::info(a0, a1),
+        sys::VEIL_USER_SURFACE => crate::nt::user::set_surface(&proc, a0, a1),
+        sys::VEIL_USER_OPEN_SURFACE => crate::nt::user::open_surface(&proc, a0, a1),
+        sys::VEIL_USER_DRAG => crate::nt::user::drag(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_LAYER => crate::nt::user::set_layer(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_USER_SHAPE => crate::nt::user::set_shape(proc.pid as u32, a0, a1, a2),
+        sys::VEIL_USER_MOUSE => crate::nt::user::set_mouse(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_WAIT => crate::nt::process::wait_or_message(&proc, a0, a1, a2 as u32 != 0, a3 as u32),
+        sys::VEIL_USER_RAW => crate::nt::user::set_raw(proc.pid as u32, a0, a1, a2),
+        sys::VEIL_USER_CURSOR => crate::nt::user::set_pointer(a0, a1),
+        sys::VEIL_USER_AT => crate::nt::user::at(a0 as i32, a1 as i32, a2),
         sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
         sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),
@@ -226,7 +239,6 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
         sys::VEIL_REG => crate::nt::registry::call(proc.pid as u32, a0),
-        sys::VEIL_MAP_VIEW => map_view(&proc, a0, a1, a2, a3),
         sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2),
         sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2),
         sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
@@ -234,7 +246,6 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_PIPE => crate::nt::pipe::call(&proc, a0, a1, a2, a3),
         sys::VEIL_MUTEX => crate::nt::ipc::mutex_call(&proc, a0, a1, a2),
         sys::VEIL_SYSINFO => crate::nt::ipc::sys_info(a0, a1, a2),
-        sys::VEIL_UNMAP_VIEW => unmap_view(&proc, a0),
         sys::VEIL_LOAD_DLL => load_dll(&proc, a0, a1, a2, a3),
         sys::VEIL_GET_PROC_ADDRESS => get_proc_address(&proc, a0, a1, a2),
         _ => status::NOT_IMPLEMENTED,
@@ -741,8 +752,6 @@ fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type:
     }
 }
 
-/// NtProtectVirtualMemory(ProcessHandle, BaseAddress*, RegionSize*,
-/// NewProtect, OldProtect*).
 /// For a traced process: the object name an OBJECT_ATTRIBUTES gives, and what came of it.
 fn trace_name(proc: &Process, what: &str, oa: u64, r: NtStatus) {
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
@@ -751,41 +760,8 @@ fn trace_name(proc: &Process, what: &str, oa: u64, r: NtStatus) {
     }
 }
 
-/// VEIL_MAP_VIEW(file, offset, size, flags | out*): flags on the stack.
-fn map_view(proc: &Process, file: u64, offset: u64, size: u64, out: u64) -> NtStatus {
-    let flags = stack(4).unwrap_or(0);
-    if !ptr_ok(out, 8) || size == 0 || offset & 0xFFF != 0 {
-        return if ptr_ok(out, 8) { status::INVALID_PARAMETER } else { status::ACCESS_VIOLATION };
-    }
-    if object(proc, file).is_some() && !crate::nt::file::can_read(access_of(proc, file)) {
-        return status::ACCESS_DENIED;
-    }
-    let shared = match proc.handles.lock().get_ref(file as u32) {
-        Some(KernelObjectRef::File(f)) => f.shared(),
-        _ => None,
-    };
-    let Some(shared) = shared else { return status::INVALID_HANDLE };
-    let Some(base) = proc.vad.lock().reserve_view(size as usize) else { return status::NO_MEMORY };
-    crate::nt::demand::add_view(base, size, shared, offset, flags & 1 != 0, flags & 2 != 0);
-    unsafe { *(out as *mut u64) = base };
-    status::SUCCESS
-}
-
-/// VEIL_UNMAP_VIEW(addr): not one of these views if it fails.
-fn unmap_view(proc: &Process, addr: u64) -> NtStatus {
-    // Sealed (veil_mem_seal): stays until the program ends.
-    if proc.vad.lock().sealed_region_at(addr) {
-        return status::ACCESS_DENIED;
-    }
-    match crate::nt::demand::remove_view(addr) {
-        Some((base, _)) => {
-            proc.vad.lock().forget(base);
-            status::SUCCESS
-        }
-        None => status::INVALID_PARAMETER,
-    }
-}
-
+/// NtProtectVirtualMemory(ProcessHandle, BaseAddress*, RegionSize*,
+/// NewProtect, OldProtect*).
 fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let old_ptr = stack(4).unwrap_or(0);

@@ -1,5 +1,5 @@
-//! Functions programs link to that VEILOS doesn't do: raw input, global hot
-//! keys, DDE, touch and pens, layered and shaped windows, themes. Each fails,
+//! Functions programs link to that VEILOS doesn't do: global hot keys,
+//! DDE, touch and pens, themes. Each fails,
 //! saying its name in the debug output unless failing is the whole answer.
 //! And the desktop window manager's questions (dwmapi), some of which it can
 //! answer.
@@ -30,32 +30,17 @@ macro_rules! missing {
     };
 }
 
-const NONE: i64 = u32::MAX as i64; // (UINT)-1
-
 missing! {
     // DDE: DdeInitializeW answers an error (DMLERR_SYS_ERROR).
     DdeInitializeW -> 0x400F, DdeUninitialize -> 0, DdeGetLastError -> 0x400F, DdeConnect -> 0, DdeDisconnect -> 0,
     DdeClientTransaction -> 0, DdeCreateStringHandleW -> 0, DdeFreeStringHandle -> 0,
-    // Raw input.
-    RegisterRawInputDevices -> 0, GetRawInputData -> NONE, GetRawInputDeviceInfoW -> NONE, GetRawInputDeviceList -> NONE, DefRawInputProc -> NONE,
     // Input a program makes up, and hot keys.
-    SendInput -> 0, RegisterHotKey -> 0, UnregisterHotKey -> 0, ToUnicodeEx -> 0,
+    SendInput -> 0, RegisterHotKey -> 0, UnregisterHotKey -> 0,
     // Touch and pens.
     CloseTouchInputHandle -> 0, GetPointerDevice -> 0, GetPointerPenInfo -> 0, GetPointerType -> 0, RegisterPointerDeviceNotifications -> 0,
     // Windows.
-    UpdateLayeredWindow -> 0, GetLayeredWindowAttributes -> 0, SetWindowRgn -> 0, PrintWindow -> 0, SetWindowDisplayAffinity -> 0, FlashWindowEx -> 0,
+    PrintWindow -> 0, SetWindowDisplayAffinity -> 0, FlashWindowEx -> 0,
     WindowFromDC -> 0, IsWindowArranged -> 0,
-}
-
-/// ERROR (0): no window has a region.
-#[no_mangle]
-pub extern "system" fn GetWindowRgn(_hwnd: Hwnd, _region: u64) -> i32 {
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn GetWindowRgnBox(_hwnd: Hwnd, _box: *mut [i32; 4]) -> i32 {
-    0
 }
 
 /// WDA_NONE: any window can be captured.
@@ -116,9 +101,24 @@ pub extern "system" fn DwmSetWindowAttribute(_hwnd: Hwnd, _what: u32, _value: *c
     E_INVALIDARG
 }
 
+/// The frame behind the window's own picture: with margins of -1, behind all
+/// of it, so its pixels' alpha decides what of the desktop shows through (the
+/// browsers' menus and bubbles). A frame reaching only some way in isn't done.
 #[no_mangle]
-pub extern "system" fn DwmExtendFrameIntoClientArea(_hwnd: Hwnd, _margins: *const [i32; 4]) -> i32 {
-    E_NOTIMPL
+pub unsafe extern "system" fn DwmExtendFrameIntoClientArea(hwnd: Hwnd, margins: *const [i32; 4]) -> i32 {
+    if margins.is_null() {
+        return E_INVALIDARG;
+    }
+    let m = unsafe { *margins };
+    if !crate::state().get(hwnd).is_some_and(|w| w.kernel) {
+        return E_HANDLE;
+    }
+    let glass = m.iter().any(|&v| v < 0);
+    if !glass && m != [0; 4] {
+        return E_NOTIMPL;
+    }
+    crate::layered::set_glass(hwnd, glass);
+    0
 }
 
 #[no_mangle]

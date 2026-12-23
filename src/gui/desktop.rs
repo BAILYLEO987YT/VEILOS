@@ -95,6 +95,8 @@ fn button_this_poll(left: bool, held: bool, last: bool) -> (bool, bool) {
     }
 }
 static LAST_RMB: AtomicBool = AtomicBool::new(false);
+/// The left button was let go and the window manager hasn't heard yet.
+static RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Screen brightness, 0-100 (the Quick Settings slider). With no backlight to
 /// drive, below 100 the picture is dimmed on its way to the screen
@@ -193,13 +195,69 @@ pub struct DesktopWindow {
     pub shape: crate::gui::shape::WindowShape,
     /// No title bar, border or buttons from the desktop: the window's
     /// content is all of it, and draws its own (a native app's
-    /// WINDOW_FRAME = "none" or "script"). Unlike `frameless`, it is an
+    /// WINDOW_FRAME = "none" or "script", or a Windows program whose client
+    /// area takes in its title bar, as browsers' do). Unlike `frameless`, it is an
     /// ordinary window otherwise: a taskbar button, focus, Alt+F4, resizing
     /// from its edges.
     pub scripted_frame: bool,
+    /// Minimized (or hidden): it was maximized, and is again after.
+    was_maximized: bool,
 }
 
+/// Moves each time a window is minimized, maximized or brought back: whoever
+/// has to hear of it (nt/user.rs) looks when it has.
+pub static STATE_CHANGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 impl DesktopWindow {
+    fn change_state(&mut self, to: WindowState) {
+        self.state = to;
+        self.dirty = true;
+        STATE_CHANGES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        crate::sched::futex::wake(crate::nt::io::key_of(&STATE_CHANGES), u32::MAX);
+    }
+
+    pub fn minimize(&mut self) {
+        if self.state != WindowState::Minimized {
+            self.was_maximized = self.state == WindowState::Maximized;
+            self.change_state(WindowState::Minimized);
+        }
+    }
+
+    /// Back from minimized or hidden, as it was before.
+    pub fn unminimize(&mut self) {
+        if self.state == WindowState::Minimized {
+            self.change_state(WindowState::Normal);
+            if core::mem::take(&mut self.was_maximized) {
+                self.rect = maximized_rect(display_of(&self.rect));
+                self.change_state(WindowState::Maximized);
+            }
+        }
+    }
+
+    pub fn maximize(&mut self) {
+        self.unminimize();
+        if self.state == WindowState::Normal {
+            self.saved_rect = self.rect;
+            // The display it's on, not all of them.
+            self.rect = maximized_rect(display_of(&self.rect));
+            self.change_state(WindowState::Maximized);
+        }
+    }
+
+    /// Back to its own size and place, from minimized or maximized.
+    pub fn restore(&mut self) {
+        self.unminimize();
+        if self.state == WindowState::Maximized {
+            self.rect = self.saved_rect;
+            self.change_state(WindowState::Normal);
+        }
+    }
+
+    /// Its own place, whatever it's at now.
+    pub fn normal_rect(&self) -> Rect {
+        if self.state == WindowState::Maximized || self.was_maximized { self.saved_rect } else { self.rect }
+    }
+
     pub fn new(id: u32, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> Self {
         let rect = Rect::new(x, y, w, h);
         Self {
@@ -209,6 +267,7 @@ impl DesktopWindow {
             palette: None,
             shape: crate::gui::shape::WindowShape::Rect,
             scripted_frame: false,
+            was_maximized: false,
         }
     }
 
@@ -261,7 +320,8 @@ impl DesktopWindow {
 
         // Shadow: a shaped window's is drawn in its shape, after it
         // (gui::shape::composite, from paint_desktop).
-        let shaped = self.effective_shape().is_some();
+        let cut = crate::nt::user::has_shape(self.id);
+        let shaped = self.effective_shape().is_some() || cut;
         if !shaped {
             r.fill_rect(Rect::new(self.rect.x + 4, self.rect.y + 4, self.rect.w, self.rect.h),
                 Color { r: 0, g: 0, b: 0 });
@@ -269,7 +329,9 @@ impl DesktopWindow {
 
         // A window that draws its own frame: its content is all of it.
         if self.scripted_frame {
-            r.fill_rect(self.rect, p.background);
+            if !cut {
+                r.fill_rect(self.rect, p.background);
+            }
             crate::nt::user::set_content_rect(self.id, self.rect.x, self.rect.y, self.rect.w, self.rect.h);
             if let Some(ref root) = self.root { root.paint(r); }
             return;
@@ -322,7 +384,8 @@ impl DesktopWindow {
             return WindowHit::None;
         }
         if self.frameless {
-            return if self.rect.contains(x, y) { WindowHit::Content } else { WindowHit::None };
+            let there = self.rect.contains(x, y) && crate::nt::user::takes_mouse(self.id, x, y);
+            return if there { WindowHit::Content } else { WindowHit::None };
         }
         if !self.rect.contains(x, y) {
             if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized {
@@ -352,6 +415,9 @@ impl DesktopWindow {
             if shape.coverage(x - self.rect.x, y - self.rect.y, self.rect.w, self.rect.h) < 128 {
                 return WindowHit::None;
             }
+        }
+        if self.scripted_frame && !crate::nt::user::takes_mouse(self.id, x, y) {
+            return WindowHit::None;
         }
         let t = ACTIVE_THEME.lock();
         let title_h = t.titlebar_height as i32;
@@ -961,7 +1027,7 @@ impl DesktopWindowManager {
 
     pub fn minimize(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.state = WindowState::Minimized;
+            w.minimize();
         }
         if self.focused_id == Some(id) {
             self.focus_next(id);
@@ -997,16 +1063,8 @@ impl DesktopWindowManager {
                 return;
             }
             match w.state {
-                WindowState::Maximized => {
-                    w.rect  = w.saved_rect;
-                    w.state = WindowState::Normal;
-                }
-                WindowState::Normal => {
-                    w.saved_rect = w.rect;
-                    // The display it's on, not all of them.
-                    w.rect  = maximized_rect(display_of(&w.rect));
-                    w.state = WindowState::Maximized;
-                }
+                WindowState::Maximized => w.restore(),
+                WindowState::Normal => w.maximize(),
                 _ => {}
             }
         }
@@ -1024,6 +1082,11 @@ impl DesktopWindowManager {
             WindowHit::Content => Some(Some(w.id)),
             _ => Some(None),
         }).flatten()
+    }
+
+    /// The window on top at (x, y), whichever part of it is there.
+    pub fn top_at(&self, x: i32, y: i32) -> Option<u32> {
+        self.windows.iter().rev().find(|w| w.hit_test(x, y) != WindowHit::None).map(|w| w.id)
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32) -> PendingClick {
@@ -1062,12 +1125,7 @@ impl DesktopWindowManager {
                 }
                 WindowHit::ResizeLeft | WindowHit::ResizeRight | WindowHit::ResizeTop | WindowHit::ResizeBottom |
                 WindowHit::ResizeTopLeft | WindowHit::ResizeTopRight | WindowHit::ResizeBottomLeft | WindowHit::ResizeBottomRight => {
-                    self.focus(id);
-                    self.resizing_id = Some(id);
-                    self.resize_hit = hit;
-                    self.resize_start_rect = self.windows[i].rect.clone();
-                    self.resize_start_mx = x;
-                    self.resize_start_my = y;
+                    self.start_resize(id, hit, x, y);
                     return PendingClick::None;
                 }
                 WindowHit::Content => {
@@ -1084,7 +1142,7 @@ impl DesktopWindowManager {
 
     /// Window `id` follows the pointer from (x, y) until the button is let
     /// go, focused.
-    fn start_drag(&mut self, id: u32, x: i32, y: i32) {
+    pub fn start_drag(&mut self, id: u32, x: i32, y: i32) {
         // Read drag offsets BEFORE calling self.focus() which mutates z_order.
         let Some(w) = self.windows.iter().find(|w| w.id == id) else { return };
         let (rect_x, rect_y) = (w.rect.x, w.rect.y);
@@ -1092,6 +1150,18 @@ impl DesktopWindowManager {
         self.dragging_id   = Some(id);
         self.drag_offset_x = x - rect_x;
         self.drag_offset_y = y - rect_y;
+    }
+
+    /// Window `id`'s edge or corner `hit` follows the pointer from (x, y)
+    /// until the button is let go.
+    pub fn start_resize(&mut self, id: u32, hit: WindowHit, x: i32, y: i32) {
+        let Some(rect) = self.windows.iter().find(|w| w.id == id).map(|w| w.rect) else { return };
+        self.focus(id);
+        self.resizing_id = Some(id);
+        self.resize_hit = hit;
+        self.resize_start_rect = rect;
+        self.resize_start_mx = x;
+        self.resize_start_my = y;
     }
 
     /// A press at (x, y) on a part of window `id` that its own scripts made
@@ -1119,6 +1189,11 @@ impl DesktopWindowManager {
     /// out a caption button pressed if it's let go over that same button of
     /// the same window, with no other window on top of it there.
     pub fn on_mouse_up(&mut self, x: i32, y: i32) {
+        // As far as where it was let go: this poll's move may not have been
+        // seen yet.
+        if self.dragging_id.is_some() || self.resizing_id.is_some() {
+            self.on_mouse_move(x, y);
+        }
         self.dragging_id = None;
         self.resizing_id = None;
         let Some((id, hit)) = self.pressed_button.take() else { return };
@@ -1241,8 +1316,7 @@ impl DesktopWindowManager {
                     }
                     let full_w = w.rect.w.max(1) as i64;
                     ox = (ox as i64 * w.saved_rect.w as i64 / full_w) as i32;
-                    w.rect = w.saved_rect;
-                    w.state = WindowState::Normal;
+                    w.restore();
                     self.drag_offset_x = ox;
                 }
                 let mut nx = x - ox;
@@ -3390,9 +3464,7 @@ pub fn poll_input() {
                 if let Some(id) = is_open {
                     if let Some(mut wm) = DESKTOP_WM.try_lock() {
                         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-                            if w.state == WindowState::Minimized {
-                                w.state = WindowState::Normal;
-                            }
+                            w.unminimize();
                         }
                         wm.focus(id);
                     }
@@ -3408,9 +3480,7 @@ pub fn poll_input() {
                     if let Some(mut wm) = DESKTOP_WM.try_lock() {
                         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == win_id) {
                             // Restore if minimized, otherwise just focus.
-                            if w.state == WindowState::Minimized {
-                                w.state = WindowState::Normal;
-                            }
+                            w.unminimize();
                         }
                         wm.focus(win_id);
                     }
@@ -3418,6 +3488,9 @@ pub fn poll_input() {
                 PendingClick::None
             }
         } else if let Some(mut wm) = DESKTOP_WM.try_lock() {
+            if RELEASED.swap(false, Ordering::Relaxed) {
+                wm.on_mouse_up(mx as i32, my as i32);
+            }
             // on_mouse_down also returns None for a window's title bar,
             // buttons and borders: only a click on no window is the desktop's.
             let over_window = wm.window_at(mx as i32, my as i32);
@@ -3488,7 +3561,13 @@ pub fn poll_input() {
                     }
                 }
             }
+            RELEASED.store(true, Ordering::Relaxed);
+        }
+        if RELEASED.load(Ordering::Relaxed) {
+            // (Busy on another CPU: the next poll does it, or the window
+            // would go on following the pointer.)
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
+                RELEASED.store(false, Ordering::Relaxed);
                 wm.on_mouse_up(mx as i32, my as i32);
             }
         }

@@ -485,7 +485,7 @@ fn signalled(obj: &KernelObjectRef, take: bool) -> bool {
 }
 
 /// What a wait for `obj` sleeps on: woken when it's signalled. None: it has
-/// to be looked at now and then (a console's input, a timer).
+/// to be looked at now and then (a console's input).
 fn wait_key(obj: &KernelObjectRef) -> Option<crate::sched::futex::Key> {
     use crate::nt::io::key_of;
     Some(match obj {
@@ -498,15 +498,32 @@ fn wait_key(obj: &KernelObjectRef) -> Option<crate::sched::futex::Key> {
         KernelObjectRef::File(f) => key_of(&f.io.signaled),
         KernelObjectRef::Socket(s) => key_of(&s.io.signaled),
         KernelObjectRef::Port(p) => p.0.key(),
+        KernelObjectRef::Timer(t) => key_of(&t.due),
         _ => return None,
     })
+}
+
+/// When `obj` will be signalled by itself (in TICKS), if that's known.
+fn due(obj: &KernelObjectRef) -> Option<u64> {
+    match obj {
+        KernelObjectRef::Timer(t) => Some(t.due.load(Ordering::Acquire)).filter(|&d| d != 0),
+        _ => None,
+    }
 }
 
 /// Wait for one (`all` false) or all of `objs`. Returns the index of the
 /// signalled object (any), 0 (all), or STATUS_TIMEOUT.
 pub fn wait(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>) -> NtStatus {
+    wait_with(objs, all, until, &[], || (None, None))
+}
+
+/// `wait`, or for something else: what `other` answers with, looked at
+/// again when one of `other_keys` is woken, and at the time it names.
+fn wait_with(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>, other_keys: &[crate::sched::futex::Key], other: impl Fn() -> (Option<NtStatus>, Option<u64>)) -> NtStatus {
     let look = |objs: &[KernelObjectRef]| {
-        if all {
+        if objs.is_empty() {
+            None
+        } else if all {
             objs.iter().all(|o| signalled(o, false)).then(|| {
                 for o in objs {
                     signalled(o, true);
@@ -528,15 +545,30 @@ pub fn wait(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>) -> NtStat
         Some(KernelObjectRef::Process(_)) => "a wait on a process",
         _ => "a wait",
     });
-    let keys: Vec<_> = objs.iter().filter_map(wait_key).collect();
+    let mut keys: Vec<_> = objs.iter().filter_map(wait_key).collect();
     let polled = keys.len() < objs.len();
+    keys.extend_from_slice(other_keys);
     loop {
+        let (found, at) = other();
+        if let Some(r) = found {
+            return r;
+        }
         let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
         if until.is_some_and(|u| now >= u) {
             return status::TIMEOUT;
         }
-        let until = if polled { now + 1 } else { note.until(until) };
-        match crate::sched::futex::wait_any(&keys, || look(&objs), Some(until)) {
+        // (A program idle at its message loop isn't worth a note.)
+        let mut until = if polled {
+            now + 1
+        } else if other_keys.is_empty() {
+            note.until(until)
+        } else {
+            until.unwrap_or(u64::MAX)
+        };
+        for t in objs.iter().filter_map(due).chain(at) {
+            until = until.min(t.max(now + 1));
+        }
+        match crate::sched::futex::wait_any(&keys, || look(&objs).or_else(|| other().0), Some(until)) {
             Ok(r) => return r,
             Err(crate::sched::futex::Waited::Stopped) => {
                 // Let go of them first: a thread stopped here never would,
@@ -545,7 +577,8 @@ pub fn wait(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>) -> NtStat
                 crate::exec::loader::kill_if_requested();
                 return status::TIMEOUT;
             }
-            Err(_) => note.tick(),
+            Err(_) if other_keys.is_empty() => note.tick(),
+            Err(_) => {}
         }
     }
 }
@@ -572,6 +605,31 @@ pub fn wait_multiple(proc: &Arc<Process>, count: u64, handles: u64, kind: u64) -
         }
     }
     wait(objs, kind == 0, crate::nt::syscalls::deadline(timeout))
+}
+
+/// VEIL_USER_WAIT(count, handles*, all, timeout_ms).
+pub fn wait_or_message(proc: &Arc<Process>, count: u64, handles: u64, all: bool, timeout: u32) -> NtStatus {
+    let n = count as u32 as usize;
+    if n >= 64 || n > 0 && !ptr_ok(handles, n * 8) {
+        return status::INVALID_PARAMETER;
+    }
+    let mut objs = Vec::with_capacity(n);
+    for i in 0..n {
+        let h = unsafe { core::ptr::read_unaligned((handles as *const u64).add(i)) };
+        match object_or_self(proc, h) {
+            Some(o) => objs.push(o),
+            None => return status::INVALID_HANDLE,
+        }
+    }
+    let until = (timeout != u32::MAX).then(|| crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + timeout as u64);
+    let tid = unsafe { (*crate::sched::kthread::current_user()).tid };
+    let keys = crate::nt::user::message_keys(tid);
+    let r = wait_with(objs, all, until, &keys, || {
+        let (any, at) = crate::nt::user::anything(tid);
+        (any.then_some(n as NtStatus), at)
+    });
+    crate::nt::user::awake(tid);
+    r
 }
 
 /// NtQueryInformationProcess(handle, ProcessBasicInformation, info*, length, return_length*).

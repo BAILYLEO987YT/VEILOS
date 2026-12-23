@@ -64,7 +64,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
 | **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net and Intel Ethernet, with NIC bonding, and WPA2 Wi-Fi on Intel 7265/3165 cards. A Realtek RTL8111/8168 driver is there but unproven |
 
-**The biggest gaps:** no web browser yet, no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
+**The biggest gaps:** no web browser for everyday use yet (Chromium runs in a window, but without its sandbox or sound), no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
 
 ## Building from source
 

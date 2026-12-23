@@ -47,6 +47,8 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn LoadImageW(inst: u64, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> u64;
     fn LoadIconW(inst: u64, name: *const u16) -> u64;
+    fn SystemParametersInfoW(what: u32, param: u32, data: *mut u8, flags: u32) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> i64;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: i64) -> i64;
 }
@@ -633,6 +635,39 @@ pub extern "system" fn IsUserAnAdmin() -> Bool {
     0
 }
 
+/// The taskbar: where it is, and whether it (or one of a program's own)
+/// hides. Programs can't add bars of theirs.
+#[no_mangle]
+pub unsafe extern "system" fn SHAppBarMessage(what: u32, data: *mut u8) -> usize {
+    const ABM_GETSTATE: u32 = 4;
+    const ABM_GETTASKBARPOS: u32 = 5;
+    const ABM_GETAUTOHIDEBAR: u32 = 7;
+    const ABM_GETAUTOHIDEBAREX: u32 = 11;
+    match what {
+        // It never hides by itself, and there are no others.
+        ABM_GETSTATE | ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX => 0,
+        // APPBARDATA: uEdge at 20, rc at 24. Along the bottom, below what
+        // SPI_GETWORKAREA leaves.
+        ABM_GETTASKBARPOS if !data.is_null() => {
+            let mut work = [0i32; 4];
+            let (w, h) = unsafe {
+                SystemParametersInfoW(0x30, 0, &mut work as *mut _ as *mut u8, 0);
+                (GetSystemMetrics(0), GetSystemMetrics(1))
+            };
+            unsafe {
+                (data.add(20) as *mut u32).write_unaligned(3);
+                (data.add(24) as *mut [i32; 4]).write_unaligned([0, work[3], w, h]);
+            }
+            1
+        }
+        _ => {
+            let line = alloc::format!("[SHELL32] SHAppBarMessage({what}) isn't implemented yet\n\0");
+            unsafe { OutputDebugStringA(line.as_ptr()) };
+            0
+        }
+    }
+}
+
 macro_rules! missing {
     ($($name:ident -> $answer:expr),* $(,)?) => {
         $(
@@ -646,7 +681,7 @@ macro_rules! missing {
 }
 
 missing! {
-    SHChangeNotifyRegister -> 0, SHChangeNotifyDeregister -> 0, SHAppBarMessage -> 0, ILCreateFromPathW -> 0,
+    SHChangeNotifyRegister -> 0, SHChangeNotifyDeregister -> 0, ILCreateFromPathW -> 0,
     SHCreateAssociationRegistration -> E_NOTIMPL, SHGetDesktopFolder -> E_NOTIMPL, SHGetPropertyStoreForWindow -> E_NOTIMPL, SHGetStockIconInfo -> E_NOTIMPL,
     SHOpenFolderAndSelectItems -> E_NOTIMPL, SHOpenWithDialog -> E_NOTIMPL, SHParseDisplayName -> E_NOTIMPL,
 }

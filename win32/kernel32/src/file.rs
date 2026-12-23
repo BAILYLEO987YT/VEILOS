@@ -284,13 +284,6 @@ fn position(h: Handle) -> Result<u64, NtStatus> {
     if status::is_success(s) { Ok(pos) } else { Err(s) }
 }
 
-/// The access a file's handle was given (FileAccessInformation).
-pub(crate) fn access_of(h: Handle) -> u32 {
-    let mut access = 0u32;
-    let mut iosb = IoStatusBlock::default();
-    let s = unsafe { crate::NtQueryInformationFile(h, &mut iosb, &mut access as *mut u32 as *mut u8, 4, 8) };
-    if status::is_success(s) { access } else { 0 }
-}
 
 fn set_info(h: Handle, class: u32, value: u64) -> NtStatus {
     let mut iosb = IoStatusBlock::default();

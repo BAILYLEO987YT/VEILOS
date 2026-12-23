@@ -76,6 +76,9 @@ class Target:
     # make of them: a function of that folder, giving what's wrong.
     files: tuple = ()
     check: object = None
+    # What a person would do meanwhile: a function given a `Hands`. It raises
+    # `Stuck` when something it waits for doesn't come.
+    drive: object = None
 
 
 # The account the programs run as: an ordinary user with no password, signed in
@@ -105,6 +108,11 @@ TARGETS = {
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
         needs="content_shell", stdout=True, expect=(r"rig page 42",)),
+    "content_shell-window": Target(
+        "the same in a window: typing, clicking and scrolling",
+        "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/window.html",
+        needs="content_shell", stdout=True, expect=(r"RIG went to #there",), timeout=300, drive=lambda hands: use_shell(hands),
+        steps=(("the page loaded", r"RIG ready"), ("typing", r"RIG entered"), ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"))),
     "chrome": Target(
         "Chromium, headless: load a page and print it",
         "/rig/chrome/chrome.exe", "--headless --dump-dom " + CHROME_FLAGS + " file:///C:/rig/page.html",
@@ -117,6 +125,12 @@ TARGETS = {
         needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
         files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
+    "chrome-window": Target(
+        "Chromium in a window: typing, clicking, scrolling, menus, moving, sizing and closing it",
+        "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/window.html",
+        needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
+               ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
 }
 
 EXIT_NAMES = {
@@ -299,29 +313,283 @@ def drawn(path):
     return wrong
 
 
+# -----| hands: a mouse and a keyboard |-----
+
+class Stuck(Exception):
+    pass
+
+
+def tell_qemu(home, *commands):
+    """QMP commands to the VM of the run in `home`."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        # Relative: a socket's path can't be longer than 107 bytes.
+        s.connect(os.path.relpath(os.path.join(home, "qmp")))
+        answers = s.makefile("r")
+        answers.readline()  # the greeting
+        for command in ({"execute": "qmp_capabilities"}, *commands):
+            s.sendall(json.dumps(command).encode())
+            while (answer := json.loads(answers.readline())) and "event" in answer:
+                pass
+            if "error" in answer:
+                raise ValueError(answer["error"]["desc"])
+
+
+class Hands:
+    KEYS = {" ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1"}
+
+    def __init__(self, home):
+        self.home = home
+        self.at = None  # where the pointer is
+        self.seen = 0  # how much of the log has been waited through
+
+    def log(self):
+        with open(os.path.join(self.home, "serial.log"), encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def wait(self, sign, seconds=30):
+        """Until the log says `sign` (a regular expression), after what the
+        last wait ended with: its match."""
+        end = time.monotonic() + seconds
+        while True:
+            if m := re.compile(sign, re.M).search(self.log(), self.seen):
+                self.seen = m.end()
+                return m
+            if time.monotonic() > end:
+                raise Stuck("no sign of " + sign)
+            time.sleep(0.3)
+
+    def input(self, *events):
+        tell_qemu(self.home, {"execute": "input-send-event", "arguments": {"events": list(events)}})
+
+    def by(self, dx, dy, step=100):
+        """A mouse moves by distances: in steps small enough for its packets."""
+        steps = max(1, -(-max(abs(dx), abs(dy)) // step))
+        x = y = 0
+        for i in range(1, steps + 1):
+            nx, ny = dx * i // steps, dy * i // steps
+            self.input({"type": "rel", "data": {"axis": "x", "value": nx - x}}, {"type": "rel", "data": {"axis": "y", "value": ny - y}})
+            x, y = nx, ny
+            time.sleep(0.03)
+
+    def move(self, x, y, step=100):
+        if self.at is None:
+            self.by(-2000, -2000)  # into the corner
+            time.sleep(0.2)
+            self.at = (0, 0)
+        self.by(x - self.at[0], y - self.at[1], step)
+        self.at = (x, y)
+        time.sleep(0.3)
+
+    def button(self, down, which="left"):
+        self.input({"type": "btn", "data": {"down": down, "button": which}})
+        time.sleep(0.15)
+
+    def click(self, x, y, which="left"):
+        self.move(x, y)
+        self.button(True, which)
+        self.button(False, which)
+
+    def drag(self, start, end):
+        self.move(*start)
+        self.button(True)
+        time.sleep(1)
+        self.move(*end, step=8)  # as a hand does: Chrome wants to see it start
+        time.sleep(0.5)
+        self.button(False)
+
+    def wheel(self, notches):
+        """Down for a positive number."""
+        for _ in range(abs(notches)):
+            self.button(True, "wheel-down" if notches > 0 else "wheel-up")
+            self.button(False, "wheel-down" if notches > 0 else "wheel-up")
+
+    def key(self, keys):
+        """QEMU's names of the keys, as "ctrl-a"."""
+        tell_qemu(self.home, {"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": k} for k in keys.split("-")], "hold-time": 60}})
+        time.sleep(0.15)
+
+    def type(self, text):
+        for c in text:
+            self.key("shift-" + c.lower() if c.isupper() else self.KEYS.get(c, c))
+
+    def picture(self, name):
+        """The screen, kept as NAME.png: its rows of (r, g, b)."""
+        tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": name + ".png", "format": "png"}})
+        return read_png(os.path.join(self.home, name + ".png"))[2]
+
+
+# What tools/rig/window.html logs.
+PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+) field (-?\d+) (-?\d+) link (-?\d+) (-?\d+) box (-?\d+) (-?\d+)"
+
+
+class Page:
+    """Where window.html says it is on the screen."""
+
+    def __init__(self, hands, seconds=60):
+        # The last one: a browser's bars come and go while it starts.
+        self.took = m = hands.wait(PLACED, seconds)
+        while m:
+            time.sleep(2)
+            m = re.compile(PLACED).search(hands.log(), hands.seen)
+            if m:
+                self.took, hands.seen = m, m.end()
+        n = [int(v) for v in self.took.groups()]
+        self.x, self.y, self.width, self.height = n[:4]
+        self.window = n[4:8]
+        self.field, self.link, self.box = ((self.x + n[i], self.y + n[i + 1]) for i in (8, 10, 12))
+
+
+def expect_colour(hands, name, at, want):
+    got = hands.picture(name)[at[1]][at[0]]
+    if got != want:
+        raise Stuck("%s.png: the colour at %s is %s, not %s" % (name, at, got, want))
+
+
+# What tells a pointer from the others: points from where it points, and
+# whether they're its black outline or its white inside.
+POINTERS = {
+    "arrow": {(0, 0): 0, (0, 5): 0, (1, 5): 255, (3, 7): 255, (0, 10): 0},
+    "I-beam": {(0, 0): 255, (-1, 0): 0, (1, 0): 0, (0, 6): 255, (-1, 6): 0},
+    "hand": {(0, 2): 255, (-1, 2): 0, (2, 2): 0, (6, 7): 255, (0, 12): 255},
+}
+
+
+def expect_pointer(hands, name, at):
+    """The pointer is over `at`, and looks like a `name` there."""
+    hands.move(*at)
+    for _ in range(10):
+        time.sleep(0.5)
+        rows = hands.picture("pointer")
+        if all(rows[at[1] + dy][at[0] + dx] == (want,) * 3 for (dx, dy), want in POINTERS[name].items()):
+            return
+    raise Stuck("pointer.png: the pointer at %s isn't the %s" % (at, name))
+
+
+def use_page(hands, page):
+    """Type, click, follow a link and scroll in window.html."""
+    expect_pointer(hands, "I-beam", page.field)
+    expect_pointer(hands, "hand", page.link)
+    expect_pointer(hands, "arrow", page.box)
+    hands.click(*page.field)
+    hands.type("Hello, VEILOS")
+    hands.wait(r'RIG typed "Hello, VEILOS"')
+    hands.key("ret")
+    hands.wait(r'RIG entered "Hello, VEILOS"')
+    hands.move(*page.box)
+    hands.wait(r"RIG over the box")
+    hands.click(*page.box)
+    m = hands.wait(r"RIG clicked (\d+) (\d+)")
+    want = (page.box[0] - page.x, page.box[1] - page.y)
+    if (int(m[1]), int(m[2])) != want:
+        raise Stuck("a click at %s reached the page at %s" % (want, m.groups()))
+    time.sleep(1)
+    expect_colour(hands, "clicked", (page.box[0] + 20, page.box[1] + 20), (0, 0xA0, 0))
+    hands.click(*page.link)
+    hands.wait(r"RIG went to #there")
+    hands.move(page.x + 200, page.y + 300)
+    hands.wheel(5)
+    hands.wait(r"RIG scrolled to [1-9]\d\d")
+    hands.key("pgdn")
+    hands.wait(r"RIG scrolled to [1-9]\d\d")
+    time.sleep(1)
+    expect_colour(hands, "scrolled", (page.x + 200, page.y + page.height - 40), (0, 0, 0xC0))
+    hands.key("home")
+    hands.wait(r"RIG scrolled to 0$|RIG scrolled to 0\D")
+
+
+def use_shell(hands):
+    hands.wait(r"RIG ready", 150)
+    page = Page(hands)
+    # Its margins aren't what the page takes them for: the mouse tells it.
+    hands.move(*page.box)
+    page = Page(hands)
+    use_page(hands, page)
+    use_lock(hands, page)
+    # The desktop's own close button.
+    x, y, width, _ = page.window
+    hands.click(x + width - 25, max(y, 0) + 15)
+    hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
+
+
+def use_lock(hands, page):
+    """Lock the pointer to the page: it stays put, and hears every move, even
+    past the screen's edge."""
+    for raw in (False, True):
+        hands.click(*page.box)
+        hands.type("R" if raw else "L")
+        hands.wait(r"RIG locked")
+        time.sleep(1)
+        for _ in range(4):
+            hands.by(-300, 40)
+            time.sleep(0.5)
+        hands.type("M")
+        m = hands.wait(r"RIG moved (-?\d+) (-?\d+) in")
+        if (int(m[1]), int(m[2])) != (-1200, 160):
+            raise Stuck("locked%s, the page heard (%s, %s) of (-1200, 160)" % (", raw" * raw, m[1], m[2]))
+        hands.type("U")
+        hands.wait(r"RIG unlocked")
+
+
+def use_chrome(hands):
+    """Chrome's own window: what's in it, and moving, sizing and closing it."""
+    hands.wait(r"RIG ready", 200)
+    page = Page(hands)
+    use_page(hands, page)
+    use_lock(hands, page)
+    # Its menus are windows of their own, with shadows.
+    hands.click(page.box[0], page.box[1], "right")
+    hands.wait(r"RIG context menu")
+    time.sleep(2)
+    rows = hands.picture("menu")
+    if rows[page.box[1] + 8][page.box[0] + 60] == (0, 0xA0, 0):
+        raise Stuck("menu.png: no menu over the box")
+    hands.key("esc")
+    # Its corner.
+    x, y, width, height = page.window
+    right, bottom = page.x + page.width, page.y + page.height
+    hands.drag((right - 1, bottom - 1), (right - 201, bottom - 121))
+    page = Page(hands)
+    if page.window != [x, y, width - 200, height - 120]:
+        raise Stuck("made smaller by (200, 120), the window went from %s to %s" % ([x, y, width, height], page.window))
+    # The strip the tabs are on is the caption, right of the one tab there is.
+    x, y, width, height = page.window
+    hands.drag((x + 500, y + 20), (x + 560, y + 70))
+    page = Page(hands)
+    if page.window != [x + 60, y + 50, width, height]:
+        raise Stuck("dragged by (60, 50), the window went from %s to %s" % ([x, y, width, height], page.window))
+    # Its buttons: maximize and back, minimize and back, close.
+    before = page.window
+    buttons = lambda: (page.x + page.width, max(page.window[1], 0) + 20)
+    hands.click(buttons()[0] - 69, buttons()[1])
+    page = Page(hands)
+    if page.window[2] < 1024:
+        raise Stuck("maximized, the window is %s" % page.window)
+    hands.click(buttons()[0] - 69, buttons()[1])
+    page = Page(hands)
+    if page.window != before:
+        raise Stuck("restored, the window is %s, not %s" % (page.window, before))
+    hands.click(buttons()[0] - 115, buttons()[1])
+    hands.wait(r"RIG hidden")
+    hands.click(380, 752)  # the taskbar
+    hands.wait(r"RIG visible")
+    hands.click(buttons()[0] - 23, buttons()[1])
+    hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
+
+
 # -----| one run |-----
 
-def screenshot(qmp, name):
+def screenshot(home, name):
     """Have QEMU write its screen to `name`, in its own folder."""
     try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(10)
-            s.connect(qmp)
-            answers = s.makefile("r")
-            answers.readline()  # the greeting
-            for command in ({"execute": "qmp_capabilities"},
-                            {"execute": "screendump", "arguments": {"filename": name, "format": "png"}}):
-                s.sendall(json.dumps(command).encode())
-                while (answer := json.loads(answers.readline())) and "event" in answer:
-                    pass
-                if "error" in answer:
-                    say("no screenshot: " + answer["error"]["desc"])
+        tell_qemu(home, {"execute": "screendump", "arguments": {"filename": name, "format": "png"}})
     except (OSError, ValueError) as e:
         say("no screenshot: %s" % e)
 
 
 def boot(name, target, disk, options):
-    """Run `target` in a VM: (its serial log, whether time ran out)."""
+    """Run `target` in a VM: (its serial log, whether time ran out, where
+    using it got stuck)."""
     home = os.path.join(RIG, "runs", name)
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
@@ -354,6 +622,17 @@ def boot(name, target, disk, options):
          "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
         cwd=home, stdin=subprocess.DEVNULL, stdout=open(os.path.join(home, "qemu.log"), "w"), stderr=subprocess.STDOUT)
     end = time.monotonic() + (options.timeout or target.timeout)
+    stuck = []
+
+    def drive():
+        try:
+            target.drive(Hands(home))
+        except (Stuck, OSError, ValueError) as e:
+            stuck.append(str(e) or type(e).__name__)
+
+    driver = threading.Thread(target=drive, daemon=True) if target.drive else None
+    if driver:
+        driver.start()
     timed_out = False
     text = ""
     try:
@@ -366,12 +645,16 @@ def boot(name, target, disk, options):
                 break
             if qemu.poll() is not None:
                 break
+            if stuck:
+                break
             if time.monotonic() > end:
                 timed_out = True
                 break
+        if driver and not stuck:
+            # (It's waiting for the end too.)
+            driver.join(5)
         if qemu.poll() is None:
-            # Relative: a socket's path can't be longer than 107 bytes.
-            screenshot(os.path.relpath(os.path.join(home, "qmp")), "screen.png")
+            screenshot(home, "screen.png")
     finally:
         if qemu.poll() is None:
             qemu.kill()
@@ -386,7 +669,7 @@ def boot(name, target, disk, options):
         if lines and lines[-1] == "end":
             with open(os.path.join(home, os.path.basename(path)), "wb") as f:
                 f.write(b"".join(base64.b64decode(line) for line in lines[:-1]))
-    return text, timed_out
+    return text, timed_out, stuck
 
 
 def place(text, address):
@@ -442,7 +725,7 @@ def telling(said):
     return list(dict.fromkeys(fatal))[:4] or said[-6:]
 
 
-def judge(name, target, text, timed_out):
+def judge(name, target, text, timed_out, stuck):
     """(whether it did what it should, the report)."""
     said = "\n".join(what_it_said(text))
     met = [e for e in target.expect if re.search(e, said)]
@@ -451,6 +734,7 @@ def judge(name, target, text, timed_out):
     if not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
+    wrong += stuck
     ok = ok and not wrong
 
     reached = "nothing"
