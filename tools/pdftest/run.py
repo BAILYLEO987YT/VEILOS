@@ -74,6 +74,9 @@ def compare(f):
     lines = [f"{name}: " + ("" if code == 0 else f"FAILED ({code}) ") + ("repaired " if "repaired" in log else "")]
     if code:
         lines.append("   " + log.strip()[-600:])
+    if name == "hostile":
+        # Only that it ends, and how: poppler takes many minutes over it.
+        return code, "\n".join(lines + ["   " + l for l in log.splitlines()])
     extra = ["-upw", pw] if pw else []
     # The crop box, as a viewer shows.
     run("pdftoppm", "-cropbox", "-r", str(args.dpi), *extra, f, at + "-ref")
