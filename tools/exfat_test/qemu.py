@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qemu.py [--no-build] [admin|performance|user ...] -- exFAT writing in VEILOS
+"""qemu.py [--no-build] [admin|performance|user|sleep ...] -- exFAT writing in VEILOS
 
 Boots VEILOS in QEMU with USB sticks made here, types in its terminal, runs
 /tests/exfat1.exe (win32/tests/exfat) and then judges the sticks on this
@@ -13,6 +13,9 @@ and through another exFAT implementation (the kernel's, or exfat-fuse).
   performance  the same changes in Performance Mode, and the PC loses its
                power two seconds later with writing still on
   user         an ordinary user can't turn writing on
+  sleep        writing ends when the PC sleeps. While it does, the stick is
+               changed as another PC would: turned on again after waking,
+               VEILOS must go by what is on it now, not by what it remembers
 
 Needs root (it mounts the sticks), QEMU, exfatprogs, exfat-fuse unless the
 kernel has exfat, and the toolchains in README.md. Logs, screens and images go
@@ -37,6 +40,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(REPO, "target", "exfat_test", "qemu")
 KERNEL = os.path.join(REPO, "target", "x86_64-unknown-none", "debug", "veilos-bios.img")
 sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
 import check  # noqa: E402
 
 MIB = 1 << 20
@@ -187,6 +191,10 @@ class Vm:
             pass
         if "error" in answer:
             raise RuntimeError("%s: %s" % (command, answer["error"]["desc"]))
+        return answer["return"]
+
+    def qmp_status(self):
+        return self.qmp("query-status")["status"]
 
     def key(self, *codes):
         self.qmp("send-key", keys=[{"type": "qcode", "data": c} for c in codes])
@@ -361,7 +369,7 @@ def admin(home, sticks):
 
         vm.volume(e, True, r"stays read-only: it is an EFI System Partition")
         vm.volume(fat, True, r"stays read-only: VEILOS only writes to other disks if they are exFAT")
-        vm.volume("/", True, r"no volume is mounted|can be written to already")
+        vm.volume("/", True, r"/ can be written to already")
         report.append("an ESP (even with exFAT in it) and a FAT32 volume refused")
 
         vm.volume(w, True, r"can be written to now")
@@ -428,9 +436,48 @@ def user(home, sticks):
     return ["refused, image unchanged"]
 
 
+def sleep(home, sticks):
+    vm = Vm(home, "Admin", sticks)
+    size = os.path.getsize(sticks[0]) - MIB
+    try:
+        vm.desktop()
+        (w,) = mounts(vm, 1)
+        vm.volume(w, True, r"can be written to now")
+        vm.type("mkdir %s/exfat1/before" % w)
+        time.sleep(1)
+        vm.type("sleep")
+        vm.wait(r"^\[VOLUME\] writing turned off: %s \(sleep, restart or power-off\)$" % w, 30)
+        end = time.monotonic() + 60
+        while vm.qmp_status() != "suspended":
+            assert time.monotonic() < end, "it didn't sleep"
+            time.sleep(0.5)
+        # Elsewhere: old3.bin goes, and new files take its place.
+        with Mounted(sticks[0], MIB, size, sticks[0]) as d:
+            os.remove(d + "/exfat1/old3.bin")
+            for i in range(20):
+                with open("%s/exfat1/elsewhere%d" % (d, i), "wb") as f:
+                    f.write(pattern(50 + i, 0, 9000))
+        vm.qmp("system_wakeup")
+        vm.wait(r"^\[USB\] disk at port \S+ is back", 90)
+        time.sleep(4)
+        vm.terminal()
+        vm.type("mkdir %s/exfat1/no" % w)  # off now
+        vm.volume(w, True, r"can be written to now")
+        for i in range(12):
+            vm.type("mkdir %s/exfat1/after%d" % (w, i))
+        vm.volume(w, False, r"safe to unplug")
+        vm.screen("woken")
+    finally:
+        vm.kill()
+    want = {"exfat1/old1.bin": pattern(1, 0, 300000), "exfat1/old2.bin": pattern(2, 0, 300000)}
+    want.update({"exfat1/elsewhere%d" % i: pattern(50 + i, 0, 9000) for i in range(20)})
+    folders = {"exfat1", "exfat1/before"} | {"exfat1/after%d" % i for i in range(12)}
+    return ["off while asleep; changed elsewhere, on again: " + judge(sticks[0], MIB, size, want, folders)]
+
+
 def main():
     names = [a for a in sys.argv[1:] if not a.startswith("-")]
-    tests = {"admin": admin, "performance": performance, "user": user}
+    tests = {"admin": admin, "performance": performance, "user": user, "sleep": sleep}
     if os.geteuid() or any(n not in tests for n in names):
         sys.exit(__doc__)
     if "--no-build" not in sys.argv:

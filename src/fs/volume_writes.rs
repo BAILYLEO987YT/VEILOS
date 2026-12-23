@@ -58,7 +58,8 @@ fn refused(p: &PartitionInfo, all: &[PartitionInfo]) -> Option<&'static str> {
 /// that the user may (Action::AdminTask).
 pub fn turn_on(path: &str) -> Result<String, String> {
     let _one = TURNING_ON.lock();
-    let mount = VFS.mount_at(path.trim_end_matches('/')).ok_or_else(|| format!("no volume is mounted at {}", path))?;
+    let path = if path == "/" { path } else { path.trim_end_matches('/') };
+    let mount = VFS.mount_at(path).ok_or_else(|| format!("no volume is mounted at {}", path))?;
     if !mount.is_read_only() {
         return Err(format!("{} can be written to already", mount.path));
     }
