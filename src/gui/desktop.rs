@@ -96,8 +96,8 @@ fn button_this_poll(left: bool, held: bool, last: bool) -> (bool, bool) {
 }
 static LAST_RMB: AtomicBool = AtomicBool::new(false);
 
-/// Screen brightness, 0-100 (the Quick Settings slider). With no backlight to
-/// drive, below 100 the picture is dimmed on its way to the screen
+/// Screen brightness, 0-100 (the Quick Settings slider). It sets a laptop's
+/// backlight (gfx/backlight.rs); with none to drive, below 100 the picture is dimmed on its way to the screen
 /// (`ui::commit_dirty_rect`), never below 10%.
 pub static BRIGHTNESS: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(100);
 static LAST_MX: AtomicU32  = AtomicU32::new(0);
@@ -2281,6 +2281,8 @@ pub enum ContextAction {
     /// Settings' Personalise page.
     SetWallpaper(alloc::string::String),
     Personalise,
+    /// Extract a zip, or make one (gui::archive_ops).
+    Archive(crate::gui::archive_ops::Menu),
     /// A program's menu: run it held in the other mode than the system's
     /// (native::mode, NATIVE_ABI_DESIGN.md §10).
     OpenInMode(alloc::string::String, crate::security::policy::PolicyMode),
@@ -3118,8 +3120,12 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::log_viewer::owns(window_id) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::pdf_viewer::slot(window_id) {
+        crate::userland::pdf_viewer::PDF_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
+    } else if let Some(zip) = crate::userland::zip_viewer::of(window_id) {
+        zip.lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -3139,6 +3145,7 @@ pub fn dispatch_pending_click(click: PendingClick) {
 fn run_context_action(action: ContextAction, source: Option<u32>) {
     // The Start menu's pins: the same from any menu.
     match &action {
+        ContextAction::Archive(menu) => return crate::gui::archive_ops::run_menu(menu.clone()),
         ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
         ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
@@ -3808,8 +3815,12 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
             } else if crate::userland::log_viewer::owns(id) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
+                zip.lock().on_raw(key);
             }
         }
     }
@@ -3822,6 +3833,8 @@ pub fn editor_ctrl(c: char) {
     if let Some(id) = focused {
         if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
             crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
+        } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+            crate::userland::pdf_viewer::PDF_POOL[idx].lock().ctrl_key(c);
         }
     }
 }
@@ -3940,8 +3953,16 @@ pub fn dispatch_key(ch: char) {
                     crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
                     return;
                 }
+                if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                    crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_key(ch);
+                    return;
+                }
                 if crate::userland::task_manager::owns(id) {
                     crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if let Some(zip) = crate::userland::zip_viewer::of(id) {
+                    zip.lock().on_key(ch);
                     return;
                 }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
@@ -4233,8 +4254,12 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
                     } else if crate::userland::log_viewer::owns(win_id) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+                    } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
+                        crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
+                        zip.lock().paint();
                     } else if crate::native::ui::paint(win_id) {
                         // A native app's window, drawn from its scripts.
                     }

@@ -108,6 +108,7 @@ static DRIVERS: &[Driver] = &[
     crate::drivers::net::e1000::DRIVER,
     crate::drivers::net::r8169::DRIVER,
     crate::drivers::net::iwlwifi::DRIVER,
+    crate::drivers::net::ath10k::DRIVER,
     crate::gfx::graphics::LFB_DISPLAY_DRIVER,
     crate::drivers::audio::DRIVER,
     crate::drivers::usb::XHCI_DRIVER,

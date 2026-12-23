@@ -335,7 +335,7 @@ fn step(e: &mut Ending) -> Next {
                             if e.waiting_for.is_none() {
                                 crate::serial_println!("[SESSION] waiting for a file copy");
                             }
-                            e.waiting_for = Some(String::from("a file copy to finish"));
+                            e.waiting_for = Some(String::from("work on files to finish"));
                             return Next::Wait;
                         }
                     }

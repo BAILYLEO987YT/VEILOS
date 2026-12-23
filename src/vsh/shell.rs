@@ -390,7 +390,7 @@ pub fn drain_session_events() {
 pub const APPS: &[&str] = &[
     "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
     // The taskbar's Search, volume, network and clock (SHELL.VSH).
-    "search", "volume", "network_settings", "calendar",
+    "search", "volume", "network_settings", "battery", "calendar",
     // The notification centre (the clock and the tray's count open it).
     "notifications",
     // Logs (userland::log_viewer).
@@ -1131,6 +1131,13 @@ pub fn pump(ms: u64) -> bool {
         // DHCP and changes), once a second.
         if now_sec != LAST_NET_SEC.swap(now_sec, Ordering::Relaxed) {
             let (addr, dns) = net_texts();
+            // The battery beside it (acpi.rs), once a second too.
+            let power = crate::sys::acpi::status();
+            eng.set_global("BATTERY_PRESENT", VValue::Boolean(power.battery.is_some()));
+            if let Some(b) = &power.battery {
+                eng.set_global("BATTERY_LEVEL", VValue::Integer(b.percent as i64));
+                eng.set_global("BATTERY_CHARGING", VValue::Boolean(b.charging));
+            }
             eng.set_global("NET_ADDRESS", VValue::String(addr));
             eng.set_global("NET_DNS", VValue::String(dns));
         }
@@ -1180,7 +1187,7 @@ pub fn pump(ms: u64) -> bool {
     // flyouts, Search or the notification centre, which have their own).
     let to_window = actions.iter().any(|a| match a {
         OsAction::Launch(app) => !matches!(app.as_str(),
-            "volume" | "network_settings" | "keyboard" | "search" | "calendar" | "notifications"),
+            "volume" | "network_settings" | "battery" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
             | OsAction::Lock => true,
         OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) => false,
@@ -1228,6 +1235,7 @@ fn run_action(a: OsAction) {
                 // The tray's flyouts (gui::flyout).
                 "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
                 "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
+                "battery" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Battery),
                 // The tray's keyboard layout: the next one, as Win+Space.
                 "keyboard" => { let _ = crate::sys::keyboard_layout::next(); }
                 // The launcher: an open one is reused.

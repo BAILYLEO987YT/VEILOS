@@ -1,5 +1,6 @@
 //! Graphics: framebuffers, the GPU command model, 2D/3D rendering, fonts, images.
 
+pub mod backlight;
 pub mod font;
 pub mod fw_copy;
 pub mod gfx_api;

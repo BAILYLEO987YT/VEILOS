@@ -162,15 +162,31 @@ pub struct Link {
     sent_msg1: bool,
     /// (Server side) the paired node on the other end, once msg1 is read.
     pub peer: Option<Paired>,
+    /// Still being opened through another node (mesh_relay.rs).
+    opening: Option<alloc::boxed::Box<crate::net::mesh_relay::Opening>>,
 }
 
 impl Link {
     fn new(handle: SocketHandle, initiator: bool, hs: Option<Handshake>) -> Self {
-        Self { handle, initiator, hs, t: None, r: Records::new(handle), plain: Vec::new(), sent_msg1: false, peer: None }
+        Self { handle, initiator, hs, t: None, r: Records::new(handle), plain: Vec::new(), sent_msg1: false, peer: None, opening: None }
     }
 
-    /// Open a connection to a paired node's `remote_dh` key at `ip:port`.
+    /// Open a connection to a paired node's `remote_dh` key at `ip:port`,
+    /// or through another node, if that's the way to it (mesh_relay.rs).
     pub fn connect(stack: &mut NetworkStack, ip: Ipv4Address, port: u16, remote_dh: [u8; 32]) -> Result<Self, LinkError> {
+        let Some(via) = crate::net::mesh_relay::route(&remote_dh) else {
+            return Self::connect_direct(stack, ip, port, remote_dh);
+        };
+        let s = mesh_trust::static_keypair().map_err(|_| LinkError::NoKey)?;
+        let hs = Handshake::new(Pattern::IK, true, &prologue(port), s, Some(remote_dh), mesh_trust::random)
+            .map_err(|_| LinkError::NoKey)?;
+        let opening = crate::net::mesh_relay::Opening::connect(stack, via, remote_dh, port)?;
+        let mut l = Self::new(opening.handle(), true, Some(hs));
+        l.opening = Some(alloc::boxed::Box::new(opening));
+        Ok(l)
+    }
+
+    pub(crate) fn connect_direct(stack: &mut NetworkStack, ip: Ipv4Address, port: u16, remote_dh: [u8; 32]) -> Result<Self, LinkError> {
         let s = mesh_trust::static_keypair().map_err(|_| LinkError::NoKey)?;
         let hs = Handshake::new(Pattern::IK, true, &prologue(port), s, Some(remote_dh), mesh_trust::random)
             .map_err(|_| LinkError::NoKey)?;
@@ -192,7 +208,7 @@ impl Link {
     }
 
     /// A link that only says "refused" and closes.
-    fn refusal(handle: SocketHandle, reason: u8) -> Self {
+    pub(crate) fn refusal(handle: SocketHandle, reason: u8) -> Self {
         let mut l = Self::new(handle, false, None);
         let mut r = REFUSAL.to_vec();
         r.push(reason);
@@ -266,8 +282,23 @@ impl Link {
         Ok(())
     }
 
+    /// Bytes read and not used: what follows on a connection whose link
+    /// part is over (mesh_relay.rs).
+    pub(crate) fn take_unread(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.r.inbuf)
+    }
+
     /// Move bytes both ways and act on every whole record that has arrived.
     pub fn drive(&mut self, stack: &mut NetworkStack) -> Result<(), LinkError> {
+        if let Some(o) = self.opening.as_mut() {
+            let through = o.drive(stack)?;
+            self.r.last_progress = o.last_progress();
+            if !through {
+                return Ok(());
+            }
+            self.r.inbuf = o.rest();
+            self.opening = None;
+        }
         if self.initiator && !self.sent_msg1 && stack.tcp_may_send(self.handle) {
             let hs = self.hs.as_mut().ok_or(LinkError::Protocol)?;
             let m1 = hs.write_message(&[]).map_err(|_| LinkError::Protocol)?;
@@ -367,14 +398,17 @@ pub struct Incoming {
     pub ip: Ipv4Address,
 }
 
-/// One listening port. Single-connection, as before: after a request is
-/// answered the socket is closed and reopened into Listen.
+/// Answered connections of one port still sending their reply.
+const CLOSING_MAX: usize = 4;
+
+/// One listening port. One request is read at a time; once it's answered,
+/// the next connection is listened for while the reply goes out.
 pub struct Listener {
     pub port: u16,
     tag: &'static str,
     handle: Option<SocketHandle>,
     link: Option<Link>,
-    awaiting_close: bool,
+    closing: Vec<(SocketHandle, Link)>,
     started_at: Option<u64>,
     warned: bool,
     logged: Option<(State, Option<IpEndpoint>)>,
@@ -382,7 +416,7 @@ pub struct Listener {
 
 impl Listener {
     pub const fn new(port: u16, tag: &'static str) -> Self {
-        Self { port, tag, handle: None, link: None, awaiting_close: false, started_at: None, warned: false, logged: None }
+        Self { port, tag, handle: None, link: None, closing: Vec::new(), started_at: None, warned: false, logged: None }
     }
 
     fn reset(&mut self, stack: &mut NetworkStack) {
@@ -390,32 +424,11 @@ impl Listener {
             stack.close_socket(h);
         }
         self.link = None;
-        self.awaiting_close = false;
         self.started_at = None;
     }
 
-    /// Bookkeeping, and a request if one has fully arrived (processed by
-    /// the caller after it lets go of the mesh lock).
-    pub fn poll(&mut self, stack: &mut NetworkStack) -> Option<Incoming> {
-        // A reply (or a refusal) still draining: close once it's out.
-        if self.awaiting_close {
-            let Some(h) = self.handle else {
-                self.awaiting_close = false;
-                return None;
-            };
-            if let Some(l) = self.link.as_mut() {
-                l.flush(stack);
-            }
-            let drained = self.link.as_ref().is_none_or(|l| l.drained());
-            if (drained && stack.tcp_send_queue_len(h) == 0) || !stack.tcp_is_active(h)
-                || self.link.as_ref().is_some_and(|l| now().saturating_sub(l.last_progress()) > SERVER_STUCK_MS)
-            {
-                crate::serial_println!("[DIST/{}] Response flushed, closing connection", self.tag);
-                self.reset(stack);
-            }
-            return None;
-        }
-
+    /// Open the listening socket, if there's none.
+    fn listen(&mut self, stack: &mut NetworkStack) {
         if self.handle.is_none() {
             match stack.open_tcp(0) {
                 Ok(h) => match stack.tcp_listen(h, self.port) {
@@ -430,7 +443,7 @@ impl Listener {
                             self.warned = true;
                         }
                         stack.close_socket(h);
-                        return None;
+                        return;
                     }
                 },
                 Err(e) => {
@@ -438,10 +451,43 @@ impl Listener {
                         crate::serial_println!("[DIST/{}] open_tcp failed: {:?}", self.tag, e);
                         self.warned = true;
                     }
-                    return None;
+                    return;
                 }
             }
         }
+    }
+
+    /// The connection has its answer: it's closed once that's out, and the
+    /// next one is listened for now, as a node with more to ask connects
+    /// again at once.
+    fn finish(&mut self, stack: &mut NetworkStack) {
+        if let (Some(h), Some(l)) = (self.handle.take(), self.link.take()) {
+            self.closing.push((h, l));
+        }
+        self.started_at = None;
+        self.listen(stack);
+    }
+
+    /// Bookkeeping, and a request if one has fully arrived (processed by
+    /// the caller after it lets go of the mesh lock).
+    pub fn poll(&mut self, stack: &mut NetworkStack) -> Option<Incoming> {
+        // Replies (and refusals) still going out: closed once they're out.
+        let tag = self.tag;
+        self.closing.retain_mut(|(h, l)| {
+            l.flush(stack);
+            let done = (l.drained() && stack.tcp_send_queue_len(*h) == 0) || !stack.tcp_is_active(*h)
+                || now().saturating_sub(l.last_progress()) > SERVER_STUCK_MS;
+            if done {
+                crate::serial_println!("[DIST/{}] Response flushed, closing connection", tag);
+                stack.close_socket(*h);
+            }
+            !done
+        });
+        if self.closing.len() >= CLOSING_MAX {
+            return None;
+        }
+
+        self.listen(stack);
         let h = self.handle?;
 
         // The listener's state, logged when it changes.
@@ -479,7 +525,7 @@ impl Listener {
                 Err(_) => {
                     // No usable key here: say so and close.
                     self.link = Some(Link::refusal(h, REFUSE_NO_KEY));
-                    self.awaiting_close = true;
+                    self.finish(stack);
                     return None;
                 }
             }
@@ -494,7 +540,7 @@ impl Listener {
             Ok(None) => None,
             Err(LinkError::Unpaired(key)) => {
                 refused(self.tag, ip, &key);
-                self.awaiting_close = true;
+                self.finish(stack);
                 None
             }
             Err(e) => {
@@ -517,7 +563,7 @@ impl Listener {
             }
             l.flush(stack);
         }
-        self.awaiting_close = true;
+        self.finish(stack);
     }
 }
 

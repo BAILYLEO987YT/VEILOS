@@ -64,7 +64,7 @@ use spin::Mutex;
 use lazy_static::lazy_static;
 use core::sync::atomic::Ordering;
 use crate::println;
-use crate::net::network::{NETWORK, is_ready, NetResult, NetError, NetworkStack};
+use crate::net::network::{NETWORK, is_ready, NetResult, NetError, NetworkStack, Net, local_nets};
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
 // =====================================================================
@@ -83,6 +83,9 @@ pub const ANNOUNCE_PORT:  u16  = 7706;
 pub const WIRE_MAGIC:     u32  = 0x564C_4453; // "VLDS"
 pub const ANNOUNCE_INTERVAL: u64 = 5_000;     // ms between LAN announcements
 pub const NODE_TIMEOUT:   u64  = 30_000;      // ms before a node is considered gone
+/// An address a node hasn't announced itself from for this long isn't used
+/// while it has another.
+const PATH_TIMEOUT:       u64  = 12_000;
 
 /// smoltcp's tcp::Socket::connect() treats local port 0 as an invalid,
 /// unaddressable port and rejects it synchronously (ConnectError, mapped to
@@ -161,6 +164,10 @@ pub enum MessageType {
     NodeBye           = 0x03,
     RelayRegister     = 0x04,
     RelayForward      = 0x05,
+    // Between networks (net/mesh_relay.rs)
+    NodeCarried       = 0x06,
+    MeshOpen          = 0x07,
+    MeshOpened        = 0x08,
 
     // Distributed filesystem
     DfsReadRequest    = 0x10,
@@ -169,6 +176,10 @@ pub enum MessageType {
     DfsWriteResponse  = 0x13,
     DfsListRequest    = 0x14,
     DfsListResponse   = 0x15,
+    // /mesh kept the same on paired nodes (net/mesh_sync.rs)
+    MeshSyncAsk       = 0x16,
+    MeshSyncList      = 0x17,
+    MeshSyncNudge     = 0x18,
 
     // Remote execution
     ExecRequest       = 0x20,
@@ -227,12 +238,18 @@ impl MessageType {
             0x03 => Self::NodeBye,
             0x04 => Self::RelayRegister,
             0x05 => Self::RelayForward,
+            0x06 => Self::NodeCarried,
+            0x07 => Self::MeshOpen,
+            0x08 => Self::MeshOpened,
             0x10 => Self::DfsReadRequest,
             0x11 => Self::DfsReadResponse,
             0x12 => Self::DfsWriteRequest,
             0x13 => Self::DfsWriteResponse,
             0x14 => Self::DfsListRequest,
             0x15 => Self::DfsListResponse,
+            0x16 => Self::MeshSyncAsk,
+            0x17 => Self::MeshSyncList,
+            0x18 => Self::MeshSyncNudge,
             0x20 => Self::ExecRequest,
             0x21 => Self::ExecStdout,
             0x22 => Self::ExecComplete,
@@ -347,7 +364,14 @@ impl NodeId {
 #[derive(Debug, Clone)]
 pub struct RemoteNode {
     pub id:           NodeId,
+    /// Where to reach it: the best of `paths`, or the node it's behind.
     pub ip:           Ipv4Address,
+    /// The addresses its announcements come from (it may be on several of
+    /// this PC's networks), and when each was last heard from.
+    pub paths:        Vec<(Ipv4Address, u64)>,
+    /// Heard of only through this node, which passes traffic on to it
+    /// (mesh_relay.rs).
+    pub via:          Option<NodeId>,
     pub node_type:    NodeType,
     pub capabilities: u32,
     pub hostname:     String,
@@ -370,6 +394,34 @@ impl RemoteNode {
     pub fn is_alive(&self, current_tick: u64) -> bool {
         current_tick.wrapping_sub(self.last_seen) < NODE_TIMEOUT
     }
+
+    /// Choose where to reach it: over a cable before Wi-Fi, and either
+    /// before an address on none of this PC's networks. The one in use
+    /// stays while it's as good.
+    fn pick_path(&mut self, nets: &[Net], now: u64) {
+        if self.via.is_some() {
+            return;
+        }
+        let newest = self.paths.iter().map(|p| p.1).max().unwrap_or(0);
+        self.paths.retain(|p| p.1 == newest || now.saturating_sub(p.1) < PATH_TIMEOUT);
+        let rank = |ip: &Ipv4Address| match nets.iter().find(|n| n.ip.contains_addr(ip)) {
+            Some(n) if n.wired => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        let current = self.ip;
+        if let Some((ip, _)) = self.paths.iter().min_by_key(|(ip, seen)| (rank(ip), *ip != current, now.saturating_sub(*seen))) {
+            if *ip != current {
+                crate::serial_println!("[MESH] {} is now reached at {} ({})", self.hostname, ip, ["cable", "Wi-Fi", "another network"][rank(ip)]);
+                self.ip = *ip;
+            }
+        }
+    }
+}
+
+/// Is this address on a network this PC has a cable to?
+pub fn over_cable(ip: Ipv4Address) -> bool {
+    local_nets().iter().any(|n| n.wired && n.ip.contains_addr(&ip))
 }
 
 // =====================================================================
@@ -415,6 +467,8 @@ let hostname = String::from(core::str::from_utf8(&payload[14..14 + hn_len]).unwr
     Some((RemoteNode {
         id:           NodeId(id_bytes),
         ip:           src_ip,
+        paths:        vec![(src_ip, tick)],
+        via:          None,
         node_type,
         capabilities: caps,
         hostname,
@@ -476,6 +530,21 @@ pub struct NodeMesh {
 }
 
 
+/// Send a discovery message to one of this PC's networks: broadcast (some
+/// access points pass on only one of the two kinds), then to each of
+/// `to` there, for networks that pass on neither.
+fn send_on(stack: &mut NetworkStack, handle: smoltcp::iface::SocketHandle, msg: &[u8], net: &Net, to: &[Ipv4Address]) {
+    let subnet = net.ip.broadcast().unwrap_or(Ipv4Address::BROADCAST);
+    let mut failed = 0;
+    for ip in [subnet, Ipv4Address::BROADCAST].iter().chain(to) {
+        let dst = IpEndpoint::new(IpAddress::Ipv4(*ip), DISCOVERY_PORT);
+        failed += stack.udp_send_from(handle, msg, dst, net.ip.address()).is_err() as u32;
+    }
+    if failed > 0 {
+        crate::serial_println!("[DIST] {} mesh message(s) not sent on {} (queue full?)", failed, net.ip.address());
+    }
+}
+
 impl NodeMesh {
     pub fn new(local_id: NodeId, hostname: &str) -> Self {
         let node_type = NodeType::Controller;
@@ -514,6 +583,7 @@ impl NodeMesh {
     pub fn update_mac(&mut self, mac: &[u8; 6]) {
         if self.mac_updated { return; }
         self.local_id = NodeId::from_mac(mac);
+        self.hostname = alloc::format!("VEILOS-{:02X}{:02X}", mac[4], mac[5]);
         self.mac_updated = true;
         // serial_println! (not println!) so this is visible in the
         // vm*_serial.log capture, not just the in-VM VGA console.
@@ -567,6 +637,20 @@ impl NodeMesh {
     /// Controller collision.
     fn record_peer(&mut self, node: RemoteNode) {
         let (id, ty, size, paired) = (node.id, node.node_type, node.mesh_size, node.paired);
+        let mut node = node;
+        if let Some(old) = self.peers.get(&id).filter(|o| o.via.is_none() && node.via.is_none() && o.identity == node.identity) {
+            let here = node.ip;
+            node.paths.extend(old.paths.iter().filter(|p| p.0 != here));
+            node.ip = old.ip;
+        }
+        node.pick_path(&local_nets(), node.last_seen);
+        if let Some(k) = node.identity {
+            let via = node.via.and_then(|v| {
+                let v = self.peers.get(&v)?;
+                Some(crate::net::mesh_relay::Via { ip: v.ip, dh: v.identity?.dh })
+            });
+            crate::net::mesh_relay::set_route(k.dh, via);
+        }
         self.peers.insert(id, node);
         if paired {
             self.resolve_controller_conflict(id, ty, size);
@@ -591,7 +675,11 @@ impl NodeMesh {
                 }
             }
         }
-        NodeId::from_hex(s)
+        // A name: a paired node's before anyone else's, who can claim any.
+        let named = |paired: bool| self.peers.iter()
+            .find(|(_, p)| p.paired == paired && p.hostname.eq_ignore_ascii_case(s))
+            .map(|(id, _)| *id);
+        named(true).or_else(|| named(false)).or_else(|| NodeId::from_hex(s))
     }
 
     pub fn find_controller_peer(&self) -> Option<NodeId> {
@@ -740,7 +828,18 @@ impl NodeMesh {
         }
 
         // Expire stale peers.
-        self.peers.retain(|_, node| node.is_alive(current_tick));
+        self.peers.retain(|_, node| {
+            let alive = node.is_alive(current_tick);
+            if let (false, Some(_), Some(k)) = (alive, node.via, node.identity) {
+                crate::net::mesh_relay::set_route(k.dh, None);
+            }
+            alive
+        });
+        // A cable pulled, or its network gone: another way at once.
+        let nets = local_nets();
+        for p in self.peers.values_mut() {
+            p.pick_path(&nets, current_tick);
+        }
 
         // Note: DFS/exec servicing is NOT done here anymore — it has to
         // happen outside the NODE_MESH lock this method is called under,
@@ -846,53 +945,44 @@ impl NodeMesh {
         }
     }
 
+    /// Announce this node on every network it's on. Each gets a signed
+    /// message of its own, so a node on two of them hears both (a copy of
+    /// one already seen is dropped) and knows both ways here.
     pub fn send_lan_announcement(&mut self) {
         if !is_ready() { return; }
-        
-        let msg = self.signed_announcement(MessageType::NodeAnnouncement);
+        let nets = local_nets();
+        let msgs: Vec<Vec<u8>> = nets.iter().map(|_| self.signed_announcement(MessageType::NodeAnnouncement)).collect();
+
+        // Those heard from last come first, so one that's gone doesn't hold
+        // back the others.
+        let mut known: Vec<(Ipv4Address, u64)> = self.peers.values().filter(|p| p.via.is_none()).flat_map(|p| p.paths.iter().copied()).collect();
+        known.sort_by_key(|p| core::cmp::Reverse(p.1));
 
         if let Some(ref mut stack) = *NETWORK.lock() {
-            // Ensure we have a socket handle
             let handle = match self.ensure_announce_socket_locked(stack) {
                 Some(h) => h,
                 None => return,
             };
 
-            // Strategy 1: Send to each known peer directly (most reliable)
-            for (_id, peer) in self.peers.iter() {
-                let dst = IpEndpoint::new(IpAddress::Ipv4(peer.ip), DISCOVERY_PORT);
-                match stack.udp_send(handle, &msg, dst) {
-                    Ok(()) => crate::serial_println!("[DIST] Sent announcement to peer at {}", peer.ip),
-                    Err(_) => crate::serial_println!("[DIST] FAILED to send announcement to peer at {} (TX buffer full?)", peer.ip),
-                }
+            // smoltcp sends a socket's messages in order and never gives up on
+            // one: a message to a PC that's gone, or to an address with no
+            // route since ours changed, stays first and holds back the rest.
+            // Whatever is still here from the last round is stuck: drop it.
+            if stack.udp_unsent(handle) > 0 {
+                crate::serial_println!("[DIST] dropping mesh messages that couldn't be delivered");
+                stack.udp_reset(handle, ANNOUNCE_PORT);
             }
 
-            // Strategy 2: Subnet broadcast, for discovering new peers.
-            // On a raw socket netdev (point-to-point Ethernet-over-UDP, as used
-            // by run_dual.ps1) broadcast is delivered natively — there's no NAT
-            // or SLIRP layer to defeat it, so a blind per-address unicast sweep
-            // (previously "Strategy 4", 19 sends to 10.0.2.2..20 every single
-            // call) is unnecessary. It was also actively harmful: those extra
-            // sends went to addresses with no real host behind them, could never
-            // resolve via ARP, and permanently occupied slots in the UDP
-            // socket's fixed 16-slot TX buffer (see open_udp() in network.rs) —
-            // wedging it solid after the first tick or two and silently
-            // dropping every future send, including the ones to the real peer.
-            let subnet_bcast = IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 255)),
-                DISCOVERY_PORT,
-            );
-            if stack.udp_send(handle, &msg, subnet_bcast).is_err() {
-                crate::serial_println!("[DIST] FAILED to send subnet broadcast (TX buffer full?)");
+            // The broadcasts on every network before anything that may wait
+            // for an address to answer. (Never sweep a subnet's addresses:
+            // those nobody has would hold up the queue.)
+            for (net, msg) in nets.iter().zip(&msgs) {
+                send_on(stack, handle, msg, net, &[]);
             }
-
-            // Strategy 3: Limited broadcast, as a fallback discovery path.
-            let limited_bcast = IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::BROADCAST),
-                DISCOVERY_PORT,
-            );
-            if stack.udp_send(handle, &msg, limited_bcast).is_err() {
-                crate::serial_println!("[DIST] FAILED to send limited broadcast (TX buffer full?)");
+            for (ip, _) in known {
+                let i = nets.iter().position(|n| n.ip.contains_addr(&ip)).unwrap_or(0);
+                let (Some(net), Some(msg)) = (nets.get(i), msgs.get(i)) else { continue };
+                let _ = stack.udp_send_from(handle, msg, IpEndpoint::new(IpAddress::Ipv4(ip), DISCOVERY_PORT), net.ip.address());
             }
         }
     }
@@ -935,9 +1025,14 @@ impl NodeMesh {
                         // Send hello reply (will lock NETWORK separately)
                         self.send_hello(src);
                     }
+                    let (id, paired) = (node.id, node.paired);
                     self.record_peer(node);
+                    if paired {
+                        self.carry(&id, payload);
+                    }
                 }
             }
+            MessageType::NodeCarried => self.accept_carried(payload, src),
             MessageType::NodeHello => {
                 if let Some(node) = self.accept_announcement(msg_type, payload, src) {
                     self.record_peer(node);
@@ -1098,6 +1193,52 @@ impl NodeMesh {
         true
     }
 
+    /// A paired node's announcement, just heard: repeat it on the networks
+    /// it isn't on itself, if there are paired nodes there.
+    fn carry(&mut self, id: &NodeId, payload: &[u8]) {
+        let nets = local_nets();
+        if nets.len() < 2 {
+            return;
+        }
+        let Some(from) = self.peers.get(id).map(|p| p.paths.clone()) else { return };
+        let msg = encode_message(MessageType::NodeCarried, payload);
+        for net in nets.iter().filter(|n| !from.iter().any(|p| n.ip.contains_addr(&p.0))) {
+            let there: Vec<Ipv4Address> = self.peers.iter()
+                .filter(|(i, p)| *i != id && p.paired && p.via.is_none())
+                .flat_map(|(_, p)| p.paths.iter().map(|x| x.0))
+                .filter(|ip| net.ip.contains_addr(ip))
+                .collect();
+            if there.is_empty() {
+                continue;
+            }
+            let Some(handle) = self.ensure_announce_socket() else { return };
+            if let Some(ref mut stack) = *NETWORK.lock() {
+                send_on(stack, handle, &msg, net, &there);
+            }
+        }
+    }
+
+    /// An announcement repeated by a paired node between two networks: its
+    /// node is reached through that one, unless it's heard directly.
+    fn accept_carried(&mut self, payload: &[u8], src: Ipv4Address) {
+        let Some(by) = self.peers.values().find(|p| p.paired && p.via.is_none() && p.paths.iter().any(|x| x.0 == src)).map(|p| p.id) else { return };
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        let Some((claimed, _)) = decode_announcement(payload, src) else { return };
+        if self.peers.get(&claimed.id).is_some_and(|p| p.via.is_none() && now.saturating_sub(p.last_seen) < PATH_TIMEOUT) {
+            return;
+        }
+        if claimed.id == by {
+            return;
+        }
+        let Some(mut node) = self.accept_announcement(MessageType::NodeAnnouncement, payload, src) else { return };
+        node.via = Some(by);
+        node.paths.clear();
+        if self.peers.get(&node.id).map_or(true, |p| p.via != Some(by)) {
+            crate::serial_println!("[MESH] {} is reached through {}", node.hostname, self.peers.get(&by).map_or("?", |p| p.hostname.as_str()));
+        }
+        self.record_peer(node);
+    }
+
     fn send_hello(&mut self, dst_ip: Ipv4Address) {
         let msg     = self.signed_announcement(MessageType::NodeHello);
         let dst     = IpEndpoint::new(IpAddress::Ipv4(dst_ip), DISCOVERY_PORT);
@@ -1135,25 +1276,15 @@ impl NodeMesh {
         if !is_ready() { return; }
         let msg = self.signed_announcement(MessageType::ClusterSearchRequest);
 
-        let local_ip = crate::net::network::NETWORK_CONFIG.lock().ip.address();
+        let nets = local_nets();
 
         if let Some(ref mut stack) = *NETWORK.lock() {
             if let Ok(handle) = stack.open_udp(0) {
                 let _ = stack.udp_bind(handle, 0);
 
-                // Subnet broadcast.
-                let subnet_bcast = IpEndpoint::new(
-                    IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 255)),
-                    DISCOVERY_PORT,
-                );
-                let _ = stack.udp_send(handle, &msg, subnet_bcast);
-
-                // Directed unicast sweep.
-                for last_octet in 2u8..=20 {
-                    let ip = Ipv4Address::new(10, 0, 2, last_octet);
-                    if ip == local_ip { continue; }
-                    let dst = IpEndpoint::new(IpAddress::Ipv4(ip), DISCOVERY_PORT);
-                    let _ = stack.udp_send(handle, &msg, dst);
+                // Some access points pass on only one of the two.
+                for net in &nets {
+                    send_on(stack, handle, &msg, net, &[]);
                 }
 
                 stack.close_socket(handle);
@@ -1166,11 +1297,13 @@ impl NodeMesh {
     pub fn surrender_resources(&self) {
         if !is_ready() { return; }
         let msg = self.signed_announcement(MessageType::ResourceSurrender);
-        let bcast = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::BROADCAST), DISCOVERY_PORT);
+        let nets = local_nets();
         if let Some(ref mut stack) = *NETWORK.lock() {
             if let Ok(handle) = stack.open_udp(0) {
                 let _ = stack.udp_bind(handle, 0);
-                let _ = stack.udp_send(handle, &msg, bcast);
+                for net in &nets {
+                    send_on(stack, handle, &msg, net, &[]);
+                }
                 stack.close_socket(handle);
             }
         }
@@ -1274,6 +1407,13 @@ pub struct DistributedFs;
 /// Where to reach a paired node: its address and the X25519 key it paired
 /// with. A node that isn't paired (or whose announcement wasn't signed by
 /// its paired key) is never sent anything.
+/// The address of the paired node with this key, if it's on one of this
+/// PC's networks (not behind another node).
+pub fn direct_address(dh: &[u8; 32]) -> Option<Ipv4Address> {
+    let mesh = NODE_MESH.lock();
+    mesh.peers.values().find(|n| n.paired && n.via.is_none() && n.identity.is_some_and(|k| k.dh == *dh)).map(|n| n.ip)
+}
+
 fn link_target(node_id: &NodeId) -> Result<(Ipv4Address, [u8; 32]), DfsError> {
     let mesh = NODE_MESH.lock();
     let n = mesh.peers.get(node_id).ok_or(DfsError::NodeNotFound)?;
@@ -1281,6 +1421,12 @@ fn link_target(node_id: &NodeId) -> Result<(Ipv4Address, [u8; 32]), DfsError> {
         (true, Some(id)) => Ok((n.ip, id.dh)),
         _ => Err(DfsError::NotPaired),
     }
+}
+
+/// The paired nodes on the network now: key, address and name.
+pub fn paired_here() -> Vec<([u8; 32], Ipv4Address, String)> {
+    let mesh = NODE_MESH.lock();
+    mesh.peers.values().filter(|n| n.paired).filter_map(|n| Some((n.identity?.dh, n.ip, n.hostname.clone()))).collect()
 }
 
 /// Send `frame` to a paired node's `port` over an authenticated, encrypted
@@ -1446,6 +1592,8 @@ impl DistributedFs {
                     Err(_) => encode_message(MessageType::DfsWriteResponse, &DFS_ERROR.to_le_bytes()),
                 }
             }
+            MessageType::MeshSyncAsk => crate::net::mesh_sync::answer(true, payload, &from.id.dh),
+            MessageType::MeshSyncNudge => crate::net::mesh_sync::answer(false, payload, &from.id.dh),
             _ => encode_message(MessageType::DfsReadResponse, &DFS_UNKNOWN.to_le_bytes()),
         }
     }
@@ -2179,6 +2327,7 @@ pub fn service_mesh_once() {
         };
         NODE_MESH.lock().deliver_response(which, req.handle, &resp);
     }
+    crate::net::mesh_relay::service();
 }
 
 /// Send an announcement on the next tick (after pairing, so the other node
@@ -2211,6 +2360,7 @@ pub fn tick() {
         crate::net::mesh_link::drive_outbox();
         // Mesh kernels: this node's jobs on others, and others' here.
         crate::net::mesh_kernel::tick();
+        crate::net::mesh_sync::tick();
     }
     crate::net::mesh_link::flush_log();
     crate::security::anticheat::KUSD.lock().tick();
