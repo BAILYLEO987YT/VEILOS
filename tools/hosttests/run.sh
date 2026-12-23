@@ -36,8 +36,20 @@ fuzz_build() {
     cargo_ build --quiet --target-dir "$out/asan"
 }
 
+# AddressSanitizer needs one to say where; distributions add a version.
+symbolizer() {
+  local s
+  command -v llvm-symbolizer >/dev/null && return
+  s=$(compgen -c llvm-symbolizer- | sort -V | tail -1 || true)
+  [ -n "$s" ] || { echo "no llvm-symbolizer: crashes are reported without places"; return 0; }
+  mkdir -p "$out/bin"
+  ln -sf "$(command -v "$s")" "$out/bin/llvm-symbolizer"
+  export ASAN_SYMBOLIZER_PATH="$out/bin/llvm-symbolizer"
+}
+
 fuzz() {
   fuzz_build
+  symbolizer
   "$out/asan/$host/debug/hosttests" --dir "$out/fuzz" "$@"
 }
 

@@ -329,6 +329,10 @@ pub struct Options {
     pub dir: PathBuf,
 }
 
+fn at_unknown(why: &str) -> bool {
+    why.starts_with('?')
+}
+
 fn verdict(at: &str) -> String {
     crate::targets::known(at).map_or("FOUND".into(), |pr| format!("KNOWN ({pr})"))
 }
@@ -441,7 +445,7 @@ fn supervise(t: &Target, o: &Options) -> usize {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--child", t.name, "--secs", &left.to_string(), "--seed", &seed.to_string(), "--dir"]).arg(&o.dir)
             // A fault in the kernel's code is reported by AddressSanitizer.
-            .env("ASAN_OPTIONS", "detect_leaks=0:allocator_may_return_null=1:handle_abort=1:symbolize=1")
+            .env("ASAN_OPTIONS", "detect_leaks=0:allocator_may_return_null=1:handle_abort=1:symbolize=1:allow_addr2line=1")
             .output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         std::print!("{text}");
@@ -469,7 +473,10 @@ fn supervise(t: &Target, o: &Options) -> usize {
         let times = kills.entry(why.clone()).or_default();
         *times += 1;
         if *times == 1 {
-            let v = verdict(&why);
+            // The fault may be in what a known one called (the block layer).
+            // With no symbolizer there are no names: then by the target's own files.
+            let blind = if at_unknown(&why) { t.files.join(" ") } else { String::new() };
+            let v = verdict(&(blind + &err.lines().filter(|l| l.contains(KERNEL_PATH)).collect::<String>() + &why));
             n += (v == "FOUND") as usize;
             std::println!("{v} {} | {} | {}", t.name, why, file.display());
         }

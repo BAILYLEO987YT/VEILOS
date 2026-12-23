@@ -131,7 +131,7 @@ pub fn pe(d: &[u8]) {
         for rva in [0, 0x1000, p.entry_point as u32, u32::MAX] {
             if let Some(at) = PeFile::rva_to_offset(&p.sections, rva) {
                 // It may be past the file's end, which callers check.
-                d.get(at..);
+                let _ = d.get(at..);
             }
         }
     }
