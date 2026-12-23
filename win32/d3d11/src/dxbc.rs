@@ -302,6 +302,8 @@ pub struct SigElem {
     pub ctype: u32,
     pub reg: u32,
     pub mask: u8,
+    /// The geometry shader output stream (OSG5; 0 elsewhere).
+    pub stream: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -330,6 +332,8 @@ pub struct Shader {
     pub icb: Vec<u32>,
     pub isgn: Vec<SigElem>,
     pub osgn: Vec<SigElem>,
+    /// A hull shader's patch constant outputs, a domain shader's inputs.
+    pub pcsg: Vec<SigElem>,
     pub inputs: Vec<InDecl>,
     pub outputs: Vec<InDecl>,
     /// t#: dimension (1 buffer, 2 1D, 3 2D, 4 2DMS, 5 3D, 6 cube, 7 1D
@@ -501,7 +505,8 @@ fn signature(b: &[u8], tag: &[u8; 4], wide: bool) -> Option<Vec<SigElem>> {
         let e = 8 + size * i + if wide { 4 } else { 0 };
         let name_at = rd(e)? as usize;
         let name: Vec<u8> = c.get(name_at..)?.iter().take_while(|&&x| x != 0).map(|x| x.to_ascii_uppercase()).collect();
-        v.push(SigElem { name, index: rd(e + 4)?, sysval: rd(e + 8)?, ctype: rd(e + 12)?, reg: rd(e + 16)?, mask: *c.get(e + 20)? });
+        let stream = if wide { rd(e - 4)? } else { 0 };
+        v.push(SigElem { name, index: rd(e + 4)?, sysval: rd(e + 8)?, ctype: rd(e + 12)?, reg: rd(e + 16)?, mask: *c.get(e + 20)?, stream });
     }
     Some(v)
 }
@@ -529,6 +534,7 @@ pub fn parse(b: &[u8]) -> Option<Shader> {
         icb: Vec::new(),
         isgn: any_signature(b, true),
         osgn: any_signature(b, false),
+        pcsg: signature(b, b"PCSG", false).or_else(|| signature(b, b"PSG1", true)).unwrap_or_default(),
         inputs: Vec::new(),
         outputs: Vec::new(),
         res: Vec::new(),

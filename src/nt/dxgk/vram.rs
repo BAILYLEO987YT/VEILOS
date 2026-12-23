@@ -63,9 +63,8 @@ pub fn take(id: usize, seg: u32, size: u64, align: u64) -> Option<Place> {
     // In use: allocations, the primary, the present engine's tables.
     let mut list = TAKEN.lock();
     let mut busy: Vec<(u64, u64)> = list.iter().filter(|t| t.0 == id && t.1 == seg).map(|t| (t.2, t.3)).collect();
-    if let Some(p) = with_adapter(id, |a| a.primary).flatten().filter(|p| p.segment == seg) {
-        busy.push((p.address, p.address + p.primary.size));
-    }
+    let primaries = with_adapter(id, |a| a.primaries.clone()).unwrap_or_default();
+    busy.extend(primaries.iter().filter(|p| p.segment == seg).map(|p| (p.address, p.address + p.primary.size)));
     if let Some((_, start, stop)) = super::gpummu::video_in_use(id).filter(|u| u.0 == seg) {
         busy.push((start, stop));
     }

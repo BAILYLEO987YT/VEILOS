@@ -1,0 +1,17 @@
+LIBRARY user32.dll
+EXPORTS
+    GetAsyncKeyState
+    RegisterClassW
+    CreateWindowExW
+    ShowWindow
+    SetForegroundWindow
+    DefWindowProcW
+    PeekMessageW
+    GetMessageW
+    TranslateMessage
+    DispatchMessageW
+    PostQuitMessage
+    SetFocus
+    GetWindowTextLengthW
+    GetWindowTextW
+    SetTimer

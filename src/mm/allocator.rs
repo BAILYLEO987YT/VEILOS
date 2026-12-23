@@ -9,18 +9,197 @@ use x86_64::{
 };
 
 /// The kernel heap. Every alloc/free runs with interrupts off, so an
-/// interrupt handler that allocates can never spin on the heap lock held by
+/// interrupt handler that allocates can never spin on a heap lock held by
 /// the code it interrupted (a guaranteed deadlock on that CPU). Other CPUs
 /// still contend normally.
+///
+/// Blocks of up to 2 KiB come from slabs (below); larger ones from the
+/// first-fit list allocator. The list allocator walks its free holes from the
+/// start on every allocation and free, so small blocks allocated and freed by
+/// several CPUs at once used to break it into thousands of holes, and each
+/// call then walked them all, holding the heap lock. Measured in QEMU: 80,000
+/// 512-byte blocks allocated and freed by a kernel thread on CPU 3 took 64 to
+/// 73 s while the desktop ran on CPU 0 (0.5 s on CPU 0 alone; 2 s on CPU 3
+/// with the desktop not allocating), and the desktop spent most of that time
+/// waiting for the heap lock. Checking a 40 MB package on CPU 3 took 13 to
+/// 16 s against 3 to 4 s on CPU 0: the block cache keeps each 512-byte
+/// sector in a block of its own. With the slabs: 0.06 s and 3.7 s.
 struct IrqSafeHeap(LockedHeap);
 
 unsafe impl GlobalAlloc for IrqSafeHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        without_interrupts(|| unsafe { self.0.alloc(layout) })
+        without_interrupts(|| match slab::class_of(layout) {
+            Some(c) => slab::alloc(c, &self.0),
+            None => unsafe { self.0.alloc(layout) },
+        })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        without_interrupts(|| unsafe { self.0.dealloc(ptr, layout) })
+        without_interrupts(|| match slab::class_of(layout) {
+            Some(c) => unsafe { slab::dealloc(c, ptr, &self.0) },
+            None => unsafe { self.0.dealloc(ptr, layout) },
+        })
+    }
+}
+
+// -----| slabs: blocks of 16 bytes to 2 KiB |-----
+//
+// A size class holds blocks of one power-of-two size. Its memory comes from
+// the list allocator in 64 KiB chunks aligned to 64 KiB, so a block's chunk
+// is its address rounded down. A chunk starts with a header (its free
+// blocks, linked through themselves, and how many) followed by blocks of the
+// class's size, each aligned to that size, which covers any alignment up to
+// it. The class keeps the chunks that have a free block in a list (the
+// partial ones); a chunk that becomes wholly free goes back to the list
+// allocator, unless the class has no other empty chunk (one is kept, so a
+// burst at a chunk's boundary doesn't take and return it each time). So
+// alloc and free are constant time and take only their class's lock, and
+// what bursts of small blocks used is given back once they're freed.
+mod slab {
+    use core::alloc::Layout;
+    use core::ptr::null_mut;
+    use linked_list_allocator::LockedHeap;
+    use spin::Mutex;
+
+    const MIN_SHIFT: u32 = 4; // 16 bytes
+    const MAX_SHIFT: u32 = 11; // 2 KiB
+    const CLASSES: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
+    const CHUNK: usize = 64 * 1024;
+
+    #[repr(C)]
+    struct Chunk {
+        /// The class's partial list.
+        next: *mut Chunk,
+        prev: *mut Chunk,
+        /// The first free block, each holding the address of the next (0
+        /// ends it).
+        free: usize,
+        free_count: u32,
+        total: u32,
+    }
+
+    struct Class {
+        /// Chunks with at least one free block.
+        partial: *mut Chunk,
+        /// A wholly free chunk kept rather than given back.
+        spare: *mut Chunk,
+    }
+
+    // The pointers are into the heap, used only under the class's lock.
+    unsafe impl Send for Class {}
+
+    static CLASS: [Mutex<Class>; CLASSES] =
+        [const { Mutex::new(Class { partial: null_mut(), spare: null_mut() }) }; CLASSES];
+
+    /// The class for `layout`, if it's small enough: the smallest power of
+    /// two at least its size and its alignment.
+    pub fn class_of(layout: Layout) -> Option<usize> {
+        let need = layout.size().max(layout.align()).max(1 << MIN_SHIFT);
+        if need > 1 << MAX_SHIFT {
+            return None;
+        }
+        Some((need.next_power_of_two().trailing_zeros() - MIN_SHIFT) as usize)
+    }
+
+    fn block_size(class: usize) -> usize {
+        1 << (class as u32 + MIN_SHIFT)
+    }
+
+    /// Where a chunk's blocks start: after its header, at a multiple of the
+    /// block size.
+    fn first_block(class: usize) -> usize {
+        core::mem::size_of::<Chunk>().next_multiple_of(block_size(class))
+    }
+
+    unsafe fn unlink(c: &mut Class, ch: *mut Chunk) {
+        unsafe {
+            let (next, prev) = ((*ch).next, (*ch).prev);
+            if prev.is_null() { c.partial = next } else { (*prev).next = next }
+            if !next.is_null() { (*next).prev = prev }
+            (*ch).next = null_mut();
+            (*ch).prev = null_mut();
+        }
+    }
+
+    unsafe fn push_partial(c: &mut Class, ch: *mut Chunk) {
+        unsafe {
+            (*ch).prev = null_mut();
+            (*ch).next = c.partial;
+            if !c.partial.is_null() { (*c.partial).prev = ch }
+            c.partial = ch;
+        }
+    }
+
+    /// A new chunk for `class`, every block free; null if the heap is full.
+    unsafe fn new_chunk(class: usize, heap: &LockedHeap) -> *mut Chunk {
+        let base = match heap.lock().allocate_first_fit(Layout::from_size_align(CHUNK, CHUNK).unwrap()) {
+            Ok(p) => p.as_ptr() as usize,
+            Err(()) => return null_mut(),
+        };
+        let size = block_size(class);
+        let first = base + first_block(class);
+        let n = (base + CHUNK - first) / size;
+        // Free list in address order.
+        for i in 0..n {
+            let b = first + i * size;
+            let next = if i + 1 < n { b + size } else { 0 };
+            unsafe { (b as *mut usize).write(next) };
+        }
+        let ch = base as *mut Chunk;
+        unsafe {
+            ch.write(Chunk { next: null_mut(), prev: null_mut(), free: first, free_count: n as u32, total: n as u32 });
+        }
+        ch
+    }
+
+    pub fn alloc(class: usize, heap: &LockedHeap) -> *mut u8 {
+        let mut c = CLASS[class].lock();
+        unsafe {
+            if c.partial.is_null() {
+                let ch = if !c.spare.is_null() {
+                    core::mem::replace(&mut c.spare, null_mut())
+                } else {
+                    new_chunk(class, heap)
+                };
+                if ch.is_null() {
+                    return null_mut();
+                }
+                push_partial(&mut c, ch);
+            }
+            let ch = c.partial;
+            let b = (*ch).free;
+            (*ch).free = (b as *const usize).read();
+            (*ch).free_count -= 1;
+            if (*ch).free_count == 0 {
+                unlink(&mut c, ch);
+            }
+            b as *mut u8
+        }
+    }
+
+    /// # Safety
+    /// `ptr` came from `alloc(class)` and isn't freed already.
+    pub unsafe fn dealloc(class: usize, ptr: *mut u8, heap: &LockedHeap) {
+        let ch = (ptr as usize & !(CHUNK - 1)) as *mut Chunk;
+        let mut c = CLASS[class].lock();
+        unsafe {
+            (ptr as *mut usize).write((*ch).free);
+            (*ch).free = ptr as usize;
+            (*ch).free_count += 1;
+            if (*ch).free_count == 1 {
+                // It was full: it has a free block again.
+                push_partial(&mut c, ch);
+            }
+            if (*ch).free_count == (*ch).total {
+                unlink(&mut c, ch);
+                if c.spare.is_null() {
+                    c.spare = ch;
+                } else {
+                    drop(c);
+                    heap.lock().deallocate(core::ptr::NonNull::new_unchecked(ch as *mut u8), Layout::from_size_align(CHUNK, CHUNK).unwrap());
+                }
+            }
+        }
     }
 }
 

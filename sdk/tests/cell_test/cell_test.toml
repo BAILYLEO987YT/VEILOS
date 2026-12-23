@@ -1,0 +1,11 @@
+# cell_test: step N9's test of sec.cells. The app has files.write so that a
+# cell's refusal to write is the cell's; perf.writeback, in its Performance
+# profile only, is what a mode switch takes from a cell.
+name = "cell_test (C)"
+id = "org.veilos.tests.cell_test"
+version = "1.0"
+abi = "1.8"
+abilities = ["files.read", "files.write", "sec.cells", "sec.drop"]
+
+[mode.performance]
+grants = ["perf.writeback"]

@@ -67,4 +67,16 @@ on_event start {
     var MESH_OFFLOAD_POLICY: string = "ask";
     // To change at runtime use the VScript engine or simply edit this file
     // and restart — the value is read live from the engine on every submit.
+
+    // -----| App Placement |-----
+    // Which CPUs a native app runs on, chosen by you rather than the app
+    // (it beats the app's manifest and its veil_hw_place requests). Each
+    // entry names an app by id, with a placement ("performance",
+    // "efficiency", "balanced", "default"), CPUs ("2-3", "1,3"), or both.
+    // Usually set in your own /home/<you>/user.vsh; HW lists the CPUs and
+    // their kinds, HW APPS where placed apps run. For example:
+    //   var APP_PLACEMENT = [
+    //       { app: "org.veilos.tests.crew_bench_c", cpus: "2-3" },
+    //       { app: "org.example.indexer", placement: "efficiency" },
+    //   ];
 };

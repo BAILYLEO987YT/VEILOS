@@ -70,6 +70,22 @@ fn get<R>(hwnd: Hwnd, f: impl FnOnce(&mut Edit) -> R) -> Option<R> {
     .flatten()
 }
 
+/// Tell the kernel whether a password edit has the keyboard focus in its
+/// top-level window: while that window has the desktop's focus, other
+/// programs don't see the keys (VEIL_USER_SECURE, the kernel's
+/// security/secure_input.rs).
+fn secure(hwnd: Hwnd, on: bool) {
+    let root = state().root(hwnd);
+    if root != 0 {
+        unsafe { crate::VeilUserSecure(root, on as u32) };
+    }
+}
+
+/// The edit has the focus and hides its text.
+fn secure_now(hwnd: Hwnd) -> bool {
+    get(hwnd, |e| e.focused && e.password != 0).unwrap_or(false)
+}
+
 fn text(hwnd: Hwnd) -> Vec<u16> {
     controls::text(hwnd)
 }
@@ -454,6 +470,11 @@ fn key_down(hwnd: Hwnd, vk: u32) {
 }
 
 pub unsafe extern "system" fn edit_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
+    // WM_NCDESTROY of a password edit with the focus: the kernel stops
+    // keeping the keys for it.
+    if msg == 0x0082 && secure_now(hwnd) {
+        secure(hwnd, false);
+    }
     if let Some(r) = controls::common(hwnd, msg, wp, lp) {
         if msg == controls::WM_SETFONT {
             scroll_to_caret(hwnd);
@@ -584,6 +605,9 @@ pub unsafe extern "system" fn edit_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) 
         0x0007 => {
             // WM_SETFOCUS
             get(hwnd, |e| e.focused = true);
+            if secure_now(hwnd) {
+                secure(hwnd, true);
+            }
             let (_, _, lh) = caret_pos(hwnd);
             crate::keyboard::CreateCaret(hwnd, 0, 1, lh);
             place_caret(hwnd);
@@ -593,6 +617,10 @@ pub unsafe extern "system" fn edit_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) 
             0
         }
         0x0008 => {
+            // WM_KILLFOCUS
+            if secure_now(hwnd) {
+                secure(hwnd, false);
+            }
             get(hwnd, |e| e.focused = false);
             crate::keyboard::DestroyCaret();
             crate::paint::invalidate(hwnd, None, true);
@@ -753,7 +781,12 @@ pub unsafe extern "system" fn edit_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) 
         }
         // EM_SETPASSWORDCHAR, EM_GETPASSWORDCHAR
         0x00CC => {
+            let was = secure_now(hwnd);
             get(hwnd, |e| e.password = wp as u16);
+            let now = secure_now(hwnd);
+            if was != now {
+                secure(hwnd, now);
+            }
             crate::paint::invalidate(hwnd, None, true);
             1
         }

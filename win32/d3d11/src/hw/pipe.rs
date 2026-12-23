@@ -225,6 +225,16 @@ impl Obj {
         }
     }
 
+    /// CopyStructureCount: this view's count into `dst` at byte `off`.
+    pub fn copy_count(&self, dst: &Res, off: u32) {
+        let d = unsafe { &mut *self.dev };
+        let drv = d.drv();
+        ddi!(d, DF_COPY_STRUCTURE_COUNT, fn(H, H, u32, H) -> (), drv, dst.h(), off, self.h());
+        if !d.bound.written.contains(&dst.h()) {
+            d.bound.written.push(dst.h());
+        }
+    }
+
     /// A query (D3D11_QUERY `kind`, D3D11_QUERY_MISC `misc`) on the driver.
     pub fn query(d: &mut Device, kind: u32, misc: u32) -> Result<Obj, i32> {
         let mut a = [0u8; CQ_SIZE];
@@ -270,55 +280,115 @@ impl Obj {
         })
     }
 
-    /// A vertex (`kind` 1) or pixel (0) shader: its program (the SHDR or
-    /// SHEX chunk, as the runtime hands drivers) and the registers it reads
-    /// and writes, from its declarations.
+    /// A shader of `kind` (0 pixel, 1 vertex, 2 geometry, 3 hull, 4
+    /// domain, 5 compute): its program (the SHDR or SHEX chunk, as the
+    /// runtime hands drivers) and the registers it reads and writes.
     pub fn shader(d: &mut Device, kind: u32, code: &[u8], sh: &crate::dxbc::Shader) -> Result<Obj, i32> {
-        let create = match kind {
-            0 => DF_CREATE_PS,
-            1 => DF_CREATE_VS,
-            5 => DF_CREATE_CS,
-            _ => {
-                log(format!("{} shaders aren't on the GPU yet", ["", "", "geometry", "hull", "domain", "compute"][kind.min(5) as usize]));
-                return Err(E_NOTIMPL);
-            }
-        };
         let Some(program) = crate::dxbc::program(code) else { return Err(E_INVALIDARG) };
-        let entries = |decls: &[crate::dxbc::InDecl], sig: &[crate::dxbc::SigElem]| -> Vec<u8> {
-            let mut v = Vec::new();
-            for x in decls.iter().filter(|x| x.special == 0) {
-                // The component type: the signature's for that register.
-                let ty = sig.iter().find(|e| e.reg == x.reg && e.mask & x.mask != 0).map_or(3, |e| e.ctype);
-                let mut e = [0u8; SIG_SIZE];
-                unsafe {
-                    w32(e.as_mut_ptr(), SIG_NAME, x.sysval);
-                    w32(e.as_mut_ptr(), SIG_REGISTER, x.reg);
-                    w32(e.as_mut_ptr(), SIG_MASK, x.mask as u32);
-                    w32(e.as_mut_ptr(), SIG_TYPE, ty);
-                }
-                v.extend_from_slice(&e);
-            }
-            v
-        };
-        let ins = entries(&sh.inputs, &sh.isgn);
-        let outs = entries(&sh.outputs, &sh.osgn);
-        let mut sigs = [0u8; SIGS_SIZE];
-        let s = sigs.as_mut_ptr();
-        unsafe {
-            w64(s, SIGS_IN, ins.as_ptr() as u64);
-            w32(s, SIGS_NUM_IN, (ins.len() / SIG_SIZE) as u32);
-            w64(s, SIGS_OUT, outs.as_ptr() as u64);
-            w32(s, SIGS_NUM_OUT, (outs.len() / SIG_SIZE) as u32);
-        }
         let drv = d.drv();
         let c = program.as_ptr();
-        let size = ddi!(d, DF_CALC_SHADER_SIZE, fn(H, *const u32, *const u8) -> usize, drv, c, s);
-        if kind == 5 {
-            // A compute shader has no signatures to pass.
-            return Obj::make(d, "CreateComputeShader", size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, create, fn(H, *const u32, H, H) -> (), drv, c, h, h));
+        match kind {
+            0 | 1 => {
+                // From the declarations: the registers the shader uses.
+                let ins = decl_entries(&sh.inputs, &sh.isgn);
+                let outs = decl_entries(&sh.outputs, &sh.osgn);
+                let sigs = stage_sigs(&ins, &outs);
+                let s = sigs.as_ptr();
+                let size = ddi!(d, DF_CALC_SHADER_SIZE, fn(H, *const u32, *const u8) -> usize, drv, c, s);
+                let (create, what) = if kind == 0 { (DF_CREATE_PS, "CreatePixelShader") } else { (DF_CREATE_VS, "CreateVertexShader") };
+                Obj::make(d, what, size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, create, fn(H, *const u32, H, H, *const u8) -> (), drv, c, h, h, s))
+            }
+            2 => {
+                let ins = sig_entries(&sh.isgn);
+                let outs = sig_entries(&sh.osgn);
+                let sigs = stage_sigs(&ins, &outs);
+                let s = sigs.as_ptr();
+                let size = ddi!(d, DF_CALC_SHADER_SIZE, fn(H, *const u32, *const u8) -> usize, drv, c, s);
+                Obj::make(d, "CreateGeometryShader", size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, DF_CREATE_GS, fn(H, *const u32, H, H, *const u8) -> (), drv, c, h, h, s))
+            }
+            3 | 4 => {
+                let ins = sig_entries(&sh.isgn);
+                let outs = sig_entries(&sh.osgn);
+                let pcs = sig_entries(&sh.pcsg);
+                let mut sigs = [0u8; TSIGS_SIZE];
+                let s = sigs.as_mut_ptr();
+                unsafe {
+                    w64(s, TSIGS_IN, ins.as_ptr() as u64);
+                    w32(s, TSIGS_NUM_IN, (ins.len() / SIG_SIZE) as u32);
+                    w64(s, TSIGS_OUT, outs.as_ptr() as u64);
+                    w32(s, TSIGS_NUM_OUT, (outs.len() / SIG_SIZE) as u32);
+                    w64(s, TSIGS_PC, pcs.as_ptr() as u64);
+                    w32(s, TSIGS_NUM_PC, (pcs.len() / SIG_SIZE) as u32);
+                }
+                let s = s as *const u8;
+                let size = ddi!(d, DF_CALC_TESS_SIZE, fn(H, *const u32, *const u8) -> usize, drv, c, s);
+                let (create, what) = if kind == 3 { (DF_CREATE_HS, "CreateHullShader") } else { (DF_CREATE_DS, "CreateDomainShader") };
+                Obj::make(d, what, size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, create, fn(H, *const u32, H, H, *const u8) -> (), drv, c, h, h, s))
+            }
+            5 => {
+                // A compute shader has no signatures to pass.
+                let sigs = stage_sigs(&[], &[]);
+                let size = ddi!(d, DF_CALC_SHADER_SIZE, fn(H, *const u32, *const u8) -> usize, drv, c, sigs.as_ptr());
+                Obj::make(d, "CreateComputeShader", size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, DF_CREATE_CS, fn(H, *const u32, H, H) -> (), drv, c, h, h))
+            }
+            _ => Err(E_INVALIDARG),
         }
-        let what = if kind == 0 { "CreatePixelShader" } else { "CreateVertexShader" };
-        Obj::make(d, what, size, DF_DESTROY_SHADER, |d, drv, h| ddi!(d, create, fn(H, *const u32, H, H, *const u8) -> (), drv, c, h, h, s))
+    }
+
+    /// A geometry shader with stream output (`sh` a geometry shader's), or
+    /// a vertex shader's outputs streamed out with no geometry shader (the
+    /// driver is given no program: a geometry shader that passes vertices
+    /// on, as the runtime does).
+    pub fn shader_so(d: &mut Device, code: &[u8], sh: &crate::dxbc::Shader, so: &crate::shader::StreamOut) -> Result<Obj, i32> {
+        let Some(program) = crate::dxbc::program(code) else { return Err(E_INVALIDARG) };
+        let c = if sh.kind == 2 { program.as_ptr() } else { core::ptr::null() };
+        // A vertex shader's outputs are both sides of its pass-through.
+        let ins = sig_entries(if sh.kind == 2 { &sh.isgn } else { &sh.osgn });
+        let outs = sig_entries(&sh.osgn);
+        let sigs = stage_sigs(&ins, &outs);
+        let s = sigs.as_ptr();
+        let mut decl = Vec::new();
+        for e in &so.entries {
+            // The register holding the semantic (in its stream), and its
+            // components: the start counts from the element's first one.
+            let found = e.1.as_ref().and_then(|name| sh.osgn.iter().find(|x| &x.name == name && x.index == e.2 && x.stream == e.0));
+            let (reg, mask) = match found {
+                Some(x) => (x.reg, (((1u32 << e.4) - 1) << (e.3 as u32 + x.mask.trailing_zeros())) & 15),
+                None if e.1.is_none() => (SO_REGISTER_GAP, ((1u32 << e.4) - 1) << e.3),
+                None => return Err(E_INVALIDARG),
+            };
+            let mut x = [0u8; SODE_SIZE];
+            unsafe {
+                w32(x.as_mut_ptr(), SODE_STREAM, e.0);
+                w32(x.as_mut_ptr(), SODE_SLOT, e.5 as u32);
+                w32(x.as_mut_ptr(), SODE_REGISTER, reg);
+                x[SODE_MASK] = mask as u8;
+            }
+            decl.extend_from_slice(&x);
+        }
+        // Strides: as given, or each slot's entries added up.
+        let mut strides = so.strides;
+        for (k, st) in strides.iter_mut().enumerate() {
+            if *st == 0 {
+                *st = so.entries.iter().filter(|e| e.5 as usize == k).map(|e| e.4 as u32 * 4).sum();
+            }
+        }
+        let nstrides = 1 + (0..4).rev().find(|&k| strides[k] != 0).unwrap_or(0);
+        let mut a = [0u8; GSSO_SIZE];
+        let p = a.as_mut_ptr();
+        unsafe {
+            w64(p, GSSO_CODE, c as u64);
+            w64(p, GSSO_DECL, decl.as_ptr() as u64);
+            w32(p, GSSO_NUM, (decl.len() / SODE_SIZE) as u32);
+            w64(p, GSSO_STRIDES, strides.as_ptr() as u64);
+            w32(p, GSSO_NUM_STRIDES, nstrides as u32);
+            w32(p, GSSO_RASTERIZED, so.rasterized);
+        }
+        let drv = d.drv();
+        let size = ddi!(d, DF_CALC_GS_SO_SIZE, fn(H, *const u8, *const u8) -> usize, drv, p, s);
+        Obj::make(d, "CreateGeometryShaderWithStreamOutput", size, DF_DESTROY_SHADER, |d, drv, h| {
+            ddi!(d, DF_CREATE_GS_SO, fn(H, *const u8, H, H, *const u8) -> (), drv, p, h, h, s)
+        })
     }
 
     /// An input layout: `elems` matched to the vertex shader's inputs
@@ -472,6 +542,68 @@ impl Drop for Obj {
     }
 }
 
+/// Signature entries (D3D11_1DDIARG_SIGNATURE_ENTRY2) for the registers a
+/// shader declares (`decls`), typed from its signature `sig`.
+fn decl_entries(decls: &[crate::dxbc::InDecl], sig: &[crate::dxbc::SigElem]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for x in decls.iter().filter(|x| x.special == 0) {
+        let ty = sig.iter().find(|e| e.reg == x.reg && e.mask & x.mask != 0).map_or(3, |e| e.ctype);
+        v.extend_from_slice(&sig_entry(x.sysval, x.reg, x.mask, ty));
+    }
+    v
+}
+
+/// Signature entries from a signature chunk. Its system values are D3D_NAME
+/// ones, which number as the bytecode's (D3D10_SB_NAME) up to the sample
+/// index. A tessellation factor is one D3D_NAME for each kind, told apart by
+/// its semantic index, where the bytecode has a name for each: a quad's
+/// edges (11) are 11-14, its insides (12) 15-16, a triangle's edges (13)
+/// 17-19, its inside (14) 20, a line's detail and density (15, 16) 21 and
+/// 22. Targets, depth and coverage (64 on) aren't system values there.
+/// Elements in no register (read through special operands) are left out.
+fn sig_entries(sig: &[crate::dxbc::SigElem]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for e in sig.iter().filter(|e| e.reg != u32::MAX) {
+        let name = match e.sysval {
+            11 => 11 + e.index.min(3),
+            12 => 15 + e.index.min(1),
+            13 => 17 + e.index.min(2),
+            14 => 20,
+            15 => 21,
+            16 => 22,
+            n if n > 16 => 0,
+            n => n,
+        };
+        v.extend_from_slice(&sig_entry(name, e.reg, e.mask, e.ctype));
+    }
+    v
+}
+
+fn sig_entry(name: u32, reg: u32, mask: u8, ty: u32) -> [u8; SIG_SIZE] {
+    let mut e = [0u8; SIG_SIZE];
+    unsafe {
+        w32(e.as_mut_ptr(), SIG_NAME, name);
+        w32(e.as_mut_ptr(), SIG_REGISTER, reg);
+        w32(e.as_mut_ptr(), SIG_MASK, mask as u32);
+        w32(e.as_mut_ptr(), SIG_TYPE, ty);
+    }
+    e
+}
+
+/// D3D11_1DDIARG_STAGE_IO_SIGNATURES for entries `ins` and `outs` (which
+/// must outlive it).
+fn stage_sigs(ins: &[u8], outs: &[u8]) -> [u8; SIGS_SIZE] {
+    let mut sigs = [0u8; SIGS_SIZE];
+    let s = sigs.as_mut_ptr();
+    unsafe {
+        w64(s, SIGS_IN, ins.as_ptr() as u64);
+        w32(s, SIGS_NUM_IN, (ins.len() / SIG_SIZE) as u32);
+        w64(s, SIGS_OUT, outs.as_ptr() as u64);
+        w32(s, SIGS_NUM_OUT, (outs.len() / SIG_SIZE) as u32);
+    }
+    sigs
+}
+
 // -----| what's set on the driver |-----
 
 /// The pipeline as the driver has it: handles (0: none).
@@ -483,12 +615,16 @@ pub struct Bound {
     vbs: [(H, u32, u32); 32],
     ib: (H, u32, u32),
     topology: u32,
-    /// Vertex and pixel shaders' constant buffers, views and samplers.
-    cbs: [[H; 14]; 2],
-    srvs: [Vec<H>; 2],
+    /// Each graphics stage's constant buffers, views and samplers (by
+    /// stage, as `shaders`).
+    cbs: [[H; 14]; 5],
+    srvs: [Vec<H>; 5],
     /// Each of those views' resource.
-    srv_res: [Vec<H>; 2],
-    samplers: [[H; 16]; 2],
+    srv_res: [Vec<H>; 5],
+    samplers: [[H; 16]; 5],
+    /// Stream output targets and the offset last given (u32::MAX: on
+    /// from where the last draw left off).
+    so: [(H, u32); 4],
     rs: H,
     blend: (H, [u32; 4], u32),
     dss: (H, u32),
@@ -496,6 +632,9 @@ pub struct Bound {
     scissors: Vec<[i32; 4]>,
     rtvs: Vec<H>,
     dsv: H,
+    /// The drawing stages' unordered access views and their resources.
+    uavs: [H; 8],
+    uav_res: [H; 8],
     /// The predicate and the value that skips draws.
     predicate: (H, i32),
     /// The compute shader, its constant buffers, views, samplers and
@@ -503,6 +642,7 @@ pub struct Bound {
     cs: H,
     cs_cbs: [H; 14],
     cs_srvs: Vec<H>,
+    cs_srv_res: Vec<H>,
     cs_samplers: [H; 16],
     cs_uavs: [H; 8],
     cs_uav_res: [H; 8],
@@ -525,7 +665,9 @@ impl Bound {
             || self.dss.0 == h
             || self.rtvs.contains(&h)
             || self.dsv == h
+            || self.uavs.contains(&h)
             || self.predicate.0 == h
+            || self.so.iter().any(|t| t.0 == h)
             || self.cs == h
             || self.cs_cbs.contains(&h)
             || self.cs_srvs.contains(&h)
@@ -552,6 +694,8 @@ pub enum Draw {
     /// DrawInstancedIndirect (`indexed`: DrawIndexedInstancedIndirect): the
     /// arguments in a buffer at an offset.
     Indirect { indexed: bool, args: *mut Com, offset: u32 },
+    /// DrawAuto: as many vertices as stream output put in vertex buffer 0.
+    Auto,
 }
 
 
@@ -646,15 +790,8 @@ impl Device {
 
     /// Set the pipeline `s` on the driver: what differs from what it has.
     fn apply(&mut self, s: &Bindings) -> Result<(), String> {
-        use crate::context::{STAGE_PS, STAGE_VS};
         if self.defaults.is_none() {
             self.make_defaults()?;
-        }
-        if s.uavs.iter().any(|u| !u.is_null()) {
-            return Err(String::from("unordered access views in draws aren't on the GPU yet"));
-        }
-        if s.so.iter().any(|t| !t.0.is_null()) {
-            return Err(String::from("stream output isn't on the GPU yet"));
         }
         let drv = self.drv();
 
@@ -735,30 +872,67 @@ impl Device {
             rtvs.pop();
         }
         let dsv = view_h(s.dsv)?;
-        if rtvs != self.bound.rtvs || dsv != self.bound.dsv {
-            let n = rtvs.len() as u32;
-            let clear = (self.bound.rtvs.len() as u32).saturating_sub(n);
-            ddi!(self, DF_SET_RENDER_TARGETS, fn(H, *const H, u32, u32, H, *const H, *const u32, u32, u32, u32, u32) -> (), drv, rtvs.as_ptr(), n, clear, dsv, core::ptr::null(), core::ptr::null(), n, 0, 0, 0);
-            self.bound.rtvs = rtvs;
-            self.bound.dsv = dsv;
+        // Unordered access views share the targets' slots, after them.
+        let mut uavs = [0; 8];
+        let mut uav_res = [0; 8];
+        for (i, &v) in s.uavs.iter().enumerate().skip(rtvs.len()) {
+            uavs[i] = view_h(v)?;
+            uav_res[i] = view_res_h(v);
         }
-        let targets: Vec<H> = s.rtvs.iter().chain(core::iter::once(&s.dsv)).map(|&v| view_res_h(v)).filter(|&r| r != 0).collect();
+        let counted = (0..8).any(|i| uavs[i] != 0 && s.uav_counts[i] != u32::MAX);
+        let retargeted = rtvs != self.bound.rtvs || dsv != self.bound.dsv || uavs != self.bound.uavs;
+        if retargeted || counted {
+            // Nothing's bound to read and write at once, even in passing.
+            self.unbind_srvs(&uav_res);
+            self.unbind_cs_srvs(&uav_res);
+            self.unbind_cs_uavs(&uav_res);
+            self.set_targets(rtvs, dsv, uavs, uav_res, &s.uav_counts);
+        }
+        let targets: Vec<H> = s.rtvs.iter().chain(core::iter::once(&s.dsv)).map(|&v| view_res_h(v)).chain(uav_res).filter(|&r| r != 0).collect();
+        // Those written before this draw: it may read a level (or slice)
+        // of one that an earlier draw wrote, and write another.
+        let before: Vec<H> = targets.iter().copied().filter(|r| self.bound.written.contains(r)).collect();
         for &r in &targets {
             if !self.bound.written.contains(&r) {
                 self.bound.written.push(r);
             }
         }
 
-        // The vertex and pixel shaders' resources.
+        // Stream output: offsets as set (u32::MAX: append), sent again
+        // whenever the program sets them (draw() then marks them used).
+        let mut so = [(0, 0); 4];
+        for (i, t) in s.so.iter().enumerate() {
+            so[i] = match res_h(t.0)? {
+                0 => (0, 0),
+                h => (h, t.1),
+            };
+        }
+        // An offset given is always sent: the driver has moved on from it,
+        // even if it's what was sent last.
+        if so != self.bound.so || so.iter().any(|t| t.0 != 0 && t.1 != u32::MAX) {
+            let n = 1 + (0..4).rev().find(|&i| so[i].0 != 0 || self.bound.so[i].0 != 0).unwrap_or(0);
+            let hs: Vec<H> = so[..n].iter().map(|t| t.0).collect();
+            let offs: Vec<u32> = so[..n].iter().map(|t| t.1).collect();
+            ddi!(self, DF_SO_SET_TARGETS, fn(H, u32, u32, *const H, *const u32) -> (), drv, n as u32, 0, hs.as_ptr(), offs.as_ptr());
+            self.bound.so = so;
+        }
+        for t in so.iter().filter(|t| t.0 != 0) {
+            if !self.bound.written.contains(&t.0) {
+                self.bound.written.push(t.0);
+            }
+        }
+
+        // Each stage's resources.
         let defaults = self.defaults.as_ref().map(|d| (d.blend.h(), d.dss.h(), d.rs.h(), d.sampler.h())).unwrap();
-        for (k, st) in [STAGE_VS, STAGE_PS].into_iter().enumerate() {
+        for k in 0..5 {
+            let st = k;
             let stage = &s.stages[st];
             // A stage with no shader reads nothing: what it has stays (as
             // a runtime that sets only what changes would leave it).
             if shaders[st] == 0 {
                 continue;
             }
-            let (set_cb, set_srv, set_smp) = if k == 0 { (DF_VS_SET_CBS, DF_VS_SET_SRVS, DF_VS_SET_SAMPLERS) } else { (DF_PS_SET_CBS, DF_PS_SET_SRVS, DF_PS_SET_SAMPLERS) };
+            let (set_cb, set_srv, set_smp) = STAGE_SETS[k];
             let mut cbs = [0; 14];
             for (i, &b) in stage.cbs.iter().enumerate() {
                 cbs[i] = res_h(b)?;
@@ -778,12 +952,16 @@ impl Device {
             // Read after drawn into: the driver's told first.
             for (i, &v) in stage.srvs.iter().enumerate().take(srvs.len()) {
                 let r = view_res_h(v);
-                if r != 0 && !targets.contains(&r) {
+                if r != 0 && targets.contains(&r) {
+                    // While neither side changes, what's written isn't
+                    // what's read: said once.
+                    if before.contains(&r) && (retargeted || srvs != self.bound.srvs[k]) {
+                        self.hazard(srvs[i], r);
+                    }
+                } else if r != 0 {
                     if let Some(at) = self.bound.written.iter().position(|&w| w == r) {
                         self.bound.written.swap_remove(at);
-                        if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
-                            ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), drv, srvs[i], r);
-                        }
+                        self.hazard(srvs[i], r);
                     }
                 }
             }
@@ -791,18 +969,7 @@ impl Device {
                 // A resource read here that compute shaders have as an
                 // unordered access view: unbound there first.
                 let res: Vec<H> = stage.srvs.iter().take(srvs.len()).map(|&v| view_res_h(v)).collect();
-                if res.iter().any(|r| *r != 0 && self.bound.cs_uav_res.contains(r)) {
-                    let mut uavs = self.bound.cs_uavs;
-                    for i in 0..8 {
-                        if self.bound.cs_uav_res[i] != 0 && res.contains(&self.bound.cs_uav_res[i]) {
-                            uavs[i] = 0;
-                            self.bound.cs_uav_res[i] = 0;
-                        }
-                    }
-                    let keep = [u32::MAX; 8];
-                    ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, 8, uavs.as_ptr(), keep.as_ptr());
-                    self.bound.cs_uavs = uavs;
-                }
+                self.unbind_cs_uavs(&res);
                 let n = srvs.len().max(self.bound.srvs[k].len());
                 let mut all = srvs.clone();
                 all.resize(n, 0);
@@ -860,6 +1027,29 @@ impl Device {
     }
 }
 
+/// Each graphics stage's (by `Bound::shaders`' order) functions that set
+/// constant buffers, shader resource views and samplers.
+const STAGE_SETS: [(usize, usize, usize); 5] = [
+    (DF_VS_SET_CBS, DF_VS_SET_SRVS, DF_VS_SET_SAMPLERS),
+    (DF_HS_SET_CBS, DF_HS_SET_SRVS, DF_HS_SET_SAMPLERS),
+    (DF_DS_SET_CBS, DF_DS_SET_SRVS, DF_DS_SET_SAMPLERS),
+    (DF_GS_SET_CBS, DF_GS_SET_SRVS, DF_GS_SET_SAMPLERS),
+    (DF_PS_SET_CBS, DF_PS_SET_SRVS, DF_PS_SET_SAMPLERS),
+];
+
+/// Empty the slots of `views` (each one's resource in `of`) that are of any
+/// of `res`. Whether there were any.
+fn without(views: &mut [H], of: &mut [H], res: &[H]) -> bool {
+    let mut any = false;
+    for (v, r) in views.iter_mut().zip(of) {
+        if *r != 0 && res.contains(r) {
+            (*v, *r) = (0, 0);
+            any = true;
+        }
+    }
+    any
+}
+
 /// Draw on the driver, `dev`'s pipeline set first. A draw it can't do
 /// (something bound that isn't on the GPU) is left out and said in the log.
 pub fn draw(dev: &mut crate::device::Device, call: Draw) {
@@ -873,6 +1063,8 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
         return;
     }
     d.reap(false);
+    dev.state.drawn();
+    let Some(d) = dev.hw.as_deref_mut() else { return };
     let drv = d.drv();
     if let Draw::Indirect { indexed, args, offset } = call {
         let h = match res_h(args) {
@@ -896,12 +1088,86 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
         Draw::IndexedInstanced { count, instances, start, base, start_instance } => {
             ddi!(d, DF_DRAW_INDEXED_INSTANCED, fn(H, u32, u32, u32, i32, u32) -> (), drv, count, instances, start, base, start_instance)
         }
+        Draw::Auto => ddi!(d, DF_DRAW_AUTO, fn(H) -> (), drv),
         Draw::Indirect { .. } => None,
     };
     trace(|| String::from("draw"));
 }
 
 impl Device {
+    /// Tell the driver that view `srv` is about to read `res`, written since
+    /// it was last read.
+    fn hazard(&self, srv: H, res: H) {
+        if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
+            ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), self.drv(), srv, res);
+        }
+    }
+
+    /// The render targets, depth-stencil view and drawing stages' unordered
+    /// access views (each with its resource and starting count).
+    fn set_targets(&mut self, rtvs: Vec<H>, dsv: H, uavs: [H; 8], uav_res: [H; 8], counts: &[u32; 8]) {
+        let drv = self.drv();
+        let n = rtvs.len() as u32;
+        let clear = (self.bound.rtvs.len() as u32).saturating_sub(n);
+        // The slots set, and the range of all that change (emptied too).
+        let span = |used: &dyn Fn(usize) -> bool| match ((0..8).find(|&i| used(i)), (0..8).rev().find(|&i| used(i))) {
+            (Some(a), Some(b)) => (a, b + 1 - a),
+            _ => (rtvs.len(), 0),
+        };
+        let old = self.bound.uavs;
+        let (at, num) = span(&|i| uavs[i] != 0);
+        let (from, range) = match span(&|i| uavs[i] != 0 || old[i] != 0) {
+            (_, 0) => (0, 0),
+            r => r,
+        };
+        let (views, starts) = if num == 0 { (core::ptr::null(), core::ptr::null()) } else { (uavs[at..].as_ptr(), counts[at..].as_ptr()) };
+        ddi!(self, DF_SET_RENDER_TARGETS, fn(H, *const H, u32, u32, H, *const H, *const u32, u32, u32, u32, u32) -> (),
+            drv, rtvs.as_ptr(), n, clear, dsv, views, starts, at as u32, num as u32, from as u32, range as u32);
+        self.bound.rtvs = rtvs;
+        self.bound.dsv = dsv;
+        self.bound.uavs = uavs;
+        self.bound.uav_res = uav_res;
+    }
+
+    /// Take the drawing stages' views of any of `res` off the driver (the
+    /// next draw sets again what it needs).
+    fn unbind_srvs(&mut self, res: &[H]) {
+        let drv = self.drv();
+        for (k, sets) in STAGE_SETS.iter().enumerate() {
+            if !without(&mut self.bound.srvs[k], &mut self.bound.srv_res[k], res) {
+                continue;
+            }
+            let all = self.bound.srvs[k].clone();
+            ddi!(self, sets.1, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
+        }
+    }
+
+    /// The same for the compute shader's views.
+    fn unbind_cs_srvs(&mut self, res: &[H]) {
+        if without(&mut self.bound.cs_srvs, &mut self.bound.cs_srv_res, res) {
+            let drv = self.drv();
+            let all = self.bound.cs_srvs.clone();
+            ddi!(self, DF_CS_SET_SRVS, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
+        }
+    }
+
+    /// The same for the compute shader's unordered access views.
+    fn unbind_cs_uavs(&mut self, res: &[H]) {
+        if without(&mut self.bound.cs_uavs, &mut self.bound.cs_uav_res, res) {
+            let drv = self.drv();
+            let (all, keep) = (self.bound.cs_uavs, [u32::MAX; 8]);
+            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, 8, all.as_ptr(), keep.as_ptr());
+        }
+    }
+
+    /// The same for the drawing stages' unordered access views.
+    fn unbind_om_uavs(&mut self, res: &[H]) {
+        let (mut uavs, mut uav_res) = (self.bound.uavs, self.bound.uav_res);
+        if without(&mut uavs, &mut uav_res, res) {
+            self.set_targets(self.bound.rtvs.clone(), self.bound.dsv, uavs, uav_res, &[u32::MAX; 8]);
+        }
+    }
+
     /// Set the compute pipeline of `s` on the driver: what differs.
     fn apply_compute(&mut self, s: &Bindings) -> Result<(), String> {
         use crate::context::STAGE_CS;
@@ -925,33 +1191,15 @@ impl Device {
             self.bound.cs_cbs = cbs;
         }
         // Unordered access views, each one's resource also unbound from the
-        // vertex and pixel stages' views (Direct3D never binds one both
-        // ways at once).
+        // drawing stages (Direct3D never binds one both ways at once).
         let mut uavs = [0; 8];
         let mut uav_res = [0; 8];
         for (i, &v) in s.cs_uavs.iter().enumerate() {
             uavs[i] = view_h(v)?;
             uav_res[i] = view_res_h(v);
         }
-        for k in 0..2 {
-            let set_srv = if k == 0 { DF_VS_SET_SRVS } else { DF_PS_SET_SRVS };
-            let clash = self.bound.srv_res[k].iter().any(|r| *r != 0 && uav_res.contains(r));
-            if clash {
-                let mut all = self.bound.srvs[k].clone();
-                for (i, r) in self.bound.srv_res[k].iter().enumerate() {
-                    if *r != 0 && uav_res.contains(r) {
-                        all[i] = 0;
-                    }
-                }
-                ddi!(self, set_srv, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
-                for (i, r) in self.bound.srv_res[k].iter_mut().enumerate() {
-                    if *r != 0 && uav_res.contains(r) {
-                        *r = 0;
-                        self.bound.srvs[k][i] = 0;
-                    }
-                }
-            }
-        }
+        self.unbind_srvs(&uav_res);
+        self.unbind_om_uavs(&uav_res);
         // Views read: told first if written since (by a draw or dispatch).
         let mut srvs = Vec::new();
         for &v in &stage.srvs {
@@ -962,19 +1210,24 @@ impl Device {
         }
         for (i, &v) in stage.srvs.iter().enumerate().take(srvs.len()) {
             let r = view_res_h(v);
-            if r != 0 && !uav_res.contains(&r) {
+            if r != 0 && uav_res.contains(&r) {
+                // One level read, another written (as in a draw).
+                if self.bound.written.contains(&r) && (uavs != self.bound.cs_uavs || srvs != self.bound.cs_srvs) {
+                    self.hazard(srvs[i], r);
+                }
+            } else if r != 0 {
                 if let Some(at) = self.bound.written.iter().position(|&w| w == r) {
                     self.bound.written.swap_remove(at);
-                    if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
-                        ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), drv, srvs[i], r);
-                    }
+                    self.hazard(srvs[i], r);
                 }
             }
         }
+        let srv_res: Vec<H> = stage.srvs.iter().take(srvs.len()).map(|&v| view_res_h(v)).collect();
+        self.unbind_om_uavs(&srv_res);
         // Unbind views of what's about to be written before the views go on.
-        if uavs != self.bound.cs_uavs {
+        let counted = (0..8).any(|i| uavs[i] != 0 && s.cs_uav_counts[i] != u32::MAX);
+        if uavs != self.bound.cs_uavs || counted {
             let n = 1 + (0..8).rev().find(|&i| uavs[i] != 0 || self.bound.cs_uavs[i] != 0).unwrap_or(0);
-            let keep = [u32::MAX; 8];
             if srvs != self.bound.cs_srvs {
                 // Views that read a resource now written go first.
                 let mut all = self.bound.cs_srvs.clone();
@@ -990,7 +1243,7 @@ impl Device {
                     self.bound.cs_srvs = all;
                 }
             }
-            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, n as u32, uavs.as_ptr(), keep.as_ptr());
+            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, n as u32, uavs.as_ptr(), s.cs_uav_counts.as_ptr());
             self.bound.cs_uavs = uavs;
             self.bound.cs_uav_res = uav_res;
         }
@@ -1000,6 +1253,7 @@ impl Device {
             all.resize(n, 0);
             ddi!(self, DF_CS_SET_SRVS, fn(H, u32, u32, *const H) -> (), drv, 0, n as u32, all.as_ptr());
             self.bound.cs_srvs = srvs;
+            self.bound.cs_srv_res = srv_res;
         }
         let sampler = self.defaults.as_ref().map(|d| d.sampler.h()).unwrap_or(0);
         let mut smps = [0; 16];
@@ -1071,6 +1325,8 @@ pub fn dispatch(dev: &mut crate::device::Device, groups: [u32; 3], indirect: Opt
         return;
     }
     d.reap(false);
+    dev.state.dispatched();
+    let Some(d) = dev.hw.as_deref_mut() else { return };
     let drv = d.drv();
     match indirect {
         Some((b, offset)) => match res_h(b) {
@@ -1089,14 +1345,4 @@ pub fn dispatch(dev: &mut crate::device::Device, groups: [u32; 3], indirect: Opt
         }
     }
     trace(|| String::from("dispatch"));
-}
-
-/// A draw that isn't on the GPU path yet (DrawAuto, indirect draws).
-pub fn unsupported(dev: &mut crate::device::Device, what: &str) {
-    if let Some(d) = dev.hw.as_deref_mut() {
-        d.skipped += 1;
-        if d.skipped <= 20 {
-            log(format!("a draw left out: {} isn't on the GPU yet", what));
-        }
-    }
 }

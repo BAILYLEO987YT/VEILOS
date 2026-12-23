@@ -10,7 +10,7 @@ Run unmodified Windows x64 programs. Console programs come first: test programs 
 - The Windows API is implemented as **user-mode DLLs** (the Wine/ReactOS approach). VEILOS ships its own `ntdll.dll`, `kernel32.dll`, CRT and later `user32.dll`, written in Rust and built as real PE DLLs. They run in ring 3 on top of a small set of NT-style syscalls.
 - The first target is **console programs**.
 
-## What exists today
+## What existed at the start (2026-10-29)
 
 | Area | State |
 |---|---|
