@@ -49,7 +49,7 @@ use x86_64::VirtAddr;
 use crate::exec::executable::PeFile;
 use crate::mm::memory;
 use alloc::sync::Arc;
-use crate::nt::demand::Sec;
+use crate::exec::image::{data_dir, export_by_name, export_by_ordinal, read_cstr, read_imports, read_u32, read_u64, write_u64, Sec};
 use crate::nt::file::{ImageHold, SharedFile};
 
 /// DLL images, bump-allocated, 64 KiB aligned.
@@ -307,94 +307,6 @@ pub fn read_headers(file: &SharedFile) -> Result<Vec<u8>, &'static str> {
     let n = file.read_at(0, &mut headers).map_err(|_| "can't read the image")?;
     headers.truncate(n);
     Ok(headers)
-}
-
-/// IMAGE_IMPORT_DESCRIPTORs of the image at `base`.
-fn read_imports(base: u64, dir: u32) -> Vec<crate::exec::executable::ImportedDll> {
-    let mut out = Vec::new();
-    if dir == 0 {
-        return out;
-    }
-    let mut at = base + dir as u64;
-    loop {
-        let (oft, name, ft) = (read_u32(at), read_u32(at + 12), read_u32(at + 16));
-        if name == 0 && ft == 0 {
-            return out;
-        }
-        out.push(crate::exec::executable::ImportedDll { name: read_cstr(base + name as u64), original_first_thunk: oft, first_thunk: ft });
-        at += 20;
-    }
-}
-
-/// An export's RVA by name: export names are sorted, so a binary search touches
-/// only a few pages of even a very large table.
-fn export_by_name(base: u64, dir: u32, name: &str) -> Option<u32> {
-    if dir == 0 {
-        return None;
-    }
-    let d = base + dir as u64;
-    let (functions, names, ordinals) = (read_u32(d + 28), read_u32(d + 32), read_u32(d + 36));
-    let (mut lo, mut hi) = (0u64, read_u32(d + 24) as u64);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let candidate = read_cstr(base + read_u32(base + names as u64 + mid * 4) as u64);
-        match candidate.as_str().cmp(name) {
-            core::cmp::Ordering::Equal => {
-                let ord = unsafe { core::ptr::read_unaligned((base + ordinals as u64 + mid * 2) as *const u16) } as u64;
-                return Some(read_u32(base + functions as u64 + ord * 4));
-            }
-            core::cmp::Ordering::Less => lo = mid + 1,
-            core::cmp::Ordering::Greater => hi = mid,
-        }
-    }
-    None
-}
-
-fn export_by_ordinal(base: u64, dir: u32, ordinal: u16) -> Option<u32> {
-    if dir == 0 {
-        return None;
-    }
-    let d = base + dir as u64;
-    let (ord_base, count, functions) = (read_u32(d + 16), read_u32(d + 20), read_u32(d + 28));
-    let i = (ordinal as u32).checked_sub(ord_base)?;
-    if i >= count {
-        return None;
-    }
-    Some(read_u32(base + functions as u64 + i as u64 * 4)).filter(|&rva| rva != 0)
-}
-
-fn read_u32(addr: u64) -> u32 {
-    unsafe { core::ptr::read_unaligned(addr as *const u32) }
-}
-fn read_u64(addr: u64) -> u64 {
-    unsafe { core::ptr::read_unaligned(addr as *const u64) }
-}
-fn write_u64(addr: u64, v: u64) {
-    unsafe { core::ptr::write_unaligned(addr as *mut u64, v) }
-}
-
-/// A NUL-terminated ASCII string in mapped memory (at most 512 bytes).
-fn read_cstr(addr: u64) -> String {
-    let mut s = String::new();
-    for i in 0..512 {
-        let b = unsafe { *((addr + i) as *const u8) };
-        if b == 0 {
-            break;
-        }
-        s.push(b as char);
-    }
-    s
-}
-
-/// Offset of the optional header in a mapped or file image.
-fn opt_header(image: u64) -> u64 {
-    image + read_u32(image + 0x3C) as u64 + 24
-}
-
-/// (rva, size) of data directory `index` of a mapped image.
-fn data_dir(base: u64, index: usize) -> (u32, u32) {
-    let d = opt_header(base) + 112 + index as u64 * 8;
-    (read_u32(d), read_u32(d + 4))
 }
 
 impl Linker {
