@@ -18,6 +18,8 @@ pub enum Space {
     Gray,
     Rgb,
     Cmyk,
+    /// CalGray and CalRGB: gammas, a matrix to XYZ, and the white point.
+    Cal { n: usize, gamma: [f64; 3], m: [f64; 9], white: [f64; 3] },
     Lab { range: [f64; 4] },
     /// A table of colours.
     Indexed { colors: Vec<Rgb> },
@@ -53,6 +55,14 @@ pub fn cmyk(c: u8, m: u8, y: u8, k: u8) -> Rgb {
         }
     }
     v[0].map(|x| ((x + 128) >> 8).clamp(0, 255) as u8)
+}
+
+fn from_xyz(x: f64, y: f64, z: f64) -> Rgb {
+    let gamma = |v: f64| {
+        let v = v.clamp(0.0, 1.0);
+        byte(if v <= 0.0031308 { 12.92 * v } else { 1.055 * math::pow(v, 1.0 / 2.4) - 0.055 })
+    };
+    [gamma(3.2406 * x - 1.5372 * y - 0.4986 * z), gamma(-0.9689 * x + 1.8758 * y + 0.0415 * z), gamma(0.0557 * x - 0.2040 * y + 1.0570 * z)]
 }
 
 pub fn byte(v: f64) -> u8 {
@@ -93,8 +103,27 @@ impl Space {
         let arg = |i: usize| a.get(i).unwrap_or(&Obj::Null);
         let base = |o: &Obj| Self::load_at(doc, o, res, depth + 1);
         Ok(Arc::new(match kind.name().unwrap_or(b"") {
-            b"CalGray" => Space::Gray,
-            b"CalRGB" => Space::Rgb,
+            k @ (b"CalGray" | b"CalRGB") => {
+                let d = doc.resolve(arg(1))?.dict().cloned().unwrap_or_default();
+                let get = |k: &[u8]| -> Result<Vec<f64>> { Ok(doc.numbers(d.get(k))?.unwrap_or_default()) };
+                let w = get(b"WhitePoint")?;
+                let white = if w.len() >= 3 && w.iter().all(|v| *v > 0.1) { [w[0], w[1], w[2]] } else { [1.0; 3] };
+                if k == b"CalGray" {
+                    let g = doc.get(&d, b"Gamma")?.num().unwrap_or(1.0);
+                    // Grey is the white point, dimmed.
+                    let m = [white[0], white[1], white[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                    Space::Cal { n: 1, gamma: [g; 3], m, white }
+                } else {
+                    let g = get(b"Gamma")?;
+                    let gamma = if g.len() >= 3 { [g[0], g[1], g[2]] } else { [1.0; 3] };
+                    let mut m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                    let v = get(b"Matrix")?;
+                    if v.len() >= 9 {
+                        m.copy_from_slice(&v[..9]);
+                    }
+                    Space::Cal { n: 3, gamma, m, white }
+                }
+            }
             b"Lab" => {
                 let d = doc.resolve(arg(1))?.dict().cloned().unwrap_or_default();
                 let r = doc.numbers(d.get(b"Range"))?.filter(|r| r.len() >= 4).unwrap_or(alloc::vec![-100.0, 100.0, -100.0, 100.0]);
@@ -175,7 +204,7 @@ impl Space {
             Space::Gray | Space::Indexed { .. } => 1,
             Space::Rgb | Space::Lab { .. } => 3,
             Space::Cmyk => 4,
-            Space::Tint { n, .. } => *n,
+            Space::Tint { n, .. } | Space::Cal { n, .. } => *n,
             Space::Pattern(_) => 0,
         }
     }
@@ -214,15 +243,18 @@ impl Space {
                 let g = |x: f64| if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) };
                 // The white point is shown as white: sRGB's (D65).
                 let (x, y, z) = (0.9505 * g(l + a / 500.0), g(l), 1.089 * g(l - b / 200.0));
-                let gamma = |v: f64| {
-                    let v = v.clamp(0.0, 1.0);
-                    byte(if v <= 0.0031308 { 12.92 * v } else { 1.055 * math::pow(v, 1.0 / 2.4) - 0.055 })
-                };
-                [
-                    gamma(3.2406 * x - 1.5372 * y - 0.4986 * z),
-                    gamma(-0.9689 * x + 1.8758 * y + 0.0415 * z),
-                    gamma(0.0557 * x - 0.2040 * y + 1.0570 * z),
-                ]
+                from_xyz(x, y, z)
+            }
+            Space::Cal { gamma, m, white, .. } => {
+                let mut xyz = [0.0; 3];
+                for i in 0..3 {
+                    let v = math::pow(c(i).clamp(0.0, 1.0), gamma[i]);
+                    for (o, m) in xyz.iter_mut().zip(&m[i * 3..]) {
+                        *o += v * m;
+                    }
+                }
+                // The white point is shown as white: sRGB's (D65).
+                from_xyz(xyz[0] / white[0] * 0.9505, xyz[1] / white[1], xyz[2] / white[2] * 1.089)
             }
             Space::Indexed { colors } => {
                 let i = (c(0).max(0.0) as usize).min(colors.len().saturating_sub(1));
@@ -242,7 +274,7 @@ impl Space {
     pub fn charge(&self, n: usize, fuel: &Fuel) -> Result<()> {
         fuel.burn(n.saturating_mul(match self {
             Space::Tint { f, base, .. } => 2 + f.cost() + if let Space::Lab { .. } = **base { 30 } else { 1 },
-            Space::Lab { .. } => 30,
+            Space::Lab { .. } | Space::Cal { .. } => 30,
             Space::Cmyk => 2,
             _ => 1,
         }))

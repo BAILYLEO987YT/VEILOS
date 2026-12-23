@@ -9,6 +9,7 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::AtomicBool;
 
 use super::crypt::Crypt;
+use super::fax;
 use super::filters;
 use super::font::Font;
 use super::image::Picture;
@@ -750,13 +751,28 @@ impl Document {
                 b"ASCII85Decode" | b"A85" => filters::ascii85(input, max, &self.fuel)?,
                 b"ASCIIHexDecode" | b"AHx" => filters::ascii_hex(input, max, &self.fuel)?,
                 b"RunLengthDecode" | b"RL" => filters::run_length(input, max, &self.fuel)?,
+                b"CCITTFaxDecode" | b"CCF" => {
+                    let flag = |key: &[u8]| -> Result<bool> { Ok(matches!(self.get(parm, key)?, Obj::Bool(true))) };
+                    // The picture's height, where the filter isn't told.
+                    let rows = match int(b"Rows", 0)? {
+                        0 => self.resolve(s.dict.get2(b"Height", b"H"))?.int().unwrap_or(0),
+                        n => n,
+                    };
+                    let p = fax::Params {
+                        k: int(b"K", 0)?,
+                        columns: usize::try_from(int(b"Columns", 1728)?).unwrap_or(0),
+                        rows: rows.clamp(0, 65535) as usize,
+                        byte_align: flag(b"EncodedByteAlign")?,
+                        black_is_1: flag(b"BlackIs1")?,
+                    };
+                    fax::decode(input, &p, max, &self.fuel)?
+                }
                 b"Crypt" => continue,
                 other => {
                     let tail = match other {
                         b"DCTDecode" | b"DCT" => Tail::Jpeg(self.get(parm, b"ColorTransform")?.int()),
                         b"JPXDecode" => Tail::Other("JPEG 2000 pictures"),
                         b"JBIG2Decode" => Tail::Other("JBIG2 pictures"),
-                        b"CCITTFaxDecode" | b"CCF" => Tail::Other("CCITT fax pictures"),
                         _ => return Err(Error::Damaged),
                     };
                     let v = match cur {

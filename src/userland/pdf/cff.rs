@@ -510,7 +510,7 @@ impl Machine<'_> {
                                 1240..=33899 => 1131,
                                 _ => 32768,
                             };
-                            let n = self.stack.pop().ok_or(Error::Damaged)? as i64 + bias;
+                            let n = self.stack.pop().ok_or(Error::Damaged)?.clamp(-1.0e6, 1.0e6) as i64 + bias;
                             let cff = self.cff;
                             let sub = usize::try_from(n).ok().and_then(|n| index.get(cff.body(), n)).ok_or(Error::Damaged)?;
                             self.run(sub, depth + 1)?;

@@ -156,7 +156,14 @@ fn lookalike(name: &[u8], flags: i64, weight: f64) -> Face {
 /// A lent font's glyph for `c`, in `f` or a font that has more.
 fn lend(f: Face, c: char) -> Option<(Arc<TrueType>, u32)> {
     let hangul = matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF);
-    let order = if hangul { [f, Face::KOREAN, Face::CJK, Face::SYMBOLS] } else { [f, Face::SYMBOLS, Face::CJK, Face::KOREAN] };
+    let east = matches!(c as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF);
+    let order = if hangul {
+        [f, Face::KOREAN, Face::CJK, Face::SYMBOLS]
+    } else if east {
+        [f, Face::CJK, Face::KOREAN, Face::SYMBOLS]
+    } else {
+        [f, Face::SYMBOLS, Face::CJK, Face::KOREAN]
+    };
     for f in order {
         if let Some(t) = face(f) {
             let g = t.unicode(c);
@@ -385,9 +392,9 @@ impl Font {
                     return char::from_u32(tables::ZAPF_UNICODE[code] as u32).filter(|c| *c != '\0').map(|c| ([c, '\0', '\0', '\0'], 1));
                 }
                 let found = n.as_ref().and_then(|n| tables::unicode_of(utf8(n))).map(|(c, n)| (c, n as u8));
-                // A symbolic TrueType font with ordinary codes.
+                // A name that says nothing, or none: the code may be ASCII.
                 found.or_else(|| {
-                    let plain = matches!(program, Program::TrueType(_)) && n.is_none() && (32..127).contains(&code);
+                    let plain = (32..127).contains(&code) && n.as_deref() != Some(b".notdef");
                     plain.then(|| ([code as u8 as char, '\0', '\0', '\0'], 1))
                 })
             })
@@ -400,7 +407,7 @@ impl Font {
             let first = doc.get(d, b"FirstChar")?.int().unwrap_or(0);
             widths.fill(missing);
             for (i, w) in list.iter().enumerate().take(256) {
-                if let Some(slot) = usize::try_from(first + i as i64).ok().and_then(|i| widths.get_mut(i)) {
+                if let Some(slot) = usize::try_from(first.saturating_add(i as i64)).ok().and_then(|i| widths.get_mut(i)) {
                     *slot = *w as f32;
                 }
             }

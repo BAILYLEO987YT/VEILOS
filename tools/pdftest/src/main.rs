@@ -258,8 +258,8 @@ fn main() {
     let arg = |i: usize| args.get(i).cloned().unwrap_or_else(|| fail("see the top of src/main.rs".into()));
     match &arg(0)[..] {
         "render" => {
-            // Not the memory limit, which the fonts' own reading is part of.
-            HEAP_LIMIT.store(usize::MAX, Ordering::Relaxed);
+            // As in the kernel, and room for the lent fonts.
+            HEAP_LIMIT.store(HEAP + (64 << 20), Ordering::Relaxed);
             let scale = arg(1).parse::<f64>().unwrap() / 72.0;
             let (out, file, password) = (arg(2), arg(3), args.get(4).cloned());
             on_stack(move || {

@@ -120,6 +120,7 @@ pub trait Grow<T> {
     fn add_all(&mut self, xs: &[T]) -> Result<()>
     where
         T: Clone;
+    /// Make sure of room for `n` more.
     fn more_room(&mut self, n: usize) -> Result<()>;
 }
 
@@ -148,6 +149,9 @@ impl<T> Grow<T> for Vec<T> {
     #[cold]
     fn more_room(&mut self, n: usize) -> Result<()> {
         let need = self.len().checked_add(n).ok_or(Error::Memory)?;
+        if need <= self.capacity() {
+            return Ok(());
+        }
         // Half as much again (twice, while small): the old and new buffers
         // are both held while it moves.
         let grown = if self.capacity() < 4096 { self.capacity() * 2 } else { self.capacity() + self.capacity() / 2 };

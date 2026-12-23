@@ -821,12 +821,14 @@ impl<'a> Interp<'a> {
                 if lines.pts.is_empty() {
                     return Ok(());
                 }
-                let area = Box2::around(lines.bounds()).and(&self.gs.clip.area);
+                let b = lines.bounds();
+                let area = Box2::around([b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0]).and(&self.gs.clip.area);
                 if area.is_empty() {
                     return Ok(());
                 }
                 self.pattern(&p, tint, area, res, &mut |me, ink| {
-                    let clip = me.gs.clip.clone();
+                    // The ink is only made for `area`.
+                    let clip = Clip { area, mask: me.gs.clip.mask.clone() };
                     match &mut me.layer {
                         Some(l) => l.fill(lines, rule, ink, &clip, &style, &doc.fuel),
                         None => Ok(()),
@@ -889,11 +891,13 @@ impl<'a> Interp<'a> {
             return Ok(());
         }
         let (pw, ph) = (sx * math::hypot(m.a, m.b), sy * math::hypot(m.c, m.d));
-        if count <= 9.0 || pw > 1500.0 || ph > 1500.0 {
+        // A turned one repeated from pixels would have rough edges.
+        let turned = m.b != 0.0 && m.a != 0.0 || m.c != 0.0 && m.d != 0.0;
+        if count <= 9.0 || pw > 1500.0 || ph > 1500.0 || turned && count * data.len() as f64 <= 200_000.0 {
             // Few: each where it goes.
             let mut places = Vec::new();
-            for j in 0..(j1 - j0 + 1.0).min(64.0) as i32 {
-                for i in 0..(i1 - i0 + 1.0).min(64.0) as i32 {
+            for j in 0..(j1 - j0 + 1.0).min(1000.0) as i32 {
+                for i in 0..(i1 - i0 + 1.0).min(1000.0) as i32 {
                     places.add(Matrix::translate((i0 + i as f64) * sx, (j0 + j as f64) * sy).then(&m))?;
                 }
             }
@@ -971,7 +975,6 @@ impl<'a> Interp<'a> {
         if area.and(&self.gs.clip.area).is_empty() {
             return Ok(());
         }
-        let size = (area.w() as f64, area.h() as f64);
         let straight = m.b.abs() < 1.0e-3 * m.a.abs() && m.c.abs() < 1.0e-3 * m.d.abs() || m.a.abs() + m.d.abs() == 0.0;
         if m.b == 0.0 && m.c == 0.0 || straight && m.a != 0.0 {
             // Upright: it fills every pixel it touches, so that strips of a
@@ -986,7 +989,6 @@ impl<'a> Interp<'a> {
             let (x0, x1) = flip(m.c, area.x0, area.x1);
             m = Matrix::new(0.0, y1 - y0, x1 - x0, 0.0, x0, y0);
         }
-        let _ = size;
         let (tw, th) = drawn_size(&m);
         let pic = match doc.picture(s, res, tw, th) {
             Ok(p) => p,
@@ -1003,7 +1005,7 @@ impl<'a> Interp<'a> {
         };
         let style = self.gs.style(false);
         // Enlarged a lot, the samples are shown as squares.
-        let big = tw >= pic.w * 4 && th >= pic.h * 4;
+        let big = tw >= pic.w * 4 && th >= pic.h * 4 || pic.stencil && tw > pic.w && th > pic.h;
         let smooth = (!big || matches!(doc.resolve(s.dict.get2(b"Interpolate", b"I"))?, Obj::Bool(true))) && (tw, th) != (pic.w, pic.h) || !straight && !big;
         let lines = flatten(&Path::rect(0.0, 0.0, 1.0, 1.0)?, &m, 1.0, &doc.fuel)?;
         let mut color = None;

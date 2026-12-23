@@ -5,10 +5,11 @@
 
 pub const PI: f64 = core::f64::consts::PI;
 
-/// `v` as an i32, clamped to +-2^30; 0 for NaN.
+/// `v` as an i32, clamped to +-2^29 (two can be added or taken away); 0
+/// for NaN.
 #[inline]
 pub fn to_i32(v: f64) -> i32 {
-    (v as i64).clamp(-(1 << 30), 1 << 30) as i32
+    (v as i64).clamp(-(1 << 29), 1 << 29) as i32
 }
 
 #[inline]

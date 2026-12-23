@@ -174,7 +174,7 @@ def lzw(data):
         put(table[w])
         table[w + x] = code
         code += 1
-        if code + 1 >= 1 << bits and bits < 12:
+        if code >= 1 << bits and bits < 12:
             bits += 1
         if code >= 4094:
             put(256)
@@ -228,6 +228,18 @@ def images():
             pic.convert(mode).save(f, "JPEG", quality=90, **kw)
             cs = {"RGB": "/DeviceRGB", "L": "/DeviceGray", "CMYK": "/DeviceCMYK/Decode[1 0 1 0 1 0 1 0]"}[mode]
             im[name] = stream(f"/Type/XObject/Subtype/Image/Width 200/Height 150/ColorSpace{cs}/BitsPerComponent 8/Filter/DCTDecode", f.getvalue())
+        # Fax pictures, out of TIFF files.
+        fax = Image.frombytes("1", (64, h), b"".join(bw)).resize((200, 150))
+        for name, how, k in (("G4", "group4", -1), ("G3", "group3", 0)):
+            f = io.BytesIO()
+            fax.save(f, "TIFF", compression=how)
+            tags = Image.open(io.BytesIO(f.getvalue())).tag_v2
+            data = b"".join(f.getvalue()[a:a + n] for a, n in zip(tags[273], tags[279]))
+            if tags.get(266, 1) == 2:
+                data = bytes(int(f"{v:08b}"[::-1], 2) for v in data)
+            # A strip each for some rows: one strip is a picture.
+            im[name] = stream(f"/Type/XObject/Subtype/Image/Width 200/Height 150/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/CCITTFaxDecode/DecodeParms<</K {k}/Columns 200/Rows 150/BlackIs1 {'true' if tags[262] == 1 else 'false'}>>", data)
+            assert len(tags[273]) == 1
     except ImportError:
         print("no Pillow: no JPEGs")
     refs = {k: p.add(v) for k, v in im.items()}

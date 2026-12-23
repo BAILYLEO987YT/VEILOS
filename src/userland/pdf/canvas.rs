@@ -341,6 +341,15 @@ impl Layer {
         Ok(())
     }
 
+    /// Put what's here on white.
+    pub fn on_white(&mut self) {
+        for p in &mut self.px {
+            if *p >> 24 != 255 {
+                *p += pack([255; 3], 255 - (*p >> 24) as u8);
+            }
+        }
+    }
+
     /// Paint a finished group onto this layer.
     pub fn draw(&mut self, group: &Layer, clip: &Clip, style: &Style, fuel: &Fuel) -> Result<()> {
         let from = group.area;

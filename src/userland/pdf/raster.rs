@@ -141,7 +141,7 @@ pub fn flatten(path: &Path, m: &Matrix, scale: f64, fuel: &Fuel) -> Result<Lines
                 // needed to stay within a tenth of a pixel or so.
                 let dev = |i: f64, j: f64, k: f64| (i - 2.0 * j + k).abs();
                 let d = dev(cur.0, a.0, b.0).max(dev(a.0, b.0, p.0)) + dev(cur.1, a.1, b.1).max(dev(a.1, b.1, p.1));
-                let n = (math::sqrt(d * scale * 5.0) as i32 + 1).clamp(1, 100);
+                let n = math::sqrt(d * scale * 5.0).min(99.0) as i32 + 1;
                 fuel.burn(n as usize)?;
                 let step = 1.0 / n as f64;
                 for i in 1..n {
@@ -579,7 +579,8 @@ fn dash(src: &Lines, pen: &Pen, scale: f64, fuel: &Fuel) -> Result<Lines> {
         // Where in the pattern it starts.
         let mut k = 0;
         let mut left = pen.phase - math::floor(pen.phase / (2.0 * total)) * 2.0 * total;
-        while left >= pen.dash[k % pen.dash.len()] && k < 4 * pen.dash.len() {
+        // (A dash of no length at the very start is still a dot.)
+        while left >= pen.dash[k % pen.dash.len()] && left > 0.0 && k < 4 * pen.dash.len() {
             left -= pen.dash[k % pen.dash.len()];
             k += 1;
         }

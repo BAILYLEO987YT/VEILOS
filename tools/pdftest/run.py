@@ -55,8 +55,8 @@ def password(f):
     return "user" if "password" in f else None
 
 
-def run(*cmd):
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+def run(*cmd, errors=subprocess.STDOUT):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=errors, timeout=300)
     return r.returncode, r.stdout.decode(errors="replace")
 
 
@@ -103,7 +103,7 @@ def compare(f):
     if not ref:
         lines.append("   poppler drew nothing")
     _, ours = run(TOOL, "text", f, *([pw] if pw else []))
-    _, theirs = run("pdftotext", "-raw", *(["-upw", pw] if pw else []), f, "-")
+    _, theirs = run("pdftotext", "-raw", *(["-upw", pw] if pw else []), f, "-", errors=subprocess.DEVNULL)
     ours, theirs = words(ours), words(theirs)
     if ours or theirs:
         same = len(set(ours) & set(theirs))

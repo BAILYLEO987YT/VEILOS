@@ -2,7 +2,7 @@
 //! (userland::pdf_viewer).
 //!
 //!   object    objects and their parser       document  the file, its pages
-//!   filters   stream filters                 crypt     passwords, RC4, AES
+//!   filters   stream filters (and fax)       crypt     passwords, RC4, AES
 //!   interp    runs content streams           canvas    layers and blending
 //!   raster    fills and strokes              path      paths
 //!   color     colour spaces                  function  PDF functions
@@ -28,6 +28,7 @@ mod cmap;
 mod color;
 mod crypt;
 mod document;
+mod fax;
 mod filters;
 mod font;
 mod function;
@@ -76,14 +77,16 @@ pub fn render(doc: &Document, index: usize, scale: f64, y0: i32, y1: i32) -> Res
     if area.is_empty() {
         return Err(Error::Damaged);
     }
-    let layer = canvas::Layer::new(area, 0xFFFF_FFFF)?;
+    // The page is a group of its own, put on white paper when it's done.
+    let layer = canvas::Layer::new(area, 0)?;
     let mut run = interp::Interp::new(doc, &page, scale, Some(layer), false)?;
     run.page(&page);
     let (layer, _, notes) = run.finish();
     if notes.stopped == Some(Error::Cancelled) {
         return Err(Error::Cancelled);
     }
-    let layer = layer.ok_or(Error::Damaged)?;
+    let mut layer = layer.ok_or(Error::Damaged)?;
+    layer.on_white();
     Ok(Bitmap { w: area.w(), h: area.h(), px: layer.px, notes })
 }
 
