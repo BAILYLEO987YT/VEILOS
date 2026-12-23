@@ -77,6 +77,9 @@ var DISPLAY_2:       string = "";
 var DISPLAY_3:       string = "";
 var DISPLAY_4:       string = "";
 var DISPLAY_CONFIRM: int    = 0;
+// Kept current by the kernel: what online updates say, and the next step.
+var UPDATE_TEXT: string    = "";
+var UPDATE_NEXT: string    = "";
 var DISPLAY_SIZES:   string = "";
 var DISPLAY_SCALE:   string = "";
 var S_POLICY = {};
@@ -219,6 +222,7 @@ var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" 
 var RamText:      element.label = { ...SettingsText, text: "Memory: {S_RAM}" };
 var DisplayText:  element.label = { ...SettingsText, text: "Display: {DISPLAY_SIZES}" };
 var ScaleText:    element.label = { ...SettingsText, text: "Scale: {DISPLAY_SCALE}" };
+var UpdateText:   element.label = { ...SettingsText, text: "{UPDATE_TEXT}" };
 var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
 var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
 
@@ -327,6 +331,11 @@ var DispKeepBtn:      element.button = { ...SettingsButton, label: "Keep changes
 var DispUndoBtn:      element.button = { ...SettingsButton, label: "Undo", on_click: settings_display_undo };
 var PersonalBtn:      element.button = { ...SettingsSmall, on_click: settings_personal_click };
 var ModeBtn:          element.button = { ...SettingsButton, label: if(S_MODE == "Security", "Switch to Performance...", "Switch to Security"), on_click: settings_mode_switch };
+// Online updates (administrators): one step at a time, each asked for.
+var UpdateBtn:        element.button = { ...SettingsButton, visible: S_ADMIN and UPDATE_NEXT != "",
+    label: if(UPDATE_NEXT == "download", "Download", if(UPDATE_NEXT == "install", "Install at next start", if(UPDATE_NEXT == "restart", "Restart now...", if(UPDATE_NEXT == "stop", "Stop", "Look for updates")))),
+    on_click: settings_update_step };
+var UpdateCancelBtn:  element.button = { ...SettingsButton, label: "Cancel", visible: S_ADMIN and (UPDATE_NEXT == "install" or UPDATE_NEXT == "restart"), on_click: settings_update_cancel };
 var AppResetBtn:      element.button = { ...SettingsButton, label: "Reset", on_click: settings_app_reset };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
 
@@ -401,6 +410,18 @@ function settings_refresh() {
     settings_rebuild_accounts();
     settings_rebuild_apps();
     settings_rebuild_storage();
+}
+
+// Updates: the next step, or none of it.
+function settings_update_step(btn) {
+    if (UPDATE_NEXT == "restart") {
+        restart();
+    } else {
+        update_step(UPDATE_NEXT);
+    }
+}
+function settings_update_cancel(btn) {
+    update_step("cancel");
 }
 
 // Default apps: the user's choices (Open with..., Always), each with
@@ -817,6 +838,11 @@ function settings_build(parent) {
     add element.label(RamText, parent: sys);
     add element.label(DisplayText, parent: sys);
     add element.label(UptimeText, parent: sys);
+    add element.label(SettingsTitle, parent: sys, text: "Updates");
+    add element.label(UpdateText, parent: sys);
+    var up: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.button(UpdateBtn, parent: up);
+    add element.button(UpdateCancelBtn, parent: up);
     add element.label(SettingsTitle, parent: sys, text: "Storage");
     settings_storage_ref = add element.column(ChoiceList, parent: sys);
 

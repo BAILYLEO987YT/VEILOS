@@ -16,6 +16,17 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| String::from("unknown"));
     let date = git(&["log", "-1", "--format=%cd", "--date=short"]).unwrap_or_else(|| String::from("unknown"));
+    // When it was committed (Unix time): how sys/update tells newer from older.
+    let built = git(&["log", "-1", "--format=%ct"]).unwrap_or_else(|| String::from("0"));
+    // Another identity, "commit:time:date", for testing updates.
+    let given = std::env::var("VEILOS_BUILD_ID").unwrap_or_default();
+    let id: Vec<&str> = given.split(':').collect();
+    let (commit, built, date) = match id[..] {
+        [c, t, d] => (c.to_string(), t.to_string(), d.to_string()),
+        _ => (commit, built, date),
+    };
+    println!("cargo:rerun-if-env-changed=VEILOS_BUILD_ID");
+    println!("cargo:rustc-env=VEILOS_BUILT={}", built);
     println!("cargo:rustc-env=VEILOS_COMMIT={}", commit);
     println!("cargo:rustc-env=VEILOS_DATE={}", date);
     // Again when HEAD moves (a commit, a checkout).

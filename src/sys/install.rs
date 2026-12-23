@@ -580,7 +580,7 @@ struct Counts {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     /// Write every file, replacing what's there.
     Overwrite,
     /// As Overwrite, and remove files the source doesn't have.
@@ -590,7 +590,7 @@ enum Mode {
 }
 
 /// What UPDATE does with a top-level name of the volume.
-fn mode_for(name: &str) -> Mode {
+pub(crate) fn mode_for(name: &str) -> Mode {
     const KEEP: [&str; 6] = ["etc", "home", "var", "tmp", "net", "config.vsh"];
     const REPLACE: [&str; 2] = ["system", "tests"];
     if KEEP.iter().any(|k| k.eq_ignore_ascii_case(name)) {

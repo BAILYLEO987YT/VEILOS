@@ -9,6 +9,7 @@
 //!   mode_switch()              to the other (Performance asks an administrator)
 //!   about()                    this computer: name, version, processor, memory, display, uptime
 //!   storage()                  [{ text }] a line per volume
+//!   update_step(what)          online updates: "check", "download", "install", "cancel"
 //!   default_apps()             [{ ext, app }] the user's choices
 //!   default_app_reset(ext)     forget one: what opens it otherwise does again
 //!   default_app_text(ext)      what opens .ext without a choice
@@ -23,7 +24,8 @@
 //! DISPLAY_SIZES (their sizes, for About), DISPLAY_SCALE (the scale, as
 //! text) and
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
-//! kept current by the kernel (`display_globals`).
+//! kept current by the kernel (`display_globals`), as are UPDATE_TEXT (what
+//! online updates have to say) and UPDATE_NEXT (what the button does next).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -177,6 +179,10 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
         }
         "about" => Ok(about()),
         "storage" => Ok(storage()),
+        "update_step" => one_str("update_step").map(|what| match crate::sys::update::step(&what) {
+            Ok(()) => VValue::Boolean(true),
+            Err(e) => warn("Update", &e),
+        }),
         "default_apps" => {
             let list = crate::gui::open_with::choices().into_iter().map(|(ext, app)| {
                 let mut o = BTreeMap::new();
@@ -275,4 +281,7 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
     eng.set_global("DISPLAY_SCALE", VValue::String(scale));
     let left = crate::gfx::graphics::confirm_left(now_ms).unwrap_or(0);
     eng.set_global("DISPLAY_CONFIRM", VValue::Integer(left as i64));
+    let (text, next) = crate::sys::update::summary();
+    eng.set_global("UPDATE_TEXT", VValue::String(text));
+    eng.set_global("UPDATE_NEXT", s(next));
 }

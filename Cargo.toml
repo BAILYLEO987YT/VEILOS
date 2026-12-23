@@ -7,6 +7,9 @@ authors = ["Baily Hyslop"]
 [features]
 # File churn for the power-cut test (tools/fscrash/qemu.py). Never shipped.
 fs-crash-test = []
+# A build that panics when it is started as an update's trial, for testing
+# the way back (tools/update_test). Never shipped.
+update-test-panic = []
 
 # -----| dependencies |-----
 [dependencies]

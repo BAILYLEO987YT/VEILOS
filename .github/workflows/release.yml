@@ -44,6 +44,7 @@ jobs:
           workspaces: |
             .
             tools/mkimage
+            tools/bootselect
 
       - name: Build VEILOS.zip
         run: bash tools/package_release.sh
@@ -76,6 +77,24 @@ jobs:
           path: ${{ runner.temp }}/boot-test/serial.log
           if-no-files-found: ignore
 
+      # Off until the owner makes the keys (tools/release_key.py): then
+      # src/sys/update/root_key.txt has the root key, tools/release/release-key.txt
+      # its approval of the release key, and the secret the release key itself.
+      # A VEILOS with a root key takes no unsigned update, so an update that
+      # should be signed and can't be isn't published; VEILOS.zip always is.
+      - name: Sign the update
+        env:
+          VEILOS_RELEASE_KEY: ${{ secrets.VEILOS_RELEASE_KEY }}
+        run: |
+          if ! grep -qE '^[0-9a-fA-F]{64}$' src/sys/update/root_key.txt; then
+            echo "::notice::Releases aren't signed: src/sys/update/root_key.txt has no key."
+          elif python3 tools/release_key.py sign dist/update/VEILOS-update.txt && python3 tools/release_key.py verify dist/update/VEILOS-update.txt; then
+            echo "Signed."
+          else
+            echo "::warning::The update couldn't be signed, so this release has none; VEILOS.zip is published as usual."
+            rm -rf dist/update
+          fi
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -87,7 +106,10 @@ jobs:
             echo "**To try it:** download **VEILOS.zip** below, unzip it, install [QEMU](https://www.qemu.org/download/), then run \`run-windows.bat\` (Windows) or \`sh run.sh\` (macOS / Linux). Log in as \`admin\` / \`veilos\`. README.txt in the zip has the details."
           } > "$RUNNER_TEMP/notes.md"
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest dist/VEILOS.zip \
+          # The update's description last: VEILOS only looks for the rest after it.
+          shopt -s nullglob
+          update=(dist/update/*.zip dist/update/*.sig dist/update/*.txt)
+          gh release create latest dist/VEILOS.zip "${update[@]}" \
             --title "VEILOS latest build ($short)" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             --target "$GITHUB_SHA" \

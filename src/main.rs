@@ -525,6 +525,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if !crate::fs::block::root_mounted() {
         no_system_volume();
     }
+    // An online update waiting to be installed, tried or taken back.
+    crate::sys::update::at_boot();
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
@@ -1294,6 +1296,7 @@ async fn gui_refresh_task() {
         // Sign-in, sign-out, lock and unlock: the user's script and the VSH
         // events (vsh::shell), with no lock held.
         crate::vsh::shell::drain_session_events();
+        crate::sys::update::tick(ms);
 
         let phase = crate::gui::desktop::DesktopPhase::from_u8(
             crate::gui::desktop::DESKTOP_PHASE.load(core::sync::atomic::Ordering::Acquire)
@@ -1607,6 +1610,7 @@ fn panic(info: &PanicInfo) -> ! {
     serial_println!("\n!!! KERNEL PANIC !!!\n{}", info);
     // Stop the other CPUs, show the crash screen, save the report (crash.rs).
     crate::sys::crash::on_panic(info);
+    crate::sys::update::after_panic();
 
     // Tell the user on the screen! (best-effort: if VGA_WRITER is itself the
     // thing that was locked when we panicked, this could still hang here —

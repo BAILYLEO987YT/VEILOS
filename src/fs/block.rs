@@ -594,7 +594,7 @@ impl Disk {
     }
 
     /// Let writes reach sectors [start, start + sectors): the root volume.
-    fn allow_writes(&self, start: u64, sectors: u64) {
+    pub(crate) fn allow_writes(&self, start: u64, sectors: u64) {
         self.inner.lock().writable.push((start, start + sectors));
     }
 
@@ -961,6 +961,19 @@ fn holds_running_kernel(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition)
     Some(fs.stat(device, RAMDISK_FILE).is_some())
 }
 
+/// The slot of an online update (sys/update: `/boot/<slot>` on a VEILOS
+/// volume) that holds the running kernel, if one does.
+fn update_slot_running(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition) -> Option<String> {
+    use crate::sys::update::bootslot::{KERNEL, SLOTS};
+    let running = running_kernel()?;
+    fs.stat(device, SLOTS)?;
+    fs.list_dir(device, SLOTS).ok()?.into_iter().map(|e| e.name).find(|slot| {
+        let path = format!("{}/{}/{}", SLOTS, slot, KERNEL);
+        fs.stat(device, &path).is_some_and(|s| !s.is_dir && s.size == running.len() as u64)
+            && fs.read_file(device, &path).is_ok_and(|file| same_kernel(running, &file))
+    })
+}
+
 /// Mount one filesystem (not `/`) read-only and note it.
 fn mount_other(disk: &Arc<Disk>, n: usize, p: &PartitionInfo, fs: Box<dyn crate::fs::vfs::FileSystem>, fs_name: &str, how: &str) {
     let device = Partition { disk: disk.clone(), start: p.start, sectors: p.sectors };
@@ -989,6 +1002,12 @@ pub fn mount_disk(disk: Arc<Disk>) {
             continue;
         };
         if is_veilos_volume(&*fs, &device) {
+            let settled = CHOICE.lock().settled;
+            if let Some(slot) = (!settled).then(|| update_slot_running(&*fs, &device)).flatten() {
+                crate::serial_println!("[BLOCK]   /boot/{} on disk {} partition {} holds the running kernel", slot, disk.name, n);
+                crate::sys::update::bootslot::note_running(&disk.name, &slot);
+                CHOICE.lock().boot_disks.push((disk.name.clone(), false));
+            }
             let mut choice = CHOICE.lock();
             if !choice.settled {
                 crate::serial_println!("[BLOCK]   VEILOS volume on disk {} partition {}: a candidate for /", disk.name, n);
