@@ -1410,6 +1410,10 @@ async fn gui_refresh_task() {
         if crate::userland::music_player::tick() {
             ui_dirty = true;
         }
+        // A PDF's pages drawn, found or copied by its thread.
+        if crate::userland::pdf_viewer::tick(ms) {
+            ui_dirty = true;
+        }
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
         crate::drivers::audio::poll(ms);

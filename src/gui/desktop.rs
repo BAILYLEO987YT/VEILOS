@@ -3122,6 +3122,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
     } else if crate::userland::music_player::owns(window_id) {
         crate::userland::music_player::MUSIC_POOL[0].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::pdf_viewer::slot(window_id) {
+        crate::userland::pdf_viewer::PDF_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
     } else if let Some(zip) = crate::userland::zip_viewer::of(window_id) {
@@ -3817,6 +3819,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
             } else if crate::userland::music_player::owns(id) {
                 crate::userland::music_player::MUSIC_POOL[0].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
             } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
@@ -3833,6 +3837,8 @@ pub fn editor_ctrl(c: char) {
     if let Some(id) = focused {
         if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
             crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
+        } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+            crate::userland::pdf_viewer::PDF_POOL[idx].lock().ctrl_key(c);
         }
     }
 }
@@ -3953,6 +3959,10 @@ pub fn dispatch_key(ch: char) {
                 }
                 if crate::userland::music_player::owns(id) {
                     crate::userland::music_player::MUSIC_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                    crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_key(ch);
                     return;
                 }
                 if crate::userland::task_manager::owns(id) {
@@ -4254,6 +4264,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
                     } else if crate::userland::music_player::owns(win_id) {
                         crate::userland::music_player::MUSIC_POOL[0].lock().paint();
+                    } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
+                        crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
                     } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {

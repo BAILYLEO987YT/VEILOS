@@ -43,6 +43,17 @@ time such a character is shown)
                         Google Inc. SIL Open Font License 1.1 (below).
 
 
+/FONTS/PDF (lent to PDFs whose own fonts aren't in the file: as wide as
+Helvetica, Times and Courier; read the first time one is needed)
+
+  Liberation*.ttf       Liberation Sans, Serif and Mono, unmodified
+                        Digitized data copyright (c) 2010 Google Corporation
+                        with Reserved Font Arimo, Tinos and Cousine.
+                        Copyright (c) 2012 Red Hat, Inc. with Reserved Font
+                        Name Liberation. SIL Open Font License 1.1 (below).
+                        From Debian's fonts-liberation.
+
+
 =====================================================================
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
 -----------------------------------------------------------
