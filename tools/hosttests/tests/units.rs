@@ -105,7 +105,15 @@ fn exfat_reads() {
     let fs = exfat::detect(&d).unwrap();
     assert_eq!(names(&*fs, &d, "/").iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["folder", "two clusters, long name.txt"]);
     assert_eq!(fs.read_file(&d, "/two clusters, long name.txt").unwrap(), [b'x'; 700]);
-    assert_eq!(fs.read_file(&d, "/folder/inner.txt").unwrap(), b"inner");
+    assert_eq!(fs.read_file(&d, "/FOLDER/inner.txt").unwrap(), b"inner");
+    assert!(fs.write_file(&d, "/new.txt", b"no").is_err(), "writing isn't on yet");
+    fs.begin_writes(&d, d.sectors).unwrap();
+    let long: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+    fs.write_file(&d, "/folder/new.txt", &long).unwrap();
+    fs.rename(&d, "/folder/new.txt", "/moved.txt").unwrap();
+    assert_eq!(fs.read_file(&d, "/moved.txt").unwrap(), long);
+    fs.delete_file(&d, "/moved.txt").unwrap();
+    assert!(fs.stat(&d, "/moved.txt").is_none());
 }
 
 #[test]

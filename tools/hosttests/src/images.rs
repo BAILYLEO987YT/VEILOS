@@ -253,7 +253,18 @@ pub fn ntfs() -> Sparse {
     disk
 }
 
-/// exFAT: 512-byte clusters; a file over two clusters and a folder.
+/// The checksum sector of a volume's boot region (512-byte sectors), made
+/// right for what the region now says: writing is refused without it.
+pub fn exfat_checksum(disk: &Sparse) {
+    let mut region = vec![0u8; 11 * 512];
+    if disk.read_into(0, &mut region) {
+        let sum = region.iter().enumerate().filter(|(i, _)| !matches!(i, 106 | 107 | 112)).fold(0u32, |s, (_, &b)| s.rotate_right(1).wrapping_add(b as u32));
+        disk.write(11, &sum.to_le_bytes().repeat(128));
+    }
+}
+
+/// exFAT: 512-byte clusters; a file over two clusters and a folder, and
+/// the bitmap and up-case table that writing needs.
 pub fn exfat() -> Sparse {
     let disk = Sparse::new(4096);
     let mut boot = [0u8; 512];
@@ -272,7 +283,7 @@ pub fn exfat() -> Sparse {
     put16(&mut boot, 0x1FE, 0xAA55);
     disk.write(0, &boot);
     let mut fat = [0u8; 512];
-    for (c, next) in [(0, 0xFFFF_FFF8u32), (1, u32::MAX), (2, u32::MAX), (3, 4), (4, u32::MAX), (5, u32::MAX), (6, u32::MAX)] {
+    for (c, next) in [(0, 0xFFFF_FFF8u32), (1, u32::MAX), (2, u32::MAX), (3, 4), (4, u32::MAX), (5, u32::MAX), (6, u32::MAX), (7, u32::MAX), (8, u32::MAX)] {
         put32(&mut fat, c * 4, next);
     }
     disk.write(24, &fat);
@@ -299,14 +310,31 @@ pub fn exfat() -> Sparse {
         put16(&mut e, 2, sum);
         e
     };
-    let mut root = vec![0u8; 32];
+    // Clusters 2 to 8 are used; the table is ASCII's letters, the rest of
+    // Unicode as it is.
+    let mut bitmap = vec![0u8; 500];
+    bitmap[0] = 0x7F;
+    let mut upcase = vec![0xFFFF, 0x61];
+    upcase.extend(0x41..=0x5Au16);
+    upcase.extend([0xFFFF, 0xFF85]);
+    let upcase: Vec<u8> = upcase.iter().flat_map(|c| c.to_le_bytes()).collect();
+    disk.write(69, &bitmap);
+    disk.write(70, &upcase);
+    let mut root = vec![0u8; 64];
     root[0] = 0x81;
+    put32(&mut root, 20, 7);
+    put64(&mut root, 24, 500);
+    root[32] = 0x82;
+    put32(&mut root, 36, upcase.iter().fold(0u32, |s, &b| s.rotate_right(1).wrapping_add(b as u32)));
+    put32(&mut root, 52, 8);
+    put64(&mut root, 56, upcase.len() as u64);
     root.extend(file("two clusters, long name.txt", false, 3, 700));
     root.extend(file("folder", true, 5, 512));
     disk.write(64, &root);
     disk.write(65, &[b'x'; 1024]);
     disk.write(67, &file("inner.txt", false, 6, 5));
     disk.write(68, b"inner");
+    exfat_checksum(&disk);
     disk
 }
 

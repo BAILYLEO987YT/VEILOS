@@ -280,6 +280,9 @@ pub fn exfat(d: &[u8]) {
     let Some(dev) = Sparse::from_input(d) else { return };
     if let Some(fs) = crate::fs::exfat::detect(&dev) {
         read_volume(&*fs, &dev);
+        // Writing turned on, as an administrator does for a stick.
+        images::exfat_checksum(&dev);
+        let _ = fs.begin_writes(&dev, dev.sectors);
         change_volume(&*fs, &dev, "/two clusters, long name.txt", "/folder");
         read_volume(&*fs, &dev);
     }
