@@ -103,9 +103,12 @@ def names(folder):
 
 
 def check():
-    """What fsck.fat finds, but for its counts of files and free clusters."""
+    """What fsck.fat finds, but for its counts of files and free clusters, and
+    the mark of a volume in use: QEMU is killed here, not shut down, so VEILOS
+    never closed it (CRASH_SAFETY_DESIGN.md)."""
     r = subprocess.run(["fsck.fat", "-n", "disk.img"], capture_output=True, text=True)
-    return [l for l in r.stdout.splitlines() if not l.startswith(("disk.img:", "Free cluster summary"))]
+    return [l for l in r.stdout.splitlines()
+            if not l.startswith(("disk.img:", "Free cluster summary", "Dirty bit is set.", " Automatically removing dirty bit."))]
 
 
 def judge(before):

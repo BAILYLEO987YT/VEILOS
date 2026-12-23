@@ -672,6 +672,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (All non-blocking system apps are initialized in userland::apps::init())
     
     println!("Starting Coöperative App Scheduler...");
+    #[cfg(feature = "fs-crash-test")]
+    crate::fs::crash_test::start();
     executor.run();
 }
 
@@ -1416,6 +1418,10 @@ async fn gui_refresh_task() {
         crate::gui::window_places::tick(ms);
         // Once a second: windows not responding, the Task Manager's figures.
         if crate::userland::task_manager::tick(ms) {
+            ui_dirty = true;
+        }
+        // Music: the time and what's playing.
+        if crate::userland::music_player::tick() {
             ui_dirty = true;
         }
         // A PDF's pages drawn, found or copied by its thread.

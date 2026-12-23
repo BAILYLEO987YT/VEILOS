@@ -290,9 +290,7 @@ fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
             }
             6 => {
                 crate::serial_println!("[RECOVERY] restart");
-                // Not shell::save_for_power_off: the accounts and the rest it
-                // saves haven't been loaded, and would be saved empty.
-                crate::fs::block::flush_all();
+                super::close_disks();
                 crate::sys::power::reset(crate::sys::power::Method::Any);
             }
             _ => {
@@ -306,7 +304,7 @@ fn menu(s: &mut Screen, why: Why, record: &Record) -> u8 {
 /// Power off; returns if the PC can't.
 fn shut_down() {
     crate::serial_println!("[RECOVERY] shut down");
-    crate::fs::block::flush_all(); // as for a restart above
+    super::close_disks();
     crate::sys::power::acpi_power_off();
 }
 

@@ -6,7 +6,9 @@ def restore(v,tag='def',pick=()):
 def files(fw,case,fs={},rm=(),panel=None,kept=None):
     """Broken file(s): what the desktop shows, then F8 -> defaults -> a full desktop."""
     n=f'{case}-{fw}'; img=disk(n,fw,fs,rm); v=boot(n,fw,img); el,_=desktop(v); time.sleep(3); v.shot('broken'); l=v.log(); v.kill(); back='built-in panel is back' in l
-    v,_=to_recovery(n,fw,img,key=True); restore(v); v.key('1'); v.key('ret'); el2,_=desktop(v); log=v.log(); v.kill()
+    v,_=to_recovery(n,fw,img,key=True); restore(v); v.key('1'); v.key('ret'); el2,_=desktop(v); log=v.log(); v.cmd('system_powerdown')  # closed cleanly: what the journal holds is in its place for mtools
+    try: v.p.wait(25)
+    except Exception: v.kill()
     d=subprocess.run(['mdir','-/','-b','-i',f'{img}@@{off(fw,img)}','::/etc/recovery'],capture_output=True,text=True).stdout.split('\n')
     ok('file '+case,fw,panel_back=(panel is None or back==panel),shell_after=(el2 or 0)>100,copy=(kept is None or any(x.endswith(kept) and get(img,fw,x[2:])==list(fs.values())[0] for x in d)),default_back=all(get(img,fw,p)==open(STO+p,'rb').read() for p in ['config.vsh','SHELL.VSH','THEMES/DARK.VSH']),logged='put default settings files back' in log); os.remove(img)
 F2=dict(

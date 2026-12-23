@@ -812,7 +812,9 @@ pub fn save_kernel_log_now(why: &str) {
     crate::serial_println!("[NTOS] the kernel log is saved {}", why);
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
-        Ok(()) => crate::fs::block::flush_all(),
+        Ok(()) => {
+            crate::fs::block::flush_all();
+        }
         Err(e) => crate::serial_println!("[NTOS] {} not saved: {:?}", DRIVER_LOAD_LOG, e),
     }
 }
@@ -889,7 +891,7 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
     "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH", "RECOVERY", "WIFI",
+    "DRIVER", "INSTALL", "UPDATE", "CRASH", "WIFI", "VOLUME", "RECOVERY",
     // A paired node is trusted by this one, not by the others it is paired with.
     "EXEC", "DFSGET", "DFSPUT",
     // These go on after the command, and report to a terminal here.
@@ -925,7 +927,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "RECOVERY",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "VOLUME", "RECOVERY",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -1333,6 +1335,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
             history.push(String::from("          ZIP <archive> <file or folder>...  UNZIP [-L|-T|-O] <archive> [folder]"));
+            history.push(String::from(" Disks:   VOLUME  VOLUME <path> WRITE ON|OFF  (exFAT sticks; administrators)"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
@@ -2505,6 +2508,34 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(String::from("         INSTALL STATUS"));
                 }
             }
+        }
+        "VOLUME" => {
+            // VOLUME: what is mounted. VOLUME <path> WRITE ON|OFF: let an
+            // exFAT stick be written to, until then (fs/volume_writes.rs).
+            use crate::fs::volume_writes;
+            let done = match (typed.get(1), parts.get(2).copied(), parts.get(3).copied()) {
+                (None, ..) => {
+                    history.extend(volume_writes::describe());
+                    history.push(String::from("  Usage: VOLUME <path> WRITE ON|OFF   (exFAT only)"));
+                    return;
+                }
+                (Some(p), Some("WRITE"), Some(on @ ("ON" | "OFF"))) => {
+                    let path = normalize_path(p);
+                    if on == "ON" {
+                        users::authorize(Action::AdminTask)
+                            .map_err(String::from)
+                            .and_then(|_| volume_writes::turn_on(&path))
+                            .map(|p| alloc::format!("{} can be written to now. Before unplugging it: VOLUME {} WRITE OFF", p, p))
+                    } else {
+                        // Anyone may: it only takes rights away.
+                        volume_writes::turn_off(&path).map(|p| alloc::format!("{} is read-only again: safe to unplug", p))
+                    }
+                }
+                _ => Err(String::from("usage: VOLUME <path> WRITE ON|OFF")),
+            };
+            let line = done.unwrap_or_else(|e| e);
+            crate::serial_println!("[VOLUME] {}", line);
+            history.extend(wrap_lines(&alloc::format!("VOLUME: {}", line)));
         }
         "DRIVER" => {
             // Windows kernel drivers (ntos, WDDM_DESIGN.md W1).

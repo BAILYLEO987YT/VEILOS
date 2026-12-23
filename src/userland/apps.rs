@@ -173,6 +173,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
                 || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::music_player::MUSIC_POOL, id, rect, by)
                 || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by);
         }
@@ -213,6 +214,8 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::music_player::MUSIC_POOL, y, left);
+    crate::userland::music_player::drag(x, left);
     drag_in(&crate::userland::pdf_viewer::PDF_POOL, y, left);
     crate::userland::pdf_viewer::drag(x, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
@@ -227,6 +230,7 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::music_player::MUSIC_POOL, id, rect, x, y)
         || click_in(&crate::userland::pdf_viewer::PDF_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
         || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)

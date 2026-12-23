@@ -284,9 +284,17 @@ fn late_key() {
     r.next = Next::Recovery;
     if r.save() {
         crate::serial_println!("[RECOVERY] F8: restarting into the recovery screen");
-        crate::fs::block::flush_all();
+        close_disks();
         crate::sys::power::reset(crate::sys::power::Method::Any);
     }
+}
+
+/// Before a restart or power-off from here: everything on the disks, and the
+/// volumes marked closed. Not shell::save_for_power_off: the accounts and the
+/// rest it saves may not have been loaded yet, and would be saved empty.
+fn close_disks() {
+    crate::fs::block::flush_all();
+    crate::fs::vfs::VFS.settle_all();
 }
 
 fn note_step(what: &str, always: bool) {

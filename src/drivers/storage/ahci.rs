@@ -367,6 +367,8 @@ const AHCI_ENGINE_TIMEOUT_US: u64 = 500_000;
 const AHCI_BUSY_TIMEOUT_US: u64 = 1_000_000;
 /// One command, including a drive spin-up on real hardware.
 const AHCI_COMMAND_TIMEOUT_US: u64 = 10_000_000;
+/// FLUSH CACHE EXT writes out the drive's whole cache: ATA allows it 30 s.
+const AHCI_FLUSH_TIMEOUT_US: u64 = 30_000_000;
 
 impl HbaPort {
     /// Wait for the device to clear BSY and DRQ.
@@ -384,8 +386,12 @@ impl HbaPort {
     /// (PxIS.TFES) or timeout. An unbounded spin here would hang the whole
     /// kernel on a stalled DMA.
     fn wait_for_command(&mut self, slot: usize, what: &str) -> bool {
+        self.wait_for_command_within(slot, what, AHCI_COMMAND_TIMEOUT_US)
+    }
+
+    fn wait_for_command_within(&mut self, slot: usize, what: &str, timeout_us: u64) -> bool {
         let mut fatal = false;
-        let done = crate::arch::time::spin_until(AHCI_COMMAND_TIMEOUT_US, || {
+        let done = crate::arch::time::spin_until(timeout_us, || {
             if self.command_issue.read() & (1 << slot) == 0 { return true; }
             fatal = self.interrupt_status.read() & (1 << 30) != 0;
             fatal
@@ -611,6 +617,37 @@ impl HbaPort {
             crate::serial_println!("[AHCI]   (lba={} count={})", lba, count);
         }
         ok
+    }
+
+    /// ATA FLUSH CACHE EXT (0xEA): returns once everything the drive has
+    /// accepted is on its medium. A completed WRITE DMA EXT may still be only
+    /// in the drive's volatile cache, and reach the medium in any order.
+    pub fn flush_cache(&mut self, physical_memory_offset: VirtAddr) -> bool {
+        self.interrupt_status.write(0xFFFF_FFFF);
+        let slot = match self.find_free_slot() {
+            Some(s) => s,
+            None => return false,
+        };
+        let clb = ((self.command_list_base_upper.read() as u64) << 32) | (self.command_list_base.read() as u64);
+        let cl_virt = physical_memory_offset.as_u64() + clb;
+        let cmd_header = unsafe { &mut *(cl_virt as *mut CommandHeader).add(slot) };
+        cmd_header.command_fis_length = 5;
+        cmd_header.flags = 0;
+        cmd_header.prdt_length = 0; // no data
+        cmd_header.prdb_count = 0;
+
+        let ctb = ((cmd_header.command_table_base_upper as u64) << 32) | (cmd_header.command_table_base as u64);
+        let ct_virt = physical_memory_offset.as_u64() + ctb;
+        let cmd_table = unsafe { &mut *(ct_virt as *mut CommandTable) };
+        for i in 0..64 { cmd_table.command_fis[i] = 0; }
+        cmd_table.command_fis[0] = 0x27; // FIS type: H2D Register
+        cmd_table.command_fis[1] = 0x80; // Command bit
+        cmd_table.command_fis[2] = 0xEA; // FLUSH CACHE EXT
+
+        if !self.wait_not_busy() { return false; }
+        self.interrupt_status.write(0xFFFF_FFFF);
+        self.command_issue.write(1 << slot);
+        self.wait_for_command_within(slot, "flush_cache()", AHCI_FLUSH_TIMEOUT_US)
     }
 }
 
