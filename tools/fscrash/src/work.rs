@@ -86,6 +86,10 @@ pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool, tight: bool)
             (30..=44, Some(p)) => {
                 let d = data(&mut rng, len);
                 what = format!("overwrite {p} {len}");
+                if !cfg!(has_journal) {
+                    // A handle kept the old size and clusters then.
+                    open.retain(|o| o.0 != p);
+                }
                 let r = VFS.write_file(&p, &d).is_ok();
                 let Some(Node::File(id, _)) = tree.get(&p).cloned() else { unreachable!() };
                 if full {
