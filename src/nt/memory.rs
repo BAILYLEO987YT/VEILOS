@@ -570,6 +570,7 @@ impl VadSpace {
         if hint_aligned >= USER_SPACE_START
             && hint_aligned + size_aligned as u64 <= USER_SPACE_END
             && self.is_free(hint_aligned, size_aligned)
+            && crate::mm::address_space::past_kernel_slot(hint_aligned, size_aligned as u64).is_none()
         {
             return Some(hint_aligned);
         }
@@ -580,6 +581,10 @@ impl VadSpace {
         let mut candidate = align_up_u64(self.next_alloc, GRANULARITY);
         loop {
             if candidate + size_aligned as u64 > USER_SPACE_END { return None; }
+            if let Some(next) = crate::mm::address_space::past_kernel_slot(candidate, size_aligned as u64) {
+                candidate = next;
+                continue;
+            }
             if self.is_free(candidate, size_aligned) {
                 self.next_alloc = candidate + size_aligned as u64;
                 return Some(candidate);
@@ -610,16 +615,7 @@ impl VadSpace {
         if limit < size {
             return None;
         }
-        let kernel = |base: u64| {
-            let mut p = base & !0x3FFF_FFFF;
-            while p < base + size {
-                if crate::mm::address_space::is_kernel_slot(p) {
-                    return true;
-                }
-                p += 0x4000_0000;
-            }
-            false
-        };
+        let kernel = |base: u64| crate::mm::address_space::past_kernel_slot(base, size).is_some();
         let mut at = if top_down { (limit - size) & !(align - 1) } else { align_up_u64(lowest, align) };
         loop {
             if at < lowest || at + size > limit {
