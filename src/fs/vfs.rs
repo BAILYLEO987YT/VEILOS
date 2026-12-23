@@ -232,6 +232,35 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
+// -----| paths |-----
+
+/// `path` as the one path its file has: from the root, single slashes (`\`
+/// is one too: no name can hold it), none at the end, "." dropped and ".."
+/// gone up (never above the root). There are no links, so ".." can be worked
+/// out from the text.
+///
+/// Every VfsManager call takes its path through this, and so does what
+/// decides by path (security::access, mode::system_path): otherwise
+/// "/home/me/../bob" and "/home//bob" are Bob's folder to one and not to the
+/// other.
+pub fn clean_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 1);
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => out.truncate(out.rfind('/').unwrap_or(0)),
+            p => {
+                out.push('/');
+                out.push_str(p);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
 // -----| vfs manager |-----
 
 /// A volume, as Settings' Storage shows it (VfsManager::volumes).
@@ -322,7 +351,8 @@ impl VfsFile {
     /// The file now lives at the volume path of VFS path `path`: look it up
     /// again, as its directory entry has moved.
     pub fn moved(&self, path: &str) -> Result<(), VfsError> {
-        let rel = VfsManager::strip_mount_prefix(path, &self.mount.path);
+        let path = clean_path(path);
+        let rel = VfsManager::strip_mount_prefix(&path, &self.mount.path);
         *self.state.lock() = self.mount.fs.open_file(&*self.mount.device, rel)?;
         Ok(())
     }
@@ -491,6 +521,7 @@ impl VfsManager {
     /// `/mnt/d1p0/x` goes to that mount rather than to `/`) and the path
     /// relative to it.
     fn resolve(&self, path: &str) -> Option<(Arc<MountedFileSystem>, String)> {
+        let path = &clean_path(path);
         let mounts = self.mounts.lock();
         let mount = mounts
             .iter()
@@ -526,6 +557,7 @@ impl VfsManager {
     /// `mnt` in `/`, `d1p0` in `/mnt`) are listed too, even when the parent
     /// filesystem has no such directory.
     pub fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+        let path = &clean_path(path);
         let listed = self.resolve(path).map(|(m, rel)| m.fs.list_dir(&*m.device, &rel));
         let children = self.mount_children(path);
         let as_dir = |name: String| DirEntry { name, size: 0, cluster: 0, file_type: FileType::Directory, mtime: 0 };
@@ -547,8 +579,8 @@ impl VfsManager {
     /// Is `path` a mount point, or a folder with one somewhere under it?
     /// Deleting or renaming it would reach into another volume.
     pub fn holds_mount(&self, path: &str) -> bool {
-        let p = path.trim_end_matches('/');
-        if p.is_empty() {
+        let p = clean_path(path);
+        if p == "/" {
             return true;
         }
         self.mounts.lock().iter().any(|m| {
@@ -581,8 +613,8 @@ impl VfsManager {
         if let Some(s) = self.resolve(path).and_then(|(m, rel)| m.fs.stat(&*m.device, &rel)) {
             return Some(s);
         }
-        let trimmed = path.trim_end_matches('/');
-        let (dir, name) = trimmed.rsplit_once('/')?;
+        let path = clean_path(path);
+        let (dir, name) = path.rsplit_once('/')?;
         let dir = if dir.is_empty() { "/" } else { dir };
         self.mount_children(dir).iter().any(|c| c.eq_ignore_ascii_case(name)).then_some(Stat { is_dir: true, size: 0, mtime: 0 })
     }
@@ -633,6 +665,7 @@ impl VfsManager {
     /// Move a file or directory within one volume; `to` must not exist.
     /// GenericError means the two paths are on different volumes.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
+        let (from, to) = (&clean_path(from), &clean_path(to));
         let (m, f) = self.resolve(from).ok_or(VfsError::FileNotFound)?;
         let (n, t) = self.resolve(to).ok_or(VfsError::FileNotFound)?;
         if !Arc::ptr_eq(&m, &n) {
