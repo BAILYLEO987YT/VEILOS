@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qemu.py [--no-build] [admin|performance|user|sleep|pulled ...] -- exFAT writing in VEILOS
+"""qemu.py [--no-build] [RUN ...] -- exFAT writing in VEILOS
 
 Boots VEILOS in QEMU with USB sticks made here, types in its terminal, runs
 /tests/exfat1.exe (win32/tests/exfat) and then judges the sticks on this
@@ -16,6 +16,9 @@ and through another exFAT implementation (the kernel's, or exfat-fuse).
   sleep        writing ends when the PC sleeps. While it does, the stick is
                changed as another PC would: turned on again after waking,
                VEILOS must go by what is on it now, not by what it remembers
+  restart, shutdown
+               the PC restarts, or its power button is pressed, straight after
+               a change: the stick is closed properly first
   pulled       the stick is pulled out while a program writes to it: VEILOS
                carries on, won't write to it again until it is checked, and
                fsck.exfat can repair it with what was there before intact
@@ -478,6 +481,31 @@ def sleep(home, sticks):
     return ["off while asleep; changed elsewhere, on again: " + judge(sticks[0], MIB, size, want, folders)]
 
 
+def off(home, sticks, how):
+    vm = Vm(home, "Admin", sticks)
+    size = os.path.getsize(sticks[0]) - MIB
+    try:
+        vm.desktop()
+        (w,) = mounts(vm, 1)
+        vm.volume(w, True, r"can be written to now")
+        vm.type("mkdir %s/exfat1/last" % w)
+        with open(sticks[0], "rb") as f:
+            f.seek(MIB + 106)
+            in_use = f.read(1)[0] & 2
+        if how == "restart":
+            vm.type("reboot")
+        else:
+            vm.qmp("system_powerdown")
+        vm.wait(r"^\[VOLUME\] writing turned off: %s \(sleep, restart or power-off\)$" % w, 60)
+        vm.process.wait(60)  # -no-reboot: QEMU ends at a restart too
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("it closed the stick, but didn't go off")
+    finally:
+        vm.kill()
+    want = {"exfat1/old%d.bin" % i: pattern(i, 0, 300000) for i in (1, 2, 3)}
+    return ["VolumeDirty was %s just before; after: " % ("on" if in_use else "off") + judge(sticks[0], MIB, size, want, {"exfat1", "exfat1/last"})]
+
+
 def pulled(home, sticks):
     vm = Vm(home, "Admin", sticks)
     size = os.path.getsize(sticks[0]) - MIB
@@ -527,7 +555,8 @@ def pulled(home, sticks):
 
 def main():
     names = [a for a in sys.argv[1:] if not a.startswith("-")]
-    tests = {"admin": admin, "performance": performance, "user": user, "sleep": sleep, "pulled": pulled}
+    tests = {"admin": admin, "performance": performance, "user": user, "sleep": sleep, "pulled": pulled,
+             "restart": lambda h, s: off(h, s, "restart"), "shutdown": lambda h, s: off(h, s, "shutdown")}
     if os.geteuid() or any(n not in tests for n in names):
         sys.exit(__doc__)
     if "--no-build" not in sys.argv:
