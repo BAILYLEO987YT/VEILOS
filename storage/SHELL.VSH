@@ -114,6 +114,9 @@ var NETWORK_UP:     bool  = true;
 var PERFORMANCE_MODE: bool = false; // Security (false) or Performance Mode; the kernel updates it
 var KBD_SHORT:      string = "US";  // the keyboard layout in use; the kernel updates it
 var KBD_COUNT:      int   = 1;       // how many layouts the user has
+var BATTERY_PRESENT:  bool = false;  // a laptop's battery; the kernel updates these
+var BATTERY_LEVEL:    int  = 100;    // 0 - 100
+var BATTERY_CHARGING: bool = false;
 
 // Transient: holds references to open-window taskbar buttons.
 // Populated and drained by handlers in Section 7.
@@ -384,6 +387,16 @@ var NetworkLabel: element.label = {
     ...TrayLabel,
     text: "{if(NETWORK_UP, \"Net\", \"No net\")}",
     on_click: handle_network_click,
+};
+
+// -- Tray: battery ---------------------------------------------
+// Only on a laptop with its battery in. "+" while it charges;
+// clicking opens its flyout, with the brightness slider.
+var BatteryLabel: element.label = {
+    ...TrayLabel,
+    text:     "Bat {format(int, BATTERY_LEVEL)}%{if(BATTERY_CHARGING, \"+\", \"\")}",
+    visible:  BATTERY_PRESENT,
+    on_click: { launch("battery"); },
 };
 
 // -- Tray: Security / Performance Mode --------------------------
@@ -875,6 +888,7 @@ on_event start {
     add element.label(KeyboardLabel,  parent: taskbar_right_ref);
     add element.label(VolumeLabel,    parent: taskbar_right_ref);
     add element.label(NetworkLabel,   parent: taskbar_right_ref);
+    add element.label(BatteryLabel,   parent: taskbar_right_ref);
     add element.label(ModeLabel,      parent: taskbar_right_ref);
     add element.label(CpuLabel,       parent: taskbar_right_ref);
     add element.divider(TrayDivider,  parent: taskbar_right_ref);

@@ -24,6 +24,11 @@
 //     rtl_hw_init_8168g does (wait for the FIFOs to drain, RX/TX off,
 //     MCU.NOW_IS_OOB cleared, the MAC OCP 0xE8DE handshake), and ungates
 //     receive (MISC.RXDV_GATED_EN) once the rings are set up.
+// The RTL8106E (XID 0x449, 100 Mb/s, in cheap laptops) is reached like the
+// older chips but has the newer ones' power saving, turned off here too: the
+// PHY's (ALDPS), the PCIe link's (ASPM, clock request), and Energy Efficient
+// Ethernet. The FIFO split and pause thresholds of the 8168G, and the
+// receive options of each, are the values Linux gives them.
 // Linux also applies per-revision PHY and "EPHY" tweaks and PHY firmware;
 // none are here. The PHY is reset to its defaults, every speed advertised,
 // and auto-negotiation restarted at every start. The chip revision (XID) and the
@@ -64,6 +69,13 @@ const MCU_LINK_LIST_RDY: u8 = 1 << 1;
 const MISC: u64 = 0xF0;
 const MISC_RXDV_GATED_EN: u32 = 1 << 19;
 const TXCFG_EMPTY: u32 = 1 << 11;
+const ERIDR: u64 = 0x70; // extended registers (8168E-VL+, 8106E): data...
+const ERIAR: u64 = 0x74; // ...and address
+const CONFIG2: u64 = 0x53; // bit 7: PCIe clock request
+const CONFIG3: u64 = 0x54; // bit 1: ready for PCIe L2/L3
+const CONFIG5: u64 = 0x56; // bit 0: ASPM
+const DLLPR: u64 = 0xD0; // 8106E: bit 6, a PHY power saving mode
+const XID_8106E: u32 = 0x449;
 const OCPDR: u64 = 0xB0; // MAC registers through OCP (8168G+)
 
 // MII registers.
@@ -120,6 +132,16 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
         .find_map(|&i| dev.bar(i).mem_base().filter(|&b| b != 0).map(|b| (i, b)))
         .ok_or("no memory BAR")?;
     dev.enable_for_driver();
+    // No PCIe link power saving (ASPM L0s/L1, clock request): these chips
+    // are known to stall with it. (PCI Express capability, Link Control.)
+    if let Some(cap) = dev.find_capability(0x10) {
+        let a = dev.address();
+        let link = a.read_u16(cap + 0x10);
+        if link & 0x103 != 0 {
+            a.write_u16(cap + 0x10, link & !0x103);
+            crate::serial_println!("[RTL] PCIe link power saving off (Link Control was {:#06x})", link);
+        }
+    }
     map_mmio(base, (dev.bar(bar).size as u64).max(0x1000));
     crate::serial_println!("[RTL] {:02x}:{:02x}.{} {:04x}:{:04x} registers at {:#x} (BAR{})",
         dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, base, bar);
@@ -155,6 +177,7 @@ pub struct Rtl {
     tx_count: u64,
     rx_errors: u64,
     link_was_up: bool,
+    said_rx: bool,
 }
 
 // MMIO and DMA memory owned by this NIC, used under the network lock.
@@ -193,7 +216,7 @@ impl Rtl {
         let (dma_phys, dma) = crate::mm::memory::DmaRegion::new(DMA_BYTES).ok_or("no DMA memory")?.leak();
         let mut nic = Self {
             base, mac: EthernetAddress([0; 6]), xid: 0, dma_phys, dma,
-            rx_next: 0, tx_next: 0, rx_count: 0, tx_count: 0, rx_errors: 0, link_was_up: false,
+            rx_next: 0, tx_next: 0, rx_count: 0, tx_count: 0, rx_errors: 0, link_was_up: false, said_rx: false,
         };
         let txc = nic.r32(TX_CONFIG);
         nic.xid = (txc >> 20) & 0xFCF;
@@ -234,7 +257,34 @@ impl Rtl {
         nic.w8(CFG9346, 0xC0); // unlock the config registers
         nic.w16(CPLUS_CMD, nic.r16(CPLUS_CMD) & !(1 << 6)); // no VLAN tag stripping
         nic.w16(RX_MAX_SIZE, BUF as u16);
-        nic.w8(MAX_TX_PACKET, 0x3B);
+        nic.w8(MAX_TX_PACKET, if newer { 0x27 } else { 0x3F });
+        let is_8106e = nic.xid & 0x7CF == XID_8106E;
+        if newer || is_8106e {
+            nic.w8(CONFIG5, nic.r8(CONFIG5) & !1);
+            nic.w8(CONFIG2, nic.r8(CONFIG2) & !(1 << 7));
+            nic.w8(CONFIG3, nic.r8(CONFIG3) & !(1 << 1));
+        }
+        if newer {
+            // FIFO split (fixed, then dynamic), pause thresholds, and the
+            // packet filter off and on again.
+            nic.eri_write(0xC8, 0xF, 0x0008_0002);
+            nic.eri_write(0xE8, 0xF, 0x0010_0006);
+            nic.eri_write(0xCC, 0x1, 0x38);
+            nic.eri_write(0xD0, 0x1, 0x48);
+            let filter = nic.eri_read(0xDC);
+            nic.eri_write(0xDC, 0xF, filter & !1);
+            nic.eri_write(0xDC, 0xF, filter | 1);
+            nic.eri_write(0x2F8, 0x3, 0x1D8F);
+            nic.eri_write(0xC0, 0x3, 0);
+            nic.eri_write(0xB8, 0x3, 0);
+        } else if is_8106e {
+            // Out of the link's power saving while there's work; no EEE.
+            nic.w32(MISC, (nic.r32(MISC) | 0x0080_2800) & !(1 << 16));
+            nic.w8(MCU, nic.r8(MCU) | 0x0C);
+            nic.w8(DLLPR, nic.r8(DLLPR) & !(1 << 6));
+            nic.eri_write(0x1D0, 0x3, 0);
+            nic.eri_write(0x1B0, 0x3, 0);
+        }
         let tx = nic.dma_phys + TX_DESCS_AT as u64;
         let rx = nic.dma_phys + RX_DESCS_AT as u64;
         nic.w32(TNPDS, tx as u32);
@@ -248,12 +298,20 @@ impl Rtl {
         // interrupts, multiple-descriptor fetch and early-receive off (as
         // Linux's rtl_init_rxcfg). Transmit: standard gap, unlimited burst.
         let accept = 1 << 3 | 1 << 2 | 1 << 1;
-        let rxcfg = if newer { 1 << 15 | 1 << 14 | 1 << 11 | 7 << 8 } else { 7 << 13 | 7 << 8 };
+        let rxcfg = if newer {
+            1 << 15 | 1 << 14 | 1 << 11 | 7 << 8
+        } else if is_8106e {
+            1 << 15 | 7 << 8
+        } else {
+            7 << 13 | 7 << 8
+        };
         nic.w32(RX_CONFIG, rxcfg | accept);
         for i in 0..8 {
             nic.w8(MAR0 + i, 0xFF);
         }
-        nic.w32(TX_CONFIG, (txc & !0x0300_0700) | 3 << 24 | 7 << 8);
+        // (Bit 7: the FIFO split managed by the chip, 8168E-VL and later.)
+        let auto_fifo = if newer { 1 << 7 } else { 0 };
+        nic.w32(TX_CONFIG, (txc & !0x0300_0700) | 3 << 24 | 7 << 8 | auto_fifo);
         nic.w8(CFG9346, 0x00); // lock
         if newer {
             // Frames may reach the rings now (Linux: rtl_disable_rxdvgate).
@@ -277,10 +335,16 @@ impl Rtl {
             if let Some(v) = nic.ocp_read(OCP_ALDPS) {
                 nic.ocp_write(OCP_ALDPS, v & !(1 << 2));
             }
+        } else if is_8106e {
+            nic.phy_write(0x18, 0x0310); // ALDPS off
+            crate::arch::time::delay_ms(100);
         }
         // 10/100 half and full, symmetric and asymmetric pause; 1000 half and full.
         nic.phy_write(ANAR, 0x0DE1);
-        nic.phy_write(GBCR, 0x0300);
+        // (Not on a 100 Mb/s chip: its BMSR says it has no gigabit register.)
+        if nic.phy_read(BMSR).is_some_and(|v| v & 1 << 8 != 0) {
+            nic.phy_write(GBCR, 0x0300);
+        }
         let bmcr = nic.phy_read(BMCR).unwrap_or(0);
         nic.phy_write(BMCR, (bmcr & !BMCR_PDOWN) | BMCR_ANENABLE | BMCR_ANRESTART);
         // Auto-negotiation takes up to about 3 s at gigabit; allow more.
@@ -315,7 +379,19 @@ impl Rtl {
         }
     }
 
-    /// A PHY register through OCP (8168G and later).
+    /// An extended (ERI) register; `bytes` says which of its four to write.
+    fn eri_write(&self, reg: u32, bytes: u32, value: u32) {
+        self.w32(ERIDR, value);
+        self.w32(ERIAR, 1 << 31 | bytes << 12 | reg);
+        crate::arch::time::spin_until(10_000, || self.r32(ERIAR) & (1 << 31) == 0);
+    }
+
+    fn eri_read(&self, reg: u32) -> u32 {
+        self.w32(ERIAR, 0xF << 12 | reg);
+        crate::arch::time::spin_until(10_000, || self.r32(ERIAR) & (1 << 31) != 0);
+        self.r32(ERIDR)
+    }
+
     /// A MAC register through OCP (8168G and later; Linux's r8168_mac_ocp_*).
     fn mac_ocp_read(&self, reg: u32) -> u16 {
         self.w32(OCPDR, reg << 15);
@@ -351,6 +427,7 @@ impl Rtl {
         );
     }
 
+    /// A PHY register through OCP (8168G and later).
     fn ocp_read(&self, addr: u32) -> Option<u16> {
         self.w32(GPHY_OCP, addr << 15);
         let mut v = 0;
@@ -419,8 +496,15 @@ impl crate::net::network::Nic for Rtl {
                 pkt.len = n;
                 out.push(pkt);
                 self.rx_count += 1;
+                if !self.said_rx {
+                    self.said_rx = true;
+                    crate::serial_println!("[RTL] first frame received ({} bytes)", n);
+                }
             } else {
                 self.rx_errors += 1;
+                if self.rx_errors.is_power_of_two() {
+                    crate::serial_println!("[RTL] {} bad frame(s) received, the last {:#010x}", self.rx_errors, status);
+                }
             }
             self.give_rx(self.rx_next);
             self.rx_next = (self.rx_next + 1) % RX_DESC;

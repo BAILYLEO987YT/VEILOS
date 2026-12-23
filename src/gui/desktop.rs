@@ -96,8 +96,8 @@ fn button_this_poll(left: bool, held: bool, last: bool) -> (bool, bool) {
 }
 static LAST_RMB: AtomicBool = AtomicBool::new(false);
 
-/// Screen brightness, 0-100 (the Quick Settings slider). With no backlight to
-/// drive, below 100 the picture is dimmed on its way to the screen
+/// Screen brightness, 0-100 (the Quick Settings slider). It sets a laptop's
+/// backlight (gfx/backlight.rs); with none to drive, below 100 the picture is dimmed on its way to the screen
 /// (`ui::commit_dirty_rect`), never below 10%.
 pub static BRIGHTNESS: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(100);
 static LAST_MX: AtomicU32  = AtomicU32::new(0);
