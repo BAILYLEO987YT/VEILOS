@@ -1135,6 +1135,18 @@ impl NetworkStack {
             .map_err(|_| NetError::SendFailed)
     }
 
+    /// Bytes given to a UDP socket and not sent yet.
+    pub fn udp_unsent(&mut self, handle: SocketHandle) -> usize {
+        self.sockets.get_mut::<udp::Socket>(handle).send_queue()
+    }
+
+    /// Drop everything waiting in a UDP socket and bind it to `port` again.
+    pub fn udp_reset(&mut self, handle: SocketHandle, port: u16) {
+        let sock = self.sockets.get_mut::<udp::Socket>(handle);
+        sock.close();
+        let _ = sock.bind(port);
+    }
+
     /// Receive a UDP datagram.
     pub fn udp_recv(
         &mut self, handle: SocketHandle,

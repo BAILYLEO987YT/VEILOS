@@ -875,16 +875,16 @@ impl NodeMesh {
                 None => return,
             };
 
-            // Strategy 1: Send to each known peer directly (most reliable)
-            for (_id, peer) in self.peers.iter() {
-                let dst = IpEndpoint::new(IpAddress::Ipv4(peer.ip), DISCOVERY_PORT);
-                match stack.udp_send(handle, &msg, dst) {
-                    Ok(()) => crate::serial_println!("[DIST] Sent announcement to peer at {}", peer.ip),
-                    Err(_) => crate::serial_println!("[DIST] FAILED to send announcement to peer at {} (TX buffer full?)", peer.ip),
-                }
+            // smoltcp sends a socket's messages in order and never gives up on
+            // one: a message to a PC that's gone, or to an address with no
+            // route since ours changed, stays first and holds back the rest.
+            // Whatever is still here from the last round is stuck: drop it.
+            if stack.udp_unsent(handle) > 0 {
+                crate::serial_println!("[DIST] dropping mesh messages that couldn't be delivered");
+                stack.udp_reset(handle, ANNOUNCE_PORT);
             }
 
-            // Strategy 2: Subnet broadcast, for discovering new peers.
+            // Strategy 1: Subnet broadcast, for discovering new peers.
             // On a raw socket netdev (point-to-point Ethernet-over-UDP, as used
             // by run_dual.ps1) broadcast is delivered natively — there's no NAT
             // or SLIRP layer to defeat it, so a blind per-address unicast sweep
@@ -903,13 +903,26 @@ impl NodeMesh {
                 crate::serial_println!("[DIST] FAILED to send subnet broadcast (TX buffer full?)");
             }
 
-            // Strategy 3: Limited broadcast, as a fallback discovery path.
+            // Strategy 2: Limited broadcast, as a fallback discovery path.
             let limited_bcast = IpEndpoint::new(
                 IpAddress::Ipv4(Ipv4Address::BROADCAST),
                 DISCOVERY_PORT,
             );
             if stack.udp_send(handle, &msg, limited_bcast).is_err() {
                 crate::serial_println!("[DIST] FAILED to send limited broadcast (TX buffer full?)");
+            }
+
+            // Strategy 3: Send to each known peer directly, for networks that
+            // don't pass broadcasts on. After the broadcasts, and the last heard
+            // from first, so one that's gone doesn't hold back the others.
+            let mut peers: Vec<&RemoteNode> = self.peers.values().collect();
+            peers.sort_by_key(|p| core::cmp::Reverse(p.last_seen));
+            for peer in peers {
+                let dst = IpEndpoint::new(IpAddress::Ipv4(peer.ip), DISCOVERY_PORT);
+                match stack.udp_send(handle, &msg, dst) {
+                    Ok(()) => crate::serial_println!("[DIST] Sent announcement to peer at {}", peer.ip),
+                    Err(_) => crate::serial_println!("[DIST] FAILED to send announcement to peer at {} (TX buffer full?)", peer.ip),
+                }
             }
         }
     }
