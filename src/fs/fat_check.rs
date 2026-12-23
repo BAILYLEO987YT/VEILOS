@@ -29,7 +29,7 @@
 
 use alloc::{collections::{BTreeMap, BTreeSet}, format, string::String, vec, vec::Vec};
 
-use crate::fs::fat::{le16, le32, lfn_checksum, FatFileSystem, FatType};
+use crate::fs::fat::{le16, le32, lfn_checksum, DIR_BYTES, FatFileSystem, FatType};
 use crate::fs::vfs::{BlockDevice, VfsError};
 
 const SECTOR: usize = 512;
@@ -243,7 +243,7 @@ impl Check<'_> {
             if chain.len() == limit {
                 // The file ends here; what follows is nobody's.
                 if let Some(&last) = chain.last() {
-                    self.problem(format!("{}: more clusters than its size needs", what));
+                    self.problem(format!("{}: more clusters than its size needs, or a folder may have", what));
                     self.set(last, self.fs.eoc());
                 }
                 break None;
@@ -288,7 +288,7 @@ impl Check<'_> {
                 self.problem(String::from("the root directory's cluster was marked free"));
                 self.set(root, fs.eoc());
             }
-            let (chain, into) = self.claim_chain(root, usize::MAX, "the root directory");
+            let (chain, into) = self.claim_chain(root, DIR_BYTES.div_ceil(fs.cluster_bytes()), "the root directory");
             if into.is_some() {
                 self.problem(String::from("the root directory's chain is broken"));
             }
@@ -464,7 +464,7 @@ impl Check<'_> {
                     remove(&mut raw);
                     continue;
                 }
-                let (chain, into) = self.claim_chain(start, usize::MAX, &name);
+                let (chain, into) = self.claim_chain(start, DIR_BYTES.div_ceil(fs.cluster_bytes()), &name);
                 if into.is_some() {
                     self.problem(format!("{}: the folder's chain is broken; cut to {} cluster(s)", name, chain.len()));
                 }

@@ -42,6 +42,8 @@ use crate::fs::vfs::{BlockDevice, DirEntry, FileState, FileSystem, FileType, Sta
 const SECTOR: usize = 512;
 const ENTRY: usize = 32;
 const ENTRIES_PER_SECTOR: usize = SECTOR / ENTRY;
+/// The most a folder may hold, by the FAT specification: 65536 entries.
+pub(super) const DIR_BYTES: usize = 65536 * ENTRY;
 
 const ATTR_HIDDEN: u8 = 0x02;
 const ATTR_SYSTEM: u8 = 0x04;
@@ -197,10 +199,14 @@ pub fn detect(device: &dyn BlockDevice) -> Option<(Box<dyn FileSystem>, &'static
     let sectors_per_fat = if spf16 != 0 { spf16 } else { spf32 };
     let total = if total16 != 0 { total16 } else { total32 };
     let root_dir_sectors = (root_entries * ENTRY as u32).div_ceil(SECTOR as u32);
-    let first_data_sector = reserved + fat_count * sectors_per_fat + root_dir_sectors;
-    if sectors_per_fat == 0 || total <= first_data_sector {
+    // All of these are what the disk says, and any disk plugged in gets here:
+    // worked out in 64 bits, and refused where they contradict each other.
+    let first_data_sector = reserved as u64 + fat_count as u64 * sectors_per_fat as u64 + root_dir_sectors as u64;
+    if sectors_per_fat == 0 || total as u64 <= first_data_sector {
         return None;
     }
+    // Below `total` now, so 32 bits hold it and every sector of the volume.
+    let first_data_sector = first_data_sector as u32;
     let cluster_count = (total - first_data_sector) / spc;
 
     let fat_type = if cluster_count < 4085 {
@@ -213,8 +219,22 @@ pub fn detect(device: &dyn BlockDevice) -> Option<(Box<dyn FileSystem>, &'static
     if (fat_type == FatType::Fat32) != (root_entries == 0) {
         return None; // inconsistent BPB
     }
+    // Each FAT must have an entry for every cluster: past its end are the
+    // next FAT and the files. (And FAT32 numbers clusters with 28 bits.)
+    let entries = cluster_count as u64 + 2;
+    let fat_bytes = match fat_type {
+        FatType::Fat12 => (entries * 3).div_ceil(2),
+        FatType::Fat16 => entries * 2,
+        FatType::Fat32 => entries * 4,
+    };
+    if fat_bytes > sectors_per_fat as u64 * SECTOR as u64 || entries > 0x0FFF_FFF7 {
+        crate::serial_println!("[FAT] {} clusters don't fit a FAT of {} sectors: not mounted", cluster_count, sectors_per_fat);
+        return None;
+    }
     let (root_cluster, fs_info_sector) = if fat_type == FatType::Fat32 {
-        (le32(&b, 44), le16(&b, 48) as u32)
+        // FSInfo is one of the reserved sectors after the first, or there is none.
+        let info = le16(&b, 48) as u32;
+        (le32(&b, 44), if info < reserved { info } else { 0 })
     } else {
         (0, 0)
     };
@@ -885,8 +905,14 @@ impl Vol<'_> {
         Ok(free)
     }
 
-    /// The clusters of the chain starting at `start` (empty for 0).
+    /// The clusters of the chain starting at `start` (empty for 0). No file
+    /// is longer than 4 GiB: a chain that is runs in a circle.
     fn chain(&self, start: u32) -> Result<Vec<u32>, VfsError> {
+        self.chain_within(start, u32::MAX as usize / self.fs.cluster_bytes() + 1)
+    }
+
+    /// The chain at `start` if it has at most `most` clusters.
+    fn chain_within(&self, start: u32, most: usize) -> Result<Vec<u32>, VfsError> {
         // A long chain mostly runs on through the FAT: once it has gone from
         // one sector to the next, those that follow are read along, one
         // command for what would take a hundred. (More at a time than the
@@ -904,8 +930,8 @@ impl Vol<'_> {
         let mut last = u32::MAX - 1;
         let mut c = start;
         while fs.valid_cluster(c) {
-            if out.len() > fs.cluster_count as usize {
-                crate::serial_println!("[FAT] cluster chain loop at {}", start);
+            if out.len() >= most.min(fs.cluster_count as usize) || out.try_reserve(1).is_err() {
+                crate::serial_println!("[FAT] the cluster chain at {} runs in a circle, or is too long", start);
                 return Err(VfsError::ReadError);
             }
             out.push(c);
@@ -1083,7 +1109,7 @@ impl Vol<'_> {
                 (start..start + fs.root_dir_sectors as u64).collect()
             }
             Dir::Chain(c) => self
-                .chain(c)?
+                .chain_within(c, DIR_BYTES.div_ceil(fs.cluster_bytes()))?
                 .into_iter()
                 .flat_map(|c| {
                     let lba = fs.cluster_lba(c);
@@ -1178,7 +1204,12 @@ impl Vol<'_> {
             crate::serial_println!("[FAT] root directory is full");
             return Err(VfsError::WriteError);
         };
-        let last = *self.chain(start)?.last().ok_or(VfsError::ReadError)?;
+        let chain = self.chain(start)?;
+        if chain.len() * self.fs.cluster_bytes() >= DIR_BYTES {
+            crate::serial_println!("[FAT] a folder is full");
+            return Err(VfsError::WriteError);
+        }
+        let last = *chain.last().ok_or(VfsError::ReadError)?;
         let c = self.alloc_chain(1)?[0];
         self.zero_cluster(c)?;
         self.fat_set(last, c)?;
@@ -1391,9 +1422,14 @@ impl Vol<'_> {
     }
 
     fn read_chain_data(&self, start: u32, size: usize) -> Result<Vec<u8>, VfsError> {
-        let chain = self.chain(start)?;
         let cb = self.fs.cluster_bytes();
-        let mut data = vec![0u8; chain.len() * cb];
+        let mut chain = self.chain(start)?;
+        chain.truncate(size.div_ceil(cb));
+        // The size is the disk's word: too much for memory is an error, not
+        // the end of the kernel.
+        let mut data = Vec::new();
+        data.try_reserve_exact(chain.len() * cb).map_err(|_| VfsError::ReadError)?;
+        data.resize(chain.len() * cb, 0u8);
         // Read runs of consecutive clusters with one request each.
         let mut i = 0;
         while i < chain.len() {
@@ -1810,7 +1846,7 @@ impl FileSystem for FatFileSystem {
                 })?;
             }
             // A directory's ".." names its parent.
-            if item.is_dir() && to_dir != from_dir {
+            if item.is_dir() && to_dir != from_dir && self.valid_cluster(item.cluster) {
                 let parent = self.dotdot(to_dir);
                 let lba = self.cluster_lba(item.cluster);
                 let mut s = v.read_sector(lba)?;
