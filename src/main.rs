@@ -659,6 +659,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (All non-blocking system apps are initialized in userland::apps::init())
     
     println!("Starting Coöperative App Scheduler...");
+    #[cfg(feature = "fs-crash-test")]
+    crate::fs::crash_test::start();
     executor.run();
 }
 

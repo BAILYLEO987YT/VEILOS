@@ -17,6 +17,7 @@
 //!                     [--tight] [--unjournaled] [--every N] [--samples N] [--part I/N] [--verbose]
 //!   fscrash damage IMAGE [--seed N] [--rounds N]    random damage, repaired
 //!   fscrash log DIR [--seed N] [--samples N]        the journal alone (logtest.rs)
+//!   fscrash replay IMAGE LOG [--points N] [--part I/N]   a run in QEMU (replay.rs)
 //!   fscrash recover IMAGE [--at SECTOR] [--tree]    what a start does
 //!   fscrash count IMAGE [--perf]                    writes and flushes per operation
 extern crate alloc;
@@ -26,6 +27,8 @@ mod shims;
 mod disk;
 #[cfg(has_journal)]
 mod logtest;
+#[cfg(has_journal)]
+mod replay;
 mod work;
 pub use shims::{drivers, gui, mm, nt, sched, security, sys, vsh};
 
@@ -443,6 +446,8 @@ fn main() {
         "damage" => damage(image, &a),
         #[cfg(has_journal)]
         "log" => logtest::run(image, a.num("--seed", 1) as u64, a.num("--samples", 40)),
+        #[cfg(has_journal)]
+        "replay" => replay::run(image, &a.0[2], &a),
         "recover" => {
             shims::QUIET.store(a.flag("--quiet"), Ordering::Relaxed);
             let dev = Scratch::new(open(image), a.num("--at", 0) as u64);
@@ -453,6 +458,8 @@ fn main() {
                     match x { Node::Dir => std::println!("{p}/"), Node::File(_, d) => std::println!("{p} {}", d.len()) }
                 }
             }
+            #[cfg(has_journal)]
+            if let Err(e) = replay::torn(&*f, &dev) { std::println!("{e}"); exit(1); }
             let closed = close(&*f, &dev);
             std::println!("recovered: repaired {}, readable {}, closed {closed}", told.is_some(), tree.is_some());
             // 3: consistent, but only thanks to the check.

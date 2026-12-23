@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Baily Hyslop"]
 
+[features]
+# File churn for the power-cut test (tools/fscrash/qemu.py). Never shipped.
+fs-crash-test = []
+
 # -----| dependencies |-----
 [dependencies]
 # The kernel's side of bootloader 0.11 (BIOS and UEFI); the disk images are
