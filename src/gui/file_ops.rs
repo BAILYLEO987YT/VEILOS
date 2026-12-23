@@ -353,9 +353,10 @@ pub(crate) fn free_name(path: &str, is_dir: bool) -> Option<String> {
 
 /// Is `path` `dir` or inside it?
 pub(crate) fn within(path: &str, dir: &str) -> bool {
-    let (p, d) = (path.trim_end_matches('/'), dir.trim_end_matches('/'));
+    // As bytes: `dir`'s length can fall inside a character of `path`.
+    let (p, d) = (path.trim_end_matches('/').as_bytes(), dir.trim_end_matches('/').as_bytes());
     p.eq_ignore_ascii_case(d)
-        || (p.len() > d.len() && p[..d.len()].eq_ignore_ascii_case(d) && (d.is_empty() || p.as_bytes()[d.len()] == b'/'))
+        || (p.len() > d.len() && p[..d.len()].eq_ignore_ascii_case(d) && (d.is_empty() || p[d.len()] == b'/'))
 }
 
 fn run(job: &Job) -> Outcome {

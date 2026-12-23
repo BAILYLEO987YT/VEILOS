@@ -65,7 +65,11 @@ fn open_large(path: &str) -> Result<VfsFile, String> {
             ));
         }
     }
-    VFS.open(path).map_err(|_| String::from("couldn't be read"))
+    VFS.open(path).map_err(|e| String::from(match e {
+        VfsError::FileNotFound => "isn't there",
+        VfsError::IsDirectory => "is a folder",
+        _ => "couldn't be read",
+    }))
 }
 
 /// An archive being read; for a job, only until it's cancelled.
@@ -693,7 +697,7 @@ impl Compress {
         for item in &self.items {
             let name = String::from(name_of(item));
             let Some(st) = VFS.stat(item) else {
-                t.failed(Fail::Problem(self.title(), format!("{} is no longer there", item)));
+                t.failed(Fail::Problem(self.title(), format!("{} isn't there", item)));
                 continue;
             };
             if name.is_empty() || name == "/" {
