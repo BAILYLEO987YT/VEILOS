@@ -135,15 +135,10 @@ pub const MESH_SHARED: &str = "/mesh";
 /// runs for another node (an administrator can).
 pub const MESH_CACHE: &str = "/var/cache/mesh";
 
+/// `path` as the table keeps it: the one path of its file (vfs::clean_path),
+/// in lower case.
 fn norm(path: &str) -> String {
-    let mut p = path.trim().to_ascii_lowercase().replace('\\', "/");
-    while p.len() > 1 && p.ends_with('/') {
-        p.pop();
-    }
-    if !p.starts_with('/') {
-        p.insert(0, '/');
-    }
-    p
+    crate::fs::vfs::clean_path(&path.trim().to_ascii_lowercase())
 }
 
 /// Is `path` `prefix` or inside it?
