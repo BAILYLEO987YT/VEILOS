@@ -155,6 +155,11 @@ TARGETS = {
         files=("/home/rig/saved.txt", "/home/rig/Downloads/rig.bin"), check=lambda home: kept(home),
         steps=(("the page loaded", r"RIG ready"), ("sound", r"RIG played a file"), ("opening a file", r"RIG chose page"), ("saving a file", r"RIG saved"),
                ("started again while it runs", r"RIG another tab #beside"), ("a second tab", r"RIG another tab(?! #)"), ("closing", r"^\[AUTORUN\] ended 0x0"), ("running again", r"RIG remembers visits"))),
+    "chrome-tabs": Target(
+        "Chromium with ten busy tabs, for --minutes",
+        "/rig/chrome/chrome.exe", CHROME_FLAGS + SITE + "/busy.html#1",
+        needs="chrome", stdout=True, expect=(r"RIG tab 10 round 2",), timeout=900, drive=lambda hands: use_tabs(hands),
+        steps=(("the page loaded", r"RIG tab 1 round 1"), ("ten tabs", r"RIG tab 10 round 1"), ("closing", r"^\[AUTORUN\] exit 0x0"))),
 }
 
 EXIT_NAMES = {
@@ -271,7 +276,7 @@ def serve_https():
             pass
 
         def do_GET(self):
-            if self.path != "/download.bin":
+            if self.path.split("?")[0] != "/download.bin":
                 return super().do_GET()
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -715,6 +720,43 @@ def use_daily(hands):
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
+TABS = 10
+# How long chrome-tabs goes on (--minutes).
+minutes = 5
+
+
+def use_tabs(hands):
+    """Ten of busy.html in tabs, going from one to the next, for `minutes`:
+    each goes on with its rounds, and none finds anything wrong."""
+    hands.wait(r"RIG tab 1 round 1\D", 200)
+    page = Page(hands)
+    for n in range(2, TABS + 1):
+        hands.key("ctrl-t")
+        time.sleep(3)
+        hands.type("https://10.0.2.2:%d/busy.html#%d\n" % (hands.port, n))
+        hands.wait(r"RIG tab %d round 1\D" % n, 90)
+
+    def rounds():
+        log = hands.log()
+        if m := re.search(r"RIG tab \d+ WRONG[^\n]*|FATAL:|Check failed|\[SERIAL\] \d+ bytes of output dropped", log):
+            raise Stuck("the log says: " + m[0])
+        return [max(map(int, re.findall(r"RIG tab %d round (\d+)" % n, log))) for n in range(1, TABS + 1)]
+
+    end, before = time.monotonic() + 60 * minutes, rounds()
+    while time.monotonic() < end:
+        # Chrome lets a tab that isn't seen run its timers once a minute.
+        for _ in range(12):
+            hands.key("ctrl-tab")
+            time.sleep(10)
+        now = rounds()
+        if still := [n + 1 for n in range(TABS) if now[n] <= before[n]]:
+            raise Stuck("for two minutes nothing from tabs %s (rounds %s)" % (still, now))
+        before = now
+        hands.picture("tabs")
+    hands.click(page.x + page.width - 23, max(page.window[1], 0) + 20)
+    hands.wait(r"^\[AUTORUN\] exit 0x0", 120)
+
+
 # -----| one run |-----
 
 def screenshot(home, name):
@@ -930,11 +972,15 @@ def main():
     ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
+    ap.add_argument("--minutes", type=int, default=5, help="how long chrome-tabs goes on, once they're open (default %(default)s)")
     ap.add_argument("--cpus", type=int, default=2, help="each VM's (default 2: programs run on all but the first)")
     ap.add_argument("--memory", default="4G", help="each VM's (default 4G)")
     ap.add_argument("--jobs", type=int, default=max(1, min(3, (os.cpu_count() or 2) // 2)), help="VMs at once (default %(default)s)")
     ap.add_argument("--no-build", action="store_true", help="use the kernel already built")
     options = ap.parse_args()
+    global minutes
+    minutes = options.minutes
+    TARGETS["chrome-tabs"].timeout += 60 * minutes
 
     if options.list:
         for name, t in TARGETS.items():

@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VEILOS test rig: a busy tab</title>
+<style>body { margin: 0; font: 16px sans-serif }</style>
+<p id="says">Busy.</p>
+<canvas id="canvas" width="600" height="300"></canvas>
+<script src="rig.js"></script>
+<script>
+  // What an open page does: draws while it's seen, and every few seconds
+  // fetches something, checks it, stores it and reads it back. Each round is
+  // said in the log, and so is anything wrong.
+  const tab = location.hash.slice(1), context = $('canvas').getContext('2d');
+  const draw = t => {
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, 600, 300);
+    for (let i = 0; i < 60; i++) {
+      context.fillStyle = `hsl(${i * 6} 80% 50%)`;
+      context.fillRect(i * 10, 150 + 100 * Math.sin(t / 500 + i / 5), 8, 40);
+    }
+    requestAnimationFrame(draw);
+  };
+  requestAnimationFrame(draw);
+  addEventListener('error', e => say('tab', tab, 'WRONG', e.message));
+  const digest = async data => new Uint8Array(await crypto.subtle.digest('SHA-256', data)).join();
+  const done = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error) });
+  (async () => {
+    const opening = indexedDB.open('busy' + tab, 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore('kept');
+    const db = await done(opening);
+    let first;
+    for (let round = 1; ; round++) {
+      const data = await (await fetch('download.bin?' + tab + '.' + round, { cache: 'no-store' })).arrayBuffer();
+      const sum = await digest(data);
+      first ??= sum;
+      const write = db.transaction('kept', 'readwrite');
+      write.objectStore('kept').put(data, 'data');
+      await new Promise((yes, no) => { write.oncomplete = yes; write.onabort = () => no(write.error) });
+      const back = await digest(await done(db.transaction('kept').objectStore('kept').get('data')));
+      if (sum !== first || back !== first) throw Error('round ' + round + ' differs');
+      $('says').textContent = 'Tab ' + tab + ', round ' + round;
+      say('tab', tab, 'round', round);
+      await new Promise(next => setTimeout(next, 10000));
+    }
+  })().catch(e => say('tab', tab, 'WRONG', e.message));
+</script>

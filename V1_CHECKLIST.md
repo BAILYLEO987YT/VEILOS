@@ -95,8 +95,8 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. Since then, memory is committed per page, completion ports and pipes behave as Windows' do (stage B2, 2026-12-22), and all of the test rig's Node checks pass. Stage B3 (2026-12-22): unmodified Chromium runs headless with all its processes, and loads, prints and draws a page over HTTPS; there's a `dwrite.dll`. Stage B4 (2026-12-22): Chromium runs in its own window, with mouse, keyboard, scrolling, menus, tabs and pointer lock. Still ❌: it runs only with its sandbox off (B6), and has no sound or file dialogs (B5). |
-| **1.0** | Play music/video | ⚠️ | Sound and `winmm` (waveOut, PlaySound, Beep, MessageBeep) work since 2026-11-11, and HDMI sound through the GTX 745 since 2026-12-22 (with NVIDIA's driver loaded; stereo). A Windows player (e.g. VLC or mpv) would also want WASAPI or DirectSound, which aren't there yet. |
+| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. Since then, memory is committed per page, completion ports and pipes behave as Windows' do (stage B2, 2026-12-22), and all of the test rig's Node checks pass. Stage B3 (2026-12-22): unmodified Chromium runs headless with all its processes, and loads, prints and draws a page over HTTPS; there's a `dwrite.dll`. Stage B4 (2026-12-22): Chromium runs in its own window, with mouse, keyboard, scrolling, menus, tabs and pointer lock. Stage B5, in part (2026-12-23): sound, file dialogs, downloads, and a profile kept from one start to the next. Still ❌: it runs only with its sandbox off (B6), and Edge and Brave haven't been tried (B5). |
+| **1.0** | Play music/video | ⚠️ | Sound and `winmm` (waveOut, PlaySound, Beep, MessageBeep) work since 2026-11-11, and HDMI sound through the GTX 745 since 2026-12-22 (with NVIDIA's driver loaded; stereo). A Windows player (e.g. VLC or mpv) would also want WASAPI, which is there since 2026-12-23 as far as Chrome uses it (`mmdevapi.dll`), or DirectSound, which isn't. |
 | | PDF viewer, zip/unzip in the GUI | ❌ | SumatraPDF or 7-Zip through Win32 would cover them. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
 | **1.0** | Install software: run common Windows installers (NSIS/Inno setup.exe, MSI) or a package manager that works | ⚠️ | Portable copy-and-run works. Installers are untested. The old `pkgmgr.rs`/`app_repo.rs` (a list of packages that installed nothing, with a keyless "signature") were removed on 2026-12-22. The native package format (`.vpk`, NATIVE_ABI_DESIGN.md §11) now installs signed apps per user with `PKG` or by opening the file (and an installed app can check itself against its install record: `sec.self_check`). |
@@ -122,7 +122,7 @@ Done since the first version of this list: UEFI boot, USB, a real PC, power-off 
 2. **A browser running.** This will drag in a lot of the remaining Win32 work.
 3. **Installing software**: common Windows installers, or a package manager that works.
 4. **Finish installing and updating VEILOS**: BIOS disks, a graphical installer, updates from inside the OS.
-5. **WASAPI/DirectSound**, for Windows media players.
+5. **DirectSound**, and WASAPI beyond what Chrome uses, for Windows media players.
 6. **More real hardware**: NVMe and the Ethernet drivers on real devices, and a second PC.
 7. **Soak test and speed** on real hardware.
 

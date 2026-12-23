@@ -53,7 +53,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 10 | **Done.** There was no `dwrite.dll`, and Chromium removed its GDI text path. Now there is one, over the kernel's font engine (`win32/dwrite`), with Liberation Sans, Serif and Mono for Arial, Times New Roman and Courier New. | `win32/tests/w47` (`page1.exe`); the rig's `chrome-https` | B3 |
 | 11 | **Done.** `CreateDIBSection` ignored its section argument. Chromium's software compositor shares pixels between processes this way, so windows would have stayed blank. | `win32/tests/w48` (`view1.exe`) | B4 |
 | 12 | Half done. Image pages are shared between processes now, until one is written to (`nt/demand.rs`). COM still has no classes; it names each that's asked for. Chrome goes without: sound devices, the network list, the firewall, virtual desktops, touch gestures and input methods. | The rig's logs, `[COM]` | B4, B5 |
-| 13 | File locks, job objects, `SuspendThread` and thread contexts are stubs, some of which report success | `kernel32` | B5, B6 |
+| 13 | Half done. File locks and sharing modes, `ReplaceFileW`, folder watching, job objects and priorities are real (`nt/locks.rs`, `watch.rs`, `job.rs`, `priority.rs`). `SuspendThread` and thread contexts are still stubs. | `file1.exe`, `job1.exe` (`win32/tests/w50`), `prio1.exe` (`w53`) | B5, B6 |
 | 14 | `ntdll`'s stubs encode `mov r10, rcx` as `49 89 CA`; Windows uses `4C 8B D1`. Chromium's sandbox patches these stubs by matching their bytes. | Disassembled; the sandbox's check is from knowledge of its source, not yet seen failing | B6 |
 | 15 | **Done.** `brave.exe` and `content_shell.exe` weren't in Security Mode's W^X exemptions (`chrome.exe` and `msedge.exe` were) | `security/mode.rs` | B1 |
 | 16 | **Done.** `CommandLineToArgvW` wasn't found under the API set Chromium asks (`api-ms-win-downlevel-shell32`), which it takes for an empty command line: `--no-sandbox` and every other switch was dropped without a word. | `page1.exe` | B3 |
@@ -68,6 +68,11 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 25 | **Done.** `SetCursor`, `SetCursorPos` and `ClipCursor` reported success and did nothing, and `WM_SETCURSOR` was never sent. | `window1.exe`; pointer lock in the rig | B4 |
 | 26 | **Done.** A thread waiting for a message looked again at every timer tick, and `MsgWaitForMultipleObjectsEx` (Chrome's main loop) woke every 5 ms: an idle Chrome kept more than a CPU busy, nearly all of it in the kernel. Both sleep now until there's something, and so do waits on timers. | Idle in QEMU: from 1.28 CPUs to 0.38, for all of VEILOS | B4 |
 | 27 | **Done.** Looking for free pages side by side (each thread's stack, disk buffers) went through memory a page at a time from the bottom, with every other CPU waiting for it. With much memory in use it took more than one CPU, and Chrome's processes gave up waiting for each other. It goes 64 pages at a time. | The window showed after 17 to 18 s, now 8 to 10 | B4 |
+| 28 | **Done.** `connect` on a non-blocking socket returned 0 when the connection was made within the call: always on 127.0.0.1, now and then elsewhere. Winsock never does, and Chrome ended its network process over it. | `wsev1.exe` (`win32/tests/w55`); the rig's `chrome-local` | B5 |
+| 29 | **Done.** A socket's network events went by its handle, so a new socket with the handle of a closed one could be told the old one's news, and a refused connection could go unreported. | `wsev1.exe` | B5 |
+| 30 | **Done.** Time-critical threads spinning for a lock took turns above the thread that held it, for ever: three CPUs busy and nothing done. Locks give up the CPU, and a thread that has waited a second runs whatever its level (`sched/kthread.rs`). | 14 threads of mixed priority sharing one lock: from 1,270 rounds, then none, to over 34,000 | B5 |
+| 31 | **Done.** Messages didn't reach other programs' windows, so a second Chrome opened a second time on the same profile. It hands its page to the one running, and ends (`nt/sent.rs`). | `msg1.exe` (`win32/tests/w56`); the rig's `chrome-daily` | B5 |
+| 32 | **Done.** Sound had gaps of 3 to 5 ms: a late mix took more than the program had ready. | `sound1.exe` (`win32/tests/w51`); the rig records what's played | B5 |
 
 ## Approach
 
@@ -88,7 +93,7 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | **B2: memory and IPC ✅** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures, which needed pending socket I/O (#9). | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window ✅** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. `GetAdaptersAddresses`. The absent load-time imports, and security descriptors from text (SDDL). | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
 | **B4: a window ✅** | #11, #20 to #25, shared image pages. `UpdateLayeredWindow`, regions, frames that programs draw themselves, and which window takes the mouse. Drawing in another process's window. Pointer shapes, pointer lock, raw input, `ToUnicodeEx`. None of the COM classes Chrome asks for turned out to be needed. | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
-| **B5: daily use** | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
+| **B5: daily use** (Chrome's part done but the hour) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
 | **B7: after** | An Electron app; compositing on the GPU; installers (`setup.exe`); Firefox | Each on its own | not sized |
 
@@ -99,7 +104,7 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 ## Risks
 
 - **DirectWrite is as much as Chromium uses.** Text layout (`IDWriteTextLayout`) and the rest log their names and fail.
-- **The filesystem isn't crash-safe,** and a browser profile is many small databases written all the time. A power cut could damage more than the profile. Do the journal (V1_CHECKLIST.md) before calling B5 finished.
+- **A browser profile is many small databases written all the time.** The volume's journal (since 2026-12-23) keeps the filesystem whole through a power cut; whether Chrome's databases also come through one with a Chrome running hasn't been tried.
 - **Memory.** Up to 512 MB of kernel heap, 256 KiB of it per thread. A browser with ten tabs may have hundreds of threads. Measured in B4: with one page open (12 processes), the whole system uses 970 MB of 4 GB, and each further tab with a small page adds about 20 MB. Ten tabs of real sites are B5's test.
 - **Chromium changes every few weeks.** Pin one build per stage and move forward between stages.
 - **Emulation is slow** and trips Chromium's own timers: a process that isn't answered in 15 seconds ends itself and is started again. That was common under QEMU without KVM until #21 and #27; it hasn't been seen since, with 2 CPUs and another machine running beside it. Check on the test PC too.
@@ -121,6 +126,8 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `content_shell` | Loads a page from a file and runs its script, in one process |
 | `content_shell-window` | The same in its window. The rig uses a mouse and keyboard as a person would, and the page says what reached it: typing, Enter, hovering, a click at the exact pixel, a link, the wheel, Page Down and Home, the pointer's shapes, and pointer lock, plain and with raw input. Closed by its button |
 | `chrome-window` | All of that in Chrome's own window, then a context menu, sizing by the corner, moving by the tab strip, maximizing and restoring, minimizing and back from the taskbar, and closing, each checked to the pixel |
+| `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
+| `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |
 
