@@ -3,6 +3,8 @@
 pub mod apps;
 pub mod distribution;
 pub mod game_sdk;
+pub mod pdf;
+pub mod pdf_viewer;
 pub mod quick_access;
 pub mod log_viewer;
 pub mod task_manager;

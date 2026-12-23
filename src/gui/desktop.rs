@@ -3118,6 +3118,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::log_viewer::owns(window_id) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::pdf_viewer::slot(window_id) {
+        crate::userland::pdf_viewer::PDF_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
     } else {
@@ -3808,6 +3810,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
             } else if crate::userland::log_viewer::owns(id) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
             }
@@ -3822,6 +3826,8 @@ pub fn editor_ctrl(c: char) {
     if let Some(id) = focused {
         if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
             crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
+        } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+            crate::userland::pdf_viewer::PDF_POOL[idx].lock().ctrl_key(c);
         }
     }
 }
@@ -3938,6 +3944,10 @@ pub fn dispatch_key(ch: char) {
                 // Pool lookup order: terminal → text editor → launcher → settings → Win32.
                 if crate::userland::log_viewer::owns(id) {
                     crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                    crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_key(ch);
                     return;
                 }
                 if crate::userland::task_manager::owns(id) {
@@ -4233,6 +4243,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
                     } else if crate::userland::log_viewer::owns(win_id) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+                    } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
+                        crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
                     } else if crate::native::ui::paint(win_id) {

@@ -68,6 +68,20 @@ pub fn pixel_size(points: (f64, f64), scale: f64) -> (i32, i32) {
     (n(points.0), n(points.1))
 }
 
+/// Every page's size as shown, in points.
+pub fn page_sizes(doc: &Document) -> Result<Vec<(f64, f64)>> {
+    doc.fuel.fill(doc.limits.open_work);
+    let mut v = limits::room_for(doc.page_count())?;
+    for i in 0..doc.page_count() {
+        v.push(match doc.page(i) {
+            Ok(p) => p.size(),
+            Err(e) if e.is_fatal() || e == Error::Memory => return Err(e),
+            Err(_) => (612.0, 792.0),
+        });
+    }
+    Ok(v)
+}
+
 /// Draw rows `y0` to `y1` of page `index` at `scale` pixels a point.
 pub fn render(doc: &Document, index: usize, scale: f64, y0: i32, y1: i32) -> Result<Bitmap> {
     doc.fuel.fill(doc.limits.page_work);

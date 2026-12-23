@@ -33,7 +33,7 @@ pub struct Limits {
 impl Limits {
     /// For a machine with a heap of `heap` bytes.
     pub fn for_heap(heap: usize) -> Limits {
-        Limits { stream: heap / 6, image: heap / 3, open_work: 300_000_000, page_work: 1_500_000_000 }
+        Limits { stream: heap / 6, image: heap / 3, open_work: 300_000_000, page_work: 800_000_000 }
     }
 }
 
@@ -54,8 +54,8 @@ const CACHE_SEGS: usize = 300_000;
 #[derive(Clone, Copy, Debug)]
 enum Place {
     Free,
-    /// At this offset in the file, with this generation.
-    At(u32, u16),
+    /// At this offset in the file.
+    At(u32),
     /// The `.1`th object in object stream `.0`.
     In(u32, u32),
 }
@@ -261,7 +261,7 @@ impl Document {
         // is wrong (a file edited or cut), and the file is searched.
         for &(num, place) in &self.xref {
             self.fuel.burn(2)?;
-            if let Place::At(at, _) = place {
+            if let Place::At(at) = place {
                 let mut p = Parser::new(&self.data, at as usize, &self.fuel);
                 if at != 0 && p.uint() != Some(num as u64) {
                     return Err(Error::Damaged);
@@ -295,11 +295,11 @@ impl Document {
             let (Some(first), Some(count)) = (p.uint(), p.uint()) else { return Err(Error::Damaged) };
             for i in 0..count {
                 self.fuel.burn(1)?;
-                let (Some(offset), Some(gen_)) = (p.uint(), p.uint()) else { return Err(Error::Damaged) };
+                let (Some(offset), Some(_)) = (p.uint(), p.uint()) else { return Err(Error::Damaged) };
                 p.skip_space();
                 let kind = p.word();
                 let place = match kind {
-                    b"n" => u32::try_from((offset as usize).saturating_add(shift)).map(|o| Place::At(o, gen_.min(65535) as u16)).unwrap_or(Place::Free),
+                    b"n" => u32::try_from((offset as usize).saturating_add(shift)).map(|o| Place::At(o)).unwrap_or(Place::Free),
                     b"f" => Place::Free,
                     _ => return Err(Error::Damaged),
                 };
@@ -347,7 +347,7 @@ impl Document {
                 let (a, b) = (field(w[0], w[1]), field(w[0] + w[1], w[2]));
                 let place = match kind {
                     0 => Place::Free,
-                    1 => u32::try_from(a.saturating_add(shift as u64)).map(|o| Place::At(o, b.min(65535) as u16)).unwrap_or(Place::Free),
+                    1 => u32::try_from(a.saturating_add(shift as u64)).map(|o| Place::At(o)).unwrap_or(Place::Free),
                     2 => match (u32::try_from(a), u32::try_from(b)) {
                         (Ok(a), Ok(b)) => Place::In(a, b),
                         _ => Place::Free,
@@ -389,7 +389,7 @@ impl Document {
                         return Err(Error::Memory);
                     }
                     order -= 1;
-                    entries.add((num, order, Place::At(at as u32, gen_)))?;
+                    entries.add((num, order, Place::At(at as u32)))?;
                     // What a cross-reference stream knows, and which are
                     // object streams.
                     let mut p = Parser::new(d, i + 3, &self.fuel);
@@ -572,7 +572,7 @@ impl Document {
         self.nesting.set(self.nesting.get() + 1);
         let r = (|| match self.xref[i].1 {
             Place::Free => Ok(Obj::Null),
-            Place::At(at, _) => {
+            Place::At(at) => {
                 let (n, g, o) = self.object_at(at as usize)?;
                 if n != num {
                     return Err(Error::Damaged);
@@ -602,7 +602,7 @@ impl Document {
         }
         // It must be in the file itself.
         let place = self.xref.binary_search_by_key(&num, |e| e.0).map(|i| self.xref[i].1);
-        let Ok(Place::At(at, _)) = place else { return Err(Error::Damaged) };
+        let Ok(Place::At(at)) = place else { return Err(Error::Damaged) };
         let (_, _, Obj::Stream(s)) = self.object_at(at as usize)? else { return Err(Error::Damaged) };
         let n = self.get(&s.dict, b"N")?.int().unwrap_or(0).clamp(0, MAX_OBJECTS as i64) as usize;
         let first = self.get(&s.dict, b"First")?.int().unwrap_or(0).max(0) as usize;
