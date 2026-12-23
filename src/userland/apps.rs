@@ -167,7 +167,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
             let _ = details
-                || crate::userland::pdf_viewer::wheel(id, rect, wheel)
+                || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
                 || wheel_in(&TERMINAL_POOL, id, rect, by)

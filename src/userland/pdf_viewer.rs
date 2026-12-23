@@ -319,7 +319,7 @@ fn open_document(shared: &Shared, password: &str) -> Result<Opened, Error> {
     let limits = Limits::for_heap(crate::mm::allocator::heap_size());
     let doc = Box::new(Document::open(data, password.as_bytes(), limits, shared.cancel.clone())?);
     let sizes = pdf::page_sizes(&doc)?;
-    let title = doc.title().ok().flatten();
+    let title = doc.title().ok().flatten().filter(|t| !t.eq_ignore_ascii_case("untitled"));
     if doc.repaired {
         crate::serial_println!("[PDF] {}: its table of contents was damaged; searched for its {} pages", shared.path, sizes.len());
     }
@@ -336,7 +336,7 @@ fn band_height(w: i32) -> i32 {
 
 fn draw_band(doc: &Document, key: BandKey) -> Result<Bitmap, Error> {
     let scale = scale_of(key.zoom);
-    let (w, _) = pdf::pixel_size(doc.page(key.page)?.size(), scale);
+    let (w, _) = pdf::pixel_size(pdf::page_size(doc, key.page)?, scale);
     let h = band_height(w);
     let began = crate::arch::time::now_ms();
     let b = pdf::render(doc, key.page, scale, key.band * h, (key.band + 1) * h);
@@ -556,7 +556,7 @@ pub fn tick(_ms: u64) -> bool {
 
 /// The wheel with Ctrl (zoom) or Shift (across) over window `id`; true if
 /// it was that. May run in the timer interrupt: try_lock only.
-pub fn wheel(id: u32, _rect: Rect, wheel: i32) -> bool {
+pub fn wheel(id: u32, wheel: i32) -> bool {
     let Some(idx) = slot(id) else { return false };
     let (ctrl, shift) = (crate::CTRL_HELD.load(Ordering::Relaxed), crate::SHIFT_HELD.load(Ordering::Relaxed));
     if !ctrl && !shift {
@@ -728,8 +728,9 @@ impl PdfViewer {
             }
         };
         if zoom != self.zoom {
-            // The point at the middle of the view stays there.
-            let anchor = if self.zoom == 0 { None } else {
+            // The point at the middle of the view stays there (or the top,
+            // when that's what is on show).
+            let anchor = if self.zoom == 0 || self.scroll_y == 0 { None } else {
                 let mid = self.scroll_y + vh as i64 / 2;
                 let p = self.page_at(mid);
                 Some((p, (mid - self.tops[p]) as f64 / self.page_px(p).1 as f64, (self.scroll_x + vw / 2) as f64 / self.widest.max(vw) as f64))
@@ -1413,7 +1414,8 @@ impl Scrollable for PdfViewer {
         ScrollArea { right: win.x + win.w as i32 - 1, y: v.y, h: v.h, rows: (v.h as usize / ROW_H as usize).max(1) }
     }
     fn total(&self) -> usize {
-        (self.height() as usize).div_ceil(ROW_H as usize)
+        // Not a part of a row more than fits.
+        if self.max_y() == 0 { 0 } else { (self.height() as usize).div_ceil(ROW_H as usize) }
     }
     fn raw_top(&self) -> usize {
         if self.scroll_y >= self.max_y() { self.total() } else { (self.scroll_y / ROW_H as i64) as usize }

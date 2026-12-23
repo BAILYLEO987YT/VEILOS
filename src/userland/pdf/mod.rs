@@ -82,6 +82,14 @@ pub fn page_sizes(doc: &Document) -> Result<Vec<(f64, f64)>> {
     Ok(v)
 }
 
+/// Page `index`'s size as shown, in points.
+pub fn page_size(doc: &Document, index: usize) -> Result<(f64, f64)> {
+    // (Each of these starts a job of its own: one called off before this
+    // would still be stopping what it asks.)
+    doc.fuel.fill(doc.limits.page_work);
+    Ok(doc.page(index)?.size())
+}
+
 /// Draw rows `y0` to `y1` of page `index` at `scale` pixels a point.
 pub fn render(doc: &Document, index: usize, scale: f64, y0: i32, y1: i32) -> Result<Bitmap> {
     doc.fuel.fill(doc.limits.page_work);
