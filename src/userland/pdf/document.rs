@@ -10,9 +10,12 @@ use core::sync::atomic::AtomicBool;
 
 use super::crypt::Crypt;
 use super::filters;
+use super::font::Font;
+use super::image::Picture;
 use super::limits::{room_for, Error, Fuel, Grow, Result};
 use super::math::Matrix;
-use super::object::{is_space, Body, Dict, Item, Obj, Parser, Stream};
+use super::path::Path;
+use super::object::{is_space, Body, Dict, Obj, Parser, Stream};
 
 /// How much one document may use. The kernel sets these from its heap.
 #[derive(Clone, Copy, Debug)]
@@ -26,9 +29,10 @@ pub struct Limits {
     pub page_work: u64,
 }
 
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits { stream: 64 << 20, image: 96 << 20, open_work: 400_000_000, page_work: 1_500_000_000 }
+impl Limits {
+    /// For a machine with a heap of `heap` bytes.
+    pub fn for_heap(heap: usize) -> Limits {
+        Limits { stream: heap / 6, image: heap / 3, open_work: 300_000_000, page_work: 1_500_000_000 }
     }
 }
 
@@ -42,6 +46,9 @@ const MAX_CHAIN: u32 = 16;
 const CACHE_OBJECTS: usize = 2000;
 /// Decoded object streams kept.
 const CACHE_STREAMS: usize = 4;
+/// Fonts kept, and the path segments of their glyphs (28 bytes each).
+const CACHE_FONTS: usize = 48;
+const CACHE_SEGS: usize = 300_000;
 
 #[derive(Clone, Copy, Debug)]
 enum Place {
@@ -110,6 +117,13 @@ pub struct Document {
     cache: RefCell<BTreeMap<u32, Obj>>,
     streams: RefCell<Vec<(u32, Arc<ObjStream>)>>,
     pages: Vec<PageRef>,
+    /// What drawing keeps from page to page: fonts by object number,
+    /// glyphs by font and code, pictures by object number and size.
+    fonts: RefCell<Vec<(u32, Arc<Font>)>>,
+    glyphs: RefCell<BTreeMap<(u32, u32), Arc<Path>>>,
+    glyph_segs: Cell<usize>,
+    pictures: RefCell<Vec<((u32, usize, usize), Arc<Picture>)>>,
+    next_font: Cell<u32>,
     pub fuel: Fuel,
     pub limits: Limits,
     /// The file had to be searched for its objects.
@@ -133,6 +147,11 @@ impl Document {
             cache: RefCell::new(BTreeMap::new()),
             streams: RefCell::new(Vec::new()),
             pages: Vec::new(),
+            fonts: RefCell::new(Vec::new()),
+            glyphs: RefCell::new(BTreeMap::new()),
+            glyph_segs: Cell::new(0),
+            pictures: RefCell::new(Vec::new()),
+            next_font: Cell::new(0),
             fuel: Fuel::new(cancel),
             limits,
             repaired: false,
@@ -762,6 +781,101 @@ impl Document {
                 Ok((copied(raw)?, None))
             }
         }
+    }
+
+    // -----| what drawing keeps |-----
+
+    /// The font `o` (a reference is remembered).
+    pub fn font(&self, o: &Obj) -> Result<Arc<Font>> {
+        let key = if let Obj::Ref(n, _) = o { Some(*n) } else { None };
+        if let Some(n) = key {
+            if let Some((_, f)) = self.fonts.borrow().iter().find(|f| f.0 == n) {
+                return Ok(f.clone());
+            }
+        }
+        let found = self.resolve(o)?;
+        let id = self.next_font.get();
+        self.next_font.set(id + 1);
+        let f = Arc::new(Font::load(self, found.dict().ok_or(Error::Damaged)?, id)?);
+        if let Some(n) = key {
+            let mut fonts = self.fonts.borrow_mut();
+            if fonts.len() >= CACHE_FONTS {
+                fonts.remove(0);
+            }
+            fonts.push((n, f.clone()));
+        }
+        Ok(f)
+    }
+
+    /// The outline of `code` in `f`, one unit to the em.
+    pub fn glyph(&self, f: &Font, code: u32, advance: f64) -> Result<Arc<Path>> {
+        if let Some(p) = self.glyphs.borrow().get(&(f.id, code)) {
+            return Ok(p.clone());
+        }
+        let p = Arc::new(f.outline(code, advance, self)?);
+        let mut kept = self.glyphs.borrow_mut();
+        // An entry has some weight of its own.
+        let segs = self.glyph_segs.get() + p.segs.len() + 4;
+        if segs > CACHE_SEGS {
+            kept.clear();
+            self.glyph_segs.set(p.segs.len() + 4);
+        } else {
+            self.glyph_segs.set(segs);
+        }
+        kept.insert((f.id, code), p.clone());
+        Ok(p)
+    }
+
+    /// Picture `s` at (at most) `w` x `h`.
+    pub fn picture(&self, s: &Stream, res: &Dict, w: usize, h: usize) -> Result<Arc<Picture>> {
+        let key = (s.num, w, h);
+        let keep = matches!(s.body, Body::File { .. });
+        if keep {
+            if let Some((_, p)) = self.pictures.borrow().iter().find(|p| p.0 == key) {
+                return Ok(p.clone());
+            }
+            // Room for what reading it takes.
+            let used: usize = self.pictures.borrow().iter().map(|p| p.1.px.len() * 4).sum();
+            if used > self.limits.image / 8 {
+                self.pictures.borrow_mut().clear();
+            }
+        }
+        let p = Arc::new(Picture::load(self, s, res, w, h)?);
+        if keep {
+            self.pictures.borrow_mut().push((key, p.clone()));
+        }
+        Ok(p)
+    }
+
+    /// Let go of what's only kept to be quicker.
+    pub fn trim(&self) {
+        self.pictures.borrow_mut().clear();
+        self.streams.borrow_mut().clear();
+    }
+
+    /// Optional content that starts hidden: the groups' object numbers.
+    pub fn hidden_groups(&self) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        let Some(root) = self.get_dict(&self.trailer, b"Root")? else { return Ok(out) };
+        let Some(props) = self.get_dict(&root, b"OCProperties")? else { return Ok(out) };
+        let Some(d) = self.get_dict(&props, b"D")? else { return Ok(out) };
+        let refs = |o: Obj, out: &mut Vec<u32>| -> Result<()> {
+            for o in o.array().unwrap_or(&[]) {
+                if let Obj::Ref(n, _) = o {
+                    out.add(*n)?;
+                }
+            }
+            Ok(())
+        };
+        if self.get(&d, b"BaseState")?.is_name(b"OFF") {
+            refs(self.get(&props, b"OCGs")?, &mut out)?;
+            let mut on = Vec::new();
+            refs(self.get(&d, b"ON")?, &mut on)?;
+            self.fuel.burn(out.len().saturating_mul(on.len()) / 8)?;
+            out.retain(|n| !on.contains(n));
+        }
+        refs(self.get(&d, b"OFF")?, &mut out)?;
+        Ok(out)
     }
 
     // -----| pages |-----

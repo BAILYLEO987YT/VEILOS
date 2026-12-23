@@ -343,7 +343,7 @@ fn simple(d: &[u8], n: usize, pts: &mut Vec<Point>, ends: &mut Vec<usize>) -> Op
                 p += 1;
             }
         }
-        let mut axis = |short: u8, same: u8, p: &mut usize| -> Option<Vec<i32>> {
+        let axis = |short: u8, same: u8, p: &mut usize| -> Option<Vec<i32>> {
             let mut v = 0i32;
             let mut out = Vec::with_capacity(count);
             for &f in &flags {
