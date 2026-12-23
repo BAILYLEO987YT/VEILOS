@@ -1259,6 +1259,7 @@ pub fn save_for_power_off() {
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);
     crate::fs::block::flush_all();
+    crate::fs::vfs::VFS.settle_all();
 }
 
 /// Power-off: ACPI S5 (power.rs), then the emulators' fixed ports. If the

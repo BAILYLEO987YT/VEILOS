@@ -60,6 +60,9 @@ pub struct FileState {
     pub whole: Option<Vec<u8>>,
     /// Written since the last `sync`.
     pub dirty: bool,
+    /// How the filesystem tells this open file that it was replaced, resized
+    /// or deleted by someone else (`fat.rs`, `CHANGED` and `GONE`).
+    pub link: Option<Arc<core::sync::atomic::AtomicU32>>,
 }
 
 // -----| traits |-----
@@ -69,6 +72,18 @@ pub struct FileState {
 pub trait BlockDevice: Send + Sync {
     fn read_sectors(&self, lba: u64, count: u32, buffer_virt: u64) -> bool;
     fn write_sectors(&self, lba: u64, count: u32, buffer_virt: u64) -> bool;
+    /// `write_sectors`, straight to the device in either mode, without
+    /// keeping a copy in the cache.
+    fn write_direct(&self, lba: u64, count: u32, buffer_virt: u64) -> bool {
+        self.write_sectors(lba, count, buffer_virt)
+    }
+    /// A barrier: everything written so far is on the medium, and stays
+    /// there if the power goes, once this returns true.
+    fn sync(&self) -> bool;
+    /// Nothing written here outlives a restart (the RAM disk).
+    fn volatile(&self) -> bool {
+        false
+    }
     /// The disk under this device and where the device starts on it, for
     /// writing with nothing else running (crash.rs). None if it isn't one.
     fn on_disk(&self) -> Option<(alloc::sync::Arc<crate::fs::block::Disk>, u64)> {
@@ -133,6 +148,11 @@ pub trait FileSystem: Send + Sync {
         let whole = self.read_file(device, path)?;
         Ok(FileState { path: String::from(path), size: whole.len() as u64, whole: Some(whole), ..FileState::default() })
     }
+    /// An open file's size, also if it was replaced by its path since.
+    fn size(&self, device: &dyn BlockDevice, f: &mut FileState) -> u64 {
+        let _ = device;
+        f.size
+    }
     /// Read at `off`: the bytes read, 0 at or past the end.
     fn read_at(&self, device: &dyn BlockDevice, f: &mut FileState, off: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let _ = device;
@@ -180,6 +200,27 @@ pub trait FileSystem: Send + Sync {
         f.mtime = mtime;
         Ok(())
     }
+    /// The volume is about to be written to: finish what a power cut
+    /// interrupted, check it and repair what's wrong. What was repaired, for
+    /// the user, if anything. Filesystems that are only read do nothing.
+    fn prepare(&self, device: &dyn BlockDevice) -> Option<String> {
+        let _ = device;
+        None
+    }
+    /// Every change made so far on the medium (FlushFileBuffers).
+    fn commit(&self, device: &dyn BlockDevice) -> Result<(), VfsError> {
+        let _ = device;
+        Ok(())
+    }
+    /// Once a second, from the main loop. Must not wait for a lock.
+    fn tick(&self, device: &dyn BlockDevice) {
+        let _ = device;
+    }
+    /// The power goes off, or the volume is given up: leave it complete and
+    /// marked clean, as another system expects to find it.
+    fn settle(&self, device: &dyn BlockDevice) -> Result<(), VfsError> {
+        self.commit(device)
+    }
     /// Move a file or directory; `to` must not exist. The default copies a file.
     fn rename(&self, device: &dyn BlockDevice, from: &str, to: &str) -> Result<(), VfsError> {
         let data = self.read_file(device, from)?;
@@ -222,7 +263,7 @@ pub struct VfsFile {
 
 impl VfsFile {
     pub fn len(&self) -> u64 {
-        self.state.lock().size
+        self.mount.fs.size(&*self.mount.device, &mut self.state.lock())
     }
     pub fn mtime(&self) -> i64 {
         self.state.lock().mtime
@@ -292,6 +333,45 @@ impl VfsManager {
 
     pub fn mount_count(&self) -> usize {
         self.mounts.lock().len()
+    }
+
+    /// The volumes that can be written to.
+    fn writable_mounts(&self) -> Vec<Arc<MountedFileSystem>> {
+        self.mounts.lock().iter().filter(|m| !m.read_only).cloned().collect()
+    }
+
+    /// Every change made so far onto the media. False if one couldn't be.
+    /// Call `block::flush_all`, which also does the disks' caches.
+    pub fn commit_all(&self) -> bool {
+        let mut ok = true;
+        for m in self.writable_mounts() {
+            if let Err(e) = m.fs.commit(&*m.device) {
+                crate::serial_println!("[VFS] {}: changes couldn't be written to the disk: {:?}", m.path, e);
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Once a second (`block::tick`).
+    pub fn tick_all(&self) {
+        let mounts: Vec<Arc<MountedFileSystem>> = match self.mounts.try_lock() {
+            Some(m) => m.iter().filter(|m| !m.read_only).cloned().collect(),
+            None => return,
+        };
+        for m in mounts {
+            m.fs.tick(&*m.device);
+        }
+    }
+
+    /// The power goes off: leave every volume complete and marked clean.
+    /// Later writes are still safe (they mark it in use again).
+    pub fn settle_all(&self) {
+        for m in self.writable_mounts() {
+            if let Err(e) = m.fs.settle(&*m.device) {
+                crate::serial_println!("[VFS] {}: not closed cleanly: {:?}", m.path, e);
+            }
+        }
     }
 
     /// Where each volume is mounted, in the order they were.
