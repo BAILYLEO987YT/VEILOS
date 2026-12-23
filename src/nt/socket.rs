@@ -36,33 +36,34 @@ use crate::sched::process::Process;
 
 // -----| errors |-----
 
-const WSAEACCES: u32 = 10013;
-const WSAEFAULT: u32 = 10014;
-const WSAEINVAL: u32 = 10022;
-const WSAEWOULDBLOCK: u32 = 10035;
-const WSAEALREADY: u32 = 10037;
-const WSAENOTSOCK: u32 = 10038;
-const WSAEDESTADDRREQ: u32 = 10039;
-const WSAEOPNOTSUPP: u32 = 10045;
-const WSAEAFNOSUPPORT: u32 = 10047;
-const WSAEADDRINUSE: u32 = 10048;
-const WSAENETDOWN: u32 = 10050;
-const WSAENETUNREACH: u32 = 10051;
-const WSAECONNRESET: u32 = 10054;
-const WSAENOBUFS: u32 = 10055;
-const WSAEISCONN: u32 = 10056;
-const WSAENOTCONN: u32 = 10057;
-const WSAESHUTDOWN: u32 = 10058;
-const WSAETIMEDOUT: u32 = 10060;
-const WSAECONNREFUSED: u32 = 10061;
-const WSAHOST_NOT_FOUND: u32 = 11001;
-const WSATRY_AGAIN: u32 = 11002;
+pub(crate) const WSAEACCES: u32 = 10013;
+pub(crate) const WSAEFAULT: u32 = 10014;
+pub(crate) const WSAEINVAL: u32 = 10022;
+pub(crate) const WSAEWOULDBLOCK: u32 = 10035;
+pub(crate) const WSAEALREADY: u32 = 10037;
+pub(crate) const WSAENOTSOCK: u32 = 10038;
+pub(crate) const WSAEDESTADDRREQ: u32 = 10039;
+pub(crate) const WSAEOPNOTSUPP: u32 = 10045;
+pub(crate) const WSAEAFNOSUPPORT: u32 = 10047;
+pub(crate) const WSAEADDRINUSE: u32 = 10048;
+pub(crate) const WSAENETDOWN: u32 = 10050;
+pub(crate) const WSAENETUNREACH: u32 = 10051;
+pub(crate) const WSAECONNRESET: u32 = 10054;
+pub(crate) const WSAENOBUFS: u32 = 10055;
+pub(crate) const WSAEISCONN: u32 = 10056;
+pub(crate) const WSAENOTCONN: u32 = 10057;
+pub(crate) const WSAESHUTDOWN: u32 = 10058;
+const WSAEMSGSIZE: u32 = 10040;
+pub(crate) const WSAETIMEDOUT: u32 = 10060;
+pub(crate) const WSAECONNREFUSED: u32 = 10061;
+pub(crate) const WSAHOST_NOT_FOUND: u32 = 11001;
+pub(crate) const WSATRY_AGAIN: u32 = 11002;
 
 fn wsa(e: u32) -> NtStatus {
     (0xE000_0000 | e) as NtStatus
 }
 
-type Res<T> = Result<T, u32>;
+pub(crate) type Res<T> = Result<T, u32>;
 
 // -----| sizes and times |-----
 
@@ -79,12 +80,12 @@ const RESOLVE_MS: u64 = 10_000;
 const CLOSE_LINGER_MS: u64 = 60_000;
 const MAX_BACKLOG: usize = 8;
 
-const KIND_TCP: u32 = 1;
-const KIND_UDP: u32 = 2;
+pub(crate) const KIND_TCP: u32 = 1;
+pub(crate) const KIND_UDP: u32 = 2;
 
 const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     crate::arch::interrupts::TICKS.load(Ordering::Relaxed)
 }
 
@@ -170,6 +171,9 @@ struct State {
     /// Where a connected (or UDP default) peer is.
     peer: Option<([u8; 4], u16)>,
     connecting: bool,
+    /// When the attempt `connecting` is about started (ticks, ms): it is
+    /// given up CONNECT_MS after.
+    connect_started: u64,
     shut_read: bool,
     shut_write: bool,
     /// SO_ERROR: the last asynchronous failure, read once.
@@ -177,7 +181,7 @@ struct State {
 }
 
 pub struct SocketObj {
-    kind: u32,
+    pub(crate) kind: u32,
     state: Mutex<State>,
     nonblocking: AtomicBool,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds; 0 means wait for ever.
@@ -186,18 +190,36 @@ pub struct SocketObj {
     /// Options kept to be read back: TCP_NODELAY, SO_KEEPALIVE, SO_RCVBUF,
     /// SO_SNDBUF, SO_REUSEADDR, SO_BROADCAST, SO_LINGER.
     options: Mutex<[u64; 8]>,
+    /// Destinations this (UDP) socket was approved to send to by a declared
+    /// endpoint under perf.flows (native/net.rs): not checked again while
+    /// the program's abilities stay as they were.
+    pub(crate) flows: crate::native::net::FlowCache,
 }
 
 impl SocketObj {
     fn new(kind: u32, conn: Conn) -> Self {
         SocketObj {
             kind,
-            state: Mutex::new(State { conn, local: None, peer: None, connecting: false, shut_read: false, shut_write: false, error: 0 }),
+            state: Mutex::new(State { conn, local: None, peer: None, connecting: false, connect_started: 0, shut_read: false, shut_write: false, error: 0 }),
             nonblocking: AtomicBool::new(false),
             recv_timeout: AtomicU32::new(0),
             send_timeout: AtomicU32::new(0),
             options: Mutex::new([0, 0, 65536, 65536, 0, 0, 0, 0]),
+            flows: crate::native::net::FlowCache::new(),
         }
+    }
+
+    /// A new socket, TCP or UDP (`kind`).
+    pub(crate) fn open(kind: u32) -> Res<Arc<SocketObj>> {
+        if kind != KIND_TCP && kind != KIND_UDP {
+            return Err(WSAEOPNOTSUPP);
+        }
+        Ok(Arc::new(SocketObj::new(kind, Conn::Fresh)))
+    }
+
+    /// Where it is bound (or was given at connect).
+    pub(crate) fn local(&self) -> Option<([u8; 4], u16)> {
+        self.state.lock().local
     }
 
     fn deadline(&self, sending: bool) -> Option<u64> {
@@ -253,7 +275,7 @@ fn net_quiet(f: impl FnOnce(&mut NetworkStack)) {
 
 /// Ask `ready` until it has an answer, waiting between tries. None for
 /// `deadline` waits for ever; `nonblocking` answers WSAEWOULDBLOCK at once.
-fn wait<T>(nonblocking: bool, deadline: Option<u64>, mut ready: impl FnMut() -> Option<Res<T>>) -> Res<T> {
+pub(crate) fn wait<T>(nonblocking: bool, deadline: Option<u64>, mut ready: impl FnMut() -> Option<Res<T>>) -> Res<T> {
     loop {
         if let Some(r) = ready() {
             return r;
@@ -306,7 +328,7 @@ fn from_endpoint(e: IpEndpoint) -> ([u8; 4], u16) {
     (ip, e.port)
 }
 
-fn is_loopback(ip: [u8; 4]) -> bool {
+pub(crate) fn is_loopback(ip: [u8; 4]) -> bool {
     ip[0] == 127
 }
 
@@ -336,6 +358,16 @@ fn net_cap(proc: &Process, cap: Capability, what: &str) -> Res<()> {
     crate::security::mode::require(proc, cap, what).map_err(|_| WSAEACCES)
 }
 
+/// The program's network rules for an operation that reaches past this
+/// machine (native/net.rs): its declared endpoints (sec.endpoints,
+/// perf.flows) if it has a manifest, and the firewall (net/network.rs),
+/// checked in the program's own mode.
+fn reach(proc: &Process, s: &SocketObj, listen: bool, (ip, port): ([u8; 4], u16)) -> Res<()> {
+    use crate::native::net::Reach;
+    let how = if listen { Reach::Listen } else { Reach::Out };
+    crate::native::net::check(proc, Some(&s.flows), s.kind == KIND_UDP, how, ip, port).map(|_| ()).map_err(|_| WSAEACCES)
+}
+
 /// VEIL_SOCKET(op, a, b, c, [d, e]): see nt_abi.
 pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
     let d = stack(4).unwrap_or(0);
@@ -344,45 +376,53 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         0 => create(proc, a as u32, b),
         1 => socket_of(proc, a).and_then(|s| {
             // A UDP socket on a network address hears from outside.
-            let (ip, _) = read_sockaddr(b)?;
+            let (ip, port) = read_sockaddr(b)?;
             if s.kind == KIND_UDP && !is_loopback(ip) {
                 net_cap(proc, Capability::NetBind, "listening on the network")?;
+                // A fixed port is a server's; port 0 a client's.
+                if port != 0 {
+                    reach(proc, &s, true, (ip, port))?;
+                }
             }
-            bind(&s, b)
+            bind(&s, (ip, port))
         }),
         2 => socket_of(proc, a).and_then(|s| {
-            let (ip, _) = read_sockaddr(b)?;
-            if !is_loopback(ip) {
+            let to = read_sockaddr(b)?;
+            if !is_loopback(to.0) {
                 net_cap(proc, Capability::NetConnect, "connecting to the network")?;
+                reach(proc, &s, false, to)?;
+                let ip = to.0;
                 crate::security::mode::audit(proc.pid, &alloc::format!("connects to {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
             }
-            connect(&s, b)
+            connect(&s, to, s.nonblocking.load(Ordering::Relaxed), None, false)
         }),
         3 => socket_of(proc, a).and_then(|s| {
             let local = s.state.lock().local;
-            if local.is_some_and(|(ip, _)| !is_loopback(ip)) {
+            if let Some(at) = local.filter(|&(ip, _)| !is_loopback(ip)) {
                 net_cap(proc, Capability::NetBind, "listening on the network")?;
+                reach(proc, &s, true, at)?;
             }
             listen(&s, b as usize)
         }),
         4 => socket_of(proc, a).and_then(|s| accept(proc, &s, b, c)),
-        5 => socket_of(proc, a).and_then(|s| send(&s, b, c as usize, None)).map(|n| write_out(d, n as u64)),
-        6 => socket_of(proc, a).and_then(|s| recv(&s, b, c as usize, e as u32, None)).map(|n| write_out(d, n as u64)),
+        5 => socket_of(proc, a).and_then(|s| send_user(&s, b, c as usize, None)).map(|n| write_out(d, n as u64)),
+        6 => socket_of(proc, a).and_then(|s| recv_user(&s, b, c as usize, e as u32, None)).map(|n| write_out(d, n as u64)),
         7 => socket_of(proc, a).and_then(|s| {
             let to = read_sockaddr(e)?;
             if !is_loopback(to.0) {
                 net_cap(proc, Capability::NetConnect, "sending to the network")?;
+                reach(proc, &s, false, to)?;
             }
-            send(&s, b, c as usize, Some(to))
+            send_user(&s, b, c as usize, Some(to))
         }).map(|n| write_out(d, n as u64)),
-        8 => socket_of(proc, a).and_then(|s| recv(&s, b, c as usize, 0, Some(e))).map(|n| write_out(d, n as u64)),
+        8 => socket_of(proc, a).and_then(|s| recv_user(&s, b, c as usize, 0, Some(e))).map(|n| write_out(d, n as u64)),
         9 => socket_of(proc, a).and_then(|s| shutdown(&s, b as u32)),
         10 => poll(proc, a, b as usize, c).map(|n| write_out(d, n as u64)),
         11 => socket_of(proc, a).and_then(|s| name(&s, b != 0).map(|n| write_sockaddr(c, n))),
         12 => socket_of(proc, a).and_then(|s| set_option(&s, b as u32, c)),
         13 => socket_of(proc, a).and_then(|s| get_option(&s, b as u32)).map(|v| write_out(c, v)),
         14 => net_cap(proc, Capability::NetConnect, "looking up a host name")
-            .and_then(|_| resolve(a, b, c as usize)).map(|n| write_out(d, n as u64)),
+            .and_then(|_| resolve_user(proc, a, b, c as usize)).map(|n| write_out(d, n as u64)),
         _ => Err(WSAEINVAL),
     };
     match r {
@@ -392,20 +432,17 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
 }
 
 fn create(proc: &Process, kind: u32, out: u64) -> Res<()> {
-    if kind != KIND_TCP && kind != KIND_UDP {
-        return Err(WSAEOPNOTSUPP);
-    }
+    let obj = SocketObj::open(kind)?;
     if !ptr_ok(out, 8) {
         return Err(WSAEFAULT);
     }
-    let obj = Arc::new(SocketObj::new(kind, Conn::Fresh));
     let h = proc.handles.lock().allocate_ref(KernelObjectRef::Socket(obj), 0x001F_01FF, 0);
     write_out(out, h as u64);
     Ok(())
 }
 
-fn bind(s: &SocketObj, sa: u64) -> Res<()> {
-    let (ip, port) = read_sockaddr(sa)?;
+/// Gives the socket its address (port 0: one chosen).
+pub(crate) fn bind(s: &SocketObj, (ip, port): ([u8; 4], u16)) -> Res<()> {
     let mut st = s.state.lock();
     if st.local.is_some() {
         return Err(WSAEINVAL);
@@ -433,17 +470,25 @@ fn new_tcp() -> tcp::Socket<'static> {
     tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]), tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]))
 }
 
-fn connect(s: &SocketObj, sa: u64) -> Res<()> {
-    let to = read_sockaddr(sa)?;
+/// Connects to `to`, waiting until `limit` (None: until the attempt is
+/// given up, CONNECT_MS after it started). `native` (a native app's
+/// veil_net_connect): a socket already connecting to `to` waits for that
+/// attempt, and one connected to `to` is done; past `limit` with the
+/// attempt still going it answers WSAEWOULDBLOCK and the attempt goes on.
+/// A failed attempt (refused, or given up: WSAETIMEDOUT) leaves the socket
+/// as if never tried.
+pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limit: Option<u64>, native: bool) -> Res<()> {
     if s.kind == KIND_UDP {
         s.state.lock().peer = Some(to);
         return Ok(());
     }
-    {
+    let started = 'start: {
         let mut st = s.state.lock();
         match st.conn {
             Conn::Fresh => {}
+            Conn::Tcp(_) if st.connecting && native && st.peer == Some(to) => break 'start st.connect_started,
             Conn::Tcp(_) if st.connecting => return Err(WSAEALREADY),
+            Conn::Tcp(_) | Conn::Loop { .. } if native && st.peer == Some(to) && st.error == 0 => return Ok(()),
             _ => return Err(WSAEISCONN),
         }
         if is_loopback(to.0) {
@@ -478,9 +523,16 @@ fn connect(s: &SocketObj, sa: u64) -> Res<()> {
         st.local = Some((own_ip(), local_port));
         st.peer = Some(to);
         st.connecting = true;
+        st.connect_started = now();
+        st.connect_started
+    };
+    let given_up = started + CONNECT_MS;
+    let deadline = limit.map_or(given_up, |l| l.min(given_up));
+    let mut r = wait(nonblocking, Some(deadline), || connect_done(s));
+    if r == Err(WSAETIMEDOUT) && now() < given_up {
+        // The caller's own limit, not the attempt's: it goes on.
+        r = Err(WSAEWOULDBLOCK);
     }
-    let deadline = Some(now() + CONNECT_MS);
-    let r = wait(s.nonblocking.load(Ordering::Relaxed), deadline, || connect_done(s));
     if r.is_err() && r != Err(WSAEWOULDBLOCK) {
         // A blocking connect that failed leaves the socket as if never tried.
         let mut st = s.state.lock();
@@ -521,7 +573,7 @@ fn connect_done(s: &SocketObj) -> Option<Res<()>> {
     }
 }
 
-fn listen(s: &SocketObj, backlog: usize) -> Res<()> {
+pub(crate) fn listen(s: &SocketObj, backlog: usize) -> Res<()> {
     if s.kind != KIND_TCP {
         return Err(WSAEOPNOTSUPP);
     }
@@ -602,17 +654,24 @@ fn accept(proc: &Process, s: &SocketObj, out: u64, sa: u64) -> Res<()> {
     if !ptr_ok(out, 8) {
         return Err(WSAEFAULT);
     }
-    let (conn, local, peer) = wait(s.nonblocking.load(Ordering::Relaxed), None, || take_connection(s))?;
+    let (obj, peer) = accept_one(s, s.nonblocking.load(Ordering::Relaxed), None)?;
+    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Socket(obj), 0x001F_01FF, 0);
+    write_out(out, h as u64);
+    write_sockaddr(sa, peer);
+    Ok(())
+}
+
+/// Waits (until `deadline`; None: for ever) for a connection to a listening
+/// socket: its socket and where it comes from.
+pub(crate) fn accept_one(s: &SocketObj, nonblocking: bool, deadline: Option<u64>) -> Res<(Arc<SocketObj>, ([u8; 4], u16))> {
+    let (conn, local, peer) = wait(nonblocking, deadline, || take_connection(s))?;
     let obj = SocketObj::new(KIND_TCP, conn);
     {
         let mut st = obj.state.lock();
         st.local = Some(local);
         st.peer = Some(peer);
     }
-    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Socket(Arc::new(obj)), 0x001F_01FF, 0);
-    write_out(out, h as u64);
-    write_sockaddr(sa, peer);
-    Ok(())
+    Ok((Arc::new(obj), peer))
 }
 
 /// Copy from the program first: nothing touches its memory with the stack locked.
@@ -623,10 +682,16 @@ fn user_bytes(buf: u64, len: usize) -> Res<Vec<u8>> {
     Ok(if len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(buf as *const u8, len) }.to_vec() })
 }
 
-fn send(s: &SocketObj, buf: u64, len: usize, to: Option<([u8; 4], u16)>) -> Res<usize> {
+fn send_user(s: &SocketObj, buf: u64, len: usize, to: Option<([u8; 4], u16)>) -> Res<usize> {
     let data = user_bytes(buf, len)?;
-    let nonblocking = s.nonblocking.load(Ordering::Relaxed);
-    let deadline = s.deadline(true);
+    send(s, &data, to, s.nonblocking.load(Ordering::Relaxed), s.deadline(true), false)
+}
+
+/// Sends `data` (UDP: one datagram, to `to` or the connected peer). TCP
+/// waits until `deadline` (None: for ever) for room for all of it; a
+/// non-blocking send takes what fits now. Time running out with some sent:
+/// that count if `partial` (a native app's), else WSAETIMEDOUT (Winsock's).
+pub(crate) fn send(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>, nonblocking: bool, deadline: Option<u64>, partial: bool) -> Res<usize> {
     if s.kind == KIND_UDP {
         return send_udp(s, &data, to);
     }
@@ -677,6 +742,7 @@ fn send(s: &SocketObj, buf: u64, len: usize, to: Option<([u8; 4], u16)>) -> Res<
     match r {
         Ok(()) => Ok(done),
         Err(e) if done > 0 && e == WSAEWOULDBLOCK => Ok(done),
+        Err(e) if done > 0 && e == WSAETIMEDOUT && partial => Ok(done),
         Err(e) => Err(e),
     }
 }
@@ -709,7 +775,7 @@ fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -> Res<usize
 
 const MSG_PEEK: u32 = 2;
 
-fn recv(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> Res<usize> {
+fn recv_user(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> Res<usize> {
     if len > 0 && !ptr_ok(buf, len) {
         return Err(WSAEFAULT);
     }
@@ -717,9 +783,33 @@ fn recv(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> R
     if len == 0 && s.kind == KIND_TCP {
         return empty_recv(s, nonblocking);
     }
-    let deadline = s.deadline(false);
+    let got = recv(s, len, flags, nonblocking, s.deadline(false))?;
+    let n = got.data.len();
+    if n > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(got.data.as_ptr(), buf as *mut u8, n) };
+    }
+    if let (Some(sa), Some(p)) = (from, got.from) {
+        write_sockaddr(sa, p);
+    }
+    // Winsock: a datagram longer than the buffer fills it and says so.
+    if got.truncated { Err(WSAEMSGSIZE) } else { Ok(n) }
+}
+
+/// What [`recv`] read.
+pub(crate) struct Received {
+    pub data: Vec<u8>,
+    /// Where it came from (a datagram's sender; a stream's peer).
+    pub from: Option<([u8; 4], u16)>,
+    /// A datagram longer than asked for: the rest of it is lost.
+    pub truncated: bool,
+}
+
+/// Reads at most `len` bytes (at most 1 MiB at once), waiting until
+/// `deadline` (None: for ever) for some. A stream at its end reads none.
+pub(crate) fn recv(s: &SocketObj, len: usize, flags: u32, nonblocking: bool, deadline: Option<u64>) -> Res<Received> {
     let mut got = vec![0u8; len.min(1 << 20)];
     let mut peer = None;
+    let mut truncated = false;
     let n = wait(nonblocking, deadline, || {
         let st = s.state.lock();
         if st.shut_read {
@@ -768,11 +858,18 @@ fn recv(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> R
                     if !sock.can_recv() {
                         return None;
                     }
-                    Some(sock.recv_slice(&mut got).map(|(n, meta)| (n, from_endpoint(meta.endpoint))).map_err(|_| WSAENOBUFS))
+                    // recv, not recv_slice: that drops a datagram longer
+                    // than the buffer whole.
+                    Some(sock.recv().map(|(data, meta)| {
+                        let n = data.len().min(got.len());
+                        got[..n].copy_from_slice(&data[..n]);
+                        (n, data.len() > n, from_endpoint(meta.endpoint))
+                    }).map_err(|_| WSAENOBUFS))
                 });
                 match r {
-                    Ok(Some(Ok((n, from)))) => {
+                    Ok(Some(Ok((n, cut, from)))) => {
                         peer = Some(from);
+                        truncated = cut;
                         Some(Ok(n))
                     }
                     Ok(Some(Err(e))) => Some(Err(e)),
@@ -784,13 +881,9 @@ fn recv(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> R
             _ => Some(Err(WSAENOTCONN)),
         }
     })?;
-    if n > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(got.as_ptr(), buf as *mut u8, n) };
-    }
-    if let (Some(sa), Some(p)) = (from, peer.or_else(|| s.state.lock().peer)) {
-        write_sockaddr(sa, p);
-    }
-    Ok(n)
+    got.truncate(n);
+    let from = peer.or_else(|| s.state.lock().peer);
+    Ok(Received { data: got, from, truncated })
 }
 
 /// A receive of nothing asks how the connection is, and doesn't wait for data.
@@ -816,7 +909,7 @@ fn empty_recv(s: &SocketObj, nonblocking: bool) -> Res<usize> {
     }
 }
 
-fn shutdown(s: &SocketObj, how: u32) -> Res<()> {
+pub(crate) fn shutdown(s: &SocketObj, how: u32) -> Res<()> {
     let mut st = s.state.lock();
     if how > 2 {
         return Err(WSAEINVAL);
@@ -839,13 +932,14 @@ fn shutdown(s: &SocketObj, how: u32) -> Res<()> {
     Ok(())
 }
 
-const POLL_READ: u32 = 1;
-const POLL_WRITE: u32 = 2;
-const POLL_ERROR: u32 = 4;
-const POLL_HUP: u32 = 8;
+// The same bits as veil_abi::net's READ, WRITE, ERROR, HUP.
+pub(crate) const POLL_READ: u32 = 1;
+pub(crate) const POLL_WRITE: u32 = 2;
+pub(crate) const POLL_ERROR: u32 = 4;
+pub(crate) const POLL_HUP: u32 = 8;
 
 /// What a socket is ready for now: POLL_* bits.
-fn readiness(s: &SocketObj) -> u32 {
+pub(crate) fn readiness(s: &SocketObj) -> u32 {
     let mut st = s.state.lock();
     match &st.conn {
         Conn::Fresh => if s.kind == KIND_UDP { POLL_WRITE } else { 0 },
@@ -951,7 +1045,7 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
     }
 }
 
-fn name(s: &SocketObj, peer: bool) -> Res<([u8; 4], u16)> {
+pub(crate) fn name(s: &SocketObj, peer: bool) -> Res<([u8; 4], u16)> {
     let st = s.state.lock();
     if let Conn::Tcp(h) = st.conn {
         let h = h;
@@ -1040,8 +1134,11 @@ fn get_option(s: &SocketObj, opt: u32) -> Res<u64> {
     })
 }
 
-/// The IPv4 addresses of a name (NUL-terminated), up to `max` of 4 bytes each.
-fn resolve(name: u64, out: u64, max: usize) -> Res<usize> {
+/// The IPv4 addresses of a name (NUL-terminated), up to `max` of 4 bytes
+/// each. A program with declared endpoints looks up only the names they
+/// allow (sec.endpoints), and the addresses found are recorded as that
+/// name's (native/net.rs).
+fn resolve_user(proc: &Process, name: u64, out: u64, max: usize) -> Res<usize> {
     let mut text = Vec::new();
     for i in 0..256u64 {
         if !ptr_ok(name + i, 1) {
@@ -1057,6 +1154,18 @@ fn resolve(name: u64, out: u64, max: usize) -> Res<usize> {
     if max > 0 && !ptr_ok(out, max * 4) {
         return Err(WSAEFAULT);
     }
+    let named = crate::native::net::may_resolve(proc, text).map_err(|_| WSAEACCES)?;
+    let found = resolve(text)?;
+    crate::native::net::resolved(proc, named, &found);
+    let n = found.len().min(max);
+    for (i, ip) in found.iter().take(n).enumerate() {
+        unsafe { core::ptr::copy_nonoverlapping(ip.as_ptr(), (out + i as u64 * 4) as *mut u8, 4) };
+    }
+    Ok(n)
+}
+
+/// The IPv4 addresses of `text`, from the DNS server (at most 16).
+pub(crate) fn resolve(text: &str) -> Res<Vec<[u8; 4]>> {
     let query = net(|n| {
         let dns = n.dns_socket();
         let cx = n.iface.context();
@@ -1070,16 +1179,15 @@ fn resolve(name: u64, out: u64, max: usize) -> Res<usize> {
             Ok(Err(dns::GetQueryResultError::Pending)) => None,
             Ok(Err(dns::GetQueryResultError::Failed)) => Some(Err(WSAHOST_NOT_FOUND)),
             Ok(Ok(addrs)) => {
-                let mut n = 0;
+                let mut found = Vec::new();
                 for a in addrs.iter() {
                     if let IpAddress::Ipv4(v4) = a {
-                        if n < max {
-                            unsafe { core::ptr::copy_nonoverlapping(v4.octets().as_ptr(), (out + n as u64 * 4) as *mut u8, 4) };
+                        if found.len() < 16 {
+                            found.push(v4.octets());
                         }
-                        n += 1;
                     }
                 }
-                Some(if n == 0 { Err(WSAHOST_NOT_FOUND) } else { Ok(n.min(max)) })
+                Some(if found.is_empty() { Err(WSAHOST_NOT_FOUND) } else { Ok(found) })
             }
         }
     });

@@ -1,0 +1,18 @@
+[package]
+name = "hello_native_rs"
+version = "1.0.0"
+edition = "2021"
+description = "Step N1's native test app in Rust: the same checks as hello_native.c"
+
+[dependencies]
+veil = { path = "../../../veil" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+
+# Not part of the kernel's or win32's build.
+[workspace]

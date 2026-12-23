@@ -1,0 +1,7 @@
+# vault_plain: vault_test's program with no sec.vault grant: its vault is
+# refused ("not declared in its manifest").
+name = "vault_plain (C)"
+id = "org.veilos.tests.vault_plain"
+version = "1.0"
+abi = "1.12"
+abilities = ["files.read", "files.write", "sec.drop"]

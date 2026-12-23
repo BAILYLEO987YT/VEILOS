@@ -1,5 +1,8 @@
 # VEILOS — Design Philosophy & Long-Term Vision
 
+> This is the vision: where VEILOS is going, not only what it does today. For what works now, see
+> the [README](README.md#what-works) and [V1_CHECKLIST.md](V1_CHECKLIST.md).
+
 ## What is VEILOS?
 
 VEILOS is a bare-metal operating system written in Rust, built around one central idea:
@@ -27,26 +30,31 @@ escalate privileges, cannot read another process's memory, and cannot silently e
 data. Security Mode is the right choice for everyday use, browsing, productivity, and any
 time the machine is exposed to untrusted input.
 
-**Performance Mode** is the fast lane. When the user switches to Performance Mode — via the
-toggle in the top-right corner of the desktop — the kernel dynamically patches page tables
-to elevate the active process (typically a game or a compute workload) into kernel space.
-Ring transitions vanish. GPU memory is mapped directly. The context-switch overhead between
-user space and kernel space is eliminated entirely. The goal is bare-metal speeds: the kind
-of throughput you would get if the OS simply wasn't there.
+**Performance Mode** is the fast lane. When the user switches to Performance Mode — from
+Settings, Search, or `MODE PERFORMANCE` in the terminal — VEILOS drops the work that Security
+Mode spends on checking and recording: disk writes are cached and flushed within a second,
+logging goes quiet, the focused program gets a longer time slice, and a user's own processes
+follow Windows' usual rules towards each other. The goal is to get as close to bare-metal
+speeds as possible.
+
+Programs stay in Ring 3 in both modes. An earlier version of this design ran the active process
+in kernel space in Performance Mode; that was ruled out, because one bug in a game could then
+take down the whole system. Address randomisation and the CPU's memory protections stay on in
+both modes too. The measurements are in [WIN32_DESIGN.md](WIN32_DESIGN.md) (step A4).
 
 Critically, switching modes is a **live operation**. The user doesn't reboot. The kernel
-applies the policy change to the active process immediately, and the rest of the system
-remains unaffected.
+applies the change immediately, and running programs carry on.
 
 ### 2. Windows Compatibility as a First-Class Feature
 
 VEILOS is not a Linux replacement, and it is not a "run Wine and hope for the best" setup.
 The Windows NT personality is built into the kernel architecture from the ground up:
 
-- A PE/ELF loader that loads `.exe` files the same way Windows would.
-- A syscall translation layer that intercepts NT system calls and maps them to VEILOS native calls.
-- Implementations of core Windows DLLs (`kernel32.dll`, `user32.dll`, etc.) built directly into the OS.
-- DirectX translation via DXVK (DX9/10/11 → Vulkan) and vkd3d (DX12 → Vulkan).
+- A PE loader that loads `.exe` files the same way Windows would.
+- NT system services in the kernel itself, which VEILOS's own `ntdll.dll` calls.
+- Implementations of core Windows DLLs (`kernel32.dll`, `user32.dll`, etc.), written in Rust and shipped with the OS.
+- VEILOS's own Direct3D 9, Direct3D 11 and OpenGL, on every CPU core, or on the GPU through its vendor's
+  own Windows driver ([WDDM_DESIGN.md](WDDM_DESIGN.md)). Direct3D 12 and Vulkan come later.
 
 The ambition is that a user should be able to take a Windows game or application, place it on
 the VEILOS filesystem, and run it — with Performance Mode giving it access to GPU resources with
@@ -92,7 +100,7 @@ encrypted tunnel. The goal is not to replace local performance, but to make sign
 greater parallelism available to workloads that can use it.
 
 **Cluster Mode is a Security Mode feature, not a Performance Mode one.** This is a deliberate
-design boundary: Performance Mode is about eliminating OS overhead on a single machine for
+design boundary: Performance Mode is about cutting OS overhead on a single machine for
 latency-sensitive workloads like games. Cluster Mode is about expanding the available compute
 envelope for parallelisable workloads — rendering, compilation, simulation, inference — where
 tasks are large and independent enough to tolerate network round-trips. Attempting to cluster
@@ -106,6 +114,9 @@ three machines in the same room is genuinely useful.
   Rust-native philosophy and its existing capability security model.
 - Nodes authenticate each other using capability tokens. A node that has not been explicitly
   trusted by the user cannot join the cluster. Trust is always user-initiated.
+
+*Not built yet: the WireGuard tunnels and the authentication. Until then, only use the mesh on a
+network you trust.*
 
 #### Task Capsule Model
 
@@ -190,7 +201,7 @@ The long-term trajectory, in rough order of priority:
 
 | Principle | Expression in VEILOS |
 |---|---|
-| Speed when you want it | Performance Mode eliminates OS overhead for the active workload |
+| Speed when you want it | Performance Mode cuts OS overhead for the active workload |
 | Safety when you need it | Security Mode enforces full capability isolation by default |
 | Own your machine | Deep root customisation at every layer, including scheduler and policy |
 | Windows compatibility | NT personality is a first-class kernel feature, not an afterthought |

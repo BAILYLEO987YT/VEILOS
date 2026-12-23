@@ -1,0 +1,7 @@
+# win_bridge (NATIVE_ABI_DESIGN.md §8): a Windows program with a manifest.
+# Only crew is declared, so veil_mesh_submit must be refused.
+name = "Windows bridge test"
+id = "org.veilos.tests.win_bridge"
+version = "1.0"
+abi = "1.3"
+abilities = ["crew"]

@@ -1,0 +1,10 @@
+# grant_perf: step N9's test of perf.cores, perf.slice, perf.writeback and
+# sec.drop. The perf grants are in its Performance profile only.
+name = "grant_perf (C)"
+id = "org.veilos.tests.grant_perf"
+version = "1.0"
+abi = "1.6"
+abilities = ["crew", "files.read", "files.write", "sec.drop"]
+
+[mode.performance]
+grants = ["perf.cores", "perf.slice", "perf.writeback"]

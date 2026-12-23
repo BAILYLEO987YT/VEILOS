@@ -54,7 +54,8 @@ static PS_IIDS: [Guid; 2] = [IID_ID3D11DEVICECHILD, IID_ID3D11PIXELSHADER];
 static HS_IIDS: [Guid; 2] = [IID_ID3D11DEVICECHILD, IID_ID3D11HULLSHADER];
 static DS_IIDS: [Guid; 2] = [IID_ID3D11DEVICECHILD, IID_ID3D11DOMAINSHADER];
 
-/// Make a shader of `kind` (0 pixel, 1 vertex, 2 geometry) from bytecode.
+/// Make a shader of `kind` (0 pixel, 1 vertex, 2 geometry, 3 hull, 4
+/// domain) from bytecode.
 unsafe fn make(this: *mut Com, code: *const u8, len: usize, kind: u32, out: *mut *mut Com) -> i32 {
     if code.is_null() || len < 32 {
         return E_INVALIDARG;
@@ -77,8 +78,7 @@ unsafe fn make(this: *mut Com, code: *const u8, len: usize, kind: u32, out: *mut
         }
         let hw = match crate::hw::Obj::shader(hd, kind, &bytes, &sh) {
             Ok(o) => Some(o),
-            Err(e) if kind <= 1 => return e,
-            Err(_) => None,
+            Err(e) => return e,
         };
         if out.is_null() {
             return S_FALSE;
@@ -178,7 +178,10 @@ pub unsafe extern "system" fn Dev_CreateGeometryShaderWithStreamOutput(
     }
     let bytes = unsafe { core::slice::from_raw_parts(code, len) }.to_vec();
     let Some(sh) = crate::dxbc::parse(&bytes) else { return E_INVALIDARG };
-    if !matches!(sh.kind, 1 | 2) || crate::vm::Vm::new(&sh).is_none() {
+    let dev = main_of(this);
+    let gpu = crate::device::of(dev).hw.is_some();
+    // The software path runs the shader itself; the driver compiles it.
+    if !matches!(sh.kind, 1 | 2) || (!gpu && crate::vm::Vm::new(&sh).is_none()) {
         return E_INVALIDARG;
     }
     let mut entries = Vec::new();
@@ -194,11 +197,17 @@ pub unsafe extern "system" fn Dev_CreateGeometryShaderWithStreamOutput(
     for i in 0..nstrides as usize {
         st[i] = unsafe { *strides.add(i) };
     }
+    let so = StreamOut { entries, strides: st, rasterized };
+    let hw = match crate::device::of(dev).hw.as_deref_mut() {
+        Some(hd) => match crate::hw::Obj::shader_so(hd, &bytes, &sh, &so) {
+            Ok(o) => Some(o),
+            Err(e) => return e,
+        },
+        None => None,
+    };
     if out.is_null() {
         return S_FALSE;
     }
-    let dev = main_of(this);
-    let so = Some(StreamOut { entries, strides: st, rasterized });
-    unsafe { *out = Com::new(&ID3D11GEOMETRYSHADER, &GS_IIDS, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps: None, kernel: 0, so, hw: None }))) };
+    unsafe { *out = Com::new(&ID3D11GEOMETRYSHADER, &GS_IIDS, dev, Body::Shader(Box::new(ShaderObj { code: bytes, sh, ps: None, kernel: 0, so: Some(so), hw }))) };
     S_OK
 }

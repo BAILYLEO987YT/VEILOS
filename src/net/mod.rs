@@ -2,7 +2,12 @@
 
 pub mod checkpoint;
 pub mod distributed;
+pub mod mesh_kernel;
+pub mod mesh_link;
+pub mod mesh_pair;
+pub mod mesh_trust;
 pub mod netconfig;
 pub mod network;
+pub mod noise;
 pub mod task_capsule;
 pub mod tls;

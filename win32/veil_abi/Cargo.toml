@@ -1,0 +1,7 @@
+[package]
+name = "veil_abi"
+version = "0.1.0"
+edition = "2021"
+description = "The native app ABI shared by the VEILOS kernel, veil.dll, the veil SDK crate and veilpack (NATIVE_ABI_DESIGN.md)"
+
+[dependencies]

@@ -23,6 +23,13 @@
 // (RSP0) and the per-CPU block (syscall entry), and swaps GS_BASE and
 // KERNEL_GS_BASE, which hold the user TEB on one side or the other. So any
 // number of processes can share a CPU. Threads never move between CPUs.
+//
+// Blocking. A thread can sleep until something wakes it (`block` /
+// `unblock`, used by sched/futex.rs) or a deadline passes: it is then
+// Blocked and never picked until `unblock` makes it Ready, its deadline
+// (TICKS) passes, or it is asked to stop (`kill_pid`, `kill_thread`). A
+// wake that comes before the thread has gone to sleep is kept (`wakeup`),
+// so `block` returns at once instead of missing it.
 
 use alloc::{boxed::Box, vec::Vec};
 use spin::Mutex;
@@ -45,6 +52,42 @@ pub const USER_SLICE_MS: u64 = 10;
 pub const FOREGROUND_SLICE_MS: u64 = 30;
 /// The process owning the focused window (desktop.rs), 0 for none.
 pub static FOREGROUND_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// A native app with the perf.slice grant, on a CPU reserved for it
+/// (perf.cores): what's left on such a CPU is its own threads and the
+/// CPU's park loop, which needs a turn now and then (S3 sleep stops each
+/// CPU there).
+pub const RESERVED_SLICE_MS: u64 = 100;
+
+/// Processes whose threads have the perf.slice grant in force (native
+/// apps, NATIVE_ABI_DESIGN.md §10): FOREGROUND_SLICE_MS wherever they run,
+/// focused or not, and RESERVED_SLICE_MS on CPUs reserved for them. A
+/// lock-free table, read by the timer.
+const LONG_SLICE_SLOTS: usize = 32;
+static LONG_SLICE: [core::sync::atomic::AtomicU32; LONG_SLICE_SLOTS] = [const { core::sync::atomic::AtomicU32::new(0) }; LONG_SLICE_SLOTS];
+
+/// `pid` has (`on`) or no longer has the perf.slice grant. False if the
+/// table is full (it then runs with the usual slices).
+pub fn set_long_slice(pid: u32, on: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    if pid == 0 {
+        return false;
+    }
+    let at = LONG_SLICE.iter().position(|p| p.load(Ordering::Acquire) == pid);
+    match (at, on) {
+        (Some(_), true) => true,
+        (Some(i), false) => {
+            LONG_SLICE[i].store(0, Ordering::Release);
+            true
+        }
+        (None, false) => true,
+        (None, true) => LONG_SLICE.iter().any(|p| p.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire).is_ok()),
+    }
+}
+
+/// `pid` has long slices (perf.slice).
+pub fn long_slice(pid: u32) -> bool {
+    pid != 0 && LONG_SLICE.iter().any(|p| p.load(core::sync::atomic::Ordering::Acquire) == pid)
+}
 
 /// Saved state of a switched-out thread. `fx` (at offset 64) is the
 /// FXSAVE area, or the XSAVE area when the CPU has XSAVE (`smp::XSAVE_MASK`:
@@ -80,6 +123,8 @@ unsafe fn save_fpu(area: *mut u8) {
 enum State {
     Ready,
     Running,
+    /// Asleep in `block` until `unblock`, a kill or its `wake_at`.
+    Blocked,
     Dead,
 }
 
@@ -97,13 +142,37 @@ pub struct UserCtx {
     pub dying: usize,
     /// Its Windows thread id.
     pub tid: u32,
+    /// A kernel thread doing a program's work for it (closing a finished
+    /// program's files, `acting_for`): whose mode its disk writes take
+    /// (0: its own). Only this thread reads or writes it.
+    pub acting_for: u32,
+    /// How the disk writes it makes now go (`with_write_policy`): one of
+    /// the WRITE_* values. Only this thread reads or writes it.
+    pub write_policy: u8,
+    /// The process whose system call this thread is in, held for the
+    /// call's length (interrupts::syscall_dispatch) here, not on the call's
+    /// stack: a call that leaves by `loader::return_from_usermode` (an
+    /// exit, a kill seen while waiting, a fault) abandons its stack with no
+    /// Drop run, and a reference left there would keep the ended process,
+    /// its subsystem and its open files (the exe of a native app) for the
+    /// rest of the boot. return_from_usermode lets go of this one. Only
+    /// this thread reads or writes it.
+    pub syscall_proc: Option<alloc::sync::Arc<crate::sched::process::Process>>,
 }
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0 }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
     }
 }
+
+/// `UserCtx::write_policy`: as the mode of the program the thread works
+/// for says (security::policy::performance_here)...
+pub const WRITE_BY_MODE: u8 = 0;
+/// ...through to the disk, whatever the mode...
+pub const WRITE_THROUGH: u8 = 1;
+/// ...or back, by the lazy writer (fs/block.rs).
+pub const WRITE_BACK: u8 = 2;
 
 struct Thread {
     id: u64,
@@ -126,12 +195,23 @@ struct Thread {
     polling: bool,
     /// ...and had looked at the CPU's `wakes` count this was.
     seen: u64,
+    /// While Blocked: the TICKS at which it runs again anyway (u64::MAX: never).
+    wake_at: u64,
+    /// `unblock` came (and nothing has cleared it since): `block` doesn't sleep.
+    wakeup: bool,
     /// What Windows drivers' KeGetCurrentThread gives for it (KPRCB
     /// CurrentThread): a thread object, signalled when the thread ends...
     nt: Box<NtThread>,
     /// ...or the one its handle names, for a driver's system thread
     /// (PsCreateSystemThread sets it): the two are one object on Windows.
     nt_override: u64,
+}
+
+impl Thread {
+    /// Can it be switched to at `now` (TICKS)?
+    fn runnable(&self, now: u64) -> bool {
+        self.state == State::Ready || (self.state == State::Blocked && now >= self.wake_at)
+    }
 }
 
 /// A Windows thread object: a dispatcher header (type 6, size 0x10 dwords,
@@ -217,6 +297,8 @@ impl CpuThreads {
                 cr3: 0,
                 polling: false,
                 seen: 0,
+                wake_at: u64::MAX,
+                wakeup: false,
                 nt: NtThread::new(),
                 nt_override: 0,
             }));
@@ -227,7 +309,8 @@ impl CpuThreads {
     /// Next Ready thread after the current one, round-robin.
     fn next_ready(&self) -> Option<usize> {
         let n = self.threads.len();
-        (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].state == State::Ready)
+        let now = now_ms();
+        (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].runnable(now))
     }
 
     /// Next Ready thread worth switching to from an idle one: one with
@@ -236,9 +319,10 @@ impl CpuThreads {
     /// keep it busy forever and never let it sleep.)
     fn next_worth_running(&self) -> Option<usize> {
         let n = self.threads.len();
+        let now = now_ms();
         (1..n).map(|k| (self.current + k) % n).find(|&i| {
             let t = &self.threads[i];
-            t.state == State::Ready && (!t.polling || t.seen != self.wakes)
+            t.runnable(now) && (!t.polling || t.seen != self.wakes)
         })
     }
 }
@@ -419,11 +503,25 @@ extern "C" fn thread_start() -> ! {
 /// one in `becomes`. Interrupts must be off. Returns false (and does nothing)
 /// if no other thread is Ready.
 unsafe fn reschedule(cpu: usize, becomes: State, idle: bool) -> bool {
+    unsafe { reschedule_until(cpu, becomes, idle, u64::MAX) }
+}
+
+/// `reschedule`, and for `becomes` Blocked: asleep until `wake_at` (TICKS)
+/// at the latest. A thread with a wake already pending doesn't go to
+/// sleep (returns false, the pending wake used up).
+unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64) -> bool {
     let (old, new) = {
         let mut ct = CPUS[cpu].lock();
         ct.ensure_boot_thread();
-        let next = if idle { ct.next_worth_running() } else { ct.next_ready() };
         let cur = ct.current;
+        if becomes == State::Blocked {
+            if ct.threads[cur].wakeup {
+                ct.threads[cur].wakeup = false;
+                return false;
+            }
+            ct.threads[cur].wake_at = wake_at;
+        }
+        let next = if idle { ct.next_worth_running() } else { ct.next_ready() };
         let wakes = ct.wakes;
         ct.threads[cur].polling = idle;
         ct.threads[cur].seen = wakes;
@@ -484,18 +582,59 @@ pub fn spawn_user(name: &'static str, cr3: u64, pid: u32, f: impl FnOnce() + Sen
     spawn_with(name, cr3, pid, USER_STACK_SIZE, f)
 }
 
+/// A thread for process `pid` (as `spawn_user`) on CPU `cpu`, an online
+/// one, where it stays: a native app's thread pinned to a CPU
+/// (native/thread.rs). The CPU is woken to run it.
+pub fn spawn_user_on(cpu: usize, name: &'static str, cr3: u64, pid: u32, f: impl FnOnce() + Send + 'static) -> u64 {
+    let id = spawn_for(cpu, name, cr3, pid, USER_STACK_SIZE, f);
+    if cpu != crate::arch::smp::cpu_index() {
+        crate::arch::smp::wake_cpu(cpu);
+    }
+    id
+}
+
 /// A kernel thread on CPU `cpu` (an online one) rather than this one: work
 /// that may keep its CPU a long time without giving it back (a Windows
 /// driver starting, ntos/image.rs) goes where it can't freeze the desktop
 /// on the BSP. The CPU is woken to run it.
+///
+/// A CPU reserved for a native app (perf.cores) gets no kernel work: the
+/// thread goes to the least busy CPU that isn't reserved instead.
 pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> u64 {
+    let _placing = crate::arch::smp::PLACING.lock();
+    let cpu = crate::arch::smp::unreserved_or(cpu, 0);
     let id = spawn_for(cpu, name, 0, 0, STACK_SIZE, f);
     crate::arch::smp::wake_aps();
     id
 }
 
+/// A kernel thread on the page tables at `cr3` (a process's) that will
+/// keep a CPU busy: a ring's poller (native/ring.rs). It goes on the least
+/// busy AP nothing has reserved, never CPU 0 (the desktop's); None, and
+/// nothing started, if there is no such AP. The CPU it went to.
+pub fn spawn_on_free_ap(name: &'static str, cr3: u64, f: impl FnOnce() + Send + 'static) -> Option<usize> {
+    let _placing = crate::arch::smp::PLACING.lock();
+    let free = crate::arch::smp::CPU_ONLINE.load(core::sync::atomic::Ordering::Acquire) & !crate::arch::smp::reserved_mask() & !1;
+    let cpu = crate::arch::smp::least_loaded_in(free)?;
+    spawn_for(cpu, name, cr3, 0, STACK_SIZE, f);
+    if cpu != crate::arch::smp::cpu_index() {
+        crate::arch::smp::wake_cpu(cpu);
+    }
+    Some(cpu)
+}
+
+/// On this CPU, unless it is reserved for another process than `pid`
+/// (perf.cores): then on the least busy CPU that isn't, as `spawn_on`. A
+/// driver's PsCreateSystemThread, for one, may run on an app's reserved CPU.
 fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
-    spawn_for(crate::arch::smp::cpu_index(), name, cr3, pid, stack_size, f)
+    let _placing = crate::arch::smp::PLACING.lock();
+    let here = crate::arch::smp::cpu_index();
+    let cpu = crate::arch::smp::unreserved_or(here, pid);
+    let id = spawn_for(cpu, name, cr3, pid, stack_size, f);
+    if cpu != here {
+        crate::arch::smp::wake_cpu(cpu);
+    }
+    id
 }
 
 /// A thread's stack. Windows code expects kernel addresses in the upper
@@ -566,6 +705,8 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         cr3,
         polling: false,
         seen: 0,
+        wake_at: u64::MAX,
+        wakeup: false,
         nt: NtThread::new(),
         nt_override: 0,
     });
@@ -628,6 +769,64 @@ pub fn idle_yield() -> bool {
     switched
 }
 
+/// Forget a wake that came before the running thread got ready to wait:
+/// call before publishing that it waits (sched/futex.rs), so only a wake
+/// meant for this wait stops `block`. The wake that came with a kill is
+/// kept: `kill_where` sets `kill` and `wakeup` together under this CPU's
+/// lock, so a thread asked to stop just before it began to wait would
+/// otherwise sleep on with nobody left to wake it (seen as a crew worker
+/// that entered veil_wait just after its app's main thread had returned,
+/// keeping the app from ever being torn down).
+pub fn prepare_block() {
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        ct.ensure_boot_thread();
+        let cur = ct.current;
+        if !ct.threads[cur].user.kill {
+            ct.threads[cur].wakeup = false;
+        }
+    });
+}
+
+/// Sleep until `unblock` (or one came since `prepare_block`), a kill, or
+/// TICKS reaches `until`. Can return early for no reason: the caller checks
+/// what it waits for. Call holding no spinlock.
+pub fn block(until: Option<u64>) {
+    let cpu = crate::arch::smp::cpu_index();
+    // No switch means a wake was pending (now used up): the CPU's boot
+    // thread can always run, so there is always a thread to switch to.
+    without_interrupts(|| unsafe { reschedule_until(cpu, State::Blocked, false, until.unwrap_or(u64::MAX)) });
+    reap(cpu);
+}
+
+/// Wake thread `id` on CPU `cpu` from `block` (or make its next `block`
+/// return at once). Nothing happens if it has ended.
+pub fn unblock(cpu: usize, id: u64) {
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let readied = without_interrupts(|| {
+        let mut ct = CPUS[cpu].lock();
+        match ct.threads.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.wakeup = true;
+                if t.state == State::Blocked {
+                    t.state = State::Ready;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    });
+    if readied && cpu != crate::arch::smp::cpu_index() {
+        // It may be halted with nothing else to do.
+        crate::arch::smp::wake_cpu(cpu);
+    }
+}
+
 /// This CPU woke from sleep: every polling thread may look again.
 pub fn woke() {
     let cpu = crate::arch::smp::cpu_index();
@@ -671,7 +870,16 @@ pub fn others_ready() -> bool {
 pub fn preempt_from_timer() {
     let cpu = crate::arch::smp::cpu_index();
     let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
-    let slice = if crate::security::policy::performance() && fg != 0 && current_pid() == fg { FOREGROUND_SLICE_MS } else { USER_SLICE_MS };
+    // The focused program's longer slice is Performance Mode's: its own
+    // mode, so one held in Security Mode keeps the usual slice.
+    let pid = current_pid();
+    let slice = if long_slice(pid) {
+        if crate::arch::smp::reserved_by(cpu) == pid { RESERVED_SLICE_MS } else { FOREGROUND_SLICE_MS }
+    } else if fg != 0 && pid == fg && crate::security::policy::performance_of(fg) {
+        FOREGROUND_SLICE_MS
+    } else {
+        USER_SLICE_MS
+    };
     let due = {
         let ct = CPUS[cpu].lock();
         now_ms().wrapping_sub(ct.slice_start) >= slice
@@ -679,6 +887,44 @@ pub fn preempt_from_timer() {
     if due {
         unsafe { reschedule(cpu, State::Ready, false) };
     }
+}
+
+/// A thread on a CPU's list, as `threads_on` describes it.
+pub struct ThreadInfo {
+    pub id: u64,
+    pub name: &'static str,
+    /// Its process (0: a kernel thread).
+    pub pid: u32,
+    /// The CPU's boot thread (the BSP's executor, an AP's park loop).
+    pub boot: bool,
+    pub state: &'static str,
+}
+
+/// The threads on `cpu` that haven't ended (HW CORES, and whether a CPU
+/// can be reserved: native/hw.rs).
+pub fn threads_on(cpu: usize) -> Vec<ThreadInfo> {
+    if cpu >= MAX_CPUS {
+        return Vec::new();
+    }
+    without_interrupts(|| {
+        let ct = CPUS[cpu].lock();
+        ct.threads
+            .iter()
+            .filter(|t| t.state != State::Dead)
+            .map(|t| ThreadInfo {
+                id: t.id,
+                name: t.name,
+                pid: t.user.pid,
+                boot: t.id == 0,
+                state: match t.state {
+                    State::Ready => "ready",
+                    State::Running => "running",
+                    State::Blocked => "waiting",
+                    State::Dead => "ended",
+                },
+            })
+            .collect()
+    })
 }
 
 /// The running thread's user state. The pointer stays valid while the
@@ -702,6 +948,25 @@ pub fn current_id() -> u64 {
     })
 }
 
+/// The running thread's CPU and its id there (what `unblock` takes).
+pub fn current_ident() -> (usize, u64) {
+    let cpu = crate::arch::smp::cpu_index();
+    without_interrupts(|| {
+        let ct = CPUS[cpu].lock();
+        (cpu, ct.threads.get(ct.current).map_or(0, |t| t.id))
+    })
+}
+
+/// The running thread has been asked to stop, or its process is exiting
+/// (what `take_kill` reports, without clearing it).
+pub fn kill_pending() -> bool {
+    let u = current_user();
+    unsafe {
+        let dying = (*u).dying;
+        (*u).kill || (dying != 0 && (*(dying as *const core::sync::atomic::AtomicBool)).load(core::sync::atomic::Ordering::Acquire))
+    }
+}
+
 /// The running thread's stack (lowest address, one past the highest), if
 /// VEILOS allocated it (the boot stack and per-CPU idle stacks: None).
 pub fn current_stack() -> Option<(u64, u64)> {
@@ -717,6 +982,48 @@ pub fn current_pid() -> u32 {
     unsafe { (*current_user()).pid }
 }
 
+/// The program whose mode the running thread's work takes
+/// (security::policy::performance_here): its own process, or the one a
+/// kernel thread is acting for.
+pub fn mode_pid() -> u32 {
+    let u = current_user();
+    unsafe {
+        match (*u).acting_for {
+            0 => (*u).pid,
+            p => p,
+        }
+    }
+}
+
+/// Run `f` with this thread's work counted as program `pid`'s
+/// (security::policy::performance_here): the reaper closing a finished
+/// program's files writes them in that program's mode. Per thread, so a
+/// wait inside `f` that lets another thread run doesn't lend it the mode.
+pub fn acting_for<T>(pid: u32, f: impl FnOnce() -> T) -> T {
+    let u = current_user();
+    let before = unsafe { core::mem::replace(&mut (*u).acting_for, pid) };
+    let r = f();
+    unsafe { (*current_user()).acting_for = before };
+    r
+}
+
+/// Run `f` with this thread's disk writes going `policy` (a WRITE_* value):
+/// a native app's file written back or through by its grants, not its mode
+/// (native/file.rs, NATIVE_ABI_DESIGN.md §10 perf.writeback). Per thread,
+/// like `acting_for`.
+pub fn with_write_policy<T>(policy: u8, f: impl FnOnce() -> T) -> T {
+    let u = current_user();
+    let before = unsafe { core::mem::replace(&mut (*u).write_policy, policy) };
+    let r = f();
+    unsafe { (*current_user()).write_policy = before };
+    r
+}
+
+/// The running thread's write policy (fs/block.rs).
+pub fn write_policy() -> u8 {
+    unsafe { (*current_user()).write_policy }
+}
+
 /// Set the running thread's kernel stack for syscalls and ring-3 interrupts,
 /// and install it now.
 pub fn set_kernel_entry_stack(top: u64) {
@@ -730,14 +1037,31 @@ pub fn set_kernel_entry_stack(top: u64) {
 
 /// Ask every thread of process `pid`, on any CPU, to end it.
 pub fn kill_pid(pid: u32) {
-    for cpu in CPUS.iter() {
-        without_interrupts(|| {
+    kill_where(|t| t.user.pid == pid);
+}
+
+/// Set the kill flag of every thread `which` picks, waking any that sleep
+/// in `block` so they see it.
+fn kill_where(which: impl Fn(&Thread) -> bool) {
+    let me = crate::arch::smp::cpu_index();
+    for (c, cpu) in CPUS.iter().enumerate() {
+        let readied = without_interrupts(|| {
+            let mut readied = false;
             for t in cpu.lock().threads.iter_mut() {
-                if t.user.pid == pid {
+                if which(t) {
                     t.user.kill = true;
+                    t.wakeup = true;
+                    if t.state == State::Blocked {
+                        t.state = State::Ready;
+                        readied = true;
+                    }
                 }
             }
+            readied
         });
+        if readied && c != me {
+            crate::arch::smp::wake_cpu(c);
+        }
     }
 }
 
@@ -746,15 +1070,7 @@ pub fn kill_thread(id: u64) {
     if id == 0 {
         return;
     }
-    for cpu in CPUS.iter() {
-        without_interrupts(|| {
-            for t in cpu.lock().threads.iter_mut() {
-                if t.id == id {
-                    t.user.kill = true;
-                }
-            }
-        });
-    }
+    kill_where(|t| t.id == id);
 }
 
 /// True (once) if the running thread has been asked to stop, or (every

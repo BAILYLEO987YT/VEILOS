@@ -7,11 +7,15 @@ PCI devices with their resources and message-signaled interrupts, one stack
 per device (see [W2 summary](#w2-summary)). **W3 done (2026-11-24, QEMU):**
 VEILOS has its own dxgkrnl; a display-only driver takes the POST display
 and VEILOS's desktop presents through it (see [W3 summary](#w3-summary)).
-**W4 in progress (2026-11-25):** a vendor driver's .inf is installed
-before it loads, and NVIDIA 581.80's `DriverEntry` succeeds and registers
-as a full WDDM driver; full WDDM adapters get their interrupt and are
-asked for their capabilities and memory segments (see [W4
-progress](#w4-progress)). Next: the test PC, and the primary surface.
+**W4: the desktop runs through NVIDIA's driver on the test PC (2026-12-02,
+GTX 745, 581.80):** it sets the mode and its copy engine presents the
+desktop; choosing the mode at run time through it isn't done (see [W4
+progress](#w4-progress)). **W5: programs' command buffers complete on the
+GPU (2026-12-13),** a first triangle included; recovery from a GPU hang
+(TDR) isn't done (see [W5 progress](#w5-progress)). **W6 in progress
+(2026-12-19):** Direct3D 11 programs that opt in draw and run compute
+shaders on the GTX 745 (see [W6 progress](#w6-progress)). Next: geometry,
+hull and domain shaders, and stream output.
 
 ## Goal
 
@@ -30,12 +34,13 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
 
 ## Where VEILOS is today (honestly)
 
-- **No GPU is driven.** The display is the framebuffer the firmware set up
-  (UEFI GOP or VBE) at the firmware's mode, or the Bochs/QEMU adapter. The GPU
-  only scans that memory out to the monitor. Since W3 a Windows display-only
-  driver can take that framebuffer over and the desktop presents through it,
-  but that is still the CPU copying pixels, not the GPU drawing.
-- **All drawing is on the CPU.** The desktop, `src/gfx/gpu_driver.rs`'s
+- **One GPU is driven, once its driver is loaded.** With NVIDIA's driver
+  loaded (`DRIVER LOAD`), the GTX 745 shows the desktop and runs Direct3D 11
+  programs that ask for it (`VEIL_D3D11=gpu`). No other card has been tried.
+  Without a driver the display is the framebuffer the firmware set up (UEFI
+  GOP or VBE) at the firmware's mode, or the Bochs/QEMU adapter, and the GPU
+  only scans that memory out to the monitor.
+- **All other drawing is on the CPU.** The desktop, `src/gfx/gpu_driver.rs`'s
   command queue and `src/gfx/lgpu.rs` (the "logical GPU": a renderer that
   splits pixel work over every core) run on the CPU. So do Win32 Direct3D
   9/11 and OpenGL (`win32/d3d9`, `win32/d3d11`, `win32/opengl32` →
@@ -57,7 +62,8 @@ Windows programs, so the user-mode half of a Windows driver fits what it has.
   registration through displib, adapter PnP, the DxgkCb callbacks, the VidPN
   objects, and presenting. Since W4 a driver package's .inf is installed
   before the driver loads, and NVIDIA's `nvlddmkm.sys` `DriverEntry`
-  succeeds; starting it on a GTX 745 is the next test.
+  and `StartDevice` succeed on a GTX 745. W5 added programs' devices,
+  allocations, GPU address spaces and command submission through D3DKMT.
 
 ## What a Windows display driver needs
 
@@ -1161,6 +1167,162 @@ Tests:
 
 Still not on the GPU: geometry, hull and domain shaders, stream output,
 DrawAuto, and unordered access views on the graphics stages.
+
+### W6e: geometry shaders, stream output and tessellation (2026-12-21)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Geometry shaders** (`pfnCreateGeometryShader`), with their signatures
+  taken from the shader's signature chunks.
+- **Stream output** (`pfnCreateGeometryShaderWithStreamOutput`). Each
+  declaration entry becomes the register holding its semantic (in its
+  stream) and those components, counted from the element's first
+  component as the software path does. A gap is
+  `D3D10_SO_DDI_REGISTER_INDEX_DENOTING_GAP`. A vertex shader's code is
+  given as no program, meaning a geometry shader that passes vertices on,
+  as the runtime does. `SOSetTargets` goes to the driver at the next draw
+  (`pfnSoSetTargets`). An offset the program set is sent once; after that
+  draw the targets go on from where it left them. `DrawAuto` is
+  `pfnDrawAuto`.
+- **Hull and domain shaders** (`pfnCreateHullShader`,
+  `pfnCreateDomainShader`, sized by `pfnCalcPrivateTessellationShaderSize`),
+  with input, output and patch constant signatures. The parser now reads
+  the patch constant signature (PCSG/PSG1) and each output element's
+  stream (OSG5).
+- **Every graphics stage's bindings:** constant buffers, shader resource
+  views and samplers are now set for the hull, domain and geometry stages
+  as well as the vertex and pixel ones. Each stage gets the default sampler
+  where its shader samples an empty slot.
+
+The PC test found one mistake. A signature chunk names a tessellation
+factor by its kind, with the semantic index telling the edges apart
+(`D3D_NAME_FINAL_TRI_EDGE_TESSFACTOR` is 13 for all three). The DDI uses
+the bytecode's names, one for each factor (`D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR`
+and the rest, 17-19). Passed through unchanged, they left the driver with
+no tessellation factors, and it dropped every patch. `sig_entries` now maps
+them by semantic index: quad edges 11-14, quad insides 15-16, triangle
+edges 17-19, triangle inside 20, line detail and density 21 and 22.
+
+Tests:
+
+- **QEMU:** `dx1`-`dx7` pass 84 of 84 on the software renderer, and `dxg1`
+  passes. `dx5`'s streamed values are WARP's. The GPU path fails cleanly
+  with no GPU, and with K4.
+- **GTX 745 (2026-12-21):** `dx5 gpu` (point sprites, exploded triangles,
+  adjacency, stream output from a vertex shader and from a geometry shader,
+  DrawAuto, appending across draws) and `dx6 gpu` (triangle and quad
+  patches, integer and fractional odd partitioning, factors from a constant
+  buffer) pass 12 of 12. Both of `dx5`'s streamed buffers equal WARP's.
+  `dx4 gpu` also passes 12 of 12 again, with no crash after W6d's SSE fix.
+
+Left for W6f: unordered access views on the graphics stages.
+
+### W6f: unordered access views in draws, and append buffers' counts (2026-12-22)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Unordered access views on the drawing stages.** They go to the driver
+  with the render targets (`pfnSetRenderTargets`), in the slots after them:
+  the views set, their starting counts, and the range of slots that
+  changed, emptied ones included. A draw may have no render target at all.
+- **Starting counts** for append and counter views, for draws and
+  dispatches. Like a stream output offset, a count goes to the driver once,
+  with the next draw or dispatch, and the view then goes on from there. On
+  a deferred context only the first command recorded after the call has it.
+- **CopyStructureCount** (`pfnCopyStructureCount`), also on deferred
+  contexts.
+- **Windows' binding rules**, checked against Windows itself:
+  `OMSetRenderTargets` takes every drawing-stage view off, and the longer
+  call empties the slots outside its range. Setting an unordered access
+  view takes off shader resource views, and the other pipeline's unordered
+  access views, that share a subresource with it. A shader resource view of
+  something set for writing isn't set.
+
+Two mistakes in earlier slices came up on the way:
+
+- A draw or dispatch that read one level of a texture and wrote another
+  didn't tell the driver that the level it read had just been written
+  (`pfnShaderResourceViewReadAfterWriteHazard`).
+- Setting the same stream output offset twice in a row, with a draw
+  between, was taken as no change, so the second draw appended.
+
+The software renderer still has no unordered access views in draws, and
+its append buffers no counts.
+
+Tests:
+
+- **`dxg3`** (`win32/tests/w43`), for GPUs only. It passes on Windows, on a
+  GPU and on WARP.
+- **QEMU:** `dx1`-`dx7` pass 84 of 84 on the software renderer, and `dxg1`
+  passes. `dxg3` fails cleanly with no GPU, and with K4, which unloads.
+- **GTX 745 (2026-12-22):** `dxg3` passes all nine checks, and `dx4 gpu` and
+  `dx5 gpu` pass 12 of 12 again.
+
+## A second monitor
+
+A Windows display driver can show up to two outputs of its adapter
+(`MAX_OUTPUTS`, `dxgk/mod.rs`), each with its own part of the desktop:
+
+- **Which outputs.** The monitors connected when the driver loads, no more
+  than the driver has sources. The one whose EDID prefers the firmware's
+  mode is source 0 and keeps that mode. The next is source 1, in the mode
+  its own EDID prefers, or 1920x1080 if that needs over 16 MiB (a 4K TV). A
+  second monitor without an EDID isn't shown. There is no hot-plug yet.
+- **Mode set** (`vidpn.rs`, `vidmm.rs`). One VidPN has a path per output.
+  Each path's modes are pinned in turn, since one can narrow the next, and
+  `SetTimingsFromVidPn` gets all the paths at once (`CommitVidPn` is called
+  once per source). Each source has its own primary, one after the other in
+  video memory. If two outputs don't work together, the first is shown
+  alone.
+- **Presents** (`gpummu.rs`). Each output has its own staging surface and
+  primary in the present engine's address space, now two leaf tables.
+- **Desktop** (`gfx/graphics.rs`). Source 1 is a new head, placed right of
+  the others unless `/etc/display.cfg` says otherwise. The GUI loop adds it
+  and takes it away when the driver stops, as it does a change made in
+  Settings.
+
+WDDM 1.x drivers (`gpu.rs`) still show one output.
+
+Tests (2026-12-22):
+
+- **QEMU:** `k3two.sys` is K3 built with a second, 800x600 output, whose
+  picture goes to a spare part of QEMU's video memory where a test can read
+  it. The desktop spans both outputs, `DISPLAYS` lists both, and unloading
+  leaves one display. Loading it again works. K3 and K4 still load, show the
+  desktop and unload.
+- **GTX 745 with one monitor:** works as before; `dxg3` passes 9 of 9 and
+  `dx4 gpu` 12 of 12.
+- **Not tried yet:** two monitors on the GTX 745. The two-path
+  `SetTimingsFromVidPn` and the present engine's second output have never
+  run on hardware, and QEMU doesn't reach them.
+
+## HDMI and DisplayPort sound
+
+A graphics card's sound is an HD Audio function of its own (01:00.1 on the
+GTX 745), which VEILOS's own driver plays on (`drivers/audio.rs`):
+
+- **When.** Once a full WDDM driver has set its mode (`gpu_display_started`),
+  the GUI loop wakes the function and binds it. Until then it's left asleep,
+  so the display driver's start is as it was without it. It stops before the
+  display driver does.
+- **Which monitor.** The display driver tells the card's codec about the
+  monitor (the ELD: its name, how it's connected, the formats it takes). An
+  output is listed only while a monitor that takes sound is there.
+- **Playing.** 48 kHz 16-bit stereo, with the audio infoframe set by the
+  codec's HDMI verbs.
+- **Choosing.** Sound goes to one device at a time, the onboard one unless
+  another is chosen (`SOUND OUTPUT`, or the volume flyout). The choice is
+  kept by the output's name, so it's used again when that monitor is back.
+
+Tests (2026-12-22):
+
+- **GTX 745:** `SOUND TEST` was heard from the headphone jack of an HDMI
+  monitor (Lenovo T24i-2L), and the log shows the card playing at 48 kHz.
+- **QEMU:** with two sound cards, each recorded to a file, the test tone is
+  only in the chosen one's, left then right.
+- **Not tried yet:** DisplayPort, plugging the monitor in or out while
+  running, unloading NVIDIA's driver and sleep with HDMI sound on. Surround
+  sound and compressed formats aren't there.
 
 ## W1 record
 
