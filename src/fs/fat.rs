@@ -346,7 +346,7 @@ impl FatFileSystem {
         let done = f(&mut v).and_then(|t| v.merge().map(|_| t));
         match done {
             Ok(t) => {
-                if let Some(j) = st.journal.as_mut().filter(|_| !lazy && !performance()) {
+                if let Some(j) = st.journal.as_mut().filter(|_| !lazy && !crate::fs::block::write_back_here()) {
                     j.commit(dev)?;
                 }
                 Ok(t)
@@ -684,6 +684,22 @@ impl Vol<'_> {
         if self.dev.read_sectors(lba, 1, buf.as_mut_ptr() as u64) { Ok(buf) } else { Err(VfsError::ReadError) }
     }
 
+    /// Metadata sectors from `lba` on, with one command. Not simply a read of
+    /// the disk: the journal may hold newer ones.
+    fn read_run(&self, lba: u64, buf: &mut [u8]) -> Result<(), VfsError> {
+        if !self.dev.read_sectors(lba, (buf.len() / SECTOR) as u32, buf.as_mut_ptr() as u64) {
+            return Err(VfsError::ReadError);
+        }
+        for (k, to) in buf.chunks_exact_mut(SECTOR).enumerate() {
+            let l = lba + k as u64;
+            let newer = self.staged.get(&l).map(|s| &**s).or_else(|| self.st.journal.as_ref().and_then(|j| j.get(l)));
+            if let Some(s) = newer {
+                to.copy_from_slice(s);
+            }
+        }
+        Ok(())
+    }
+
     /// Change a metadata sector (for the FAT, the first copy's; the others follow).
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR]) -> Result<(), VfsError> {
         if self.journaled() {
@@ -848,16 +864,7 @@ impl Vol<'_> {
         while off < end {
             let sectors = (end - off).div_ceil(SECTOR).min(RUN);
             let lba = self.fs.reserved as u64 + (off / SECTOR) as u64;
-            if !self.dev.read_sectors(lba, sectors as u32, buf.as_mut_ptr() as u64) {
-                return Err(VfsError::ReadError);
-            }
-            for k in 0..sectors {
-                let l = lba + k as u64;
-                let newer = self.staged.get(&l).map(|s| &**s).or_else(|| self.st.journal.as_ref().and_then(|j| j.get(l)));
-                if let Some(s) = newer {
-                    buf[k * SECTOR..(k + 1) * SECTOR].copy_from_slice(s);
-                }
-            }
+            self.read_run(lba, &mut buf[..sectors * SECTOR])?;
             let n = (sectors * SECTOR).min(end - off);
             for i in (0..n).step_by(width) {
                 if (off + i) / width < 2 {
@@ -873,16 +880,44 @@ impl Vol<'_> {
 
     /// The clusters of the chain starting at `start` (empty for 0).
     fn chain(&self, start: u32) -> Result<Vec<u32>, VfsError> {
+        // A long chain mostly runs on through the FAT: once it has gone from
+        // one sector to the next, those that follow are read along, one
+        // command for what would take a hundred. (More at a time than the
+        // disk's cache takes: it would push out all the cache is for.)
+        const AHEAD: u32 = 128;
+        let fs = self.fs;
+        let width = match fs.fat_type {
+            FatType::Fat12 => 0,
+            FatType::Fat16 => 2,
+            FatType::Fat32 => 4,
+        };
         let mut out = Vec::new();
+        // FAT sectors read, and the first one's number within the FAT.
+        let (mut held, mut from) = (Vec::new(), 0u32);
+        let mut last = u32::MAX - 1;
         let mut c = start;
-        while self.fs.valid_cluster(c) {
-            if out.len() > self.fs.cluster_count as usize {
+        while fs.valid_cluster(c) {
+            if out.len() > fs.cluster_count as usize {
                 crate::serial_println!("[FAT] cluster chain loop at {}", start);
                 return Err(VfsError::ReadError);
             }
             out.push(c);
-            let next = self.fat_get(c)?;
-            if self.fs.is_end(next) {
+            let next = if width == 0 {
+                self.fat_get(c)?
+            } else {
+                let sector = fs.fat_offset(c) / SECTOR as u32;
+                if sector < from || sector >= from + (held.len() / SECTOR) as u32 {
+                    let long = out.len() * width > SECTOR && sector == last + 1;
+                    let n = if long { AHEAD.min(fs.sectors_per_fat.saturating_sub(sector)).max(1) } else { 1 };
+                    held.resize(n as usize * SECTOR, 0u8);
+                    self.read_run((fs.reserved + sector) as u64, &mut held)?;
+                    from = sector;
+                }
+                last = sector;
+                let i = fs.fat_offset(c) as usize - from as usize * SECTOR;
+                if width == 2 { le16(&held, i) as u32 } else { le32(&held, i) & 0x0FFF_FFFF }
+            };
+            if fs.is_end(next) {
                 break;
             }
             c = next;
@@ -1438,14 +1473,10 @@ impl FatFileSystem {
     /// this is for what was left for later (`mutate`'s `lazy`).
     fn log(&self, dev: &dyn BlockDevice) -> Result<(), VfsError> {
         match &mut self.state.lock().journal {
-            Some(j) if !performance() => j.commit(dev),
+            Some(j) if !crate::fs::block::write_back_here() => j.commit(dev),
             _ => Ok(()),
         }
     }
-}
-
-fn performance() -> bool {
-    crate::security::policy::performance()
 }
 
 /// A FAT date and time as a FILETIME (100 ns since 1601).
@@ -1551,8 +1582,14 @@ impl FileSystem for FatFileSystem {
         let mut st = self.state.lock();
         // Nothing was written, and the header says clean already (it doesn't
         // after a check: this volume was found open).
-        let done = !st.in_use && st.journal.as_ref().is_none_or(|j| j.clean);
-        if st.mode == Mode::Unprepared || done || self.vvfat || dev.volatile() {
+        if st.mode == Mode::Unprepared || self.vvfat || dev.volatile() {
+            return Ok(());
+        }
+        let clean = match &st.journal {
+            Some(j) => j.clean,
+            None => self.marked_clean(dev, &mut st)?,
+        };
+        if !st.in_use && clean {
             return Ok(());
         }
         if let Some(j) = &mut st.journal {

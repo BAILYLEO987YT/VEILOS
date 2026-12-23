@@ -43,8 +43,10 @@ fn name(rng: &mut Rng, n: usize) -> String {
 }
 
 /// `full`: the volume has little room left. `big`: some files long enough to
-/// need more than one journal record.
-pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool) -> Work {
+/// need several journal records. `tight`: about 150 KiB free, so clusters
+/// (and folders') are used again as soon as they're free.
+pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool, tight: bool) -> Work {
+    let full = full || tight;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut tree: Tree = crate::read_tree_vfs();
     let mut w = Work { after: vec![tree.clone()], names: vec!["start".into()], loose: Vec::new(), errors: 0, unjournaled: false };
@@ -62,12 +64,14 @@ pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool) -> Work {
             1..=5 => rng.below(700),
             6..=9 => rng.below(20_000),
             10 => rng.below(150_000),
-            _ if big => 4_500_000 + rng.below(3_000_000),
+            _ if big => 4_500_000 + rng.below(12_000_000),
             _ => rng.below(300_000),
         };
+        // Folders come and go often there, to be made into files.
+        let (len, kind) = if tight { (len % 40_000, [rng.below(100), 57 + rng.below(9)][(rng.below(3) == 0) as usize]) } else { (len, rng.below(100)) };
         let mut lazy = false;
         let what;
-        let ok = match (rng.below(100), some) {
+        let ok = match (kind, some) {
             (0..=29, _) | (_, None) => {
                 let p = format!("{dir}/{}", name(&mut rng, n));
                 let d = data(&mut rng, len);
@@ -122,7 +126,10 @@ pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool) -> Work {
                         }
                         r
                     }
-                    None => true,
+                    None => {
+                        lazy = true; // nothing done, so nothing logged
+                        true
+                    }
                 }
             }
             (66..=74, Some(p)) => {
@@ -215,7 +222,8 @@ pub fn run(log: &Log, seed: u64, ops: usize, big: bool, full: bool) -> Work {
         if !ok {
             w.errors += 1;
         }
-        if !lazy {
+        // An operation that was refused logs nothing either.
+        if !lazy && ok && !what.starts_with("rename folder") {
             log.lock().unwrap().push(Event::Logged(n));
         }
         w.after.push(tree.clone());

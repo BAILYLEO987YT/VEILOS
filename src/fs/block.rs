@@ -432,6 +432,17 @@ pub fn forget_writer(pid: u32) {
     }
 }
 
+/// Whether what the running thread writes may wait in the cache (Performance
+/// Mode's write-back) rather than go to the drive at once: see `Disk::write`.
+/// The FAT driver's journal goes by it too.
+pub fn write_back_here() -> bool {
+    match crate::sched::kthread::write_policy() {
+        crate::sched::kthread::WRITE_THROUGH => false,
+        crate::sched::kthread::WRITE_BACK => true,
+        _ => crate::security::policy::performance_here(),
+    }
+}
+
 /// Every disk, for write-back.
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -535,11 +546,7 @@ impl Disk {
     /// only with the perf.writeback grant or in a scratch folder.
     pub fn write(&self, lba: u64, buf: &[u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
-        let perf = match crate::sched::kthread::write_policy() {
-            crate::sched::kthread::WRITE_THROUGH => false,
-            crate::sched::kthread::WRITE_BACK => true,
-            _ => crate::security::policy::performance_here(),
-        };
+        let perf = write_back_here();
         count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         let mut d = self.inner.lock();
         if !d.may_write(lba, count as u64) {

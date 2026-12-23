@@ -14,7 +14,7 @@
 //!   - for some, the same again with a cut during the recovery.
 //!
 //!   fscrash sim IMAGE [--perf] [--seed N] [--ops N] [--big] [--full]
-//!                     [--unjournaled] [--every N] [--part I/N] [--verbose]
+//!                     [--tight] [--unjournaled] [--every N] [--samples N] [--part I/N] [--verbose]
 //!   fscrash damage IMAGE [--seed N] [--rounds N]    random damage, repaired
 //!   fscrash recover IMAGE [--at SECTOR] [--tree]    what a start does
 //!   fscrash count IMAGE [--perf]                    writes and flushes per operation
@@ -24,7 +24,7 @@ extern crate alloc;
 mod shims;
 mod disk;
 mod work;
-pub use shims::{drivers, gui, mm, security, sys, vsh};
+pub use shims::{drivers, gui, mm, nt, sched, security, sys, vsh};
 
 pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/fs.rs"));
@@ -100,7 +100,11 @@ fn same(w: &Work, got: &Tree, j: usize, lo: usize, hi: usize) -> Result<(), Stri
                 }
                 let versions: Vec<&Rc<Vec<u8>>> = (lo..=hi).flat_map(|k| w.after[k].values()).filter_map(|x| match x { Node::File(f, d) if f == id => Some(d), _ => None }).collect();
                 for (i, s) in b.chunks(512).enumerate() {
-                    let known = versions.iter().any(|v| v.get(i * 512..(i * 512 + s.len()).min(v.len())).is_some_and(|x| x == &s[..x.len()] && s[x.len()..].iter().all(|&b| b == 0)));
+// Past a version's end its last cluster is filled with zeros.
+                    let known = versions.iter().any(|v| {
+                        let x = &v[(i * 512).min(v.len())..(i * 512 + s.len()).min(v.len())];
+                        x == &s[..x.len()] && s[x.len()..].iter().all(|&b| b == 0)
+                    });
                     if !known {
                         return Err(format!("{p}: sector {i} is from no version of it"));
                     }
@@ -179,9 +183,14 @@ fn record(image: &str, a: &Args) -> (Vec<Event>, Work, usize) {
     block::mount_disk(d);
     block::choose_root();
     assert!(block::root_mounted(), "the image has no VEILOS volume");
+    if a.flag("--tight") {
+        // Part of making the volume: not cut (`sim`).
+        let free = VFS.free_bytes("/").unwrap() as usize;
+        VFS.write_file("/KEEP3.BIN", &vec![7; free - 150_000]).unwrap();
+    }
     let _ = block::flush_all();
     let ready = log.lock().unwrap().len();
-    let mut w = work::run(&log, a.num("--seed", 1) as u64, a.num("--ops", 150), a.flag("--big"), a.flag("--full"));
+    let mut w = work::run(&log, a.num("--seed", 1) as u64, a.num("--ops", 150), a.flag("--big"), a.flag("--full"), a.flag("--tight"));
     w.unjournaled = a.flag("--unjournaled");
     let _ = std::fs::remove_file(&tmp);
     (std::mem::take(&mut *log.lock().unwrap()), w, ready)
@@ -192,6 +201,7 @@ fn sim(image: &str, a: &Args) -> i32 {
     let (events, w, ready) = record(image, a);
     let (part, parts) = a.get("--part").map_or((0, 1), |p| { let (i, n) = p.split_once('/').unwrap(); (i.parse().unwrap(), n.parse::<usize>().unwrap()) });
     let every = a.num("--every", 1);
+    let samples = a.num("--samples", 2);
     let perf = a.flag("--perf");
     let tmp = format!("{image}.cut{}", std::process::id());
     std::fs::copy(image, &tmp).unwrap();
@@ -217,10 +227,10 @@ fn sim(image: &str, a: &Args) -> i32 {
             Event::Write(lba, data) => loose.extend(data.chunks(512).enumerate().map(|(i, s)| (lba + i as u64, s))),
         }
         point += 1;
-        if point % (parts * every) != part * every {
+        if point % (parts * every) != part * every || (a.flag("--tight") && at < ready) {
             continue;
         }
-        for variant in 0..4 {
+        for variant in 0..2 + samples {
             // Nothing of the loose, all of it, or some in any order (one
             // sector written twice: the later or the earlier may have made it).
             let mark = dev.mark();
@@ -280,7 +290,7 @@ fn sim(image: &str, a: &Args) -> i32 {
     std::println!(
         "{} seed {} part {part}/{parts}{}{}: {} operations ({} refused), {} writes and flushes; {tried} cuts and {nested} during recovery, {failed} failed ({:.0} s)",
         if perf { "performance" } else { "security   " }, a.num("--seed", 1),
-        if a.flag("--big") { " big" } else { "" }, if a.flag("--full") { " full" } else { "" },
+        if a.flag("--big") { " big" } else { "" }, if a.flag("--full") { " full" } else if a.flag("--tight") { " tight" } else { "" },
         w.after.len() - 1, w.errors, events.iter().filter(|e| matches!(e, Event::Write(..) | Event::Flush)).count(), t0.elapsed().as_secs_f32()
     );
     (failed > 0) as i32

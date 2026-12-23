@@ -280,7 +280,9 @@ impl VfsFile {
     }
     fn sealed(&self) -> Result<(), VfsError> {
         let mount = Arc::as_ptr(&self.mount) as usize;
-        let st = self.state.lock();
+        let mut st = self.state.lock();
+        // Replaced by its path since: it starts elsewhere now.
+        self.mount.fs.size(&*self.mount.device, &mut st);
         let (path, first) = (&st.path, st.first);
         // A filesystem that writes in place (FAT) is matched by where the
         // file is as well, so a handle opened before a rename still can't

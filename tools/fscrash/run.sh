@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 export BIN="${CARGO_TARGET_DIR:-$here/target}/release/fscrash"
 
 # The volumes: FAT32 as tools/mkdisk.py makes it, FAT16, FAT32 with 4 KiB
-# clusters, one with about 1 MiB free besides its journal, and one with no
+# clusters, a small one for the tight runs, one with about 1 MiB free besides its journal, and one with no
 # room for a journal (there only what fsck.fat says counts: --unjournaled).
 cd "$work" || exit 2
 mkdir -p src/sub ball
@@ -30,6 +30,7 @@ export MTOOLS_SKIP_CHECK=1
 {
     python3 "$repo/tools/mkdisk.py" f32.img --size 40M --from src
     truncate -s 20M f16.img && mkfs.fat -F16 -s 4 f16.img && mcopy -i f16.img -s src/* ::/
+    truncate -s 8M small.img && mkfs.fat -F16 -s 2 small.img && mcopy -i small.img -s src/* ::/
     truncate -s 270M f4k.img && mkfs.fat -F32 -s 8 f4k.img && mcopy -i f4k.img -s src/* ::/
     truncate -s 12M full.img && mkfs.fat -F16 -s 2 full.img && mcopy -i full.img -s ball/* ::/
     truncate -s 12M tiny.img && mkfs.fat -F16 -s 2 tiny.img && mcopy -i tiny.img -s tiny/* ::/
@@ -43,6 +44,7 @@ jobs() {
             echo "sim f16.img --seed ${s}2 --ops 250 --every $every $m"
             echo "sim f32.img --seed ${s}3 --ops 60 --big --every $every $m"
             echo "sim full.img --seed ${s}4 --ops 200 --full --every $every $m"
+            echo "sim small.img --seed ${s}7 --ops 300 --tight --samples 6 --every $every $m"
             echo "sim tiny.img --seed ${s}6 --ops 100 --full --unjournaled --every $every $m"
             echo "sim f4k.img --seed ${s}5 --ops 150 --every $every $m"
         done

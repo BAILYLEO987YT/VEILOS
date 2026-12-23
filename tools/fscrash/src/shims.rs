@@ -47,10 +47,28 @@ pub mod security {
         use std::sync::atomic::{AtomicBool, Ordering};
         pub static PERFORMANCE: AtomicBool = AtomicBool::new(false);
         pub fn performance() -> bool { PERFORMANCE.load(Ordering::Relaxed) }
+        pub fn performance_here() -> bool { performance() }
+        pub fn any_performance() -> bool { performance() }
     }
     pub mod access {
         pub fn note_renamed(_: &str, _: &str) {}
         pub fn note_deleted(_: &str) {}
+        pub const MESH_CACHE: &str = "/var/cache/mesh";
+        pub const MESH_SHARED: &str = "/home/shared";
+    }
+}
+pub mod sched {
+    pub mod kthread {
+        pub const WRITE_THROUGH: u8 = 1;
+        pub const WRITE_BACK: u8 = 2;
+        pub fn write_policy() -> u8 { 0 }
+        pub fn mode_pid() -> u32 { 0 }
+    }
+}
+pub mod nt {
+    pub mod file {
+        pub fn before_rename(_: &str) {}
+        pub fn follow_rename(_: &str, _: &str) {}
     }
 }
 pub mod sys {
