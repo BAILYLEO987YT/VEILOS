@@ -32,7 +32,8 @@ static THREADS: AtomicU64 = AtomicU64::new(0);
 
 fn lock_tls() {
     while TLS_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
+        // Held while a DLL is loaded, perhaps by a thread waiting for this CPU.
+        unsafe { crate::NtYieldExecution() };
     }
 }
 

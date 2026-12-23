@@ -3,10 +3,11 @@
 //! -shlwapi-legacy, api-ms-win-shcore-*), hosted here until combase,
 //! shlwapi and shcore exist.
 //!
-//! COM initializes, allocates its task memory and makes GUIDs, but has no
-//! classes registered: CoCreateInstance answers REGDB_E_CLASSNOTREG, and
-//! programs take their fallbacks (a file dialog through GetOpenFileName,
-//! say). WinRT likewise has strings but no activatable classes.
+//! COM's classes are those of VEILOS's DLLs (`CLASSES`) and any in-process
+//! ones programs register; for others CoCreateInstance answers
+//! REGDB_E_CLASSNOTREG. A class is used on the thread that asks: there are no
+//! proxies between apartments, and no classes in other processes. WinRT has
+//! strings but no activatable classes.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,6 +21,8 @@ const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
 const E_INVALIDARG: HResult = 0x8007_0057u32 as i32;
 const E_OUTOFMEMORY: HResult = 0x8007_000Eu32 as i32;
 const E_FAIL: HResult = 0x8000_4005u32 as i32;
+const E_POINTER: HResult = 0x8000_4003u32 as i32;
+const CO_E_ERRORINDLL: HResult = 0x8004_01F9u32 as i32;
 const REGDB_E_CLASSNOTREG: HResult = 0x8004_0154u32 as i32;
 
 // -----| COM |-----
@@ -193,22 +196,91 @@ unsafe fn no_winrt_class(name: usize) {
     no_class(alloc::string::String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n as usize) }));
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn CoCreateInstance(clsid: *const [u8; 16], _outer: usize, _ctx: u32, _iid: *const u8, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
+/// The classes VEILOS's own DLLs have.
+const CLASSES: &[([u8; 16], &str)] = &[
+    // MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+    ([0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E], "mmdevapi.dll"),
+    // FileOpenDialog {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    ([0x9C, 0x5A, 0x1C, 0xDC, 0x8A, 0xE8, 0xDE, 0x4D, 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7], "comdlg32.dll"),
+    // FileSaveDialog {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+    ([0xF3, 0xE2, 0xB4, 0xC0, 0x21, 0xBA, 0x73, 0x47, 0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B], "comdlg32.dll"),
+    // FileOperation {3AD05575-8857-4850-9277-11B85BDB8E09}
+    ([0x75, 0x55, 0xD0, 0x3A, 0x57, 0x88, 0x50, 0x48, 0x92, 0x77, 0x11, 0xB8, 0x5B, 0xDB, 0x8E, 0x09], "shell32.dll"),
+];
+
+/// The DLL with a class: VEILOS's own, or the one a program registered under
+/// HKEY_CLASSES_ROOT\CLSID\{...}\InprocServer32.
+unsafe fn server(clsid: *const [u8; 16]) -> Option<alloc::vec::Vec<u16>> {
+    if let Some((_, dll)) = CLASSES.iter().find(|(id, _)| id == unsafe { &*clsid }) {
+        return Some(dll.encode_utf16().chain([0]).collect());
     }
-    unsafe { no_clsid(clsid) };
-    REGDB_E_CLASSNOTREG
+    const HKEY_CLASSES_ROOT: Handle = 0xFFFF_FFFF_8000_0000;
+    const RRF_RT_REG_SZ: u32 = 2; // and REG_EXPAND_SZ, expanded
+    let mut id = [0u16; 39];
+    unsafe { StringFromGUID2(clsid, id.as_mut_ptr(), 39) };
+    let key: alloc::vec::Vec<u16> = "CLSID\\".encode_utf16().chain(id[..38].iter().copied()).chain("\\InprocServer32\0".encode_utf16()).collect();
+    let mut path = alloc::vec![0u16; 1024];
+    let mut size = 2048u32;
+    let r = unsafe { crate::registry::RegGetValueW(HKEY_CLASSES_ROOT, key.as_ptr(), core::ptr::null(), RRF_RT_REG_SZ, core::ptr::null_mut(), path.as_mut_ptr() as *mut u8, &mut size) };
+    (r == 0 && path[0] != 0).then_some(path)
 }
 
+/// Is the thread in an apartment, its own or the one all share?
+fn in_apartment() -> bool {
+    let own = unsafe { *apartment() };
+    own != 0 || IN_MTA.load(Ordering::Relaxed) != 0
+}
+
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const IID_CLASS_FACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+
 #[no_mangle]
-pub unsafe extern "system" fn CoGetClassObject(clsid: *const [u8; 16], _ctx: u32, _info: usize, _iid: *const u8, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
+pub unsafe extern "system" fn CoCreateInstance(clsid: *const [u8; 16], outer: usize, ctx: u32, iid: *const u8, out: *mut usize) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
     }
-    unsafe { no_clsid(clsid) };
-    REGDB_E_CLASSNOTREG
+    unsafe { *out = 0 };
+    let mut factory = 0usize;
+    let hr = unsafe { CoGetClassObject(clsid, ctx, 0, IID_CLASS_FACTORY.as_ptr(), &mut factory) };
+    if hr < 0 {
+        return hr;
+    }
+    type Create = unsafe extern "system" fn(usize, usize, *const u8, *mut usize) -> HResult;
+    type Release = unsafe extern "system" fn(usize) -> u32;
+    unsafe {
+        let vtbl = *(factory as *const *const usize);
+        let hr = core::mem::transmute::<usize, Create>(*vtbl.add(3))(factory, outer, iid, out);
+        core::mem::transmute::<usize, Release>(*vtbl.add(2))(factory);
+        hr
+    }
+}
+
+/// A class's factory, from its DLL's DllGetClassObject. The DLL stays loaded.
+#[no_mangle]
+pub unsafe extern "system" fn CoGetClassObject(clsid: *const [u8; 16], ctx: u32, _info: usize, iid: *const u8, out: *mut usize) -> HResult {
+    if out.is_null() || clsid.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = 0 };
+    if !in_apartment() {
+        return CO_E_NOTINITIALIZED;
+    }
+    let Some(dll) = (if ctx & CLSCTX_INPROC_SERVER != 0 { unsafe { server(clsid) } } else { None }) else {
+        unsafe { no_clsid(clsid) };
+        return REGDB_E_CLASSNOTREG;
+    };
+    type Get = unsafe extern "system" fn(*const [u8; 16], *const u8, *mut usize) -> HResult;
+    unsafe {
+        let module = crate::module::LoadLibraryW(dll.as_ptr());
+        if module == 0 {
+            return 0x8007_0000u32 as i32 | (crate::GetLastError() & 0xFFFF) as i32;
+        }
+        let get = crate::module::GetProcAddress(module, c"DllGetClassObject".as_ptr() as *const u8);
+        if get == 0 {
+            return CO_E_ERRORINDLL;
+        }
+        core::mem::transmute::<usize, Get>(get)(clsid, iid, out)
+    }
 }
 
 #[no_mangle]
@@ -271,6 +343,9 @@ pub unsafe extern "system" fn PropVariantClear(pv: *mut u8) -> HResult {
     if vt == 31 || vt == 30 {
         // VT_LPWSTR, VT_LPSTR
         CoTaskMemFree(unsafe { *(pv.add(8) as *const *mut u8) });
+    } else if vt == 65 {
+        // VT_BLOB: its size, then where it is.
+        CoTaskMemFree(unsafe { *(pv.add(16) as *const *mut u8) });
     }
     unsafe { core::ptr::write_bytes(pv, 0, 24) };
     S_OK

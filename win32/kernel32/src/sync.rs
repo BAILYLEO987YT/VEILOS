@@ -19,6 +19,18 @@ fn yield_cpu() {
     unsafe { crate::NtYieldExecution() };
 }
 
+/// Once round a loop that waits for another thread to let go of a lock:
+/// `spins` counts them. After a while each gives up the CPU, which the thread
+/// that holds the lock may be waiting for (it may be a less urgent one).
+pub(crate) fn wait_a_turn(spins: &mut u32) {
+    *spins += 1;
+    if *spins > 64 {
+        yield_cpu();
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 // -----| critical sections |-----
 
 /// RTL_CRITICAL_SECTION (40 bytes): DebugInfo, LockCount, RecursionCount,

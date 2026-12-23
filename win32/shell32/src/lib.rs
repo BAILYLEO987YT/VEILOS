@@ -1,8 +1,9 @@
 //! VEILOS `shell32.dll`: the shell basics programs reach for (WIN32_DESIGN.md,
 //! G4): the About box, files dropped on a window (WM_DROPFILES), known and
 //! special folders (all in the user's home), ShellExecute for programs,
-//! CommandLineToArgvW, icon extraction, and the shell's COM entry points
-//! (no shell items: they answer E_NOTIMPL, and programs fall back).
+//! CommandLineToArgvW, icon extraction, and files and folders as shell items
+//! (item.rs), which IFileOperation moves, copies and deletes (operation.rs). ID
+//! lists aren't here.
 
 #![no_std]
 
@@ -11,6 +12,10 @@ extern crate alloc;
 #[path = "../../dllrt.rs"]
 #[allow(dead_code)]
 mod dllrt;
+#[path = "../../dwrite/src/com.rs"]
+mod com;
+mod item;
+mod operation;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -31,6 +36,7 @@ unsafe extern "system" {
     fn OutputDebugStringA(text: *const u8);
     fn VeilHomeFolder(out: *mut u16) -> u32;
     fn CoTaskMemAlloc(size: usize) -> *mut u8;
+    fn CoTaskMemFree(p: *mut u8);
     fn LocalAlloc(flags: u32, size: usize) -> *mut u8;
     fn GetModuleHandleW(name: *const u16) -> u64;
     fn LoadLibraryExW(name: *const u16, file: u64, flags: u32) -> u64;
@@ -237,8 +243,8 @@ fn home(within: &[&str]) -> String {
     path
 }
 
-/// Programs' own data has its folders in the home folder; every other user
-/// folder is the home folder itself. System folders are C:\SYSTEM.
+/// Programs' own data (and what they download) has its folders in the home
+/// folder; every other user folder is the home folder itself. System folders are C:\SYSTEM.
 fn folder_for_csidl(csidl: u32) -> String {
     match csidl & 0xFF {
         0x1A => home(&["AppData", "Roaming"]),
@@ -306,6 +312,7 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: 
         0xB4BFCC3A => String::from("C:\\desktop"),
         0x3EB685DB => folder_for_csidl(0x1A), // FOLDERID_RoamingAppData
         0xF1B32785 => folder_for_csidl(0x1C), // FOLDERID_LocalAppData
+        0x374DE290 => home(&["Downloads"]),   // FOLDERID_Downloads
         _ => home(&[]),
     };
     let w = wide(&p);
@@ -321,14 +328,6 @@ pub unsafe extern "system" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: 
 }
 
 /// No shell namespace: item IDs and shell items aren't there yet.
-#[no_mangle]
-pub unsafe extern "system" fn SHCreateItemFromParsingName(_path: *const u16, _bc: usize, _iid: *const u8, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    E_NOTIMPL
-}
-
 #[no_mangle]
 pub unsafe extern "system" fn SHGetSpecialFolderLocation(_hwnd: Hwnd, _csidl: i32, out: *mut usize) -> HResult {
     if !out.is_null() {

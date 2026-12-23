@@ -90,6 +90,8 @@ pub struct Process {
     /// Bit n: CPU n. Where its threads not pinned to a CPU start (a native
     /// app's placement, NATIVE_ABI_DESIGN.md §9); 0: anywhere.
     pub placed_cpus: core::sync::atomic::AtomicU64,
+    /// Its priority class (nt_abi::priority, nt/priority.rs).
+    pub priority_class: core::sync::atomic::AtomicU8,
     /// kernel32's CtrlRoutine: where a console control event (Ctrl+C,
     /// Ctrl+Break) starts a thread in this process, as on Windows.
     pub ctrl_routine: core::sync::atomic::AtomicU64,
@@ -112,6 +114,8 @@ pub struct Process {
 
     /// Its window station and first desktop (nt/winsta.rs), once it matters.
     pub place: Mutex<Option<crate::nt::winsta::Place>>,
+    /// The innermost job it's in (nt/job.rs).
+    pub job: Mutex<Option<alloc::sync::Arc<crate::nt::job::Job>>>,
 }
 
 /// The process whose system call the running thread is in: the reference
@@ -176,6 +180,7 @@ impl Process {
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
+            priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -186,6 +191,7 @@ impl Process {
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code:   Mutex::new(None),
             place:       Mutex::new(None),
+            job:         Mutex::new(None),
         }
     }
 
@@ -266,6 +272,7 @@ impl ProcessManager {
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
             placed_cpus: core::sync::atomic::AtomicU64::new(0),
+            priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -276,6 +283,7 @@ impl ProcessManager {
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code: Mutex::new(None),
             place: Mutex::new(None),
+            job: Mutex::new(None),
         });
         self.processes.push(kernel_process);
         crate::println!("[PROC] Kernel process (PID 0) registered with CAP_KERNEL");

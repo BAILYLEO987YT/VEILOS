@@ -52,6 +52,7 @@ mod ole;
 mod paint;
 mod rawinput;
 mod scroll;
+mod sent;
 mod text;
 mod window;
 mod winsta;
@@ -97,6 +98,7 @@ unsafe extern "system" {
     pub(crate) fn VeilUserMouse(what: u32, at: *const [i32; 4]) -> i32;
     pub(crate) fn VeilUserRaw(device: u64, how: u64, hwnd: u64) -> i32;
     pub(crate) fn VeilUserWait(count: u32, handles: *const u64, all: u32, ms: u32) -> i32;
+    pub(crate) fn VeilUserSent(op: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
     pub(crate) fn VeilUserAt(x: i32, y: i32, hwnd: *mut u64) -> i32;
     pub(crate) fn VeilUserShape(hwnd: u64, rects: *const [i32; 4], count: u32) -> i32;
     pub(crate) fn VeilUserLayer(hwnd: u64, flags: u32, alpha: u32, key: u32) -> i32;

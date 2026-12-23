@@ -262,6 +262,16 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
             h = p.h as i32 + f[1] + f[3];
         }
         hwnd
+    } else if message_only {
+        // The kernel knows it too, for other programs to find.
+        let class = state().classes[ci].name.clone();
+        match crate::sent::new_window(&class) {
+            Some(hwnd) => hwnd,
+            None => {
+                set_error(8);
+                return 0;
+            }
+        }
     } else {
         let mut s = state();
         s.next_child += 4;
@@ -448,6 +458,7 @@ fn destroy_now(hwnd: Hwnd) {
     }
     s.timer_procs.retain(|t| !all.contains(&t.0));
     let kernel: Vec<Hwnd> = all.iter().copied().filter(|h| s.get(*h).is_some_and(|w| w.kernel)).collect();
+    let message_only: Vec<Hwnd> = all.iter().copied().filter(|h| s.get(*h).is_some_and(|w| w.parent == 0 && !w.kernel)).collect();
     let menus: Vec<(Hwnd, u64)> = all.iter().filter_map(|h| s.get(*h).map(|w| (w.hwnd, if w.parent == 0 { w.menu } else { 0 }))).collect();
     s.windows.retain(|w| !all.contains(&w.hwnd));
     let st = &mut *s;
@@ -462,6 +473,9 @@ fn destroy_now(hwnd: Hwnd) {
     }
     for h in kernel {
         unsafe { crate::VeilUserDestroyWindow(h) };
+    }
+    for h in message_only {
+        crate::sent::window_destroyed(h);
     }
     // The menu bar and system menu go with the window.
     for (h, menu) in menus {
@@ -1075,7 +1089,7 @@ pub extern "system" fn IsWindowEnabled(hwnd: Hwnd) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn IsWindow(hwnd: Hwnd) -> Bool {
-    (state().get(hwnd).is_some() || other(hwnd).is_some()) as Bool
+    (state().get(hwnd).is_some() || crate::sent::owner(hwnd).is_some()) as Bool
 }
 
 /// The window's procedure takes Unicode messages.
@@ -1176,15 +1190,34 @@ pub extern "system" fn GetShellWindow() -> Hwnd {
     0
 }
 
-/// GetWindow: siblings in creation order (the first created is on top).
+/// This process's top-level windows, topmost first, then its message-only
+/// ones. (The order is the desktop's: the user changes it too.)
+fn stack() -> Vec<Hwnd> {
+    let all: Vec<(Hwnd, bool)> = state().windows.iter().filter(|w| w.parent == 0 && !w.destroying).map(|w| (w.hwnd, w.kernel)).collect();
+    let mut tops: Vec<(i32, Hwnd)> = all.iter().filter(|w| w.1).filter_map(|w| other(w.0).map(|i| (i.order, w.0))).collect();
+    tops.sort_by_key(|w| core::cmp::Reverse(w.0));
+    tops.into_iter().map(|w| w.1).chain(all.iter().filter(|w| !w.1).map(|w| w.0)).collect()
+}
+
+/// The windows whose parent is `parent` (0, the desktop: the top-level
+/// ones; HWND_MESSAGE: the message-only ones), topmost first. Children are
+/// in creation order, as Windows puts each new one under the others.
+fn siblings(parent: Hwnd) -> Vec<Hwnd> {
+    if parent != 0 && parent != HWND_MESSAGE {
+        return state().windows.iter().filter(|w| w.parent == parent && !w.destroying).map(|w| w.hwnd).collect();
+    }
+    let all = stack();
+    let s = state();
+    all.into_iter().filter(|h| s.get(*h).is_some_and(|w| w.kernel == (parent == 0))).collect()
+}
+
+/// GetWindow: siblings are topmost first.
 #[no_mangle]
 pub extern "system" fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd {
-    let s = state();
-    let parent_of = |h: Hwnd| if h == DESKTOP { None } else { s.get(h).map(|w| w.parent) };
-    let siblings = |p: Hwnd| -> Vec<Hwnd> { s.windows.iter().filter(|w| w.parent == p && !w.destroying).map(|w| w.hwnd).collect() };
     match cmd {
         0 | 1 | 2 | 3 => {
-            let Some(p) = parent_of(hwnd) else { return 0 };
+            let parent = state().get(hwnd).map(|w| if w.parent == 0 && !w.kernel { HWND_MESSAGE } else { w.parent });
+            let Some(p) = parent else { return 0 };
             let sib = siblings(p);
             let i = sib.iter().position(|&h| h == hwnd).unwrap_or(0);
             match cmd {
@@ -1195,8 +1228,7 @@ pub extern "system" fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd {
             }
         }
         4 => {
-            let own = s.get(hwnd).map(|w| w.owner);
-            drop(s);
+            let own = state().get(hwnd).map(|w| w.owner);
             own.unwrap_or_else(|| other(hwnd).map_or(0, |i| i.look.owner))
         }
         5 => siblings(if hwnd == DESKTOP { 0 } else { hwnd }).first().copied().unwrap_or(0),
@@ -1227,8 +1259,7 @@ fn enumerate(list: Vec<Hwnd>, proc: EnumProc, lp: i64) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn EnumWindows(proc: EnumProc, lp: i64) -> Bool {
-    let list = state().windows.iter().filter(|w| w.parent == 0 && w.kernel).map(|w| w.hwnd).collect();
-    enumerate(list, proc, lp)
+    enumerate(siblings(0), proc, lp)
 }
 
 #[no_mangle]
@@ -1244,22 +1275,41 @@ pub extern "system" fn EnumChildWindows(parent: Hwnd, proc: EnumProc, lp: i64) -
 
 #[no_mangle]
 pub extern "system" fn EnumThreadWindows(tid: u32, proc: EnumProc, lp: i64) -> Bool {
-    let list = state().windows.iter().filter(|w| w.parent == 0 && w.tid == tid).map(|w| w.hwnd).collect();
+    let mut list = siblings(0);
+    {
+        let s = state();
+        list.retain(|h| s.get(*h).is_some_and(|w| w.tid == tid));
+    }
     enumerate(list, proc, lp)
 }
 
+/// This program's windows, then others' message-only ones.
 fn find(parent: Hwnd, after: Hwnd, class: Option<Name>, title: Option<Vec<u16>>) -> Hwnd {
+    let own = after == 0 || state().get(after).is_some();
+    let found = if own { find_own(parent, after, &class, &title) } else { 0 };
+    if found == 0 && (parent == HWND_MESSAGE || parent == 0) {
+        return crate::sent::find(if own { 0 } else { after }, &class, &title);
+    }
+    found
+}
+
+fn find_own(parent: Hwnd, after: Hwnd, class: &Option<Name>, title: &Option<Vec<u16>>) -> Hwnd {
+    // FindWindow looks at the message-only windows too, after the others.
+    let list = match parent {
+        0 if after == 0 => stack(),
+        DESKTOP => siblings(0),
+        p => siblings(p),
+    };
     let s = state();
-    let ci = match &class {
+    let ci = match class {
         Some(n) => match crate::find_class(&s, n) {
             Some(i) => Some(i),
             None => return 0,
         },
         None => None,
     };
-    let p = if parent == DESKTOP { 0 } else { parent };
     let mut past = after == 0;
-    for w in s.windows.iter().filter(|w| w.parent == p && !w.destroying) {
+    for w in list.iter().filter_map(|h| s.get(*h)) {
         if !past {
             past = w.hwnd == after;
             continue;
@@ -1306,7 +1356,7 @@ pub unsafe extern "system" fn FindWindowExA(parent: Hwnd, after: Hwnd, class: *c
 #[no_mangle]
 pub unsafe extern "system" fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32 {
     let own = state().get(hwnd).map(|w| (w.tid, unsafe { crate::GetCurrentProcessId() }));
-    let Some((tid, process)) = own.or_else(|| other(hwnd).map(|i| (i.tid, i.pid))) else { return 0 };
+    let Some((tid, process)) = own.or_else(|| crate::sent::owner(hwnd).map(|(pid, tid, _)| (tid, pid))) else { return 0 };
     if !pid.is_null() {
         unsafe { *pid = process };
     }
@@ -1582,6 +1632,10 @@ pub fn set_text(hwnd: Hwnd, text: Vec<u16>) {
         let mut s = state();
         let Some(w) = s.get_mut(hwnd) else { return };
         w.text = text.clone();
+        if w.parent == 0 && !w.kernel {
+            drop(s);
+            return crate::sent::retitle(hwnd, &text);
+        }
         w.kernel
     };
     if kernel {

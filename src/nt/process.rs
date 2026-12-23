@@ -60,6 +60,7 @@ pub struct ThreadObj {
     pub done: AtomicBool,
     /// Once stopped: the time stamp counter cycles it ran for.
     pub cycles: AtomicU64,
+    pub priority: crate::nt::priority::Priority,
     /// Its TEB pages (the first thread's belong to the process).
     pub pages: Mutex<Vec<u64>>,
     /// Its stack's lowest address, to free once it stops (0: the process's).
@@ -88,6 +89,7 @@ impl ThreadObj {
             exit_code: Mutex::new(None),
             done: AtomicBool::new(false),
             cycles: AtomicU64::new(0),
+            priority: crate::nt::priority::Priority::new(),
             pages: Mutex::new(pages),
             stack: AtomicU64::new(0),
             desktop: Mutex::new(None),
@@ -112,9 +114,12 @@ pub fn start_thread(process: Arc<Process>, thread: Arc<ThreadObj>) {
     }
 }
 
-/// Start `thread` on a new kthread on this CPU.
+/// Start `thread`, of a process with no placement, on a new kthread on this
+/// CPU. When it waits for its turn there and another CPU has nothing to do,
+/// that one takes it over.
 pub fn run_thread_here(process: Arc<Process>, thread: Arc<ThreadObj>) {
-    run_thread_on(crate::arch::smp::cpu_index(), process, thread);
+    run_thread_on(crate::arch::smp::cpu_index(), process, thread.clone());
+    crate::sched::kthread::let_move(thread.kthread.load(Ordering::Acquire));
 }
 
 /// Start `thread` (counted as live already) on a new kthread on CPU `cpu`
@@ -126,7 +131,7 @@ pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) 
     let placing = crate::arch::smp::PLACING.lock();
     let cpu = crate::arch::smp::unreserved_or(cpu, pid);
     crate::arch::smp::USER_THREADS[cpu].fetch_add(1, Ordering::AcqRel);
-    let t = thread.clone();
+    let (t, owner) = (thread.clone(), process.clone());
     let id = crate::sched::kthread::spawn_user_on(cpu, "user-thread", cr3, pid, move || {
         unsafe {
             let user = crate::sched::kthread::current_user();
@@ -146,6 +151,7 @@ pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) 
     });
     drop(placing);
     thread.kthread.store(id, Ordering::Release);
+    crate::nt::priority::apply(&owner, &thread);
 }
 
 /// What a wait for `thread` to stop sleeps on (sched/futex.rs).
@@ -182,6 +188,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
         crate::exec::loader::on_process_exit(process);
         process.ended.store(true, Ordering::Release);
         crate::sched::futex::wake(crate::nt::io::key_of(&process.ended), u32::MAX);
+        crate::nt::job::process_ended(process);
     } else {
         // Its stack and TEB, while the process's other threads run on: they
         // may have those pages in their TLBs, so they forget them before the
@@ -230,6 +237,16 @@ pub fn kill_process(p: &Process, code: i32) {
     }
     p.dying.store(true, Ordering::Release);
     crate::sched::kthread::kill_pid(p.pid);
+    // Created suspended and never run: its first thread starts, finds this
+    // and ends the process.
+    let first = p.threads.lock().first().cloned();
+    if let Some(t) = first.filter(|t| p.live_threads.load(Ordering::Acquire) == 0 && t.suspended.swap(false, Ordering::AcqRel)) {
+        let process = crate::sched::process::PROCESSOR.lock().find(p.pid);
+        if let Some(process) = process {
+            process.live_threads.fetch_add(1, Ordering::AcqRel);
+            start_thread(process, t);
+        }
+    }
 }
 
 /// The running thread's ThreadObj.
@@ -480,6 +497,8 @@ fn signalled(obj: &KernelObjectRef, take: bool) -> bool {
         KernelObjectRef::File(f) => f.io.signaled.load(Ordering::Acquire),
         KernelObjectRef::Socket(s) => s.io.signaled.load(Ordering::Acquire),
         KernelObjectRef::Port(p) => p.0.has_packets(),
+        // (Only a time limit would signal it.)
+        KernelObjectRef::Job(_) => false,
         _ => true,
     }
 }
@@ -637,6 +656,19 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
     let ret_len = stack(4).unwrap_or(0);
     let (class, length) = (class as u32, length as u32);
     let Some(KernelObjectRef::Process(p)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
+    if class == nt_abi::priority::PROCESS_PRIORITY_CLASS {
+        if length != 2 {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if !ptr_ok(out, 2) {
+            return status::ACCESS_VIOLATION;
+        }
+        unsafe { *(out as *mut [u8; 2]) = [0, p.priority_class.load(Ordering::Relaxed)] };
+        if ptr_ok(ret_len, 4) {
+            unsafe { *(ret_len as *mut u32) = 2 };
+        }
+        return status::SUCCESS;
+    }
     if class != 0 {
         return status::INVALID_INFO_CLASS;
     }
@@ -745,8 +777,8 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
         *o.add(2) = t.pid as u64;
         *o.add(3) = t.tid as u64;
         *o.add(4) = 1;
-        *(o.add(5) as *mut u32) = 8;
-        *((o.add(5) as *mut u32).add(1)) = 8;
+        *(o.add(5) as *mut u32) = crate::sched::process::PROCESSOR.lock().find(t.pid).map_or(0, |p| crate::nt::priority::level(&p, &t)) as u32;
+        *((o.add(5) as *mut i32).add(1)) = t.priority.base();
     }
     if ptr_ok(ret_len, 4) {
         unsafe { *(ret_len as *mut u32) = 48 };
@@ -946,7 +978,7 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
 // -----| processes |-----
 
 /// A NUL-terminated UTF-16 string from the caller (at most `max` units).
-fn read_wide(p: u64, max: usize) -> Option<String> {
+pub(crate) fn read_wide(p: u64, max: usize) -> Option<String> {
     if p == 0 {
         return None;
     }
@@ -991,6 +1023,7 @@ fn read_environment(p: u64) -> Option<Vec<u16>> {
 const CREATE_SUSPENDED: u64 = 0x4;
 const DETACHED_PROCESS: u64 = 0x8;
 const CREATE_NEW_CONSOLE: u64 = 0x10;
+const CREATE_BREAKAWAY_FROM_JOB: u64 = 0x0100_0000;
 
 /// VEIL_CREATE_PROCESS(params*, result*).
 pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
@@ -1043,7 +1076,25 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
     } else {
         Vec::new()
     };
-    let inherited = (p.inherit_handles != 0).then(|| proc.handles.lock().duplicate_all());
+    let inherited = if p.handles != 0 {
+        let n = p.handle_count as usize;
+        if p.inherit_handles == 0 || n > 4096 || !ptr_ok(p.handles, n * 8) {
+            return status::INVALID_PARAMETER;
+        }
+        let these: Vec<u64> = (0..n as u64).map(|i| unsafe { core::ptr::read_unaligned((p.handles + i * 8) as *const u64) }).collect();
+        match proc.handles.lock().duplicate_these(&these) {
+            Some(t) => Some(t),
+            None => return status::INVALID_PARAMETER,
+        }
+    } else {
+        (p.inherit_handles != 0).then(|| proc.handles.lock().duplicate_all())
+    };
+    let job = crate::nt::job::listed(proc, p.jobs, p.job_count)
+        .and_then(|jobs| crate::nt::job::place_for_child(proc, p.flags & CREATE_BREAKAWAY_FROM_JOB != 0, &jobs));
+    let job = match job {
+        Ok(j) => j,
+        Err(s) => return s,
+    };
     // Its window station and desktop. Windows starts a program told of one that
     // isn't there and ends it as user32 loads; here it isn't started.
     let desktop = read_wide(p.desktop, 520);
@@ -1059,11 +1110,13 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         console,
         std_objects,
         suspended: p.flags & CREATE_SUSPENDED != 0,
+        priority_class: crate::nt::priority::class_for_child(p.flags as u32, proc.priority_class.load(Ordering::Relaxed)),
         parent_pid: proc.pid,
         inherited,
         startup_flags: p.startup_flags as u32,
         runtime_data,
         place: Some(place),
+        job: Mutex::new(job),
         kernel: None,
         cell: None,
         mode: None,

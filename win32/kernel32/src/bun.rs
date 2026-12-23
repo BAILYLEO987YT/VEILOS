@@ -52,16 +52,6 @@ pub extern "system" fn GetThreadContext(_thread: Handle, _context: *mut u8) -> B
     unsupported()
 }
 
-#[no_mangle]
-pub extern "system" fn GetPriorityClass(_process: Handle) -> u32 {
-    0x20 // NORMAL_PRIORITY_CLASS
-}
-
-#[no_mangle]
-pub extern "system" fn SetPriorityClass(_process: Handle, _class: u32) -> Bool {
-    1
-}
-
 /// Everything runs in session 1 (the interactive one).
 #[no_mangle]
 pub unsafe extern "system" fn ProcessIdToSessionId(_pid: u32, session: *mut u32) -> Bool {
@@ -78,19 +68,6 @@ pub unsafe extern "system" fn GetProcessIoCounters(_process: Handle, counters: *
         unsafe { core::ptr::write_bytes(counters, 0, 48) };
     }
     1
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn IsProcessInJob(_process: Handle, _job: Handle, result: *mut Bool) -> Bool {
-    if !result.is_null() {
-        unsafe { *result = 0 };
-    }
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn CreateJobObjectA(sa: usize, _name: *const u8) -> Handle {
-    crate::toolchain::CreateJobObjectW(sa, core::ptr::null())
 }
 
 #[no_mangle]
@@ -218,12 +195,6 @@ pub unsafe extern "system" fn GetComputerNameExW(format: u32, out: *mut u16, siz
 #[no_mangle]
 pub unsafe extern "system" fn CreateDirectoryExW(_template: *const u16, name: *const u16, sa: usize) -> Bool {
     unsafe { crate::file::CreateDirectoryW(name, sa) }
-}
-
-/// Watching folders (fs.watch): not yet.
-#[no_mangle]
-pub extern "system" fn ReadDirectoryChangesW(_dir: Handle, _buf: *mut u8, _len: u32, _subtree: Bool, _filter: u32, _ret: *mut u32, _ov: *mut u8, _routine: u64) -> Bool {
-    unsupported()
 }
 
 #[no_mangle]

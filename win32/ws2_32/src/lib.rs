@@ -273,6 +273,8 @@ pub extern "system" fn closesocket(s: Socket) -> i32 {
     if get_opt(s, OPT_TYPE).is_err() {
         return SOCKET_ERROR;
     }
+    // Its handle may be the next socket's.
+    WATCHES.lock().retain(|w| w.socket != s);
     unsafe { CloseHandle(s) };
     0
 }
@@ -1134,6 +1136,9 @@ const FD_CLOSE: i32 = 32;
 
 #[derive(Clone, Copy)]
 struct Watch {
+    /// Which WSAEventSelect made it: a socket's handle can be used again while
+    /// the watcher is still waiting on the one before.
+    id: u64,
     socket: Socket,
     event: u64,
     mask: i32,
@@ -1143,22 +1148,53 @@ struct Watch {
 }
 
 static WATCHES: dllrt::Lock<Vec<Watch>> = dllrt::Lock::new(Vec::new());
+static NEXT_WATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static WATCHER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn wanted(mask: i32) -> u32 {
-    let mut w = 0;
-    if mask & (FD_READ | FD_ACCEPT | FD_CLOSE) != 0 {
-        w |= POLL_READ;
+impl Watch {
+    /// What to ask the kernel about.
+    fn wanted(&self) -> u32 {
+        let mut w = 0;
+        if self.mask & (FD_READ | FD_ACCEPT | FD_CLOSE) != 0 {
+            w |= POLL_READ;
+        }
+        if self.mask & FD_WRITE != 0 || self.connecting() {
+            w |= POLL_WRITE;
+        }
+        w
     }
-    if mask & (FD_WRITE | FD_CONNECT) != 0 {
-        w |= POLL_WRITE;
+
+    /// Is the program still to be told how connecting went?
+    fn connecting(&self) -> bool {
+        self.mask & FD_CONNECT != 0 && !self.connect_told
     }
-    w
+
+    /// The events behind what the kernel said, of those asked for. A socket
+    /// still connecting is ready for nothing, so anything at all means that's
+    /// over (it may have been closed from the other end since).
+    fn events(&self, got: u32) -> i32 {
+        let mut e = 0;
+        if got & POLL_READ != 0 && got & POLL_HUP == 0 {
+            // Only a listening socket has both in mind (WSAEnumNetworkEvents).
+            e |= FD_READ | FD_ACCEPT;
+        }
+        if got & POLL_WRITE != 0 {
+            e |= FD_WRITE;
+        }
+        if got & POLL_HUP != 0 {
+            e |= FD_CLOSE;
+        }
+        if got != 0 && self.connecting() {
+            e |= FD_CONNECT;
+        }
+        e & self.mask
+    }
 }
 
 unsafe extern "system" fn watcher(_: usize) -> u32 {
     loop {
-        let mut list: Vec<Entry> = WATCHES.lock().iter().filter(|w| !w.signalled && w.mask != 0).map(|w| Entry { handle: w.socket, wanted: wanted(w.mask), got: 0 }).collect();
+        let (ids, mut list): (Vec<u64>, Vec<Entry>) =
+            WATCHES.lock().iter().filter(|w| !w.signalled && w.mask != 0).map(|w| (w.id, Entry { handle: w.socket, wanted: w.wanted(), got: 0 })).unzip();
         if list.is_empty() {
             unsafe { Sleep(20) };
             continue;
@@ -1169,12 +1205,20 @@ unsafe extern "system" fn watcher(_: usize) -> u32 {
             WATCHES.lock().retain(|w| get_opt(w.socket, OPT_TYPE).is_ok());
             continue;
         }
+        let mut told = false;
         let mut watches = WATCHES.lock();
-        for e in list.iter().filter(|e| e.got != 0) {
-            if let Some(w) = watches.iter_mut().find(|w| w.socket == e.handle && !w.signalled) {
+        for (id, e) in ids.iter().zip(&list).filter(|(_, e)| e.got != 0) {
+            if let Some(w) = watches.iter_mut().find(|w| w.id == *id && !w.signalled && w.events(e.got) != 0) {
                 w.signalled = true;
+                told = true;
                 unsafe { SetEvent(w.event) };
             }
+        }
+        drop(watches);
+        // Something nobody asked about (a connection's end) stays true: don't
+        // ask again at once.
+        if !told && list.iter().any(|e| e.got != 0) {
+            unsafe { Sleep(20) };
         }
     }
 }
@@ -1192,7 +1236,8 @@ pub extern "system" fn WSAEventSelect(s: Socket, event: u64, mask: i32) -> i32 {
         let mut watches = WATCHES.lock();
         watches.retain(|w| w.socket != s);
         if mask != 0 {
-            watches.push(Watch { socket: s, event, mask, signalled: false, connect_told: false });
+            let id = NEXT_WATCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            watches.push(Watch { id, socket: s, event, mask, signalled: false, connect_told: false });
         }
     }
     if mask != 0 && !WATCHER.swap(true, core::sync::atomic::Ordering::AcqRel) {
@@ -1217,38 +1262,18 @@ pub unsafe extern "system" fn WSAEnumNetworkEvents(s: Socket, event: u64, out: *
         }
         return 0;
     };
-    let mut list = [Entry { handle: s, wanted: wanted(w.mask), got: 0 }];
+    let mut list = [Entry { handle: s, wanted: w.wanted(), got: 0 }];
     if kernel_poll(&mut list, 0).is_err() {
         return SOCKET_ERROR;
     }
     let got = list[0].got;
     let listening = get_opt(s, OPT_LISTENING).unwrap_or(0) != 0;
-    let mut events = 0i32;
+    let events = w.events(got) & if listening { FD_ACCEPT } else { !FD_ACCEPT };
     let mut errors = [0i32; 10];
-    if listening {
-        if w.mask & FD_ACCEPT != 0 && got & POLL_READ != 0 {
-            events |= FD_ACCEPT;
-        }
-    } else {
-        if w.mask & FD_CONNECT != 0 && !w.connect_told && got & (POLL_WRITE | POLL_ERROR) != 0 {
-            events |= FD_CONNECT;
-            w.connect_told = true;
-            if got & POLL_ERROR != 0 {
-                errors[4] = get_opt(s, OPT_ERROR).unwrap_or(0) as i32;
-            }
-        }
-        if w.mask & FD_READ != 0 && got & POLL_READ != 0 && got & POLL_HUP == 0 {
-            events |= FD_READ;
-        }
-        if w.mask & FD_WRITE != 0 && got & POLL_WRITE != 0 {
-            events |= FD_WRITE;
-        }
-        if w.mask & FD_CLOSE != 0 && got & POLL_HUP != 0 {
-            events |= FD_CLOSE;
-            // Data still waiting is read before the close is seen.
-            if w.mask & FD_READ != 0 && get_opt(s, OPT_READABLE).unwrap_or(0) > 0 {
-                events |= FD_READ;
-            }
+    if events & FD_CONNECT != 0 {
+        w.connect_told = true;
+        if got & POLL_ERROR != 0 {
+            errors[4] = get_opt(s, OPT_ERROR).unwrap_or(0) as i32;
         }
     }
     unsafe {
@@ -1256,7 +1281,7 @@ pub unsafe extern "system" fn WSAEnumNetworkEvents(s: Socket, event: u64, out: *
         core::ptr::copy_nonoverlapping(errors.as_ptr(), out.add(4) as *mut i32, 10);
     }
     w.signalled = false;
-    if let Some(slot) = WATCHES.lock().iter_mut().find(|x| x.socket == s) {
+    if let Some(slot) = WATCHES.lock().iter_mut().find(|x| x.id == w.id) {
         *slot = w;
     }
     if event != 0 {

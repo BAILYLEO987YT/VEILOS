@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VEILOS test rig: daily use</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #fff }
+  body > * { position: absolute; left: 40px; width: 200px; height: 30px }
+</style>
+<button id="play" style="top: 20px">Play</button>
+<input type="file" id="open" style="top: 70px">
+<button id="save" style="top: 120px">Save</button>
+<a id="download" style="top: 170px" href="download.bin">Download</a>
+<script src="rig.js"></script>
+<script>
+  const sum = async data => [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(b => b.toString(16).padStart(2, '0')).join('');
+
+  // A second made here (440 Hz), then a second of a sound file (1000 Hz).
+  $('play').addEventListener('click', async () => {
+    const context = new AudioContext(), tone = context.createOscillator(), quieter = context.createGain();
+    tone.frequency.value = 440;
+    quieter.gain.value = 0.5;
+    tone.connect(quieter).connect(context.destination);
+    await context.resume();
+    tone.start();
+    tone.stop(context.currentTime + 1);
+    await new Promise(done => tone.onended = done);
+    say('played a tone');
+    const rate = 44100, samples = new Int16Array(rate).map((_, i) => 16000 * Math.sin(2 * Math.PI * 1000 * i / rate));
+    const head = new DataView(new ArrayBuffer(44));
+    [...'RIFF____WAVEfmt '].forEach((c, i) => head.setUint8(i, c.charCodeAt(0)));
+    head.setUint32(4, 36 + samples.byteLength, true);
+    head.setUint32(16, 16, true);
+    [1, 1].forEach((v, i) => head.setUint16(20 + 2 * i, v, true)); // PCM, one channel
+    head.setUint32(24, rate, true);
+    head.setUint32(28, rate * 2, true);
+    [2, 16].forEach((v, i) => head.setUint16(32 + 2 * i, v, true));
+    [...'data'].forEach((c, i) => head.setUint8(36 + i, c.charCodeAt(0)));
+    head.setUint32(40, samples.byteLength, true);
+    const audio = new Audio(URL.createObjectURL(new Blob([head, samples], { type: 'audio/wav' })));
+    audio.addEventListener('ended', () => say('played a file'));
+    audio.addEventListener('error', () => say('no sound:', audio.error.message));
+    await audio.play();
+  });
+
+  $('open').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    say('chose', file.name, await sum(await file.arrayBuffer()));
+  });
+  $('open').addEventListener('cancel', () => say('chose nothing'));
+
+  $('save').addEventListener('click', async () => {
+    try {
+      const file = await showSaveFilePicker({ suggestedName: 'from the page.txt', types: [{ description: 'Text', accept: { 'text/plain': ['.txt'] } }] });
+      const out = await file.createWritable();
+      await out.write('saved by the page\n');
+      await out.close();
+      say('saved', file.name);
+    } catch (e) { say('not saved:', e.message) }
+  });
+
+  // What an earlier visit left, and leave the same for the next.
+  (async () => {
+    const db = await new Promise((done, failed) => {
+      const r = indexedDB.open('rig', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kept');
+      r.onsuccess = () => done(r.result);
+      r.onerror = () => failed(r.error);
+    });
+    const store = mode => db.transaction('kept', mode).objectStore('kept');
+    const stored = await new Promise(done => { const r = store('readonly').get('visits'); r.onsuccess = () => done(r.result ?? 0) });
+    say('remembers', document.cookie || 'no cookie', 'local', localStorage.visits ?? 0, 'database', stored);
+    document.cookie = 'visits=' + (stored + 1) + '; max-age=86400; secure';
+    localStorage.visits = stored + 1;
+    const write = store('readwrite');
+    write.put(stored + 1, 'visits');
+    await new Promise(done => write.transaction.oncomplete = done);
+    placing('play', 'open', 'save', 'download');
+    document.addEventListener('visibilitychange', () => say(document.visibilityState));
+    say('ready');
+  })().catch(e => say('no storage:', e.message));
+</script>

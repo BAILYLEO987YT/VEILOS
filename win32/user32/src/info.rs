@@ -10,7 +10,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn GetTickCount() -> u32;
+    pub(crate) fn GetTickCount() -> u32;
     fn SetLastError(e: u32);
 }
 

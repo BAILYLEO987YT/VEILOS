@@ -816,39 +816,23 @@ pub unsafe extern "system" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NtSta
     status::SUCCESS
 }
 
-// -----| threads, jobs, transactions: accepted, or not offered |-----
+// -----| threads, transactions: accepted, or not offered |-----
 
+/// Priorities are the kernel's; the rest is accepted.
 #[no_mangle]
-pub extern "system" fn NtSetInformationThread(_thread: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
-    status::SUCCESS
+pub extern "system" fn NtSetInformationThread(thread: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
+    match class {
+        nt_abi::priority::THREAD_BASE_PRIORITY | nt_abi::priority::THREAD_MEDIA => veil(crate::VeilSetInformationThread as *const (), thread, class, info, len),
+        _ => status::SUCCESS,
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn NtCreateJobObject(out: *mut u64, _access: u32, _attrs: *const u8) -> NtStatus {
-    // A job is only a handle here (kernel32 does the same).
-    let create: unsafe extern "system" fn(*mut u64, u32, *const u8, u32, u8) -> NtStatus =
-        unsafe { core::mem::transmute(crate::NtCreateEvent as *const ()) };
-    unsafe { create(out, 0x1F_0003, core::ptr::null(), 0, 0) }
-}
-
-#[no_mangle]
-pub extern "system" fn NtOpenJobObject(_out: *mut u64, _access: u32, _attrs: *const u8) -> NtStatus {
-    0xC000_0034u32 as i32 // STATUS_OBJECT_NAME_NOT_FOUND
-}
-
-#[no_mangle]
-pub extern "system" fn NtAssignProcessToJobObject(_job: u64, _process: u64) -> NtStatus {
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub extern "system" fn NtSetInformationJobObject(_job: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub extern "system" fn NtQueryInformationJobObject(_job: u64, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
-    STATUS_NOT_SUPPORTED
+/// Call one of the two system calls that set a thread's or a process's
+/// information.
+pub fn veil(call: *const (), object: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
+    type Set = unsafe extern "system" fn(u64, u32, *const u8, u32) -> NtStatus;
+    let call: Set = unsafe { core::mem::transmute(call) };
+    unsafe { call(object, class, info, len) }
 }
 
 #[no_mangle]
@@ -906,26 +890,7 @@ pub unsafe extern "system" fn NtQueryTimerResolution(max: *mut u32, min: *mut u3
     status::SUCCESS
 }
 
-// -----| files and memory: accepted, or not offered |-----
-
-unsafe fn iosb_ok(iosb: *mut u8) {
-    if !iosb.is_null() {
-        unsafe { core::ptr::write_bytes(iosb, 0, 16) };
-    }
-}
-
-/// Byte-range locks aren't kept: every lock is granted.
-#[no_mangle]
-pub unsafe extern "system" fn NtLockFile(_file: u64, _event: u64, _apc: u64, _ctx: u64, iosb: *mut u8, _offset: *const i64, _len: *const i64, _key: u32, _fail: u8, _exclusive: u8) -> NtStatus {
-    unsafe { iosb_ok(iosb) };
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn NtUnlockFile(_file: u64, iosb: *mut u8, _offset: *const i64, _len: *const i64, _key: u32) -> NtStatus {
-    unsafe { iosb_ok(iosb) };
-    status::SUCCESS
-}
+// -----| files and memory: not offered |-----
 
 #[no_mangle]
 pub extern "system" fn NtQueryEaFile(_file: u64, _iosb: *mut u8, _buf: *mut u8, _len: u32, _single: u8, _list: *const u8, _list_len: u32, _index: *const u32, _restart: u8) -> NtStatus {

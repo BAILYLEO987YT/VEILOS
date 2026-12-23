@@ -41,6 +41,7 @@ pub enum ObjectType {
     Desktop,
     IoCompletion,
     Token,
+    Job,
 }
 
 // =====================================================================
@@ -414,6 +415,8 @@ pub enum KernelObjectRef {
     Pipe(Arc<crate::nt::pipe::PipeEnd>),
     /// A completion port (nt/io.rs).
     Port(Arc<crate::nt::io::PortHandle>),
+    /// A job (nt/job.rs).
+    Job(Arc<crate::nt::job::JobHandle>),
     /// The NUL device: reads end at once, writes go nowhere.
     Null,
     /// A Winsock socket (nt/socket.rs).
@@ -462,6 +465,7 @@ impl KernelObjectRef {
             Self::Station(_)   => ObjectType::WindowStation,
             Self::Desktop(_)   => ObjectType::Desktop,
             Self::Token        => ObjectType::Token,
+            Self::Job(_)       => ObjectType::Job,
         }
     }
 }
@@ -528,6 +532,18 @@ impl HandleTable {
             .map(|e| e.as_ref().filter(|e| e.attributes & HANDLE_NO_INHERIT == 0).cloned())
             .collect();
         Self { entries }
+    }
+
+    /// Copies of just `these`, at the same values. None: one isn't a handle
+    /// here, or isn't for children.
+    pub fn duplicate_these(&self, these: &[u64]) -> Option<Self> {
+        let mut entries = Vec::new();
+        entries.resize_with(self.entries.len(), || None);
+        for &h in these {
+            let i = Self::index(u32::try_from(h).ok()?);
+            *entries.get_mut(i)? = Some(self.entries.get(i)?.as_ref().filter(|e| e.attributes & HANDLE_NO_INHERIT == 0)?.clone());
+        }
+        Some(Self { entries })
     }
 
     /// A process this table holds a handle to.
@@ -1292,6 +1308,7 @@ impl KernelObjectRef {
             ObjectType::Desktop => "Desktop",
             ObjectType::IoCompletion => "IoCompletion",
             ObjectType::Token => "Token",
+            ObjectType::Job => "Job",
         }
     }
 }

@@ -95,6 +95,26 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             r
         }
         sys::NT_DELETE_FILE => crate::nt::file::delete(a0),
+        sys::NT_CREATE_JOB_OBJECT => crate::nt::job::create(&proc, a0, a1, a2, false),
+        sys::NT_OPEN_JOB_OBJECT => crate::nt::job::create(&proc, a0, a1, a2, true),
+        sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => crate::nt::job::assign(&proc, a0, a1),
+        sys::NT_SET_INFORMATION_JOB_OBJECT => crate::nt::job::set(&proc, a0, a1 as u32, a2, a3 as u32 as usize),
+        sys::NT_QUERY_INFORMATION_JOB_OBJECT => crate::nt::job::query(&proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
+        sys::NT_TERMINATE_JOB_OBJECT => crate::nt::job::terminate(&proc, a0, a1 as i32),
+        sys::NT_SET_INFORMATION_THREAD => crate::nt::priority::set_thread(&proc, a0, a1 as u32, a2, a3 as u32),
+        sys::NT_SET_INFORMATION_PROCESS => crate::nt::priority::set_process(&proc, a0, a1 as u32, a2, a3 as u32),
+        sys::NT_IS_PROCESS_IN_JOB => crate::nt::job::holds(&proc, a0, a1),
+        sys::NT_LOCK_FILE => match object(&proc, a0) {
+            Some(KernelObjectRef::File(f)) => crate::nt::file::lock(&proc, f, access_of(&proc, a0), a1, a2, a3),
+            Some(_) => status::INVALID_DEVICE_REQUEST,
+            None => status::INVALID_HANDLE,
+        },
+        sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE => match object(&proc, a0) {
+            Some(KernelObjectRef::File(f)) => crate::nt::file::notify_change(&proc, f, access_of(&proc, a0), a1, a2, a3),
+            Some(_) => status::INVALID_DEVICE_REQUEST,
+            None => status::INVALID_HANDLE,
+        },
+        sys::NT_UNLOCK_FILE => with_file(&proc, a0, |f| crate::nt::file::unlock(&proc, f, a1, a2, a3)),
         sys::NT_FLUSH_BUFFERS_FILE => match object(&proc, a0) {
             Some(KernelObjectRef::Pipe(end)) => crate::nt::pipe::flush(&proc, end, a1),
             _ => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
@@ -231,6 +251,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_USER_CURSOR => crate::nt::user::set_pointer(a0, a1),
         sys::VEIL_USER_AT => crate::nt::user::at(a0 as i32, a1 as i32, a2),
         sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SENT => crate::nt::sent::call(&proc, a0, a1, a2, a3),
         sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_FORMATS => crate::nt::clip::formats(proc.pid as u32, a0, a1, a2, a3),

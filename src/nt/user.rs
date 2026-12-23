@@ -140,6 +140,16 @@ impl UserWindow {
 static WINDOWS: Mutex<Vec<Arc<UserWindow>>> = Mutex::new(Vec::new());
 static NEXT_HWND: AtomicU32 = AtomicU32::new(0x0001_0010);
 
+/// A window handle nobody has had.
+pub fn new_hwnd() -> u32 {
+    NEXT_HWND.fetch_add(4, Ordering::Relaxed)
+}
+
+/// The process and thread of top-level window `hwnd`.
+pub fn owner_of(hwnd: u64) -> Option<(u32, u32)> {
+    by_hwnd(hwnd).filter(|w| w.alive.load(Ordering::Acquire)).map(|w| (w.pid, w.tid))
+}
+
 fn by_hwnd(hwnd: u64) -> Option<Arc<UserWindow>> {
     WINDOWS.lock().iter().find(|w| w.hwnd as u64 == hwnd).cloned()
 }
@@ -383,7 +393,7 @@ fn cursor() -> (i32, i32) {
     (m.x as i32, m.y as i32)
 }
 
-fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
+pub fn post_to(tid: u32, hwnd: u64, message: u32, wparam: u64, lparam: u64) {
     let (x, y) = cursor();
     let msg = Msg { hwnd, message, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: 0 };
     with_queue(tid, |q| {
@@ -583,6 +593,7 @@ pub fn process_exited(pid: u32) {
         close_desktop_window(w.vid);
     }
     QUESTIONS.lock().retain(|q| q.pid != pid);
+    crate::nt::sent::process_exited(pid);
 }
 
 fn close_desktop_window(vid: u32) {
@@ -1277,7 +1288,7 @@ fn read_title(p: u64) -> String {
     s
 }
 
-fn current_tid() -> u32 {
+pub fn current_tid() -> u32 {
     unsafe { (*crate::sched::kthread::current_user()).tid }
 }
 
@@ -1333,7 +1344,7 @@ pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u6
         }
         vid
     };
-    let hwnd = NEXT_HWND.fetch_add(4, Ordering::Relaxed);
+    let hwnd = new_hwnd();
     let win = Arc::new(UserWindow {
         hwnd,
         pid,
@@ -1627,7 +1638,7 @@ pub fn info(hwnd: u64, out: u64) -> NtStatus {
     }
     use crate::gui::desktop::WindowState;
     let place = *win.reported.lock();
-    let (state, normal) = match crate::gui::desktop::DESKTOP_WM.lock().windows.iter().find(|w| w.id == win.vid) {
+    let (state, normal, order) = match crate::gui::desktop::DESKTOP_WM.lock().windows.iter().find(|w| w.id == win.vid) {
         Some(w) => {
             let state = match w.state {
                 WindowState::Minimized => 1,
@@ -1642,11 +1653,11 @@ pub fn info(hwnd: u64, out: u64) -> NtStatus {
                 w: n.w.saturating_sub(w.rect.w.saturating_sub(c.w)),
                 h: n.h.saturating_sub(w.rect.h.saturating_sub(c.h)),
             };
-            (state, normal)
+            (state, normal, w.z_order)
         }
-        None => (0, place),
+        None => (0, place, 0),
     };
-    let i = WindowInfo { look: *win.look.lock(), place, normal, pid: win.pid, tid: win.tid, state, reserved: 0 };
+    let i = WindowInfo { look: *win.look.lock(), place, normal, pid: win.pid, tid: win.tid, state, order };
     unsafe { *(out as *mut WindowInfo) = i };
     status::SUCCESS
 }

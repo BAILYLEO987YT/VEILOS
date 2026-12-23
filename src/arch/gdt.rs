@@ -115,7 +115,7 @@ lazy_static! {
         let user_data_selector   = gdt.add_entry(Descriptor::user_data_segment());
         let user_code_selector   = gdt.add_entry(Descriptor::user_code_segment());
         let tss_selector         = gdt.add_entry(Descriptor::tss_segment(&TSS));
-        assert!(gdt.add_entry(cpu_segment(0)).0 == CPU_SELECTOR);
+        assert!(gdt.add_entry(cpu_segment(0)).0 == nt_abi::CPU_SEGMENT);
         (
             gdt,
             Selectors {
@@ -131,14 +131,16 @@ lazy_static! {
 
 /// The last entry of each CPU's GDT: a segment nothing loads, whose limit is
 /// this plus the CPU's index. So a CPU can ask which one it is with one
-/// instruction (`loaded_cpu`), without its local APIC.
-const CPU_LIMIT: u32 = 0xC5A00;
-const CPU_SELECTOR: u16 = 7 << 3;
+/// instruction (`loaded_cpu`), without its local APIC; and so can a program
+/// (kernel32's GetCurrentProcessorNumber), which is why it's a ring 3 one.
+/// It gives no access: programs' own data segment spans everything.
+const CPU_LIMIT: u32 = nt_abi::CPU_SEGMENT_LIMIT;
+const CPU_SELECTOR: u16 = nt_abi::CPU_SEGMENT;
 
 fn cpu_segment(cpu: usize) -> Descriptor {
     let limit = (CPU_LIMIT + cpu as u32) as u64;
-    // Present, ring 0, data, accessed; limit in bytes.
-    Descriptor::UserSegment(limit & 0xFFFF | 0x93 << 40 | (limit >> 16) << 48)
+    // Present, ring 3, data, accessed; limit in bytes.
+    Descriptor::UserSegment(limit & 0xFFFF | 0xF3 << 40 | (limit >> 16) << 48)
 }
 
 /// The index of the CPU this runs on, from its GDT; None while it's still on
@@ -230,7 +232,7 @@ pub fn init_ap(cpu_index: usize) {
     let user_ds   = guard.gdt.add_entry(Descriptor::user_data_segment());
     let user_cs   = guard.gdt.add_entry(Descriptor::user_code_segment());
     let tss_sel   = guard.gdt.add_entry(Descriptor::tss_segment(tss_ref));
-    assert!(guard.gdt.add_entry(cpu_segment(cpu_index)).0 == CPU_SELECTOR);
+    assert!(guard.gdt.add_entry(cpu_segment(cpu_index)).0 == nt_abi::CPU_SEGMENT);
 
     guard.selectors = Some(Selectors {
         kernel_code_selector: kernel_cs,

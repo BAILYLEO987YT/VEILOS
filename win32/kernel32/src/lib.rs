@@ -27,6 +27,7 @@ mod cred;
 mod chromium;
 mod console;
 mod env;
+mod job;
 mod legacy;
 mod exception;
 mod fiber;
@@ -40,6 +41,7 @@ mod netinfo;
 mod module;
 mod pool;
 mod pipe;
+mod priority;
 mod process;
 mod profile;
 mod query;
@@ -56,6 +58,7 @@ mod time;
 mod umd;
 mod util;
 mod wait;
+mod watch;
 
 use core::arch::asm;
 use nt_abi::{layout, status, IoStatusBlock, NtStatus, ObjectAttributes, CURRENT_PROCESS};
@@ -100,6 +103,8 @@ unsafe extern "system" {
                                        restart: u8) -> NtStatus;
     pub(crate) fn NtQueryAttributesFile(attrs: *const ObjectAttributes, info: *mut u8) -> NtStatus;
     pub(crate) fn NtDeleteFile(attrs: *const ObjectAttributes) -> NtStatus;
+    pub(crate) fn NtLockFile(file: Handle, event: Handle, apc: usize, context: usize, iosb: *mut IoStatusBlock, from: *const i64, len: *const i64, key: u32, now: u8, exclusive: u8) -> NtStatus;
+    pub(crate) fn NtUnlockFile(file: Handle, iosb: *mut IoStatusBlock, from: *const i64, len: *const i64, key: u32) -> NtStatus;
     pub(crate) fn NtFlushBuffersFile(file: Handle, iosb: *mut IoStatusBlock) -> NtStatus;
     pub(crate) fn NtDeviceIoControlFile(file: Handle, event: Handle, apc: usize, apc_context: usize, iosb: *mut IoStatusBlock,
                                         code: u32, input: usize, in_length: u32, output: usize, out_length: u32) -> NtStatus;

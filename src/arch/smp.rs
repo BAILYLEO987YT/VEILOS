@@ -1147,9 +1147,10 @@ fn least_loaded_ap(cpu: usize) -> bool {
 // below), kernel threads asked for it go elsewhere (kthread::spawn_on), its
 // park loop doesn't help with `workers` batches, and device interrupts are
 // moved off it (nt::ntos::pnp; the I/O APIC and the USB controller already
-// go to CPU 0, which is never reserved). Threads never move, so only a CPU
-// nothing else runs on can be reserved: deciding that and starting a thread
-// on a CPU happen under `PLACING`, so neither can slip past the other.
+// go to CPU 0, which is never reserved). Threads move only when
+// another CPU takes them (kthread::take_waiting), so only a CPU nothing else
+// runs on can be reserved: deciding that, and starting a thread on a CPU or moving
+// one there, happen under `PLACING`, so neither can slip past the other.
 
 /// Who each CPU is reserved for (a pid; 0: nobody).
 static RESERVED_BY: [core::sync::atomic::AtomicU32; MAX_CPUS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
@@ -1282,9 +1283,9 @@ pub fn least_loaded_in(mask: u64) -> Option<usize> {
 ///
 /// Each pass it helps with any posted `workers::for_each` batch, starts a
 /// queued Windows process on its own kernel thread if this CPU has none,
-/// gives the CPU to that thread if it is waiting, and otherwise halts until
-/// an interrupt: the 1 ms LAPIC tick or a wake IPI from `wake_aps`. A
-/// running process is preempted back to this loop every slice (the AP timer
+/// gives the CPU to that thread if it is waiting, takes over one that waits
+/// for its turn on another CPU, and otherwise halts until an interrupt: the
+/// 1 ms LAPIC tick or a wake IPI from `wake_aps`. A running process is preempted back to this loop every slice (the AP timer
 /// handler calls `kthread::preempt_from_timer`), so batches never wait
 /// behind it for long. APs used to run one process to completion here and
 /// do nothing else.
@@ -1316,6 +1317,11 @@ pub fn park_and_wait_for_work() -> ! {
         if crate::sched::kthread::idle_yield() {
             continue;
         }
+        IDLE_APS.fetch_or(1u64 << cpu, Ordering::AcqRel);
+        if crate::sched::kthread::take_waiting(0) {
+            IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+            continue;
+        }
         x86_64::instructions::interrupts::disable();
         if (!reserved && crate::sched::workers::pending()) || (least_loaded_ap(cpu) && !AP_WORK_QUEUE.lock().is_empty()) {
             x86_64::instructions::interrupts::enable();
@@ -1323,6 +1329,22 @@ pub fn park_and_wait_for_work() -> ! {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
             crate::arch::cpupower::idle();
             crate::sched::kthread::note_idle(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        }
+        IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+    }
+}
+
+/// The APs with nothing to do: bit n is CPU n's.
+static IDLE_APS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Wake an AP with nothing to do, if there is one: a thread that it may take
+/// over waits on a busy CPU (kthread::take_waiting). Each is asked once.
+pub fn wake_idle_ap() {
+    let idle = IDLE_APS.load(Ordering::Acquire) & !(1u64 << cpu_index());
+    if idle != 0 {
+        let cpu = idle.trailing_zeros() as usize;
+        if IDLE_APS.fetch_and(!(1u64 << cpu), Ordering::AcqRel) & (1u64 << cpu) != 0 {
+            wake_cpu(cpu);
         }
     }
 }

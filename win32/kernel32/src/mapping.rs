@@ -19,25 +19,25 @@ const SECTION_MAP_READ: u32 = 4;
 const SECTION_MAP_EXECUTE: u32 = 8;
 const FILE_MAP_COPY: u32 = 1;
 const FILE_MAP_EXECUTE: u32 = 0x20;
-const OBJ_OPENIF: u32 = 0x80;
+pub const OBJ_OPENIF: u32 = 0x80;
 const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
 
 /// OBJECT_ATTRIBUTES naming `name` (a Win32 name; the kernel reads Global\
 /// and Local\ itself), with the UNICODE_STRING it points at.
-struct Attrs {
+pub struct Attrs {
     us: [u64; 2],
     oa: [u64; 6],
 }
 
 impl Attrs {
     /// `name` may be null; `sa` is a SECURITY_ATTRIBUTES, or null.
-    fn new(name: *const u16, flags: u32, sa: usize) -> Self {
+    pub fn new(name: *const u16, flags: u32, sa: usize) -> Self {
         let n = if name.is_null() { 0 } else { unsafe { crate::util::wlen(name) } };
         let descriptor = if sa == 0 { 0 } else { unsafe { *((sa + 8) as *const u64) } };
         Self { us: [((n * 2) as u64) | ((n * 2 + 2) as u64) << 16, name as u64], oa: [48, 0, 0, flags as u64, descriptor, 0] }
     }
 
-    fn ptr(&mut self) -> *const u8 {
+    pub fn ptr(&mut self) -> *const u8 {
         self.oa[2] = if self.us[1] == 0 { 0 } else { self.us.as_ptr() as u64 };
         self.oa.as_ptr() as *const u8
     }

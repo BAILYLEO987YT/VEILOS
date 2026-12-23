@@ -24,7 +24,6 @@ unsafe extern "system" {
     fn NtCancelIoFileEx(file: Handle, request: usize, iosb: *mut IoStatusBlock) -> NtStatus;
     fn NtCancelSynchronousIoFile(thread: Handle, request: usize, iosb: *mut IoStatusBlock) -> NtStatus;
     fn NtFsControlFile(file: Handle, event: Handle, apc: usize, context: usize, iosb: *mut IoStatusBlock, code: u32, input: *const u8, in_len: u32, output: *mut u8, out_len: u32) -> NtStatus;
-    fn VeilIoDone(file: Handle, event: Handle, context: usize, status: NtStatus, information: usize) -> NtStatus;
 }
 
 // -----| requests |-----
@@ -89,20 +88,6 @@ pub fn control(file: Handle, overlapped: usize, moved: *mut u32, code: u32, inpu
     request(file, overlapped, moved, |event, context, iosb, _| unsafe {
         NtFsControlFile(file, event, 0, context, iosb, code, input.as_ptr(), input.len() as u32, output, out_len)
     })
-}
-
-/// Something done here, not by the kernel, has succeeded before returning:
-/// say so in the OVERLAPPED, to its event and to the file's completion port.
-pub fn done(file: Handle, overlapped: usize, bytes: usize) -> Bool {
-    if overlapped != 0 {
-        let (event, context) = event_and_context(overlapped);
-        unsafe {
-            *(overlapped as *mut u64).add(1) = bytes as u64;
-            *(overlapped as *mut u64) = 0;
-            return check(VeilIoDone(file, event, context, 0, bytes));
-        }
-    }
-    1
 }
 
 #[no_mangle]

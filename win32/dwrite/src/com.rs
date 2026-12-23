@@ -5,6 +5,9 @@
 //! A method VEILOS doesn't have is a `missing!`: it says its name in the
 //! debug output and fails with E_NOTIMPL.
 
+// Shared by path (dwrite, mmdevapi, shell32, comdlg32), and not every one uses all of it.
+#![allow(dead_code)]
+
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -156,13 +159,61 @@ pub fn say(text: &'static [u8]) {
 macro_rules! missing {
     ($name:literal) => {{
         unsafe extern "system" fn missing() -> i32 {
-            $crate::com::say(concat!("[DWRITE] ", $name, " isn't implemented yet\n\0").as_bytes());
+            $crate::com::say(concat!("[", env!("CARGO_PKG_NAME"), "] ", $name, " isn't implemented yet\n\0").as_bytes());
             $crate::com::E_NOTIMPL
         }
         missing as *const ()
     }};
 }
 pub(crate) use missing;
+
+/// Another interface of an object, one that doesn't extend its first: kept in
+/// the object's body, and counted and asked for others as the object is.
+/// `of` says whose it is, once the object is made.
+#[repr(C)]
+pub struct Side {
+    vtbl: *const *const (),
+    pub owner: *mut Head,
+}
+
+impl Side {
+    pub fn new<const N: usize>(vtbl: &'static Vtbl<N>) -> Side {
+        Side { vtbl: &raw const vtbl.0 as *const *const (), owner: core::ptr::null_mut() }
+    }
+    pub fn of(&mut self, owner: *mut Head) {
+        self.owner = owner;
+    }
+    pub unsafe fn give(&self, out: *mut *mut Head) -> HResult {
+        unsafe {
+            add_ref(self.owner);
+            *out = self as *const Side as *mut Head;
+        }
+        S_OK
+    }
+}
+
+pub unsafe extern "system" fn side_query(this: *mut Side, iid: *const Guid, out: *mut *mut Head) -> HResult {
+    unsafe {
+        let owner = (*this).owner;
+        method::<unsafe extern "system" fn(*mut Head, *const Guid, *mut *mut Head) -> HResult>(owner as *const (), 0)(owner, iid, out)
+    }
+}
+pub unsafe extern "system" fn side_add_ref(this: *mut Side) -> u32 {
+    unsafe { add_ref((*this).owner) }
+}
+pub unsafe extern "system" fn side_release(this: *mut Side) -> u32 {
+    unsafe { release((*this).owner) }
+}
+
+/// A `Side`'s vtable.
+#[allow(unused_macros)]
+macro_rules! side_vtbl {
+    ($($f:expr),* $(,)?) => {
+        $crate::com::Vtbl([$crate::com::side_query as *const (), $crate::com::side_add_ref as *const (), $crate::com::side_release as *const (), $($f as *const ()),*])
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use side_vtbl;
 
 /// A vtable that starts with IUnknown's three.
 macro_rules! vtbl {

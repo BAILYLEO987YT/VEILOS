@@ -131,6 +131,19 @@ syscall_stubs! {
     VeilUserMouse, ZwVeilUserMouse => sys::VEIL_USER_MOUSE;
     VeilUserRaw, ZwVeilUserRaw => sys::VEIL_USER_RAW;
     VeilUserWait, ZwVeilUserWait => sys::VEIL_USER_WAIT;
+    VeilUserSent, ZwVeilUserSent => sys::VEIL_USER_SENT;
+    NtCreateJobObject, ZwCreateJobObject => sys::NT_CREATE_JOB_OBJECT;
+    NtOpenJobObject, ZwOpenJobObject => sys::NT_OPEN_JOB_OBJECT;
+    NtAssignProcessToJobObject, ZwAssignProcessToJobObject => sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT;
+    NtSetInformationJobObject, ZwSetInformationJobObject => sys::NT_SET_INFORMATION_JOB_OBJECT;
+    NtQueryInformationJobObject, ZwQueryInformationJobObject => sys::NT_QUERY_INFORMATION_JOB_OBJECT;
+    NtTerminateJobObject, ZwTerminateJobObject => sys::NT_TERMINATE_JOB_OBJECT;
+    VeilSetInformationThread, ZwVeilSetInformationThread => sys::NT_SET_INFORMATION_THREAD;
+    VeilSetInformationProcess, ZwVeilSetInformationProcess => sys::NT_SET_INFORMATION_PROCESS;
+    NtIsProcessInJob, ZwIsProcessInJob => sys::NT_IS_PROCESS_IN_JOB;
+    NtLockFile, ZwLockFile => sys::NT_LOCK_FILE;
+    NtUnlockFile, ZwUnlockFile => sys::NT_UNLOCK_FILE;
+    NtNotifyChangeDirectoryFile, ZwNotifyChangeDirectoryFile => sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE;
     VeilUserLayer, ZwVeilUserLayer => sys::VEIL_USER_LAYER;
     VeilClipPublish, ZwVeilClipPublish => sys::VEIL_CLIP_PUBLISH;
     VeilClipFormats, ZwVeilClipFormats => sys::VEIL_CLIP_FORMATS;
@@ -278,6 +291,16 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::PROCEDURE_NOT_FOUND => 127,     // ERROR_PROC_NOT_FOUND
         status::PIPE_BROKEN => 109,             // ERROR_BROKEN_PIPE
         status::INVALID_IMAGE_FORMAT => 193,    // ERROR_BAD_EXE_FORMAT
+        status::INFO_LENGTH_MISMATCH => 24,     // ERROR_BAD_LENGTH
+        status::NOT_SUPPORTED => 50,            // ERROR_NOT_SUPPORTED
+        status::QUOTA_EXCEEDED => 1816,         // ERROR_NOT_ENOUGH_QUOTA
+        status::PROCESS_IS_TERMINATING => 5,    // ERROR_ACCESS_DENIED
+        status::SHARING_VIOLATION => 32,        // ERROR_SHARING_VIOLATION
+        status::FILE_LOCK_CONFLICT | status::LOCK_NOT_GRANTED => 33, // ERROR_LOCK_VIOLATION
+        status::DELETE_PENDING => 5,            // ERROR_ACCESS_DENIED
+        status::RANGE_NOT_LOCKED => 158,        // ERROR_NOT_LOCKED
+        status::INVALID_LOCK_RANGE => 307,      // ERROR_INVALID_LOCK_RANGE
+        status::NOTIFY_ENUM_DIR => 1022,        // ERROR_NOTIFY_ENUM_DIR
         status::PENDING => 997,                 // ERROR_IO_PENDING
         _ => 317,                               // ERROR_MR_MID_NOT_FOUND
     }

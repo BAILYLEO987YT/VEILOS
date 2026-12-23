@@ -141,8 +141,9 @@ static MOVEABLE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 
 fn moveable<R>(f: impl FnOnce(&mut [Moveable; MOVEABLE_SLOTS]) -> R) -> R {
     use core::sync::atomic::Ordering;
+    let mut spins = 0;
     while MOVEABLE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
+        crate::sync::wait_a_turn(&mut spins);
     }
     let r = f(unsafe { &mut *core::ptr::addr_of_mut!(MOVEABLE) });
     MOVEABLE_LOCK.store(false, Ordering::Release);

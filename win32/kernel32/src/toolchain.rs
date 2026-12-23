@@ -1,6 +1,5 @@
 //! What the Rust toolchain and git ask of the system, beyond the rest: pointer
-//! encoding, randomness, memory figures, job objects, file locks (nothing else
-//! holds one on this machine, so they're granted), and final paths.
+//! encoding, randomness, memory figures, file locks and final paths.
 
 use nt_abi::IoStatusBlock;
 
@@ -46,7 +45,11 @@ pub unsafe extern "system" fn SetThreadStackGuarantee(size: *mut u32) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
-    0
+    let limit: u32;
+    unsafe {
+        core::arch::asm!("lsl {0:e}, {1:e}", out(reg) limit, in(reg) nt_abi::CPU_SEGMENT as u32, options(nomem, nostack));
+    }
+    limit - nt_abi::CPU_SEGMENT_LIMIT
 }
 
 
@@ -312,56 +315,62 @@ pub extern "system" fn BCryptGenRandom(_algorithm: usize, out: *mut u8, len: u32
     if random(out, len as usize) { 0 } else { 0xC000_0001u32 as i32 }
 }
 
-// -----| jobs: no limits are kept, so a job is just a handle |-----
-
-#[no_mangle]
-pub extern "system" fn CreateJobObjectW(_sa: usize, _name: *const u16) -> Handle {
-    let mut h: Handle = 0;
-    unsafe { crate::NtCreateEvent(&mut h, 0x1F0003, core::ptr::null(), 0, 0) };
-    h
-}
-
-#[no_mangle]
-pub extern "system" fn SetInformationJobObject(_job: Handle, _class: u32, _info: usize, _size: u32) -> Bool {
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn AssignProcessToJobObject(_job: Handle, _process: Handle) -> Bool {
-    1
-}
-
 // -----| files |-----
 
-#[no_mangle]
-pub extern "system" fn LockFile(_h: Handle, _lo: u32, _hi: u32, _n_lo: u32, _n_hi: u32) -> Bool {
-    1
+/// Two halves, as Win32 passes a 64-bit number.
+fn wide64(lo: u32, hi: u32) -> i64 {
+    ((hi as u64) << 32 | lo as u64) as i64
 }
 
 #[no_mangle]
-pub extern "system" fn UnlockFile(_h: Handle, _lo: u32, _hi: u32, _n_lo: u32, _n_hi: u32) -> Bool {
-    1
+pub unsafe extern "system" fn LockFile(h: Handle, lo: u32, hi: u32, n_lo: u32, n_hi: u32) -> Bool {
+    let (from, len) = (wide64(lo, hi), wide64(n_lo, n_hi));
+    crate::iocp::request(h, 0, core::ptr::null_mut(), |event, context, iosb, _| unsafe {
+        crate::NtLockFile(h, event, 0, context, iosb, &from, &len, 0, 1, 1)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn LockFileEx(h: Handle, _flags: u32, _reserved: u32, _n_lo: u32, _n_hi: u32, overlapped: usize) -> Bool {
-    crate::iocp::done(h, overlapped, 0)
+pub unsafe extern "system" fn UnlockFile(h: Handle, lo: u32, hi: u32, n_lo: u32, n_hi: u32) -> Bool {
+    let mut iosb = IoStatusBlock::default();
+    check(unsafe { crate::NtUnlockFile(h, &mut iosb, &wide64(lo, hi), &wide64(n_lo, n_hi), 0) })
+}
+
+/// The range starts where the OVERLAPPED says. On a file opened for
+/// overlapped I/O a lock that has to wait is ERROR_IO_PENDING.
+#[no_mangle]
+pub unsafe extern "system" fn LockFileEx(h: Handle, flags: u32, _reserved: u32, n_lo: u32, n_hi: u32, overlapped: usize) -> Bool {
+    const FAIL_IMMEDIATELY: u32 = 1;
+    const EXCLUSIVE: u32 = 2;
+    if overlapped == 0 {
+        return crate::fail(nt_abi::status::INVALID_PARAMETER);
+    }
+    let len = wide64(n_lo, n_hi);
+    let (now, exclusive) = ((flags & FAIL_IMMEDIATELY != 0) as u8, (flags & EXCLUSIVE != 0) as u8);
+    crate::iocp::request(h, overlapped, core::ptr::null_mut(), |event, context, iosb, from| unsafe {
+        crate::NtLockFile(h, event, 0, context, iosb, from, &len, 0, now, exclusive)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn UnlockFileEx(h: Handle, _reserved: u32, _n_lo: u32, _n_hi: u32, overlapped: usize) -> Bool {
-    crate::iocp::done(h, overlapped, 0)
+pub unsafe extern "system" fn UnlockFileEx(h: Handle, _reserved: u32, n_lo: u32, n_hi: u32, overlapped: usize) -> Bool {
+    if overlapped == 0 {
+        return crate::fail(nt_abi::status::INVALID_PARAMETER);
+    }
+    let from = unsafe { *(overlapped as *const i64).add(2) };
+    check(unsafe { crate::NtUnlockFile(h, overlapped as *mut IoStatusBlock, &from, &wide64(n_lo, n_hi), 0) })
 }
 
-/// Another handle to the same open file.
+/// The file again, with its own access, share mode and position. (Opened by
+/// its name, so not once it has been deleted.)
 #[no_mangle]
-pub unsafe extern "system" fn ReOpenFile(h: Handle, _access: u32, _share: u32, _flags: u32) -> Handle {
-    let me: Handle = u64::MAX;
-    let mut out: Handle = 0;
-    if unsafe { crate::process::DuplicateHandle(me, h, me, &mut out, 0, 0, 2) } == 0 {
+pub unsafe extern "system" fn ReOpenFile(h: Handle, access: u32, share: u32, flags: u32) -> Handle {
+    let mut name = [0u16; 1024];
+    let n = unsafe { GetFinalPathNameByHandleW(h, name.as_mut_ptr(), name.len() as u32, 0) } as usize;
+    if n == 0 || n >= name.len() {
         return crate::INVALID_HANDLE_VALUE;
     }
-    out
+    unsafe { crate::file::CreateFileW(name.as_ptr(), access, share, 0, 3, flags, 0) }
 }
 
 /// "\\?\C:\path" for VOLUME_NAME_DOS, what `fs::canonicalize` asks for. There's

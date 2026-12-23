@@ -251,6 +251,26 @@ pub mod status {
     pub const PIPE_EMPTY: NtStatus = 0xC000_00D9u32 as i32;
     pub const CANCELLED: NtStatus = 0xC000_0120u32 as i32;
     pub const NOT_FOUND: NtStatus = 0xC000_0225u32 as i32;
+    pub const OBJECT_NAME_EXISTS: NtStatus = 0x4000_0000;
+    pub const NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
+    /// A job has as many processes as it may.
+    pub const QUOTA_EXCEEDED: NtStatus = 0xC000_0044u32 as i32;
+    pub const PROCESS_IS_TERMINATING: NtStatus = 0xC000_010Au32 as i32;
+    /// NtIsProcessInJob's answers.
+    pub const PROCESS_NOT_IN_JOB: NtStatus = 0x0000_0123;
+    pub const PROCESS_IN_JOB: NtStatus = 0x0000_0124;
+    /// Another handle's share mode doesn't allow this one, or the other way.
+    pub const SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as i32;
+    /// Reading or writing what another handle has locked.
+    pub const FILE_LOCK_CONFLICT: NtStatus = 0xC000_0054u32 as i32;
+    pub const LOCK_NOT_GRANTED: NtStatus = 0xC000_0055u32 as i32;
+    pub const DELETE_PENDING: NtStatus = 0xC000_0056u32 as i32;
+    pub const RANGE_NOT_LOCKED: NtStatus = 0xC000_007Eu32 as i32;
+    pub const INVALID_LOCK_RANGE: NtStatus = 0xC000_01A1u32 as i32;
+    /// The watched folder's handle has closed.
+    pub const NOTIFY_CLEANUP: NtStatus = 0x0000_010B;
+    /// More changed than there was room to say.
+    pub const NOTIFY_ENUM_DIR: NtStatus = 0x0000_010C;
     pub const INVALID_IMAGE_FORMAT: NtStatus = 0xC000_007Bu32 as i32;
 
     /// True for success and informational codes.
@@ -441,10 +461,11 @@ pub mod sys {
     /// target (0: the target's own) lends its depth and stencil buffers.
     pub const VEIL_GPU3D: u32 = BASE + 87;
     /// VEIL_SOUND(op, a, b, c): sound streams (src/nt/sound.rs). Ops: 0 open
-    /// (rate, bits << 8 | channels, handle out*), 1 write (stream,
+    /// (rate, frames of room << 32 | bits << 8 | channels, handle out*), 1 write (stream,
     /// SoundWrite*), 2 info (stream, SoundInfo* out), 3 control (stream,
     /// 0 pause / 1 resume / 2 flush / 3 volume, value), 4 device
-    /// (SoundDevice* out). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
+    /// (SoundDevice* out), 5 event (stream, event, frames between signals), 6
+    /// heard (stream, u64* out: bytes played). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
     pub const VEIL_SOUND: u32 = BASE + 88;
     /// VEIL_CRED(op, a, b, c): the signed-in user's saved credentials and
     /// DPAPI (src/security/credentials.rs). Ops: 0 seal, 1 open (ProtectArgs*), 2
@@ -570,7 +591,98 @@ pub mod sys {
     /// objects (or all of them) is signalled, as NtWaitForMultipleObjects
     /// has it, or there's something in the thread's message queue (count).
     pub const VEIL_USER_WAIT: u32 = BASE + 125;
-    pub const END: u32 = BASE + 126;
+    /// NtLockFile, NtUnlockFile, NtNotifyChangeDirectoryFile, as on NT.
+    pub const NT_LOCK_FILE: u32 = BASE + 126;
+    pub const NT_UNLOCK_FILE: u32 = BASE + 127;
+    pub const NT_NOTIFY_CHANGE_DIRECTORY_FILE: u32 = BASE + 128;
+    /// Job objects, as on NT.
+    pub const NT_CREATE_JOB_OBJECT: u32 = BASE + 129;
+    pub const NT_OPEN_JOB_OBJECT: u32 = BASE + 130;
+    pub const NT_ASSIGN_PROCESS_TO_JOB_OBJECT: u32 = BASE + 131;
+    pub const NT_SET_INFORMATION_JOB_OBJECT: u32 = BASE + 132;
+    pub const NT_QUERY_INFORMATION_JOB_OBJECT: u32 = BASE + 133;
+    pub const NT_TERMINATE_JOB_OBJECT: u32 = BASE + 134;
+    pub const NT_IS_PROCESS_IN_JOB: u32 = BASE + 135;
+    /// NtSetInformationThread(handle, class (priority::THREAD_*), info*, length).
+    pub const NT_SET_INFORMATION_THREAD: u32 = BASE + 136;
+    /// NtSetInformationProcess(handle, priority::PROCESS_PRIORITY_CLASS, info*, length).
+    pub const NT_SET_INFORMATION_PROCESS: u32 = BASE + 137;
+    /// VEIL_USER_SENT(op, a, b, c, [d]): messages between programs' windows
+    /// (`sent`).
+    pub const VEIL_USER_SENT: u32 = BASE + 138;
+    pub const END: u32 = BASE + 139;
+}
+
+/// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
+/// message-only windows others can find. Names are NUL-terminated UTF-16.
+pub mod sent {
+    /// (hwnd or 0, class*, title*, out: *mut u64): a new message-only window
+    /// of the calling thread's (its handle), or the new title of one.
+    pub const NAME: u64 = 1;
+    /// (hwnd): it's destroyed.
+    pub const GONE: u64 = 2;
+    /// (after or 0, class* or 0, title* or 0, out: *mut u64): another
+    /// process's message-only window.
+    pub const FIND: u64 = 3;
+    /// (hwnd, out: *mut [u32; 3]): its process, its thread, and whether the
+    /// program isn't responding.
+    pub const OWNER: u64 = 4;
+    /// (hwnd, message: *const Sent, token: *mut u64 or 0 for no answer).
+    pub const ASK: u64 = 5;
+    /// (token, message: *mut Sent, data*): a VEIL_SENT's message.
+    pub const TAKE: u64 = 6;
+    /// (token, result): what the window's procedure returned.
+    pub const ANSWER: u64 = 7;
+    /// (token, result: *mut u64): STATUS_PENDING until it's answered;
+    /// INVALID_HANDLE if the program has ended.
+    pub const RESULT: u64 = 8;
+    /// (token): nobody waits for the answer any more.
+    pub const FORGET: u64 = 9;
+
+    /// A private message to user32: another program sends window `hwnd` a
+    /// message (wParam: the token, lParam: the length of its data).
+    pub const VEIL_SENT: u32 = 0x7FFF_0006;
+    /// ... and an answer has come, or won't (wParam: the token).
+    pub const VEIL_ANSWERED: u32 = 0x7FFF_0007;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Sent {
+        pub message: u32,
+        pub pad: u32,
+        pub wparam: u64,
+        /// WM_COPYDATA: COPYDATASTRUCT's dwData.
+        pub lparam: u64,
+        /// WM_COPYDATA's data.
+        pub data: u64,
+        pub len: u64,
+    }
+}
+
+/// The segment whose limit is `CPU_SEGMENT_LIMIT` plus the number of the CPU
+/// that asks (src/arch/gdt.rs), as ring 3 names it.
+pub const CPU_SEGMENT: u16 = 7 << 3 | 3;
+pub const CPU_SEGMENT_LIMIT: u32 = 0xC5A00;
+
+/// Priorities: what NtSetInformationThread and NtSetInformationProcess keep.
+pub mod priority {
+    /// ThreadBasePriority: an i32, -2 to 2, or 16 and -16 for the ends.
+    pub const THREAD_BASE_PRIORITY: u32 = 3;
+    /// VEILOS's own: an i32, the level a thread has while it plays sound (0:
+    /// none).
+    pub const THREAD_MEDIA: u32 = 0x5645_0001;
+    /// ProcessPriorityClass, for setting and asking: two bytes, the second
+    /// one of the classes below.
+    pub const PROCESS_PRIORITY_CLASS: u32 = 18;
+    pub const IDLE: u8 = 1;
+    pub const NORMAL: u8 = 2;
+    pub const HIGH: u8 = 3;
+    pub const REALTIME: u8 = 4;
+    pub const BELOW_NORMAL: u8 = 5;
+    pub const ABOVE_NORMAL: u8 = 6;
+    /// What CreateProcess, GetPriorityClass and SetPriorityClass call them.
+    pub const FLAGS: [(u32, u8); 6] =
+        [(0x20, NORMAL), (0x40, IDLE), (0x80, HIGH), (0x100, REALTIME), (0x4000, BELOW_NORMAL), (0x8000, ABOVE_NORMAL)];
 }
 
 /// The one user's SID, as text (the registry's name for their keys).
@@ -815,6 +927,46 @@ pub struct ProcessParams {
     pub console: u64,
     /// STARTUPINFO's lpDesktop ("station\\desktop"), or 0: the caller's.
     pub desktop: u64,
+    /// With `inherit_handles`: just these of them (an array and how many;
+    /// 0: all).
+    pub handles: u64,
+    pub handle_count: u64,
+    /// Jobs to start it in, each inside the one before.
+    pub jobs: u64,
+    pub job_count: u64,
+}
+
+/// Job objects (NtSetInformationJobObject and friends).
+pub mod job {
+    // Access rights
+    pub const ASSIGN_PROCESS: u32 = 1;
+    pub const SET_ATTRIBUTES: u32 = 2;
+    pub const QUERY: u32 = 4;
+    pub const TERMINATE: u32 = 8;
+    // JOBOBJECTINFOCLASS
+    pub const BASIC_ACCOUNTING: u32 = 1;
+    pub const BASIC_LIMIT: u32 = 2;
+    pub const PROCESS_ID_LIST: u32 = 3;
+    pub const BASIC_UI: u32 = 4;
+    pub const COMPLETION_PORT: u32 = 7;
+    pub const EXTENDED_LIMIT: u32 = 9;
+    // JOBOBJECT_BASIC_LIMIT_INFORMATION, which the extended one starts with
+    pub const LIMIT_FLAGS: usize = 16;
+    pub const LIMIT_ACTIVE_PROCESSES: usize = 40;
+    pub const BASIC_LIMIT_SIZE: usize = 64;
+    pub const EXTENDED_LIMIT_SIZE: usize = 144;
+    // JOB_OBJECT_LIMIT_*
+    pub const ACTIVE_PROCESS: u32 = 0x0008;
+    pub const DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0400;
+    pub const BREAKAWAY_OK: u32 = 0x0800;
+    pub const SILENT_BREAKAWAY_OK: u32 = 0x1000;
+    pub const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    // JOB_OBJECT_MSG_*
+    pub const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
+    pub const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+    pub const MSG_NEW_PROCESS: u32 = 6;
+    pub const MSG_EXIT_PROCESS: u32 = 7;
+    pub const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
 }
 
 /// VEIL_USER_CREATE_WINDOW's parameters: the window's title, screen
@@ -923,7 +1075,8 @@ pub struct WindowInfo {
     pub tid: u32,
     /// On the desktop: 0 normal, 1 minimized (or hidden), 2 maximized.
     pub state: u32,
-    pub reserved: u32,
+    /// Its place in the desktop's stack: the higher, the nearer the top.
+    pub order: i32,
     /// Where they are when it's neither minimized nor maximized.
     pub normal: WindowPlace,
 }

@@ -585,8 +585,8 @@ static void processes(void) {
 
     IS("SetDefaultDllDirectories", SetDefaultDllDirectories(0x1000), 1);
     ERR("bad flags", SetDefaultDllDirectories(1), 87);
+    ERR("TerminateJobObject of an event", TerminateJobObject(e, 0), 6);
     // Not here yet, and saying so.
-    ERR("TerminateJobObject", TerminateJobObject(e, 0), 50);
     ERR("SetProcessShutdownParameters", SetProcessShutdownParameters(0x100, 0), 50);
     ERR("SetThreadInformation", SetThreadInformation(THREAD, 0, &a, 4), 50);
     ERR("Wow64GetThreadContext", Wow64GetThreadContext(THREAD, w), 50);

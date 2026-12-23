@@ -107,6 +107,8 @@ pub struct LaunchOptions {
     pub std_objects: Option<[Option<(crate::nt::objects::KernelObjectRef, u32)>; 3]>,
     /// Its first thread waits for NtResumeThread.
     pub suspended: bool,
+    /// Its priority class (nt_abi::priority; 0: normal).
+    pub priority_class: u8,
     pub parent_pid: u32,
     /// The caller's handles, copied to the same values (bInheritHandles).
     pub inherited: Option<crate::nt::objects::HandleTable>,
@@ -115,6 +117,8 @@ pub struct LaunchOptions {
     pub runtime_data: Vec<u8>,
     /// Its window station and desktop (default: what's on the screen).
     pub place: Option<crate::nt::winsta::Place>,
+    /// Its place in a job (default: none).
+    pub job: spin::Mutex<crate::nt::job::Place>,
     /// Run a mesh kernel of this native module for another node
     /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
     /// kernel's export with its input instead of at the entry point.
@@ -1011,6 +1015,11 @@ fn load_and_spawn_pe_inner(
 
     // 8. Spawn the Process Execution Task onto the Async Executor.
     crate::trace_println!("[LOADER] Spawning Execution Fiber for Pid={}...", pid);
+    if options.priority_class != 0 {
+        process.priority_class.store(options.priority_class, core::sync::atomic::Ordering::Relaxed);
+    }
+    // In its job before it runs a thing.
+    core::mem::take(&mut *options.job.lock()).take(&process);
     if !options.suspended {
         process.live_threads.store(1, core::sync::atomic::Ordering::Release);
         crate::userland::vnr::spawn_fiber(process_execution_task(process.clone(), teb_base));
@@ -1228,6 +1237,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if process.is_alive() {
         process.terminate(0);
     }
+    crate::nt::job::count_time(process);
     // Its CPU-time slot goes back (the Task Manager's figures).
     crate::sched::kthread::forget_cpu_time(process.pid);
     // A drag it started is over (nt::clip).

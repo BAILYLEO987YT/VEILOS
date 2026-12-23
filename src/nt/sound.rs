@@ -1,7 +1,7 @@
 // -----| Sound streams for Win32 programs |-----
 //
-// VEIL_SOUND(op, a, b, c): what winmm.dll (waveOut, PlaySound) and
-// kernel32's Beep stand on. A stream is a handle object; closing its last
+// VEIL_SOUND(op, a, b, c): what winmm.dll (waveOut, PlaySound),
+// mmdevapi.dll (WASAPI) and kernel32's Beep stand on. A stream is a handle object; closing its last
 // handle (or the process ending) takes it out of the mixer (audio.rs).
 
 use alloc::sync::Arc;
@@ -64,7 +64,8 @@ fn stream(proc: &Process, h: u64) -> Option<Arc<SoundHandle>> {
 /// VEIL_SOUND(op, a, b, c): see nt_abi.
 pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
     match op {
-        // Open: a = rate, b = bits << 8 | channels, c = handle out*.
+        // Open: a = rate, b = room in frames << 32 | bits << 8 | channels,
+        // c = handle out*.
         0 => {
             if !crate::drivers::audio::present() {
                 return NO_DEVICE;
@@ -72,7 +73,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             if !ptr_ok(c, 8) {
                 return status::ACCESS_VIOLATION;
             }
-            let Some(s) = crate::drivers::audio::open_stream(a as u32, (b & 0xFF) as u16, ((b >> 8) & 0xFF) as u16) else {
+            let Some(s) = crate::drivers::audio::open_stream(a as u32, (b & 0xFF) as u16, ((b >> 8) & 0xFF) as u16, (b >> 32) as u32) else {
                 return status::INVALID_PARAMETER;
             };
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Sound(Arc::new(SoundHandle(s))), 0x001F_0003, 0);
@@ -141,6 +142,32 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             }
             let d = SoundDevice { present: crate::drivers::audio::present() as u32, volume: crate::drivers::audio::get_volume() as u32 };
             unsafe { core::ptr::write_unaligned(a as *mut SoundDevice, d) };
+            status::SUCCESS
+        }
+        // Event: a = stream, b = event, c = how many of the stream's frames
+        // between one signal and the next.
+        5 => {
+            let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
+            let e = match crate::nt::process::object(proc, b) {
+                Some(KernelObjectRef::Event(e)) => e,
+                Some(_) => return status::OBJECT_TYPE_MISMATCH,
+                None => return status::INVALID_HANDLE,
+            };
+            if c == 0 || c > u32::MAX as u64 {
+                return status::INVALID_PARAMETER;
+            }
+            crate::drivers::audio::set_event(&s.0, e, c as u32);
+            status::SUCCESS
+        }
+        // Heard: a = stream, b = u64* out: the bytes that have come out of
+        // the device since the stream opened.
+        6 => {
+            let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
+            if !ptr_ok(b, 8) {
+                return status::ACCESS_VIOLATION;
+            }
+            let n = crate::drivers::audio::heard(&s.0);
+            unsafe { core::ptr::write_unaligned(b as *mut u64, n) };
             status::SUCCESS
         }
         _ => status::INVALID_PARAMETER,

@@ -29,6 +29,7 @@ pub struct Key {
 
 struct Waiter {
     key: Key,
+    /// Where it began to wait; it may be moved meanwhile (kthread::unblock).
     cpu: usize,
     thread: u64,
     ticket: u64,

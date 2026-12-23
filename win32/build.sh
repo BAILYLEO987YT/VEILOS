@@ -30,13 +30,13 @@ link_dll() { next_base; lld /nologo /Brepro /DLL /NOENTRY /NODEFAULTLIB /MACHINE
 OUT=target/x86_64-pc-windows-msvc/release
 # Each DLL's preferred base, so it's at the same address in every process (the
 # MSYS2 runtime relies on that, as on Windows): 16 MiB apart from 0x7E0000000000.
-# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F and dwrite 0x40 (their build.rs), secur32 0x0A, and the
+# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F dwrite 0x40 and mmdevapi 0x41 (their build.rs), secur32 0x0A, and the
 # ones made here count on from 0x10.
 BASE_N=16
 next_base() { BASE=$(printf '0x%x' $((0x7E0000000000 + BASE_N * 0x1000000))); BASE_N=$((BASE_N + 1)); }
 cargo build --release
 # veil.dll is the native app ABI (NATIVE_ABI_DESIGN.md), not a Windows DLL.
-for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm d3d9 d3d11 dwrite veil; do
+for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm mmdevapi d3d9 d3d11 dwrite veil; do
     cp "$OUT/$dll.dll" "$SYSTEM/$dll.dll"
 done
 
@@ -345,8 +345,9 @@ none mfreadwrite.dll VeilHresultNotImpl MFCreateSourceReaderFromMediaSource
 none oleacc.dll VeilHresultNotImpl AccessibleChildren AccessibleObjectFromWindow CreateStdAccessibleObject LresultFromObject WindowFromAccessibleObject
 none uiautomationcore.dll VeilHresultNotImpl UiaDisconnectAllProviders UiaDisconnectProvider UiaGetReservedMixedAttributeValue UiaGetReservedNotSupportedValue UiaHostProviderFromHwnd UiaRaiseAutomationEvent \
     UiaRaiseAutomationPropertyChangedEvent UiaRaiseStructureChangedEvent -- VeilCryptUnsupported UiaReturnRawElementProvider
-# By number: D3D12CreateDevice, ActivateAudioInterfaceAsync.
+# avrt.dll: threads that play sound (win32/kernel32/src/priority.rs).
+thunk_dll avrt.dll kernel32.dll.lib AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvSetMmMaxThreadCharacteristicsA AvSetMmMaxThreadCharacteristicsW AvSetMmThreadPriority AvRevertMmThreadCharacteristics AvQuerySystemResponsiveness
+# By number: D3D12CreateDevice.
 thunk_dll d3d12.dll kernel32.dll.lib D3D12CreateDevice=VeilHresultNotImpl:101
-thunk_dll mmdevapi.dll kernel32.dll.lib ActivateAudioInterfaceAsync=VeilHresultNotImpl:17
 thunk_dll winspool.drv kernel32.dll.lib OpenPrinterW OpenPrinterA ClosePrinter GetPrinterDriverW EnumPrintersW GetDefaultPrinterW DocumentPropertiesW \
     GetPrinterW=VeilCryptUnsupported DeviceCapabilitiesW=VeilMinusOne ordinal203=VeilCryptUnsupported:203

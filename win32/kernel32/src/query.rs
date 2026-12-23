@@ -333,36 +333,62 @@ pub extern "system" fn GetMaximumProcessorGroupCount() -> u16 {
 // -----| files |-----
 
 /// ReplaceFileW: `replacement` takes the name of `replaced`, which goes to
-/// `backup` if there's one. The old file's times and attributes aren't carried
-/// over, and a power cut between the two renames leaves it at `backup`.
+/// `backup` if there's one, and its creation time isn't kept (no file's is).
+///
+/// Open handles don't matter if they share deleting: a replaced file that's
+/// still open goes on under another name until they close. A power cut
+/// between two renames leaves the old file whole at its other name.
 #[no_mangle]
 pub unsafe extern "system" fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, _flags: u32, _exclude: usize, _reserved: usize) -> Bool {
     const REPLACE_EXISTING: u32 = 1;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
     if replaced.is_null() || replacement.is_null() {
         return invalid();
     }
     unsafe {
         for name in [replaced, replacement] {
-            if crate::file::GetFileAttributesW(name) == u32::MAX {
+            let attrs = crate::file::GetFileAttributesW(name);
+            if attrs == u32::MAX {
                 return 0;
+            }
+            if attrs & 0x10 != 0 {
+                return fail(status::ACCESS_DENIED); // folders aren't replaced
             }
         }
-        if backup.is_null() {
-            if crate::system::MoveFileExW(replacement, replaced, REPLACE_EXISTING) == 0 {
-                crate::SetLastError(ERROR_UNABLE_TO_REMOVE_REPLACED);
-                return 0;
-            }
+        // Nothing of one name in use: a single rename does it.
+        if backup.is_null() && crate::system::MoveFileExW(replacement, replaced, REPLACE_EXISTING) != 0 {
             return 1;
         }
-        if crate::system::MoveFileExW(replaced, backup, REPLACE_EXISTING) == 0 {
-            crate::SetLastError(ERROR_UNABLE_TO_REMOVE_REPLACED);
+        let mut aside = crate::file::full_path(crate::util::wstr(replaced));
+        if backup.is_null() {
+            aside.push_str("~RF");
+            let mut n = crate::time::GetTickCount64();
+            for _ in 0..6 {
+                aside.push(b"0123456789abcdef"[n as usize & 15] as u16);
+                n >>= 4;
+            }
+            aside.push_str(".TMP");
+        }
+        let kept = if backup.is_null() { aside.as_ptr() } else { backup };
+        if crate::system::MoveFileExW(replaced, kept, REPLACE_EXISTING) == 0 {
+            if crate::GetLastError() != ERROR_SHARING_VIOLATION {
+                crate::SetLastError(ERROR_UNABLE_TO_REMOVE_REPLACED);
+            }
             return 0;
         }
         if crate::system::MoveFileExW(replacement, replaced, 0) == 0 {
             // Back as it was, if that can be done.
-            let back = crate::system::MoveFileExW(backup, replaced, 0) != 0;
-            crate::SetLastError(if back { ERROR_UNABLE_TO_MOVE_REPLACEMENT } else { ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 });
+            let error = crate::GetLastError();
+            let back = crate::system::MoveFileExW(kept, replaced, 0) != 0;
+            crate::SetLastError(match (back, error) {
+                (true, ERROR_SHARING_VIOLATION) => error,
+                (true, _) => ERROR_UNABLE_TO_MOVE_REPLACEMENT,
+                _ => ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+            });
             return 0;
+        }
+        if backup.is_null() {
+            crate::file::DeleteFileW(kept);
         }
     }
     1
@@ -388,12 +414,6 @@ pub extern "system" fn SetDefaultDllDirectories(flags: u32) -> Bool {
 }
 
 // -----| not here yet |-----
-
-/// Jobs don't know their processes (BROWSER_DESIGN.md, 13).
-#[no_mangle]
-pub extern "system" fn TerminateJobObject(_job: Handle, _code: u32) -> Bool {
-    not_supported()
-}
 
 /// Programs aren't told of a shutdown in any order.
 #[no_mangle]

@@ -28,9 +28,11 @@ import functools
 import hashlib
 import http.server
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -64,8 +66,15 @@ class Target:
     about: str
     run: str
     args: str = ""
+    # Once it has ended, it's run again with each of these instead.
+    then: tuple = ()
+    # (a file, arguments): while it runs the first time, once it has left that
+    # file, it's run with these beside itself.
+    beside: tuple = ()
     # It did what it should when all of these are in what it logged.
     expect: tuple = ()
+    # It doesn't end by itself: that's when it's done.
+    stays: bool = False
     # On the way there, in order: (what it got to, what the log then says).
     steps: tuple = ()
     needs: str = None
@@ -90,6 +99,8 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # What Chrome does by itself once it's up has nothing to do with the page.
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
+# The rig's own site, and the one key it has.
+SITE = " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
 
 TARGETS = {
@@ -121,16 +132,29 @@ TARGETS = {
     "chrome-https": Target(
         "Chromium, headless: load a page over HTTPS, and draw it",
         "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + CHROME_FLAGS
-        + " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}/type.html",
+        + SITE + "/type.html",
         needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
         files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
+    "chrome-local": Target(
+        "Chromium, headless: load a page from this machine (its own debugging port's)",
+        "/rig/chrome/chrome.exe", "--headless --dump-dom --remote-debugging-port=9222 " + CHROME_FLAGS + " http://127.0.0.1:9222/json/version",
+        needs="chrome", stdout=True, expect=(r"webSocketDebuggerUrl",), stays=True, timeout=400,  # (with that port open it stays, everywhere)
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("its server running", r"DevTools listening"))),
     "chrome-window": Target(
         "Chromium in a window: typing, clicking, scrolling, menus, moving, sizing and closing it",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/window.html",
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-daily": Target(
+        "Chromium as people use it: sound, opening, saving and downloading files, tabs, and what's kept for the next time",
+        "/rig/chrome/chrome.exe", CHROME_FLAGS + SITE + "/daily.html", then=(CHROME_FLAGS + SITE + "/daily.html",),
+        beside=("/home/rig/Downloads/rig.bin", CHROME_FLAGS + SITE + "/tab.html#beside"),
+        needs="chrome", stdout=True, expect=(r"RIG remembers visits=1 local 1 database 1",), timeout=600, drive=lambda hands: use_daily(hands),
+        files=("/home/rig/saved.txt", "/home/rig/Downloads/rig.bin"), check=lambda home: kept(home),
+        steps=(("the page loaded", r"RIG ready"), ("sound", r"RIG played a file"), ("opening a file", r"RIG chose page"), ("saving a file", r"RIG saved"),
+               ("started again while it runs", r"RIG another tab #beside"), ("a second tab", r"RIG another tab(?! #)"), ("closing", r"^\[AUTORUN\] ended 0x0"), ("running again", r"RIG remembers visits"))),
 }
 
 EXIT_NAMES = {
@@ -227,6 +251,10 @@ def make_disk(needs, adds):
 
 # -----| an HTTPS site on this side |-----
 
+# What's downloaded from it.
+DOWNLOAD = b"".join(hashlib.sha256(b"rig %d" % i).digest() for i in range(8 * 1024))
+
+
 def serve_https():
     """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
     certificate is made anew each time, and Chrome is told of this one key:
@@ -241,6 +269,16 @@ def serve_https():
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            if self.path != "/download.bin":
+                return super().do_GET()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="rig.bin"')
+            self.send_header("Content-Length", str(len(DOWNLOAD)))
+            self.end_headers()
+            self.wfile.write(DOWNLOAD)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=SOURCES))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -315,6 +353,48 @@ def drawn(path):
 
 # -----| hands: a mouse and a keyboard |-----
 
+# -----| what the sound card played |-----
+
+def tones(path, *frequencies):
+    """How many quarter seconds of the recording at `path` have each of these
+    tones, and nearly nothing else."""
+    with open(path, "rb") as f:
+        data = f.read()[44:]
+    left = [v[0] for v in struct.iter_unpack("<hh", data[:len(data) // 4 * 4])]
+    counts = [0] * len(frequencies)
+    for i in range(0, len(left) - 11999, 12000):
+        part = left[i:i + 12000]
+        power = sum(v * v for v in part) / len(part)
+        if power < 10000:
+            continue
+        for k, frequency in enumerate(frequencies):
+            a = 2 * math.pi * frequency / 48000
+            c = sum(v * math.cos(a * n) for n, v in enumerate(part))
+            d = sum(v * math.sin(a * n) for n, v in enumerate(part))
+            # A tone's power is half its height squared.
+            if 2 * (c * c + d * d) / len(part) ** 2 > 0.95 * power:
+                counts[k] += 1
+    return counts
+
+
+def kept(home):
+    """What chrome-daily should have left."""
+    wrong = []
+    for name, want in (("saved.txt", b"saved by the page\n"), ("rig.bin", DOWNLOAD)):
+        path = os.path.join(home, name)
+        if not os.path.exists(path):
+            wrong.append("there's no " + name)
+            continue
+        with open(path, "rb") as f:
+            if f.read() != want:
+                wrong.append(name + " isn't what it should be")
+    # A second of each; the quarters at its ends aren't whole.
+    heard = tones(os.path.join(home, "sound.wav"), 440, 1000)
+    if min(heard) < 3:
+        wrong.append("sound.wav: quarter seconds of 440 and 1000 Hz: %s, not 3 or 4 of each" % heard)
+    return wrong
+
+
 class Stuck(Exception):
     pass
 
@@ -336,10 +416,11 @@ def tell_qemu(home, *commands):
 
 
 class Hands:
-    KEYS = {" ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1"}
+    KEYS = {"\\": "backslash", "\n": "ret", " ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1"}
 
-    def __init__(self, home):
+    def __init__(self, home, port=None):
         self.home = home
+        self.port = port  # the rig's own site's
         self.at = None  # where the pointer is
         self.seen = 0  # how much of the log has been waited through
 
@@ -419,12 +500,13 @@ class Hands:
         return read_png(os.path.join(self.home, name + ".png"))[2]
 
 
-# What tools/rig/window.html logs.
-PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+) field (-?\d+) (-?\d+) link (-?\d+) (-?\d+) box (-?\d+) (-?\d+)"
+# What tools/rig/rig.js logs.
+PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+)((?: \w+ -?\d+ -?\d+)+)"
 
 
 class Page:
-    """Where window.html says it is on the screen."""
+    """Where a page says it is on the screen: `field` is where its element
+    with that id is, and so on."""
 
     def __init__(self, hands, seconds=60):
         # The last one: a browser's bars come and go while it starts.
@@ -434,10 +516,12 @@ class Page:
             m = re.compile(PLACED).search(hands.log(), hands.seen)
             if m:
                 self.took, hands.seen = m, m.end()
-        n = [int(v) for v in self.took.groups()]
+        *n, spots = self.took.groups()
+        n = [int(v) for v in n]
         self.x, self.y, self.width, self.height = n[:4]
         self.window = n[4:8]
-        self.field, self.link, self.box = ((self.x + n[i], self.y + n[i + 1]) for i in (8, 10, 12))
+        for name, x, y in re.findall(r"(\w+) (-?\d+) (-?\d+)", spots):
+            setattr(self, name, (self.x + int(x), self.y + int(y)))
 
 
 def expect_colour(hands, name, at, want):
@@ -577,6 +661,60 @@ def use_chrome(hands):
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
+def use_daily(hands):
+    """daily.html: sound, files, a second Chrome, a second tab; then closed and
+    started again."""
+    hands.wait(r"RIG remembers no cookie local 0 database 0", 200)
+    page = Page(hands)
+    hands.click(*page.play)
+    hands.wait(r"RIG played a tone")
+    hands.wait(r"RIG played a file")
+    # The system's own file dialogs.
+    hands.click(*page.open)
+    time.sleep(5)
+    hands.picture("opening")
+    hands.type("C:\\rig\\page.html\n")
+    with open(os.path.join(SOURCES, "page.html"), "rb") as f:
+        hands.wait(r"RIG chose page\.html " + hashlib.sha256(f.read()).hexdigest())
+    hands.click(*page.save)
+    time.sleep(5)
+    hands.picture("saving")
+    hands.key("ctrl-a")
+    hands.type("C:\\home\\rig\\saved.txt\n")
+    hands.wait(r"RIG saved saved\.txt")
+    hands.click(*page.download)
+    # That done, Chrome is started a second time (`beside`): it hands what it
+    # was to open to the one running, and ends.
+    # (In any order.)
+    since = hands.seen
+    hands.wait(r"^\[AUTORUN\] beside 0x0", 60)
+    ended, hands.seen = hands.seen, since
+    hands.wait(r"RIG hidden", 60)
+    hands.wait(r"RIG another tab #beside", 60)
+    hands.seen = max(hands.seen, ended)
+    hands.picture("beside")
+    hands.key("ctrl-w")
+    hands.wait(r"RIG visible")
+    hands.picture("downloaded")
+    # A tab of its own, and back.
+    hands.key("ctrl-t")
+    hands.wait(r"RIG hidden")
+    time.sleep(3)
+    hands.type("https://10.0.2.2:%d/tab.html\n" % hands.port)
+    hands.wait(r"RIG another tab", 60)
+    hands.picture("tabs")
+    hands.key("ctrl-w")
+    hands.wait(r"RIG visible")
+    close = lambda: hands.click(page.x + page.width - 23, max(page.window[1], 0) + 20)
+    close()
+    hands.wait(r"^\[AUTORUN\] ended 0x0", 60)
+    hands.wait(r"RIG remembers visits=1 local 1 database 1", 200)
+    page = Page(hands)
+    hands.picture("again")
+    close()
+    hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
+
+
 # -----| one run |-----
 
 def screenshot(home, name):
@@ -594,10 +732,16 @@ def boot(name, target, disk, options):
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
     serial = os.path.join(home, "serial.log")
-    args = target.args
-    if "{port}" in args:
-        args = args.format(**dict(zip(("port", "key"), serve_https())))
-    request = ["run=" + target.run, "args=" + args] + ["get=" + path for path in target.files]
+    runs, port = [target.args, *target.then], None
+    if "{port}" in runs[0]:
+        port, key = serve_https()
+        fill = lambda args: args.format(port=port, key=key)
+        runs = [fill(args) for args in runs]
+    else:
+        fill = lambda args: args
+    request = ["run=" + target.run, "args=" + runs[0]] + ["then=" + args for args in runs[1:]] + ["get=" + path for path in target.files]
+    if target.beside:
+        request.append("beside=%s %s" % (target.beside[0], fill(target.beside[1])))
     if target.stdout:
         request.append("stdout=log")
     if options.trace:
@@ -619,6 +763,9 @@ def boot(name, target, disk, options):
          "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
          "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
          "-fw_cfg", "name=opt/veilos/autorun,file=request",
+         # A sound card; what it plays is kept.
+         "-audiodev", "wav,id=sound,path=sound.wav,out.frequency=48000,out.channels=2,out.format=s16",
+         "-device", "intel-hda", "-device", "hda-output,audiodev=sound",
          "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
         cwd=home, stdin=subprocess.DEVNULL, stdout=open(os.path.join(home, "qemu.log"), "w"), stderr=subprocess.STDOUT)
     end = time.monotonic() + (options.timeout or target.timeout)
@@ -626,7 +773,7 @@ def boot(name, target, disk, options):
 
     def drive():
         try:
-            target.drive(Hands(home))
+            target.drive(Hands(home, port))
         except (Stuck, OSError, ValueError) as e:
             stuck.append(str(e) or type(e).__name__)
 
@@ -634,6 +781,7 @@ def boot(name, target, disk, options):
     if driver:
         driver.start()
     timed_out = False
+    crashed = None
     text = ""
     try:
         while True:
@@ -643,7 +791,11 @@ def boot(name, target, disk, options):
             if re.search(r"^\[AUTORUN\] (exit|failed|nothing)|KERNEL PANIC", text, re.M):
                 time.sleep(1)  # the rest of a panic's report
                 break
+            if target.stays and all(re.search(e, text) for e in target.expect):
+                break
             if qemu.poll() is not None:
+                if qemu.returncode < 0:
+                    crashed = signal.Signals(-qemu.returncode).name
                 break
             if stuck:
                 break
@@ -669,6 +821,8 @@ def boot(name, target, disk, options):
         if lines and lines[-1] == "end":
             with open(os.path.join(home, os.path.basename(path)), "wb") as f:
                 f.write(b"".join(base64.b64decode(line) for line in lines[:-1]))
+    if crashed:
+        text += "\n[RIG] QEMU crashed: %s\n" % crashed
     return text, timed_out, stuck
 
 
@@ -680,7 +834,7 @@ def place(text, address):
     return "%#x" % address
 
 
-def why_stopped(text, timed_out):
+def why_stopped(text, timed_out, stuck):
     """What the log says ended the program, the most telling first."""
     if m := re.search(r"KERNEL PANIC.*\n(.*)\n(.*)", text):
         return "KERNEL PANIC: " + " ".join(" ".join(m.groups()).split())
@@ -710,7 +864,11 @@ def why_stopped(text, timed_out):
         return why
     if timed_out:
         return "still running when time ran out" if "[AUTORUN] pid" in text else "VEILOS didn't reach the desktop in time"
-    return "QEMU stopped by itself"
+    if stuck:
+        return "the rig gave up, having got stuck"
+    if m := re.search(r"^\[RIG\] QEMU crashed: (\S+)", text, re.M):
+        return "QEMU itself crashed (%s), which says nothing about VEILOS: run it again" % m.group(1)
+    return "QEMU stopped by itself (the machine reset, or turned itself off)"
 
 
 def what_it_said(text):
@@ -744,7 +902,7 @@ def judge(name, target, text, timed_out, stuck):
     lines = ["%s %s" % ("PASS" if ok else "FAIL", name)]
     if not ok:
         lines.append("  got to:   " + reached)
-        lines.append("  stopped:  " + why_stopped(text, timed_out))
+        lines.append("  stopped:  " + why_stopped(text, timed_out, stuck))
         if len(target.expect) > 1:
             lines.append("  checks:   %d of %d" % (len(met), len(target.expect)))
             lines += ["            not seen: " + re.sub(r"\\(.)", r"\1", e) for e in target.expect if e not in met]

@@ -8,6 +8,11 @@
 //!
 //!   run=/tests/ptr1.exe      the program (required)
 //!   args=...                 what follows its name on the command line
+//!   then=...                 when it has ended, run it again with these
+//!                            arguments instead (any number)
+//!   beside=PATH ARGS         the first time, once there's a file at PATH, run
+//!                            it a second time beside the one running, with
+//!                            these arguments
 //!   env=NAME=value           added to its environment (any number)
 //!   stdout=log               log what it writes to its standard output and
 //!                            error; for a GUI program, which has neither
@@ -17,7 +22,8 @@
 //!                            "[GET path] base64" lines, then "[GET path] end"
 //!
 //! It logs "[AUTORUN] pid N", or "[AUTORUN] failed: why", then
-//! "[AUTORUN] exit N" when the program is gone.
+//! "[AUTORUN] exit N" when the program is gone ("[AUTORUN] ended N" when it's
+//! to be run again, "[AUTORUN] beside N" for the one run beside it).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -76,11 +82,13 @@ pub async fn task() {
     // The desktop first, as when someone starts a program.
     SleepFuture::new(1500).await;
 
-    let (mut program, mut args, mut env, mut log_output, mut mode, mut get) = ("", "", Vec::new(), false, None, Vec::new());
+    let (mut program, mut args, mut then, mut beside, mut env, mut log_output, mut mode, mut get) = ("", "", Vec::new(), None, Vec::new(), false, None, Vec::new());
     for line in request.lines() {
         match line.split_once('=') {
             Some(("run", v)) => program = v,
             Some(("args", v)) => args = v,
+            Some(("then", v)) => then.push(v),
+            Some(("beside", v)) => beside = v.split_once(' '),
             Some(("env", v)) => env.push(String::from(v)),
             Some(("get", v)) => get.push(v),
             Some(("stdout", "log")) => log_output = true,
@@ -95,43 +103,93 @@ pub async fn task() {
         crate::serial_println!("[AUTORUN] failed: too much environment");
         return;
     }
-    crate::serial_println!("[AUTORUN] {} {}", program, args);
-
-    // Kept until the program ends: its buffer logs only while the console exists.
-    let console = log_output.then(|| crate::nt::console::Console::new(0));
-    let std_objects = console.as_ref().map(|c| {
-        let out = || Some((crate::nt::objects::KernelObjectRef::ConsoleBuffer(c.active()), 0x001F_01FF));
-        [None, out(), out()]
-    });
-    let dos_path = alloc::format!("C:{}", program.replace('/', "\\"));
-    let options = crate::exec::loader::LaunchOptions {
-        command_line: Some(alloc::format!("\"{}\" {}", dos_path, args)),
-        extra_env: env,
-        std_objects,
-        mode,
-        ..Default::default()
+    let mut code = match run(program, args, beside, &env, log_output, mode).await {
+        Some(code) => code,
+        None => return,
     };
-    let process = match crate::exec::loader::load_and_spawn_pe_with(program, options, &mut crate::mm::memory::GlobalFrameAllocator) {
-        Ok(p) => p,
-        Err(e) => {
-            crate::serial_println!("[AUTORUN] failed: {}", e);
-            return;
-        }
-    };
-    crate::serial_println!("[AUTORUN] pid {}", process.pid);
-    while process.is_alive() {
-        SleepFuture::new(100).await;
-    }
-    // Its console's last line is logged as it's taken down.
-    SleepFuture::new(500).await;
-    if let Some(c) = &console {
-        c.to_serial("\n");
+    for args in then {
+        crate::serial_println!("[AUTORUN] ended {:#x}", code);
+        code = match run(program, args, None, &env, log_output, mode).await {
+            Some(code) => code,
+            None => return,
+        };
     }
     for path in get {
         send(path).await;
     }
-    let code = process.exit_code.lock().unwrap_or(0);
-    crate::serial_println!("[AUTORUN] exit {:#x}", code as u32);
+    crate::serial_println!("[AUTORUN] exit {:#x}", code);
+}
+
+/// A program started, and what it writes to if that's logged.
+struct Running {
+    process: alloc::sync::Arc<crate::sched::process::Process>,
+    console: Option<alloc::sync::Arc<crate::nt::console::Console>>,
+}
+
+impl Running {
+    /// None if it didn't start.
+    fn start(program: &str, args: &str, env: &[String], log_output: bool, mode: Option<crate::security::policy::PolicyMode>) -> Option<Running> {
+        crate::serial_println!("[AUTORUN] {} {}", program, args);
+
+        // Kept until the program ends: its buffer logs only while the console exists.
+        let console = log_output.then(|| crate::nt::console::Console::new(0));
+        let std_objects = console.as_ref().map(|c| {
+            let out = || Some((crate::nt::objects::KernelObjectRef::ConsoleBuffer(c.active()), 0x001F_01FF));
+            [None, out(), out()]
+        });
+        let dos_path = alloc::format!("C:{}", program.replace('/', "\\"));
+        let options = crate::exec::loader::LaunchOptions {
+            command_line: Some(alloc::format!("\"{}\" {}", dos_path, args)),
+            extra_env: env.to_vec(),
+            std_objects,
+            mode,
+            ..Default::default()
+        };
+        match crate::exec::loader::load_and_spawn_pe_with(program, options, &mut crate::mm::memory::GlobalFrameAllocator) {
+            Ok(process) => {
+                crate::serial_println!("[AUTORUN] pid {}", process.pid);
+                Some(Running { process, console })
+            }
+            Err(e) => {
+                crate::serial_println!("[AUTORUN] failed: {}", e);
+                None
+            }
+        }
+    }
+
+    /// It has ended: its exit code.
+    fn ended(self) -> u32 {
+        if let Some(c) = &self.console {
+            c.to_serial("\n");
+        }
+        self.process.exit_code.lock().unwrap_or(0) as u32
+    }
+}
+
+/// Start the program and wait for its end: its exit code, or None if it
+/// didn't start. `beside`: a file, and the arguments to run it with a second
+/// time once that's there; that one's end is waited for too.
+async fn run(program: &str, args: &str, mut beside: Option<(&str, &str)>, env: &[String], log_output: bool, mode: Option<crate::security::policy::PolicyMode>) -> Option<u32> {
+    use crate::arch::interrupts::SleepFuture;
+    let first = Running::start(program, args, env, log_output, mode)?;
+    let mut second = None;
+    loop {
+        let alive = first.process.is_alive();
+        if let Some(s) = second.take_if(|s: &mut Running| !s.process.is_alive()) {
+            SleepFuture::new(500).await;
+            crate::serial_println!("[AUTORUN] beside {:#x}", s.ended());
+        }
+        if !alive && second.is_none() {
+            break;
+        }
+        if alive && let Some((_, args)) = beside.take_if(|b| crate::fs::vfs::VFS.stat(b.0).is_some()) {
+            second = Some(Running::start(program, args, env, log_output, mode)?);
+        }
+        SleepFuture::new(100).await;
+    }
+    // Its console's last line is logged as it's taken down.
+    SleepFuture::new(500).await;
+    Some(first.ended())
 }
 
 /// Log the file at `path` in base64, slowly enough that the log keeps up.

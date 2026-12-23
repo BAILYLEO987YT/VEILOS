@@ -206,6 +206,7 @@ const DONE: u64 = 2;
 #[no_mangle]
 pub unsafe extern "system" fn InitOnceBeginInitialize(once: *mut u64, flags: u32, pending: *mut Bool, context: *mut usize) -> Bool {
     let a = unsafe { &*(once as *const AtomicU64) };
+    let mut spins = 0;
     loop {
         let v = a.load(Ordering::Acquire);
         if v & DONE != 0 {
@@ -229,7 +230,7 @@ pub unsafe extern "system" fn InitOnceBeginInitialize(once: *mut u64, flags: u32
             unsafe { *pending = 1 };
             return 1;
         }
-        core::hint::spin_loop();
+        crate::sync::wait_a_turn(&mut spins);
     }
 }
 

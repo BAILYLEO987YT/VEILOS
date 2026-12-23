@@ -219,11 +219,6 @@ pub extern "system" fn SetProcessWorkingSetSize(_p: Handle, _min: usize, _max: u
 }
 
 #[no_mangle]
-pub extern "system" fn QueryInformationJobObject(_job: Handle, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
 pub extern "system" fn Process32First(_snap: Handle, _entry: *mut u8) -> Bool {
     crate::SetLastError(18);
     0

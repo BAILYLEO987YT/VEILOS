@@ -440,7 +440,12 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         2 => socket_of(proc, a).and_then(|s| {
             let to = read_sockaddr(b)?;
             may_reach(proc, &s, to, false)?;
-            connect(&s, to, s.nonblocking.load(Ordering::Relaxed), None, false)
+            // Winsock's never finishes a non-blocking connect in the call,
+            // even one on this machine: Chrome takes that for a bug of its
+            // own, and ends its network process.
+            let nonblocking = s.nonblocking.load(Ordering::Relaxed);
+            let r = connect(&s, to, nonblocking, None, false);
+            if nonblocking && s.kind == KIND_TCP && r.is_ok() { Err(WSAEWOULDBLOCK) } else { r }
         }),
         3 => socket_of(proc, a).and_then(|s| {
             let local = s.state.lock().local;
@@ -581,6 +586,11 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
         st.connect_started = now();
         st.connect_started
     };
+    if nonblocking && !native {
+        // How it went is for the program to ask, however soon that's known.
+        let _ = net(|_| ());
+        return Err(WSAEWOULDBLOCK);
+    }
     let given_up = started + CONNECT_MS;
     let deadline = limit.map_or(given_up, |l| l.min(given_up));
     let mut r = wait(nonblocking, Some(deadline), || connect_done(s));
@@ -1042,6 +1052,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
         Conn::Tcp(h) => {
             let h = *h;
             let connecting = st.connecting;
+            let failed = st.error != 0;
             let r = net(|n| {
                 let sock = n.sockets.get::<tcp::Socket>(h);
                 let state = sock.state();
@@ -1049,7 +1060,9 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
                 match state {
                     tcp::State::SynSent | tcp::State::SynReceived => {}
                     tcp::State::Closed => {
-                        bits |= if connecting { POLL_ERROR } else { POLL_READ | POLL_HUP };
+                        // A connect that failed stays failed until the
+                        // program asks why (SO_ERROR).
+                        bits |= if connecting || failed { POLL_ERROR } else { POLL_READ | POLL_HUP };
                     }
                     _ => {
                         if sock.can_recv() || !sock.may_recv() {

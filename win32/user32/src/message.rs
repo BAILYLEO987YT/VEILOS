@@ -203,44 +203,84 @@ fn convert_str(p: u64, from_unicode: bool) -> Vec<u8> {
     }
 }
 
+/// SendMessage's work, for any program's window. The error if it wasn't
+/// delivered.
+fn send_any(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: Option<u32>) -> Result<i64, u32> {
+    if state().get(hwnd).is_some() {
+        return Ok(call(hwnd, msg, wp, lp, unicode));
+    }
+    crate::sent::send(hwnd, msg, wp, lp, flags, ms)
+}
+
+fn send_message(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> i64 {
+    send_any(hwnd, msg, wp, lp, unicode, 0, None).unwrap_or_else(|e| {
+        crate::set_error(e);
+        0
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn SendMessageW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
-    call(hwnd, msg, wp, lp, true)
+    send_message(hwnd, msg, wp, lp, true)
 }
 
 #[no_mangle]
 pub extern "system" fn SendMessageA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
-    call(hwnd, msg, wp, lp, false)
+    send_message(hwnd, msg, wp, lp, false)
+}
+
+fn send_notify(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> Bool {
+    if state().get(hwnd).is_some() {
+        call(hwnd, msg, wp, lp, unicode);
+        return 1;
+    }
+    if hwnd == HWND_BROADCAST {
+        return 1;
+    }
+    match crate::sent::notify(hwnd, msg, wp, lp) {
+        Ok(()) => 1,
+        Err(e) => {
+            crate::set_error(e);
+            0
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn SendNotifyMessageW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Bool {
-    call(hwnd, msg, wp, lp, true);
-    1
+    send_notify(hwnd, msg, wp, lp, true)
 }
 
 #[no_mangle]
 pub extern "system" fn SendNotifyMessageA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Bool {
-    call(hwnd, msg, wp, lp, false);
-    1
+    send_notify(hwnd, msg, wp, lp, false)
+}
+
+/// 0 with the error if it wasn't answered in time (ERROR_TIMEOUT), or there's
+/// no such window.
+unsafe fn send_timeout(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: u32, result: *mut i64) -> i64 {
+    // (Said to go to every window, as before: it goes to none.)
+    let r = if hwnd == HWND_BROADCAST { Ok(0) } else { send_any(hwnd, msg, wp, lp, unicode, flags, Some(ms)) };
+    if !result.is_null() {
+        unsafe { *result = r.unwrap_or(0) };
+    }
+    match r {
+        Ok(_) => 1,
+        Err(e) => {
+            crate::set_error(e);
+            0
+        }
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, _flags: u32, _ms: u32, result: *mut i64) -> i64 {
-    let r = call(hwnd, msg, wp, lp, true);
-    if !result.is_null() {
-        unsafe { *result = r };
-    }
-    1
+pub unsafe extern "system" fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: u32, result: *mut i64) -> i64 {
+    unsafe { send_timeout(hwnd, msg, wp, lp, true, flags, ms, result) }
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn SendMessageTimeoutA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, _flags: u32, _ms: u32, result: *mut i64) -> i64 {
-    let r = call(hwnd, msg, wp, lp, false);
-    if !result.is_null() {
-        unsafe { *result = r };
-    }
-    1
+pub unsafe extern "system" fn SendMessageTimeoutA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: u32, result: *mut i64) -> i64 {
+    unsafe { send_timeout(hwnd, msg, wp, lp, false, flags, ms, result) }
 }
 
 #[no_mangle]
@@ -261,16 +301,6 @@ pub extern "system" fn VeilCallProc(proc: usize, proc_unicode: Bool, hwnd: Hwnd,
     call_proc(proc, proc_unicode != 0, hwnd, msg, wp, lp, from_unicode != 0)
 }
 
-#[no_mangle]
-pub extern "system" fn InSendMessage() -> Bool {
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn ReplyMessage(_result: i64) -> Bool {
-    0
-}
-
 // -----| posting |-----
 
 const HWND_BROADCAST: Hwnd = 0xFFFF;
@@ -282,8 +312,15 @@ fn post(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Bool {
     let tid = if hwnd == 0 {
         0
     } else {
-        match state().get(hwnd) {
-            Some(w) => w.tid,
+        let own = state().get(hwnd).map(|w| w.tid);
+        // Another program's, as on Windows, but not what points to something
+        // in this one.
+        match own.or_else(|| crate::sent::owner(hwnd).map(|o| o.1)) {
+            Some(_) if own.is_none() && msg == 0x004A => {
+                crate::set_error(1159); // ERROR_MESSAGE_SYNC_ONLY
+                return 0;
+            }
+            Some(tid) => tid,
             None => {
                 crate::set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
                 return 0;
@@ -685,6 +722,8 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
         while kernel_get(&mut m, 0, 1 | 2, 0, nt_abi::clip::drag::VEIL_OLEDRAG, nt_abi::clip::drag::VEIL_OLEDRAG) {
             crate::ole::drag_question(&m);
         }
+        // What other programs have sent (SendMessage), whatever the filter.
+        crate::sent::handle_all();
         let flags = if remove { 1 } else { 0 };
         // Posted messages and input.
         if kernel_get(&mut m, 0, flags | 2, hwnd, min, max) {
