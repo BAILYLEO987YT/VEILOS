@@ -364,6 +364,10 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
         crate::serial_println!("[EXCEPTION]   registers and stack not logged: the program holds secret memory");
     } else {
         log_context(t, params[1]);
+        #[cfg(feature = "autorun")]
+        if t.vector == 14 {
+            crate::nt::demand::tell(params[1]);
+        }
     }
     unsafe {
         core::ptr::write_bytes(base as *mut u8, 0, FRAME_SIZE as usize);

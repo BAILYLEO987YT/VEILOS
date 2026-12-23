@@ -211,6 +211,36 @@ struct Space {
     /// Pages brought in by a fault (a program's touch, or the kernel's on
     /// its behalf), not by bringing everything in.
     faults: AtomicU64,
+    /// What was last done to private memory, for `tell`: (what, start, end,
+    /// protection, when, thread). Kept in the test rig's builds only.
+    #[cfg(feature = "autorun")]
+    history: Mutex<alloc::collections::VecDeque<(char, u64, u64, u32, u64, u32)>>,
+}
+
+/// Remember that [start, end) of `s` was committed (C), decommitted (D),
+/// discarded (R) or given another protection (P).
+#[cfg(not(feature = "autorun"))]
+fn note(_: &Space, _: char, _: u64, _: u64, _: u32) {}
+#[cfg(feature = "autorun")]
+fn note(s: &Space, kind: char, start: u64, end: u64, protect: u32) {
+    let mut h = s.history.lock();
+    if h.len() == 8192 { h.pop_front(); }
+    h.push_back((kind, start, end, protect, crate::arch::time::now_ms(), crate::nt::user::current_tid()));
+}
+
+/// Log what's at `addr`, which a program couldn't touch, and what was last
+/// done to it.
+#[cfg(feature = "autorun")]
+pub fn tell(addr: u64) {
+    let Some(s) = current() else { return };
+    let page = addr & !(PAGE - 1);
+    let run = s.private.lock().get(page);
+    let e = entry(address_space::active(), page).map(|e| (e.addr().as_u64(), e.flags().bits()));
+    crate::serial_println!("[DEMAND] {:#x}: run {:x?} entry {:x?} now {} tid {} committed {} MiB of {}", addr, run, e, crate::arch::time::now_ms(), crate::nt::user::current_tid(), commit::committed() >> 20, commit::limit() >> 20);
+    let h: Vec<_> = s.history.lock().iter().rev().filter(|h| h.1 <= page && page < h.2).take(12).copied().collect();
+    for (k, a, b, p, ms, tid) in h {
+        crate::serial_println!("[DEMAND]   {} {:#x}..{:#x} protect {:#x} at {} by {}", k, a, b, p, ms, tid);
+    }
 }
 
 impl Space {
@@ -489,8 +519,10 @@ pub fn commit(start: u64, end: u64, protect: u32) -> bool {
     let s = space(cr3);
     let mut runs = s.private.lock();
     if !commit::charge(end - start - runs.committed_in(start, end)) {
+        crate::serial_println!("[DEMAND] commit refused {:#x}..{:#x}: {} MiB of {}", start, end, commit::committed() >> 20, commit::limit() >> 20);
         return false;
     }
+    note(&s, 'C', start, end, protect);
     runs.set(start, end, protect);
     set_entries(cr3, start, end, protect);
     drop(runs);
@@ -597,6 +629,7 @@ pub fn decommit(start: u64, end: u64) {
     let Some(s) = current() else { return };
     let mut runs = s.private.lock();
     commit::uncharge(runs.clear(start, end));
+    note(&s, 'D', start, end, 0);
     take_pages(cr3, start, end, false);
 }
 
@@ -610,6 +643,7 @@ pub fn protect(start: u64, end: u64, new: u32) -> Option<u32> {
         return None;
     }
     runs.set(start, end, new);
+    note(&s, 'P', start, end, new);
     set_entries(address_space::active(), start, end, new);
     Some(old)
 }
@@ -627,6 +661,7 @@ pub fn discard(start: u64, end: u64) -> bool {
     if !whole {
         return true; // They may go; they needn't.
     }
+    note(&s, 'R', start, end, 0);
     take_pages(address_space::active(), start, end, false);
     true
 }
