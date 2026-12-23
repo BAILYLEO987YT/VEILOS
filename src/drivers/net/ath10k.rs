@@ -2047,6 +2047,10 @@ struct AthNic {
 }
 
 impl crate::net::network::Nic for AthNic {
+    fn wireless(&self) -> bool {
+        true
+    }
+
     fn mac(&self) -> smoltcp::wire::EthernetAddress {
         smoltcp::wire::EthernetAddress(self.mac)
     }

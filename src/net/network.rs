@@ -220,14 +220,23 @@ use crate::drivers::net::virtio_net::*;
 // bonds them in active-backup mode (Linux bonding mode 1): frames go out
 // through the active member, frames are taken in from every member, and if
 // the active member's link drops (VIRTIO_NET_F_STATUS) traffic moves to the
-// next member that is up. The interface keeps the first member's MAC
-// throughout, so peers see one address.
+// next member that is up. The interface has the active member's MAC.
+//
+// A cable is used before Wi-Fi: when one is plugged in, traffic moves to it.
+// If no DHCP server answers there (a cable straight to another PC, a switch
+// with nothing behind it) and Wi-Fi is connected, it moves back, and that
+// cable is left alone until it's unplugged. Without Wi-Fi it stays, with the
+// fallback address, so two PCs joined by a cable can reach each other.
 
 /// One physical NIC, as the logical NIC drives it: virtio-net, or Intel
 /// e1000/e1000e (e1000.rs).
 pub trait Nic: Send {
     fn mac(&self) -> smoltcp::wire::EthernetAddress;
     fn link_up(&self) -> bool;
+    /// Wi-Fi: used when no cable will do.
+    fn wireless(&self) -> bool {
+        false
+    }
     /// Move the frames received since the last call into `out`.
     fn poll_rx(&mut self, out: &mut Vec<PacketBuf>);
     fn transmit(&mut self, frame: &[u8]);
@@ -267,6 +276,9 @@ impl Nic for VirtioNet {
     }
 }
 
+/// How long a cable has to give an address before Wi-Fi is used instead.
+const NO_LEASE_MS: u64 = 12_000;
+
 pub struct LogicalNic {
     members: Vec<alloc::boxed::Box<dyn Nic>>,
     active: usize,
@@ -275,6 +287,9 @@ pub struct LogicalNic {
     pub mac: smoltcp::wire::EthernetAddress,
     /// The active member's link as last seen.
     active_link_was: bool,
+    /// A member with a cable but no DHCP server behind it (its key): not
+    /// used while Wi-Fi is, until its link goes down.
+    no_lease: Option<u64>,
     /// The active member changed, or its link came back: the stack takes the
     /// new MAC and asks DHCP again (a different network may be behind it).
     pub relink: bool,
@@ -287,7 +302,7 @@ impl LogicalNic {
     fn new(first: alloc::boxed::Box<dyn Nic>) -> Self {
         let mac = first.mac();
         let up = first.link_up();
-        Self { members: alloc::vec![first], active: 0, mac, active_link_was: up, relink: false, rx_queue: Vec::new(), rx_count: 0 }
+        Self { members: alloc::vec![first], active: 0, mac, active_link_was: up, no_lease: None, relink: false, rx_queue: Vec::new(), rx_count: 0 }
     }
 
     /// Add another NIC. It takes over if the active member fails.
@@ -312,10 +327,42 @@ impl LogicalNic {
         true
     }
 
-    /// Switch away from the active member if its link is down.
+    fn use_member(&mut self, next: usize) {
+        self.active = next;
+        self.mac = self.members[next].mac();
+        self.active_link_was = true;
+        self.relink = true;
+    }
+
+    /// No DHCP server answers through the active member: if it's a cable and
+    /// Wi-Fi is connected, use that. True: switched.
+    fn leave_cable(&mut self) -> bool {
+        let Some(m) = self.members.get(self.active).filter(|m| !m.wireless()) else { return false };
+        let key = m.key();
+        let Some(next) = self.members.iter().position(|m| m.wireless() && m.link_up()) else { return false };
+        crate::serial_println!("[NET] logical NIC: no DHCP server on the cable (member {}), using Wi-Fi (member {})", self.active, next);
+        self.no_lease = Some(key);
+        self.use_member(next);
+        true
+    }
+
+    /// Switch away from the active member if its link is down, or to a cable
+    /// from Wi-Fi.
     fn check_links(&mut self) {
         if self.members.is_empty() {
             return;
+        }
+        if let Some(key) = self.no_lease {
+            if !self.members.iter().any(|m| m.key() == key && m.link_up()) {
+                self.no_lease = None;
+            }
+        }
+        if self.members[self.active].wireless() {
+            if let Some(next) = self.members.iter().position(|m| !m.wireless() && Some(m.key()) != self.no_lease && m.link_up()) {
+                crate::serial_println!("[NET] logical NIC: cable in, using member {} ({})", next, self.members[next].kind());
+                self.use_member(next);
+                return;
+            }
         }
         let up = self.members[self.active].link_up();
         if up {
@@ -331,10 +378,7 @@ impl LogicalNic {
         if let Some(next) = (1..n).map(|k| (self.active + k) % n).find(|&i| self.members[i].link_up()) {
             crate::serial_println!("[NET] logical NIC: member {} link down, failing over to member {} ({})",
                 self.active, next, self.members[next].kind());
-            self.active = next;
-            self.mac = self.members[next].mac();
-            self.active_link_was = true;
-            self.relink = true;
+            self.use_member(next);
         }
     }
 
@@ -686,6 +730,9 @@ impl NetworkStack {
             None => {
                 if let Some(start_tick) = self.dhcp_start_tick {
                     let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+                    if now.saturating_sub(start_tick) > NO_LEASE_MS && self.device.leave_cable() {
+                        return; // relinked on the next poll
+                    }
                     if now.saturating_sub(start_tick) > 5000 && !self.dhcp_done && !DHCP_FALLBACK.load(Ordering::Acquire) {
                         let mac = self.device.mac.0;
                         // Derive the fallback IP last octet directly from the
