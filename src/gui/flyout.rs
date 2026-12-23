@@ -4,6 +4,8 @@
 //!   it, or the arrow keys while it's open), Mute, and the device played on.
 //! - Network (the "Net" label): the wired connection, its address and
 //!   gateway, the adapters, and the Wi-Fi card's state.
+//! - Battery (its percentage, on a laptop): the charge, the time left, the
+//!   charger, and a slider for the screen's brightness.
 //!
 //! (The clock opens the notification centre, with the calendar.)
 //!
@@ -25,6 +27,7 @@ use crate::gui::gui_toolkit::{Rect, Renderer, ACTIVE_THEME};
 pub enum Flyout {
     Volume = 1,
     Network = 2,
+    Battery = 3,
 }
 
 static OPEN: AtomicU8 = AtomicU8::new(0);
@@ -39,6 +42,8 @@ const VOLUME_W: u32 = 320;
 const VOLUME_H: u32 = 150;
 const NETWORK_W: u32 = 340;
 const NETWORK_H: u32 = 210;
+const BATTERY_W: u32 = 320;
+const BATTERY_H: u32 = 150;
 /// A step of the wheel or an arrow key.
 const STEP: i32 = 2;
 
@@ -50,6 +55,7 @@ pub fn open_now() -> Option<Flyout> {
     match OPEN.load(Ordering::Acquire) {
         1 => Some(Flyout::Volume),
         2 => Some(Flyout::Network),
+        3 => Some(Flyout::Battery),
         _ => None,
     }
 }
@@ -83,6 +89,7 @@ fn rect(f: Flyout) -> Rect {
     let (w, h) = match f {
         Flyout::Volume => (VOLUME_W, VOLUME_H),
         Flyout::Network => (NETWORK_W, NETWORK_H),
+        Flyout::Battery => (BATTERY_W, BATTERY_H),
     };
     // Over the tray: the main display's bottom right.
     let (mx, mw, _) = crate::gui::desktop::main_display();
@@ -106,6 +113,15 @@ fn output_parts(r: Rect) -> (Rect, Rect) {
     let test = Rect::new(r.x + r.w as i32 - 14 - 64, r.y + 104, 64, 26);
     let output = Rect::new(r.x + 14 + 56, r.y + 104, (test.x - 8 - (r.x + 14 + 56)) as u32, 26);
     (output, test)
+}
+
+/// The battery flyout's brightness slider.
+fn brightness_track(r: Rect) -> Rect {
+    Rect::new(r.x + 14 + 82, r.y + 112, r.w - 14 - 82 - 60, 10)
+}
+
+fn set_brightness(v: i32) {
+    crate::gui::desktop::BRIGHTNESS.store(v.clamp(5, 100), Ordering::Relaxed);
 }
 
 /// The volume for the pointer at `x` over the track.
@@ -148,6 +164,12 @@ pub fn pointer_press(x: i32, y: i32) -> bool {
             set_volume(volume_at(track, x) as i32);
             DRAGGING.store(true, Ordering::Relaxed);
         }
+    } else if f == Flyout::Battery {
+        let track = brightness_track(r);
+        if Rect::new(track.x - 8, track.y - 10, track.w + 16, track.h + 20).contains(x, y) {
+            set_brightness(volume_at(track, x) as i32);
+            DRAGGING.store(true, Ordering::Relaxed);
+        }
     }
     true
 }
@@ -158,12 +180,17 @@ pub fn pointer_drag(x: i32, held: bool) -> bool {
     if !DRAGGING.load(Ordering::Relaxed) {
         return false;
     }
-    if !held || open_now() != Some(Flyout::Volume) {
-        DRAGGING.store(false, Ordering::Relaxed);
-        return false;
+    match open_now() {
+        Some(Flyout::Volume) if held => {
+            let (_, track) = volume_parts(rect(Flyout::Volume));
+            set_volume(volume_at(track, x) as i32);
+        }
+        Some(Flyout::Battery) if held => set_brightness(volume_at(brightness_track(rect(Flyout::Battery)), x) as i32),
+        _ => {
+            DRAGGING.store(false, Ordering::Relaxed);
+            return false;
+        }
     }
-    let (_, track) = volume_parts(rect(Flyout::Volume));
-    set_volume(volume_at(track, x) as i32);
     true
 }
 
@@ -176,6 +203,8 @@ pub fn wheel(x: i32, y: i32, delta: i32) -> bool {
     }
     if f == Flyout::Volume {
         set_volume(crate::drivers::audio::get_volume() as i32 - delta * STEP);
+    } else if f == Flyout::Battery {
+        set_brightness(crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed) - delta * STEP);
     }
     true
 }
@@ -189,6 +218,8 @@ pub fn key(code: u16) -> bool {
         // Up and Right louder, Down and Left quieter.
         0xE048 | 0xE04D if f == Flyout::Volume => set_volume(crate::drivers::audio::get_volume() as i32 + STEP),
         0xE050 | 0xE04B if f == Flyout::Volume => set_volume(crate::drivers::audio::get_volume() as i32 - STEP),
+        0xE048 | 0xE04D if f == Flyout::Battery => set_brightness(crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed) + STEP),
+        0xE050 | 0xE04B if f == Flyout::Battery => set_brightness(crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed) - STEP),
         _ => return false,
     }
     true
@@ -204,7 +235,47 @@ pub fn paint() {
     match f {
         Flyout::Volume => paint_volume(&r, b, p),
         Flyout::Network => paint_network(&r, b, p),
+        Flyout::Battery => paint_battery(&r, b, p),
     }
+}
+
+fn paint_battery(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {
+    let s = crate::sys::acpi::status();
+    let (title, lines) = match &s.battery {
+        Some(bat) => {
+            let time = bat.minutes.map(|m| format!("{} h {:02} min", m / 60, m % 60));
+            let first = match (bat.charging, time) {
+                (true, Some(t)) => format!("Charging: full in {}", t),
+                (true, None) => String::from("Charging"),
+                (false, Some(t)) => format!("{} left", t),
+                (false, None) if s.ac == Some(true) => String::from("Plugged in, not charging"),
+                (false, None) => String::from("On battery"),
+            };
+            let health = if bat.design > 0 && bat.full > 0 { format!("Holds {}% of what it did new", (bat.full as u64 * 100 / bat.design as u64).min(100)) } else { String::new() };
+            (format!("Battery: {}%", bat.percent), [first, health])
+        }
+        None => (String::from("Battery"), [String::from("No battery fitted"), String::new()]),
+    };
+    r.draw_text(&title, b.x + 14, b.y + 14, p.text_primary);
+    if let Some(bat) = &s.battery {
+        let bar = Rect::new(b.x + 14, b.y + 36, b.w - 28, 8);
+        r.fill_rect(bar, p.surface);
+        r.stroke_rect(bar, p.border);
+        let colour = if bat.percent <= 10 && !bat.charging { p.warning } else { p.success };
+        r.fill_rect(Rect::new(bar.x, bar.y, bar.w * bat.percent as u32 / 100, bar.h), colour);
+    }
+    for (i, l) in lines.iter().enumerate() {
+        r.draw_text(&r.fit_text(l, b.w as i32 - 28), b.x + 14, b.y + 54 + i as i32 * 20, p.text_secondary);
+    }
+    let track = brightness_track(b);
+    let v = crate::gui::desktop::BRIGHTNESS.load(Ordering::Relaxed).clamp(0, 100);
+    r.draw_text("Brightness", b.x + 14, track.y + 2, p.text_primary);
+    let filled = (track.w as i32 * v / 100) as u32;
+    r.fill_rect(track, p.surface);
+    r.stroke_rect(track, p.border);
+    r.fill_rect(Rect::new(track.x, track.y, filled, track.h), p.accent);
+    r.fill_rect(Rect::new(track.x + filled as i32 - 5, track.y - 5, 10, track.h + 10), p.text_primary);
+    r.draw_text(&format!("{}", v), track.x + track.w as i32 + 14, track.y + 2, p.text_primary);
 }
 
 fn paint_volume(r: &Renderer, b: Rect, p: crate::gui::gui_toolkit::ColorPalette) {

@@ -46,7 +46,7 @@ const WIN32_BASE: u64 = Capability::FsRead.bit()
     | Capability::GpuShader.bit();
 
 /// What a role may add to that.
-const WIN32_BY_ROLE: u64 = Capability::FsWrite.bit()
+pub(crate) const WIN32_BY_ROLE: u64 = Capability::FsWrite.bit()
     | Capability::FsModify.bit()
     | Capability::NetConnect.bit()
     | Capability::NetBind.bit()
@@ -142,8 +142,10 @@ pub fn require_on(proc: &Process, target_pid: u32, cap: Capability, what: &str) 
         return Ok(());
     }
     // Performance Mode: every program belongs to the signed-in user, which
-    // is all Windows asks.
-    if crate::security::policy::performance() {
+    // is all Windows asks. The acting program's mode, and the target's: a
+    // program held in Security Mode is checked when it reaches out, and
+    // reached into only through the check, even on a Performance system.
+    if crate::security::policy::performance_of(proc.pid) && crate::security::policy::performance_of(target_pid) {
         return Ok(());
     }
     require(proc, cap, what)
@@ -163,11 +165,29 @@ pub fn require_on(proc: &Process, target_pid: u32, cap: Capability, what: &str) 
 const AUDIT_PATH: &str = "/var/log/audit.log";
 static AUDIT: Mutex<alloc::vec::Vec<u8>> = Mutex::new(alloc::vec::Vec::new());
 
-/// Record an event (Security Mode only).
+/// Record an event of program `pid` (pid 0: the kernel's or the desktop's),
+/// if that program runs in Security Mode (its own mode, §10 of
+/// NATIVE_ABI_DESIGN.md: a program held in Security Mode is audited on a
+/// Performance system too).
 pub fn audit(pid: u32, what: &str) {
-    if crate::security::policy::performance() {
+    if crate::security::policy::performance_of(pid) {
         return;
     }
+    record(pid, what);
+}
+
+/// A program starting: recorded if the one starting it or the new one runs
+/// in Security Mode (a program opened in Security Mode from a Performance
+/// desktop is in the log from its start).
+pub fn audit_start(parent_pid: u32, pid: u32, what: &str) {
+    use crate::security::policy::performance_of;
+    if performance_of(parent_pid) && performance_of(pid) {
+        return;
+    }
+    record(parent_pid, what);
+}
+
+fn record(pid: u32, what: &str) {
     // The date and time (the shell's reading: the clock chip isn't read
     // here, where any CPU may be), or before there is one, the
     // milliseconds since this start (Logs shows them as uptime).
@@ -212,7 +232,7 @@ pub fn flush_audit(now_ms: u64) {
 
 /// /system or /etc, or something in them.
 pub fn system_path(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
+    let p = crate::fs::vfs::clean_path(path).to_ascii_lowercase();
     ["/system", "/etc"].iter().any(|d| p == *d || p.starts_with(&alloc::format!("{}/", d)))
 }
 
@@ -298,7 +318,7 @@ fn wx_exempt(name: &str) -> bool {
 pub fn wx_check(proc: &Process, protect: u32) -> Result<(), NtStatus> {
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-    if !matches!(protect & 0xFF, PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) || crate::security::policy::performance() {
+    if !matches!(protect & 0xFF, PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) || crate::security::policy::performance_of(proc.pid) {
         return Ok(());
     }
     let (name, cygwin) = match proc.linker.lock().as_ref() {

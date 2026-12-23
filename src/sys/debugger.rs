@@ -198,7 +198,7 @@ impl KernelDebugger {
             'k' | 'K' => {
                 println!("[DBG] Killing pid={}.", pid);
                 if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                    proc.terminate(-127);
+                    crate::nt::process::kill_process(&proc, -127);
                 }
                 self.state = DebuggerState::Running;
             }

@@ -167,12 +167,15 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
             let _ = details
+                || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
                 || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::music_player::MUSIC_POOL, id, rect, by)
                 || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::installer::INSTALLER_POOL, id, rect, by);
         }
     }
@@ -212,8 +215,13 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::music_player::MUSIC_POOL, y, left);
+    crate::userland::music_player::drag(x, left);
+    drag_in(&crate::userland::pdf_viewer::PDF_POOL, y, left);
+    crate::userland::pdf_viewer::drag(x, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
     drag_in(&crate::userland::installer::INSTALLER_POOL, y, left);
+    drag_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, y, left);
 }
 
 /// A click in a window's content: true if a scroll bar took it.
@@ -224,8 +232,11 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::music_player::MUSIC_POOL, id, rect, x, y)
+        || click_in(&crate::userland::pdf_viewer::PDF_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
         || click_in(&crate::userland::installer::INSTALLER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)
 }
 
 pub use crate::userland::text_editor::TextEditorState;
@@ -382,6 +393,12 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
     }
     if crate::userland::log_viewer::owns(id) {
         return Some(crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+        return Some(crate::userland::pdf_viewer::PDF_POOL[idx].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        return Some(zip.try_lock()?.over_text(rect, x, y));
     }
     if let Some(idx) = fm_slot_for_window(id) {
         let fm = FILE_MANAGER_POOL[idx].try_lock()?;
@@ -1510,6 +1527,68 @@ fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
     }
 }
 
+/// Folders that changed, still to be read again (`refresh_changed`).
+static STALE: Mutex<(Vec<String>, bool)> = Mutex::new((Vec::new(), false));
+
+/// Read again what shows a folder something changed in (a program, the
+/// terminal or another PC saved a file there): the File Managers and the
+/// desktop. At most twice a second, and never while someone is in the middle
+/// of something there: rows would move under the mouse. True: draw again.
+pub fn refresh_changed(button_down: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    use crate::arch::interrupts::TICKS;
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const EVERY_MS: u64 = 500;
+    const DOUBLE_CLICK_MS: u64 = 600;
+    let now = TICKS.load(Ordering::Relaxed);
+    if button_down || now.saturating_sub(LAST.load(Ordering::Relaxed)) < EVERY_MS {
+        return false;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let mut stale = STALE.lock();
+    let (new, more) = crate::fs::vfs::take_changed();
+    stale.1 |= more;
+    for d in new {
+        if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(&d)) { stale.0.push(d); }
+    }
+    if stale.0.is_empty() && !stale.1 { return false; }
+    let (dirs, all) = core::mem::take(&mut *stale);
+    let changed = |dir: &str| {
+        let dir = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
+        all || dirs.iter().any(|d| d.eq_ignore_ascii_case(dir))
+    };
+    let mut shown = false;
+    let mut later = |dir: &str| if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(dir)) { stale.0.push(String::from(dir)) };
+    match crate::gui::desktop::DESKTOP_BG.try_lock() {
+        Some(mut bg) => {
+            let dir = bg.get_desktop_dir();
+            if changed(&dir) {
+                if bg.rename.is_some() || bg.panel.is_some() || now.saturating_sub(bg.selected_at) < DOUBLE_CLICK_MS {
+                    later(&dir);
+                } else {
+                    bg.reload();
+                    shown = true;
+                }
+            }
+        }
+        None => dirs.iter().for_each(|d| later(d)),
+    }
+    for slot in FILE_MANAGER_POOL.iter() {
+        let Some(mut fm) = slot.try_lock() else {
+            dirs.iter().for_each(|d| later(d));
+            continue;
+        };
+        if fm.window_id == 0 || fm.in_bin() || !changed(&fm.cwd) { continue; }
+        if fm.modal() || fm.thumb_grab.is_some() || now.saturating_sub(fm.last_click_ms) < DOUBLE_CLICK_MS {
+            later(&fm.cwd);
+        } else {
+            fm.refresh();
+            shown = true;
+        }
+    }
+    shown
+}
+
 const FM_ROW_H: i32 = 22;
 const FM_ADDRESS_H: u32 = 28;
 const FM_STATUS_H: u32 = 20;
@@ -1654,7 +1733,7 @@ pub const LABEL_LINE_H: i32 = 15;
 
 /// A size for the list's Size column: KB from 1 KB, as Explorer shows it,
 /// MB and GB with a decimal under 10.
-fn list_size(n: u64) -> String {
+pub(crate) fn list_size(n: u64) -> String {
     const K: u64 = 1024;
     if n < K { return alloc::format!("{} B", n); }
     if n < K * K { return alloc::format!("{} KB", (n + K - 1) / K); }
@@ -2908,9 +2987,13 @@ impl FileManagerState {
             if single.is_some_and(|i| crate::gui::open_with::can_choose(&self.entry_path(i))) {
                 items.push(item("Open with...", A::OpenWith, true));
             }
+            if let Some(i) = single {
+                items.extend(crate::gui::open_with::mode_item(&self.entry_path(i)));
+            }
             if let Some(i) = single.filter(|&i| !self.entries[i].is_dir && crate::gui::personal::is_wallpaper(&self.entries[i].name)) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(self.entry_path(i)), true));
             }
+            items.extend(crate::gui::archive_ops::menu_items(&paths));
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
@@ -3404,8 +3487,20 @@ pub fn open_file_absolute(path: &str, name: &str) {
 /// command line; `label` names it in the notifications. A console program
 /// gets a terminal window for its output. False if it couldn't start.
 pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
+    run_program_in(exe, args, label, None)
+}
+
+/// The same, held in `mode` (Open in Security/Performance Mode); None: in
+/// the system's mode. Performance Mode needs the right to enter it.
+pub fn run_program_in(exe: &str, args: &str, label: &str, mode: Option<crate::security::policy::PolicyMode>) -> bool {
+    if mode == Some(crate::security::policy::PolicyMode::Performance) {
+        if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+            notify(NotifCategory::Warning, "Couldn't start", &alloc::format!("{} in Performance Mode: {}", label, e));
+            return false;
+        }
+    }
     let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-    match crate::exec::loader::load_and_spawn_pe_with_args(exe, args, &mut frame_allocator) {
+    match crate::exec::loader::load_and_spawn_pe_in(exe, args, mode, &mut frame_allocator) {
         Ok(process) => {
             notify(NotifCategory::Success, "Started", label);
             // A console program's window: its output appears here. The
@@ -3655,14 +3750,22 @@ impl TerminalEmulator {
     /// RUN: start a Windows program. A console program runs in this
     /// terminal (its output appears here, typed lines go to it); a GUI
     /// program opens its own window.
-    fn run_program(&mut self, path: &str, args: &str) {
+    /// RUN [SECURITY|PERFORMANCE] path args: `mode` held in that mode (as
+    /// Open in Security/Performance Mode), else the system's.
+    fn run_program(&mut self, path: &str, args: &str, mode: Option<crate::security::policy::PolicyMode>) {
         if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
             self.history.push(alloc::format!("ERROR: '{}': permission denied", path));
             return;
         }
+        if mode == Some(crate::security::policy::PolicyMode::Performance) {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+                self.history.push(alloc::format!("  RUN PERFORMANCE: {}", e));
+                return;
+            }
+        }
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-        match crate::exec::loader::load_and_spawn_pe_with_args(path, args, &mut frame_allocator) {
+        match crate::exec::loader::load_and_spawn_pe_in(path, args, mode, &mut frame_allocator) {
             Ok(process) => match &process.console {
                 // It hasn't run yet (it's queued on the executor this runs
                 // on), so nothing it writes is missed.
@@ -3972,7 +4075,9 @@ impl TerminalEmulator {
 
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
-        let done = crate::task::terminal::take_driver_output();
+        let mut done = crate::task::terminal::take_driver_output();
+        // A PKG INFO or INSTALL finished (native/package.rs).
+        done.extend(crate::native::package::take_lines());
         if !done.is_empty() {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
@@ -4172,9 +4277,19 @@ impl TerminalEmulator {
                 self.history.push(alloc::format!("> {}", echo));
                 if first == "RUN" && cmd.len() > 4 {
                     // As typed: arguments keep their case.
-                    let rest = String::from(self.input_buf.trim()[4..].trim());
+                    let mut rest = String::from(self.input_buf.trim()[4..].trim());
+                    // RUN SECURITY|PERFORMANCE path: held in that mode.
+                    use crate::security::policy::PolicyMode;
+                    let mut mode = None;
+                    for (word, m) in [("SECURITY", PolicyMode::Security), ("PERFORMANCE", PolicyMode::Performance)] {
+                        let first = rest.split_whitespace().next().unwrap_or("");
+                        if first.eq_ignore_ascii_case(word) && rest.len() > word.len() {
+                            mode = Some(m);
+                            rest = String::from(rest[word.len()..].trim());
+                        }
+                    }
                     let (path, args) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
-                    self.run_program(&path.to_ascii_lowercase(), args.trim());
+                    self.run_program(&path.to_ascii_lowercase(), args.trim(), mode);
                 } else {
                     crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
                 }
@@ -4949,10 +5064,15 @@ impl AppLauncher {
                         notify(NotifCategory::Info, "Profiler", if state { "Started" } else { "Stopped" });
                     }
                     "Packages" => {
-                        let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
-                        let n   = reg.list_installed().len();
-                        drop(reg);
-                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} installed", n));
+                        match crate::native::package::list() {
+                            Ok(l) => {
+                                let n = l.iter().filter(|r| r.installed).count();
+                                notify(NotifCategory::Info, "Packages", &alloc::format!("{} app(s) installed for you", n));
+                            }
+                            Err(e) => {
+                                notify(NotifCategory::Info, "Packages", &e);
+                            }
+                        }
                     }
                     "Clipboard" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);
@@ -5226,9 +5346,13 @@ impl MeshManagerState {
         r.fill_rect(btn_type_t, p.accent);
         r.draw_text("Set Tenant", btn_type_t.x + (btn_type_t.w as i32 - r.text_width("Set Tenant")) / 2, btn_type_t.y + 8, p.text_primary);
 
+        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
+        r.fill_rect(btn_pair, p.accent);
+        r.draw_text("Pair", btn_pair.x + (btn_pair.w as i32 - r.text_width("Pair")) / 2, btn_pair.y + 8, p.text_primary);
+
         let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
         let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
-        r.draw_text(mode_str, cx + 10, cy + 244, p.text_secondary);
+        r.draw_text(mode_str, cx + 10, cy + 280, p.text_secondary);
 
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
@@ -5280,6 +5404,8 @@ impl MeshManagerState {
             };
 
             r.draw_text(type_str, pr.x + 5, pr.y + 5, p.text_primary);
+            let (trust, tc) = if peer.paired { ("paired", p.success) } else { ("not paired", p.warning) };
+            r.draw_text(trust, pr.x + pr.w as i32 - r.text_width(trust) - 5, pr.y + 5, tc);
             r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 20, p.text_secondary);
             r.draw_text(&alloc::format!("Caps: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
             
@@ -5301,6 +5427,22 @@ impl MeshManagerState {
         let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
         let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
         let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
+        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
+
+        if btn_pair.contains(mx, my) {
+            // Pair with the selected node (net/mesh_pair.rs): both machines
+            // then show a code (gui/pair_dialog.rs).
+            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| (n.ip, n.identity.map(|k| k.dh))));
+            match ip {
+                None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
+                Some((ip, key)) => {
+                    if let Err(e) = crate::net::mesh_pair::start(ip, key) {
+                        notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
+                    }
+                }
+            }
+            return;
+        }
 
         if btn_scan.contains(mx, my) {
             let count = crate::net::distributed::NODE_MESH.lock().peer_count();

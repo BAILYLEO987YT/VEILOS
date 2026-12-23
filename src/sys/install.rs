@@ -16,7 +16,9 @@
 //      sector to the same places, and read back.
 //   4. A new FAT32 VEILOS volume is made after them, to the end of the disk
 //      (at most 2 TiB, FAT32's limit), and every file of `/` is copied onto
-//      it: users, settings, Wi-Fi networks, programs.
+//      it: users, settings, Wi-Fi networks, programs (not this PC's mesh
+//      identity and pairings: see stays_here). It is closed cleanly, as at a
+//      shutdown.
 //   5. Last, the partition table.
 //
 // The new disk starts the way the running one did. The two kinds of boot
@@ -52,7 +54,11 @@
 //      the last user, settings, the registry, Wi-Fi networks and keys),
 //      `/home`, `/var`, `/tmp`, `/net` and `/config.vsh` only get what is
 //      missing there. `/system` and `/tests` are replaced: files the new
-//      build doesn't have are removed.
+//      build doesn't have are removed. It is journaled as `/` is
+//      (CRASH_SAFETY_DESIGN.md), and closed cleanly at the end.
+//
+// A disk in use is refused: VEILOS's own, one writing was turned on for
+// (volume_writes.rs), and one with files open on it.
 //
 // From a RAM-disk start neither is possible: that image's boot partition
 // carries the RAM disk, and copied it would start from memory too.
@@ -267,19 +273,41 @@ fn in_use(disk: &Disk) -> Option<String> {
     None
 }
 
+/// Err if something is using what is mounted from `disk`: writing is on for
+/// it (VOLUME ... WRITE ON), or a program has files open there.
+fn idle(disk: &Disk) -> Result<(), String> {
+    let vfs = &crate::fs::vfs::VFS;
+    let ours = format!("/mnt/{}p", disk.name);
+    let paths = vfs.mount_points().into_iter()
+        .filter(|p| p.strip_prefix(&ours).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())));
+    for mount in paths.filter_map(|p| vfs.mount_at(&p)) {
+        if !mount.is_read_only() {
+            return Err(format!(
+                "{} is in use: writing is turned on for {} (VOLUME {} WRITE OFF in the terminal ends that)",
+                disk.name.to_ascii_uppercase(), mount.path, mount.path
+            ));
+        }
+        // The mount table's, this one, and each file open on it.
+        if Arc::strong_count(&mount) > 2 {
+            return Err(format!("{} is in use: a program has files open on {}. Close it first", disk.name.to_ascii_uppercase(), mount.path));
+        }
+    }
+    Ok(())
+}
+
 /// The disks VEILOS isn't running from.
 pub fn disks() -> Vec<Target> {
     let src = source().ok();
     let from = src.as_ref().and_then(|(d, start)| Table::read(d).ok().map(|t| (t, *start, d)));
     let mut out = Vec::new();
     for disk in crate::fs::block::disks() {
-        if in_use(&disk).is_some() {
+        if in_use(&disk).is_some() || !disk.present() {
             continue;
         }
         let (install, update) = match &from {
             Some((table, start, src)) => (
-                Plan::new(src, table, *start, &disk).map(|_| ()),
-                find_volume(&disk).map(|_| Update::new(src, *start, &disk).map(|_| ())),
+                Plan::new(src, table, *start, &disk).and_then(|_| idle(&disk)),
+                find_volume(&disk).map(|_| Update::new(src, *start, &disk).and_then(|_| idle(&disk))),
             ),
             None => (Err(String::from("VEILOS can't be copied from the disk it runs from")), None),
         };
@@ -415,20 +443,20 @@ pub fn update_targets() -> Vec<String> {
 fn find_disk(name: &str) -> Result<Arc<Disk>, String> {
     crate::fs::block::disks()
         .into_iter()
-        .find(|d| d.name.eq_ignore_ascii_case(name))
+        .find(|d| d.name.eq_ignore_ascii_case(name) && d.present())
         .ok_or_else(|| format!("There is no disk {}", name))
 }
 
 /// Start installing onto disk `target` (a name from `disks`), erasing it.
-/// Administrators only. Checks what it can first; the copy itself runs on
-/// its own thread.
+/// Checks what it can first; the copy itself runs on its own thread.
+/// Callers check that the user may (AdminTask).
 pub fn start(target: &str) -> Result<(), String> {
-    crate::security::users::authorize(crate::security::users::Action::AdminTask).map_err(String::from)?;
     let (src, root_start) = source()?;
     let dst = find_disk(target)?;
     if let Some(why) = in_use(&dst) {
         return Err(format!("{} can't be erased: {}", dst.name.to_ascii_uppercase(), why));
     }
+    idle(&dst)?;
     let plan = Plan::new(&src, &Table::read(&src)?, root_start, &dst)?;
     launch(Job::Install, src, dst, move |src, dst, touched| plan.run(src, dst, touched))
 }
@@ -442,6 +470,7 @@ pub fn start_update(target: &str) -> Result<(), String> {
     if Arc::ptr_eq(&src, &dst) {
         return Err(String::from("that is the disk VEILOS is running from"));
     }
+    idle(&dst)?;
     let plan = Update::new(&src, root_start, &dst)?;
     launch(Job::Update, src, dst, move |src, dst, touched| plan.run(src, dst, touched))
 }
@@ -761,6 +790,9 @@ impl BlockDevice for Volume {
         let buf = unsafe { core::slice::from_raw_parts(buffer_virt as *const u8, count as usize * SECTOR) };
         self.part.disk.write_through(self.part.start + lba, buf)
     }
+    fn sync(&self) -> bool {
+        self.part.sync()
+    }
 }
 
 /// One side of a copy.
@@ -781,6 +813,16 @@ fn writing(disk: &str, path: &str, e: VfsError) -> String {
         VfsError::ReadError => format!("Reading {} back while writing {} failed: the disk may be faulty or unplugged", disk, path),
         e => format!("Writing {} to {} failed ({:?})", path, disk, e),
     }
+}
+
+/// Files that are this PC's alone, never copied to another disk: its mesh
+/// identity, and the nodes paired with that. Two PCs with one identity can't
+/// pair, and each could pass for the other. The new system makes its own.
+/// Nor the record of what mesh sync has seen in /mesh: what isn't on the
+/// other disk would be taken as deleted there.
+fn stays_here(path: &str) -> bool {
+    use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
+    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().any(|p| path.eq_ignore_ascii_case(p))
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -805,6 +847,9 @@ fn measure(from: Side, to: Option<Side>, dir: &str, mode: Mode, cluster: u64) ->
             continue;
         }
         let child = join(dir, &entry.name);
+        if stays_here(&child) {
+            continue;
+        }
         let mode = if dir == "/" { mode_for(&entry.name) } else { mode };
         let there = to.and_then(|t| t.fs.stat(t.dev, &child));
         if entry.file_type == FileType::Directory {
@@ -862,6 +907,9 @@ fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, n: &mut Co
         }
         names.push(entry.name.to_ascii_lowercase());
         let child = join(dir, &entry.name);
+        if stays_here(&child) {
+            continue;
+        }
         let mode = if dir == "/" { mode_for(&entry.name) } else { mode };
         if entry.file_type == FileType::Directory {
             to.fs.create_dir(to.dev, &child).map_err(|e| writing(disk, &child, e))?;
@@ -910,9 +958,18 @@ fn take_over(dst: &Disk) {
     dst.set_install_window(true);
 }
 
+/// Close the volume as a shutdown does: complete, its journal empty, and
+/// marked clean, so the first start from it has nothing to check.
+fn close(fs: &dyn FileSystem, volume: &Volume) -> Result<(), String> {
+    fs.settle(volume).map_err(|e| {
+        format!("The VEILOS volume on {} couldn't be closed ({:?}): the disk may be faulty or unplugged",
+            volume.part.disk.name.to_ascii_uppercase(), e)
+    })
+}
+
 /// Everything written to `dst` out of its own cache too.
 fn finish(dst: &Disk) -> Result<(), String> {
-    if dst.flush_device() {
+    if dst.sync() {
         Ok(())
     } else {
         Err(format!("{} didn't confirm that everything was written: it may be faulty or unplugged", dst.name.to_ascii_uppercase()))
@@ -1006,6 +1063,7 @@ impl Plan {
         step("Copying VEILOS, its users and settings");
         let mut n = Counts::default();
         copy_tree(from, Side { fs: &*fs, dev: &volume }, &name, "/", Mode::Overwrite, &mut n)?;
+        close(&*fs, &volume)?;
         finish(dst)?;
         status(format!("copied {} files ({} MiB)", n.written, n.bytes >> 20));
 
@@ -1178,7 +1236,10 @@ impl Update {
         // 2. The system's files onto its volume, keeping its people's.
         step("Updating the system files");
         let mut n = Counts::default();
-        copy_tree(from, to, &name, "/", Mode::Overwrite, &mut n)?;
+        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, &mut n);
+        // Closed even if that stopped: its users' files are on it.
+        let closed = close(&*fs, &volume);
+        copied.and(closed)?;
         finish(dst)?;
         Ok(format!(
             "The VEILOS on {} is updated: {} of boot files and {} files ({} MiB) written, {} files of its users and settings kept, \
@@ -1234,7 +1295,8 @@ fn cluster_sectors(sectors: u64) -> u64 {
 fn fat32_room(sectors: u64) -> (u64, u64) {
     let spc = cluster_sectors(sectors);
     let spf = (sectors / spc + 2) * 4 / SECTOR as u64 + 1;
-    ((sectors - 32 - 2 * spf) / spc * spc * SECTOR as u64, spc * SECTOR as u64)
+    let journal = (crate::fs::journal::MAX_SECTORS as u64).next_multiple_of(spc);
+    (((sectors - 32 - 2 * spf) / spc * spc - journal) * SECTOR as u64, spc * SECTOR as u64)
 }
 
 /// An empty FAT32 filesystem on `sectors` sectors at `start` of `disk`, laid

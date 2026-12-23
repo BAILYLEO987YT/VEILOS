@@ -9,5 +9,6 @@ pub mod entropy;
 pub mod mode;
 pub mod policy;
 pub mod sandbox;
+pub mod secure_input;
 pub mod signin;
 pub mod users;

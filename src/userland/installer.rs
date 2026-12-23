@@ -257,13 +257,11 @@ impl Installer {
     fn begin(&mut self, job: Job) {
         let result = match self.picked() {
             None => Err(String::from("no disk is chosen")),
-            Some(t) if !crate::fs::block::disks().iter().any(|d| Arc::ptr_eq(d, &t.disk)) =>
+            Some(t) if !crate::fs::block::disks().iter().any(|d| Arc::ptr_eq(d, &t.disk) && d.present()) =>
                 Err(format!("{} is no longer connected", t.name)),
-            // `start` checks the user itself.
-            Some(t) if job == Job::Install => install::start(&t.name),
             Some(t) => crate::security::users::authorize(crate::security::users::Action::AdminTask)
                 .map_err(String::from)
-                .and_then(|_| install::start_update(&t.name)),
+                .and_then(|_| if job == Job::Install { install::start(&t.name) } else { install::start_update(&t.name) }),
         };
         self.refused = result.err();
     }

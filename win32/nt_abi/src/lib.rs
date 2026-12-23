@@ -322,6 +322,7 @@ pub mod sys {
     /// VEIL_MUTEX(op, a, b): create (owned, out*) or release (handle).
     pub const VEIL_MUTEX: u32 = BASE + 59;
     /// VEIL_SYSINFO(op, out*, size). Op 0: random bytes. Op 1: [total, free] memory.
+    /// Op 5: a SYSTEM_POWER_STATUS.
     pub const VEIL_SYSINFO: u32 = BASE + 60;
     /// NtOpenProcess(handle*, access, attributes*, client_id*).
     pub const NT_OPEN_PROCESS: u32 = BASE + 61;
@@ -426,7 +427,12 @@ pub mod sys {
     /// Windows structure of that call, layout unchanged (src/nt/dxgk/kmt.rs).
     /// Ops: `kmt::*`.
     pub const VEIL_D3DKMT: u32 = BASE + 97;
-    pub const END: u32 = BASE + 98;
+    /// VEIL_USER_SECURE(hwnd, on): a password edit in top-level window
+    /// `hwnd` (the caller's own) has the keyboard focus (on 1) or lost it
+    /// (on 0). While that window is the desktop's focused one, the kernel
+    /// keeps the keys from other programs (security/secure_input.rs).
+    pub const VEIL_USER_SECURE: u32 = BASE + 98;
+    pub const END: u32 = BASE + 99;
 }
 
 /// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.

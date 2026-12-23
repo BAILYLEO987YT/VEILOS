@@ -1,0 +1,11 @@
+# shape_demo: step N4's sample app (NATIVE_ABI_DESIGN.md §6). Two windows
+# from one ui.vsh: a rounded one whose frame the script draws, and one in
+# the outline of mask.png. No console.
+name = "Shape demo"
+id = "org.veilos.tests.shape_demo"
+version = "1.0"
+abi = "1.2"
+abilities = ["ui.script", "ui.user_script"]
+ui = ["ui.vsh"]
+console = false
+placement = "default"

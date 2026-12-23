@@ -139,7 +139,13 @@ enum OsAction {
     /// A terminal with this line typed in; true: run it (Enter). How
     /// scripts reach the kernel's hidden password prompts.
     Terminal(String, bool),
+    /// pin_menu(path): a Start pin's right-click menu, where it was pressed.
+    PinMenu(String),
 }
+
+/// Where the last right press the shell took was (pin_menu's menu opens
+/// there).
+static RIGHT_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Open a terminal with `line` typed in (run if `run`): request_password_change
 /// and user_create_dialog (vsh/accounts_api.rs). Done by pump.
@@ -383,11 +389,13 @@ pub fn drain_session_events() {
 pub const APPS: &[&str] = &[
     "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
     // The taskbar's Search, volume, network and clock (SHELL.VSH).
-    "search", "volume", "network_settings", "calendar",
+    "search", "volume", "network_settings", "battery", "calendar",
     // The notification centre (the clock and the tray's count open it).
     "notifications",
     // Logs (userland::log_viewer).
     "logs",
+    // The music player (userland::music_player).
+    "music",
     // The Task Manager (userland::task_manager).
     "taskmgr",
     // Install VEILOS on another disk (userland::installer).
@@ -459,6 +467,8 @@ pub fn start(path: &str) -> Result<String, String> {
     LAST_VOLUME.store(vol, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     DIRTY.store(true, Ordering::Release);
+    // Its THEME is the system's now (app windows follow it).
+    crate::vsh::vscript::theme_changed();
     let n = SHELL.lock().len();
     crate::serial_println!("[SHELL] {} running: {} elements", path, n);
     Ok(format!("{} running: {} elements (problems, if any, are on the serial log)", path, n))
@@ -483,6 +493,7 @@ pub fn stop() {
     SHELL.lock().clear();
     KNOWN_WINDOWS.lock().clear();
     DIRTY.store(true, Ordering::Release);
+    crate::vsh::vscript::theme_changed();
 }
 
 /// Called by `set SHELL = "/PATH";` (engine is locked then, so it is deferred).
@@ -564,6 +575,17 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                 Ok(VValue::None)
             }
             Ok(other) => Err(format!("open(path): expected a path from / (\"/notepad.exe\"), got {}", other.to_display())),
+            Err(e) => Err(e),
+        },
+        // pin_menu("/notepad.exe"): a Start pin's right-click menu (Open,
+        // Open in Security/Performance Mode for a program, Unpin), where the
+        // right press was.
+        "pin_menu" => match one("pin_menu") {
+            Ok(VValue::String(path)) if path.starts_with('/') => {
+                PENDING.lock().push(OsAction::PinMenu(path.clone()));
+                Ok(VValue::None)
+            }
+            Ok(other) => Err(format!("pin_menu(path): expected a path from /, got {}", other.to_display())),
             Err(e) => Err(e),
         },
         // pins(): what the user pinned to Start, each { "title": label,
@@ -967,13 +989,20 @@ pub fn pump(ms: u64) -> bool {
         focus_read = true;
         let mut known = KNOWN_WINDOWS.lock();
         for w in wm.windows.iter().filter(|w| !w.frameless && w.taskbar) {
+            // A program in another mode than the system's says so on its
+            // button (native/mode.rs): the button changes when it switches.
+            let title = match crate::security::policy::held(w.owner_pid) {
+                Some(m) if !w.title.is_empty() && m != crate::security::policy::system() =>
+                    format!("{} ({})", w.title, crate::security::policy::mode_name(m)),
+                _ => w.title.clone(),
+            };
             match known.iter_mut().find(|(id, _)| *id == w.id) {
                 // Announced once it has a title (a Windows program names
                 // its window after creating it).
-                None if !w.title.is_empty() => opened.push((w.id, w.title.clone())),
-                Some((_, t)) if *t != w.title => {
-                    *t = w.title.clone();
-                    retitled.push((w.id, w.title.clone()));
+                None if !title.is_empty() => opened.push((w.id, title)),
+                Some((_, t)) if *t != title => {
+                    *t = title.clone();
+                    retitled.push((w.id, title));
                 }
                 _ => {}
             }
@@ -1085,6 +1114,13 @@ pub fn pump(ms: u64) -> bool {
         // DHCP and changes), once a second.
         if now_sec != LAST_NET_SEC.swap(now_sec, Ordering::Relaxed) {
             let (addr, dns) = net_texts();
+            // The battery beside it (acpi.rs), once a second too.
+            let power = crate::sys::acpi::status();
+            eng.set_global("BATTERY_PRESENT", VValue::Boolean(power.battery.is_some()));
+            if let Some(b) = &power.battery {
+                eng.set_global("BATTERY_LEVEL", VValue::Integer(b.percent as i64));
+                eng.set_global("BATTERY_CHARGING", VValue::Boolean(b.charging));
+            }
             eng.set_global("NET_ADDRESS", VValue::String(addr));
             eng.set_global("NET_DNS", VValue::String(dns));
         }
@@ -1134,10 +1170,10 @@ pub fn pump(ms: u64) -> bool {
     // flyouts, Search or the notification centre, which have their own).
     let to_window = actions.iter().any(|a| match a {
         OsAction::Launch(app) => !matches!(app.as_str(),
-            "volume" | "network_settings" | "keyboard" | "search" | "calendar" | "notifications"),
+            "volume" | "network_settings" | "battery" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
             | OsAction::Lock => true,
-        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep => false,
+        OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) => false,
     });
     if to_window {
         keyboard_to_windows();
@@ -1182,6 +1218,7 @@ fn run_action(a: OsAction) {
                 // The tray's flyouts (gui::flyout).
                 "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
                 "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
+                "battery" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Battery),
                 // The tray's keyboard layout: the next one, as Win+Space.
                 "keyboard" => { let _ = crate::sys::keyboard_layout::next(); }
                 // The launcher: an open one is reused.
@@ -1211,6 +1248,7 @@ fn run_action(a: OsAction) {
                 // at its top (as the clock's flyout does on Windows).
                 "calendar" | "notifications" => crate::gui::notif_center::toggle(),
                 "logs" => crate::userland::log_viewer::open(None),
+                "music" => crate::userland::music_player::open(None),
                 "taskmgr" => crate::userland::task_manager::open(),
                 "installer" => crate::userland::installer::open(),
                 "editor" => {
@@ -1243,6 +1281,15 @@ fn run_action(a: OsAction) {
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
             crate::userland::apps::open_file_absolute(&path, &name);
         }
+        OsAction::PinMenu(path) => {
+            use crate::gui::desktop::{ContextAction as A, ContextMenuItem};
+            let at = RIGHT_AT.load(Ordering::Relaxed);
+            let (x, y) = ((at >> 32) as u32 as i32, at as u32 as i32);
+            let mut items = alloc::vec![ContextMenuItem { label: String::from("Open"), action: A::OpenPath(path.clone()), enabled: true }];
+            items.extend(crate::gui::open_with::mode_item(&path));
+            items.extend(crate::userland::start_pins::menu_item(path));
+            crate::gui::desktop::CONTEXT_MENU.lock().open(items, x, y, None);
+        }
         OsAction::Lock => crate::gui::desktop::lock_desktop(),
         OsAction::Terminal(line, run) => crate::userland::apps::open_terminal_with(&line, run),
         OsAction::Shutdown => crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown),
@@ -1256,12 +1303,15 @@ fn run_action(a: OsAction) {
 }
 
 /// What has to reach the disk before the power goes: users, scheduler
-/// profiles, the audit log, and the disk cache last. Also before a restart.
+/// profiles, the audit and app activity logs, and the disk cache last. Also before a restart.
 pub fn save_for_power_off() {
     crate::security::users::USER_DB.lock().save();
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);
+    crate::native::log::flush(0);
+    crate::fs::volume_writes::end_all("sleep, restart or power-off");
     crate::fs::block::flush_all();
+    crate::fs::vfs::VFS.settle_all();
 }
 
 /// Power-off: ACPI S5 (power.rs), then the emulators' fixed ports. If the
@@ -1298,6 +1348,22 @@ pub fn pointer_hook(mx: i32, my: i32, mb: bool, last_mb: bool) -> bool {
     };
     let took = s.pointer(mx, my, mb && !last_mb, !mb && last_mb);
     if s.state_changed {
+        DIRTY.store(true, Ordering::Release);
+    }
+    took
+}
+
+/// From poll_input: a right press. True when it was on one of the shell's
+/// elements (its on_right_click, if any, runs in pump). ISR-safe like
+/// pointer_hook.
+pub fn right_pointer_hook(mx: i32, my: i32) -> bool {
+    if !is_active() {
+        return false;
+    }
+    let Some(mut s) = SHELL.try_lock() else { return false };
+    let took = s.right_press(mx, my);
+    if took {
+        RIGHT_AT.store((mx as u32 as u64) << 32 | my as u32 as u64, Ordering::Relaxed);
         DIRTY.store(true, Ordering::Release);
     }
     took

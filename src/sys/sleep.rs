@@ -631,7 +631,9 @@ fn save_log_later() {
 fn save_log() {
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(LOG, text.as_bytes()) {
-        Ok(()) => crate::fs::block::flush_all(),
+        Ok(()) => {
+            crate::fs::block::flush_all();
+        }
         Err(e) => crate::serial_println!("[SLEEP] {} not saved: {:?}", LOG, e),
     }
 }

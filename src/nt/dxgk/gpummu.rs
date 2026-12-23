@@ -19,11 +19,13 @@
 // builds the copy engine's commands) from it to the primary, submitted on
 // the system context with SubmitCommandVirtual.
 //
-// The address space (one root, one leaf table: 64 MiB of 4 KiB pages at
-// VA_BASE):
+// The address space (one root, two leaf tables of 64 MiB of 4 KiB pages
+// each, at VA_BASE):
 //   VA_BASE          the paging buffer (system memory)
-//   VA_BASE + 16 MiB the staging surface (system memory)
-//   VA_BASE + 32 MiB the primary (video memory)
+//   VA_BASE + 16 MiB the first output's staging surface (system memory)
+//   VA_BASE + 32 MiB the first output's primary (video memory)
+//   VA_BASE + 64 MiB the second output's staging surface
+//   VA_BASE + 80 MiB the second output's primary
 // Entries (NVIDIA's encoding, from its UPDATE_PAGE_TABLE buffers): a leaf
 // entry is (address >> 8) | 1 with the target in the high dword (0 video
 // memory, 7 non-coherent system memory); a root entry has its 4 KiB-page
@@ -73,16 +75,22 @@ const SUBMIT_PAGING: u32 = 1;
 const STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: NtStatus = 0xC01E_0001u32 as i32;
 
 /// The tables in segment 2: the root (8192 entries, 64 KiB), its leaf
-/// (128 KiB) right after.
+/// tables (128 KiB each) right after.
 const ROOT: u64 = 34 << 20;
 const ROOT_ENTRIES: u32 = 8192;
 const LEAF: u64 = ROOT + ROOT_ENTRIES as u64 * 8;
 const LEAF_ENTRIES: usize = 1 << 14;
+const LEAVES: usize = 2;
 
 const VA_BASE: u64 = 1 << 32;
 const VA_DMA: u64 = VA_BASE;
-const VA_STAGING: u64 = VA_BASE + (16 << 20);
-const VA_PRIMARY: u64 = VA_BASE + (32 << 20);
+/// Each output's staging surface and primary.
+const VA_OUTPUTS: [(u64, u64); super::MAX_OUTPUTS] = [
+    (VA_BASE + (16 << 20), VA_BASE + (32 << 20)),
+    (VA_BASE + (64 << 20), VA_BASE + (80 << 20)),
+];
+/// The most a staging surface or a primary can be.
+pub const SURFACE_MAX: usize = 16 << 20;
 
 /// How long a present waits for the one before it.
 const WAIT_MS: u64 = 50;
@@ -100,6 +108,14 @@ struct Engine {
     slot: usize,
     slot_fence: [u32; SLOTS],
     private: Vec<u8>,
+    outputs: Vec<Output>,
+    fence: u32,
+    presents: u64,
+    skipped: u64,
+}
+
+/// One output: its staging surface and primary.
+struct Output {
     staging: Dma,
     /// GOBs across a row of blocks, and the primary's bytes.
     gobs: usize,
@@ -109,12 +125,9 @@ struct Engine {
     primary: u64,
     /// The primary's video memory address.
     vram: u64,
-    fence: u32,
     /// Blocks per paging operation (halved when a DMA buffer is too small).
     chunk: usize,
     pending: Option<(usize, usize, usize, usize)>,
-    presents: u64,
-    skipped: u64,
 }
 
 unsafe impl Send for Engine {}
@@ -139,52 +152,87 @@ fn leaf_entries(leaf: &mut [u8], va: u64, address: u64, pages: u64, video: Optio
 
 /// After the mode set, for a GpuMmu driver: the system process's address
 /// space built and given to the system context, and the engine for presents.
-pub fn start(id: usize, sys: &super::device::System, primary: &super::vidmm::Placed, w: u32, h: u32) {
-    match try_start(id, sys, primary, w as usize, h as usize) {
+/// `shown`: each output's primary and mode.
+pub fn start(id: usize, sys: &super::device::System, shown: &[(super::vidmm::Placed, u32, u32)]) {
+    match try_start(id, sys, shown) {
         Ok(e) => {
-            note(id, format!(
-                "GpuMmu present engine: context {:#x} (node {}), {} paging buffers of {:#x} bytes, primary {}x{} block-linear ({} GOBs across, {:#x} bytes) at video memory {:#x}, staging {:#x}, fence {}",
-                e.context, e.node, SLOTS, e.slot, e.width, e.height, e.gobs, e.size, primary.address, e.staging.phys, e.fence
-            ));
+            note(id, format!("GpuMmu present engine: context {:#x} (node {}), {} paging buffers of {:#x} bytes, fence {}", e.context, e.node, SLOTS, e.slot, e.fence));
+            for (i, o) in e.outputs.iter().enumerate() {
+                note(id, format!("  source {}: primary {}x{} block-linear ({} GOBs across, {:#x} bytes) at video memory {:#x}, staging {:#x}",
+                    i, o.width, o.height, o.gobs, o.size, o.vram, o.staging.phys));
+            }
             ENGINES.lock().insert(id, e);
         }
         Err(why) => note(id, format!("no GpuMmu present engine: {}", why)),
     }
 }
 
-fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Placed, w: usize, h: usize) -> Result<Engine, String> {
-    if sys.process == 0 || sys.context == 0 {
-        return Err(String::from("no system process or context"));
-    }
-    if [DDI_BUILD_PAGING_BUFFER, DDI_SUBMIT_COMMAND_VIRTUAL, DDI_SET_ROOT_PAGE_TABLE].iter().any(|&d| ddi(id, d).0 == 0) {
-        return Err(String::from("the driver lacks a DDI it needs"));
-    }
+/// The bytes a block-linear `w`x`h` primary takes: whole GOBs across, whole
+/// blocks of BLOCK_ROWS rows down.
+pub fn surface_bytes(w: usize, h: usize) -> usize {
+    (w * 4).div_ceil(64) * h.div_ceil(BLOCK_ROWS) * BLOCK_BYTES
+}
+
+/// An output's staging surface, and what its primary's layout is.
+fn make_output(primary: &super::vidmm::Placed, w: usize, h: usize) -> Result<Output, String> {
     if primary.segment != 2 {
         return Err(format!("the primary is in segment {}, not video memory", primary.segment));
     }
     // Block-linear: GOBs across the row, blocks of BLOCK_ROWS rows.
     let size = primary.primary.size as usize;
     let gobs = (w * 4 + 63) / 64;
-    let need = gobs * ((h + BLOCK_ROWS - 1) / BLOCK_ROWS) * BLOCK_BYTES;
+    let need = surface_bytes(w, h);
     if size < need {
         return Err(format!("the primary's {:#x} bytes are fewer than {}x{} block-linear needs ({:#x})", size, w, h, need));
     }
     let bytes = (size + 4095) & !4095;
-    if bytes > 16 << 20 {
+    if bytes > SURFACE_MAX {
         return Err(format!("a {}-byte primary doesn't fit its 16 MiB of address space", bytes));
+    }
+    if primary.address + bytes as u64 > ROOT {
+        return Err(format!("the primary at {:#x} reaches the page tables", primary.address));
+    }
+    let staging = Dma::new_write_combined(bytes).ok_or_else(|| format!("no {} bytes for the staging surface", bytes))?;
+    Ok(Output { staging, gobs, size, width: w, height: h, primary: primary.primary.h_allocation, vram: primary.address, chunk: gobs, pending: None })
+}
+
+fn try_start(id: usize, sys: &super::device::System, shown: &[(super::vidmm::Placed, u32, u32)]) -> Result<Engine, String> {
+    if sys.process == 0 || sys.context == 0 {
+        return Err(String::from("no system process or context"));
+    }
+    if [DDI_BUILD_PAGING_BUFFER, DDI_SUBMIT_COMMAND_VIRTUAL, DDI_SET_ROOT_PAGE_TABLE].iter().any(|&d| ddi(id, d).0 == 0) {
+        return Err(String::from("the driver lacks a DDI it needs"));
+    }
+    let mut outputs = Vec::new();
+    for (i, (p, w, h)) in shown.iter().take(super::MAX_OUTPUTS).enumerate() {
+        match make_output(p, *w as usize, *h as usize) {
+            Ok(o) => outputs.push(o),
+            Err(why) if i == 0 => return Err(why),
+            Err(why) => {
+                note(id, format!("source {} gets no presents: {}", i, why));
+                break;
+            }
+        }
+    }
+    if outputs.is_empty() {
+        return Err(String::from("no output to present to"));
     }
     let paging = with_adapter(id, |a| a.paging).unwrap_or((0, 0, 0));
     let slot = ((paging.1.max(sys.dma_size) as usize).clamp(0x1000, 2 << 20) + 4095) & !4095;
     let dma = Dma::new_uncached(slot * SLOTS).ok_or("no memory for the paging buffers")?;
-    let staging = Dma::new_write_combined(bytes).ok_or_else(|| format!("no {} bytes for the staging surface", bytes))?;
     // The tables, written through PRAMIN before the context uses them.
     let mut root = vec![0u8; ROOT_ENTRIES as usize * 8];
     let ri = (VA_BASE >> 26) as usize * 8;
-    root[ri + 4..ri + 8].copy_from_slice(&(((LEAF >> 8) | 1) as u32).to_le_bytes());
-    let mut leaf = vec![0u8; LEAF_ENTRIES * 8];
+    for n in 0..LEAVES {
+        let table = LEAF + (n * LEAF_ENTRIES * 8) as u64;
+        root[ri + n * 8 + 4..ri + n * 8 + 8].copy_from_slice(&(((table >> 8) | 1) as u32).to_le_bytes());
+    }
+    let mut leaf = vec![0u8; LEAVES * LEAF_ENTRIES * 8];
     leaf_entries(&mut leaf, VA_DMA, dma.phys, (dma.size / 4096) as u64, None);
-    leaf_entries(&mut leaf, VA_STAGING, staging.phys, (staging.size / 4096) as u64, None);
-    leaf_entries(&mut leaf, VA_PRIMARY, primary.address, (bytes / 4096) as u64, Some(KIND_BLOCK_LINEAR));
+    for (o, &(va_staging, va_primary)) in outputs.iter().zip(&VA_OUTPUTS) {
+        leaf_entries(&mut leaf, va_staging, o.staging.phys, (o.staging.size / 4096) as u64, None);
+        leaf_entries(&mut leaf, va_primary, o.vram, o.size.div_ceil(4096) as u64, Some(KIND_BLOCK_LINEAR));
+    }
     pramin_write(id, ROOT, &root);
     pramin_write(id, LEAF, &leaf);
     let mut r = [0u8; 0x20];
@@ -208,16 +256,8 @@ fn try_start(id: usize, sys: &super::device::System, primary: &super::vidmm::Pla
         slot,
         slot_fence: [0; SLOTS],
         private: vec![0u8; (paging.2.max(sys.private_size) as usize).max(0x1000)],
-        staging,
-        gobs,
-        size,
-        width: w,
-        height: h,
-        primary: primary.primary.h_allocation,
-        vram: primary.address,
+        outputs,
         fence: engine_fence_done(id, sys.node),
-        chunk: gobs,
-        pending: None,
         presents: 0,
         skipped: 0,
     })
@@ -227,20 +267,26 @@ pub fn running(id: usize) -> bool {
     ENGINES.lock().contains_key(&id)
 }
 
+/// How many outputs the engine presents to.
+pub fn outputs(id: usize) -> usize {
+    ENGINES.lock().get(&id).map_or(0, |e| e.outputs.len())
+}
+
 /// The video memory the engine's page tables take while it runs: (segment,
 /// start, end).
 pub fn video_in_use(id: usize) -> Option<(u32, u64, u64)> {
-    running(id).then_some((2, ROOT, LEAF + LEAF_ENTRIES as u64 * 8))
+    running(id).then_some((2, ROOT, LEAF + (LEAVES * LEAF_ENTRIES) as u64 * 8))
 }
 
-/// The desktop changed [x, x+w) x [y, y+h) of the shadow `src` (pitch
-/// `stride` pixels): into the staging surface, and the copy engine moves
+/// The desktop changed [x, x+w) x [y, y+h) of output `source`'s shadow `src`
+/// (pitch `stride` pixels): into the staging surface, and the copy engine moves
 /// those blocks to the primary.
-pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize, h: usize) {
+pub fn present(id: usize, source: usize, src: u64, stride: usize, x: usize, y: usize, w: usize, h: usize) {
     let Some(mut engines) = ENGINES.try_lock() else { return };
     let Some(e) = engines.get_mut(&id) else { return };
-    let (mut x0, mut y0, mut x1, mut y1) = (x, y, (x + w).min(e.width), (y + h).min(e.height));
-    if let Some((a, b, c, d)) = e.pending.take() {
+    let Some(o) = e.outputs.get_mut(source) else { return };
+    let (mut x0, mut y0, mut x1, mut y1) = (x, y, (x + w).min(o.width), (y + h).min(o.height));
+    if let Some((a, b, c, d)) = o.pending.take() {
         (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
     }
     if x0 >= x1 || y0 >= y1 {
@@ -252,7 +298,7 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
     // Whole GOB rows: 16 pixels, 64 bytes, one write-combined burst each.
     // (The rows themselves needn't be whole GOBs: the staging surface keeps
     // the rest.)
-    let (x0, x1) = (x0 & !15, ((x1 + 15) & !15).min(e.width));
+    let (x0, x1) = (x0 & !15, ((x1 + 15) & !15).min(o.width));
     for row in y0..y1 {
         let mut px = x0;
         while px < x1 {
@@ -260,7 +306,7 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (src as *const u32).add(row * stride + px) as *const u8,
-                    (e.staging.va as *mut u8).add(gob_offset(px * 4, row, e.gobs)),
+                    (o.staging.va as *mut u8).add(gob_offset(px * 4, row, o.gobs)),
                     n * 4,
                 );
             }
@@ -273,20 +319,21 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
     // are side by side, a chunk of them a copy.
     let (b0, b1) = (y0 / BLOCK_ROWS, (y1 + BLOCK_ROWS - 1) / BLOCK_ROWS);
     let (c0, c1) = (x0 / 16, (x1 + 15) / 16);
+    let (gobs, size) = (o.gobs, o.size);
     let (mut b, mut c) = (b0, c0);
     while b < b1 {
-        let n = e.chunk.min(c1 - c);
-        let offset = (b * e.gobs + c) * BLOCK_BYTES;
-        let len = (n * BLOCK_BYTES).min(e.size - offset);
+        let n = e.outputs[source].chunk.min(c1 - c);
+        let offset = (b * gobs + c) * BLOCK_BYTES;
+        let len = (n * BLOCK_BYTES).min(size - offset);
         // The next slot, once the copy it last held is done (with SLOTS of
         // them, normally long since).
         let k = slot_of(e.fence.wrapping_add(1).max(1));
         if !wait_node_fence(id, e.node, e.slot_fence[k], WAIT_MS) {
-            e.pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
+            e.outputs[source].pending = Some((x0, (b * BLOCK_ROWS).max(y0), x1, y1));
             e.skipped += 1;
             break;
         }
-        match transfer(id, e, k, offset as u64, len as u64) {
+        match transfer(id, e, source, k, offset as u64, len as u64) {
             Ok(fence) => {
                 e.slot_fence[k] = fence;
                 c += n;
@@ -302,21 +349,22 @@ pub fn present(id: usize, src: u64, stride: usize, x: usize, y: usize, w: usize,
                 return;
             }
             // The DMA buffer was too small: fewer blocks at a time.
-            Err(None) if e.chunk > 1 => e.chunk /= 2,
+            Err(None) if e.outputs[source].chunk > 1 => e.outputs[source].chunk /= 2,
             Err(None) => return,
         }
     }
     e.presents += 1;
+    let o = &e.outputs[source];
     if e.presents == 1 || e.presents % 500 == 0 {
-        note(id, format!("GpuMmu present {}: ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, up to {} block(s) a copy",
-            e.presents, x0, y0, x1, y1, e.fence, engine_fence_done(id, e.node), e.skipped, e.chunk));
+        note(id, format!("GpuMmu present {} (source {}): ({},{})-({},{}) by the copy engine (fence {}, done {}), {} waited, up to {} block(s) a copy",
+            e.presents, source, x0, y0, x1, y1, e.fence, engine_fence_done(id, e.node), e.skipped, o.chunk));
         if e.presents == 1 && ntos::tracing() {
             // Whether the copy arrived: the primary's first changed GOB,
             // read back through PRAMIN, beside the staging surface's.
             let done = wait_node_fence(id, e.node, e.fence, 500);
-            let at = gob_offset(x0 * 4, y0, e.gobs) as u64;
-            let vram = pramin_read(id, e.vram + at, 16);
-            let sys = unsafe { core::slice::from_raw_parts((e.staging.va + at) as *const u8, 16) };
+            let at = gob_offset(x0 * 4, y0, o.gobs) as u64;
+            let vram = pramin_read(id, o.vram + at, 16);
+            let sys = unsafe { core::slice::from_raw_parts((o.staging.va + at) as *const u8, 16) };
             note(id, format!("GpuMmu present 1: fence {}; the primary's GOB at row {} reads {:02x?}, the staging surface {:02x?}",
                 if done { "done" } else { "NOT done in 500 ms" }, y0, vram, sys));
             super::gpu::log_channels(id, "after the first present");
@@ -490,8 +538,8 @@ fn paging_op(id: usize, op: u32, what: &str, set: &dyn Fn(*mut u8)) -> Result<u3
 /// Bytes [offset, offset + size) from the staging surface to the primary:
 /// the driver's VIRTUAL_TRANSFER paging buffer, submitted. Err(None): the
 /// DMA buffer is too small for it.
-fn transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -> Result<u32, Option<String>> {
-    let (used, pused) = build_transfer(id, e, k, offset, size)?;
+fn transfer(id: usize, e: &mut Engine, source: usize, k: usize, offset: u64, size: u64) -> Result<u32, Option<String>> {
+    let (used, pused) = build_transfer(id, e, source, k, offset, size)?;
     submit(id, e, k, used, pused).map_err(Some)
 }
 
@@ -502,8 +550,9 @@ fn slot_of(fence: u32) -> usize {
 
 /// NVIDIA's VIRTUAL_TRANSFER paging buffer for bytes [offset, offset +
 /// size), built in slot `k`: (DMA bytes, private bytes).
-fn build_transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -> Result<(u64, u64), Option<String>> {
+fn build_transfer(id: usize, e: &mut Engine, source: usize, k: usize, offset: u64, size: u64) -> Result<(u64, u64), Option<String>> {
     let base = e.dma.va + (k * e.slot) as u64;
+    let (va_staging, va_primary) = VA_OUTPUTS[source];
     let mut a = vec![0u8; 0x140];
     unsafe {
         let q = a.as_mut_ptr();
@@ -513,11 +562,11 @@ fn build_transfer(id: usize, e: &mut Engine, k: usize, offset: u64, size: u64) -
         wr::<u32>(q, 0x18, e.private.len() as u32);
         wr::<u32>(q, 0x1C, OP_VIRTUAL_TRANSFER);
         let t = q.add(0x28);
-        wr::<u64>(t, 0, e.primary);
+        wr::<u64>(t, 0, e.outputs[source].primary);
         wr::<u64>(t, 8, offset);
         wr::<u64>(t, 0x10, size);
-        wr::<u64>(t, 0x18, VA_STAGING + offset);
-        wr::<u64>(t, 0x20, VA_PRIMARY + offset);
+        wr::<u64>(t, 0x18, va_staging + offset);
+        wr::<u64>(t, 0x20, va_primary + offset);
         wr::<u32>(t, 0x30, SYSTEM_TO_LOCAL);
         wr::<u64>(q, 0x128, e.context);
         wr::<u64>(q, 0x130, VA_DMA + (k * e.slot) as u64);

@@ -183,7 +183,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         sys::VEIL_DEBUG_PRINT => {
             let n = (a1 as usize).min(1024);
-            if ptr_ok(a0, n) {
+            // Not from a program holding secret memory (sec.secret): the
+            // log ends up in crash reports.
+            if ptr_ok(a0, n) && !crate::native::grants::holds_secret(proc.pid) {
                 let text = unsafe { core::slice::from_raw_parts(a0 as *const u8, n) };
                 crate::serial_println!("[DEBUG {}] {}", proc.pid, alloc::string::String::from_utf8_lossy(text).trim_end());
             }
@@ -196,16 +198,17 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             status::SUCCESS
         }
         sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(proc.pid as u32, a0, a1),
-        sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(a0),
-        sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(a0, a1),
-        sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(a0, a1),
-        sys::VEIL_USER_SET_POS => crate::nt::user::set_pos(a0, a1, a2),
+        sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(proc.pid as u32, a0),
+        sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SET_POS => crate::nt::user::set_pos(proc.pid as u32, a0, a1, a2),
         sys::VEIL_USER_GET_POS => crate::nt::user::get_pos(a0, a1),
-        sys::VEIL_USER_PRESENT => crate::nt::user::present(a0, a1, a2, a3),
-        sys::VEIL_USER_POST => crate::nt::user::post(a0, a1, a2, a3),
+        sys::VEIL_USER_PRESENT => crate::nt::user::present(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_USER_POST => crate::nt::user::post(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_USER_GET_MESSAGE => crate::nt::user::get_message(a0, a1, a2, a3),
-        sys::VEIL_USER_TIMER => crate::nt::user::timer(a0, a1, a2),
-        sys::VEIL_USER_QUERY => crate::nt::user::query(a0, a1),
+        sys::VEIL_USER_TIMER => crate::nt::user::timer(proc.pid as u32, a0, a1, a2),
+        sys::VEIL_USER_QUERY => crate::nt::user::query(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SECURE => crate::nt::user::set_secure(proc.pid as u32, a0, a1),
         sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
         sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),
@@ -374,8 +377,13 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
     if writing && proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         let at = if ptr_ok(offset, 8) { unsafe { *(offset as *const i64) } } else { -99 };
         let n = length.min(40);
-        let text: alloc::string::String = unsafe { core::slice::from_raw_parts(buffer as *const u8, n) }
-            .iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
+        // Secret memory (sec.secret) stays out of the trace.
+        let text: alloc::string::String = if proc.vad.lock().is_secret(buffer, n as u64) {
+            alloc::string::String::from("(secret memory)")
+        } else {
+            unsafe { core::slice::from_raw_parts(buffer as *const u8, n) }
+                .iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect()
+        };
         crate::serial_println!("[IO] pid {}: write {:#x} {} bytes at {} {:?}", proc.pid, handle, length, at, text);
     }
     match object(proc, handle) {
@@ -630,10 +638,16 @@ fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type:
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_free(base, size as usize, free_type as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r);
+        crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
     }
     match r {
-        Ok(()) => status::SUCCESS,
+        Ok(stale) => {
+            // The target's other threads, on other CPUs, may have the pages
+            // in their TLBs: they forget them before the frames go to anyone
+            // else. The VAD's lock is released by now (see StaleTlb).
+            stale.finish(target.cr3);
+            status::SUCCESS
+        }
         Err(e) => st(e),
     }
 }
@@ -667,8 +681,15 @@ fn map_view(proc: &Process, file: u64, offset: u64, size: u64, out: u64) -> NtSt
 
 /// VEIL_UNMAP_VIEW(addr): not one of these views if it fails.
 fn unmap_view(proc: &Process, addr: u64) -> NtStatus {
+    // Sealed (veil_mem_seal): stays until the program ends.
+    if proc.vad.lock().sealed_region_at(addr) {
+        return status::ACCESS_DENIED;
+    }
     match crate::nt::demand::remove_view(addr) {
-        Some((base, _)) => {
+        Some((base, _, stale)) => {
+            // Its pages leave other CPUs' TLBs before the address can be
+            // handed out again or the frames freed.
+            stale.finish(proc.cr3);
             proc.vad.lock().forget(base);
             status::SUCCESS
         }
@@ -686,10 +707,13 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
         target.vad.lock().virtual_protect(base, size as usize, new as u32)
     });
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r);
+        crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r.as_ref().map(|(old, _)| *old));
     }
     match r {
-        Ok(old) => {
+        Ok((old, stale)) => {
+            // Until the target's other CPUs have flushed, the old protection
+            // still holds there. The VAD's lock is released by now.
+            stale.finish(target.cr3);
             if ptr_ok(old_ptr, 4) {
                 unsafe { *(old_ptr as *mut u32) = old };
             }
