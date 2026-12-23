@@ -12,3 +12,5 @@ pub mod journal;
 pub mod ntfs;
 #[path = "../../../src/fs/vfs.rs"]
 pub mod vfs;
+#[path = "../../../src/fs/volume_writes.rs"]
+pub mod volume_writes;

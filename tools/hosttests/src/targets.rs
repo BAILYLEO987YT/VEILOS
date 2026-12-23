@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::engine::{KERNEL_HEAP, Target};
-use crate::fs::vfs::{BlockDevice, FileState, FileSystem, FileType};
+use crate::fs::vfs::{BlockDevice, FileSystem, FileType};
 use crate::images::{self, Sparse};
 
 pub static TARGETS: &[Target] = &[
@@ -31,7 +31,7 @@ pub static TARGETS: &[Target] = &[
 
 /// Kernel files another open pull request is changing, and which: what is
 /// found in them is reported as known, not as a failure.
-pub const ELSEWHERE: &[(&str, &str)] = &[("src/fs/exfat.rs", "#47")];
+pub const ELSEWHERE: &[(&str, &str)] = &[];
 
 pub fn known(at: &str) -> Option<&'static str> {
     ELSEWHERE.iter().find(|(f, _)| at.contains(f)).map(|(_, pr)| *pr)
@@ -253,6 +253,22 @@ fn read_volume(fs: &dyn FileSystem, dev: &dyn BlockDevice) {
     }
 }
 
+/// And change it: a file system written to can have been damaged elsewhere.
+/// `old` is a file on it, `folder` a folder.
+fn change_volume(fs: &dyn FileSystem, dev: &dyn BlockDevice, old: &str, folder: &str) {
+    let _ = fs.write_file(dev, "/A new file.txt", &[1; 1500]);
+    let _ = fs.write_file(dev, old, &[2; 100]);
+    let _ = fs.create_dir(dev, &format!("{folder}/sub"));
+    let _ = fs.rename(dev, old, &format!("{folder}/moved.txt"));
+    if let Ok(mut f) = fs.open_file(dev, "/A new file.txt") {
+        let _ = fs.write_at(dev, &mut f, 1400, &[3; 700]);
+        let _ = fs.set_len(dev, &mut f, 10);
+        let _ = fs.sync(dev, &mut f);
+    }
+    let _ = fs.delete_file(dev, "/A new file.txt");
+    let _ = fs.delete_file(dev, folder);
+}
+
 pub fn ntfs(d: &[u8]) {
     let Some(dev) = Sparse::from_input(d) else { return };
     if let Some(fs) = crate::fs::ntfs::detect(&dev) {
@@ -263,6 +279,8 @@ pub fn ntfs(d: &[u8]) {
 pub fn exfat(d: &[u8]) {
     let Some(dev) = Sparse::from_input(d) else { return };
     if let Some(fs) = crate::fs::exfat::detect(&dev) {
+        read_volume(&*fs, &dev);
+        change_volume(&*fs, &dev, "/two clusters, long name.txt", "/folder");
         read_volume(&*fs, &dev);
     }
 }
@@ -275,19 +293,7 @@ pub fn fat(d: &[u8]) {
     let Some(dev) = Sparse::from_input(d) else { return };
     let Some((fs, _)) = crate::fs::fat::detect(&dev) else { return };
     read_volume(&*fs, &dev);
-    // And changed: the root volume is one a user can have edited elsewhere.
-    let _ = fs.write_file(&dev, "/A new file.txt", &[1; 1500]);
-    let _ = fs.write_file(&dev, "/SHORT.TXT", &[2; 100]);
-    let _ = fs.create_dir(&dev, "/Folder with a long name/sub");
-    let _ = fs.rename(&dev, "/SHORT.TXT", "/Folder with a long name/moved.txt");
-    if let Ok(mut f) = fs.open_file(&dev, "/A new file.txt") {
-        let _ = fs.write_at(&dev, &mut f, 1400, &[3; 700]);
-        let _ = fs.set_len(&dev, &mut f, 10);
-        let _: Result<(), _> = fs.sync(&dev, &mut f);
-        let _: &FileState = &f;
-    }
-    let _ = fs.delete_file(&dev, "/A new file.txt");
-    let _ = fs.delete_file(&dev, "/Folder with a long name");
+    change_volume(&*fs, &dev, "/SHORT.TXT", "/Folder with a long name");
     read_volume(&*fs, &dev);
 }
 

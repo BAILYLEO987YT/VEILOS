@@ -177,6 +177,9 @@ pub mod vsh {
         pub fn wall_clock() -> DateTime {
             DateTime { year: 2026, month: 12, day: 23, hour: 12, minute: 34, second: 56 }
         }
+        pub fn rtc_now() -> DateTime {
+            wall_clock()
+        }
         pub fn write_rtc(_t: &DateTime) {}
     }
 }
