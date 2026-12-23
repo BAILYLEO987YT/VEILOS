@@ -572,8 +572,8 @@ impl AdaptiveScheduler {
             None    => (SchedPriority::Normal, 3u8),
         };
 
-        let is_perf = crate::security::policy::POLICY.lock().get_mode()
-            == crate::security::policy::PolicyMode::Performance;
+        // The program's own mode (NATIVE_ABI_DESIGN.md §10).
+        let is_perf = crate::security::policy::performance_of(pid);
         let ticks = self.quantum.base_ticks
             * (quantum_mult as u32 + if is_perf { self.quantum.perf_mode_bonus } else { 0 });
 
@@ -637,9 +637,6 @@ impl AdaptiveScheduler {
     pub fn handle_expiry(&mut self, current_tick: u64) {
         QUANTUM_EXPIRED.store(false, Ordering::Release);
 
-        let is_perf = crate::security::policy::POLICY.lock().get_mode()
-            == crate::security::policy::PolicyMode::Performance;
-
         // Re-queue the current process.
         if let Some(pid) = self.domain.running_pid {
             let priority = self.domain.running_priority;
@@ -649,6 +646,8 @@ impl AdaptiveScheduler {
         // Pick the highest-priority waiting process.
         if let Some((priority, next_pid)) = self.domain.ready.dequeue_highest() {
             let mult  = self.quantum_mult_for(next_pid);
+            // The next program's own mode.
+            let is_perf = crate::security::policy::performance_of(next_pid);
             let ticks = self.quantum.base_ticks
                 * (mult + if is_perf { self.quantum.perf_mode_bonus } else { 0 });
             self.domain.arm_quantum(next_pid, priority, ticks);
@@ -944,6 +943,8 @@ impl OffloadBroker {
         let mut best: Option<(crate::net::distributed::NodeId, usize)> = None;
 
         for (id, peer) in mesh.peers.iter() {
+            // Work only goes to nodes paired with this one.
+            if !peer.paired { continue; }
             if peer.capabilities & cap_required != cap_required { continue; }
             if exclude == Some(id) { continue; }
 

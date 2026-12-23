@@ -7,6 +7,9 @@
 //! on the screen: the pointer is drawn by the hardware cursor, not into the
 //! frame, so it isn't in the picture, as on Windows.
 //!
+//! A native app with sec.input in force has its `secure` fields and
+//! `private` elements covered in the picture (security/secure_input.rs).
+//!
 //! Runs in the GUI task (the key loop in main.rs).
 
 use alloc::format;
@@ -40,10 +43,11 @@ pub fn take(window: bool) {
         }
     }
 
-    let Some(pixels) = copy_area(area) else {
+    let Some(mut pixels) = copy_area(area) else {
         notify(NotifCategory::Warning, "Screenshot", "The screen couldn't be read");
         return;
     };
+    cover_private(&mut pixels, area);
     // On the clipboard too, as Windows' Print Screen puts it: a picture
     // (CF_DIB) any program pastes.
     if let Some(dib) = dib_of(&pixels, area.2, area.3) {
@@ -73,6 +77,57 @@ pub fn take(window: bool) {
         Err(_) => {
             notify(NotifCategory::Warning, "Screenshot", "The screenshot couldn't be saved: the disk may be full");
         }
+    }
+}
+
+/// What a covered element shows in a picture of the screen.
+const COVER: u32 = 0x0080_8080;
+
+/// Cover the native apps' private elements (sec.input) in `pixels`, the
+/// screen's `area`: where each is seen, inside its window's content and not
+/// under a window in front (a shaped window in front may show it through
+/// its clear parts, so only a rectangular one hides it).
+fn cover_private(pixels: &mut [u32], (ax, ay, aw, ah): (usize, usize, usize, usize)) {
+    // A window's lock before DESKTOP_WM (native/ui.rs).
+    let private = crate::native::ui::private_rects();
+    if private.is_empty() {
+        return;
+    }
+    let wm = DESKTOP_WM.lock();
+    let area = (ax as i32, ay as i32, (ax + aw) as i32, (ay + ah) as i32);
+    let mut covered = 0usize;
+    for (id, rects) in private {
+        let Some(win) = wm.windows.iter().find(|w| w.id == id) else { continue };
+        if win.state == WindowState::Minimized {
+            continue;
+        }
+        let c = win.content_rect();
+        let content = (c.x, c.y, c.x + c.w as i32, c.y + c.h as i32);
+        // The rectangular windows in front of it.
+        let front: Vec<(i32, i32, i32, i32)> = wm
+            .windows
+            .iter()
+            .filter(|w| w.z_order > win.z_order && w.state != WindowState::Minimized && w.effective_shape().is_none())
+            .map(|w| (w.rect.x, w.rect.y, w.rect.x + w.rect.w as i32, w.rect.y + w.rect.h as i32))
+            .collect();
+        for r in rects {
+            let x0 = r.x.max(content.0).max(area.0);
+            let y0 = r.y.max(content.1).max(area.1);
+            let x1 = (r.x + r.w).min(content.2).min(area.2);
+            let y1 = (r.y + r.h).min(content.3).min(area.3);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if front.iter().any(|f| x >= f.0 && x < f.2 && y >= f.1 && y < f.3) {
+                        continue;
+                    }
+                    pixels[(y - area.1) as usize * aw + (x - area.0) as usize] = COVER;
+                    covered += 1;
+                }
+            }
+        }
+    }
+    if covered != 0 {
+        crate::serial_println!("[SCREENSHOT] {} pixels of private elements covered", covered);
     }
 }
 

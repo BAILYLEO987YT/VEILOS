@@ -387,9 +387,8 @@ impl VnrGpuCtx {
 
     /// Submit a GPU command. Routes by policy mode automatically.
     pub fn submit(&self, cmd: crate::gfx::gpu_driver::GpuCommand) -> IpcResult<()> {
-        use crate::security::policy::{POLICY, PolicyMode};
-
-        if POLICY.lock().get_mode() == PolicyMode::Performance {
+        // The program's own mode (NATIVE_ABI_DESIGN.md §10).
+        if crate::security::policy::performance_of(self.pid) {
             // Performance Mode: zero-overhead direct path.
             crate::gfx::gpu_driver::submit(self.pid, cmd);
         } else {

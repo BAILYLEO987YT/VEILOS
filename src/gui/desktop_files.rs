@@ -97,6 +97,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             if crate::gui::open_with::can_choose(&path) {
                 items.push(item("Open with...", A::OpenWith, true));
             }
+            items.extend(crate::gui::open_with::mode_item(&path));
             if !is_dir && crate::gui::personal::is_wallpaper(&name) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(path.clone()), true));
             }

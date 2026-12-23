@@ -1,5 +1,4 @@
 use crate::nt::subsystem::Subsystem;
-use crate::security::policy::PolicyMode;
 use crate::nt::objects::HandleTable;
 use crate::nt::memory::VadSpace;
 use crate::security::capability::CapabilitySet;
@@ -39,7 +38,6 @@ pub struct Process {
     /// Its program's file name ("notepad.exe"), "kernel" for PID 0.
     pub name:        alloc::string::String,
     pub subsystem:   Box<dyn Subsystem>,
-    pub policy_mode: PolicyMode,
 
     /// Per-process handle table (NT kernel objects).
     pub handles: Mutex<HandleTable>,
@@ -87,6 +85,9 @@ pub struct Process {
     pub exception_dispatcher: core::sync::atomic::AtomicU64,
     /// ntdll's RtlUserThreadStart, where threads after the first begin.
     pub thread_entry: core::sync::atomic::AtomicU64,
+    /// Bit n: CPU n. Where its threads not pinned to a CPU start (a native
+    /// app's placement, NATIVE_ABI_DESIGN.md §9); 0: anywhere.
+    pub placed_cpus: core::sync::atomic::AtomicU64,
     /// kernel32's CtrlRoutine: where a console control event (Ctrl+C,
     /// Ctrl+Break) starts a thread in this process, as on Windows.
     pub ctrl_routine: core::sync::atomic::AtomicU64,
@@ -106,6 +107,17 @@ pub struct Process {
 
     // -----| Lifecycle |-----
     pub exit_code: Mutex<Option<i32>>,
+}
+
+/// The process whose system call the running thread is in: the reference
+/// interrupts::syscall_dispatch holds for the call in the thread's record
+/// (kthread::UserCtx::syscall_proc). Valid until the call returns or leaves
+/// by loader::return_from_usermode: a subsystem's handler borrows it rather
+/// than taking a reference of its own, which a call that doesn't return
+/// (an exit) would never let go. None outside a system call.
+pub fn syscall_process<'a>() -> Option<&'a Arc<Process>> {
+    // Only this thread writes the slot, and not while the call runs.
+    unsafe { (*crate::sched::kthread::current_user()).syscall_proc.as_ref() }
 }
 
 impl Process {
@@ -131,7 +143,6 @@ impl Process {
             pid,
             name: alloc::string::String::from(name),
             subsystem,
-            policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles:        Mutex::new(HandleTable::new()),
             vad:            Mutex::new(VadSpace::new()),
             capabilities:   Mutex::new(caps),
@@ -152,6 +163,7 @@ impl Process {
             linker:      Mutex::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
+            placed_cpus: core::sync::atomic::AtomicU64::new(0),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -169,12 +181,17 @@ impl Process {
         use crate::security::sandbox::FilterAction;
         use crate::nt::objects::STATUS_ACCESS_DENIED;
 
+        // A native call (veil_abi) is refused with the native ABI's status.
+        let denied = if veil_abi::is_veil_call(id) { veil_abi::status::DENIED as u64 } else { STATUS_ACCESS_DENIED };
         let action = self.syscall_filter.lock().evaluate(id);
         match action {
-            FilterAction::Deny  => return STATUS_ACCESS_DENIED,
+            FilterAction::Deny  => return denied,
             FilterAction::Kill  => {
-                self.terminate(-1);
-                return STATUS_ACCESS_DENIED;
+                // Every thread stops, not just the caller's process record:
+                // a process kept until its last thread is out (reap_zombies)
+                // would otherwise run on with working system calls.
+                crate::nt::process::kill_process(self, -1);
+                return denied;
             }
             FilterAction::Audit => {
                 crate::security::sandbox::audit(self.pid, 0, 0, 0,
@@ -214,7 +231,6 @@ impl ProcessManager {
             pid: 0,
             name: alloc::string::String::from("kernel"),
             subsystem: Box::new(NoopSubsystem),
-            policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles: Mutex::new(HandleTable::new()),
             vad: Mutex::new(VadSpace::new()),
             capabilities: Mutex::new(CapabilitySet::new(CAP_KERNEL)),
@@ -235,6 +251,7 @@ impl ProcessManager {
             linker: Mutex::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
+            placed_cpus: core::sync::atomic::AtomicU64::new(0),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -289,25 +306,39 @@ impl ProcessManager {
     }
 
     pub fn reap_zombies(&mut self) {
+        // A process is reaped once it has ended and its last thread is out:
+        // an exit code is set before its threads stop (they stop at their
+        // next chance), and until then they still make system calls, which
+        // find their process here.
+        let gone = |p: &Arc<Process>| !p.is_alive() && p.live_threads.load(core::sync::atomic::Ordering::Acquire) == 0;
         // Revoke all tokens for terminated processes before removing them.
-        for p in self.processes.iter().filter(|p| !p.is_alive()) {
+        for p in self.processes.iter().filter(|p| gone(p)) {
             crate::security::capability::TOKEN_REGISTRY.lock().revoke_all_for(p.pid);
-
             // Drop any worker threads still attributed to this pid, otherwise
             // THREAD_MANAGER keeps handing stale tids to the Win32 layer.
             if let Some(mut tm) = THREAD_MANAGER.try_lock() {
                 tm.remove_threads_for_pid(p.pid);
             }
 
-            // Close NT handles so the object manager can drop refcounts.
-            if let Some(mut h) = p.handles.try_lock() { h.close_all(); }
+            // Close NT handles so the object manager can drop refcounts. A
+            // file closed here may still have data to write (its directory
+            // entry is written at its last close): in the program's mode,
+            // write-through if it ran in Security Mode, whatever the system's.
+            if let Some(mut h) = p.handles.try_lock() {
+                crate::sched::kthread::acting_for(p.pid, || h.close_all());
+            }
+
+            // Its own mode, if it had one, and any switch it was in
+            // (native::mode; takes no PROCESSOR lock). After the handles:
+            // until then its mode is still its own.
+            crate::native::mode::process_gone(p.pid);
 
             // Pages and page tables are released by loader::on_process_exit,
             // which runs on the process's own CPU with its CR3 still active.
             // This reaper runs on the kernel's page tables, where the
             // process's pages were never mapped.
         }
-        self.processes.retain(|p| p.is_alive());
+        self.processes.retain(|p| !gone(p));
         if let Some(pid) = self.current_pid {
             if self.find(pid).is_none() { self.current_pid = None; }
         }

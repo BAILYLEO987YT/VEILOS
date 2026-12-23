@@ -746,8 +746,7 @@ pub struct View {
     pub flags: u32,
     /// GetDesc's answer.
     pub desc: [u32; 6],
-    /// Of a GPU resource (hw/): the driver's view (all but unordered
-    /// access views so far).
+    /// Of a GPU resource (hw/): the driver's view.
     pub hw: Option<crate::hw::View>,
 }
 
@@ -756,6 +755,21 @@ impl Drop for View {
         // The driver's view goes first: its resource must outlive it.
         self.hw = None;
         unsafe { release(self.res) };
+    }
+}
+
+/// Whether two views (either may be null) are of a common subresource.
+pub fn views_overlap(a: *mut Com, b: *mut Com) -> bool {
+    let (Some(a), Some(b)) = (view(a), view(b)) else { return false };
+    if a.res != b.res {
+        return false;
+    }
+    let meet = |x: u32, n: u32, y: u32, m: u32| x < y.saturating_add(m) && y < x.saturating_add(n);
+    match resource(a.res).dim {
+        DIM_BUFFER => true,
+        // A level's depth slices are one subresource.
+        DIM_TEXTURE3D => meet(a.mip, a.mips, b.mip, b.mips),
+        _ => meet(a.mip, a.mips, b.mip, b.mips) && meet(a.first, a.slices, b.first, b.slices),
     }
 }
 
@@ -1363,11 +1377,23 @@ pub unsafe extern "system" fn Ctx_ResolveSubresource(this: *mut Com, dst: *mut C
 }
 
 /// Append and consume counters aren't kept: the count is 0.
-pub unsafe extern "system" fn Ctx_CopyStructureCount(_this: *mut Com, dst: *mut Com, off: u32, _uav: *mut Com) {
+/// An append or counter view's count, into a buffer. The software renderer
+/// has no counts (0).
+pub unsafe extern "system" fn Ctx_CopyStructureCount(this: *mut Com, dst: *mut Com, off: u32, uav: *mut Com) {
     if !is_resource(dst) {
         return;
     }
+    if let Some(d) = crate::deferred::of(this) {
+        d.record(crate::deferred::Op::CopyCount(main_of(dst), off, main_of(uav)), false);
+        return;
+    }
     let r = resource(dst);
+    if let Some(h) = r.hw.as_ref() {
+        if let Some(v) = view(main_of(uav)).and_then(|v| v.hw.as_ref()) {
+            v.copy_count(h, off);
+        }
+        return;
+    }
     let o = off as usize;
     if let Some(s) = r.data.get_mut(o..o + 4) {
         s.copy_from_slice(&0u32.to_le_bytes());

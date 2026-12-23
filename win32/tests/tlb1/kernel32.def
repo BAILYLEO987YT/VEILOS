@@ -1,0 +1,9 @@
+LIBRARY kernel32.dll
+EXPORTS
+VirtualAlloc
+VirtualFree
+VirtualProtect
+CreateThread
+WaitForSingleObject
+OutputDebugStringA
+ExitProcess

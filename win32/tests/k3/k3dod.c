@@ -8,23 +8,39 @@
 // (DxgkDdiPresentDisplayOnly) to the framebuffer. When it stops it hands
 // the display back.
 //
+// Built with -DTWO it is k3two.sys, with a second output: source 1 on target
+// 1, an 800x600 monitor whose picture is 12 MiB into the card's memory
+// (QEMU's VGA has 16 MiB), where a test reads it back.
+//
 // Built with MSVC against the WDK (build.sh). Matches any VGA-compatible
 // adapter (k3dod.inf: PCI\CC_0300), as KMDOD does.
 #include <ntddk.h>
 #include <dispmprt.h>
 
+#ifdef TWO
+#define OUTPUTS 2
+#else
+#define OUTPUTS 1
+#endif
+#define SECOND_WIDTH 800
+#define SECOND_HEIGHT 600
+#define SECOND_OFFSET 0xC00000
+
 typedef struct {
     PDEVICE_OBJECT Pdo;
     DXGKRNL_INTERFACE Dxgk;
     DXGK_DEVICE_INFO DeviceInfo;
-    DXGK_DISPLAY_INFORMATION Post;
-    PUCHAR Fb;
+    // Each output's mode and framebuffer; the first is the POST display.
+    DXGK_DISPLAY_INFORMATION Out[OUTPUTS];
+    PUCHAR Fb[OUTPUTS];
     USHORT Vendor, Device;
-    BOOLEAN Visible, Committed;
+    BOOLEAN Visible[OUTPUTS], Committed;
     ULONG Presents, Rects;
     ULONGLONG Pixels;
-    UCHAR Edid[128];
+    UCHAR Edid[OUTPUTS][128];
 } K3;
+
+#define Post Out[0]
 
 #define LOG(fmt, ...) DbgPrint("k3dod: " fmt "\n", __VA_ARGS__)
 
@@ -32,11 +48,11 @@ static ULONG Bpp(D3DDDIFORMAT f) {
     return (f == D3DDDIFMT_A8R8G8B8 || f == D3DDDIFMT_X8R8G8B8) ? 4 : 0;
 }
 
-// -----| EDID: 128 bytes describing a monitor with the POST mode |-----
+// -----| EDID: 128 bytes describing a monitor with output o's mode |-----
 
-static void MakeEdid(K3 *k) {
-    UCHAR *e = k->Edid;
-    ULONG w = k->Post.Width, h = k->Post.Height, hb = w / 4, vb = h / 20 + 3;
+static void MakeEdid(K3 *k, ULONG o) {
+    UCHAR *e = k->Edid[o];
+    ULONG w = k->Out[o].Width, h = k->Out[o].Height, hb = w / 4, vb = h / 20 + 3;
     ULONG clock = (w + hb) * (h + vb) * 60 / 10000; // 10 kHz units
     ULONG i, sum = 0;
     static const UCHAR header[8] = { 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0 };
@@ -49,7 +65,7 @@ static void MakeEdid(K3 *k) {
     e[18] = 1; e[19] = 4;                 // EDID 1.4
     e[20] = 0xA5;                         // digital, 8 bits per colour, DisplayPort
     e[24] = 0x06;                         // sRGB, preferred timing is native
-    // Detailed timing 1: the POST mode at 60 Hz.
+    // Detailed timing 1: the mode at 60 Hz.
     e[54] = (UCHAR)clock; e[55] = (UCHAR)(clock >> 8);
     e[56] = (UCHAR)w; e[57] = (UCHAR)hb; e[58] = (UCHAR)(((w >> 8) & 0xF) << 4 | ((hb >> 8) & 0xF));
     e[59] = (UCHAR)h; e[60] = (UCHAR)vb; e[61] = (UCHAR)(((h >> 8) & 0xF) << 4 | ((vb >> 8) & 0xF));
@@ -58,6 +74,7 @@ static void MakeEdid(K3 *k) {
     // Descriptor 2: the monitor's name.
     e[75] = 0xFC;
     RtlCopyMemory(e + 77, name, 13);
+    if (o) e[85] = 'b';                   // "VEILOS Kb": the second
     for (i = 0; i < 127; i++) sum += e[i];
     e[127] = (UCHAR)(256 - (sum & 0xFF));
 }
@@ -223,20 +240,35 @@ static NTSTATUS StartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKRNL_INTERFAC
         LOG("no POST display to drive (%08x, %ux%u format %u)", st, k->Post.Width, k->Post.Height, k->Post.ColorFormat);
         return STATUS_UNSUCCESSFUL;
     }
-    st = k->Dxgk.DxgkCbMapMemory(k->Dxgk.DeviceHandle, k->Post.PhysicAddress, k->Post.Pitch * k->Post.Height, FALSE, FALSE, MmWriteCombined, (PVOID *)&k->Fb);
+    st = k->Dxgk.DxgkCbMapMemory(k->Dxgk.DeviceHandle, k->Post.PhysicAddress, k->Post.Pitch * k->Post.Height, FALSE, FALSE, MmWriteCombined, (PVOID *)&k->Fb[0]);
     if (!NT_SUCCESS(st)) return st;
     LOG("POST display %ux%u pitch %u format %u at %llx, mapped at %p", k->Post.Width, k->Post.Height, k->Post.Pitch,
-        k->Post.ColorFormat, k->Post.PhysicAddress.QuadPart, k->Fb);
-    MakeEdid(k);
-    *sources = 1;
-    *children = 1;
+        k->Post.ColorFormat, k->Post.PhysicAddress.QuadPart, k->Fb[0]);
+    MakeEdid(k, 0);
+#ifdef TWO
+    k->Out[1] = k->Post;
+    k->Out[1].Width = SECOND_WIDTH;
+    k->Out[1].Height = SECOND_HEIGHT;
+    k->Out[1].Pitch = SECOND_WIDTH * 4;
+    k->Out[1].TargetId = 1;
+    k->Out[1].PhysicAddress.QuadPart += SECOND_OFFSET;
+    st = k->Dxgk.DxgkCbMapMemory(k->Dxgk.DeviceHandle, k->Out[1].PhysicAddress, SECOND_WIDTH * 4 * SECOND_HEIGHT, FALSE, FALSE, MmWriteCombined, (PVOID *)&k->Fb[1]);
+    if (!NT_SUCCESS(st)) return st;
+    LOG("second output %ux%u at %llx, mapped at %p", SECOND_WIDTH, SECOND_HEIGHT, k->Out[1].PhysicAddress.QuadPart, k->Fb[1]);
+    MakeEdid(k, 1);
+#endif
+    *sources = OUTPUTS;
+    *children = OUTPUTS;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS StopDevice(PVOID ctx) {
     K3 *k = (K3 *)ctx;
-    if (k->Fb) k->Dxgk.DxgkCbUnmapMemory(k->Dxgk.DeviceHandle, k->Fb);
-    k->Fb = NULL;
+    ULONG o;
+    for (o = 0; o < OUTPUTS; o++) {
+        if (k->Fb[o]) k->Dxgk.DxgkCbUnmapMemory(k->Dxgk.DeviceHandle, k->Fb[o]);
+        k->Fb[o] = NULL;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -292,46 +324,50 @@ static NTSTATUS QueryAdapterInfo(HANDLE ctx, const DXGKARG_QUERYADAPTERINFO *qai
 // -----| children and the monitor |-----
 
 static NTSTATUS QueryChildRelations(PVOID ctx, PDXGK_CHILD_DESCRIPTOR rel, ULONG size) {
+    ULONG o;
     UNREFERENCED_PARAMETER(ctx);
-    if (size < 2 * sizeof(DXGK_CHILD_DESCRIPTOR)) return STATUS_BUFFER_TOO_SMALL;
-    rel[0].ChildDeviceType = TypeVideoOutput;
-    rel[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
-    rel[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_INTERNAL;
-    rel[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
-    rel[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
-    rel[0].AcpiUid = 0;
-    rel[0].ChildUid = 0;
+    if (size < (OUTPUTS + 1) * sizeof(DXGK_CHILD_DESCRIPTOR)) return STATUS_BUFFER_TOO_SMALL;
+    for (o = 0; o < OUTPUTS; o++) {
+        rel[o].ChildDeviceType = TypeVideoOutput;
+        rel[o].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+        rel[o].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_INTERNAL;
+        rel[o].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
+        rel[o].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+        rel[o].AcpiUid = 0;
+        rel[o].ChildUid = o;
+    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS QueryChildStatus(PVOID ctx, PDXGK_CHILD_STATUS cs, BOOLEAN nondestructive) {
     UNREFERENCED_PARAMETER(ctx); UNREFERENCED_PARAMETER(nondestructive);
-    if (cs->ChildUid != 0) return STATUS_INVALID_PARAMETER;
+    if (cs->ChildUid >= OUTPUTS) return STATUS_INVALID_PARAMETER;
     if (cs->Type == StatusConnection) cs->HotPlug.Connected = TRUE;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS QueryDeviceDescriptor(PVOID ctx, ULONG uid, PDXGK_DEVICE_DESCRIPTOR d) {
     K3 *k = (K3 *)ctx;
-    if (uid != 0) return STATUS_INVALID_PARAMETER;
+    if (uid >= OUTPUTS) return STATUS_INVALID_PARAMETER;
     if (d->DescriptorOffset >= 128) return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
-    RtlCopyMemory(d->DescriptorBuffer, k->Edid + d->DescriptorOffset, min(d->DescriptorLength, 128 - d->DescriptorOffset));
+    RtlCopyMemory(d->DescriptorBuffer, k->Edid[uid] + d->DescriptorOffset, min(d->DescriptorLength, 128 - d->DescriptorOffset));
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS RecommendMonitorModes(HANDLE ctx, const DXGKARG_RECOMMENDMONITORMODES *a) {
     K3 *k = (K3 *)ctx;
     D3DKMDT_MONITOR_SOURCE_MODE *m = NULL;
+    const DXGK_DISPLAY_INFORMATION *out = &k->Out[a->VideoPresentTargetId < OUTPUTS ? a->VideoPresentTargetId : 0];
     NTSTATUS st = a->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(a->hMonitorSourceModeSet, &m);
     if (!NT_SUCCESS(st)) return st;
     m->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-    m->VideoSignalInfo.TotalSize.cx = m->VideoSignalInfo.ActiveSize.cx = k->Post.Width;
-    m->VideoSignalInfo.TotalSize.cy = m->VideoSignalInfo.ActiveSize.cy = k->Post.Height;
+    m->VideoSignalInfo.TotalSize.cx = m->VideoSignalInfo.ActiveSize.cx = out->Width;
+    m->VideoSignalInfo.TotalSize.cy = m->VideoSignalInfo.ActiveSize.cy = out->Height;
     m->VideoSignalInfo.VSyncFreq.Numerator = 60;
     m->VideoSignalInfo.VSyncFreq.Denominator = 1;
-    m->VideoSignalInfo.HSyncFreq.Numerator = 60 * k->Post.Height;
+    m->VideoSignalInfo.HSyncFreq.Numerator = 60 * out->Height;
     m->VideoSignalInfo.HSyncFreq.Denominator = 1;
-    m->VideoSignalInfo.PixelRate = 60 * k->Post.Width * k->Post.Height;
+    m->VideoSignalInfo.PixelRate = 60 * out->Width * out->Height;
     m->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
     m->ColorBasis = D3DKMDT_CB_SRGB;
     m->ColorCoeffDynamicRanges.FirstChannel = m->ColorCoeffDynamicRanges.SecondChannel = m->ColorCoeffDynamicRanges.ThirdChannel = 8;
@@ -339,7 +375,7 @@ static NTSTATUS RecommendMonitorModes(HANDLE ctx, const DXGKARG_RECOMMENDMONITOR
     m->Preference = D3DKMDT_MP_NOTPREFERRED;
     st = a->pMonitorSourceModeSetInterface->pfnAddMode(a->hMonitorSourceModeSet, m);
     if (!NT_SUCCESS(st)) a->pMonitorSourceModeSetInterface->pfnReleaseModeInfo(a->hMonitorSourceModeSet, m);
-    LOG("recommended monitor mode %ux%u: %08x", k->Post.Width, k->Post.Height, st);
+    LOG("recommended monitor mode %ux%u: %08x", out->Width, out->Height, st);
     return STATUS_SUCCESS;
 }
 
@@ -351,7 +387,7 @@ static const DXGK_VIDPN_INTERFACE *VidPn(K3 *k, D3DKMDT_HVIDPN h) {
     return v;
 }
 
-// Whether the pinned source mode (if any) of `src` is the POST mode.
+// Whether the pinned source mode (if any) of `src` is its output's.
 static BOOLEAN SourceOk(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVIDPN h, D3DDDI_VIDEO_PRESENT_SOURCE_ID src) {
     D3DKMDT_HVIDPNSOURCEMODESET set;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
@@ -359,8 +395,8 @@ static BOOLEAN SourceOk(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVIDPN h, 
     BOOLEAN ok = TRUE;
     if (!NT_SUCCESS(v->pfnAcquireSourceModeSet(h, src, &set, &si))) return FALSE;
     if (NT_SUCCESS(si->pfnAcquirePinnedModeInfo(set, &pinned)) && pinned) {
-        ok = pinned->Type == D3DKMDT_RMT_GRAPHICS && pinned->Format.Graphics.PrimSurfSize.cx == k->Post.Width &&
-             pinned->Format.Graphics.PrimSurfSize.cy == k->Post.Height;
+        ok = pinned->Type == D3DKMDT_RMT_GRAPHICS && pinned->Format.Graphics.PrimSurfSize.cx == k->Out[src].Width &&
+             pinned->Format.Graphics.PrimSurfSize.cy == k->Out[src].Height;
         si->pfnReleaseModeInfo(set, pinned);
     }
     v->pfnReleaseSourceModeSet(h, set);
@@ -376,50 +412,53 @@ static NTSTATUS IsSupportedVidPn(HANDLE ctx, DXGKARG_ISSUPPORTEDVIDPN *a) {
     a->IsVidPnSupported = FALSE;
     if (!v || !NT_SUCCESS(v->pfnGetTopology(a->hDesiredVidPn, &topo, &ti))) return STATUS_SUCCESS;
     if (!NT_SUCCESS(ti->pfnGetNumPaths(topo, &n))) return STATUS_SUCCESS;
-    // One output at most, from source 0, showing the POST mode.
-    if (n == 0) {
+    // Source 0 on target 0 (and 1 on 1), each showing its own mode.
+    if (n <= OUTPUTS) {
+        ULONG o;
         a->IsVidPnSupported = TRUE;
-    } else if (n == 1) {
-        D3DDDI_VIDEO_PRESENT_TARGET_ID t = 0;
-        a->IsVidPnSupported = NT_SUCCESS(ti->pfnEnumPathTargetsFromSource(topo, 0, 0, &t)) && t == 0 && SourceOk(k, v, a->hDesiredVidPn, 0);
+        for (o = 0; o < n; o++) {
+            D3DDDI_VIDEO_PRESENT_TARGET_ID t = 99;
+            if (!NT_SUCCESS(ti->pfnEnumPathTargetsFromSource(topo, o, 0, &t)) || t != o || !SourceOk(k, v, a->hDesiredVidPn, o))
+                a->IsVidPnSupported = FALSE;
+        }
     }
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AddSourceMode(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVIDPN h) {
+static NTSTATUS AddSourceMode(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVIDPN h, ULONG o) {
     D3DKMDT_HVIDPNSOURCEMODESET set;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
     D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
-    NTSTATUS st = v->pfnCreateNewSourceModeSet(h, 0, &set, &si);
+    NTSTATUS st = v->pfnCreateNewSourceModeSet(h, o, &set, &si);
     if (!NT_SUCCESS(st)) return st;
     st = si->pfnCreateNewModeInfo(set, &m);
     if (NT_SUCCESS(st)) {
         m->Type = D3DKMDT_RMT_GRAPHICS;
-        m->Format.Graphics.PrimSurfSize.cx = m->Format.Graphics.VisibleRegionSize.cx = k->Post.Width;
-        m->Format.Graphics.PrimSurfSize.cy = m->Format.Graphics.VisibleRegionSize.cy = k->Post.Height;
-        m->Format.Graphics.Stride = k->Post.Pitch;
+        m->Format.Graphics.PrimSurfSize.cx = m->Format.Graphics.VisibleRegionSize.cx = k->Out[o].Width;
+        m->Format.Graphics.PrimSurfSize.cy = m->Format.Graphics.VisibleRegionSize.cy = k->Out[o].Height;
+        m->Format.Graphics.Stride = k->Out[o].Pitch;
         m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
         m->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
         m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
         st = si->pfnAddMode(set, m);
         if (!NT_SUCCESS(st)) si->pfnReleaseModeInfo(set, m);
     }
-    if (NT_SUCCESS(st)) st = v->pfnAssignSourceModeSet(h, 0, set);
+    if (NT_SUCCESS(st)) st = v->pfnAssignSourceModeSet(h, o, set);
     if (!NT_SUCCESS(st)) v->pfnReleaseSourceModeSet(h, set);
     return st;
 }
 
-static NTSTATUS AddTargetMode(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVIDPN h) {
+static NTSTATUS AddTargetMode(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVIDPN h, ULONG o) {
     D3DKMDT_HVIDPNTARGETMODESET set;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *ti;
     D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
-    NTSTATUS st = v->pfnCreateNewTargetModeSet(h, 0, &set, &ti);
+    NTSTATUS st = v->pfnCreateNewTargetModeSet(h, o, &set, &ti);
     if (!NT_SUCCESS(st)) return st;
     st = ti->pfnCreateNewModeInfo(set, &m);
     if (NT_SUCCESS(st)) {
         m->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-        m->VideoSignalInfo.TotalSize.cx = m->VideoSignalInfo.ActiveSize.cx = k->Post.Width;
-        m->VideoSignalInfo.TotalSize.cy = m->VideoSignalInfo.ActiveSize.cy = k->Post.Height;
+        m->VideoSignalInfo.TotalSize.cx = m->VideoSignalInfo.ActiveSize.cx = k->Out[o].Width;
+        m->VideoSignalInfo.TotalSize.cy = m->VideoSignalInfo.ActiveSize.cy = k->Out[o].Height;
         m->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
         m->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
         m->VideoSignalInfo.HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
@@ -430,7 +469,7 @@ static NTSTATUS AddTargetMode(K3 *k, const DXGK_VIDPN_INTERFACE *v, D3DKMDT_HVID
         st = ti->pfnAddMode(set, m);
         if (!NT_SUCCESS(st)) ti->pfnReleaseModeInfo(set, m);
     }
-    if (NT_SUCCESS(st)) st = v->pfnAssignTargetModeSet(h, 0, set);
+    if (NT_SUCCESS(st)) st = v->pfnAssignTargetModeSet(h, o, set);
     if (!NT_SUCCESS(st)) v->pfnReleaseTargetModeSet(h, set);
     return st;
 }
@@ -448,7 +487,8 @@ static NTSTATUS EnumVidPnCofuncModality(HANDLE ctx, const DXGKARG_ENUMVIDPNCOFUN
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     if (st == STATUS_GRAPHICS_DATASET_IS_EMPTY) return STATUS_SUCCESS;
     if (!NT_SUCCESS(st)) return st;
-    // Sources and targets: the POST mode, unless one is pinned already.
+next:
+    // Sources and targets: the output's mode, unless one is pinned already.
     {
         D3DKMDT_HVIDPNSOURCEMODESET ss;
         const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
@@ -457,7 +497,7 @@ static NTSTATUS EnumVidPnCofuncModality(HANDLE ctx, const DXGKARG_ENUMVIDPNCOFUN
             si->pfnAcquirePinnedModeInfo(ss, &pinned);
             if (pinned) si->pfnReleaseModeInfo(ss, pinned);
             v->pfnReleaseSourceModeSet(a->hConstrainingVidPn, ss);
-            if (!pinned) st = AddSourceMode(k, v, a->hConstrainingVidPn);
+            if (!pinned) st = AddSourceMode(k, v, a->hConstrainingVidPn, path->VidPnSourceId);
         }
     }
     if (NT_SUCCESS(st)) {
@@ -468,7 +508,7 @@ static NTSTATUS EnumVidPnCofuncModality(HANDLE ctx, const DXGKARG_ENUMVIDPNCOFUN
             tsi->pfnAcquirePinnedModeInfo(ts, &pinned);
             if (pinned) tsi->pfnReleaseModeInfo(ts, pinned);
             v->pfnReleaseTargetModeSet(a->hConstrainingVidPn, ts);
-            if (!pinned) st = AddTargetMode(k, v, a->hConstrainingVidPn);
+            if (!pinned) st = AddTargetMode(k, v, a->hConstrainingVidPn, path->VidPnTargetId);
         }
     }
     // Only identity scaling and rotation.
@@ -479,6 +519,15 @@ static NTSTATUS EnumVidPnCofuncModality(HANDLE ctx, const DXGKARG_ENUMVIDPNCOFUN
         p.ContentTransformation.ScalingSupport.Identity = 1;
         p.ContentTransformation.RotationSupport.Identity = 1;
         st = ti->pfnUpdatePathSupportInfo(topo, &p);
+    }
+    if (NT_SUCCESS(st)) {
+        const D3DKMDT_VIDPN_PRESENT_PATH *after = NULL;
+        NTSTATUS more = ti->pfnAcquireNextPathInfo(topo, path, &after);
+        if (more == STATUS_SUCCESS && after) {
+            ti->pfnReleasePathInfo(topo, path);
+            path = after;
+            goto next;
+        }
     }
     ti->pfnReleasePathInfo(topo, path);
     LOG("cofunctional modes (pivot %u): %08x", a->EnumPivotType, st);
@@ -492,14 +541,15 @@ static NTSTATUS CommitVidPn(HANDLE ctx, const DXGKARG_COMMITVIDPN *a) {
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
     const D3DKMDT_VIDPN_SOURCE_MODE *pinned = NULL;
     NTSTATUS st;
-    if (!v) return STATUS_INVALID_PARAMETER;
-    st = v->pfnAcquireSourceModeSet(a->hFunctionalVidPn, 0, &set, &si);
+    ULONG o = a->AffectedVidPnSourceId;
+    if (!v || o >= OUTPUTS) return STATUS_INVALID_PARAMETER;
+    st = v->pfnAcquireSourceModeSet(a->hFunctionalVidPn, o, &set, &si);
     if (!NT_SUCCESS(st)) return st;
     si->pfnAcquirePinnedModeInfo(set, &pinned);
     if (pinned) {
-        k->Committed = pinned->Format.Graphics.PrimSurfSize.cx == k->Post.Width && pinned->Format.Graphics.PrimSurfSize.cy == k->Post.Height;
-        LOG("committed %ux%u (%s)", pinned->Format.Graphics.PrimSurfSize.cx, pinned->Format.Graphics.PrimSurfSize.cy,
-            k->Committed ? "the POST mode" : "NOT the POST mode");
+        k->Committed = pinned->Format.Graphics.PrimSurfSize.cx == k->Out[o].Width && pinned->Format.Graphics.PrimSurfSize.cy == k->Out[o].Height;
+        LOG("source %u committed %ux%u (%s)", o, pinned->Format.Graphics.PrimSurfSize.cx, pinned->Format.Graphics.PrimSurfSize.cy,
+            k->Committed ? "its mode" : "NOT its mode");
         si->pfnReleaseModeInfo(set, pinned);
     } else {
         k->Committed = FALSE;
@@ -511,8 +561,10 @@ static NTSTATUS CommitVidPn(HANDLE ctx, const DXGKARG_COMMITVIDPN *a) {
 
 static NTSTATUS SetVidPnSourceVisibility(HANDLE ctx, const DXGKARG_SETVIDPNSOURCEVISIBILITY *a) {
     K3 *k = (K3 *)ctx;
-    k->Visible = a->Visible;
-    if (!a->Visible && k->Fb) RtlZeroMemory(k->Fb, k->Post.Pitch * k->Post.Height);
+    ULONG o = a->VidPnSourceId;
+    if (o >= OUTPUTS) return STATUS_INVALID_PARAMETER;
+    k->Visible[o] = a->Visible;
+    if (!a->Visible && k->Fb[o]) RtlZeroMemory(k->Fb[o], k->Out[o].Pitch * k->Out[o].Height);
     LOG("source %u %s", a->VidPnSourceId, a->Visible ? "visible" : "hidden");
     return STATUS_SUCCESS;
 }
@@ -545,21 +597,25 @@ static NTSTATUS GetScanLine(HANDLE ctx, DXGKARG_GETSCANLINE *a) {
 
 // -----| presenting |-----
 
-static void CopyRect(K3 *k, const BYTE *src, LONG pitch, const RECT *r) {
+static void CopyRect(K3 *k, ULONG o, const BYTE *src, LONG pitch, const RECT *r) {
     LONG y, w;
-    LONG right = min(r->right, (LONG)k->Post.Width), bottom = min(r->bottom, (LONG)k->Post.Height);
+    LONG right = min(r->right, (LONG)k->Out[o].Width), bottom = min(r->bottom, (LONG)k->Out[o].Height);
     if (r->left < 0 || r->top < 0 || r->left >= right || r->top >= bottom) return;
     w = (right - r->left) * 4;
     for (y = r->top; y < bottom; y++)
-        RtlCopyMemory(k->Fb + y * k->Post.Pitch + r->left * 4, src + y * pitch + r->left * 4, w);
+        RtlCopyMemory(k->Fb[o] + y * k->Out[o].Pitch + r->left * 4, src + y * pitch + r->left * 4, w);
     k->Rects++;
     k->Pixels += (ULONGLONG)(right - r->left) * (bottom - r->top);
 }
 
 static NTSTATUS PresentDisplayOnly(HANDLE ctx, const DXGKARG_PRESENT_DISPLAYONLY *a) {
     K3 *k = (K3 *)ctx;
-    ULONG i;
-    if (!k->Fb || a->BytesPerPixel != 4 || !k->Visible) return STATUS_SUCCESS;
+    ULONG i, o = a->VidPnSourceId, pitch;
+    PUCHAR fb;
+    if (o >= OUTPUTS) return STATUS_INVALID_PARAMETER;
+    fb = k->Fb[o];
+    pitch = k->Out[o].Pitch;
+    if (!fb || a->BytesPerPixel != 4 || !k->Visible[o]) return STATUS_SUCCESS;
     for (i = 0; i < a->NumMoves; i++) {
         // A move: the destination from the source point, in the framebuffer.
         const D3DKMT_MOVE_RECT *m = &a->pMoves[i];
@@ -568,13 +624,13 @@ static NTSTATUS PresentDisplayOnly(HANDLE ctx, const DXGKARG_PRESENT_DISPLAYONLY
         LONG w = (d.right - d.left) * 4;
         if (dy >= 0) {
             for (y = d.top; y < d.bottom; y++)
-                RtlMoveMemory(k->Fb + y * k->Post.Pitch + d.left * 4, k->Fb + (y + dy) * k->Post.Pitch + (d.left + dx) * 4, w);
+                RtlMoveMemory(fb + y * pitch + d.left * 4, fb + (y + dy) * pitch + (d.left + dx) * 4, w);
         } else {
             for (y = d.bottom - 1; y >= d.top; y--)
-                RtlMoveMemory(k->Fb + y * k->Post.Pitch + d.left * 4, k->Fb + (y + dy) * k->Post.Pitch + (d.left + dx) * 4, w);
+                RtlMoveMemory(fb + y * pitch + d.left * 4, fb + (y + dy) * pitch + (d.left + dx) * 4, w);
         }
     }
-    for (i = 0; i < a->NumDirtyRects; i++) CopyRect(k, (const BYTE *)a->pSource, a->Pitch, &a->pDirtyRect[i]);
+    for (i = 0; i < a->NumDirtyRects; i++) CopyRect(k, o, (const BYTE *)a->pSource, a->Pitch, &a->pDirtyRect[i]);
     k->Presents++;
     if (k->Presents == 1 || k->Presents % 200 == 0)
         LOG("present %u: %u rectangle(s), first (%d,%d)-(%d,%d), %llu pixels so far", k->Presents, a->NumDirtyRects,
@@ -600,7 +656,7 @@ static void SystemDisplayWrite(PVOID ctx, PVOID src, UINT sw, UINT sh, UINT stri
     UINT row;
     UNREFERENCED_PARAMETER(r);
     for (row = 0; row < sh && y + row < k->Post.Height; row++)
-        RtlCopyMemory(k->Fb + (y + row) * k->Post.Pitch + x * 4, (BYTE *)src + row * stride, min(sw, k->Post.Width - x) * 4);
+        RtlCopyMemory(k->Fb[0] + (y + row) * k->Post.Pitch + x * 4, (BYTE *)src + row * stride, min(sw, k->Post.Width - x) * 4);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {

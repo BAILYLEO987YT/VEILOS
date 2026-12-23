@@ -1,8 +1,10 @@
 //! CPU and platform: descriptor tables, interrupts, APICs, SMP, the timebase.
 
+pub mod cpuinfo;
 pub mod cpupower;
 pub mod gdt;
 pub mod interrupts;
 pub mod ioapic;
 pub mod smp;
 pub mod time;
+pub mod usercopy;

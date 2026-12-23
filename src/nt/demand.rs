@@ -25,6 +25,7 @@ use x86_64::VirtAddr;
 
 use crate::mm::memory::{self, GlobalFrameAllocator};
 use crate::nt::file::{ImageHold, SharedFile};
+use crate::nt::memory::{take_page, StaleTlb};
 
 const PAGE: u64 = 4096;
 const SCN_CNT_CODE: u32 = 0x20;
@@ -83,6 +84,15 @@ struct Space {
     regions: Mutex<Vec<Arc<Region>>>,
     /// Pages brought in, to free with the address space.
     touched: Mutex<Vec<u64>>,
+    /// Memory comes up front (perf.memory, native/grants.rs): zero regions
+    /// (stacks) are brought in whole as they are added, and the rest at the
+    /// next fault (`pending`).
+    up_front: AtomicBool,
+    /// Bring in every region's pages at the next fault.
+    pending: AtomicBool,
+    /// Pages brought in by a fault (a program's touch, or the kernel's on
+    /// its behalf), not by bringing everything in.
+    faults: core::sync::atomic::AtomicU64,
 }
 
 /// By page-table root.
@@ -96,13 +106,99 @@ fn current() -> Option<Arc<Space>> {
     SPACES.lock().get(&crate::mm::address_space::active()).cloned()
 }
 
+/// Memory comes up front in the address space at `cr3`, or no longer
+/// does (perf.memory, native/grants.rs). Turned on, every page of its
+/// regions not in yet comes in at its next fault, in one go, and stacks
+/// added later come in as they are added. Turned off, what is in stays.
+pub fn set_up_front(cr3: u64, on: bool) {
+    let s = space(cr3);
+    if s.up_front.swap(on, Ordering::AcqRel) != on {
+        s.pending.store(on, Ordering::Release);
+    }
+}
+
+/// Memory comes up front in the address space at `cr3`.
+pub fn up_front(cr3: u64) -> bool {
+    SPACES.lock().get(&cr3).is_some_and(|s| s.up_front.load(Ordering::Acquire))
+}
+
+/// Pages brought in by a fault in the address space at `cr3` so far.
+pub fn faults(cr3: u64) -> u64 {
+    SPACES.lock().get(&cr3).map_or(0, |s| s.faults.load(Ordering::Relaxed))
+}
+
+/// A region was added to `s`: with memory up front, a zero region comes in
+/// now (no disk to read), anything else at the next fault.
+fn added(s: &Space, base: u64, size: u64, zero: bool) {
+    if !s.up_front.load(Ordering::Acquire) {
+        return;
+    }
+    if zero {
+        let mut p = base;
+        while p < base + size {
+            if memory::free_frame_count() < reserve_frames() || !bring_in(s, p) {
+                break; // the rest comes in on demand
+            }
+            p += PAGE;
+        }
+    } else {
+        s.pending.store(true, Ordering::Release);
+    }
+}
+
+/// Frames to leave free when bringing a program's memory in up front: below
+/// this the rest stays on demand, so one program can't take the last of it.
+fn reserve_frames() -> usize {
+    (memory::total_frame_count() / 32).max(4096)
+}
+
+/// Bring in every page of every region of `s` not in yet (`pending`).
+fn bring_in_all(s: &Space) {
+    let regions: Vec<Arc<Region>> = s.regions.lock().clone();
+    let mut pages = 0u64;
+    'all: for r in &regions {
+        let mut p = r.base;
+        while p < r.base + r.size {
+            if memory::free_frame_count() < reserve_frames() {
+                crate::serial_println!("[DEMAND] memory is short: the rest of this program's comes in on demand");
+                break 'all;
+            }
+            if bring_in(s, p) {
+                pages += 1;
+            }
+            p += PAGE;
+        }
+    }
+    crate::trace_println!("[DEMAND] brought in up front: {} pages", pages);
+}
+
+/// The files code runs from in the address space at `cr3`: its images (the
+/// exe and DLLs) and file views mapped executable. One entry per file.
+pub fn code_files(cr3: u64) -> Vec<Arc<SharedFile>> {
+    let Some(s) = SPACES.lock().get(&cr3).cloned() else { return Vec::new() };
+    let mut out: Vec<Arc<SharedFile>> = Vec::new();
+    for r in s.regions.lock().iter() {
+        let file = match &r.backing {
+            Backing::Image { hold, .. } => hold.file(),
+            Backing::View { file, flags, .. } if !flags.contains(PageTableFlags::NO_EXECUTE) => file,
+            _ => continue,
+        };
+        if !out.iter().any(|f| Arc::ptr_eq(f, file)) {
+            out.push(file.clone());
+        }
+    }
+    out
+}
+
 /// Add an image at `base` to the active address space.
 pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sections: Vec<Sec>, delta: u64, reloc_dir: Option<(u32, u32)>) {
+    let hold = ImageHold::new(file.clone());
     let relocs = if delta != 0 { index_relocs(&file, &sections, reloc_dir) } else { BTreeMap::new() };
-    let hold = ImageHold::new(file);
     let backing = Backing::Image { hold, headers, sections, delta, relocs, linked: AtomicBool::new(false) };
     let r = Region { base, size, backing };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    let s = space(crate::mm::address_space::active());
+    s.regions.lock().push(Arc::new(r));
+    added(&s, base, size, false);
 }
 
 /// All images linked: from now on their pages take their real protection.
@@ -125,24 +221,35 @@ pub fn add_view(base: u64, size: u64, file: Arc<SharedFile>, offset: u64, writab
         flags |= PageTableFlags::NO_EXECUTE;
     }
     let r = Region { base, size, backing: Backing::View { file, offset, flags } };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    let s = space(crate::mm::address_space::active());
+    s.regions.lock().push(Arc::new(r));
+    added(&s, base, size, false);
 }
 
 /// A view of `section` at `base` (in the active address space).
 pub fn add_section_view(base: u64, size: u64, section: Arc<crate::nt::objects::SectionObject>, offset: u64, flags: PageTableFlags, private: bool) {
     let r = Region { base, size, backing: Backing::Section { section, offset, flags, private } };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    let s = space(crate::mm::address_space::active());
+    s.regions.lock().push(Arc::new(r));
+    added(&s, base, size, false);
 }
 
 /// Take away the section view at `base`: its pages are unmapped (a private
-/// copy freed, the section's own left to it). Its size.
-pub fn remove_section_view(base: u64) -> Option<u64> {
+/// copy to be freed, the section's own left to it). Its size, and what the
+/// caller `finish`es once it holds no lock: the process's other threads may
+/// have the pages in their TLBs, so the private copies are freed, and the
+/// section (whose last reference frees its pages) let go, only after that.
+pub fn remove_section_view(base: u64) -> Option<(u64, StaleTlb)> {
     let s = current()?;
     let r = {
         let mut regions = s.regions.lock();
         let at = regions.iter().position(|r| matches!(r.backing, Backing::Section { .. }) && r.base == base)?;
         regions.remove(at)
     };
+    let mut stale = StaleTlb::new();
+    if let Backing::Section { section, .. } = &r.backing {
+        stale.keep(section.clone());
+    }
     let mut mapper = unsafe { memory::get_mapper() };
     let mut touched = s.touched.lock();
     let mut p = r.base;
@@ -150,38 +257,48 @@ pub fn remove_section_view(base: u64) -> Option<u64> {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p));
         if let Some(i) = touched.iter().position(|&t| t == p) {
             touched.swap_remove(i);
-            let _ = memory::unmap_and_free_page(page, &mut mapper);
+            if let Some(frame) = take_page(&mut mapper, page) {
+                stale.page(p, Some(frame));
+            }
         } else if let Ok((_, flush)) = x86_64::structures::paging::Mapper::unmap(&mut mapper, page) {
             flush.flush();
+            stale.page(p, None);
         }
         p += PAGE;
     }
-    Some(r.size)
+    Some((r.size, stale))
 }
 
 /// Zero pages at `base`, as they're touched.
 pub fn add_zero(base: u64, size: u64) {
     let r = Region { base, size, backing: Backing::Zero };
-    space(crate::mm::address_space::active()).regions.lock().push(Arc::new(r));
+    let s = space(crate::mm::address_space::active());
+    s.regions.lock().push(Arc::new(r));
+    added(&s, base, size, true);
 }
 
-/// Take away the view holding `addr`, and free its pages. Its (base, size).
-pub fn remove_view(addr: u64) -> Option<(u64, u64)> {
+/// Take away the view holding `addr`, and unmap its pages. Its (base, size),
+/// and what the caller `finish`es once it holds no lock, to free the pages
+/// after the process's other threads have forgotten them.
+pub fn remove_view(addr: u64) -> Option<(u64, u64, StaleTlb)> {
     let s = current()?;
     let r = {
         let mut regions = s.regions.lock();
         let at = regions.iter().position(|r| matches!(r.backing, Backing::View { .. }) && addr >= r.base && addr < r.base + r.size)?;
         regions.remove(at)
     };
+    let mut stale = StaleTlb::new();
     let mut mapper = unsafe { memory::get_mapper() };
     s.touched.lock().retain(|&p| {
         let inside = p >= r.base && p < r.base + r.size;
         if inside {
-            let _ = memory::unmap_and_free_page(Page::containing_address(VirtAddr::new(p)), &mut mapper);
+            if let Some(frame) = take_page(&mut mapper, Page::containing_address(VirtAddr::new(p))) {
+                stale.page(p, Some(frame));
+            }
         }
         !inside
     });
-    Some((r.base, r.size))
+    Some((r.base, r.size, stale))
 }
 
 /// The active address space is going: free every page brought in.
@@ -208,6 +325,21 @@ pub fn fault_range(base: u64, size: u64) {
 pub fn fault_in(addr: u64) -> bool {
     let Some(s) = current() else { return false };
     let page = addr & !(PAGE - 1);
+    let mapped_before = unsafe { memory::get_mapper() }.translate_addr(VirtAddr::new(page)).is_some();
+    let ok = bring_in(&s, page);
+    if ok && !mapped_before {
+        s.faults.fetch_add(1, Ordering::Relaxed);
+    }
+    // Memory came up front since (perf.memory): the rest comes in now, once.
+    if ok && s.pending.swap(false, Ordering::AcqRel) {
+        bring_in_all(&s);
+    }
+    ok
+}
+
+/// Bring in the page at `page` (aligned) of `s`, the active address space:
+/// true if it's mapped now, false if no region has it or memory ran out.
+fn bring_in(s: &Space, page: u64) -> bool {
     let Some(r) = s.regions.lock().iter().find(|r| page >= r.base && page < r.base + r.size).cloned() else { return false };
     let mut mapper = unsafe { memory::get_mapper() };
     if mapper.translate_addr(VirtAddr::new(page)).is_some() {
