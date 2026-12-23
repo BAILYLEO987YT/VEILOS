@@ -897,6 +897,17 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         }
         return;
     }
+    if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        // Into its path box, on one line.
+        let text = match opt_idx {
+            Some(i) => CLIPBOARD.lock().paste_text_at(i),
+            None => CLIPBOARD.lock().paste_text(0),
+        };
+        if let (Some(text), Some(edit)) = (text, zip.lock().edit_box()) {
+            edit.insert_str(text.lines().next().unwrap_or(""));
+        }
+        return;
+    }
     if crate::native::ui::owns(id) {
         // A native app window: into the field that has the keyboard, if
         // one does (an app has no clipboard call of its own).
@@ -988,6 +999,8 @@ pub fn clipboard_select_all() {
         }
     } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().select_all();
+    } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        zip.lock().select_all();
     }
 }
 

@@ -357,17 +357,10 @@ pub fn vfs_path(nt: &str) -> Option<String> {
     Some(out)
 }
 
-/// `name` (backslashes, no drive) inside the directory at `dir`.
+/// `name` (backslashes, no drive) from the directory at `dir`: the one path
+/// its file has, as open files are known by it.
 fn relative_path(dir: &str, name: &str) -> String {
-    let mut out = String::from(dir.trim_end_matches('/'));
-    for part in name.split(|c| c == '\\' || c == '/').filter(|s| !s.is_empty() && *s != ".") {
-        out.push('/');
-        out.push_str(part);
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
+    crate::fs::vfs::clean_path(&alloc::format!("{}/{}", dir, name))
 }
 
 /// What's at `path`: (is a directory, size). An open file's size is the live one.
