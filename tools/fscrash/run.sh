@@ -38,6 +38,9 @@ export MTOOLS_SKIP_CHECK=1
 
 jobs() {
     local seeds=$1 every=$2 s m
+    # Cuts between the parts of one large operation (the journal's orphans):
+    # this seed has many, most have none.
+    echo "sim f32.img --seed 2 --ops 60 --big --perf --every $every"
     for s in $seeds; do
         for m in "" --perf; do
             echo "sim f32.img --seed ${s}1 --ops 250 --every $every $m"
