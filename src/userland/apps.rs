@@ -167,6 +167,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
             let _ = details
+                || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
@@ -212,6 +213,8 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::pdf_viewer::PDF_POOL, y, left);
+    crate::userland::pdf_viewer::drag(x, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
     drag_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, y, left);
 }
@@ -224,6 +227,7 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::pdf_viewer::PDF_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
         || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)
 }
@@ -382,6 +386,9 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
     }
     if crate::userland::log_viewer::owns(id) {
         return Some(crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+        return Some(crate::userland::pdf_viewer::PDF_POOL[idx].try_lock()?.over_text(rect, x, y));
     }
     if let Some(zip) = crate::userland::zip_viewer::of(id) {
         return Some(zip.try_lock()?.over_text(rect, x, y));

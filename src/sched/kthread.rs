@@ -626,6 +626,16 @@ pub fn spawn_on_free_ap(name: &'static str, cr3: u64, f: impl FnOnce() + Send + 
 /// On this CPU, unless it is reserved for another process than `pid`
 /// (perf.cores): then on the least busy CPU that isn't, as `spawn_on`. A
 /// driver's PsCreateSystemThread, for one, may run on an app's reserved CPU.
+/// `spawn_on` with a stack of `stack_size` bytes, for work that recurses (a
+/// PDF's nested forms, userland/pdf).
+pub fn spawn_on_stack(cpu: usize, name: &'static str, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
+    let id = spawn_for(cpu, name, 0, 0, stack_size, f);
+    if cpu != crate::arch::smp::cpu_index() {
+        crate::arch::smp::wake_aps();
+    }
+    id
+}
+
 fn spawn_with(name: &'static str, cr3: u64, pid: u32, stack_size: usize, f: impl FnOnce() + Send + 'static) -> u64 {
     let _placing = crate::arch::smp::PLACING.lock();
     let here = crate::arch::smp::cpu_index();

@@ -1,0 +1,20 @@
+[package]
+name = "pdftest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not part of the kernel's build. Run it from outside the repository (see
+# src/main.rs); tools/pdftest/run.py does.
+[workspace]
+
+[dependencies]
+# As the kernel has them.
+zune-jpeg = { version = "=0.5.15", default-features = false }
+aes = { version = "0.8", default-features = false }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+# As the kernel's debug build, which is what ships: optimised, with the
+# overflow checks that would stop the machine.
+[profile.dev]
+opt-level = 2
