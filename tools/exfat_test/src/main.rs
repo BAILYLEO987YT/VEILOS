@@ -9,6 +9,8 @@
 //!            changed must be intact, and fsck.exfat must be able to repair it
 //!   damage   boot sectors, directories and FATs with random bytes in them:
 //!            no panic, and nothing written to a volume that doesn't add up
+//!   hostile  one impossible value at a time in a sound volume's boot sector,
+//!            FAT and directory: it is refused or read, without a panic
 //!   refused  what begin_writes and the driver must refuse
 
 extern crate alloc;
@@ -595,6 +597,108 @@ fn cut_test(t: &Tools, part: usize, parts: usize) {
 
 // -----| damage |-----
 
+/// Read whatever can be read, not minding errors.
+fn visit(fs: &dyn FileSystem, ram: &Ram, dir: &str, depth: usize) {
+    for e in fs.list_dir(ram, dir).unwrap_or_default() {
+        let p = format!("{}/{}", dir.trim_end_matches('/'), e.name);
+        if e.file_type == FileType::Directory && depth < 3 {
+            visit(fs, ram, &p, depth + 1);
+        } else {
+            let _ = fs.read_file(ram, &p);
+        }
+    }
+}
+
+/// Mount, read everything, and see whether it would be written to. What a
+/// disk says about itself must not make any of that panic or read outside
+/// its buffers (run.sh --asan sees the latter). True if it mounted.
+fn probe(data: Vec<u8>) -> bool {
+    let ram = Ram::new(data);
+    let Some(fs) = fs::exfat::detect(&ram) else { return false };
+    visit(&*fs, &ram, "/", 0);
+    let _ = fs.begin_writes(&ram, ram.sectors());
+    assert_eq!(*ram.writes.lock().unwrap(), 0);
+    true
+}
+
+/// One bad value at a time in a volume that is right otherwise, so that it
+/// gets past the checks before the one it is for.
+fn hostile_test(t: &Tools) {
+    let ram = Ram::new(t.mkfs("hostile", 4, "4K"));
+    let fs = mount(&ram);
+    fs.create_dir(&ram, "/d").unwrap();
+    fs.write_file(&ram, "/d/in", &[1; 9000]).unwrap();
+    fs.write_file(&ram, "/f", &[2; 9000]).unwrap();
+    assert!(fs.end_writes(&ram));
+    let base = ram.data.into_inner().unwrap();
+    let word = |o: usize| u32::from_le_bytes(base[o..o + 4].try_into().unwrap());
+    let (fat, heap, count, root) = (word(80) as usize * 512, word(88) as usize * 512, word(92), word(96));
+    assert!(probe(base.clone()));
+    let (mut mounted, mut refused) = (0, 0);
+    let mut with = |at: usize, bytes: &[u8]| {
+        let mut d = base.clone();
+        d[at..at + bytes.len()].copy_from_slice(bytes);
+        if probe(d) { mounted += 1 } else { refused += 1 }
+    };
+    // Every sector and cluster size, and number of FATs.
+    for v in 0..=255u8 {
+        for at in 108..=110 {
+            with(at, &[v]);
+        }
+    }
+    // Cluster numbers: the root's, and those in its entries and in the FAT.
+    let bad = [0, 1, count + 1, count + 2, 0x7FFF_FFFF, 0xFFFF_FFF7, 0xFFFF_FFF8, u32::MAX];
+    let dir = heap + (root as usize - 2) * 4096;
+    for c in bad {
+        for at in [80, 84, 88, 92, 96] {
+            with(at, &c.to_le_bytes());
+        }
+        for cluster in 0..12 {
+            with(fat + cluster * 4, &c.to_le_bytes());
+        }
+        for entry in 0..12 {
+            with(dir + entry * 32 + 20, &c.to_le_bytes());
+        }
+    }
+    // Lengths, contiguous and not.
+    for n in [0, 1, 4097, 1 << 32, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+        with(72, &n.to_le_bytes());
+        for entry in 0..12 {
+            for flags in [1, 3] {
+                let mut e: [u8; 32] = base[dir + entry * 32..][..32].try_into().unwrap();
+                e[24..32].copy_from_slice(&n.to_le_bytes());
+                if e[0] == 0xC0 {
+                    e[1] = flags;
+                    e[8..16].copy_from_slice(&n.to_le_bytes());
+                }
+                with(dir + entry * 32, &e);
+            }
+        }
+    }
+    println!("hostile: ok ({mounted} mounted and read, {refused} not taken for exFAT)");
+}
+
+/// tools/hosttests' inputs: the disk's length in sectors, how many sectors
+/// follow, where each goes, and the sectors. Each of them is tried as the
+/// start of a volume.
+fn replay(file: &str) {
+    let d = std::fs::read(file).unwrap();
+    let sectors = u64::from_le_bytes(d[..8].try_into().unwrap()).min(1 << 17) as usize;
+    let n = d[8] as usize;
+    let mut disk = vec![0u8; sectors * 512];
+    let mut starts = Vec::new();
+    for (p, b) in d[9..9 + n * 4].chunks_exact(4).zip(d[9 + n * 4..].chunks_exact(512)) {
+        let at = u32::from_le_bytes(p.try_into().unwrap()) as usize * 512;
+        if at < disk.len() {
+            disk[at..at + 512].copy_from_slice(b);
+            starts.push(at);
+        }
+    }
+    let exfat = starts.iter().filter(|&&at| &disk[at + 3..at + 11] == b"EXFAT   ").count();
+    let mounted = starts.iter().filter(|&&at| probe(disk[at..].to_vec())).count();
+    println!("{file}: ok ({exfat} exFAT boot sectors, {mounted} mounted)");
+}
+
 fn damage_test(t: &Tools, seed: u64, rounds: usize) {
     let name = format!("damage{seed}");
     let ram = Ram::new(t.mkfs(&name, 4, "4K"));
@@ -628,16 +732,6 @@ fn damage_test(t: &Tools, seed: u64, rounds: usize) {
             continue;
         };
         // Whatever it says, it must say it without panicking or looping.
-        fn visit(fs: &dyn FileSystem, ram: &Ram, dir: &str, depth: usize) {
-            for e in fs.list_dir(ram, dir).unwrap_or_default() {
-                let p = format!("{}/{}", dir.trim_end_matches('/'), e.name);
-                if e.file_type == FileType::Directory && depth < 3 {
-                    visit(fs, ram, &p, depth + 1);
-                } else {
-                    let _ = fs.read_file(ram, &p);
-                }
-            }
-        }
         visit(&*fs, &ram, "/", 0);
         if fs.begin_writes(&ram, ram.sectors()).is_err() {
             assert_eq!(*ram.writes.lock().unwrap(), 0, "refused, but something was written");
@@ -738,6 +832,10 @@ fn refused_test(t: &Tools) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let tools = Tools { check: Path::new(&args[1]).into(), out: Path::new(&args[2]).into() };
+    if args.get(3).is_some_and(|a| a == "replay") {
+        args[4..].iter().for_each(|f| replay(f));
+        return;
+    }
     let seed: u64 = args.get(3).map_or(1, |s| s.parse().expect("SEED is a number"));
     VERBOSE.store(std::env::var_os("EXFAT_TEST_VERBOSE").is_some(), Ordering::Relaxed);
     let t = &tools;
@@ -746,6 +844,7 @@ fn main() {
             s.spawn(move || {
                 random_test(t, "512", 8, "512", seed, 1500, 60_000, FSCK_LONGEST_512);
                 refused_test(t);
+                hostile_test(t);
             }),
             s.spawn(move || random_test(t, "4k", 32, "4K", seed + 1, 2500, 300_000, 255)),
             s.spawn(move || random_test(t, "4k-full", 3, "4K", seed + 2, 3000, 150_000, 255)),
