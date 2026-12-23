@@ -324,7 +324,10 @@ def main():
         for name, args in small.items():
             ffmpeg("-i", cut, *args, at(name))
         intensity(tool, "zi.mp3", at("zl.mp3"), 3)
-        files = [at(n) for n in [*small, "zi.mp3"]]
+        ffmpeg("-i", cover, "-vf", "scale=90:90", at("zc.png"))
+        ffmpeg("-i", cover, "-vf", "scale=90:90", "-pix_fmt", "yuvj420p", at("zc.jpg"))
+        ffmpeg("-i", cover, "-vf", "scale=64:64", "-pix_fmt", "yuvj444p", at("zd.jpg"))
+        files = [at(n) for n in [*small, "zi.mp3", "zc.png", "zc.jpg", "zd.jpg"]]
         rounds = 40 if what == "fuzz" else 8
         for seed in range(rounds):
             add(f"damaged files, seed {seed}", fuzz, seed + 1, 150, files)

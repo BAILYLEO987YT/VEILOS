@@ -300,7 +300,14 @@ fn main() {
                         let b = damage(&mut rng, data);
                         // Left behind to look at if it panics.
                         LAST.with(|l| *l.borrow_mut() = (format!("{name} #{i}"), b.clone()));
-                        let (ok, t) = play(&mut rng, b);
+                        let (ok, t) = if name.ends_with(".jpg") || name.ends_with(".png") {
+                            // A cover by itself.
+                            let t = Instant::now();
+                            cover(&b);
+                            (true, t.elapsed())
+                        } else {
+                            play(&mut rng, b)
+                        };
                         opened += ok as usize;
                         worst = worst.max(t);
                     }
