@@ -525,6 +525,13 @@ var MenuLogs: element.button = {
     on_click: { handle_launch("logs"); },
 };
 
+// The music player.
+var MenuMusic: element.button = {
+    ...MenuItem,
+    label:    "Music",
+    on_click: { handle_launch("music"); },
+};
+
 // The Task Manager: programs, their CPU and memory, End task
 // (Ctrl+Shift+Esc).
 var MenuTaskManager: element.button = {
@@ -901,6 +908,7 @@ on_event start {
     add element.button(MenuNotepad,    parent: menu_ref);
     add element.button(MenuCmd,        parent: menu_ref);
     add element.button(MenuLogs,       parent: menu_ref);
+    add element.button(MenuMusic,      parent: menu_ref);
     add element.button(MenuTaskManager, parent: menu_ref);
     add element.button(MenuSettings,   parent: menu_ref);
     add element.divider(PinDivider,    parent: menu_ref);

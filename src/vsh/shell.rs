@@ -394,6 +394,8 @@ pub const APPS: &[&str] = &[
     "notifications",
     // Logs (userland::log_viewer).
     "logs",
+    // The music player (userland::music_player).
+    "music",
     // The Task Manager (userland::task_manager).
     "taskmgr",
     // The tray's keyboard layout (the next one).
@@ -1242,6 +1244,7 @@ fn run_action(a: OsAction) {
                 // at its top (as the clock's flyout does on Windows).
                 "calendar" | "notifications" => crate::gui::notif_center::toggle(),
                 "logs" => crate::userland::log_viewer::open(None),
+                "music" => crate::userland::music_player::open(None),
                 "taskmgr" => crate::userland::task_manager::open(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
@@ -1300,6 +1303,7 @@ pub fn save_for_power_off() {
     crate::security::mode::flush_audit(0);
     crate::native::log::flush(0);
     crate::fs::block::flush_all();
+    crate::fs::vfs::VFS.settle_all();
 }
 
 /// Power-off: ACPI S5 (power.rs), then the emulators' fixed ports. If the

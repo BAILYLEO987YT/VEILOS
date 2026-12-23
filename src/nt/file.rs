@@ -546,6 +546,7 @@ impl Drop for SharedFile {
 }
 
 const STATUS_NOT_SAME_DEVICE: NtStatus = 0xC000_00D4u32 as NtStatus;
+const STATUS_IO_DEVICE_ERROR: NtStatus = 0xC000_0185u32 as NtStatus;
 
 pub struct FileObject {
     id: u64,
@@ -1327,7 +1328,7 @@ pub fn delete(oa: u64) -> NtStatus {
 pub fn flush(f: &FileObject, iosb: u64) -> NtStatus {
     let s = f.flush();
     // FlushFileBuffers means on the disk, write-back cache or not.
-    crate::fs::block::flush_all();
+    let s = if crate::fs::block::flush_all() { s } else { STATUS_IO_DEVICE_ERROR };
     write_iosb(iosb, s, 0);
     s
 }

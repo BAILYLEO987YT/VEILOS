@@ -812,7 +812,9 @@ pub fn save_kernel_log_now(why: &str) {
     crate::serial_println!("[NTOS] the kernel log is saved {}", why);
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
-        Ok(()) => crate::fs::block::flush_all(),
+        Ok(()) => {
+            crate::fs::block::flush_all();
+        }
         Err(e) => crate::serial_println!("[NTOS] {} not saved: {:?}", DRIVER_LOAD_LOG, e),
     }
 }

@@ -297,6 +297,7 @@ impl Plan {
         let root = crate::fs::vfs::VFS.root_mount().ok_or_else(|| String::from("nothing mounted at /"))?;
         let mut copied = (0u64, 0u64);
         copy_tree(&*root.fs, &*root.device, &*fs, &volume, "/", &mut copied)?;
+        fs.settle(&volume).map_err(|e| format!("closing the new volume: {:?}", e))?;
         crate::fs::block::flush_all();
         status(format!("copied {} files ({} MiB)", copied.0, copied.1 >> 20));
 
@@ -554,6 +555,7 @@ impl Update {
         let root = crate::fs::vfs::VFS.root_mount().ok_or_else(|| String::from("nothing mounted at /"))?;
         let mut n = Counts::default();
         update_tree(&*root.fs, &*root.device, &*fs, &volume, "/", Mode::Overwrite, &mut n)?;
+        fs.settle(&volume).map_err(|e| format!("closing its volume: {:?}", e))?;
         crate::fs::block::flush_all();
         Ok(format!(
             "DONE: updated VEILOS on {}: boot partitions ({} MiB) rewritten, {} files written ({} MiB), \

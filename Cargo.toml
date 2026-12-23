@@ -8,6 +8,8 @@ authors = ["Baily Hyslop"]
 # Start the program QEMU names at boot (src/sys/autorun.rs): for
 # tools/test_rig.py only, never for an image anyone else runs.
 autorun = []
+# File churn for the power-cut test (tools/fscrash/qemu.py). Never shipped.
+fs-crash-test = []
 
 # -----| dependencies |-----
 [dependencies]

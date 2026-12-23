@@ -354,7 +354,8 @@ pub fn heard(s: &Stream) -> u64 {
 }
 
 /// A new stream, added to the mixer, with room for `room` frames (at most two
-/// seconds; 0: about 250 ms). None for a format it doesn't take.
+/// seconds; 0: about 250 ms): more for one whose filler may wait long for its
+/// turn on a CPU. None for a format it doesn't take.
 pub fn open_stream(rate: u32, channels: u16, bits: u16, room: u32) -> Option<Arc<Stream>> {
     if !(1000..=192_000).contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
         return None;
