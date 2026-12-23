@@ -247,6 +247,10 @@ impl UsbMsc {
 }
 
 impl crate::fs::block::Transport for UsbMsc {
+    fn present(&mut self) -> bool {
+        self.ctrl.lock().slot_alive(self.slot, self.generation)
+    }
+
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
         for (i, chunk) in buf.chunks_mut(CHUNK).enumerate() {
             let at = lba + (i * CHUNK / SECTOR) as u64;

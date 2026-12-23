@@ -41,9 +41,11 @@
 // mount is read-only (callers get an error) and each `Disk` accepts writes
 // only inside the ranges `allow_writes` opened, which is only ever the root
 // volume's partition, so no driver, cache or crash path can write elsewhere.
-// The one exception is the installer (install.rs): while INSTALL <disk>
-// ERASE or UPDATE <disk> runs, typed by an administrator, it opens that
-// whole disk.
+// There are two exceptions, both asked for by an administrator. The installer
+// (install.rs), while INSTALL <disk> ERASE or UPDATE <disk> runs, opens that
+// whole disk. And VOLUME <path> WRITE ON (volume_writes.rs) opens one exFAT
+// volume, until it is turned off, the disk is removed, or the PC sleeps or
+// restarts.
 // With no VEILOS volume the kernel stops at boot (main.rs) and writes nothing.
 //
 // Buffers passed to `BlockDevice` are kernel virtual addresses (heap,
@@ -61,6 +63,10 @@ pub trait Transport: Send {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool;
     /// Write `buf.len() / 512` sectors starting at `lba`.
     fn write(&mut self, lba: u64, buf: &[u8]) -> bool;
+    /// Is the device still there?
+    fn present(&mut self) -> bool {
+        true
+    }
     /// Make what was written durable: the device's own volatile write cache
     /// to its medium. True only if that is so. No default: a transport that
     /// can't must say so where it is written.
@@ -263,6 +269,10 @@ struct DiskInner {
     /// Absolute sector ranges [start, end) writes may touch: the root
     /// volume's partition, or nothing.
     writable: Vec<(u64, u64)>,
+    /// And those of volumes writing was turned on for (volume_writes.rs).
+    /// These are written through in Performance Mode too: a stick is pulled
+    /// out without asking.
+    volumes: Vec<(u64, u64)>,
     /// Written since the last flush of the drive's cache.
     unflushed: bool,
 }
@@ -270,7 +280,7 @@ struct DiskInner {
 impl DiskInner {
     fn may_write(&self, lba: u64, count: u64) -> bool {
         let Some(end) = lba.checked_add(count) else { return false };
-        self.writable.iter().any(|&(s, e)| lba >= s && end <= e)
+        self.writable.iter().chain(&self.volumes).any(|&(s, e)| lba >= s && end <= e)
     }
 
     fn write_disk(&mut self, lba: u64, src: &[u8]) -> bool {
@@ -451,7 +461,8 @@ static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 /// leaving Performance Mode): what the filesystems hold back, every disk's
 /// dirty sectors, the drives' caches. False if some of it couldn't be.
 pub fn flush_all() -> bool {
-    let mut ok = crate::fs::vfs::VFS.commit_all();
+    let mut ok = crate::fs::volume_writes::settle(true);
+    ok &= crate::fs::vfs::VFS.commit_all();
     let disks: Vec<Arc<Disk>> = DISKS.lock().clone();
     for d in disks {
         if !d.sync() {
@@ -471,6 +482,7 @@ pub fn tick(now_ms: u64) {
         return;
     }
     LAST_FLUSH_MS.store(now_ms, Ordering::Relaxed);
+    crate::fs::volume_writes::settle(false);
     crate::fs::vfs::VFS.tick_all();
     let disks: Vec<Arc<Disk>> = match DISKS.try_lock() {
         Some(d) => d.clone(),
@@ -488,7 +500,7 @@ impl Disk {
         let disk = Arc::new(Self {
             name,
             sectors,
-            inner: Mutex::new(DiskInner { transport, cache: SectorCache::new(), writable: Vec::new(), unflushed: false }),
+            inner: Mutex::new(DiskInner { transport, cache: SectorCache::new(), writable: Vec::new(), volumes: Vec::new(), unflushed: false }),
         });
         DISKS.lock().push(disk.clone());
         disk
@@ -552,13 +564,14 @@ impl Disk {
     pub fn write(&self, lba: u64, buf: &[u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
         let perf = write_back_here();
-        count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         let mut d = self.inner.lock();
         if !d.may_write(lba, count as u64) {
             drop(d);
             refused(&self.name, lba, count);
             return false;
         }
+        let perf = perf && !d.volumes.iter().any(|&(s, e)| (s..e).contains(&lba));
+        count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         if perf {
             for i in 0..count as usize {
                 d.cache.put(lba + i as u64, &buf[i * SECTOR..(i + 1) * SECTOR], true, false);
@@ -611,8 +624,39 @@ impl Disk {
         let mut d = self.inner.lock();
         d.writable.retain(|&r| r != whole);
         if open {
+            d.volumes.clear(); // what was there is about to be gone
             d.writable.push(whole);
         }
+    }
+
+    /// volume_writes.rs only: let writes reach the volume of `sectors` at
+    /// `start`, or stop them.
+    pub fn set_volume_window(&self, start: u64, sectors: u64, open: bool) {
+        let range = (start, start + sectors);
+        let mut d = self.inner.lock();
+        d.volumes.retain(|&r| r != range);
+        if open {
+            d.volumes.push(range);
+        } else if !d.transport.present() {
+            // What it hadn't flushed is lost, and volume_writes.rs has said
+            // so. Left owing, it would fail every flush_all from here on.
+            d.unflushed = false;
+        }
+    }
+
+    /// Forget what the cache has of these sectors, so they are read again (a
+    /// stick may have been in another PC while this one slept).
+    pub fn reread(&self, start: u64, sectors: u64) {
+        let mut d = self.inner.lock();
+        let clean: Vec<u64> = d.cache.map.range(start..start + sectors).filter(|(_, e)| !e.dirty).map(|(&l, _)| l).collect();
+        for l in clean {
+            d.cache.forget(l);
+        }
+    }
+
+    /// False once the device has been unplugged (true if it is busy now).
+    pub fn present(&self) -> bool {
+        self.inner.try_lock().is_none_or(|mut d| d.transport.present())
     }
 
     /// Write straight to the disk, past the cache (and dropping what the
@@ -701,12 +745,14 @@ pub struct PartitionInfo {
     pub start: u64,
     pub sectors: u64,
     pub kind: String,
+    /// An EFI System Partition, by its type.
+    pub esp: bool,
 }
 
 /// Read the partition table: GPT (behind a protective MBR), MBR primary
 /// entries, or — if sector 0 holds no valid table — the whole disk.
 pub fn read_partitions(disk: &Disk) -> Vec<PartitionInfo> {
-    let whole = || vec![PartitionInfo { start: 0, sectors: disk.sectors, kind: String::from("whole disk") }];
+    let whole = || vec![PartitionInfo { start: 0, sectors: disk.sectors, kind: String::from("whole disk"), esp: false }];
     let mut mbr = [0u8; SECTOR];
     if !disk.read(0, &mut mbr) {
         return Vec::new();
@@ -739,11 +785,14 @@ pub fn read_partitions(disk: &Disk) -> Vec<PartitionInfo> {
             0x05 | 0x0F | 0x85 => {
                 crate::serial_println!("[BLOCK] disk {}: extended partition {} not read yet", disk.name, i + 1);
             }
-            _ => parts.push(PartitionInfo { start, sectors, kind: format!("MBR #{} type {:#04x}", i + 1, kind) }),
+            _ => parts.push(PartitionInfo { start, sectors, kind: format!("MBR #{} type {:#04x}", i + 1, kind), esp: kind == 0xEF }),
         }
     }
     if parts.is_empty() { whole() } else { parts }
 }
+
+/// The GPT type of an EFI System Partition, as on the disk.
+const ESP_TYPE: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
 
 fn read_gpt(disk: &Disk) -> Option<Vec<PartitionInfo>> {
     let mut hdr = [0u8; SECTOR];
@@ -782,7 +831,7 @@ fn read_gpt(disk: &Disk) -> Option<Vec<PartitionInfo>> {
             .take_while(|&c| c != 0)
             .map(|c| char::from_u32(c as u32).unwrap_or('?'))
             .collect();
-        parts.push(PartitionInfo { start: first, sectors: last - first + 1, kind: format!("GPT #{} '{}'", i + 1, name) });
+        parts.push(PartitionInfo { start: first, sectors: last - first + 1, kind: format!("GPT #{} '{}'", i + 1, name), esp: e[0..16] == ESP_TYPE });
     }
     Some(parts)
 }
