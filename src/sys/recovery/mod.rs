@@ -265,21 +265,21 @@ pub fn step(what: &str) {
 /// network driver may be running already. No one is at the desktop yet (an
 /// automatic sign-in may have happened, but none of its scripts has run).
 fn late_key() {
-    if !LISTENING.load(Ordering::Relaxed) || !F8_SEEN.swap(false, Ordering::Relaxed) {
+    if !LISTENING.load(Ordering::Relaxed) || !F8_SEEN.load(Ordering::Relaxed) {
         return;
     }
+    let mut g = RECORD.lock();
+    // The disk's and USB's drivers start (and call `step`) before `started`:
+    // the key is left for it.
+    let Some(r) = g.as_mut() else { return };
+    F8_SEEN.store(false, Ordering::Relaxed);
     if crate::fs::block::root_on_ram_disk() {
         crate::serial_println!("[RECOVERY] F8, but nothing is kept over a restart here (RAM disk): press it earlier");
         return;
     }
-    let kept = {
-        let mut g = RECORD.lock();
-        let Some(r) = g.as_mut() else { return };
-        r.phase = Phase::Closed;
-        r.next = Next::Recovery;
-        r.save()
-    };
-    if kept {
+    r.phase = Phase::Closed;
+    r.next = Next::Recovery;
+    if r.save() {
         crate::serial_println!("[RECOVERY] F8: restarting into the recovery screen");
         crate::fs::block::flush_all();
         crate::sys::power::reset(crate::sys::power::Method::Any);

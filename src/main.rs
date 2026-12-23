@@ -526,7 +526,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         no_system_volume();
     }
     // Counts this start, and shows the recovery screen if the last ones
-    // failed or F8 is held. Before anything is read from the volume.
+    // failed or F8 was pressed. Before anything is read from the volume.
     crate::sys::recovery::started();
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
