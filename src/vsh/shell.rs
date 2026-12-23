@@ -394,6 +394,8 @@ pub const APPS: &[&str] = &[
     "notifications",
     // Logs (userland::log_viewer).
     "logs",
+    // The music player (userland::music_player).
+    "music",
     // The Task Manager (userland::task_manager).
     "taskmgr",
     // The tray's keyboard layout (the next one).
@@ -1236,6 +1238,7 @@ fn run_action(a: OsAction) {
                 // at its top (as the clock's flyout does on Windows).
                 "calendar" | "notifications" => crate::gui::notif_center::toggle(),
                 "logs" => crate::userland::log_viewer::open(None),
+                "music" => crate::userland::music_player::open(None),
                 "taskmgr" => crate::userland::task_manager::open(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");

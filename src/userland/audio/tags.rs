@@ -19,7 +19,7 @@ pub struct Tags {
 }
 
 /// The most of an ID3 tag that is read, and the largest picture taken.
-const TAG_MAX: usize = 8 << 20;
+pub const TAG_MAX: usize = 8 << 20;
 /// The longest text kept, in characters.
 const TEXT_MAX: usize = 256;
 

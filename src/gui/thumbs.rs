@@ -223,12 +223,17 @@ fn bmp_pixels(raw: &[u8], max_pixels: usize) -> Option<(i32, i32, usize, Vec<u8>
 /// pixel the average of those it covers; RGBA out (transparent where the
 /// picture was mostly transparent).
 fn shrink(px: &[u8], w: i32, h: i32, ch: usize) -> Thumb {
-    let (tw, th) = if w <= THUMB_MAX && h <= THUMB_MAX {
+    shrink_to(px, w, h, ch, THUMB_MAX)
+}
+
+/// The same, to fit `max` x `max` (the Music app's covers).
+pub fn shrink_to(px: &[u8], w: i32, h: i32, ch: usize, max: i32) -> Thumb {
+    let (tw, th) = if w <= max && h <= max {
         (w.max(1), h.max(1))
     } else if w >= h {
-        (THUMB_MAX, (h * THUMB_MAX / w).max(1))
+        (max, (h * max / w).max(1))
     } else {
-        ((w * THUMB_MAX / h).max(1), THUMB_MAX)
+        ((w * max / h).max(1), max)
     };
     let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
     for ty in 0..th {

@@ -7,8 +7,8 @@
 //!    kept in their home folder (`/home/<user>/file_types.cfg`).
 //! 3. A program registered for it in the registry, as Windows installers do
 //!    (`HKCR\.ext` names a ProgID; its `shell\open\command` is run).
-//! 4. VEILOS's own: text in the Text Editor, pictures in the viewer, a batch
-//!    file in cmd.exe.
+//! 4. VEILOS's own: text in the Text Editor, pictures in the viewer, sound
+//!    in Music, a batch file in cmd.exe.
 //! 5. A file with no extension whose start reads as text: the Text Editor.
 //! 6. Otherwise the user is asked, as Windows asks.
 //!
@@ -37,6 +37,8 @@ pub enum Handler {
     Editor,
     /// The picture viewer.
     Viewer,
+    /// The music player.
+    Music,
     /// Its first bytes, in hex, in a terminal window.
     Bytes,
     /// A Windows program at `exe` (a VEILOS path), with `args` on its
@@ -115,6 +117,7 @@ fn handler_label(h: &Handler) -> String {
     match h {
         Handler::Editor => String::from("Text Editor"),
         Handler::Viewer => String::from("Pictures"),
+        Handler::Music => String::from("Music"),
         Handler::Bytes => String::from("Bytes (hex view)"),
         Handler::Program { exe, .. } => program_label(exe),
     }
@@ -125,6 +128,9 @@ fn handler_label(h: &Handler) -> String {
 fn builtin(ext: &str) -> Option<Handler> {
     if VIEWER_EXTS.contains(&ext) {
         return Some(Handler::Viewer);
+    }
+    if crate::userland::music_player::EXTS.contains(&ext) {
+        return Some(Handler::Music);
     }
     match ext {
         // As Explorer runs them: cmd /c, in a console window.
@@ -233,6 +239,7 @@ fn parse_line(line: &str) -> Option<(String, Handler)> {
     let h = match h.trim_end() {
         "editor" => Handler::Editor,
         "viewer" => Handler::Viewer,
+        "music" => Handler::Music,
         "bytes" => Handler::Bytes,
         p => {
             let mut parts = p.splitn(3, '\t');
@@ -251,6 +258,7 @@ fn format_line(ext: &str, h: &Handler) -> String {
     match h {
         Handler::Editor => format!("{}=editor", ext),
         Handler::Viewer => format!("{}=viewer", ext),
+        Handler::Music => format!("{}=music", ext),
         Handler::Bytes => format!("{}=bytes", ext),
         Handler::Program { exe, args } => format!("{}=program\t{}\t{}", ext, exe, args),
     }
@@ -466,6 +474,7 @@ pub fn open_as(path: &str, name: &str, h: &Handler) {
             let Ok(data) = VFS.read_file(path) else { return unreadable() };
             apps::open_media_viewer(path, data);
         }
+        Handler::Music => crate::userland::music_player::open(Some(path)),
         Handler::Bytes => {
             if !show_bytes(path, size) {
                 return unreadable();
@@ -585,6 +594,9 @@ fn ask(path: &str, name: &str, chosen: bool) {
     add(Handler::Editor);
     if VIEWER_EXTS.contains(&ext.as_str()) {
         add(Handler::Viewer);
+    }
+    if crate::userland::music_player::EXTS.contains(&ext.as_str()) {
+        add(Handler::Music);
     }
     for h in registered(&ext) {
         add(h);

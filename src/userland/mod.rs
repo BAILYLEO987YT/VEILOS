@@ -1,10 +1,12 @@
 //! Native applications, packages, SDKs and the native runtime.
 
 pub mod apps;
+pub mod audio;
 pub mod distribution;
 pub mod game_sdk;
 pub mod quick_access;
 pub mod log_viewer;
+pub mod music_player;
 pub mod task_manager;
 pub mod start_pins;
 pub mod text_buffer;

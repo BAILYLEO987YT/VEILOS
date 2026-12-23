@@ -45,7 +45,7 @@ pub fn kind_of(name: &str, is_dir: bool) -> Kind {
         "DLL" | "SYS" | "DRV" | "OCX" | "CPL" => Kind::Library,
         "VSH" | "BAT" | "CMD" | "SH" | "PS1" => Kind::Script,
         "ZIP" | "7Z" | "RAR" | "TAR" | "GZ" | "XZ" | "BZ2" | "CAB" | "MSI" => Kind::Archive,
-        "WAV" | "MP3" | "OGG" | "FLAC" | "MID" | "MIDI" => Kind::Audio,
+        "WAV" | "MP3" | "OGG" | "OGA" | "FLAC" | "MID" | "MIDI" => Kind::Audio,
         "VMV" | "MP4" | "AVI" | "MKV" | "WEBM" | "MOV" => Kind::Video,
         // Not "BIN": that's any binary data, not only disk images.
         "IMG" | "ISO" | "VHD" | "VHDX" | "VOL" => Kind::Disk,

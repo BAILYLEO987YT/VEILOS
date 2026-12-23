@@ -88,8 +88,8 @@ impl Flac {
                         }
                     }
                 }
-                4 => tags::vorbis_comment(input.bytes(body, size)?, tags),
-                6 => tags::flac_picture(input.bytes(body, size)?, tags),
+                4 => tags::vorbis_comment(input.bytes(body, size.min(tags::TAG_MAX))?, tags),
+                6 => tags::flac_picture(input.bytes(body, size.min(tags::TAG_MAX))?, tags),
                 127 => return Err(damaged()),
                 _ => {}
             }

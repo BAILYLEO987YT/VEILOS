@@ -1389,6 +1389,10 @@ async fn gui_refresh_task() {
         if crate::userland::task_manager::tick(ms) {
             ui_dirty = true;
         }
+        // Music: the time and what's playing.
+        if crate::userland::music_player::tick() {
+            ui_dirty = true;
+        }
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
         crate::drivers::audio::poll(ms);
