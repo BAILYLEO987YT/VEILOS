@@ -93,8 +93,29 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             }
             None => status::INVALID_HANDLE,
         },
+        // SYSTEM_POWER_STATUS, as GetSystemPowerStatus gives it (acpi.rs).
+        5 if size >= 12 => {
+            let s = crate::sys::acpi::status();
+            let mut v = [0u8; 12];
+            v[0] = s.ac.map_or(1, |on| on as u8);
+            v[4..].fill(0xFF);
+            match &s.battery {
+                Some(b) => {
+                    // High above 66%, low below 33%, critical below 5%; charging.
+                    v[1] = if b.percent > 66 { 1 } else if b.percent < 5 { 4 } else if b.percent < 33 { 2 } else { 0 };
+                    v[1] |= if b.charging { 8 } else { 0 };
+                    v[2] = b.percent;
+                    if let (true, Some(m)) = (b.discharging, b.minutes) {
+                        v[4..8].copy_from_slice(&(m * 60).to_le_bytes());
+                    }
+                }
+                None => (v[1], v[2]) = (128, 255),
+            }
+            unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out as *mut u8, 12) };
+            status::SUCCESS
+        }
         // The network adapter.
-        5 if size as usize == core::mem::size_of::<nt_abi::net::Adapter>() => {
+        7 if size as usize == core::mem::size_of::<nt_abi::net::Adapter>() => {
             let adapter = crate::net::network::adapter();
             unsafe { core::ptr::write_unaligned(out as *mut nt_abi::net::Adapter, adapter) };
             status::SUCCESS

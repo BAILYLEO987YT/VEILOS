@@ -147,7 +147,7 @@ pub unsafe extern "system" fn GetAdaptersAddresses(family: u32, flags: u32, _res
         return ERROR_NO_DATA; // No IPv6.
     }
     let mut a = Adapter::default();
-    let s = unsafe { crate::VeilSysInfo(5, &raw mut a as u64, core::mem::size_of::<Adapter>() as u64) };
+    let s = unsafe { crate::VeilSysInfo(7, &raw mut a as u64, core::mem::size_of::<Adapter>() as u64) };
     if s != 0 {
         return crate::RtlNtStatusToDosError(s);
     }

@@ -105,7 +105,7 @@ NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pi
 
 TARGETS = {
     "ptr1": Target(
-        "bad addresses given to the kernel (win32/tests/w44): the rig's own check",
+        "bad addresses given to the kernel (win32/tests/w57): the rig's own check",
         "/tests/ptr1.exe", expect=(r"ptr1: pass",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",

@@ -232,7 +232,7 @@ pub fn flush_audit(now_ms: u64) {
 
 /// /system or /etc, or something in them.
 pub fn system_path(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
+    let p = crate::fs::vfs::clean_path(path).to_ascii_lowercase();
     ["/system", "/etc"].iter().any(|d| p == *d || p.starts_with(&alloc::format!("{}/", d)))
 }
 

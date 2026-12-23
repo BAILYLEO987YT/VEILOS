@@ -621,10 +621,13 @@ impl FatFileSystem {
         Ok(parse_dir(&raw))
     }
 
+    /// The entry `name` in `dir`.
+    ///
+    /// Only by the name a listing shows: not by the 8.3 alias of a long name
+    /// ("ALEXAN~1"), nor by the "." and ".." entries. Who may touch a file is
+    /// decided by its path (security::access), so it must have only one.
     fn lookup(&self, dev: &dyn BlockDevice, dir: Dir, name: &str) -> Result<Option<Item>, VfsError> {
-        Ok(self.read_dir(dev, dir)?.into_iter().find(|it| {
-            it.name.eq_ignore_ascii_case(name) || short_to_string(&it.short, 0).eq_ignore_ascii_case(name)
-        }))
+        Ok(self.read_dir(dev, dir)?.into_iter().find(|it| !it.is_dot() && it.name.eq_ignore_ascii_case(name)))
     }
 
     /// The directory at `path` (relative to this volume).
@@ -1364,7 +1367,7 @@ fn valid_short_char(c: u8) -> bool {
 
 /// The 8.3 name for `name`: (short name, NT case flags, whether LFN slots
 /// are needed). Names that fit 8.3 exactly (all one case per part) need no
-/// LFN; others get a unique `BASIS~N.EXT` alias.
+/// LFN, if no alias has taken them; others get a unique `BASIS~N.EXT` alias.
 fn make_short_name(name: &str, existing: &[Item]) -> Result<([u8; 11], u8, bool), VfsError> {
     if name.bytes().any(|c| c < 0x20 || b"\\/:*?\"<>|".contains(&c)) || name.ends_with('.') || name.ends_with(' ') {
         return Err(VfsError::GenericError);
@@ -1389,7 +1392,11 @@ fn make_short_name(name: &str, existing: &[Item]) -> Result<([u8; 11], u8, bool)
         let mut flags = 0;
         if base.bytes().any(|c| c.is_ascii_lowercase()) { flags |= NT_LOWER_BASE; }
         if ext.bytes().any(|c| c.is_ascii_lowercase()) { flags |= NT_LOWER_EXT; }
-        return Ok((short, flags, false));
+        // Unless it's the alias of a long name here: then this one is kept
+        // as a long name too, with an alias of its own.
+        if !existing.iter().any(|it| it.short == short) {
+            return Ok((short, flags, false));
+        }
     }
 
     // Long name: a numbered alias from the valid characters of base and ext.

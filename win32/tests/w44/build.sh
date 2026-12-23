@@ -1,14 +1,15 @@
 #!/bin/sh
-# Build the W44 test, ptr1.exe (bad addresses given to the kernel), and copy
-# it to storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses
-# no C runtime and no SDK. Run from anywhere.
+# Build pwr1.exe (GetSystemPowerStatus) into storage/tests, and run it on
+# Windows. Needs MSVC and the Windows SDK. Run from anywhere.
 set -e
+export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")"
-OUT=../../../storage/tests
-mkdir -p build "$OUT"
-printf 'LIBRARY kernel32.dll\nEXPORTS\n GetStdHandle\n WriteFile\n ExitProcess\n GetCommandLineA\n GetModuleHandleA\n GetProcAddress\n AddVectoredExceptionHandler\n' > build/kernel32.def
-printf 'LIBRARY ntdll.dll\nEXPORTS\n NtAllocateVirtualMemory\n NtFreeVirtualMemory\n NtProtectVirtualMemory\n NtReadVirtualMemory\n NtWriteVirtualMemory\n NtCreateSection\n NtMapViewOfSection\n NtUnmapViewOfSection\n' > build/ntdll.def
-for d in kernel32 ntdll; do llvm-dlltool -m i386:x86-64 -d build/$d.def -l build/$d.lib; done
-clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -fno-builtin -c ptr1.c -o build/ptr1.obj
-lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/ptr1.exe build/ptr1.obj build/kernel32.lib build/ntdll.lib
-cp build/ptr1.exe "$OUT/"
+KITS="C:/Program Files (x86)/Windows Kits/10"
+VER=10.0.26100.0
+VC="C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.51.36231"
+mkdir -p build
+export INCLUDE="$VC/include;$KITS/Include/$VER/ucrt;$KITS/Include/$VER/um;$KITS/Include/$VER/shared"
+export LIB="$VC/lib/x64;$KITS/Lib/$VER/ucrt/x64;$KITS/Lib/$VER/um/x64"
+"$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD pwr1.c /Fobuild/pwr1.obj /Febuild/pwr1.exe /link /SUBSYSTEM:CONSOLE
+cp build/pwr1.exe ../../../storage/tests/
+./build/pwr1.exe

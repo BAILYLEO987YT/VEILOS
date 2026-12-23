@@ -1,5 +1,8 @@
 //! Kernel services: logging, crash handling, power, diagnostics, install.
 
+pub mod acpi;
+pub mod aml;
+pub mod archive;
 #[cfg(feature = "autorun")]
 pub mod autorun;
 pub mod compression;

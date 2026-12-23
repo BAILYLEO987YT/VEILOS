@@ -812,6 +812,11 @@ pub fn clipboard_copy() {
         }
         return;
     }
+    // A PDF's selected text (it may take a while: pdf_viewer::tick has it).
+    if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+        crate::userland::pdf_viewer::PDF_POOL[idx].lock().copy();
+        return;
+    }
     // Logs: the entry picked, in full.
     if crate::userland::log_viewer::owns(id) {
         let selected = crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().selected_text();
@@ -894,6 +899,17 @@ fn clipboard_paste_idx(opt_idx: Option<usize>) {
         };
         if let Some(text) = text {
             crate::userland::apps::TERMINAL_POOL[idx].lock().paste(&text);
+        }
+        return;
+    }
+    if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        // Into its path box, on one line.
+        let text = match opt_idx {
+            Some(i) => CLIPBOARD.lock().paste_text_at(i),
+            None => CLIPBOARD.lock().paste_text(0),
+        };
+        if let (Some(text), Some(edit)) = (text, zip.lock().edit_box()) {
+            edit.insert_str(text.lines().next().unwrap_or(""));
         }
         return;
     }
@@ -988,6 +1004,10 @@ pub fn clipboard_select_all() {
         }
     } else if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().select_all();
+    } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+        crate::userland::pdf_viewer::PDF_POOL[idx].lock().select_all();
+    } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        zip.lock().select_all();
     }
 }
 

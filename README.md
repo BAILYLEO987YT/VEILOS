@@ -62,7 +62,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Accounts and security** | A first-boot wizard, account tiles and a lock screen, passwords, PINs, plug-in sign-in methods, saved keys with a recovery key, file ownership, and security and audit logs ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
 | **Storage** | SATA (AHCI), NVMe and USB drives, GPT and MBR, FAT32 read/write, NTFS and exFAT read-only, `INSTALL` to an internal disk (UEFI) |
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
-| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net and Intel Ethernet, with NIC bonding, and WPA2 Wi-Fi on Intel 7265/3165 cards. A Realtek RTL8111/8168 driver is there but unproven |
+| **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards. A cable and Wi-Fi work at the same time, each with its own address |
 
 **The biggest gaps:** no web browser for everyday use yet (Chromium runs in a window, but without its sandbox or sound), no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
 
@@ -95,7 +95,7 @@ bash tools/package_release.sh
 
 The kernel targets `x86_64-unknown-none` with `build-std`, linked in the top 2 GiB; see [`.cargo/config.toml`](.cargo/config.toml). It boots through [`bootloader` 0.11](https://github.com/rust-osdev/bootloader), on BIOS and UEFI alike, and draws on the framebuffer the firmware sets up until a display driver takes over. The QEMU options are in [`tools/run.sh`](tools/run.sh). VEILOS mounts as `/` only a volume with `VEILOS.VOL` at its root (other volumes are read-only); `tools/mkdisk.py` adds it, and `tools/addmarker.py IMAGE` adds it to an older disk image.
 
-To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two VEILOS VMs connected by a socket network (Windows PowerShell). Mesh nodes only work with nodes they're paired with: `MESH PAIR peerN` in the terminal (or Pair in the mesh manager) shows the same code on both machines, and once both people confirm, DFS and remote exec between them are authenticated and encrypted (Noise); `PEERS` shows which nodes are paired. A paired node's DFS only reaches the other's `/mesh` folder (`DFSGET peer1 /notes.txt` reads its `/mesh/notes.txt`). A native app with the `mesh` ability can send work to paired nodes that accept it (a Compute or Delegate node, not a Tenant) when `MESH_OFFLOAD_POLICY` is `always`, or under `ask` once someone at the machine runs `MESH ALLOW <app id>` (for that boot); `MESH JOBS` shows the jobs going out and the kernels running here.
+To test the mesh/cluster networking, [`run_dual.ps1`](run_dual.ps1) starts two VEILOS VMs connected by a socket network (Windows PowerShell). Mesh nodes only work with nodes they're paired with: `MESH PAIR peerN` in the terminal (or Pair in the mesh manager) shows the same code on both machines, and once both people confirm, DFS and remote exec between them are authenticated and encrypted (Noise); `PEERS` shows which nodes are paired. A paired node's DFS only reaches the other's `/mesh` folder (`DFSGET peer1 /notes.txt` reads its `/mesh/notes.txt`), and paired nodes keep that folder the same: a file saved in `/mesh` on one appears on the others (`MESH SYNC` shows how it stands). A native app with the `mesh` ability can send work to paired nodes that accept it (a Compute or Delegate node, not a Tenant) when `MESH_OFFLOAD_POLICY` is `always`, or under `ask` once someone at the machine runs `MESH ALLOW <app id>` (for that boot); `MESH JOBS` shows the jobs going out and the kernels running here.
 
 ### Trying a change on a real PC
 
@@ -149,7 +149,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [`mm/`](src/mm) | Physical memory, the kernel heap, per-process address spaces, ASLR |
 | [`sched/`](src/sched) | Processes, kernel threads, the scheduler, the worker pool |
 | [`hal/`](src/hal) | The device model and driver binding, PCI, PCIe hot-plug, the IOMMU (VT-d) |
-| [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, WPA2), USB (storage, input, Bluetooth), audio |
+| [`drivers/`](src/drivers) | Storage (AHCI, IDE, NVMe), network (e1000, r8169, virtio-net, iwlwifi, ath10k, WPA2), USB (storage, input, Bluetooth), audio |
 | [`fs/`](src/fs) | The VFS, the block layer, FAT, exFAT, NTFS |
 | [`net/`](src/net) | The network stack and its settings, TLS, the distributed mesh (task capsules, checkpoints) |
 | [`security/`](src/security) | Security Mode, execution policy, capabilities, sandboxing, users, file ownership, sign-in methods, credentials, encryption |

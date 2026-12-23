@@ -41,7 +41,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 
 | # | Problem | Evidence | Stage |
 |---|---|---|---|
-| 1 | **Done.** Any program could panic the kernel by passing a non-canonical pointer (`0xaaaa…`, Chromium's fill for uninitialised memory) to a system call, or ask for memory to be committed, freed or mapped at a kernel address. | Fixed and tested by `win32/tests/w44` (`ptr1.exe`). | B0 |
+| 1 | **Done.** Any program could panic the kernel by passing a non-canonical pointer (`0xaaaa…`, Chromium's fill for uninitialised memory) to a system call, or ask for memory to be committed, freed or mapped at a kernel address. | Fixed and tested by `win32/tests/w57` (`ptr1.exe`). | B0 |
 | 2 | **Done.** `PEB.LoaderLock` (+0x110) was null. `chrome_elf.dll` reads its owner to ask whether it's inside a `DllMain`, so it's a real lock now: held through startup, thread starts and `LoadLibrary`, and free when the program's entry runs. | Tested by `win32/tests/w45` (`start1.exe`) | B1 |
 | 3 | **Done.** No window station or desktop objects. They're the kernel's now (`nt/winsta.rs`): `WinSta0` with `Default` and `Winlogon`, others by name, and a process and its threads each on one. Security set on them is kept and given back, but **not enforced** until B6, and `SwitchDesktop` to another desktop fails. | `start1.exe` | B1 |
 | 4 | **Done.** Commit state was kept per region, not per page: committing 8 KiB of a 16 MiB reservation made `VirtualQuery` call all of it committed, and decommitting one page leaked the rest at release. It's kept per page now (`nt/commit.rs`). | `win32/tests/w46` (`mem1.exe`) | B2 |

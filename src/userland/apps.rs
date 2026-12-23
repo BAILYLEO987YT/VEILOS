@@ -167,12 +167,14 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
             let _ = details
+                || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
                 || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by)
-                || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by);
+                || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by);
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -211,7 +213,10 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::pdf_viewer::PDF_POOL, y, left);
+    crate::userland::pdf_viewer::drag(x, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
+    drag_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, y, left);
 }
 
 /// A click in a window's content: true if a scroll bar took it.
@@ -222,7 +227,9 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::pdf_viewer::PDF_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)
 }
 
 pub use crate::userland::text_editor::TextEditorState;
@@ -377,6 +384,12 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
     }
     if crate::userland::log_viewer::owns(id) {
         return Some(crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+        return Some(crate::userland::pdf_viewer::PDF_POOL[idx].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        return Some(zip.try_lock()?.over_text(rect, x, y));
     }
     if let Some(idx) = fm_slot_for_window(id) {
         let fm = FILE_MANAGER_POOL[idx].try_lock()?;
@@ -1505,6 +1518,68 @@ fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
     }
 }
 
+/// Folders that changed, still to be read again (`refresh_changed`).
+static STALE: Mutex<(Vec<String>, bool)> = Mutex::new((Vec::new(), false));
+
+/// Read again what shows a folder something changed in (a program, the
+/// terminal or another PC saved a file there): the File Managers and the
+/// desktop. At most twice a second, and never while someone is in the middle
+/// of something there: rows would move under the mouse. True: draw again.
+pub fn refresh_changed(button_down: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    use crate::arch::interrupts::TICKS;
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const EVERY_MS: u64 = 500;
+    const DOUBLE_CLICK_MS: u64 = 600;
+    let now = TICKS.load(Ordering::Relaxed);
+    if button_down || now.saturating_sub(LAST.load(Ordering::Relaxed)) < EVERY_MS {
+        return false;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let mut stale = STALE.lock();
+    let (new, more) = crate::fs::vfs::take_changed();
+    stale.1 |= more;
+    for d in new {
+        if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(&d)) { stale.0.push(d); }
+    }
+    if stale.0.is_empty() && !stale.1 { return false; }
+    let (dirs, all) = core::mem::take(&mut *stale);
+    let changed = |dir: &str| {
+        let dir = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
+        all || dirs.iter().any(|d| d.eq_ignore_ascii_case(dir))
+    };
+    let mut shown = false;
+    let mut later = |dir: &str| if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(dir)) { stale.0.push(String::from(dir)) };
+    match crate::gui::desktop::DESKTOP_BG.try_lock() {
+        Some(mut bg) => {
+            let dir = bg.get_desktop_dir();
+            if changed(&dir) {
+                if bg.rename.is_some() || bg.panel.is_some() || now.saturating_sub(bg.selected_at) < DOUBLE_CLICK_MS {
+                    later(&dir);
+                } else {
+                    bg.reload();
+                    shown = true;
+                }
+            }
+        }
+        None => dirs.iter().for_each(|d| later(d)),
+    }
+    for slot in FILE_MANAGER_POOL.iter() {
+        let Some(mut fm) = slot.try_lock() else {
+            dirs.iter().for_each(|d| later(d));
+            continue;
+        };
+        if fm.window_id == 0 || fm.in_bin() || !changed(&fm.cwd) { continue; }
+        if fm.modal() || fm.thumb_grab.is_some() || now.saturating_sub(fm.last_click_ms) < DOUBLE_CLICK_MS {
+            later(&fm.cwd);
+        } else {
+            fm.refresh();
+            shown = true;
+        }
+    }
+    shown
+}
+
 const FM_ROW_H: i32 = 22;
 const FM_ADDRESS_H: u32 = 28;
 const FM_STATUS_H: u32 = 20;
@@ -1649,7 +1724,7 @@ pub const LABEL_LINE_H: i32 = 15;
 
 /// A size for the list's Size column: KB from 1 KB, as Explorer shows it,
 /// MB and GB with a decimal under 10.
-fn list_size(n: u64) -> String {
+pub(crate) fn list_size(n: u64) -> String {
     const K: u64 = 1024;
     if n < K { return alloc::format!("{} B", n); }
     if n < K * K { return alloc::format!("{} KB", (n + K - 1) / K); }
@@ -2909,6 +2984,7 @@ impl FileManagerState {
             if let Some(i) = single.filter(|&i| !self.entries[i].is_dir && crate::gui::personal::is_wallpaper(&self.entries[i].name)) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(self.entry_path(i)), true));
             }
+            items.extend(crate::gui::archive_ops::menu_items(&paths));
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
@@ -5347,11 +5423,11 @@ impl MeshManagerState {
         if btn_pair.contains(mx, my) {
             // Pair with the selected node (net/mesh_pair.rs): both machines
             // then show a code (gui/pair_dialog.rs).
-            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| n.ip));
+            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| (n.ip, n.identity.map(|k| k.dh))));
             match ip {
                 None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
-                Some(ip) => {
-                    if let Err(e) = crate::net::mesh_pair::start(ip) {
+                Some((ip, key)) => {
+                    if let Err(e) = crate::net::mesh_pair::start(ip, key) {
                         notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
                     }
                 }

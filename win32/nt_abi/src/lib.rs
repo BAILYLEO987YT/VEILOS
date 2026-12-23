@@ -43,7 +43,7 @@ pub mod colour_query {
     pub const TEXT_SIZE: u32 = 12;
 }
 
-/// The network adapter (VEIL_SYSINFO op 5).
+/// The network adapter (VEIL_SYSINFO op 7).
 pub mod net {
     pub const MAX_DNS: usize = 4;
 
@@ -398,9 +398,9 @@ pub mod sys {
     /// VEIL_MUTEX(op, a, b): create (owned, out*) or release (handle).
     pub const VEIL_MUTEX: u32 = BASE + 59;
     /// VEIL_SYSINFO(op, out*, size). Op 0: random bytes. Op 1: [total, free] memory.
-    /// Op 5: the network adapter (net::Adapter). Op 6: the account the program
-    /// runs as, "name\0home folder\0" in UTF-16 (the folder as C:\...), if
-    /// that fits.
+    /// Op 5: a SYSTEM_POWER_STATUS. Op 6: the account the program runs as,
+    /// "name\0home folder\0" in UTF-16 (the folder as C:\...), if that fits.
+    /// Op 7: the network adapter (net::Adapter).
     pub const VEIL_SYSINFO: u32 = BASE + 60;
     /// NtOpenProcess(handle*, access, attributes*, client_id*).
     pub const NT_OPEN_PROCESS: u32 = BASE + 61;
