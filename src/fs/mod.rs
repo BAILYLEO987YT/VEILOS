@@ -9,3 +9,4 @@ pub mod fat_check;
 pub mod journal;
 pub mod ntfs;
 pub mod vfs;
+pub mod volume_writes;
