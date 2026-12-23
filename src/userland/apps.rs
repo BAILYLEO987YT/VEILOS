@@ -172,7 +172,8 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
                 || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by)
-                || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by);
+                || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by);
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -212,6 +213,7 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
+    drag_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, y, left);
 }
 
 /// A click in a window's content: true if a scroll bar took it.
@@ -223,6 +225,7 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)
 }
 
 pub use crate::userland::text_editor::TextEditorState;
@@ -379,6 +382,9 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
     }
     if crate::userland::log_viewer::owns(id) {
         return Some(crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        return Some(zip.try_lock()?.over_text(rect, x, y));
     }
     if let Some(idx) = fm_slot_for_window(id) {
         let fm = FILE_MANAGER_POOL[idx].try_lock()?;
@@ -1651,7 +1657,7 @@ pub const LABEL_LINE_H: i32 = 15;
 
 /// A size for the list's Size column: KB from 1 KB, as Explorer shows it,
 /// MB and GB with a decimal under 10.
-fn list_size(n: u64) -> String {
+pub(crate) fn list_size(n: u64) -> String {
     const K: u64 = 1024;
     if n < K { return alloc::format!("{} B", n); }
     if n < K * K { return alloc::format!("{} KB", (n + K - 1) / K); }
@@ -2911,6 +2917,7 @@ impl FileManagerState {
             if let Some(i) = single.filter(|&i| !self.entries[i].is_dir && crate::gui::personal::is_wallpaper(&self.entries[i].name)) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(self.entry_path(i)), true));
             }
+            items.extend(crate::gui::archive_ops::menu_items(&paths));
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {

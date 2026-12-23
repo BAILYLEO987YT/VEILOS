@@ -872,6 +872,12 @@ pub fn take_driver_output() -> Vec<String> {
     })
 }
 
+/// Lines from work a command left going in the background (ZIP, UNZIP):
+/// shown like DRIVER LOAD's.
+pub fn show_later(lines: Vec<String>) {
+    x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(lines));
+}
+
 pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
     execute_command(cmd, history);
 }
@@ -884,6 +890,8 @@ const LOCAL_ONLY: &[&str] = &[
     "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
     "DRIVER", "INSTALL", "UPDATE", "CRASH",
+    // These go on after the command, and report to a terminal here.
+    "ZIP", "UNZIP",
 ];
 
 /// A command sent by another machine on the mesh (net/distributed.rs exec
@@ -915,7 +923,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -1291,6 +1299,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "HELP" => {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
+            history.push(String::from("          ZIP <archive> <file or folder>...  UNZIP [-L|-T|-O] <archive> [folder]"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
@@ -1456,6 +1465,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("rm: cannot remove '{}': filesystem is read-only or unsupported", path)),
             }
         }
+
+        "ZIP" | "UNZIP" => history.extend(crate::gui::archive_ops::command(cmd)),
 
         // -----| process management |-----
         "PS" => {
