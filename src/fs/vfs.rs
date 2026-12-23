@@ -221,6 +221,47 @@ impl MountedFileSystem {
 pub struct VfsFile {
     mount: Arc<MountedFileSystem>,
     state: spin::Mutex<FileState>,
+    /// Written to: its folder is noted as changed when it closes.
+    written: core::sync::atomic::AtomicBool,
+}
+
+impl Drop for VfsFile {
+    fn drop(&mut self) {
+        if *self.written.get_mut() {
+            let path = &self.state.get_mut().path;
+            note_changed(&alloc::format!("{}/{}", self.mount.path.trim_end_matches('/'), path.trim_start_matches('/')));
+        }
+    }
+}
+
+// -----| changed folders |-----
+
+/// The folders something changed in since `take_changed`, each once, and
+/// whether there were too many to keep.
+static CHANGED: spin::Mutex<(Vec<String>, bool)> = spin::Mutex::new((Vec::new(), false));
+
+/// `path` was made, written, renamed or deleted: its folder's listing is
+/// no longer what it was.
+fn note_changed(path: &str) {
+    let dir = match path.trim_end_matches('/').rsplit_once('/') {
+        Some((d, _)) if !d.is_empty() => d,
+        _ => "/",
+    };
+    let mut c = CHANGED.lock();
+    if c.0.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
+        return;
+    }
+    if c.0.len() < 64 {
+        c.0.push(String::from(dir));
+    } else {
+        c.1 = true;
+    }
+}
+
+/// The folders changed since the last call, for whoever shows them; true:
+/// there were more.
+pub fn take_changed() -> (Vec<String>, bool) {
+    core::mem::take(&mut *CHANGED.lock())
 }
 
 impl VfsFile {
@@ -259,11 +300,13 @@ impl VfsFile {
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), VfsError> {
         self.mount.writable()?;
         self.sealed()?;
+        self.written.store(true, core::sync::atomic::Ordering::Relaxed);
         self.mount.fs.write_at(&*self.mount.device, &mut self.state.lock(), off, data)
     }
     pub fn set_len(&self, len: u64) -> Result<(), VfsError> {
         self.mount.writable()?;
         self.sealed()?;
+        self.written.store(true, core::sync::atomic::Ordering::Relaxed);
         self.mount.fs.set_len(&*self.mount.device, &mut self.state.lock(), len)
     }
     pub fn sync(&self) -> Result<(), VfsError> {
@@ -545,7 +588,7 @@ impl VfsManager {
     pub fn open(&self, path: &str) -> Result<VfsFile, VfsError> {
         let (mount, rel) = self.resolve(path).ok_or(VfsError::FileNotFound)?;
         let state = mount.fs.open_file(&*mount.device, &rel)?;
-        Ok(VfsFile { mount, state: spin::Mutex::new(state) })
+        Ok(VfsFile { mount, state: spin::Mutex::new(state), written: core::sync::atomic::AtomicBool::new(false) })
     }
 
     /// Move a file or directory within one volume; `to` must not exist.
@@ -568,6 +611,8 @@ impl VfsManager {
         crate::nt::file::follow_rename(from, to);
         // Its owner (security::access) goes with it.
         crate::security::access::note_renamed(from, to);
+        note_changed(from);
+        note_changed(to);
         Ok(())
     }
 
@@ -575,7 +620,8 @@ impl VfsManager {
     /// that owns the path prefix, then delegates to its `write_file` impl.
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), VfsError> {
         match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data)),
+            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data))
+                .inspect(|_| note_changed(path)),
             None => Err(VfsError::FileNotFound),
         }
     }
@@ -590,6 +636,7 @@ impl VfsManager {
         // path belongs to whoever makes it.
         if result.is_ok() {
             crate::security::access::note_deleted(path);
+            note_changed(path);
         }
         result
     }
@@ -597,7 +644,7 @@ impl VfsManager {
     /// Create a directory at `path` (its parent must exist).
     pub fn create_dir(&self, path: &str) -> Result<(), VfsError> {
         match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| m.fs.create_dir(&*m.device, &rel)),
+            Some((m, rel)) => m.writable().and_then(|_| m.fs.create_dir(&*m.device, &rel)).inspect(|_| note_changed(path)),
             None => Err(VfsError::FileNotFound),
         }
     }

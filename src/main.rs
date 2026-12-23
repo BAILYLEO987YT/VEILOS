@@ -1304,6 +1304,9 @@ async fn gui_refresh_task() {
         };
 
         if mb != last_mb { ui_dirty = true; }
+        if phase == crate::gui::desktop::DesktopPhase::Desktop && crate::userland::apps::refresh_changed(mb) {
+            ui_dirty = true;
+        }
         // Text lacked a character (Chinese, an emoji...): the fallback fonts
         // are read now, once, and everything is drawn again with them.
         if crate::gfx::render2d_kernel::fallbacks_if_wanted() {
