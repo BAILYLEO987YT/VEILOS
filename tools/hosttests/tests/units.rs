@@ -41,6 +41,35 @@ fn wpa_group_key() {
     assert_eq!(find_gtk(&kde[..20]), None);
 }
 
+#[test]
+fn wpa_handshake() {
+    use hosttests::{drivers::net::wpa::mic_ok, targets::AccessPoint};
+    let mut ap = AccessPoint::new();
+    let gtk = |k: u8| [&[0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 1, 0][..], &[k; 16]].concat();
+    // Message 3 before 1 is for nobody.
+    let early = ap.frame(0x13CA, 1, &ap.wrap(&gtk(7)));
+    assert!(ap.station.handle(&early).is_none());
+    // 1: answered with ours, signed.
+    let m1 = ap.frame(0x008A, 1, &[]);
+    let s = ap.station.handle(&m1).unwrap();
+    assert!(ap.station.begun() && mic_ok(&s.reply.unwrap(), &ap.keys.kck) && s.tk.is_none());
+    // 3 from one without the password: refused, no keys.
+    let mut forged = ap.frame(0x13CA, 2, &ap.wrap(&gtk(7)));
+    forged[90] ^= 1;
+    assert!(ap.station.handle(&forged).is_none_or(|s| s.tk.is_none() && s.gtk.is_none() && s.reply.is_none()));
+    // 3: both keys.
+    let m3 = ap.frame(0x13CA, 2, &ap.wrap(&gtk(7)));
+    let s = ap.station.handle(&m3).unwrap();
+    assert_eq!((s.tk, s.gtk), (Some(ap.keys.tk), Some((1, vec![7; 16]))));
+    assert!(mic_ok(&s.reply.unwrap(), &ap.keys.kck));
+    // Played again (the KRACK attack): nothing is installed a second time.
+    assert!(ap.station.handle(&m3).is_none());
+    // A new group key.
+    let g = ap.frame(0x1382, 3, &ap.wrap(&gtk(9)));
+    let s = ap.station.handle(&g).unwrap();
+    assert_eq!((s.tk, s.gtk), (None, Some((1, vec![9; 16]))));
+}
+
 // -----| Bluetooth audio |-----
 
 #[test]

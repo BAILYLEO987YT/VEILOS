@@ -62,8 +62,10 @@ coverage() {
   cargo_ test --quiet --target-dir "$out/cov" >/dev/null
   "$out/cov/$host/debug/hosttests" --replay --dir "$out/fuzz"
   "$tools/llvm-profdata" merge -sparse "$prof"/*.profraw -o "$prof/all.profdata"
+  # The test programs too: some functions only they call.
   bins=("$out/cov/$host/debug/hosttests")
-  while read -r b; do bins+=(-object "$b"); done < <(find "$out/cov/$host/debug/deps" -maxdepth 1 -type f -executable ! -name '*.so' -newer "$prof/.." -name '[a-z]*-*' 2>/dev/null || true)
+  while read -r b; do bins+=(-object "$b"); done < <(cargo_ test --no-run --target-dir "$out/cov" 2>&1 | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
+  [ ${#bins[@]} -gt 5 ] || { echo "the test programs weren't found" >&2; exit 1; }
   "$tools/llvm-cov" export -summary-only -instr-profile "$prof/all.profdata" "${bins[@]}" 2>/dev/null > "$prof/summary.json"
   "$out/cov/$host/debug/hosttests" --files > "$prof/files.txt"
   python3 -I "$here/coverage.py" "$prof/summary.json" "$prof/files.txt"

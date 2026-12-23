@@ -596,12 +596,86 @@ fn wpa_seeds() -> Vec<Vec<u8>> {
     a.extend([0x1F, 0xA6, 0x8B, 0x0A, 0x81, 0x12, 0xB4, 0x47, 0xAE, 0xF3, 0x4B, 0xD8, 0xFB, 0x5A, 0x7B, 0x82, 0x9D, 0x3E, 0x86, 0x23, 0x71, 0xD2, 0xCF, 0xE5]);
     let mut b = vec![0x30, 2, 1, 0, 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 1, 0];
     b.extend([0x42; 16]);
-    b.extend([0xDD, 0]);
-    vec![a, b]
+    b.extend([0xDD, 0, 0, 0]);
+    // Messages 1 and 3 of the handshake, then a new group key.
+    let mut c = Vec::new();
+    for (how, info, replay, data) in [(1u8, 0x008Au16, 1u8, &[][..]), (2, 0x13CA, 2, &b[4..]), (2, 0x1382, 3, &b[4..])] {
+        c.push(how);
+        c.extend(info.to_le_bytes());
+        c.extend([replay, data.len() as u8]);
+        c.extend_from_slice(data);
+    }
+    vec![a, b, c]
+}
+
+/// The access point's side of a handshake, for the station's to answer.
+pub struct AccessPoint {
+    pub keys: crate::drivers::net::wpa::Ptk,
+    pub station: crate::drivers::net::wpa::Handshake,
+}
+
+pub const ANONCE: [u8; 32] = [0xA5; 32];
+
+impl AccessPoint {
+    pub fn new() -> Self {
+        use crate::drivers::net::wpa::*;
+        // As pmk() gives for "password" at "IEEE"; its 4096 rounds each time would be most of a run.
+        let (pmk, ap, us, snonce) = ([0xF4; 32], [2; 6], [4; 6], [0x5A; 32]);
+        AccessPoint { keys: ptk(&pmk, &ap, &us, &ANONCE, &snonce), station: Handshake::new(pmk, ap, us, snonce, vec![0x30, 2, 1, 0]) }
+    }
+
+    /// RFC 3394 AES key wrap, the other way of wpa.rs's aes_unwrap.
+    pub fn wrap(&self, data: &[u8]) -> Vec<u8> {
+        use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+        let cipher = aes::Aes128::new(GenericArray::from_slice(&self.keys.kek));
+        let mut a = [0xA6u8; 8];
+        let mut r: Vec<[u8; 8]> = data.chunks_exact(8).map(|c| c.try_into().unwrap()).collect();
+        let n = r.len();
+        for j in 0..6 {
+            for (i, block) in r.iter_mut().enumerate() {
+                let mut b = GenericArray::clone_from_slice(&[a, *block].concat());
+                cipher.encrypt_block(&mut b);
+                a = (u64::from_be_bytes(b[..8].try_into().unwrap()) ^ (n * j + i + 1) as u64).to_be_bytes();
+                block.copy_from_slice(&b[8..]);
+            }
+        }
+        [&a[..], &r.concat()].concat()
+    }
+
+    pub fn frame(&self, info: u16, replay: u64, data: &[u8]) -> Vec<u8> {
+        crate::drivers::net::wpa::eapol_key(info, replay, &ANONCE, data, &self.keys.kck)
+    }
+}
+
+/// Frames from the air: as they are, or from one who knows the password (a
+/// right MIC, and key data wrapped with the right key).
+fn wpa_frames(d: &[u8]) {
+    let mut ap = AccessPoint::new();
+    let mut b = Bytes(d);
+    while !b.0.is_empty() {
+        let (how, info, replay, n) = (b.u8(), b.u16(), b.u8() as u64, b.u8() as usize);
+        let data = b.take(n);
+        let mut f = match how % 4 {
+            0 => data.to_vec(),
+            1 => ap.frame(info, replay, data),
+            _ => ap.frame(info, replay, &ap.wrap(data)),
+        };
+        if how & 0x80 != 0 {
+            // Cut short, or with a length that isn't so.
+            f.truncate(n);
+        }
+        if let Some(s) = ap.station.handle(&f) {
+            if let Some(r) = &s.reply {
+                assert!(crate::drivers::net::wpa::mic_ok(r, &ap.keys.kck) || info & 0x100 == 0, "{}", s.what);
+            }
+            assert!(s.tk.is_none_or(|k| k == ap.keys.tk), "a key that isn't the access point's");
+        }
+    }
 }
 
 pub fn wpa(d: &[u8]) {
     use crate::drivers::net::wpa::*;
+    wpa_frames(d);
     if let Some((id, key)) = find_gtk(d) {
         assert!(id < 4 && key.len() <= d.len());
     }
