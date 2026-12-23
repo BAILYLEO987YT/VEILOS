@@ -42,6 +42,11 @@ mod fs {
         pub fn end_disk(_: &str) {}
     }
 }
+mod net {
+    pub mod mesh_sync {
+        pub fn noted(_: &str) {}
+    }
+}
 mod nt {
     pub mod file {
         pub fn before_rename(_: &str) {}

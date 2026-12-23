@@ -23,7 +23,7 @@ use core::sync::atomic::Ordering;
 use spin::Mutex;
 
 use crate::fs::block::{Disk, PartitionInfo};
-use crate::fs::vfs::{MountedFileSystem, VFS};
+use crate::fs::vfs::{clean_path, MountedFileSystem, VFS};
 
 /// A volume writing is on for.
 #[derive(Clone)]
@@ -58,8 +58,8 @@ fn refused(p: &PartitionInfo, all: &[PartitionInfo]) -> Option<&'static str> {
 /// that the user may (Action::AdminTask).
 pub fn turn_on(path: &str) -> Result<String, String> {
     let _one = TURNING_ON.lock();
-    let path = if path == "/" { path } else { path.trim_end_matches('/') };
-    let mount = VFS.mount_at(path).ok_or_else(|| format!("no volume is mounted at {}", path))?;
+    let path = clean_path(path);
+    let mount = VFS.mount_at(&path).ok_or_else(|| format!("no volume is mounted at {}", path))?;
     if !mount.is_read_only() {
         return Err(format!("{} can be written to already", mount.path));
     }
@@ -107,10 +107,10 @@ fn end_where(which: impl Fn(&On) -> bool, why: &str) -> Vec<bool> {
 /// Turn writing off for the volume at `path`. When this returns Ok, all of it
 /// is on the disk and it can be unplugged.
 pub fn turn_off(path: &str) -> Result<String, String> {
-    let path = path.trim_end_matches('/');
-    match end_where(|o| o.mount.path.eq_ignore_ascii_case(path), "asked to")[..] {
+    let path = clean_path(path);
+    match end_where(|o| o.mount.path.eq_ignore_ascii_case(&path), "asked to")[..] {
         [] => Err(format!("writing isn't on for {}", path)),
-        [true, ..] => Ok(String::from(path)),
+        [true, ..] => Ok(path),
         [false, ..] => Err(format!("{} is read-only again, but a write to it failed: check it with chkdsk or fsck.exfat", path)),
     }
 }

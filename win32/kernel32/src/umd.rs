@@ -145,22 +145,14 @@ pub extern "system" fn GetLargePageMinimum() -> usize {
 
 // -----| power |-----
 
-/// SYSTEM_POWER_STATUS: on mains power, no battery.
+/// SYSTEM_POWER_STATUS: the charger and battery, from the kernel (12 bytes).
 #[no_mangle]
 pub unsafe extern "system" fn GetSystemPowerStatus(out: *mut u8) -> Bool {
     if out.is_null() {
         crate::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsafe {
-        *out = 1; // ACLineStatus: online
-        *out.add(1) = 128; // BatteryFlag: no system battery
-        *out.add(2) = 255; // BatteryLifePercent: unknown
-        *out.add(3) = 0; // SystemStatusFlag: battery saver off
-        (out.add(4) as *mut u32).write_unaligned(u32::MAX); // BatteryLifeTime
-        (out.add(8) as *mut u32).write_unaligned(u32::MAX); // BatteryFullLifeTime
-    }
-    1
+    (unsafe { crate::VeilSysInfo(5, out as u64, 12) } == 0) as Bool
 }
 
 /// SYSTEM_POWER_CAPABILITIES (0x4C bytes): a desktop with a power button

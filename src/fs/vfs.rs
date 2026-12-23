@@ -212,6 +212,35 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
+// -----| paths |-----
+
+/// `path` as the one path its file has: from the root, single slashes (`\`
+/// is one too: no name can hold it), none at the end, "." dropped and ".."
+/// gone up (never above the root). There are no links, so ".." can be worked
+/// out from the text.
+///
+/// Every VfsManager call takes its path through this, and so does what
+/// decides by path (security::access, mode::system_path): otherwise
+/// "/home/me/../bob" and "/home//bob" are Bob's folder to one and not to the
+/// other.
+pub fn clean_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 1);
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => out.truncate(out.rfind('/').unwrap_or(0)),
+            p => {
+                out.push('/');
+                out.push_str(p);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
 // -----| vfs manager |-----
 
 /// A volume, as Settings' Storage shows it (VfsManager::volumes).
@@ -247,6 +276,48 @@ impl MountedFileSystem {
 pub struct VfsFile {
     mount: Arc<MountedFileSystem>,
     state: spin::Mutex<FileState>,
+    /// Written to: its folder is noted as changed when it closes.
+    written: core::sync::atomic::AtomicBool,
+}
+
+impl Drop for VfsFile {
+    fn drop(&mut self) {
+        if *self.written.get_mut() {
+            let path = &self.state.get_mut().path;
+            note_changed(&alloc::format!("{}/{}", self.mount.path.trim_end_matches('/'), path.trim_start_matches('/')));
+        }
+    }
+}
+
+// -----| changed folders |-----
+
+/// The folders something changed in since `take_changed`, each once, and
+/// whether there were too many to keep.
+static CHANGED: spin::Mutex<(Vec<String>, bool)> = spin::Mutex::new((Vec::new(), false));
+
+/// `path` was made, written, renamed or deleted: its folder's listing is
+/// no longer what it was.
+fn note_changed(path: &str) {
+    crate::net::mesh_sync::noted(path);
+    let dir = match path.trim_end_matches('/').rsplit_once('/') {
+        Some((d, _)) if !d.is_empty() => d,
+        _ => "/",
+    };
+    let mut c = CHANGED.lock();
+    if c.0.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
+        return;
+    }
+    if c.0.len() < 64 {
+        c.0.push(String::from(dir));
+    } else {
+        c.1 = true;
+    }
+}
+
+/// The folders changed since the last call, for whoever shows them; true:
+/// there were more.
+pub fn take_changed() -> (Vec<String>, bool) {
+    core::mem::take(&mut *CHANGED.lock())
 }
 
 impl VfsFile {
@@ -285,11 +356,13 @@ impl VfsFile {
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), VfsError> {
         self.mount.writable()?;
         self.sealed()?;
+        self.written.store(true, core::sync::atomic::Ordering::Relaxed);
         self.mount.fs.write_at(&*self.mount.device, &mut self.state.lock(), off, data)
     }
     pub fn set_len(&self, len: u64) -> Result<(), VfsError> {
         self.mount.writable()?;
         self.sealed()?;
+        self.written.store(true, core::sync::atomic::Ordering::Relaxed);
         self.mount.fs.set_len(&*self.mount.device, &mut self.state.lock(), len)
     }
     pub fn sync(&self) -> Result<(), VfsError> {
@@ -305,7 +378,8 @@ impl VfsFile {
     /// The file now lives at the volume path of VFS path `path`: look it up
     /// again, as its directory entry has moved.
     pub fn moved(&self, path: &str) -> Result<(), VfsError> {
-        let rel = VfsManager::strip_mount_prefix(path, &self.mount.path);
+        let path = clean_path(path);
+        let rel = VfsManager::strip_mount_prefix(&path, &self.mount.path);
         *self.state.lock() = self.mount.fs.open_file(&*self.mount.device, rel)?;
         Ok(())
     }
@@ -445,6 +519,7 @@ impl VfsManager {
     /// `/mnt/d1p0/x` goes to that mount rather than to `/`) and the path
     /// relative to it.
     fn resolve(&self, path: &str) -> Option<(Arc<MountedFileSystem>, String)> {
+        let path = &clean_path(path);
         let mounts = self.mounts.lock();
         let mount = mounts
             .iter()
@@ -480,6 +555,7 @@ impl VfsManager {
     /// `mnt` in `/`, `d1p0` in `/mnt`) are listed too, even when the parent
     /// filesystem has no such directory.
     pub fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
+        let path = &clean_path(path);
         let listed = self.resolve(path).map(|(m, rel)| m.fs.list_dir(&*m.device, &rel));
         let children = self.mount_children(path);
         let as_dir = |name: String| DirEntry { name, size: 0, cluster: 0, file_type: FileType::Directory, mtime: 0 };
@@ -501,8 +577,8 @@ impl VfsManager {
     /// Is `path` a mount point, or a folder with one somewhere under it?
     /// Deleting or renaming it would reach into another volume.
     pub fn holds_mount(&self, path: &str) -> bool {
-        let p = path.trim_end_matches('/');
-        if p.is_empty() {
+        let p = clean_path(path);
+        if p == "/" {
             return true;
         }
         self.mounts.lock().iter().any(|m| {
@@ -535,8 +611,8 @@ impl VfsManager {
         if let Some(s) = self.resolve(path).and_then(|(m, rel)| m.fs.stat(&*m.device, &rel)) {
             return Some(s);
         }
-        let trimmed = path.trim_end_matches('/');
-        let (dir, name) = trimmed.rsplit_once('/')?;
+        let path = clean_path(path);
+        let (dir, name) = path.rsplit_once('/')?;
         let dir = if dir.is_empty() { "/" } else { dir };
         self.mount_children(dir).iter().any(|c| c.eq_ignore_ascii_case(name)).then_some(Stat { is_dir: true, size: 0, mtime: 0 })
     }
@@ -581,12 +657,13 @@ impl VfsManager {
     pub fn open(&self, path: &str) -> Result<VfsFile, VfsError> {
         let (mount, rel) = self.resolve(path).ok_or(VfsError::FileNotFound)?;
         let state = mount.fs.open_file(&*mount.device, &rel)?;
-        Ok(VfsFile { mount, state: spin::Mutex::new(state) })
+        Ok(VfsFile { mount, state: spin::Mutex::new(state), written: core::sync::atomic::AtomicBool::new(false) })
     }
 
     /// Move a file or directory within one volume; `to` must not exist.
     /// GenericError means the two paths are on different volumes.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
+        let (from, to) = (&clean_path(from), &clean_path(to));
         let (m, f) = self.resolve(from).ok_or(VfsError::FileNotFound)?;
         let (n, t) = self.resolve(to).ok_or(VfsError::FileNotFound)?;
         if !Arc::ptr_eq(&m, &n) {
@@ -604,6 +681,8 @@ impl VfsManager {
         crate::nt::file::follow_rename(from, to);
         // Its owner (security::access) goes with it.
         crate::security::access::note_renamed(from, to);
+        note_changed(from);
+        note_changed(to);
         Ok(())
     }
 
@@ -611,7 +690,8 @@ impl VfsManager {
     /// that owns the path prefix, then delegates to its `write_file` impl.
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), VfsError> {
         match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data)),
+            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data))
+                .inspect(|_| note_changed(path)),
             None => Err(VfsError::FileNotFound),
         }
     }
@@ -626,6 +706,7 @@ impl VfsManager {
         // path belongs to whoever makes it.
         if result.is_ok() {
             crate::security::access::note_deleted(path);
+            note_changed(path);
         }
         result
     }
@@ -633,7 +714,7 @@ impl VfsManager {
     /// Create a directory at `path` (its parent must exist).
     pub fn create_dir(&self, path: &str) -> Result<(), VfsError> {
         match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| m.fs.create_dir(&*m.device, &rel)),
+            Some((m, rel)) => m.writable().and_then(|_| m.fs.create_dir(&*m.device, &rel)).inspect(|_| note_changed(path)),
             None => Err(VfsError::FileNotFound),
         }
     }
