@@ -1,5 +1,6 @@
 //! Kernel services: logging, crash handling, power, diagnostics, install.
 
+pub mod archive;
 pub mod compression;
 pub mod crash;
 pub mod timezone;
