@@ -421,7 +421,7 @@ def tell_qemu(home, *commands):
 
 
 class Hands:
-    KEYS = {"\\": "backslash", "\n": "ret", " ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1"}
+    KEYS = {"\\": "backslash", "\n": "ret", " ": "spc", ".": "dot", "/": "slash", ",": "comma", "-": "minus", "=": "equal", ";": "semicolon", ":": "shift-semicolon", "!": "shift-1", "#": "shift-3"}
 
     def __init__(self, home, port=None):
         self.home = home
@@ -728,8 +728,7 @@ minutes = 5
 def use_tabs(hands):
     """Ten of busy.html in tabs, going from one to the next, for `minutes`:
     each goes on with its rounds, and none finds anything wrong."""
-    hands.wait(r"RIG tab 1 round 1\D", 200)
-    page = Page(hands)
+    page = Page(hands, 200)
     for n in range(2, TABS + 1):
         hands.key("ctrl-t")
         time.sleep(3)

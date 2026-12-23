@@ -20,6 +20,7 @@
     requestAnimationFrame(draw);
   };
   requestAnimationFrame(draw);
+  if (tab === '1') placing('canvas');
   addEventListener('error', e => say('tab', tab, 'WRONG', e.message));
   const digest = async data => new Uint8Array(await crypto.subtle.digest('SHA-256', data)).join();
   const done = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error) });

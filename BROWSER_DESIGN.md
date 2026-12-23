@@ -73,6 +73,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 30 | **Done.** Time-critical threads spinning for a lock took turns above the thread that held it, for ever: three CPUs busy and nothing done. Locks give up the CPU, and a thread that has waited a second runs whatever its level (`sched/kthread.rs`). | 14 threads of mixed priority sharing one lock: from 1,270 rounds, then none, to over 34,000 | B5 |
 | 31 | **Done.** Messages didn't reach other programs' windows, so a second Chrome opened a second time on the same profile. It hands its page to the one running, and ends (`nt/sent.rs`). | `msg1.exe` (`win32/tests/w56`); the rig's `chrome-daily` | B5 |
 | 32 | **Done.** Sound had gaps of 3 to 5 ms: a late mix took more than the program had ready. | `sound1.exe` (`win32/tests/w51`); the rig records what's played | B5 |
+| 33 | **Open.** With ten busy tabs being opened, a renderer read a page of its JavaScript heap that wasn't there, as the ninth opened, and Chrome ended after it. Seen once so far; the cause isn't known. | The rig's `chrome-tabs` | B5 |
 
 ## Approach
 
@@ -93,7 +94,7 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | **B2: memory and IPC ✅** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures, which needed pending socket I/O (#9). | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window ✅** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. `GetAdaptersAddresses`. The absent load-time imports, and security descriptors from text (SDDL). | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
 | **B4: a window ✅** | #11, #20 to #25, shared image pages. `UpdateLayeredWindow`, regions, frames that programs draw themselves, and which window takes the mouse. Drawing in another process's window. Pointer shapes, pointer lock, raw input, `ToUnicodeEx`. None of the COM classes Chrome asks for turned out to be needed. | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
-| **B5: daily use** (Chrome's part done but the hour) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
+| **B5: daily use** (Chrome's part done but #33 and the hour) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
 | **B7: after** | An Electron app; compositing on the GPU; installers (`setup.exe`); Firefox | Each on its own | not sized |
 
@@ -127,6 +128,7 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `content_shell-window` | The same in its window. The rig uses a mouse and keyboard as a person would, and the page says what reached it: typing, Enter, hovering, a click at the exact pixel, a link, the wheel, Page Down and Home, the pointer's shapes, and pointer lock, plain and with raw input. Closed by its button |
 | `chrome-window` | All of that in Chrome's own window, then a context menu, sizing by the corner, moving by the tab strip, maximizing and restoring, minimizing and back from the taskbar, and closing, each checked to the pixel |
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
+| `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails:** see #33 |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |
