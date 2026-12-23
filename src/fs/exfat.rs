@@ -26,7 +26,7 @@
 // points at them; clusters are given back only after nothing points at them.
 // So an interrupted change leaves clusters marked used that nothing uses,
 // or a file under two names, on a volume that says it needs checking.
-// `settle` clears VolumeDirty once the volume has been idle for a second (or
+// `mark_clean` clears VolumeDirty once the volume has been idle for a second (or
 // at a flush), when everything is on the disk. After any I/O error in a
 // change the flag stays on and further writes are refused.
 //
@@ -1702,7 +1702,7 @@ impl FileSystem for ExFatFileSystem {
         Ok(())
     }
 
-    fn settle(&self, dev: &dyn BlockDevice, force: bool) -> bool {
+    fn mark_clean(&self, dev: &dyn BlockDevice, force: bool) -> bool {
         let st = if force { Some(self.state.lock()) } else { self.state.try_lock() };
         let Some(mut st) = st else { return true };
         let Some(w) = st.writer.as_mut() else { return true };

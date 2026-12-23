@@ -42,8 +42,16 @@ mod fs {
         pub fn end_disk(_: &str) {}
     }
 }
+mod nt {
+    pub mod file {
+        pub fn before_rename(_: &str) {}
+        pub fn follow_rename(_: &str, _: &str) {}
+    }
+}
 mod security {
     pub mod access {
+        pub const MESH_CACHE: &str = "";
+        pub const MESH_SHARED: &str = "";
         pub fn note_renamed(_: &str, _: &str) {}
         pub fn note_deleted(_: &str) {}
     }
@@ -472,7 +480,7 @@ fn random_test(t: &Tools, name: &str, mib: u64, cluster: &str, seed: u64, ops: u
             Err(e) => panic!("{name}: step {step}: {op}: {e:?}"),
         }
         if step % (ops / 6) == ops / 6 - 1 {
-            assert!(fs.settle(&ram, true));
+            assert!(fs.mark_clean(&ram, true));
             let mut got = Tree::new();
             read_tree(&*fs::exfat::detect(&ram).unwrap(), &ram, "", &mut got);
             same_tree(name, &got, &tree);
@@ -499,7 +507,7 @@ fn script(fs: &dyn FileSystem, ram: &Ram) -> Result<(), VfsError> {
     fs.rename(ram, "/move.bin", "/dir/sub/moved.bin")?;
     fs.rename(ram, "/dir/sub/moved.bin", &format!("/{long}"))?;
     fs.delete_file(ram, "/gone.bin")?;
-    if !fs.settle(ram, true) {
+    if !fs.mark_clean(ram, true) {
         return Err(VfsError::WriteError);
     }
     fs.write_file(ram, "/last.bin", &[3; 9000])?;

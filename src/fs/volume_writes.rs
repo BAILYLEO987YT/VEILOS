@@ -15,7 +15,7 @@
 // it, and a partition that overlaps another or the partition table. The
 // filesystem checks its volume before the first write (exfat.rs).
 //
-// Both locks open together and close together: the mount's `read_only`, which
+// Both locks open together and close together: the mount's `opened`, which
 // programs meet, and the disk's own range (`Disk::set_volume_window`).
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
@@ -77,7 +77,7 @@ pub fn turn_on(path: &str) -> Result<String, String> {
     mount.fs.begin_writes(&*mount.device, part.sectors).map_err(not)?;
     disk.set_volume_window(start, part.sectors, true);
     ON.lock().push(On { mount: mount.clone(), disk: disk.clone(), start, sectors: part.sectors });
-    mount.read_only.store(false, Ordering::Release);
+    mount.opened.store(true, Ordering::Release);
     let what = format!("{} on disk {} at {}", mount.fs.fs_name(), disk.name, mount.path);
     crate::serial_println!("[VOLUME] writing turned on: {}", what);
     crate::security::access::seclog(&format!("turned on writing to {}", what));
@@ -87,7 +87,7 @@ pub fn turn_on(path: &str) -> Result<String, String> {
 /// Close `on`: programs are refused from here on, what is under way finishes,
 /// and the volume is marked clean. False if it needs checking.
 fn end(on: &On, why: &str) -> bool {
-    on.mount.read_only.store(true, Ordering::Release);
+    on.mount.opened.store(false, Ordering::Release);
     let clean = on.mount.fs.end_writes(&*on.mount.device);
     on.disk.set_volume_window(on.start, on.sectors, false);
     crate::serial_println!(
@@ -136,7 +136,7 @@ pub fn settle(force: bool) {
     for o in all {
         let why = if !o.disk.present() {
             "it was unplugged"
-        } else if !o.mount.fs.settle(&*o.mount.device, force) {
+        } else if !o.mount.fs.mark_clean(&*o.mount.device, force) {
             "a write to it failed"
         } else {
             continue;

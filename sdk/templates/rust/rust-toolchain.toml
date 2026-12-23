@@ -1,0 +1,4 @@
+# The nightly VEILOS is built and tested with (build-std needs a nightly).
+[toolchain]
+channel = "nightly-2026-05-11"
+components = ["rust-src"]

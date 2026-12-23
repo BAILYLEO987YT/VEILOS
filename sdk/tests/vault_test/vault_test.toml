@@ -1,0 +1,11 @@
+# vault_test: step N9's test of sec.vault, which is in its Security profile
+# only: started in Performance Mode, its vault is refused. sec.drop lets it
+# give the vault up for the rest of a run.
+name = "vault_test (C)"
+id = "org.veilos.tests.vault_test"
+version = "1.0"
+abi = "1.12"
+abilities = ["files.read", "files.write", "sec.drop"]
+
+[mode.security]
+grants = ["sec.vault"]

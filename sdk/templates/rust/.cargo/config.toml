@@ -1,0 +1,21 @@
+# A native app is a PE for x86_64-pc-windows-msvc with no C runtime: core and
+# alloc are built from source (build-std, which needs a nightly toolchain with
+# rust-src: see rust-toolchain.toml), and the entry point is veil_start, which
+# veil::main! defines. rust-lld is the linker that comes with every Rust
+# toolchain (rustc runs it as lld-link), so nothing else is needed for it, on
+# Linux or on Windows.
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+trim-paths = true
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-Clink-arg=/ENTRY:veil_start", "-Clink-arg=/NODEFAULTLIB", "-Clink-arg=/SUBSYSTEM:CONSOLE",
+             "-Clink-arg=/Brepro", "-Clink-arg=/DEBUG:NONE"]
+
+[profile.release]
+trim-paths = "all"

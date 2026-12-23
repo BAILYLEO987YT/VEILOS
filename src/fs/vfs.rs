@@ -24,6 +24,9 @@ pub enum VfsError {
     ReadOnly,
     /// The volume has no free space left.
     NoSpace,
+    /// A program is running from it: it can't be changed, emptied or
+    /// deleted until that program ends (see `Seal`).
+    InUse,
 }
 
 pub struct DirEntry {
@@ -198,7 +201,7 @@ pub trait FileSystem: Send + Sync {
     }
     /// Mark such a volume as clean again if it has been idle for a moment,
     /// or now (`force`). False once a write has failed.
-    fn settle(&self, device: &dyn BlockDevice, force: bool) -> bool {
+    fn mark_clean(&self, device: &dyn BlockDevice, force: bool) -> bool {
         let _ = (device, force);
         true
     }
@@ -224,14 +227,15 @@ pub struct MountedFileSystem {
     pub path: String,
     pub fs: Box<dyn FileSystem>,
     pub device: Box<dyn BlockDevice>,
-    /// Nothing may change on it. (fs::volume_writes can turn this off, and
-    /// on again, for an exFAT volume.)
-    pub read_only: AtomicBool,
+    /// Nothing may change on it, unless `opened`.
+    pub read_only: bool,
+    /// An administrator turned writing on for it (fs::volume_writes).
+    pub opened: AtomicBool,
 }
 
 impl MountedFileSystem {
     pub fn is_read_only(&self) -> bool {
-        self.read_only.load(Ordering::Acquire)
+        self.read_only && !self.opened.load(Ordering::Acquire)
     }
     fn writable(&self) -> Result<(), VfsError> {
         if self.is_read_only() { Err(VfsError::ReadOnly) } else { Ok(()) }
@@ -246,6 +250,29 @@ pub struct VfsFile {
 }
 
 impl VfsFile {
+    /// Keep this file as it is for as long as the seal lives: its bytes can't
+    /// be written, it can't be resized, overwritten or deleted, through this
+    /// handle or any other. It can still be read and renamed (the seal follows
+    /// a rename). For a program's image: what runs is what's on the disk.
+    pub fn seal(&self) -> Seal {
+        let (path, first) = {
+            let st = self.state.lock();
+            (st.path.to_ascii_lowercase(), st.first)
+        };
+        let id = NEXT_SEAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        SEALS.lock().push(SealEntry { id, mount: Arc::as_ptr(&self.mount) as usize, path, first });
+        Seal(id)
+    }
+    fn sealed(&self) -> Result<(), VfsError> {
+        let mount = Arc::as_ptr(&self.mount) as usize;
+        let st = self.state.lock();
+        let (path, first) = (&st.path, st.first);
+        // A filesystem that writes in place (FAT) is matched by where the
+        // file is as well, so a handle opened before a rename still can't
+        // write into it.
+        let hit = SEALS.lock().iter().any(|e| e.mount == mount && ((first != 0 && e.first == first) || e.path.eq_ignore_ascii_case(path)));
+        if hit { Err(VfsError::InUse) } else { Ok(()) }
+    }
     pub fn len(&self) -> u64 {
         self.state.lock().size
     }
@@ -257,10 +284,12 @@ impl VfsFile {
     }
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<(), VfsError> {
         self.mount.writable()?;
+        self.sealed()?;
         self.mount.fs.write_at(&*self.mount.device, &mut self.state.lock(), off, data)
     }
     pub fn set_len(&self, len: u64) -> Result<(), VfsError> {
         self.mount.writable()?;
+        self.sealed()?;
         self.mount.fs.set_len(&*self.mount.device, &mut self.state.lock(), len)
     }
     pub fn sync(&self) -> Result<(), VfsError> {
@@ -282,6 +311,54 @@ impl VfsFile {
     }
 }
 
+// -----| seals |-----
+
+/// A sealed file (`VfsFile::seal`): on which mount, its mount-relative path
+/// (lower case; it follows a rename) and, where the filesystem has one, its
+/// first cluster.
+struct SealEntry {
+    id: u64,
+    mount: usize,
+    path: String,
+    first: u32,
+}
+
+static SEALS: spin::Mutex<Vec<SealEntry>> = spin::Mutex::new(Vec::new());
+static NEXT_SEAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// The file stays sealed while this lives.
+pub struct Seal(u64);
+
+impl Drop for Seal {
+    fn drop(&mut self) {
+        SEALS.lock().retain(|e| e.id != self.0);
+    }
+}
+
+/// Is `rel` on `mount` sealed?
+fn path_sealed(mount: &Arc<MountedFileSystem>, rel: &str) -> Result<(), VfsError> {
+    let m = Arc::as_ptr(mount) as usize;
+    if SEALS.lock().iter().any(|e| e.mount == m && e.path.eq_ignore_ascii_case(rel)) {
+        Err(VfsError::InUse)
+    } else {
+        Ok(())
+    }
+}
+
+/// `from` on `mount` is now `to`: seals at or under it follow.
+fn seals_renamed(mount: &Arc<MountedFileSystem>, from: &str, to: &str) {
+    let m = Arc::as_ptr(mount) as usize;
+    let from = from.trim_end_matches('/').to_ascii_lowercase();
+    let to = to.trim_end_matches('/').to_ascii_lowercase();
+    for e in SEALS.lock().iter_mut().filter(|e| e.mount == m) {
+        if e.path == from {
+            e.path = to.clone();
+        } else if e.path.len() > from.len() && e.path.starts_with(&from) && e.path.as_bytes()[from.len()] == b'/' {
+            e.path = alloc::format!("{}{}", to, &e.path[from.len()..]);
+        }
+    }
+}
+
 /// The mount table.
 ///
 /// The lock is held only to find the mount that owns a path; the filesystem
@@ -298,7 +375,7 @@ impl VfsManager {
     }
 
     pub fn mount(&self, path: String, fs: Box<dyn FileSystem>, device: Box<dyn BlockDevice>, read_only: bool) {
-        self.mounts.lock().push(Arc::new(MountedFileSystem { path, fs, device, read_only: AtomicBool::new(read_only) }));
+        self.mounts.lock().push(Arc::new(MountedFileSystem { path, fs, device, read_only, opened: AtomicBool::new(false) }));
     }
 
     /// The filesystem mounted at `/`.
@@ -516,7 +593,15 @@ impl VfsManager {
             return Err(VfsError::GenericError);
         }
         m.writable()?;
+        // Over a sealed file would delete it (a change of case alone wouldn't).
+        if !f.eq_ignore_ascii_case(&t) {
+            path_sealed(&n, &t)?;
+        }
+        crate::nt::file::before_rename(from);
         m.fs.rename(&*m.device, &f, &t)?;
+        seals_renamed(&m, &f, &t);
+        // Files open at or under it follow it, whoever renamed it.
+        crate::nt::file::follow_rename(from, to);
         // Its owner (security::access) goes with it.
         crate::security::access::note_renamed(from, to);
         Ok(())
@@ -526,7 +611,7 @@ impl VfsManager {
     /// that owns the path prefix, then delegates to its `write_file` impl.
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), VfsError> {
         match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| m.fs.write_file(&*m.device, &rel, data)),
+            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.write_file(&*m.device, &rel, data)),
             None => Err(VfsError::FileNotFound),
         }
     }
@@ -534,7 +619,7 @@ impl VfsManager {
     /// Delete a file (or empty directory) at `path`. Routes to the mounted filesystem.
     pub fn delete_file(&self, path: &str) -> Result<(), VfsError> {
         let result = match self.resolve(path) {
-            Some((m, rel)) => m.writable().and_then(|_| m.fs.delete_file(&*m.device, &rel)),
+            Some((m, rel)) => m.writable().and_then(|_| path_sealed(&m, &rel)).and_then(|_| m.fs.delete_file(&*m.device, &rel)),
             None => Err(VfsError::FileNotFound),
         };
         // Its owner goes too (security::access): a file made again at this
@@ -560,7 +645,7 @@ pub static VFS: VfsManager = VfsManager::new();
 /// checkpoints, `/net/...`, `/home/<user>`). Created on the root volume at
 /// boot if missing; a read-only root just leaves them absent.
 pub fn ensure_standard_dirs() {
-    for dir in ["/etc", "/tmp", "/var", "/net", "/home"] {
+    for dir in ["/etc", "/tmp", "/var", "/var/cache", crate::security::access::MESH_CACHE, "/net", "/home", crate::security::access::MESH_SHARED] {
         if let Err(e) = VFS.create_dir(dir) {
             crate::serial_println!("[VFS] could not create {}: {:?}", dir, e);
         }

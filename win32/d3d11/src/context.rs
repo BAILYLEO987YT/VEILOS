@@ -44,6 +44,10 @@ pub struct Bindings {
     pub uavs: [*mut Com; 8],
     /// The compute stage's own UAVs.
     pub cs_uavs: [*mut Com; 8],
+    /// The count each append or counter view starts at, until a draw (or a
+    /// dispatch) has been given it (u32::MAX: go on from the last).
+    pub uav_counts: [u32; 8],
+    pub cs_uav_counts: [u32; 8],
     pub blend: *mut Com,
     pub blend_factor: [f32; 4],
     pub sample_mask: u32,
@@ -68,6 +72,8 @@ impl Default for Bindings {
             dsv: NULL,
             uavs: [NULL; 8],
             cs_uavs: [NULL; 8],
+            uav_counts: [u32::MAX; 8],
+            cs_uav_counts: [u32::MAX; 8],
             blend: NULL,
             blend_factor: [1.0; 4],
             sample_mask: 0xFFFF_FFFF,
@@ -80,6 +86,59 @@ impl Default for Bindings {
 }
 
 impl Bindings {
+    /// What a draw is given once has been: stream output and the drawing
+    /// stages' append buffers go on from where it left them.
+    pub fn drawn(&mut self) {
+        for t in self.so.iter_mut().filter(|t| !t.0.is_null()) {
+            t.1 = u32::MAX;
+        }
+        self.uav_counts = [u32::MAX; 8];
+    }
+
+    /// The same for a dispatch.
+    pub fn dispatched(&mut self) {
+        self.cs_uav_counts = [u32::MAX; 8];
+    }
+
+    /// Set unordered access views (`compute`: the compute stage's). As on
+    /// Windows, one set takes off the views that read what it writes, and
+    /// the other pipeline's unordered access views of it.
+    unsafe fn set_uavs(&mut self, compute: bool, start: u32, n: u32, src: *const *mut Com, counts: *const u32) {
+        let (own, own_counts, other) = if compute {
+            (&mut self.cs_uavs, &mut self.cs_uav_counts, &mut self.uavs)
+        } else {
+            (&mut self.uavs, &mut self.uav_counts, &mut self.cs_uavs)
+        };
+        unsafe { set_slots(own, start, n, src) };
+        for i in 0..n as usize {
+            let Some(c) = own_counts.get_mut(start as usize + i) else { break };
+            *c = if counts.is_null() { u32::MAX } else { unsafe { *counts.add(i) } };
+            let v = own[start as usize + i];
+            if v.is_null() {
+                continue;
+            }
+            for o in other.iter_mut().filter(|o| crate::res::views_overlap(**o, v)) {
+                unsafe { set_ref(o, NULL) };
+            }
+            for s in self.stages.iter_mut().flat_map(|s| s.srvs.iter_mut()).filter(|s| crate::res::views_overlap(**s, v)) {
+                unsafe { set_ref(s, NULL) };
+            }
+        }
+    }
+
+    /// Take off stage `st`'s views of what's set as an unordered access
+    /// view (Windows won't set them).
+    fn drop_written_srvs(&mut self, st: usize) {
+        if self.uavs.iter().chain(&self.cs_uavs).all(|u| u.is_null()) {
+            return;
+        }
+        for s in self.stages[st].srvs.iter_mut() {
+            if self.uavs.iter().chain(&self.cs_uavs).any(|&u| crate::res::views_overlap(*s, u)) {
+                unsafe { set_ref(s, NULL) };
+            }
+        }
+    }
+
     /// A copy holding references of its own.
     pub fn snapshot(&self) -> Bindings {
         let s = self.clone();
@@ -209,6 +268,7 @@ macro_rules! stage {
         }
         pub unsafe extern "system" fn $set_srv(this: *mut Com, start: u32, n: u32, v: *const *mut Com) {
             unsafe { set_slots(&mut bind(this).stages[$st].srvs, start, n, v) };
+            bind(this).drop_written_srvs($st);
         }
         pub unsafe extern "system" fn $get_srv(this: *mut Com, start: u32, n: u32, out: *mut *mut Com) {
             unsafe { get_slots(&bind(this).stages[$st].srvs, start, n, out) };
@@ -383,7 +443,15 @@ pub unsafe extern "system" fn Ctx_RSGetScissorRects(this: *mut Com, n: *mut u32,
 
 // -----| output merger |-----
 
+/// Sets the targets and takes every unordered access view off.
 pub unsafe extern "system" fn Ctx_OMSetRenderTargets(this: *mut Com, n: u32, rtvs: *const *mut Com, dsv: *mut Com) {
+    unsafe {
+        set_targets(this, n, rtvs, dsv);
+        bind(this).set_uavs(false, 0, 8, core::ptr::null(), core::ptr::null());
+    }
+}
+
+unsafe fn set_targets(this: *mut Com, n: u32, rtvs: *const *mut Com, dsv: *mut Com) {
     let s = bind(this);
     for i in 0..8 {
         let v = if (i as u32) < n && !rtvs.is_null() { main_of(unsafe { *rtvs.add(i) }) } else { NULL };
@@ -405,13 +473,18 @@ pub unsafe extern "system" fn Ctx_OMGetRenderTargets(this: *mut Com, n: u32, rtv
     }
 }
 
-pub unsafe extern "system" fn Ctx_OMSetRenderTargetsAndUnorderedAccessViews(this: *mut Com, n: u32, rtvs: *const *mut Com, dsv: *mut Com, ustart: u32, nu: u32, uavs: *const *mut Com, _counts: *const u32) {
+pub unsafe extern "system" fn Ctx_OMSetRenderTargetsAndUnorderedAccessViews(this: *mut Com, n: u32, rtvs: *const *mut Com, dsv: *mut Com, ustart: u32, nu: u32, uavs: *const *mut Com, counts: *const u32) {
     // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL: leave them.
     if n != 0xFFFF_FFFF {
-        unsafe { Ctx_OMSetRenderTargets(this, n, rtvs, dsv) };
+        unsafe { set_targets(this, n, rtvs, dsv) };
     }
     if nu != 0xFFFF_FFFF {
-        unsafe { set_slots(&mut bind(this).uavs, ustart, nu, uavs) };
+        // The slots outside the range are emptied.
+        let s = bind(this);
+        for i in (0..8).filter(|&i| i < ustart || i - ustart >= nu) {
+            unsafe { set_ref(&mut s.uavs[i as usize], NULL) };
+        }
+        unsafe { s.set_uavs(false, ustart, nu, uavs, counts) };
     }
 }
 
@@ -503,8 +576,8 @@ pub unsafe extern "system" fn Ctx_GetPredication(this: *mut Com, out: *mut *mut 
     }
 }
 
-pub unsafe extern "system" fn Ctx_CSSetUnorderedAccessViews(this: *mut Com, start: u32, n: u32, v: *const *mut Com, _counts: *const u32) {
-    unsafe { set_slots(&mut bind(this).cs_uavs, start, n, v) };
+pub unsafe extern "system" fn Ctx_CSSetUnorderedAccessViews(this: *mut Com, start: u32, n: u32, v: *const *mut Com, counts: *const u32) {
+    unsafe { bind(this).set_uavs(true, start, n, v, counts) };
 }
 
 pub unsafe extern "system" fn Ctx_CSGetUnorderedAccessViews(this: *mut Com, start: u32, n: u32, out: *mut *mut Com) {

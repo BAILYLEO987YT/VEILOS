@@ -1,0 +1,8 @@
+# input_plain: input_test without sec.input. Its window is told once that
+# its `secure` and `private` elements are protected only with the grant.
+name = "Input test (no grant)"
+id = "org.veilos.tests.input_plain"
+version = "1.0"
+abi = "1.11"
+abilities = ["ui.script"]
+ui = ["input.vsh"]

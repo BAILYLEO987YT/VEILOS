@@ -38,6 +38,8 @@ pub struct UsbMsc {
     cmd: *mut u8,
     buf_phys: u64,
     buf: *mut u8,
+    /// It answered that it has no SYNCHRONIZE CACHE (see `flush`).
+    no_sync: bool,
 }
 
 // DMA buffers owned by this device, used under the disk's lock.
@@ -105,7 +107,7 @@ impl UsbMsc {
     fn new(ctrl: Arc<Mutex<Controller>>, f: MscFound) -> Result<(Self, u64), String> {
         let (cmd_phys, cmd) = crate::mm::memory::DmaRegion::new(1024).ok_or("no DMA memory")?.leak();
         let (buf_phys, buf) = crate::mm::memory::DmaRegion::new(CHUNK).ok_or("no DMA memory")?.leak();
-        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf };
+        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf, no_sync: false };
 
         let inq = dev.scsi_in(&[0x12, 0, 0, 0, 36, 0], 36)?;
         let text = |r: core::ops::Range<usize>| String::from_utf8_lossy(&inq[r.start.min(inq.len())..r.end.min(inq.len())]).trim().into();
@@ -245,6 +247,10 @@ impl UsbMsc {
 }
 
 impl crate::fs::block::Transport for UsbMsc {
+    fn present(&mut self) -> bool {
+        self.ctrl.lock().slot_alive(self.slot, self.generation)
+    }
+
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
         for (i, chunk) in buf.chunks_mut(CHUNK).enumerate() {
             let at = lba + (i * CHUNK / SECTOR) as u64;
@@ -276,19 +282,21 @@ impl crate::fs::block::Transport for UsbMsc {
         true
     }
 
-    fn present(&mut self) -> bool {
-        self.ctrl.lock().slot_alive(self.slot, self.generation)
-    }
-
-    /// SYNCHRONIZE CACHE (10), the whole disk.
+    /// SYNCHRONIZE CACHE (10): the device's own cache to its medium. Many
+    /// sticks don't have the command; one that says so (sense key 5, illegal
+    /// request) is written to without it from then on, and the log says it.
     fn flush(&mut self) -> bool {
-        let Err(e) = self.scsi(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, true, None) else { return true };
-        // Many sticks have no cache and don't know the command: ILLEGAL
-        // REQUEST. Anything else is a failure to write.
-        if self.scsi_in(&[0x03, 0, 0, 0, 18, 0], 18).is_ok_and(|s| s.get(2).is_some_and(|k| k & 0x0F == 5)) {
+        if self.no_sync {
             return true;
         }
-        crate::serial_println!("[USB] flushing the write cache: {}", e);
+        let Err(e) = self.scsi(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, false, None) else { return true };
+        let sense = self.scsi_in(&[0x03, 0, 0, 0, 18, 0], 18).unwrap_or_default();
+        if sense.len() > 2 && sense[2] & 0x0F == 5 {
+            crate::serial_println!("[USB] this disk has no SYNCHRONIZE CACHE: what its own cache holds can't be forced out");
+            self.no_sync = true;
+            return true;
+        }
+        crate::serial_println!("[USB] flush: {}", e);
         false
     }
 }

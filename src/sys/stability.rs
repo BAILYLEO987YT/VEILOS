@@ -152,7 +152,12 @@ impl KernelFuzzer {
                             crate::nt::objects::PAGE_READWRITE,
                         );
                         if let Ok(addr) = result {
-                            let _ = proc.vad.lock().virtual_free(addr, 0, crate::nt::memory::MEM_RELEASE);
+                            // Freed before any thread learns the address, so
+                            // no other CPU has its pages: no shootdown (which
+                            // couldn't wait here, under PROCESSOR's lock).
+                            if let Ok(stale) = proc.vad.lock().virtual_free(addr, 0, crate::nt::memory::MEM_RELEASE) {
+                                stale.finish_local();
+                            }
                         }
                     }
                 }
@@ -254,8 +259,7 @@ impl SyscallFuzzer {
             0x4B, 0x52, 0x53,
             // Win32 User
             0x4001, 0x4002, 0x4003, 0x4006, 0x4007, 0x400C, 0x4010,
-            // VEILOS native
-            0x5001, 0x5002, 0x5010, 0x5020, 0x5021,
+            // (Native app calls go to their own subsystem from N1, not this one.)
         ];
 
         let adversarial_args: &[u64] = &[
@@ -273,7 +277,7 @@ impl SyscallFuzzer {
                     // We catch any STATUS_NOT_IMPLEMENTED / STATUS_INVALID_PARAMETER —
                     // those are valid. What we must NOT see is a kernel panic.
                     use crate::nt::subsystem::{WindowsSubsystem, Subsystem};
-                    let ws = WindowsSubsystem;
+                    let ws = WindowsSubsystem::new();
                     let ret = ws.handle_syscall(id, a0, a1, 0, 0);
 
                     // Verify: return value must be a valid NTSTATUS (top nibble 0xC = error, 0x0 = success, etc.)
