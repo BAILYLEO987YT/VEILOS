@@ -378,9 +378,11 @@ impl Plan {
 /// Files that are this PC's alone, never copied to another disk: its mesh
 /// identity, and the nodes paired with that. Two PCs with one identity can't
 /// pair, and each could pass for the other. The new system makes its own.
+/// Nor the record of what mesh sync has seen in /mesh: what isn't on the
+/// other disk would be taken as deleted there.
 fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
-    path.eq_ignore_ascii_case(NODE_KEY_PATH) || path.eq_ignore_ascii_case(PAIRED_PATH)
+    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().any(|p| path.eq_ignore_ascii_case(p))
 }
 
 /// Copy directory `path` of `from` (and everything in it) onto `to`.

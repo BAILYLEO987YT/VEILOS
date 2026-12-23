@@ -169,6 +169,10 @@ pub enum MessageType {
     DfsWriteResponse  = 0x13,
     DfsListRequest    = 0x14,
     DfsListResponse   = 0x15,
+    // /mesh kept the same on paired nodes (net/mesh_sync.rs)
+    MeshSyncAsk       = 0x16,
+    MeshSyncList      = 0x17,
+    MeshSyncNudge     = 0x18,
 
     // Remote execution
     ExecRequest       = 0x20,
@@ -233,6 +237,9 @@ impl MessageType {
             0x13 => Self::DfsWriteResponse,
             0x14 => Self::DfsListRequest,
             0x15 => Self::DfsListResponse,
+            0x16 => Self::MeshSyncAsk,
+            0x17 => Self::MeshSyncList,
+            0x18 => Self::MeshSyncNudge,
             0x20 => Self::ExecRequest,
             0x21 => Self::ExecStdout,
             0x22 => Self::ExecComplete,
@@ -1283,6 +1290,12 @@ fn link_target(node_id: &NodeId) -> Result<(Ipv4Address, [u8; 32]), DfsError> {
     }
 }
 
+/// The paired nodes on the network now: key, address and name.
+pub fn paired_here() -> Vec<([u8; 32], Ipv4Address, String)> {
+    let mesh = NODE_MESH.lock();
+    mesh.peers.values().filter(|n| n.paired).filter_map(|n| Some((n.identity?.dh, n.ip, n.hostname.clone()))).collect()
+}
+
 /// Send `frame` to a paired node's `port` over an authenticated, encrypted
 /// link (mesh_link.rs) and return its reply frame. Blocks, serving other
 /// nodes' requests while it waits.
@@ -1446,6 +1459,8 @@ impl DistributedFs {
                     Err(_) => encode_message(MessageType::DfsWriteResponse, &DFS_ERROR.to_le_bytes()),
                 }
             }
+            MessageType::MeshSyncAsk => crate::net::mesh_sync::answer(true, payload, &from.id.dh),
+            MessageType::MeshSyncNudge => crate::net::mesh_sync::answer(false, payload, &from.id.dh),
             _ => encode_message(MessageType::DfsReadResponse, &DFS_UNKNOWN.to_le_bytes()),
         }
     }
@@ -2206,6 +2221,7 @@ pub fn tick() {
         crate::net::mesh_link::drive_outbox();
         // Mesh kernels: this node's jobs on others, and others' here.
         crate::net::mesh_kernel::tick();
+        crate::net::mesh_sync::tick();
     }
     crate::net::mesh_link::flush_log();
     crate::security::anticheat::KUSD.lock().tick();

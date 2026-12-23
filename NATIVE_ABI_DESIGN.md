@@ -469,6 +469,16 @@ data on another machine needs, before anything else:
     character, or a path on another volume. Such a request gets status 3
     ("refused: the other machine only shares its /mesh folder") and goes to
     the security log, naming the node.
+  - Paired nodes keep it the same (`src/net/mesh_sync.rs`, 2026-12-23).
+    Each asks the others for their list, fetches what is newer over DFS and
+    checks its SHA-256; no node writes to another. A version vector for
+    each file says which copy is newer, not the clocks. A file changed on
+    two nodes while apart is kept twice, the second as "name (PC-NAME)". A
+    file deleted on one node goes to the Recycle Bin on the others, once
+    somebody is signed in there. Files over 15 MB aren't synced.
+    `MESH SYNC` shows how it stands; `MESH SYNC OFF` stops it on that node.
+    The record is `/etc/keys/mesh_sync.vms`, which INSTALL and UPDATE
+    don't copy.
   - A write onto the folder itself, or onto a folder in it, is refused.
     Every remote write is in the security log with the node's fingerprint
     and the size.

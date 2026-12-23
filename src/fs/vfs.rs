@@ -243,6 +243,7 @@ static CHANGED: spin::Mutex<(Vec<String>, bool)> = spin::Mutex::new((Vec::new(),
 /// `path` was made, written, renamed or deleted: its folder's listing is
 /// no longer what it was.
 fn note_changed(path: &str) {
+    crate::net::mesh_sync::noted(path);
     let dir = match path.trim_end_matches('/').rsplit_once('/') {
         Some((d, _)) if !d.is_empty() => d,
         _ => "/",

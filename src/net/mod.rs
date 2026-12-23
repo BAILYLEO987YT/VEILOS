@@ -5,6 +5,7 @@ pub mod distributed;
 pub mod mesh_kernel;
 pub mod mesh_link;
 pub mod mesh_pair;
+pub mod mesh_sync;
 pub mod mesh_trust;
 pub mod netconfig;
 pub mod network;
