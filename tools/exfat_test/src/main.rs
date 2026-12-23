@@ -30,11 +30,6 @@ mod fs {
         pub struct Disk {
             pub name: String,
         }
-        impl Disk {
-            pub fn flush_now(&self) -> bool {
-                true
-            }
-        }
         pub fn read_boot_sector(d: &dyn super::vfs::BlockDevice) -> Option<[u8; 512]> {
             let mut b = [0u8; 512];
             d.read_sectors(0, 1, b.as_mut_ptr() as u64).then_some(b)
@@ -165,6 +160,9 @@ impl Ram {
 }
 
 impl BlockDevice for Ram {
+    fn sync(&self) -> bool {
+        true
+    }
     fn read_sectors(&self, lba: u64, count: u32, buffer: u64) -> bool {
         let d = self.data.lock().unwrap();
         let (at, n) = (lba as usize * 512, count as usize * 512);

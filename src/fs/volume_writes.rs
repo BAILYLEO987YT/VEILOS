@@ -128,12 +128,14 @@ pub fn end_disk(name: &str) {
 
 /// Mark volumes that have been idle for a moment as clean, so pulling one out
 /// then is harmless; all of them now if `force`. From block::tick and
-/// block::flush_all. A volume that is gone, or that a write failed on, ends.
-pub fn settle(force: bool) {
+/// block::flush_all. A volume that is gone, or that a write failed on, ends:
+/// then this is false.
+pub fn settle(force: bool) -> bool {
     let all: Vec<On> = match ON.try_lock() {
         Some(on) if !on.is_empty() => on.clone(),
-        _ => return,
+        _ => return true,
     };
+    let mut ok = true;
     for o in all {
         let why = if !o.disk.present() {
             "it was unplugged"
@@ -145,12 +147,14 @@ pub fn settle(force: bool) {
         if end_where(|x| Arc::ptr_eq(&x.mount, &o.mount), why).is_empty() {
             continue; // someone else just did
         }
+        ok = false;
         crate::gui::desktop::notify(
             crate::gui::desktop::NotifCategory::Warning,
             "Disks",
             &format!("Writing to {} was turned off: {}", o.mount.path, why),
         );
     }
+    ok
 }
 
 /// VOLUME alone: every volume, a line each.

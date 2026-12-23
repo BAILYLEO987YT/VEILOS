@@ -870,11 +870,6 @@ fn broken(w: &mut Writer) -> VfsError {
     VfsError::WriteError
 }
 
-/// Everything written so far on the medium, past the device's own cache.
-fn barrier(dev: &dyn BlockDevice) -> bool {
-    dev.on_disk().is_none_or(|(disk, _)| disk.flush_now())
-}
-
 impl ExFatFileSystem {
     fn put(&self, w: &mut Writer, dev: &dyn BlockDevice, lba: u64, data: &[u8]) -> Result<(), VfsError> {
         if w.failed {
@@ -883,7 +878,7 @@ impl ExFatFileSystem {
         w.last_write_ms = crate::arch::time::now_ms();
         if !w.dirty {
             w.dirty = true;
-            if !self.write_flags(dev, true, None) || !barrier(dev) {
+            if !self.write_flags(dev, true, None) || !dev.sync() {
                 crate::serial_println!("[EXFAT] couldn't mark the volume as being written to");
                 return Err(broken(w));
             }
@@ -1315,7 +1310,7 @@ impl ExFatFileSystem {
             return true;
         }
         let percent = ((self.cluster_count - w.free) as u64 * 100 / self.cluster_count as u64) as u8;
-        if !barrier(dev) || !self.write_flags(dev, false, Some(percent)) || !barrier(dev) {
+        if !dev.sync() || !self.write_flags(dev, false, Some(percent)) || !dev.sync() {
             w.failed = true;
             return false;
         }

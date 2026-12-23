@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qemu.py [--no-build] [admin|performance|user|sleep ...] -- exFAT writing in VEILOS
+"""qemu.py [--no-build] [admin|performance|user|sleep|pulled ...] -- exFAT writing in VEILOS
 
 Boots VEILOS in QEMU with USB sticks made here, types in its terminal, runs
 /tests/exfat1.exe (win32/tests/exfat) and then judges the sticks on this
@@ -16,6 +16,9 @@ and through another exFAT implementation (the kernel's, or exfat-fuse).
   sleep        writing ends when the PC sleeps. While it does, the stick is
                changed as another PC would: turned on again after waking,
                VEILOS must go by what is on it now, not by what it remembers
+  pulled       the stick is pulled out while a program writes to it: VEILOS
+               carries on, won't write to it again until it is checked, and
+               fsck.exfat can repair it with what was there before intact
 
 Needs root (it mounts the sticks), QEMU, exfatprogs, exfat-fuse unless the
 kernel has exfat, and the toolchains in README.md. Logs, screens and images go
@@ -475,9 +478,56 @@ def sleep(home, sticks):
     return ["off while asleep; changed elsewhere, on again: " + judge(sticks[0], MIB, size, want, folders)]
 
 
+def pulled(home, sticks):
+    vm = Vm(home, "Admin", sticks)
+    size = os.path.getsize(sticks[0]) - MIB
+    try:
+        vm.desktop()
+        (w,) = mounts(vm, 1)
+        vm.volume(w, True, r"can be written to now")
+        vm.type("run /tests/exfat1.exe")
+        vm.wait(r"exfat1: on ", 60)
+        time.sleep(1)
+        vm.qmp("device_del", id="usb0")
+        vm.wait(r"^\[VOLUME\] writing turned off: %s .*NOT CLEAN" % w, 60)
+        vm.wait(r"exfat1: done, [1-9]\d* failures", 200)
+        # Leaving Performance Mode flushes every disk: the one that is gone
+        # must not make that fail from now on.
+        vm.terminal()
+        at = len(vm.log())
+        vm.type("mode performance")
+        time.sleep(1)
+        vm.type("mode security")
+        time.sleep(3)
+        assert "switched to Security Mode" in vm.log()[at:], "the mode didn't change"
+        assert "flush failed" not in vm.log()[at:], "flushes fail after the stick is gone"
+        vm.qmp("blockdev-add", driver="raw", **{"node-name": "again", "file": {"driver": "file", "filename": sticks[0]}})
+        vm.qmp("device_add", driver="usb-storage", id="again", drive="again", bus="xhci.0", port="1")
+        again = vm.wait(r"mounted exFAT on disk usb1 partition 0 .* at (/mnt/\S+), read-only", 60).group(1)
+        time.sleep(1)
+        vm.volume(again, True, r"stays read-only: it wasn't removed safely")
+    finally:
+        vm.kill()
+    volume = sticks[0] + ".volume"
+    with open(sticks[0], "rb") as f, open(volume, "wb") as out:
+        f.seek(MIB)
+        out.write(f.read(size))
+    subprocess.run(["fsck.exfat", "-y", volume], stdout=subprocess.DEVNULL)
+    assert ": clean." in run("fsck.exfat", "-n", volume)
+    with open(volume, "rb") as f:
+        v = check.Volume(f, 0)
+        v.check(False)
+        # The program only adds to the one and cuts the other short.
+        assert v.data("/exfat1/old1.bin")[:300000] == pattern(1, 0, 300000), "old1.bin is damaged"
+        assert v.data("/exfat1/old2.bin")[:12345] == pattern(2, 0, 12345), "old2.bin is damaged"
+        # fsck.exfat 1.2 leaves lost clusters marked used; nothing else.
+        assert all("nothing uses them" in x for x in v.faults), "\n".join(v.faults)
+    return ["not written to again until checked; repaired, files from before intact (%d files)" % sum(x is not None for x in v.files.values())]
+
+
 def main():
     names = [a for a in sys.argv[1:] if not a.startswith("-")]
-    tests = {"admin": admin, "performance": performance, "user": user, "sleep": sleep}
+    tests = {"admin": admin, "performance": performance, "user": user, "sleep": sleep, "pulled": pulled}
     if os.geteuid() or any(n not in tests for n in names):
         sys.exit(__doc__)
     if "--no-build" not in sys.argv:

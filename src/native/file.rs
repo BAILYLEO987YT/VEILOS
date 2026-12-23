@@ -359,8 +359,9 @@ pub fn sync(sub: &VeilSubsystem, handle: Handle) -> Result<Status, Status> {
         f.shared.clone()
     };
     let r = crate::sched::kthread::with_write_policy(crate::sched::kthread::WRITE_THROUGH, || shared.sync());
-    crate::fs::block::flush_all();
-    r.map(|()| status::OK).map_err(vfs_status)
+    let flushed = crate::fs::block::flush_all();
+    r.map_err(vfs_status)?;
+    if flushed { Ok(status::OK) } else { Err(status::IO_ERROR) }
 }
 
 /// veil_file_scratch(path, path_len).
