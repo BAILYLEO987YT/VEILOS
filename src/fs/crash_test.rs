@@ -6,7 +6,8 @@
 // volume at `/` through the VFS, as programs would, while QEMU records the
 // disk's writes or is killed. What to do comes from /CRASH.CFG on the volume:
 // "sec" or "perf" to churn in that mode until the end, "bench" to time each
-// kind of operation in both and stop. Whole files carry their own checksum,
+// kind of operation in both and stop, "off" to churn a little and power off,
+// "install DISK" or "update DISK" to run the installer and power off. Whole files carry their own checksum,
 // so the test can tell an old or new file from a mixture. Never in a normal
 // build.
 
@@ -54,11 +55,21 @@ pub fn start() {
             }
             crate::serial_println!("[CRASHTEST] bench done");
         }
+        c if c.starts_with("install ") || c.starts_with("update ") => {
+            let (what, disk) = c.split_once(' ').unwrap_or((c, ""));
+            let r = if what == "install" { crate::sys::install::start(disk) } else { crate::sys::install::start_update(disk) };
+            crate::serial_println!("[CRASHTEST] {} {}: {:?}", what, disk, r);
+            while r.is_ok() && !crate::sys::install::state().starts_with("DONE") && !crate::sys::install::state().starts_with("FAILED") {
+                crate::sched::kthread::yield_now();
+            }
+            crate::vsh::shell::power_off();
+        }
         _ => {
             mode(if cfg == "perf" { PolicyMode::Performance } else { PolicyMode::Security });
-            if let Err(e) = churn() {
+            if let Err(e) = churn(if cfg == "off" { 300 } else { u64::MAX }) {
                 crate::serial_println!("[CRASHTEST] FAILED: {:?}", e);
             }
+            crate::vsh::shell::power_off();
         }
     });
 }
@@ -108,11 +119,9 @@ fn bench(m: PolicyMode) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn churn() -> Result<(), VfsError> {
+fn churn(operations: u64) -> Result<(), VfsError> {
     VFS.create_dir("/crash")?;
-    let mut n = 0u64;
-    loop {
-        n += 1;
+    for n in 1..=operations {
         let r = n.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32;
         let dir = format!("/crash/d{}", r % 5);
         VFS.create_dir(&dir)?;
@@ -142,4 +151,5 @@ fn churn() -> Result<(), VfsError> {
         }
         crate::sched::kthread::yield_if_slice_used(10);
     }
+    Ok(())
 }

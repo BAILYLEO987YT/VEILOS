@@ -509,11 +509,12 @@ impl FatFileSystem {
         let mut told = None;
         if let Some(why) = why {
             crate::serial_println!("[FAT] checking the volume: {}", why);
+            let t = crate::arch::time::now_ms();
             let r = crate::fs::fat_check::run(self, dev).unwrap_or_else(|e| {
                 crate::serial_println!("[FAT] the check stopped: {:?}", e);
                 crate::fs::fat_check::Report::default()
             });
-            crate::serial_println!("[FAT] checked {} files in {} folders: {} problem(s)", r.files, r.dirs, r.problems);
+            crate::serial_println!("[FAT] checked {} files in {} folders: {} problem(s), {} ms", r.files, r.dirs, r.problems, crate::arch::time::now_ms() - t);
             st.suspect = !r.complete;
             self.free.store(if r.complete { r.free } else { UNCOUNTED }, Ordering::Relaxed);
             if r.problems > 0 {

@@ -57,6 +57,11 @@ pub mod security {
         pub const MESH_SHARED: &str = "/home/shared";
     }
 }
+pub mod arch {
+    pub mod time {
+        pub fn now_ms() -> u64 { 0 }
+    }
+}
 pub mod sched {
     pub mod kthread {
         pub const WRITE_THROUGH: u8 = 1;
