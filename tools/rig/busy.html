@@ -24,22 +24,39 @@
   addEventListener('error', e => say('tab', tab, 'WRONG', e.message));
   const digest = async data => new Uint8Array(await crypto.subtle.digest('SHA-256', data)).join();
   const done = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error) });
+  // Something that doesn't come back is named, once.
+  let step, since = 0, named;
+  const at = what => { step = what; since = performance.now() };
+  setInterval(() => {
+    if (since && performance.now() - since > 45000 && named !== since) {
+      named = since;
+      say('tab', tab, 'waits for', step);
+    }
+  }, 5000);
   (async () => {
+    at('opening the database');
     const opening = indexedDB.open('busy' + tab, 1);
     opening.onupgradeneeded = () => opening.result.createObjectStore('kept');
     const db = await done(opening);
     let first;
     for (let round = 1; ; round++) {
-      const data = await (await fetch('download.bin?' + tab + '.' + round, { cache: 'no-store' })).arrayBuffer();
+      at('an answer, round ' + round);
+      const answer = await fetch('download.bin?' + tab + '.' + round, { cache: 'no-store' });
+      at('the data, round ' + round);
+      const data = await answer.arrayBuffer();
+      at('a digest, round ' + round);
       const sum = await digest(data);
+      at('storing, round ' + round);
       first ??= sum;
       const write = db.transaction('kept', 'readwrite');
       write.objectStore('kept').put(data, 'data');
       await new Promise((yes, no) => { write.oncomplete = yes; write.onabort = () => no(write.error) });
+      at('reading back, round ' + round);
       const back = await digest(await done(db.transaction('kept').objectStore('kept').get('data')));
       if (sum !== first || back !== first) throw Error('round ' + round + ' differs');
       $('says').textContent = 'Tab ' + tab + ', round ' + round;
       say('tab', tab, 'round', round);
+      since = 0;
       await new Promise(next => setTimeout(next, 10000));
     }
   })().catch(e => say('tab', tab, 'WRONG', e.message));
