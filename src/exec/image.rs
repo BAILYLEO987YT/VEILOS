@@ -13,7 +13,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::exec::executable::ImportedDll;
+use crate::exec::executable::{ImportedDll, MAX_IMPORTS, MAX_NAME};
 
 const PAGE: u64 = 4096;
 
@@ -33,29 +33,45 @@ pub struct Sec {
     pub chars: u32,
 }
 
+impl Sec {
+    /// Does any of it lie in the page at `rva`? In 64 bits: a section may
+    /// claim to reach past what 32 hold.
+    pub fn on_page(&self, rva: u32) -> bool {
+        let (lo, page) = (self.va as u64, rva as u64);
+        let end = (lo + self.vsize.max(self.raw_size) as u64).next_multiple_of(PAGE);
+        lo < page + PAGE && page < end
+    }
+}
+
 // -----| pages, from the file |-----
 
-/// The contents of the page at `rva` into `bytes` (zeroed): headers and
-/// sections from the file, moved by `delta`.
-pub fn fill_page(file: &impl ImageFile, headers: u32, sections: &[Sec], delta: u64, relocs: &BTreeMap<u32, (u64, u32)>, rva: u32, bytes: &mut [u8]) {
+/// Per page RVA: where its relocation entries are in the file, and how many.
+pub type Relocs = BTreeMap<u32, (u64, u32)>;
+
+/// Relocation entries one page can have: an entry for each of its bytes, and
+/// one to pad the block. A block that claims more is damaged (and reading
+/// it, when the page faults, would take what memory it claims).
+const MAX_ENTRIES: u32 = PAGE as u32 + 1;
+/// Blocks in a table: one for each page 32 bits reach.
+const MAX_BLOCKS: u32 = 1 << 20;
+
+/// The contents of the page at `rva` into `bytes` (a zeroed page): headers
+/// and sections from the file, moved by `delta`.
+pub fn fill_page(file: &impl ImageFile, headers: u32, sections: &[Sec], delta: u64, relocs: &Relocs, rva: u32, bytes: &mut [u8]) {
     if rva < headers {
         let n = (headers - rva).min(PAGE as u32) as usize;
         let _ = file.read_at(rva as u64, &mut bytes[..n]);
     }
-    for s in sections {
-        let span = s.vsize.max(s.raw_size);
-        let (lo, hi) = (s.va, s.va.saturating_add(span));
-        if rva + PAGE as u32 <= lo || rva >= (hi as u64).next_multiple_of(PAGE) as u32 {
-            continue;
-        }
+    let page = rva as u64;
+    for s in sections.iter().filter(|s| s.on_page(rva)) {
         // Only what's in the file; the rest stays zero.
         let raw = if s.vsize != 0 { s.raw_size.min(s.vsize) } else { s.raw_size };
-        let start = lo.max(rva);
-        let end = (lo + raw).min(rva + PAGE as u32);
+        let lo = s.va as u64;
+        let start = lo.max(page);
+        let end = (lo + raw as u64).min(page + PAGE);
         if start < end {
-            let at = (start - rva) as usize;
-            let from = s.raw_ptr as u64 + (start - lo) as u64;
-            let _ = file.read_at(from, &mut bytes[at..at + (end - start) as usize]);
+            let from = s.raw_ptr as u64 + (start - lo);
+            let _ = file.read_at(from, &mut bytes[(start - page) as usize..(end - page) as usize]);
         }
     }
     if delta != 0 {
@@ -64,23 +80,26 @@ pub fn fill_page(file: &impl ImageFile, headers: u32, sections: &[Sec], delta: u
 }
 
 fn rva_to_file(sections: &[Sec], rva: u32) -> Option<u64> {
-    sections.iter().find(|s| rva >= s.va && rva < s.va + s.raw_size).map(|s| s.raw_ptr as u64 + (rva - s.va) as u64)
+    sections.iter().find(|s| rva >= s.va && rva - s.va < s.raw_size).map(|s| s.raw_ptr as u64 + (rva - s.va) as u64)
 }
 
 /// Walk the relocation table once for where each page's entries are.
-pub fn index_relocs(file: &impl ImageFile, sections: &[Sec], dir: Option<(u32, u32)>) -> BTreeMap<u32, (u64, u32)> {
+pub fn index_relocs(file: &impl ImageFile, sections: &[Sec], dir: Option<(u32, u32)>) -> Relocs {
     let mut index = BTreeMap::new();
     let Some((rva, size)) = dir else { return index };
     let Some(start) = rva_to_file(sections, rva) else { return index };
     let mut off = 0u64;
-    while off + 8 <= size as u64 {
+    for _ in 0..MAX_BLOCKS {
+        if off + 8 > size as u64 {
+            break;
+        }
         let mut h = [0u8; 8];
         if !matches!(file.read_at(start + off, &mut h), Some(8)) {
             break;
         }
         let page = u32::from_le_bytes(h[0..4].try_into().unwrap());
         let block = u32::from_le_bytes(h[4..8].try_into().unwrap());
-        if block < 8 {
+        if block < 8 || (block - 8) / 2 > MAX_ENTRIES {
             break;
         }
         index.insert(page, (start + off + 8, (block - 8) / 2));
@@ -89,7 +108,7 @@ pub fn index_relocs(file: &impl ImageFile, sections: &[Sec], dir: Option<(u32, u
     index
 }
 
-fn apply_relocs(file: &impl ImageFile, sections: &[Sec], relocs: &BTreeMap<u32, (u64, u32)>, delta: u64, rva: u32, bytes: &mut [u8]) {
+fn apply_relocs(file: &impl ImageFile, sections: &[Sec], relocs: &Relocs, delta: u64, rva: u32, bytes: &mut [u8]) {
     const HIGHLOW: u16 = 3;
     const DIR64: u16 = 10;
     if let Some(&(at, n)) = relocs.get(&rva) {
@@ -146,90 +165,161 @@ fn entries(file: &impl ImageFile, at: u64, n: u32) -> Vec<u16> {
 
 // -----| tables, in the mapped image |-----
 
-/// IMAGE_IMPORT_DESCRIPTORs of the image at `base`.
-pub fn read_imports(base: u64, dir: u32) -> Vec<ImportedDll> {
-    let mut out = Vec::new();
-    if dir == 0 {
-        return out;
-    }
-    let mut at = base + dir as u64;
-    loop {
-        let (oft, name, ft) = (read_u32(at), read_u32(at + 12), read_u32(at + 16));
-        if name == 0 && ft == 0 {
-            return out;
-        }
-        out.push(ImportedDll { name: read_cstr(base + name as u64), original_first_thunk: oft, first_thunk: ft });
-        at += 20;
-    }
+/// An image mapped at `base`, `size` bytes (its SizeOfImage). Every read is
+/// checked to be inside: an RVA or address in its tables may be anything,
+/// and what lies past the image is another module's, not there (the kernel
+/// would fault, with no program to end if it's still being loaded), or the
+/// kernel's own.
+#[derive(Clone, Copy)]
+pub struct Mapped {
+    pub base: u64,
+    pub size: u64,
 }
 
-/// An export's RVA by name: export names are sorted, so a binary search touches
-/// only a few pages of even a very large table.
-pub fn export_by_name(base: u64, dir: u32, name: &str) -> Option<u32> {
-    if dir == 0 {
-        return None;
+/// A module's thread-local storage, its places checked to be in the image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tls {
+    /// The template's data (start, end), and the zeros after it.
+    pub start: u64,
+    pub end: u64,
+    pub zero_fill: u64,
+    /// Where the module's index goes; 0 for nowhere.
+    pub index: u64,
+    pub callbacks: Vec<u64>,
+}
+
+impl Mapped {
+    /// The address of `len` bytes at `rva`, if they are all in the image.
+    pub fn at(&self, rva: u64, len: u64) -> Option<u64> {
+        (rva.checked_add(len)? <= self.size).then(|| self.base + rva)
     }
-    let d = base + dir as u64;
-    let (functions, names, ordinals) = (read_u32(d + 28), read_u32(d + 32), read_u32(d + 36));
-    let (mut lo, mut hi) = (0u64, read_u32(d + 24) as u64);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let candidate = read_cstr(base + read_u32(base + names as u64 + mid * 4) as u64);
-        match candidate.as_str().cmp(name) {
-            core::cmp::Ordering::Equal => {
-                let ord = unsafe { core::ptr::read_unaligned((base + ordinals as u64 + mid * 2) as *const u16) } as u64;
-                return Some(read_u32(base + functions as u64 + ord * 4));
+
+    /// Are the `len` bytes at the address `addr` in the image?
+    fn holds(&self, addr: u64, len: u64) -> bool {
+        addr.checked_sub(self.base).is_some_and(|rva| self.at(rva, len).is_some())
+    }
+
+    pub fn u16(&self, rva: u64) -> Option<u16> {
+        // SAFETY (here and below): `at` checked it is in the image, whose
+        // pages are there or come in when touched.
+        self.at(rva, 2).map(|a| unsafe { core::ptr::read_unaligned(a as *const u16) })
+    }
+
+    pub fn u32(&self, rva: u64) -> Option<u32> {
+        self.at(rva, 4).map(|a| unsafe { core::ptr::read_unaligned(a as *const u32) })
+    }
+
+    pub fn u64(&self, rva: u64) -> Option<u64> {
+        self.at(rva, 8).map(|a| unsafe { core::ptr::read_unaligned(a as *const u64) })
+    }
+
+    /// Write 8 bytes at `rva`; false (nothing written) outside the image.
+    pub fn set_u64(&self, rva: u64, v: u64) -> bool {
+        self.at(rva, 8).map(|a| unsafe { core::ptr::write_unaligned(a as *mut u64, v) }).is_some()
+    }
+
+    /// The NUL-terminated ASCII string at `rva` (its first `MAX_NAME`
+    /// bytes); None if it starts or runs outside the image.
+    pub fn cstr(&self, rva: u64) -> Option<String> {
+        let mut s = String::new();
+        for i in 0..MAX_NAME as u64 {
+            let b = self.at(rva + i, 1).map(|a| unsafe { core::ptr::read(a as *const u8) })?;
+            if b == 0 {
+                break;
             }
-            core::cmp::Ordering::Less => lo = mid + 1,
-            core::cmp::Ordering::Greater => hi = mid,
+            s.push(b as char);
+        }
+        Some(s)
+    }
+
+    /// (rva, size) of data directory `index`.
+    fn data_dir(&self, index: u64) -> Option<(u32, u32)> {
+        let d = self.u32(0x3C)? as u64 + 24 + 112 + index * 8;
+        Some((self.u32(d)?, self.u32(d + 4)?))
+    }
+
+    /// The IMAGE_IMPORT_DESCRIPTORs at `dir` (0: none).
+    pub fn imports(&self, dir: u32) -> Result<Vec<ImportedDll>, &'static str> {
+        const BAD: &str = "the import table runs outside the image";
+        let mut out = Vec::new();
+        if dir == 0 {
+            return Ok(out);
+        }
+        let mut at = dir as u64;
+        loop {
+            let (oft, name, ft) = (self.u32(at).ok_or(BAD)?, self.u32(at + 12).ok_or(BAD)?, self.u32(at + 16).ok_or(BAD)?);
+            if name == 0 && ft == 0 {
+                return Ok(out);
+            }
+            if out.len() == MAX_IMPORTS {
+                return Err("too many imported DLLs");
+            }
+            out.push(ImportedDll { name: self.cstr(name as u64).ok_or(BAD)?, original_first_thunk: oft, first_thunk: ft });
+            at += 20;
         }
     }
-    None
-}
 
-pub fn export_by_ordinal(base: u64, dir: u32, ordinal: u16) -> Option<u32> {
-    if dir == 0 {
-        return None;
-    }
-    let d = base + dir as u64;
-    let (ord_base, count, functions) = (read_u32(d + 16), read_u32(d + 20), read_u32(d + 28));
-    let i = (ordinal as u32).checked_sub(ord_base)?;
-    if i >= count {
-        return None;
-    }
-    Some(read_u32(base + functions as u64 + i as u64 * 4)).filter(|&rva| rva != 0)
-}
-
-pub fn read_u32(addr: u64) -> u32 {
-    unsafe { core::ptr::read_unaligned(addr as *const u32) }
-}
-pub fn read_u64(addr: u64) -> u64 {
-    unsafe { core::ptr::read_unaligned(addr as *const u64) }
-}
-pub fn write_u64(addr: u64, v: u64) {
-    unsafe { core::ptr::write_unaligned(addr as *mut u64, v) }
-}
-
-/// A NUL-terminated ASCII string in mapped memory (at most 512 bytes).
-pub fn read_cstr(addr: u64) -> String {
-    let mut s = String::new();
-    for i in 0..512 {
-        let b = unsafe { *((addr + i) as *const u8) };
-        if b == 0 {
-            break;
+    /// An export's RVA by name: export names are sorted, so a binary search touches
+    /// only a few pages of even a very large table.
+    pub fn export_by_name(&self, dir: u32, name: &str) -> Option<u32> {
+        if dir == 0 {
+            return None;
         }
-        s.push(b as char);
+        let d = dir as u64;
+        let (functions, names, ordinals) = (self.u32(d + 28)? as u64, self.u32(d + 32)? as u64, self.u32(d + 36)? as u64);
+        let (mut lo, mut hi) = (0u64, self.u32(d + 24)? as u64);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let candidate = self.cstr(self.u32(names + mid * 4)? as u64)?;
+            match candidate.as_str().cmp(name) {
+                core::cmp::Ordering::Equal => {
+                    let ord = self.u16(ordinals + mid * 2)? as u64;
+                    return self.u32(functions + ord * 4);
+                }
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
     }
-    s
-}
 
-/// Offset of the optional header in a mapped or file image.
-fn opt_header(image: u64) -> u64 {
-    image + read_u32(image + 0x3C) as u64 + 24
-}
+    pub fn export_by_ordinal(&self, dir: u32, ordinal: u16) -> Option<u32> {
+        if dir == 0 {
+            return None;
+        }
+        let d = dir as u64;
+        let (ord_base, count, functions) = (self.u32(d + 16)?, self.u32(d + 20)?, self.u32(d + 28)?);
+        let i = (ordinal as u32).checked_sub(ord_base)?;
+        if i >= count {
+            return None;
+        }
+        self.u32(functions as u64 + i as u64 * 4).filter(|&rva| rva != 0)
+    }
 
-/// (rva, size) of data directory `index` of a mapped image.
-pub fn data_dir(base: u64, index: usize) -> (u32, u32) {
-    let d = opt_header(base) + 112 + index as u64 * 8;
-    (read_u32(d), read_u32(d + 4))
+    /// The image's TLS directory, if it has one. It holds addresses, not
+    /// RVAs (relocated with the rest): the loader copies the template into
+    /// the program's memory and writes the index, so both must be the
+    /// image's own.
+    pub fn tls(&self) -> Result<Option<Tls>, &'static str> {
+        const BAD: &str = "the TLS directory points outside the image";
+        const DIR_TLS: u64 = 9;
+        let Some((rva, _)) = self.data_dir(DIR_TLS).filter(|&(rva, size)| rva != 0 && size >= 40) else { return Ok(None) };
+        let field = |i: u64| self.u64(rva as u64 + i * 8).ok_or(BAD);
+        let (start, end, index, callbacks) = (field(0)?, field(1)?, field(2)?, field(3)?);
+        let zero_fill = self.u32(rva as u64 + 32).ok_or(BAD)? as u64;
+        if (end > start && !self.holds(start, end - start)) || (index != 0 && !self.holds(index, 4)) {
+            return Err(BAD);
+        }
+        let mut list = Vec::new();
+        if callbacks != 0 {
+            let at = callbacks.checked_sub(self.base).ok_or(BAD)?;
+            for k in 0..64 {
+                match self.u64(at.saturating_add(k * 8)).ok_or(BAD)? {
+                    0 => break,
+                    cb => list.push(cb),
+                }
+            }
+        }
+        Ok(Some(Tls { start, end, zero_fill, index, callbacks: list }))
+    }
 }

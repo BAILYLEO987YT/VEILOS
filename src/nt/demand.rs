@@ -43,7 +43,7 @@ enum Backing {
         delta: u64,
         /// Per page RVA: where its relocation entries are in the file, and
         /// how many. Empty if the image didn't move.
-        relocs: BTreeMap<u32, (u64, u32)>,
+        relocs: image::Relocs,
         /// Linked: pages take their sections' protection, not read-write.
         linked: AtomicBool,
     },
@@ -407,9 +407,7 @@ fn image_flags(sections: &[Sec], rva: u32, linked: bool) -> PageTableFlags {
     }
     let (mut w, mut x) = (false, false);
     for s in sections {
-        let span = s.vsize.max(s.raw_size);
-        let (lo, hi) = (s.va, s.va.saturating_add(span));
-        if rva + PAGE as u32 <= lo || rva >= (hi as u64).next_multiple_of(PAGE) as u32 {
+        if !s.on_page(rva) {
             continue;
         }
         w |= s.chars & SCN_MEM_WRITE != 0;

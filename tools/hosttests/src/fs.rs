@@ -1,0 +1,10 @@
+#[path = "../../../src/fs/block.rs"]
+pub mod block;
+#[path = "../../../src/fs/exfat.rs"]
+pub mod exfat;
+#[path = "../../../src/fs/fat.rs"]
+pub mod fat;
+#[path = "../../../src/fs/ntfs.rs"]
+pub mod ntfs;
+#[path = "../../../src/fs/vfs.rs"]
+pub mod vfs;

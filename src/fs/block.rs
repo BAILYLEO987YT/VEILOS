@@ -402,6 +402,12 @@ pub fn forget_writer(pid: u32) {
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// tools/hosttests: drop the disks a test made.
+#[cfg(not(target_os = "none"))]
+pub fn forget_disks() {
+    DISKS.lock().clear();
+}
+
 /// Write every disk's dirty sectors now (FlushFileBuffers, power-off,
 /// leaving Performance Mode).
 pub fn flush_all() {
