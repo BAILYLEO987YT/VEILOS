@@ -389,11 +389,13 @@ pub fn drain_session_events() {
 pub const APPS: &[&str] = &[
     "files", "terminal", "clipboard", "mesh", "launcher", "apps", "editor",
     // The taskbar's Search, volume, network and clock (SHELL.VSH).
-    "search", "volume", "network_settings", "calendar",
+    "search", "volume", "network_settings", "battery", "calendar",
     // The notification centre (the clock and the tray's count open it).
     "notifications",
     // Logs (userland::log_viewer).
     "logs",
+    // The music player (userland::music_player).
+    "music",
     // The Task Manager (userland::task_manager).
     "taskmgr",
     // The tray's keyboard layout (the next one).
@@ -1110,6 +1112,13 @@ pub fn pump(ms: u64) -> bool {
         // DHCP and changes), once a second.
         if now_sec != LAST_NET_SEC.swap(now_sec, Ordering::Relaxed) {
             let (addr, dns) = net_texts();
+            // The battery beside it (acpi.rs), once a second too.
+            let power = crate::sys::acpi::status();
+            eng.set_global("BATTERY_PRESENT", VValue::Boolean(power.battery.is_some()));
+            if let Some(b) = &power.battery {
+                eng.set_global("BATTERY_LEVEL", VValue::Integer(b.percent as i64));
+                eng.set_global("BATTERY_CHARGING", VValue::Boolean(b.charging));
+            }
             eng.set_global("NET_ADDRESS", VValue::String(addr));
             eng.set_global("NET_DNS", VValue::String(dns));
         }
@@ -1159,7 +1168,7 @@ pub fn pump(ms: u64) -> bool {
     // flyouts, Search or the notification centre, which have their own).
     let to_window = actions.iter().any(|a| match a {
         OsAction::Launch(app) => !matches!(app.as_str(),
-            "volume" | "network_settings" | "keyboard" | "search" | "calendar" | "notifications"),
+            "volume" | "network_settings" | "battery" | "keyboard" | "search" | "calendar" | "notifications"),
         OsAction::Open(_) | OsAction::Focus(_) | OsAction::Toggle(_) | OsAction::Terminal(..)
             | OsAction::Lock => true,
         OsAction::Shutdown | OsAction::Restart | OsAction::Sleep | OsAction::PinMenu(_) => false,
@@ -1207,6 +1216,7 @@ fn run_action(a: OsAction) {
                 // The tray's flyouts (gui::flyout).
                 "volume" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Volume),
                 "network_settings" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Network),
+                "battery" => crate::gui::flyout::toggle(crate::gui::flyout::Flyout::Battery),
                 // The tray's keyboard layout: the next one, as Win+Space.
                 "keyboard" => { let _ = crate::sys::keyboard_layout::next(); }
                 // The launcher: an open one is reused.
@@ -1236,6 +1246,7 @@ fn run_action(a: OsAction) {
                 // at its top (as the clock's flyout does on Windows).
                 "calendar" | "notifications" => crate::gui::notif_center::toggle(),
                 "logs" => crate::userland::log_viewer::open(None),
+                "music" => crate::userland::music_player::open(None),
                 "taskmgr" => crate::userland::task_manager::open(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
@@ -1296,6 +1307,7 @@ pub fn save_for_power_off() {
     crate::security::mode::flush_audit(0);
     crate::native::log::flush(0);
     crate::fs::block::flush_all();
+    crate::fs::vfs::VFS.settle_all();
 }
 
 /// Power-off: ACPI S5 (power.rs), then the emulators' fixed ports. If the

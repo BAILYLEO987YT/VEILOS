@@ -1,0 +1,14 @@
+[package]
+name = "zip_test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not part of the kernel's build: tools/zip_test/run.sh builds and runs it,
+# from outside the repo (the kernel's .cargo/config.toml is for bare metal).
+[workspace]
+
+# As the kernel is built: a sum that overflows is a panic.
+[profile.release]
+debug-assertions = true
+overflow-checks = true

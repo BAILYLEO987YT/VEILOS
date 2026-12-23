@@ -1432,6 +1432,10 @@ pub fn elevated() -> bool {
 /// LOCK ORDER: takes SESSION, releases it, then takes USER_DB. Callers must
 /// hold neither.
 pub fn authorize(action: Action) -> Result<(), &'static str> {
+    // A command from a paired PC isn't from whoever is signed in here.
+    if crate::security::access::REMOTE.load(Ordering::Acquire) {
+        return Err("not allowed from another machine");
+    }
     let (me, logged_in) = {
         let s = SESSION.lock();
         (s.username.clone(), s.logged_in)

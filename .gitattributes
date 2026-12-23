@@ -5,3 +5,4 @@
 *.ref binary
 # Device firmware (storage/lib/firmware): bytes.
 *.ucode binary
+storage/lib/firmware/**/*.bin binary
