@@ -107,6 +107,13 @@ pub fn stop_drawing() {
     DRAWING.store(false, Ordering::Release);
 }
 
+/// The recovery screen is done with the framebuffer (sys/recovery): the
+/// console has it again, cleared.
+pub fn resume_drawing() {
+    DRAWING.store(true, Ordering::Release);
+    VGA_WRITER.lock().clear_screen();
+}
+
 const CELL_W: usize = 8;
 const CELL_H: usize = 10;
 const MAX_COLS: usize = 240;
@@ -223,7 +230,7 @@ impl Writer {
     }
 }
 
-fn put_pixel(fb: &FirmwareFb, x: usize, y: usize, rgb: u32) {
+pub fn put_pixel(fb: &FirmwareFb, x: usize, y: usize, rgb: u32) {
     if x >= fb.width || y >= fb.height {
         return;
     }

@@ -883,7 +883,7 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
     "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH",
+    "DRIVER", "INSTALL", "UPDATE", "CRASH", "RECOVERY",
 ];
 
 /// A command sent by another machine on the mesh (net/distributed.rs exec
@@ -915,7 +915,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "RECOVERY",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -1308,6 +1308,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
+            history.push(String::from("          RECOVERY  RECOVERY SAFE  (restart in safe mode)  RECOVERY DRIVERS  RECOVERY DRIVER <name> ON|OFF"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
@@ -2921,6 +2922,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 }
             }
         }
+        // Failed starts, safe mode, drivers turned off (sys/recovery).
+        "RECOVERY" => crate::sys::recovery::terminal(&typed[1..], history),
         "REBOOT" | "RESTART" => {
             // Saves like power-off, then resets (power.rs). A method name
             // tries only that one, then the triple fault.

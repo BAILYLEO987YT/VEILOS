@@ -5511,6 +5511,9 @@ pub fn init() {
 /// Load and execute /config.vsh, then fire the 'start' event.
 /// Called exactly once from gui_refresh_task() after the VFS is mounted.
 pub fn load_config_vsh() {
+    if crate::sys::recovery::safe_mode() {
+        return crate::sys::recovery::start_safe_shell();
+    }
     let config_bytes = crate::fs::vfs::VFS.read_file("/config.vsh");
     match config_bytes {
         Ok(bytes) => {

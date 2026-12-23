@@ -10,6 +10,7 @@ pub mod install;
 pub mod klog;
 pub mod mce;
 pub mod power;
+pub mod recovery;
 pub mod sleep;
 pub mod wakevga;
 pub mod sampler;
