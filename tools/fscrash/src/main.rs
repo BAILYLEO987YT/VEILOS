@@ -34,6 +34,11 @@ pub use shims::{arch, drivers, gui, mm, net, nt, sched, security, sys, vsh};
 
 pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/fs.rs"));
+    /// Turning writing on for other disks: never here.
+    pub mod volume_writes {
+        pub fn settle(_: bool) -> bool { true }
+        pub fn end_disk(_: &str) {}
+    }
     macro_rules! none {
         ($($m:ident)*) => { $(pub mod $m {
             pub fn detect(_: &dyn crate::fs::vfs::BlockDevice) -> Option<Box<dyn crate::fs::vfs::FileSystem>> { None }
