@@ -498,6 +498,11 @@ impl Disk {
     /// (dirty ones in particular) win over what's on the disk.
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
+        // Where to read can come from the disk itself (a partition table).
+        if lba.checked_add(count as u64).is_none_or(|end| end > self.sectors) {
+            crate::serial_println!("[BLOCK] disk {}: read past its end: {} + {} > {}", self.name, lba, count, self.sectors);
+            return false;
+        }
         let cacheable = count <= CACHEABLE_READ_SECTORS;
         let mut d = self.inner.lock();
 
@@ -817,6 +822,10 @@ pub fn root_mounted() -> bool {
 
 /// Does this filesystem carry the VEILOS marker? Reads only.
 fn is_veilos_volume(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition) -> bool {
+    // A sentence or two; a disk that says more isn't asked for all of it.
+    if fs.stat(device, VOLUME_MARKER).is_none_or(|s| s.is_dir || s.size > 64 * 1024) {
+        return false;
+    }
     match fs.read_file(device, VOLUME_MARKER) {
         Ok(data) => data.starts_with(MARKER_MAGIC),
         Err(_) => false,
