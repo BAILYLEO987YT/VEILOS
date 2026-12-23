@@ -119,6 +119,8 @@ pub struct PeerInfo {
 struct Session {
     initiator: bool,
     r: Records,
+    /// Still being opened through another node (mesh_relay.rs).
+    opening: Option<crate::net::mesh_relay::Opening>,
     hs: Option<Handshake>,
     t: Option<Transport>,
     ip: Ipv4Address,
@@ -176,6 +178,7 @@ impl Session {
         Ok(Self {
             initiator,
             r: Records::new(handle),
+            opening: None,
             hs: Some(hs),
             t: None,
             ip,
@@ -294,7 +297,7 @@ impl Session {
             let (hash, rs) = (t.hash, t.remote_static);
             let peer = self.read_identity(&pt, &hash, &rs).ok_or("the other node's identity didn't check out")?;
             if mesh_trust::identity().map(|me| me == peer.id).unwrap_or(false) {
-                return Err("that's this node");
+                return Err("it has this PC's own identity (a copied disk?): MESH RESET on one of them");
             }
             crate::serial_println!("[MESH] pairing with {} ({}): code {}", peer.name, peer.id.fingerprint(), format_code(self.code.unwrap_or(0)));
             self.peer = Some(peer);
@@ -324,6 +327,13 @@ impl Session {
     /// Ok(true): both people confirmed (the caller saves the pairing, with
     /// the network lock let go).
     fn drive(&mut self, stack: &mut NetworkStack) -> Result<bool, &'static str> {
+        if let Some(o) = self.opening.as_mut() {
+            let late = now().saturating_sub(self.started) > HANDSHAKE_TIMEOUT_MS;
+            if !o.drive(stack).map_err(|_| "couldn't reach it through the other PC")? && !late {
+                return Ok(false);
+            }
+            self.opening = None;
+        }
         if self.initiator && !self.sent_msg1 && stack.tcp_may_send(self.r.handle) {
             let c = commit(&self.n_mine);
             let m1 = self.hs.as_mut().ok_or("handshake failed")?.write_message(&c).map_err(|_| "handshake failed")?;
@@ -365,8 +375,9 @@ impl Session {
     }
 }
 
-/// Start pairing with the node at `ip` (this side initiates).
-pub fn start(ip: Ipv4Address) -> Result<(), &'static str> {
+/// Start pairing with the node at `ip` (this side initiates), or through
+/// another node, if that's the way to it. `key`: the one it announces.
+pub fn start(ip: Ipv4Address, key: Option<[u8; 32]>) -> Result<(), &'static str> {
     may_manage()?;
     mesh_trust::identity()?;
     let me = local();
@@ -376,14 +387,25 @@ pub fn start(ip: Ipv4Address) -> Result<(), &'static str> {
     }
     let mut net = NETWORK.lock();
     let stack = net.as_mut().ok_or("the network isn't up")?;
-    let h = stack.open_tcp(0).map_err(|_| "couldn't open a connection")?;
-    let remote = IpEndpoint::new(IpAddress::Ipv4(ip), PAIR_PORT);
-    if stack.tcp_connect(h, remote, crate::net::distributed::next_ephemeral_port()).is_err() {
-        stack.close_socket(h);
-        return Err("couldn't connect");
-    }
+    let through = key.and_then(|k| Some((k, crate::net::mesh_relay::route(&k)?)));
+    let (h, opening) = match through {
+        Some((k, via)) => {
+            let o = crate::net::mesh_relay::Opening::connect(stack, via, k, PAIR_PORT).map_err(|_| "couldn't connect")?;
+            (o.handle(), Some(o))
+        }
+        None => {
+            let h = stack.open_tcp(0).map_err(|_| "couldn't open a connection")?;
+            let remote = IpEndpoint::new(IpAddress::Ipv4(ip), PAIR_PORT);
+            if stack.tcp_connect(h, remote, crate::net::distributed::next_ephemeral_port()).is_err() {
+                stack.close_socket(h);
+                return Err("couldn't connect");
+            }
+            (h, None)
+        }
+    };
     match Session::new(true, h, ip, me) {
-        Ok(s) => {
+        Ok(mut s) => {
+            s.opening = opening;
             if let Some(mut old) = g.take() {
                 old.close(stack);
             }

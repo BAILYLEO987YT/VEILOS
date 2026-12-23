@@ -36,9 +36,9 @@ use zeroize::Zeroize;
 
 use crate::net::noise::KeyPair;
 
-const NODE_KEY_PATH: &str = "/etc/keys/node.key";
+pub const NODE_KEY_PATH: &str = "/etc/keys/node.key";
 const NODE_KEY_MAGIC: &[u8; 4] = b"VNK1";
-const PAIRED_PATH: &str = "/etc/keys/mesh_peers.vmp";
+pub const PAIRED_PATH: &str = "/etc/keys/mesh_peers.vmp";
 const PAIRED_MAGIC: &[u8; 4] = b"VMP1";
 /// The most nodes one node keeps paired.
 pub const MAX_PAIRED: usize = 256;
@@ -133,6 +133,26 @@ fn with_keys<R>(f: impl FnOnce(&NodeKeys) -> R) -> Result<R, &'static str> {
         Ok(k) => Ok(f(k)),
         Err(e) => Err(e),
     }
+}
+
+/// Give this node a new identity and forget its pairings (MESH RESET): for a
+/// disk copied from another PC, whose identity came along.
+pub fn reset() -> Result<Identity, &'static str> {
+    use crate::fs::vfs::{VfsError, VFS};
+    {
+        // (Always in this order; nothing else holds both.)
+        let mut keys = KEYS.lock();
+        let mut paired = PAIRED.lock();
+        for path in [PAIRED_PATH, NODE_KEY_PATH] {
+            match VFS.delete_file(path) {
+                Ok(()) | Err(VfsError::FileNotFound) => {}
+                Err(_) => return Err("the old key couldn't be deleted"),
+            }
+        }
+        *paired = Some(Vec::new());
+        *keys = None;
+    }
+    identity()
 }
 
 /// This node's public identity.

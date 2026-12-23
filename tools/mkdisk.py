@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mkdisk.py OUT [--size 8G] [--from storage] [--add HOST=GUEST ...] [--no-marker] [--boot BOOTIMG]
+"""mkdisk.py OUT [--size 8G] [--from storage] [--add HOST=GUEST ...] [--no-marker] [--boot BOOTIMG [--esp SIZE]]
 
 Build a FAT32 disk image holding a folder, for a QEMU run with room to work:
 
@@ -18,6 +18,11 @@ the bootloader's image from tools/build.sh, then this volume as a partition
 after it. A GPT image (veilos-uefi.img) gets a GPT entry of VEILOS's own type
 (VEILOS_TYPE: Windows leaves such a partition alone), an MBR image
 (veilos-bios.img) a FAT32 entry in slot 3. --size is then the volume's size.
+--esp SIZE (at least 34M, with a GPT BOOTIMG) puts the boot files on a new
+FAT32 EFI System Partition of that size at 1 MiB instead of keeping the
+bootloader's own (small, FAT16, at sector 34), for firmware that only takes
+the usual layout. INSTALL's update needs the same layout on both disks, so a
+disk installed without it can't be updated from one made with it.
 QEMU's fat:rw: folder disk is limited to about 500 MB and can't take a rename.
 """
 import argparse
@@ -39,6 +44,7 @@ EOC = 0x0FFFFFFF
 # GPT partition type of a VEILOS system volume (made up for VEILOS; the
 # kernel still goes by VEILOS.VOL, this keeps other systems off it).
 VEILOS_TYPE = "700EFA60-219D-4B2F-9F39-B2EA24D56442"
+ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 MARKER_NAME = "VEILOS.VOL"
 MARKER = (
     b"VEILOS SYSTEM VOLUME\r\n"
@@ -269,9 +275,65 @@ def dir_entry_count(node):
     return n
 
 
-def copy_boot_image(boot, out, size):
+def read_fat16(vol):
+    """The files of a FAT16 volume (the bootloader's), as a Node tree."""
+    spc, reserved, fats, roots = struct.unpack_from("<BHBH", vol, 13)
+    spf, = struct.unpack_from("<H", vol, 22)
+    total = struct.unpack_from("<H", vol, 19)[0] or struct.unpack_from("<I", vol, 32)[0]
+    root = (reserved + fats * spf) * SECTOR
+    data = root + roots * ENTRY
+    clusters = (total * SECTOR - data) // (spc * SECTOR) if spc else 0
+    if not 4085 <= clusters < 65525:
+        sys.exit("the boot image's partition isn't FAT16")
+
+    def chain(c):
+        out = b""
+        while 2 <= c < 0xFFF8:
+            at = data + (c - 2) * spc * SECTOR
+            out += vol[at:at + spc * SECTOR]
+            c, = struct.unpack_from("<H", vol, reserved * SECTOR + c * 2)
+        return out
+
+    def folder(raw):
+        node, long = Node(), {}
+        for i in range(0, len(raw), ENTRY):
+            e = raw[i:i + ENTRY]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5:
+                long = {}
+            elif e[11] == ATTR_LFN:
+                long[e[0] & 0x1F] = e[1:11] + e[14:26] + e[28:32]
+            else:
+                name = b"".join(long[k] for k in sorted(long)).decode("utf-16le").split("\0")[0]
+                long = {}
+                if not name:
+                    base, ext = e[:8].decode("ascii").rstrip(), e[8:11].decode("ascii").rstrip()
+                    name = base + "." + ext if ext else base
+                first, length = struct.unpack_from("<HI", e, 26)
+                if e[11] & 0x08 or name in (".", ".."):
+                    continue
+                if e[11] & ATTR_DIR:
+                    node.children[name.lower()] = (name, folder(chain(first)))
+                else:
+                    node.children[name.lower()] = (name, bytes(chain(first)[:length]))
+        return node
+
+    return folder(vol[root:data])
+
+
+def fill(disk, root):
+    """Write the tree `root` to `disk`; its clusters used."""
+    write_dir(disk, root, disk.alloc(max(1, (dir_entry_count(root) * ENTRY + disk.cb - 1) // disk.cb)), None)
+    used = disk.next - 2
+    disk.finish()
+    return used
+
+
+def copy_boot_image(boot, out, size, esp=0):
     """Copy the bootloader's image to `out` and add a partition for the
-    VEILOS volume after its last one. Returns the volume's byte offset."""
+    VEILOS volume after its last one. With `esp`, its files go to a new EFI
+    System Partition of that many bytes. Returns the volume's byte offset."""
     with open(boot, "rb") as f:
         img = bytearray(f.read())
     if img[510:512] != b"\x55\xAA":
@@ -282,6 +344,17 @@ def copy_boot_image(boot, out, size):
         table = img[entries_lba * SECTOR:entries_lba * SECTOR + count * esize]
         used = [table[i * esize:(i + 1) * esize] for i in range(count) if any(table[i * esize:i * esize + 16])]
         last = max(struct.unpack_from("<Q", e, 40)[0] for e in used)
+        if esp:
+            if len(used) != 1:
+                sys.exit("%s: --esp needs an image with one partition" % boot)
+            first, last = struct.unpack_from("<QQ", used[0], 32)
+            files = read_fat16(bytes(img[first * SECTOR:(last + 1) * SECTOR]))
+            last = 2048 + esp // SECTOR - 1
+            used = [uuid.UUID(ESP_TYPE).bytes_le + uuid.uuid4().bytes_le + struct.pack("<QQQ", 2048, last, 0)
+                    + "EFI system partition".encode("utf-16le").ljust(72, b"\0")]
+            img = img[:SECTOR]
+    elif esp:
+        sys.exit("--esp is for UEFI boot images")
     else:
         parts = [struct.unpack_from("<II", img, 446 + i * 16 + 8) for i in range(4) if img[446 + i * 16 + 4]]
         last = max(s + n - 1 for s, n in parts)
@@ -327,6 +400,8 @@ def copy_boot_image(boot, out, size):
             slot = next(i for i in range(4) if not img[446 + i * 16 + 4])
             f.seek(446 + slot * 16)
             f.write(struct.pack("<B3sB3sII", 0, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff", start, sectors))
+    if esp:
+        fill(Disk(out, esp, 2048 * SECTOR), files)
     return start * SECTOR
 
 
@@ -339,6 +414,7 @@ def main():
     ap.add_argument("--add", action="append", default=[], metavar="HOST=GUEST")
     ap.add_argument("--no-marker", action="store_true", help="a data disk: leave out VEILOS.VOL")
     ap.add_argument("--boot", metavar="BOOTIMG", help="one bootable disk: this image's partitions, then the volume")
+    ap.add_argument("--esp", default="0M", metavar="SIZE", help="with --boot: a new FAT32 EFI System Partition of this size")
     args = ap.parse_args()
 
     root = Node()
@@ -365,12 +441,9 @@ def main():
         root.children[MARKER_NAME.lower()] = (MARKER_NAME, MARKER)
 
     size = parse_size(args.size)
-    base = copy_boot_image(args.boot, args.out, size) if args.boot else 0
+    base = copy_boot_image(args.boot, args.out, size, parse_size(args.esp)) if args.boot else 0
     disk = Disk(args.out, size, base)
-    root_clusters = max(1, (dir_entry_count(root) * ENTRY + disk.cb - 1) // disk.cb)
-    write_dir(disk, root, disk.alloc(root_clusters), None)
-    used = disk.next - 2
-    disk.finish()
+    used = fill(disk, root)
     print("%s: %d MiB used of %d MiB" % (args.out, used * disk.cb >> 20, disk.total * SECTOR >> 20))
 
 

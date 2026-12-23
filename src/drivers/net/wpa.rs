@@ -45,6 +45,7 @@ pub fn prf(key: &[u8], label: &[u8], data: &[u8], len: usize) -> Vec<u8> {
 }
 
 /// The pairwise keys: KCK (16), KEK (16), TK (16).
+#[derive(Clone)]
 pub struct Ptk {
     pub kck: [u8; 16],
     pub kek: [u8; 16],
@@ -125,6 +126,140 @@ pub fn find_gtk(key_data: &[u8]) -> Option<(u8, Vec<u8>)> {
         o += 2 + l;
     }
     None
+}
+
+/// An EAPOL-Key frame (RSN descriptor, version 2) with its MIC.
+pub fn eapol_key(info: u16, replay: u64, nonce: &[u8; 32], key_data: &[u8], kck: &[u8; 16]) -> Vec<u8> {
+    let body_len = 95 + key_data.len();
+    let mut e = Vec::with_capacity(4 + body_len);
+    e.push(1); // 802.1X-2001
+    e.push(3); // EAPOL-Key
+    e.extend_from_slice(&(body_len as u16).to_be_bytes());
+    e.push(2); // RSN key descriptor
+    e.extend_from_slice(&info.to_be_bytes());
+    e.extend_from_slice(&0u16.to_be_bytes()); // key length
+    e.extend_from_slice(&replay.to_be_bytes());
+    e.extend_from_slice(nonce);
+    e.extend_from_slice(&[0; 16]); // IV
+    e.extend_from_slice(&[0; 8]); // RSC
+    e.extend_from_slice(&[0; 8]); // reserved
+    e.extend_from_slice(&[0; 16]); // MIC
+    e.extend_from_slice(&(key_data.len() as u16).to_be_bytes());
+    e.extend_from_slice(key_data);
+    let m = mic(kck, &e);
+    e[81..97].copy_from_slice(&m);
+    e
+}
+
+/// The MIC of a received EAPOL-Key frame is right.
+pub fn mic_ok(e: &[u8], kck: &[u8; 16]) -> bool {
+    let body_len = u16::from_be_bytes([e[2], e[3]]) as usize;
+    // Anyone nearby can send one: it may be too short to hold a MIC.
+    let Some(frame) = e.get(..4 + body_len).filter(|f| f.len() >= 99) else { return false };
+    let mut copy = frame.to_vec();
+    copy[81..97].fill(0);
+    mic(kck, &copy) == e[81..97]
+}
+
+/// Our side of the 4-way and group key handshakes, apart from the card: the
+/// EAPOL frames go in, what to send and which keys to install come out.
+pub struct Handshake {
+    pmk: [u8; 32],
+    ap: [u8; 6],
+    us: [u8; 6],
+    snonce: [u8; 32],
+    rsn_ie: Vec<u8>,
+    /// From message 1, which anyone could have sent: used once a message 3
+    /// proves the access point has the same keys.
+    pending: Option<([u8; 32], Ptk)>,
+    ptk: Option<Ptk>,
+    gtk: Option<(u8, Vec<u8>)>,
+    /// The replay counter of the last frame with a good MIC.
+    replay: Option<u64>,
+}
+
+/// What a frame calls for: send `reply` first, then install the keys.
+#[derive(Default)]
+pub struct Step {
+    pub what: &'static str,
+    pub reply: Option<Vec<u8>>,
+    /// The reply goes out encrypted (the pairwise key is already in).
+    pub encrypt: bool,
+    pub tk: Option<[u8; 16]>,
+    pub gtk: Option<(u8, Vec<u8>)>,
+}
+
+impl Handshake {
+    pub fn new(pmk: [u8; 32], ap: [u8; 6], us: [u8; 6], snonce: [u8; 32], rsn_ie: Vec<u8>) -> Self {
+        Handshake { pmk, ap, us, snonce, rsn_ie, pending: None, ptk: None, gtk: None, replay: None }
+    }
+
+    /// Message 1 has been answered.
+    pub fn begun(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// An EAPOL frame from the access point. None: nothing to do.
+    pub fn handle(&mut self, e: &[u8]) -> Option<Step> {
+        if e.len() < 99 || e[1] != 3 || e[4] != 2 {
+            return None;
+        }
+        let info = u16::from_be_bytes([e[5], e[6]]);
+        let replay = u64::from_be_bytes(e[9..17].try_into().unwrap());
+        let key_data = e.get(99..99 + u16::from_be_bytes([e[97], e[98]]) as usize)?;
+        if info & 7 != 2 {
+            return Some(Step { what: "a key descriptor version we don't know", ..Step::default() });
+        }
+        let (pairwise, ack, has_mic) = (info & 0x08 != 0, info & 0x80 != 0, info & 0x100 != 0);
+        // Each frame has a higher counter than the last, retries included.
+        if !ack || self.replay.is_some_and(|r| replay <= r) {
+            return None;
+        }
+        if pairwise && !has_mic {
+            let anonce: [u8; 32] = e[17..49].try_into().unwrap();
+            let keys = ptk(&self.pmk, &self.ap, &self.us, &anonce, &self.snonce);
+            let reply = eapol_key(0x010A, replay, &self.snonce, &self.rsn_ie, &keys.kck);
+            self.pending = Some((anonce, keys));
+            return Some(Step { what: "1/4 received, sending 2/4", reply: Some(reply), encrypt: self.ptk.is_some(), ..Step::default() });
+        }
+        if !has_mic {
+            return None;
+        }
+        let keys = if pairwise {
+            let (anonce, keys) = self.pending.as_ref()?;
+            if e[17..49] != *anonce {
+                return Some(Step { what: "3/4 isn't from the 1/4 we answered", ..Step::default() });
+            }
+            keys.clone()
+        } else {
+            self.ptk.clone()?
+        };
+        if !mic_ok(e, &keys.kck) {
+            return Some(Step { what: "bad MIC (wrong password?)", ..Step::default() });
+        }
+        let gtk = if info & 0x1000 != 0 { aes_unwrap(&keys.kek, key_data).and_then(|d| find_gtk(&d)) } else { None };
+        if !gtk.as_ref().is_some_and(|(_, k)| k.len() == 16) {
+            return Some(Step { what: "no usable group key", ..Step::default() });
+        }
+        self.replay = Some(replay);
+        let mut step = Step {
+            what: if pairwise { "3/4 ok, sending 4/4" } else { "new group key" },
+            reply: Some(eapol_key(if pairwise { 0x030A } else { 0x0302 }, replay, &[0; 32], &[], &keys.kck)),
+            encrypt: self.ptk.is_some(),
+            ..Step::default()
+        };
+        // Installing a key again would reset its packet numbers, which must
+        // never repeat (the KRACK attack): a key goes in once.
+        if !self.ptk.as_ref().is_some_and(|p| p.tk == keys.tk) {
+            step.tk = Some(keys.tk);
+            self.ptk = Some(keys);
+        }
+        if self.gtk != gtk {
+            step.gtk = gtk.clone();
+            self.gtk = gtk;
+        }
+        Some(step)
+    }
 }
 
 /// Self-test with the IEEE 802.11 test vectors (run once at boot in debug
