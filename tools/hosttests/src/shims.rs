@@ -56,13 +56,28 @@ pub mod drivers {
                 pub fn write_sectors(&mut self, _lba: u64, _count: u32, _phys: u64, _offset: PhysOffset) -> bool {
                     false
                 }
+                pub fn flush_cache(&mut self, _offset: PhysOffset) -> bool {
+                    false
+                }
             }
         }
     }
     pub use crate::kernel::{net, usb};
 }
 
+pub mod net {
+    pub mod mesh_sync {
+        pub fn noted(_path: &str) {}
+    }
+}
+
 pub mod gui {
+    pub mod desktop {
+        pub enum NotifCategory {
+            Warning,
+        }
+        pub fn notify(_category: NotifCategory, _title: &str, _text: &str) {}
+    }
     pub mod ui_runtime {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
         pub struct DateTime {

@@ -4,6 +4,10 @@ pub mod block;
 pub mod exfat;
 #[path = "../../../src/fs/fat.rs"]
 pub mod fat;
+#[path = "../../../src/fs/fat_check.rs"]
+pub mod fat_check;
+#[path = "../../../src/fs/journal.rs"]
+pub mod journal;
 #[path = "../../../src/fs/ntfs.rs"]
 pub mod ntfs;
 #[path = "../../../src/fs/vfs.rs"]

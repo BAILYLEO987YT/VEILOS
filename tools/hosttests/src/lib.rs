@@ -17,7 +17,7 @@ extern crate alloc;
 pub mod shims;
 mod kernel;
 
-pub use shims::{arch, drivers, gui, mm, nt, sched, security, vsh};
+pub use shims::{arch, drivers, gui, mm, net, nt, sched, security, vsh};
 
 pub mod engine;
 pub mod images;

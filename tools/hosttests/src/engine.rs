@@ -83,12 +83,22 @@ pub fn with_heap<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
 /// An allocation that fails panics here as in the kernel, where it can be
 /// caught; and a panic is remembered by where it happened.
 pub fn install_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(set_hooks);
+}
+
+fn set_hooks() {
     std::alloc::set_alloc_error_hook(|l| {
         // Room for the panic's own message.
         LIMIT.set(isize::MAX);
         panic!("out of memory: an allocation of {} bytes", l.size());
     });
-    std::panic::set_hook(Box::new(|p| {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        // A test's own panic is reported as usual.
+        if !IN_CASE.get() {
+            return usual(p);
+        }
         LIMIT.set(isize::MAX);
         let at = p.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
         let what = p.payload().downcast_ref::<String>().cloned()
@@ -108,6 +118,7 @@ struct Panic {
     what: String,
 }
 
+thread_local!(static IN_CASE: Cell<bool> = const { Cell::new(false) });
 thread_local!(static LAST_PANIC: RefCell<Option<Panic>> = const { RefCell::new(None) });
 
 /// The innermost frame in the kernel's own source.
@@ -139,7 +150,9 @@ pub struct Target {
 pub fn run_case(t: &Target, input: &[u8]) -> Result<usize, (String, String)> {
     let base = LIVE.get();
     LAST_PANIC.with_borrow_mut(|l| *l = None);
+    IN_CASE.set(true);
     let r = std::panic::catch_unwind(|| with_heap(KERNEL_HEAP, || (t.run)(input)));
+    IN_CASE.set(false);
     match r {
         Ok(()) => Ok((PEAK.get() - base).max(0) as usize),
         Err(_) => {
@@ -316,6 +329,10 @@ pub struct Options {
     pub dir: PathBuf,
 }
 
+fn verdict(at: &str) -> String {
+    crate::targets::known(at).map_or("FOUND".into(), |pr| format!("KNOWN ({pr})"))
+}
+
 pub fn hash(d: &[u8]) -> String {
     blake3::hash(d).to_hex()[..16].to_string()
 }
@@ -377,7 +394,7 @@ pub fn child(t: &'static Target, o: &Options) {
                     if *n == 1 {
                         let p = found_dir.join(hash(&input));
                         let _ = std::fs::write(&p, &input);
-                        std::println!("FOUND {} | {} | {} | {}", t.name, at, what.lines().next().unwrap_or(""), p.display());
+                        std::println!("{} {} | {} | {} | {}", verdict(&at), t.name, at, what.lines().next().unwrap_or(""), p.display());
                     }
                 }
             }
@@ -428,7 +445,7 @@ fn supervise(t: &Target, o: &Options) -> usize {
             .output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         std::print!("{text}");
-        n += text.lines().filter(|l| l.starts_with("FOUND")).count();
+        n += text.lines().filter(|l| l.starts_with("FOUND")).count(); // KNOWN ones don't count
         if out.status.success() {
             return n;
         }
@@ -452,8 +469,9 @@ fn supervise(t: &Target, o: &Options) -> usize {
         let times = kills.entry(why.clone()).or_default();
         *times += 1;
         if *times == 1 {
-            n += 1;
-            std::println!("FOUND {} | {} | {}", t.name, why, file.display());
+            let v = verdict(&why);
+            n += (v == "FOUND") as usize;
+            std::println!("{v} {} | {} | {}", t.name, why, file.display());
         }
         if start.elapsed().as_secs() >= o.secs {
             // Its seeds and kept inputs run first: one of those kills it

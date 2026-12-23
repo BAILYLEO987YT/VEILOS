@@ -105,6 +105,9 @@ impl BlockDevice for Sparse {
         self.write(lba, buf);
         true
     }
+    fn sync(&self) -> bool {
+        true
+    }
 }
 
 pub struct DiskOf(pub Sparse);
@@ -113,8 +116,12 @@ impl crate::fs::block::Transport for DiskOf {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
         self.0.read_into(lba, buf)
     }
-    fn write(&mut self, _lba: u64, _buf: &[u8]) -> bool {
-        false
+    fn write(&mut self, lba: u64, buf: &[u8]) -> bool {
+        self.0.write(lba, buf);
+        true
+    }
+    fn flush(&mut self) -> bool {
+        true
     }
 }
 
@@ -252,9 +259,11 @@ pub fn exfat() -> Sparse {
     let mut boot = [0u8; 512];
     boot[3..11].copy_from_slice(b"EXFAT   ");
     put64(&mut boot, 0x48, 4096);
-    put32(&mut boot, 0x50, 2);
-    put32(&mut boot, 0x54, 1);
-    put32(&mut boot, 0x58, 8);
+    // Past the boot region and its copy (24 sectors), a FAT that holds the
+    // clusters, then the clusters, inside the volume.
+    put32(&mut boot, 0x50, 24);
+    put32(&mut boot, 0x54, 32);
+    put32(&mut boot, 0x58, 64);
     put32(&mut boot, 0x5C, 4000);
     put32(&mut boot, 0x60, 2);
     boot[0x6C] = 9;
@@ -266,7 +275,7 @@ pub fn exfat() -> Sparse {
     for (c, next) in [(0, 0xFFFF_FFF8u32), (1, u32::MAX), (2, u32::MAX), (3, 4), (4, u32::MAX), (5, u32::MAX), (6, u32::MAX)] {
         put32(&mut fat, c * 4, next);
     }
-    disk.write(2, &fat);
+    disk.write(24, &fat);
     let file = |name: &str, dir: bool, cluster: u32, size: u64| {
         let n = name.encode_utf16().count();
         let names = n.div_ceil(15);
@@ -294,10 +303,10 @@ pub fn exfat() -> Sparse {
     root[0] = 0x81;
     root.extend(file("two clusters, long name.txt", false, 3, 700));
     root.extend(file("folder", true, 5, 512));
-    disk.write(8, &root);
-    disk.write(9, &[b'x'; 1024]);
-    disk.write(11, &file("inner.txt", false, 6, 5));
-    disk.write(12, b"inner");
+    disk.write(64, &root);
+    disk.write(65, &[b'x'; 1024]);
+    disk.write(67, &file("inner.txt", false, 6, 5));
+    disk.write(68, b"inner");
     disk
 }
 
@@ -479,7 +488,7 @@ pub fn font() -> Vec<u8> {
         let class = be(&[2, 1, 1, 2, 1]); // glyphs 1-2: class 1
         let cover = be(&[1, 2, 1, 2]);
         // PairPos 1: glyph 1 then 2, -80; 2: by class.
-        let one = [be(&[1, 14, 4, 0, 1, 20, 0]), cover[..6].to_vec(), be(&[1, 2, -80])].concat();
+        let one = [be(&[1, 14, 4, 0, 1, 20, 0]), be(&[1, 1, 1]), be(&[1, 2, -80])].concat();
         let two = [be(&[2, 32, 4, 0, 40, 40, 2, 2, 0, 0, 0, -30]), vec![0; 8], cover, class].concat();
         let lookup = [be(&[2, 0, 2, 10, 10 + one.len() as i32]), one, two].concat();
         let features = [be(&[1]), b"kern".to_vec(), be(&[8, 0, 1, 0])].concat();
