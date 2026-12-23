@@ -258,6 +258,8 @@ fn run() {
     // The next track, made ready while the last second of this one plays:
     // its path, and what came of opening it.
     let mut ahead: Option<(String, audio::Result<(Playing, Found)>)> = None;
+    // The last track's rate converter, for the next of the same rate.
+    let mut last: Option<Resampler> = None;
     let mut looked = now_ms();
     loop {
         // The window closed (or everyone's, at a sign-out): the end. Looked
@@ -294,7 +296,7 @@ fn run() {
             track = None;
             let loaded = match ahead.take() {
                 Some((at, r)) if at == path => r,
-                _ => load_track(&path),
+                _ => load_track(&path, last.as_ref()),
             };
             match loaded {
                 Ok((p, found)) => {
@@ -313,6 +315,7 @@ fn run() {
                     if let Some(t) = s.list.get_mut(i) {
                         t.bad = false;
                     }
+                    last = Some(p.resampler.clone());
                     track = Some(p);
                 }
                 Err(e) => failed(i, &path, e),
@@ -401,7 +404,7 @@ fn run() {
                 s.current.and_then(|i| s.after(i)).map(|n| s.list[n].path.clone())
             };
             if let Some(path) = next {
-                let r = load_track(&path);
+                let r = load_track(&path, last.as_ref());
                 ahead = Some((path, r));
                 continue;
             }
@@ -481,9 +484,14 @@ struct Found {
     cover: Option<Arc<Thumb>>,
 }
 
-fn load_track(path: &str) -> audio::Result<(Playing, Found)> {
+/// Open the file. `like`: the last one's converter.
+fn load_track(path: &str, like: Option<&Resampler>) -> audio::Result<(Playing, Found)> {
     let file = VFS.open(path).map_err(|_| audio::Error::Read)?;
+    // (Each step can take some time: whoever else is on this CPU has a turn
+    // after it.)
+    let turn = || crate::sched::kthread::yield_if_slice_used(4);
     let (decoder, tags) = audio::open(Box::new(File { file }))?;
+    turn();
     let f = decoder.format();
     let khz = f.rate / 1000;
     let tenth = f.rate % 1000 / 100;
@@ -499,8 +507,10 @@ fn load_track(path: &str) -> audio::Result<(Playing, Found)> {
     let total_ms = f.frames.map(|n| n.saturating_mul(1000) / f.rate as u64);
     crate::serial_println!("[MUSIC] {}: {}, {} ms", path, format, total_ms.unwrap_or(0));
     let cover = cover(&tags.cover).map(Arc::new);
+    turn();
+    let resampler = Resampler::new(f.rate, like);
     let playing = Playing {
-        decoder, resampler: Resampler::new(f.rate), rate: f.rate, channels: f.channels, order: f.order, ended: false, starting: true,
+        decoder, resampler, rate: f.rate, channels: f.channels, order: f.order, ended: false, starting: true,
     };
     Ok((playing, Found { title: tags.title, artist: tags.artist, album: tags.album, format, total_ms, cover }))
 }

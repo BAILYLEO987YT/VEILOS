@@ -6,10 +6,11 @@
 //! samples, which can be heard in music as added high tones: the player
 //! gives it 48 kHz, which it passes through as it is.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::fixed::{clip24, sin, PI};
+use super::fixed::{clip24, sin_cos, PI};
 
 pub const OUT_RATE: u32 = 48_000;
 
@@ -18,41 +19,52 @@ const PHASES: usize = 512;
 const TAPS: usize = 48;
 const BETA: f64 = 9.0;
 
+#[derive(Clone)]
 pub struct Resampler {
     rate: u32,
     /// Input samples per output sample, 32.32.
     step: u64,
     taps: usize,
     /// PHASES + 1 rows of `taps` factors, in Q30.
-    table: Vec<i32>,
+    table: Arc<Vec<i32>>,
     /// The input not used up, and where the next output is in it (32.32),
     /// counted to the first of the `taps` it's made from.
     kept: Vec<i32>,
     at: u64,
 }
 
-/// The Bessel function I0.
-fn bessel(x: f64) -> f64 {
-    let q = x * x / 4.0;
-    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
-    while term > sum * 1e-10 {
-        term *= q / (k * k);
-        sum += term;
-        k += 1.0;
-    }
-    sum
+/// The Bessel function I0 of x, given x * x / 4 (up to BETA's, about 20): the
+/// first 30 terms of its series, 1 / k!^2 each.
+fn bessel(q: f64) -> f64 {
+    const TERMS: [f64; 30] = {
+        let mut t = [1.0; 30];
+        let mut k = 1;
+        while k < 30 {
+            t[k] = t[k - 1] / (k * k) as f64;
+            k += 1;
+        }
+        t
+    };
+    TERMS.iter().rev().fold(0.0, |s, t| s * q + t)
 }
 
 impl Resampler {
-    pub fn new(rate: u32) -> Resampler {
+    /// From `rate`. One made before for the same (`like`) shares its table,
+    /// which takes a while to make.
+    pub fn new(rate: u32, like: Option<&Resampler>) -> Resampler {
+        if let Some(l) = like.filter(|l| l.rate == rate) {
+            let mut r = l.clone();
+            r.reset();
+            return r;
+        }
         let mut r = Resampler {
-            rate, step: ((rate as u64) << 32) / OUT_RATE as u64, taps: 0, table: Vec::new(), kept: Vec::new(), at: 0,
+            rate, step: ((rate as u64) << 32) / OUT_RATE as u64, taps: 0, table: Arc::new(Vec::new()), kept: Vec::new(), at: 0,
         };
         if rate != OUT_RATE {
             // Going down, the filter is lower and as much longer.
             let ratio = if rate > OUT_RATE { rate as f64 / OUT_RATE as f64 } else { 1.0 };
             r.taps = ((TAPS as f64 * ratio) as usize + 1) & !1;
-            r.make_table(1.0 / ratio);
+            r.table = Arc::new(Self::make_table(r.taps, 1.0 / ratio));
         }
         r.reset();
         r
@@ -62,30 +74,40 @@ impl Resampler {
         self.rate
     }
 
-    fn make_table(&mut self, cut: f64) {
-        let (taps, half) = (self.taps, self.taps as f64 / 2.0);
-        self.table = vec![0; (PHASES + 1) * taps];
-        let top = bessel(BETA);
+    /// Floating point is done in software here, and there are some 12,000
+    /// factors to make: as little of it as will do for each.
+    fn make_table(taps: usize, cut: f64) -> Vec<i32> {
+        let half = taps as f64 / 2.0;
+        let mut table = vec![0; (PHASES + 1) * taps];
+        let top = BETA * BETA / 4.0;
+        // From one tap to the next, the sine's angle goes on by this.
+        let (turn_s, turn_c) = sin_cos(PI * cut);
         let mut row = vec![0f64; taps];
         for p in 0..=PHASES / 2 {
+            // How far the first tap is from the output's place.
+            let first = 1.0 - half - p as f64 / PHASES as f64;
+            let (mut s, mut c) = sin_cos(PI * first * cut);
+            let mut sum = 0.0;
             for (k, v) in row.iter_mut().enumerate() {
-                // How far tap k is from the output's place.
-                let x = k as f64 - half + 1.0 - p as f64 / PHASES as f64;
+                let x = first + k as f64;
                 let u = x / half;
-                let w2 = 1.0 - u * u;
-                let window = if w2 <= 0.0 { 0.0 } else { bessel(BETA * root(w2)) / top };
+                let inside = 1.0 - u * u;
+                let window = if inside <= 0.0 { 0.0 } else { bessel(top * inside) };
                 let a = PI * x * cut;
-                *v = if a > -1e-9 && a < 1e-9 { 1.0 } else { sin(a) / a } * window;
+                *v = if a > -1e-9 && a < 1e-9 { 1.0 } else { s / a } * window;
+                sum += *v;
+                (s, c) = (s * turn_c + c * turn_s, c * turn_c - s * turn_s);
             }
             // Exactly 1 in all, so that no phase is louder.
-            let sum: f64 = row.iter().sum();
+            let scale = (1u64 << 30) as f64 / sum;
             for (k, v) in row.iter().enumerate() {
-                let f = (v / sum * (1u64 << 30) as f64) as i32;
-                self.table[p * taps + k] = f;
+                let f = (v * scale) as i32;
+                table[p * taps + k] = f;
                 // The other half is this one turned round.
-                self.table[(PHASES - p) * taps + (taps - 1 - k)] = f;
+                table[(PHASES - p) * taps + (taps - 1 - k)] = f;
             }
         }
+        table
     }
 
     /// Start afresh (after a seek).
@@ -135,13 +157,4 @@ impl Resampler {
             self.process(&silence, out);
         }
     }
-}
-
-/// The square root of 0 < v <= 1.
-fn root(v: f64) -> f64 {
-    let mut r = 1.0;
-    for _ in 0..24 {
-        r = (r + v / r) / 2.0;
-    }
-    r
 }

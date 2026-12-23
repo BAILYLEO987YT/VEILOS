@@ -175,7 +175,7 @@ fn play(rng: &mut Rng, data: Vec<u8>) -> (bool, Duration) {
     // The cover, as gui::ui::decode_jpeg_within and decode_png_within do.
     cover(&tags.cover);
     let f = d.format();
-    let mut res = audio::resample::Resampler::new(if rng.below(16) == 0 { f.rate } else { audio::resample::OUT_RATE });
+    let mut res = audio::resample::Resampler::new(if rng.below(16) == 0 { f.rate } else { audio::resample::OUT_RATE }, None);
     let (mut part, mut st, mut out) = (Vec::new(), Vec::new(), Vec::new());
     // A file may say it goes on for ever, but each step must come from more
     // of it: far more of them than it has bytes is a loop.
@@ -251,7 +251,7 @@ fn main() {
             let f = d.format();
             let mut st = Vec::new();
             audio::to_stereo(&all(&mut *d), f.channels, f.order, &mut st);
-            let mut r = audio::resample::Resampler::new(f.rate);
+            let mut r = audio::resample::Resampler::new(f.rate, None);
             assert_eq!(r.rate(), f.rate);
             let mut out = Vec::new();
             r.process(&st, &mut out);
