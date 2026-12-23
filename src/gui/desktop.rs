@@ -2159,6 +2159,8 @@ pub enum ContextAction {
     /// Settings' Personalise page.
     SetWallpaper(alloc::string::String),
     Personalise,
+    /// Extract a zip, or make one (gui::archive_ops).
+    Archive(crate::gui::archive_ops::Menu),
 }
 
 pub struct ContextMenuItem {
@@ -2988,6 +2990,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
+    } else if let Some(zip) = crate::userland::zip_viewer::of(window_id) {
+        zip.lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -3007,6 +3011,7 @@ pub fn dispatch_pending_click(click: PendingClick) {
 fn run_context_action(action: ContextAction, source: Option<u32>) {
     // The Start menu's pins: the same from any menu.
     match &action {
+        ContextAction::Archive(menu) => return crate::gui::archive_ops::run_menu(menu.clone()),
         ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
         ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
@@ -3650,6 +3655,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
+                zip.lock().on_raw(key);
             }
         }
     }
@@ -3782,6 +3789,10 @@ pub fn dispatch_key(ch: char) {
                 }
                 if crate::userland::task_manager::owns(id) {
                     crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if let Some(zip) = crate::userland::zip_viewer::of(id) {
+                    zip.lock().on_key(ch);
                     return;
                 }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
@@ -4059,6 +4070,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
+                        zip.lock().paint();
                     }
                     crate::gui::ui::clip_reset();
                 }

@@ -100,6 +100,7 @@ pub fn open_menu(icon: Option<String>, x: i32, y: i32) {
             if !is_dir && crate::gui::personal::is_wallpaper(&name) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(path.clone()), true));
             }
+            items.extend(crate::gui::archive_ops::menu_items(core::slice::from_ref(&path)));
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if is_dir {

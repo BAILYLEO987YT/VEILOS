@@ -15,3 +15,4 @@ pub mod text_encoding;
 pub mod recycle;
 pub mod toolchain;
 pub mod vnr;
+pub mod zip_viewer;
