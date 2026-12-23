@@ -646,6 +646,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     
     crate::mm::address_space::log_kernel_layout();
 
+    // A laptop's battery, lid and embedded controller, and its backlight.
+    crate::sys::acpi::start();
+
     let mut executor = task::executor::Executor::new();
     
     // Spawn core kernel tasks
@@ -659,6 +662,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (All non-blocking system apps are initialized in userland::apps::init())
     
     println!("Starting Coöperative App Scheduler...");
+    #[cfg(feature = "fs-crash-test")]
+    crate::fs::crash_test::start();
     executor.run();
 }
 
@@ -813,6 +818,17 @@ async fn gui_refresh_task() {
         if crate::sys::power::take_button_press() {
             crate::serial_println!("[POWER] power button pressed");
             crate::gui::session_end::request(crate::gui::session_end::Action::Shutdown);
+        }
+        // The lid closed: locked, with the light off (acpi.rs).
+        if crate::sys::acpi::take_lid_closed() {
+            crate::gui::desktop::lock_desktop();
+        }
+        if let Some(pct) = crate::sys::acpi::take_low_battery() {
+            crate::gui::desktop::notify(
+                crate::gui::desktop::NotifCategory::Warning,
+                "Battery low",
+                &alloc::format!("{}% left. Plug in the charger, or save your work.", pct),
+            );
         }
         diag_iters += 1;
         if diag_last_ms != 0 {
@@ -1290,6 +1306,9 @@ async fn gui_refresh_task() {
         };
 
         if mb != last_mb { ui_dirty = true; }
+        if phase == crate::gui::desktop::DesktopPhase::Desktop && crate::userland::apps::refresh_changed(mb) {
+            ui_dirty = true;
+        }
         // Text lacked a character (Chinese, an emoji...): the fallback fonts
         // are read now, once, and everything is drawn again with them.
         if crate::gfx::render2d_kernel::fallbacks_if_wanted() {
@@ -1387,6 +1406,14 @@ async fn gui_refresh_task() {
         crate::gui::window_places::tick(ms);
         // Once a second: windows not responding, the Task Manager's figures.
         if crate::userland::task_manager::tick(ms) {
+            ui_dirty = true;
+        }
+        // Music: the time and what's playing.
+        if crate::userland::music_player::tick() {
+            ui_dirty = true;
+        }
+        // A PDF's pages drawn, found or copied by its thread.
+        if crate::userland::pdf_viewer::tick(ms) {
             ui_dirty = true;
         }
         // Sound: headphones plugged in or out, the test tone, the settings

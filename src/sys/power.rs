@@ -60,6 +60,7 @@ static BUTTON_POLL: AtomicU32 = AtomicU32::new(0);
 
 const PWRBTN: u16 = 1 << 8;
 const SCI_EN: u16 = 1 << 0;
+const GBL_RLS: u16 = 1 << 2;
 const SLP_EN: u16 = 1 << 13;
 const WAK_STS: u16 = 1 << 15;
 
@@ -218,6 +219,23 @@ pub fn poll_button() {
                 BUTTON_PRESSED.store(true, Ordering::Release);
             }
         }
+    }
+}
+
+/// The power button, as the embedded controller tells it (acpi.rs): the same
+/// press as the PM1 event's.
+pub fn press_button() {
+    BUTTON_PRESSED.store(true, Ordering::Release);
+}
+
+/// Tell the firmware the Global Lock is free (GBL_RLS), when it waits for it.
+pub fn release_global_lock() {
+    let Some(pm) = x86_64::instructions::interrupts::without_interrupts(|| *PM.lock()) else { return };
+    // SAFETY: the PM1 control register; the sleep bits are kept, SLP_EN reads 0.
+    unsafe {
+        let mut c: Port<u16> = Port::new(pm.pm1a_cnt);
+        let v = c.read();
+        c.write(v | GBL_RLS);
     }
 }
 

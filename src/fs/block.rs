@@ -14,6 +14,13 @@
 // commands, and on FlushFileBuffers, power-off and leaving the mode) and holds
 // 64 MiB. Bulk reads bypass it in both modes.
 //
+// Neither mode says anything about the order in which writes reach the
+// medium: write-back goes in sector order, and a drive's own volatile cache
+// reorders what it accepted. The only ordering there is comes from
+// `Disk::sync`: everything written before it is on the medium when it
+// returns true (cache written back, then the drive's cache flushed). The FAT
+// driver's journal is built on that (CRASH_SAFETY_DESIGN.md).
+//
 // On top of a disk sit `Partition`s (MBR primary entries, GPT entries, or
 // the whole disk for a superfloppy). Each is a `vfs::BlockDevice` with
 // partition-relative LBAs and bounds checking. `mount_disk` probes every
@@ -54,10 +61,10 @@ pub trait Transport: Send {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool;
     /// Write `buf.len() / 512` sectors starting at `lba`.
     fn write(&mut self, lba: u64, buf: &[u8]) -> bool;
-    /// Make what was written durable (the device's own write cache).
-    fn flush(&mut self) -> bool {
-        true
-    }
+    /// Make what was written durable: the device's own volatile write cache
+    /// to its medium. True only if that is so. No default: a transport that
+    /// can't must say so where it is written.
+    fn flush(&mut self) -> bool;
 }
 
 /// An AHCI port. Commands go through a DMA bounce buffer: callers' buffers
@@ -110,6 +117,10 @@ impl Transport for AhciTransport {
         }
         true
     }
+
+    fn flush(&mut self) -> bool {
+        unsafe { &mut *self.port }.flush_cache(crate::mm::memory::get_phys_mem_offset())
+    }
 }
 
 /// A disk image in memory: the RAM disk the bootloader loaded beside the
@@ -146,6 +157,11 @@ impl Transport for RamDisk {
     fn write(&mut self, lba: u64, buf: &[u8]) -> bool {
         let Some(at) = self.range(lba, buf.len()) else { return false };
         unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), self.base.add(at), buf.len()) };
+        true
+    }
+
+    /// Memory is all there is: nothing on it outlives a restart anyway.
+    fn flush(&mut self) -> bool {
         true
     }
 }
@@ -247,6 +263,8 @@ struct DiskInner {
     /// Absolute sector ranges [start, end) writes may touch: the root
     /// volume's partition, or nothing.
     writable: Vec<(u64, u64)>,
+    /// Written since the last flush of the drive's cache.
+    unflushed: bool,
 }
 
 impl DiskInner {
@@ -256,7 +274,23 @@ impl DiskInner {
     }
 
     fn write_disk(&mut self, lba: u64, src: &[u8]) -> bool {
+        self.unflushed = true;
         self.transport.write(lba, src)
+    }
+
+    /// Everything written so far onto the medium: the dirty sectors, then the
+    /// drive's own cache. Costs nothing when nothing was written since.
+    fn sync(&mut self) -> bool {
+        if !self.flush() {
+            return false;
+        }
+        if self.unflushed {
+            if !self.transport.flush() {
+                return false;
+            }
+            self.unflushed = false;
+        }
+        true
     }
 
     /// Write the dirty sectors among `lbas` (sorted), contiguous ones in one
@@ -398,22 +432,38 @@ pub fn forget_writer(pid: u32) {
     }
 }
 
+/// Whether what the running thread writes may wait in the cache (Performance
+/// Mode's write-back) rather than go to the drive at once: see `Disk::write`.
+/// The FAT driver's journal goes by it too.
+pub fn write_back_here() -> bool {
+    match crate::sched::kthread::write_policy() {
+        crate::sched::kthread::WRITE_THROUGH => false,
+        crate::sched::kthread::WRITE_BACK => true,
+        _ => crate::security::policy::performance_here(),
+    }
+}
+
 /// Every disk, for write-back.
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Write every disk's dirty sectors now (FlushFileBuffers, power-off,
-/// leaving Performance Mode).
-pub fn flush_all() {
+/// Everything written so far onto the media now (FlushFileBuffers, power-off,
+/// leaving Performance Mode): what the filesystems hold back, every disk's
+/// dirty sectors, the drives' caches. False if some of it couldn't be.
+pub fn flush_all() -> bool {
+    let mut ok = crate::fs::vfs::VFS.commit_all();
     let disks: Vec<Arc<Disk>> = DISKS.lock().clone();
     for d in disks {
-        let mut inner = d.inner.lock();
-        inner.flush();
-        inner.transport.flush();
+        if !d.sync() {
+            crate::serial_println!("[BLOCK] disk {}: flush failed", d.name);
+            ok = false;
+        }
     }
+    ok
 }
 
-/// From the main loop: Performance Mode's lazy writer.
+/// From the main loop, once a second: the filesystems' journals (both modes),
+/// and Performance Mode's lazy writer.
 pub fn tick(now_ms: u64) {
     use core::sync::atomic::Ordering;
     let last = LAST_FLUSH_MS.load(Ordering::Relaxed);
@@ -421,13 +471,14 @@ pub fn tick(now_ms: u64) {
         return;
     }
     LAST_FLUSH_MS.store(now_ms, Ordering::Relaxed);
+    crate::fs::vfs::VFS.tick_all();
     let disks: Vec<Arc<Disk>> = match DISKS.try_lock() {
         Some(d) => d.clone(),
         None => return,
     };
     for d in disks {
         if let Some(mut inner) = d.inner.try_lock() {
-            inner.flush();
+            inner.sync();
         }
     }
 }
@@ -437,7 +488,7 @@ impl Disk {
         let disk = Arc::new(Self {
             name,
             sectors,
-            inner: Mutex::new(DiskInner { transport, cache: SectorCache::new(), writable: Vec::new() }),
+            inner: Mutex::new(DiskInner { transport, cache: SectorCache::new(), writable: Vec::new(), unflushed: false }),
         });
         DISKS.lock().push(disk.clone());
         disk
@@ -495,11 +546,7 @@ impl Disk {
     /// only with the perf.writeback grant or in a scratch folder.
     pub fn write(&self, lba: u64, buf: &[u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
-        let perf = match crate::sched::kthread::write_policy() {
-            crate::sched::kthread::WRITE_THROUGH => false,
-            crate::sched::kthread::WRITE_BACK => true,
-            _ => crate::security::policy::performance_here(),
-        };
+        let perf = write_back_here();
         count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         let mut d = self.inner.lock();
         if !d.may_write(lba, count as u64) {
@@ -526,6 +573,11 @@ impl Disk {
         }
         d.trim(cache_limit());
         true
+    }
+
+    /// Everything written to this disk so far onto its medium.
+    pub fn sync(&self) -> bool {
+        self.inner.lock().sync()
     }
 
     /// At a kernel panic, with the other CPUs stopped: write straight to the
@@ -615,6 +667,23 @@ impl BlockDevice for Partition {
         self.disk.write(self.start + lba, buf)
     }
 
+    fn write_direct(&self, lba: u64, count: u32, buffer_virt: u64) -> bool {
+        if !self.in_bounds(lba, count) {
+            crate::serial_println!("[BLOCK] write past partition end: lba {} + {} > {}", lba, count, self.sectors);
+            return false;
+        }
+        let buf = unsafe { core::slice::from_raw_parts(buffer_virt as *const u8, count as usize * SECTOR) };
+        self.disk.write_through(self.start + lba, buf)
+    }
+
+    fn sync(&self) -> bool {
+        self.disk.sync()
+    }
+
+    fn volatile(&self) -> bool {
+        self.disk.name == "ram"
+    }
+
     fn on_disk(&self) -> Option<(Arc<Disk>, u64)> {
         Some((self.disk.clone(), self.start))
     }
@@ -651,13 +720,17 @@ pub fn read_partitions(disk: &Disk) -> Vec<PartitionInfo> {
         if kind == 0 {
             continue;
         }
+        // A GPT disk's protective entry. Its size isn't checked: Windows
+        // writes 0xFFFFFFFF whatever the disk's size.
+        if kind == 0xEE {
+            return read_gpt(disk).unwrap_or_else(whole);
+        }
         // A FAT boot sector has code here, not a table: reject anything that
         // doesn't look like a real entry and treat the disk as unpartitioned.
         if (boot != 0x00 && boot != 0x80) || start == 0 || sectors == 0 || start + sectors > disk.sectors {
             return whole();
         }
         match kind {
-            0xEE => return read_gpt(disk).unwrap_or_else(whole),
             0x05 | 0x0F | 0x85 => {
                 crate::serial_println!("[BLOCK] disk {}: extended partition {} not read yet", disk.name, i + 1);
             }
@@ -976,6 +1049,9 @@ pub fn choose_root() {
     let c = candidates.remove(pick);
     let device = Partition { disk: c.disk.clone(), start: c.part.start, sectors: c.part.sectors };
     c.disk.allow_writes(c.part.start, c.part.sectors);
+    // Finish what a power cut interrupted, and check the volume if it wasn't
+    // closed cleanly, before anything uses it.
+    let repaired = c.fs.prepare(&device);
     *ROOT_AT.lock() = Some((c.disk.clone(), c.part.start, c.part.sectors));
     ROOT_FOUND.store(true, core::sync::atomic::Ordering::Release);
     let line = format!(
@@ -988,6 +1064,9 @@ pub fn choose_root() {
     crate::serial_println!("[BLOCK] / is disk {} partition {} (VEILOS volumes: {}): {}", c.disk.name, c.n, all, reason);
     FOUND.lock().push(line);
     crate::fs::vfs::VFS.mount(String::from("/"), c.fs, Box::new(device), false);
+    if let Some(what) = repaired {
+        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Disk check", &what);
+    }
 
     for o in candidates {
         mount_other(&o.disk, o.n, &o.part, o.fs, o.fs_name, "read-only: another VEILOS volume");

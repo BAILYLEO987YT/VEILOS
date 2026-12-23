@@ -10,7 +10,8 @@
 //      volume) are copied sector for sector to the same places.
 //   2. A new FAT32 VEILOS volume is made from where the old one starts to
 //      the end of the disk (at most 2 TiB, FAT32's limit), and every file of
-//      `/` is copied onto it: users, settings, Wi-Fi networks, programs.
+//      `/` is copied onto it: users, settings, Wi-Fi networks, programs
+//      (not this PC's mesh identity and pairings: see stays_here).
 //   3. Last, a new GPT (fresh disk and partition GUIDs, the volume's entry
 //      grown to fill the disk, the backup table at the end) and protective
 //      MBR. Until then the disk still has its old partition table, so an
@@ -296,6 +297,7 @@ impl Plan {
         let root = crate::fs::vfs::VFS.root_mount().ok_or_else(|| String::from("nothing mounted at /"))?;
         let mut copied = (0u64, 0u64);
         copy_tree(&*root.fs, &*root.device, &*fs, &volume, "/", &mut copied)?;
+        fs.settle(&volume).map_err(|e| format!("closing the new volume: {:?}", e))?;
         crate::fs::block::flush_all();
         status(format!("copied {} files ({} MiB)", copied.0, copied.1 >> 20));
 
@@ -374,6 +376,16 @@ impl Plan {
     }
 }
 
+/// Files that are this PC's alone, never copied to another disk: its mesh
+/// identity, and the nodes paired with that. Two PCs with one identity can't
+/// pair, and each could pass for the other. The new system makes its own.
+/// Nor the record of what mesh sync has seen in /mesh: what isn't on the
+/// other disk would be taken as deleted there.
+fn stays_here(path: &str) -> bool {
+    use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
+    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().any(|p| path.eq_ignore_ascii_case(p))
+}
+
 /// Copy directory `path` of `from` (and everything in it) onto `to`.
 fn copy_tree(
     from: &dyn FileSystem,
@@ -389,6 +401,9 @@ fn copy_tree(
             continue;
         }
         let child = if path == "/" { format!("/{}", entry.name) } else { format!("{}/{}", path, entry.name) };
+        if stays_here(&child) {
+            continue;
+        }
         match entry.file_type {
             FileType::Directory => {
                 to.create_dir(to_dev, &child).map_err(|e| format!("making {}: {:?}", child, e))?;
@@ -540,6 +555,7 @@ impl Update {
         let root = crate::fs::vfs::VFS.root_mount().ok_or_else(|| String::from("nothing mounted at /"))?;
         let mut n = Counts::default();
         update_tree(&*root.fs, &*root.device, &*fs, &volume, "/", Mode::Overwrite, &mut n)?;
+        fs.settle(&volume).map_err(|e| format!("closing its volume: {:?}", e))?;
         crate::fs::block::flush_all();
         Ok(format!(
             "DONE: updated VEILOS on {}: boot partitions ({} MiB) rewritten, {} files written ({} MiB), \
@@ -604,6 +620,9 @@ fn update_tree(
         }
         names.push(entry.name.to_ascii_lowercase());
         let child = if path == "/" { format!("/{}", entry.name) } else { format!("{}/{}", path, entry.name) };
+        if stays_here(&child) {
+            continue;
+        }
         let mode = if path == "/" { mode_for(&entry.name) } else { mode };
         match entry.file_type {
             FileType::Directory => {
