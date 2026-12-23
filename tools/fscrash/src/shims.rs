@@ -1,0 +1,76 @@
+//! What the kernel's src/fs uses from the rest of the kernel.
+
+pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn log(a: std::fmt::Arguments) {
+    if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{a}");
+    }
+}
+
+#[macro_export]
+macro_rules! serial_println { ($($a:tt)*) => { $crate::shims::log(format_args!($($a)*)) } }
+#[macro_export]
+macro_rules! println { ($($a:tt)*) => { $crate::shims::log(format_args!($($a)*)) } }
+
+pub mod drivers {
+    pub mod storage {
+        pub mod ahci {
+            use crate::mm::memory::Virt;
+            /// Only so that `AhciTransport` compiles: never made here.
+            pub struct HbaPort;
+            impl HbaPort {
+                pub fn read_sectors(&mut self, _: u64, _: u32, _: u64, _: Virt) -> bool { unreachable!() }
+                pub fn write_sectors(&mut self, _: u64, _: u32, _: u64, _: Virt) -> bool { unreachable!() }
+                pub fn flush_cache(&mut self, _: Virt) -> bool { unreachable!() }
+            }
+        }
+    }
+}
+pub mod mm {
+    pub mod memory {
+        #[derive(Clone, Copy)]
+        pub struct Virt;
+        impl Virt {
+            pub fn as_u64(self) -> u64 { unreachable!() }
+        }
+        pub fn get_phys_mem_offset() -> Virt { Virt }
+        pub struct DmaRegion;
+        impl DmaRegion {
+            pub fn new(_: usize) -> Option<Self> { None }
+            pub fn leak(self) -> (u64, *mut u8) { unreachable!() }
+        }
+    }
+}
+pub mod security {
+    pub mod policy {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        pub static PERFORMANCE: AtomicBool = AtomicBool::new(false);
+        pub fn performance() -> bool { PERFORMANCE.load(Ordering::Relaxed) }
+    }
+    pub mod access {
+        pub fn note_renamed(_: &str, _: &str) {}
+        pub fn note_deleted(_: &str) {}
+    }
+}
+pub mod sys {
+    pub mod timezone {
+        pub fn local_to_utc(s: i64) -> i64 { s }
+        pub fn utc_to_local(s: i64) -> i64 { s }
+    }
+}
+pub mod vsh {
+    pub mod shell {
+        pub struct Clock { pub year: u16, pub month: u8, pub day: u8, pub hour: u8, pub minute: u8, pub second: u8 }
+        pub fn wall_clock() -> Clock { Clock { year: 2026, month: 12, day: 22, hour: 12, minute: 0, second: 0 } }
+    }
+}
+pub mod gui {
+    pub mod desktop {
+        pub enum NotifCategory { Warning }
+        pub fn notify(_: NotifCategory, title: &str, body: &str) -> u64 {
+            crate::shims::log(format_args!("({title}) {body}"));
+            0
+        }
+    }
+}
