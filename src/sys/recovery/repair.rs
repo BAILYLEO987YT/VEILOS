@@ -47,6 +47,10 @@ impl Admin {
             Ok(u) => u,
             Err(e) => {
                 crate::security::access::seclog_line(name, &format!("recovery sign-in refused ({:?})", e));
+                // On the disk before another try: the main loop, which writes
+                // out what a filesystem holds back, isn't running yet, and a
+                // power cut mustn't lose the count of failures.
+                crate::fs::block::flush_all();
                 return Err(match e {
                     AuthError::Incorrect => String::from("That isn't right. Check the name, the password and the keyboard layout."),
                     e => e.message(),
