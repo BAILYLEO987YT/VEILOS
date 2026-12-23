@@ -555,7 +555,7 @@ class Test:
         pc.tell("system_reset")
         self.fails(pc, after, "didn't get to a working desktop")
 
-    def cuts(self, count=10):
+    def cuts(self, count=12):
         self.install()
         self.release()
         pc = Pc(self, "1")
@@ -570,25 +570,26 @@ class Test:
         ends = {"new": 0, "old": 0}
         for i in range(count):
             shutil.copyfile(ready, self.disk.path)
-            done = False
-            # One or two cuts, most while the files go in place (some 5 s), some
-            # later, then let it finish.
-            for n in range(1 + i % 2):
+            ended = None  # said how it ended before the last cut: "new" or "old"
+            # When to cut: a line to wait for, and at most how long after it.
+            going, tried = r"(Scheduled|Applying|Trial): aaaaaaa -> bbbbbbb", r"Trial: aaaaaaa -> bbbbbbb; this is "
+            plan = [[(going, 5)], [(going, 5), (going, 5)], [(tried + "bbbbbbb", 15), (tried + "aaaaaaa", 3)], [(going, 40)]][i % 4]
+            for n, (line, most) in enumerate(plan):
                 pc = Pc(self, "cut%d.%d" % (i, n))
-                pc.wait(r"(Scheduled|Applying|Trial): aaaaaaa -> bbbbbbb", 200)
-                wait = random.choice((random.uniform(0, 5), random.uniform(0, 5), random.uniform(5, 40)))
+                pc.wait(line, 200)
+                wait = random.uniform(0, most)
                 time.sleep(wait)
                 state = re.findall(r"\[UPDATE\] .*", pc.text())[-1]
                 pc.cut()
-                print("  cut %d: %.1f s after the start of it (%s)" % (i, wait, state.strip()))
-                if "was updated" in state:
-                    done = True
+                print("  cut %d: %.1f s after %s (last: %s)" % (i, wait, line, state.strip()))
+                ended = "new" if "was updated" in state else "old" if "wasn't installed" in state else None
+                if ended:
                     break
             pc = Pc(self, "end%d" % i)
-            if done:
-                # It says so only once: the new kernel must be the one running.
-                pc.wait("/boot/bbbbbbb on disk .* holds the running kernel", 200)
-                new = True
+            if ended:
+                # It says so only once: which kernel runs must agree.
+                pc.wait("/boot/bbbbbbb on disk .* holds the running kernel" if ended == "new" else "disk d0 partition 0 holds the running kernel", 200)
+                new = ended == "new"
             else:
                 at = pc.wait("VEILOS was updated from|VEILOS \\w+ wasn't installed", 400)
                 new = "was updated" in pc.text()[at - 60:at]
