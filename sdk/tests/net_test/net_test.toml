@@ -1,0 +1,22 @@
+# net_test: step N9's test of perf.flows and sec.endpoints, with the native
+# sockets. It declares four endpoints: sec.endpoints (its Security Mode
+# profile) limits it to them, and perf.flows (its Performance Mode
+# profile) lets them skip the firewall. sec.drop lets it give perf.flows up
+# at the end.
+name = "net_test (C)"
+id = "org.veilos.tests.net_test"
+version = "1.0"
+abi = "1.10"
+abilities = ["net.connect", "net.bind", "sec.drop"]
+endpoints = [
+    "tcp 10.0.2.2:7001",
+    "udp 10.0.2.2:7003",
+    "tcp echo.test:7002",
+    "listen tcp 7005",
+]
+
+[mode.security]
+grants = ["sec.endpoints"]
+
+[mode.performance]
+grants = ["perf.flows"]

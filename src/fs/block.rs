@@ -184,8 +184,11 @@ const CACHEABLE_READ_SECTORS: u32 = 64;
 /// Performance Mode writes back what's dirty at least this often (ms).
 const WRITE_BACK_MS: u64 = 1000;
 
-fn performance() -> bool {
-    crate::security::policy::performance()
+/// How many sectors the cache keeps: Performance Mode's size while anything
+/// runs in it (the system, or a program held in it), so what such a program
+/// wrote back isn't squeezed out at once.
+fn cache_limit() -> usize {
+    if crate::security::policy::any_performance() { CACHE_SECTORS_PERF } else { CACHE_SECTORS }
 }
 
 struct Entry {
@@ -374,6 +377,61 @@ fn refused(disk: &str, lba: u64, count: u32) {
     }
 }
 
+// -----| what each program wrote, and how |-----
+//
+// Sectors each running program wrote to the disk at once (write-through,
+// Security Mode) and left in the cache for the lazy writer (write-back,
+// Performance Mode), for MODE in the terminal: where a program's mode is
+// its own, this is where it shows. A small table read and written without
+// a lock (Disk::write runs under the reaper's PROCESSOR lock too); a
+// program that finds it full isn't counted.
+
+const WRITERS: usize = 32;
+static WRITER_PID: [core::sync::atomic::AtomicU32; WRITERS] = [const { core::sync::atomic::AtomicU32::new(0) }; WRITERS];
+static WRITER_THROUGH: [core::sync::atomic::AtomicU64; WRITERS] = [const { core::sync::atomic::AtomicU64::new(0) }; WRITERS];
+static WRITER_BACK: [core::sync::atomic::AtomicU64; WRITERS] = [const { core::sync::atomic::AtomicU64::new(0) }; WRITERS];
+
+fn count_write(pid: u32, sectors: u64, back: bool) {
+    use core::sync::atomic::Ordering;
+    if pid == 0 {
+        return;
+    }
+    let slot = WRITER_PID.iter().position(|p| p.load(Ordering::Acquire) == pid).or_else(|| {
+        WRITER_PID.iter().position(|p| p.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire).is_ok())
+    });
+    if let Some(i) = slot {
+        let n = if back { &WRITER_BACK[i] } else { &WRITER_THROUGH[i] };
+        n.fetch_add(sectors, Ordering::Relaxed);
+    }
+}
+
+/// (sectors written through, sectors left to the lazy writer) by `pid`.
+pub fn writes_of(pid: u32) -> (u64, u64) {
+    use core::sync::atomic::Ordering;
+    match WRITER_PID.iter().position(|p| p.load(Ordering::Acquire) == pid) {
+        Some(i) if pid != 0 => (WRITER_THROUGH[i].load(Ordering::Relaxed), WRITER_BACK[i].load(Ordering::Relaxed)),
+        _ => (0, 0),
+    }
+}
+
+/// `pid` is gone: its slot is free again.
+pub fn forget_writer(pid: u32) {
+    use core::sync::atomic::Ordering;
+    if pid == 0 {
+        return;
+    }
+    if let Some(i) = WRITER_PID.iter().position(|p| p.load(Ordering::Acquire) == pid) {
+        // What it wrote, for the record once MODE can no longer show it.
+        let (through, back) = (WRITER_THROUGH[i].load(Ordering::Relaxed), WRITER_BACK[i].load(Ordering::Relaxed));
+        if through + back != 0 {
+            crate::serial_println!("[DISK] pid {} ended: wrote {} KiB through, {} KiB to the cache", pid, through / 2, back / 2);
+        }
+        WRITER_THROUGH[i].store(0, Ordering::Relaxed);
+        WRITER_BACK[i].store(0, Ordering::Relaxed);
+        WRITER_PID[i].store(0, Ordering::Release);
+    }
+}
+
 /// Every disk, for write-back.
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -429,7 +487,6 @@ impl Disk {
     /// (dirty ones in particular) win over what's on the disk.
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
-        let perf = performance();
         let cacheable = count <= CACHEABLE_READ_SECTORS;
         let mut d = self.inner.lock();
 
@@ -459,7 +516,7 @@ impl Disk {
             for i in 0..count as usize {
                 d.cache.put(lba + i as u64, &buf[i * SECTOR..(i + 1) * SECTOR], false, true);
             }
-            d.trim(if perf { CACHE_SECTORS_PERF } else { CACHE_SECTORS });
+            d.trim(cache_limit());
         }
         true
     }
@@ -467,9 +524,23 @@ impl Disk {
     /// Write `buf.len() / 512` sectors to absolute `lba`. Security Mode
     /// writes through; Performance Mode (P1) keeps them dirty in the cache
     /// for the lazy writer (`tick`), at most `WRITE_BACK_MS` behind.
+    ///
+    /// The mode is the writer's (NATIVE_ABI_DESIGN.md §10): a file write
+    /// reaches here in the thread of the program that made it (NtWriteFile,
+    /// veil_file_write, a FAT update for it), so a program held in Security
+    /// Mode writes through on a Performance system, and one held in
+    /// Performance Mode writes back on a Security system. Kernel threads
+    /// (pid 0) follow the system. A native app's file writes say for
+    /// themselves (kthread::with_write_policy, native/file.rs): written back
+    /// only with the perf.writeback grant or in a scratch folder.
     pub fn write(&self, lba: u64, buf: &[u8]) -> bool {
         let count = (buf.len() / SECTOR) as u32;
-        let perf = performance();
+        let perf = match crate::sched::kthread::write_policy() {
+            crate::sched::kthread::WRITE_THROUGH => false,
+            crate::sched::kthread::WRITE_BACK => true,
+            _ => crate::security::policy::performance_here(),
+        };
+        count_write(crate::sched::kthread::mode_pid(), count as u64, perf);
         let mut d = self.inner.lock();
         if !d.may_write(lba, count as u64) {
             drop(d);
@@ -480,7 +551,7 @@ impl Disk {
             for i in 0..count as usize {
                 d.cache.put(lba + i as u64, &buf[i * SECTOR..(i + 1) * SECTOR], true, false);
             }
-            d.trim(CACHE_SECTORS_PERF);
+            d.trim(cache_limit());
             return true;
         }
         if !d.write_disk(lba, buf) {
@@ -493,7 +564,7 @@ impl Disk {
         for i in 0..count as usize {
             d.cache.put(lba + i as u64, &buf[i * SECTOR..(i + 1) * SECTOR], false, false);
         }
-        d.trim(CACHE_SECTORS);
+        d.trim(cache_limit());
         true
     }
 

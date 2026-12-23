@@ -8,7 +8,9 @@
 // desktop, the kernel's own apps and the terminal. It holds in Security and
 // Performance Mode alike.
 //
-//   sensitive   /etc/keys, the user files, /etc/owners.vdb, /etc/log:
+//   sensitive   /etc/keys, /etc/vaults (apps' vaults, sec.vault: the
+//               kernel reads and writes them itself), the user files,
+//               /etc/owners.vdb, /etc/log:
 //               admins read (logged), only root changes
 //   protected   /system, /etc: everyone reads, only root changes
 //   system      everyone reads, admins change (OS files, and anything
@@ -121,7 +123,17 @@ const SHIPPED: &[&str] = &[
 ];
 
 /// Shared by default (entries in the table, so admins can change them).
-const SHARED_BY_DEFAULT: &[&str] = &["/tmp", "/desktop", "/mnt"];
+const SHARED_BY_DEFAULT: &[&str] = &["/tmp", "/desktop", "/mnt", MESH_SHARED];
+
+/// The folder paired mesh nodes may read and write (net/distributed.rs
+/// DistributedFs): shared, so every account here can put files in it and
+/// read what other machines leave there.
+pub const MESH_SHARED: &str = "/mesh";
+
+/// Where this node keeps the modules of mesh kernels other nodes sent it
+/// (net/mesh_kernel.rs): the system's, so no account here can change what
+/// runs for another node (an administrator can).
+pub const MESH_CACHE: &str = "/var/cache/mesh";
 
 fn norm(path: &str) -> String {
     let mut p = path.trim().to_ascii_lowercase().replace('\\', "/");
@@ -141,7 +153,7 @@ fn under(path: &str, prefix: &str) -> bool {
 
 /// Only admins read these, only root changes them.
 fn sensitive(p: &str) -> bool {
-    under(p, "/etc/keys") || under(p, "/etc/log") || p == "/etc/users.vdb" || p == "/etc/users2.vdb" || p == OWNERS_PATH
+    under(p, "/etc/keys") || under(p, "/etc/vaults") || under(p, "/etc/log") || p == "/etc/users.vdb" || p == "/etc/users2.vdb" || p == OWNERS_PATH
 }
 
 /// Everyone reads these, only root changes them.
@@ -248,7 +260,20 @@ impl Owners {
 
 /// Load (or make) the ownership table. After users::init.
 pub fn init() {
-    OWNERS.lock().load();
+    let mut o = OWNERS.lock();
+    o.load();
+    // Tables made before the mesh's shared folder existed: mark it shared
+    // (unless an admin has already given it an owner).
+    if !o.entries.iter().any(|e| e.path == MESH_SHARED) {
+        o.entries.push(Entry { path: String::from(MESH_SHARED), owner: Owner::Shared, grants: Vec::new() });
+        o.save();
+    }
+    // The mesh kernel module cache is the system's, whatever the table's
+    // default (an install whose default is Shared).
+    if !o.entries.iter().any(|e| e.path == MESH_CACHE) {
+        o.entries.push(Entry { path: String::from(MESH_CACHE), owner: Owner::System, grants: Vec::new() });
+        o.save();
+    }
 }
 
 // -----| deciding |-----

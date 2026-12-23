@@ -225,6 +225,16 @@ impl Obj {
         }
     }
 
+    /// CopyStructureCount: this view's count into `dst` at byte `off`.
+    pub fn copy_count(&self, dst: &Res, off: u32) {
+        let d = unsafe { &mut *self.dev };
+        let drv = d.drv();
+        ddi!(d, DF_COPY_STRUCTURE_COUNT, fn(H, H, u32, H) -> (), drv, dst.h(), off, self.h());
+        if !d.bound.written.contains(&dst.h()) {
+            d.bound.written.push(dst.h());
+        }
+    }
+
     /// A query (D3D11_QUERY `kind`, D3D11_QUERY_MISC `misc`) on the driver.
     pub fn query(d: &mut Device, kind: u32, misc: u32) -> Result<Obj, i32> {
         let mut a = [0u8; CQ_SIZE];
@@ -622,6 +632,9 @@ pub struct Bound {
     scissors: Vec<[i32; 4]>,
     rtvs: Vec<H>,
     dsv: H,
+    /// The drawing stages' unordered access views and their resources.
+    uavs: [H; 8],
+    uav_res: [H; 8],
     /// The predicate and the value that skips draws.
     predicate: (H, i32),
     /// The compute shader, its constant buffers, views, samplers and
@@ -629,6 +642,7 @@ pub struct Bound {
     cs: H,
     cs_cbs: [H; 14],
     cs_srvs: Vec<H>,
+    cs_srv_res: Vec<H>,
     cs_samplers: [H; 16],
     cs_uavs: [H; 8],
     cs_uav_res: [H; 8],
@@ -651,6 +665,7 @@ impl Bound {
             || self.dss.0 == h
             || self.rtvs.contains(&h)
             || self.dsv == h
+            || self.uavs.contains(&h)
             || self.predicate.0 == h
             || self.so.iter().any(|t| t.0 == h)
             || self.cs == h
@@ -778,9 +793,6 @@ impl Device {
         if self.defaults.is_none() {
             self.make_defaults()?;
         }
-        if s.uavs.iter().any(|u| !u.is_null()) {
-            return Err(String::from("unordered access views in draws aren't on the GPU yet"));
-        }
         let drv = self.drv();
 
         // Shaders.
@@ -860,14 +872,26 @@ impl Device {
             rtvs.pop();
         }
         let dsv = view_h(s.dsv)?;
-        if rtvs != self.bound.rtvs || dsv != self.bound.dsv {
-            let n = rtvs.len() as u32;
-            let clear = (self.bound.rtvs.len() as u32).saturating_sub(n);
-            ddi!(self, DF_SET_RENDER_TARGETS, fn(H, *const H, u32, u32, H, *const H, *const u32, u32, u32, u32, u32) -> (), drv, rtvs.as_ptr(), n, clear, dsv, core::ptr::null(), core::ptr::null(), n, 0, 0, 0);
-            self.bound.rtvs = rtvs;
-            self.bound.dsv = dsv;
+        // Unordered access views share the targets' slots, after them.
+        let mut uavs = [0; 8];
+        let mut uav_res = [0; 8];
+        for (i, &v) in s.uavs.iter().enumerate().skip(rtvs.len()) {
+            uavs[i] = view_h(v)?;
+            uav_res[i] = view_res_h(v);
         }
-        let targets: Vec<H> = s.rtvs.iter().chain(core::iter::once(&s.dsv)).map(|&v| view_res_h(v)).filter(|&r| r != 0).collect();
+        let counted = (0..8).any(|i| uavs[i] != 0 && s.uav_counts[i] != u32::MAX);
+        let retargeted = rtvs != self.bound.rtvs || dsv != self.bound.dsv || uavs != self.bound.uavs;
+        if retargeted || counted {
+            // Nothing's bound to read and write at once, even in passing.
+            self.unbind_srvs(&uav_res);
+            self.unbind_cs_srvs(&uav_res);
+            self.unbind_cs_uavs(&uav_res);
+            self.set_targets(rtvs, dsv, uavs, uav_res, &s.uav_counts);
+        }
+        let targets: Vec<H> = s.rtvs.iter().chain(core::iter::once(&s.dsv)).map(|&v| view_res_h(v)).chain(uav_res).filter(|&r| r != 0).collect();
+        // Those written before this draw: it may read a level (or slice)
+        // of one that an earlier draw wrote, and write another.
+        let before: Vec<H> = targets.iter().copied().filter(|r| self.bound.written.contains(r)).collect();
         for &r in &targets {
             if !self.bound.written.contains(&r) {
                 self.bound.written.push(r);
@@ -883,7 +907,9 @@ impl Device {
                 h => (h, t.1),
             };
         }
-        if so != self.bound.so {
+        // An offset given is always sent: the driver has moved on from it,
+        // even if it's what was sent last.
+        if so != self.bound.so || so.iter().any(|t| t.0 != 0 && t.1 != u32::MAX) {
             let n = 1 + (0..4).rev().find(|&i| so[i].0 != 0 || self.bound.so[i].0 != 0).unwrap_or(0);
             let hs: Vec<H> = so[..n].iter().map(|t| t.0).collect();
             let offs: Vec<u32> = so[..n].iter().map(|t| t.1).collect();
@@ -926,12 +952,16 @@ impl Device {
             // Read after drawn into: the driver's told first.
             for (i, &v) in stage.srvs.iter().enumerate().take(srvs.len()) {
                 let r = view_res_h(v);
-                if r != 0 && !targets.contains(&r) {
+                if r != 0 && targets.contains(&r) {
+                    // While neither side changes, what's written isn't
+                    // what's read: said once.
+                    if before.contains(&r) && (retargeted || srvs != self.bound.srvs[k]) {
+                        self.hazard(srvs[i], r);
+                    }
+                } else if r != 0 {
                     if let Some(at) = self.bound.written.iter().position(|&w| w == r) {
                         self.bound.written.swap_remove(at);
-                        if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
-                            ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), drv, srvs[i], r);
-                        }
+                        self.hazard(srvs[i], r);
                     }
                 }
             }
@@ -939,18 +969,7 @@ impl Device {
                 // A resource read here that compute shaders have as an
                 // unordered access view: unbound there first.
                 let res: Vec<H> = stage.srvs.iter().take(srvs.len()).map(|&v| view_res_h(v)).collect();
-                if res.iter().any(|r| *r != 0 && self.bound.cs_uav_res.contains(r)) {
-                    let mut uavs = self.bound.cs_uavs;
-                    for i in 0..8 {
-                        if self.bound.cs_uav_res[i] != 0 && res.contains(&self.bound.cs_uav_res[i]) {
-                            uavs[i] = 0;
-                            self.bound.cs_uav_res[i] = 0;
-                        }
-                    }
-                    let keep = [u32::MAX; 8];
-                    ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, 8, uavs.as_ptr(), keep.as_ptr());
-                    self.bound.cs_uavs = uavs;
-                }
+                self.unbind_cs_uavs(&res);
                 let n = srvs.len().max(self.bound.srvs[k].len());
                 let mut all = srvs.clone();
                 all.resize(n, 0);
@@ -1018,6 +1037,19 @@ const STAGE_SETS: [(usize, usize, usize); 5] = [
     (DF_PS_SET_CBS, DF_PS_SET_SRVS, DF_PS_SET_SAMPLERS),
 ];
 
+/// Empty the slots of `views` (each one's resource in `of`) that are of any
+/// of `res`. Whether there were any.
+fn without(views: &mut [H], of: &mut [H], res: &[H]) -> bool {
+    let mut any = false;
+    for (v, r) in views.iter_mut().zip(of) {
+        if *r != 0 && res.contains(r) {
+            (*v, *r) = (0, 0);
+            any = true;
+        }
+    }
+    any
+}
+
 /// Draw on the driver, `dev`'s pipeline set first. A draw it can't do
 /// (something bound that isn't on the GPU) is left out and said in the log.
 pub fn draw(dev: &mut crate::device::Device, call: Draw) {
@@ -1031,13 +1063,7 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
         return;
     }
     d.reap(false);
-    // Stream output goes on from where this draw leaves it: an offset the
-    // program set is only given once.
-    for t in dev.state.so.iter_mut() {
-        if !t.0.is_null() {
-            t.1 = u32::MAX;
-        }
-    }
+    dev.state.drawn();
     let Some(d) = dev.hw.as_deref_mut() else { return };
     let drv = d.drv();
     if let Draw::Indirect { indexed, args, offset } = call {
@@ -1069,6 +1095,79 @@ pub fn draw(dev: &mut crate::device::Device, call: Draw) {
 }
 
 impl Device {
+    /// Tell the driver that view `srv` is about to read `res`, written since
+    /// it was last read.
+    fn hazard(&self, srv: H, res: H) {
+        if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
+            ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), self.drv(), srv, res);
+        }
+    }
+
+    /// The render targets, depth-stencil view and drawing stages' unordered
+    /// access views (each with its resource and starting count).
+    fn set_targets(&mut self, rtvs: Vec<H>, dsv: H, uavs: [H; 8], uav_res: [H; 8], counts: &[u32; 8]) {
+        let drv = self.drv();
+        let n = rtvs.len() as u32;
+        let clear = (self.bound.rtvs.len() as u32).saturating_sub(n);
+        // The slots set, and the range of all that change (emptied too).
+        let span = |used: &dyn Fn(usize) -> bool| match ((0..8).find(|&i| used(i)), (0..8).rev().find(|&i| used(i))) {
+            (Some(a), Some(b)) => (a, b + 1 - a),
+            _ => (rtvs.len(), 0),
+        };
+        let old = self.bound.uavs;
+        let (at, num) = span(&|i| uavs[i] != 0);
+        let (from, range) = match span(&|i| uavs[i] != 0 || old[i] != 0) {
+            (_, 0) => (0, 0),
+            r => r,
+        };
+        let (views, starts) = if num == 0 { (core::ptr::null(), core::ptr::null()) } else { (uavs[at..].as_ptr(), counts[at..].as_ptr()) };
+        ddi!(self, DF_SET_RENDER_TARGETS, fn(H, *const H, u32, u32, H, *const H, *const u32, u32, u32, u32, u32) -> (),
+            drv, rtvs.as_ptr(), n, clear, dsv, views, starts, at as u32, num as u32, from as u32, range as u32);
+        self.bound.rtvs = rtvs;
+        self.bound.dsv = dsv;
+        self.bound.uavs = uavs;
+        self.bound.uav_res = uav_res;
+    }
+
+    /// Take the drawing stages' views of any of `res` off the driver (the
+    /// next draw sets again what it needs).
+    fn unbind_srvs(&mut self, res: &[H]) {
+        let drv = self.drv();
+        for (k, sets) in STAGE_SETS.iter().enumerate() {
+            if !without(&mut self.bound.srvs[k], &mut self.bound.srv_res[k], res) {
+                continue;
+            }
+            let all = self.bound.srvs[k].clone();
+            ddi!(self, sets.1, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
+        }
+    }
+
+    /// The same for the compute shader's views.
+    fn unbind_cs_srvs(&mut self, res: &[H]) {
+        if without(&mut self.bound.cs_srvs, &mut self.bound.cs_srv_res, res) {
+            let drv = self.drv();
+            let all = self.bound.cs_srvs.clone();
+            ddi!(self, DF_CS_SET_SRVS, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
+        }
+    }
+
+    /// The same for the compute shader's unordered access views.
+    fn unbind_cs_uavs(&mut self, res: &[H]) {
+        if without(&mut self.bound.cs_uavs, &mut self.bound.cs_uav_res, res) {
+            let drv = self.drv();
+            let (all, keep) = (self.bound.cs_uavs, [u32::MAX; 8]);
+            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, 8, all.as_ptr(), keep.as_ptr());
+        }
+    }
+
+    /// The same for the drawing stages' unordered access views.
+    fn unbind_om_uavs(&mut self, res: &[H]) {
+        let (mut uavs, mut uav_res) = (self.bound.uavs, self.bound.uav_res);
+        if without(&mut uavs, &mut uav_res, res) {
+            self.set_targets(self.bound.rtvs.clone(), self.bound.dsv, uavs, uav_res, &[u32::MAX; 8]);
+        }
+    }
+
     /// Set the compute pipeline of `s` on the driver: what differs.
     fn apply_compute(&mut self, s: &Bindings) -> Result<(), String> {
         use crate::context::STAGE_CS;
@@ -1092,33 +1191,15 @@ impl Device {
             self.bound.cs_cbs = cbs;
         }
         // Unordered access views, each one's resource also unbound from the
-        // vertex and pixel stages' views (Direct3D never binds one both
-        // ways at once).
+        // drawing stages (Direct3D never binds one both ways at once).
         let mut uavs = [0; 8];
         let mut uav_res = [0; 8];
         for (i, &v) in s.cs_uavs.iter().enumerate() {
             uavs[i] = view_h(v)?;
             uav_res[i] = view_res_h(v);
         }
-        for k in 0..5 {
-            let set_srv = STAGE_SETS[k].1;
-            let clash = self.bound.srv_res[k].iter().any(|r| *r != 0 && uav_res.contains(r));
-            if clash {
-                let mut all = self.bound.srvs[k].clone();
-                for (i, r) in self.bound.srv_res[k].iter().enumerate() {
-                    if *r != 0 && uav_res.contains(r) {
-                        all[i] = 0;
-                    }
-                }
-                ddi!(self, set_srv, fn(H, u32, u32, *const H) -> (), drv, 0, all.len() as u32, all.as_ptr());
-                for (i, r) in self.bound.srv_res[k].iter_mut().enumerate() {
-                    if *r != 0 && uav_res.contains(r) {
-                        *r = 0;
-                        self.bound.srvs[k][i] = 0;
-                    }
-                }
-            }
-        }
+        self.unbind_srvs(&uav_res);
+        self.unbind_om_uavs(&uav_res);
         // Views read: told first if written since (by a draw or dispatch).
         let mut srvs = Vec::new();
         for &v in &stage.srvs {
@@ -1129,19 +1210,24 @@ impl Device {
         }
         for (i, &v) in stage.srvs.iter().enumerate().take(srvs.len()) {
             let r = view_res_h(v);
-            if r != 0 && !uav_res.contains(&r) {
+            if r != 0 && uav_res.contains(&r) {
+                // One level read, another written (as in a draw).
+                if self.bound.written.contains(&r) && (uavs != self.bound.cs_uavs || srvs != self.bound.cs_srvs) {
+                    self.hazard(srvs[i], r);
+                }
+            } else if r != 0 {
                 if let Some(at) = self.bound.written.iter().position(|&w| w == r) {
                     self.bound.written.swap_remove(at);
-                    if OPTS.load(core::sync::atomic::Ordering::Relaxed) & OPT_NOHAZARD == 0 {
-                        ddi!(self, DF_SRV_RAW_HAZARD, fn(H, H, H) -> (), drv, srvs[i], r);
-                    }
+                    self.hazard(srvs[i], r);
                 }
             }
         }
+        let srv_res: Vec<H> = stage.srvs.iter().take(srvs.len()).map(|&v| view_res_h(v)).collect();
+        self.unbind_om_uavs(&srv_res);
         // Unbind views of what's about to be written before the views go on.
-        if uavs != self.bound.cs_uavs {
+        let counted = (0..8).any(|i| uavs[i] != 0 && s.cs_uav_counts[i] != u32::MAX);
+        if uavs != self.bound.cs_uavs || counted {
             let n = 1 + (0..8).rev().find(|&i| uavs[i] != 0 || self.bound.cs_uavs[i] != 0).unwrap_or(0);
-            let keep = [u32::MAX; 8];
             if srvs != self.bound.cs_srvs {
                 // Views that read a resource now written go first.
                 let mut all = self.bound.cs_srvs.clone();
@@ -1157,7 +1243,7 @@ impl Device {
                     self.bound.cs_srvs = all;
                 }
             }
-            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, n as u32, uavs.as_ptr(), keep.as_ptr());
+            ddi!(self, DF_CS_SET_UAVS, fn(H, u32, u32, *const H, *const u32) -> (), drv, 0, n as u32, uavs.as_ptr(), s.cs_uav_counts.as_ptr());
             self.bound.cs_uavs = uavs;
             self.bound.cs_uav_res = uav_res;
         }
@@ -1167,6 +1253,7 @@ impl Device {
             all.resize(n, 0);
             ddi!(self, DF_CS_SET_SRVS, fn(H, u32, u32, *const H) -> (), drv, 0, n as u32, all.as_ptr());
             self.bound.cs_srvs = srvs;
+            self.bound.cs_srv_res = srv_res;
         }
         let sampler = self.defaults.as_ref().map(|d| d.sampler.h()).unwrap_or(0);
         let mut smps = [0; 16];
@@ -1238,6 +1325,8 @@ pub fn dispatch(dev: &mut crate::device::Device, groups: [u32; 3], indirect: Opt
         return;
     }
     d.reap(false);
+    dev.state.dispatched();
+    let Some(d) = dev.hw.as_deref_mut() else { return };
     let drv = d.drv();
     match indirect {
         Some((b, offset)) => match res_h(b) {

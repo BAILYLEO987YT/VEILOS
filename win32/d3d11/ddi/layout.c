@@ -447,5 +447,7 @@ int main(void) {
     O(TSIGS_NUM_PC, D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES, NumPatchConstantSignatureEntries);
     S(TSIGS_SIZE, D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES);
     V(SO_REGISTER_GAP, D3D10_SO_DDI_REGISTER_INDEX_DENOTING_GAP);
+    /* W6f: append buffers' counts. */
+    D(DF_COPY_STRUCTURE_COUNT, pfnCopyStructureCount);
     return 0;
 }

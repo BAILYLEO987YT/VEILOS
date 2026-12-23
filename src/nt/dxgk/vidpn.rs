@@ -1074,7 +1074,30 @@ pub fn query_edid(id: usize, tgt: u32) -> Option<(u32, u32)> {
     let name = edid_name(&edid);
     super::note(id, format!("EDID: header {}, checksum {}, monitor \"{}\", preferred {}x{}", if header_ok { "ok" } else { "bad" },
         if sum_ok { "ok" } else { "bad" }, name, w, h));
+    note_audio(id, tgt, edid[126]);
     (header_ok && sum_ok && w > 0 && h > 0).then_some((w, h))
+}
+
+/// Whether the monitor on `tgt` takes sound (HDMI, DisplayPort), for the
+/// log: the CTA-861 extension, the EDID's second block if it has one
+/// (`extensions`), says so in its basic audio bit.
+fn note_audio(id: usize, tgt: u32, extensions: u8) {
+    let (f, ctx) = ddi(id, super::DDI_QUERY_DEVICE_DESCRIPTOR);
+    let mut b = [0u8; 128];
+    let mut st = -1;
+    if extensions != 0 {
+        let mut d = [0u8; 0x10];
+        unsafe {
+            wr::<u32>(d.as_mut_ptr(), 0, 128);
+            wr::<u32>(d.as_mut_ptr(), 4, 128);
+            wr::<u64>(d.as_mut_ptr(), 8, b.as_mut_ptr() as u64);
+        }
+        let f: extern "win64" fn(u64, u32, *mut u8) -> NtStatus = unsafe { core::mem::transmute(f) };
+        st = f(ctx, tgt, d.as_mut_ptr());
+        ke::set_irql(0);
+    }
+    let cta = st >= 0 && b[0] == 2 && b[1] >= 2;
+    super::note(id, format!("monitor on target {}: {}", tgt, if cta && b[3] & 0x40 != 0 { "takes sound" } else { "takes no sound" }));
 }
 
 /// The monitor name descriptor (0xFC) of an EDID.
@@ -1088,19 +1111,35 @@ fn edid_name(e: &[u8; 128]) -> String {
     String::new()
 }
 
-/// Build a VidPN with one path (source 0 -> `tgt`), let the driver fill its
-/// mode sets, pin `w` x `h` and commit it.
-/// `primary` is called once the modes are pinned, with the source mode's
-/// width, height and format, and gives the driver's handle of the primary
-/// allocation to scan out (full WDDM), or 0 (a display-only driver).
-pub fn commit(id: usize, tgt: u32, w: u32, h: u32, primary: &mut dyn FnMut(u32, u32, u32) -> Result<u64, String>) -> Result<(), String> {
-    make_monitor_modes(id, tgt, &[(w, h)]);
+/// What an output is to show: its target, and the mode's width and height.
+#[derive(Clone, Copy, Debug)]
+pub struct Want {
+    pub target: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What `commit` calls for each source's primary: (source, width, height,
+/// format) -> the driver's handle of it.
+pub type PrimaryOf<'a> = dyn FnMut(u32, u32, u32, u32) -> Result<u64, String> + 'a;
+
+/// Build a VidPN with a path for each of `wants` (source 0 to the first's
+/// target, source 1 to the second's...), let the driver fill its mode sets,
+/// pin the modes wanted and commit it.
+/// `primary` is called for each source once all modes are pinned, with the
+/// source mode's width, height and format, and gives the driver's handle of
+/// the primary allocation to scan out (full WDDM), or 0 (a display-only
+/// driver).
+pub fn commit(id: usize, wants: &[Want], primary: &mut PrimaryOf) -> Result<(), String> {
+    for t in wants {
+        make_monitor_modes(id, t.target, &[(t.w, t.h)]);
+    }
     let v = locked(|o| {
         let h = new_handle(o);
-        o.vidpns.insert(h, VidPn { paths: alloc::vec![default_path(0, tgt)], sources: BTreeMap::new(), targets: BTreeMap::new() });
+        o.vidpns.insert(h, VidPn { paths: wants.iter().enumerate().map(|(i, t)| default_path(i as u32, t.target)).collect(), sources: BTreeMap::new(), targets: BTreeMap::new() });
         h
     });
-    let r = commit_in(id, v, tgt, w, h, primary);
+    let r = commit_in(id, v, wants, primary);
     locked(|o| {
         if let Some(x) = o.vidpns.remove(&v) {
             for s in x.sources.values().chain(x.targets.values()) {
@@ -1165,14 +1204,49 @@ fn pin_matching(s: u64, w: u32, h: u32, target: bool) -> Option<usize> {
     (set_pin_mode(s, mode_id(pick)) >= 0).then_some(pick)
 }
 
-fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32, primary: &mut dyn FnMut(u32, u32, u32) -> Result<u64, String>) -> Result<(), String> {
+fn commit_in(id: usize, v: u64, wants: &[Want], primary: &mut PrimaryOf) -> Result<(), String> {
     if !is_supported(id, v)? {
         return Err(String::from("the driver doesn't support the topology"));
     }
     cofunc(id, v, 5 /* D3DKMDT_EPT_NOPIVOT */, 0)?;
+    // Each path's modes in turn: what one takes narrows what the next can.
+    let mut pinned = Vec::new();
+    for (i, t) in wants.iter().enumerate() {
+        pinned.push(pin_path(id, v, i as u32, t)?);
+    }
+    if !is_supported(id, v)? {
+        return Err(String::from("the driver doesn't support the pinned modes"));
+    }
+    let mut primaries = Vec::new();
+    for (i, (m, _)) in pinned.iter().enumerate() {
+        primaries.push(primary(i as u32, m.width, m.height, m.format)?);
+    }
+    if ddi(id, super::DDI_SET_TIMINGS_FROM_VIDPN).0 != 0 {
+        // A WDDM 2.2+ driver with SetTimingsFromVidPn: dxgkrnl sets the
+        // mode with it, not CommitVidPn.
+        let paths: Vec<(u32, u32)> = pinned.iter().map(|(m, wire)| (m.target, *wire)).collect();
+        set_timings(id, v, &paths)?;
+    } else {
+        for (i, &p) in primaries.iter().enumerate() {
+            commit_vidpn(id, v, i as u32, p)?;
+        }
+    }
+    with_adapter(id, |a| {
+        a.modes = pinned.iter().map(|(m, _)| *m).collect();
+        if let (Some(m), Some(p)) = (a.modes.first_mut(), a.post) {
+            m.phys = p.phys;
+        }
+    });
+    Ok(())
+}
+
+/// Pin source `src`'s mode and its target's: the mode, and the wire formats
+/// the target offers.
+fn pin_path(id: usize, v: u64, src: u32, want: &Want) -> Result<(Display, u32), String> {
+    let (tgt, w, h) = (want.target, want.w, want.h);
     let (src_set, tgt_set) = locked(|o| {
         let x = o.vidpns.get(&v);
-        (x.and_then(|x| x.sources.get(&0).copied()), x.and_then(|x| x.targets.get(&tgt).copied()))
+        (x.and_then(|x| x.sources.get(&src).copied()), x.and_then(|x| x.targets.get(&tgt).copied()))
     });
     let src_mode = src_set.and_then(|s| pin_matching(s, w, h, false)).ok_or("the driver offered no source mode")?;
     let (sw, sh, stride, format) = unsafe {
@@ -1180,9 +1254,9 @@ fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32, primary: &mut dyn FnMu
         (rd::<u32>(p, SM_SIZE), rd::<u32>(p, SM_SIZE + 4), rd::<u32>(p, SM_STRIDE), rd::<u32>(p, SM_FORMAT))
     };
     let kind = unsafe { rd::<u32>(src_mode as *const u8, SM_TYPE) };
-    super::note(id, format!("source mode pinned: {}x{} stride {} format {} (type {})", sw, sh, stride, format, kind));
+    super::note(id, format!("source {} mode pinned: {}x{} stride {} format {} (type {})", src, sw, sh, stride, format, kind));
     // Pinning the source narrows the targets: ask again with it as pivot.
-    cofunc(id, v, 1 /* D3DKMDT_EPT_VIDPNSOURCE */, 0)?;
+    cofunc(id, v, 1 /* D3DKMDT_EPT_VIDPNSOURCE */, src)?;
     let tgt_set = locked(|o| o.vidpns.get(&v).and_then(|x| x.targets.get(&tgt).copied())).or(tgt_set);
     let tgt_mode = tgt_set.and_then(|s| pin_matching(s, sw, sh, true)).ok_or("the driver offered no target mode")?;
     let (tw, th) = unsafe { (rd::<u32>(tgt_mode as *const u8, VSI + VSI_ACTIVE), rd::<u32>(tgt_mode as *const u8, VSI + VSI_ACTIVE + 4)) };
@@ -1194,33 +1268,20 @@ fn commit_in(id: usize, v: u64, tgt: u32, w: u32, h: u32, primary: &mut dyn FnMu
             rd::<u64>(p, VSI + VSI_PIXEL_RATE),
         )
     };
-    super::note(id, format!("target mode pinned: {}x{} (total {}x{}, vsync {}/{}, pixel rate {} Hz, wire {:#x})",
-        tw, th, total.0, total.1, vsync.0, vsync.1, pixel, unsafe { rd::<u32>(tgt_mode as *const u8, TM_WIRE) }));
-    if !is_supported(id, v)? {
-        return Err(String::from("the driver doesn't support the pinned modes"));
-    }
-    let primary = primary(sw, sh, format)?;
-    if ddi(id, super::DDI_SET_TIMINGS_FROM_VIDPN).0 != 0 {
-        // A WDDM 2.2+ driver with SetTimingsFromVidPn: dxgkrnl sets the
-        // mode with it, not CommitVidPn.
-        let wire = unsafe { rd::<u32>(tgt_mode as *const u8, TM_WIRE) };
-        set_timings(id, v, tgt, wire)?;
-    } else {
-        commit_vidpn(id, v, primary)?;
-    }
-    let phys = with_adapter(id, |a| a.post.map_or(0, |p| p.phys)).unwrap_or(0);
-    with_adapter(id, |a| a.mode = Some(Display { width: sw, height: sh, pitch: stride, format, phys, target: tgt }));
-    Ok(())
+    super::note(id, format!("target {} mode pinned: {}x{} (total {}x{}, vsync {}/{}, pixel rate {} Hz, wire {:#x})",
+        tgt, tw, th, total.0, total.1, vsync.0, vsync.1, pixel, unsafe { rd::<u32>(tgt_mode as *const u8, TM_WIRE) }));
+    let wire = unsafe { rd::<u32>(tgt_mode as *const u8, TM_WIRE) };
+    Ok((Display { width: sw, height: sh, pitch: stride, format, phys: 0, target: tgt }, wire))
 }
 
-/// DxgkDdiCommitVidPn with `primary` on source 0.
-fn commit_vidpn(id: usize, v: u64, primary: u64) -> Result<(), String> {
+/// DxgkDdiCommitVidPn with `primary` on source `src`.
+fn commit_vidpn(id: usize, v: u64, src: u32, primary: u64) -> Result<(), String> {
     // DXGKARG_COMMITVIDPN: hFunctionalVidPn 0, AffectedVidPnSourceId 8,
     // MonitorConnectivityChecks 0xC, hPrimaryAllocation 0x10, Flags 0x18.
     let mut a = [0u8; 0x20];
     unsafe {
         wr::<u64>(a.as_mut_ptr(), 0, v);
-        wr::<u32>(a.as_mut_ptr(), 8, 0);
+        wr::<u32>(a.as_mut_ptr(), 8, src);
         wr::<u32>(a.as_mut_ptr(), 0xC, 2); // D3DKMDT_MCC_ENFORCE
         wr::<u64>(a.as_mut_ptr(), 0x10, primary);
     }
@@ -1229,31 +1290,37 @@ fn commit_vidpn(id: usize, v: u64, primary: u64) -> Result<(), String> {
     let st = call2(id, super::DDI_COMMIT_VIDPN, &mut a);
     calls_log(id, "DxgkDdiCommitVidPn");
     let st = st?;
-    super::note(id, format!("DxgkDdiCommitVidPn -> {:#010x}", st as u32));
+    super::note(id, format!("DxgkDdiCommitVidPn(source {}) -> {:#010x}", src, st as u32));
     if st < 0 {
         return Err(format!("DxgkDdiCommitVidPn -> {:#010x}", st as u32));
     }
     Ok(())
 }
 
-/// DxgkDdiSetTimingsFromVidPn for the one path (source 0 -> `tgt`), newly
-/// added and active, in the wire format `wire` offers (8 bits per channel
-/// RGB if it can).
-fn set_timings(id: usize, v: u64, tgt: u32, wire: u32) -> Result<(), String> {
+/// DxgkDdiSetTimingsFromVidPn for all the paths (each one's target and the
+/// wire formats it offers), newly added and active, in 8 bits per channel
+/// RGB where a target can.
+fn set_timings(id: usize, v: u64, paths: &[(u32, u32)]) -> Result<(), String> {
     // D3DKMDT_WIRE_FORMAT_AND_PREFERENCE: Preference bits 0-1, Rgb 2-7.
-    let rgb = (wire >> 2) & 0x3f;
-    let pick = if rgb & 2 != 0 { 2 } else if rgb != 0 { rgb & rgb.wrapping_neg() } else { 2 };
+    let pick = |wire: u32| {
+        let rgb = (wire >> 2) & 0x3f;
+        if rgb & 2 != 0 { 2 } else if rgb != 0 { rgb & rgb.wrapping_neg() } else { 2u32 }
+    };
+    const INFO: usize = 0x38;
     // DXGK_SET_TIMING_PATH_INFO (0x38): VidPnTargetId 0, OutputWireColorSpace 4
     // (0: RGB full range, G2.2, P709), SelectedWireFormat 8, InputFlags 0xC
     // (VidPnPathUpdates 0-1: ADDED 1; Active bit 2), OutputFlags 0x10,
     // TargetState 0x18 (DXGK_CONNECTION_CHANGE, 0x18), DiagnosticInfo 0x30.
-    let mut info = [0u8; 0x38];
+    // u64s: the structures hold pointers' alignment.
+    let mut info = alloc::vec![0u64; paths.len() * INFO / 8];
     let mut results = 0u32;
-    unsafe {
-        let i = info.as_mut_ptr();
-        wr::<u32>(i, 0, tgt);
-        wr::<u32>(i, 8, pick << 2);
-        wr::<u32>(i, 0xC, 1 | 4);
+    for (n, &(tgt, wire)) in paths.iter().enumerate() {
+        unsafe {
+            let i = (info.as_mut_ptr() as *mut u8).add(n * INFO);
+            wr::<u32>(i, 0, tgt);
+            wr::<u32>(i, 8, pick(wire) << 2);
+            wr::<u32>(i, 0xC, 1 | 4);
+        }
     }
     // DXGKARG_SETTIMINGSFROMVIDPN (0x28): hFunctionalVidPn 0, SetFlags 8,
     // pResultsFlags 0x10, PathCount 0x18, pSetTimingPathInfo 0x20: the
@@ -1263,7 +1330,7 @@ fn set_timings(id: usize, v: u64, tgt: u32, wire: u32) -> Result<(), String> {
     unsafe {
         wr::<u64>(a.as_mut_ptr(), 0, v);
         wr::<u64>(a.as_mut_ptr(), 0x10, &mut results as *mut u32 as u64);
-        wr::<u32>(a.as_mut_ptr(), 0x18, 1);
+        wr::<u32>(a.as_mut_ptr(), 0x18, paths.len() as u32);
         wr::<u64>(a.as_mut_ptr(), 0x20, info.as_mut_ptr() as u64);
     }
     log_paths(id, v);
@@ -1271,11 +1338,13 @@ fn set_timings(id: usize, v: u64, tgt: u32, wire: u32) -> Result<(), String> {
     let st = call2(id, super::DDI_SET_TIMINGS_FROM_VIDPN, &mut a);
     calls_log(id, "DxgkDdiSetTimingsFromVidPn");
     let st = st?;
-    let w = |o: usize| u32::from_le_bytes([info[o], info[o + 1], info[o + 2], info[o + 3]]);
-    super::note(id, format!(
+    for (n, &(tgt, wire)) in paths.iter().enumerate() {
+        let w = |o: usize| unsafe { rd::<u32>(info.as_ptr() as *const u8, n * INFO + o) };
+        super::note(id, format!(
         "DxgkDdiSetTimingsFromVidPn(target {}, wire {:#x} of {:#x}) -> {:#010x}: results {:#x}, output flags {:#x}, target state {:x} {:x} {:x} {:x} {:x} {:x}, diagnostic {:#x}",
-        tgt, pick << 2, wire, st as u32, results, w(0x10), w(0x18), w(0x1C), w(0x20), w(0x24), w(0x28), w(0x2C), w(0x30)
-    ));
+            tgt, pick(wire) << 2, wire, st as u32, results, w(0x10), w(0x18), w(0x1C), w(0x20), w(0x24), w(0x28), w(0x2C), w(0x30)
+        ));
+    }
     if st < 0 {
         return Err(format!("DxgkDdiSetTimingsFromVidPn -> {:#010x}", st as u32));
     }

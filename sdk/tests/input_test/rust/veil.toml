@@ -1,0 +1,14 @@
+# input_test: step N9's test of sec.input (NATIVE_ABI_DESIGN.md §10). A
+# sign-in window (input.vsh): a user name field, a secure password field and
+# a `private` recovery code. sec.input is in its Security profile only: in
+# Performance Mode the password still shows as bullets, but the keys and the
+# screen aren't kept from other programs.
+name = "Input test"
+id = "org.veilos.tests.input_test"
+version = "1.0"
+abi = "1.11"
+abilities = ["ui.script"]
+ui = ["input.vsh"]
+
+[mode.security]
+grants = ["sec.input"]
