@@ -48,7 +48,7 @@ pub fn built() -> u64 {
 
 const SERVER: &str = "https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/";
 /// Another server, for testing or a private one: "server=https://.../" and
-/// "ca=/path/to/ca.der". Only administrators can write it.
+/// "ca=/path/to/ca.der". Only root can write in /etc.
 const CONFIG: &str = "/etc/update.conf";
 const DESCRIPTION: &str = "VEILOS-update.txt";
 const SIGNATURE: &str = "VEILOS-update.sig";

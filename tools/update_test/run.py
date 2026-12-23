@@ -243,15 +243,19 @@ class Pc:
             self.key("shift-" + c.lower() if c.isupper() else KEYS.get(c, c))
         self.key("ret")
 
-    def click(self, x, y):
-        """At a place on the 1024 x 768 screen (needs a tablet)."""
-        def send(*events):
-            self.tell("input-send-event", events=list(events))
+    def move(self, dx, dy):
+        """The PS/2 mouse, in steps small enough that none is cut short."""
+        while dx or dy:
+            sx, sy = max(-20, min(20, dx)), max(-20, min(20, dy))
+            self.tell("input-send-event", events=[{"type": "rel", "data": {"axis": a, "value": v}} for a, v in (("x", sx), ("y", sy))])
+            dx, dy = dx - sx, dy - sy
+            time.sleep(0.05)
+        time.sleep(0.3)
+
+    def press(self):
+        for down in (True, False):
+            self.tell("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
             time.sleep(0.3)
-        button = lambda down: {"type": "btn", "data": {"down": down, "button": "left"}}
-        send(*({"type": "abs", "data": {"axis": a, "value": v * 32768 // n}} for a, v, n in (("x", x, 1024), ("y", y, 768))))
-        send(button(True))
-        send(button(False))
 
     def picture(self, name):
         self.tell("screendump", filename=os.path.join(self.t.work, name + ".png"), format="png")
@@ -566,21 +570,28 @@ class Test:
         ends = {"new": 0, "old": 0}
         for i in range(count):
             shutil.copyfile(ready, self.disk.path)
-            n = 0
+            done = False
             # One or two cuts, most while the files go in place (some 5 s), some
             # later, then let it finish.
-            for _ in range(1 + i % 2):
-                n += 1
+            for n in range(1 + i % 2):
                 pc = Pc(self, "cut%d.%d" % (i, n))
-                pc.wait(r"(Scheduled|Applying): aaaaaaa -> bbbbbbb|\[UPDATE\] Trial", 200)
+                pc.wait(r"(Scheduled|Applying|Trial): aaaaaaa -> bbbbbbb", 200)
                 wait = random.choice((random.uniform(0, 5), random.uniform(0, 5), random.uniform(5, 40)))
                 time.sleep(wait)
                 state = re.findall(r"\[UPDATE\] .*", pc.text())[-1]
                 pc.cut()
                 print("  cut %d: %.1f s after the start of it (%s)" % (i, wait, state.strip()))
+                if "was updated" in state:
+                    done = True
+                    break
             pc = Pc(self, "end%d" % i)
-            at = pc.wait("VEILOS was updated from|VEILOS \\w+ wasn't installed", 400)
-            new = "was updated" in pc.text()[at - 60:at]
+            if done:
+                # It says so only once: the new kernel must be the one running.
+                pc.wait("/boot/bbbbbbb on disk .* holds the running kernel", 200)
+                new = True
+            else:
+                at = pc.wait("VEILOS was updated from|VEILOS \\w+ wasn't installed", 400)
+                new = "was updated" in pc.text()[at - 60:at]
             pc.wait("gui_refresh_task started")
             time.sleep(8)
             pc.cut()
@@ -624,16 +635,17 @@ class Test:
         """Look for an update and download it with Settings' button (at `at`)."""
         self.install()
         self.release()
-        pc = Pc(self, "1", "-device", "usb-ehci,id=usb", "-device", "usb-tablet,bus=usb.0")
+        pc = Pc(self, "1")
         pc.desktop()
         pc.key("meta_l-s")
         time.sleep(2)
         pc.line("storage")
         time.sleep(4)
         pc.picture("settings")
+        pc.move(at[0] - 512, at[1] - 384)  # it starts in the middle
         for step, says in (("check", "is available"), ("download", "is ready. Nothing"), ("install", "is installed when VEILOS next starts")):
             after = len(pc.text())
-            pc.click(*at)
+            pc.press()
             pc.wait(says, 200, after)
             time.sleep(3)
             pc.picture(step)
@@ -665,4 +677,5 @@ def main():
     sys.exit(bool(failed))
 
 
-main()
+if __name__ == "__main__":
+    main()
