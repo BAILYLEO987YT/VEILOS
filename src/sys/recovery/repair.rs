@@ -320,6 +320,18 @@ fn write_checked(path: &str, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Copy the files there are of `paths` into `folder`, with a list of them.
+fn keep_copies(folder: &str, paths: &[&'static str]) -> Result<(), String> {
+    let mut list = String::from("Files replaced by VEILOS recovery: kept as, was\n");
+    for path in paths.iter().filter(|p| VFS.stat(p).is_some()) {
+        let bytes = VFS.read_file(path).map_err(|e| format!("{} couldn't be read to keep a copy ({:?})", path, e))?;
+        let name = path.trim_start_matches('/').replace('/', "_");
+        write_checked(&format!("{}/{}", folder, name), &bytes)?;
+        list.push_str(&format!("{}\t{}\n", name, path));
+    }
+    write_checked(&format!("{}/FILES.TXT", folder), list.as_bytes())
+}
+
 /// Put the default `paths` back. Every file there is now is copied first,
 /// and nothing is replaced until all the copies are on the disk. Gives the
 /// folder they are in.
@@ -335,17 +347,14 @@ pub fn restore(_admin: &Admin, paths: &[&'static str]) -> Result<String, String>
     let folder = (0..).map(|n| if n == 0 { stamp.clone() } else { format!("{}_{}", stamp, n) })
         .find(|f| VFS.stat(f).is_none()).unwrap_or(stamp);
     dirs(&folder)?;
-    let mut list = String::from("Files replaced by VEILOS recovery: kept as, was\n");
-    for path in paths {
-        if VFS.stat(path).is_none() {
-            continue; // nothing to keep
+    if let Err(e) = keep_copies(&folder, paths) {
+        // Half a set of copies is no use, and takes room.
+        for f in VFS.list_dir(&folder).unwrap_or_default() {
+            let _ = VFS.delete_file(&format!("{}/{}", folder, f.name));
         }
-        let bytes = VFS.read_file(path).map_err(|e| format!("{} couldn't be read to keep a copy ({:?}). Nothing was changed.", path, e))?;
-        let name = path.trim_start_matches('/').replace('/', "_");
-        write_checked(&format!("{}/{}", folder, name), &bytes).map_err(|e| format!("{}. Nothing was changed.", e))?;
-        list.push_str(&format!("{}\t{}\n", name, path));
+        let _ = VFS.delete_file(&folder);
+        return Err(format!("{}. Nothing was changed.", e));
     }
-    write_checked(&format!("{}/FILES.TXT", folder), list.as_bytes()).map_err(|e| format!("{}. Nothing was changed.", e))?;
     crate::fs::block::flush_all();
 
     let mut done: Vec<&str> = Vec::new();
