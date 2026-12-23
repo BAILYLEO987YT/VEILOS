@@ -1,0 +1,23 @@
+LIBRARY kernel32.dll
+EXPORTS
+CloseHandle
+CopyFileW
+CreateDirectoryW
+CreateFileW
+DeleteFileW
+ExitProcess
+FindClose
+FindFirstFileW
+FindNextFileW
+FlushFileBuffers
+GetFileSizeEx
+GetFileTime
+GetLastError
+GetStdHandle
+MoveFileExW
+ReadFile
+RemoveDirectoryW
+SetEndOfFile
+SetFilePointerEx
+SetFileTime
+WriteFile
