@@ -172,9 +172,11 @@ static STEP_STALE: AtomicBool = AtomicBool::new(false);
 pub fn started() {
     waiting_key();
     let key = F8_SEEN.load(Ordering::Relaxed);
-    let crash = repair::last_crash();
 
     let mut r = Record::load().unwrap_or_else(|| Record::new(BUILD));
+    // Only looked for if the last start may have failed: a good one costs
+    // nothing here.
+    let crash = if matches!(r.phase, Phase::None | Phase::Good | Phase::Closed) { None } else { repair::last_crash() };
     // What it was doing first: a crash report names the place in the
     // kernel, not the driver it was running.
     let what = || {

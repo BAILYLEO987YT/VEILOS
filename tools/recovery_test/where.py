@@ -5,8 +5,8 @@ fw=sys.argv[1]; N=int(sys.argv[2])
 MARKS=['SSE enabled','Storage -> ahci',': the VEILOS volume','RECOVERY\\] build','a crash will be saved','time zone','Network -> ','Display -> ','exec::dll','users::init','gui::desktop::init','fonts:','All subsystems','gui_refresh_task started']
 res={}
 for k,kern in (('new','new'),('old','base')):
-    img=disk(f'w-{k}-{fw}',fw,kernel=kern); good=None; runs=[]
-    for i in range(N+1):
+    img=f'{OUT}/t-{k}-{fw}.img'; good=get(img,fw,'/etc/boot.state'); runs=[]  # timing.py's disks: run it first
+    for i in range(1,N+1):
         v=VM(f'w-{k}-{fw}',fw,img); t={}; b=''; f=None
         while 'gui_refresh_task started' not in b and time.time()-v.t0<40:
             try: f=f or open(v.serial,errors='replace')
@@ -17,11 +17,9 @@ for k,kern in (('new','new'),('old','base')):
                 for m in MARKS:
                     if m not in t and re.search(m,b): t[m]=now
             time.sleep(.0005)
-        if i==0: time.sleep(7)
         v.kill()
         if k=='new':
-            if i==0: good=get(img,fw,'/etc/boot.state')
-            else: put(img,fw,{'/etc/boot.state':good})
+            put(img,fw,{'/etc/boot.state':good})
         if i: runs.append(t)
     res[k]=runs
 base=MARKS[0]
