@@ -1,5 +1,5 @@
 #!/bin/sh
-# tools/build.sh [--release] [--bios|--uefi] [--disk SIZE] [--ramdisk SIZE]
+# tools/build.sh [--release] [--bios|--uefi] [--disk SIZE [--esp SIZE]] [--ramdisk SIZE] [--features LIST]
 #
 # Build the kernel and its boot disk images (bootloader 0.11), in
 # target/x86_64-unknown-none/<profile>/:
@@ -10,6 +10,9 @@
 #                                      one disk: that, plus a SIZE VEILOS
 #                                      volume made from storage/ (a VM, or a
 #                                      SATA disk; tools/mkdisk.py --boot)
+#   --esp SIZE (with --uefi --disk)    the boot files on a standard FAT32 boot
+#                                      partition, for firmware that skips the
+#                                      small one (Dell laptops)
 #   --ramdisk SIZE: veilos-bios-ram.img, veilos-uefi-ram.img
 #                                      the volume (SIZE, 34M or more) loaded
 #                                      into memory with the kernel: for a USB
@@ -32,14 +35,16 @@ kinds=
 disk=
 ramdisk=
 features=
+esp=
 while [ $# -gt 0 ]; do
   case $1 in
     --release) profile=release; cargo_profile=--release ;;
     --bios|--uefi) kinds="$kinds $1" ;;
     --disk) disk=$2; shift ;;
+    --esp) esp=$2; shift ;;
     --ramdisk) ramdisk=$2; shift ;;
     --features) features=$2; shift ;;
-    *) echo "usage: tools/build.sh [--release] [--bios|--uefi] [--disk SIZE] [--ramdisk SIZE]" >&2; exit 2 ;;
+    *) echo "usage: tools/build.sh [--release] [--bios|--uefi] [--disk SIZE [--esp SIZE]] [--ramdisk SIZE] [--features LIST]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -62,7 +67,7 @@ mkimage $kinds
 if [ -n "$disk" ]; then
   for k in $kinds; do
     k=${k#--}
-    "$python" "$repo/tools/mkdisk.py" "$out/veilos-$k-disk.img" --size "$disk" --boot "$out/veilos-$k.img"
+    "$python" "$repo/tools/mkdisk.py" "$out/veilos-$k-disk.img" --size "$disk" --boot "$out/veilos-$k.img" ${esp:+--esp "$esp"}
   done
 fi
 if [ -n "$ramdisk" ]; then

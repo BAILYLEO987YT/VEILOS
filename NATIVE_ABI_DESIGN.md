@@ -455,6 +455,19 @@ data on another machine needs, before anything else:
     (`find_peer_with`, `sched::select_node`) and every DFS or exec call
     count paired nodes only. A node that loses the election becomes a
     Tenant with no capabilities, as before.
+- *Several networks* (2026-12-23): a node announces itself on each network
+  it's on, with a signed message for each, so others learn all its
+  addresses. They use one over a cable before one over Wi-Fi, and move to
+  another as soon as its network goes.
+- *Between networks* (`src/net/mesh_relay.rs`, port 7709): a node on two
+  networks repeats its paired nodes' signed announcements on the other one,
+  and passes connections along between them.
+  - Both ends must be paired with it, and only the DFS, exec, pairing and
+    kernel ports can be reached that way.
+  - The two ends do their own handshake through it, so it can't read or
+    change what it carries. They still have to be paired with each other,
+    which can be done through it too.
+  - Only one node may be in between.
 - *Shared folder* (decided 2026-12-16): a paired node's DFS reads and
   writes reach only `/mesh` (`access::MESH_SHARED`), not the whole disk.
   - `/mesh` is made at boot. It is shared in the ownership table, so every
@@ -469,6 +482,16 @@ data on another machine needs, before anything else:
     character, or a path on another volume. Such a request gets status 3
     ("refused: the other machine only shares its /mesh folder") and goes to
     the security log, naming the node.
+  - Paired nodes keep it the same (`src/net/mesh_sync.rs`, 2026-12-23).
+    Each asks the others for their list, fetches what is newer over DFS and
+    checks its SHA-256; no node writes to another. A version vector for
+    each file says which copy is newer, not the clocks. A file changed on
+    two nodes while apart is kept twice, the second as "name (PC-NAME)". A
+    file deleted on one node goes to the Recycle Bin on the others, once
+    somebody is signed in there. Files over 15 MB aren't synced.
+    `MESH SYNC` shows how it stands; `MESH SYNC OFF` stops it on that node.
+    The record is `/etc/keys/mesh_sync.vms`, which INSTALL and UPDATE
+    don't copy.
   - A write onto the folder itself, or onto a folder in it, is refused.
     Every remote write is in the security log with the node's fingerprint
     and the size.
@@ -485,7 +508,9 @@ data on another machine needs, before anything else:
     only from the paired Controller.
 - *Interface*:
   - Terminal: `MESH`, `MESH PAIR peerN|id|ip`,
-    `MESH PAIR CONFIRM|CANCEL|STATUS`, `MESH PAIRED`, `MESH UNPAIR <fp>`.
+    `MESH PAIR CONFIRM|CANCEL|STATUS`, `MESH PAIRED`, `MESH UNPAIR <fp>`,
+    `MESH RESET` (a new identity, pairings forgotten: for a copied disk;
+    INSTALL and UPDATE never copy the identity).
     `PEERS` shows paired or not, with the fingerprint.
   - A pairing dialog shows on both machines with the other's name,
     fingerprint and code (`src/gui/pair_dialog.rs`).

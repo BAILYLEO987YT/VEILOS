@@ -720,13 +720,17 @@ pub fn read_partitions(disk: &Disk) -> Vec<PartitionInfo> {
         if kind == 0 {
             continue;
         }
+        // A GPT disk's protective entry. Its size isn't checked: Windows
+        // writes 0xFFFFFFFF whatever the disk's size.
+        if kind == 0xEE {
+            return read_gpt(disk).unwrap_or_else(whole);
+        }
         // A FAT boot sector has code here, not a table: reject anything that
         // doesn't look like a real entry and treat the disk as unpartitioned.
         if (boot != 0x00 && boot != 0x80) || start == 0 || sectors == 0 || start + sectors > disk.sectors {
             return whole();
         }
         match kind {
-            0xEE => return read_gpt(disk).unwrap_or_else(whole),
             0x05 | 0x0F | 0x85 => {
                 crate::serial_println!("[BLOCK] disk {}: extended partition {} not read yet", disk.name, i + 1);
             }

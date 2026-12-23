@@ -6,7 +6,8 @@
 // volume at `/` through the VFS, as programs would, while QEMU records the
 // disk's writes or is killed. What to do comes from /CRASH.CFG on the volume:
 // "sec" or "perf" to churn in that mode until the end, "bench" to time each
-// kind of operation in both and stop, "off" to churn a little and power off,
+// kind of operation in both and stop, "off", "restart" or "sleep" to churn a
+// little and then power off, restart, or sleep and go on once woken,
 // "install DISK" or "update DISK" to run the installer and power off. Whole files carry their own checksum,
 // so the test can tell an old or new file from a mixture. Never in a normal
 // build.
@@ -66,8 +67,17 @@ pub fn start() {
         }
         _ => {
             mode(if cfg == "perf" { PolicyMode::Performance } else { PolicyMode::Security });
-            if let Err(e) = churn(if cfg == "off" { 300 } else { u64::MAX }) {
+            if let Err(e) = churn(if matches!(cfg.as_str(), "off" | "restart" | "sleep") { 300 } else { u64::MAX }) {
                 crate::serial_println!("[CRASHTEST] FAILED: {:?}", e);
+            }
+            if cfg == "restart" {
+                crate::sys::power::reboot(crate::sys::power::Method::Any);
+            }
+            if cfg == "sleep" {
+                crate::serial_println!("[CRASHTEST] slept: {:?}", crate::sys::sleep::suspend());
+                if let Err(e) = churn(300) {
+                    crate::serial_println!("[CRASHTEST] FAILED: {:?}", e);
+                }
             }
             crate::vsh::shell::power_off();
         }

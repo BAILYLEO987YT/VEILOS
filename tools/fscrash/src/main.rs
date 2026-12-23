@@ -30,7 +30,7 @@ mod logtest;
 #[cfg(has_journal)]
 mod replay;
 mod work;
-pub use shims::{arch, drivers, gui, mm, nt, sched, security, sys, vsh};
+pub use shims::{arch, drivers, gui, mm, net, nt, sched, security, sys, vsh};
 
 pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/fs.rs"));

@@ -322,6 +322,7 @@ pub mod sys {
     /// VEIL_MUTEX(op, a, b): create (owned, out*) or release (handle).
     pub const VEIL_MUTEX: u32 = BASE + 59;
     /// VEIL_SYSINFO(op, out*, size). Op 0: random bytes. Op 1: [total, free] memory.
+    /// Op 5: a SYSTEM_POWER_STATUS.
     pub const VEIL_SYSINFO: u32 = BASE + 60;
     /// NtOpenProcess(handle*, access, attributes*, client_id*).
     pub const NT_OPEN_PROCESS: u32 = BASE + 61;

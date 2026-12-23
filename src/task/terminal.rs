@@ -874,6 +874,12 @@ pub fn take_driver_output() -> Vec<String> {
     })
 }
 
+/// Lines from work a command left going in the background (ZIP, UNZIP):
+/// shown like DRIVER LOAD's.
+pub fn show_later(lines: Vec<String>) {
+    x86_64::instructions::interrupts::without_interrupts(|| DRIVER_OUTPUT.lock().extend(lines));
+}
+
 pub fn execute_command_pub(cmd: &str, history: &mut Vec<String>) {
     execute_command(cmd, history);
 }
@@ -885,7 +891,11 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
     "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH",
+    "DRIVER", "INSTALL", "UPDATE", "CRASH", "WIFI",
+    // A paired node is trusted by this one, not by the others it is paired with.
+    "EXEC", "DFSGET", "DFSPUT",
+    // These go on after the command, and report to a terminal here.
+    "ZIP", "UNZIP",
 ];
 
 /// A command sent by another machine on the mesh (net/distributed.rs exec
@@ -915,9 +925,9 @@ pub const COMMANDS: &[&str] = &[
     "USERMOD", "ELEVATE", "CP", "OWNER", "CHOWN", "GRANT", "SIGNIN", "GUEST", "USERS", "ECHO", "DATE",
     "UPTIME", "TZ", "KEYBOARD", "WORKERS", "KEYS", "VAULT", "SOUND", "RUN", "SLOTS", "IOMMU", "DISPLAYS", "GPUTEST",
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
-    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "CRASH", "SYSPROF",
+    "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -1178,11 +1188,12 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(String::from("  Pairing cancelled."));
             }
             Some(target) => {
-                let ip = {
+                let node = {
                     let mesh = crate::net::distributed::NODE_MESH.lock();
-                    mesh.resolve_target(target).and_then(|id| mesh.peers.get(&id).map(|p| p.ip))
+                    mesh.resolve_target(target).and_then(|id| mesh.peers.get(&id).map(|p| (p.ip, p.identity.map(|k| k.dh))))
                 };
-                let ip = ip.or_else(|| {
+                let key = node.and_then(|n| n.1);
+                let ip = node.map(|n| n.0).or_else(|| {
                     let o: Vec<u8> = target.split('.').filter_map(|x| x.parse().ok()).collect();
                     (o.len() == 4).then(|| smoltcp::wire::Ipv4Address::new(o[0], o[1], o[2], o[3]))
                 });
@@ -1190,7 +1201,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                     history.push(String::from("Error: unknown node (a peerN alias or id from PEERS, or an IP address)"));
                     return;
                 };
-                match mesh_pair::start(ip) {
+                match mesh_pair::start(ip, key) {
                     Ok(()) => {
                         history.push(alloc::format!("  Pairing with {}... Both machines will show a code.", ip));
                         history.push(String::from("  If the codes match, confirm on both (the dialog, or MESH PAIR CONFIRM)."));
@@ -1226,6 +1237,36 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 Err(e) => history.push(alloc::format!("Error: {}", e)),
             }
         }
+        "RESET" => {
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            match mesh_trust::reset() {
+                Ok(id) => {
+                    crate::security::access::seclog(&alloc::format!("mesh: new identity {}, pairings forgotten", id.fingerprint()));
+                    history.push(alloc::format!("  New identity: {}. Pair again with your other PCs.", id.fingerprint()));
+                }
+                Err(e) => history.push(alloc::format!("Error: {}", e)),
+            }
+        }
+        "SYNC" => match parts.get(2).copied() {
+            None | Some("STATUS") => {
+                for line in crate::net::mesh_sync::status_lines() {
+                    history.push(line);
+                }
+            }
+            Some(w @ ("ON" | "OFF")) => {
+                if let Err(e) = mesh_pair::may_manage() {
+                    history.push(alloc::format!("Error: {}", e));
+                    return;
+                }
+                crate::net::mesh_sync::set_on(w == "ON");
+                crate::security::access::seclog(&alloc::format!("mesh: sync turned {}", w.to_ascii_lowercase()));
+                history.push(alloc::format!("  Sync of /mesh is {}.", w.to_ascii_lowercase()));
+            }
+            Some(_) => history.push(String::from("Usage: MESH SYNC [ON|OFF]")),
+        },
         "JOBS" => {
             for line in crate::net::mesh_kernel::status_lines() {
                 history.push(line);
@@ -1257,7 +1298,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH JOBS | MESH ALLOW|DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH JOBS | MESH ALLOW|DENY [app id]")),
     }
 }
 
@@ -1293,6 +1334,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         "HELP" => {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
+            history.push(String::from("          ZIP <archive> <file or folder>...  UNZIP [-L|-T|-O] <archive> [folder]"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
@@ -1309,9 +1351,9 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Util:    ECHO  DATE [SET]  TZ [LIST|SET|RTC]  KEYBOARD [LIST|SET|NEXT|SIGNIN]  UPTIME  CPU  FREE  NET [STATUS|SET|DNS]  PEERS  DMESG [text]"));
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
-            history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS"));
+            history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
-            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]"));
+            history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));
@@ -1458,6 +1500,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(alloc::format!("rm: cannot remove '{}': filesystem is read-only or unsupported", path)),
             }
         }
+
+        "ZIP" | "UNZIP" => history.extend(crate::gui::archive_ops::command(cmd)),
 
         // -----| process management |-----
         "PS" => {
@@ -2679,10 +2723,18 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                         (false, Some(k)) => alloc::format!("NOT paired (key {})", k.fingerprint()),
                         _ => String::from("NOT paired (unsigned)"),
                     };
+                    let ip = match p.via.and_then(|v| mesh.peers.get(&v)) {
+                        Some(v) => alloc::format!("through {}", v.hostname),
+                        None => alloc::format!("{}{}", p.ip, if crate::net::distributed::over_cable(p.ip) { " (cable)" } else { "" }),
+                    };
                     history.push(alloc::format!("    peer{}  {}  id:{}  ip:{}  caps:{:#x}  seen:{}ms ago  {}",
-                        i + 1, p.hostname, id.to_hex(), p.ip, p.capabilities, age_ms, trust));
+                        i + 1, p.hostname, id.to_hex(), ip, p.capabilities, age_ms, trust));
                 }
-                history.push(String::from("  (use \"peerN\" as a shortcut for the full id in EXEC/DFSGET/DFSPUT; MESH PAIR peerN to pair)"));
+                let (open, all) = crate::net::mesh_relay::carried();
+                if all > 0 {
+                    history.push(alloc::format!("  Passing {} connection(s) between other PCs ({} so far)", open, all));
+                }
+                history.push(String::from("  (use \"peerN\" or the name instead of the full id in EXEC/DFSGET/DFSPUT; MESH PAIR peerN to pair)"));
             }
         }
         "DIAG" => {
@@ -2882,7 +2934,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
         "FIREWALL" => firewall_command(&parts, &typed, history),
         "WIFI" => {
-            // The Intel 7265 Wi-Fi card (iwlwifi.rs).
+            // The Wi-Fi card: Intel 7265 (iwlwifi.rs) or Qualcomm QCA9377 (ath10k.rs).
             history.extend(crate::drivers::net::iwlwifi::command(&typed[1..]));
         }
         "DMESG" => {
@@ -2906,6 +2958,20 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.push(l.chars().take(110).collect());
                 }
             }
+        }
+        // A laptop's battery, charger, lid and embedded controller (acpi.rs).
+        "BATTERY" => history.extend(crate::sys::acpi::report()),
+        "BRIGHTNESS" => {
+            if let Some(v) = parts.get(1) {
+                match v.trim_end_matches('%').parse::<i32>() {
+                    Ok(v) if (5..=100).contains(&v) => crate::gui::desktop::BRIGHTNESS.store(v, core::sync::atomic::Ordering::Relaxed),
+                    _ => {
+                        history.push(String::from("Usage: BRIGHTNESS [5-100]"));
+                        return;
+                    }
+                }
+            }
+            history.push(crate::gfx::backlight::describe());
         }
         "SLEEP" | "SUSPEND" => {
             // ACPI S3 (sleep.rs): the power button wakes the PC.

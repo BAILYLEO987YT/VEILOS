@@ -20,9 +20,8 @@
 //         of the capability system).
 //
 //   [x] DHCP client
-//         Drives smoltcp's built-in Dhcpv4Socket to obtain an address from
-//         the QEMU user-mode network's DHCP server (10.0.2.x range).
-//         Stores the resulting config in NETWORK_CONFIG.
+//         One per NIC (lease.rs). The main network's address is in
+//         NETWORK_CONFIG, all of them in local_nets().
 //
 //   [x] DNS resolver
 //         Drives smoltcp's DnsSocket to resolve A/AAAA records.
@@ -72,7 +71,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use smoltcp::iface::{Config, Interface, SocketSet, SocketHandle};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{tcp, udp, dhcpv4, dns};
+use smoltcp::socket::{tcp, udp, dns};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     IpAddress, IpCidr,
@@ -119,7 +118,7 @@ pub fn on_fallback_address() -> bool { DHCP_FALLBACK.load(Ordering::Acquire) }
 pub fn dns_origin(set: &crate::net::netconfig::Settings) -> &'static str {
     if !set.dns.is_empty() {
         " (set)"
-    } else if matches!(set.mode, crate::net::netconfig::Mode::Dhcp) {
+    } else if matches!(set.mode, crate::net::netconfig::Mode::Dhcp) || local_nets().iter().any(|n| !n.dns.is_empty()) {
         " (from DHCP)"
     } else {
         " (default; none set)"
@@ -145,7 +144,7 @@ pub enum AddrSource {
     /// None yet.
     None,
     Dhcp,
-    /// No DHCP answer: made up from the MAC (DHCP keeps asking).
+    /// No DHCP answer: a link-local one, from the MAC (DHCP keeps asking).
     Fallback,
     /// Given (netconfig).
     Static,
@@ -216,18 +215,31 @@ use crate::drivers::net::virtio_net::*;
 
 // ---- Logical NIC (HAL step 7E) ----------------------------------------
 //
-// The network stack sees one NIC however many are bound. `LogicalNic`
-// bonds them in active-backup mode (Linux bonding mode 1): frames go out
-// through the active member, frames are taken in from every member, and if
-// the active member's link drops (VIRTIO_NET_F_STATUS) traffic moves to the
-// next member that is up. The interface keeps the first member's MAC
-// throughout, so peers see one address.
+// The network stack sees one NIC however many are bound, and each is on a
+// network of its own: `LogicalNic` gives every member with a link its own
+// address (lease.rs), so a cable and Wi-Fi work at the same time. The shared
+// interface holds all the addresses; a frame leaves through the member whose
+// address it comes from, with that member's MAC (a Wi-Fi card can't send
+// with another's), and one that arrives is given the interface's.
+//
+// The first in order is the main one: cables before Wi-Fi, and any network
+// with a way out (a gateway) before one without. The default route, the DNS
+// servers and the address shown are its. A member on the same network as an
+// earlier one (cable and Wi-Fi to one router) stands by: its lease is kept,
+// for when the other's link drops, and its frames are left alone.
+//
+// A cable straight between two PCs has no DHCP server: each end takes a
+// link-local address (169.254/16, as Windows does), and they can talk.
 
 /// One physical NIC, as the logical NIC drives it: virtio-net, or Intel
 /// e1000/e1000e (e1000.rs).
 pub trait Nic: Send {
     fn mac(&self) -> smoltcp::wire::EthernetAddress;
     fn link_up(&self) -> bool;
+    /// Wi-Fi: used when no cable will do.
+    fn wireless(&self) -> bool {
+        false
+    }
     /// Move the frames received since the last call into `out`.
     fn poll_rx(&mut self, out: &mut Vec<PacketBuf>);
     fn transmit(&mut self, frame: &[u8]);
@@ -267,89 +279,222 @@ impl Nic for VirtioNet {
     }
 }
 
+/// How long to wait for a DHCP server before making an address up.
+const FALLBACK_MS: u64 = 5_000;
+
+/// A network this PC is on through one of its NICs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Net {
+    pub ip: Ipv4Cidr,
+    pub gateway: Option<Ipv4Address>,
+    pub dns: Vec<Ipv4Address>,
+    pub source: AddrSource,
+    pub wired: bool,
+}
+
+/// The networks in use, the main one first (`local_nets`).
+static LOCAL_NETS: Mutex<Vec<Net>> = Mutex::new(Vec::new());
+
+/// The networks this PC is on, the main one first.
+pub fn local_nets() -> Vec<Net> {
+    LOCAL_NETS.lock().clone()
+}
+
+struct Member {
+    nic: alloc::boxed::Box<dyn Nic>,
+    mac: smoltcp::wire::EthernetAddress,
+    /// Asking DHCP: while its link is up, unless it has the given address.
+    lease: Option<crate::net::lease::Lease>,
+    net: Option<Net>,
+    /// Its address is one of the interface's (not standing by).
+    in_use: bool,
+    up: bool,
+}
+
 pub struct LogicalNic {
-    members: Vec<alloc::boxed::Box<dyn Nic>>,
-    active: usize,
-    /// The interface's MAC: the active member's. A Wi-Fi card can't send
-    /// with another NIC's address, so it follows failover.
+    members: Vec<Member>,
+    /// The main member, for frames with no address of ours in them.
+    main: usize,
+    /// The interface's MAC: the first member's, for good.
     pub mac: smoltcp::wire::EthernetAddress,
-    /// The active member's link as last seen.
-    active_link_was: bool,
-    /// The active member changed, or its link came back: the stack takes the
-    /// new MAC and asks DHCP again (a different network may be behind it).
-    pub relink: bool,
+    /// The members' networks changed: the stack takes the new addresses.
+    pub changed: bool,
     /// Frames received on any member, oldest first, for smoltcp.
     pub rx_queue: Vec<PacketBuf>,
+    scratch: Vec<PacketBuf>,
     pub rx_count: u64,
 }
 
 impl LogicalNic {
     fn new(first: alloc::boxed::Box<dyn Nic>) -> Self {
         let mac = first.mac();
-        let up = first.link_up();
-        Self { members: alloc::vec![first], active: 0, mac, active_link_was: up, relink: false, rx_queue: Vec::new(), rx_count: 0 }
+        let mut l = Self { members: Vec::new(), main: 0, mac, changed: false, rx_queue: Vec::new(), scratch: Vec::new(), rx_count: 0 };
+        l.push(first);
+        l
     }
 
-    /// Add another NIC. It takes over if the active member fails.
+    fn push(&mut self, nic: alloc::boxed::Box<dyn Nic>) {
+        let mac = nic.mac();
+        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false });
+    }
+
+    /// Add another NIC, with a network of its own.
     pub fn add_member(&mut self, nic: alloc::boxed::Box<dyn Nic>) {
         crate::serial_println!("[NET] logical NIC: member {} added ({}, MAC {})", self.members.len(), nic.kind(), nic.mac());
-        self.members.push(nic);
+        self.push(nic);
     }
 
-    /// Drop the member whose BAR0 is `key` (hot-removal). Traffic moves to
-    /// another member; with none left the interface is down until a NIC is
-    /// added.
+    /// Drop the member whose BAR0 is `key` (hot-removal), and its network.
     pub fn remove_member(&mut self, key: u64) -> bool {
-        let Some(i) = self.members.iter().position(|m| m.key() == key) else { return false };
+        let Some(i) = self.members.iter().position(|m| m.nic.key() == key) else { return false };
         self.members.remove(i);
-        if i < self.active {
-            self.active -= 1;
-        } else if i == self.active {
-            self.active = self.members.iter().position(|m| m.link_up()).unwrap_or(0);
-        }
-        crate::serial_println!("[NET] logical NIC: member {} removed, {} left{}", i, self.members.len(),
-            if self.members.is_empty() { alloc::string::String::new() } else { alloc::format!(", member {} active", self.active) });
+        self.main = 0;
+        self.changed = true;
+        crate::serial_println!("[NET] logical NIC: member {} removed, {} left", i, self.members.len());
         true
     }
 
-    /// Switch away from the active member if its link is down.
-    fn check_links(&mut self) {
-        if self.members.is_empty() {
-            return;
-        }
-        let up = self.members[self.active].link_up();
-        if up {
-            if !self.active_link_was {
-                crate::serial_println!("[NET] logical NIC: member {} ({}) link up", self.active, self.members[self.active].kind());
-                self.relink = true;
+    /// Follow each member's link, and get it an address: `given` (one set
+    /// by hand) for the first cable with a link, or Wi-Fi without one;
+    /// DHCP's for the rest.
+    fn drive_members(&mut self, now: u64, given: Option<(Ipv4Cidr, Option<Ipv4Address>)>) {
+        for (i, m) in self.members.iter_mut().enumerate() {
+            let up = m.nic.link_up();
+            if up != m.up {
+                m.up = up;
+                m.lease = None;
+                self.changed |= m.net.take().is_some();
+                crate::serial_println!("[NET] logical NIC: member {} ({}) link {}", i, m.nic.kind(), if up { "up" } else { "down" });
             }
-            self.active_link_was = true;
-            return;
         }
-        self.active_link_was = false;
-        let n = self.members.len();
-        if let Some(next) = (1..n).map(|k| (self.active + k) % n).find(|&i| self.members[i].link_up()) {
-            crate::serial_println!("[NET] logical NIC: member {} link down, failing over to member {} ({})",
-                self.active, next, self.members[next].kind());
-            self.active = next;
-            self.mac = self.members[next].mac();
-            self.active_link_was = true;
-            self.relink = true;
+        let by_hand = given.and_then(|_| {
+            let first = |wired: bool| self.members.iter().position(|m| m.up && m.nic.wireless() != wired);
+            first(true).or_else(|| first(false))
+        });
+        let mut out = Vec::new();
+        for (i, m) in self.members.iter_mut().enumerate().filter(|(_, m)| m.up) {
+            let wired = !m.nic.wireless();
+            if let (true, Some((ip, gateway))) = (by_hand == Some(i), given) {
+                m.lease = None;
+                let net = Net { ip, gateway, dns: Vec::new(), source: AddrSource::Static, wired };
+                if m.net.as_ref() != Some(&net) {
+                    m.net = Some(net);
+                    self.changed = true;
+                }
+                continue;
+            }
+            if m.lease.is_none() {
+                m.lease = Some(crate::net::lease::Lease::new(m.mac, now));
+                self.changed |= m.net.take().is_some();
+            }
+            let lease = m.lease.as_mut().unwrap();
+            match lease.poll(now, &mut out) {
+                Some(crate::net::lease::Change::Got(g)) => {
+                    crate::serial_println!("[NET] DHCP configured: {}/{} on member {} ({})", g.ip.address(), g.ip.prefix_len(), i, m.nic.kind());
+                    m.net = Some(Net { ip: g.ip, gateway: g.gateway, dns: g.dns, source: AddrSource::Dhcp, wired });
+                    self.changed = true;
+                }
+                Some(crate::net::lease::Change::Lost) if m.net.as_ref().is_some_and(|n| n.source == AddrSource::Dhcp) => {
+                    crate::serial_println!("[NET] DHCP lease lost on member {} ({})", i, m.nic.kind());
+                    m.net = None;
+                    lease.since = now;
+                    self.changed = true;
+                }
+                _ => {}
+            }
+            if m.net.is_none() && now.saturating_sub(lease.since) > FALLBACK_MS {
+                // 169.254.1.0 to 169.254.254.255, by the MAC's last bytes.
+                let ip = Ipv4Address::new(169, 254, 1 + m.mac.0[4] % 254, m.mac.0[5]);
+                crate::serial_println!("[NET] no DHCP answer on member {} ({}): using {}", i, m.nic.kind(), ip);
+                lease.slow_down();
+                m.net = Some(Net { ip: Ipv4Cidr::new(ip, 16), gateway: None, dns: Vec::new(), source: AddrSource::Fallback, wired });
+                self.changed = true;
+            }
+            for f in out.drain(..) {
+                m.nic.transmit(&f);
+            }
         }
+    }
+
+    /// Which members' networks to use, the main one first; the others
+    /// stand by.
+    fn choose(&mut self) -> Vec<Net> {
+        let mut order: Vec<usize> = (0..self.members.len()).filter(|&i| self.members[i].net.is_some()).collect();
+        order.sort_by_key(|&i| {
+            let n = self.members[i].net.as_ref().unwrap();
+            (n.gateway.is_none(), n.source == AddrSource::Fallback, !n.wired, i)
+        });
+        let mut nets: Vec<Net> = Vec::new();
+        self.main = order.first().copied().unwrap_or(0);
+        for m in self.members.iter_mut() {
+            m.in_use = false;
+        }
+        for i in order {
+            let m = &mut self.members[i];
+            let n = m.net.clone().unwrap();
+            let overlaps = nets.iter().any(|o| o.ip.contains_addr(&n.ip.address()) || n.ip.contains_addr(&o.ip.address()));
+            if !overlaps && nets.len() < smoltcp::config::IFACE_MAX_ADDR_COUNT {
+                m.in_use = true;
+                nets.push(n);
+            }
+        }
+        nets
     }
 
     /// Poll every member and gather what they received.
     pub fn poll_rx(&mut self) {
-        self.check_links();
         for m in self.members.iter_mut() {
-            m.poll_rx(&mut self.rx_queue);
+            m.nic.poll_rx(&mut self.scratch);
+            for mut p in self.scratch.drain(..) {
+                let f = &mut p.data[..p.len];
+                if f.len() < 14 {
+                    continue;
+                }
+                let dhcps = match m.lease.as_mut() {
+                    Some(l) => l.offer(f),
+                    None => crate::net::lease::is_dhcp_reply(f),
+                };
+                if dhcps || !m.in_use {
+                    continue;
+                }
+                // ARP about another member's address is its network's
+                // business, not this one's.
+                if f[12..14] == [8, 6] {
+                    let ours = m.net.as_ref().map(|n| n.ip.address().octets());
+                    if f.len() < 42 || ours.map_or(true, |o| f[38..42] != o) {
+                        continue;
+                    }
+                }
+                if f[..6] == m.mac.0 {
+                    f[..6].copy_from_slice(&self.mac.0);
+                }
+                self.rx_queue.push(p);
+            }
         }
     }
 
-    fn transmit(&mut self, frame: &[u8]) {
+    fn transmit(&mut self, frame: &mut [u8]) {
+        if frame.len() < 14 {
+            return;
+        }
+        let arp = frame[12..14] == [8, 6] && frame.len() >= 42;
+        let from = if arp {
+            Some(&frame[28..32])
+        } else if frame[12..14] == [8, 0] && frame.len() >= 34 {
+            Some(&frame[26..30])
+        } else {
+            None
+        };
+        let i = from
+            .and_then(|a| self.members.iter().position(|m| m.in_use && m.net.as_ref().is_some_and(|n| n.ip.address().octets() == a)))
+            .unwrap_or(self.main);
         // No member: the frame is dropped, as on a cable pulled out.
-        if let Some(m) = self.members.get_mut(self.active) {
-            m.transmit(frame);
+        if let Some(m) = self.members.get_mut(i) {
+            frame[6..12].copy_from_slice(&m.mac.0);
+            if arp {
+                frame[22..28].copy_from_slice(&m.mac.0);
+            }
+            m.nic.transmit(frame);
         }
     }
 
@@ -357,13 +502,18 @@ impl LogicalNic {
     pub fn describe(&self) -> Vec<alloc::string::String> {
         let mut out = Vec::new();
         for (i, m) in self.members.iter().enumerate() {
-            let (rx, tx) = m.counts();
+            let (rx, tx) = m.nic.counts();
             out.push(alloc::format!(
                 "  NIC {}: {} {} link {} rx {} tx {}{}",
-                i, m.kind(), m.mac(), if m.link_up() { "up" } else { "DOWN" }, rx, tx,
-                if i == self.active { "  (active)" } else { "" }
+                i, m.nic.kind(), m.nic.mac(), if m.up { "up" } else { "DOWN" }, rx, tx,
+                if i == self.main && m.in_use { "  (active)" } else { "" }
             ));
-            let detail = m.detail();
+            if let Some(n) = &m.net {
+                out.push(alloc::format!("         {} {}/{} ({}){}", if n.wired { "cable" } else { "Wi-Fi" },
+                    n.ip.address(), n.ip.prefix_len(), n.source.name(),
+                    if m.in_use { "" } else { ", standing by" }));
+            }
+            let detail = m.nic.detail();
             if !detail.is_empty() {
                 out.push(alloc::format!("         {}", detail));
             }
@@ -387,7 +537,7 @@ impl TxToken for VirtioTxToken {
         let result = f(&mut buf);
         // SAFETY: token is valid only as long as the LogicalNic is alive;
         // enforced by the borrow structure of smoltcp's poll().
-        unsafe { (*self.0).transmit(&buf); }
+        unsafe { (*self.0).transmit(&mut buf); }
         result
     }
 }
@@ -454,17 +604,12 @@ pub struct NetworkStack {
     pub sockets: SocketSet<'static>,
     pub device:  LogicalNic,
     pub socket_meta: BTreeMap<SocketHandle, SocketMeta>,
-    /// Handle to the active DHCP socket (if DHCP is in progress).
-    dhcp_handle: Option<SocketHandle>,
     /// Handle to the DNS socket.
     dns_handle:  Option<SocketHandle>,
     /// Active DNS query handle (returned by start_query).
     dns_query:   Option<dns::QueryHandle>,
     /// The DNS servers DHCP gave (used unless netconfig gives some).
     dhcp_dns:        Vec<Ipv4Address>,
-    /// DHCP state machine phase.
-    dhcp_done:       bool,
-    dhcp_start_tick: Option<u64>,
     /// Next port `udp_bind(.., 0)` tries (IANA ephemeral range).
     next_ephemeral: u16,
     /// UDP sockets closed while datagrams were still queued: removed once
@@ -479,6 +624,8 @@ pub struct NetworkStack {
 const EPHEMERAL_PORTS: core::ops::RangeInclusive<u16> = 49152..=65535;
 /// How long a closed UDP socket may keep its queued datagrams (ms).
 const UDP_CLOSE_LINGER_MS: u64 = 2000;
+/// How long a closed TCP connection of the kernel's may take to end.
+const TCP_CLOSE_LINGER_MS: u64 = 2000;
 
 impl NetworkStack {
     fn new(device: LogicalNic) -> Self {
@@ -499,12 +646,9 @@ impl NetworkStack {
             sockets,
             device:      device_mut,
             socket_meta: BTreeMap::new(),
-            dhcp_handle: None,
             dns_handle:  None,
             dns_query:       None,
             dhcp_dns:        Vec::new(),
-            dhcp_done:       false,
-            dhcp_start_tick: None,
             next_ephemeral: *EPHEMERAL_PORTS.start(),
             closing: Vec::new(),
             tcp_closing: Vec::new(),
@@ -517,16 +661,21 @@ impl NetworkStack {
             crate::arch::interrupts::TICKS.load(Ordering::Relaxed) as i64
         );
         self.device.poll_rx();
-        if self.device.relink {
-            self.device.relink = false;
-            self.relink();
-        }
         // Settings changed (or read at boot): DHCP or a given address, DNS.
-        if crate::net::netconfig::take_dirty() {
-            self.apply_settings();
+        let mut told = crate::net::netconfig::take_dirty();
+        let given = match crate::net::netconfig::settings().mode {
+            crate::net::netconfig::Mode::Static { ip, gateway } => Some((ip, gateway)),
+            crate::net::netconfig::Mode::Dhcp => None,
+        };
+        self.device.drive_members(now.total_millis() as u64, given);
+        if core::mem::take(&mut self.device.changed) {
+            self.take_addresses();
+            told = false;
+        }
+        if told {
+            self.refresh_dns();
         }
         let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
-        self.process_dhcp();
         self.process_dns();
         self.reap_closing(crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
         self.reap_tcp_closing(crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
@@ -584,44 +733,33 @@ impl NetworkStack {
         crate::net::netconfig::publish(ip, gw, &self.dhcp_dns);
     }
 
-    /// The settings: a given address replaces DHCP's (DHCP stops); DHCP
-    /// starts again in place of a given one.
-    fn apply_settings(&mut self) {
-        use crate::net::netconfig::Mode;
-        match crate::net::netconfig::settings().mode {
-            Mode::Static { ip, gateway } => {
-                if let Some(h) = self.dhcp_handle.take() {
-                    self.sockets.remove(h);
-                }
-                self.dhcp_done = true;
-                DHCP_FALLBACK.store(false, Ordering::Release);
-                self.dhcp_dns.clear();
-                self.iface.update_ip_addrs(|addrs| {
-                    addrs.clear();
-                    addrs.push(IpCidr::Ipv4(ip)).ok();
-                });
-                self.iface.routes_mut().remove_default_ipv4_route();
-                if let Some(g) = gateway {
-                    self.iface.routes_mut().add_default_ipv4_route(g).ok();
-                }
-                *NETWORK_CONFIG.lock() = NetworkConfig {
-                    ip, gateway, dns: Vec::new(), lease_ms: 0, source: AddrSource::Static,
-                };
-                NETWORK_READY.store(true, Ordering::Release);
-                crate::serial_println!("[NET] static address {}/{}, gateway {:?}", ip.address(), ip.prefix_len(), gateway);
+    /// The members' networks changed: the interface's addresses, the default
+    /// route and the DNS servers.
+    fn take_addresses(&mut self) {
+        let nets = self.device.choose();
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            for n in &nets {
+                addrs.push(IpCidr::Ipv4(n.ip)).ok();
             }
-            Mode::Dhcp => {
-                // From a given address (or nothing yet): ask DHCP.
-                if NETWORK_CONFIG.lock().source == AddrSource::Static || self.dhcp_handle.is_none() {
-                    self.iface.update_ip_addrs(|addrs| addrs.clear());
-                    self.iface.routes_mut().remove_default_ipv4_route();
-                    *NETWORK_CONFIG.lock() = NetworkConfig::default();
-                    NETWORK_READY.store(false, Ordering::Release);
-                    self.dhcp_done = false;
-                    self.start_dhcp();
-                }
-            }
+        });
+        self.iface.routes_mut().remove_default_ipv4_route();
+        for (i, n) in nets.iter().enumerate() {
+            crate::serial_println!("[NET] {} address {}/{} ({}), gateway {:?}{}", if n.wired { "cable" } else { "Wi-Fi" },
+                n.ip.address(), n.ip.prefix_len(), n.source.name(), n.gateway, if i == 0 { ", the main one" } else { "" });
         }
+        let main = nets.first();
+        if let Some(g) = main.and_then(|n| n.gateway) {
+            self.iface.routes_mut().add_default_ipv4_route(g).ok();
+        }
+        self.dhcp_dns = nets.iter().map(|n| &n.dns).find(|d| !d.is_empty()).cloned().unwrap_or_default();
+        *NETWORK_CONFIG.lock() = match main {
+            Some(n) => NetworkConfig { ip: n.ip, gateway: n.gateway, dns: Vec::new(), lease_ms: 0, source: n.source },
+            None => NetworkConfig::default(),
+        };
+        DHCP_FALLBACK.store(main.is_some_and(|n| n.source == AddrSource::Fallback), Ordering::Release);
+        NETWORK_READY.store(main.is_some(), Ordering::Release);
+        *LOCAL_NETS.lock() = nets;
         self.refresh_dns();
     }
 
@@ -634,151 +772,6 @@ impl NetworkStack {
         let h = self.sockets.add(dns::Socket::new(&servers, Vec::new()));
         self.dns_handle = Some(h);
         h
-    }
-
-    // ---- DHCP -------------------------------------------------------
-
-    /// Start the DHCP discovery process.
-    /// The active NIC changed or its link came back: its MAC, and a fresh
-    /// DHCP exchange (the old address may belong to another network).
-    fn relink(&mut self) {
-        let mac = self.device.mac;
-        // A given address stays (the link came back, or another NIC took
-        // over): only DHCP asks again.
-        if !matches!(crate::net::netconfig::settings().mode, crate::net::netconfig::Mode::Dhcp) {
-            crate::serial_println!("[NET] interface MAC {}; the static address stays", mac);
-            self.iface.set_hardware_addr(smoltcp::wire::HardwareAddress::Ethernet(mac));
-            return;
-        }
-        crate::serial_println!("[NET] interface MAC {}; asking DHCP again", mac);
-        self.iface.set_hardware_addr(smoltcp::wire::HardwareAddress::Ethernet(mac));
-        self.iface.update_ip_addrs(|addrs| addrs.clear());
-        self.iface.routes_mut().remove_default_ipv4_route();
-        if let Some(h) = self.dhcp_handle.take() {
-            self.sockets.remove(h);
-        }
-        self.dhcp_done = false;
-        DHCP_FALLBACK.store(false, Ordering::Release);
-        NETWORK_READY.store(false, Ordering::Release);
-        self.start_dhcp();
-    }
-
-    pub fn start_dhcp(&mut self) {
-        if self.dhcp_handle.is_some() { return; }
-        let dhcp_socket = dhcpv4::Socket::new();
-        let handle = self.sockets.add(dhcp_socket);
-        self.dhcp_handle = Some(handle);
-        self.dhcp_start_tick = Some(crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
-        println!("[NET] DHCP discovery started...");
-    }
-
-    fn process_dhcp(&mut self) {
-        if self.dhcp_done { return; }
-        let handle = match self.dhcp_handle { Some(h) => h, None => return };
-
-        let event = self.sockets.get_mut::<dhcpv4::Socket>(handle).poll();
-        match event {
-            None => {
-                if let Some(start_tick) = self.dhcp_start_tick {
-                    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-                    if now.saturating_sub(start_tick) > 5000 && !self.dhcp_done && !DHCP_FALLBACK.load(Ordering::Acquire) {
-                        let mac = self.device.mac.0;
-                        // Derive the fallback IP last octet directly from the
-                        // last two MAC bytes to guarantee uniqueness per NIC.
-                        // mac[5] alone gives 256 possible values; we clamp to
-                        // 2..=253 to stay inside a /24 and avoid .0/.1/.255.
-                        let last_octet = if mac[5] < 2 || mac[5] > 253 {
-                            2u8
-                        } else {
-                            mac[5]
-                        };
-                        let fallback_ip = Ipv4Address::new(10, 0, 2, last_octet);
-                        println!("[NET] DHCP timeout. Falling back to static IP: {}", fallback_ip);
-                        crate::serial_println!("[NET] DHCP timeout. Falling back to static IP: {}", fallback_ip);
-                        
-                        self.iface.update_ip_addrs(|addrs| {
-                            if let Some(a) = addrs.iter_mut().next() {
-                                *a = IpCidr::Ipv4(Ipv4Cidr::new(fallback_ip, 24));
-                            } else {
-                                addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(fallback_ip, 24))).ok();
-                            }
-                        });
-
-                        // Add a default route so smoltcp can actually send
-                        // packets on the local subnet (including broadcasts).
-                        // On a point-to-point socket link there's no real
-                        // gateway, but smoltcp needs a route entry to exist.
-                        self.iface.routes_mut()
-                            .add_default_ipv4_route(fallback_ip)
-                            .ok();
-
-                        *NETWORK_CONFIG.lock() = NetworkConfig {
-                            ip: Ipv4Cidr::new(fallback_ip, 24),
-                            gateway: Some(fallback_ip),
-                            dns: Vec::new(),
-                            lease_ms: 3600 * 1000,
-                            source: AddrSource::Fallback,
-                        };
-                        self.refresh_dns();
-                        // DHCP keeps trying: a lease that comes later (a link
-                        // that came up late, a slow server) replaces this.
-                        DHCP_FALLBACK.store(true, Ordering::Release);
-                        NETWORK_READY.store(true, Ordering::Release);
-                        println!("[NET] Network ready (fallback). Route via {}", fallback_ip);
-                    }
-                }
-            }
-            Some(dhcpv4::Event::Configured(cfg)) => {
-                if DHCP_FALLBACK.swap(false, Ordering::AcqRel) {
-                    // Replace the fallback route with the lease's.
-                    self.iface.routes_mut().remove_default_ipv4_route();
-                }
-                crate::serial_println!("[NET] DHCP configured: {}/{}", cfg.address.address(), cfg.address.prefix_len());
-                println!("[NET] DHCP configured: {}/{}", cfg.address.address(), cfg.address.prefix_len());
-                if let Some(gw) = cfg.router {
-                    println!("[NET]   Gateway: {}", gw);
-                }
-                if !cfg.dns_servers.is_empty() {
-                    println!("[NET]   DNS:     {}", cfg.dns_servers[0]);
-                }
-
-                // Apply address to the interface.
-                self.iface.update_ip_addrs(|addrs| {
-                    if let Some(a) = addrs.iter_mut().next() {
-                        *a = IpCidr::Ipv4(cfg.address);
-                    } else {
-                        addrs.push(IpCidr::Ipv4(cfg.address)).ok();
-                    }
-                });
-
-                if let Some(gw) = cfg.router {
-                    self.iface.routes_mut()
-                        .add_default_ipv4_route(gw)
-                        .ok();
-                }
-
-                // smoltcp 0.13 Config doesn't expose lease duration directly.
-                // Default to 1 hour; a full implementation would parse cfg.packet.
-                self.dhcp_dns = cfg.dns_servers.iter().copied().collect();
-                *NETWORK_CONFIG.lock() = NetworkConfig {
-                    ip:      cfg.address,
-                    gateway: cfg.router,
-                    dns:     Vec::new(),
-                    lease_ms: 3600 * 1000,
-                    source:  AddrSource::Dhcp,
-                };
-                self.refresh_dns();
-
-                self.dhcp_done = true;
-                NETWORK_READY.store(true, Ordering::Release);
-                println!("[NET] Network ready.");
-            }
-            Some(dhcpv4::Event::Deconfigured) => {
-                println!("[NET] DHCP deconfigured — restarting...");
-                self.dhcp_done = false;
-                NETWORK_READY.store(false, Ordering::Release);
-            }
-        }
     }
 
     // ---- DNS --------------------------------------------------------
@@ -859,8 +852,12 @@ impl NetworkStack {
     pub fn open_tcp(&mut self, pid: u32) -> NetResult<SocketHandle> {
         check_net_cap(pid, Capability::NetConnect)?;
 
-        let rx_buf = tcp::SocketBuffer::new(vec![0u8; 8192]);
-        let tx_buf = tcp::SocketBuffer::new(vec![0u8; 8192]);
+        // The kernel's own (the mesh) are emptied and filled only once per
+        // turn of the main loop, so the buffer is what limits their speed.
+        // No more than a NIC's receive ring (64 frames) holds.
+        let size = if pid == 0 { 65535 } else { 8192 };
+        let rx_buf = tcp::SocketBuffer::new(vec![0u8; size]);
+        let tx_buf = tcp::SocketBuffer::new(vec![0u8; size]);
         let sock   = tcp::Socket::new(rx_buf, tx_buf);
         let handle = self.sockets.add(sock);
 
@@ -954,6 +951,12 @@ impl NetworkStack {
         self.sockets.get_mut::<tcp::Socket>(handle).is_active()
     }
 
+    /// Nothing more to send: FIN, once what's queued has gone. It can still
+    /// receive.
+    pub fn tcp_finish(&mut self, handle: SocketHandle) {
+        self.sockets.get_mut::<tcp::Socket>(handle).close();
+    }
+
     /// Raw TCP state (Listen, SynReceived, Established, etc.) — for
     /// diagnosing exactly where a connection attempt is getting stuck.
     pub fn tcp_state(&mut self, handle: SocketHandle) -> tcp::State {
@@ -992,7 +995,12 @@ impl NetworkStack {
         if let Some(m) = self.socket_meta.get(&handle) {
             match m.proto {
                 SocketProto::Tcp => {
-                    self.sockets.get_mut::<tcp::Socket>(handle).close();
+                    // Say goodbye first (FIN): the other end, and any PC
+                    // passing the connection along, frees its side at once.
+                    self.socket_meta.remove(&handle);
+                    let deadline = crate::arch::interrupts::TICKS.load(Ordering::Relaxed) + TCP_CLOSE_LINGER_MS;
+                    self.close_tcp_gracefully(handle, deadline);
+                    return;
                 }
                 SocketProto::Udp => {
                     self.sockets.get_mut::<udp::Socket>(handle).close();
@@ -1079,6 +1087,26 @@ impl NetworkStack {
         self.sockets.get_mut::<udp::Socket>(handle)
             .send_slice(data, remote)
             .map_err(|_| NetError::SendFailed)
+    }
+
+    /// Send a UDP datagram from one of this PC's addresses (`from`), so out
+    /// through that network.
+    pub fn udp_send_from(&mut self, handle: SocketHandle, data: &[u8], remote: IpEndpoint, from: Ipv4Address) -> NetResult<()> {
+        let mut meta = udp::UdpMetadata::from(remote);
+        meta.local_address = Some(IpAddress::Ipv4(from));
+        self.sockets.get_mut::<udp::Socket>(handle).send_slice(data, meta).map_err(|_| NetError::SendFailed)
+    }
+
+    /// Bytes given to a UDP socket and not sent yet.
+    pub fn udp_unsent(&mut self, handle: SocketHandle) -> usize {
+        self.sockets.get_mut::<udp::Socket>(handle).send_queue()
+    }
+
+    /// Drop everything waiting in a UDP socket and bind it to `port` again.
+    pub fn udp_reset(&mut self, handle: SocketHandle, port: u16) {
+        let sock = self.sockets.get_mut::<udp::Socket>(handle);
+        sock.close();
+        let _ = sock.bind(port);
     }
 
     /// Receive a UDP datagram.
@@ -1515,7 +1543,7 @@ pub fn attach_nic(nic: alloc::boxed::Box<dyn Nic>) {
         return;
     }
 
-    let mut stack = NetworkStack::new(LogicalNic::new(nic));
+    let stack = NetworkStack::new(LogicalNic::new(nic));
 
     // Set the V-Mesh NodeId from the real NIC MAC right now. The MAC is
     // already known at this point (it's read off the device before this
@@ -1527,8 +1555,6 @@ pub fn attach_nic(nic: alloc::boxed::Box<dyn Nic>) {
         let mac = stack.device.mac.0;
         crate::net::distributed::NODE_MESH.lock().update_mac(&mac);
     }
-
-    stack.start_dhcp();
 
     *NETWORK.lock() = Some(stack);
     println!("[NET] Network stack online. Awaiting DHCP...");

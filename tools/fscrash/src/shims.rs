@@ -70,6 +70,11 @@ pub mod sched {
         pub fn mode_pid() -> u32 { 0 }
     }
 }
+pub mod net {
+    pub mod mesh_sync {
+        pub fn noted(_: &str) {}
+    }
+}
 pub mod nt {
     pub mod file {
         pub fn before_rename(_: &str) {}
