@@ -653,7 +653,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::mm::address_space::log_kernel_layout();
 
     // A laptop's battery, lid and embedded controller, and its backlight.
-    crate::sys::acpi::start();
+    // It runs the firmware's own code: not in safe mode.
+    crate::sys::recovery::step("the firmware's ACPI code");
+    if !crate::sys::recovery::safe_mode() {
+        crate::sys::acpi::start();
+    }
 
     let mut executor = task::executor::Executor::new();
     

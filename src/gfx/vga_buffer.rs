@@ -230,6 +230,9 @@ impl Writer {
     }
 }
 
+/// Inlined: the boot console draws every pixel with it, and a call for each
+/// made the whole start slower.
+#[inline(always)]
 pub fn put_pixel(fb: &FirmwareFb, x: usize, y: usize, rgb: u32) {
     if x >= fb.width || y >= fb.height {
         return;

@@ -1,15 +1,14 @@
 import os; os.environ.setdefault('VKERN', os.environ['VEILOS_TEST_DIR']+'/new')
 from survey import *
 import vm as V
-def disk(name, fw, files={}, rm=(), fresh=False):
+def disk(name, fw, files={}, rm=(), fresh=False, kernel='new'):
     """New kernel in front of the golden volume (accounts ann=admin, bob=standard)."""
-    img=f'{OUT}/{name}.img'; new=f'{S}/new/veilos-{fw}-disk.img'
-    subprocess.run(['cp','--sparse=always',new if fresh else f'{S}/base/gold-{fw}.img',img],check=True)
+    img=f'{OUT}/{name}.img'; new=f'{S}/{kernel}/veilos-{fw}-disk.img'; gold=f'{S}/base/gold-{fw}.img'
+    subprocess.run(['cp','--sparse=always',new,img],check=True)
     if not fresh:
-        assert off(fw,new)==off(fw,img), 'volume moved'
-        subprocess.run(['dd',f'if={new}',f'of={img}','bs=1M',f'count={off(fw,img)}','iflag=count_bytes','conv=notrunc,sparse','status=none'],check=True)
-        subprocess.run(['dd',f'if={new}',f'of={img}','bs=1M',f'count={off(fw,img)}','iflag=count_bytes','conv=notrunc','status=none'],check=True)
-        put(img,fw,{'/SETTINGS.VSH':open(STO+'SETTINGS.VSH','rb').read()})
+        # The volume with accounts, where this image has its own.
+        subprocess.run(['dd',f'if={gold}',f'of={img}','bs=1M',f'skip={off(fw,gold)}',f'seek={off(fw,img)}','count=512','iflag=skip_bytes','oflag=seek_bytes','conv=notrunc','status=none'],check=True)
+        put(img,fw,{'/'+p:open(STO+p,'rb').read() for p in ('SETTINGS.VSH','SHELL.VSH','config.vsh','THEMES/DARK.VSH')})
     put(img,fw,files,rm); return img
 state=lambda img,fw:(get(img,fw,'/etc/boot.state') or b'').rstrip(b'\0').decode()
 def signin(v,pw='secret99',user=None):

@@ -1,7 +1,6 @@
 import sys, threading, concurrent.futures as cf; from vm import *
-OFF={'bios':26624*512}
 def off(fw,img):
-    if fw=='bios': return 26624*512
+    if fw=='bios': return struct.unpack('<I',open(img,'rb').read(512)[446+32+8:446+32+12])[0]*512  # slot 3
     d=open(img,'rb').read(40*512)
     for i in range(128):
         e=d[1024+i*128:1024+(i+1)*128]
