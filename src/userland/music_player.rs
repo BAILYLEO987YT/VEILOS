@@ -176,6 +176,10 @@ impl Shared {
 
 /// How much sound is kept ready for the mixer.
 const BUFFER_MS: usize = 1000;
+/// Bytes the mixer is given before it starts on them, after a seek or at a
+/// track's start: an MP3's first frame can hold only a few samples, and the
+/// mixer would be through them before the next was decoded.
+const START_BYTES: usize = 100 * (audio::resample::OUT_RATE as usize / 1000) * 4;
 /// The cover's size at most, in pixels a side.
 const COVER: i32 = 96;
 
@@ -204,6 +208,8 @@ struct Playing {
     order: audio::Order,
     /// All decoded: what is left is on its way out.
     ended: bool,
+    /// The mixer waits for START_BYTES.
+    starting: bool,
 }
 
 /// Give the CPU up for about `ms`, sleeping when nothing else wants it.
@@ -249,6 +255,9 @@ fn run() {
     // Decoded, and in stereo; for the mixer, and not in its queue yet.
     let (mut samples, mut stereo, mut ready) = (Vec::new(), Vec::new(), Vec::new());
     let mut out: Vec<u8> = Vec::new();
+    // The next track, made ready while the last second of this one plays:
+    // its path, and what came of opening it.
+    let mut ahead: Option<(String, audio::Result<(Playing, Found)>)> = None;
     let mut looked = now_ms();
     loop {
         // The window closed (or everyone's, at a sign-out): the end. Looked
@@ -283,7 +292,11 @@ fn run() {
             out.clear();
             // The last one's memory first.
             track = None;
-            match load_track(&path) {
+            let loaded = match ahead.take() {
+                Some((at, r)) if at == path => r,
+                _ => load_track(&path),
+            };
+            match loaded {
                 Ok((p, found)) => {
                     let mut s = SHARED.lock();
                     // Another may have been asked for meanwhile.
@@ -312,7 +325,7 @@ fn run() {
         let gain = volume * volume * 65536 / 10_000;
         mixer::with_stream(&stream, |st| {
             st.gain = [gain; 2];
-            st.paused = !playing;
+            st.paused = !playing || track.as_ref().is_some_and(|p| p.starting);
         });
         let Some(p) = track.as_mut() else {
             sleep_ms(30);
@@ -323,6 +336,8 @@ fn run() {
             out.clear();
             p.resampler.reset();
             p.ended = false;
+            p.starting = true;
+            ahead = None;
             if let Err(e) = p.decoder.seek(ms.saturating_mul(p.rate as u64) / 1000) {
                 track = None;
                 broke(e);
@@ -345,6 +360,8 @@ fn run() {
                 Ok(false) => {
                     p.ended = true;
                     p.resampler.finish(&mut ready);
+                    // The mixer doesn't play the last frame it's given.
+                    ready.extend_from_slice(&[0, 0]);
                 }
                 Err(e) => {
                     track = None;
@@ -356,6 +373,11 @@ fn run() {
         }
         let (taken, queued) = mixer::with_stream(&stream, |st| (st.push(&out), st.queued()));
         out.drain(..taken);
+        if p.starting && (queued >= START_BYTES || (p.ended && out.is_empty())) {
+            // The next turn sets it going.
+            p.starting = false;
+            continue;
+        }
 
         // Where it is: what's decoded, less what hasn't been heard.
         let waiting = ((out.len() + queued) / 4) as u64 * 1000 / audio::resample::OUT_RATE as u64;
@@ -372,6 +394,17 @@ fn run() {
             track_ended();
             track = None;
             continue;
+        }
+        if p.ended && out.is_empty() && ahead.is_none() {
+            let next = {
+                let s = SHARED.lock();
+                s.current.and_then(|i| s.after(i)).map(|n| s.list[n].path.clone())
+            };
+            if let Some(path) = next {
+                let r = load_track(&path);
+                ahead = Some((path, r));
+                continue;
+            }
         }
         if idle {
             sleep_ms(if playing { 15 } else { 30 });
@@ -467,7 +500,7 @@ fn load_track(path: &str) -> audio::Result<(Playing, Found)> {
     crate::serial_println!("[MUSIC] {}: {}, {} ms", path, format, total_ms.unwrap_or(0));
     let cover = cover(&tags.cover).map(Arc::new);
     let playing = Playing {
-        decoder, resampler: Resampler::new(f.rate), rate: f.rate, channels: f.channels, order: f.order, ended: false,
+        decoder, resampler: Resampler::new(f.rate), rate: f.rate, channels: f.channels, order: f.order, ended: false, starting: true,
     };
     Ok((playing, Found { title: tags.title, artist: tags.artist, album: tags.album, format, total_ms, cover }))
 }
@@ -963,7 +996,7 @@ impl Music {
             if here {
                 triangle(c.x + 8, y + 3, true, p.accent);
             }
-            let (note, colour) = if t.bad { ("Can't be played", p.warning) } else { ("", if here { p.accent } else { p.text_primary }) };
+            let (note, colour) = if t.bad { ("Can't be played", p.warning) } else { ("", if here && self.picked != k { p.accent } else { p.text_primary }) };
             let note_w = if note.is_empty() { 0 } else { r.text_width(note) + 12 };
             r.draw_text(&r.fit_text(&t.name, right - c.x - 30 - note_w), c.x + 24, y + 6, colour);
             r.draw_text(note, right - note_w, y + 6, p.warning);
