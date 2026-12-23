@@ -15,7 +15,7 @@
 //! at=2026-12-23 15:52:35  when it started (the clock chip's time)
 //! starts=1                failures in a row before the sign-in screen
 //! desktops=0              failures in a row after it
-//! safe=0                  1: the next start is in safe mode, once
+//! next=normal             the next start, once: normal, safe or recovery
 //! build=df8aea6|1|none    this build: id, failures in a row, how far it ever got
 //! before=c1c337d|0|desktop   the build that ran before this one
 //! fail=WHEN|BUILD|WHAT    the last failures, newest first (at most KEPT)
@@ -31,7 +31,7 @@ const SECTOR: usize = 512;
 /// Failures remembered.
 const KEPT: usize = 3;
 /// The longest description of one, in bytes.
-const WHAT_MAX: usize = 80;
+const WHAT_MAX: usize = 100;
 
 /// How far a start got. What the next start finds here decides whether it
 /// counts as a failure.
@@ -67,6 +67,17 @@ const PHASES: [(Phase, &str); 8] = [
     (Phase::SafeStarting, "safe-starting"),
     (Phase::Safe, "safe"),
 ];
+
+/// What the next start is to be, once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    Normal,
+    Safe,
+    /// The recovery screen.
+    Recovery,
+}
+
+const NEXTS: [(Next, &str); 3] = [(Next::Normal, "normal"), (Next::Safe, "safe"), (Next::Recovery, "recovery")];
 
 /// The furthest a build ever got.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -119,7 +130,7 @@ pub struct Record {
     pub at: String,
     pub starts: u32,
     pub desktops: u32,
-    pub safe_next: bool,
+    pub next: Next,
     pub build: Build,
     pub before: Option<Build>,
     pub failures: Vec<Failure>,
@@ -152,7 +163,7 @@ fn crc32(data: &[u8]) -> u32 {
 impl Record {
     pub fn new(build: &str) -> Record {
         Record {
-            phase: Phase::None, step: String::new(), at: String::new(), starts: 0, desktops: 0, safe_next: false,
+            phase: Phase::None, step: String::new(), at: String::new(), starts: 0, desktops: 0, next: Next::Normal,
             build: Build::new(build), before: None, failures: Vec::new(),
         }
     }
@@ -166,8 +177,9 @@ impl Record {
 
     fn sector(&self) -> [u8; SECTOR] {
         let phase = PHASES.iter().find(|p| p.0 == self.phase).map_or("none", |p| p.1);
-        let mut body = format!("phase={}\nstep={}\nat={}\nstarts={}\ndesktops={}\nsafe={}\nbuild={}\n",
-            phase, field(&self.step, 48), field(&self.at, 19), self.starts.min(999), self.desktops.min(999), self.safe_next as u8, self.build.text());
+        let next = NEXTS.iter().find(|n| n.0 == self.next).map_or("normal", |n| n.1);
+        let mut body = format!("phase={}\nstep={}\nat={}\nstarts={}\ndesktops={}\nnext={}\nbuild={}\n",
+            phase, field(&self.step, 48), field(&self.at, 19), self.starts.min(999), self.desktops.min(999), next, self.build.text());
         if let Some(b) = &self.before {
             body.push_str(&format!("before={}\n", b.text()));
         }
@@ -202,7 +214,7 @@ impl Record {
                 "at" => r.at = String::from(v),
                 "starts" => r.starts = v.parse().ok()?,
                 "desktops" => r.desktops = v.parse().ok()?,
-                "safe" => r.safe_next = v == "1",
+                "next" => r.next = NEXTS.iter().find(|n| n.1 == v)?.0,
                 "build" => r.build = Build::parse(v)?,
                 "before" => r.before = Build::parse(v),
                 "fail" => {

@@ -379,7 +379,8 @@ pub fn terminal(args: &[&str], history: &mut Vec<String>) {
     match word(0).as_str() {
         "" | "STATUS" => {
             history.extend(super::status());
-            history.push(String::from("  RECOVERY SAFE restarts in safe mode; RECOVERY DRIVERS lists drivers that can be turned off."));
+            history.push(String::from("  RECOVERY SAFE     restart in safe mode"));
+            history.push(String::from("  RECOVERY DRIVERS  drivers that can be turned off"));
         }
         "SAFE" => {
             super::safe_next(true);

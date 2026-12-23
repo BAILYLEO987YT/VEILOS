@@ -20,8 +20,11 @@
 //! mounted (memory, CPUs, PCI, the disk and USB drivers). Nothing the user
 //! can change has been read by then, and there is nowhere to write.
 //!
-//! **Recovery** (screen.rs) also comes up when F8 is pressed or held while
-//! VEILOS starts. It draws on the firmware's framebuffer with the kernel's
+//! **Recovery** (screen.rs) also comes up when F8 is pressed while VEILOS
+//! starts, at any time from the first interrupt to the sign-in screen.
+//! Pressed too late to show it at once (a USB keyboard says nothing until
+//! its controller is set up, just before `started`), it restarts the PC into
+//! it. It draws on the firmware's framebuffer with the kernel's
 //! own font and needs no display driver, font, script or theme. Starting
 //! (normally or in safe mode) needs no sign-in; whatever changes the system
 //! needs an `Admin` (repair.rs), which only an administrator signing in
@@ -52,7 +55,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
 use crate::hal::DeviceClass;
-use state::{Build, Phase, Reached, Record};
+use state::{Build, Next, Phase, Reached, Record};
 
 pub use repair::terminal;
 
@@ -130,7 +133,7 @@ pub fn refuse_windows_driver(path: &str) -> Option<String> {
 
 // -----| the start |-----
 
-/// Keys count from the first interrupt until `started` has looked.
+/// Keys count from the first interrupt until the sign-in screen is up.
 static LISTENING: AtomicBool = AtomicBool::new(true);
 static F8_SEEN: AtomicBool = AtomicBool::new(false);
 
@@ -167,15 +170,15 @@ static STEP_STALE: AtomicBool = AtomicBool::new(false);
 /// (and returns when a way of starting is chosen there).
 pub fn started() {
     waiting_key();
-    LISTENING.store(false, Ordering::Relaxed);
     let key = F8_SEEN.load(Ordering::Relaxed);
     let crash = repair::last_crash();
 
     let mut r = Record::load().unwrap_or_else(|| Record::new(BUILD));
-    let what = || match &crash {
-        Some(c) => c.what.clone(),
-        None if r.step.is_empty() => String::from("stopped with no report, early in the start"),
-        None => format!("stopped with no report at: {}", r.step),
+    // What it was doing first: a crash report names the place in the
+    // kernel, not the driver it was running.
+    let what = || {
+        let end = crash.as_ref().map_or("stopped with no report", |c| c.what.as_str());
+        if r.step.is_empty() { format!("early in the start: {}", end) } else { format!("{}: {}", r.step, end) }
     };
     let (failed, what) = match r.phase {
         Phase::Starting | Phase::Desktop | Phase::SafeStarting => (true, what()),
@@ -201,7 +204,8 @@ pub fn started() {
         r.before = (!was.id.is_empty()).then_some(was);
     }
 
-    let once = core::mem::take(&mut r.safe_next);
+    let next = core::mem::replace(&mut r.next, Next::Normal);
+    let key = key || next == Next::Recovery;
     let safe_failed = last == Phase::SafeStarting;
     let limit = r.starts >= LIMIT || r.desktops >= LIMIT;
     crate::serial_println!("[RECOVERY] build {}: the last start ended at {:?}{}; failures in a row: {} starting, {} after sign-in",
@@ -227,14 +231,13 @@ pub fn started() {
         r.desktops = r.desktops.min(LIMIT - 1);
         r.save();
         crate::serial_println!("[RECOVERY] recovery screen: {:?}", why);
-        match screen::run(why, &r) {
-            Some(m) => m,
-            None => {
-                crate::serial_println!("[RECOVERY] no framebuffer to show it on: starting in safe mode");
-                SAFE
-            }
-        }
-    } else if once {
+        let mode = screen::run(why, &r).unwrap_or_else(|| {
+            crate::serial_println!("[RECOVERY] no framebuffer to show it on: starting in safe mode");
+            SAFE
+        });
+        F8_SEEN.store(false, Ordering::Relaxed);
+        mode
+    } else if next == Next::Safe {
         SAFE
     } else {
         NORMAL
@@ -253,7 +256,34 @@ pub fn started() {
 /// What VEILOS is starting now, for the next start to say if this is as far
 /// as it gets.
 pub fn step(what: &str) {
+    late_key();
     note_step(what, false);
+}
+
+/// F8 pressed since `started` looked: restart into the recovery screen.
+/// Showing it here instead would be too late for it to keep its word: a
+/// network driver may be running already. No one is at the desktop yet (an
+/// automatic sign-in may have happened, but none of its scripts has run).
+fn late_key() {
+    if !LISTENING.load(Ordering::Relaxed) || !F8_SEEN.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    if crate::fs::block::root_on_ram_disk() {
+        crate::serial_println!("[RECOVERY] F8, but nothing is kept over a restart here (RAM disk): press it earlier");
+        return;
+    }
+    let kept = {
+        let mut g = RECORD.lock();
+        let Some(r) = g.as_mut() else { return };
+        r.phase = Phase::Closed;
+        r.next = Next::Recovery;
+        r.save()
+    };
+    if kept {
+        crate::serial_println!("[RECOVERY] F8: restarting into the recovery screen");
+        crate::fs::block::flush_all();
+        crate::sys::power::reset(crate::sys::power::Method::Any);
+    }
 }
 
 fn note_step(what: &str, always: bool) {
@@ -294,6 +324,10 @@ static EMPTY_SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Every pass of the GUI loop, before a user's script or /config.vsh runs.
 pub fn tick(ms: u64) {
     use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE};
+    if LISTENING.load(Ordering::Relaxed) {
+        late_key();
+        LISTENING.store(false, Ordering::Relaxed);
+    }
     let login = DESKTOP_PHASE.load(Ordering::Acquire) == DesktopPhase::Login as u8;
     if !login {
         empty_shell(ms);
@@ -428,7 +462,7 @@ pub fn closing() {
         }
     }
     if open || safe {
-        r.safe_next = safe;
+        r.next = if safe { Next::Safe } else { Next::Normal };
         r.save();
     }
 }
@@ -480,17 +514,18 @@ fn status() -> Vec<String> {
         _ => "normal",
     }));
     if let Some((now, before)) = builds() {
-        let line = |b: &Boots| format!("{}: {} failed start(s) in a row, {}", b.build, b.failed,
-            if b.reached_desktop { "has reached a stable desktop" } else if b.reached_signin { "has reached the sign-in screen" } else { "has never reached the sign-in screen" });
-        out.push(format!("  This build, {}", line(&now)));
+        let line = |b: &Boots| format!("{}, {} ({} failed in a row)", b.build,
+            if b.reached_desktop { "has worked" } else if b.reached_signin { "got to sign-in" } else { "never started" }, b.failed);
+        out.push(format!("  This build: {}", line(&now)));
         if let Some(b) = before {
-            out.push(format!("  The one before, {}", line(&b)));
+            out.push(format!("  The one before: {}", line(&b)));
         }
     }
     let failures = RECORD.lock().as_ref().map(|r| r.failures.clone()).unwrap_or_default();
     out.push(String::from(if failures.is_empty() { "  No failed starts recorded." } else { "  The last failed starts (clock chip's time):" }));
     for f in failures {
-        out.push(format!("    {}  build {}  {}", f.when, f.build, f.what));
+        out.push(format!("    {}  build {}", f.when, f.build));
+        out.push(format!("      {}", f.what));
     }
     out
 }
