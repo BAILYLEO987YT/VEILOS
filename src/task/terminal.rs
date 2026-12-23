@@ -2941,8 +2941,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // DMESG SAVE <path>: all of it to a file, to take off the machine.
             if parts.get(1).copied() == Some("SAVE") {
                 let path = typed.get(2).map(|p| normalize_path(p)).unwrap_or_else(|| String::from("/dmesg.txt"));
+                if !may(&path, Op::Write, history) { return; }
                 let text = crate::sys::klog::text();
-                match crate::fs::vfs::VFS.write_file(&path, text.as_bytes()) {
+                let fresh = VFS.stat(&path).is_none();
+                let saved = VFS.write_file(&path, text.as_bytes());
+                if fresh && saved.is_ok() {
+                    crate::security::access::note_created(crate::security::access::session_uid(), &path);
+                }
+                match saved {
                     Ok(()) => history.push(alloc::format!("DMESG: {} bytes saved to {}", text.len(), path)),
                     Err(e) => history.push(alloc::format!("DMESG SAVE: {:?}", e)),
                 }

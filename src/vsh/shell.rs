@@ -409,6 +409,10 @@ pub fn is_active() -> bool {
 // =====================================================================
 
 fn read_text(path: &str) -> Result<String, String> {
+    // SHELL ON takes any path.
+    if !crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
+        return Err(format!("{}: permission denied", path));
+    }
     let bytes = {
         let vfs = &crate::fs::vfs::VFS;
         vfs.read_file(path)
