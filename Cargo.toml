@@ -10,6 +10,8 @@ fs-crash-test = []
 # A build that panics when it is started as an update's trial, for testing
 # the way back (tools/update_test). Never shipped.
 update-test-panic = []
+# And one that stops there without a word.
+update-test-stall = []
 
 # -----| dependencies |-----
 [dependencies]

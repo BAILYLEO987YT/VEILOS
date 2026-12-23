@@ -64,6 +64,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
   - native app ABI → `NATIVE_ABI_DESIGN.md`
+  - online updates, the boot selector, release signing → `UPDATE_DESIGN.md`
   - what's left for v1 → `V1_CHECKLIST.md` (update its row when a change
     finishes or alters one)
 - Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in

@@ -1,7 +1,7 @@
 #!/bin/sh
-# build.sh OUT_DIR [NAME] -- the three builds run.py needs, from this tree: "old"
-# (aaaaaaa), "new" (bbbbbbb, later) and "panics" (ccccccc: made to fail when
-# it is tried), or only NAME. About two minutes each.
+# build.sh OUT_DIR [NAME] -- the builds run.py needs, from this tree: "old"
+# (aaaaaaa), "new" (bbbbbbb, later) and "panics" (ccccccc) and "stalls"
+# (ddddddd), made to fail when they are tried. Or only NAME. About two minutes each.
 set -e
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$1"
@@ -15,5 +15,6 @@ build() {
   cp "$t/VEIL-OS.boot" "$t/loader.efi" "$t/veilos-uefi.img" "$out/$1/"
 }
 build panics ccccccc:1800000000:2027-01-15 --features update-test-panic
+build stalls ddddddd:1800000000:2027-01-15 --features update-test-stall
 build new bbbbbbb:1800000000:2027-01-15
 build old aaaaaaa:1700000000:2023-11-14

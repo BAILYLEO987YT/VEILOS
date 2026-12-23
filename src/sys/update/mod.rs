@@ -383,7 +383,7 @@ pub fn status() -> Vec<String> {
 /// For Settings: what to show, and what the button does next ("" none).
 pub fn summary() -> (String, &'static str) {
     let l = LIVE.lock();
-    let text = if l.text.is_empty() { format!("VEILOS {}", version()) } else { l.text.clone() };
+    let text = if l.text.is_empty() { "VEILOS looks for updates only when you ask.".into() } else { l.text.clone() };
     let next = if BUSY.load(Ordering::Acquire) {
         "stop"
     } else {
@@ -496,6 +496,10 @@ pub fn at_boot() {
             LIVE.lock().text = format!("VEILOS {} is being tried: it stays once the desktop has been up for a moment.", s.to);
             #[cfg(feature = "update-test-panic")]
             panic!("update-test-panic: this build is made to fail");
+            #[cfg(feature = "update-test-stall")]
+            loop {
+                core::hint::spin_loop();
+            }
         }
         Phase::RollingBack if from => back(s, ""),
         // Downloading, ready: they wait for the administrator.

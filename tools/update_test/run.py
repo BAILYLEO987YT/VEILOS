@@ -8,6 +8,9 @@ HTTPS server on this machine. BUILDS is what build.sh made.
   panics    the new build crashes when it is tried
   dead      the new kernel dies in its first instructions
   hangs     the new kernel stops in its first instructions (and is reset)
+  stalls    the new build stops once it has started (it gets five minutes)
+  early     shut down before the new build proved itself: it gets another try
+  copy      INSTALL from an updated system, and the copy started by itself
   cuts      the power goes at random moments while the update is put in place
   full      no room to download; and the disk filled once it was ready
   settings  the update started from Settings (pictures to look at)
@@ -34,7 +37,7 @@ import time
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OVMF = "/usr/share/ovmf/OVMF.fd"
 OLD, NEW = ("aaaaaaa", 1700000000, "2023-11-14"), ("bbbbbbb", 1800000000, "2027-01-15")
-PANICS = ("ccccccc", 1800000000, "2027-01-15")
+PANICS, STALLS = ("ccccccc", 1800000000, "2027-01-15"), ("ddddddd", 1800000000, "2027-01-15")
 KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus"}
 MARK = b"kept by the update test\n"
 
@@ -189,7 +192,7 @@ class Disk:
 # -----| the PC |-----
 
 class Pc:
-    def __init__(self, t, name):
+    def __init__(self, t, name, *more):
         self.t, self.log = t, os.path.join(t.work, name + ".log")
         self.sock = os.path.join(t.work, "qmp")
         for f in (self.sock, self.log):
@@ -199,7 +202,7 @@ class Pc:
             ["qemu-system-x86_64", "-cpu", "qemu64", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none",
              "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF, "-drive", "id=disk,if=none,format=raw,file=" + t.disk.path,
              "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0,bootindex=0", "-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n,romfile=",
-             "-qmp", "unix:%s,server=on,wait=off" % self.sock, "-serial", "file:" + self.log], stdin=subprocess.DEVNULL)
+             "-qmp", "unix:%s,server=on,wait=off" % self.sock, "-serial", "file:" + self.log, *more], stdin=subprocess.DEVNULL)
         self.f = None
 
     def text(self):
@@ -239,6 +242,16 @@ class Pc:
         for c in text:
             self.key("shift-" + c.lower() if c.isupper() else KEYS.get(c, c))
         self.key("ret")
+
+    def click(self, x, y):
+        """At a place on the 1024 x 768 screen (needs a tablet)."""
+        def send(*events):
+            self.tell("input-send-event", events=list(events))
+            time.sleep(0.3)
+        button = lambda down: {"type": "btn", "data": {"down": down, "button": "left"}}
+        send(*({"type": "abs", "data": {"axis": a, "value": v * 32768 // n}} for a, v, n in (("x", x, 1024), ("y", y, 768))))
+        send(button(True))
+        send(button(False))
 
     def picture(self, name):
         self.tell("screendump", filename=os.path.join(self.t.work, name + ".png"), format="png")
@@ -283,9 +296,9 @@ class Test:
         os.makedirs(new + "/system/update-test")
         open(new + "/system/update-test/added.txt", "wb").write(b"new\n")
         open(new + "/LARGE.TXT", "ab").write(b"the new build's\n")
-        for n in sorted(os.listdir(new + "/FONTS"))[:40]:
-            if os.path.isfile(new + "/FONTS/" + n):
-                open(new + "/FONTS/" + n, "ab").write(b"\0")
+        for folder, _, names in os.walk(new + "/FONTS"):
+            for n in names:
+                open(os.path.join(folder, n), "ab").write(b"\0")
         os.makedirs(new + "/etc", exist_ok=True)
         open(new + "/etc/update-test.txt", "wb").write(b"the build's\n")
         open(new + "/config.vsh", "ab").write(b"\n// the new build's\n")
@@ -439,6 +452,69 @@ class Test:
         self.ready(pc)
         self.fails(pc, self.restart(pc), "didn't get to a working desktop")
 
+    def stalls(self):
+        self.install()
+        self.release(STALLS, "stalls")
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = pc.wait("no sign-in screen after 300 s", 500, self.restart(pc))
+        self.fails(pc, after, "didn't get to a working desktop")
+
+    def updated(self):
+        """An installation that has been updated, with its PC's desktop up."""
+        self.install()
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = pc.wait("VEILOS was updated from aaaaaaa to bbbbbbb", 400, self.restart(pc))
+        time.sleep(5)
+        return pc
+
+    def copy(self):
+        self.updated().cut()
+        second = os.path.join(self.work, "second.img")
+        with open(second, "wb") as f:
+            f.truncate(3 << 30)
+        pc = Pc(self, "2", "-drive", "id=two,if=none,format=raw,file=" + second, "-device", "ide-hd,drive=two,bus=ahci.1")
+        pc.desktop()
+        pc.terminal()
+        pc.line("install d1 erase")
+        pc.wait(r"\[INSTALL\] DONE", 400)
+        pc.cut()
+        self.disk = Disk(second)
+        pc = Pc(self, "3")
+        pc.wait("/boot/bbbbbbb on disk .* holds the running kernel")
+        pc.desktop()
+        pc.cut()
+        self.base_fsck = self.disk.fsck()
+        self.judge(True)
+
+    def early(self):
+        self.install()
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = pc.wait("this is bbbbbbb from /boot/bbbbbbb", 200, self.restart(pc))
+        pc.wait("gui_refresh_task started", 200, after)
+        time.sleep(2)
+        pc.tell("system_powerdown")
+        pc.wait("closed before it was proved: it gets another try", 60, after)
+        if "was updated" in pc.text():
+            raise Bad("it had proved itself already")
+        time.sleep(5)
+        pc.cut()
+        pc = Pc(self, "2")
+        pc.wait("VEILOS was updated from aaaaaaa to bbbbbbb", 300)
+        time.sleep(5)
+        pc.cut()
+        self.judge(True)
+
     def broken_kernel(self, code):
         """The new kernel, its first instructions replaced."""
         k = bytearray(open(self.builds + "/new/VEIL-OS.boot", "rb").read())
@@ -475,7 +551,7 @@ class Test:
         pc.tell("system_reset")
         self.fails(pc, after, "didn't get to a working desktop")
 
-    def cuts(self, count=6):
+    def cuts(self, count=10):
         self.install()
         self.release()
         pc = Pc(self, "1")
@@ -491,12 +567,13 @@ class Test:
         for i in range(count):
             shutil.copyfile(ready, self.disk.path)
             n = 0
-            # One or two cuts, then let it finish.
+            # One or two cuts, most while the files go in place (some 5 s), some
+            # later, then let it finish.
             for _ in range(1 + i % 2):
                 n += 1
                 pc = Pc(self, "cut%d.%d" % (i, n))
                 pc.wait(r"(Scheduled|Applying): aaaaaaa -> bbbbbbb|\[UPDATE\] Trial", 200)
-                wait = random.uniform(0, 12)
+                wait = random.choice((random.uniform(0, 5), random.uniform(0, 5), random.uniform(5, 40)))
                 time.sleep(wait)
                 state = re.findall(r"\[UPDATE\] .*", pc.text())[-1]
                 pc.cut()
@@ -543,14 +620,23 @@ class Test:
         self.fails(pc, 0, "the disk is too full")
         print("  full when it was to be installed: the old system goes on")
 
-    def settings(self):
+    def settings(self, at=(300, 433)):
+        """Look for an update and download it with Settings' button (at `at`)."""
         self.install()
         self.release()
-        pc = Pc(self, "1")
+        pc = Pc(self, "1", "-device", "usb-ehci,id=usb", "-device", "usb-tablet,bus=usb.0")
         pc.desktop()
-        pc.key("meta_l-i")
+        pc.key("meta_l-s")
+        time.sleep(2)
+        pc.line("storage")
         time.sleep(4)
         pc.picture("settings")
+        for step, says in (("check", "is available"), ("download", "is ready. Nothing"), ("install", "is installed when VEILOS next starts")):
+            after = len(pc.text())
+            pc.click(*at)
+            pc.wait(says, 200, after)
+            time.sleep(3)
+            pc.picture(step)
         pc.cut()
 
 

@@ -24,8 +24,8 @@
 //! DISPLAY_SIZES (their sizes, for About), DISPLAY_SCALE (the scale, as
 //! text) and
 //! DISPLAY_CONFIRM (seconds until an unkept change is undone; 0: none) are
-//! kept current by the kernel (`display_globals`), as are UPDATE_TEXT (what
-//! online updates have to say) and UPDATE_NEXT (what the button does next).
+//! kept current by the kernel (`display_globals`), as are UPDATE_1 to
+//! UPDATE_3 (what online updates have to say, in lines) and UPDATE_NEXT (what the button does next).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -248,6 +248,21 @@ pub fn display_text(n: usize, h: &crate::gfx::graphics::HeadInfo) -> String {
     t
 }
 
+/// `text` in lines of at most `max` characters, broken between words.
+fn lines_of(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split_whitespace() {
+        match out.last_mut() {
+            Some(l) if l.chars().count() + 1 + w.chars().count() <= max => {
+                l.push(' ');
+                l.push_str(w);
+            }
+            _ => out.push(String::from(w)),
+        }
+    }
+    out
+}
+
 /// The Display page's globals, when the displays changed or a second went
 /// by (the countdown).
 pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64) {
@@ -282,6 +297,9 @@ pub fn display_globals(eng: &mut crate::vsh::vscript::VScriptEngine, now_ms: u64
     let left = crate::gfx::graphics::confirm_left(now_ms).unwrap_or(0);
     eng.set_global("DISPLAY_CONFIRM", VValue::Integer(left as i64));
     let (text, next) = crate::sys::update::summary();
-    eng.set_global("UPDATE_TEXT", VValue::String(text));
+    let mut lines = lines_of(&text, 62).into_iter();
+    for name in ["UPDATE_1", "UPDATE_2", "UPDATE_3"] {
+        eng.set_global(name, VValue::String(lines.next().unwrap_or_default()));
+    }
     eng.set_global("UPDATE_NEXT", s(next));
 }

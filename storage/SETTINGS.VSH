@@ -78,7 +78,9 @@ var DISPLAY_3:       string = "";
 var DISPLAY_4:       string = "";
 var DISPLAY_CONFIRM: int    = 0;
 // Kept current by the kernel: what online updates say, and the next step.
-var UPDATE_TEXT: string    = "";
+var UPDATE_1: string       = "";
+var UPDATE_2: string       = "";
+var UPDATE_3: string       = "";
 var UPDATE_NEXT: string    = "";
 var DISPLAY_SIZES:   string = "";
 var DISPLAY_SCALE:   string = "";
@@ -222,7 +224,9 @@ var CpuText:      element.label = { ...SettingsText, text: "Processor: {S_CPU}" 
 var RamText:      element.label = { ...SettingsText, text: "Memory: {S_RAM}" };
 var DisplayText:  element.label = { ...SettingsText, text: "Display: {DISPLAY_SIZES}" };
 var ScaleText:    element.label = { ...SettingsText, text: "Scale: {DISPLAY_SCALE}" };
-var UpdateText:   element.label = { ...SettingsText, text: "{UPDATE_TEXT}" };
+var UpdateText1:  element.label = { ...SettingsText, text: "{UPDATE_1}" };
+var UpdateText2:  element.label = { ...SettingsText, visible: UPDATE_2 != "", text: "{UPDATE_2}" };
+var UpdateText3:  element.label = { ...SettingsText, visible: UPDATE_3 != "", text: "{UPDATE_3}" };
 var UptimeText:   element.label = { ...SettingsText, text: "Up for: {S_UPTIME}" };
 var AppsNoneText: element.label = { ...SettingsText, visible: S_APPS_NONE, text: "None yet: Open with..., then Always, makes one." };
 
@@ -839,10 +843,12 @@ function settings_build(parent) {
     add element.label(DisplayText, parent: sys);
     add element.label(UptimeText, parent: sys);
     add element.label(SettingsTitle, parent: sys, text: "Updates");
-    add element.label(UpdateText, parent: sys);
     var up: element_ref = add element.row(SettingsRow, parent: sys);
     add element.button(UpdateBtn, parent: up);
     add element.button(UpdateCancelBtn, parent: up);
+    add element.label(UpdateText1, parent: sys);
+    add element.label(UpdateText2, parent: sys);
+    add element.label(UpdateText3, parent: sys);
     add element.label(SettingsTitle, parent: sys, text: "Storage");
     settings_storage_ref = add element.column(ChoiceList, parent: sys);
 
