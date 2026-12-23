@@ -33,7 +33,7 @@ pub struct Limits {
 impl Limits {
     /// For a machine with a heap of `heap` bytes.
     pub fn for_heap(heap: usize) -> Limits {
-        Limits { stream: heap / 6, image: heap / 3, open_work: 300_000_000, page_work: 800_000_000 }
+        Limits { stream: heap / 4, image: heap / 3, open_work: 300_000_000, page_work: 500_000_000 }
     }
 }
 

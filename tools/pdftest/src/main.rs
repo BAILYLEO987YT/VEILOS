@@ -169,8 +169,8 @@ fn try_all(rng: &mut Rng, data: Vec<u8>, cancel: &Arc<AtomicBool>) -> bool {
     for i in 0..n.min(6) {
         let i = if n > 6 { rng.below(n) } else { i };
         let scale = [0.3, 1.0, 1.4, 4.0][rng.below(4)];
-        let Ok(page) = doc.page(i) else { continue };
-        let (_, h) = pdf::pixel_size(page.size(), scale);
+        let Ok(size) = pdf::page_size(&doc, i) else { continue };
+        let (_, h) = pdf::pixel_size(size, scale);
         let y = rng.below(h as usize) as i32;
         let y = if rng.below(2) == 0 { 0 } else { y };
         let _ = pdf::render(&doc, i, scale, y, y + 700);
@@ -269,8 +269,7 @@ fn main() {
                 }
                 for i in 0..doc.page_count() {
                     let t = Instant::now();
-                    let page = doc.page(i).unwrap();
-                    let (_, h) = pdf::pixel_size(page.size(), scale);
+                    let (_, h) = pdf::pixel_size(pdf::page_size(&doc, i).unwrap(), scale);
                     match pdf::render(&doc, i, scale, 0, h) {
                         Ok(b) => {
                             let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out}-{}.ppm", i + 1)).unwrap());
@@ -289,7 +288,7 @@ fn main() {
             let scale = arg(1).parse::<f64>().unwrap() / 72.0;
             let doc = open(&arg(2), None);
             for i in 0..doc.page_count() {
-                let (_, h) = pdf::pixel_size(doc.page(i).unwrap().size(), scale);
+                let (_, h) = pdf::pixel_size(pdf::page_size(&doc, i).unwrap(), scale);
                 let whole = pdf::render(&doc, i, scale, 0, h).unwrap();
                 let mut parts = Vec::new();
                 for y in (0..h).step_by(97) {

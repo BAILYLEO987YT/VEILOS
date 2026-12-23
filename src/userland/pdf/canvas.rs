@@ -69,7 +69,7 @@ impl Clip {
         if area.is_empty() {
             return Ok(Clip { area, mask: None });
         }
-        fuel.burn(area.w() * area.h() / 32)?;
+        fuel.burn(area.w() * area.h() / 8)?;
         let mut m = Mask::new(area, 0)?;
         fill(lines, rule, &area, fuel, &mut |y, x, cov| {
             let x = (x - area.x0) as usize;
@@ -77,7 +77,7 @@ impl Clip {
             Ok(())
         })?;
         if let Some(old) = &self.mask {
-            fuel.burn(area.w() * area.h() / 16)?;
+            fuel.burn(area.w() * area.h() / 4)?;
             for y in area.y0..area.y1 {
                 old.apply(area.x0, y, m.row_mut(y));
             }
@@ -317,7 +317,7 @@ impl Layer {
         let dear = style.blend != Blend::Normal || style.soft.is_some() || clip.mask.is_some() || matches!(ink, Ink::Pixels(_));
         fill(lines, rule, &area, fuel, &mut |y, x, cov| {
             if dear {
-                fuel.burn(cov.len() / 8)?;
+                fuel.burn(cov.len() / 2)?;
             }
             row.clear();
             row.extend_from_slice(cov);
@@ -333,8 +333,9 @@ impl Layer {
         }
         let mut cov = filled(area.w(), 255u8)?;
         let mut buf = super::limits::room_for(area.w())?;
+        let dear = style.blend != Blend::Normal || style.soft.is_some() || clip.mask.is_some() || matches!(ink, Ink::Pixels(_));
         for y in area.y0..area.y1 {
-            fuel.burn(1 + area.w() / 16)?;
+            fuel.burn(1 + area.w() / if dear { 2 } else { 8 })?;
             cov.fill(255);
             self.paint_row(y, area.x0, &mut cov, &mut ink, clip, style, &mut buf)?;
         }

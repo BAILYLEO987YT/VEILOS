@@ -328,6 +328,35 @@ def damaged():
     p.save("bad-flate.pdf")
 
 
+def hostile():
+    """What would take the machine's memory, stack or time if it were let."""
+    p = Pdf()
+    # A picture of 10000 x 10000 out of a few hundred kilobytes.
+    big = p.add(stream("/Type/XObject/Subtype/Image/Width 10000/Height 10000/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode", zlib.compress(bytes(10000) * 30000, 9)))
+    # Deflated three times over.
+    bomb = p.add(stream("/Filter[/FlateDecode/FlateDecode/FlateDecode]", zlib.compress(zlib.compress(zlib.compress(b"0 0 9 9 re f " * 20_000_000, 9), 9), 9)))
+    p.page("0 .5 0 rg 20 20 100 100 re f q 200 0 0 200 150 150 cm /I Do Q", f"/XObject<</I {big} 0 R>>")
+    p.pages.append(p.add(f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/Resources<<>>/Contents {bomb} 0 R>>"))
+    # A form that draws itself; ones that each draw the next ten times.
+    me = len(p.objs) + 1
+    p.add(stream(f"/Type/XObject/Subtype/Form/BBox[0 0 400 400]/Group<</S/Transparency>>/Resources<</XObject<</X {me} 0 R>>/ExtGState<</H<</ca .5>>>>>>", "0 0 1 rg 10 10 50 50 re f /H gs /X Do /X Do"))
+    p.page("/X Do", f"/XObject<</X {me} 0 R>>")
+    last = p.add(stream("/Type/XObject/Subtype/Form/BBox[0 0 400 400]/Resources<<>>", "1 0 0 rg 100 100 200 200 re f"))
+    for _ in range(12):
+        last = p.add(stream(f"/Type/XObject/Subtype/Form/BBox[0 0 400 400]/Resources<</XObject<</X {last} 0 R>>>>", "/X Do " * 10))
+    p.page("/X Do", f"/XObject<</X {last} 0 R>>")
+    # Clips, layers and states without end, and a pattern in a pattern.
+    p.page("q 200 200 m 390 200 l 200 390 l h W n " * 100_000)
+    g = p.add(stream("/Type/XObject/Subtype/Form/BBox[0 0 400 400]/Group<</S/Transparency/I true>>/Resources<<>>", "0 0 400 400 re f"))
+    p.page("/H gs " + "/X Do " * 100_000, f"/ExtGState<</H<</ca .01>>>>/XObject<</X {g} 0 R>>")
+    me = len(p.objs) + 1
+    p.add(stream(f"/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 4 4]/XStep 3/YStep 3/Resources<</Pattern<</P {me} 0 R>>>>", "/Pattern cs /P scn 0 0 4 4 re f"))
+    p.page("/Pattern cs /P scn 0 0 400 400 re f", f"/Pattern<</P {me} 0 R>>")
+    p.page("[" * 100_000 + "<<" * 100_000 + " 0 0 1 rg 50 50 50 50 re f")
+    p.page("[.001 .001] 0 d 0 0 m 400 400 l S 1e30 w 0 0 m 1e30 1e30 l S 1 w 1e-30 0 0 1e30 0 0 cm 0 0 m 5 5 9 9 1 1 c S")
+    p.save("hostile.pdf")
+
+
 def from_reportlab():
     try:
         from reportlab.pdfbase import pdfmetrics
@@ -414,6 +443,6 @@ def from_programs():
     q("encrypted-password.pdf", "base-fonts.pdf", "--object-streams=generate", "--encrypt", "user", "owner", "256", "--")
 
 
-for f in (base_fonts, paths, colors, images, transparency, patterns, annotations, cjk, damaged, from_reportlab, from_programs):
+for f in (base_fonts, paths, colors, images, transparency, patterns, annotations, cjk, damaged, hostile, from_reportlab, from_programs):
     f()
 print(len(glob.glob(os.path.join(out, "*.pdf"))), "PDFs in", out)

@@ -290,7 +290,7 @@ pub fn fill(lines: &Lines, rule: Rule, clip: &Box2, fuel: &Fuel, row: &mut dyn F
         }
         if left < right {
             let right = right.min(w);
-            fuel.burn((right - left) / 16)?;
+            fuel.burn((right - left) / 8)?;
             let shift = if n == 16 { 12 } else { 11 };
             let mut sum = 0i32;
             for i in left..right {

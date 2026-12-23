@@ -286,7 +286,8 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn run_inner(&mut self, data: &[u8], res: &Arc<Dict>, floor: usize) -> Result<()> {
         let doc = self.doc;
-        doc.fuel.burn(200)?;
+        // What getting here took: finding, decoding, saving the state.
+        doc.fuel.burn(1500)?;
         let mut p = Parser::content(data, &doc.fuel);
         let mut args: Vec<Obj> = Vec::new();
         // Marked content: how deep, and at which depth it was hidden.
@@ -705,7 +706,8 @@ impl<'a> Interp<'a> {
             (gs.fill_alpha, gs.stroke_alpha, gs.blend, gs.soft) = (255, 255, Blend::Normal, None);
             // The group's text is the page's.
             let mut text = self.text.take();
-            let r = Layer::new(clip.area, 0).and_then(|layer| {
+            // (Clearing it, too.)
+            let r = doc.fuel.burn(clip.area.w() * clip.area.h() / 8).and_then(|()| Layer::new(clip.area, 0)).and_then(|layer| {
                 self.on_layer(layer, gs, &mut |me| {
                     core::mem::swap(&mut me.text, &mut text);
                     me.base = m;
@@ -754,6 +756,7 @@ impl<'a> Interp<'a> {
                 None => i as u8,
             };
         }
+        doc.fuel.burn(area.w() * area.h() / 4)?;
         let layer = Layer::new(area, back)?;
         let gs = State::new(self.gs.ctm, area);
         let layer = self.on_layer(layer, gs, &mut |me| {
@@ -901,6 +904,7 @@ impl<'a> Interp<'a> {
                     places.add(Matrix::translate((i0 + i as f64) * sx, (j0 + j as f64) * sy).then(&m))?;
                 }
             }
+            doc.fuel.burn(area.w() * area.h() / 8)?;
             let tiles = cell(self, Layer::new(area, 0)?, &places)?;
             let w = area.w();
             return use_it(self, Ink::Pixels(&mut |x, y, out| {
@@ -1085,7 +1089,9 @@ impl<'a> Interp<'a> {
             let (dx, dy) = if font.is_vertical() { (0.0, c.advance * size + gap) } else { ((c.advance * size + gap) * stretch, 0.0) };
             let next = Matrix::translate(dx, dy).then(&self.tm);
             if self.text.is_some() {
-                self.collect(&font, c.code, c.advance, &em, &glyph)?;
+                // Letters set apart are still one word.
+                let apart = if size != 0.0 { (self.gs.char_gap / size).clamp(0.0, 1.0) } else { 0.0 };
+                self.collect(&font, c.code, c.advance, apart, &em, &glyph)?;
             }
             if self.layer.is_some() && glyph.is_finite() {
                 let r = if font.type3.is_some() { self.type3(&font, c.code, &em, res) } else { self.glyph(&font, c.code, c.advance, &glyph, res) };
@@ -1098,7 +1104,7 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    fn collect(&mut self, font: &Font, code: u32, advance: f64, em: &Matrix, glyph: &Matrix) -> Result<()> {
+    fn collect(&mut self, font: &Font, code: u32, advance: f64, apart: f64, em: &Matrix, glyph: &Matrix) -> Result<()> {
         let mut chars = ['\0'; 8];
         let mut n = 0;
         if !font.text(code, &mut |c| {
@@ -1122,6 +1128,8 @@ impl<'a> Interp<'a> {
         let m = glyph.then(&self.gs.ctm);
         let wide = if font.is_vertical() { 1.0 } else { advance };
         let b = m.bounds([0.0, font.descent, wide, font.ascent]);
+        // Where the next letter of the word would be.
+        let to = if font.is_vertical() { to } else { at(advance + apart, 0.0) };
         let place = Place { from, to, size: math::hypot(page.c, page.d) * s, bounds: b.map(|v| v * s), dir };
         match &mut self.text {
             Some(t) => t.add(&chars[..n], &place),
