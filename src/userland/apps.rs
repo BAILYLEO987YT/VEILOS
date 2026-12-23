@@ -458,7 +458,10 @@ impl MediaViewer {
     pub fn prepare(&mut self) {
         let upper = self.path.to_uppercase();
         if upper.ends_with(".GIF") {
-            if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&self.media_data) {
+            if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&self.media_data, crate::mm::allocator::heap_size() / 16) {
+                if !decoded.complete {
+                    crate::serial_println!("[MEDIA] {}: only its first {} frames fit in memory", self.path, decoded.frames.len());
+                }
                 self.frame_count = decoded.frames.len() as u32;
                 self.is_animated = self.frame_count > 1;
                 if self.is_animated {

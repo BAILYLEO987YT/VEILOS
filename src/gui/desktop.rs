@@ -1525,7 +1525,10 @@ impl DesktopBackground {
                     crate::serial_println!("[DESKTOP] Successfully read wallpaper file, {} bytes.", data.len());
                     let upper = path.to_uppercase();
                     if upper.ends_with(".GIF") {
-                        if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&data) {
+                        if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&data, crate::mm::allocator::heap_size() / 16) {
+                            if !decoded.complete {
+                                crate::serial_println!("[DESKTOP] {}: only its first {} frames fit in memory", path, decoded.frames.len());
+                            }
                             self.wallpaper_path = Some(path.clone());
                             self.frame_count = decoded.frames.len() as u32;
                             self.is_animated = self.frame_count > 1;

@@ -1,0 +1,13 @@
+//! Kernel files whose parent module is otherwise a shim (shims.rs re-exports
+//! them where the kernel has them).
+
+#[path = "../../../src/nt/registry.rs"]
+pub mod registry;
+#[path = "../../../src/vsh/vsh_lang.rs"]
+pub mod vsh_lang;
+#[path = "kernel_ntos.rs"]
+pub mod ntos;
+#[path = "kernel_net.rs"]
+pub mod net;
+#[path = "kernel_usb.rs"]
+pub mod usb;

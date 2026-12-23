@@ -1,0 +1,31 @@
+//! The kernel's parsers, compiled for Linux to be tested and fuzzed there.
+//!
+//! The modules below have the kernel's names, so that `crate::fs::vfs::...`
+//! in a kernel file means the same here, and each `#[path]` is the kernel's
+//! own file: nothing is copied. What those files need from the rest of the
+//! kernel is in shims.rs, as little as makes them compile.
+//!
+//! run.sh runs it all; see README.md.
+
+// As the kernel's crate root; the kernel's warnings are the kernel build's to give.
+#![feature(alloc_error_hook)]
+#![allow(dead_code, static_mut_refs, unused_unsafe, unused_imports, clippy::all)]
+
+extern crate alloc;
+
+#[macro_use]
+pub mod shims;
+mod kernel;
+
+pub use shims::{arch, drivers, gui, mm, net, nt, sched, security, vsh};
+
+pub mod engine;
+pub mod images;
+pub mod targets;
+
+pub mod gfx;
+pub mod fs;
+pub mod exec;
+pub mod sys;
+pub mod userland;
+pub mod hal;
