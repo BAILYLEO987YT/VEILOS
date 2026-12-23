@@ -198,8 +198,7 @@ impl Tally {
                 lines.push(format!("  and {} more", more));
             }
             lines.push(text);
-            crate::task::terminal::show_later(lines);
-            return Vec::new();
+            return tell_terminal(lines);
         }
         // As a copy says it: the first problem, then how it went.
         let mut notes: Vec<Note> = self.problems.into_iter().take(1).map(|(t, p)| (NotifCategory::Warning, t, p)).collect();
@@ -208,11 +207,20 @@ impl Tally {
     }
 }
 
+/// The report goes to the terminal: no notifications. In the log too, as
+/// they would be (file_ops).
+fn tell_terminal(lines: Vec<String>) -> Vec<Note> {
+    for l in &lines {
+        crate::serial_println!("[FILES] {}", l);
+    }
+    crate::task::terminal::show_later(lines);
+    Vec::new()
+}
+
 /// The job didn't start on any file: why.
 fn refused(title: &'static str, why: String, terminal: bool) -> Vec<Note> {
     if terminal {
-        crate::task::terminal::show_later(vec![why]);
-        return Vec::new();
+        return tell_terminal(vec![why]);
     }
     vec![(NotifCategory::Warning, title, why)]
 }
@@ -304,7 +312,7 @@ impl Extract {
 
         // Once through the list, writing nothing.
         let mut spans = Spans::default();
-        let (mut files, mut bytes, mut need) = (0u64, 0u64, 0u64);
+        let (mut files, mut bytes, mut need, mut any) = (0u64, 0u64, 0u64, false);
         for e in archive.entries() {
             let e = match e {
                 Ok(e) => e,
@@ -315,6 +323,7 @@ impl Extract {
             if self.place(&e)?.is_none() {
                 continue;
             }
+            any = true;
             // Files take whole clusters, and each a line in its folder.
             need = need.saturating_add(64);
             if !e.is_dir && e.unsupported().is_none() {
@@ -328,12 +337,15 @@ impl Extract {
             return Ok(self.dest.clone());
         }
         spans.check().map_err(wrong)?;
+        if !any {
+            return Err(format!("{} has nothing in it", name));
+        }
         if !self.test {
             self.check_room(src.size(), bytes, need)?;
         }
         job.begin(files, bytes);
 
-        let dest = if self.test { String::new() } else { self.make_dest(job)? };
+        let (dest, made) = if self.test { (String::new(), false) } else { self.make_dest(job)? };
         let mut to = Target { x: self, job, dest: &dest, tops: BTreeMap::new(), tops_size: 0, made: String::new(), buf: Vec::new() };
         let mut left = bytes;
         for e in archive.entries() {
@@ -380,9 +392,14 @@ impl Extract {
                 }
             }
         }
-        if t.files + t.folders == 0 && !dest.is_empty() && self.into == Into::New {
-            // Made for nothing. (Only if it's empty.)
-            let _ = VFS.delete_file(&dest);
+        if t.files + t.folders == 0 {
+            // Folders made for nothing. (They're only deleted if empty.)
+            for dir in to.tops.values() {
+                let _ = VFS.delete_file(dir);
+            }
+            if made {
+                let _ = VFS.delete_file(&dest);
+            }
         }
         Ok(dest)
     }
@@ -412,12 +429,12 @@ impl Extract {
         Ok(())
     }
 
-    /// The folder extracted into, there now.
-    fn make_dest(&self, job: &Job) -> Result<String, String> {
+    /// The folder extracted into, there now, and whether it was made here.
+    fn make_dest(&self, job: &Job) -> Result<(String, bool), String> {
         let there = VFS.stat(&self.dest);
         let mut dest = self.dest.clone();
         match there {
-            Some(s) if s.is_dir && self.into != Into::New => return Ok(dest),
+            Some(s) if s.is_dir && self.into != Into::New => return Ok((dest, false)),
             None if self.into != Into::Existing => {}
             Some(_) if self.into == Into::New => {
                 dest = free_name(&dest, true).ok_or_else(|| format!("There's no free name for {}", self.dest))?;
@@ -435,7 +452,7 @@ impl Extract {
             Err(_) => return Err(format!("{} couldn't be made", dest)),
         }
         note_created(job.permit().uid(), &dest);
-        Ok(dest)
+        Ok((dest, true))
     }
 }
 

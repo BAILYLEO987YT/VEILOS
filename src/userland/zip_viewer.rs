@@ -205,7 +205,7 @@ fn layout(win: Rect) -> Layout {
     Layout {
         up: Rect::new(c.x + 8, c.y + 6, 44, 22),
         list: Rect::new(c.x, y, c.w, (foot - y).max(ROW_H) as u32),
-        dest: Rect::new(c.x + 88, foot + 10, (c.w as i32 - 96).max(60) as u32, 24),
+        dest: Rect::new(c.x + 88, foot + 12, (c.w as i32 - 96).max(60) as u32, 20),
         some: Rect::new(right - 8 - 104 - 8 - 132, foot + 44, 132, 26),
         all: Rect::new(right - 8 - 104, foot + 44, 104, 26),
     }
@@ -544,7 +544,7 @@ impl ZipViewer {
         let foot = l.list.y + l.list.h as i32;
         r.fill_rect(Rect::new(c.x, foot, c.w, (c.y + c.h as i32 - foot).max(0) as u32), p.surface);
         r.fill_rect(Rect::new(c.x, foot, c.w, 1), p.border);
-        r.draw_text("Extract to", c.x + 10, l.dest.y + 8, p.text_secondary);
+        r.draw_text("Extract to", c.x + 10, l.dest.y + 5, p.text_secondary);
         let ready = matches!(self.items, Some(Ok(_)));
         button(l.all, "Extract all", true, ready);
         button(l.some, "Extract selected", false, ready && !self.picked.is_empty());
