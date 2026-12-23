@@ -156,6 +156,11 @@ pub struct Journal {
     pub clean: bool,
     /// A write or flush failed: nothing new until one succeeds.
     failed: bool,
+    /// Just opened: what comes after the last whole record isn't known. A
+    /// cut can lose a record and keep a later one, which would count again
+    /// behind a new record of the same length. So nothing is written before
+    /// a checkpoint has begun a new epoch, also when the log looks empty.
+    opened: bool,
 }
 
 impl Journal {
@@ -176,6 +181,7 @@ impl Journal {
             held: BTreeMap::new(),
             clean: false,
             failed: false,
+            opened: false,
         }
     }
 
@@ -304,6 +310,10 @@ impl Journal {
         if self.running.is_empty() && !self.orphans_changed {
             return Ok(());
         }
+        if self.opened {
+            crate::serial_println!("[JOURNAL] written to before its recovery was finished");
+            return Err(VfsError::WriteError);
+        }
         if self.data_written {
             self.sync(dev)?;
         }
@@ -368,7 +378,7 @@ impl Journal {
     /// Everything to its own place, and the log emptied.
     pub fn checkpoint(&mut self, dev: &dyn BlockDevice) -> Result<(), VfsError> {
         self.make_durable(dev)?;
-        if self.overlay.is_empty() && self.head == 0 {
+        if self.overlay.is_empty() && self.head == 0 && !self.opened {
             return Ok(());
         }
         let mut all: Vec<(u64, u64)> = Vec::with_capacity(self.overlay.len());
@@ -399,6 +409,7 @@ impl Journal {
         self.head = 0;
         self.write_header(dev)?;
         self.overlay.clear();
+        self.opened = false;
         Ok(())
     }
 
@@ -481,6 +492,7 @@ impl Journal {
             }
         }
         let h = newest.ok_or(Unusable::NoHeader)?;
+        j.opened = true;
         j.generation = get64(&h, 8);
         j.epoch = get64(&h, 16);
         j.clean = get32(&h, 28) == 1;

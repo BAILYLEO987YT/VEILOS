@@ -395,6 +395,12 @@ impl Check<'_> {
                 drop_long(&mut raw, &mut long, i);
                 self.problem(format!("{}/: a long name without its file", path));
             }
+            // Beside the case of its letters (0x18) and Windows' encryption
+            // (0x03), these bits must be 0.
+            if e[12] & !0x1B != 0 {
+                self.problem(format!("{}/: an entry with reserved bits set", path));
+                raw[at + 12] &= 0x1B;
+            }
             // The slots of this entry, its long name's first.
             let from = long.map_or(i, |l| l.0);
             if e[11] & ATTR_VOLUME != 0 {

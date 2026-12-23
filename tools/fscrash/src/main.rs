@@ -276,7 +276,18 @@ fn sim(image: &str, a: &Args) -> i32 {
                         }
                     }
                 }
+                let kept = dev.mark();
                 r = check(&dev, &tmp, &w, least, hi, at >= ready).map_err(|e| format!("cut again during recovery: {e}"));
+                if r.is_err() && a.flag("--trace") {
+                    let show = |e: &Event| match e { Event::Write(l, d) => format!("w{l}+{}{}", d.len() / 512, if d.len() == 512 && d[..8] == *b"VEILJNL1" { format!(" header gen {} epoch {} clean {}", d[8], d[16], d[28]) } else if d[..8] == *b"VEILREC1" { format!(" record epoch {} seq {}", d[8], d[16]) } else { String::new() }), _ => "flush".into() };
+                    std::println!("in flight: {:?}", loose.iter().map(|x| x.0).collect::<Vec<_>>());
+                    for (i, e) in writes.iter().enumerate() { std::println!("  recovery {i} {}{}", show(e), if i == stop { "  <- cut here" } else { "" }); }
+                    std::println!("flushed {flushed} stop {stop}");
+                    dev.undo_to(kept);
+                    shims::QUIET.store(false, Ordering::Relaxed);
+                    let _ = check(&dev, &tmp, &w, least, hi, true);
+                    shims::QUIET.store(true, Ordering::Relaxed);
+                }
                 dev.take_log();
             }
             dev.undo_to(mark);

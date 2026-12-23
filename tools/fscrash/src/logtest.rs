@@ -59,7 +59,7 @@ pub fn run(dir: &str, seed: u64, samples: usize) -> i32 {
     let file = make();
     for e in &made { if let Event::Write(l, d) = e { file.write_all_at(d, l * 512).unwrap(); } }
     let dev = Scratch::new(file, 0);
-    let (mut lo, mut hi, mut tried, mut failed) = (0, 0, 0, 0);
+    let (mut lo, mut hi, mut tried, mut failed) = (0, 0, 0u32, 0);
     let mut loose: Vec<(u64, &[u8])> = Vec::new();
     for (at, e) in events.iter().enumerate() {
         match e {
@@ -80,8 +80,11 @@ pub fn run(dir: &str, seed: u64, samples: usize) -> i32 {
             }
             tried += 1;
             let mut why = String::new();
-            // Twice: opening must change nothing, a checkpoint nothing either.
-            for pass in 0..2 {
+            // Open it, finish the recovery, go on writing as a start does,
+            // and open it again: exactly that must be there. (A record the
+            // cut had left behind a lost one must not come back.)
+            let mut allowed = states[lo..=hi].to_vec();
+            for pass in 0..3 {
                 match Journal::open(&dev, map.clone(), FAT) {
                     Ok(mut j) => {
                         let mut got = [0u32; HOMES];
@@ -93,15 +96,26 @@ pub fn run(dir: &str, seed: u64, samples: usize) -> i32 {
                             });
                             got[i] = u32::from_le_bytes(s[..4].try_into().unwrap());
                         }
-                        if !states[lo..=hi].contains(&got) { why = format!("pass {pass}: no state from {lo} to {hi}"); }
+                        if !allowed.contains(&got) { why = format!("pass {pass}: no state it may have"); break; }
                         j.checkpoint(&dev).unwrap();
                         for i in (0..HOMES).step_by(2) {
                             let mut two = [[0u8; SECTOR]; 2];
                             for (k, b) in two.iter_mut().enumerate() { dev.file.read_exact_at(b, (home(i) + k as u64 * 100) * 512).unwrap(); }
                             if two[0] != two[1] { why = format!("pass {pass}: the copies differ"); }
                         }
+                        let mut staged = BTreeMap::new();
+                        for _ in 0..1 + rng.below(6) {
+                            let i = rng.below(HOMES);
+                            got[i] = 1_000_000 + tried * 10 + pass;
+                            let mut s = Box::new([0u8; SECTOR]);
+                            s[..4].copy_from_slice(&got[i].to_le_bytes());
+                            staged.insert(home(i), s);
+                        }
+                        j.add(&dev, staged, &[]).unwrap();
+                        j.make_durable(&dev).unwrap();
+                        allowed = vec![got];
                     }
-                    Err(e) => why = format!("pass {pass}: {e:?}"),
+                    Err(e) => { why = format!("pass {pass}: {e:?}"); break; }
                 }
             }
             dev.undo_to(mark);
