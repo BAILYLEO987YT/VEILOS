@@ -184,7 +184,7 @@ fn root(entries: usize, dims: usize) -> usize {
     };
     // By halving: 1 always fits, more than `entries` never does.
     let (mut lo, mut hi) = (1, entries + 1);
-    while hi - lo > 1 {
+    while hi.saturating_sub(lo) > 1 {
         let mid = lo + (hi - lo) / 2;
         if fits(mid) { lo = mid } else { hi = mid }
     }
@@ -1005,7 +1005,7 @@ impl Decoder for Vorbis {
         let early = to.saturating_sub(self.mdct[1].n as i64 * 2);
         let (mut lo, mut hi) = (self.start, self.input.len());
         let serial = Some(self.packets.serial);
-        while hi - lo > 1 {
+        while hi.saturating_sub(lo) > 1 {
             let mid = lo + (hi - lo) / 2;
             // Pages where no packet ends say nothing: go on to one that does.
             let mut at = mid;

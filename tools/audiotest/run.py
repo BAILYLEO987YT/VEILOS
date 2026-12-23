@@ -11,7 +11,7 @@ compares what src/userland/audio makes of them with what ffmpeg does:
               ffmpeg's soxr or swr converter, over the band a CD has
 
 Then seeking (the same samples as from the start), and damaged files. Needs
-ffmpeg with libmp3lame and libvorbis, numpy, and the nightly in AGENTS.md.
+ffmpeg with libmp3lame and libvorbis, oggdec (vorbis-tools), numpy, and the nightly in AGENTS.md.
 """
 import concurrent.futures as cf
 import os
@@ -99,15 +99,11 @@ def exact(tool, name, src, *codec):
 VORBIS = {3: [0, 2, 1], 6: [0, 2, 1, 5, 3, 4], 8: [0, 2, 1, 7, 5, 6, 3, 4]}
 
 
-def compare(tool, path, channels=2, mpg123=False, skip=0):
+def compare(tool, path, channels=2, skip=0):
     a = ours(tool, path)[skip:]
     if path.endswith(".ogg") and channels in VORBIS:
         a = a.reshape(-1, channels)[:, VORBIS[channels]].reshape(-1)
-    if mpg123:
-        with open(path + ".ref", "wb") as f:
-            subprocess.run(["mpg123", "-q", "-e", "f32", "-s", path], stdout=f, check=True)
-    else:
-        ffmpeg("-i", path, "-f", "f32le", "-c:a", "pcm_f32le", path + ".ref")
+    ffmpeg("-i", path, "-f", "f32le", "-c:a", "pcm_f32le", path + ".ref")
     b = np.clip(np.fromfile(path + ".ref", "<f4").astype(np.float64), -1, 1 - 2**-23)
     if len(a) != len(b):
         return False, f"{len(a)} samples, ffmpeg {len(b)}"
@@ -149,44 +145,72 @@ def frames(b):
 
 def intensity(tool, name, src, ext):
     """An MP3 with its joint stereo bits changed in every frame: other
-    encoders' intensity stereo, which LAME never writes. The two decoders
-    must make the same of it.
+    encoders' intensity stereo, which LAME never writes. ffmpeg must make the
+    same of it.
 
-    MPEG-2's right channel then has its own kinds of scale factors: there it
-    is given some (the bits that were there, so any position) and no sound.
-    The highest position means "none"; ffmpeg takes it for a position, so
-    mpg123 is what these are compared with."""
+    MPEG-2's right channel then has its own kind of scale factors, the
+    positions: there it is given some, and no sound. Not the ones the
+    standard calls illegal, or 7, or past 15: ffmpeg, mpg123 and minimp3 each
+    take those their own way (this decoder does what minimp3 does)."""
     path = at(name)
     b = bytearray(open(src, "rb").read())
+    rng = np.random.default_rng(ext)
+    get = lambda p, k: int.from_bytes(b[p // 8 : p // 8 + 4], "big") >> 32 - p % 8 - k & (1 << k) - 1
+
+    def put(p, k, val):
+        shift = 32 - p % 8 - k
+        w = int.from_bytes(b[p // 8 : p // 8 + 4], "big") & ~(((1 << k) - 1) << shift) | val << shift
+        b[p // 8 : p // 8 + 4] = w.to_bytes(4, "big")
+
     n = 0
+    data = []  # where in the file each byte of the frames' data is
     for i, v, size in frames(b):
-        first = n == 0
         n += 1
-        if first and v != 3:
+        if v != 3 and n == 1:
             continue  # the Info frame
         b[i + 3] = b[i + 3] & 0x0F | 0x40 | ext << 4
         if v == 3:
             continue
-        at_bit = (i + 4 + (0 if b[i + 1] & 1 else 2)) * 8 + 73  # the right channel's
-        get = lambda o, k: int.from_bytes(b[(at_bit + o) // 8 : (at_bit + o) // 8 + 4], "big") >> 32 - (at_bit + o) % 8 - k & (1 << k) - 1
-
-        def put(o, k, val):
-            p = (at_bit + o) // 8
-            shift = 32 - (at_bit + o) % 8 - k
-            w = int.from_bytes(b[p : p + 4], "big") & ~(((1 << k) - 1) << shift) | val << shift
-            b[p : p + 4] = w.to_bytes(4, "big")
-
-        kind = 0 if not get(38, 1) or get(39, 2) != 2 else 1 if get(41, 1) else 2
+        side = (i + 4) * 8
+        start = (len(data) - get(side, 8)) * 8 + get(side + 10, 12)
+        data += range(i + 4 + 17, i + size)
+        right = side + 73
+        kind = 0 if not get(right + 38, 1) or get(right + 39, 2) != 2 else 1 if get(right + 41, 1) else 2
         which = n % 3
-        c, bits = [(4 * 36 + 3 * 6 + 5, (4, 3, 5, 0)), (180 + 2 * 16 + 3 * 4 + 1, (2, 3, 1, 0)), (244 + 3 * 3 + 2, (3, 2, 0, 0))][which]
+        c, bits = [(4 * 36 + 3 * 6 + 3, (4, 3, 2, 0)), (180 + 2 * 16 + 3 * 4 + 1, (2, 3, 1, 0)), (244 + 3 * 3 + 2, (3, 2, 0, 0))][which]
         counts = [[(7, 7, 7, 0), (6, 6, 6, 3), (8, 8, 5, 0)], [(6, 15, 12, 0), (6, 12, 9, 6), (6, 18, 9, 0)], [(12, 12, 12, 0), (12, 9, 9, 6), (15, 12, 9, 0)]][kind][which]
         need = sum(x * y for x, y in zip(bits, counts))
-        if get(0, 12) < need:
+        # Only over the channel's own bits: the next may be another frame's.
+        if start < 0 or get(right, 12) < need:
             c = need = 0
-        put(0, 12, need), put(12, 9, 0), put(29, 9, c * 2 + (n // 3 & 1))
+        else:
+            p = start
+            for size_, count in zip(bits, counts):
+                legal = [x for x in range((1 << size_) - 1) if x != 7]
+                for _ in range(count if size_ else 0):
+                    val = int(rng.choice(legal))
+                    for k in range(size_):
+                        byte, bit = data[p // 8], 7 - p % 8
+                        b[byte] = b[byte] & ~(1 << bit) | (val >> size_ - 1 - k & 1) << bit
+                        p += 1
+        put(right, 12, need), put(right + 12, 9, 0), put(right + 29, 9, c * 2 + (n // 3 & 1))
     open(path, "wb").write(b)
-    ok, what = compare(tool, path, mpg123=v != 3)
-    return ok and n > 50, f"{what} ({n} frames, against {'ffmpeg' if v == 3 else 'mpg123'})"
+    ok, what = compare(tool, path)
+    return ok and n > 50, f"{what} ({n} frames)"
+
+
+def libvorbis(tool, name, src, *codec):
+    """Against Vorbis's own decoder, to its 16 bits: what ffmpeg's decoder
+    makes of ffmpeg's encoder's files isn't what libvorbis does."""
+    path = at(name)
+    ffmpeg("-i", src, *codec, path)
+    a = ours(tool, path)
+    sh("oggdec", "-Q", "-b", "16", "-R", "-o", path + ".ref", path)
+    b = np.fromfile(path + ".ref", "<i2") / 2**15
+    if len(a) != len(b):
+        return False, f"{len(a)} samples, libvorbis {len(b)}"
+    peak = db(np.abs(np.clip(a, -1, 1 - 2**-15) - b).max())
+    return peak < -90, f"peak {peak:.1f} dB (16 bits' rounding)"
 
 
 def spectrum_error(a, b, rate, top):
@@ -266,7 +290,7 @@ def main():
         add(f"vorbis q{q}", close, f"oq{q}.ogg", src[44100, 2], "-c:a", "libvorbis", "-q:a", q)
     for rc in [(44100, 6), (48000, 3), (48000, 8), (96000, 2), (192000, 2)]:
         add(f"vorbis {rc}", close, f"o_{rc[0]}_{rc[1]}.ogg", src[rc], "-c:a", "libvorbis", "-q:a", 5)
-    add("vorbis, ffmpeg's encoder", close, "offm.ogg", src[44100, 2], "-c:a", "vorbis", "-strict", "-2", "-q:a", 5)
+    add("vorbis, ffmpeg's encoder", libvorbis, "offm.ogg", src[44100, 2], "-c:a", "vorbis", "-strict", "-2", "-q:a", 5)
     for name, args in [("t.mp3", ["-c:a", "libmp3lame", "-id3v2_version", 3, "-map", 0, "-map", 1, "-c:v", "copy"]),
                        ("t.flac", ["-c:a", "flac", "-sample_fmt", "s16", "-map", 0, "-map", 1, "-c:v", "copy", "-disposition:v", "attached_pic"])]:
         add(f"tags {name}", tagged, name, src[44100, 2], cover, meta + args)

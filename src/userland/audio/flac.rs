@@ -451,7 +451,7 @@ impl Decoder for Flac {
                 break;
             }
         }
-        while hi - lo > 32 * 1024 {
+        while hi.saturating_sub(lo) > 32 * 1024 {
             let mid = lo + (hi - lo) / 2;
             match self.find(mid, hi)? {
                 Some((at, h)) if h.sample <= frame => lo = at,

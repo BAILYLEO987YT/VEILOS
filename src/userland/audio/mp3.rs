@@ -970,7 +970,7 @@ impl Decoder for Mp3 {
         let place = |n: usize| self.index.get(n).copied().unwrap_or(self.start);
         let want = place(step);
         let mut n = step.saturating_sub(1);
-        while n > 0 && want - place(n) < 2 * RESERVOIR as u64 + 512 {
+        while n > 0 && want.saturating_sub(place(n)) < 2 * RESERVOIR as u64 + 512 {
             n -= 1;
         }
         self.at = place(n);
