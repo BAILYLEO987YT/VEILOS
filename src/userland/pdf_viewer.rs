@@ -636,7 +636,7 @@ impl PdfViewer {
     /// Take up what the thread has made.
     fn take_up(&mut self) {
         let Some(s) = self.shared.clone() else { return };
-        let (opened, drawn, read, hits, copied, searched) = {
+        let (opened, drawn, read, mut hits, copied, searched) = {
             let mut d = s.desk.lock();
             let done = d.find.as_ref().map_or(0, |f| f.2);
             (d.opened.take(), core::mem::take(&mut d.drawn), core::mem::take(&mut d.read), core::mem::take(&mut d.hits), d.copied.take(), done)
@@ -671,6 +671,12 @@ impl PdfViewer {
             self.texts.push(t);
         }
         self.searched = searched;
+        // Enough found: the rest of the pages needn't be looked through.
+        hits.truncate(MAX_HITS - self.hits.len().min(MAX_HITS));
+        if self.hits.len() + hits.len() >= MAX_HITS {
+            self.searched = self.sizes.len();
+            s.desk.lock().find = None;
+        }
         if !hits.is_empty() {
             let current = self.hit.map(|h| self.hits[h].page).zip(self.hit);
             let new_first = hits[0].page;
