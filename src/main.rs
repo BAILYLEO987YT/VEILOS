@@ -952,7 +952,8 @@ async fn gui_refresh_task() {
                 {
                     use core::sync::atomic::Ordering::Relaxed;
                     match sc {
-                        0x5B | 0x5C if extended => {
+                        // Off while a DirectInput program has it so.
+                        0x5B | 0x5C if extended && !crate::nt::raw_input::win_key_off() => {
                             // Its repeats while held don't make it alone again.
                             if !WIN_HELD.swap(true, Relaxed) {
                                 WIN_ALONE.store(true, Relaxed);
