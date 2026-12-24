@@ -2,20 +2,27 @@
 //! pieces may also run on paired nodes.
 //!
 //! Every piece is claimed once, from the front, through `next`. The crew's
-//! workers claim pieces and run the kernel here. The calling thread is the
-//! feeder: it first sends pieces to the mesh (`veil_mesh_submit`) for as long
-//! as the kernel takes them, then, between runs of pieces of its own, picks
-//! up what came back and sends more. The kernel's broker decides how many a
+//! workers, one a CPU, claim pieces and run the kernel here. The calling
+//! thread is the feeder: it sends pieces to the mesh (`veil_mesh_submit`) for
+//! as long as the kernel takes them, picks up what came back and sends more
+//! at once, so a node isn't left waiting. It runs pieces itself only when
+//! there are no workers, or it is one. The kernel's broker decides how many a
 //! node takes (`VEIL_RUN_LOCALLY` when none can take more now). A piece whose
 //! node failed (dropped, timed out, refused, or the kernel failed there) runs
 //! here, on the feeder, so every piece's result is the kernel's own.
+//!
+//! Sharing shouldn't be slower than not sharing. The feeder keeps how long a
+//! piece takes here, and there (with the sending). It sends one only if it
+//! would be back before the rest could be done here, and once nothing is left
+//! to claim, a piece that is quicker to do again here than to wait for is
+//! called off and done here.
 //!
 //! A piece is only claimed once its job exists: the feeder looks at `next`,
 //! submits that piece, then moves `next` past it. If a worker claimed it in
 //! between, the job is called off (`veil_mesh_close`) and the worker's run
 //! stands.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use veil_abi::{mesh, mesh_state, status, Bytes, CrewGroup, MeshJob, MeshResult, MeshSink, Status};
 
@@ -30,9 +37,15 @@ pub type DoneFn = unsafe extern "C" fn(*mut u8, u64, i32, *const u8, u64, u32);
 /// Jobs the feeder keeps on the mesh at once (the broker limits each node
 /// to what it says it can run).
 const IN_FLIGHT_MAX: usize = 32;
-/// How long the feeder sleeps on a job once there is nothing left to claim:
-/// short, so the others' results are picked up too.
-const POLL_MS: u64 = 50;
+/// How long the feeder sleeps at a time: short, so that every job's result
+/// is picked up soon.
+const POLL_MS: u64 = 5;
+/// How often a mesh that had no room is asked again.
+const ASK_AGAIN_NS: u64 = 100_000_000;
+/// `Run::here`: a count in the low bits, microseconds above (one word, so a
+/// reader never sees one without the other).
+const HERE_BITS: u32 = 20;
+const HERE_COUNT: u64 = (1 << HERE_BITS) - 1;
 
 struct Run {
     export: u64,
@@ -44,6 +57,8 @@ struct Run {
     ctx: u64,
     /// The first piece nobody has claimed.
     next: AtomicU64,
+    /// Pieces run here, and the time they took (HERE_BITS).
+    here: AtomicU64,
 }
 
 impl Run {
@@ -54,6 +69,17 @@ impl Run {
     fn claim(&self) -> Option<u64> {
         let i = self.next.fetch_add(1, Ordering::AcqRel);
         (i < self.count).then_some(i)
+    }
+
+    fn left(&self) -> u64 {
+        self.count.saturating_sub(self.next.load(Ordering::Acquire))
+    }
+
+    /// How long a piece takes here, once one has been done.
+    fn piece_ns(&self) -> Option<u64> {
+        let h = self.here.load(Ordering::Acquire);
+        let n = h & HERE_COUNT;
+        (n != 0).then(|| (h >> HERE_BITS).saturating_mul(1000) / n)
     }
 }
 
@@ -101,6 +127,7 @@ unsafe extern "C" fn buffer_write(ctx: *mut u8, data: *const u8, len: u64) -> St
 
 /// Run piece `i` here and report it.
 fn run_here(r: &Run, i: u64) {
+    let t0 = sys::clock();
     let input = r.piece(i);
     let mut buf = Buffer { ptr: 0, len: 0, cap: 0, short: 0 };
     let mut sink = MeshSink { write: buffer_write as *const () as u64, ctx: &mut buf as *mut Buffer as u64 };
@@ -108,6 +135,10 @@ fn run_here(r: &Run, i: u64) {
     if code == 0 && buf.short != 0 {
         // Its output didn't fit: on a node that's a failure too.
         code = buf.short as i32;
+    }
+    if r.here.load(Ordering::Relaxed) & HERE_COUNT < HERE_COUNT / 2 {
+        let us = sys::clock().saturating_sub(t0) / 1000;
+        r.here.fetch_add((us << HERE_BITS) + 1, Ordering::AcqRel);
     }
     unsafe { (r.done)(r.ctx as *mut u8, i, code, buf.ptr as *const u8, buf.len, 0) };
     sys::free(buf.ptr);
@@ -123,9 +154,33 @@ unsafe extern "C" fn worker_task(ctx: *mut u8) {
 
 // -----| the feeder |-----
 
+/// A piece on the mesh: its index, the job, and when it was sent.
+#[derive(Clone, Copy)]
+struct Sent {
+    piece: u64,
+    job: u64,
+    at: u64,
+}
+
+/// A piece called off and handed to the crew.
+#[derive(Clone, Copy)]
+struct Again {
+    run: *const Run,
+    piece: u64,
+}
+
+unsafe extern "C" fn again_task(ctx: *mut u8) {
+    let a = unsafe { &*(ctx as *const Again) };
+    run_here(unsafe { &*a.run }, a.piece);
+}
+
 struct Feeder {
-    jobs: [(u64, u64); IN_FLIGHT_MAX],
+    jobs: [Sent; IN_FLIGHT_MAX],
     n: usize,
+    /// How long a piece takes there and back: the last ones count most.
+    there_ns: Option<u64>,
+    /// The crew's workers that run pieces; 0 when the feeder has to.
+    workers: u64,
     /// The mesh may be tried (cleared for this run on any answer but
     /// VEIL_RUN_LOCALLY: no ability, an older kernel).
     on: bool,
@@ -142,6 +197,12 @@ impl Feeder {
             if i >= r.count {
                 return;
             }
+            if let (Some(there), Some(here)) = (self.there_ns, r.piece_ns()) {
+                if there > here.saturating_mul(r.left()) / self.workers.max(1) {
+                    // The rest will be done here before it came back.
+                    return;
+                }
+            }
             let input = r.piece(i);
             if input.len > mesh::INPUT_MAX as u64 {
                 // Too big to send: it runs here, like any other.
@@ -155,6 +216,8 @@ impl Feeder {
                 input: input.data,
                 input_len: input.len,
                 timeout_ms: 0,
+                here_ns: r.piece_ns().unwrap_or(0) / self.workers.max(1),
+                pieces: r.count,
             };
             let mut handle = 0u64;
             let s = sys::mesh_submit(&job, &mut handle);
@@ -167,7 +230,7 @@ impl Feeder {
                 return;
             }
             if r.next.compare_exchange(i, i + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                self.jobs[self.n] = (i, handle);
+                self.jobs[self.n] = Sent { piece: i, job: handle, at: sys::clock() };
                 self.n += 1;
             } else {
                 // A worker took it meanwhile: its run stands.
@@ -179,7 +242,7 @@ impl Feeder {
     /// Look at job `k` (waiting up to `timeout_ms`); true if it's over
     /// (reported, or run here instead) and gone from the list.
     fn settle(&mut self, r: &Run, k: usize, timeout_ms: u64) -> bool {
-        let (i, handle) = self.jobs[k];
+        let Sent { piece: i, job: handle, at } = self.jobs[k];
         let mut res = MeshResult { size: core::mem::size_of::<MeshResult>() as u32, ..Default::default() };
         let s = sys::mesh_wait(handle, timeout_ms, &mut res);
         if s == status::TIMEOUT {
@@ -189,6 +252,8 @@ impl Feeder {
         self.jobs[k] = self.jobs[self.n];
         self.full = false;
         if s >= 0 && res.state == mesh_state::DONE {
+            let took = sys::clock().saturating_sub(at);
+            self.there_ns = Some(self.there_ns.map_or(took, |t| t / 2 + took / 2));
             let len = res.output_len;
             let buf = if len == 0 { Some(0) } else { sys::alloc(len as usize) };
             if let Some(buf) = buf {
@@ -204,6 +269,24 @@ impl Feeder {
         sys::mesh_close(handle);
         run_here(r, i);
         true
+    }
+
+    /// With nothing left to claim: the first job it's quicker to do again
+    /// here than to wait for, called off and off the list.
+    fn too_slow(&mut self, r: &Run) -> Option<u64> {
+        let here = r.piece_ns()?;
+        // Nothing back yet to go by: as if it took as long there.
+        let there = self.there_ns.unwrap_or(here);
+        let now = sys::clock();
+        let k = (0..self.n).find(|&k| {
+            let gone = now.saturating_sub(self.jobs[k].at);
+            there.saturating_sub(gone) > here || gone > there.saturating_add(here)
+        })?;
+        let s = self.jobs[k];
+        self.n -= 1;
+        self.jobs[k] = self.jobs[self.n];
+        sys::mesh_close(s.job);
+        Some(s.piece)
     }
 
     /// Everything that has come back, without waiting.
@@ -236,29 +319,67 @@ pub fn for_each_mesh(export: *const u8, export_len: u64, kernel: Option<KernelFn
         done,
         ctx: ctx as u64,
         next: AtomicU64::new(0),
+        here: AtomicU64::new(0),
     };
-    let mut f = Feeder { jobs: [(0, 0); IN_FLIGHT_MAX], n: 0, on: true, full: false };
+    let workers = crew::workers() as u64;
+    let feeds_only = workers != 0 && !crew::is_worker();
+    let mut f = Feeder {
+        jobs: [Sent { piece: 0, job: 0, at: 0 }; IN_FLIGHT_MAX],
+        n: 0,
+        there_ns: None,
+        workers,
+        on: true,
+        full: false,
+    };
+    // Pieces handed to the crew by too_slow: at most one for each job that
+    // was out when the last piece was claimed.
+    let mut again = [Again { run: core::ptr::null(), piece: 0 }; IN_FLIGHT_MAX];
+    let mut n_again = 0;
     // The mesh first, so with no workers (everything else on this thread)
     // the nodes still get their share before the rest runs here.
     f.fill(&r);
     let group = CrewGroup::default();
     let rp = &r as *const Run as *mut u8;
-    for _ in 0..crew::workers() {
+    for _ in 0..workers {
         crew::spawn(&group, worker_task, rp);
     }
+    let mut asked = sys::clock();
+    let nap = AtomicU32::new(0);
     loop {
         f.reap(&r);
         f.fill(&r);
-        if let Some(i) = r.claim() {
-            run_here(&r, i);
-            f.full = false;
-            continue;
+        if !feeds_only {
+            if let Some(i) = r.claim() {
+                run_here(&r, i);
+                f.full = false;
+                continue;
+            }
         }
-        if f.n == 0 {
+        let left = r.left();
+        if f.n == 0 && (left == 0 || !f.on) {
             break;
         }
-        // Nothing left to claim: wait for the mesh's pieces.
-        f.settle(&r, 0, POLL_MS);
+        if left == 0 {
+            if let Some(i) = f.too_slow(&r) {
+                if feeds_only && n_again < IN_FLIGHT_MAX {
+                    again[n_again] = Again { run: &r, piece: i };
+                    crew::spawn(&group, again_task, unsafe { again.as_mut_ptr().add(n_again) } as *mut u8);
+                    n_again += 1;
+                } else {
+                    run_here(&r, i);
+                }
+                continue;
+            }
+        }
+        if f.n != 0 {
+            f.settle(&r, 0, POLL_MS);
+        } else {
+            sys::wait(&nap, 0, POLL_MS);
+        }
+        if sys::clock().saturating_sub(asked) > ASK_AGAIN_NS {
+            asked = sys::clock();
+            f.full = false;
+        }
     }
     crew::wait(&group);
     status::OK

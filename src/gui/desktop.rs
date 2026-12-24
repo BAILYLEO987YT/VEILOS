@@ -2633,6 +2633,8 @@ pub struct PendingRoleDialog {
     pub visible: bool,
     /// The ID of the node that initiated the request.
     pub requestor_id: NodeId,
+    /// Its name, to show.
+    pub requestor_name: alloc::string::String,
     /// The IP address the response should be sent to.
     pub target_ip: Ipv4Address,
     /// The role type being requested.
@@ -2646,15 +2648,17 @@ impl PendingRoleDialog {
         Self {
             visible: false,
             requestor_id: crate::net::distributed::NodeId([0; 8]),
+            requestor_name: alloc::string::String::new(),
             target_ip: Ipv4Address::new(0, 0, 0, 0),
             proposed_type: crate::net::distributed::NodeType::Unknown,
             expires: 0,
         }
     }
 
-    pub fn show_request(&mut self, requestor: crate::net::distributed::NodeId, responder_ip: Ipv4Address, proposed: crate::net::distributed::NodeType) {
+    pub fn show_request(&mut self, requestor: crate::net::distributed::NodeId, name: alloc::string::String, responder_ip: Ipv4Address, proposed: crate::net::distributed::NodeType) {
         self.visible = true;
         self.requestor_id = requestor;
+        self.requestor_name = name;
         self.target_ip = responder_ip;
         self.proposed_type = proposed;
         // 10 minute timeout (600000 ms)
@@ -2669,34 +2673,19 @@ impl PendingRoleDialog {
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
             // This is a promotion request: the requestor wants to become
             // Controller, and by confirming we're the one ceding the role.
-            // Only meaningful if we actually still are the Controller —
-            // otherwise (e.g. we already got demoted by someone else since
-            // this dialog opened) confirming would create two Controllers.
-            let mut mesh = crate::net::distributed::NODE_MESH.lock();
-            if mesh.local_type != crate::net::distributed::NodeType::Controller {
-                drop(mesh);
-                crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, false);
-                crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Can't concede — you're not the Controller anymore.");
-                return;
+            // This PC stays the Controller until the other one says it has
+            // taken over, so a lost message can't leave the mesh without one.
+            let ok = crate::net::distributed::NODE_MESH.lock().concede_to(&self.requestor_id, self.target_ip);
+            if ok {
+                crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Handing over the Controller role.");
+            } else {
+                crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "This PC isn't the Controller any more.");
             }
-            mesh.local_type = crate::net::distributed::NodeType::Tenant;
-            mesh.update_capabilities_for_type();
-            drop(mesh);
-            crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, true);
-            crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
-            crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Ceded Controller role — demoted to Tenant.");
             return;
         }
 
         // Normal case: we're being asked to adopt a role ourselves.
-        crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(
-            self.target_ip,
-            &self.requestor_id,
-            true,
-        );
-        crate::net::distributed::NODE_MESH.lock().local_type = self.proposed_type;
-        crate::net::distributed::NODE_MESH.lock().update_capabilities_for_type();
-        crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
+        crate::net::distributed::NODE_MESH.lock().accept_role(&self.requestor_id, self.target_ip, self.proposed_type);
         crate::gui::desktop::notify(NotifCategory::Success, "Mesh", "Role accepted");
     }
 
@@ -2755,9 +2744,6 @@ impl PendingRoleDialog {
         let cx = mx.max(0) as usize + (mw as usize).saturating_sub(dlg_w) / 2;
         let cy = (mh as usize).saturating_sub(dlg_h) / 2;
 
-        // Background overlay (dark semi-transparent)
-        draw_rect_atomic(0, 0, sw, sh, Color { r: 0, g: 0, b: 0 });
-        
         // Dialog background with border
         draw_rect_atomic(cx, cy, dlg_w, dlg_h, p.surface);
         // Border (accent color) - top and bottom edges
@@ -2780,11 +2766,11 @@ impl PendingRoleDialog {
         };
         ui_text("Role request", cx + 12, cy + 12, p.accent);
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
-            ui_text("Wants to become Controller", cx + 16, cy + 32, p.text_primary);
-            ui_text("(you would become Tenant)", cx + 16, cy + 48, p.text_secondary);
+            ui_text(&alloc::format!("{} wants to be the Controller", self.requestor_name), cx + 16, cy + 32, p.text_primary);
+            ui_text(&alloc::format!("(this PC would become {:?})", crate::net::mesh_config::resting_role()), cx + 16, cy + 48, p.text_secondary);
         } else {
-            ui_text(&alloc::format!("Wants you to become: {}", type_str), cx + 16, cy + 32, p.text_primary);
-            ui_text(&alloc::format!("From: {}", self.requestor_id.to_hex()), cx + 16, cy + 48, p.text_secondary);
+            ui_text(&alloc::format!("Make this PC {}?", type_str), cx + 16, cy + 32, p.text_primary);
+            ui_text(&alloc::format!("Asked by {}", self.requestor_name), cx + 16, cy + 48, p.text_secondary);
         }
 
         // Buttons

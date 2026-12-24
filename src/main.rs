@@ -540,6 +540,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::drivers::audio::load_settings();
     // The network's settings kept: DHCP or an address given, DNS.
     crate::net::netconfig::load();
+    // The mesh's: this PC's role, and which apps may share work.
+    crate::net::mesh_config::load();
     // The sign-in screen's keyboard layouts (each user's come at sign-in).
     crate::sys::keyboard_layout::load();
     crate::sys::mce::report_previous();
