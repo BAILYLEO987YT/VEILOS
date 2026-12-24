@@ -93,6 +93,7 @@ class Vm:
              "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
             cwd=self.dir, stdin=subprocess.DEVNULL, stdout=open(self.path("qemu.out"), "w"), stderr=subprocess.STDOUT)
         self.samples, self.heap, self.sock = [], {}, None
+        self.said = []  # what programs printed, since run_program
 
     def path(self, name):
         return os.path.join(self.dir, name)
@@ -115,6 +116,7 @@ class Vm:
         self.at += len(new)
         lines = (self.rest + new.decode("utf-8", "replace")).split("\n")
         self.rest = lines.pop()
+        self.said += [l for l in lines if "[CONSOLE " in l]
         for l in lines:
             if "KERNEL PANIC" in l or "[WATCHDOG]" in l:
                 raise Trouble(l.strip()[:200])
@@ -250,13 +252,19 @@ def missing(what):
     raise RuntimeError("the repetition didn't end: " + what)
 
 
-def run_program(vm, command, limit=60):
-    """RUN a program and wait for it to end."""
+def run_program(vm, command, limit=60, says="", meanwhile=None):
+    """RUN a program and wait for it to end. It must have printed `says`, and
+    no FAIL: a program that only says how to use it tests nothing."""
     pids = vm.next_sample()["pids"]
     procs = vm.samples[-1]["procs"]
+    vm.said = []
     vm.line("run " + command)
+    if meanwhile:
+        meanwhile()
     if not vm.until(lambda s: s["pids"] > pids and s["procs"] <= procs, limit):
         missing(command)
+    if not any(says in l for l in vm.said) or any("FAIL" in l for l in vm.said):
+        missing("%s said %s" % (command, vm.said[-3:]))
 
 
 def window(vm, command, limit=30):
@@ -329,8 +337,10 @@ def sound(vm, i, base):
 
 @workload(300)
 def clipboard(vm, i, base):
-    """the clipboard and OLE, from a program (clipole)"""
-    run_program(vm, "/tests/clipole.exe")
+    """the clipboard: text, a picture and a format of its own copied by one
+    program, pasted by two others, one through OLE (clipole)"""
+    how = ("copy", "paste", "olepaste")[i % 3]
+    run_program(vm, "/tests/clipole.exe " + how, says=how + ": ")
 
 
 @workload(200)
@@ -466,6 +476,30 @@ def output(vm, i, base):
 def native(vm, i, base):
     """native VEILOS apps: a console one, one with threads and cells"""
     run_program(vm, ("/tests/hello_native_c.exe", "/tests/hello_native_rs.exe", "/tests/cell_test.exe", "/tests/ring_test.exe")[i % 4])
+
+
+def performance(vm):
+    vm.line("mode performance")
+    vm.line("open terminal")
+    time.sleep(2)
+
+
+# ring_test asks for a switch to Security Mode and back.
+@workload(200, once=performance)
+def rings(vm, i, base):
+    """a native app's rings, in Performance Mode, switched out of it and back"""
+    def switch():
+        # The program has this terminal: the switches are typed in the other.
+        vm.key("alt-tab")
+        time.sleep(0.5)
+        for asked, to in (("now switch me", "security"), ("a new ring is refused", "performance")):
+            if not vm.until(lambda s: any(asked in l for l in vm.said), 60):
+                missing("ring_test.exe didn't say %r" % asked)
+            pid = re.search(r"\[CONSOLE (\d+)\]", vm.said[-1])[1]
+            vm.line("mode app %s %s" % (pid, to))
+        vm.key("alt-tab")
+        time.sleep(0.5)
+    run_program(vm, "/tests/ring_test.exe", 60, "failures: 0", switch)
 
 
 @workload(200)
