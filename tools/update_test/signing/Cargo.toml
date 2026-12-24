@@ -1,0 +1,12 @@
+[package]
+name = "signing-test"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The kernel's own check of a release's signature (src/sys/update/manifest.rs)
+# built for this machine: signing.sh.
+[workspace]
+
+[dependencies]
+ed25519-dalek = { version = "2.2", default-features = false }

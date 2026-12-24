@@ -246,6 +246,9 @@ fn source() -> Result<(Arc<Disk>, u64), String> {
              (veilos-uefi-disk.img or veilos-bios-disk.img) instead.",
         ));
     }
+    if crate::sys::update::on_trial() {
+        return Err(String::from("This VEILOS was just updated and hasn't proved itself yet. Try again in a minute."));
+    }
     Ok((src, start))
 }
 
@@ -850,10 +853,12 @@ fn writing(disk: &str, path: &str, e: VfsError) -> String {
 /// pair, and each could pass for the other. The new system makes its own.
 /// Nor the record of what mesh sync has seen in /mesh: what isn't on the
 /// other disk would be taken as deleted there.
-fn stays_here(path: &str) -> bool {
+pub(crate) fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
     let recovery = [BOOT_STATE, DRIVERS_OFF, RECOVERY_DIR];
-    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().chain(&recovery).any(|p| path.eq_ignore_ascii_case(p))
+    // An online update in the making is for this disk's kernel and files.
+    let update = [crate::sys::update::DIR];
+    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().chain(&recovery).chain(&update).any(|p| path.eq_ignore_ascii_case(p))
         // Damaged files kept (security::kept).
         || (path.starts_with("/etc/") && path.ends_with(".bad"))
 }
@@ -929,7 +934,7 @@ struct Counts {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     /// Write every file, replacing what's there.
     Overwrite,
     /// As Overwrite, and remove files the source doesn't have.
@@ -940,7 +945,7 @@ enum Mode {
 
 /// What UPDATE does with a top-level name of the volume. (On a new, empty
 /// volume every mode copies everything.)
-fn mode_for(name: &str) -> Mode {
+pub(crate) fn mode_for(name: &str) -> Mode {
     const KEEP: [&str; 6] = ["etc", "home", "var", "tmp", "net", "config.vsh"];
     const REPLACE: [&str; 2] = ["system", "tests"];
     if KEEP.iter().any(|k| k.eq_ignore_ascii_case(name)) {
@@ -955,7 +960,7 @@ fn mode_for(name: &str) -> Mode {
 /// The accounts and who owns what, with their copies: never taken from this
 /// disk by UPDATE, even where the target has none. It may have lost them, or
 /// have them as an older build wrote them; its own next start sees to that.
-fn its_own(path: &str) -> bool {
+pub(crate) fn its_own(path: &str) -> bool {
     [crate::security::users::USERS_FILE, crate::security::access::OWNERS_FILE].iter()
         .any(|k| k.path.eq_ignore_ascii_case(path) || k.copy.eq_ignore_ascii_case(path))
 }

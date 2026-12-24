@@ -12,7 +12,8 @@
 //               kernel reads and writes them itself), the user files,
 //               /etc/owners.vdb, /etc/log:
 //               admins read (logged), only root changes
-//   protected   /system, /etc: everyone reads, only root changes
+//   protected   /system, /etc, /boot and /var/update (online updates):
+//               everyone reads, only root changes
 //   system      everyone reads, admins change (OS files, and anything
 //               given to "system")
 //   shared      everyone (/tmp, /desktop, /mnt: other disks)
@@ -203,7 +204,7 @@ fn sensitive(p: &str) -> bool {
 
 /// Everyone reads these, only root changes them.
 fn protected(p: &str) -> bool {
-    under(p, "/system") || under(p, "/etc")
+    under(p, "/system") || under(p, "/etc") || under(p, "/boot") || under(p, "/var/update")
 }
 
 // -----| the table on disk |-----
