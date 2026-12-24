@@ -398,9 +398,19 @@ def sleep(vm, i, base):
             missing("it didn't sleep")
         time.sleep(0.05)
     time.sleep(0.2)
+    vm.poll()  # what it said before it slept
     vm.tell("system_wakeup")
+    said, end = [], time.monotonic() + 60
+    while not any("[SLEEP] CPUs back" in l for l in said):
+        said += vm.poll()
+        if time.monotonic() > end:
+            raise Trouble("hang: it didn't wake")
+        time.sleep(0.05)
+    # (virtio-net has no way back yet, and says so each time.)
+    lost = [l.split("resume ")[1] for l in said if "[HAL] resume" in l and not l.endswith(": back") and "virtio-net" not in l]
+    if lost:
+        missing("after waking: " + "; ".join(lost))
     vm.next_sample()
-    time.sleep(0.5)
 
 
 def play_long(vm):
