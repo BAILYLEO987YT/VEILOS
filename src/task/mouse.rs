@@ -42,6 +42,12 @@ impl MouseState {
         self.told = (pid, crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
         self.since = (self.x - x, self.y - y);
     }
+
+    /// Has the mouse moved since a program was last told? The pointer may be
+    /// where it was all the same: put back, and moved as far again.
+    pub fn untold(&self) -> bool {
+        self.since != (0, 0)
+    }
 }
 
 pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
