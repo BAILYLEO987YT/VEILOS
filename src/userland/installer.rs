@@ -91,6 +91,8 @@ const PAD: i32 = 16;
 const LINE: i32 = 20;
 const ROW_H: i32 = 64;
 const BUTTON_H: i32 = 28;
+/// Lines for a disk's problem, under the list.
+const FOOT_LINES: usize = 3;
 
 pub static INSTALLER_POOL: [Mutex<Installer>; 1] = [Mutex::new(Installer::new())];
 /// Its window, readable without the lock.
@@ -521,18 +523,26 @@ impl Installer {
                         r.draw_text(&r.fit_text(&format!("On it: {}", t.contents.join("; ")), w), row.x + 10, row.y + 24, p.text_secondary);
                         let (note, colour) = match (&t.install, &t.update) {
                             (_, Some(Ok(()))) => (String::from("Its VEILOS can be updated, or the disk erased"), p.success),
-                            (Err(e), _) => (capital(e), p.warning),
                             (_, Some(Err(e))) => (format!("Its VEILOS can't be updated: {}", e), p.warning),
+                            (Err(e), _) => (capital(e), p.warning),
                             (Ok(()), None) => (String::from("Can be erased for VEILOS"), p.text_secondary),
                         };
                         r.draw_text(&r.fit_text(&note, w), row.x + 10, row.y + 42, colour);
                     }
                     self.draw_bar(&r, a, p.surface, p.border, p.accent);
-                    if !self.left_out.is_empty() {
-                        let text = format!("Not offered: {}.", self.left_out.join("; "));
-                        for (k, line) in wrap(&r, &text, width).iter().take(2).enumerate() {
-                            r.draw_text(line, x, a.y + a.h as i32 + 6 + k as i32 * LINE, p.text_secondary);
-                        }
+                    // Why the disk picked can't be used, in full; or the disks
+                    // that aren't listed.
+                    let why = self.picked().and_then(|t| match (&t.update, &t.install) {
+                        (Some(Err(e)), _) | (_, Err(e)) => Some(format!("{}.", capital(e))),
+                        _ => None,
+                    });
+                    let (text, colour) = match why {
+                        Some(w) => (w, p.warning),
+                        None if self.left_out.is_empty() => (String::new(), p.text_secondary),
+                        None => (format!("Not offered: {}.", self.left_out.join("; ")), p.text_secondary),
+                    };
+                    for (k, line) in wrap(&r, &text, width).iter().take(FOOT_LINES).enumerate() {
+                        r.draw_text(line, x, a.y + a.h as i32 + 6 + k as i32 * LINE, colour);
                     }
                 }
             }
@@ -595,14 +605,16 @@ impl Installer {
 
 impl Scrollable for Installer {
     fn window_id(&self) -> u32 { self.window_id }
-    /// The list of disks: below two lines of text, above two and the
-    /// buttons.
+    /// The list of disks: below two lines of text, above `FOOT_LINES` and
+    /// the buttons.
     fn area(&self, win: Rect) -> ScrollArea {
         let c = Self::content(win);
         let y = c.y + PAD + 2 * LINE + 8;
-        let bottom = c.y + c.h as i32 - PAD - BUTTON_H - 2 * LINE - 14;
+        let bottom = c.y + c.h as i32 - PAD - BUTTON_H - FOOT_LINES as i32 * LINE - 14;
         let h = (bottom - y).max(ROW_H);
-        ScrollArea { right: c.x + c.w as i32 - PAD, y, h: h as u32, rows: (h / ROW_H).max(1) as usize }
+        // Whole rows, so the foot follows the last one.
+        let rows = (h / ROW_H).max(1);
+        ScrollArea { right: c.x + c.w as i32 - PAD, y, h: (rows * ROW_H) as u32, rows: rows as usize }
     }
     fn total(&self) -> usize {
         if self.progress.is_none() && self.page == Page::Choose { self.targets.len() } else { 0 }

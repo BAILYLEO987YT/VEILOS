@@ -223,6 +223,9 @@ pub struct Target {
 }
 
 pub fn size_text(bytes: u64) -> String {
+    if bytes < 1 << 20 {
+        return format!("{} KiB", bytes >> 10);
+    }
     let (unit, name) = if bytes >= 1 << 40 { (1u64 << 40, "TiB") } else if bytes >= 1 << 30 { (1 << 30, "GiB") } else { (1 << 20, "MiB") };
     let tenths = (bytes as u128 * 10 / unit as u128) as u64;
     if tenths >= 1000 || tenths % 10 == 0 || name == "MiB" {
@@ -256,10 +259,7 @@ pub fn source_problem() -> Option<String> {
     check().err()
 }
 
-/// Is `disk` one VEILOS is running from? The disk `/` is on, always. Also
-/// any other that held the running kernel at start: when two disks carry the
-/// same build, nothing says which one the firmware started (block.rs's
-/// choose_root guesses), so neither may be erased.
+/// Is `disk` the one VEILOS is running from (`/` is on it)?
 fn in_use(disk: &Disk) -> Option<String> {
     if disk.name == "ram" {
         return Some(String::from("it is the RAM disk VEILOS started with"));
@@ -267,8 +267,19 @@ fn in_use(disk: &Disk) -> Option<String> {
     if crate::fs::block::root_location().is_some_and(|(d, _, _)| d.name == disk.name) {
         return Some(String::from("VEILOS is running from it"));
     }
+    None
+}
+
+/// Why `disk` mustn't be erased although `/` isn't on it: it held the running
+/// kernel at start. When two disks carry the same build, nothing says which
+/// one the firmware started (block.rs's choose_root guesses). Updating it is
+/// fine, and needed: an update that stopped halfway leaves it like this.
+fn same_build(disk: &Disk) -> Option<String> {
     if crate::fs::block::boot_disks().iter().any(|(d, _)| *d == disk.name) {
-        return Some(String::from("it holds the same build of VEILOS that is running, so this PC may have started from it"));
+        return Some(format!(
+            "{} can't be erased: it holds the same build of VEILOS that is running, so this PC may have started from it",
+            disk.name.to_ascii_uppercase()
+        ));
     }
     None
 }
@@ -306,7 +317,7 @@ pub fn disks() -> Vec<Target> {
         }
         let (install, update) = match &from {
             Some((table, start, src)) => (
-                Plan::new(src, table, *start, &disk).and_then(|_| idle(&disk)),
+                Plan::new(src, table, *start, &disk).and_then(|_| idle(&disk)).and_then(|_| same_build(&disk).map_or(Ok(()), Err)),
                 find_volume(&disk).map(|_| Update::new(src, *start, &disk).and_then(|_| idle(&disk))),
             ),
             None => (Err(String::from("VEILOS can't be copied from the disk it runs from")), None),
@@ -378,7 +389,7 @@ fn contents(disk: &Disk) -> Vec<String> {
         Ok(t) => t,
         Err(_) => {
             return vec![mounted(0).unwrap_or_else(|| {
-                String::from(if first.iter().all(|&b| b == 0) { "Empty: no partitions" } else { "No partitions VEILOS can read" })
+                String::from(if first.iter().all(|&b| b == 0) { "Empty: no partitions" } else { "Something VEILOS can't read" })
             })];
         }
     };
@@ -409,7 +420,12 @@ fn contents(disk: &Disk) -> Vec<String> {
         out.push(format!("{}, {}", what, size_text((p.last + 1 - p.first) * SECTOR as u64)));
     }
     if out.is_empty() {
-        out.push(String::from("Empty: no partitions"));
+        // A filesystem over the whole disk (a stick) has no table either:
+        // its boot sector's place for one is empty.
+        out.push(mounted(0).unwrap_or_else(|| {
+            let bare = table.gpt.is_some() || first[..MBR_TABLE].iter().all(|&b| b == 0);
+            String::from(if bare { "Empty: no partitions" } else { "Something VEILOS can't read" })
+        }));
     }
     out
 }
@@ -424,7 +440,18 @@ fn lines(only_veilos: bool) -> Vec<String> {
         out.push(format!("  {}: {}, {}", t.name, size_text(t.bytes), model));
         out.extend(t.contents.iter().map(|c| format!("      {}", c)));
         let problem = if only_veilos { t.update.and_then(|u| u.err()) } else { t.install.err() };
-        out.extend(problem.map(|p| format!("      Not possible: {}", p)));
+        // In lines the terminal has room for.
+        let mut line = String::from("      Not possible:");
+        for word in problem.iter().flat_map(|p| p.split_whitespace()) {
+            if line.len() + 1 + word.len() > 58 {
+                out.push(core::mem::replace(&mut line, String::from("       ")));
+            }
+            line.push(' ');
+            line.push_str(word);
+        }
+        if problem.is_some() {
+            out.push(line);
+        }
     }
     out
 }
@@ -455,6 +482,9 @@ pub fn start(target: &str) -> Result<(), String> {
     let dst = find_disk(target)?;
     if let Some(why) = in_use(&dst) {
         return Err(format!("{} can't be erased: {}", dst.name.to_ascii_uppercase(), why));
+    }
+    if let Some(why) = same_build(&dst) {
+        return Err(why);
     }
     idle(&dst)?;
     let plan = Plan::new(&src, &Table::read(&src)?, root_start, &dst)?;
@@ -1045,8 +1075,12 @@ impl Plan {
 
         // 1. No partition table, until the end.
         step("Erasing the disk");
-        *touched = true;
         take_over(dst);
+        // Alone first: a write-protected disk is found out here, unchanged.
+        if !dst.write_through(0, &[0u8; SECTOR]) {
+            return Err(write_failed(dst, 0));
+        }
+        *touched = true;
         self.erase_tables(dst)?;
 
         // 2. The boot partitions, as they are.
