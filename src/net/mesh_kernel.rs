@@ -96,7 +96,10 @@ const FLIGHTS_MAX: usize = 64;
 const CONNS_MAX: usize = 16;
 /// Sockets kept listening on KERNEL_PORT, so jobs from several nodes can
 /// arrive at once.
-const LISTEN_POOL: usize = 2;
+const LISTEN_POOL: usize = 6;
+/// Connections to one node being made at once: fewer than it listens for,
+/// as one more would be refused and the node taken for gone.
+const CONNECTING_MAX: usize = 4;
 /// The exit code a kernel process gets when it's stopped (timed out, or
 /// the job's sender went away).
 const KILLED: i32 = 0xC000_0102u32 as i32;
@@ -617,6 +620,14 @@ fn drive_flights() {
         let t = now();
         let mut i = 0;
         while i < fl.len() {
+            // Not begun, and enough of them to this node are being made.
+            if fl[i].link.is_none() && !fl[i].job.cancelled.load(Ordering::Acquire) {
+                let node = fl[i].job.node;
+                if fl.iter().filter(|f| f.job.node == node && !f.sent && f.link.is_some()).count() >= CONNECTING_MAX {
+                    i += 1;
+                    continue;
+                }
+            }
             let outcome = if fl[i].job.cancelled.load(Ordering::Acquire) {
                 // The app called it off: closing the connection stops the
                 // kernel on the node. Nobody reads this end.

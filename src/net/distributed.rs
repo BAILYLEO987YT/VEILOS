@@ -896,7 +896,6 @@ impl NodeMesh {
                     match stack.udp_recv(handle, &mut buf) {
                         Ok((len, endpoint)) => {
                             if let smoltcp::wire::IpAddress::Ipv4(ip) = endpoint.addr {
-                                crate::serial_println!("[DIST] Received {} bytes from {}", len, ip);
                                 packets.push((buf[..len].to_vec(), ip));
                             }
                         }
@@ -907,13 +906,6 @@ impl NodeMesh {
         }
 
             for (pkt, ip) in packets {
-                crate::serial_println!("[DIST] TICK processing incoming packet from {} ({} bytes)", ip, pkt.len());
-                if pkt.len() >= 12 {
-                    let magic = u32::from_le_bytes(pkt[0..4].try_into().unwrap_or([0;4]));
-                    let length = u32::from_le_bytes(pkt[4..8].try_into().unwrap_or([0;4]));
-                    let msg_type = u32::from_le_bytes(pkt[8..12].try_into().unwrap_or([0;4]));
-                    crate::serial_println!("[DIST]   magic={:#x} len={} type={:#x}", magic, length, msg_type);
-                }
                 self.handle_udp_packet(&pkt, ip);
             }
     }
@@ -2338,6 +2330,11 @@ pub fn announce_soon() {
     ANNOUNCE_NOW.store(true, Ordering::Release);
 }
 
+/// How long tick() stays with mesh connections that are moving data, and
+/// how long with nothing moving ends that.
+const MOVE_MAX_US: u64 = 6_000;
+const MOVE_GAP_US: u64 = 1_000;
+
 pub fn tick() {
     let current_tick = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
     {
@@ -2347,15 +2344,35 @@ pub fn tick() {
             mesh.send_lan_announcement();
         }
     }
-    service_mesh_once();
+    // The main loop comes round once a frame, and a connection moves at most
+    // its buffer each time: while data is moving, stay with it for a few
+    // milliseconds, until nothing has moved for one.
+    let start = crate::arch::time::now_us();
+    let mut last = start;
+    crate::net::mesh_link::take_moved();
+    loop {
+        service_mesh_once();
+        if is_ready() {
+            // Mesh kernels: this node's jobs on others, and others' here.
+            crate::net::mesh_kernel::tick();
+            crate::net::mesh_sync::tick();
+        }
+        let now = crate::arch::time::now_us();
+        if crate::net::mesh_link::take_moved() {
+            last = now;
+        } else if last == start || now - last > MOVE_GAP_US {
+            break;
+        }
+        if now - start > MOVE_MAX_US {
+            break;
+        }
+        crate::net::network::poll();
+    }
     if is_ready() {
         // Pairing, queued control messages and the refusal log, each with
         // no mesh lock held (they take the network lock themselves).
         crate::net::mesh_pair::service();
         crate::net::mesh_link::drive_outbox();
-        // Mesh kernels: this node's jobs on others, and others' here.
-        crate::net::mesh_kernel::tick();
-        crate::net::mesh_sync::tick();
     }
     crate::net::mesh_link::flush_log();
     crate::security::anticheat::KUSD.lock().tick();

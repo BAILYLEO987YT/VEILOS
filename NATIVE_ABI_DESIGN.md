@@ -579,11 +579,17 @@ kernel*: a function in a native module with a fixed shape,
     every piece and calls `done(ctx, index, code, output, len, remote)` once
     per piece, from whichever thread finished it.
     - The calling thread feeds the mesh: it submits pieces from the front
-      for as long as nodes take them (up to 32 in flight), then picks up
-      results between runs of its own. The crew's workers claim pieces and
+      for as long as nodes take them (up to 32 in flight) and picks up
+      results as they come. It runs pieces itself only with no workers, or
+      when it is one. The crew's workers claim pieces and
       run them here. A piece is claimed once: the feeder submits the next
       one, then moves the shared index past it, and calls its job off if a
       worker got there first.
+    - Sharing shouldn't be slower than not sharing (since 2026-12-23). The
+      feeder keeps how long a piece takes here and how long there, with the
+      sending. A piece is sent only if it would be back before the rest
+      could be done here. Once nothing is left to claim, a piece that is
+      quicker to do again here than to wait for is called off and done here.
     - Any FAILED piece runs here, on the feeder. A kernel run here has the
       same output limit as on a node, so every piece's result is the
       kernel's own wherever it ran.
@@ -641,6 +647,12 @@ kernel*: a function in a native module with a fixed shape,
     run isn't sent there again for 5 minutes.
   - A node that says nothing for 5 s (it misses its heartbeats) has gone:
     NETWORK. Past the job's timeout plus 10 s: TIMED_OUT.
+  - While data is moving on any mesh connection, `distributed::tick` stays
+    with it for up to 6 ms (until nothing has moved for 1 ms), as the main
+    loop otherwise moves one buffer a frame.
+- *Roles*: when two Controllers meet, the one that loses becomes a Tenant,
+  which takes no work. `MESH ROLE COMPUTE` there (or the mesh manager) makes
+  it help; `MESH ROLE` shows the role and whether it takes work.
 - *Policy*: `MESH_OFFLOAD_POLICY` (as before, default "ask"). Under
   "disabled" nothing leaves. Under "always" every app with `mesh` may send.
   Under "ask", the first piece an app tries to send shows a notification

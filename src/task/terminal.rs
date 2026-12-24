@@ -1270,6 +1270,37 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(line);
             }
         }
+        // The mesh manager's role buttons, for this node's own role.
+        "ROLE" => {
+            use crate::net::distributed::{NodeType, NODE_MESH};
+            let role = match parts.get(2).copied() {
+                None => {
+                    let mesh = NODE_MESH.lock();
+                    let takes = mesh.local_caps & crate::net::distributed::CAP_EXEC != 0;
+                    history.push(alloc::format!("  This PC is {:?}: it {} work from other PCs.", mesh.local_type, if takes { "takes" } else { "doesn't take" }));
+                    return;
+                }
+                Some("COMPUTE") => NodeType::Compute,
+                Some("STORAGE") => NodeType::Storage,
+                Some("DELEGATE") => NodeType::Delegate,
+                Some("TENANT") => NodeType::Tenant,
+                Some(_) => {
+                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT]"));
+                    return;
+                }
+            };
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            let mut mesh = NODE_MESH.lock();
+            if mesh.local_type == NodeType::Controller {
+                history.push(String::from("  This PC is the Controller, and takes work already. Set the other PC's role."));
+                return;
+            }
+            mesh.set_local_type_immediate(role);
+            history.push(alloc::format!("  This PC is now {:?}.", role));
+        }
         "ALLOW" | "DENY" => {
             // Someone at this machine, signed in: the app's work leaving it
             // is the user's call (pairing the nodes was an administrator's).
@@ -1296,7 +1327,7 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH JOBS | MESH ALLOW|DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT] | MESH JOBS | MESH ALLOW|DENY [app id]")),
     }
 }
 

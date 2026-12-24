@@ -370,13 +370,6 @@ impl VirtioNet {
                     pkt.len = copy_len;
                     self.rx_queue.push(pkt);
                     self.rx_count += 1;
-
-                    // DIAGNOSTIC: proves a frame actually landed in the ring and
-                    // was handed off to the software FIFO that smoltcp drains.
-                    crate::serial_println!(
-                        "[NET] RX #{}: {} bytes, desc={}, used.idx={}, rx_queue depth={}",
-                        self.rx_count, copy_len, desc_idx, used_idx, self.rx_queue.len()
-                    );
                 } else {
                     // DIAGNOSTIC: the device completed a descriptor but the frame
                     // failed our sanity check — worth knowing if this is happening.
