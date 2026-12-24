@@ -244,6 +244,11 @@ pub fn with<R>(cr3: u64, f: impl FnOnce() -> R) -> R {
     let previous = active();
     activate(cr3);
     let r = f();
+    // `f` must not give up the CPU: this thread comes back on its own tables.
+    #[cfg(feature = "autorun")]
+    if cr3 != 0 && active() != cr3 {
+        crate::serial_println!("[CHECK] the CPU was given up while in another address space ({:#x}, then {:#x})", cr3, active());
+    }
     activate(previous);
     r
 }

@@ -65,6 +65,9 @@ struct SharedImage {
     relocs: Relocs,
     /// Frames by page RVA.
     pages: Mutex<BTreeMap<u32, u64>>,
+    /// What each held when it was read: nobody may write to them.
+    #[cfg(feature = "autorun")]
+    sums: Mutex<BTreeMap<u32, u64>>,
     /// Held while pages are read, so each is read once.
     reading: Mutex<()>,
 }
@@ -85,6 +88,10 @@ impl SharedImage {
     /// after it. None: memory is out.
     fn frame(&self, rva: u32) -> Option<u64> {
         if let Some(&phys) = self.pages.lock().get(&rva) {
+            #[cfg(feature = "autorun")]
+            if self.sums.lock().get(&rva).is_some_and(|&s| s != sum(phys)) {
+                crate::serial_println!("[CHECK] page {:#x} of {} changed, which every program shares", rva, self.hold.path());
+            }
             return Some(phys);
         }
         let _reading = self.reading.lock();
@@ -132,6 +139,8 @@ impl SharedImage {
             let Some(frame) = memory::allocate_frame() else { break };
             let phys = frame.start_address().as_u64();
             frame_bytes(phys).copy_from_slice(bytes);
+            #[cfg(feature = "autorun")]
+            self.sums.lock().insert(page, sum(phys));
             self.pages.lock().insert(page, phys);
             first.get_or_insert(phys);
         }
@@ -145,6 +154,11 @@ impl Drop for SharedImage {
             memory::deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(phys)));
         }
     }
+}
+
+#[cfg(feature = "autorun")]
+fn sum(phys: u64) -> u64 {
+    frame_bytes(phys).chunks_exact(8).fold(0, |s: u64, b| (s ^ u64::from_le_bytes(b.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23))
 }
 
 #[allow(clippy::mut_from_ref)]
@@ -342,6 +356,8 @@ pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sect
             delta,
             relocs,
             pages: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "autorun")]
+            sums: Mutex::new(BTreeMap::new()),
             reading: Mutex::new(()),
         });
         let mut images = IMAGES.lock();

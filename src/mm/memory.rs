@@ -776,8 +776,39 @@ pub fn free_frame_count() -> usize {
 /// Allocate one 4 KiB frame. Frames freed through `deallocate_frame` come
 /// back zeroed; never-used frames hold whatever was there at boot.
 pub fn allocate_frame() -> Option<PhysFrame> {
-    with_frames(|b| b.alloc_one()).flatten()
-        .map(|f| PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
+    let f = with_frames(|b| b.alloc_one()).flatten()?;
+    #[cfg(feature = "autorun")]
+    freed::check(f as u64);
+    Some(PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
+}
+
+/// In the test rig's builds: a freed frame is zeros until it's handed out
+/// again, or something wrote to memory that wasn't its own any more (a CPU
+/// that still remembered the page, or a device).
+#[cfg(feature = "autorun")]
+mod freed {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// The frames freed since the start, a bit each, up to 16 GiB.
+    static FREED: [AtomicU64; 1 << 16] = [const { AtomicU64::new(0) }; 1 << 16];
+
+    pub fn note(frame: u64) {
+        if let Some(w) = FREED.get(frame as usize / 64) {
+            w.fetch_or(1 << (frame % 64), Ordering::Release);
+        }
+    }
+
+    pub fn check(frame: u64) {
+        let Some(w) = FREED.get(frame as usize / 64) else { return };
+        if w.fetch_and(!(1 << (frame % 64)), Ordering::AcqRel) & 1 << (frame % 64) == 0 {
+            return;
+        }
+        let Some(offset) = super::phys_mem_offset() else { return };
+        let words = unsafe { core::slice::from_raw_parts((offset + frame * 4096).as_ptr::<u64>(), 512) };
+        if let Some(i) = words.iter().position(|&w| w != 0) {
+            let n = words.iter().filter(|&&w| w != 0).count();
+            crate::serial_println!("[CHECK] frame {:#x} was written to after it was freed: {} words, the first at {:#x}: {:x?}", frame * 4096, n, i * 8, &words[i..(i + 8).min(512)]);
+        }
+    }
 }
 
 /// Return a frame to the allocator. It is zeroed first, so one process's data
@@ -802,6 +833,8 @@ pub fn deallocate_frame(frame: PhysFrame<Size4KiB>) {
     // handed out meanwhile.
     if let Some(offset) = phys_mem_offset() {
         unsafe { core::ptr::write_bytes((offset + addr).as_mut_ptr::<u8>(), 0, 4096); }
+        #[cfg(feature = "autorun")]
+        freed::note(addr / 4096);
     }
     with_frames(|b| {
         b.set_free((addr / 4096) as usize, true);

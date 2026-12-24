@@ -456,6 +456,10 @@ impl VadSpace {
 
         if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0 {
             let (base, end) = self.inside(addr, size)?;
+            #[cfg(feature = "autorun")]
+            if addr & 0xFFF != 0 || size & 0xFFF != 0 {
+                crate::serial_println!("[CHECK] MEM_RESET of part of a page: {:#x}, {:#x} bytes", addr, size);
+            }
             if alloc_type & MEM_RESET != 0 {
                 if meets(&self.sealed, base, end) { return Err(STATUS_ACCESS_DENIED); }
                 // The contents may go; the pages come back as zeros.
