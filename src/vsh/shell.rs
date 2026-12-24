@@ -411,6 +411,10 @@ pub fn is_active() -> bool {
 // =====================================================================
 
 fn read_text(path: &str) -> Result<String, String> {
+    // SHELL ON takes any path.
+    if !crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
+        return Err(format!("{}: permission denied", path));
+    }
     let bytes = {
         let vfs = &crate::fs::vfs::VFS;
         vfs.read_file(path)
@@ -1302,6 +1306,7 @@ pub fn save_for_power_off() {
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);
     crate::native::log::flush(0);
+    crate::fs::volume_writes::end_all("sleep, restart or power-off");
     crate::fs::block::flush_all();
     crate::fs::vfs::VFS.settle_all();
 }

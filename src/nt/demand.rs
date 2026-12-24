@@ -37,6 +37,7 @@ use x86_64::VirtAddr;
 
 use crate::mm::address_space;
 use crate::mm::memory::{self, GlobalFrameAllocator};
+use crate::exec::image::{self, index_relocs, Relocs, Sec};
 use crate::nt::commit::{self, Runs};
 use crate::nt::file::{ImageHold, SharedFile};
 
@@ -51,16 +52,6 @@ const USER: PageTableFlags = PageTableFlags::PRESENT.union(PageTableFlags::USER_
 pub const OWNED: PageTableFlags = PageTableFlags::BIT_9;
 /// And: the next touch raises STATUS_GUARD_PAGE_VIOLATION and clears this.
 const GUARDED: PageTableFlags = PageTableFlags::BIT_10;
-
-/// A section of an image.
-#[derive(Clone, Copy)]
-pub struct Sec {
-    pub va: u32,
-    pub vsize: u32,
-    pub raw_ptr: u32,
-    pub raw_size: u32,
-    pub chars: u32,
-}
 
 /// An image at one place in memory, for every process that has it there: its
 /// pages as they are before a program changes them, relocated.
@@ -86,17 +77,8 @@ static IMAGES: Mutex<Vec<Weak<SharedImage>>> = Mutex::new(Vec::new());
 const CLUSTER: u32 = 16;
 
 impl SharedImage {
-    /// The parts of the page at `rva` that are in the file: (where in the
-    /// page, where in the file, how many bytes).
     fn in_file(&self, rva: u32) -> impl Iterator<Item = (usize, u64, usize)> + '_ {
-        let headers = (rva < self.headers).then(|| (0, rva as u64, self.headers.saturating_sub(rva).min(PAGE as u32) as usize));
-        headers.into_iter().chain(self.sections.iter().filter_map(move |s| {
-            // Only what's in the file; the rest is zero.
-            let raw = if s.vsize != 0 { s.raw_size.min(s.vsize) } else { s.raw_size };
-            let start = s.va.max(rva);
-            let end = s.va.saturating_add(raw).min(rva + PAGE as u32);
-            (start < end).then(|| ((start - rva) as usize, s.raw_ptr as u64 + (start - s.va) as u64, (end - start) as usize))
-        }))
+        image::in_file(self.headers, &self.sections, rva)
     }
 
     /// The frame with the page at `rva`, read now if it isn't yet, with those
@@ -116,7 +98,7 @@ impl SharedImage {
             let from = self.in_file(rva).next();
             (1..CLUSTER - rva / PAGE as u32 % CLUSTER)
                 .take_while(|i| {
-                    let next = rva + i * PAGE as u32;
+                    let Some(next) = rva.checked_add(i * PAGE as u32) else { return false };
                     !pages.contains_key(&next) && matches!((from, self.in_file(next).next()), (Some((0, a, 4096)), Some((0, b, _))) if a + *i as u64 * PAGE == b)
                 })
                 .count() as u32
@@ -133,9 +115,7 @@ impl SharedImage {
             let page = rva + i * PAGE as u32;
             let bytes = &mut data[(i as u64 * PAGE) as usize..][..PAGE as usize];
             if run == 1 {
-                for (at, from, n) in self.in_file(page) {
-                    let _ = file.read_at(from, &mut bytes[at..at + n]);
-                }
+                image::fill_page(&**file, self.headers, &self.sections, self.delta, &self.relocs, page, bytes);
             } else {
                 // The read went on past what's the image's on its last page;
                 // and a page can hold two sections' ends.
@@ -145,9 +125,9 @@ impl SharedImage {
                 for (at, from, n) in parts {
                     let _ = file.read_at(from, &mut bytes[at..at + n]);
                 }
-            }
-            if self.delta != 0 {
-                apply_relocs(file, &self.sections, &self.relocs, self.delta, page, bytes);
+                if self.delta != 0 {
+                    image::apply_relocs(&**file, &self.sections, &self.relocs, self.delta, page, bytes);
+                }
             }
             let Some(frame) = memory::allocate_frame() else { break };
             let phys = frame.start_address().as_u64();
@@ -354,7 +334,7 @@ pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sect
     let there = |images: &Vec<Weak<SharedImage>>| images.iter().filter_map(Weak::upgrade).find(|i| i.delta == delta && Arc::ptr_eq(i.hold.file(), &file));
     let known = there(&IMAGES.lock());
     let image = known.unwrap_or_else(|| {
-        let relocs = if delta != 0 { Relocs::read(&file, &sections, reloc_dir) } else { Relocs::default() };
+        let relocs = if delta != 0 { index_relocs(&*file, &sections, reloc_dir) } else { Relocs::default() };
         let new = Arc::new(SharedImage {
             hold: ImageHold::new(file.clone()),
             headers,
@@ -373,6 +353,12 @@ pub fn add_image(base: u64, size: u64, file: Arc<SharedFile>, headers: u32, sect
         })
     });
     add(base, size, Backing::Image { image, linked: AtomicBool::new(false) });
+}
+
+impl image::ImageFile for SharedFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+        SharedFile::read_at(self, off, buf).ok()
+    }
 }
 
 /// All images linked: from now on their pages take their real protection.
@@ -946,9 +932,7 @@ fn image_flags(sections: &[Sec], rva: u32, linked: bool) -> PageTableFlags {
     }
     let (mut w, mut x) = (false, false);
     for s in sections {
-        let span = s.vsize.max(s.raw_size);
-        let (lo, hi) = (s.va, s.va.saturating_add(span));
-        if rva + PAGE as u32 <= lo || rva >= (hi as u64).next_multiple_of(PAGE) as u32 {
+        if !s.on_page(rva) {
             continue;
         }
         w |= s.chars & SCN_MEM_WRITE != 0;
@@ -1012,97 +996,4 @@ pub fn working_set_page(addr: u64) -> u64 {
     // A section's pages and an image's, but for the copies.
     let shared = !flags.contains(OWNED) && current().and_then(|s| s.region(page)).is_some();
     1 | 1 << 1 | (crate::nt::memory::flags_to_protect(flags) as u64 & 0x7FF) << 4 | (shared as u64) << 15
-}
-
-fn rva_to_file(sections: &[Sec], rva: u32) -> Option<u64> {
-    sections.iter().find(|s| rva >= s.va && rva < s.va + s.raw_size).map(|s| s.raw_ptr as u64 + (rva - s.va) as u64)
-}
-
-/// An image's relocation table, kept while the image is: every page brought
-/// in needs its own entries and those of the page before it, and reading them
-/// from the file each time made thousands of small reads of a large image.
-#[derive(Default)]
-struct Relocs {
-    table: Vec<u8>,
-    /// Per page RVA: where its entries start in the table, and how many bytes.
-    index: BTreeMap<u32, (usize, usize)>,
-}
-
-impl Relocs {
-    fn read(file: &SharedFile, sections: &[Sec], dir: Option<(u32, u32)>) -> Relocs {
-        let mut r = Relocs::default();
-        let Some((rva, size)) = dir else { return r };
-        let Some(start) = rva_to_file(sections, rva) else { return r };
-        // The header can claim any size: no more than the file has.
-        let size = (size as u64).min(file.len().saturating_sub(start)) as usize;
-        if r.table.try_reserve_exact(size).is_err() {
-            crate::serial_println!("[DEMAND] no memory for a relocation table of {} KiB", size / 1024);
-            return r;
-        }
-        r.table.resize(size, 0);
-        let got = file.read_at(start, &mut r.table).unwrap_or(0);
-        r.table.truncate(got);
-        let mut off = 0;
-        while let Some(h) = r.table.get(off..off + 8) {
-            let page = u32::from_le_bytes(h[0..4].try_into().unwrap());
-            let block = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-            if block < 8 {
-                break;
-            }
-            let end = (off + block).min(r.table.len());
-            r.index.insert(page, (off + 8, (end - off - 8) & !1));
-            off += block;
-        }
-        r
-    }
-
-    /// The entries of the page at `rva`: type << 12 | offset in the page.
-    fn of(&self, rva: u32) -> impl Iterator<Item = u16> + '_ {
-        let (at, n) = self.index.get(&rva).copied().unwrap_or((0, 0));
-        self.table[at..at + n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
-    }
-}
-
-fn apply_relocs(file: &SharedFile, sections: &[Sec], relocs: &Relocs, delta: u64, rva: u32, bytes: &mut [u8]) {
-    const HIGHLOW: u16 = 3;
-    const DIR64: u16 = 10;
-    for e in relocs.of(rva) {
-        let off = (e & 0xFFF) as usize;
-        match e >> 12 {
-            DIR64 if off + 8 <= bytes.len() => {
-                let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()).wrapping_add(delta);
-                bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
-            }
-            // Starts here and ends on the next page: this page's part.
-            DIR64 => {
-                if let Some(v) = moved_value(file, sections, rva + off as u32, delta) {
-                    let n = bytes.len() - off;
-                    bytes[off..].copy_from_slice(&v.to_le_bytes()[..n]);
-                }
-            }
-            HIGHLOW if off + 4 <= bytes.len() => {
-                let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()).wrapping_add(delta as u32);
-                bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            _ => {}
-        }
-    }
-    // Started on the page before and ends on this one: this page's part.
-    let Some(before) = rva.checked_sub(PAGE as u32) else { return };
-    for e in relocs.of(before) {
-        let off = (e & 0xFFF) as usize;
-        if e >> 12 == DIR64 && off + 8 > PAGE as usize {
-            if let Some(v) = moved_value(file, sections, before + off as u32, delta) {
-                let n = off + 8 - PAGE as usize;
-                bytes[..n].copy_from_slice(&v.to_le_bytes()[8 - n..]);
-            }
-        }
-    }
-}
-
-/// A value that crosses a page, read whole from the file and moved.
-fn moved_value(file: &SharedFile, sections: &[Sec], rva: u32, delta: u64) -> Option<u64> {
-    let mut b = [0u8; 8];
-    let from = rva_to_file(sections, rva)?;
-    matches!(file.read_at(from, &mut b), Ok(8)).then(|| u64::from_le_bytes(b).wrapping_add(delta))
 }

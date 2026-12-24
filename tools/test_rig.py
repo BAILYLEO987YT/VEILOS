@@ -263,7 +263,8 @@ DOWNLOAD = b"".join(hashlib.sha256(b"rig %d" % i).digest() for i in range(8 * 10
 def serve_https():
     """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
     certificate is made anew each time, and Chrome is told of this one key:
-    with any other it would refuse the page."""
+    with any other it would refuse the page. What it's asked, and when, is
+    in server.log: each connection by its port."""
     key, cert = os.path.join(RIG, "https.key"), os.path.join(RIG, "https.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
                     "-subj", "/CN=VEILOS test rig", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert],
@@ -271,11 +272,23 @@ def serve_https():
     public = subprocess.run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], check=True, stdout=subprocess.PIPE).stdout
     der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public, check=True, stdout=subprocess.PIPE).stdout
 
-    class Quiet(http.server.SimpleHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
+    log = open(os.path.join(RIG, "server.log"), "w", buffering=1)
+
+    class Logged(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, what, *args):
+            print(time.strftime("%H:%M:%S", time.gmtime()), self.client_address[1], what % args, file=log)
+
+        def handle(self):
+            self.log_message("connected")
+            try:
+                super().handle()
+            except OSError as e:
+                self.log_message("failed: %s", e)
+                raise
+            self.log_message("done")
 
         def do_GET(self):
+            self.log_message("asks for %s", self.path)
             if self.path.split("?")[0] != "/download.bin":
                 return super().do_GET()
             self.send_response(200)
@@ -285,7 +298,7 @@ def serve_https():
             self.end_headers()
             self.wfile.write(DOWNLOAD)
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=SOURCES))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Logged, directory=SOURCES))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)

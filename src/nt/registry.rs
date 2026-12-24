@@ -22,6 +22,9 @@ const BAD_FILE: &str = "/etc/registry.bad";
 /// Largest value or name accepted.
 const MAX_DATA: usize = 1 << 20;
 const MAX_NAME: usize = 16383;
+/// How deep keys go, as Windows has it. Saving, loading and dropping the
+/// tree take stack for each level.
+const MAX_DEPTH: usize = 512;
 
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -245,10 +248,8 @@ impl Reader<'_> {
         self.at += n * 2;
         Some(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
     }
-    fn key(&mut self, depth: u32) -> Option<Key> {
-        if depth > 512 {
-            return None;
-        }
+    /// A key without its subkeys, and how many of those follow it.
+    fn one(&mut self) -> Option<(Key, u32)> {
         let mut k = Key { name: self.str()?, ..Key::default() };
         for _ in 0..self.u32()? {
             let name = self.str()?;
@@ -258,11 +259,31 @@ impl Reader<'_> {
             self.at += n;
             k.values.push(Value { name, kind, data });
         }
-        for _ in 0..self.u32()? {
-            let s = self.key(depth + 1)?;
-            k.subkeys.push(s);
+        Some((k, self.u32()?))
+    }
+    /// The whole tree. In a loop: the first use of the registry can be on a
+    /// thread with little stack.
+    fn tree(&mut self) -> Option<Key> {
+        // The keys above the one being read, each with how many subkeys are
+        // still to come.
+        let mut open = Vec::from([self.one()?]);
+        loop {
+            let (_, left) = open.last_mut()?;
+            if *left > 0 {
+                *left -= 1;
+                if open.len() > MAX_DEPTH {
+                    return None;
+                }
+                let next = self.one()?;
+                open.push(next);
+                continue;
+            }
+            let (done, _) = open.pop()?;
+            match open.last_mut() {
+                Some((parent, _)) => parent.subkeys.push(done),
+                None => return Some(done),
+            }
         }
-        Some(k)
     }
 }
 
@@ -270,7 +291,7 @@ fn load() -> Key {
     if let Ok(d) = crate::fs::vfs::VFS.read_file(FILE) {
         if d.len() > MAGIC.len() && &d[..MAGIC.len()] == MAGIC {
             let mut r = Reader { d: &d, at: MAGIC.len() };
-            if let Some(k) = r.key(0) {
+            if let Some(k) = r.tree() {
                 return k;
             }
         }
@@ -280,6 +301,13 @@ fn load() -> Key {
     }
     DIRTY.store(true, Ordering::Relaxed);
     seed()
+}
+
+/// tools/hosttests: the next use reads the file again, as after a start.
+#[cfg(not(target_os = "none"))]
+pub fn restart() {
+    *REGISTRY.lock() = None;
+    DIRTY.store(false, Ordering::Relaxed);
 }
 
 /// From the main loop: write changes out once they've settled for a moment.
@@ -459,6 +487,9 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
             let mut path = base;
             path.extend(split(&name));
             user_alias(&mut path);
+            if path.len() > MAX_DEPTH {
+                return ERROR_INVALID_PARAMETER;
+            }
             if c.op == reg::CREATE {
                 // NtCreateKey makes one key; RegCreateKeyEx makes them all.
                 if c.flags & reg::CREATE_LAST_ONLY != 0 && r.root.walk(&path[..path.len().saturating_sub(1)]).is_none() {
@@ -621,6 +652,9 @@ pub fn kernel_key(path: &str, create: bool) -> Option<bool> {
     kernel_tree(|root| {
         if !create {
             return root.walk(&pieces).map(|_| false);
+        }
+        if pieces.len() > MAX_DEPTH {
+            return None;
         }
         let mut k = root;
         let mut made = false;

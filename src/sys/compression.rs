@@ -176,44 +176,44 @@ impl ReversibleTransform for BitPlaneTransform {
     fn id(&self) -> u8 { 0x04 }
 
     fn forward(&self, data: &mut [u8]) {
-        let n = data.len();
+        // Whole groups of 8 bytes, whose planes are whole bytes; the rest
+        // stays as it is (its planes wouldn't fit in the same length).
+        let n = data.len() & !7;
         if n == 0 { return; }
         let mut tmp = vec![0u8; n];
-        let bytes_per_plane = (n + 7) / 8;
+        let bytes_per_plane = n / 8;
         for byte_idx in 0..n {
             let b = data[byte_idx];
             for bit in 0..8u8 {
                 if b & (1 << bit) != 0 {
                     let plane_offset = bit as usize * bytes_per_plane;
                     let idx = plane_offset + byte_idx / 8;
-                    if idx < n {
-                        tmp[idx] |= 1 << (byte_idx % 8);
-                    }
+                    tmp[idx] |= 1 << (byte_idx % 8);
                 }
             }
         }
-        data.copy_from_slice(&tmp[..n]);
+        data[..n].copy_from_slice(&tmp);
     }
 
     fn inverse(&self, data: &mut [u8]) {
-        let n = data.len();
+        // Whole groups of 8 bytes, whose planes are whole bytes; the rest
+        // stays as it is (its planes wouldn't fit in the same length).
+        let n = data.len() & !7;
         if n == 0 { return; }
         let mut tmp = vec![0u8; n];
-        let bytes_per_plane = (n + 7) / 8;
+        let bytes_per_plane = n / 8;
         for byte_idx in 0..n {
             let mut b = 0u8;
             for bit in 0..8u8 {
                 let plane_offset = bit as usize * bytes_per_plane;
                 let idx = plane_offset + byte_idx / 8;
-                if idx < n {
-                    if data[idx] & (1 << (byte_idx % 8)) != 0 {
-                        b |= 1 << bit;
-                    }
+                if data[idx] & (1 << (byte_idx % 8)) != 0 {
+                    b |= 1 << bit;
                 }
             }
             tmp[byte_idx] = b;
         }
-        data.copy_from_slice(&tmp[..n]);
+        data[..n].copy_from_slice(&tmp);
     }
 }
 
@@ -482,9 +482,15 @@ pub fn lz4_compress(input: &[u8]) -> Vec<u8> {
     lz4_flex::compress_prepend_size(input)
 }
 
-/// Decompress an LZ4-compressed chunk.
-pub fn lz4_decompress(input: &[u8]) -> Vec<u8> {
-    lz4_flex::decompress_size_prepended(input).unwrap_or_default()
+/// Decompress an LZ4-compressed chunk; None if it's damaged. The size it
+/// claims is what gets allocated, so it's checked first: a byte of LZ4
+/// stands for at most 255.
+pub fn lz4_decompress(input: &[u8]) -> Option<Vec<u8>> {
+    let size = u32::from_le_bytes(input.get(..4)?.try_into().ok()?) as usize;
+    if size > input.len().saturating_mul(255) {
+        return None;
+    }
+    lz4_flex::decompress_size_prepended(input).ok()
 }
 
 // =====================================================================
@@ -600,20 +606,16 @@ fn build_huffman_table(freq: &[u64; 256]) -> [HuffCode; 256] {
         }
     }
 
-    // --- Step 4: cap lengths at MAX_CODE_LEN (simple kraft-inequality fix) ---
-    // If any code exceeds MAX_CODE_LEN, redistribute.
-    let mut needs_cap = false;
-    for &cl in &code_len {
-        if cl as usize > MAX_CODE_LEN { needs_cap = true; break; }
-    }
-    if needs_cap {
-        for cl in code_len.iter_mut() {
-            if *cl as usize > MAX_CODE_LEN {
-                *cl = MAX_CODE_LEN as u8;
-            }
+    // --- Step 4: at most MAX_CODE_LEN bits ---
+    // Very uneven counts make a deeper tree. Cutting lengths short would
+    // give codes that aren't prefix-free, so the counts are evened out and
+    // the tree built again.
+    if code_len.iter().any(|&l| l as usize > MAX_CODE_LEN) {
+        let mut flatter = *freq;
+        for f in flatter.iter_mut().filter(|f| **f > 0) {
+            *f = (*f + 1) / 2;
         }
-        // Quick fix: shorten longest codes and lengthen shortest until valid.
-        // For our workload (256 symbols, natural frequencies) this is rare.
+        return build_huffman_table(&flatter);
     }
 
     // --- Step 5: assign canonical codes ---
@@ -667,12 +669,15 @@ pub fn huffman_encode(input: &[u8]) -> Vec<u8> {
     }
 
     // --- Bitstream ---
+    // The first bit is each byte's lowest. A code goes in from its top bit:
+    // that way round no code begins another, and it can be read back.
     let mut bit_buf: u64 = 0;
     let mut bits_in_buf: u32 = 0;
 
     for &b in input {
         let hc = table[b as usize];
-        bit_buf |= (hc.bits as u64) << bits_in_buf;
+        let reversed = hc.bits.reverse_bits() >> (16 - hc.len as u32);
+        bit_buf |= (reversed as u64) << bits_in_buf;
         bits_in_buf += hc.len as u32;
         while bits_in_buf >= 8 {
             out.push(bit_buf as u8);
@@ -688,11 +693,13 @@ pub fn huffman_encode(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode a Huffman-encoded bitstream produced by `huffman_encode`.
-pub fn huffman_decode(input: &[u8]) -> Vec<u8> {
-    if input.len() < 4 + 256 * 4 {
-        return Vec::new();
+/// Decode a Huffman-encoded bitstream produced by `huffman_encode`; None if
+/// it's damaged.
+pub fn huffman_decode(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() {
+        return Some(Vec::new());
     }
+    let bitstream = input.get(4 + 256 * 4..)?;
 
     // Parse header.
     let orig_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
@@ -703,64 +710,42 @@ pub fn huffman_decode(input: &[u8]) -> Vec<u8> {
             input[off], input[off + 1], input[off + 2], input[off + 3],
         ]) as u64;
     }
+    // Every byte took at least one bit: no more is allocated than was sent.
+    if orig_len > bitstream.len() * 8 {
+        return None;
+    }
 
+    // Canonical codes: those of each length are consecutive numbers, given
+    // to its symbols in order.
     let table = build_huffman_table(&freq);
-
-    // Build a decoding lookup: for each (code, length) → symbol.
-    // We use a simple linear scan for robustness.
-    struct DecEntry { bits: u16, len: u8, sym: u8 }
-    let mut dec_table: Vec<DecEntry> = Vec::new();
-    for (s, &hc) in table.iter().enumerate() {
-        if hc.len > 0 {
-            dec_table.push(DecEntry { bits: hc.bits, len: hc.len, sym: s as u8 });
+    let mut by_code: Vec<(u8, u16, u8)> = table.iter().enumerate()
+        .filter(|(_, c)| c.len > 0).map(|(s, c)| (c.len, c.bits, s as u8)).collect();
+    by_code.sort_unstable();
+    // Per length: its first code, how many there are, where its symbols start.
+    let mut lens = [(0u16, 0u16, 0usize); MAX_CODE_LEN + 1];
+    for (at, &(len, bits, _)) in by_code.iter().enumerate() {
+        let l = &mut lens[len as usize];
+        if l.1 == 0 {
+            (l.0, l.2) = (bits, at);
         }
+        l.1 += 1;
     }
 
-    let bitstream = &input[4 + 256 * 4..];
     let mut out = Vec::with_capacity(orig_len);
-    let mut bit_pos: usize = 0; // bit offset into bitstream
-
-    let get_bit = |bitstream: &[u8], pos: usize| -> u16 {
-        let byte_idx = pos / 8;
-        let bit_idx  = pos % 8;
-        if byte_idx < bitstream.len() {
-            ((bitstream[byte_idx] >> bit_idx) & 1) as u16
-        } else {
-            0
-        }
-    };
-
+    let mut bits = bitstream.iter().flat_map(|&b| (0..8).map(move |i| (b >> i & 1) as u16));
     while out.len() < orig_len {
-        // Try to match a code starting at bit_pos.
-        let mut code: u16 = 0;
-        let mut found = false;
-        for len in 1..=(MAX_CODE_LEN as u8) {
-            code = (code << 1) | get_bit(bitstream, bit_pos + (len - 1) as usize);
-
-            // Canonical codes are MSB-first but we read LSB-first from the bitstream.
-            // Reverse the bits to compare.
-            let mut reversed: u16 = 0;
-            for b in 0..len {
-                reversed |= ((code >> b) & 1) << (len - 1 - b);
+        let mut code = 0u16;
+        let mut symbol = None;
+        for &(first, count, at) in &lens[1..] {
+            code = code << 1 | bits.next()?;
+            if count > 0 && code >= first && code - first < count {
+                symbol = Some(by_code[at + (code - first) as usize].2);
+                break;
             }
-
-            for de in &dec_table {
-                if de.len == len && de.bits == reversed {
-                    out.push(de.sym);
-                    bit_pos += len as usize;
-                    found = true;
-                    break;
-                }
-            }
-            if found { break; }
         }
-        if !found {
-            // Corrupted stream — stop.
-            break;
-        }
+        out.push(symbol?);
     }
-
-    out
+    Some(out)
 }
 
 // =====================================================================
@@ -887,12 +872,15 @@ impl CompressionPipeline {
             // Layer 5: LZ4
             let compressed = lz4_compress(&hc.data);
 
-            // Layer 6: Huffman (optional)
-            let final_bytes = if config.huffman_enabled {
-                huffman_encode(&compressed)
+            // Layer 6: Huffman (optional). Said in the first byte: a chunk
+            // is stored once, and another file may share it that was
+            // compressed without (or with) it.
+            let mut final_bytes = vec![config.huffman_enabled as u8];
+            if config.huffman_enabled {
+                final_bytes.extend_from_slice(&huffman_encode(&compressed));
             } else {
-                compressed
-            };
+                final_bytes.extend_from_slice(&compressed);
+            }
 
             self.store.insert(hc.hash, final_bytes);
         }
@@ -908,7 +896,8 @@ impl CompressionPipeline {
         self.manifests.len() - 1
     }
 
-    /// Decompress a file identified by its manifest index.
+    /// Decompress a file identified by its manifest index. None if there is
+    /// no such file, or a chunk doesn't come out as it went in.
     pub fn decompress(&self, manifest_idx: usize) -> Option<Vec<u8>> {
         let manifest = self.manifests.get(manifest_idx)?;
         let config = &manifest.config;
@@ -917,17 +906,17 @@ impl CompressionPipeline {
         let mut assembled = Vec::with_capacity(manifest.original_size as usize);
 
         for hash in &manifest.chunk_ids {
-            let stored = self.store.get(hash)?;
+            let (&huffman, stored) = self.store.get(hash)?.split_first()?;
 
-            // Reverse Layer 6: Huffman
-            let after_huffman = if config.huffman_enabled {
-                huffman_decode(stored)
+            // Reverse Layers 6 and 5: Huffman, LZ4
+            let chunk_data = if huffman != 0 {
+                lz4_decompress(&huffman_decode(stored)?)?
             } else {
-                stored.clone()
+                lz4_decompress(stored)?
             };
-
-            // Reverse Layer 5: LZ4
-            let chunk_data = lz4_decompress(&after_huffman);
+            if blake3::hash(&chunk_data).as_bytes() != hash {
+                return None;
+            }
             assembled.extend_from_slice(&chunk_data);
         }
 
