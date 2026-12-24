@@ -87,6 +87,11 @@ fn vget(v: V) -> [u32; 4] {
 fn lerp(a: V, b: V, t: f32) -> V {
     unsafe { _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(t))) }
 }
+/// The same with a weight for each.
+#[inline(always)]
+fn lerp4(a: V, b: V, t: V) -> V {
+    unsafe { _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), t)) }
+}
 #[inline(always)]
 fn floor(x: f32) -> f32 {
     unsafe { _mm_cvtss_f32(simd::floor(_mm_set_ss(x))) }
@@ -315,14 +320,13 @@ const EMPTY: Lane = Lane([0; W]);
 
 impl Textures for Units<'_> {
     fn sample(&self, t: &TexIns, r: &mut [Lane], mask: u32) {
-        let reg = |i: u16| -> Lane { r[i as usize] };
         // One unit for all: the first running lane's.
         let first = if mask == 0 { 0 } else { mask.trailing_zeros() as usize };
-        let unit = reg(t.samp).0[first] as usize;
+        let unit = r[t.samp as usize].0[first] as usize;
         let mut out = [EMPTY, EMPTY, EMPTY, Lane([0x3F80_0000; W])];
         let v = self.v.get(unit * DIMS + t.dim as usize).and_then(|v| v.as_ref());
         if let Some(v) = v.filter(|v| v.ok) {
-            v.run(t, &reg, &mut out);
+            v.run(t, r, &mut out);
         }
         if t.shadow {
             r[t.d[0] as usize] = out[0];
@@ -335,7 +339,8 @@ impl Textures for Units<'_> {
 }
 
 impl View {
-    fn run(&self, t: &TexIns, reg: &impl Fn(u16) -> Lane, out: &mut [Lane; 4]) {
+    fn run(&self, t: &TexIns, r: &[Lane], out: &mut [Lane; 4]) {
+        let reg = |i: u16| -> &Lane { &r[i as usize] };
         let off = [t.off[0] as i32, t.off[1] as i32, t.off[2] as i32];
         if t.op == TexOp::Size {
             let l = reg(t.lod);
@@ -395,16 +400,16 @@ impl View {
         let extra = reg(t.lod);
         let one_level = self.mip == 0 && self.min_linear == self.mag_linear;
         match t.op {
-            TexOp::Lod => (0..W).for_each(|i| lods[i] = f(&extra, i)),
+            TexOp::Lod => (0..W).for_each(|i| lods[i] = f(extra, i)),
             _ if one_level => {}
             TexOp::Grad => {
                 let (dx, dy) = ([reg(t.dx[0]), reg(t.dx[1]), reg(t.dx[2])], [reg(t.dy[0]), reg(t.dy[1]), reg(t.dy[2])]);
                 for i in 0..W {
-                    let g = |d: &[Lane; 3]| -> [f32; 3] { [f(&d[0], i), f(&d[1], i), f(&d[2], i)] };
+                    let g = |d: &[&Lane; 3]| -> [f32; 3] { [f(d[0], i), f(d[1], i), f(d[2], i)] };
                     let (a, b) = (g(&dx), g(&dy));
                     let (a, b) = if t.dim == Dim::Cube {
                         // Along the face the direction is on.
-                        let p = [f(&c[0], i), f(&c[1], i), f(&c[2], i)];
+                        let p = [f(c[0], i), f(c[1], i), f(c[2], i)];
                         let (fc, s, tt) = cube_face(p);
                         let step = |d: [f32; 3]| {
                             // The derivative of the projection.
@@ -431,7 +436,7 @@ impl View {
             }
             _ => {
                 for q in 0..W / 4 {
-                    let p = |k: usize| [f(&c[0], q * 4 + k), f(&c[1], q * 4 + k), f(&c[2], q * 4 + k)];
+                    let p = |k: usize| [f(c[0], q * 4 + k), f(c[1], q * 4 + k), f(c[2], q * 4 + k)];
                     let (mut a, mut x, mut y) = (p(0), p(1), p(2));
                     if t.dim == Dim::Cube {
                         let (fc, ..) = cube_face(a);
@@ -443,14 +448,21 @@ impl View {
                     let d = |b: [f32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                     let l = self.rho(d(x), d(y), size);
                     for k in 0..4 {
-                        lods[q * 4 + k] = l + if t.op == TexOp::Bias { f(&extra, q * 4 + k) } else { 0.0 };
+                        lods[q * 4 + k] = l + if t.op == TexOp::Bias { f(extra, q * 4 + k) } else { 0.0 };
                     }
                 }
             }
         }
+        if let (Dim::D2, 0, K::U8, 4, true) = (t.dim, self.compare, self.f.k, self.f.n, self.wrap[..2].iter().all(|w| matches!(w, Wrap::Repeat | Wrap::Edge))) {
+            // (As at_lod chooses.)
+            let turn = if self.mag_linear && !self.min_linear && self.mip != 0 { 0.5 } else { 0.0 };
+            if one_level || lods.iter().all(|l| !((l + self.bias).min(self.max_lod).max(self.min_lod) > turn)) {
+                return self.plain(c[0], c[1], off, out);
+            }
+        }
         for i in 0..W {
             let lod = (lods[i] + self.bias).min(self.max_lod).max(self.min_lod);
-            let mut p = [f(&c[0], i), f(&c[1], i), f(&c[2], i)];
+            let mut p = [f(c[0], i), f(c[1], i), f(c[2], i)];
             let mut face = 0;
             let mut layer = 0;
             match t.dim {
@@ -463,7 +475,7 @@ impl View {
                 Dim::A2 => layer = int(floor(p[2] + 0.5)).max(0).min(self.level[0].d - 1),
                 _ => {}
             }
-            let r = f(&cmp, i);
+            let r = f(cmp, i);
             let r = if self.f.k == K::D32f { r } else { r.max(0.0).min(1.0) };
             let v = self.at_lod(lod, face, p, layer, off, r);
             if self.compare != 0 {
@@ -471,6 +483,71 @@ impl View {
                 (0..3).for_each(|k| out[k].0[i] = v);
             } else {
                 self.put(out, i, v);
+            }
+        }
+    }
+
+    /// `filtered` for the commonest textures, four pixels at a time: 2D,
+    /// bytes, the first level, repeating or clamped to the edge. The same
+    /// sums in the same order, so the same results.
+    fn plain(&self, s: &Lane, t: &Lane, off: [i32; 3], out: &mut [Lane; 4]) {
+        let l = &self.level[0];
+        let linear = self.mag_linear;
+        unsafe {
+            // Both texels' places on an axis, and the second's weight.
+            let axis = |w: Wrap, c: V, n: i32, o: i32| -> (__m128i, __m128i, V) {
+                let nf = _mm_set1_ps(n as f32);
+                let mut x = _mm_add_ps(_mm_mul_ps(c, nf), _mm_set1_ps(o as f32));
+                if w == Wrap::Repeat {
+                    x = _mm_sub_ps(x, _mm_mul_ps(simd::floor(_mm_div_ps(x, nf)), nf));
+                }
+                if linear {
+                    x = _mm_sub_ps(x, _mm_set1_ps(0.5));
+                }
+                let f = simd::floor(x);
+                let i = _mm_cvttps_epi32(_mm_min_ps(_mm_max_ps(f, _mm_set1_ps(-1e9)), _mm_set1_ps(1e9)));
+                let (zero, last) = (_mm_setzero_si128(), _mm_set1_epi32(n - 1));
+                let pick = |m: __m128i, a: __m128i, b: __m128i| _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b));
+                let place = |i: __m128i| {
+                    // (Repeating, it's at most one turn out.)
+                    let i = if w == Wrap::Repeat {
+                        let i = _mm_add_epi32(i, _mm_and_si128(_mm_cmplt_epi32(i, zero), _mm_set1_epi32(n)));
+                        _mm_sub_epi32(i, _mm_and_si128(_mm_cmpgt_epi32(i, last), _mm_set1_epi32(n)))
+                    } else {
+                        i
+                    };
+                    let i = _mm_andnot_si128(_mm_cmplt_epi32(i, zero), i);
+                    pick(_mm_cmpgt_epi32(i, last), last, i)
+                };
+                (place(i), place(_mm_add_epi32(i, _mm_set1_epi32(1))), _mm_sub_ps(x, f))
+            };
+            let ints = |v: __m128i| -> [i32; 4] { core::mem::transmute(v) };
+            for q in 0..W / 4 {
+                let at = |c: &Lane| _mm_load_ps((c.0.as_ptr() as *const f32).add(q * 4));
+                let (x0, x1, fx) = axis(self.wrap[0], at(s), l.w, off[0]);
+                let (y0, y1, fy) = axis(self.wrap[1], at(t), l.h, off[1]);
+                let (x0, x1, y0, y1) = (ints(x0), ints(x1), ints(y0), ints(y1));
+                let texels = |x: &[i32; 4], y: &[i32; 4]| -> __m128i {
+                    let g = |i: usize| core::ptr::read_unaligned((l.p[0] as *const i32).add(y[i] as usize * l.w as usize + x[i] as usize));
+                    _mm_setr_epi32(g(0), g(1), g(2), g(3))
+                };
+                let channel = |v: __m128i, k: i32| _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srl_epi32(v, _mm_cvtsi32_si128(8 * k)), _mm_set1_epi32(255))), _mm_set1_ps(1.0 / 255.0));
+                let mut c = [_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_set1_ps(1.0), _mm_setzero_ps(), _mm_setzero_ps()];
+                let a = texels(&x0, &y0);
+                if linear {
+                    let (b, d, e) = (texels(&x1, &y0), texels(&x0, &y1), texels(&x1, &y1));
+                    for (k, c) in c.iter_mut().enumerate().take(4) {
+                        let k = k as i32;
+                        *c = lerp4(lerp4(channel(a, k), channel(b, k), fx), lerp4(channel(d, k), channel(e, k), fx), fy);
+                    }
+                } else {
+                    for (k, c) in c.iter_mut().enumerate().take(4) {
+                        *c = channel(a, k as i32);
+                    }
+                }
+                for k in 0..4 {
+                    _mm_store_ps((out[k].0.as_mut_ptr() as *mut f32).add(q * 4), c[self.map[k] as usize & 7]);
+                }
             }
         }
     }

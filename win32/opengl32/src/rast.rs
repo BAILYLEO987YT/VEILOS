@@ -920,20 +920,17 @@ impl Band<'_, '_> {
                 *a = (f32::from_bits(*a) * p).to_bits();
             }
         }
-        let src1 = if blend {
-            s.outs.iter().find(|x| x.rt == o.rt && x.index == 1).map(|x| {
-                let mut v: [Lane; 4] = [ZERO, ZERO, ZERO, Lane([0x3F80_0000; W])];
-                for (k, c) in v.iter_mut().enumerate().take(x.n as usize) {
-                    *c = self.regs[x.reg as usize + k];
-                    if fixed {
-                        clamp(c);
-                    }
+        let mut other = [ZERO, ZERO, ZERO, Lane([0x3F80_0000; W])];
+        let mut src1 = &src;
+        if let (true, Some(x)) = (blend, s.outs.iter().find(|x| x.rt == o.rt && x.index == 1)) {
+            for (k, c) in other.iter_mut().enumerate().take(x.n as usize) {
+                *c = self.regs[x.reg as usize + k];
+                if fixed {
+                    clamp(c);
                 }
-                v
-            }).unwrap_or(src)
-        } else {
-            src
-        };
+            }
+            src1 = &other;
+        }
         for k in 0..s.samples.max(1) {
             let mut at = [core::ptr::null_mut::<u8>(); W];
             let mut any = false;
@@ -949,6 +946,41 @@ impl Band<'_, '_> {
                 }
             }
             if !any {
+                continue;
+            }
+            // Bytes in 32 bits, the usual targets: where each channel is.
+            let bytes = match d.f.k {
+                K::U8 if d.f.n == 4 => Some([0, 8, 16, 24]),
+                K::Bgra | K::Bgrx => Some([16, 8, 0, 24]),
+                _ => None,
+            };
+            if let (Some(sh), None, false) = (bytes, s.logic, d.srgb) {
+                let solid = d.f.k == K::Bgrx;
+                let mut old = ZERO;
+                let mut dst = [ZERO, ZERO, ZERO, Lane([0x3F80_0000; W])];
+                if blend || mask != 15 || solid {
+                    for (o, p) in old.0.iter_mut().zip(&at) {
+                        if !p.is_null() {
+                            *o = unsafe { core::ptr::read_unaligned(*p as *const u32) };
+                        }
+                    }
+                }
+                let mut mixed = [ZERO; 4];
+                let mut c = &src;
+                if blend {
+                    for (k, v) in dst.iter_mut().enumerate().take(if solid { 3 } else { 4 }) {
+                        byte_to_float(&old, sh[k], v);
+                    }
+                    mix(b, &src, src1, &dst, &s.blend_color, fixed, &mut mixed);
+                    c = &mixed;
+                }
+                let new = floats_to_bytes(c, &sh);
+                let keep = (0..4).fold(0u32, |a, k| if mask >> k & 1 == 0 { a | 0xFF << sh[k] } else { a }) | if solid { 0xFF00_0000 } else { 0 };
+                for l in 0..W {
+                    if !at[l].is_null() {
+                        unsafe { core::ptr::write_unaligned(at[l] as *mut u32, new.0[l] & !keep | old.0[l] & keep) };
+                    }
+                }
                 continue;
             }
             let mut c = src;
@@ -967,7 +999,7 @@ impl Band<'_, '_> {
                         }
                     }
                 }
-                c = mix(b, &src, &src1, &dst, &s.blend_color, fixed);
+                mix(b, &src, src1, &dst, &s.blend_color, fixed, &mut c);
             }
             if d.srgb {
                 for c in c.iter_mut().take(3) {
@@ -1030,9 +1062,38 @@ fn clamp(c: &mut Lane) {
     }
 }
 
+/// The bytes at bit `sh` as 0 ..= 1.
+#[inline(always)]
+fn byte_to_float(v: &Lane, sh: i32, out: &mut Lane) {
+    unsafe {
+        for q in 0..W / 4 {
+            let x = _mm_load_si128((v.0.as_ptr() as *const __m128i).add(q));
+            let x = _mm_and_si128(_mm_srl_epi32(x, _mm_cvtsi32_si128(sh)), _mm_set1_epi32(255));
+            _mm_store_ps((out.0.as_mut_ptr() as *mut f32).add(q * 4), _mm_mul_ps(_mm_cvtepi32_ps(x), sp(1.0 / 255.0)));
+        }
+    }
+}
+/// Colours as bytes, rounded as fmt::store does, each at its `sh`.
+#[inline(always)]
+fn floats_to_bytes(c: &[Lane; 4], sh: &[i32; 4]) -> Lane {
+    let mut out = ZERO;
+    unsafe {
+        for q in 0..W / 4 {
+            let mut v = _mm_setzero_si128();
+            for k in 0..4 {
+                // (The order makes a NaN 0.)
+                let x = _mm_min_ps(_mm_max_ps(_mm_load_ps((c[k].0.as_ptr() as *const f32).add(q * 4)), sp(0.0)), sp(1.0));
+                let x = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(x, sp(255.0)), sp(0.5)));
+                v = _mm_or_si128(v, _mm_sll_epi32(x, _mm_cvtsi32_si128(sh[k])));
+            }
+            _mm_store_si128((out.0.as_mut_ptr() as *mut __m128i).add(q), v);
+        }
+    }
+    out
+}
+
 /// GL's blending of 16 pixels.
-fn mix(b: &Blend, src: &[Lane; 4], src1: &[Lane; 4], dst: &[Lane; 4], konst: &[f32; 4], fixed: bool) -> [Lane; 4] {
-    let mut out = [ZERO; 4];
+fn mix(b: &Blend, src: &[Lane; 4], src1: &[Lane; 4], dst: &[Lane; 4], konst: &[f32; 4], fixed: bool, out: &mut [Lane; 4]) {
     unsafe {
         for q in 0..W / 4 {
             let get = |v: &[Lane; 4], k: usize| _mm_load_ps((v[k].0.as_ptr() as *const f32).add(q * 4));
@@ -1085,6 +1146,4 @@ fn mix(b: &Blend, src: &[Lane; 4], src1: &[Lane; 4], dst: &[Lane; 4], konst: &[f
             }
         }
     }
-    let _ = simd::abs;
-    out
 }

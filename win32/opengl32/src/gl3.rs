@@ -39,6 +39,25 @@ pub enum List<'a> {
     Index(&'a [u32]),
 }
 
+/// A surface several threads write different rows of.
+struct Shared(Surf);
+unsafe impl Sync for Shared {}
+
+/// `f` for each layer's rows of the box `c`, on every CPU if there are many
+/// pixels.
+fn rows(layers: u32, c: [i32; 4], f: &(dyn Fn(u32, i32) + Sync)) {
+    let h = c[3] - c[1];
+    let all = layers as i32 * h;
+    const PART: i32 = 32;
+    let part = |t: usize, _: usize| (t as i32 * PART..((t as i32 + 1) * PART).min(all)).for_each(|i| f((i / h) as u32, c[1] + i % h));
+    let parts = (all as usize).div_ceil(PART as usize);
+    if (c[2] - c[0]) as i64 * (all as i64) < 1 << 15 {
+        (0..parts).for_each(|t| part(t, 0));
+    } else {
+        crate::pool::run(parts, &part);
+    }
+}
+
 impl Ctx {
     /// Whether GL 1.1's path draws what's set, the way it always has.
     fn classic(&mut self, mode: u32) -> bool {
@@ -556,44 +575,48 @@ impl Ctx {
     /// Fill `s`'s part inside the scissor box with a value.
     fn fill(&mut self, s: &Surf, v: [u32; 4], mask: u32) {
         let c = self.scissor_rect(s.w, s.h);
-        if c[0] >= c[2] {
+        if c[0] >= c[2] || c[1] >= c[3] {
             return;
         }
         let mask = if s.base == Base::Rgb { mask & 7 } else { mask };
         let mut px = [0u8; 16];
         unsafe { fmt::store(s.f, px.as_mut_ptr(), v, 15) };
         let n = s.f.size();
-        for l in 0..s.layers {
-            for y in c[1]..c[3] {
-                for x in c[0]..c[2] {
-                    for k in 0..s.samples {
-                        let p = s.at(x, y, l, k);
-                        unsafe {
-                            if mask & 15 == 15 || (s.f.n < 4 && mask & 3 == 3) || (s.base == Base::Rgb && mask == 7) {
-                                core::ptr::copy_nonoverlapping(px.as_ptr(), p, n);
-                            } else {
-                                fmt::store(s.f, p, v, mask);
-                            }
-                        }
-                    }
+        let whole = mask & 15 == 15 || (s.f.n < 4 && mask & 3 == 3) || (s.base == Base::Rgb && mask == 7);
+        let row = (c[2] - c[0]) as usize * s.samples as usize;
+        // (A row's samples lie together.)
+        let texels: Vec<u8> = if whole { px[..n].iter().copied().cycle().take(row * n).collect() } else { Vec::new() };
+        let s = Shared(*s);
+        rows(s.0.layers, c, &|l, y| {
+            let s = &s;
+            let p = s.0.at(c[0], y, l, 0);
+            unsafe {
+                if whole {
+                    core::ptr::copy_nonoverlapping(texels.as_ptr(), p, texels.len());
+                } else {
+                    (0..row).for_each(|i| fmt::store(s.0.f, p.add(i * n), v, mask));
                 }
             }
-        }
+        });
     }
 
     fn fill_stencil(&mut self, s: &Surf, v: u32) {
         let c = self.scissor_rect(s.w, s.h);
         let m = self.stencil[3] as u8;
-        for l in 0..s.layers {
-            for y in c[1]..c[3] {
-                for x in c[0]..c[2].max(c[0]) {
-                    for k in 0..s.samples {
-                        let p = s.at(x, y, l, k);
-                        unsafe { *p = *p & !m | v as u8 & m };
-                    }
-                }
-            }
+        if c[0] >= c[2] || c[1] >= c[3] {
+            return;
         }
+        let row = (c[2] - c[0]) as usize * s.samples as usize;
+        let s = Shared(*s);
+        rows(s.0.layers, c, &|l, y| {
+            let s = &s;
+            let r = unsafe { core::slice::from_raw_parts_mut(s.0.at(c[0], y, l, 0), row) };
+            if m == 0xFF {
+                r.fill(v as u8);
+            } else {
+                r.iter_mut().for_each(|p| *p = *p & !m | v as u8 & m);
+            }
+        });
     }
 
     /// glClear in a framebuffer object.
