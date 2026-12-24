@@ -338,6 +338,8 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
             "[EXCEPTION] pid {} {:#010x}{} at {:#x}: {} — ending it",
             pid, code, what, address, why
         );
+        // The jump below drops nothing.
+        drop((why, what));
         // The whole process ends, not just this thread (see
         // interrupts::end_faulting_process).
         if let Some(p) = proc {
