@@ -95,8 +95,10 @@ static void at(const char *what, U8 *p, U64 size, U32 state, U32 prot) {
 // The handler steps over the access: the two that can fault are 2 bytes each.
 
 static volatile U32 raised;
+static volatile U64 raised_flags;
 static volatile U64 raised_at;
 static long handler(void ***info) {
+    { U64 f; __asm__ volatile("pushfq; popq %0" : "=r"(f)); raised_flags = f; }
     U32 *rec = (U32 *)info[0];
     U64 *ctx = (U64 *)info[1];
     raised = rec[0];
@@ -345,6 +347,36 @@ static void taken(void) {
     VirtualFree(victim, 0, RELEASE), VirtualFree(pool, 0, RELEASE);
 }
 
+/* A copy that goes backwards (memmove's, with the direction flag set) into
+ * pages that aren't there yet: each arrives as zeros, and only it does. */
+static void backwards(void) {
+    enum { N = 256 };
+    static U8 from[64];
+    U8 *p = VirtualAlloc(0, N * PG, RESERVE | COMMIT, RW);
+    U32 lost = 0, dirty = 0;
+    for (int i = 0; i < 64; i++) from[i] = 0xA5;
+    for (int k = 0; k < N; k++) {
+        U8 *to = p + k * PG + PG - 1, *src = from + 63;
+        U64 n = 64;
+        __asm__ volatile("std; rep movsb; cld" : "+D"(to), "+S"(src), "+c"(n) : : "memory");
+        for (int i = 0; i < PG - 64; i += 8) if (*(U64 *)(p + k * PG + i)) { dirty++; break; }
+        /* All of it is in use from here on. */
+        for (int i = 0; i < PG; i++) p[k * PG + i] = 0xA5;
+    }
+    for (int k = 0; k < N; k++) for (int i = 0; i < PG; i++) if (p[k * PG + i] != 0xA5) { lost++; break; }
+    IS("backwards: pages wiped", lost, 0);
+    IS("backwards: new pages that weren't zeros", dirty, 0);
+    VirtualFree(p, 0, RELEASE);
+    /* A handler starts with the flag clear, as compiled code expects. */
+    raised = 0;
+    raised_flags = ~0ull;
+    __asm__ volatile("std");
+    peek((void *)16);
+    __asm__ volatile("cld");
+    IS("backwards: raised", raised, 0xC0000005);
+    IS("backwards: the handler goes forwards", raised_flags & 0x400, 0);
+}
+
 void start(void) {
     AddVectoredExceptionHandler(1, handler);
     pages();
@@ -352,6 +384,7 @@ void start(void) {
     lazy();
     cpus();
     taken();
+    backwards();
     if (!failed) out("mem1: every check passed\n");
     ExitProcess(failed);
 }

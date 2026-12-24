@@ -131,6 +131,7 @@ unsafe extern "C" fn kernel_entry() {
         "push r13",
         "push r14",
         "push r15",
+        "cld", // see common_entry
         "sub rsp, 512",
         "fxsave [rsp]",
         // A breakpoint probe (ntos/probe.rs): log it and resume the driver.
@@ -198,6 +199,10 @@ unsafe extern "C" fn common_entry() {
         "push r13",
         "push r14",
         "push r15",
+        // The interrupted code may be copying backwards (`std`). With the flag
+        // still set, zeroing a new page would clear the frame before it.
+        // (IRETQ gives the flag back; `extern "x86-interrupt"` does the same.)
+        "cld",
         "sub rsp, 512",
         "fxsave [rsp]",
         "mov rdi, rsp",
@@ -401,10 +406,11 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
             core::ptr::write_unaligned((m + 8 * i as u64) as *mut u64, *v);
         }
     }
-    // Back to user mode in the dispatcher, single-stepping off.
+    // Back to user mode in the dispatcher, single-stepping off, and strings
+    // going forwards, as compiled code takes for granted.
     t.rip = dispatcher;
     t.rsp = base;
-    t.rflags &= !0x100;
+    t.rflags &= !0x500;
 }
 
 /// Do the bytes before `at` make a call instruction (E8 and a distance, or
