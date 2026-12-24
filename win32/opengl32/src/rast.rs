@@ -125,7 +125,8 @@ pub struct Prim {
     /// Pixels it can touch: x0, y0, x1, y1 (ends out).
     pub bx: [i32; 4],
     /// Triangles: a x + b y + c >= 0 inside, in 1/256 pixel. Lines: the
-    /// ends, the width. Points: the square's sides.
+    /// ends, where the stipple pattern is at the first, the width in
+    /// pixels, half of it in 1/256. Points: the square's sides.
     pub e: [[i64; 3]; 3],
     pub z: [f64; 3],
     pub w: [f32; 3],
@@ -166,6 +167,11 @@ pub struct Raster<'a> {
     pub coverage: Option<(f32, bool)>,
     pub sample_mask: u8,
     pub stipple: Option<[u32; 32]>,
+    /// The line stipple: its pattern and factor.
+    pub dash: Option<(u32, i64)>,
+    /// Points, lines, triangles are antialiased (GL_*_SMOOTH): the part of
+    /// a pixel they cover scales its alpha.
+    pub smooth: [bool; 3],
     pub upper_left: bool,
     pub pixel_center: bool,
     /// Multisampling is on (GL_MULTISAMPLE) in a multisampled target.
@@ -212,6 +218,8 @@ struct Quad {
     prim: u32,
     /// Covered samples of its four pixels.
     cov: [u8; 4],
+    /// The part covered, of 64, when antialiasing.
+    part: [u8; 4],
 }
 
 struct Slots(Vec<UnsafeCell<Vec<Lane>>>);
@@ -225,6 +233,8 @@ struct Band<'a, 'b> {
     q: [Quad; 4],
     n: usize,
     count: u64,
+    /// `Quad::part` of the next one added.
+    part: [u8; 4],
     /// Fragments of overlapping primitives can't share a group: something
     /// reads what an earlier one wrote.
     ordered: bool,
@@ -264,7 +274,7 @@ pub fn draw(s: &Raster, prims: &[Prim], planes: &[[f32; 3]]) {
             }
         }
         let reads_dst = s.blend.iter().zip(&s.color).any(|(b, c)| b.on && c.is_some()) || s.logic.is_some();
-        let mut band = Band { s, prims, planes, regs, q: [Quad::default(); 4], n: 0, count: 0, ordered: !s.early || reads_dst };
+        let mut band = Band { s, prims, planes, regs, q: [Quad::default(); 4], n: 0, count: 0, part: [64; 4], ordered: !s.early || reads_dst };
         let y = (first + b as i32) * BAND;
         band.run(&bins[b], y.max(y0), (y + BAND).min(y1));
     };
@@ -285,6 +295,9 @@ impl Band<'_, '_> {
                 continue;
             }
             match p.kind {
+                Kind::Tri if self.s.smooth[2] => self.soft_tri(i, p, c),
+                Kind::Line if self.s.smooth[1] || self.s.ms => self.wide_line(i, p, c),
+                Kind::Point if self.s.smooth[0] => self.disc(i, p, c),
                 Kind::Tri => self.tri(i, p, c),
                 Kind::Line => self.line(i, p, c),
                 Kind::Point => self.point(i, p, c),
@@ -392,6 +405,122 @@ impl Band<'_, '_> {
         }
     }
 
+    /// Whether the line stipple has a pixel `at` along a line.
+    #[inline(always)]
+    fn dashed(&self, at: i64) -> bool {
+        self.s.dash.is_none_or(|(bits, factor)| bits >> (at / factor % 16) & 1 != 0)
+    }
+
+    /// Add the four pixels at x, y of a shape given by the points (1/256
+    /// pixel) in it: each multisample, or for antialiasing 8 by 8 in each
+    /// pixel.
+    #[inline(always)]
+    fn shape(&mut self, i: u32, x: i32, y: i32, c: [i32; 4], hit: &impl Fn(i64, i64) -> bool) {
+        let full = (1u32 << self.s.samples.max(1)) as u8 - 1;
+        let mut cov = [0u8; 4];
+        let mut part = [64u8; 4];
+        for l in 0..4 {
+            let (px, py) = (x + (l & 1), y + (l >> 1));
+            if px < c[0] || px >= c[2] || py < c[1] || py >= c[3] {
+                continue;
+            }
+            let (sx, sy) = (px as i64 * 256, py as i64 * 256);
+            let l = l as usize;
+            if self.s.ms {
+                for (k, o) in SAMPLE_POS.iter().enumerate() {
+                    cov[l] |= (hit(sx + o[0] as i64, sy + o[1] as i64) as u8) << k;
+                }
+            } else {
+                let n = (0..64).filter(|k| hit(sx + 16 + (k & 7) * 32, sy + 16 + (k >> 3) * 32)).count();
+                if n > 0 {
+                    (cov[l], part[l]) = (full, n as u8);
+                }
+            }
+        }
+        if cov != [0; 4] {
+            self.part = part;
+            self.add(i, x, y, cov);
+            self.part = [64; 4];
+        }
+    }
+
+    /// An antialiased or multisampled line: a rectangle.
+    fn wide_line(&mut self, i: u32, p: &Prim, c: [i32; 4]) {
+        let [x0, y0, phase] = p.e[0];
+        let [x1, y1, _] = p.e[1];
+        let half = p.e[2][1];
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = dx * dx + dy * dy;
+        let len = crate::sqrt(len2 as f64);
+        let reach = (half as f64 * len) as i64;
+        let steep = dy.abs() > dx.abs();
+        let s = self.s;
+        let hit = |x: i64, y: i64| {
+            let (x, y) = (x - x0, y - y0);
+            let along = x * dx + y * dy;
+            along >= 0 && along < len2 && (x * dy - y * dx).abs() <= reach && s.dash.is_none_or(|(bits, factor)| {
+                // Where this is along the line, on its longer axis.
+                let t = along as f64 / len2 as f64 * if steep { dy } else { dx }.abs() as f64 / 256.0;
+                bits >> ((phase + t as i64) / factor % 16) & 1 != 0
+            })
+        };
+        let mut y = c[1] & !1;
+        while y < c[3] {
+            // The part of these two rows near enough to the line.
+            let (mut from, mut to) = (c[0], c[2]);
+            if dy != 0 {
+                let far = (half as f64 + 1.0) * len;
+                let (mut a, mut b) = (f64::MAX, f64::MIN);
+                for py in [y, y + 2] {
+                    for r in [-far, far] {
+                        let x = x0 as f64 + ((py as i64 * 256 - y0) as f64 * dx as f64 + r) / dy as f64;
+                        (a, b) = (a.min(x), b.max(x));
+                    }
+                }
+                from = from.max((a / 256.0).max(-1e6) as i32 - 1);
+                to = to.min((b / 256.0).min(1e6) as i32 + 2);
+            }
+            let mut x = from & !1;
+            while x < to {
+                self.shape(i, x, y, c, &hit);
+                x += 2;
+            }
+            y += 2;
+        }
+    }
+
+    /// An antialiased point.
+    fn disc(&mut self, i: u32, p: &Prim, c: [i32; 4]) {
+        // (Twice the middle, and twice the radius.)
+        let (mx, my, d) = (p.e[0][0] + p.e[1][0], p.e[0][1] + p.e[1][1], p.e[1][0] - p.e[0][0]);
+        for y in ((c[1] & !1)..c[3]).step_by(2) {
+            for x in ((c[0] & !1)..c[2]).step_by(2) {
+                self.shape(i, x, y, c, &|x, y| (2 * x - mx).pow(2) + (2 * y - my).pow(2) <= d * d);
+            }
+        }
+    }
+
+    /// An antialiased triangle.
+    fn soft_tri(&mut self, i: u32, p: &Prim, c: [i32; 4]) {
+        let e = &p.e;
+        let full = (1u32 << self.s.samples.max(1)) as u8 - 1;
+        for y in ((c[1] & !1)..c[3]).step_by(2) {
+            for x in ((c[0] & !1)..c[2]).step_by(2) {
+                let (mut inside, mut out) = (x >= c[0] && x + 2 <= c[2] && y >= c[1] && y + 2 <= c[3], false);
+                for e in e {
+                    let v = e[0] * x as i64 * 256 + e[1] * y as i64 * 256 + e[2];
+                    inside &= v + (e[0].min(0) + e[1].min(0)) * 512 >= 0;
+                    out |= v + (e[0].max(0) + e[1].max(0)) * 512 < 0;
+                }
+                if inside {
+                    self.add(i, x, y, [full; 4]);
+                } else if !out {
+                    self.shape(i, x, y, c, &|x, y| e.iter().all(|e| e[0] * x + e[1] * y + e[2] >= 0));
+                }
+            }
+        }
+    }
+
     /// GL's lines: a pixel for each step along the longer axis whose
     /// diamond the line leaves, widened across.
     fn line(&mut self, i: u32, p: &Prim, c: [i32; 4]) {
@@ -417,6 +546,7 @@ impl Band<'_, '_> {
             if da < 0 { (-num).div_euclid(-da * 256) } else { num.div_euclid(da * 256) }
         };
         let (mut first, mut last) = (a0.div_euclid(256), a1.div_euclid(256));
+        let phase = p.e[0][2];
         let fwd = da > 0;
         // The start's pixel if the line leaves its diamond: it starts
         // inside, or before its centre. The end's not if it ends inside.
@@ -439,7 +569,7 @@ impl Band<'_, '_> {
             list.clear();
             for k in 0..2 {
                 let a = pa + k;
-                if a < lo || a > hi || a < ca[0] as i64 || a >= ca[1] as i64 {
+                if a < lo || a > hi || a < ca[0] as i64 || a >= ca[1] as i64 || !self.dashed(phase + (a - first).abs()) {
                     continue;
                 }
                 let mid = across(a) as i32;
@@ -592,7 +722,7 @@ impl Band<'_, '_> {
         if self.ordered && self.q[..self.n].iter().any(|q| q.x == x && q.y == y) {
             self.flush();
         }
-        self.q[self.n] = Quad { x, y, prim, cov };
+        self.q[self.n] = Quad { x, y, prim, cov, part: self.part };
         self.n += 1;
         if self.n == 4 {
             self.flush();
@@ -626,11 +756,23 @@ impl Band<'_, '_> {
                 }
             }
         }
+        // How much antialiasing leaves of each alpha.
+        let mut part = None;
+        if s.smooth != [false; 3] {
+            let mut v = [1.0f32; W];
+            for (i, q) in self.q[..n].iter().enumerate() {
+                for l in 0..4 {
+                    v[i * 4 + l] = q.part[l] as f32 / 64.0;
+                }
+            }
+            part = Some(v);
+        }
+        let part = part.as_ref();
         // The alpha of the first output: the alpha test and coverage.
         if let Some(a) = s.outs.iter().find(|o| o.rt == 0 && o.index == 0 && o.n == 4).map(|o| self.regs[o.reg as usize + 3]) {
             if let Some((func, r)) = s.alpha {
                 for l in 0..W {
-                    if !holds(func, f32::from_bits(a.0[l]), r) {
+                    if !holds(func, f32::from_bits(a.0[l]) * part.map_or(1.0, |p| p[l]), r) {
                         cov[l] = 0;
                     }
                 }
@@ -681,7 +823,7 @@ impl Band<'_, '_> {
             if let Some(surf) = &s.color[o.rt] {
                 let mask = s.mask[o.rt] as u32 & if surf.base == Base::Rgb { 7 } else { 15 };
                 if mask != 0 {
-                    self.write(n, &cov, o, surf, mask);
+                    self.write(n, &cov, o, surf, mask, part);
                 }
             }
         }
@@ -756,7 +898,7 @@ impl Band<'_, '_> {
     }
 
     /// Blend and write output `o` to `d`.
-    fn write(&mut self, n: usize, cov: &[u8; W], o: &Out, d: &Surf, mask: u32) {
+    fn write(&mut self, n: usize, cov: &[u8; W], o: &Out, d: &Surf, mask: u32, part: Option<&[f32; W]>) {
         let s = self.s;
         let mut src = [ZERO, ZERO, ZERO, Lane([if d.f.integer() { 1 } else { 0x3F80_0000 }; W])];
         for (k, c) in src.iter_mut().enumerate().take(o.n as usize) {
@@ -771,6 +913,11 @@ impl Band<'_, '_> {
         if fixed && !d.f.integer() && !matches!(d.f.k, K::S8 | K::S16) {
             for c in src.iter_mut() {
                 clamp(c);
+            }
+        }
+        if let (Some(p), false) = (part, d.f.integer()) {
+            for (a, p) in src[3].0.iter_mut().zip(p) {
+                *a = (f32::from_bits(*a) * p).to_bits();
             }
         }
         let src1 = if blend {

@@ -109,6 +109,11 @@ static int run(int argc, char **argv, const char *ref, Panel *panels, int n, int
     cols = per_row;
     W = per_row * P;
     H = (n + per_row - 1) / per_row * P;
+    {
+        RECT c;
+        GetClientRect(wnd, &c);
+        if (c.right < W || c.bottom < H) { printf("the window is %ldx%ld, not %dx%d\n", c.right, c.bottom, W, H); return 2; }
+    }
     for (i = 0; i < n; i++) {
         GLenum e;
         if (only >= 0 && i != only) continue;

@@ -1111,6 +1111,8 @@ impl Ctx {
             }
             GL_LINES => {
                 for i in (0..n / 2).map(|i| i * 2) {
+                    // Each starts the stipple pattern anew.
+                    self.stipple_count = 0.0;
                     self.line(v[i], v[i + 1]);
                 }
             }
@@ -1226,6 +1228,7 @@ impl Ctx {
         // glPolygonMode: outlines or corners instead of filling.
         match self.polygon_mode[!front as usize] {
             GL_LINE => {
+                self.stipple_count = 0.0;
                 for i in 0..input.len() {
                     let (mut a, mut b) = (input[i], input[(i + 1) % input.len()]);
                     if back {
@@ -2024,7 +2027,7 @@ pub extern "system" fn glBegin(mode: u32) {
             if c.fbo_status(fbo) != 0x8CD5 {
                 c.err(GL_INVALID_FRAMEBUFFER);
             }
-            c.x.imm_slots = c.modern(mode == GL_POINTS).then(|| c.immediate_slots());
+            c.x.imm_slots = c.modern(mode).then(|| c.immediate_slots());
             c.x.imm.clear();
             c.select.line_reset = true;
             c.stipple_count = 0.0;
@@ -2146,7 +2149,7 @@ fn rect(x1: f32, y1: f32, x2: f32, y2: f32) {
     legacy!();
     rec!(rect(x1, y1, x2, y2));
     outside(|c| {
-        if c.modern(false) {
+        if c.modern(GL_POLYGON) {
             c.x.imm_slots = Some(c.immediate_slots());
             c.x.imm.clear();
             for (x, y) in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)] {

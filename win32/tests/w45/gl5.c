@@ -28,7 +28,7 @@ F(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap) F(PFNGLTRANSFORMFEEDBACKVARYINGSPRO
 F(PFNGLENDTRANSFORMFEEDBACKPROC, glEndTransformFeedback) F(PFNGLGENQUERIESPROC, glGenQueries) F(PFNGLBEGINQUERYPROC, glBeginQuery) F(PFNGLENDQUERYPROC, glEndQuery) \
 F(PFNGLGETQUERYOBJECTUIVPROC, glGetQueryObjectuiv) F(PFNGLBEGINCONDITIONALRENDERPROC, glBeginConditionalRender) F(PFNGLENDCONDITIONALRENDERPROC, glEndConditionalRender) \
 F(PFNGLDRAWARRAYSINSTANCEDPROC, glDrawArraysInstanced) F(PFNGLDRAWELEMENTSINSTANCEDPROC, glDrawElementsInstanced) F(PFNGLPRIMITIVERESTARTINDEXPROC, glPrimitiveRestartIndex) \
-F(PFNGLTEXBUFFERPROC, glTexBuffer) F(PFNGLGETUNIFORMBLOCKINDEXPROC, glGetUniformBlockIndex) F(PFNGLUNIFORMBLOCKBINDINGPROC, glUniformBlockBinding) \
+F(PFNGLTEXBUFFERPROC, glTexBuffer) F(PFNGLCOMPRESSEDTEXIMAGE2DPROC, glCompressedTexImage2D) F(PFNGLGETUNIFORMBLOCKINDEXPROC, glGetUniformBlockIndex) F(PFNGLUNIFORMBLOCKBINDINGPROC, glUniformBlockBinding) \
 F(PFNGLGETACTIVEUNIFORMBLOCKIVPROC, glGetActiveUniformBlockiv) F(PFNGLGETACTIVEUNIFORMSIVPROC, glGetActiveUniformsiv) F(PFNGLGETUNIFORMINDICESPROC, glGetUniformIndices) \
 F(PFNGLGETSTRINGIPROC, glGetStringi) F(PFNGLBINDFRAGDATALOCATIONPROC, glBindFragDataLocation) F(PFNGLENABLEIPROC, glEnablei) F(PFNGLDISABLEIPROC, glDisablei) \
 F(PFNGLCOLORMASKIPROC, glColorMaski) F(PFNGLGETINTEGERI_VPROC, glGetIntegeri_v) F(PFNGLTEXPARAMETERIIVPROC, glTexParameterIiv)
@@ -211,7 +211,7 @@ static void p_msaa(void)
     static const float tri[] = { -0.9f, -0.8f, 1, 0.3f, 0.1f,  0.8f, -0.3f, 0.2f, 1, 0.3f,  -0.2f, 0.9f, 0.3f, 0.4f, 1,
                                  -0.5f, -0.9f, 1, 1, 0,  0.9f, 0.7f, 1, 0, 1,  0.7f, 0.85f, 0, 1, 1 };
     if (!p) {
-        p = program("in vec2 pos; in vec3 col; out vec3 c; void main() { c = col; gl_Position = vec4(pos, pos.x * 0.5, 1.0); }", "in vec3 c; out vec4 o; void main() { o = vec4(c, 1.0); }");
+        p = program("in vec2 pos; in vec3 col; out vec3 c; void main() { c = col; gl_Position = vec4(pos, col.b - 0.5, 1.0); }", "in vec3 c; out vec4 o; void main() { o = vec4(c, 1.0); }");
         glGenVertexArrays(1, &v);
         glBindVertexArray(v);
         buffer(GL_ARRAY_BUFFER, tri, sizeof tri);
@@ -405,10 +405,9 @@ static void p_formats(void)
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8_SNORM, 4, 4, 0, GL_RGB, GL_FLOAT, px);
         t[4] = texture(GL_TEXTURE_2D, GL_NEAREST);
         {
-            /* A red-green compressed one, packed from plain pixels. */
-            unsigned char rg[16][2];
-            for (x = 0; x < 16; x++) { rg[x][0] = x * 17; rg[x][1] = x & 1 ? 200 : 60; }
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RG_RGTC2, 4, 4, 0, GL_RG, GL_UNSIGNED_BYTE, rg);
+            /* A red-green compressed one: a block of eight levels, one of six. */
+            static const unsigned char rg[16] = { 250, 10, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA, 40, 220, 0x05, 0x39, 0x77, 0xFA, 0xC6, 0x88 };
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RG_RGTC2, 4, 4, 0, 16, rg);
         }
         for (x = 0; x < 16; x++) one[x / 4][x % 4] = x / 15.0f;
         t[5] = texture(GL_TEXTURE_RECTANGLE, GL_LINEAR);

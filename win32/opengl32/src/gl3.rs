@@ -41,7 +41,18 @@ pub enum List<'a> {
 
 impl Ctx {
     /// Whether GL 1.1's path draws what's set, the way it always has.
-    fn classic(&mut self, kind_points: bool) -> bool {
+    fn classic(&mut self, mode: u32) -> bool {
+        // What the primitives are drawn as: points, lines, filled.
+        let as_mode = |m: u32| (m - 0x1B00) as usize;
+        let kinds = match mode {
+            0 => [0; 2],
+            1..=3 => [1; 2],
+            _ => self.polygon_mode.map(as_mode),
+        };
+        if kinds.iter().any(|&k| self.on([0x0B10, 0x0B20, 0x0B41][k])) {
+            return false;
+        }
+        let kind_points = mode == 0;
         let x = &self.x;
         let s = &x.s;
         if x.prog != 0 || x.draw_fbo != 0 || x.running[..4] != [0; 4] || x.tf.is_some() {
@@ -91,8 +102,8 @@ impl Ctx {
 
     /// Whether the shader engine draws the next primitives. Selection and
     /// feedback stay with GL 1.1's path.
-    pub(crate) fn modern(&mut self, points: bool) -> bool {
-        self.select.mode == select::GL_RENDER && !self.classic(points)
+    pub(crate) fn modern(&mut self, mode: u32) -> bool {
+        self.select.mode == select::GL_RENDER && !self.classic(mode)
     }
 
     // -----| programs |-----
@@ -376,6 +387,8 @@ impl Ctx {
             coverage: self.on(0x80A0).then_some(self.x.s.coverage),
             sample_mask: if self.on(0x8E51) { self.x.s.sample_mask as u8 } else { 15 },
             stipple: (self.on(GL_POLYGON_STIPPLE) && !self.x.core).then_some(self.poly_stipple),
+            dash: (self.on(GL_LINE_STIPPLE) && !self.x.core).then(|| (self.line_stipple[1], self.line_stipple[0].clamp(1, 256) as i64)),
+            smooth: if ms { [false; 3] } else { [self.on(0x0B10) && !sprite && !self.x.core, self.on(0x0B20), self.on(0x0B41)] },
             upper_left: fs.as_ref().is_some_and(|f| f.c.upper_left),
             pixel_center: fs.as_ref().is_some_and(|f| f.c.pixel_center),
             ms,
@@ -404,6 +417,10 @@ impl Ctx {
             offset: [self.poly_offset[0] as f64, self.poly_offset[1] as f64],
             offset_on: [self.on(GL_POLYGON_OFFSET_POINT), self.on(GL_POLYGON_OFFSET_LINE), self.on(GL_POLYGON_OFFSET_FILL)],
             line_width: self.line_width,
+            strips: match &p.gs {
+                Some(g) => g.c.gs.output == Some(3),
+                None => matches!(mode, 2 | 3 | 11),
+            },
             point_size: self.point_size,
             point_range: [self.x.s.point.min.max(1.0), self.x.s.point.max.clamp(1.0, 256.0)],
             program_size: atten || self.on(PROGRAM_SIZE),
@@ -777,7 +794,7 @@ impl Ctx {
         self.x.sampler[0] = 0;
         self.polygon_mode = [GL_FILL; 2];
         self.depth_range = [0.0, 1.0];
-        self.caps.retain(|c| !matches!(*c, GL_CULL_FACE | GL_POLYGON_STIPPLE | GL_POLYGON_OFFSET_FILL) && !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 8).contains(c));
+        self.caps.retain(|c| !matches!(*c, GL_CULL_FACE | GL_POLYGON_STIPPLE | GL_POLYGON_OFFSET_FILL | 0x0B41) && !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 8).contains(c));
         // Window coordinates over a viewport of a size of its own.
         self.viewport = [0, 0, 8192, 8192];
         let z = self.raster.win[2] * 2.0 - 1.0;
@@ -869,7 +886,7 @@ impl Ctx {
         if recording() {
             return self.record_elements(mode, first as usize..first as usize + count as usize);
         }
-        if instances == 1 && mode <= GL_POLYGON && !self.modern(mode == 0) {
+        if instances == 1 && mode <= GL_POLYGON && !self.modern(mode) {
             return self.draw_elements(mode, first as usize..first as usize + count as usize);
         }
         self.engine(mode, List::Run(first as u32, count as u32), instances as u32, &|c, a| c.fetch(a));
@@ -912,7 +929,7 @@ impl Ctx {
         if recording() {
             return self.record_elements(mode, ix.into_iter().map(|i| i as usize));
         }
-        if instances == 1 && mode <= GL_POLYGON && !self.modern(mode == 0) {
+        if instances == 1 && mode <= GL_POLYGON && !self.modern(mode) {
             return self.draw_elements(mode, ix.into_iter().map(|i| i as usize));
         }
         self.engine(mode, List::Index(&ix), instances as u32, &|c, a| c.fetch(a));

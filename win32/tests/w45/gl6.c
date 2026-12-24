@@ -104,14 +104,6 @@ static GLuint texture(GLenum target, GLenum filter)
     glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return t;
 }
-static GLuint target2d(GLuint fbo, GLenum at, GLint ifmt, GLenum fmt, GLenum type, int size)
-{
-    GLuint t = texture(GL_TEXTURE_2D, GL_NEAREST);
-    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, size, size, 0, fmt, type, NULL);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, at, GL_TEXTURE_2D, t, 0);
-    return t;
-}
 static void complete(const char *what)
 {
     GLenum s = glCheckFramebufferStatus(GL_FRAMEBUFFER);

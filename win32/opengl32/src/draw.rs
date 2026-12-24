@@ -354,6 +354,8 @@ pub struct Setup<'a> {
     pub offset: [f64; 2],
     pub offset_on: [bool; 3],
     pub line_width: f32,
+    /// Lines come from strips: the stipple goes on from one to the next.
+    pub strips: bool,
     pub point_size: f32,
     pub point_range: [f32; 2],
     pub program_size: bool,
@@ -631,37 +633,84 @@ struct Sink {
     planes: Vec<[f32; 3]>,
 }
 
+/// Pixels along a line.
+fn steps(a: &Win, b: &Win) -> i64 {
+    ((b.x - a.x).abs().max((b.y - a.y).abs()) + 128) / 256
+}
+
 impl Setup<'_> {
     fn go(&self, data: &[u32], rec: &Rec, prims: &[P]) {
         let r = self.raster.as_ref().unwrap();
         const TASK: usize = 512;
         let tasks = prims.len().div_ceil(TASK);
+        let phases = self.phases(data, rec, prims);
         struct Res(Vec<UnsafeCell<Sink>>);
         unsafe impl Sync for Res {}
         // A part at a time, so memory stays bounded.
-        for part in prims.chunks(TASK * 128) {
+        for (base, part) in prims.chunks(TASK * 128).enumerate().map(|(i, p)| (i * TASK * 128, p)) {
             let tasks = tasks.min(part.len().div_ceil(TASK));
             let res = Res((0..tasks).map(|_| UnsafeCell::new(Sink { prims: Vec::new(), planes: Vec::new() })).collect());
             let res = &res;
             pool::run(tasks, &|t, _| {
                 let s = unsafe { &mut *res.0[t].get() };
-                for p in &part[t * TASK..((t + 1) * TASK).min(part.len())] {
-                    self.prim(data, rec, p, s);
+                for (i, p) in part.iter().enumerate().take((t + 1) * TASK).skip(t * TASK) {
+                    self.prim(data, rec, p, phases.get(base + i).copied().unwrap_or(0), s);
                 }
             });
             let mut all = Sink { prims: Vec::new(), planes: Vec::new() };
             for s in &res.0 {
                 let s = unsafe { &mut *s.get() };
-                let base = all.planes.len() as u32;
+                let at = all.planes.len() as u32;
                 if all.prims.is_empty() {
                     core::mem::swap(&mut all, s);
                 } else {
                     all.planes.append(&mut s.planes);
-                    all.prims.extend(s.prims.iter().map(|p| Prim { planes: p.planes + base, ..*p }));
+                    all.prims.extend(s.prims.iter().map(|p| Prim { planes: p.planes + at, ..*p }));
                 }
             }
             rast::draw(r, &all.prims, &all.planes);
         }
+    }
+
+    /// Where the line stipple is at each line's start, if there is one: it
+    /// counts the pixels drawn since the strip's start.
+    fn phases(&self, data: &[u32], rec: &Rec, prims: &[P]) -> Vec<i64> {
+        if self.raster.as_ref().is_none_or(|r| r.dash.is_none()) || prims[0].n == 1 {
+            return Vec::new();
+        }
+        let n = rec.regs.len();
+        if prims[0].n == 3 {
+            if !self.polygon_mode.contains(&0x1B01) {
+                return Vec::new();
+            }
+            // Outlines: on through the triangles a polygon was cut into.
+            let mut at = 0;
+            return prims.iter().map(|p| {
+                if p.edges & 1 != 0 {
+                    at = 0;
+                }
+                let phase = at;
+                let w = p.v.map(|v| self.window(self.vertex(data, n, v)));
+                at += (0..3).filter(|i| p.edges >> i & 1 != 0).map(|i| steps(&w[i], &w[(i + 1) % 3])).sum::<i64>();
+                phase
+            }).collect();
+        }
+        let cuts = self.planes(rec);
+        let (mut at, mut last) = (0, u32::MAX);
+        prims.iter().map(|p| {
+            if !self.strips || p.v[0] != last {
+                at = 0;
+            }
+            last = p.v[1];
+            let phase = at;
+            if self.strips {
+                let (a, b) = (self.vertex(data, n, p.v[0]).to_vec(), self.vertex(data, n, p.v[1]).to_vec());
+                if let Some((a, b)) = self.cut_line(rec, &cuts, a, b) {
+                    at += steps(&self.window(&a), &self.window(&b));
+                }
+            }
+            phase
+        }).collect()
     }
 
     fn vertex<'d>(&self, data: &'d [u32], n: usize, v: u32) -> &'d [f32] {
@@ -720,7 +769,7 @@ impl Setup<'_> {
         }
     }
 
-    fn prim(&self, data: &[u32], rec: &Rec, p: &P, out: &mut Sink) {
+    fn prim(&self, data: &[u32], rec: &Rec, p: &P, phase: i64, out: &mut Sink) {
         let n = rec.regs.len();
         let pv = self.vertex(data, n, p.pv);
         let layer = rec.layer.map_or(0, |s| pv[s].to_bits());
@@ -738,14 +787,14 @@ impl Setup<'_> {
             2 => {
                 let (a, b) = (self.vertex(data, n, p.v[0]).to_vec(), self.vertex(data, n, p.v[1]).to_vec());
                 if let Some((a, b)) = self.cut_line(rec, &cuts, a, b) {
-                    self.line(rec, &a, &b, pv, layer, p.id, true, 0.0, out);
+                    self.line(rec, &a, &b, pv, layer, p.id, true, 0.0, phase, out);
                 }
             }
             _ => {
                 let vs = [self.vertex(data, n, p.v[0]), self.vertex(data, n, p.v[1]), self.vertex(data, n, p.v[2])];
                 let inside = cuts.iter().all(|&c| vs.iter().all(|v| self.dist(rec, c, v) >= 0.0));
                 if inside {
-                    return self.polygon(rec, &vs, &[p.edges & 1 != 0, p.edges & 2 != 0, p.edges & 4 != 0], pv, layer, p.id, out);
+                    return self.polygon(rec, &vs, &[p.edges & 1 != 0, p.edges & 2 != 0, p.edges & 4 != 0], pv, layer, p.id, phase, out);
                 }
                 // (vertex, whether the side after it is the polygon's own)
                 let mut poly: Vec<(Vx, bool)> = vs.iter().enumerate().map(|(i, v)| (v.to_vec(), p.edges >> i & 1 != 0)).collect();
@@ -777,7 +826,7 @@ impl Setup<'_> {
                 }
                 let v: Vec<&[f32]> = poly.iter().map(|p| &p.0[..]).collect();
                 let e: Vec<bool> = poly.iter().map(|p| p.1).collect();
-                self.polygon(rec, &v, &e, pv, layer, p.id, out);
+                self.polygon(rec, &v, &e, pv, layer, p.id, phase, out);
             }
         }
     }
@@ -802,7 +851,8 @@ impl Setup<'_> {
         Some((if t0 > 0.0 { at(t0) } else { a.clone() }, if t1 < 1.0 { at(t1) } else { b.clone() }))
     }
 
-    fn polygon(&self, rec: &Rec, vs: &[&[f32]], edges: &[bool], pv: &[f32], layer: u32, id: u32, out: &mut Sink) {
+    #[allow(clippy::too_many_arguments)]
+    fn polygon(&self, rec: &Rec, vs: &[&[f32]], edges: &[bool], pv: &[f32], layer: u32, id: u32, mut phase: i64, out: &mut Sink) {
         let w: Vec<Win> = vs.iter().map(|v| self.window(v)).collect();
         let mut area = 0i64;
         for i in 0..w.len() {
@@ -849,7 +899,8 @@ impl Setup<'_> {
             0x1B01 => {
                 for i in 0..vs.len() {
                     if edges[i] {
-                        self.line(rec, vs[i], vs[(i + 1) % vs.len()], pv, layer, id, front, off, out);
+                        self.line(rec, vs[i], vs[(i + 1) % vs.len()], pv, layer, id, front, off, phase, out);
+                        phase += steps(&w[i], &w[(i + 1) % w.len()]);
                     }
                 }
             }
@@ -947,7 +998,7 @@ impl Setup<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn line(&self, rec: &Rec, a: &[f32], b: &[f32], pv: &[f32], layer: u32, id: u32, front: bool, off: f64, out: &mut Sink) {
+    fn line(&self, rec: &Rec, a: &[f32], b: &[f32], pv: &[f32], layer: u32, id: u32, front: bool, off: f64, phase: i64, out: &mut Sink) {
         let r = self.raster.as_ref().unwrap();
         let (wa, wb) = (self.window(a), self.window(b));
         let (dx, dy) = (wb.x - wa.x, wb.y - wa.y);
@@ -957,7 +1008,7 @@ impl Setup<'_> {
         let fl = |x: i64| x as f64 / 256.0;
         let steep = dy.abs() > dx.abs();
         let planes = out.planes.len() as u32;
-        let wide = r.ms;
+        let wide = r.ms || r.smooth[1];
         // Along the line: the longer axis's gradient (a wide multisampled
         // one is a rectangle: along the line itself).
         let len2 = fl(dx) * fl(dx) + fl(dy) * fl(dy);
@@ -976,7 +1027,8 @@ impl Setup<'_> {
             out.planes.push(p);
         }
         let width = ((self.line_width + 0.5) as i64).max(1);
-        let m = width as i32 / 2 + 1;
+        let half = (self.line_width.max(1.0) * 128.0) as i64;
+        let m = (width as i32 / 2 + 1).max(half as i32 / 256 + 2);
         let (x0, x1, y0, y1) = (wa.x.min(wb.x), wa.x.max(wb.x), wa.y.min(wb.y), wa.y.max(wb.y));
         let px = |v: i64| v.div_euclid(256) as i32;
         let base = Prim {
@@ -987,13 +1039,13 @@ impl Setup<'_> {
             x0: fl(wa.x) as f32,
             y0: fl(wa.y) as f32,
             bx: self.inside([px(x0) - m, px(y0) - m, px(x1) + m + 1, px(y1) + m + 1]),
-            e: [[wa.x, wa.y, 0], [wb.x, wb.y, 0], [width, 0, 0]],
+            e: [[wa.x, wa.y, phase], [wb.x, wb.y, 0], [width, half, 0]],
             z: plane(wa.z + off, wb.z + off),
             w: f3(plane(wa.w as f64, wb.w as f64)),
             flat_w: wa.w == wb.w,
             planes,
         };
-        if !wide {
+        if !r.ms || r.dash.is_some() {
             out.prims.push(base);
             return;
         }
@@ -1024,7 +1076,7 @@ impl Setup<'_> {
         };
         let size = if size > 0.0 { size.max(self.point_range[0]).min(self.point_range[1]) } else { self.point_range[0] };
         // Without sprites or multisampling, whole pixels.
-        let size = if self.sprite || r.ms { size } else { ((size + 0.5) as i32).max(1) as f32 };
+        let size = if self.sprite || r.ms || r.smooth[0] { size } else { ((size + 0.5) as i32).max(1) as f32 };
         let half = (size * 128.0) as i64;
         let planes = out.planes.len() as u32;
         let g = 1.0 / size;

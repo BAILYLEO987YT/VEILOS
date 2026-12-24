@@ -601,10 +601,103 @@ static void p_mixed(void)
     }
 }
 
+/* A fan of lines, the last ones through a program. */
+static void fan(float cx, float cy, float r, GLuint p)
+{
+    int i;
+    glBegin(GL_LINES);
+    for (i = 0; i < 12; i++) {
+        float a = i * 0.5236f + 0.13f;
+        glColor4f(1, 0.4f + i * 0.05f, 0.3f, 1);
+        glVertex2f(cx + cosf(a) * r * 0.2f, cy + sinf(a) * r * 0.2f);
+        glVertex2f(cx + cosf(a) * r, cy + sinf(a) * r);
+    }
+    glEnd();
+    glUseProgram(p);
+    glBegin(GL_LINE_LOOP);
+    for (i = 0; i < 9; i++) {
+        glColor4f(0.3f, 0.9f, 0.4f + i * 0.06f, 1);
+        glVertex2f(cx + cosf(i * 0.698f) * r * 1.08f, cy + sinf(i * 0.698f) * r * 1.08f);
+    }
+    glEnd();
+    glUseProgram(0);
+}
+static GLuint plain_color(void)
+{
+    static GLuint p;
+    if (!p) p = program("void main() { gl_FrontColor = gl_Color; gl_Position = ftransform(); }", "void main() { gl_FragColor = gl_Color; }");
+    return p;
+}
+static void p_smooth(void)
+{
+    int i;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_LINE_SMOOTH);
+    glLineWidth(1);
+    fan(-0.5f, 0.5f, 0.42f, plain_color());
+    glLineWidth(3.5f);
+    fan(0.5f, 0.5f, 0.42f, plain_color());
+}
+/* Points and triangles, antialiased, by the light they give together. (Not
+ * against Mesa's pixels: its software renderer gives a smooth point's
+ * middle full alpha whatever its colour, and fails the first of these.) */
+static double light(void)
+{
+    static unsigned char px[P * P * 4];
+    double s = 0;
+    int i;
+    glReadPixels(0, 0, P, P, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    for (i = 0; i < P * P; i++) s += px[i * 4] / 255.0;
+    glClear(GL_COLOR_BUFFER_BIT);
+    return s;
+}
+static void covered(void)
+{
+    double a;
+    glViewport(0, 0, P, P);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColor4f(1, 1, 1, 0.5f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glEnable(GL_POINT_SMOOTH);
+    glPointSize(9.6f);
+    glBegin(GL_POINTS); glVertex2f(0.013f, 0.027f); glEnd();
+    a = light();
+    printf("a smooth point: %s\n", fabs(a - 0.5 * 3.14159 * 4.8 * 4.8) < 0.8 ? "covers what it should" : "wrong");
+    glDisable(GL_POINT_SMOOTH);
+    glEnable(GL_POLYGON_SMOOTH);
+    glBegin(GL_TRIANGLES); glVertex2f(-0.713f, -0.611f); glVertex2f(0.829f, -0.237f); glVertex2f(-0.131f, 0.777f); glEnd();
+    a = light();
+    printf("a smooth triangle: %s\n", fabs(a - 128 / 255.0 * 0.5 * (1.542 * 1.388 - 0.582 * 0.374) * 48 * 48) < 4 ? "covers what it should" : "wrong");
+    glDisable(GL_POLYGON_SMOOTH);
+    glDisable(GL_BLEND);
+}
+static void p_stipple(void)
+{
+    glEnable(GL_LINE_STIPPLE);
+    glLineStipple(1, 0x0F0F);
+    fan(-0.5f, 0.5f, 0.42f, plain_color());
+    glLineStipple(3, 0x2727);
+    glLineWidth(3);
+    glUseProgram(plain_color());
+    fan(0.5f, 0.5f, 0.42f, plain_color());
+    glLineWidth(1);
+    glLineStipple(2, 0x3333);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    glUseProgram(plain_color());
+    glColor3f(1, 1, 0.5f);
+    glRectf(-0.9f, -0.9f, -0.1f, -0.2f);
+    glUseProgram(0);
+    glRectf(0.1f, -0.9f, 0.9f, -0.2f);
+}
+
 static Panel panels[] = {
     { "per-pixel lighting", p_light }, { "loops and derivatives", p_procedural }, { "cube maps", p_cube }, { "3D textures and wrapping", p_volume },
     { "combiners", p_combine }, { "sprites, fog and highlights", p_fixed }, { "shadow map", p_shadow }, { "stencil and blending", p_blend },
     { "uniforms and attributes", p_uniforms }, { "vertex textures and bones", p_vtf }, { "compressed and sRGB", p_formats }, { "lists and sides", p_mixed },
+    { "smooth lines", p_smooth }, { "stippled lines", p_stipple },
 };
 
 static void begin(int n, int x, int y)
@@ -651,7 +744,7 @@ int main(int argc, char **argv)
     GLenum type;
     char name[64];
     float f[4];
-    if (!start(0, 0, 0, 4 * P, 3 * P)) { printf("no context\n"); return 2; }
+    if (!start(0, 0, 0, 4 * P, 4 * P)) { printf("no context\n"); return 2; }
     sscanf((const char *)glGetString(GL_VERSION), "%d.%d", &major, &minor);
     printf("version at least 2.1: %s\n", major * 10 + minor >= 21 ? "yes" : "no");
     if (major * 10 + minor < 21) return 2;
@@ -713,10 +806,11 @@ int main(int argc, char **argv)
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         glDeleteBuffers(1, &b);
     }
+    covered();
     printf("errors left: 0x%x\n", glGetError());
     make_sphere();
     glPushAttrib(GL_ALL_ATTRIB_BITS);
-    r = run(argc, argv, beside(path, argv[0], "gl4.ref"), panels, 12, 4, begin, finish);
+    r = run(argc, argv, beside(path, argv[0], "gl4.ref"), panels, 14, 4, begin, finish);
     SwapBuffers(dc);
     printf("errors at the end: 0x%x\n", glGetError());
     return r;
