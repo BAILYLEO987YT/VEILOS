@@ -588,7 +588,7 @@ pub fn query_event(proc: &Process, h: u64, class: u64, out: u64, length: u64, re
     if class != 0 {
         return status::INVALID_INFO_CLASS;
     }
-    answer(out, length, ret, e.auto_reset as i32, e.signaled.load(Ordering::Acquire) as i32)
+    answer(out, length, ret, e.auto_reset as i32, e.is_signaled() as i32)
 }
 
 /// NtQuerySemaphore(h, SemaphoreBasicInformation, info*, length, ret*): count, maximum.
@@ -631,7 +631,7 @@ pub fn set_timer(proc: &Process, h: u64, due: u64) -> NtStatus {
     } else {
         (d as u64).saturating_sub(crate::nt::kusd::system_time()).div_ceil(10_000)
     };
-    let was = t.fired.swap(false, Ordering::AcqRel);
+    let was = t.fired.put(false);
     t.period.store(period.max(0) as u32, Ordering::Release);
     t.due.store((now + ms).max(1), Ordering::Release);
     crate::sched::futex::wake(crate::nt::io::key_of(&t.due), u32::MAX);
