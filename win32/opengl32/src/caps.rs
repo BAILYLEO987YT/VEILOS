@@ -322,7 +322,7 @@ fn get(name: u32, out: &mut [f64; 16]) -> usize {
             0x0D33 => one(out, tex::MAX_SIZE as f64),
             0x0D36 | 0x0D38 | 0x0D39 => one(out, STACK_DEPTH as f64),
             0x0D52..=0x0D54 => one(out, 8.0),
-            0x0D55 => one(out, 0.0),
+            0x0D55 => one(out, if c.x.alpha { 8.0 } else { 0.0 }),
             0x0D56 => one(out, 24.0),
             0x0D57 => one(out, 8.0),
             0x0B21 => one(out, c.line_width as f64),

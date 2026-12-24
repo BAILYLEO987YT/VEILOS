@@ -20,7 +20,9 @@ use crate::*;
 pub struct Win {
     pub w: i32,
     pub h: i32,
-    /// Top row first: 0x00RRGGBB, 24-bit depth, stencil.
+    /// The colours have alpha.
+    pub alpha: bool,
+    /// Top row first: 0x00RRGGBB (0xAARRGGBB), 24-bit depth, stencil.
     pub color: Vec<u32>,
     pub depth: Vec<u32>,
     pub stencil: Vec<u8>,
@@ -57,9 +59,9 @@ fn upload(h: u64, a: &TexArgs) -> u64 {
 }
 
 impl Win {
-    pub fn new(w: i32, h: i32) -> Win {
+    pub fn new(w: i32, h: i32, alpha: bool) -> Win {
         let n = w as usize * h as usize;
-        Win { w, h, color: vec![0; n], depth: vec![0xFF_FFFF; n], stencil: vec![0; n] }
+        Win { w, h, alpha, color: vec![0; n], depth: vec![0xFF_FFFF; n], stencil: vec![0; n] }
     }
 
     fn surf(&mut self, k: K) -> Surf {
@@ -68,13 +70,13 @@ impl Win {
         let (p, f, base) = match k {
             K::D24 => (unsafe { self.depth.as_mut_ptr().add(last) } as *mut u8, Fmt::new(K::D24, 1), Base::Depth),
             K::Stencil => (unsafe { self.stencil.as_mut_ptr().add(last) }, Fmt::new(K::Stencil, 1), Base::Stencil),
-            _ => (unsafe { self.color.as_mut_ptr().add(last) } as *mut u8, Fmt::new(K::Bgrx, 4), Base::Rgb),
+            _ => (unsafe { self.color.as_mut_ptr().add(last) } as *mut u8, Fmt::new(k, 4), if k == K::Bgra { Base::Rgba } else { Base::Rgb }),
         };
         Surf { p, row: -((w * f.size()) as isize), layer: 0, layers: 1, f, base, w: self.w, h: self.h, samples: 1, srgb: false, cube: None }
     }
     /// Colour, depth, stencil.
     pub fn surfaces(&mut self) -> [Surf; 3] {
-        [self.surf(K::Bgrx), self.surf(K::D24), self.surf(K::Stencil)]
+        [self.surf(if self.alpha { K::Bgra } else { K::Bgrx }), self.surf(K::D24), self.surf(K::Stencil)]
     }
 
     /// What VEIL_GPU3D does to a target.
@@ -164,7 +166,7 @@ impl Ctx {
             return;
         }
         self.flush();
-        let mut w = Win::new(self.w, self.h);
+        let mut w = Win::new(self.w, self.h, self.x.alpha);
         let r = ReadArgs { x: 0, y: 0, w: self.w, h: self.h, dst: w.color.as_mut_ptr() as u64, stride: self.w as i64 * 4 };
         let px = |which: u32, p: *mut u32| PixelArgs { x: 0, y: 0, w: self.w, h: self.h, ptr: p as u64, stride: self.w as i64 * 4, which, mask: 0, scissor: [0; 4] };
         let mut st = vec![0u32; w.stencil.len()];

@@ -55,7 +55,7 @@ impl Ctx {
         let kind_points = mode == 0;
         let x = &self.x;
         let s = &x.s;
-        if x.prog != 0 || x.draw_fbo != 0 || x.running[..4] != [0; 4] || x.tf.is_some() {
+        if x.alpha || x.prog != 0 || x.draw_fbo != 0 || x.running[..4] != [0; 4] || x.tf.is_some() {
             return false;
         }
         let b = &s.blend[0];
@@ -689,10 +689,9 @@ impl Ctx {
         }
         if self.x.read_fbo == 0 {
             // The window's, front or back, wherever it is.
-            let one = 0x3F80_0000;
             let f = |v: u32| (v as f32 / 255.0).to_bits();
             let tr = self.transfer.clone();
-            let mut v: Vec<[u32; 4]> = self.read_color(x, y, w, h).into_iter().map(|p| [f(p >> 16 & 255), f(p >> 8 & 255), f(p & 255), one]).collect();
+            let mut v: Vec<[u32; 4]> = self.read_color(x, y, w, h).into_iter().map(|p| [f(p >> 16 & 255), f(p >> 8 & 255), f(p & 255), f(p >> 24)]).collect();
             if !tr.identity() {
                 v.iter_mut().for_each(|v| *v = tr.apply(v.map(f32::from_bits)).map(f32::to_bits));
             }

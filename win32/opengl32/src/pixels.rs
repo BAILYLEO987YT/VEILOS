@@ -244,7 +244,7 @@ impl Ctx {
         if w <= 0 || h <= 0 {
             return;
         }
-        if self.x.draw_fbo != 0 {
+        if self.x.draw_fbo != 0 || self.x.alpha {
             return self.image_fbo(x, y, w, h, img, zoom, mask);
         }
         let args = TexArgs {
@@ -292,7 +292,8 @@ impl Ctx {
     }
 
     /// The colour buffer read from (glReadBuffer): `w` x `h` pixels from
-    /// window (x, y), the first row the bottom one, 0x00RRGGBB.
+    /// window (x, y), the first row the bottom one, 0xAARRGGBB (alpha
+    /// 255 where there is none).
     pub(crate) fn read_color(&mut self, x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
         self.flush();
         let mut buf = vec![0u32; (w.max(0) * h.max(0)) as usize];
@@ -302,10 +303,11 @@ impl Ctx {
         if self.x.read_fbo != 0 {
             let ch = |v: u32| (clamp01(f32::from_bits(v)) * 255.0 + 0.5) as u32;
             if let Some(v) = self.read_texels(x, y, w, h, fmt::internal(GL_RGBA).unwrap()) {
-                buf.iter_mut().zip(v).for_each(|(b, v)| *b = ch(v[0]) << 16 | ch(v[1]) << 8 | ch(v[2]));
+                buf.iter_mut().zip(v).for_each(|(b, v)| *b = ch(v[3]) << 24 | ch(v[0]) << 16 | ch(v[1]) << 8 | ch(v[2]));
             }
             return buf;
         }
+        let solid = if self.x.alpha { 0 } else { 0xFF00_0000 };
         if self.read_front && self.double {
             // The front buffer is the frame last shown.
             for row in 0..h {
@@ -317,6 +319,7 @@ impl Ctx {
                     }
                 }
             }
+            buf.iter_mut().for_each(|p| *p |= solid);
             return buf;
         }
         let mut top = vec![0u32; (w * h) as usize];
@@ -325,6 +328,7 @@ impl Ctx {
         for row in 0..h as usize {
             buf[row * w as usize..(row + 1) * w as usize].copy_from_slice(&top[(h as usize - 1 - row) * w as usize..][..w as usize]);
         }
+        buf.iter_mut().for_each(|p| *p |= solid);
         buf
     }
 
@@ -582,9 +586,9 @@ pub extern "system" fn glCopyPixels(x: i32, y: i32, w: i32, h: i32, kind: u32) {
                 let img: Vec<u32> = c.read_color(x, y, w, h).into_iter().map(|p| {
                     let tr = &c.transfer;
                     if tr.identity() {
-                        p | 0xFF00_0000
+                        p
                     } else {
-                        let f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, 1.0];
+                        let f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, (p >> 24) as f32 / 255.0];
                         let o = tr.apply(f);
                         let ch = |v: f32| (v * 255.0 + 0.5) as u32;
                         ch(o[3]) << 24 | ch(o[0]) << 16 | ch(o[1]) << 8 | ch(o[2])
@@ -796,8 +800,7 @@ pub unsafe extern "system" fn glReadPixels(x: i32, y: i32, w: i32, h: i32, forma
         for row in 0..h {
             for col in 0..w {
                 let p = pixels[(row * w + col) as usize];
-                // The colour buffer has no alpha bits: alpha reads as 1.
-                let mut f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, 1.0];
+                let mut f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, (p >> 24) as f32 / 255.0];
                 if !identity {
                     f = tr.apply(f);
                 }
@@ -928,7 +931,7 @@ pub extern "system" fn glAccum(op: u32, value: f32) {
                         if !inside(x, y) {
                             continue;
                         }
-                        let f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, 1.0];
+                        let f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, (p >> 24) as f32 / 255.0];
                         let a = &mut c.accum[(y * w + x) as usize];
                         for k in 0..4 {
                             a[k] = if op == 0x0101 { value * f[k] } else { a[k] + value * f[k] };
@@ -940,9 +943,21 @@ pub extern "system" fn glAccum(op: u32, value: f32) {
             0x0102 => {
                 let vals: Vec<u32> = c.accum.iter().map(|a| {
                     let ch = |v: f32| (clamp01(v * value) * 255.0 + 0.5) as u32;
-                    ch(a[0]) << 16 | ch(a[1]) << 8 | ch(a[2])
+                    ch(a[3]) << 24 | ch(a[0]) << 16 | ch(a[1]) << 8 | ch(a[2])
                 }).collect();
                 c.flush();
+                if c.x.alpha {
+                    if let (Some(win), m) = (&mut c.x.win, c.color_mask) {
+                        let m = [m[2], m[1], m[0], m[3]].iter().enumerate().fold(0, |a, (i, &b)| if b && !c.draw_none { a | 0xFF << (8 * i) } else { a });
+                        for y in 0..h {
+                            for x in (0..w).filter(|&x| inside(x, y)) {
+                                let i = (y * w + x) as usize;
+                                win.color[i] = vals[i] & m | win.color[i] & !m;
+                            }
+                        }
+                    }
+                    return;
+                }
                 let pa = PixelArgs { x: 0, y: 0, w, h, ptr: vals.as_ptr() as u64, stride: w as i64 * 4, which: 0, mask: c.mask_bits(), scissor: c.scissor_box() };
                 c.gpu(5, &pa);
             }

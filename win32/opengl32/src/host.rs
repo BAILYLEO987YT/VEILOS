@@ -42,9 +42,9 @@ pub unsafe extern "system" fn VeilGdiDcSize(hdc: u64, out: *mut [i32; 2]) -> i32
 
 pub unsafe extern "system" fn VeilGdiSetSwapHook(_f: usize) {}
 
-// Pixel formats: the same two as VEILOS's gdi32 (win32/gdi32/src/pixfmt.rs).
+// Pixel formats: the same as VEILOS's gdi32 (win32/gdi32/src/pixfmt.rs).
 
-const FORMATS: [u32; 2] = [0x1 | 0x4 | 0x20 | 0x40, 0x4 | 0x8 | 0x10 | 0x20 | 0x40];
+const FORMATS: [u32; 3] = [0x1 | 0x4 | 0x20 | 0x40, 0x4 | 0x8 | 0x10 | 0x20 | 0x40, 0x1 | 0x4 | 0x20 | 0x40];
 static SET: Lock<Vec<(u64, i32)>> = Lock::new(Vec::new());
 
 pub unsafe extern "system" fn ChoosePixelFormat(_hdc: u64, pfd: *const u8) -> i32 {
@@ -54,7 +54,7 @@ pub unsafe extern "system" fn ChoosePixelFormat(_hdc: u64, pfd: *const u8) -> i3
 
 pub unsafe extern "system" fn DescribePixelFormat(_hdc: u64, n: i32, size: u32, out: *mut u8) -> i32 {
     if !out.is_null() {
-        if n < 1 || n > 2 {
+        if n < 1 || n > 3 {
             return 0;
         }
         if size >= 40 {
@@ -64,13 +64,16 @@ pub unsafe extern "system" fn DescribePixelFormat(_hdc: u64, n: i32, size: u32, 
             d[4..8].copy_from_slice(&FORMATS[n as usize - 1].to_le_bytes());
             d[9] = 32;
             (d[10], d[11], d[12], d[13], d[14], d[15]) = (8, 16, 8, 8, 8, 0);
+            if n == 3 {
+                (d[16], d[17]) = (8, 24);
+            }
             d[23] = 24;
             d[24] = 8;
             (d[18], d[19], d[20], d[21], d[22]) = (64, 16, 16, 16, 16);
             unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), out, 40) };
         }
     }
-    2
+    3
 }
 
 pub unsafe extern "system" fn SetPixelFormat(hdc: u64, n: i32, _pfd: *const u8) -> i32 {

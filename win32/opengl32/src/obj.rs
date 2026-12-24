@@ -233,6 +233,9 @@ pub struct X {
     pub core: bool,
     pub forward: bool,
     pub debug: bool,
+    /// The window has alpha (gdi32's third pixel format). GL 1.1's
+    /// rasterizer can't keep it: the shader engine draws everything.
+    pub alpha: bool,
     /// The buffers are in this DLL's memory (soft.rs), and drawing beyond
     /// GL 1.1 can happen.
     pub win: Option<crate::soft::Win>,
@@ -283,7 +286,7 @@ impl X {
         X {
             core: false,
             forward: false,
-            debug: false,
+            debug: false, alpha: false,
             win: None,
             s: Saved {
                 second: [0.0, 0.0, 0.0, 1.0],
@@ -1406,7 +1409,7 @@ pub unsafe extern "system" fn glGetFramebufferAttachmentParameteriv(target: u32,
         if n == 0 {
             // The window's: its colour, depth and stencil buffers.
             bits = match at {
-                0x400..=0x405 => [8, 8, 8, 0, 0, 0, 0, 0],
+                0x400..=0x405 => [8, 8, 8, if c.x.alpha { 8 } else { 0 }, 0, 0, 0, 0],
                 0x1801 | 0x8D00 => [0, 0, 0, 0, 0, 0, 24, 0],
                 0x1802 | 0x8D20 => [0, 0, 0, 0, 0, 0, 0, 8],
                 _ => return c.err(GL_INVALID_ENUM),

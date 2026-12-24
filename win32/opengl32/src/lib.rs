@@ -1301,7 +1301,7 @@ impl Ctx {
         }
         self.flush();
         if self.x.win.is_some() {
-            self.x.win = Some(soft::Win::new(s[0], s[1]));
+            self.x.win = Some(soft::Win::new(s[0], s[1], self.x.alpha));
             (self.w, self.h) = (s[0], s[1]);
             return;
         }
@@ -1404,18 +1404,19 @@ pub(crate) fn create_context(hdc: u64, share: *mut Share) -> u64 {
         return 0;
     }
     let format = unsafe { GetPixelFormat(hdc) };
+    let double = matches!(format, 1 | 3);
     let share = if share.is_null() {
         Box::into_raw(Box::new(Share::new()))
     } else {
         unsafe { (*share).refs.fetch_add(1, core::sync::atomic::Ordering::AcqRel) };
         share
     };
-    let ctx = Box::new(Ctx {
+    let mut ctx = Box::new(Ctx {
         hdc,
         target,
         w,
         h,
-        double: format == 1,
+        double,
         made_current: false,
         matrix_mode: GL_MODELVIEW,
         stacks: core::array::from_fn(|_| vec![IDENTITY]),
@@ -1478,7 +1479,7 @@ pub(crate) fn create_context(hdc: u64, share: *mut Share) -> u64 {
         temp_textures: Vec::new(),
         draw_none: false,
         draw_front: false,
-        read_front: format != 1,
+        read_front: !double,
         front: Vec::new(),
         accum: Vec::new(),
         clear_accum: [0.0; 4],
@@ -1490,6 +1491,10 @@ pub(crate) fn create_context(hdc: u64, share: *mut Share) -> u64 {
         swap_interval: 1,
         frame: Vec::new(),
     });
+    if format == 3 {
+        ctx.x.alpha = true;
+        ctx.migrate();
+    }
     let p = Box::into_raw(ctx) as usize;
     CONTEXTS.lock().push(p);
     p as u64
@@ -1712,10 +1717,17 @@ pub extern "system" fn glClear(mask: u32) {
             return;
         }
         c.flush();
+        if c.on(0x8C89) || c.skipped() {
+            return;
+        }
         if c.x.draw_fbo != 0 {
             return c.clear_fbo(mask);
         }
-        if c.on(0x8C89) || c.skipped() {
+        if c.x.alpha {
+            c.clear_fbo(mask);
+            if mask & 0x200 != 0 {
+                c.clear_accum_buffer();
+            }
             return;
         }
         let ch = |v: f32| (clamp01(v) * 255.0 + 0.5) as u32;

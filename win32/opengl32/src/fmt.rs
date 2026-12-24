@@ -22,6 +22,8 @@ pub enum K {
     Rgb10A2, Rgb10A2ui, Rg11b10, Rgb9e5,
     /// The window's colour, 0x00RRGGBB (no alpha: it reads 1).
     Bgrx,
+    /// The same with alpha on top.
+    Bgra,
     /// Depth: 24 bits in 32, and a float; stencil bytes on their own.
     D24, D32f, Stencil,
 }
@@ -58,7 +60,7 @@ impl Fmt {
     }
     /// Colours are clamped when written.
     pub const fn normalized(self) -> bool {
-        matches!(self.k, K::U8 | K::S8 | K::U16 | K::S16 | K::Srgb | K::Rgb10A2 | K::Bgrx)
+        matches!(self.k, K::U8 | K::S8 | K::U16 | K::S16 | K::Srgb | K::Rgb10A2 | K::Bgrx | K::Bgra)
     }
 }
 
@@ -354,6 +356,10 @@ pub unsafe fn load(f: Fmt, p: *const u8) -> [u32; 4] {
                 let c = |s: u32| ((v >> s & 255) as f32 * (1.0 / 255.0)).to_bits();
                 o = [c(16), c(8), c(0), one];
             }
+            K::Bgra => {
+                let v = core::ptr::read_unaligned(p as *const u32);
+                o = [16, 8, 0, 24].map(|s| ((v >> s & 255) as f32 * (1.0 / 255.0)).to_bits());
+            }
             K::D24 => o[0] = ((core::ptr::read_unaligned(p as *const u32) as f64 / 16777215.0) as f32).to_bits(),
             K::D32f => o[0] = core::ptr::read_unaligned(p as *const u32),
             K::Stencil => o[0] = *p as u32,
@@ -411,6 +417,10 @@ pub unsafe fn store(f: Fmt, p: *mut u8, c: [u32; 4], mask: u32) {
             K::Bgrx => {
                 let u = |i| unorm(fl(i), 255.0) as u32;
                 packed!(field([(16, 8), (8, 8), (0, 8), (0, 0)]), u(0) << 16 | u(1) << 8 | u(2))
+            }
+            K::Bgra => {
+                let u = |i| unorm(fl(i), 255.0) as u32;
+                packed!(field([(16, 8), (8, 8), (0, 8), (24, 8)]), u(0) << 16 | u(1) << 8 | u(2) | u(3) << 24)
             }
             K::D24 => core::ptr::write_unaligned(p as *mut u32, depth24(fl(0))),
             K::D32f => core::ptr::write_unaligned(p as *mut u32, clamp01(fl(0)).to_bits()),

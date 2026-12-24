@@ -513,6 +513,56 @@ static Panel panels[] = {
     { "interpolation and blits", p_interp },
 };
 
+/* A window that keeps alpha, as programs ask for it. */
+static void alpha_window(void)
+{
+    typedef BOOL (WINAPI *CHOOSE)(HDC, const int *, const FLOAT *, UINT, int *, UINT *);
+    void (WINAPI *pos)(GLint, GLint) = (void *)need("glWindowPos2i");
+    CHOOSE choose = (CHOOSE)need("wglChoosePixelFormatARB");
+    /* Drawn to a window, double, OpenGL, RGBA, 8 bits of each, 24 of depth. */
+    static const int want[] = { 0x2001, 1, 0x2011, 1, 0x2010, 1, 0x2013, 0x202B, 0x2015, 8, 0x2017, 8, 0x2019, 8, 0x201B, 8, 0x2022, 24, 0 };
+    HWND w = CreateWindowExA(0, "glt", "alpha", WS_POPUP, 0, 0, 64, 64, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    HDC d = GetDC(w);
+    PIXELFORMATDESCRIPTOR pfd;
+    HGLRC c;
+    UINT n = 0;
+    int f = 0;
+    GLint bits = 0;
+    unsigned char px[4][4];
+    static const unsigned char one[4] = { 10, 20, 30, 40 };
+    printf("a format with alpha: %s\n", choose(d, want, NULL, 1, &f, &n) && n ? "yes" : "no");
+    if (!n) return;
+    DescribePixelFormat(d, f, sizeof pfd, &pfd);
+    printf("set: %d\n", SetPixelFormat(d, f, &pfd));
+    c = wglCreateContext(d);
+    printf("current: %d\n", wglMakeCurrent(d, c));
+    glGetIntegerv(GL_ALPHA_BITS, &bits);
+    glClearColor(0.2f, 0.4f, 0.6f, 0.2f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(5, 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[0]);
+    /* Blended by the alpha that's there, which stays. */
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA);
+    glColorMask(1, 1, 1, 0);
+    glColor4f(1, 0, 0, 0.8f);
+    glRectf(-1, -1, 1, 1);
+    glReadPixels(5, 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[1]);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    pos(8, 8);
+    glDrawPixels(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
+    pos(12, 12);
+    glCopyPixels(8, 8, 1, 1, GL_COLOR);
+    glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[2]);
+    glReadPixels(12, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[3]);
+    printf("alpha bits: %d, cleared: %d, blended: %d %d %d %d, drawn: %d %d, copied: %d %d, error 0x%x\n", bits, px[0][3], px[1][0], px[1][1], px[1][2], px[1][3],
+        px[2][0], px[2][3], px[3][0], px[3][3], glGetError());
+    wglMakeCurrent(dc, rc);
+    wglDeleteContext(c);
+    ReleaseDC(w, d);
+    DestroyWindow(w);
+}
+
 int main(int argc, char **argv)
 {
     char path[MAX_PATH];
@@ -565,6 +615,7 @@ int main(int argc, char **argv)
         printf("blocks that differ: %s\n", ok ? "link" : "refused");
     }
     glGenVertexArrays(1, &empty_vao);
+    alpha_window();
     printf("errors left: 0x%x\n", glGetError());
     r = run(argc, argv, beside(path, argv[0], "gl5.ref"), panels, 9, 3, begin, finish);
     SwapBuffers(dc);
