@@ -1,7 +1,9 @@
 //! Who allocated the heap blocks still in use (`--features heap-trace` only,
 //! never in a normal build): `COUNTERS TRACE` starts noting every
-//! allocation's call stack, and `COUNTERS SITES n` prints, on the serial
-//! port, the stacks that own at least n blocks made since then and not freed.
+//! allocation's call stack, and `COUNTERS SITES n ms` prints, on the serial
+//! port, the stacks that own at least n blocks made since then, at least ms
+//! milliseconds ago, and not freed. (What is replaced over and over is
+//! always there too, but never old.)
 //! tools/soak/soak.py --trace does both and names the functions.
 //!
 //! Needs frame pointers: tools/build.sh turns them on with the feature.
@@ -20,10 +22,11 @@ const IMAGE: u64 = 0xFFFF_FFFF_8000_0000;
 struct Entry {
     addr: usize,
     size: usize,
+    made: u64,
     stack: [u32; DEPTH],
 }
 
-const NONE: Entry = Entry { addr: 0, size: 0, stack: [0; DEPTH] };
+const NONE: Entry = Entry { addr: 0, size: 0, made: 0, stack: [0; DEPTH] };
 static TABLE: Mutex<[[Entry; WAYS]; BUCKETS]> = Mutex::new([[NONE; WAYS]; BUCKETS]);
 static ON: AtomicBool = AtomicBool::new(false);
 static MISSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -42,8 +45,11 @@ pub fn allocated(addr: *mut u8, size: usize) {
     let mut rbp: u64;
     unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack)) };
     for slot in stack.iter_mut() {
-        // A kernel stack is in the upper half; a frame below the last ends it.
-        if rbp < 0xFFFF_8000_0000_0000 || rbp & 7 != 0 {
+        // A kernel stack is in the upper half, or the heap (the other CPUs'
+        // first ones); a frame below the last ends it.
+        let heap = crate::mm::allocator::HEAP_START as u64;
+        let mapped = rbp >= 0xFFFF_8000_0000_0000 || (heap..heap + crate::mm::allocator::heap_size() as u64 - 16).contains(&rbp);
+        if !mapped || rbp & 7 != 0 {
             break;
         }
         let (next, ret) = unsafe { (*(rbp as *const u64), *((rbp + 8) as *const u64)) };
@@ -58,7 +64,7 @@ pub fn allocated(addr: *mut u8, size: usize) {
     }
     let mut t = TABLE.lock();
     match t[bucket(addr as usize)].iter_mut().find(|e| e.addr == 0) {
-        Some(e) => *e = Entry { addr: addr as usize, size, stack },
+        Some(e) => *e = Entry { addr: addr as usize, size, made: crate::arch::interrupts::TICKS.load(Ordering::Relaxed), stack },
         None => { MISSED.fetch_add(1, Ordering::Relaxed); }
     }
 }
@@ -82,13 +88,15 @@ pub fn start() {
     });
 }
 
-/// Print the stacks owning `least` blocks or more. Noting goes on.
-pub fn print(least: usize) {
+/// Stop noting, and print the stacks owning `least` blocks or more of at
+/// least `age` ms.
+pub fn print(least: usize, age: u64) {
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
     ON.store(false, Ordering::Relaxed);
     let mut sites: Vec<([u32; DEPTH], usize, usize)> = Vec::new();
     for b in 0..BUCKETS {
         let ways = x86_64::instructions::interrupts::without_interrupts(|| TABLE.lock()[b]);
-        for e in ways.iter().filter(|e| e.addr != 0) {
+        for e in ways.iter().filter(|e| e.addr != 0 && e.made + age <= now) {
             match sites.iter_mut().find(|s| s.0 == e.stack) {
                 Some(s) => { s.1 += 1; s.2 += e.size }
                 None => sites.push((e.stack, 1, e.size)),

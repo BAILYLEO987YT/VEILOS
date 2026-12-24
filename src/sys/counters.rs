@@ -126,8 +126,8 @@ pub fn command(args: &[&str]) -> Vec<String> {
             alloc::vec![String::from("  noting who allocates")]
         }
         #[cfg(feature = "heap-trace")]
-        ["SITES", n] => {
-            crate::mm::heap_trace::print(n.parse().unwrap_or(1));
+        ["SITES", n, age] => {
+            crate::mm::heap_trace::print(n.parse().unwrap_or(1), age.parse().unwrap_or(0));
             alloc::vec![String::from("  on the serial port")]
         }
         ["OFF"] => {

@@ -503,6 +503,7 @@ def soak(args, name):
                 vm.line("clear")  # the terminal's own lines
             if args.trace and i == cycles // 4:
                 vm.line("counters trace")
+                traced = time.monotonic()
             if i == cycles // 2:
                 vm.shot("middle.png")
             row, late = settle(vm, base, w["settled"])
@@ -516,7 +517,8 @@ def soak(args, name):
                 print("  %-10s %d/%d" % (name, i + 1, cycles), flush=True)
         vm.shot("end.png")
         if args.trace:
-            sites(vm, (cycles - cycles // 4) // 2, args.boot)
+            # Leaked blocks have every age; these are the older half.
+            sites(vm, (cycles - cycles // 4) // 3, (time.monotonic() - traced) / 2, args.boot)
     except Trouble as e:
         trouble = "after %d repetitions: %s" % (len(rows), e)
         try:
@@ -546,10 +548,10 @@ def tidy(row):
     row["half_k"] = half_k - row["cached"]
 
 
-def sites(vm, least, boot):
+def sites(vm, least, age, boot):
     """COUNTERS SITES, with the functions' names from the kernel beside the
     boot image (or IMAGE.elf for a renamed copy)."""
-    vm.line("counters sites %d" % max(least, 2))
+    vm.line("counters sites %d %d" % (max(least, 2), age * 1000))
     found, end = [], time.monotonic() + 60
     while time.monotonic() < end:
         lines = vm.poll()
@@ -567,7 +569,7 @@ def sites(vm, least, boot):
         at = ["0x%x" % (0xFFFFFFFF80000000 + int(a, 16) - 1) for a in m[3].split(", ") if a != "0"]
         names = subprocess.run(["addr2line", "-Cfse", elf] + at, capture_output=True, text=True).stdout.splitlines()
         where = ["%s (%s)" % (re.sub(r"::h[0-9a-f]{16}$", "", f), w) for f, w in zip(names[::2], names[1::2])]
-        where = [w for w in where if not re.match(r"_?<?(alloc::(alloc|raw_vec)|__rust|_R.*___rust|<VEIL_OS::mm::allocator)", w)]
+        where = [w for w in where if not re.match(r"_?<?(alloc::(alloc|raw_vec)|__rust|_R.*___rust|<VEIL_OS::mm::allocator|x86_64::instructions::interrupts::without_interrupts::<<VEIL_OS::mm::allocator|VEIL_OS::kernel_main|_start|<VEIL_OS::task::Task>::poll)", w)]
         print("  %s blocks, %s bytes, from\n      %s" % (m[1], m[2], "\n      ".join(where)), flush=True)
 
 
