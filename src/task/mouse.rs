@@ -71,6 +71,42 @@ pub fn after_wake() {
     REINIT.store(true, Ordering::Release);
 }
 
+/// Waking from sleep, before interrupts are back on: the 8042 comes back
+/// reset, without translation to scan code set 1, and until `hw_init` gets to
+/// it (a second or so) the first keys typed would be read as other keys.
+pub fn translate_keys_again() {
+    let mut command_port = Port::<u8>::new(0x64);
+    let mut data_port = Port::<u8>::new(0x60);
+    // SAFETY: the 8042's ports, with interrupts off: nothing else reads them.
+    unsafe {
+        if command_port.read() == 0xFF {
+            return; // no 8042
+        }
+        wait_input();
+        command_port.write(0xAD); // no key between the command and its answer
+        wait_input();
+        for _ in 0..64 {
+            if command_port.read() & 0x01 == 0 {
+                break;
+            }
+            data_port.read();
+        }
+        command_port.write(0x20);
+        if wait_output() {
+            let config = data_port.read();
+            // IRQ1 and translation on, the keyboard's port enabled.
+            wait_input();
+            command_port.write(0x60);
+            wait_input();
+            data_port.write((config | 0x41) & !0x10);
+            crate::serial_println!("[SLEEP] keyboard controller: {:#04X} -> {:#04X}", config, (config | 0x41) & !0x10);
+        } else {
+            wait_input();
+            command_port.write(0xAE);
+        }
+    }
+}
+
 pub fn add_byte(byte: u8) {
     if let Err(_) = MOUSE_BYTE_QUEUE.push(byte) {
         // Queue full, ignore

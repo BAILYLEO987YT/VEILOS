@@ -534,6 +534,7 @@ pub fn suspend() -> Result<String, String> {
         mark(STAGE_ACPI);
         crate::hal::vtd::resume();
         mark(STAGE_VTD);
+        crate::task::mouse::translate_keys_again();
     }
     x86_64::instructions::interrupts::enable();
     if slept {
