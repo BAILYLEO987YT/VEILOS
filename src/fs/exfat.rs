@@ -271,6 +271,17 @@ fn same_name(upcase: &[u16], a: &str, b: &str) -> bool {
     a.encode_utf16().map(|u| fold(upcase, u)).eq(b.encode_utf16().map(|u| fold(upcase, u)))
 }
 
+/// `path`, each name as `same_name` compares it.
+fn folded(upcase: &[u16], path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for name in path.split('/').filter(|s| !s.is_empty()) {
+        let units: Vec<u16> = name.encode_utf16().map(|u| fold(upcase, u)).collect();
+        out.push('/');
+        out.push_str(&String::from_utf16_lossy(&units).to_ascii_lowercase());
+    }
+    out
+}
+
 fn name_hash(upcase: &[u16], units: &[u16]) -> u16 {
     units.iter().flat_map(|&u| fold(upcase, u).to_le_bytes()).fold(0, rotate_add)
 }
@@ -1386,6 +1397,10 @@ impl FileSystem for ExFatFileSystem {
 
     fn fs_name(&self) -> &'static str {
         "exFAT"
+    }
+
+    fn case_key(&self, dev: &dyn BlockDevice, path: &str) -> Option<String> {
+        Some(folded(self.lock(dev).upcase(), path))
     }
 
     fn free_bytes(&self, _dev: &dyn BlockDevice) -> Option<u64> {
