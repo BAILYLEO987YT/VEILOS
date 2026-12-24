@@ -1,9 +1,9 @@
 //! Security descriptors and access lists (advapi32 forwards here): made, read
 //! and changed for real, in Windows' layouts.
 //!
-//! What's set on a window station or desktop is kept by the kernel and given
-//! back, but nothing checks an access list yet (BROWSER_DESIGN.md, B6). Files
-//! and other objects keep none: setting one there fails and says so.
+//! What's set on a window station or desktop is kept by the kernel, given back,
+//! and holds for sandboxed programs (src/security/token.rs). Files and other
+//! objects keep none set later: that fails and says so.
 
 use alloc::vec::Vec;
 use core::ptr::{null, null_mut, read_unaligned, write_unaligned};

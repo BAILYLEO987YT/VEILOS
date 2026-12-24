@@ -51,8 +51,8 @@ pub unsafe extern "system" fn CreateSemaphoreA(sa: usize, initial: i32, max: i32
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn OpenSemaphoreW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    crate::open_named(name, crate::KIND_SEMAPHORE)
+pub unsafe extern "system" fn OpenSemaphoreW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    crate::open_named(name, crate::KIND_SEMAPHORE, access)
 }
 
 #[no_mangle]
@@ -79,63 +79,6 @@ pub unsafe extern "system" fn OpenProcessToken(process: Handle, access: u32, out
         return 0;
     }
     crate::check(unsafe { NtOpenProcessToken(process, access, out) })
-}
-
-/// Whether `h` is a token (or stands for one), for calls that take one.
-fn is_token(h: Handle) -> bool {
-    let (mut kind, mut n) = (0u32, 0u32);
-    unsafe { GetTokenInformation(h, 8, &mut kind as *mut u32 as *mut u8, 4, &mut n) != 0 } // TokenType
-}
-
-/// Tokens here all stand for the same thing, the account, with no
-/// privileges. So a token with privileges taken out is another of them;
-/// one with groups turned off or restricting SIDs added can't be had yet.
-#[no_mangle]
-pub unsafe extern "system" fn CreateRestrictedToken(
-    token: Handle,
-    flags: u32,
-    disable_count: u32,
-    _disable: *const u8,
-    _delete_count: u32,
-    _delete: *const u8,
-    restrict_count: u32,
-    _restrict: *const u8,
-    out: *mut Handle,
-) -> Bool {
-    const DISABLE_MAX_PRIVILEGE: u32 = 1;
-    if out.is_null() || !is_token(token) {
-        return 0;
-    }
-    if flags & !DISABLE_MAX_PRIVILEGE != 0 || disable_count != 0 || restrict_count != 0 {
-        let line = alloc::format!("[ADVAPI32] CreateRestrictedToken(flags {flags:#x}, {disable_count} disabled, {restrict_count} restricting) isn't implemented yet\0");
-        unsafe { crate::process::OutputDebugStringA(line.as_ptr()) };
-        crate::SetLastError(50); // ERROR_NOT_SUPPORTED
-        return 0;
-    }
-    unsafe { OpenProcessToken(u64::MAX, 0xF_01FF, out) }
-}
-
-/// Another primary token; threads don't impersonate, so no tokens for that.
-#[no_mangle]
-pub unsafe extern "system" fn DuplicateTokenEx(token: Handle, access: u32, _attributes: usize, _level: u32, kind: u32, out: *mut Handle) -> Bool {
-    if out.is_null() || !is_token(token) {
-        return 0;
-    }
-    if kind != 1 {
-        crate::SetLastError(50);
-        return 0;
-    }
-    unsafe { OpenProcessToken(u64::MAX, access, out) }
-}
-
-/// Threads don't impersonate.
-#[no_mangle]
-pub unsafe extern "system" fn OpenThreadToken(_thread: Handle, _access: u32, _self: Bool, out: *mut Handle) -> Bool {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    crate::SetLastError(ERROR_NO_TOKEN);
-    0
 }
 
 /// The user's SID: S-1-5-21-1000-1000-1000-1001, as a local account.
@@ -612,17 +555,6 @@ pub unsafe extern "system" fn IsWellKnownSid(sid: *const u8, kind: u32) -> Bool 
     };
     let n = unsafe { sid_len(sid) };
     (n == want.len() && unsafe { core::slice::from_raw_parts(sid, n) } == want) as Bool
-}
-
-/// The one user is in no group a program would ask about, but is itself.
-#[no_mangle]
-pub unsafe extern "system" fn CheckTokenMembership(_token: Handle, sid: *const u8, member: *mut Bool) -> Bool {
-    if sid.is_null() || member.is_null() {
-        crate::SetLastError(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    unsafe { *member = EqualSid(sid, USER_SID.as_ptr()) };
-    1
 }
 
 /// "S-1-5-18", returning its length.

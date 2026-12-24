@@ -277,6 +277,9 @@ struct Named {
     quotas: [usize; 2],
     /// WaitNamedPipe's default, in milliseconds.
     timeout_ms: u64,
+    /// Who may connect to it, or make another instance (a sandbox is held to
+    /// it: security/token.rs).
+    security: crate::security::token::Descriptor,
     instances: Mutex<Vec<Weak<Instance>>>,
 }
 
@@ -733,6 +736,10 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
             if c.disposition == nf::CREATE || n.inbound != inbound || n.outbound != outbound || n.messages != messages {
                 return status::ACCESS_DENIED;
             }
+            // (FILE_CREATE_PIPE_INSTANCE.)
+            if let Err(s) = allowed(proc, &n, 4) {
+                return s;
+            }
             if n.count() >= n.max_instances {
                 return status::INSTANCE_NOT_AVAILABLE;
             }
@@ -747,6 +754,7 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
                 outbound,
                 max_instances: c.max_instances,
                 quotas,
+                security: crate::security::token::effective(proc).default_descriptor(),
                 timeout_ms: (c.timeout as i64).unsigned_abs() / 10_000,
                 instances: Mutex::new(Vec::new()),
             });
@@ -775,6 +783,12 @@ fn client_access(named: &Named, how: u64) -> Result<(u32, u32), NtStatus> {
     Ok((access, options))
 }
 
+/// A sandbox's opening of a pipe by name, by the pipe's descriptor.
+fn allowed(proc: &Process, named: &Named, access: u32) -> Result<(), NtStatus> {
+    use crate::security::token::{may_open, Rights};
+    may_open(proc, &named.security, Rights::FILE, access, &named.name)
+}
+
 /// CreateFile on a pipe's name.
 fn open(proc: &Process, name: u64, out: u64, how: u64) -> NtStatus {
     if !ptr_ok(out, 8) {
@@ -786,6 +800,9 @@ fn open(proc: &Process, name: u64, out: u64, how: u64) -> NtStatus {
         Ok(a) => a,
         Err(s) => return s,
     };
+    if let Err(s) = allowed(proc, &named, access) {
+        return s;
+    }
     for i in named.all() {
         if let Some(end) = connect(&named, &i, proc.pid, access, options) {
             return put_end(proc, end, out);
@@ -837,6 +854,7 @@ pub fn create_anonymous(proc: &Process, read_out: u64, write_out: u64, size: u64
         outbound: false,
         max_instances: 1,
         quotas,
+        security: Default::default(),
         timeout_ms: 0,
         instances: Mutex::new(Vec::new()),
     });

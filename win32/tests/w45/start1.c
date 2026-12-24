@@ -72,7 +72,6 @@ IMP int NtClose(H);
 IMP int NtQuerySection(H, U32, void *, U64, U64 *);
 IMP int NtQueryFullAttributesFile(OA *, void *);
 IMP int NtSignalAndWaitForSingleObject(H, H, U8, long long *);
-IMP int NtSuspendProcess(H);
 IMP int RtlFormatCurrentUserKeyPath(US *);
 IMP void RtlInitUnicodeString(US *, const W *);
 IMP void RtlFreeUnicodeString(US *);
@@ -591,7 +590,6 @@ static void processes(void) {
     ERR("SetThreadInformation", SetThreadInformation(THREAD, 0, &a, 4), 50);
     ERR("Wow64GetThreadContext", Wow64GetThreadContext(THREAD, w), 50);
     ST("WerRegisterRuntimeExceptionModule", WerRegisterRuntimeExceptionModule(L"x.dll", 0), 0x80004001);
-    ST("NtSuspendProcess", NtSuspendProcess(SELF), 0xC0000002);
     CloseHandle(e), CloseHandle(s), CloseHandle(go);
 }
 

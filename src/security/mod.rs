@@ -12,4 +12,5 @@ pub mod policy;
 pub mod sandbox;
 pub mod secure_input;
 pub mod signin;
+pub mod token;
 pub mod users;

@@ -412,18 +412,22 @@ pub unsafe extern "system" fn ZwSignalAndWaitForSingleObject(signal: u64, wait: 
     unsafe { NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout) }
 }
 
-// Threads can't be stopped where they are and started again yet
-// (BROWSER_DESIGN.md, 13), and there are no ALPC ports.
-
+/// RtlGetUnloadEventTraceEx(entry size**, count**, entries**): the DLLs that
+/// were unloaded, for crash reports. They aren't kept, so there are none:
+/// what these lead to says so.
 #[no_mangle]
-pub extern "system" fn NtSuspendProcess(_process: u64) -> NtStatus {
-    status::NOT_IMPLEMENTED
+pub unsafe extern "system" fn RtlGetUnloadEventTraceEx(size: *mut *const u32, count: *mut *const u32, trace: *mut *const *const u8) {
+    static ENTRY_SIZE: u32 = 0x68; // RTL_UNLOAD_EVENT_TRACE
+    static COUNT: u32 = 0;
+    static TRACE: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    unsafe {
+        *size = &ENTRY_SIZE;
+        *count = &COUNT;
+        *trace = TRACE.as_ptr() as *const *const u8;
+    }
 }
 
-#[no_mangle]
-pub extern "system" fn NtResumeProcess(_process: u64) -> NtStatus {
-    status::NOT_IMPLEMENTED
-}
+// There are no ALPC ports.
 
 #[no_mangle]
 pub extern "system" fn NtAlpcConnectPort(_port: *mut u64, _name: *const u8, _attrs: *const u8, _port_attrs: *const u8, _flags: u32, _sid: *const u8, _message: *mut u8, _length: *mut usize, _out: *mut u8, _in: *mut u8, _timeout: *const i64) -> NtStatus {
@@ -570,179 +574,6 @@ pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, access: u3
 #[no_mangle]
 pub extern "system" fn RtlGetLastNtStatus() -> NtStatus {
     0
-}
-
-const STATUS_NO_TOKEN: NtStatus = 0xC000_007Cu32 as i32;
-
-/// Threads don't impersonate, so they have no token.
-#[no_mangle]
-pub extern "system" fn NtOpenThreadToken(_thread: u64, _access: u32, _as_self: u8, token: *mut u64) -> NtStatus {
-    if !token.is_null() {
-        unsafe { *token = 0 };
-    }
-    STATUS_NO_TOKEN
-}
-
-#[no_mangle]
-pub extern "system" fn NtOpenThreadTokenEx(thread: u64, access: u32, as_self: u8, _attrs: u32, token: *mut u64) -> NtStatus {
-    NtOpenThreadToken(thread, access, as_self, token)
-}
-
-// -----| the token: one user, the same everywhere |-----
-//
-// Every token call answers for the one user, S-1-5-21-1000-1000-1000-1001,
-// whose primary group is ...-513, at medium integrity. A token is a handle
-// from NtOpenProcessToken, or a pseudo handle: the process's (-4), the
-// thread's (-5, which has none of its own) or whichever counts (-6).
-
-/// Is it a token?
-fn token_status(token: u64) -> NtStatus {
-    match token as i64 {
-        -4 | -6 => status::SUCCESS,
-        -5 => STATUS_NO_TOKEN,
-        _ => {
-            let check = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
-            unsafe { check(1, token, core::ptr::null_mut()) }
-        }
-    }
-}
-const STATUS_BUFFER_TOO_SMALL_: NtStatus = 0xC000_0023u32 as i32;
-
-use nt_abi::USER_SID;
-const GROUP_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0x01, 2, 0, 0];
-const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-const USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
-const AUTH_USERS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
-const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
-
-#[no_mangle]
-pub extern "system" fn NtOpenProcessToken(_process: u64, _access: u32, token: *mut u64) -> NtStatus {
-    let open = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
-    unsafe { open(0, 0, token) }
-}
-
-#[no_mangle]
-pub extern "system" fn NtOpenProcessTokenEx(process: u64, access: u32, _attrs: u32, token: *mut u64) -> NtStatus {
-    NtOpenProcessToken(process, access, token)
-}
-
-/// A token answer: fixed part, then SIDs it points at (offsets from the
-/// start become pointers once it's in the caller's buffer).
-struct Answer {
-    buf: [u8; 256],
-    len: usize,
-    /// Where a pointer goes, and the offset it points at.
-    ptrs: [(usize, usize); 8],
-    n_ptrs: usize,
-}
-
-impl Answer {
-    fn new(fixed: usize) -> Self {
-        Self { buf: [0; 256], len: fixed, ptrs: [(0, 0); 8], n_ptrs: 0 }
-    }
-    fn u32_at(&mut self, at: usize, v: u32) {
-        self.buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    /// Append a SID; the pointer at `ptr_at` will point at it.
-    fn sid(&mut self, ptr_at: usize, sid: &[u8]) {
-        let at = self.len.next_multiple_of(4);
-        self.buf[at..at + sid.len()].copy_from_slice(sid);
-        self.len = at + sid.len();
-        self.ptrs[self.n_ptrs] = (ptr_at, at);
-        self.n_ptrs += 1;
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn NtQueryInformationToken(token: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
-    let s = token_status(token);
-    if s != status::SUCCESS {
-        return s;
-    }
-    let a = match class {
-        // TokenUser, TokenIntegrityLevel: a SID_AND_ATTRIBUTES.
-        1 | 25 => {
-            let mut a = Answer::new(16);
-            if class == 25 {
-                a.u32_at(8, 0x20); // SE_GROUP_INTEGRITY
-                a.sid(0, &MEDIUM_SID);
-            } else {
-                a.sid(0, &USER_SID);
-            }
-            a
-        }
-        // TokenGroups: the primary group, Everyone, Users, Authenticated Users.
-        2 => {
-            let groups: [&[u8]; 4] = [&GROUP_SID, &EVERYONE_SID, &USERS_SID, &AUTH_USERS_SID];
-            let mut a = Answer::new(8 + 16 * groups.len());
-            a.u32_at(0, groups.len() as u32);
-            for (i, g) in groups.iter().enumerate() {
-                a.u32_at(8 + 16 * i + 8, 7); // mandatory, enabled by default, enabled
-                a.sid(8 + 16 * i, g);
-            }
-            a
-        }
-        // TokenPrivileges: none listed.
-        3 => Answer::new(4),
-        // TokenOwner, TokenPrimaryGroup: a pointer to a SID.
-        4 | 5 => {
-            let mut a = Answer::new(8);
-            a.sid(0, if class == 4 { &USER_SID } else { &GROUP_SID });
-            a
-        }
-        // TokenDefaultDacl: none (a NULL ACL pointer).
-        6 => Answer::new(8),
-        // TokenSource: "User32  " and a LUID.
-        7 => {
-            let mut a = Answer::new(16);
-            a.buf[..8].copy_from_slice(b"User32  ");
-            a
-        }
-        // TokenType: primary.
-        8 => {
-            let mut a = Answer::new(4);
-            a.u32_at(0, 1);
-            a
-        }
-        // TokenStatistics: ids, type primary, the group count.
-        10 => {
-            let mut a = Answer::new(56);
-            a.u32_at(0, 0x1000);
-            a.u32_at(8, 0x3E7);
-            a.buf[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
-            a.u32_at(24, 1);
-            a.u32_at(40, 4);
-            a
-        }
-        // TokenSessionId: 1.
-        12 => {
-            let mut a = Answer::new(4);
-            a.u32_at(0, 1);
-            a
-        }
-        // TokenElevationType: default.
-        18 => {
-            let mut a = Answer::new(4);
-            a.u32_at(0, 1);
-            a
-        }
-        // TokenElevation: not elevated; TokenIsAppContainer: no.
-        20 | 29 => Answer::new(4),
-        _ => return status::INVALID_INFO_CLASS,
-    };
-    unsafe {
-        if !ret.is_null() {
-            *ret = a.len as u32;
-        }
-        if (len as usize) < a.len || info.is_null() {
-            return STATUS_BUFFER_TOO_SMALL_;
-        }
-        core::ptr::copy_nonoverlapping(a.buf.as_ptr(), info, a.len);
-        for &(at, target) in &a.ptrs[..a.n_ptrs] {
-            core::ptr::write_unaligned(info.add(at) as *mut u64, info.add(target) as u64);
-        }
-    }
-    status::SUCCESS
 }
 
 /// The priority class is the kernel's; the rest (error mode, ...) is accepted.

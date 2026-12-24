@@ -197,6 +197,9 @@ struct Space {
     /// The committed private pages. Its lock is also held by whoever changes
     /// a user page's entry in this space's page tables.
     private: Mutex<Runs>,
+    /// The most that may be committed here (its job's limit, nt/job.rs);
+    /// 0: no limit of its own.
+    most: AtomicU64,
     /// Memory comes up front (perf.memory, native/grants.rs): private memory
     /// as it's committed, and the rest at the next fault (`pending`).
     up_front: AtomicBool,
@@ -514,13 +517,33 @@ fn set_entries(cr3: u64, start: u64, end: u64, protect: u32) {
     }
 }
 
+/// Would `more` bytes take `s` past its limit? (Its job is told.)
+fn over(s: &Space, runs: &Runs, more: u64) -> bool {
+    let most = s.most.load(Ordering::Acquire);
+    let over = most != 0 && more != 0 && runs.total().saturating_add(more) > most;
+    if over {
+        crate::nt::job::over_memory();
+    }
+    over
+}
+
+/// Let the address space at `cr3` commit no more than `most` bytes (0: as
+/// many as there are). What it has already, it keeps.
+pub fn set_most(cr3: u64, most: u64) {
+    space(cr3).most.store(most, Ordering::Release);
+}
+
 /// Commit [start, end) with `protect`. Pages already committed keep their
 /// contents and take the protection. False if that's more memory than there is.
 pub fn commit(start: u64, end: u64, protect: u32) -> bool {
     let cr3 = address_space::active();
     let s = space(cr3);
     let mut runs = s.private.lock();
-    if !commit::charge(end - start - runs.committed_in(start, end)) {
+    let more = end - start - runs.committed_in(start, end);
+    if over(&s, &runs, more) {
+        return false;
+    }
+    if !commit::charge(more) {
         crate::serial_println!("[DEMAND] commit refused {:#x}..{:#x}: {} MiB of {}", start, end, commit::committed() >> 20, commit::limit() >> 20);
         return false;
     }
@@ -544,7 +567,8 @@ pub fn commit_now(start: u64, end: u64, protect: u32, large: bool) -> Option<u64
     let mut in_large = 0;
     {
         let mut runs = s.private.lock();
-        if !commit::charge(end - start - runs.committed_in(start, end)) {
+        let more = end - start - runs.committed_in(start, end);
+        if over(&s, &runs, more) || !commit::charge(more) {
             return None;
         }
         runs.set(start, end, protect);

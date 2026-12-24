@@ -251,6 +251,16 @@ impl Subsystem for WindowsSubsystem {
 
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
 
+        // A sandbox has only ntdll's calls (security/token.rs, `gate`), and
+        // the one that ends it for calling a function nothing provides.
+        let missing = (crate::exec::modules::UNRESOLVED_SYSCALL_BASE..crate::exec::modules::UNRESOLVED_SYSCALL_BASE + 0x0100_0000).contains(&id);
+        if !missing && !crate::nt::syscalls::handles(id) {
+            if let Some(p) = crate::sched::process::syscall_process().filter(|p| crate::security::token::confined(p)) {
+                crate::security::token::refused(p, &alloc::format!("system call {:#x}", id));
+                return nt_abi::status::ACCESS_DENIED as u32 as u64;
+            }
+        }
+
         // ---- The native calls (veil.dll), through the bridge ----
         if veil_abi::is_veil_call(id) {
             return match &self.bridge {

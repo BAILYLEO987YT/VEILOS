@@ -1,9 +1,9 @@
 //! VEILOS `ntdll.dll`: the bottom of the user-mode Windows stack.
 //!
 //! The `Nt*`/`Zw*` exports are system call stubs written exactly like
-//! Windows' own (`mov r10, rcx; mov eax, ID; syscall; ret`), so arguments past
-//! the fourth are where the kernel expects them on the caller's stack. The
-//! numbers come from `nt_abi`. `Rtl*` helpers run entirely in user mode: the
+//! Windows' own, byte for byte (`syscall_stub!`), so arguments past the fourth
+//! are where the kernel expects them on the caller's stack. The numbers come
+//! from `nt_abi`. `Rtl*` helpers run entirely in user mode: the
 //! heap (`heap.rs`) is created as the process heap when this DLL loads.
 
 #![no_std]
@@ -18,18 +18,44 @@ mod thread;
 use core::arch::naked_asm;
 use nt_abi::{layout, status, sys, NtStatus};
 
+/// A stub's code, as Windows 10's ntdll has it. Programs that patch system
+/// calls (Chromium's sandbox) know a stub by these bytes, copy them, and write
+/// over them: so the encodings are given, where an assembler has a choice, and
+/// each has 32 bytes to itself.
+///
+///   4C 8B D1                  mov r10, rcx
+///   B8 id                     mov eax, id
+///   F6 04 25 08 03 FE 7F 01   test byte ptr [7FFE0308h], 1
+///   75 03                     jne int2e
+///   0F 05, C3                 syscall; ret
+///   CD 2E, C3                 int2e: int 2Eh; ret
+///
+/// VEILOS never sets that byte of KUSER_SHARED_DATA (SystemCall), and has no
+/// interrupt 2Eh.
+macro_rules! syscall_stub {
+    ($id:path) => {
+        naked_asm!(
+            ".byte 0x4C, 0x8B, 0xD1, 0xB8",
+            ".long {id}",
+            ".byte 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3",
+            ".byte 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0",
+            id = const $id
+        )
+    };
+}
+
 /// Export `$nt` and `$zw` as stubs for syscall `$id`.
 macro_rules! syscall_stubs {
     ($($nt:ident, $zw:ident => $id:path;)*) => {$(
         #[unsafe(naked)]
         #[no_mangle]
         pub unsafe extern "system" fn $nt() {
-            naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const $id)
+            syscall_stub!($id)
         }
         #[unsafe(naked)]
         #[no_mangle]
         pub unsafe extern "system" fn $zw() {
-            naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const $id)
+            syscall_stub!($id)
         }
     )*};
 }
@@ -59,6 +85,11 @@ syscall_stubs! {
     NtWaitForMultipleObjects, ZwWaitForMultipleObjects => sys::NT_WAIT_FOR_MULTIPLE_OBJECTS;
     NtQueryInformationProcess, ZwQueryInformationProcess => sys::NT_QUERY_INFORMATION_PROCESS;
     NtQueryInformationThread, ZwQueryInformationThread => sys::NT_QUERY_INFORMATION_THREAD;
+    NtSuspendThread, ZwSuspendThread => sys::NT_SUSPEND_THREAD;
+    NtGetContextThread, ZwGetContextThread => sys::NT_GET_CONTEXT_THREAD;
+    NtSetContextThread, ZwSetContextThread => sys::NT_SET_CONTEXT_THREAD;
+    NtSuspendProcess, ZwSuspendProcess => sys::NT_SUSPEND_PROCESS;
+    NtResumeProcess, ZwResumeProcess => sys::NT_RESUME_PROCESS;
     NtResumeThread, ZwResumeThread => sys::NT_RESUME_THREAD;
     NtDuplicateObject, ZwDuplicateObject => sys::NT_DUPLICATE_OBJECT;
     NtOpenProcess, ZwOpenProcess => sys::NT_OPEN_PROCESS;
@@ -165,62 +196,70 @@ syscall_stubs! {
     NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile => sys::NT_CANCEL_SYNCHRONOUS_IO_FILE;
     NtFsControlFile, ZwFsControlFile => sys::NT_FS_CONTROL_FILE;
     VeilIoDone, ZwVeilIoDone => sys::VEIL_IO_DONE;
-    VeilToken, ZwVeilToken => sys::VEIL_TOKEN;
+    NtOpenProcessToken, ZwOpenProcessToken => sys::NT_OPEN_PROCESS_TOKEN;
+    NtOpenProcessTokenEx, ZwOpenProcessTokenEx => sys::NT_OPEN_PROCESS_TOKEN_EX;
+    NtOpenThreadToken, ZwOpenThreadToken => sys::NT_OPEN_THREAD_TOKEN;
+    NtOpenThreadTokenEx, ZwOpenThreadTokenEx => sys::NT_OPEN_THREAD_TOKEN_EX;
+    NtDuplicateToken, ZwDuplicateToken => sys::NT_DUPLICATE_TOKEN;
+    NtFilterToken, ZwFilterToken => sys::NT_FILTER_TOKEN;
+    NtQueryInformationToken, ZwQueryInformationToken => sys::NT_QUERY_INFORMATION_TOKEN;
+    NtSetInformationToken, ZwSetInformationToken => sys::NT_SET_INFORMATION_TOKEN;
+    NtAccessCheck, ZwAccessCheck => sys::NT_ACCESS_CHECK;
     NtCompareObjects, ZwCompareObjects => sys::NT_COMPARE_OBJECTS;
 }
 
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn VeilDebugPrint(_text: *const u8, _len: usize) -> NtStatus {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::VEIL_DEBUG_PRINT)
+    syscall_stub!(sys::VEIL_DEBUG_PRINT)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn ZwVeilDebugPrint(_text: *const u8, _len: usize) -> NtStatus {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::VEIL_DEBUG_PRINT)
+    syscall_stub!(sys::VEIL_DEBUG_PRINT)
 }
 
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn NtTerminateThread(_thread: u64, _code: NtStatus) -> NtStatus {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_TERMINATE_THREAD)
+    syscall_stub!(sys::NT_TERMINATE_THREAD)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn ZwTerminateThread(_thread: u64, _code: NtStatus) -> NtStatus {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_TERMINATE_THREAD)
+    syscall_stub!(sys::NT_TERMINATE_THREAD)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn NtYieldExecution() -> NtStatus {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_YIELD_EXECUTION)
+    syscall_stub!(sys::NT_YIELD_EXECUTION)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn ZwYieldExecution() -> NtStatus {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_YIELD_EXECUTION)
+    syscall_stub!(sys::NT_YIELD_EXECUTION)
 }
 
 // The heap calls these from Rust, so they are declared with their types.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn NtAllocateVirtualMemory(_process: u64, _base: *mut usize, _zero_bits: usize, _size: *mut usize, _kind: u32, _protect: u32) -> i32 {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_ALLOCATE_VIRTUAL_MEMORY)
+    syscall_stub!(sys::NT_ALLOCATE_VIRTUAL_MEMORY)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn ZwAllocateVirtualMemory(_process: u64, _base: *mut usize, _zero_bits: usize, _size: *mut usize, _kind: u32, _protect: u32) -> i32 {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_ALLOCATE_VIRTUAL_MEMORY)
+    syscall_stub!(sys::NT_ALLOCATE_VIRTUAL_MEMORY)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn NtFreeVirtualMemory(_process: u64, _base: *mut usize, _size: *mut usize, _kind: u32) -> i32 {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_FREE_VIRTUAL_MEMORY)
+    syscall_stub!(sys::NT_FREE_VIRTUAL_MEMORY)
 }
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "system" fn ZwFreeVirtualMemory(_process: u64, _base: *mut usize, _size: *mut usize, _kind: u32) -> i32 {
-    naked_asm!("mov r10, rcx", "mov eax, {id}", "syscall", "ret", id = const sys::NT_FREE_VIRTUAL_MEMORY)
+    syscall_stub!(sys::NT_FREE_VIRTUAL_MEMORY)
 }
 
 /// The Win32 error code for an NTSTATUS (the common ones; anything else maps
@@ -270,6 +309,16 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         // STATUS_UNABLE_TO_FREE_VM, STATUS_INVALID_PAGE_PROTECTION: ERROR_INVALID_PARAMETER
         s if [0xC000_001Au32, 0xC000_0045].contains(&(s as u32)) => 87,
         s if s == 0xC000_0061u32 as NtStatus => 1314, // STATUS_PRIVILEGE_NOT_HELD
+        s if s == 0xC000_004Au32 as NtStatus => 156, // STATUS_SUSPEND_COUNT_EXCEEDED: ERROR_SIGNAL_REFUSED
+        s if s == 0xC000_004Bu32 as NtStatus => 5, // STATUS_THREAD_IS_TERMINATING
+        s if s == 0xC000_007Cu32 as NtStatus => 1008, // STATUS_NO_TOKEN
+        s if s == 0xC000_005Cu32 as NtStatus => 1309, // STATUS_NO_IMPERSONATION_TOKEN
+        s if s == 0xC000_00A5u32 as NtStatus => 1346, // STATUS_BAD_IMPERSONATION_LEVEL
+        s if s == 0xC000_00A8u32 as NtStatus => 1349, // STATUS_BAD_TOKEN_TYPE
+        s if s == 0xC000_0077u32 as NtStatus => 1336, // STATUS_INVALID_ACL
+        s if s == 0xC000_0078u32 as NtStatus => 1337, // STATUS_INVALID_SID
+        s if s == 0xC000_0079u32 as NtStatus => 1338, // STATUS_INVALID_SECURITY_DESCR
+        s if s == 0xC000_00E6u32 as NtStatus => 1360, // STATUS_GENERIC_NOT_MAPPED
         s if s == 0xC000_012Du32 as NtStatus => 1455, // STATUS_COMMITMENT_LIMIT
         status::INVALID_INFO_CLASS => 87,       // ERROR_INVALID_PARAMETER
         status::INVALID_HANDLE => 6,            // ERROR_INVALID_HANDLE

@@ -19,6 +19,9 @@ unsafe extern "system" {
     fn VeilCreatePipe(read: *mut Handle, write: *mut Handle, size: u64) -> NtStatus;
     fn NtTerminateThread(thread: Handle, code: NtStatus) -> NtStatus;
     fn NtResumeThread(thread: Handle, previous: *mut u32) -> NtStatus;
+    fn NtSuspendThread(thread: Handle, previous: *mut u32) -> NtStatus;
+    fn NtGetContextThread(thread: Handle, context: *mut u8) -> NtStatus;
+    fn NtSetContextThread(thread: Handle, context: *const u8) -> NtStatus;
     fn NtWaitForMultipleObjects(count: u32, handles: *const Handle, kind: u32, alertable: u8, timeout: *const i64) -> NtStatus;
     fn NtQueryInformationProcess(process: Handle, class: u32, info: *mut u8, length: u32, ret: *mut u32) -> NtStatus;
     fn NtQueryInformationThread(thread: Handle, class: u32, info: *mut u8, length: u32, ret: *mut u32) -> NtStatus;
@@ -78,13 +81,28 @@ pub extern "system" fn ResumeThread(thread: Handle) -> u32 {
     prev
 }
 
-/// Stopping a running thread isn't supported yet, and saying it had worked
-/// would let its caller walk a stack that's still moving: the failure value,
-/// which profilers and garbage collectors look for.
+/// The thread runs none of the program's code once this returns.
 #[no_mangle]
-pub extern "system" fn SuspendThread(_thread: Handle) -> u32 {
-    fail(status::NOT_SUPPORTED);
-    u32::MAX
+pub extern "system" fn SuspendThread(thread: Handle) -> u32 {
+    let mut prev = 0;
+    let s = unsafe { NtSuspendThread(thread, &mut prev) };
+    if s != status::SUCCESS {
+        fail(s);
+        return u32::MAX;
+    }
+    prev
+}
+
+/// The registers `context`'s flags name, of a thread that's suspended (one that
+/// isn't is stopped for a moment).
+#[no_mangle]
+pub unsafe extern "system" fn GetThreadContext(thread: Handle, context: *mut u8) -> Bool {
+    crate::check(unsafe { NtGetContextThread(thread, context) })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SetThreadContext(thread: Handle, context: *const u8) -> Bool {
+    crate::check(unsafe { NtSetContextThread(thread, context) })
 }
 
 /// THREAD_BASIC_INFORMATION: exit status, TEB, process and thread ids.
@@ -348,6 +366,22 @@ pub unsafe extern "system" fn CreateProcessW(
     startup: *const u8,
     info: *mut u8,
 ) -> Bool {
+    unsafe { create(0, application, command_line, inherit, flags, environment, current_dir, startup, info) }
+}
+
+/// Start a program with `token` (0: like the caller's).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn create(
+    token: Handle,
+    application: *const u16,
+    command_line: *mut u16,
+    inherit: Bool,
+    flags: u32,
+    environment: *const u8,
+    current_dir: *const u16,
+    startup: *const u8,
+    info: *mut u8,
+) -> Bool {
     // The program.
     let mut image = WBuf::new();
     let found = if !application.is_null() {
@@ -445,6 +479,7 @@ pub unsafe extern "system" fn CreateProcessW(
         handle_count,
         jobs,
         job_count,
+        token: token as u64,
         desktop: if startup.is_null() { 0 } else { unsafe { *(startup.add(16) as *const u64) } }, // lpDesktop
     };
     let mut result = ProcessResult::default();

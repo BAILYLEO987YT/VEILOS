@@ -486,6 +486,9 @@ impl Linker {
         };
         for &dir in dirs {
             let path = if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
+            if !crate::security::token::may_load(&path) {
+                continue;
+            }
             if let Ok(file) = crate::nt::file::open_mapped(&path) {
                 // Sealed before anything is read from it (load_found).
                 let sealed = ImageHold::new(file.clone());
@@ -514,6 +517,9 @@ impl Linker {
         };
         if let Some(i) = self.modules.iter().position(loaded) {
             return Ok(Some(i));
+        }
+        if !crate::security::token::may_load(path) {
+            return Ok(None);
         }
         let Ok(file) = crate::nt::file::open_mapped(path) else { return Ok(None) };
         let sealed = ImageHold::new(file.clone());

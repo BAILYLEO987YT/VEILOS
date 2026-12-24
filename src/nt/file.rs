@@ -749,7 +749,7 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
     // A device a Windows driver made ("\??\Name" from CreateFile("\\.\Name"),
     // or "\Device\Name"): IRP_MJ_CREATE to its driver.
-    if let Some(r) = crate::nt::ntos::io::open_device(&name) {
+    if let Some(r) = (!crate::security::token::confined(proc)).then(|| crate::nt::ntos::io::open_device(&name)).flatten() {
         return match r {
             Ok(dev) => {
                 let inherit = unsafe { (*(oa as *const ObjectAttributes)).attributes } & 2 != 0; // OBJ_INHERIT
@@ -1330,9 +1330,12 @@ pub fn query_directory(proc: &crate::sched::process::Process, f: &FileObject) ->
 }
 
 /// NtQueryAttributesFile(ObjectAttributes*, FILE_BASIC_INFORMATION*).
-pub fn query_attributes(oa: u64, out: u64) -> NtStatus {
+pub fn query_attributes(proc: &crate::sched::process::Process, oa: u64, out: u64) -> NtStatus {
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
     let Some(path) = vfs_path(&name) else { return status::OBJECT_NAME_INVALID };
+    if let Err(s) = crate::security::token::may_file(proc, &path, Op::Read) {
+        return s;
+    }
     let Some((is_dir, _)) = stat(&path) else {
         return if parent_exists(&path) { status::OBJECT_NAME_NOT_FOUND } else { status::OBJECT_PATH_NOT_FOUND };
     };

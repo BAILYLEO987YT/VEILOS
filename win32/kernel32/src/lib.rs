@@ -32,6 +32,7 @@ mod legacy;
 mod exception;
 mod fiber;
 mod iocp;
+mod token;
 mod toolchain;
 mod file;
 mod locale;
@@ -76,7 +77,7 @@ const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 unsafe extern "system" {
     pub(crate) fn VeilReg(call: *mut nt_abi::reg::RegCall) -> i32;
     pub(crate) fn VeilNameObject(h: Handle, name: *const u16, kind: u64) -> i32;
-    pub(crate) fn VeilOpenNamed(name: *const u16, kind: u64, out: *mut Handle) -> i32;
+    pub(crate) fn VeilOpenNamed(name: *const u16, kind: u64, out: *mut Handle, access: u64) -> i32;
     pub(crate) fn VeilWaitAddress(addr: u64, compare: u64, size: u64, ms: u64) -> i32;
     pub(crate) fn VeilWakeAddress(addr: u64) -> i32;
     pub(crate) fn VeilPipe(op: u64, a: u64, b: u64, c: u64) -> i32;
@@ -235,14 +236,14 @@ pub(crate) fn named_existing(name: *const u16, kind: u64) -> Option<Handle> {
         return None;
     }
     let mut h: Handle = 0;
-    match unsafe { VeilOpenNamed(name, kind, &mut h) } {
+    match unsafe { VeilOpenNamed(name, kind, &mut h, 0x1F_0003) } {
         0 => {
             SetLastError(183);
             Some(h)
         }
         s if s == status::OBJECT_NAME_NOT_FOUND => None,
-        _ => {
-            SetLastError(6); // ERROR_INVALID_HANDLE
+        s => {
+            SetLastError(if s == status::ACCESS_DENIED { 5 } else { 6 }); // ERROR_INVALID_HANDLE
             Some(0)
         }
     }
@@ -255,16 +256,16 @@ pub(crate) fn name_new(h: Handle, name: *const u16, kind: u64) {
     SetLastError(0);
 }
 
-pub(crate) fn open_named(name: *const u16, kind: u64) -> Handle {
+pub(crate) fn open_named(name: *const u16, kind: u64, access: u32) -> Handle {
     let mut h: Handle = 0;
-    match unsafe { VeilOpenNamed(name, kind, &mut h) } {
+    match unsafe { VeilOpenNamed(name, kind, &mut h, access as u64) } {
         0 => h,
         s if s == status::OBJECT_NAME_NOT_FOUND => {
             SetLastError(2);
             0
         }
-        _ => {
-            SetLastError(6);
+        s => {
+            SetLastError(if s == status::ACCESS_DENIED { 5 } else { 6 });
             0
         }
     }

@@ -517,6 +517,35 @@ fn decide(who: Actor, path: &str, op: Op) -> (bool, Option<(u32, String)>) {
     }
 }
 
+/// How a file is kept, whoever asks: what a sandbox's token is checked
+/// against (security/token.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeping {
+    /// VEILOS's own and the system's: everybody reads it.
+    System,
+    /// Everybody's.
+    Shared,
+    /// Some user's, or only for administrators.
+    Private,
+}
+
+pub fn kept(path: &str) -> Keeping {
+    let at = Place::of(path);
+    if sensitive(&at.path) {
+        return Keeping::Private;
+    }
+    if protected(&at.path) {
+        return Keeping::System;
+    }
+    let mut o = OWNERS.lock();
+    o.load();
+    match o.effective(&at).0 {
+        Owner::System => Keeping::System,
+        Owner::Shared => Keeping::Shared,
+        Owner::User(_) => Keeping::Private,
+    }
+}
+
 fn log_admin_access(who: Actor, owner: u32, p: &str) {
     // The first two components: /home/bob, /etc/keys.
     let top: String = {

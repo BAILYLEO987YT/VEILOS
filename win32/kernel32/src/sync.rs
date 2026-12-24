@@ -278,8 +278,8 @@ pub unsafe extern "system" fn CreateEventA(security: usize, manual_reset: Bool, 
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn OpenEventW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    crate::open_named(name, crate::KIND_EVENT)
+pub unsafe extern "system" fn OpenEventW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    crate::open_named(name, crate::KIND_EVENT, access)
 }
 
 #[no_mangle]

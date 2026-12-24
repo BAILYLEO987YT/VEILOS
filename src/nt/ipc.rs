@@ -19,6 +19,7 @@ use spin::Mutex;
 use crate::nt::file::ptr_ok;
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
+use crate::security::token::{self, Descriptor, Rights};
 
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = status::OBJECT_NAME_NOT_FOUND;
 const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as NtStatus;
@@ -152,7 +153,18 @@ fn fill_random(out: &mut [u8]) {
 
 // -----| named objects |-----
 
-static NAMED: Mutex<BTreeMap<String, (u32, KernelObjectRef)>> = Mutex::new(BTreeMap::new());
+/// With each, who may open it (only a sandbox is held to that so far:
+/// security/token.rs).
+static NAMED: Mutex<BTreeMap<String, (u32, KernelObjectRef, Descriptor)>> = Mutex::new(BTreeMap::new());
+
+/// What the access rights of a kind of object mean.
+fn rights_of(kind: u32) -> Rights {
+    match kind {
+        KIND_SECTION => Rights::SECTION,
+        KIND_DIRECTORY | KIND_LINK => Rights::DIRECTORY,
+        _ => Rights::SYNC,
+    }
+}
 
 fn still_held(o: &KernelObjectRef) -> bool {
     match o {
@@ -273,21 +285,31 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
         Ok(n) => n,
         Err(s) => return s,
     };
+    // (attr_name has seen that all of `attrs` is there.)
+    let descriptor = if attrs == 0 { 0 } else { unsafe { core::ptr::read_unaligned((attrs + 32) as *const u64) } };
+    let named = name.as_ref().is_some_and(|n| !n.is_empty());
+    let descriptor = match if named { token::descriptor_for_new(proc, descriptor) } else { Ok(Descriptor::default()) } {
+        Ok(d) => d,
+        Err(s) => return s,
+    };
     let mut table = NAMED.lock();
     let (obj, st) = match name {
         Some(name) if !name.is_empty() => {
-            table.retain(|_, (_, o)| still_held(o));
+            table.retain(|_, (_, o, _)| still_held(o));
             match table.get(&name) {
-                Some((k, o)) if *k == kind && flags & OBJ_OPENIF != 0 => {
+                Some((k, o, d)) if *k == kind && flags & OBJ_OPENIF != 0 => {
                     if guarded(o) {
                         return status::ACCESS_DENIED;
+                    }
+                    if let Err(s) = token::may_open(proc, d, rights_of(kind), access as u32, &name) {
+                        return s;
                     }
                     (o.clone(), STATUS_OBJECT_NAME_EXISTS)
                 }
                 Some(_) => return STATUS_OBJECT_NAME_COLLISION,
                 None => {
                     let o = make();
-                    table.insert(name, (kind, o.clone()));
+                    table.insert(name, (kind, o.clone(), descriptor));
                     (o, status::SUCCESS)
                 }
             }
@@ -339,12 +361,15 @@ pub fn open_by_attrs(proc: &Process, out: u64, access: u64, attrs: u64, kind: u3
         KernelObjectRef::Directory(Arc::new(crate::nt::objects::DirectoryObject { name }))
     } else {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         match table.get(&name) {
             None => return STATUS_OBJECT_NAME_NOT_FOUND,
-            Some((k, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
-            Some((_, o)) if guarded(o) => return status::ACCESS_DENIED,
-            Some((_, o)) => o.clone(),
+            Some((k, _, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
+            Some((_, o, _)) if guarded(o) => return status::ACCESS_DENIED,
+            Some((_, o, d)) => match token::may_open(proc, d, rights_of(kind), access as u32, &name) {
+                Ok(()) => o.clone(),
+                Err(s) => return s,
+            },
         }
     };
     let access = if kind == KIND_SECTION { crate::nt::section::map_generic(access as u32) as u64 } else { access };
@@ -427,10 +452,10 @@ pub fn query_directory(proc: &Process, h: u64, buf: u64, len: u64, single: u64, 
     let prefix = if dir.name.is_empty() { String::new() } else { alloc::format!("{}\\", dir.name).to_ascii_lowercase() };
     let entries: Vec<(Vec<u16>, &'static str)> = {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         table
             .iter()
-            .filter_map(|(name, (kind, _))| {
+            .filter_map(|(name, (kind, _, _))| {
                 let lower = name.to_ascii_lowercase();
                 let rest = lower.strip_prefix(prefix.as_str()).map(|_| &name[prefix.len()..])?;
                 (!rest.is_empty() && !rest.contains('\\')).then(|| (rest.encode_utf16().collect(), type_name(*kind)))
@@ -503,29 +528,35 @@ pub fn create_directory(proc: &Process, out: u64, access: u64, attrs: u64) -> Nt
 pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64) -> NtStatus {
     let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
     let Some(obj) = crate::nt::process::object(proc, h) else { return status::INVALID_HANDLE };
+    let descriptor = token::effective(proc).default_descriptor();
     let mut table = NAMED.lock();
-    table.retain(|_, (_, o)| still_held(o));
-    table.insert(name, (kind as u32, obj));
+    table.retain(|_, (_, o, _)| still_held(o));
+    // A sandbox doesn't take a name others may be using.
+    if token::confined(proc) && table.contains_key(&name) {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    table.insert(name, (kind as u32, obj, descriptor));
     status::SUCCESS
 }
 
-/// VEIL_OPEN_NAMED(name*, kind, out*). A name held by another kind of object
+/// VEIL_OPEN_NAMED(name*, kind, out*, access). A name held by another kind of object
 /// is STATUS_OBJECT_TYPE_MISMATCH.
-pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64) -> NtStatus {
+pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64, access: u32) -> NtStatus {
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
     let found = {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         table.get(&name).cloned()
     };
     match found {
         None => STATUS_OBJECT_NAME_NOT_FOUND,
-        Some((k, _)) if k != kind as u32 => STATUS_OBJECT_TYPE_MISMATCH,
-        Some((_, obj)) => {
-            let h = proc.handles.lock().allocate_ref(obj, 0x1F_0003, 0);
+        Some((k, _, _)) if k != kind as u32 => STATUS_OBJECT_TYPE_MISMATCH,
+        Some((k, _, d)) if token::may_open(proc, &d, rights_of(k), access, &name).is_err() => status::ACCESS_DENIED,
+        Some((_, obj, _)) => {
+            let h = proc.handles.lock().allocate_ref(obj, rights_of(kind as u32).map(access), 0);
             unsafe { *(out as *mut u64) = h as u64 };
             status::SUCCESS
         }

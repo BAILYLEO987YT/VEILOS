@@ -89,6 +89,9 @@ fn without_privilege(class: u8) -> u8 {
 /// NtSetInformationThread(handle, class, info*, length).
 pub fn set_thread(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u32) -> NtStatus {
     let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
+    if class == nt_abi::token::THREAD_IMPERSONATION {
+        return if length == 8 { crate::security::token::impersonate(proc, &t, info) } else { status::INFO_LENGTH_MISMATCH };
+    }
     if !matches!(class, priority::THREAD_BASE_PRIORITY | priority::THREAD_MEDIA) {
         // ntdll answers for the others itself.
         return status::INVALID_INFO_CLASS;

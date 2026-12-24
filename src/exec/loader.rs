@@ -132,6 +132,9 @@ pub struct LaunchOptions {
     /// follow. None: its parent's mode if the parent is held, else it
     /// follows the system's.
     pub mode: Option<crate::security::policy::PolicyMode>,
+    /// The token it runs with (security/token.rs). None: a copy of its
+    /// parent's.
+    pub token: Option<Arc<crate::security::token::Token>>,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -463,6 +466,10 @@ fn load_and_spawn_pe_inner(
     // Security Mode: the parent's capabilities, or the signed-in user's (security/mode.rs).
     *process_inner.capabilities.lock() = crate::security::mode::caps_for_new(options.parent_pid);
     process_inner.uid.store(crate::security::access::uid_for_new(options.parent_pid), core::sync::atomic::Ordering::Relaxed);
+    {
+        let parent = (options.parent_pid != 0).then(|| PROCESSOR.lock().find(options.parent_pid)).flatten();
+        crate::security::token::start(&process_inner, options.token.clone(), parent.as_deref());
+    }
     if options.kernel.is_some() {
         // A mesh kernel run is nobody's: no user here asked for it, and it
         // holds no capability (its abilities are none as well).
@@ -1427,6 +1434,8 @@ pub unsafe fn return_from_usermode() -> ! {
     // Never its last reference: the thread's start routine holds another
     // until it has run thread_stopped.
     drop(unsafe { (*user).syscall_proc.take() });
+    // Nobody looks for its registers on this stack from now on.
+    crate::nt::suspend::gone(user);
     if crate::sched::kthread::current_pid() == 0 || !unsafe { (*user).jump_valid } {
         // Nothing to return to.  Jumping would be worse than stopping.
         crate::trace_println!(
@@ -1596,12 +1605,17 @@ pub unsafe fn launch_into_usermode(entry: u64, stack_top: u64, teb_base: u64) {
 /// Enter ring 3 at `entry` with RSP `stack_top`, GS_BASE `teb_base`, and
 /// RCX/RDX/R8 holding the first three arguments.
 pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64, arg2: u64) {
+    unsafe { launch_with_registers(&crate::nt::suspend::Registers::at(entry, stack_top, [arg0, arg1, arg2]), teb_base) }
+}
+
+/// Enter ring 3 with these registers and GS_BASE `teb_base`.
+pub unsafe fn launch_with_registers(registers: &crate::nt::suspend::Registers, teb_base: u64) {
     unsafe {
-    let sel = crate::arch::gdt::get_selectors();
-    let ucs = sel.user_code_selector.0 as u64;
-    let uds = sel.user_data_selector.0 as u64;
+    let uds = crate::arch::gdt::get_selectors().user_data_selector.0 as u64;
     let user = crate::sched::kthread::current_user();
     let ctx_ptr = (*user).jump.as_mut_ptr();
+    // Popped from the stack below: a copy of its own, in this frame.
+    let registers = registers.clone();
 
     // Syscalls and interrupts from ring 3 enter on this thread's own stack,
     // below this frame (which the long jump returns to).
@@ -1619,8 +1633,8 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
     crate::arch::smp::reset_kernel_gs_base();
 
     crate::trace_println!(
-        "[LOADER] iretq   entry={:#X}  rsp={:#X}  CS={:#X}  DS={:#X}  gs.base={:#X}",
-        entry, stack_top, ucs, uds, teb_base
+        "[LOADER] iretq   entry={:#X}  rsp={:#X}  gs.base={:#X}",
+        registers.trap.rip, registers.trap.rsp, teb_base
     );
     core::arch::asm!(
         "mov [rdi + 0], rbx",
@@ -1632,36 +1646,30 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "mov [rdi + 48], rsp",
         "lea rax, [rip + 2f]",
         "mov [rdi + 56], rax",
-        
+
         "mov ds, si",
         "mov es, si",
         "mov gs, si",
-        
+
         "mov ecx, 0xC0000101",
         "mov eax, r14d",
         "mov rdx, r14",
         "shr rdx, 32",
         "wrmsr",
-        // The entry point's first three arguments (r8 is already the third).
-        "mov rcx, r12",
-        "mov rdx, r13",
 
-        "push rsi",
-        "push r10",
-        "push 0x202",
-        "push r9",
-        "push r11",
+        // As exception::common_entry's way back.
+        "mov rsp, r15",
+        "fxrstor [rsp]",
+        "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+        "add rsp, 16",
         "iretq",
         "2:",
         in("rdi") ctx_ptr,
         in("rsi") uds,
-        in("r8") arg2,
-        in("r9") ucs,
-        in("r10") stack_top,
-        in("r11") entry,
         in("r14") teb_base,
-        in("r12") arg0,
-        in("r13") arg1,
+        in("r15") &registers,
         out("rax") _,
         out("rcx") _,
         out("rdx") _,

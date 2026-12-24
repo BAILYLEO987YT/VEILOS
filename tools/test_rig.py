@@ -99,6 +99,8 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # What Chrome does by itself once it's up has nothing to do with the page.
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
+# With the sandbox: as people run it.
+SANDBOX_FLAGS = CHROME_FLAGS.replace("--no-sandbox ", "")
 # The rig's own site, and the one key it has.
 SITE = " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
@@ -127,6 +129,11 @@ TARGETS = {
     "chrome": Target(
         "Chromium, headless: load a page and print it",
         "/rig/chrome/chrome.exe", "--headless --dump-dom " + CHROME_FLAGS + " file:///C:/rig/page.html",
+        needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-sandbox": Target(
+        "the same with its sandbox (stage B6)",
+        "/rig/chrome/chrome.exe", "--headless --dump-dom " + SANDBOX_FLAGS + " file:///C:/rig/page.html",
         needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
     "chrome-https": Target(

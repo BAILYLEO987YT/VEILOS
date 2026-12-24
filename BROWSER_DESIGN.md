@@ -1,6 +1,6 @@
 # VEILOS browsers: getting Chromium running
 
-**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It still needs `--no-sandbox`, so it isn't for everyday use (B6), and has no sound or file dialogs of its own (B5). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
+**Status:** B0 to B4 are done (2026-12-22): Chrome runs in a window, where typing, clicking, scrolling, menus, tabs, pointer lock, and moving, sizing and closing it work. It still needs `--no-sandbox`, so it isn't for everyday use (B6, begun: see "The sandbox"), and has no sound or file dialogs of its own (B5). The plan is from 2026-12-21, and the measurements are from that day, with an unmodified Windows build of Chromium (snapshot r1779442) on VEILOS `eb96a08` in QEMU (TCG).
 
 ## Goal
 
@@ -43,7 +43,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 |---|---|---|---|
 | 1 | **Done.** Any program could panic the kernel by passing a non-canonical pointer (`0xaaaa…`, Chromium's fill for uninitialised memory) to a system call, or ask for memory to be committed, freed or mapped at a kernel address. | Fixed and tested by `win32/tests/w57` (`ptr1.exe`). | B0 |
 | 2 | **Done.** `PEB.LoaderLock` (+0x110) was null. `chrome_elf.dll` reads its owner to ask whether it's inside a `DllMain`, so it's a real lock now: held through startup, thread starts and `LoadLibrary`, and free when the program's entry runs. | Tested by `win32/tests/w45` (`start1.exe`) | B1 |
-| 3 | **Done.** No window station or desktop objects. They're the kernel's now (`nt/winsta.rs`): `WinSta0` with `Default` and `Winlogon`, others by name, and a process and its threads each on one. Security set on them is kept and given back, but **not enforced** until B6, and `SwitchDesktop` to another desktop fails. | `start1.exe` | B1 |
+| 3 | **Done.** No window station or desktop objects. They're the kernel's now (`nt/winsta.rs`): `WinSta0` with `Default` and `Winlogon`, others by name, and a process and its threads each on one. Security set on them is kept and given back, and since B6 a sandbox is held to it. `SwitchDesktop` to another desktop fails. | `start1.exe` | B1 |
 | 4 | **Done.** Commit state was kept per region, not per page: committing 8 KiB of a 16 MiB reservation made `VirtualQuery` call all of it committed, and decommitting one page leaked the rest at release. It's kept per page now (`nt/commit.rs`). | `win32/tests/w46` (`mem1.exe`) | B2 |
 | 5 | **Done.** Releasing a region walked every page of it, so a 1 TiB V8 reservation would have taken over a minute at exit. It visits only the page tables that exist. | `mem1.exe` | B2 |
 | 6 | **Done.** Committed memory got its frames at once: 256 MiB untouched took 465 ms and used 256 MiB. A page gets its frame when it's first touched. | `mem1.exe` | B2 |
@@ -53,8 +53,8 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 10 | **Done.** There was no `dwrite.dll`, and Chromium removed its GDI text path. Now there is one, over the kernel's font engine (`win32/dwrite`), with Liberation Sans, Serif and Mono for Arial, Times New Roman and Courier New. | `win32/tests/w47` (`page1.exe`); the rig's `chrome-https` | B3 |
 | 11 | **Done.** `CreateDIBSection` ignored its section argument. Chromium's software compositor shares pixels between processes this way, so windows would have stayed blank. | `win32/tests/w48` (`view1.exe`) | B4 |
 | 12 | Half done. Image pages are shared between processes now, until one is written to (`nt/demand.rs`). COM still has no classes; it names each that's asked for. Chrome goes without: sound devices, the network list, the firewall, virtual desktops, touch gestures and input methods. | The rig's logs, `[COM]` | B4, B5 |
-| 13 | Half done. File locks and sharing modes, `ReplaceFileW`, folder watching, job objects and priorities are real (`nt/locks.rs`, `watch.rs`, `job.rs`, `priority.rs`). `SuspendThread` and thread contexts are still stubs. | `file1.exe`, `job1.exe` (`win32/tests/w50`), `prio1.exe` (`w53`) | B5, B6 |
-| 14 | `ntdll`'s stubs encode `mov r10, rcx` as `49 89 CA`; Windows uses `4C 8B D1`. Chromium's sandbox patches these stubs by matching their bytes. | Disassembled; the sandbox's check is from knowledge of its source, not yet seen failing | B6 |
+| 13 | **Done.** File locks and sharing modes, `ReplaceFileW`, folder watching, job objects and priorities are real (`nt/locks.rs`, `watch.rs`, `job.rs`, `priority.rs`). Threads can be stopped, and their registers read and changed (`nt/suspend.rs`). | `file1.exe`, `job1.exe` (`win32/tests/w50`), `prio1.exe` (`w53`), `thread1.exe` (`w62`) | B5, B6 |
+| 14 | Half done. Chromium's sandbox patches system call stubs that it knows by their bytes. `ntdll`'s are Windows 10's now, byte for byte. But `NtCreateFile`, `NtOpenFile`, `NtQueryFullAttributesFile` and `NtSetInformationThread` aren't stubs: `ntdll` does part of their work (pipes, the NUL device) before it calls the kernel. | Seen: the broker reads 32 bytes of the child's `NtCreateFile`, then ends the child (error 40). `thread1.exe` checks the others | B6 |
 | 15 | **Done.** `brave.exe` and `content_shell.exe` weren't in Security Mode's W^X exemptions (`chrome.exe` and `msedge.exe` were) | `security/mode.rs` | B1 |
 | 16 | **Done.** `CommandLineToArgvW` wasn't found under the API set Chromium asks (`api-ms-win-downlevel-shell32`), which it takes for an empty command line: `--no-sandbox` and every other switch was dropped without a word. | `page1.exe` | B3 |
 | 17 | **Done.** `NtQueryObject` knew only a handle's flags. Chrome's children check that the shared memory they're given is a `Section`, and ended themselves. | `page1.exe` | B3 |
@@ -75,6 +75,9 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 32 | **Done.** Sound had gaps of 3 to 5 ms: a late mix took more than the program had ready. | `sound1.exe` (`win32/tests/w51`); the rig records what's played | B5 |
 | 33 | **Open.** With ten busy tabs being opened, a renderer read a page of its JavaScript heap that wasn't there, as the ninth opened, and Chrome ended after it. Four failed runs so far, not alike: that one; one tab that stopped while nine went on; one whose page never finished loading; and one where Chrome's own toolbar page found a constant of its script undefined, which a correct engine can't. So an object that was in use was lost or overwritten, but the cause isn't known. The rig's build now says so (`[CHECK]` in the log) if a freed page is written to, a page of a DLL that programs share changes, or a thread gives up its CPU in another program's memory. The ten runs since, nine of 3 minutes and one of an hour, passed and it said nothing, which doesn't show it's gone: nothing that could have caused it was changed. #34 loses memory in just this way, but in three runs of Chrome since, no fault came that would have set it off, so it may not be the cause. | The rig's `chrome-tabs` | B5 |
 | 34 | **Done.** A fault in a program that was copying backwards (`std`, as `memmove` does when the two overlap) left the CPU's direction flag set in the kernel, which then zeroed the new page backwards: the page of memory before it was wiped, whoever's it was, and the new one wasn't zeros. The flag is cleared on the way in now (`nt/exception.rs`), and for a program's own exception handlers. | `mem1.exe`: 255 of 256 pages were wiped, now none. Found by OpenGL's `gl5.exe`, which crashed each time | B5 |
+
+| 35 | **Done.** `CreateRestrictedToken` failed for the tokens Chromium's sandbox makes, and tokens said the same of every program. | The rig's `chrome-sandbox`: "GPU process launch failed: error_code=49"; `token1.exe` (`win32/tests/w61`) | B6 |
+| 36 | **Done.** A job couldn't limit what each process commits, or what it does on the screen. | `chrome-sandbox`, error 47; `job1.exe` | B6 |
 
 ## Approach
 
@@ -103,6 +106,29 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 
 **Electron** apps can be tried from B4, and don't need B5's Edge and Brave work. They add Node's side, which B2 covers.
 
+## The sandbox
+
+What stands (B6, begun 2026-12-24), each part tested by trying to get past it from inside:
+
+| Part | What it does | Where |
+|---|---|---|
+| **Tokens** | Restricted tokens (SIDs that only deny, restricting SIDs), integrity levels, impersonation, and `AccessCheck`, decided as Windows does. A process with a reduced token is *confined*: files, the registry, named objects, processes, threads, pipes, sockets, the screen and the clipboard are checked against an access list, and only system calls that have been gone through are open to it. The rest are refused, VEILOS's older and native ones included | `security/token.rs`; `token1.exe` |
+| **Handles** | What a process's or thread's handle allows is what it was opened or duplicated for, for every program | `token::handle_rights` |
+| **Jobs** | Memory for each process; other programs' windows, the clipboard, desktops | `nt/job.rs`; `job1.exe` |
+| **Stopped threads** | `SuspendThread`, `GetThreadContext`, `SetThreadContext`, `NtSuspendProcess` | `nt/suspend.rs`; `thread1.exe` |
+
+Stricter than Windows, on purpose: a program of lower integrity can't end one of higher (there, `PROCESS_TERMINATE` counts as executing).
+
+What doesn't hold yet, or isn't there:
+
+- An access list on a file fails to be set, as before, so Chrome says it can't give its network process its folders. What a sandbox may do to a file goes by whose the file is.
+- Access lists given to `CreateEvent` and the like by Win32's calls are dropped, and the object gets its maker's default one. Those given to `ntdll`'s calls are kept. Only confined processes are held to any of them.
+- A registry key's handle doesn't say what it's for, so a confined process is checked at each use, more strictly than on Windows.
+- AppContainer tokens fail, and mitigation policies are still accepted without being kept (`SetProcessMitigationPolicy`): that's a false success, and has to go before Chrome is offered with its sandbox.
+- AVX's upper halves aren't in a thread's context (asking fails), nor hardware breakpoints.
+
+**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`): it makes its tokens, job and desktop, and starts its GPU and network processes with them. It then ends them, because of what's left of #14.
+
 ## Risks
 
 - **DirectWrite is as much as Chromium uses.** Text layout (`IDWriteTextLayout`) and the rest log their names and fail.
@@ -130,6 +156,7 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `chrome-window` | All of that in Chrome's own window, then a context menu, sizing by the corner, moving by the tab strip, maximizing and restoring, minimizing and back from the taskbar, and closing, each checked to the pixel |
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
 | `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails now and then:** see #33. The last nine runs of 3 minutes passed, and so did one of an hour: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
+| `chrome-sandbox` | (2026-12-24) `chrome` without `--no-sandbox`. **Fails:** see "The sandbox" |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |

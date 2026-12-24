@@ -51,8 +51,10 @@ pub struct ThreadObj {
     pub pid: u32,
     pub teb: u64,
     pub start: Start,
-    /// Created suspended and not started yet.
+    /// Created suspended and not started yet: it has no kthread.
     pub suspended: AtomicBool,
+    /// Its suspend count, and its registers while it's stopped.
+    pub stop: crate::nt::suspend::Stop,
     /// The kthread running it (0 until started).
     pub kthread: AtomicU64,
     pub exit_code: Mutex<Option<u32>>,
@@ -68,6 +70,8 @@ pub struct ThreadObj {
     /// Its desktop and the handle it was set by, if not its process's
     /// (nt/winsta.rs).
     pub desktop: Mutex<Option<(Arc<crate::nt::winsta::Desktop>, u32)>>,
+    /// What it acts by instead of its process's token (security/token.rs).
+    pub token: Mutex<Option<Arc<crate::security::token::Token>>>,
 }
 
 static NEXT_TID: AtomicU32 = AtomicU32::new(1);
@@ -85,6 +89,7 @@ impl ThreadObj {
             teb: start.teb,
             start,
             suspended: AtomicBool::new(suspended),
+            stop: crate::nt::suspend::Stop::new(suspended),
             kthread: AtomicU64::new(0),
             exit_code: Mutex::new(None),
             done: AtomicBool::new(false),
@@ -93,6 +98,7 @@ impl ThreadObj {
             pages: Mutex::new(pages),
             stack: AtomicU64::new(0),
             desktop: Mutex::new(None),
+            token: Mutex::new(None),
         }
     }
 }
@@ -137,10 +143,12 @@ pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) 
             let user = crate::sched::kthread::current_user();
             (*user).dying = &process.dying as *const AtomicBool as usize;
             (*user).tid = t.tid;
+            (*user).stop = &t.stop as *const crate::nt::suspend::Stop as usize;
         }
-        if !process.dying.load(Ordering::Acquire) {
-            let s = t.start;
-            unsafe { crate::exec::loader::launch_into_usermode_with(s.rip, s.rsp, s.teb, s.rcx, s.rdx, s.r8) };
+        // Suspended before it began, it waits here.
+        let registers = if process.dying.load(Ordering::Acquire) { None } else { crate::nt::suspend::begin(&t) };
+        if let Some(registers) = registers {
+            unsafe { crate::exec::loader::launch_with_registers(&registers, t.start.teb) };
             // Back here by the long jump out of ring 3 (thread or process
             // exit, a fault, a kill), with interrupts still off.
             x86_64::instructions::interrupts::enable();
@@ -170,6 +178,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
     crate::nt::user::thread_exited(thread.tid);
     process.io.thread_stopped(thread.tid);
     *thread.desktop.lock() = None;
+    *thread.token.lock() = None;
     let last = process.live_threads.fetch_sub(1, Ordering::AcqRel) == 1;
     if last {
         if process.is_alive() {
@@ -421,6 +430,7 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
     }
     if t.suspended.swap(false, Ordering::AcqRel) {
         // Never started: nothing runs, it's simply over.
+        t.stop.let_go();
         t.done.store(true, Ordering::Release);
         return status::SUCCESS;
     }
@@ -428,22 +438,28 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
     status::SUCCESS
 }
 
-/// NtResumeThread(handle, previous_count*): starts a thread created suspended.
+/// NtResumeThread(handle, previous_count*).
 pub fn resume_thread(proc: &Arc<Process>, handle: u64, prev: u64) -> NtStatus {
-    let Some(KernelObjectRef::Thread(t)) = object(proc, handle) else { return status::INVALID_HANDLE };
-    let was = t.suspended.swap(false, Ordering::AcqRel);
+    let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, handle) else { return status::INVALID_HANDLE };
+    let was = resume(&t);
     if ptr_ok(prev, 4) {
-        unsafe { *(prev as *mut u32) = was as u32 };
-    }
-    if was {
-        // It may belong to a child process created suspended.
-        let owner = if t.pid == proc.pid { Some(proc.clone()) } else { crate::sched::process::PROCESSOR.lock().find(t.pid) };
-        if let Some(owner) = owner {
-            owner.live_threads.fetch_add(1, Ordering::AcqRel);
-            start_thread(owner, t);
-        }
+        unsafe { *(prev as *mut u32) = was };
     }
     status::SUCCESS
+}
+
+/// One suspension less: the last lets the thread run, or start, if it was
+/// created suspended. How many there were.
+pub fn resume(t: &Arc<ThreadObj>) -> u32 {
+    let was = t.stop.let_go();
+    if was == 1 && t.suspended.swap(false, Ordering::AcqRel) {
+        // (It may belong to a child process created suspended.)
+        if let Some(owner) = crate::sched::process::PROCESSOR.lock().find(t.pid) {
+            owner.live_threads.fetch_add(1, Ordering::AcqRel);
+            start_thread(owner, t.clone());
+        }
+    }
+    was
 }
 
 // -----| objects, waits and queries |-----
@@ -824,7 +840,7 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
 /// this process or one it has a handle to.
 /// NtOpenProcess: a process by its id. One that has ended is still found while
 /// this process holds a handle to it, as a parent does for its child.
-pub fn open_process(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u64) -> NtStatus {
+pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, client_id: u64) -> NtStatus {
     if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
     }
@@ -840,13 +856,17 @@ pub fn open_process(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u
     // OBJECT_ATTRIBUTES.Attributes; OBJ_INHERIT.
     let inherit = ptr_ok(attributes, 48) && unsafe { *((attributes + 24) as *const u32) } & 2 != 0;
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
-    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Process(target), 0x001F_FFFF, kept);
+    let access = match crate::security::token::open_process(proc, &target, crate::security::token::Rights::PROCESS, access) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Process(target), access, kept);
     unsafe { *(out as *mut u64) = h as u64 };
     status::SUCCESS
 }
 
 /// NtOpenThread: a running thread by its id (and its process's, if given).
-pub fn open_thread(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u64) -> NtStatus {
+pub fn open_thread(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, client_id: u64) -> NtStatus {
     const STATUS_INVALID_CID: NtStatus = 0xC000_000Bu32 as NtStatus;
     if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
@@ -854,12 +874,17 @@ pub fn open_thread(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u6
     let [pid, tid] = unsafe { core::ptr::read_unaligned(client_id as *const [u64; 2]) };
     let all = crate::sched::process::PROCESSOR.lock().all();
     let found = all.iter().filter(|p| pid == 0 || p.pid as u64 == pid).find_map(|p| {
-        p.threads.lock().iter().find(|t| t.tid as u64 == tid && !t.done.load(Ordering::Acquire)).cloned()
+        let t = p.threads.lock().iter().find(|t| t.tid as u64 == tid && !t.done.load(Ordering::Acquire)).cloned()?;
+        Some((p.clone(), t))
     });
-    let Some(thread) = found else { return STATUS_INVALID_CID };
+    let Some((owner, thread)) = found else { return STATUS_INVALID_CID };
+    let access = match crate::security::token::open_process(proc, &owner, crate::security::token::Rights::THREAD, access) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
     let inherit = ptr_ok(attributes, 48) && unsafe { core::ptr::read_unaligned((attributes + 24) as *const u32) } & 2 != 0;
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
-    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(thread), 0x001F_FFFF, kept);
+    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(thread), access, kept);
     unsafe { core::ptr::write_unaligned(out as *mut u64, h as u64) };
     status::SUCCESS
 }
@@ -988,7 +1013,36 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
             }
             asked
         }
-        _ => 0x001F_FFFF,
+        // More of a process or thread than the source has is a new opening
+        // of it, by whoever asks.
+        KernelObjectRef::Process(_) | KernelObjectRef::Thread(_) => {
+            use crate::security::token::{open_process, Rights};
+            let (rights, pid) = match &obj {
+                KernelObjectRef::Process(p) => (Rights::PROCESS, p.pid),
+                KernelObjectRef::Thread(t) => (Rights::THREAD, t.pid),
+                _ => unreachable!(),
+            };
+            let asked = if asked & 0x0200_0000 != 0 { had } else { rights.map(asked) };
+            if asked & !had != 0 {
+                let owner = if pid == proc.pid { Some(proc.clone()) } else { crate::sched::process::PROCESSOR.lock().find(pid) };
+                if owner.is_none_or(|o| open_process(proc, &o, rights, asked).is_err()) {
+                    return status::ACCESS_DENIED;
+                }
+            }
+            asked
+        }
+        // What was asked for: a handle only to wait by, given to a sandbox, is
+        // no good for more. (Only a sandbox is held to that so far:
+        // security/token.rs.) One can't ask for more than it has.
+        _ => {
+            const ALL: u32 = 0x1200_0000; // GENERIC_ALL, MAXIMUM_ALLOWED
+            let generic = if asked & 0x4000_0000 != 0 { 2 } else { 0 } | if asked & 0x8000_0000 != 0 { 1 } else { 0 };
+            let asked = if asked & ALL != 0 { had } else { asked & 0x001F_FFFF | generic };
+            if asked & !had != 0 && crate::security::token::confined(proc) {
+                return status::ACCESS_DENIED;
+            }
+            asked
+        }
     };
     // DUPLICATE_SAME_ATTRIBUTES keeps the source's; otherwise OBJ_INHERIT says.
     let inherit = if options & 4 != 0 {
@@ -1135,7 +1189,18 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         crate::serial_println!("[NT] CreateProcess {}: no desktop {:?}", path, desktop.unwrap_or_default());
         return status::OBJECT_NAME_NOT_FOUND;
     };
+    if let Err(s) = crate::security::token::may_file(proc, &path, crate::security::access::Op::Read) {
+        return s;
+    }
+    let token = match p.token {
+        0 => None,
+        h => match crate::security::token::for_child(proc, h) {
+            Ok(t) => Some(t),
+            Err(s) => return s,
+        },
+    };
     let options = crate::exec::loader::LaunchOptions {
+        token,
         command_line: read_wide(p.command_line, 32_000),
         current_dir: read_wide(p.current_directory, 520),
         environment: read_environment(p.environment),

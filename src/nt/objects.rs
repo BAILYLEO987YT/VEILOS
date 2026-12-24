@@ -517,9 +517,8 @@ pub enum KernelObjectRef {
     /// A window station, and a desktop in one (nt/winsta.rs).
     Station(Arc<crate::nt::winsta::Station>),
     Desktop(Arc<crate::nt::winsta::Desktop>),
-    /// The access token. Every process runs as the one user, so there's
-    /// nothing in it: ntdll answers for it.
-    Token,
+    /// An access token (security/token.rs).
+    Token(Arc<crate::security::token::Token>),
 }
 
 impl KernelObjectRef {
@@ -546,7 +545,7 @@ impl KernelObjectRef {
             Self::Device(_)    => ObjectType::File,
             Self::Station(_)   => ObjectType::WindowStation,
             Self::Desktop(_)   => ObjectType::Desktop,
-            Self::Token        => ObjectType::Token,
+            Self::Token(_)     => ObjectType::Token,
             Self::Job(_)       => ObjectType::Job,
         }
     }
@@ -1330,12 +1329,12 @@ impl KernelObjectRef {
             ($($kind:ident)*) => {
                 match (self, other) {
                     $((Self::$kind(a), Self::$kind(b)) => Arc::ptr_eq(a, b),)*
-                    (Self::Null, Self::Null) | (Self::Token, Self::Token) => true,
+                    (Self::Null, Self::Null) => true,
                     _ => false,
                 }
             };
         }
-        same!(Event Mutex Semaphore Section Console File Process Thread Pipe Port Socket ConsoleBuffer Directory Timer Link Gpu3d Sound Device Station Desktop)
+        same!(Event Mutex Semaphore Section Console File Process Thread Pipe Port Socket ConsoleBuffer Directory Timer Link Gpu3d Sound Device Station Desktop Token)
     }
 }
 
@@ -1347,24 +1346,6 @@ pub fn compare(proc: &crate::sched::process::Process, a: u64, b: u64) -> nt_abi:
         (Some(a), Some(b)) if a.same(&b) => status::SUCCESS,
         (Some(_), Some(_)) => NOT_SAME_OBJECT,
         _ => status::INVALID_HANDLE,
-    }
-}
-
-/// VEIL_TOKEN(op, handle, out*).
-pub fn token(proc: &crate::sched::process::Process, op: u64, handle: u64, out: u64) -> nt_abi::NtStatus {
-    match op {
-        0 if !crate::mm::memory::user_ptr_ok(out, 8) => status::ACCESS_VIOLATION,
-        0 => {
-            let h = proc.handles.lock().allocate_ref(KernelObjectRef::Token, 0x000F_01FF, HANDLE_NO_INHERIT);
-            unsafe { core::ptr::write_unaligned(out as *mut u64, h as u64) };
-            status::SUCCESS
-        }
-        1 => match crate::nt::process::object(proc, handle) {
-            Some(KernelObjectRef::Token) => status::SUCCESS,
-            Some(_) => status::OBJECT_TYPE_MISMATCH,
-            None => status::INVALID_HANDLE,
-        },
-        _ => status::INVALID_PARAMETER,
     }
 }
 

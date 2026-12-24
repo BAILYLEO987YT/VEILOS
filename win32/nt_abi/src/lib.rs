@@ -388,7 +388,7 @@ pub mod sys {
     // (52 and 53 were for views of files, which are sections' now.)
     /// VEIL_NAME_OBJECT(handle, name*, kind). Kinds: 1 event, 2 mutex, 3 semaphore.
     pub const VEIL_NAME_OBJECT: u32 = BASE + 54;
-    /// VEIL_OPEN_NAMED(name*, kind, out*).
+    /// VEIL_OPEN_NAMED(name*, kind, out*, access).
     pub const VEIL_OPEN_NAMED: u32 = BASE + 55;
     /// VEIL_WAIT_ADDRESS(addr, compare*, size, ms).
     pub const VEIL_WAIT_ADDRESS: u32 = BASE + 56;
@@ -543,9 +543,9 @@ pub mod sys {
     /// returning: the event is set and the file's completion port told, as
     /// for one the kernel did.
     pub const VEIL_IO_DONE: u32 = BASE + 110;
-    /// VEIL_TOKEN(op, handle, out*). Op 0: a handle to the process token in
-    /// `out`. Op 1: is `handle` a token?
-    pub const VEIL_TOKEN: u32 = BASE + 111;
+    /// NtOpenProcessToken(process, access, out*) (the kernel's
+    /// security/token.rs, with the rest of the token calls below).
+    pub const NT_OPEN_PROCESS_TOKEN: u32 = BASE + 111;
     /// NtCompareObjects(first, second): SUCCESS or NOT_SAME_OBJECT.
     pub const NT_COMPARE_OBJECTS: u32 = BASE + 112;
     /// NtFlushVirtualMemory(process, base*, size*, iosb*): what a view changed
@@ -611,7 +611,35 @@ pub mod sys {
     /// VEIL_USER_SENT(op, a, b, c, [d]): messages between programs' windows
     /// (`sent`).
     pub const VEIL_USER_SENT: u32 = BASE + 138;
-    pub const END: u32 = BASE + 139;
+    /// NtOpenProcessTokenEx(process, access, attributes, out*).
+    pub const NT_OPEN_PROCESS_TOKEN_EX: u32 = BASE + 139;
+    /// NtOpenThreadToken(thread, access, as_self, out*).
+    pub const NT_OPEN_THREAD_TOKEN: u32 = BASE + 140;
+    /// NtOpenThreadTokenEx(thread, access, as_self, attributes, out*).
+    pub const NT_OPEN_THREAD_TOKEN_EX: u32 = BASE + 141;
+    /// NtDuplicateToken(token, access, attributes*, effective_only, type, out*).
+    pub const NT_DUPLICATE_TOKEN: u32 = BASE + 142;
+    /// NtFilterToken(token, flags, disable*, delete*, restrict*, out*).
+    pub const NT_FILTER_TOKEN: u32 = BASE + 143;
+    /// NtQueryInformationToken(token, class, out*, length, needed*).
+    pub const NT_QUERY_INFORMATION_TOKEN: u32 = BASE + 144;
+    /// NtSetInformationToken(token, class, info*, length).
+    pub const NT_SET_INFORMATION_TOKEN: u32 = BASE + 145;
+    /// NtAccessCheck(descriptor*, token, wanted, mapping*, privileges*,
+    /// length*, granted*, answer*).
+    pub const NT_ACCESS_CHECK: u32 = BASE + 146;
+    /// NtSuspendThread(thread, previous count*) (the kernel's nt/suspend.rs,
+    /// with the four after it).
+    pub const NT_SUSPEND_THREAD: u32 = BASE + 147;
+    /// NtGetContextThread(thread, context*).
+    pub const NT_GET_CONTEXT_THREAD: u32 = BASE + 148;
+    /// NtSetContextThread(thread, context*).
+    pub const NT_SET_CONTEXT_THREAD: u32 = BASE + 149;
+    /// NtSuspendProcess(process).
+    pub const NT_SUSPEND_PROCESS: u32 = BASE + 150;
+    /// NtResumeProcess(process).
+    pub const NT_RESUME_PROCESS: u32 = BASE + 151;
+    pub const END: u32 = BASE + 152;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -684,6 +712,12 @@ pub mod priority {
     /// What CreateProcess, GetPriorityClass and SetPriorityClass call them.
     pub const FLAGS: [(u32, u8); 6] =
         [(0x20, NORMAL), (0x40, IDLE), (0x80, HIGH), (0x100, REALTIME), (0x4000, BELOW_NORMAL), (0x8000, ABOVE_NORMAL)];
+}
+
+/// Tokens (NtSetInformationThread).
+pub mod token {
+    /// ThreadImpersonationToken: a token's handle, or 0 to stop.
+    pub const THREAD_IMPERSONATION: u32 = 5;
 }
 
 /// The one user's SID, as text (the registry's name for their keys).
@@ -935,6 +969,9 @@ pub struct ProcessParams {
     /// Jobs to start it in, each inside the one before.
     pub jobs: u64,
     pub job_count: u64,
+    /// The token it runs with (CreateProcessAsUser; 0: a copy of the
+    /// caller's).
+    pub token: u64,
 }
 
 /// Job objects (NtSetInformationJobObject and friends).
@@ -955,19 +992,29 @@ pub mod job {
     pub const LIMIT_FLAGS: usize = 16;
     pub const LIMIT_ACTIVE_PROCESSES: usize = 40;
     pub const BASIC_LIMIT_SIZE: usize = 64;
+    pub const LIMIT_PROCESS_MEMORY: usize = 112;
     pub const EXTENDED_LIMIT_SIZE: usize = 144;
     // JOB_OBJECT_LIMIT_*
     pub const ACTIVE_PROCESS: u32 = 0x0008;
+    pub const PROCESS_MEMORY: u32 = 0x0100;
     pub const DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0400;
     pub const BREAKAWAY_OK: u32 = 0x0800;
     pub const SILENT_BREAKAWAY_OK: u32 = 0x1000;
     pub const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    // JOB_OBJECT_UILIMIT_*: other programs' windows, the clipboard, system
+    // settings, the display's, global atoms, desktops, ending the session.
+    pub const UI_HANDLES: u32 = 0x01;
+    pub const UI_READ_CLIPBOARD: u32 = 0x02;
+    pub const UI_WRITE_CLIPBOARD: u32 = 0x04;
+    pub const UI_DESKTOP: u32 = 0x40;
+    pub const UI_ALL: u32 = 0xFF;
     // JOB_OBJECT_MSG_*
     pub const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
     pub const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
     pub const MSG_NEW_PROCESS: u32 = 6;
     pub const MSG_EXIT_PROCESS: u32 = 7;
     pub const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+    pub const MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
 }
 
 /// VEIL_USER_CREATE_WINDOW's parameters: the window's title, screen

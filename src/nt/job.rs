@@ -7,10 +7,16 @@
 // that one is inside the first (Windows 8's nested jobs): `parent` leads
 // outwards, and a process counts in every job on the way.
 //
-// Kept: how many processes there may be, ending them all when the last
-// handle closes, whether children may leave, and the completion port's
-// messages. Other limits (memory, time, CPUs, the UI) are refused by name
-// rather than accepted and not kept.
+// Kept: how many processes there may be, how much memory each may commit,
+// ending them all when the last handle closes, whether children may leave, what
+// they may do on the screen, and the completion port's messages. Other limits
+// (the whole job's memory, time, CPUs) are refused by name rather than accepted
+// and not kept.
+//
+// Of what a job can keep off the screen, other programs' windows, the
+// clipboard and desktops are checked at each call (`ui_allowed`). System
+// settings, the display's, other programs' atoms and ending the session are
+// out of every program's reach here.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -34,6 +40,10 @@ struct State {
     flags: u32,
     /// JOB_OBJECT_LIMIT_ACTIVE_PROCESS.
     most: u32,
+    /// JOB_OBJECT_LIMIT_PROCESS_MEMORY, in bytes.
+    memory: u64,
+    /// JOB_OBJECT_UILIMIT_*.
+    ui: u32,
     port: Option<(Arc<Port>, u64)>,
     /// Every process it ever had, and those ended for going over a limit.
     total: u32,
@@ -138,6 +148,7 @@ impl Place {
         }
         if let Some(j) = self.job.take() {
             *p.job.lock() = Some(j);
+            hold_to(p);
         }
     }
 }
@@ -190,6 +201,57 @@ pub fn place_for_child(parent: &Process, breakaway: bool, listed: &[Arc<Job>]) -
         job = Some(l.clone());
     }
     Place::new(job, None)
+}
+
+/// Hold `p` to what its jobs say now: of each limit, the tightest.
+fn hold_to(p: &Process) {
+    let (mut memory, mut ui) = (0, 0);
+    for j in outwards(p.job.lock().clone()) {
+        let s = j.state.lock();
+        if s.flags & abi::PROCESS_MEMORY != 0 {
+            memory = if memory == 0 { s.memory } else { s.memory.min(memory) };
+        }
+        ui |= s.ui;
+    }
+    crate::nt::demand::set_most(p.cr3, memory);
+    p.ui_limits.store(ui, Ordering::Release);
+}
+
+/// The running program asked for more memory than its job lets it have.
+pub fn over_memory() {
+    let Some(p) = crate::sched::process::syscall_process() else { return };
+    crate::serial_println!("[JOB] pid {}: refused memory past its job's limit", p.pid);
+    for j in outwards(p.job.lock().clone()) {
+        let s = j.state.lock();
+        if s.flags & abi::PROCESS_MEMORY != 0 {
+            say(&s.port, abi::MSG_PROCESS_MEMORY_LIMIT, p.pid);
+        }
+    }
+}
+
+/// Whether `proc`'s jobs let it make this system call.
+pub fn ui_allowed(proc: &Process, id: u32, a0: u64, a1: u64) -> bool {
+    use nt_abi::{sent, sys, winsta};
+    let limits = proc.ui_limits.load(Ordering::Acquire);
+    if limits == 0 {
+        return true;
+    }
+    // A window of a program outside its job.
+    let others = |hwnd: u64| {
+        let Some((pid, _)) = crate::nt::user::owner_of(hwnd).filter(|w| w.0 != proc.pid) else { return false };
+        let theirs = crate::sched::process::PROCESSOR.lock().find(pid).and_then(|p| p.job.lock().clone());
+        let own = proc.job.lock().clone();
+        !own.is_some_and(|j| within(theirs, &j))
+    };
+    let kept_from = match id {
+        sys::VEIL_CLIP_GET | sys::VEIL_CLIP_FORMATS | sys::VEIL_CLIP_READ => abi::UI_READ_CLIPBOARD,
+        sys::VEIL_CLIP_SET | sys::VEIL_CLIP_PUBLISH => abi::UI_WRITE_CLIPBOARD,
+        sys::VEIL_WINSTA if matches!(a0, winsta::CREATE_DESKTOP | winsta::SWITCH_DESKTOP) => abi::UI_DESKTOP,
+        sys::VEIL_USER_POST | sys::VEIL_USER_INFO | sys::VEIL_USER_GET_POS | sys::VEIL_USER_OPEN_SURFACE if others(a0) => abi::UI_HANDLES,
+        sys::VEIL_USER_SENT if a0 == sent::ASK && others(a1) => abi::UI_HANDLES,
+        _ => 0,
+    };
+    limits & kept_from == 0
 }
 
 /// Its CPU time, before that's forgotten.
@@ -365,6 +427,12 @@ pub fn holds(proc: &Arc<Process>, process: u64, h: u64) -> NtStatus {
     if is { status::PROCESS_IN_JOB } else { status::PROCESS_NOT_IN_JOB }
 }
 
+/// The job's limits have changed: its processes are held to them.
+/// (`members` has those of the jobs inside it too.)
+fn within_it(job: &Job) {
+    job.members().iter().for_each(|p| hold_to(p));
+}
+
 /// NtSetInformationJobObject(job, class, info*, length).
 pub fn set(proc: &Process, h: u64, class: u32, info: u64, length: usize) -> NtStatus {
     let job = match find(proc, h, abi::SET_ATTRIBUTES) {
@@ -393,9 +461,11 @@ pub fn set(proc: &Process, h: u64, class: u32, info: u64, length: usize) -> NtSt
     let u64_at = |i: usize| u32_at(i) as u64 | (u32_at(i + 4) as u64) << 32;
     match class {
         abi::BASIC_UI => {
-            if u32_at(0) != 0 {
-                return refuse("UI restrictions", u32_at(0));
+            if u32_at(0) & !abi::UI_ALL != 0 {
+                return refuse("UI restrictions", u32_at(0) & !abi::UI_ALL);
             }
+            job.state.lock().ui = u32_at(0);
+            within_it(&job);
         }
         abi::COMPLETION_PORT => {
             let (key, port) = (u64_at(0), u64_at(8));
@@ -418,15 +488,23 @@ pub fn set(proc: &Process, h: u64, class: u32, info: u64, length: usize) -> NtSt
             // DIE_ON_UNHANDLED_EXCEPTION is how it always is.)
             let mut kept = abi::ACTIVE_PROCESS;
             if class == abi::EXTENDED_LIMIT {
-                kept |= abi::DIE_ON_UNHANDLED_EXCEPTION | abi::BREAKAWAY_OK | abi::SILENT_BREAKAWAY_OK | abi::KILL_ON_JOB_CLOSE;
+                kept |= abi::PROCESS_MEMORY | abi::DIE_ON_UNHANDLED_EXCEPTION | abi::BREAKAWAY_OK | abi::SILENT_BREAKAWAY_OK | abi::KILL_ON_JOB_CLOSE;
             }
             let flags = u32_at(abi::LIMIT_FLAGS);
             if flags & !kept != 0 {
                 return refuse("limits", flags & !kept);
             }
-            let mut s = job.state.lock();
-            s.flags = flags;
-            s.most = u32_at(abi::LIMIT_ACTIVE_PROCESSES);
+            let memory = if flags & abi::PROCESS_MEMORY != 0 { u64_at(abi::LIMIT_PROCESS_MEMORY) } else { 0 };
+            if flags & abi::PROCESS_MEMORY != 0 && memory < 4096 {
+                return status::INVALID_PARAMETER;
+            }
+            {
+                let mut s = job.state.lock();
+                s.flags = flags;
+                s.most = u32_at(abi::LIMIT_ACTIVE_PROCESSES);
+                s.memory = memory;
+            }
+            within_it(&job);
         }
     }
     status::SUCCESS
@@ -464,8 +542,11 @@ pub fn query(proc: &Process, h: u64, class: u32, out: u64, length: usize, needed
             buf.resize(if class == abi::BASIC_LIMIT { abi::BASIC_LIMIT_SIZE } else { abi::EXTENDED_LIMIT_SIZE }, 0);
             buf[abi::LIMIT_FLAGS..abi::LIMIT_FLAGS + 4].copy_from_slice(&s.flags.to_le_bytes());
             buf[abi::LIMIT_ACTIVE_PROCESSES..abi::LIMIT_ACTIVE_PROCESSES + 4].copy_from_slice(&s.most.to_le_bytes());
+            if class == abi::EXTENDED_LIMIT {
+                buf[abi::LIMIT_PROCESS_MEMORY..abi::LIMIT_PROCESS_MEMORY + 8].copy_from_slice(&s.memory.to_le_bytes());
+            }
         }
-        abi::BASIC_UI => buf.resize(4, 0),
+        abi::BASIC_UI => buf.extend_from_slice(&job.state.lock().ui.to_le_bytes()),
         abi::PROCESS_ID_LIST => {
             // How many there are, how many are listed, and those.
             least = 8;

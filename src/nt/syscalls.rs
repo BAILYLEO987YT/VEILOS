@@ -62,7 +62,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
         sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(&proc, a0, a1, a2, a3),
         sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
-        sys::VEIL_TOKEN => crate::nt::objects::token(&proc, a0, a1, a2),
+        sys::NT_OPEN_PROCESS_TOKEN | sys::NT_OPEN_PROCESS_TOKEN_EX | sys::NT_OPEN_THREAD_TOKEN | sys::NT_OPEN_THREAD_TOKEN_EX
+        | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN
+        | sys::NT_ACCESS_CHECK => crate::security::token::call(&proc, id as u32, a0, a1, a2, a3),
         sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_CLOSE => close(&proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),
@@ -90,7 +92,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_SET_INFORMATION_FILE => set_file(&proc, a0, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32),
         sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, |f| crate::nt::file::query_directory(&proc, f)),
         sys::NT_QUERY_ATTRIBUTES_FILE => {
-            let r = crate::nt::file::query_attributes(a0, a1);
+            let r = crate::nt::file::query_attributes(&proc, a0, a1);
             trace_name(&proc, "attributes", a0, r);
             r
         }
@@ -164,10 +166,15 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         ),
         sys::NT_QUERY_TIMER => crate::nt::ipc::query_timer(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_QUERY_INFORMATION_THREAD => crate::nt::process::query_thread(&proc, a0, a1, a2, a3),
+        sys::NT_SUSPEND_THREAD => crate::nt::suspend::suspend_thread(&proc, a0, a1),
+        sys::NT_GET_CONTEXT_THREAD => crate::nt::suspend::get_context(&proc, a0, a1),
+        sys::NT_SET_CONTEXT_THREAD => crate::nt::suspend::set_context(&proc, a0, a1),
+        sys::NT_SUSPEND_PROCESS => crate::nt::suspend::suspend_process(&proc, a0),
+        sys::NT_RESUME_PROCESS => crate::nt::suspend::resume_process(&proc, a0),
         sys::NT_RESUME_THREAD => crate::nt::process::resume_thread(&proc, a0, a1),
         sys::NT_DUPLICATE_OBJECT => crate::nt::process::duplicate(&proc, a0, a1, a2, a3),
-        sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a2, a3),
-        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a2, a3),
+        sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a1 as u32, a2, a3),
+        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a1 as u32, a2, a3),
         sys::NT_QUERY_SECTION => crate::nt::section::query_section(&proc, a0, a1, a2, a3),
         sys::VEIL_PROCESS_INFO => crate::nt::process::process_info(&proc, a0, a1, a2, a3),
         sys::VEIL_WINSTA => crate::nt::winsta::call(&proc, a0, a1, a2, a3),
@@ -259,9 +266,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_DRAG => crate::nt::clip::drag(proc.pid as u32, a0),
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
-        sys::VEIL_REG => crate::nt::registry::call(proc.pid as u32, a0),
+        sys::VEIL_REG => crate::nt::registry::call(proc.pid, a0, &|own, write| crate::security::token::may_key(&proc, own, write)),
         sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2),
-        sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2),
+        sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2, a3 as u32),
         sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
         sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(&proc, a0),
         sys::VEIL_PIPE => crate::nt::pipe::call(&proc, a0, a1, a2, a3),
@@ -278,7 +285,15 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
 /// Security Mode (security/mode.rs): the capability a call needs, checked before
 /// it runs. Opening files is checked in nt_file::create_file, sockets in
 /// nt/socket.rs.
-fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, a3: u64) -> Result<(), NtStatus> {
+fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<(), NtStatus> {
+    // A sandbox's calls, and what any handle allows (security/token.rs).
+    if crate::security::token::confined(proc) {
+        crate::security::token::gate(proc, id, a0, a1, a2, a3)?;
+    }
+    crate::security::token::handle_rights(proc, id, a0, a1, a2)?;
+    if !crate::nt::job::ui_allowed(proc, id, a0, a1) {
+        return Err(status::ACCESS_DENIED);
+    }
     use crate::security::capability::Capability as C;
     use crate::security::mode::{require, require_on};
     // The process a handle names, when it isn't this one.
@@ -320,11 +335,20 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, a3: u64) 
             None => Ok(()),
         },
         // A thread another process's id led to (NtOpenThread).
-        sys::NT_TERMINATE_THREAD | sys::NT_RESUME_THREAD => match object(proc, a0) {
+        sys::NT_TERMINATE_THREAD | sys::NT_RESUME_THREAD | sys::NT_SUSPEND_THREAD => match object(proc, a0) {
             Some(KernelObjectRef::Thread(t)) if t.pid != proc.pid => {
-                require_on(proc, t.pid, C::ProcKill, "ending or starting another program's thread")
+                require_on(proc, t.pid, C::ProcKill, "ending, stopping or starting another program's thread")
             }
             _ => Ok(()),
+        },
+        // What it's doing, and making it do something else.
+        sys::NT_GET_CONTEXT_THREAD | sys::NT_SET_CONTEXT_THREAD => match object(proc, a0) {
+            Some(KernelObjectRef::Thread(t)) if t.pid != proc.pid => require_on(proc, t.pid, C::ProcTrace, "another program's registers"),
+            _ => Ok(()),
+        },
+        sys::NT_SUSPEND_PROCESS | sys::NT_RESUME_PROCESS => match other(a0) {
+            Some(pid) => require_on(proc, pid, C::ProcKill, "stopping another program"),
+            None => Ok(()),
         },
         sys::VEIL_PROCESS_INFO if matches!(a0, nt_abi::pinfo::MAPPED_FILE | nt_abi::pinfo::WORKING_SET) => match other(a1) {
             Some(pid) => require_on(proc, pid, C::ProcTrace, "another program's memory"),

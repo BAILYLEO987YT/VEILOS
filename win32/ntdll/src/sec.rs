@@ -760,7 +760,7 @@ pub unsafe extern "system" fn RtlSetCurrentDirectory_U(path: *const UnicodeStrin
     status::SUCCESS
 }
 
-// -----| tokens: one user, every privilege, nothing checked |-----
+// -----| privileges: every one, nothing checked (tokens are the kernel's) |-----
 
 /// The previous state, if asked for, lists no privileges.
 #[no_mangle]
@@ -776,34 +776,11 @@ pub unsafe extern "system" fn NtAdjustPrivilegesToken(_token: u64, _disable_all:
     status::SUCCESS
 }
 
-#[no_mangle]
-pub extern "system" fn NtSetInformationToken(_token: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub extern "system" fn NtDuplicateToken(_token: u64, _access: u32, _attrs: *const u8, _effective: u8, _kind: u32, _out: *mut u64) -> NtStatus {
-    STATUS_NOT_SUPPORTED
-}
-
 /// Every privilege is held.
 #[no_mangle]
 pub unsafe extern "system" fn NtPrivilegeCheck(_token: u64, _privileges: *mut u8, result: *mut u8) -> NtStatus {
     if !result.is_null() {
         unsafe { *result = 1 };
-    }
-    status::SUCCESS
-}
-
-/// Whatever was asked for is granted.
-#[no_mangle]
-pub unsafe extern "system" fn NtAccessCheck(_sd: *const u8, _token: u64, desired: u32, _mapping: *const u8, _privs: *mut u8, privs_len: *mut u32, granted: *mut u32, result: *mut NtStatus) -> NtStatus {
-    unsafe {
-        if !privs_len.is_null() && *privs_len >= 8 && !_privs.is_null() {
-            write_unaligned(_privs as *mut u32, 0);
-        }
-        *granted = desired;
-        *result = status::SUCCESS;
     }
     status::SUCCESS
 }
@@ -818,11 +795,11 @@ pub unsafe extern "system" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NtSta
 
 // -----| threads, transactions: accepted, or not offered |-----
 
-/// Priorities are the kernel's; the rest is accepted.
+/// Priorities and impersonation are the kernel's; the rest is accepted.
 #[no_mangle]
 pub extern "system" fn NtSetInformationThread(thread: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
     match class {
-        nt_abi::priority::THREAD_BASE_PRIORITY | nt_abi::priority::THREAD_MEDIA => veil(crate::VeilSetInformationThread as *const (), thread, class, info, len),
+        nt_abi::priority::THREAD_BASE_PRIORITY | nt_abi::priority::THREAD_MEDIA | nt_abi::token::THREAD_IMPERSONATION => veil(crate::VeilSetInformationThread as *const (), thread, class, info, len),
         _ => status::SUCCESS,
     }
 }
