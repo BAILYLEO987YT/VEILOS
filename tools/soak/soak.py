@@ -408,10 +408,14 @@ def play_long(vm):
     time.sleep(4)
 
 
-# The player has the keyboard: no typing between.
+# The player has the keyboard: no typing between, only Shift now and then, or
+# the desktop locks after 5 minutes. (Each digit of the time is drawn, and its
+# picture kept, when it first comes up at a new place: font.rs, GLYPH_CACHE_BYTES.)
 @workload(300, files=lambda: {"/home/rig/long.wav": wav(900)}, once=play_long, clear=False)
 def playback(vm, i, base):
     """the music player playing one long file, a second at a time"""
+    if i % 60 == 0:
+        vm.key("shift")
     time.sleep(1)
     if not vm.next_sample()["windows"]:
         missing("the player's window is gone")
