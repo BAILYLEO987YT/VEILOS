@@ -385,6 +385,7 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
     }
     let mine = unsafe { (*crate::sched::kthread::current_user()).tid } == t.tid;
     if mine {
+        drop(t); // the jump runs no Drop
         unsafe { crate::exec::loader::return_from_usermode() }
     }
     if t.suspended.swap(false, Ordering::AcqRel) {
