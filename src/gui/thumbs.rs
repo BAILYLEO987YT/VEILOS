@@ -181,7 +181,7 @@ fn make(path: &str) -> Option<Thumb> {
     } else if up.ends_with(".JPG") || up.ends_with(".JPEG") {
         crate::gui::ui::decode_jpeg_within(&data, max_pixels)?
     } else if up.ends_with(".GIF") {
-        let g = crate::gfx::gif_decoder::decode_gif_first(&data)?;
+        let g = crate::gfx::gif_decoder::decode_gif_first(&data, max_pixels)?;
         let f = g.frames.into_iter().next()?;
         (f.width as i32, f.height as i32, 4, f.pixels)
     } else if up.ends_with(".BMP") {

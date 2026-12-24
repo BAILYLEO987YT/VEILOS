@@ -12,6 +12,7 @@
 
 #![allow(dead_code)]
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 // -----| public types |-----
@@ -31,6 +32,8 @@ pub struct DecodedGif {
     pub width:  u16,
     pub height: u16,
     pub frames: Vec<GifFrame>,
+    /// Every frame is here; false if the rest didn't fit in `max_pixels`.
+    pub complete: bool,
 }
 
 // -----| LZW decoder |-----
@@ -45,9 +48,10 @@ struct LzwDecoder {
     next_code:     u16,
     code_size:     u8,
     // Table: each entry is (prefix, suffix). For root codes prefix == u16::MAX.
-    table_prefix:  [u16; MAX_TABLE_SIZE],
-    table_suffix:  [u8; MAX_TABLE_SIZE],
-    table_len:     [u16; MAX_TABLE_SIZE],  // length of string for each code
+    // On the heap: 20 KB, and thumbnails are decoded on a 64 KiB stack.
+    table_prefix:  Vec<u16>,
+    table_suffix:  Vec<u8>,
+    table_len:     Vec<u16>,  // length of string for each code
     output:        Vec<u8>,
 }
 
@@ -62,9 +66,9 @@ impl LzwDecoder {
             eoi_code,
             next_code: 0,
             code_size: 0,
-            table_prefix: [0u16; MAX_TABLE_SIZE],
-            table_suffix: [0u8; MAX_TABLE_SIZE],
-            table_len: [0u16; MAX_TABLE_SIZE],
+            table_prefix: vec![0u16; MAX_TABLE_SIZE],
+            table_suffix: vec![0u8; MAX_TABLE_SIZE],
+            table_len: vec![0u16; MAX_TABLE_SIZE],
             output: Vec::new(),
         };
         dec._reset();
@@ -112,8 +116,10 @@ impl LzwDecoder {
         self.table_suffix[c as usize]
     }
 
-    /// Decode LZW-compressed sub-blocks into pixel indices.
-    fn decode(&mut self, sub_blocks: &[u8]) -> Vec<u8> {
+    /// Decode LZW-compressed sub-blocks into pixel indices, `want` of them:
+    /// a code of 12 bits can stand for 4096, so what the data holds past the
+    /// frame's own pixels isn't made.
+    fn decode(&mut self, sub_blocks: &[u8], want: usize) -> Vec<u8> {
         self.output.clear();
 
         let mut bit_buf: u32 = 0;
@@ -121,7 +127,7 @@ impl LzwDecoder {
         let mut pos: usize = 0;
         let mut prev_code: Option<u16> = None;
 
-        loop {
+        while self.output.len() < want {
             // Read next code
             while bits_in_buf < self.code_size {
                 if pos >= sub_blocks.len() { return core::mem::take(&mut self.output); }
@@ -183,7 +189,9 @@ impl LzwDecoder {
                     self.code_size += 1;
                 }
             } else {
-                // First code after clear or start
+                // First code after clear or start: a single index, as the
+                // table has nothing else yet
+                if code > self.eoi_code { break; }
                 self._output_code(code);
             }
 
@@ -201,18 +209,21 @@ fn read_u16_le(data: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([data[off], data[off + 1]])
 }
 
-/// Decode a GIF file into one or more RGBA frames.
-pub fn decode_gif(data: &[u8]) -> Option<DecodedGif> {
-    decode_gif_frames(data, usize::MAX)
+/// Decode a GIF file into one or more RGBA frames, at most `max_pixels` in
+/// all of them together (4 bytes each): each frame is a canvas-sized copy,
+/// so a small file can hold more than the heap does. Past that the animation
+/// ends early (`complete` false); None if one frame is too large.
+pub fn decode_gif(data: &[u8], max_pixels: usize) -> Option<DecodedGif> {
+    decode_gif_frames(data, usize::MAX, max_pixels)
 }
 
 /// Just the first frame (a thumbnail): an animation's other frames are a
 /// canvas-sized copy each.
-pub fn decode_gif_first(data: &[u8]) -> Option<DecodedGif> {
-    decode_gif_frames(data, 1)
+pub fn decode_gif_first(data: &[u8], max_pixels: usize) -> Option<DecodedGif> {
+    decode_gif_frames(data, 1, max_pixels)
 }
 
-fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
+fn decode_gif_frames(data: &[u8], max_frames: usize, max_pixels: usize) -> Option<DecodedGif> {
     if data.len() < 13 { return None; }
 
     // -----| header |-----
@@ -225,6 +236,12 @@ fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
     // Safety check to prevent memory exhaustion and panics
     if canvas_w == 0 || canvas_h == 0 || canvas_w > 4096 || canvas_h > 4096 { return None; }
     
+    // The canvas they are drawn on is one more.
+    let frame_pixels = canvas_w as usize * canvas_h as usize;
+    let fits = (max_pixels / frame_pixels).saturating_sub(1);
+    if fits == 0 { return None; }
+    let mut complete = true;
+
     let packed = data[10];
     let _bg_index = data[11];
     // data[12] = pixel aspect ratio (ignored)
@@ -260,6 +277,7 @@ fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
             0x2C => {
                 // -----| Image Descriptor |-----
                 if pos + 10 > data.len() { break; }
+                if frames.len() >= fits { complete = false; break; }
                 pos += 1;
 
                 let frame_x = read_u16_le(data, pos); pos += 2;
@@ -299,12 +317,13 @@ fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
                 }
 
                 // Decompress
-                let mut lzw = LzwDecoder::new(min_code_size);
-                let indices = lzw.decode(&lzw_data);
-
-                // Convert indices to RGBA and composite onto canvas
                 let fw = frame_w as usize;
                 let fh = frame_h as usize;
+                if fw * fh > max_pixels { break; } // Not a frame of this canvas
+                let mut lzw = LzwDecoder::new(min_code_size);
+                let indices = lzw.decode(&lzw_data, fw * fh);
+
+                // Convert indices to RGBA and composite onto canvas
                 let cw = canvas_w as usize;
 
                 for py in 0..fh {
@@ -367,7 +386,7 @@ fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
                             let gce_packed = data[pos];
                             _dispose_method = (gce_packed >> 2) & 0x07;
                             let has_transparent = (gce_packed & 0x01) != 0;
-                            delay_ms = read_u16_le(data, pos + 1) * 10; // Convert centiseconds to ms
+                            delay_ms = read_u16_le(data, pos + 1).saturating_mul(10); // Convert centiseconds to ms
                             if has_transparent {
                                 transparent_index = Some(data[pos + 3]);
                             } else {
@@ -408,5 +427,6 @@ fn decode_gif_frames(data: &[u8], max_frames: usize) -> Option<DecodedGif> {
         width: canvas_w,
         height: canvas_h,
         frames,
+        complete,
     })
 }

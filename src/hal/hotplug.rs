@@ -247,6 +247,10 @@ pub fn init() {
     for dev in pci::devices().iter().filter(|d| d.is_bridge()) {
         let Some(cap) = dev.find_capability(pci::CAP_ID_PCIE) else { continue };
         let port = dev.address();
+        // A slot's registers go on to 0x1C.
+        if cap > 0xFF - 0x1B {
+            continue;
+        }
         if port.read_u16(cap + PCIE_CAPS) & CAPS_SLOT_IMPLEMENTED == 0 {
             continue;
         }
