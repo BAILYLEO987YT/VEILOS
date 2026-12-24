@@ -365,6 +365,8 @@ fn random_test(t: &Tools, name: &str, mib: u64, cluster: &str, seed: u64, ops: u
                 let path = pick(&mut r, &files);
                 let n = size(&mut r);
                 let data = r.bytes(n);
+                // One file, so one owner (security::access).
+                assert_eq!(fs.case_key(&ram, &other_case(&path)), fs.case_key(&ram, &path));
                 outcome = fs.write_file(&ram, &other_case(&path), &data);
                 if outcome.is_ok() {
                     tree.insert(path, Some(data));
@@ -804,6 +806,13 @@ fn refused_test(t: &Tools) {
         assert_eq!(fs.create_dir(&ram, bad), Err(VfsError::GenericError), "{bad}");
         assert_eq!(fs.rename(&ram, "/f", bad), Err(VfsError::GenericError), "{bad}");
     }
+    // Two paths have one key exactly if they are one file.
+    for (a, b) in [("/Ä", "/ä"), ("/S1", "/ſ1"), ("/Ж", "/ж"), ("/K2", "/\u{212A}2"), ("/ß", "/SS"), ("/x1", "/X1"), ("/x3", "/x4")] {
+        fs.write_file(&ram, a, b"").unwrap();
+        assert_eq!(fs.case_key(&ram, a) == fs.case_key(&ram, b), fs.stat(&ram, b).is_some(), "{a} {b}");
+        fs.delete_file(&ram, a).unwrap();
+    }
+    assert_eq!(fs.case_key(&ram, "/журнал/ä"), fs.case_key(&ram, "/ЖУРНАЛ/Ä"));
     fs.write_file(&ram, &format!("/{}", "é".repeat(255)), b"long").unwrap();
     assert_eq!(fs.read_file(&ram, &format!("/{}", "É".repeat(255))).unwrap(), b"long");
     assert_eq!(fs.write_file(&ram, "/f/x", b""), Err(VfsError::NotADirectory));

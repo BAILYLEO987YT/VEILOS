@@ -122,6 +122,13 @@ pub trait FileSystem: Send + Sync {
         let _ = (device, path);
         Err(VfsError::WriteError)
     }
+    /// `path` with its names folded as `lookup` compares them, so two paths
+    /// of one file come out the same, whether or not it's there. None: only
+    /// the case of ASCII letters is ignored, as everywhere else.
+    fn case_key(&self, device: &dyn BlockDevice, path: &str) -> Option<String> {
+        let _ = (device, path);
+        None
+    }
     /// Bytes free on the volume. None where it can't say.
     fn free_bytes(&self, device: &dyn BlockDevice) -> Option<u64> {
         let _ = device;
@@ -610,6 +617,15 @@ impl VfsManager {
             .clone();
         let relative = String::from(Self::strip_mount_prefix(path, &mount.path));
         Some((mount, relative))
+    }
+
+    /// What to compare `path` by where its volume ignores the case of more
+    /// than ASCII letters (exFAT): the same for every path of one file. None
+    /// elsewhere: `clean_path` in lower case is that already.
+    pub fn case_key(&self, path: &str) -> Option<String> {
+        let (m, rel) = self.resolve(path)?;
+        let key = m.fs.case_key(&*m.device, &rel)?;
+        Some(alloc::format!("{}{}", m.path.trim_end_matches('/').to_ascii_lowercase(), key.trim_end_matches('/')))
     }
 
     /// The disk and absolute sectors holding `path`'s bytes (crash.rs).

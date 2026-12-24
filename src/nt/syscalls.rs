@@ -69,7 +69,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             r
         }
         sys::NT_SET_INFORMATION_FILE => with_file(&proc, a0, |f| {
-            crate::nt::file::set_information(f, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32)
+            crate::nt::file::set_information(&proc, f, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32)
         }),
         sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, crate::nt::file::query_directory),
         sys::NT_QUERY_ATTRIBUTES_FILE => {
@@ -77,7 +77,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             trace_name(&proc, "attributes", a0, r);
             r
         }
-        sys::NT_DELETE_FILE => crate::nt::file::delete(a0),
+        sys::NT_DELETE_FILE => crate::nt::file::delete(&proc, a0),
         sys::NT_FLUSH_BUFFERS_FILE => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
         sys::NT_DEVICE_IO_CONTROL_FILE => match object(&proc, a0) {
             Some(KernelObjectRef::Device(d)) => crate::nt::ntos::io::program_device_control(
@@ -263,30 +263,12 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         crate::security::mode::wx_check(proc, p as u32)?;
     }
     match id {
-        sys::NT_DELETE_FILE => {
-            require(proc, C::FsModify, "deleting a file")?;
-            match crate::nt::file::read_object_name(a0).and_then(|n| crate::nt::file::vfs_path(&n)) {
-                Some(path) => crate::security::mode::require_access(proc, &path, crate::security::access::Op::Delete),
-                None => Ok(()),
-            }
-        }
+        // Whose file it is, these check themselves (nt/file.rs), on the name
+        // they then use: read here as well, it could change in between.
+        sys::NT_DELETE_FILE => require(proc, C::FsModify, "deleting a file"),
         sys::NT_SET_INFORMATION_FILE => match stack(4).unwrap_or(0) as u32 {
-            // Rename or link: FILE_RENAME_INFORMATION { flags, root, length @16, name @20 },
-            // and the place it goes may be a system folder.
-            10 | 11 | 65 | 72 => {
-                require(proc, C::FsModify, "renaming or deleting a file")?;
-                let (info, len) = (a2, a3 as usize);
-                if len >= 20 && ptr_ok(info, len) {
-                    let n = (unsafe { *((info + 16) as *const u32) } as usize).min(len - 20) / 2;
-                    let name: alloc::string::String = char::decode_utf16(
-                        unsafe { core::slice::from_raw_parts((info + 20) as *const u16, n) }.iter().copied(),
-                    ).map(|c| c.unwrap_or('?')).collect();
-                    if let Some(path) = crate::nt::file::vfs_path(&name) {
-                        crate::security::mode::require_change(proc, &path)?;
-                    }
-                }
-                Ok(())
-            }
+            // Rename or link.
+            10 | 11 | 65 | 72 => require(proc, C::FsModify, "renaming or deleting a file"),
             13 | 64 => require(proc, C::FsModify, "renaming or deleting a file"),
             // Times and attributes, allocation, end of file.
             4 | 19 | 20 => require(proc, C::FsWrite, "changing a file"),
