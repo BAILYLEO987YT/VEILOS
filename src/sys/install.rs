@@ -384,6 +384,8 @@ impl Plan {
 fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
     [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().any(|p| path.eq_ignore_ascii_case(p))
+        // Damaged files kept (security::kept).
+        || (path.starts_with("/etc/") && path.ends_with(".bad"))
 }
 
 /// Copy directory `path` of `from` (and everything in it) onto `to`.
@@ -602,6 +604,14 @@ fn mode_for(name: &str) -> Mode {
     }
 }
 
+/// The accounts and who owns what, with their copies: never taken from this
+/// disk by UPDATE, even where the target has none. It may have lost them, or
+/// have them as an older build wrote them; its own next start sees to that.
+fn its_own(path: &str) -> bool {
+    [crate::security::users::USERS_FILE, crate::security::access::OWNERS_FILE].iter()
+        .any(|k| k.path.eq_ignore_ascii_case(path) || k.copy.eq_ignore_ascii_case(path))
+}
+
 /// Copy directory `path` of `from` onto `to` the UPDATE way.
 fn update_tree(
     from: &dyn FileSystem,
@@ -620,7 +630,7 @@ fn update_tree(
         }
         names.push(entry.name.to_ascii_lowercase());
         let child = if path == "/" { format!("/{}", entry.name) } else { format!("{}/{}", path, entry.name) };
-        if stays_here(&child) {
+        if stays_here(&child) || its_own(&child) {
             continue;
         }
         let mode = if path == "/" { mode_for(&entry.name) } else { mode };

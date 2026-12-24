@@ -1862,7 +1862,8 @@ impl FileSystem for FatFileSystem {
     fn read_file(&self, dev: &dyn BlockDevice, path: &str) -> Result<Vec<u8>, VfsError> {
         let mut st = self.state.lock();
         let v = self.view(dev, &mut st);
-        let (dir, name) = v.resolve_parent(path).map_err(|_| VfsError::FileNotFound)?;
+        // A folder that can't be read isn't one without the file.
+        let (dir, name) = v.resolve_parent(path).map_err(|e| if matches!(e, VfsError::ReadError) { e } else { VfsError::FileNotFound })?;
         let item = v.lookup(dir, name)?.ok_or(VfsError::FileNotFound)?;
         if item.is_dir() {
             return Err(VfsError::IsDirectory);
