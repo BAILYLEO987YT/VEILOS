@@ -2991,6 +2991,7 @@ pub fn sign_out() {
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
+    crate::nt::raw_input::forget();
 }
 
 /// Lock the desktop from anywhere (e.g. Super+L shortcut).
@@ -3007,6 +3008,7 @@ pub fn lock_desktop() {
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+        crate::nt::raw_input::forget();
         crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
     }
 }
@@ -4129,6 +4131,7 @@ pub fn paint_desktop(ms: u64) {
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+            crate::nt::raw_input::forget();
             crate::gui::login::paint(ms);
             return;
         }

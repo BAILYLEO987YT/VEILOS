@@ -4,8 +4,11 @@
 //!
 //! What a program may read is what GetAsyncKeyState already shows it: every
 //! key while the desktop is up, but not those going into another program's
-//! password field (security::secure_input), and none from the sign-in and
-//! lock screens.
+//! password field (security::secure_input), and nothing from the sign-in and
+//! lock screens. GetAsyncKeyState has no past, and neither has this for a
+//! program that asks: it gets events from its first question on, whatever
+//! number it names, and the log is wiped when the screen is locked or the
+//! user signs out (`forget`).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -18,6 +21,8 @@ const RING: usize = 1024;
 struct Log {
     /// The next event's number; event `n` is at `n % RING`.
     next: u32,
+    /// The oldest event kept: those before it were wiped.
+    first: u32,
     events: [Event; RING],
     /// For a key typed into a password field, the only process that may
     /// read it (0: anyone).
@@ -32,6 +37,7 @@ struct Log {
 /// Taken with interrupts off: the PS/2 mouse writes it from its interrupt.
 static LOG: Mutex<Log> = Mutex::new(Log {
     next: 1,
+    first: 1,
     events: [Event { time: 0, seq: 0, kind: 0, code: 0, down: 0, buttons: 0, dx: 0, dy: 0, wheel: 0 }; RING],
     only: [0; RING],
     keys: [0; 8],
@@ -70,20 +76,36 @@ impl Log {
     }
 }
 
+/// Is the desktop up, not the sign-in or lock screen? What happens on those
+/// isn't any program's. Asked with the log held, so that nothing is added
+/// after `forget`, which comes once the desktop is gone.
+fn desktop() -> bool {
+    use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE};
+    DESKTOP_PHASE.load(Ordering::Acquire) == DesktopPhase::Desktop as u8
+}
+
+/// The screen was locked or the user signed out (DESKTOP_PHASE says so
+/// already): nobody reads any more what was typed until now. Keys still held
+/// were last seen here; their releases aren't reported.
+pub fn forget() {
+    with_log(|l| {
+        l.first = l.next;
+        l.events.fill(Event::default());
+        l.only.fill(0);
+        l.keys = [0; 8];
+        l.shown = [0; 8];
+        l.secret = 0;
+    });
+}
+
 /// A key went down or up (nt::user::key_event, for every key).
 pub fn key(scan: u32, ext: bool, down: bool) {
-    use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE};
     let code = (scan as u8 & 0x7F) | (ext as u8) << 7;
-    // The sign-in and lock screens' keys aren't anyone's; a release still
-    // counts, for a key held as the screen was locked.
-    if down && DESKTOP_PHASE.load(Ordering::Acquire) != DesktopPhase::Desktop as u8 {
-        return;
-    }
     let owner = crate::security::secure_input::owner().unwrap_or(0);
     let (word, bit) = (code as usize / 32, 1u32 << (code % 32));
     with_log(|l| {
         // The keyboard's own repeats, and releases of keys not seen pressed.
-        if (l.keys[word] & bit != 0) == down {
+        if !desktop() || (l.keys[word] & bit != 0) == down {
             return;
         }
         if owner != 0 {
@@ -106,7 +128,11 @@ pub fn key(scan: u32, ext: bool, down: bool) {
 /// isn't to move, and the buttons aren't clicks. May be in an interrupt.
 pub fn mouse(dx: i32, dy: i32, buttons: u8, wheel: i32) -> bool {
     if BUTTONS.swap(buttons, Ordering::AcqRel) != buttons || dx != 0 || dy != 0 || wheel != 0 {
-        with_log(|l| l.push(Event { kind: MOUSE, buttons, dx, dy, wheel, ..Default::default() }, 0));
+        with_log(|l| {
+            if desktop() {
+                l.push(Event { kind: MOUSE, buttons, dx, dy, wheel, ..Default::default() }, 0);
+            }
+        });
     }
     let kept = kept(GRAB_MOUSE);
     if kept {
@@ -123,8 +149,8 @@ pub fn visible_buttons(buttons: u8) -> u8 {
 
 /// Does a window of process `pid` have the keyboard?
 fn focused(pid: u32) -> bool {
-    use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE, DESKTOP_WM};
-    if DESKTOP_PHASE.load(Ordering::Acquire) != DesktopPhase::Desktop as u8 {
+    use crate::gui::desktop::DESKTOP_WM;
+    if !desktop() {
         return false;
     }
     // Busy: as it was a moment ago.
@@ -139,21 +165,28 @@ pub fn read(pid: u32, since: u32, from_now: bool, out: u64) -> nt_abi::NtStatus 
     if !crate::nt::file::ptr_ok(out, core::mem::size_of::<Batch>()) {
         return status::ACCESS_VIOLATION;
     }
+    let Some(process) = crate::sched::process::PROCESSOR.lock().find(pid) else { return status::ACCESS_DENIED };
     let mut b = Batch {
         next: 0, count: 0, lost: 0, focused: focused(pid) as u32, now: now() as u32,
-        buttons: BUTTONS.load(Ordering::Acquire) as u32, keys: [0; 8], events: [Event::default(); BATCH],
+        buttons: if desktop() { BUTTONS.load(Ordering::Acquire) as u32 } else { 0 }, keys: [0; 8], events: [Event::default(); BATCH],
     };
     with_log(|l| {
         b.keys = if l.secret == pid { l.keys } else { l.shown };
-        let mut at = since;
-        // More behind than the log holds (or a number never given out).
-        let behind = l.next.wrapping_sub(since);
-        if from_now {
-            at = l.next;
-        } else if behind as usize > RING {
-            at = l.next.wrapping_sub(RING as u32);
-            b.lost = behind - RING as u32;
-        }
+        // Its first question: the log starts here for it.
+        const ASKED: u64 = 1 << 32;
+        let start = match process.raw_input_start.load(Ordering::Relaxed) {
+            0 => {
+                process.raw_input_start.store(ASKED | l.next as u64, Ordering::Relaxed);
+                l.next
+            }
+            s => s as u32,
+        };
+        // How far behind it is, but not from before its start (nor by a
+        // number never given out), and how much of that is still here.
+        let behind = if from_now { 0 } else { l.next.wrapping_sub(since).min(l.next.wrapping_sub(start)) };
+        let here = behind.min(RING as u32).min(l.next.wrapping_sub(l.first));
+        b.lost = behind - here;
+        let mut at = l.next.wrapping_sub(here);
         while at != l.next && (b.count as usize) < BATCH {
             let i = at as usize % RING;
             at = at.wrapping_add(1);

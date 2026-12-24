@@ -9,11 +9,13 @@
 # device, Poll says DI_NOEFFECT for a device that needs none.
 # din2.exe is run with input.py, which presses the keys and moves the mouse
 # through QEMU's monitor and checks what the program read.
+# din3.exe asks the kernel for input it shouldn't get (typed before it started,
+# before the screen was locked, by the user before); run it with sessions.py.
 # Run from anywhere: sh win32/tests/dinput/build.sh
 set -e
 cd "$(dirname "$0")"
 OUT=../../../storage/tests
-for t in din1 din2; do
+for t in din1 din2 din3; do
     ${CC:-x86_64-w64-mingw32-gcc} -O1 -s -Wall -o "$OUT/$t.exe" $t.c -ldinput8 -ldxguid -lole32
     echo "built: $t.exe"
 done

@@ -5,7 +5,8 @@
 
 /// `| since << 32`: the events after number `since`, to `out: *mut Batch`.
 /// With `| FROM_NOW`, none of them: only the state and the number to start
-/// reading from.
+/// reading from. A process gets none from before it first asked, nor any from
+/// before the screen was locked or the user signed out.
 pub const READ: u32 = 0x20;
 pub const FROM_NOW: u32 = 1 << 8;
 /// `| what << 8` (GRAB_* bits): what the calling program keeps to itself,
@@ -57,7 +58,8 @@ pub struct Batch {
     pub next: u32,
     /// How many of `events` are filled in.
     pub count: u32,
-    /// Events after `since` that were already gone.
+    /// Events after `since` (and after the process first asked) that were
+    /// already gone.
     pub lost: u32,
     /// 1 if one of the calling program's windows has the keyboard.
     pub focused: u32,
