@@ -23,6 +23,9 @@ pub(crate) struct PixelStore {
     pub row_length: i32,
     pub skip_rows: i32,
     pub skip_pixels: i32,
+    /// 3D images: rows of an image, images left out in front.
+    pub image_height: i32,
+    pub skip_images: i32,
     pub lsb_first: bool,
     pub swap_bytes: bool,
 }
@@ -35,7 +38,7 @@ impl Default for PixelStore {
 
 impl PixelStore {
     pub const fn new() -> PixelStore {
-        PixelStore { align: 4, row_length: 0, skip_rows: 0, skip_pixels: 0, lsb_first: false, swap_bytes: false }
+        PixelStore { align: 4, row_length: 0, skip_rows: 0, skip_pixels: 0, image_height: 0, skip_images: 0, lsb_first: false, swap_bytes: false }
     }
 
     /// Where row `y`, pixel `x` of a `w`-wide image of `size`-byte

@@ -91,12 +91,18 @@ pub struct Attrib {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
     pub from: u16,
-    /// Read instead for back faces (two-sided colours).
+    /// Read instead for back faces (two-sided colours). To a geometry
+    /// shader: registers from one vertex's to the next's.
     pub back: u16,
     /// The consumer's register; for a geometry shader, vertex 0's.
     pub to: u16,
     pub interp: Interp,
     pub centroid: bool,
+    /// One of the built-in colours: glShadeModel applies.
+    pub color: bool,
+    /// gl_TexCoord[n]'s component k as 4 n + k + 1 (point sprites replace
+    /// it), 0 for others.
+    pub tc: u8,
 }
 
 /// A stage ready to run.
@@ -237,7 +243,7 @@ pub fn connect(from: &Unit, to: &Unit, stage: Stage, log: &mut Log) -> Option<Ve
                     let r = base as usize + x.at + k;
                     let used = (0..g.ty.arr.unwrap_or(1) as usize).any(|v| to.read.get(r + v * e.size()).copied().unwrap_or(false));
                     if used {
-                        links.push(Link { from: o.1 + (o.0.at + k) as u16, back: 0, to: r as u16, interp: Interp::Smooth, centroid: false });
+                        links.push(Link { from: o.1 + (o.0.at + k) as u16, back: e.size() as u16, to: r as u16, interp: Interp::Smooth, centroid: false, color: false, tc: 0 });
                     }
                 }
             }
@@ -287,7 +293,7 @@ pub fn connect(from: &Unit, to: &Unit, stage: Stage, log: &mut Log) -> Option<Ve
                 }
                 let from = o.1 + (o.0.at + k) as u16;
                 let back = b.map_or(from, |b| b.1 + (b.0.at + k) as u16);
-                links.push(Link { from, back, to: to_r as u16, interp: if x.ty.integral() { Interp::Flat } else { interp }, centroid });
+                links.push(Link { from, back, to: to_r as u16, interp: if x.ty.integral() { Interp::Flat } else { interp }, centroid, color: front != back, tc: if x.name == "gl_TexCoord" { k as u8 + 1 } else { 0 } });
             }
         }
     }
