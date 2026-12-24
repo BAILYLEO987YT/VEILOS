@@ -442,3 +442,44 @@ fn pci_devices() {
     assert_eq!((d.bars[5].kind, d.bars[5].io_port(), d.bars[5].size), (BarKind::Io, Some(0xD000), 128));
     assert_eq!((d.find_capability(1), d.find_capability(5), d.find_capability(0x11)), (Some(0x60), Some(0x68), Some(0xB0)));
 }
+
+/// Files kept twice (accounts, owners): any one byte changed, and any cut,
+/// is noticed; a file from before the checksum is taken only if whole.
+#[test]
+fn kept_files() {
+    use hosttests::images;
+    use hosttests::security::kept::{open, seal, Found, Kept};
+    fn whole(t: &str) -> bool {
+        t.lines().count() == 3
+    }
+    let text = "# VEILOS users v2\nuser=ann\tsteps=password:12\nuser=bob\tsteps=\n";
+    let sealed = seal(text).into_bytes();
+    assert_eq!(open(&sealed, whole).as_deref(), Some(text));
+    for i in 0..sealed.len() {
+        assert_eq!(open(&sealed[..i], whole), None, "cut at {i}");
+        for b in 0..=255u8 {
+            let mut d = sealed.clone();
+            d[i] = b;
+            assert!(b == sealed[i] || open(&d, whole).is_none(), "byte {i} as {b:#x}");
+        }
+    }
+    assert_eq!(open(text.as_bytes(), whole).as_deref(), Some(text));
+    assert_eq!(open(&text.as_bytes()[..text.len() - 1], whole), None);
+    assert_eq!(open(b"", |_| true), None);
+
+    let file = Kept { path: "/etc/a", copy: "/etc/b", whole };
+    let bad: &[u8] = b"# \xFF\n";
+    let good = &sealed[..];
+    let t = || String::from(text);
+    for (files, found) in [
+        (&[("/etc/a", good), ("/etc/b", bad)][..], Found::Text(t())),
+        (&[("/etc/a", bad), ("/etc/b", good)], Found::Copy(t())),
+        (&[("/etc/b", good)], Found::Copy(t())),
+        (&[("/etc/a", bad), ("/etc/b", bad)], Found::Damaged),
+        (&[("/etc/a", bad)], Found::Damaged),
+        (&[("/etc/x", good)], Found::Nothing),
+    ] {
+        images::files(files);
+        assert_eq!(file.read(), found, "{files:?}");
+    }
+}

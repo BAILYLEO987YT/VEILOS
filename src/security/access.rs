@@ -43,9 +43,54 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::security::capability::Capability;
+use crate::security::kept::{Found, Kept};
 use crate::security::users::{self, UserRole};
 
 pub const OWNERS_PATH: &str = "/etc/owners.vdb";
+/// It and its copy.
+pub const OWNERS_FILE: Kept = Kept { path: OWNERS_PATH, copy: "/etc/owners.bak", whole: owners_text };
+
+/// The owner of files whose owner was lost with a damaged table: nobody's
+/// uid (nor u32::MAX, which acts for commands from the mesh).
+const UNKNOWN_UID: u32 = u32::MAX - 1;
+
+/// An ownership table's line; None for a comment or one that can't be read.
+fn entry_line(line: &str) -> Option<Entry> {
+    if line.starts_with('#') {
+        return None;
+    }
+    let mut f = line.split('\t');
+    let (path, owner) = (f.next()?, f.next().and_then(Owner::decode)?);
+    let grants = f.next().unwrap_or("").split(',').filter_map(|g| {
+        let (uid, how) = g.split_once(':')?;
+        Some((uid.parse().ok()?, how == "rw"))
+    }).collect();
+    Some(Entry { path: norm(path), owner, grants })
+}
+
+/// Every line of `text` reads, and it says who has the rest.
+fn owners_text(text: &str) -> bool {
+    let default = |l: &str| l.strip_prefix("@default=").is_some_and(|v| Owner::decode(v.trim()).is_some());
+    text.lines().any(default) && text.lines().all(|l| l.is_empty() || l.starts_with('#') || default(l) || entry_line(l).is_some())
+}
+
+/// What an administrator is to be told once signed in.
+static WARNINGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Tell the security log now, and the next administrator to sign in.
+pub fn warn(what: &'static str) {
+    seclog_line("kernel", what);
+    WARNINGS.lock().push(what);
+}
+
+/// `name`'s session has started: an administrator sees the warnings.
+pub fn show_warnings(name: &str) {
+    if users::USER_DB.lock().find(name).is_some_and(|u| u.role == UserRole::Admin) {
+        for w in core::mem::take(&mut *WARNINGS.lock()) {
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Disk damage", w);
+        }
+    }
+}
 pub const SECURITY_LOG_DIR: &str = "/etc/log";
 pub const SECURITY_LOG_PATH: &str = "/etc/log/security.log";
 
@@ -88,6 +133,7 @@ impl Owner {
     /// For people: "system", "shared", or the username.
     pub fn describe(self) -> String {
         match self {
+            Owner::User(UNKNOWN_UID) => String::from("unknown"),
             Owner::User(uid) => users::USER_DB.lock().users.iter().find(|u| u.uid == uid)
                 .map_or_else(|| format!("uid {}", uid), |u| u.username.clone()),
             other => other.encode(),
@@ -108,11 +154,13 @@ struct Entry {
 
 struct Owners {
     loaded: bool,
+    /// The table on the disk can't be read or kept: it isn't written over.
+    frozen: bool,
     default: Owner,
     entries: Vec<Entry>,
 }
 
-static OWNERS: Mutex<Owners> = Mutex::new(Owners { loaded: false, default: Owner::System, entries: Vec::new() });
+static OWNERS: Mutex<Owners> = Mutex::new(Owners { loaded: false, frozen: false, default: Owner::System, entries: Vec::new() });
 
 /// What VEILOS ships at the top of its volume (storage/): the system's on
 /// an install from before ownership, whatever the default.
@@ -148,7 +196,9 @@ fn under(path: &str, prefix: &str) -> bool {
 
 /// Only admins read these, only root changes them.
 fn sensitive(p: &str) -> bool {
-    under(p, "/etc/keys") || under(p, "/etc/vaults") || under(p, "/etc/log") || p == "/etc/users.vdb" || p == "/etc/users2.vdb" || p == OWNERS_PATH
+    under(p, "/etc/keys") || under(p, "/etc/vaults") || under(p, "/etc/log") || p == "/etc/users.vdb"
+        // With their copies, and the damaged ones kept (security::kept).
+        || p.starts_with("/etc/users2.") || p.starts_with("/etc/owners.")
 }
 
 /// Everyone reads these, only root changes them.
@@ -164,29 +214,45 @@ impl Owners {
             return;
         }
         self.loaded = true;
-        match crate::fs::vfs::VFS.read_file(OWNERS_PATH) {
-            Ok(bytes) => {
-                let text = core::str::from_utf8(&bytes).unwrap_or("");
-                for line in text.lines() {
-                    if let Some(v) = line.strip_prefix("@default=") {
-                        self.default = Owner::decode(v.trim()).unwrap_or(Owner::System);
-                        continue;
-                    }
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let mut f = line.split('\t');
-                    let (Some(path), Some(owner)) = (f.next(), f.next().and_then(Owner::decode)) else { continue };
-                    let grants = f.next().unwrap_or("").split(',').filter_map(|g| {
-                        let (uid, how) = g.split_once(':')?;
-                        Some((uid.parse().ok()?, how == "rw"))
-                    }).collect();
-                    self.entries.push(Entry { path: norm(path), owner, grants });
+        match OWNERS_FILE.read() {
+            Found::Text(text) => self.read_text(&text),
+            Found::Copy(text) => {
+                if !OWNERS_FILE.set_aside() {
+                    crate::serial_println!("[ACCESS] the damaged table could not be kept");
                 }
-                crate::serial_println!("[ACCESS] {} owner entries, default {}", self.entries.len(), self.default.encode());
+                self.read_text(&text);
+                warn("The list of file owners was damaged. Its copy was used.");
+                self.save();
             }
-            Err(_) => self.create(),
+            Found::Nothing if users::USER_DB.lock().setup != users::Setup::Damaged => self.create(),
+            _ => self.lost(),
         }
+    }
+
+    fn read_text(&mut self, text: &str) {
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("@default=") {
+                self.default = Owner::decode(v.trim()).unwrap_or(Owner::System);
+                continue;
+            }
+            self.entries.extend(entry_line(line));
+        }
+        crate::serial_println!("[ACCESS] {} owner entries, default {}", self.entries.len(), self.default.encode());
+    }
+
+    /// Who owns what isn't known any more: what isn't in someone's home (or
+    /// VEILOS's own) is for administrators only, until they say whose it is.
+    /// The damaged table is kept; if it can't be, or the accounts can't be
+    /// read either, nothing is written.
+    fn lost(&mut self) {
+        self.default = Owner::User(UNKNOWN_UID);
+        for (list, owner) in [(SHARED_BY_DEFAULT, Owner::Shared), (SHIPPED, Owner::System)] {
+            self.entries.extend(list.iter().map(|p| Entry { path: String::from(*p), owner, grants: Vec::new() }));
+        }
+        self.frozen = users::USER_DB.lock().setup == users::Setup::Damaged || !OWNERS_FILE.set_aside();
+        crate::serial_println!("[ACCESS] the ownership table can't be read{}", if self.frozen { ": nothing is written" } else { ": a new one is made" });
+        warn("The list of file owners was lost. Files outside home folders are now for administrators only (see CHOWN).");
+        self.save();
     }
 
     /// No table yet: VEILOS was just installed, or is upgrading from before
@@ -215,17 +281,17 @@ impl Owners {
     }
 
     fn save(&self) {
+        if self.frozen {
+            return;
+        }
         let mut text = String::from("# VEILOS file owners - path, owner (uid, shared, system), grants (uid:r|rw)\n");
         text.push_str(&format!("@default={}\n", self.default.encode()));
         for e in &self.entries {
             let grants: Vec<String> = e.grants.iter().map(|(u, rw)| format!("{}:{}", u, if *rw { "rw" } else { "r" })).collect();
             text.push_str(&format!("{}\t{}\t{}\n", e.path, e.owner.encode(), grants.join(",")));
         }
-        let vfs = &crate::fs::vfs::VFS;
-        let _ = vfs.create_dir("/etc");
-        if vfs.write_file(OWNERS_PATH, text.as_bytes()).is_err() {
-            crate::serial_println!("[ACCESS] {} could not be written", OWNERS_PATH);
-        }
+        let _ = crate::fs::vfs::VFS.create_dir("/etc");
+        OWNERS_FILE.write(&text);
     }
 
     /// The owner of `p` and its grants, and whether that came from the

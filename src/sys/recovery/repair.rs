@@ -88,16 +88,16 @@ impl Drop for Admin {
     }
 }
 
-/// The accounts, for a sign-in before the start has got to them. A damaged
-/// user file is left alone: loading it writes back what could be read of it.
+/// The accounts, for a sign-in before the start has got to them.
 fn load_accounts() -> Result<(), String> {
-    let bytes = VFS.read_file(users::USERS2_VDB_PATH)
-        .map_err(|_| String::from("There are no accounts on this disk yet: start VEILOS normally to set it up."))?;
-    if !bytes.starts_with(b"# VEILOS users") || core::str::from_utf8(&bytes).is_err() {
-        return Err(String::from("The accounts file is damaged, so nobody can sign in here. Nothing was changed."));
+    if users::USERS_FILE.read() == crate::security::kept::Found::Nothing {
+        return Err(String::from("There are no accounts on this disk yet: start VEILOS normally to set it up."));
     }
     if users::USER_DB.lock().users.is_empty() {
         users::init();
+    }
+    if users::USER_DB.lock().setup == users::Setup::Damaged {
+        return Err(String::from("The accounts file and its copy are damaged, so nobody can sign in here. Nothing was changed."));
     }
     if users::USER_DB.lock().setup_pending {
         return Err(String::from("VEILOS isn't set up yet: start it normally and finish the setup."));
