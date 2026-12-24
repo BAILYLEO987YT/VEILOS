@@ -772,7 +772,19 @@ impl Setup<'_> {
     fn prim(&self, data: &[u32], rec: &Rec, p: &P, phase: i64, out: &mut Sink) {
         let n = rec.regs.len();
         let pv = self.vertex(data, n, p.pv);
-        let layer = rec.layer.map_or(0, |s| pv[s].to_bits());
+        let mut layer = rec.layer.map_or(0, |s| pv[s].to_bits());
+        if layer != 0 {
+            // Without layers it's ignored; one that isn't there draws
+            // nothing (GL leaves that undefined). The depth and stencil
+            // tests rely on it being inside.
+            let r = self.raster.as_ref().unwrap();
+            let have = || r.color.iter().flatten().chain(&r.depth).chain(&r.stencil).map(|s| s.layers);
+            if have().max().unwrap_or(1) <= 1 {
+                layer = 0;
+            } else if have().min().is_some_and(|n| layer >= n) {
+                return;
+            }
+        }
         let cuts = self.planes(rec);
         match p.n {
             1 => {
