@@ -403,6 +403,24 @@ def sleep(vm, i, base):
     time.sleep(0.5)
 
 
+def without_dll():
+    """w2hello.exe asking for a DLL there isn't."""
+    with open(REPO + "/storage/tests/w2hello.exe", "rb") as f:
+        exe = f.read()
+    changed = re.sub(rb"(?i)kernel32\.dll", b"kernel99.dll", exe)
+    assert changed != exe
+    return changed
+
+
+@workload(300, files=lambda: {"/home/rig/nodll.exe": without_dll()})
+def refused(vm, i, base):
+    """a program that can't start: a DLL is missing"""
+    n = vm.next_sample()["pids"]
+    vm.line("run /home/rig/nodll.exe")
+    if not vm.until(lambda s: s["pids"] > n, 20):
+        missing("nodll.exe was never tried")
+
+
 def wav(secs=30, rate=22050):
     n = secs * rate
     body = b"".join(struct.pack("<h", int(8000 * math.sin(i * 0.12))) for i in range(rate)) * secs
@@ -458,7 +476,7 @@ def zipped():
 @workload(300, files=lambda: {"/home/rig/t.wav": wav(), "/home/rig/t.pdf": pdf(), "/home/rig/t.zip": zipped()})
 def viewers(vm, i, base):
     """the music player, PDF viewer, archive viewer, picture viewer and text editor"""
-    window(vm, "run /home/rig/t." + ("wav", "pdf", "zip")[i % 5] if i % 5 < 3 else ("run /wallpapr.jpg", "run /tests/unicode.txt")[i % 5 - 3])
+    window(vm, "open " + ("/home/rig/t.wav", "/home/rig/t.pdf", "/home/rig/t.zip", "/wallpapr.jpg", "/tests/unicode.txt")[i % 5])
 
 
 # -----| the run |-----

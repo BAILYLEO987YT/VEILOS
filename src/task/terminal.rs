@@ -3139,7 +3139,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
         }
 
         "OPEN" => {
-            if parts.len() < 2 { history.push(String::from("Usage: OPEN [TERMINAL|EXPLORER|LAUNCHER]")); return; }
+            if parts.len() < 2 { history.push(String::from("Usage: OPEN [TERMINAL|EXPLORER|LAUNCHER|/path/to/file]")); return; }
             match parts[1] {
                 "TERMINAL" => {
                     crate::userland::apps::open_terminal(80, 80, 550, 380, 0);
@@ -3152,6 +3152,13 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 "LAUNCHER" => {
                     crate::userland::apps::open_app_launcher(180, 50, 440, 380, 0);
                     history.push(String::from("Opened the App Launcher"));
+                }
+                // A file, as double-clicking it does.
+                p if p.starts_with('/') => {
+                    let path = normalize_path(typed[1]);
+                    if !may(&path, Op::Read, history) { return; }
+                    let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+                    crate::userland::apps::open_file_absolute(&path, &name);
                 }
                 _ => {
                     history.push(alloc::string::String::from("Error: no app called ") + typed[1]);
