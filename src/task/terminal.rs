@@ -1798,26 +1798,31 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
 
         // -----| distribution / update |-----
         "UPDATE" => {
+            // Online (sys/update): CHECK, DOWNLOAD, APPLY, CANCEL.
             // UPDATE <DISK>: upgrade the VEILOS installed on another disk
             // from this one, keeping its users and data (install.rs).
-            // UPDATE STATUS: how far that is (the installer's status), and
-            // UPDATE alone: the disks it could update. CHECK, APPLY and
-            // ENROLL-LTS once claimed to check, apply and subscribe to an
-            // update channel with nothing behind them; they now say so.
+            // UPDATE STATUS: how far either is, and UPDATE alone: what there
+            // is and the disks it could update.
+            use crate::sys::update;
             let admin = users::authorize(Action::AdminTask).is_ok();
+            let begun = |r: Result<(), String>, what: &str| match r {
+                Ok(()) => alloc::format!("{} UPDATE STATUS shows how far it is.", what),
+                Err(e) => alloc::format!("UPDATE: {}", e),
+            };
+            let said = |r: Result<String, String>| r.unwrap_or_else(|e| alloc::format!("UPDATE: {}", e));
             match parts.get(1).copied() {
-                Some("CHECK" | "APPLY" | "ENROLL-LTS") => {
-                    history.extend(wrap_lines(
-                        "UPDATE: there is no update server yet, so VEILOS can't check for, download or apply an update \
-                         by itself. To update, download a newer VEILOS, start it (from a stick), and run UPDATE <disk> \
-                         there; UPDATE alone lists the disks it can update.",
-                    ));
-                }
                 Some("STATUS") => {
+                    for l in update::status() {
+                        history.extend(wrap_lines(&l));
+                    }
                     let s = crate::sys::install::state();
-                    if s.is_empty() { history.push(String::from("  No install or update has run.")) } else { history.extend(wrap_lines(&s)) }
+                    if !s.is_empty() { history.extend(wrap_lines(&alloc::format!("INSTALL or UPDATE <disk>: {}", s))) }
                 }
                 Some(_) if !admin => history.push(String::from("UPDATE: administrators only")),
+                Some("CHECK") => history.extend(wrap_lines(&begun(update::check(), "Looking for a newer VEILOS."))),
+                Some("DOWNLOAD") => history.extend(wrap_lines(&begun(update::download(), "Downloading. Nothing is installed until UPDATE APPLY."))),
+                Some("APPLY") => history.extend(wrap_lines(&said(update::schedule()))),
+                Some("CANCEL") => history.extend(wrap_lines(&said(update::cancel()))),
                 Some(disk) => match crate::sys::install::start_update(disk) {
                     Ok(()) => {
                         history.extend(wrap_lines(&alloc::format!(
@@ -1828,7 +1833,9 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     Err(e) => history.extend(wrap_lines(&alloc::format!("UPDATE: {}", e))),
                 },
                 None => {
-                    history.push(String::from("  Upgrade the VEILOS installed on another disk to this build."));
+                    history.push(String::from("  Update this VEILOS from the internet: UPDATE CHECK, then DOWNLOAD, then"));
+                    history.push(String::from("  APPLY (at the next start). UPDATE CANCEL throws a download away."));
+                    history.push(String::from("  Or upgrade the VEILOS installed on another disk to this build."));
                     history.push(String::from("  Keeps its users, home folders, Wi-Fi networks and settings. Disks:"));
                     let t = crate::sys::install::update_targets();
                     if t.is_empty() {

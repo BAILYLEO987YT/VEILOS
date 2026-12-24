@@ -64,8 +64,13 @@ objcopy=$(ls "$(cd "$repo" && rustc --print sysroot)"/lib/rustlib/*/bin/llvm-obj
 kernel="$out/VEIL-OS.boot"
 "$objcopy" --strip-debug "$out/VEIL-OS" "$kernel"
 
+# The UEFI image's boot selector (tools/bootselect): starts the kernel, or a
+# newer one from an online update, and goes back if that one fails.
+(cd "${TMPDIR:-/tmp}" && cargo "+$toolchain" build --quiet --release -Zbuild-std=core --target x86_64-unknown-uefi --manifest-path "$repo/tools/bootselect/Cargo.toml")
+selector="$repo/tools/bootselect/target/x86_64-unknown-uefi/release/bootselect.efi"
+
 mkimage() {
-  (cd "${TMPDIR:-/tmp}" && cargo "+$toolchain" run --quiet --release --manifest-path "$repo/tools/mkimage/Cargo.toml" -- "$kernel" "$out" "$@")
+  (cd "${TMPDIR:-/tmp}" && cargo "+$toolchain" run --quiet --release --manifest-path "$repo/tools/mkimage/Cargo.toml" -- "$kernel" "$out" --selector "$selector" "$@")
 }
 mkimage $kinds
 

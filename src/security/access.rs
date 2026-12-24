@@ -12,7 +12,8 @@
 //               kernel reads and writes them itself), the user files,
 //               /etc/owners.vdb, /etc/log:
 //               admins read (logged), only root changes
-//   protected   /system, /etc: everyone reads, only root changes
+//   protected   /system, /etc, /boot and /var/update (online updates):
+//               everyone reads, only root changes
 //   system      everyone reads, admins change (OS files, and anything
 //               given to "system")
 //   shared      everyone (/tmp, /desktop, /mnt: other disks)
@@ -29,7 +30,10 @@
 // it is the first admin's (who can hand it over with CHOWN), except the
 // files VEILOS ships with, which are the system's.
 //
-// Paths are compared ignoring case (FAT32; the terminal upper-cases them).
+// Paths are compared as their volume compares names, or a file would have
+// paths its owner's entry doesn't cover: ignoring the case of ASCII letters
+// (FAT, NTFS), and on exFAT of every letter its table knows (`Place`). FAT
+// finds nothing by an 8.3 alias (fat.rs `lookup`).
 //
 // The security log (/etc/log/security.log) records sign-ins, account and
 // key changes, ownership changes and every admin access to another user's
@@ -186,7 +190,57 @@ pub const MESH_CACHE: &str = "/var/cache/mesh";
 /// `path` as the table keeps it: the one path of its file (vfs::clean_path),
 /// in lower case.
 fn norm(path: &str) -> String {
-    crate::fs::vfs::clean_path(&path.trim().to_ascii_lowercase())
+    crate::fs::vfs::clean_path(&path.to_ascii_lowercase())
+}
+
+/// A path to look the table's entries up by.
+struct Place {
+    /// As `norm` has it.
+    path: String,
+    /// What to compare instead, on a volume that ignores the case of more
+    /// than ASCII letters (vfs::case_key). Entries are kept as `norm` has
+    /// them, and folded only to compare: their volume may not be there.
+    key: Option<String>,
+}
+
+impl Place {
+    fn of(path: &str) -> Place {
+        let path = norm(path);
+        let key = crate::fs::vfs::VFS.case_key(&path);
+        Place { path, key }
+    }
+
+    /// An entry's path, as this place's is compared.
+    fn theirs(&self, entry: &str) -> String {
+        self.key.as_ref().and_then(|_| crate::fs::vfs::VFS.case_key(entry)).unwrap_or_else(|| String::from(entry))
+    }
+
+    fn mine(&self) -> &str {
+        self.key.as_deref().unwrap_or(&self.path)
+    }
+
+    /// Is this place the entry's, or inside it?
+    fn inside(&self, entry: &str) -> bool {
+        match self.key {
+            None => under(&self.path, entry),
+            Some(_) => under(self.mine(), &self.theirs(entry)),
+        }
+    }
+
+    /// Is the entry's path this place, or inside it?
+    fn holds(&self, entry: &str) -> bool {
+        match self.key {
+            None => under(entry, &self.path),
+            Some(_) => under(&self.theirs(entry), self.mine()),
+        }
+    }
+
+    fn is(&self, entry: &str) -> bool {
+        match self.key {
+            None => self.path == entry,
+            Some(_) => self.mine() == self.theirs(entry),
+        }
+    }
 }
 
 /// Is `path` `prefix` or inside it?
@@ -203,7 +257,7 @@ fn sensitive(p: &str) -> bool {
 
 /// Everyone reads these, only root changes them.
 fn protected(p: &str) -> bool {
-    under(p, "/system") || under(p, "/etc")
+    under(p, "/system") || under(p, "/etc") || under(p, "/boot") || under(p, "/var/update")
 }
 
 // -----| the table on disk |-----
@@ -296,9 +350,11 @@ impl Owners {
 
     /// The owner of `p` and its grants, and whether that came from the
     /// table's default (nothing more specific covers it).
-    fn effective(&self, p: &str) -> (Owner, Vec<(u32, bool)>, bool) {
-        // The longest table entry.
-        let entry = self.entries.iter().filter(|e| under(p, &e.path)).max_by_key(|e| e.path.len());
+    fn effective(&self, at: &Place) -> (Owner, Vec<(u32, bool)>, bool) {
+        let p = at.path.as_str();
+        // The deepest table entry (of those over one path, the one with the
+        // most names in it: folding can change a name's length).
+        let entry = self.entries.iter().filter(|e| at.inside(&e.path)).max_by_key(|e| (e.path != "/", e.path.matches('/').count()));
         // The user file rules: /home/<name>, /tmp/guest.
         let rule: Option<(usize, Owner)> = if let Some(rest) = p.strip_prefix("/home/") {
             let name = rest.split('/').next().unwrap_or("");
@@ -413,21 +469,22 @@ pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
     if who.uid == u32::MAX && op != Op::Read {
         return false; // nobody (a mesh command) only reads
     }
-    let p = norm(path);
-    if sensitive(&p) {
+    let at = Place::of(path);
+    let p = &at.path;
+    if sensitive(p) {
         let ok = op == Op::Read && who.admin;
         if ok {
-            log_admin_access(who, u32::MAX, &p);
+            log_admin_access(who, u32::MAX, p);
         }
         return ok;
     }
-    if protected(&p) {
+    if protected(p) {
         return op == Op::Read;
     }
     let (owner, grants) = {
         let mut o = OWNERS.lock();
         o.load();
-        let (owner, grants, _) = o.effective(&p);
+        let (owner, grants, _) = o.effective(&at);
         (owner, grants)
     };
     match owner {
@@ -441,7 +498,7 @@ pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
                 }
             }
             if who.admin {
-                log_admin_access(who, uid, &p);
+                log_admin_access(who, uid, p);
                 return true;
             }
             false
@@ -563,30 +620,31 @@ pub fn note_created(uid: u32, path: &str) {
     if uid == 0 || uid == u32::MAX {
         return;
     }
-    let p = norm(path);
-    if sensitive(&p) || protected(&p) {
+    let at = Place::of(path);
+    let p = &at.path;
+    if sensitive(p) || protected(p) {
         return;
     }
     let mut o = OWNERS.lock();
     if !o.loaded {
         return; // before access::init (boot): nothing is owned yet
     }
-    let (owner, _, from_default) = o.effective(&p);
+    let (owner, _, from_default) = o.effective(&at);
     if from_default && owner != Owner::User(uid) {
-        o.entries.push(Entry { path: p, owner: Owner::User(uid), grants: Vec::new() });
+        o.entries.push(Entry { path: p.clone(), owner: Owner::User(uid), grants: Vec::new() });
         o.save();
     }
 }
 
 /// A file or folder was deleted: drop its entries (and those under it).
 pub fn note_deleted(path: &str) {
-    let p = norm(path);
+    let at = Place::of(path);
     let mut o = OWNERS.lock();
     if !o.loaded {
         return; // before access::init (boot): nothing is owned yet
     }
     let before = o.entries.len();
-    o.entries.retain(|e| !under(&e.path, &p) || SHARED_BY_DEFAULT.contains(&e.path.as_str()));
+    o.entries.retain(|e| !at.holds(&e.path) || SHARED_BY_DEFAULT.contains(&e.path.as_str()));
     if o.entries.len() != before {
         o.save();
     }
@@ -605,15 +663,19 @@ pub fn set_default_owner(uid: u32) {
 
 /// A file or folder was renamed: its entries (and those under it) follow.
 pub fn note_renamed(from: &str, to: &str) {
-    let (f, t) = (norm(from), norm(to));
+    let (at, t) = (Place::of(from), norm(to));
+    let depth = at.path.matches('/').count();
     let mut o = OWNERS.lock();
     if !o.loaded {
         return; // before access::init (boot): nothing is owned yet
     }
     let mut changed = false;
     for e in o.entries.iter_mut() {
-        if under(&e.path, &f) && !SHARED_BY_DEFAULT.contains(&e.path.as_str()) {
-            e.path = format!("{}{}", t, &e.path[f.len()..]);
+        if at.holds(&e.path) && !SHARED_BY_DEFAULT.contains(&e.path.as_str()) {
+            // What is after the names of `from` (which needn't be spelt, or be
+            // as long, as in the entry).
+            let rest = e.path.match_indices('/').nth(depth).map_or("", |(i, _)| &e.path[i..]);
+            e.path = format!("{}{}", t, rest);
             changed = true;
         }
     }
@@ -626,17 +688,18 @@ pub fn note_renamed(from: &str, to: &str) {
 
 /// The owner of `path`, and its grants (uid, may change), for people.
 pub fn describe(path: &str) -> (String, Vec<(String, bool)>) {
-    let p = norm(path);
-    if sensitive(&p) {
+    let at = Place::of(path);
+    let p = &at.path;
+    if sensitive(p) {
         return (String::from("system (protected; admins read)"), Vec::new());
     }
-    if protected(&p) {
+    if protected(p) {
         return (String::from("system (protected)"), Vec::new());
     }
     let (owner, grants) = {
         let mut o = OWNERS.lock();
         o.load();
-        let (owner, grants, _) = o.effective(&p);
+        let (owner, grants, _) = o.effective(&at);
         (owner, grants)
     };
     (owner.describe(), grants.into_iter().map(|(u, rw)| (Owner::User(u).describe(), rw)).collect())
@@ -647,16 +710,17 @@ pub fn set_owner(who: Actor, path: &str, owner: Owner) -> Result<(), &'static st
     if !who.admin {
         return Err("only an admin can change who owns something");
     }
-    let p = norm(path);
-    if sensitive(&p) || protected(&p) {
+    let at = Place::of(path);
+    let p = &at.path;
+    if sensitive(p) || protected(p) {
         return Err("system folders always belong to the system");
     }
     let mut o = OWNERS.lock();
     o.load();
     // The grants on that exact path are kept. What is inside it goes with
     // it: deeper entries are dropped (but not the shared folders' own).
-    let grants = o.entries.iter().find(|e| e.path == p).map(|e| e.grants.clone()).unwrap_or_default();
-    o.entries.retain(|e| !under(&e.path, &p) || (e.path != p && SHARED_BY_DEFAULT.contains(&e.path.as_str())));
+    let grants = o.entries.iter().find(|e| at.is(&e.path)).map(|e| e.grants.clone()).unwrap_or_default();
+    o.entries.retain(|e| !at.holds(&e.path) || (!at.is(&e.path) && SHARED_BY_DEFAULT.contains(&e.path.as_str())));
     o.entries.push(Entry { path: p.clone(), owner, grants });
     o.save();
     drop(o);
@@ -667,13 +731,14 @@ pub fn set_owner(who: Actor, path: &str, owner: Owner) -> Result<(), &'static st
 /// The owner of `path` (or an admin) shares it with `uid`: read, read and
 /// change, or (None) no longer.
 pub fn set_grant(who: Actor, path: &str, uid: u32, grant: Option<bool>) -> Result<(), &'static str> {
-    let p = norm(path);
-    if sensitive(&p) || protected(&p) {
+    let at = Place::of(path);
+    let p = &at.path;
+    if sensitive(p) || protected(p) {
         return Err("system folders can't be shared out");
     }
     let mut o = OWNERS.lock();
     o.load();
-    let (owner, grants, _) = o.effective(&p);
+    let (owner, grants, _) = o.effective(&at);
     let mine = owner == Owner::User(who.uid);
     if !(mine || who.admin) {
         return Err("only its owner or an admin can share it");
@@ -686,7 +751,7 @@ pub fn set_grant(who: Actor, path: &str, uid: u32, grant: Option<bool>) -> Resul
     if let Some(rw) = grant {
         grants.push((uid, rw));
     }
-    o.entries.retain(|e| e.path != p);
+    o.entries.retain(|e| !at.is(&e.path));
     o.entries.push(Entry { path: p.clone(), owner, grants });
     o.save();
     drop(o);

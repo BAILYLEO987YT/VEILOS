@@ -145,6 +145,42 @@ fn exfat_reads() {
     assert!(fs.stat(&d, "/moved.txt").is_none());
 }
 
+/// What security::access compares paths by: the same for every path a volume
+/// takes for one file, so none of them misses the file's owner.
+#[test]
+fn case_keys() {
+    let d = images::exfat();
+    let fs = exfat::detect(&d).unwrap();
+    let key = |p: &str| fs.case_key(&d, p).unwrap();
+    for (a, b) in [("/folder/inner.txt", "/FOLDER/Inner.TXT"), ("/folder/", "//Folder"), ("/", "")] {
+        assert_eq!(fs.stat(&d, a).is_some(), fs.stat(&d, b).is_some(), "{a} {b}");
+        assert_eq!(key(a), key(b));
+    }
+    assert_ne!(key("/folder"), key("/folde"));
+    assert_ne!(key("/folder/x"), key("/folderx"));
+    // The volume's own table says which letters are one (this one's, ASCII's
+    // only; tools/exfat_test has volumes with the usual table).
+    fs.begin_writes(&d, d.sectors).unwrap();
+    for (a, b) in [("/Ä", "/ä"), ("/S1", "/ſ1"), ("/Ж", "/ж"), ("/İ", "/i"), ("/ß", "/SS"), ("/K2", "/\u{212A}2")] {
+        fs.write_file(&d, a, b"a").unwrap();
+        let same = fs.stat(&d, b).is_some();
+        assert_eq!(key(a) == key(b), same, "{a} {b}");
+    }
+
+    // FAT and NTFS ignore only ASCII's case, as the paths' text does.
+    let d = images::fat(5000, 1);
+    let (fs, _) = fat::detect(&d).unwrap();
+    assert_eq!(fs.case_key(&d, "/Ä"), None);
+    fs.write_file(&d, "/Ä.txt", b"a").unwrap();
+    assert!(fs.stat(&d, "/ä.txt").is_none() && fs.stat(&d, "/Ä.TXT").is_some());
+    // By the listed name, never by the 8.3 alias of a long one.
+    assert!(fs.stat(&d, "/folder with a long name").is_some());
+    assert!(fs.stat(&d, "/FOLDER~1").is_none() && fs.read_file(&d, "/folder~1/inside.bin").is_err());
+    assert!(fs.write_file(&d, "/folder~1/new.txt", b"x").is_err() && fs.delete_file(&d, "/folder~1/inside.bin").is_err());
+    let d = images::ntfs();
+    assert_eq!(ntfs::detect(&d).unwrap().case_key(&d, "/Ä"), None);
+}
+
 #[test]
 fn fat_reads_and_writes_all_three_kinds() {
     for (clusters, kind) in [(200, "FAT12"), (5000, "FAT16"), (66000, "FAT32")] {

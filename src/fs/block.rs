@@ -624,7 +624,7 @@ impl Disk {
     }
 
     /// Let writes reach sectors [start, start + sectors): the root volume.
-    fn allow_writes(&self, start: u64, sectors: u64) {
+    pub(crate) fn allow_writes(&self, start: u64, sectors: u64) {
         self.inner.lock().writable.push((start, start + sectors));
     }
 
@@ -1031,6 +1031,28 @@ fn holds_running_kernel(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition)
     Some(fs.stat(device, RAMDISK_FILE).is_some())
 }
 
+/// Where online updates (sys/update) put kernels on a VEILOS volume:
+/// `/boot/<slot>/kernel-x86_64`.
+pub const UPDATE_SLOTS: &str = "/boot";
+/// The slot the running kernel was found in, by `mount_disk`.
+static UPDATE_SLOT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The slot the running kernel came from; None: a boot partition's own.
+pub fn update_slot() -> Option<String> {
+    UPDATE_SLOT.lock().clone()
+}
+
+/// The slot on this volume that holds the running kernel, if one does.
+fn update_slot_running(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition) -> Option<String> {
+    let running = running_kernel()?;
+    fs.stat(device, UPDATE_SLOTS)?;
+    fs.list_dir(device, UPDATE_SLOTS).ok()?.into_iter().map(|e| e.name).find(|slot| {
+        let path = format!("{}/{}{}", UPDATE_SLOTS, slot, KERNEL_FILE);
+        fs.stat(device, &path).is_some_and(|s| !s.is_dir && s.size == running.len() as u64)
+            && fs.read_file(device, &path).is_ok_and(|file| same_kernel(running, &file))
+    })
+}
+
 /// Mount one filesystem (not `/`) read-only and note it.
 fn mount_other(disk: &Arc<Disk>, n: usize, p: &PartitionInfo, fs: Box<dyn crate::fs::vfs::FileSystem>, fs_name: &str, how: &str) {
     let device = Partition { disk: disk.clone(), start: p.start, sectors: p.sectors };
@@ -1059,6 +1081,12 @@ pub fn mount_disk(disk: Arc<Disk>) {
             continue;
         };
         if is_veilos_volume(&*fs, &device) {
+            let settled = CHOICE.lock().settled;
+            if let Some(slot) = (!settled).then(|| update_slot_running(&*fs, &device)).flatten() {
+                crate::serial_println!("[BLOCK]   /boot/{} on disk {} partition {} holds the running kernel", slot, disk.name, n);
+                UPDATE_SLOT.lock().get_or_insert(slot);
+                CHOICE.lock().boot_disks.push((disk.name.clone(), false));
+            }
             let mut choice = CHOICE.lock();
             if !choice.settled {
                 crate::serial_println!("[BLOCK]   VEILOS volume on disk {} partition {}: a candidate for /", disk.name, n);
