@@ -20,11 +20,11 @@
 //                                      export, the input, the timeout
 //   node -> client   KernelNeedModule  (empty) it hasn't got that module
 //   client -> node   KernelModule      the exe's bytes
-//   node -> client   KernelWorking     [slots u32][running u32], when the
+//   node -> client   KernelWorking     [slots u32][running u32][gain u32], when the
 //                                      kernel starts and every second after
 //   node -> client   KernelResult      a TaskResult: the output, or the
 //                                      failure (veil_abi::mesh_fail, code)
-//   node -> client   KernelBusy        [slots u32][running u32]: no room now
+//   node -> client   KernelBusy        [slots u32][running u32][gain u32]: no room now
 //
 // The node keeps modules in /var/cache/mesh/<sha-256>.exe (the system's;
 // security::access), checks the hash again each time it starts one, under
@@ -274,6 +274,9 @@ struct Load {
     /// Modules it couldn't run (their hashes), and until when they aren't
     /// sent there again.
     bad: Vec<([u8; 32], u64)>,
+    /// The gain (per cent) its owner wants before it's given work.
+    min_gain: u32,
+    took: Vec<Took>,
 }
 
 static LOADS: Mutex<Vec<Load>> = Mutex::new(Vec::new());
@@ -286,16 +289,23 @@ fn load_of(loads: &mut Vec<Load>, node: NodeId) -> &mut Load {
     match loads.iter().position(|l| l.node == node) {
         Some(i) => &mut loads[i],
         None => {
-            loads.push(Load { node, slots: SLOTS_DEFAULT, in_flight: 0, pause_until: 0, bad: Vec::new() });
+            loads.push(Load { node, slots: SLOTS_DEFAULT, in_flight: 0, pause_until: 0, bad: Vec::new(), min_gain: 0, took: Vec::new() });
             loads.last_mut().unwrap()
         }
     }
 }
 
+/// The gain a paired node's announcement says it wants (its MESH GAIN).
+pub fn wants_gain(node: NodeId, percent: u32) {
+    load_of(&mut LOADS.lock(), node).min_gain = percent.min(crate::net::mesh_config::GAIN_MAX);
+}
+
 /// What a connection learnt about its node, applied once the network lock
 /// is let go.
 enum Note {
-    Slots(NodeId, u32),
+    /// Its slots, and the gain it wants.
+    Slots(NodeId, u32, u32),
+    Took(NodeId, Kind, u64, u64),
     Pause(NodeId, u64),
     BadModule(NodeId, [u8; 32], u64),
     Ended(NodeId),
@@ -308,7 +318,25 @@ fn apply(notes: Vec<Note>) {
     let mut loads = LOADS.lock();
     for n in notes {
         match n {
-            Note::Slots(node, s) => load_of(&mut loads, node).slots = s.clamp(1, 64),
+            Note::Slots(node, s, gain) => {
+                let l = load_of(&mut loads, node);
+                l.slots = s.clamp(1, 64);
+                l.min_gain = gain.min(crate::net::mesh_config::GAIN_MAX);
+            }
+            Note::Took(node, kind, ms, t) => {
+                let l = load_of(&mut loads, node);
+                let ms = match l.took.iter().position(|k| k.kind == kind) {
+                    Some(i) => {
+                        let old = l.took.remove(i);
+                        if t.saturating_sub(old.at) < TOOK_OLD_MS { (old.ms + ms) / 2 } else { ms }
+                    }
+                    None => ms,
+                };
+                if l.took.len() >= TOOK_MAX {
+                    l.took.remove(0);
+                }
+                l.took.push(Took { kind, ms, at: t });
+            }
             Note::Pause(node, until) => {
                 let l = load_of(&mut loads, node);
                 l.pause_until = l.pause_until.max(until);
@@ -331,40 +359,52 @@ fn apply(notes: Vec<Note>) {
 
 // -----| the offload policy |-----
 
-/// Apps whose work may go to paired nodes this boot (MESH ALLOW), under
-/// MESH_OFFLOAD_POLICY "ask"; and those that asked.
-static ALLOWED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static ASKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Apps that asked and weren't allowed: id, name, and the exe's hash.
+static ASKED: Mutex<Vec<(String, String, [u8; 32])>> = Mutex::new(Vec::new());
 const ASKED_MAX: usize = 32;
+
+/// The policy in force: MESH SHARE's, or else MESH_OFFLOAD_POLICY.
+/// "disabled" in config.vsh always holds.
+pub fn policy() -> crate::sched::scheduler::OffloadPolicy {
+    use crate::sched::scheduler::{OffloadBroker, OffloadPolicy};
+    match OffloadBroker::read_policy() {
+        OffloadPolicy::Disabled => OffloadPolicy::Disabled,
+        other => crate::net::mesh_config::share().unwrap_or(other),
+    }
+}
 
 /// May `app_id`'s work leave this machine? Under "ask", the first refusal
 /// for an app shows a notification saying how to allow it.
-fn permitted(app_id: &str, app_name: &str) -> bool {
-    use crate::sched::scheduler::{OffloadBroker, OffloadPolicy};
-    match OffloadBroker::read_policy() {
+fn permitted(app_id: &str, app_name: &str, exe: &[u8; 32], installed: impl FnOnce() -> bool) -> bool {
+    use crate::net::mesh_config::Verdict;
+    use crate::sched::scheduler::OffloadPolicy;
+    match policy() {
         OffloadPolicy::Disabled => false,
         OffloadPolicy::Always => true,
         OffloadPolicy::Ask => {
-            if ALLOWED.lock().iter().any(|a| a.eq_ignore_ascii_case(app_id)) {
+            let verdict = crate::net::mesh_config::app_allowed(app_id, exe, installed);
+            if verdict == Verdict::Allowed {
                 return true;
             }
             let first = {
                 let mut asked = ASKED.lock();
-                if asked.iter().any(|(id, _)| id.eq_ignore_ascii_case(app_id)) {
+                if asked.iter().any(|(id, _, h)| id.eq_ignore_ascii_case(app_id) && h == exe) {
                     false
                 } else {
+                    asked.retain(|(id, _, _)| !id.eq_ignore_ascii_case(app_id));
                     if asked.len() >= ASKED_MAX {
                         asked.remove(0);
                     }
-                    asked.push((String::from(app_id), String::from(app_name)));
+                    asked.push((String::from(app_id), String::from(app_name), *exe));
                     true
                 }
             };
             if first {
+                let why = if verdict == Verdict::Changed { " (its program changed since you allowed it)" } else { "" };
                 crate::gui::desktop::notify(
                     crate::gui::desktop::NotifCategory::Info,
                     "Mesh",
-                    &alloc::format!("{} wants to send work to paired nodes. To let it this boot: MESH ALLOW {}", app_name, app_id),
+                    &alloc::format!("{} wants to send work to paired nodes{}. To let it: MESH ALLOW {}", app_name, why, app_id),
                 );
             }
             false
@@ -372,20 +412,69 @@ fn permitted(app_id: &str, app_name: &str) -> bool {
     }
 }
 
-/// MESH ALLOW: let `app_id` send work to paired nodes until the next boot.
-pub fn allow(app_id: &str) {
-    let mut a = ALLOWED.lock();
-    if !a.iter().any(|x| x.eq_ignore_ascii_case(app_id)) {
-        a.push(String::from(app_id));
-    }
+/// MESH ALLOW: let `app_id` send work to paired nodes, from now on or
+/// (`once`) until the next boot.
+pub fn allow(app_id: &str, once: bool) -> Result<(), &'static str> {
+    let exe = {
+        let mut asked = ASKED.lock();
+        let exe = asked.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(app_id)).map(|a| a.2);
+        asked.retain(|(id, _, _)| !id.eq_ignore_ascii_case(app_id));
+        exe
+    };
+    crate::net::mesh_config::allow_app(app_id, exe, once)
 }
 
 /// MESH DENY: take that back.
 pub fn deny(app_id: &str) -> bool {
-    let mut a = ALLOWED.lock();
-    let before = a.len();
-    a.retain(|x| !x.eq_ignore_ascii_case(app_id));
-    a.len() != before
+    crate::net::mesh_config::deny_app(app_id)
+}
+
+// -----| is sharing worth it |-----
+
+/// A kind of piece, for how long it takes on a node: the kernel, and the
+/// size of its input and of its time here (powers of two), as one kernel
+/// may do work of every size.
+#[derive(Clone, PartialEq, Eq)]
+struct Kind {
+    module: [u8; 32],
+    export: String,
+    input: u32,
+    here: u32,
+}
+
+/// How long a piece of `kind` took there and back (ms), and when that was.
+struct Took {
+    kind: Kind,
+    ms: u64,
+    at: u64,
+}
+
+const TOOK_MAX: usize = 32;
+/// How long that is gone by; then one piece finds out again.
+const TOOK_OLD_MS: u64 = 600_000;
+
+impl Load {
+    /// May a piece that takes this PC `here_ns` (all its CPUs working) go to
+    /// this node? Only if the node would make the job faster by what this
+    /// PC's MESH GAIN asks, and by what the node's own does. Not known yet:
+    /// one piece goes, to find out.
+    fn worth(&self, kind: &Kind, here_ns: u64, t: u64) -> bool {
+        let need = crate::net::mesh_config::gain().max(self.min_gain) as u64;
+        if need == 0 {
+            return true;
+        }
+        if here_ns == 0 {
+            return false;
+        }
+        match self.took.iter().find(|k| k.kind == *kind && t.saturating_sub(k.at) < TOOK_OLD_MS) {
+            Some(k) => {
+                // The node does `slots` pieces in `ms`; this PC one in here_ns.
+                let gain = (self.slots as u64).saturating_mul(here_ns).saturating_mul(100) / k.ms.max(1).saturating_mul(1_000_000);
+                gain >= need
+            }
+            None => self.in_flight == 0,
+        }
+    }
 }
 
 // -----| submitting |-----
@@ -405,13 +494,16 @@ struct Flight {
     heard: u64,
     deadline: u64,
     started: u64,
+    kind: Kind,
 }
 
 static FLIGHTS: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
 
 /// Send `export` of `module` on `input` to a paired node that has room.
 /// None: it stays here (the policy says so, or no node has room); the
-/// caller says RUN_LOCALLY. Else the job and the node's name.
+/// caller says RUN_LOCALLY. Else the job and the node's name. `here_ns`: how
+/// long this PC takes a piece with every CPU at it (0: not known).
+/// `installed`: is the program an installed package's?
 pub fn submit(
     app_id: &str,
     app_name: &str,
@@ -419,8 +511,10 @@ pub fn submit(
     export: String,
     input: Vec<u8>,
     timeout_ms: u64,
+    here_ns: u64,
+    installed: impl FnOnce() -> bool,
 ) -> Option<(Arc<Job>, String)> {
-    if !crate::net::network::is_ready() || !permitted(app_id, app_name) {
+    if !crate::net::network::is_ready() || !permitted(app_id, app_name, &module.hash, installed) {
         return None;
     }
     let t = now();
@@ -436,13 +530,19 @@ pub fn submit(
     if nodes.is_empty() {
         return None;
     }
+    let kind = Kind {
+        module: module.hash,
+        export: export.clone(),
+        input: input.len().checked_ilog2().unwrap_or(0),
+        here: here_ns.checked_ilog2().unwrap_or(0),
+    };
     // The one with the most room (in proportion), reserved.
     let (node, ip, dh, name) = {
         let mut loads = LOADS.lock();
         let mut best: Option<(usize, u32, u32)> = None;
         for (i, n) in nodes.iter().enumerate() {
             let l = load_of(&mut loads, n.0);
-            if l.in_flight >= l.slots || l.pause_until > t || l.bad.iter().any(|(h, until)| *h == module.hash && *until > t) {
+            if l.in_flight >= l.slots || l.pause_until > t || l.bad.iter().any(|(h, until)| *h == module.hash && *until > t) || !l.worth(&kind, here_ns, t) {
                 continue;
             }
             let (used, slots) = (l.in_flight, l.slots);
@@ -478,6 +578,7 @@ pub fn submit(
         heard: t,
         deadline: t.saturating_add(timeout_ms).saturating_add(SLACK_MS),
         started: t,
+        kind,
     };
     let export = cap.kernel.as_ref().map(|k| k.export.clone()).unwrap_or_default();
     let queued = {
@@ -514,18 +615,20 @@ fn link_failure(e: LinkError) -> Slot {
     }
 }
 
-/// [slots u32][running u32]
+/// [slots u32][running u32][the gain wanted, per cent, u32]: the slots and
+/// the gain (0 from an older node, which doesn't send it).
 fn read_room(p: &[u8]) -> Option<(u32, u32)> {
     if p.len() < 8 {
         return None;
     }
-    Some((u32::from_le_bytes(p[0..4].try_into().ok()?), u32::from_le_bytes(p[4..8].try_into().ok()?)))
+    Some((u32::from_le_bytes(p[0..4].try_into().ok()?), p.get(8..12).map_or(0, |g| u32::from_le_bytes(g.try_into().unwrap_or([0; 4])))))
 }
 
 fn room(slots: u32, running: u32) -> Vec<u8> {
-    let mut v = Vec::with_capacity(8);
+    let mut v = Vec::with_capacity(12);
     v.extend_from_slice(&slots.to_le_bytes());
     v.extend_from_slice(&running.to_le_bytes());
+    v.extend_from_slice(&crate::net::mesh_config::gain().to_le_bytes());
     v
 }
 
@@ -571,13 +674,13 @@ fn step(f: &mut Flight, stack: &mut NetworkStack, t: u64, notes: &mut Vec<Note>)
                 l.flush(stack);
             }
             MessageType::KernelWorking => {
-                if let Some((slots, _)) = read_room(payload) {
-                    notes.push(Note::Slots(node, slots));
+                if let Some((slots, gain)) = read_room(payload) {
+                    notes.push(Note::Slots(node, slots, gain));
                 }
             }
             MessageType::KernelBusy => {
-                if let Some((slots, _)) = read_room(payload) {
-                    notes.push(Note::Slots(node, slots));
+                if let Some((slots, gain)) = read_room(payload) {
+                    notes.push(Note::Slots(node, slots, gain));
                 }
                 notes.push(Note::Pause(node, t + BUSY_PAUSE_MS));
                 return Ok(Step::Over(failed(mesh_fail::BUSY, 0)));
@@ -587,6 +690,8 @@ fn step(f: &mut Flight, stack: &mut NetworkStack, t: u64, notes: &mut Vec<Note>)
                 match slot {
                     Slot::Failed { reason: mesh_fail::REFUSED, .. } => notes.push(Note::Pause(node, t + REFUSED_PAUSE_MS)),
                     Slot::Failed { reason: mesh_fail::MODULE, .. } => notes.push(Note::BadModule(node, f.module.hash, t + BAD_PAUSE_MS)),
+                    // (Not one that waited for the module to be sent.)
+                    Slot::Done(_) if !f.module_sent => notes.push(Note::Took(node, f.kind.clone(), t.saturating_sub(f.started), t)),
                     _ => {}
                 }
                 return Ok(Step::Over(slot));
@@ -1277,23 +1382,22 @@ pub fn status_lines() -> Vec<String> {
         None => out.push(String::from("  Kernels here for other nodes: (busy, try again)")),
     }
     {
-        use crate::sched::scheduler::{OffloadBroker, OffloadPolicy};
-        let policy = match OffloadBroker::read_policy() {
-            OffloadPolicy::Disabled => "disabled: apps' work stays here",
+        use crate::sched::scheduler::OffloadPolicy;
+        let policy = match policy() {
+            OffloadPolicy::Disabled => "off: apps' work stays here",
             OffloadPolicy::Ask => "ask: apps allowed with MESH ALLOW",
-            OffloadPolicy::Always => "always",
+            OffloadPolicy::Always => "all: every app with the mesh ability",
         };
-        out.push(alloc::format!("  MESH_OFFLOAD_POLICY: {}", policy));
-        let allowed = ALLOWED.lock();
-        if !allowed.is_empty() {
-            out.push(alloc::format!("  Allowed this boot: {}", allowed.join(", ")));
+        out.push(alloc::format!("  Sharing: {} (MESH SHARE)", policy));
+        out.push(match crate::net::mesh_config::gain() {
+            0 => String::from("  Gain wanted: any (MESH GAIN)"),
+            g => alloc::format!("  Gain wanted: {}% faster, or a node gets no work (MESH GAIN)", g),
+        });
+        for (id, once) in crate::net::mesh_config::apps() {
+            out.push(alloc::format!("  Allowed: {}{}", id, if once { " (until the restart)" } else { "" }));
         }
         let asked = ASKED.lock();
-        let waiting: Vec<String> = asked
-            .iter()
-            .filter(|(id, _)| !allowed.iter().any(|a| a.eq_ignore_ascii_case(id)))
-            .map(|(id, name)| alloc::format!("{} ({})", id, name))
-            .collect();
+        let waiting: Vec<String> = asked.iter().map(|(id, name, _)| alloc::format!("{} ({})", id, name)).collect();
         if !waiting.is_empty() {
             out.push(alloc::format!("  Asked, not allowed: {}", waiting.join(", ")));
         }

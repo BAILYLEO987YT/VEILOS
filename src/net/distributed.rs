@@ -83,6 +83,12 @@ pub const ANNOUNCE_PORT:  u16  = 7706;
 pub const WIRE_MAGIC:     u32  = 0x564C_4453; // "VLDS"
 pub const ANNOUNCE_INTERVAL: u64 = 5_000;     // ms between LAN announcements
 pub const NODE_TIMEOUT:   u64  = 30_000;      // ms before a node is considered gone
+/// How long a mesh goes without a Controller before a Tenant takes over.
+const NO_CONTROLLER_MS:   u64  = 15_000;
+/// How long the PC taking over as Controller has to say so.
+const HANDOVER_MS:        u64  = 15_000;
+/// Added to the mesh size a Controller announces when someone chose it.
+const CHOSEN:             u32  = 1 << 16;
 /// An address a node hasn't announced itself from for this long isn't used
 /// while it has another.
 const PATH_TIMEOUT:       u64  = 12_000;
@@ -115,6 +121,9 @@ pub const CAP_GPU:        u32  = 1 << 2;  // Shares GPU compute
 pub const CAP_RDP:        u32  = 1 << 3;  // Offers remote desktop
 pub const CAP_RELAY:      u32  = 1 << 4;  // Acts as WAN relay
 pub const CAP_GAMING:     u32  = 1 << 5;  // Cloud gaming host
+/// An announcement's capabilities carry the node's MESH GAIN from this bit
+/// up, so others know it before they send it work (or while they don't).
+const CAP_GAIN_SHIFT: u32 = 16;
 
 // =====================================================================
 // -----| Part X — Node Types |-----
@@ -520,6 +529,16 @@ pub struct NodeMesh {
     /// Set while we have an outstanding "make me Controller" request awaiting
     /// a response from whoever we currently believe is the Controller.
     pending_promotion: bool,
+    /// The Controller because nobody else was: it gives way to any other.
+    stand_in: bool,
+    /// Giving the Controller role away: to whom, what this PC is then, and
+    /// until when. It stays the Controller until the other one says it is.
+    handover: Option<(NodeId, NodeType, u64)>,
+    /// Who gave this PC the Controller role, and until when the two both
+    /// saying they are it is the hand-over, not a collision.
+    took_over: Option<(NodeId, u64)>,
+    /// When there last was a Controller, or nobody to need one.
+    had_controller: u64,
     /// The DFS and remote-exec servers (mesh_link.rs): each one connection
     /// at a time, authenticated and encrypted, closed and reopened into
     /// Listen after each request.
@@ -564,6 +583,10 @@ impl NodeMesh {
             sockets_initialized: false,
             mac_updated: false,
             pending_promotion: false,
+            stand_in: false,
+            handover: None,
+            took_over: None,
+            had_controller: 0,
             listeners: [
                 crate::net::mesh_link::Listener::new(DFS_PORT, "DFS"),
                 crate::net::mesh_link::Listener::new(EXEC_PORT, "EXEC"),
@@ -597,9 +620,23 @@ impl NodeMesh {
         self.peers.values().filter(|p| p.paired).count() as u32 + 1
     }
 
+    /// The mesh size this node announces, which settles who stays the
+    /// Controller: a stand-in's loses to anyone's, and a Controller someone
+    /// chose beats one that only started as it.
+    fn election_size(&self) -> u32 {
+        if self.stand_in {
+            0
+        } else if self.local_type == NodeType::Controller && crate::net::mesh_config::chosen_controller() {
+            self.local_mesh_size() + CHOSEN
+        } else {
+            self.local_mesh_size()
+        }
+    }
+
     /// This node's announcement-type message `t`, signed (mesh_trust.rs).
     fn signed_announcement(&self, t: MessageType) -> Vec<u8> {
-        let mut payload = encode_announcement(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let caps = self.local_caps | crate::net::mesh_config::gain() << CAP_GAIN_SHIFT;
+        let mut payload = encode_announcement(&self.local_id, self.local_type, caps, &self.hostname, self.election_size());
         crate::net::mesh_trust::sign_announcement(t as u32, &mut payload);
         encode_message(t, &payload)
     }
@@ -610,6 +647,8 @@ impl NodeMesh {
     /// never replaces a paired node's entry (it could be anyone).
     fn accept_announcement(&mut self, t: MessageType, payload: &[u8], src: Ipv4Address) -> Option<RemoteNode> {
         let (mut node, body) = decode_announcement(payload, src)?;
+        let gain = node.capabilities >> CAP_GAIN_SHIFT;
+        node.capabilities &= (1 << CAP_GAIN_SHIFT) - 1;
         if node.id == self.local_id {
             return None;
         }
@@ -625,6 +664,7 @@ impl NodeMesh {
                 }
                 self.seen.insert(sig.id.sign, (sig.boot, sig.seq));
                 node.paired = true;
+                crate::net::mesh_kernel::wants_gain(node.id, gain);
             }
         }
         if !node.paired && self.peers.get(&node.id).is_some_and(|old| old.paired) {
@@ -688,39 +728,166 @@ impl NodeMesh {
             .map(|(id, _)| *id)
     }
 
-    /// Apply a role change to ourselves immediately, with no round-trip —
-    /// you don't need anyone else's permission to change your own advertised
-    /// role. Only used for self-targeted changes; changing *another* node's
-    /// role always goes through the request/confirm flow in
-    /// send_cluster_role_request / PendingRoleDialog.
-    pub fn set_local_type_immediate(&mut self, new_type: NodeType) {
-        self.local_type = new_type;
-        self.update_capabilities_for_type();
-        self.send_lan_announcement();
+    /// A node's name, for people.
+    fn name_of(&self, id: &NodeId) -> String {
+        self.peers.get(id).map(|p| p.hostname.clone()).unwrap_or_else(|| id.to_hex())
     }
 
-    /// Request to become the new Controller. Always self-directed — this is
-    /// the *only* way a non-Controller node can affect the Controller role;
-    /// it can never be used to reassign some other, third node to Controller.
-    /// Sent to whichever peer we currently believe holds the role; that peer
-    /// decides whether to concede (see PendingRoleDialog::confirm in
-    /// desktop.rs, which also double-checks it's actually still Controller
-    /// before ceding, so a stale/duplicate request can't create two).
-    pub fn send_promotion_request(&mut self) {
-        if self.local_type == NodeType::Controller {
-            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "You are already the Controller.");
+    /// The role kept from before (mesh_config.rs), at start-up.
+    pub fn start_as(&mut self, role: NodeType) {
+        self.local_type = role;
+        self.update_capabilities_for_type();
+    }
+
+    /// Be `role` from now on, and say so. `keep`: someone chose it, so it's
+    /// also the role to start in.
+    fn take_role(&mut self, role: NodeType, keep: bool) {
+        self.local_type = role;
+        self.stand_in = false;
+        self.pending_promotion = false;
+        if keep {
+            crate::net::mesh_config::choose_role(role);
+        }
+        self.update_capabilities_for_type();
+        self.send_lan_announcement();
+        crate::serial_println!("[MESH] this PC is now {:?}", role);
+    }
+
+    fn took_over_from(&mut self, from: NodeId) {
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        self.took_over = Some((from, now + HANDOVER_MS));
+    }
+
+    /// Change a node's role: this one's (`target` None, or its own id), or,
+    /// as the Controller, a paired one's, which someone there has to accept.
+    /// The mesh always keeps a Controller. Returns what to tell the user.
+    pub fn change_role(&mut self, target: Option<NodeId>, role: NodeType) -> Result<String, String> {
+        let Some(id) = target.filter(|t| *t != self.local_id) else {
+            return self.change_own_role(role);
+        };
+        let Some(p) = self.peers.get(&id) else {
+            return Err(String::from("That PC isn't on the mesh any more."));
+        };
+        let (name, was) = (p.hostname.clone(), p.node_type);
+        if !p.paired {
+            return Err(alloc::format!("{} isn't paired with this PC.", name));
+        }
+        if self.local_type != NodeType::Controller {
+            return Err(alloc::format!("Only the Controller can change {}'s role. This PC is {:?}.", name, self.local_type));
+        }
+        if was == role {
+            return Ok(alloc::format!("{} is {:?} already.", name, role));
+        }
+        if role == NodeType::Controller {
+            let then = crate::net::mesh_config::resting_role();
+            self.hand_over(id, then)?;
+            return Ok(alloc::format!("{} is taking over as the Controller.", name));
+        }
+        self.send_cluster_role_request(&id, role);
+        Ok(alloc::format!("Asked {} to become {:?}. Accept it there.", name, role))
+    }
+
+    fn change_own_role(&mut self, role: NodeType) -> Result<String, String> {
+        if role == self.local_type && !self.stand_in {
+            crate::net::mesh_config::choose_role(role);
+            return Ok(alloc::format!("This PC is {:?} already.", role));
+        }
+        let other = self.find_controller_peer();
+        if role == NodeType::Controller {
+            return match other {
+                Some(id) if !self.stand_in => {
+                    self.pending_promotion = true;
+                    self.send_cluster_role_request(&id, role);
+                    Ok(alloc::format!("Asked {} to hand over the Controller role. Accept it there.", self.name_of(&id)))
+                }
+                _ => {
+                    self.take_role(role, true);
+                    Ok(String::from("This PC is now the Controller."))
+                }
+            };
+        }
+        // Not the Controller, or another one is there: nothing is lost.
+        if self.local_type != NodeType::Controller || other.is_some() {
+            self.take_role(role, true);
+            return Ok(alloc::format!("This PC is now {:?}.", role));
+        }
+        // The Controller stepping down: a Tenant takes over by itself.
+        if let Some(next) = self.first_tenant() {
+            let name = self.name_of(&next);
+            self.hand_over(next, role)?;
+            return Ok(alloc::format!("{} is taking over as the Controller; this PC then becomes {:?}.", name, role));
+        }
+        if self.peers.values().any(|p| p.paired) {
+            return Err(String::from("The mesh would have no Controller. Make another PC the Controller first."));
+        }
+        Err(String::from("This PC is the only one on the mesh, so it stays the Controller."))
+    }
+
+    /// The paired Tenant that takes over when there's no Controller.
+    fn first_tenant(&self) -> Option<NodeId> {
+        self.peers.iter().find(|(_, p)| p.paired && p.node_type == NodeType::Tenant).map(|(id, _)| *id)
+    }
+
+    /// Give the Controller role to `to`, and be `then` once it has it.
+    fn hand_over(&mut self, to: NodeId, then: NodeType) -> Result<(), String> {
+        if self.handover.is_some() {
+            return Err(String::from("The Controller role is being handed over already."));
+        }
+        if !self.post_control(&to, MessageType::ClusterTypeUpdate, &[NodeType::Controller as u8], "hand-over") {
+            return Err(alloc::format!("{} can't be told now; try again.", self.name_of(&to)));
+        }
+        self.expect_controller(to, then);
+        Ok(())
+    }
+
+    fn expect_controller(&mut self, to: NodeId, then: NodeType) {
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        self.handover = Some((to, then, now + HANDOVER_MS));
+    }
+
+    /// The user accepted `to`'s request to become the Controller. False if
+    /// this PC can't give the role away.
+    pub fn concede_to(&mut self, to: &NodeId, ip: Ipv4Address) -> bool {
+        let ok = self.local_type == NodeType::Controller && self.handover.is_none();
+        if ok {
+            self.expect_controller(*to, crate::net::mesh_config::resting_role());
+        }
+        self.send_cluster_role_response(ip, to, ok);
+        ok
+    }
+
+    /// The user accepted the role the Controller asked this PC to take.
+    pub fn accept_role(&mut self, to: &NodeId, ip: Ipv4Address, role: NodeType) {
+        self.send_cluster_role_response(ip, to, true);
+        self.take_role(role, true);
+    }
+
+    /// Hand-overs that didn't happen, and a mesh without a Controller: its
+    /// first Tenant (by node id, so every node picks the same one) stands in
+    /// until one comes back. Other roles aren't changed for that.
+    fn settle_roles(&mut self, now: u64) {
+        if let Some((to, _, until)) = self.handover {
+            if now > until {
+                self.handover = None;
+                let msg = alloc::format!("{} didn't take over. This PC is still the Controller.", self.name_of(&to));
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", &msg);
+            }
+        }
+        if self.local_type == NodeType::Controller || self.find_controller_peer().is_some() || !self.peers.values().any(|p| p.paired) {
+            self.had_controller = now;
             return;
         }
-        let controller_id = match self.find_controller_peer() {
-            Some(id) => id,
-            None => {
-                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "No Controller found on the mesh to request promotion from.");
-                return;
-            }
-        };
-        self.pending_promotion = true;
-        self.send_cluster_role_request(&controller_id, NodeType::Controller);
-        crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "Requested promotion to Controller.");
+        if self.local_type == NodeType::Tenant
+            && now.saturating_sub(self.had_controller) > NO_CONTROLLER_MS
+            && self.first_tenant().is_none_or(|t| self.local_id < t)
+        {
+            self.take_role(NodeType::Controller, false);
+            self.stand_in = true;
+            // Said again, as a stand-in.
+            self.send_lan_announcement();
+            crate::serial_println!("[DIST] no Controller on the mesh: standing in");
+            crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", "The mesh had no Controller, so this PC is standing in.");
+        }
     }
 
     /// Resolve a Controller/Controller collision.
@@ -738,9 +905,8 @@ impl NodeMesh {
     /// ID out of {local_id, peer_id} — so both sides independently land
     /// on the exact same winner without any extra round-trip.
     ///
-    /// The losing side is demoted to Tenant and stays there — this
-    /// function never auto-promotes. Re-promotion is a manual action via
-    /// the mesh manager UI (SET CONTROLLER), per the design.
+    /// The losing side takes its resting role (mesh_config.rs; Tenant unless
+    /// someone chose another). `election_size` says whose size counts more.
     fn resolve_controller_conflict(&mut self, peer_id: NodeId, peer_type: NodeType, peer_mesh_size: u32) {
         // Only relevant if we're currently claiming Controller and just
         // heard from another node that also claims Controller.
@@ -748,7 +914,24 @@ impl NodeMesh {
             return;
         }
 
-        let local_size = self.local_mesh_size();
+        // Giving the role away: this is the other PC saying it has it.
+        if let Some((to, then, _)) = self.handover {
+            if to == peer_id {
+                self.handover = None;
+                self.take_role(then, true);
+                crate::serial_println!("[DIST] {} is the Controller now; this node is {:?}", peer_id.to_hex(), then);
+                let msg = alloc::format!("{} is the Controller now. This PC is {:?}.", self.name_of(&peer_id), then);
+                crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", &msg);
+                return;
+            }
+        }
+        // Just given it by this one, which hasn't heard yet.
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        if self.took_over.is_some_and(|(from, until)| from == peer_id && now < until) {
+            return;
+        }
+
+        let local_size = self.election_size();
 
         let we_win = match local_size.cmp(&peer_mesh_size) {
             core::cmp::Ordering::Greater => true,
@@ -774,19 +957,24 @@ impl NodeMesh {
                 peer_id.to_hex(), local_size, peer_mesh_size
             );
         } else {
-            self.local_type = NodeType::Tenant;
+            // What it was told to be when it isn't the Controller; a Tenant
+            // if nobody has said.
+            let role = crate::net::mesh_config::resting_role();
+            let stood_in = self.stand_in;
+            self.handover = None;
+            self.take_role(role, false);
             crate::serial_println!(
-                "[DIST] Controller conflict with {}: demoted self to Tenant (local mesh={}, peer mesh={})",
-                peer_id.to_hex(), local_size, peer_mesh_size
+                "[DIST] Controller conflict with {}: demoted self to {:?} (local mesh={}, peer mesh={})",
+                peer_id.to_hex(), role, local_size, peer_mesh_size
             );
+            if stood_in {
+                return;
+            }
             crate::gui::desktop::notify(
                 crate::gui::desktop::NotifCategory::Warning,
                 "Mesh",
-                "Controller conflict — this node demoted to Tenant. Promote it manually if you want it in charge.",
+                &alloc::format!("{} is the Controller. This PC is {:?}.", self.name_of(&peer_id), role),
             );
-            // Let peers know about the new role immediately instead of
-            // waiting for the next 5s announcement tick.
-            self.send_lan_announcement();
         }
     }
 
@@ -846,6 +1034,8 @@ impl NodeMesh {
         // since a serviced command (e.g. DIAG) can itself need to lock
         // NODE_MESH. See service_mesh_once(), called separately by
         // whatever calls this tick() method.
+
+        self.settle_roles(current_tick);
 
         // Update capabilities based on node type (resource advertisement)
         self.update_capabilities_for_type();
@@ -1107,10 +1297,16 @@ impl NodeMesh {
                     self.local_caps = caps;
                 } else if msg_type == MessageType::ClusterTypeUpdate && !payload.is_empty() {
                     let new_type = NodeType::from_u8(payload[0]);
-                    println!("[DIST] Type update from {}: {:?}", from.name, new_type);
-                    self.local_type = new_type;
-                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Mesh", "Node type updated remotely");
-                    self.send_lan_announcement();
+                    if new_type == NodeType::Unknown {
+                        return encode_message(MessageType::ExecError, b"unknown role");
+                    }
+                    crate::serial_println!("[DIST] {} made this node {:?}", from.name, new_type);
+                    if new_type == NodeType::Controller {
+                        self.took_over_from(sender_id);
+                    }
+                    self.take_role(new_type, true);
+                    let msg = alloc::format!("{} made this PC {}{:?}.", from.name, if new_type == NodeType::Controller { "the " } else { "" }, new_type);
+                    crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Info, "Mesh", &msg);
                 }
             }
             MessageType::ClusterRoleRequest => {
@@ -1130,7 +1326,7 @@ impl NodeMesh {
                     crate::serial_println!("[DIST] Ignoring role request from {} (not the Controller, proposed non-promotion change)", from.name);
                     return encode_message(MessageType::ExecError, b"not the controller");
                 }
-                crate::gui::desktop::PENDING_ROLE_DIALOG.lock().show_request(sender_id, src, proposed);
+                crate::gui::desktop::PENDING_ROLE_DIALOG.lock().show_request(sender_id, from.name.clone(), src, proposed);
             }
             MessageType::ClusterRoleResponse => {
                 // Payload: [requestor_id(8)] + [accepted(bool)]
@@ -1148,9 +1344,8 @@ impl NodeMesh {
                     self.pending_promotion = false;
                     if accepted {
                         println!("[DIST] Promotion accepted by {} — becoming Controller", from.name);
-                        self.local_type = NodeType::Controller;
-                        self.update_capabilities_for_type();
-                        self.send_lan_announcement();
+                        self.took_over_from(sender_id);
+                        self.take_role(NodeType::Controller, true);
                         crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Success, "Mesh", "You are now the Controller.");
                     } else {
                         println!("[DIST] Promotion denied by {}", from.name);
@@ -1244,7 +1439,7 @@ impl NodeMesh {
     }
 
     fn connect_relay(&mut self, ip: Ipv4Address, port: u16) {
-        let payload = encode_relay_register(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.local_mesh_size());
+        let payload = encode_relay_register(&self.local_id, self.local_type, self.local_caps, &self.hostname, self.election_size());
         let msg     = encode_message(MessageType::RelayRegister, &payload);
         let remote  = IpEndpoint::new(IpAddress::Ipv4(ip), port);
 
@@ -2374,6 +2569,7 @@ pub fn tick() {
         crate::net::mesh_pair::service();
         crate::net::mesh_link::drive_outbox();
     }
+    crate::net::mesh_config::service();
     crate::net::mesh_link::flush_log();
     crate::security::anticheat::KUSD.lock().tick();
 }

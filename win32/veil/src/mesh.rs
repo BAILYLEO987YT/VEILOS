@@ -210,6 +210,7 @@ impl Feeder {
                 input: input.data,
                 input_len: input.len,
                 timeout_ms: 0,
+                here_ns: r.piece_ns().unwrap_or(0) / self.workers.max(1),
             };
             let mut handle = 0u64;
             let s = sys::mesh_submit(&job, &mut handle);

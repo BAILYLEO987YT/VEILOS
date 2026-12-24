@@ -2,6 +2,7 @@
 
 pub mod checkpoint;
 pub mod distributed;
+pub mod mesh_config;
 pub mod mesh_kernel;
 pub mod mesh_link;
 pub mod mesh_pair;

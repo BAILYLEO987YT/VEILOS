@@ -1284,8 +1284,9 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 Some("STORAGE") => NodeType::Storage,
                 Some("DELEGATE") => NodeType::Delegate,
                 Some("TENANT") => NodeType::Tenant,
+                Some("CONTROLLER") => NodeType::Controller,
                 Some(_) => {
-                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT]"));
+                    history.push(String::from("Usage: MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT|CONTROLLER] [peerN|name] (no node: this PC)"));
                     return;
                 }
             };
@@ -1294,12 +1295,64 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 return;
             }
             let mut mesh = NODE_MESH.lock();
-            if mesh.local_type == NodeType::Controller {
-                history.push(String::from("  This PC is the Controller, and takes work already. Set the other PC's role."));
+            let target = match parts.get(3) {
+                None => None,
+                Some(t) => match mesh.resolve_target(t) {
+                    Some(id) => Some(id),
+                    None => {
+                        history.push(String::from("Error: unknown node (a peerN alias, name or id from PEERS)"));
+                        return;
+                    }
+                },
+            };
+            let r = mesh.change_role(target, role);
+            drop(mesh);
+            history.push(match r {
+                Ok(m) => alloc::format!("  {}", m),
+                Err(e) => alloc::format!("Error: {}", e),
+            });
+        }
+        "SHARE" => {
+            use crate::sched::scheduler::OffloadPolicy;
+            let p = match parts.get(2).copied() {
+                None => {
+                    for line in crate::net::mesh_kernel::status_lines() {
+                        history.push(line);
+                    }
+                    return;
+                }
+                Some("ASK") => OffloadPolicy::Ask,
+                Some("ALL") => OffloadPolicy::Always,
+                Some("OFF") => OffloadPolicy::Disabled,
+                Some(_) => {
+                    history.push(String::from("Usage: MESH SHARE [ASK|ALL|OFF]"));
+                    return;
+                }
+            };
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
                 return;
             }
-            mesh.set_local_type_immediate(role);
-            history.push(alloc::format!("  This PC is now {:?}.", role));
+            history.push(alloc::format!("  {}", set_mesh_share(p)));
+        }
+        "GAIN" => {
+            let Some(v) = parts.get(2) else {
+                history.push(match crate::net::mesh_config::gain() {
+                    0 => String::from("  Any gain: work is shared whenever that is faster at all."),
+                    g => alloc::format!("  A node is given work only if that makes the job {}% faster.", g),
+                });
+                return;
+            };
+            let g = if *v == "ANY" { Some(0) } else { v.trim_end_matches('%').parse::<u32>().ok().filter(|g| *g <= crate::net::mesh_config::GAIN_MAX) };
+            let Some(g) = g else {
+                history.push(String::from("Usage: MESH GAIN [ANY|per cent] (work this PC gives or takes has to make a job this much faster)"));
+                return;
+            };
+            if let Err(e) = mesh_pair::may_manage() {
+                history.push(alloc::format!("Error: {}", e));
+                return;
+            }
+            history.push(alloc::format!("  {}", set_mesh_gain(g)));
         }
         "ALLOW" | "DENY" => {
             // Someone at this machine, signed in: the app's work leaving it
@@ -1313,13 +1366,19 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 return;
             }
             let Some(id) = typed.get(2) else {
-                history.push(alloc::format!("Usage: MESH {} [app id] (MESH JOBS lists the apps that asked)", sub));
+                history.push(alloc::format!("Usage: MESH {} [app id]{} (MESH JOBS lists the apps that asked)", sub, if sub == "ALLOW" { " [ONCE]" } else { "" }));
                 return;
             };
             if sub == "ALLOW" {
-                crate::net::mesh_kernel::allow(id);
-                crate::security::access::seclog(&alloc::format!("mesh: {} may send work to paired nodes this boot", id));
-                history.push(alloc::format!("  {} may send work to paired nodes until this machine restarts.", id));
+                // Kept across restarts when an administrator says so.
+                let once = parts.get(3) == Some(&"ONCE") || mesh_pair::may_manage().is_err();
+                if let Err(e) = crate::net::mesh_kernel::allow(id, once) {
+                    history.push(alloc::format!("Error: {}", e));
+                    return;
+                }
+                let how = if once { "until this machine restarts" } else { "from now on (MESH DENY takes it back)" };
+                crate::security::access::seclog(&alloc::format!("mesh: {} may send work to paired nodes {}", id, if once { "this boot" } else { "from now on" }));
+                history.push(alloc::format!("  {} may send work to paired nodes {}.", id, how));
             } else if crate::net::mesh_kernel::deny(id) {
                 crate::security::access::seclog(&alloc::format!("mesh: {} may no longer send work to paired nodes", id));
                 history.push(alloc::format!("  {}'s work stays on this machine again.", id));
@@ -1327,7 +1386,29 @@ fn mesh_command(parts: &[&str], typed: &[&str], history: &mut Vec<String>) {
                 history.push(alloc::format!("  {} wasn't allowed.", id));
             }
         }
-        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [COMPUTE|STORAGE|DELEGATE|TENANT] | MESH JOBS | MESH ALLOW|DENY [app id]")),
+        _ => history.push(String::from("Usage: MESH [STATUS] | MESH PAIR [peerN|ip] | MESH PAIR CONFIRM|CANCEL|STATUS | MESH PAIRED | MESH UNPAIR [fingerprint] | MESH RESET | MESH SYNC [ON|OFF] | MESH ROLE [role] [node] | MESH JOBS | MESH SHARE [ASK|ALL|OFF] | MESH GAIN [ANY|per cent] | MESH ALLOW [app id] [ONCE] | MESH DENY [app id]")),
+    }
+}
+
+/// MESH SHARE and the mesh manager's button: which apps' work may leave.
+pub fn set_mesh_share(p: crate::sched::scheduler::OffloadPolicy) -> &'static str {
+    use crate::sched::scheduler::OffloadPolicy;
+    crate::net::mesh_config::set_share(p);
+    let (what, m) = match p {
+        OffloadPolicy::Ask => ("ask", "Apps share work once you allow them (MESH ALLOW)."),
+        OffloadPolicy::Always => ("all", "Every app that can share work may send it to your paired PCs."),
+        OffloadPolicy::Disabled => ("off", "Apps' work stays on this PC."),
+    };
+    crate::security::access::seclog(&alloc::format!("mesh: sharing set to {}", what));
+    m
+}
+
+/// MESH GAIN and the mesh manager's button.
+pub fn set_mesh_gain(percent: u32) -> String {
+    crate::net::mesh_config::set_gain(percent);
+    match percent {
+        0 => String::from("Work is shared whenever that is faster at all."),
+        g => alloc::format!("Work this PC gives or takes has to make a job {}% faster.", g),
     }
 }
 
@@ -1383,6 +1464,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
+            history.push(String::from("          MESH ROLE [role] [node]  MESH SHARE [ASK|ALL|OFF]  MESH GAIN [ANY|percent]  MESH ALLOW [app id] [ONCE]  MESH DENY <app id>"));
             history.push(String::from(" Offload: THREADS  BROKER STATUS  CHECKPOINT LIST"));
             history.push(String::from("          OFFLOAD <peer> <cmd>  CAPSULE TEST"));
             history.push(String::from("          MESH_OFFLOAD_APPROVE <job_hex>  MESH_OFFLOAD_DENY <job_hex>"));

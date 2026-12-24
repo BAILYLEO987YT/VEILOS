@@ -650,15 +650,40 @@ kernel*: a function in a native module with a fixed shape,
   - While data is moving on any mesh connection, `distributed::tick` stays
     with it for up to 6 ms (until nothing has moved for 1 ms), as the main
     loop otherwise moves one buffer a frame.
-- *Roles*: when two Controllers meet, the one that loses becomes a Tenant,
-  which takes no work. `MESH ROLE COMPUTE` there (or the mesh manager) makes
-  it help; `MESH ROLE` shows the role and whether it takes work.
-- *Policy*: `MESH_OFFLOAD_POLICY` (as before, default "ask"). Under
-  "disabled" nothing leaves. Under "always" every app with `mesh` may send.
+- *Roles*: every PC starts as a Controller, or in the role someone last
+  chose for it. When two Controllers meet, the one that loses goes to the
+  role it has when it isn't one: the last other role chosen for it, or
+  Tenant, which takes no work. `MESH ROLE COMPUTE` there makes it help.
+  - The mesh manager's role buttons act on the selected node; `MESH ROLE
+    [role] [node]` does the same. Only the Controller may change another
+    PC's role, and someone there accepts it.
+  - The mesh keeps a Controller. One that takes another role first hands
+    the role to a Tenant; with none, it's refused. The old Controller stays
+    one until the new one announces itself (15 s at most, then it keeps the
+    role), so a lost message can't leave the mesh without. If a Controller
+    goes away for 15 s, the Tenant with the lowest id stands in, and gives
+    way to any Controller that comes back.
+  - The mesh size in an announcement settles a collision. A stand-in says
+    0; a Controller someone chose adds 65536, so a new PC doesn't unseat it.
+- *Gain*: `MESH GAIN n` (or the mesh manager) on a PC means work it gives or
+  takes has to make a job n% faster; the default is any gain. The helper's
+  own is in its announcements (capabilities, bits 16 up) and with its slots, and the higher of the two counts. The kernel
+  keeps how long each kind of piece took on each node, against `here_ns` from
+  the app's side (`VeilMeshJob`, optional). With a gain set and nothing known
+  yet (or for 10 minutes), one piece goes to find out.
+- *Policy*: `MESH SHARE ASK|ALL|OFF` (or the mesh manager), kept across
+  restarts; until it's set, `MESH_OFFLOAD_POLICY` (default "ask"), whose
+  "disabled" always holds. Under "off" nothing leaves. Under "all" every app
+  with `mesh` may send.
   Under "ask", the first piece an app tries to send shows a notification
   naming the command, `MESH ALLOW <app id>`. It lets that app's work go to
-  paired nodes until the machine restarts, and `MESH DENY <app id>` takes it
-  back. Both need someone signed in at the machine, not a remote shell, and
+  paired nodes from then on, and `MESH DENY <app id>` takes it back. From
+  someone who isn't an administrator, or with `ONCE`, it lasts until the
+  machine restarts. It's for the exe that asked (its hash), as another program
+  could claim the same id; an installed package's exe may change, its id being
+  pinned to its developer's key. These settings and the role are in
+  `/etc/keys/mesh.cfg` (`net/mesh_config.rs`), which only the kernel reaches.
+  Both need someone signed in at the machine, not a remote shell, and
   both go to the security log. Until then the app's pieces run here.
   `MESH JOBS` shows the jobs going out, each node's load, the kernels
   running here, the policy and the apps that asked.
@@ -684,7 +709,6 @@ kernel*: a function in a native module with a fixed shape,
     gets MODULE from the node, and those pieces run here.
   - A kernel that fails on a node (KERNEL) runs again here, to give the
     app the kernel's own result. That costs the run twice.
-  - Approval is per app for one boot. Nothing remembers it.
 
 ### 6. VSH-driven apps
 
