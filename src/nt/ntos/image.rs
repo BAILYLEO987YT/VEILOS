@@ -264,6 +264,10 @@ pub fn load(path: &str) -> Result<(String, NtStatus), String> {
 /// devices matching its .inf (beside the .sys) or `ids` (pnp.rs). Also
 /// returns how many devices it started.
 pub fn load_with(path: &str, ids: &[String]) -> Result<(String, NtStatus, usize), String> {
+    // Safe mode, or turned off in recovery.
+    if let Some(why) = crate::sys::recovery::refuse_windows_driver(path) {
+        return Err(why);
+    }
     let service = service_name(path);
     let mut wanted: Vec<String> = ids.to_vec();
     let inf = super::inf::find_for(path);
