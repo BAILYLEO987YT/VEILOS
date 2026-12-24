@@ -32,7 +32,7 @@ use x86_64::VirtAddr;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::nt::file::ptr_ok;
-use crate::nt::objects::KernelObjectRef;
+use crate::nt::objects::{KernelObjectRef, MutexObject};
 use crate::sched::process::Process;
 
 /// Where and how a thread enters user mode.
@@ -462,34 +462,15 @@ pub fn object_or_self(proc: &Arc<Process>, handle: u64) -> Option<KernelObjectRe
     }
 }
 
-/// Is `obj` signalled? Auto-reset events are consumed if `take`.
-fn signalled(obj: &KernelObjectRef, take: bool) -> bool {
+/// Is `obj` signalled? (Only a look: `take` is what ends a wait.)
+fn signalled(obj: &KernelObjectRef) -> bool {
     match obj {
-        KernelObjectRef::Event(ev) => {
-            if take {
-                ev.test_and_consume()
-            } else {
-                ev.signaled.load(Ordering::Acquire)
-            }
-        }
-        KernelObjectRef::Semaphore(s) => {
-            if take {
-                s.try_acquire()
-            } else {
-                s.count.load(Ordering::Acquire) > 0
-            }
-        }
-        KernelObjectRef::Mutex(m) => {
-            let me = crate::nt::objects::MutexObject::current_owner();
-            if take {
-                m.try_acquire(me)
-            } else {
-                !m.is_locked() || m.owner() == me
-            }
-        }
+        KernelObjectRef::Event(ev) => ev.is_signaled(),
+        KernelObjectRef::Semaphore(s) => s.current_count() > 0,
+        KernelObjectRef::Mutex(m) => !m.is_locked() || m.owner() == MutexObject::current_owner(),
+        KernelObjectRef::Timer(t) => t.check(),
         KernelObjectRef::Process(p) => p.ended.load(Ordering::Acquire),
         KernelObjectRef::Thread(t) => t.done.load(Ordering::Acquire),
-        KernelObjectRef::Timer(t) => if take { t.take() } else { t.check() },
         // A console's input handle: signalled while input is waiting.
         KernelObjectRef::Console(c) => c.input_count() > 0,
         // A file: once its last request has ended.
@@ -501,6 +482,54 @@ fn signalled(obj: &KernelObjectRef, take: bool) -> bool {
         KernelObjectRef::Job(_) => false,
         _ => true,
     }
+}
+
+/// Take `obj` for a wait, if it's signalled: an auto-reset event or a
+/// synchronization timer is reset, a semaphore counts down, a mutex is owned.
+/// Returns what `give_back` needs.
+fn take(obj: &KernelObjectRef) -> Option<u32> {
+    match obj {
+        KernelObjectRef::Event(ev) => ev.take(),
+        KernelObjectRef::Semaphore(s) => s.try_acquire().then_some(0),
+        KernelObjectRef::Mutex(m) => m.try_acquire(MutexObject::current_owner()).then_some(0),
+        KernelObjectRef::Timer(t) => t.take(),
+        // The others stay as they are.
+        _ => signalled(obj).then_some(0),
+    }
+}
+
+/// Undo a `take` that returned `taken`, and wake those waiting for `obj`.
+fn give_back(obj: &KernelObjectRef, taken: u32) {
+    match obj {
+        KernelObjectRef::Event(ev) => ev.give_back(taken),
+        KernelObjectRef::Semaphore(s) => s.give_back(),
+        KernelObjectRef::Mutex(m) => {
+            let _ = m.release(MutexObject::current_owner());
+        }
+        KernelObjectRef::Timer(t) => t.give_back(taken),
+        _ => {}
+    }
+}
+
+/// Take every one of `objs` (at most 64), or none: another CPU can take one
+/// after it was seen signalled, and those taken before it are given back.
+fn take_all(objs: &[KernelObjectRef]) -> bool {
+    if !objs.iter().all(signalled) {
+        return false;
+    }
+    let mut taken = [0; 64];
+    for (i, obj) in objs.iter().enumerate() {
+        match take(obj) {
+            Some(t) => taken[i] = t,
+            None => {
+                for (obj, &t) in objs[..i].iter().zip(&taken) {
+                    give_back(obj, t);
+                }
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// What a wait for `obj` sleeps on: woken when it's signalled. None: it has
@@ -538,19 +567,23 @@ pub fn wait(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>) -> NtStat
 
 /// `wait`, or for something else: what `other` answers with, looked at
 /// again when one of `other_keys` is woken, and at the time it names.
-fn wait_with(objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>, other_keys: &[crate::sched::futex::Key], other: impl Fn() -> (Option<NtStatus>, Option<u64>)) -> NtStatus {
+fn wait_with(mut objs: Vec<KernelObjectRef>, all: bool, until: Option<u64>, other_keys: &[crate::sched::futex::Key], other: impl Fn() -> (Option<NtStatus>, Option<u64>)) -> NtStatus {
+    if all {
+        // Every wait takes them in the same order, so that of several that
+        // want the same ones, one gets them all.
+        objs.sort_by_key(|o| wait_key(o).map(|k| k.addr));
+        // Named twice, one could never be taken twice. (Windows refuses it too.)
+        if objs.windows(2).any(|w| wait_key(&w[0]).is_some_and(|k| wait_key(&w[1]) == Some(k))) {
+            return status::INVALID_PARAMETER;
+        }
+    }
     let look = |objs: &[KernelObjectRef]| {
         if objs.is_empty() {
             None
         } else if all {
-            objs.iter().all(|o| signalled(o, false)).then(|| {
-                for o in objs {
-                    signalled(o, true);
-                }
-                status::SUCCESS
-            })
+            take_all(objs).then_some(status::SUCCESS)
         } else {
-            objs.iter().position(|o| signalled(o, true)).map(|i| i as NtStatus)
+            objs.iter().position(|o| take(o).is_some()).map(|i| i as NtStatus)
         }
     };
     if let Some(r) = look(&objs) {

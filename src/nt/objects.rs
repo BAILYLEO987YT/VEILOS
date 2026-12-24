@@ -58,6 +58,58 @@ pub trait KernelObject: Send + Sync {
 }
 
 // =====================================================================
+// -----| Signal (events and timers) |-----
+// =====================================================================
+
+/// Whether an event or a timer is signalled (the low bit), and a count of the
+/// times it has been set or reset (the rest). The count is for a wait for all
+/// of several objects, which gives back what it took when it can't have the
+/// others: only if nothing was set or reset meanwhile, or it would undo that.
+/// One atomic, no lock: a driver's interrupt routine may set an event.
+pub struct Signal(AtomicU32);
+
+impl Signal {
+    const ON: u32 = 1;
+
+    fn new(on: bool) -> Self {
+        Self(AtomicU32::new(on as u32))
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.0.load(Ordering::Acquire) & Self::ON != 0
+    }
+
+    /// Set or reset it. Returns whether it was on.
+    pub fn put(&self, on: bool) -> bool {
+        let next = |s: u32| (s & !Self::ON).wrapping_add(2) | on as u32;
+        let mut seen = self.0.load(Ordering::Relaxed);
+        while let Err(now) = self.0.compare_exchange_weak(seen, next(seen), Ordering::SeqCst, Ordering::Relaxed) {
+            seen = now;
+        }
+        seen & Self::ON != 0
+    }
+
+    /// Turn it off if it's on; only one caller gets it. Returns what
+    /// `give_back` needs.
+    fn take(&self) -> Option<u32> {
+        let mut seen = self.0.load(Ordering::Acquire);
+        while seen & Self::ON != 0 {
+            match self.0.compare_exchange_weak(seen, seen & !Self::ON, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(_) => return Some(seen),
+                Err(now) => seen = now,
+            }
+        }
+        None
+    }
+
+    /// As if `take`, which returned `taken`, had never been. Set or reset
+    /// since then, it stays as that left it. Returns whether it's on again.
+    fn give_back(&self, taken: u32) -> bool {
+        self.0.compare_exchange(taken & !Self::ON, taken, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+    }
+}
+
+// =====================================================================
 // -----| Event Object |-----
 // =====================================================================
 //
@@ -69,17 +121,17 @@ pub trait KernelObject: Send + Sync {
 pub struct EventObject {
     pub name: Option<String>,
     pub auto_reset: bool,
-    pub signaled: AtomicBool,
+    signaled: Signal,
 }
 
 impl EventObject {
     pub fn new(name: Option<String>, auto_reset: bool, initial_state: bool) -> Self {
-        Self { name, auto_reset, signaled: AtomicBool::new(initial_state) }
+        Self { name, auto_reset, signaled: Signal::new(initial_state) }
     }
 
     /// Signal the event. If auto_reset, exactly one waiter will observe the signal.
     pub fn set(&self) {
-        self.signaled.store(true, Ordering::Release);
+        self.signaled.put(true);
         futex::wake(self.key(), u32::MAX);
     }
 
@@ -90,17 +142,27 @@ impl EventObject {
 
     /// Manually reset the event to non-signaled.
     pub fn reset(&self) {
-        self.signaled.store(false, Ordering::Release);
+        self.signaled.put(false);
+    }
+
+    pub fn is_signaled(&self) -> bool {
+        self.signaled.is_on()
     }
 
     /// Test the event. If auto_reset and signaled, consumes the signal atomically.
     pub fn test_and_consume(&self) -> bool {
-        if !self.signaled.load(Ordering::Acquire) { return false; }
-        if self.auto_reset {
-            // Atomically consume the signal so only one caller gets it.
-            self.signaled.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok()
-        } else {
-            true
+        self.take().is_some()
+    }
+
+    /// `test_and_consume`, returning what `give_back` needs.
+    pub fn take(&self) -> Option<u32> {
+        if self.auto_reset { self.signaled.take() } else { self.is_signaled().then_some(0) }
+    }
+
+    /// Undo a `take`, for a wait that couldn't take everything it wanted.
+    pub fn give_back(&self, taken: u32) {
+        if self.auto_reset && self.signaled.give_back(taken) {
+            futex::wake(self.key(), u32::MAX);
         }
     }
 }
@@ -178,7 +240,8 @@ impl MutexObject {
         if prev_count == 1 {
             // Last release — unlock completely.
             self.owner_pid.store(0, Ordering::Release);
-            self.locked.store(false, Ordering::Release);
+            // (A swap, so that it's seen before `wake` looks for waiters.)
+            self.locked.swap(false, Ordering::SeqCst);
             futex::wake(self.key(), u32::MAX);
         }
         Ok(prev_count)
@@ -232,14 +295,24 @@ impl SemaphoreObject {
 
     /// Release `release_count` units. Returns the previous count, or Err on overflow.
     pub fn release(&self, release_count: i32) -> Result<i32, &'static str> {
-        let prev = self.count.fetch_add(release_count, Ordering::AcqRel);
-        if prev + release_count > self.max_count {
-            // Overflow — undo and report error.
-            self.count.fetch_sub(release_count, Ordering::Relaxed);
+        // Never above the maximum, not even for a moment: a wait could take
+        // what isn't there, and `give_back` would find no room.
+        let more = |count: i32| count.checked_add(release_count).filter(|&c| c <= self.max_count);
+        let Ok(prev) = self.count.fetch_update(Ordering::SeqCst, Ordering::Acquire, more) else {
             return Err("NtReleaseSemaphore: count would exceed maximum");
-        }
+        };
         futex::wake(self.key(), u32::MAX);
         Ok(prev)
+    }
+
+    /// Undo a `try_acquire`, for a wait that couldn't take everything it
+    /// wanted. At the maximum there's nothing to undo: a release meanwhile
+    /// succeeded only because this one was gone.
+    pub fn give_back(&self) {
+        let more = |count: i32| (count < self.max_count).then_some(count + 1);
+        if self.count.fetch_update(Ordering::SeqCst, Ordering::Acquire, more).is_ok() {
+            futex::wake(self.key(), u32::MAX);
+        }
     }
 
     /// What a wait for it sleeps on.
@@ -343,12 +416,12 @@ pub struct TimerObject {
     pub manual: bool,
     pub due: core::sync::atomic::AtomicU64,
     pub period: AtomicU32,
-    pub fired: AtomicBool,
+    pub fired: Signal,
 }
 
 impl TimerObject {
     pub fn new(manual: bool) -> Self {
-        Self { manual, due: core::sync::atomic::AtomicU64::new(0), period: AtomicU32::new(0), fired: AtomicBool::new(false) }
+        Self { manual, due: core::sync::atomic::AtomicU64::new(0), period: AtomicU32::new(0), fired: Signal::new(false) }
     }
 
     /// Has it come due? (Fires it, and sets the next due time if periodic.)
@@ -358,18 +431,27 @@ impl TimerObject {
             let period = self.period.load(Ordering::Acquire) as u64;
             let next = if period > 0 { due + period } else { 0 };
             if self.due.compare_exchange(due, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                self.fired.store(true, Ordering::Release);
+                self.fired.put(true);
             }
         }
-        self.fired.load(Ordering::Acquire)
+        self.fired.is_on()
     }
 
-    /// A wait takes it: a synchronization timer is reset.
-    pub fn take(&self) -> bool {
+    /// A wait takes it: a synchronization timer is reset. Returns what
+    /// `give_back` needs.
+    pub fn take(&self) -> Option<u32> {
         if !self.check() {
-            return false;
+            return None;
         }
-        self.manual || self.fired.swap(false, Ordering::AcqRel)
+        if self.manual { Some(0) } else { self.fired.take() }
+    }
+
+    /// Undo a `take`, for a wait that couldn't take everything it wanted. Set
+    /// anew since (NtSetTimer), or come due again, it stays as that left it.
+    pub fn give_back(&self, taken: u32) {
+        if !self.manual && self.fired.give_back(taken) {
+            futex::wake(crate::nt::io::key_of(&self.due), u32::MAX);
+        }
     }
 }
 
