@@ -70,7 +70,6 @@ pub struct Uniform {
 pub struct UBlock {
     pub name: String,
     pub size: u32,
-    pub binding: u32,
     pub uniforms: Vec<u32>,
     /// Used by the vertex, geometry, fragment stage.
     pub by: [bool; 3],
@@ -293,7 +292,7 @@ pub fn connect(from: &Unit, to: &Unit, stage: Stage, log: &mut Log) -> Option<Ve
                 }
                 let from = o.1 + (o.0.at + k) as u16;
                 let back = b.map_or(from, |b| b.1 + (b.0.at + k) as u16);
-                links.push(Link { from, back, to: to_r as u16, interp: if x.ty.integral() { Interp::Flat } else { interp }, centroid, color: front != back, tc: if x.name == "gl_TexCoord" { k as u8 + 1 } else { 0 } });
+                links.push(Link { from, back, to: to_r as u16, interp: if x.ty.integral() { Interp::Flat } else { interp }, centroid, color: matches!(&*x.name, "gl_Color" | "gl_SecondaryColor"), tc: if x.name == "gl_TexCoord" { k as u8 + 1 } else { 0 } });
             }
         }
     }
@@ -425,7 +424,7 @@ fn unit(c: StageCode, p: &mut Program, vals: &mut Values, stage: Stage, log: &mu
                 }
                 None => {
                     let n = p.blocks.len();
-                    let mut ub = UBlock { name, size: b.size, binding: 0, uniforms: Vec::new(), by: [false; 3] };
+                    let mut ub = UBlock { name, size: b.size, uniforms: Vec::new(), by: [false; 3] };
                     let mut l = Vec::new();
                     block_leaves(if b.instance { &b.name } else { "" }, &b.ty, 0, false, &mut l);
                     for (x, at, st, ms, rm) in l {

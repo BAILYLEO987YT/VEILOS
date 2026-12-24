@@ -119,7 +119,7 @@ fn b(x: bool) -> u32 {
 /// compile time when they're constants).
 pub fn pure(op: Op) -> bool {
     use Op::*;
-    !matches!(op, Nop | MovM | DFdx | DFdy | LdI | StI | LdU | Tex | If | Else | EndIf | Loop | ContPt | LoopEnd | Break | Cont | FnBeg | Ret | FnEnd | Kill | Emit | EndPrim)
+    !matches!(op, MovM | DFdx | DFdy | LdI | StI | LdU | Tex | If | Else | EndIf | Loop | ContPt | LoopEnd | Break | Cont | FnBeg | Ret | FnEnd | Kill | Emit | EndPrim)
 }
 
 /// The computing instructions; false if `i` isn't one.

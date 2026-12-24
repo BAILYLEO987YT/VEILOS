@@ -71,7 +71,6 @@ pub enum Interp {
 pub enum Storage {
     #[default]
     None,
-    Const,
     In,
     Out,
     InOut,

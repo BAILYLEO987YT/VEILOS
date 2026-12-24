@@ -6,8 +6,6 @@
 //! the vertex, colour, normal, texture coordinate and rectangle calls, and
 //! Windows' layer-plane, metafile and debug entry points.
 
-use alloc::vec;
-use alloc::vec::Vec;
 
 use crate::ext::wglGetProcAddress;
 use crate::*;
@@ -30,7 +28,8 @@ fn tex_gen(coord: u32, name: u32, v: [f32; 4]) {
             GL_TEXTURE_GEN_MODE => {
                 let m = v[0] as u32;
                 // A sphere map makes only s and t.
-                if matches!(m, GL_OBJECT_LINEAR | GL_EYE_LINEAR) || (m == GL_SPHERE_MAP && k < 2) {
+                // (Normal and reflection maps, from GL 1.3, not q.)
+                if matches!(m, GL_OBJECT_LINEAR | GL_EYE_LINEAR) || (m == GL_SPHERE_MAP && k < 2) || (matches!(m, 0x8511 | 0x8512) && k < 3) {
                     g.mode = m;
                 } else {
                     c.err(GL_INVALID_ENUM);
@@ -102,7 +101,7 @@ pub(crate) fn put<T: Out>(out: *mut T, v: &[f64], n: usize) {
 fn clip_plane(p: u32, eq: [f32; 4]) {
     rec!(clip_plane(p, eq));
     outside(|c| {
-        if !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 6).contains(&p) {
+        if !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 8).contains(&p) {
             return c.err(GL_INVALID_ENUM);
         }
         let mv = *c.stacks[0].last().unwrap();
@@ -118,7 +117,7 @@ pub unsafe extern "system" fn glClipPlane(p: u32, eq: *const f64) {
 #[no_mangle]
 pub unsafe extern "system" fn glGetClipPlane(p: u32, out: *mut f64) {
     let v = with(|c| {
-        if !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 6).contains(&p) {
+        if !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 8).contains(&p) {
             c.err(GL_INVALID_ENUM);
             return [0.0; 4];
         }
@@ -178,231 +177,23 @@ pub extern "system" fn glLogicOp(op: u32) {
     outside(|c| if (0x1500..=0x150F).contains(&op) { c.logic_op = op } else { c.err(GL_INVALID_ENUM) })
 }
 
-// -----| 1D textures, copying into textures |-----
-
-#[no_mangle]
-pub unsafe extern "system" fn glTexImage1D(target: u32, level: i32, ifmt: i32, w: i32, border: i32, format: u32, kind: u32, pixels: *const u8) {
-    outside(|c| {
-        if target != GL_TEXTURE_1D {
-            return c.err(GL_INVALID_ENUM);
-        }
-        let pow2 = |n: i32| n > 0 && n & (n - 1) == 0;
-        if level < 0 || border != 0 || !pow2(w) || w > MAX_TEXTURE_SIZE || !valid_internal(ifmt) {
-            return c.err(GL_INVALID_VALUE);
-        }
-        let texels = if pixels.is_null() { Some(vec![0u32; w as usize]) } else { unsafe { unpack(c, w, 1, format, kind, pixels) } };
-        let Some(texels) = texels else { return c.err(GL_INVALID_ENUM) };
-        let texels: Vec<u32> = texels.into_iter().map(|p| internal(ifmt, p)).collect();
-        if c.lists.compiling.is_some() && c.lists.replaying == 0 {
-            let _ = lists::record(alloc::boxed::Box::new(move || tex_image(1, level, w, 1, texels.clone())));
-            return;
-        }
-        tex_image_in(c, 1, level, w, 1, texels);
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glTexSubImage1D(target: u32, level: i32, x: i32, w: i32, format: u32, kind: u32, pixels: *const u8) {
-    outside(|c| {
-        if target != GL_TEXTURE_1D {
-            return c.err(GL_INVALID_ENUM);
-        }
-        let Some(src) = (unsafe { unpack(c, w.max(0), 1, format, kind, pixels) }) else { return c.err(GL_INVALID_ENUM) };
-        if c.lists.compiling.is_some() && c.lists.replaying == 0 {
-            let _ = lists::record(alloc::boxed::Box::new(move || {
-                let src = src.clone();
-                outside(|c| sub_image(c, 1, level, x, 0, w, 1, format, &src))
-            }));
-            return;
-        }
-        sub_image(c, 1, level, x, 0, w, 1, format, &src);
-    })
-}
-
-/// The read buffer's pixels (x, y, w, h) as texels, the bottom row first
-/// (a texture's t = 0), alpha 1.
-fn framebuffer_texels(c: &mut Ctx, x: i32, y: i32, w: i32, h: i32, ifmt: i32) -> Vec<u32> {
-    c.read_color(x, y, w, h).into_iter().map(|p| internal(ifmt, p | 0xFF00_0000)).collect()
-}
-
-fn copy_tex_image(dim: usize, level: i32, ifmt: i32, x: i32, y: i32, w: i32, h: i32, border: i32) {
-    rec!(copy_tex_image(dim, level, ifmt, x, y, w, h, border));
-    outside(|c| {
-        let pow2 = |n: i32| n > 0 && n & (n - 1) == 0;
-        if level < 0 || border != 0 || !pow2(w) || !pow2(h) || !valid_internal(ifmt) {
-            return c.err(GL_INVALID_VALUE);
-        }
-        let texels = framebuffer_texels(c, x, y, w, h, ifmt);
-        tex_image_in(c, dim, level, w, h, texels);
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn glCopyTexImage2D(target: u32, level: i32, ifmt: u32, x: i32, y: i32, w: i32, h: i32, border: i32) {
-    if target != GL_TEXTURE_2D {
-        return with(|c| c.err(GL_INVALID_ENUM));
-    }
-    copy_tex_image(0, level, ifmt as i32, x, y, w, h, border)
-}
-
-#[no_mangle]
-pub extern "system" fn glCopyTexImage1D(target: u32, level: i32, ifmt: u32, x: i32, y: i32, w: i32, border: i32) {
-    if target != GL_TEXTURE_1D {
-        return with(|c| c.err(GL_INVALID_ENUM));
-    }
-    copy_tex_image(1, level, ifmt as i32, x, y, w, 1, border)
-}
-
-fn copy_sub_image(dim: usize, level: i32, xo: i32, yo: i32, x: i32, y: i32, w: i32, h: i32) {
-    rec!(copy_sub_image(dim, level, xo, yo, x, y, w, h));
-    outside(|c| {
-        let texels = framebuffer_texels(c, x, y, w, h, GL_RGBA as i32);
-        // The texture's own format decides about alpha (sub_image keeps it).
-        sub_image(c, dim, level, xo, yo, w, h, GL_RGB, &texels);
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn glCopyTexSubImage2D(target: u32, level: i32, xo: i32, yo: i32, x: i32, y: i32, w: i32, h: i32) {
-    if target != GL_TEXTURE_2D {
-        return with(|c| c.err(GL_INVALID_ENUM));
-    }
-    copy_sub_image(0, level, xo, yo, x, y, w, h)
-}
-
-#[no_mangle]
-pub extern "system" fn glCopyTexSubImage1D(target: u32, level: i32, xo: i32, x: i32, y: i32, w: i32) {
-    if target != GL_TEXTURE_1D {
-        return with(|c| c.err(GL_INVALID_ENUM));
-    }
-    copy_sub_image(1, level, xo, 0, x, y, w, 1)
-}
-
-// -----| texture getters |-----
-
-#[no_mangle]
-pub unsafe extern "system" fn glGetTexImage(target: u32, level: i32, format: u32, kind: u32, out: *mut u8) {
-    let Some(dim) = dim_of(target) else { return with(|c| c.err(GL_INVALID_ENUM)) };
-    let (texels, w, h) = with(|c| {
-        let u = c.unit;
-        let t = c.bound_of(u, dim);
-        let l = level.max(0) as usize;
-        let (w, h) = t.level_size(l);
-        (t.mips.get(l).cloned().unwrap_or_default(), w as i32, h as i32)
-    });
-    if texels.len() != (w * h) as usize || out.is_null() {
-        return;
-    }
-    // Written as glReadPixels writes, from 0xAARRGGBB texels.
-    let comps = match format {
-        GL_RGB | GL_BGR_EXT => 3,
-        GL_RGBA | GL_BGRA_EXT => 4,
-        GL_LUMINANCE_ALPHA => 2,
-        _ => 1,
-    };
-    if kind != GL_UNSIGNED_BYTE && kind != 0x1406 {
-        return with(|c| c.err(GL_INVALID_ENUM));
-    }
-    let st = with(|c| c.pack);
-    let size = if kind == GL_UNSIGNED_BYTE { 1 } else { 4 };
-    let row = ((w as usize * comps * size).div_ceil(st.align as usize)) * st.align as usize;
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let p = texels[y * w as usize + x];
-            let f = [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0, (p >> 24) as f32 / 255.0];
-            let v: [f32; 4] = match format {
-                GL_BGR_EXT | GL_BGRA_EXT => [f[2], f[1], f[0], f[3]],
-                GL_LUMINANCE => [f[0], 0.0, 0.0, 0.0],
-                GL_LUMINANCE_ALPHA => [f[0], f[3], 0.0, 0.0],
-                GL_ALPHA => [f[3], 0.0, 0.0, 0.0],
-                0x1903 => [f[0], 0.0, 0.0, 0.0],
-                0x1904 => [f[1], 0.0, 0.0, 0.0],
-                0x1905 => [f[2], 0.0, 0.0, 0.0],
-                _ => f,
-            };
-            for k in 0..comps {
-                let at = y * row + (x * comps + k) * size;
-                unsafe {
-                    if size == 1 {
-                        *out.add(at) = (v[k] * 255.0 + 0.5) as u8;
-                    } else {
-                        core::ptr::write_unaligned(out.add(at) as *mut f32, v[k]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn tex_parameter(target: u32, name: u32) -> [f64; 4] {
-    let Some(dim) = dim_of(target) else {
-        with(|c| c.err(GL_INVALID_ENUM));
-        return [0.0; 4];
-    };
-    with(|c| {
-        let u = c.unit;
-        let t = c.bound_of(u, dim);
-        match name {
-            GL_TEXTURE_MIN_FILTER => [t.min as f64, 0.0, 0.0, 0.0],
-            GL_TEXTURE_MAG_FILTER => [t.mag as f64, 0.0, 0.0, 0.0],
-            GL_TEXTURE_WRAP_S => [t.wrap_s as f64, 0.0, 0.0, 0.0],
-            GL_TEXTURE_WRAP_T => [t.wrap_t as f64, 0.0, 0.0, 0.0],
-            // GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_PRIORITY, GL_TEXTURE_RESIDENT
-            0x1004 => [0.0; 4],
-            0x8066 | 0x8067 => [1.0, 0.0, 0.0, 0.0],
-            _ => {
-                c.err(GL_INVALID_ENUM);
-                [0.0; 4]
-            }
-        }
-    })
-}
-
-#[no_mangle] pub unsafe extern "system" fn glGetTexParameteriv(t: u32, n: u32, out: *mut i32) { put(out, &tex_parameter(t, n), if n == 0x1004 { 4 } else { 1 }) }
-#[no_mangle] pub unsafe extern "system" fn glGetTexParameterfv(t: u32, n: u32, out: *mut f32) { put(out, &tex_parameter(t, n), if n == 0x1004 { 4 } else { 1 }) }
-
-fn tex_level(target: u32, level: i32, name: u32) -> f64 {
-    let Some(dim) = dim_of(target) else {
-        with(|c| c.err(GL_INVALID_ENUM));
-        return 0.0;
-    };
-    with(|c| {
-        let u = c.unit;
-        let t = c.bound_of(u, dim);
-        let l = level.max(0) as usize;
-        let given = t.mips.get(l).is_some_and(|m| !m.is_empty());
-        let (w, h) = if given { t.level_size(l) } else { (0, 0) };
-        let alpha = given && t.mips[l].iter().any(|p| p >> 24 != 0xFF);
-        match name {
-            // WIDTH, HEIGHT, INTERNAL_FORMAT (COMPONENTS), BORDER
-            0x1000 => w as f64,
-            0x1001 => h as f64,
-            0x1003 => if !given { 1.0 } else if alpha { GL_RGBA as f64 } else { GL_RGB as f64 },
-            0x1005 => 0.0,
-            // RED_SIZE .. ALPHA_SIZE, LUMINANCE_SIZE, INTENSITY_SIZE
-            0x805C..=0x805E => if given { 8.0 } else { 0.0 },
-            0x805F => if alpha { 8.0 } else { 0.0 },
-            0x8060 | 0x8061 => 0.0,
-            _ => {
-                c.err(GL_INVALID_ENUM);
-                0.0
-            }
-        }
-    })
-}
-
-#[no_mangle] pub unsafe extern "system" fn glGetTexLevelParameteriv(t: u32, l: i32, n: u32, out: *mut i32) { put(out, &[tex_level(t, l, n)], 1) }
-#[no_mangle] pub unsafe extern "system" fn glGetTexLevelParameterfv(t: u32, l: i32, n: u32, out: *mut f32) { put(out, &[tex_level(t, l, n)], 1) }
+// -----| texture environment getters |-----
 
 fn tex_env_get(target: u32, name: u32) -> [f64; 4] {
     with(|c| {
         if target != GL_TEXTURE_ENV {
-            c.err(GL_INVALID_ENUM);
-            return [0.0; 4];
+            return match gl3::get_env(c, target, name) {
+                Some(v) => [v, 0.0, 0.0, 0.0],
+                None => {
+                    c.err(GL_INVALID_ENUM);
+                    [0.0; 4]
+                }
+            };
         }
         match name {
             GL_TEXTURE_ENV_MODE => [c.tex_env[c.unit] as f64, 0.0, 0.0, 0.0],
             GL_TEXTURE_ENV_COLOR => c.env_color[c.unit].map(|x| x as f64),
+            _ if gl3::get_env(c, target, name).is_some() => [gl3::get_env(c, target, name).unwrap(), 0.0, 0.0, 0.0],
             _ => {
                 c.err(GL_INVALID_ENUM);
                 [0.0; 4]
@@ -415,7 +206,15 @@ fn tex_env_get(target: u32, name: u32) -> [f64; 4] {
 #[no_mangle] pub unsafe extern "system" fn glGetTexEnvfv(t: u32, n: u32, out: *mut f32) { put(out, &tex_env_get(t, n), if n == GL_TEXTURE_ENV_COLOR { 4 } else { 1 }) }
 
 #[no_mangle]
-pub unsafe extern "system" fn glPrioritizeTextures(_n: i32, _names: *const u32, _prio: *const f32) {}
+pub unsafe extern "system" fn glPrioritizeTextures(n: i32, names: *const u32, prio: *const f32) {
+    outside(|c| {
+        for i in 0..n.max(0) as usize {
+            if let Some(Some(t)) = c.sh().tex.get_mut(unsafe { &*names.add(i) }) {
+                t.priority = clamp01(unsafe { *prio.add(i) });
+            }
+        }
+    })
+}
 
 /// Every texture is always resident.
 #[no_mangle]
@@ -423,7 +222,7 @@ pub unsafe extern "system" fn glAreTexturesResident(n: i32, names: *const u32, o
     with(|c| {
         for i in 0..n.max(0) as usize {
             let name = unsafe { *names.add(i) };
-            if name == 0 || c.tex(name).is_none() {
+            if name == 0 || !c.sh().tex.get(&name).is_some_and(|t| t.is_some()) {
                 c.err(GL_INVALID_VALUE);
                 return 0;
             }
@@ -513,7 +312,9 @@ pub unsafe extern "system" fn glGetPointerv(name: u32, out: *mut usize) {
         0x808E => c.arrays[A_VERTEX].ptr,
         0x808F => c.arrays[A_NORMAL].ptr,
         0x8090 => c.arrays[A_COLOR].ptr,
-        0x8092 => c.arrays[if c.client_unit == 1 { A_TEXCOORD2 } else { A_TEXCOORD }].ptr,
+        0x8092 => c.arrays[tc_array(c.client_unit)].ptr,
+        0x845D => c.arrays[A_SECOND].ptr,
+        0x8456 => c.arrays[A_FOG].ptr,
         // Index and edge flag arrays aren't kept; selection and feedback
         // buffers are.
         0x0DF0 => c.select.feedback_ptr,
@@ -556,8 +357,10 @@ pub extern "system" fn glInterleavedArrays(format: u32, stride: i32, ptr: usize)
     let stride = if stride == 0 { size } else { stride };
     with(|ctx| {
         let mut off = 0usize;
+        let buf = ctx.x.buf(0x8892);
         let set = |a: &mut Array, on: bool, sz: i32, kind: u32, at: usize| {
             a.on = on;
+            a.buf = buf;
             if on {
                 a.size = sz;
                 a.kind = kind;
@@ -565,7 +368,7 @@ pub extern "system" fn glInterleavedArrays(format: u32, stride: i32, ptr: usize)
                 a.ptr = ptr + at;
             }
         };
-        let tu = if ctx.client_unit == 1 { A_TEXCOORD2 } else { A_TEXCOORD };
+        let tu = tc_array(ctx.client_unit);
         set(&mut ctx.arrays[tu], t > 0, t, 0x1406, off);
         off += (t * 4) as usize;
         set(&mut ctx.arrays[A_COLOR], c > 0, c, ct, off);

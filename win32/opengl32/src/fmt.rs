@@ -56,9 +56,6 @@ impl Fmt {
     pub const fn signed(self) -> bool {
         matches!(self.k, K::I8 | K::I16 | K::I32)
     }
-    pub const fn depth(self) -> bool {
-        matches!(self.k, K::D24 | K::D32f)
-    }
     /// Colours are clamped when written.
     pub const fn normalized(self) -> bool {
         matches!(self.k, K::U8 | K::S8 | K::U16 | K::S16 | K::Srgb | K::Rgb10A2 | K::Bgrx)

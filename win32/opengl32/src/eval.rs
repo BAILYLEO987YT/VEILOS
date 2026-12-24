@@ -198,7 +198,7 @@ fn eval_coord1(u: f32) {
         }
         let pos = if on(8) { get(8) } else { None }.or_else(|| if on(7) { get(7).map(|v| [v[0], v[1], v[2], 1.0]) } else { None });
         if let (Some(p), Some(_)) = (pos, c.prim) {
-            c.vertex(p);
+            c.vertex_in(p);
         }
         (c.color, c.normal, c.tc) = saved;
     })
@@ -239,7 +239,7 @@ fn eval_coord2(u: f32, v: f32) {
                 c.normal = light::normalize([pu[1] * pv[2] - pu[2] * pv[1], pu[2] * pv[0] - pu[0] * pv[2], pu[0] * pv[1] - pu[1] * pv[0]]);
             }
             if c.prim.is_some() {
-                c.vertex(p);
+                c.vertex_in(p);
             }
         }
         (c.color, c.normal, c.tc) = saved;

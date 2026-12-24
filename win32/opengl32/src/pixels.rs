@@ -67,12 +67,12 @@ impl Transfer {
         Transfer { scale: [1.0; 5], bias: [0.0; 5], map_color: false, maps: core::array::from_fn(|_| vec![0.0]), zoom: [1.0, 1.0] }
     }
 
-    fn identity(&self) -> bool {
+    pub(crate) fn identity(&self) -> bool {
         self.scale[..4].iter().all(|&s| s == 1.0) && self.bias[..4].iter().all(|&b| b == 0.0) && !self.map_color
     }
 
     /// Scale, bias and the RGBA maps on one colour (0 ..= 1 each).
-    fn apply(&self, c: [f32; 4]) -> [f32; 4] {
+    pub(crate) fn apply(&self, c: [f32; 4]) -> [f32; 4] {
         core::array::from_fn(|i| {
             let v = clamp01(c[i] * self.scale[i] + self.bias[i]);
             if self.map_color {
@@ -244,6 +244,9 @@ impl Ctx {
         if w <= 0 || h <= 0 {
             return;
         }
+        if self.x.draw_fbo != 0 {
+            return self.image_fbo(x, y, w, h, img, zoom, mask);
+        }
         let args = TexArgs {
             w: w as u32,
             h: h as u32,
@@ -253,8 +256,8 @@ impl Ctx {
             layers: 0,
             kind: k::TEX_2D,
         };
-        let mut handle = 0u64;
-        if unsafe { VeilGpu3d(4, 0, &args as *const _ as u64, &mut handle as *mut u64 as u64) } != 0 {
+        let handle = self.upload(0, &args);
+        if handle == 0 {
             return;
         }
         self.temp_textures.push(handle);
@@ -296,6 +299,13 @@ impl Ctx {
         if w <= 0 || h <= 0 {
             return buf;
         }
+        if self.x.read_fbo != 0 {
+            let ch = |v: u32| (clamp01(f32::from_bits(v)) * 255.0 + 0.5) as u32;
+            if let Some(v) = self.read_texels(x, y, w, h, fmt::internal(GL_RGBA).unwrap()) {
+                buf.iter_mut().zip(v).for_each(|(b, v)| *b = ch(v[0]) << 16 | ch(v[1]) << 8 | ch(v[2]));
+            }
+            return buf;
+        }
         if self.read_front && self.double {
             // The front buffer is the frame last shown.
             for row in 0..h {
@@ -311,7 +321,7 @@ impl Ctx {
         }
         let mut top = vec![0u32; (w * h) as usize];
         let r = ReadArgs { x, y: self.h - (y + h), w, h, dst: top.as_mut_ptr() as u64, stride: w as i64 * 4 };
-        unsafe { VeilGpu3d(3, self.target, &r as *const _ as u64, 0) };
+        self.gpu(3, &r);
         for row in 0..h as usize {
             buf[row * w as usize..(row + 1) * w as usize].copy_from_slice(&top[(h as usize - 1 - row) * w as usize..][..w as usize]);
         }
@@ -326,8 +336,15 @@ impl Ctx {
         if w <= 0 || h <= 0 {
             return top;
         }
+        if self.x.read_fbo != 0 {
+            let i = fmt::internal(if which == 1 { 0x81A6 } else { 0x88F0 }).unwrap();
+            if let Some(v) = self.read_texels(x, y, w, h, i) {
+                top.iter_mut().zip(v).for_each(|(t, v)| *t = if which == 1 { fmt::depth24(f32::from_bits(v[0])) } else { v[1] });
+            }
+            return top;
+        }
         let a = PixelArgs { x, y: self.h - (y + h), w, h, ptr: top.as_mut_ptr() as u64, stride: w as i64 * 4, which, mask: 0, scissor: [0; 4] };
-        unsafe { VeilGpu3d(6, self.target, &a as *const _ as u64, 0) };
+        self.gpu(6, &a);
         let mut out = vec![0u32; top.len()];
         for row in 0..h as usize {
             out[row * w as usize..(row + 1) * w as usize].copy_from_slice(&top[(h as usize - 1 - row) * w as usize..][..w as usize]);
@@ -342,12 +359,15 @@ impl Ctx {
         if w <= 0 || h <= 0 {
             return;
         }
+        if self.x.draw_fbo != 0 {
+            return self.write_other_fbo(which, x, y, w, h, vals, mask);
+        }
         let mut top = vec![0u32; vals.len()];
         for row in 0..h as usize {
             top[row * w as usize..(row + 1) * w as usize].copy_from_slice(&vals[(h as usize - 1 - row) * w as usize..][..w as usize]);
         }
         let a = PixelArgs { x, y: self.h - (y + h), w, h, ptr: top.as_ptr() as u64, stride: w as i64 * 4, which, mask, scissor: self.scissor_box() };
-        unsafe { VeilGpu3d(5, self.target, &a as *const _ as u64, 0) };
+        self.gpu(5, &a);
     }
 
     /// Where an image drawn at the raster position starts, in whole pixels
@@ -419,6 +439,8 @@ pub unsafe extern "system" fn glBitmap(w: i32, h: i32, xo: f32, yo: f32, xm: f32
     if w < 0 || h < 0 {
         return with(|c| c.err(GL_INVALID_VALUE));
     }
+    let need = with(|c| if w == 0 || h == 0 { 0 } else { (if c.unpack.row_length > 0 { c.unpack.row_length } else { w } as usize).div_ceil(8).div_ceil(c.unpack.align as usize) * c.unpack.align as usize * (h + c.unpack.skip_rows) as usize });
+    let Some(bits) = with(|c| tex::source(c, bits, need)) else { return };
     let mask = if bits.is_null() || w == 0 || h == 0 { Vec::new() } else { unsafe { unpack_bits(&with(|c| c.unpack), w, h, bits) } };
     bitmap(w, h, xo, yo, xm, ym, mask);
 }
@@ -452,6 +474,32 @@ fn bitmap(w: i32, h: i32, xo: f32, yo: f32, xm: f32, ym: f32, mask: Vec<u8>) {
 pub unsafe extern "system" fn glDrawPixels(w: i32, h: i32, format: u32, kind: u32, pixels: *const u8) {
     if w < 0 || h < 0 {
         return with(|c| c.err(GL_INVALID_VALUE));
+    }
+    let f = fmt::client(format);
+    if kind != GL_BITMAP && f.is_some_and(|f| fmt::known_type(kind) && fmt::client_size(&f, kind).is_none()) {
+        return with(|c| c.err(GL_INVALID_OPERATION));
+    }
+    let need = f.and_then(|f| fmt::client_size(&f, kind)).map_or(0, |(px, comp)| with(|c| fmt::client_extent(&c.unpack, w as usize, h as usize, 1, px, comp)));
+    let Some(pixels) = with(|c| tex::source(c, pixels, need)) else { return };
+    // Formats and types newer than GL 1.1.
+    if let Some(f) = f.filter(|f| kind != GL_BITMAP && !f.int && (components(format).is_none() || type_size(kind).is_none()) && fmt::client_size(f, kind).is_some()) {
+        let st = with(|c| c.unpack);
+        let mut v = vec![[0u32; 4]; w as usize * h as usize];
+        unsafe { fmt::unpack(&st, w as usize, h as usize, 1, false, &f, kind, pixels, |x, y, _, p| v[y * w as usize + x] = p) };
+        if f.class != fmt::Class::Color {
+            draw_pixels(w, h, GL_DEPTH_COMPONENT, v.iter().map(|p| fmt::depth24(f32::from_bits(p[0]))).collect());
+            if f.class == fmt::Class::DepthStencil {
+                draw_pixels(w, h, GL_STENCIL_INDEX, v.iter().map(|p| p[1]).collect());
+            }
+            return;
+        }
+        let tr = with(|c| Some(c.transfer.clone())).unwrap_or(Transfer::new());
+        let ch = |v: f32| (clamp01(v) * 255.0 + 0.5) as u32;
+        let px = v.into_iter().map(|p| {
+            let p = if tr.identity() { p.map(f32::from_bits) } else { tr.apply(p.map(f32::from_bits)) };
+            ch(p[3]) << 24 | ch(p[0]) << 16 | ch(p[1]) << 8 | ch(p[2])
+        }).collect();
+        return draw_pixels(w, h, GL_RGBA, px);
     }
     if components(format).is_none() || (type_size(kind).is_none() && kind != GL_BITMAP) {
         return with(|c| c.err(GL_INVALID_ENUM));
@@ -568,6 +616,9 @@ fn pixel_store(name: u32, v: f64) {
         let (st, what) = match name {
             0x0CF0..=0x0CF5 => (&mut c.unpack, name - 0x0CF0),
             0x0D00..=0x0D05 => (&mut c.pack, name - 0x0D00),
+            // GL_*_SKIP_IMAGES, GL_*_IMAGE_HEIGHT
+            0x806D | 0x806E => (&mut c.unpack, name - 0x806D + 6),
+            0x806B | 0x806C => (&mut c.pack, name - 0x806B + 6),
             _ => return c.err(GL_INVALID_ENUM),
         };
         let i = v as i32;
@@ -575,9 +626,11 @@ fn pixel_store(name: u32, v: f64) {
             0 => st.swap_bytes = v != 0.0,
             1 => st.lsb_first = v != 0.0,
             5 if matches!(i, 1 | 2 | 4 | 8) => st.align = i,
-            2..=4 if i >= 0 => match what {
+            2..=4 | 6 | 7 if i >= 0 => match what {
                 2 => st.row_length = i,
                 3 => st.skip_rows = i,
+                6 => st.skip_images = i,
+                7 => st.image_height = i,
                 _ => st.skip_pixels = i,
             },
             _ => c.err(GL_INVALID_VALUE),
@@ -697,12 +750,18 @@ pub unsafe extern "system" fn glReadPixels(x: i32, y: i32, w: i32, h: i32, forma
         if w < 0 || h < 0 {
             return c.err(GL_INVALID_VALUE);
         }
+        if c.x.read_fbo != 0 || (kind != GL_BITMAP && (components(format).is_none() || type_size(kind).is_none())) {
+            c.flush();
+            return c.read_modern(x, y, w, h, format, kind, out);
+        }
         let (Some(comps), Some(size)) = (components(format), type_size(kind)) else {
             return c.err(GL_INVALID_ENUM);
         };
         if w == 0 || h == 0 {
             return;
         }
+        let need = fmt::client_extent(&c.pack, w as usize, h as usize, 1, comps * size, size);
+        let Some(out) = tex::sink(c, out, need) else { return };
         let st = c.pack;
         if matches!(format, GL_DEPTH_COMPONENT | GL_STENCIL_INDEX) {
             let which = if format == GL_DEPTH_COMPONENT { 1 } else { 2 };
@@ -756,7 +815,7 @@ pub unsafe extern "system" fn glReadPixels(x: i32, y: i32, w: i32, h: i32, forma
 // -----| buffers |-----
 
 fn buffer_ok(b: u32) -> bool {
-    matches!(b, 0 | 0x400..=0x40C)
+    matches!(b, 0 | 0x400..=0x40C | 0x8CE0..=0x8CFF)
 }
 
 #[no_mangle]
@@ -767,6 +826,19 @@ pub extern "system" fn glDrawBuffer(b: u32) {
             return c.err(GL_INVALID_ENUM);
         }
         c.flush();
+        if c.x.draw_fbo != 0 {
+            if b != 0 && !(0x8CE0..0x8CE8).contains(&b) {
+                return c.err(GL_INVALID_OPERATION);
+            }
+            if let Some(f) = c.fbo(0x8CA9) {
+                f.draw = [0; MAX_COLOR];
+                f.draw[0] = b;
+            }
+            return;
+        }
+        if b >= 0x8CE0 || (0x409..=0x40C).contains(&b) {
+            return c.err(GL_INVALID_OPERATION);
+        }
         // GL_NONE, and the front buffer (FRONT, FRONT_LEFT, LEFT, ...).
         c.draw_none = b == 0;
         c.draw_front = c.double && matches!(b, 0x400 | 0x401 | 0x404 | 0x406 | 0x407 | 0x408);
@@ -777,8 +849,21 @@ pub extern "system" fn glDrawBuffer(b: u32) {
 pub extern "system" fn glReadBuffer(b: u32) {
     rec!(glReadBuffer(b));
     outside(|c| {
-        if !buffer_ok(b) || b == 0 {
+        if !buffer_ok(b) {
             return c.err(GL_INVALID_ENUM);
+        }
+        c.flush();
+        if c.x.read_fbo != 0 {
+            if b != 0 && !(0x8CE0..0x8CE8).contains(&b) {
+                return c.err(GL_INVALID_OPERATION);
+            }
+            if let Some(f) = c.fbo(0x8CA8) {
+                f.read = b;
+            }
+            return;
+        }
+        if b == 0 || b >= 0x8CE0 || (0x409..=0x40C).contains(&b) {
+            return c.err(if b == 0 { GL_INVALID_ENUM } else { GL_INVALID_OPERATION });
         }
         c.read_front = matches!(b, 0x400 | 0x401 | 0x404 | 0x406 | 0x407);
     })
@@ -812,6 +897,9 @@ impl Ctx {
 pub extern "system" fn glAccum(op: u32, value: f32) {
     rec!(glAccum(op, value));
     outside(|c| {
+        if c.x.draw_fbo != 0 || c.x.read_fbo != 0 {
+            return c.err(GL_INVALID_FRAMEBUFFER);
+        }
         let n = (c.w * c.h) as usize;
         if c.accum.len() != n {
             c.accum = vec![[0.0; 4]; n];
@@ -847,7 +935,7 @@ pub extern "system" fn glAccum(op: u32, value: f32) {
                 }).collect();
                 c.flush();
                 let pa = PixelArgs { x: 0, y: 0, w, h, ptr: vals.as_ptr() as u64, stride: w as i64 * 4, which: 0, mask: c.mask_bits(), scissor: c.scissor_box() };
-                unsafe { VeilGpu3d(5, c.target, &pa as *const _ as u64, 0) };
+                c.gpu(5, &pa);
             }
             // GL_MULT, GL_ADD
             0x0103 | 0x0104 => {

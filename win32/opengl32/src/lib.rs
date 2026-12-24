@@ -1,4 +1,7 @@
-//! VEILOS `opengl32.dll`: OpenGL 1.1 fixed function (WIN32_DESIGN.md G5).
+//! VEILOS `opengl32.dll`: OpenGL (WIN32_DESIGN.md G5, G6).
+//!
+//! What GL 1.1 has is drawn as this file says; anything newer (shaders,
+//! framebuffer objects, ...) by the shader engine (gl3.rs, draw.rs, rast.rs).
 //!
 //! The vertex stage runs here, in user mode with real floating point:
 //! matrices, primitive assembly, clipping, culling and the viewport. What
@@ -19,7 +22,16 @@
 //!   attrib.rs   the attribute stacks
 //!   select.rs   selection and feedback
 //!   eval.rs     evaluators
-//!   ext.rs      extensions and wglGetProcAddress
+//!   ext.rs      extensions, wglGetProcAddress, WGL's own additions
+//!   caps.rs     glGet and what the implementation offers
+//!   gl3.rs      state and drawing since GL 1.2
+//!   obj.rs      buffers, vertex arrays, framebuffers, queries, ...
+//!   tex.rs      textures; fmt.rs, compressed.rs their formats
+//!   prog.rs     shader and program objects; glsl/ the compiler
+//!   ffp.rs      fixed functions as generated shaders
+//!   draw.rs     vertices to primitives; rast.rs primitives to pixels
+//!   sample.rs   texture sampling
+//!   soft.rs     the window's buffers in this process; pool.rs threads
 //!
 //! Not here: colour index mode (no pixel format has it), wglUseFontOutlines,
 //! and layer planes.
@@ -32,18 +44,32 @@ extern crate alloc;
 #[path = "../../dllrt.rs"]
 mod dllrt;
 mod attrib;
+mod caps;
+mod compressed;
+mod draw;
 mod eval;
 mod ext;
+mod ffp;
+mod fmt;
+mod gl3;
 mod glsl;
 mod light;
 mod lists;
 mod more;
+mod obj;
 mod pixels;
+mod pool;
+mod prog;
+mod rast;
+mod sample;
 mod select;
+mod soft;
+mod tex;
 
-use pixels::unpack;
-
-use lists::rec;
+use gl3::*;
+use lists::{rec, recording};
+use obj::*;
+use tex::TexObj;
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -63,7 +89,7 @@ unsafe fn VeilGpu3d(op: u64, a: u64, b: u64, c: u64) -> i32 {
 }
 
 unsafe fn NtClose(h: u64) -> i32 {
-    gfx3d::close(h);
+    if soft::is_here(h) { soft::close(h) } else { gfx3d::close(h) }
     0
 }
 
@@ -104,19 +130,19 @@ const SUB: f64 = 256.0;
 const FX: f64 = 4294967296.0;
 
 /// How the kernel samples a GL texture object.
-fn sampler(t: &Tex) -> Sampler {
+fn sampler(t: &TexObj) -> Sampler {
     let point = |f: u32| matches!(f, GL_NEAREST | GL_NEAREST_MIPMAP_NEAREST | GL_NEAREST_MIPMAP_LINEAR);
     let address = |w: u32| if w == GL_REPEAT { k::WRAP } else { k::CLAMP };
     Sampler {
         texture: t.handle,
-        min: if point(t.min) { k::FILTER_POINT } else { k::FILTER_LINEAR },
-        mag: if t.mag == GL_NEAREST { k::FILTER_POINT } else { k::FILTER_LINEAR },
-        mip: match t.min {
+        min: if point(t.p.min) { k::FILTER_POINT } else { k::FILTER_LINEAR },
+        mag: if t.p.mag == GL_NEAREST { k::FILTER_POINT } else { k::FILTER_LINEAR },
+        mip: match t.p.min {
             GL_NEAREST_MIPMAP_NEAREST | GL_LINEAR_MIPMAP_NEAREST => k::FILTER_POINT,
             GL_NEAREST_MIPMAP_LINEAR | GL_LINEAR_MIPMAP_LINEAR => k::FILTER_LINEAR,
             _ => 0,
         },
-        address: [address(t.wrap_s), address(t.wrap_t)],
+        address: [address(t.p.wrap[0]), address(t.p.wrap[1])],
         gl_rules: 1,
         ..Default::default()
     }
@@ -251,8 +277,6 @@ const GL_UNSIGNED_SHORT: u32 = 0x1403;
 const GL_INT: u32 = 0x1404;
 const GL_UNSIGNED_INT: u32 = 0x1405;
 
-const GL_DOUBLE: u32 = 0x140A;
-
 const GL_ALPHA: u32 = 0x1906;
 const GL_RGB: u32 = 0x1907;
 const GL_RGBA: u32 = 0x1908;
@@ -288,7 +312,8 @@ const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 
-const MAX_TEXTURE_SIZE: i32 = 2048;
+/// Texture units fixed functions have.
+pub(crate) const UNITS: usize = 8;
 const STACK_DEPTH: usize = 32;
 
 // -----| maths |-----
@@ -408,92 +433,25 @@ impl Vtx {
     }
 }
 
-struct Tex {
-    /// The kernel's texture, 0 until first used.
-    handle: u64,
-    w: u32,
-    h: u32,
-    /// Each level's texels, 0xAARRGGBB, top row (t = 0) first; empty for a
-    /// level not given (or given at the wrong size).
-    mips: Vec<Vec<u32>>,
-    min: u32,
-    mag: u32,
-    wrap_s: u32,
-    wrap_t: u32,
-    dirty: bool,
-}
-
-impl Tex {
-    fn new() -> Tex {
-        Tex { handle: 0, w: 0, h: 0, mips: Vec::new(), min: GL_NEAREST_MIPMAP_LINEAR, mag: GL_LINEAR, wrap_s: GL_REPEAT, wrap_t: GL_REPEAT, dirty: false }
-    }
-
-    /// Level `l`'s size.
-    fn level_size(&self, l: usize) -> (u32, u32) {
-        ((self.w >> l).max(1), (self.h >> l).max(1))
-    }
-
-    /// How many levels a full chain has (down to 1x1).
-    fn chain(&self) -> usize {
-        (32 - self.w.max(self.h).leading_zeros()) as usize
-    }
-
-    /// Levels given, in a row from 0, at the right sizes.
-    fn given(&self) -> usize {
-        (0..self.chain()).take_while(|&l| {
-            let (w, h) = self.level_size(l);
-            self.mips.get(l).is_some_and(|m| m.len() == (w * h) as usize)
-        }).count()
-    }
-
-    /// Usable for texturing: level 0 given, and every level if the
-    /// minification filter uses mipmaps.
-    fn complete(&self) -> bool {
-        if self.w == 0 || self.h == 0 || self.given() == 0 {
-            return false;
-        }
-        self.min == GL_NEAREST || self.min == GL_LINEAR || self.given() == self.chain()
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Array {
     on: bool,
     size: i32,
     kind: u32,
     stride: i32,
+    /// An address, or an offset into buffer `buf`.
     ptr: usize,
+    buf: u32,
+    divisor: u32,
+    /// Generic attributes: integers normalised, kept integers, reversed.
+    norm: bool,
+    int: bool,
+    bgra: bool,
 }
 
-impl Array {
-    /// Element `i` as up to four floats (colours from integers normalised).
-    unsafe fn get(&self, i: usize, normalize: bool) -> [f32; 4] {
-        let elem = match self.kind {
-            GL_BYTE | GL_UNSIGNED_BYTE => 1,
-            GL_SHORT | GL_UNSIGNED_SHORT => 2,
-            GL_DOUBLE => 8,
-            _ => 4,
-        };
-        let stride = if self.stride > 0 { self.stride as usize } else { elem * self.size as usize };
-        let p = self.ptr + i * stride;
-        let mut out = [0.0, 0.0, 0.0, 1.0];
-        for (k, o) in out.iter_mut().enumerate().take(self.size as usize) {
-            let a = p + k * elem;
-            *o = unsafe {
-                match self.kind {
-                    GL_BYTE => { let v = *(a as *const i8) as f32; if normalize { (2.0 * v + 1.0) / 255.0 } else { v } }
-                    GL_UNSIGNED_BYTE => { let v = *(a as *const u8) as f32; if normalize { v / 255.0 } else { v } }
-                    GL_SHORT => { let v = core::ptr::read_unaligned(a as *const i16) as f32; if normalize { (2.0 * v + 1.0) / 65535.0 } else { v } }
-                    GL_UNSIGNED_SHORT => { let v = core::ptr::read_unaligned(a as *const u16) as f32; if normalize { v / 65535.0 } else { v } }
-                    GL_INT => { let v = core::ptr::read_unaligned(a as *const i32) as f32; if normalize { (2.0 * v + 1.0) / 4294967295.0 } else { v } }
-                    GL_UNSIGNED_INT => { let v = core::ptr::read_unaligned(a as *const u32) as f32; if normalize { v / 4294967295.0 } else { v } }
-                    GL_DOUBLE => core::ptr::read_unaligned(a as *const f64) as f32,
-                    _ => core::ptr::read_unaligned(a as *const f32),
-                }
-            };
-        }
-        out
-    }
+/// The arrays as they start.
+fn new_arrays() -> [Array; NARR] {
+    [Array { size: 4, kind: 0x1406, ..Default::default() }; NARR]
 }
 
 struct Ctx {
@@ -506,7 +464,7 @@ struct Ctx {
 
     matrix_mode: u32,
     /// Modelview, projection, and each texture unit's texture matrix.
-    stacks: [Vec<Mat>; 4],
+    stacks: [Vec<Mat>; 2 + UNITS],
     viewport: [i32; 4],
     depth_range: [f32; 2],
 
@@ -514,7 +472,7 @@ struct Ctx {
     clear_depth: f32,
     color: [f32; 4],
     /// Each texture unit's current coordinates.
-    tc: [[f32; 4]; 2],
+    tc: [[f32; 4]; UNITS],
     normal: [f32; 3],
 
     caps: Vec<u32>,
@@ -530,22 +488,24 @@ struct Ctx {
     color_mask: [bool; 4],
     scissor: [i32; 4],
 
-    textures: Vec<(u32, Tex)>,
-    next_name: u32,
-    /// The active texture unit (multitexture), and the one the client's
-    /// texture coordinate array calls go to.
+    /// What other contexts may use too (obj.rs), and all the state newer
+    /// than GL 1.1.
+    share: *mut Share,
+    x: Box<X>,
+    /// The active texture unit: of all, and of the fixed-function ones
+    /// (the last, past them), and the one the client's texture coordinate
+    /// array calls go to.
+    active: usize,
     unit: usize,
     client_unit: usize,
-    /// Each unit's bound texture: [2D, 1D].
-    bound: [[u32; 2]; 2],
-    /// Each unit's texturing on: [2D, 1D].
-    tex_on: [[bool; 2]; 2],
-    tex_env: [u32; 2],
-    env_color: [[f32; 4]; 2],
+    /// Each unit's texturing on, by target (tex::T_2D to T_RECT).
+    tex_on: [[bool; 5]; UNITS],
+    tex_env: [u32; UNITS],
+    env_color: [[f32; 4]; UNITS],
     /// Each unit's texture coordinate generation, for s, t, r, q.
-    texgen: [[TexGen; 4]; 2],
+    texgen: [[TexGen; 4]; UNITS],
     /// User clip planes, in eye coordinates.
-    clip_planes: [[f32; 4]; 6],
+    clip_planes: [[f32; 4]; 8],
     /// glPolygonOffset's factor and units.
     poly_offset: [f32; 2],
     poly_stipple: [u32; 32],
@@ -581,7 +541,7 @@ struct Ctx {
 
     prim: Option<u32>,
     verts: Vec<Vtx>,
-    arrays: [Array; 5],
+    arrays: [Array; NARR],
 
     groups: Vec<KGroup>,
     tris: Vec<KTri>,
@@ -618,6 +578,27 @@ const A_TEXCOORD: usize = 2;
 const A_NORMAL: usize = 3;
 /// The second texture unit's coordinate array.
 const A_TEXCOORD2: usize = 4;
+/// Units 2 to 7 follow; then the secondary colour and the fog coordinate
+/// (and room for one more), then the generic attributes (obj::A_GENERIC).
+const A_SECOND: usize = 11;
+const A_FOG: usize = 12;
+const NARR: usize = 14 + MAX_VERTEX_ATTRIBS;
+
+/// The array of unit `u`'s texture coordinates, and back.
+fn tc_array(u: usize) -> usize {
+    match u {
+        0 => A_TEXCOORD,
+        1 => A_TEXCOORD2,
+        _ => 3 + u,
+    }
+}
+fn tc_unit(a: usize) -> usize {
+    match a {
+        A_TEXCOORD => 0,
+        A_TEXCOORD2 => 1,
+        _ => (a - 3).min(UNITS - 1),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TexGen {
@@ -689,6 +670,9 @@ impl Ctx {
         match cap {
             GL_TEXTURE_2D => self.tex_on[self.unit][0],
             GL_TEXTURE_1D => self.tex_on[self.unit][1],
+            0x806F => self.tex_on[self.unit][tex::T_3D],
+            0x8513 => self.tex_on[self.unit][tex::T_CUBE],
+            0x84F5 => self.tex_on[self.unit][tex::T_RECT],
             c if (GL_TEXTURE_GEN_S..GL_TEXTURE_GEN_S + 4).contains(&c) => self.texgen[self.unit][(c - GL_TEXTURE_GEN_S) as usize].on,
             _ => self.caps.contains(&cap),
         }
@@ -713,17 +697,10 @@ impl Ctx {
         *t = mul(t, m);
     }
 
-    fn tex(&mut self, name: u32) -> Option<&mut Tex> {
-        self.textures.iter_mut().find(|t| t.0 == name).map(|t| &mut t.1)
-    }
-
-    /// Unit `unit`'s bound texture of `dim` (0 2D, 1 1D).
-    fn bound_of(&mut self, unit: usize, dim: usize) -> &mut Tex {
-        let n = self.bound[unit][dim];
-        if self.tex(n).is_none() {
-            self.textures.push((n, Tex::new()));
-        }
-        self.tex(n).unwrap()
+    /// The objects shared with other contexts.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn sh(&self) -> &'static mut Share {
+        unsafe { &mut *self.share }
     }
 
     /// The scissor rectangle in the kernel's terms (y downwards).
@@ -759,7 +736,7 @@ impl Ctx {
             attr_len: 0,
             _pad: 0,
         };
-        unsafe { VeilGpu3d(2, self.target, &args as *const _ as u64, 0) };
+        self.gpu(2, &args);
         self.groups.clear();
         self.tris.clear();
         for h in self.temp_textures.drain(..) {
@@ -770,30 +747,25 @@ impl Ctx {
     /// Unit `unit`'s texture (2D over 1D, as GL has it): how the kernel
     /// samples it (its handle included) and its size, if texturing applies.
     fn texture_for_draw(&mut self, unit: usize) -> Option<(Sampler, u32, u32)> {
-        let dim = if self.tex_on[unit][0] { 0 } else if self.tex_on[unit][1] { 1 } else { return None };
-        let t = self.bound_of(unit, dim);
-        if !t.complete() {
+        let dim = if self.tex_on[unit][0] { tex::T_2D } else if self.tex_on[unit][1] { tex::T_1D } else { return None };
+        let here = self.x.win.is_some();
+        let t = self.bound(unit, dim);
+        let all = t.complete(&t.p);
+        if all == 0 || !t.classic() {
             return None;
         }
-        if t.handle == 0 || t.dirty {
-            // Every level given, one after the other.
-            let n = if t.min == GL_NEAREST || t.min == GL_LINEAR { 1 } else { t.given() };
-            let texels: Vec<u32> = t.mips[..n].concat();
-            let args = TexArgs {
-                w: t.w,
-                h: t.h,
-                texels: texels.as_ptr() as u64,
-                levels: n as u32,
-                depth: 0,
-                layers: 0,
-                kind: k::TEX_2D,
-            };
-            let mut h = t.handle;
-            unsafe { VeilGpu3d(4, t.handle, &args as *const _ as u64, &mut h as *mut u64 as u64) };
-            t.handle = h;
+        let (w, h) = t.level(0, 0).map(|i| (i.w, i.h))?;
+        if t.handle == 0 || t.dirty || soft::is_here(t.handle) != here {
+            // Every level used, one after the other.
+            let texels: Vec<u32> = (0..all).flat_map(|l| t.classic_level(l)).collect();
+            let args = TexArgs { w, h, texels: texels.as_ptr() as u64, levels: all as u32, depth: 0, layers: 0, kind: k::TEX_2D };
+            let old = t.handle;
+            let new = self.upload(old, &args);
+            let t = self.bound(unit, dim);
+            t.handle = new;
             t.dirty = false;
         }
-        Some((sampler(t), t.w, t.h))
+        Some((sampler(self.bound(unit, dim)), w, h))
     }
 
     fn state(&mut self, kind: u32, size: f32) -> (KGroup, [Option<(u32, u32)>; 2]) {
@@ -834,7 +806,7 @@ impl Ctx {
             count: 0,
             flags,
             kind,
-            size: (size.max(1.0) * SUB as f32) as i32,
+            size: (size.clamp(1.0, 10.0) * SUB as f32) as i32,
             fog_color: ch(self.fog.color[0]) << 16 | ch(self.fog.color[1]) << 8 | ch(self.fog.color[2]),
             stencil_func: s[0],
             stencil_ref: s[1].min(255),
@@ -927,7 +899,7 @@ impl Ctx {
         };
         // Texture coordinates: generated where asked, then each unit's
         // texture matrix.
-        let mut tc = self.tc;
+        let mut tc = [self.tc[0], self.tc[1]];
         for (u, t) in tc.iter_mut().enumerate() {
             for (k, g) in self.texgen[u].iter().enumerate() {
                 if !g.on {
@@ -1290,7 +1262,7 @@ impl Ctx {
         let n = (self.w * self.h) as usize;
         self.frame.resize(n, 0);
         let r = ReadArgs { x: 0, y: 0, w: self.w, h: self.h, dst: self.frame.as_mut_ptr() as u64, stride: self.w as i64 * 4 };
-        unsafe { VeilGpu3d(3, self.target, &r as *const _ as u64, 0) };
+        self.gpu(3, &r);
     }
 
     /// Draw the frame on the DC.
@@ -1315,6 +1287,11 @@ impl Ctx {
             return;
         }
         self.flush();
+        if self.x.win.is_some() {
+            self.x.win = Some(soft::Win::new(s[0], s[1]));
+            (self.w, self.h) = (s[0], s[1]);
+            return;
+        }
         let mut t = 0u64;
         if unsafe { VeilGpu3d(0, s[0] as u64, s[1] as u64, &mut t as *mut u64 as u64) } == 0 {
             unsafe { NtClose(self.target) };
@@ -1351,7 +1328,15 @@ fn current() -> Option<&'static mut Ctx> {
 /// Run `f` on the current context; without one, calls do nothing.
 fn with<R: Default>(f: impl FnOnce(&mut Ctx) -> R) -> R {
     match current() {
-        Some(c) => f(c),
+        Some(c) => {
+            let sh = c.share;
+            let held = unsafe { (*sh).lock() };
+            let r = f(c);
+            if held {
+                unsafe { (*sh).unlock() };
+            }
+            r
+        }
         None => R::default(),
     }
 }
@@ -1380,6 +1365,11 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
 
 #[no_mangle]
 pub extern "system" fn wglCreateContext(hdc: u64) -> u64 {
+    create_context(hdc, core::ptr::null_mut())
+}
+
+/// A context sharing objects with those of `share` (null: its own).
+pub(crate) fn create_context(hdc: u64, share: *mut Share) -> u64 {
     let mut s = [0i32; 2];
     let kind = unsafe { VeilGdiDcSize(hdc, &mut s) };
     if kind == 0 {
@@ -1392,6 +1382,12 @@ pub extern "system" fn wglCreateContext(hdc: u64) -> u64 {
         return 0;
     }
     let format = unsafe { GetPixelFormat(hdc) };
+    let share = if share.is_null() {
+        Box::into_raw(Box::new(Share::new()))
+    } else {
+        unsafe { (*share).refs.fetch_add(1, core::sync::atomic::Ordering::AcqRel) };
+        share
+    };
     let ctx = Box::new(Ctx {
         hdc,
         target,
@@ -1400,15 +1396,15 @@ pub extern "system" fn wglCreateContext(hdc: u64) -> u64 {
         double: format == 1,
         made_current: false,
         matrix_mode: GL_MODELVIEW,
-        stacks: [vec![IDENTITY], vec![IDENTITY], vec![IDENTITY], vec![IDENTITY]],
+        stacks: core::array::from_fn(|_| vec![IDENTITY]),
         viewport: [0, 0, w, h],
         depth_range: [0.0, 1.0],
         clear_color: [0.0; 4],
         clear_depth: 1.0,
         color: [1.0; 4],
-        tc: [[0.0, 0.0, 0.0, 1.0]; 2],
+        tc: [[0.0, 0.0, 0.0, 1.0]; UNITS],
         normal: [0.0, 0.0, 1.0],
-        caps: vec![GL_DITHER],
+        caps: vec![GL_DITHER, 0x809D],
         depth_func: GL_LESS,
         depth_mask: true,
         blend_src: GL_ONE,
@@ -1420,16 +1416,16 @@ pub extern "system" fn wglCreateContext(hdc: u64) -> u64 {
         shade_model: GL_SMOOTH,
         color_mask: [true; 4],
         scissor: [0, 0, w, h],
-        textures: Vec::new(),
-        next_name: 1,
+        share,
+        x: Box::new(X::new()),
+        active: 0,
         unit: 0,
         client_unit: 0,
-        bound: [[0; 2]; 2],
-        tex_on: [[false; 2]; 2],
-        tex_env: [GL_MODULATE; 2],
-        env_color: [[0.0; 4]; 2],
-        texgen: [core::array::from_fn(TexGen::new); 2],
-        clip_planes: [[0.0; 4]; 6],
+        tex_on: [[false; 5]; UNITS],
+        tex_env: [GL_MODULATE; UNITS],
+        env_color: [[0.0; 4]; UNITS],
+        texgen: [core::array::from_fn(TexGen::new); UNITS],
+        clip_planes: [[0.0; 4]; 8],
         poly_offset: [0.0; 2],
         poly_stipple: [0xFFFF_FFFF; 32],
         line_stipple: [1, 0xFFFF],
@@ -1444,12 +1440,12 @@ pub extern "system" fn wglCreateContext(hdc: u64) -> u64 {
         line_width: 1.0,
         point_size: 1.0,
         polygon_mode: [GL_FILL, GL_FILL],
-        stencil: [GL_ALWAYS, 0, 0xFF, 0xFF, GL_KEEP, GL_KEEP, GL_KEEP],
+        stencil: [GL_ALWAYS, 0, !0, !0, GL_KEEP, GL_KEEP, GL_KEEP],
         clear_stencil: 0,
         lists: lists::Lists::default(),
         prim: None,
         verts: Vec::new(),
-        arrays: [Array::default(); 5],
+        arrays: new_arrays(),
         groups: Vec::new(),
         tris: Vec::new(),
         error: GL_NO_ERROR,
@@ -1518,12 +1514,14 @@ pub extern "system" fn wglDeleteContext(hglrc: u64) -> Bool {
     if current().is_some_and(|c| c as *mut Ctx as u64 == hglrc) {
         unsafe { TlsSetValue(tls(), 0) };
     }
-    let c = unsafe { Box::from_raw(hglrc as *mut Ctx) };
-    unsafe { NtClose(c.target) };
-    for (_, t) in &c.textures {
-        if t.handle != 0 {
-            unsafe { NtClose(t.handle) };
-        }
+    let mut c = unsafe { Box::from_raw(hglrc as *mut Ctx) };
+    if c.target != 0 {
+        unsafe { NtClose(c.target) };
+    }
+    c.use_program(0);
+    // The last context using the shared objects takes them with it.
+    if c.sh().refs.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1 {
+        drop(unsafe { Box::from_raw(c.share) });
     }
     1
 }
@@ -1540,7 +1538,24 @@ pub extern "system" fn wglGetCurrentDC() -> u64 {
 
 
 #[no_mangle]
-pub extern "system" fn wglShareLists(_a: u64, _b: u64) -> Bool {
+pub extern "system" fn wglShareLists(a: u64, b: u64) -> Bool {
+    if !valid(a) || !valid(b) {
+        unsafe { SetLastError(2000) };
+        return 0;
+    }
+    let (a, b) = unsafe { (&*(a as *const Ctx), &mut *(b as *mut Ctx)) };
+    if a.share == b.share {
+        return 1;
+    }
+    // The second one's own objects would be lost: it must have none.
+    let s = b.sh();
+    if s.refs.load(core::sync::atomic::Ordering::Acquire) != 1 || !(s.lists.is_empty() && s.tex.is_empty() && s.bufs.is_empty() && s.progs.is_empty() && s.shaders.is_empty() && s.rbs.is_empty() && s.samplers.is_empty() && s.syncs.is_empty()) {
+        unsafe { SetLastError(170) };
+        return 0;
+    }
+    a.sh().refs.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    drop(unsafe { Box::from_raw(b.share) });
+    b.share = a.share;
     1
 }
 
@@ -1582,33 +1597,25 @@ pub extern "system" fn glGetError() -> u32 {
     with(|c| core::mem::replace(&mut c.error, GL_NO_ERROR))
 }
 
-#[no_mangle]
-pub extern "system" fn glGetString(name: u32) -> *const u8 {
-    let s: &'static [u8] = match name {
-        0x1F00 => b"VEILOS\0",
-        0x1F01 => b"VEILOS software rasterizer\0",
-        0x1F02 => b"1.1.0\0",
-        0x1F03 => ext::EXTENSIONS,
-        _ => {
-            with(|c| c.err(GL_INVALID_ENUM));
-            return core::ptr::null();
-        }
-    };
-    if current().is_none() {
-        return core::ptr::null();
-    }
-    s.as_ptr()
-}
-
 fn set_cap(cap: u32, on: bool) {
     rec!(set_cap(cap, on));
     outside(|c| {
+        if !caps::enable_ok(c, cap) {
+            return c.err(GL_INVALID_ENUM);
+        }
+        c.flush();
+        if cap == GL_BLEND {
+            c.x.s.blend_on = [on; MAX_COLOR];
+        }
         if (GL_LIGHT0..GL_LIGHT0 + 8).contains(&cap) {
             c.light.lights[(cap - GL_LIGHT0) as usize].on = on;
         }
         match cap {
             GL_TEXTURE_2D => return c.tex_on[c.unit][0] = on,
             GL_TEXTURE_1D => return c.tex_on[c.unit][1] = on,
+            0x806F => return c.tex_on[c.unit][tex::T_3D] = on,
+            0x8513 => return c.tex_on[c.unit][tex::T_CUBE] = on,
+            0x84F5 => return c.tex_on[c.unit][tex::T_RECT] = on,
             x if (GL_TEXTURE_GEN_S..GL_TEXTURE_GEN_S + 4).contains(&x) => return c.texgen[c.unit][(x - GL_TEXTURE_GEN_S) as usize].on = on,
             _ => {}
         }
@@ -1634,7 +1641,13 @@ pub extern "system" fn glDisable(cap: u32) {
 
 #[no_mangle]
 pub extern "system" fn glIsEnabled(cap: u32) -> u8 {
-    with(|c| c.on(cap) as u8)
+    with(|c| {
+        if !caps::enable_ok(c, cap) {
+            c.err(GL_INVALID_ENUM);
+            return 0;
+        }
+        c.on(cap) as u8
+    })
 }
 
 #[no_mangle]
@@ -1649,13 +1662,17 @@ pub extern "system" fn glHint(target: u32, mode: u32) {
         if target == 0x0C54 {
             c.fog_nicest = mode == 0x1102;
         }
+        // Mipmaps, compression, derivatives: kept for glGet.
+        if let Some(i) = [0x8192, 0x84EF, 0x8B8B].iter().position(|&t| t == target) {
+            c.x.hints[i] = mode;
+        }
     })
 }
 
 #[no_mangle]
 pub extern "system" fn glClearColor(r: f32, g: f32, b: f32, a: f32) {
     rec!(glClearColor(r, g, b, a));
-    outside(|c| c.clear_color = [clamp01(r), clamp01(g), clamp01(b), clamp01(a)])
+    outside(|c| c.clear_color = [r, g, b, a])
 }
 
 #[no_mangle]
@@ -1673,9 +1690,15 @@ pub extern "system" fn glClear(mask: u32) {
             return;
         }
         c.flush();
-        let ch = |v: f32| (v * 255.0 + 0.5) as u32;
+        if c.x.draw_fbo != 0 {
+            return c.clear_fbo(mask);
+        }
+        if c.on(0x8C89) || c.skipped() {
+            return;
+        }
+        let ch = |v: f32| (clamp01(v) * 255.0 + 0.5) as u32;
         let args = ClearArgs {
-            mask: mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT),
+            mask: mask & (GL_COLOR_BUFFER_BIT | if c.depth_mask { GL_DEPTH_BUFFER_BIT } else { 0 } | GL_STENCIL_BUFFER_BIT),
             color: ch(c.clear_color[0]) << 16 | ch(c.clear_color[1]) << 8 | ch(c.clear_color[2]),
             depth: (c.clear_depth as f64 * DEPTH_MAX + 0.5) as u32,
             color_mask: c.mask_bits(),
@@ -1683,7 +1706,7 @@ pub extern "system" fn glClear(mask: u32) {
             stencil: c.clear_stencil & 0xFF,
             stencil_write: c.stencil[3] & 0xFF,
         };
-        unsafe { VeilGpu3d(1, c.target, &args as *const _ as u64, 0) };
+        c.gpu(1, &args);
         if mask & 0x200 != 0 {
             c.clear_accum_buffer();
         }
@@ -1750,22 +1773,6 @@ pub extern "system" fn glAlphaFunc(f: u32, r: f32) {
 }
 
 #[no_mangle]
-pub extern "system" fn glBlendFunc(s: u32, d: u32) {
-    rec!(glBlendFunc(s, d));
-    let ok = |f: u32| f <= 1 || (0x300..=0x308).contains(&f);
-    outside(|c| {
-        // GL_SRC_ALPHA_SATURATE is a source factor only; SRC_COLOR and its
-        // inverse are destination factors only, DST_COLOR's source only.
-        if !ok(s) || !ok(d) || s == 0x300 || s == 0x301 || d == 0x306 || d == 0x307 || d == 0x308 {
-            c.err(GL_INVALID_ENUM);
-        } else {
-            c.blend_src = s;
-            c.blend_dst = d;
-        }
-    })
-}
-
-#[no_mangle]
 pub extern "system" fn glCullFace(m: u32) {
     rec!(glCullFace(m));
     outside(|c| if matches!(m, GL_FRONT | GL_BACK | GL_FRONT_AND_BACK) { c.cull_mode = m } else { c.err(GL_INVALID_ENUM) })
@@ -1786,7 +1793,10 @@ pub extern "system" fn glShadeModel(m: u32) {
 #[no_mangle]
 pub extern "system" fn glColorMask(r: u8, g: u8, b: u8, a: u8) {
     rec!(glColorMask(r, g, b, a));
-    outside(|c| c.color_mask = [r != 0, g != 0, b != 0, a != 0])
+    outside(|c| {
+        c.color_mask = [r != 0, g != 0, b != 0, a != 0];
+        c.x.s.masks = [c.color_mask; MAX_COLOR];
+    })
 }
 
 
@@ -1803,168 +1813,6 @@ pub extern "system" fn glFlush() {
 #[no_mangle]
 pub extern "system" fn glFinish() {
     glFlush()
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glGetIntegerv(name: u32, out: *mut i32) {
-    let mut v = [0f64; 16];
-    let n = get(name, &mut v);
-    for (i, x) in v.iter().enumerate().take(n) {
-        unsafe { *out.add(i) = *x as i32 };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glGetFloatv(name: u32, out: *mut f32) {
-    let mut v = [0f64; 16];
-    let n = get(name, &mut v);
-    for (i, x) in v.iter().enumerate().take(n) {
-        unsafe { *out.add(i) = *x as f32 };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glGetDoublev(name: u32, out: *mut f64) {
-    let mut v = [0f64; 16];
-    let n = get(name, &mut v);
-    for (i, x) in v.iter().enumerate().take(n) {
-        unsafe { *out.add(i) = *x };
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glGetBooleanv(name: u32, out: *mut u8) {
-    let mut v = [0f64; 16];
-    let n = get(name, &mut v);
-    for (i, x) in v.iter().enumerate().take(n) {
-        unsafe { *out.add(i) = (*x != 0.0) as u8 };
-    }
-}
-
-/// A state value for glGet*: how many numbers it is.
-fn get(name: u32, out: &mut [f64; 16]) -> usize {
-    outside(|c| {
-        let one = |out: &mut [f64; 16], x: f64| {
-            out[0] = x;
-            1
-        };
-        match name {
-            0x0BA2 => {
-                for i in 0..4 {
-                    out[i] = c.viewport[i] as f64;
-                }
-                4
-            }
-            0x0C10 => {
-                for i in 0..4 {
-                    out[i] = c.scissor[i] as f64;
-                }
-                4
-            }
-            0x0BA6 | 0x0BA7 | 0x0BA8 => {
-                let s = if name == 0x0BA8 { 2 + c.unit } else { (name - 0x0BA6) as usize };
-                let m = c.stacks[s].last().unwrap();
-                for i in 0..16 {
-                    out[i] = m[i] as f64;
-                }
-                16
-            }
-            0x0BA0 => one(out, c.matrix_mode as f64),
-            0x0D33 => one(out, MAX_TEXTURE_SIZE as f64),
-            0x0D36 | 0x0D38 | 0x0D39 => one(out, STACK_DEPTH as f64),
-            0x0D52..=0x0D54 => one(out, 8.0),
-            0x0D55 => one(out, 0.0),
-            0x0D56 => one(out, 24.0),
-            0x0D57 => one(out, 8.0),
-            0x0B21 => one(out, c.line_width as f64),
-            0x0B11 => one(out, c.point_size as f64),
-            0x0B32 => one(out, c.lists.base as f64),
-            0x0D31 => one(out, 8.0),
-            // Multitexture: units, the active and client-active unit.
-            0x84E2 => one(out, 2.0),
-            0x84E0 => one(out, (0x84C0 + c.unit) as f64),
-            0x84E1 => one(out, (0x84C0 + c.client_unit) as f64),
-            0x0B31 => one(out, c.attrib_stack.len() as f64),
-            0x0BB0 => one(out, c.attrib_stack.len() as f64),
-            0x0BB1 => one(out, c.client_stack.len() as f64),
-            0x0D35 | 0x0D3B => one(out, 16.0),
-            0x0C40 => one(out, c.select.mode as f64),
-            0x0B43 => one(out, c.edge_flag as u32 as f64),
-            // GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS
-            0x8038 => one(out, c.poly_offset[0] as f64),
-            0x2A00 => one(out, c.poly_offset[1] as f64),
-            0x0B25 => one(out, c.line_stipple[1] as f64),
-            0x0B26 => one(out, c.line_stipple[0] as f64),
-            0x0BF0 => one(out, c.logic_op as f64),
-            0x0C01 => one(out, if c.draw_none { 0.0 } else if c.draw_front || !c.double { 0x404 as f64 } else { 0x405 as f64 }),
-            0x0C02 => one(out, if c.read_front || !c.double { 0x404 as f64 } else { 0x405 as f64 }),
-            0x0D3A => {
-                out[0] = MAX_TEXTURE_SIZE as f64;
-                out[1] = MAX_TEXTURE_SIZE as f64;
-                2
-            }
-            0x8069 => one(out, c.bound[c.unit][0] as f64),
-            0x8068 => one(out, c.bound[c.unit][1] as f64),
-            0x0C54 => one(out, if c.fog_nicest { 0x1102 as f64 } else { 0x1100 as f64 }),
-            0x0C50 => one(out, if c.perspective { 0x1102 as f64 } else { 0x1100 as f64 }),
-            0x0C32 => one(out, c.double as u32 as f64),
-            0x0B74 => one(out, c.depth_func as f64),
-            0x0B72 => one(out, c.depth_mask as u32 as f64),
-            0x0B54 => one(out, c.shade_model as f64),
-            0x0B45 => one(out, c.cull_mode as f64),
-            0x0B46 => one(out, c.front_face as f64),
-            GL_UNPACK_ALIGNMENT => one(out, c.unpack.align as f64),
-            GL_PACK_ALIGNMENT => one(out, c.pack.align as f64),
-            0x0CF0 => one(out, c.unpack.swap_bytes as u32 as f64),
-            0x0CF1 => one(out, c.unpack.lsb_first as u32 as f64),
-            0x0CF2 => one(out, c.unpack.row_length as f64),
-            0x0CF3 => one(out, c.unpack.skip_rows as f64),
-            0x0CF4 => one(out, c.unpack.skip_pixels as f64),
-            0x0D00 => one(out, c.pack.swap_bytes as u32 as f64),
-            0x0D01 => one(out, c.pack.lsb_first as u32 as f64),
-            0x0D02 => one(out, c.pack.row_length as f64),
-            0x0D03 => one(out, c.pack.skip_rows as f64),
-            0x0D04 => one(out, c.pack.skip_pixels as f64),
-            0x0D16 => one(out, c.transfer.zoom[0] as f64),
-            0x0D17 => one(out, c.transfer.zoom[1] as f64),
-            // The raster position, its validity, colour, distance, texture.
-            0x0B07 => {
-                let r = c.raster.win;
-                out[..4].copy_from_slice(&[r[0], r[1], r[2], 1.0]);
-                4
-            }
-            0x0B08 => one(out, c.raster.valid as u32 as f64),
-            0x0B04 => {
-                out[..4].copy_from_slice(&c.raster.color.map(|x| x as f64));
-                4
-            }
-            0x0B09 => one(out, c.raster.dist as f64),
-            0x0B06 => {
-                out[..4].copy_from_slice(&c.raster.tc.map(|x| x as f64));
-                4
-            }
-            // Accumulation buffer bits: 16 a channel.
-            0x0D58..=0x0D5B => one(out, 16.0),
-            0x0B80 => {
-                out[..4].copy_from_slice(&c.clear_accum.map(|x| x as f64));
-                4
-            }
-            0x0C22 => {
-                out[..4].copy_from_slice(&c.clear_color.map(|x| x as f64));
-                4
-            }
-            0x0B00 => {
-                out[..4].copy_from_slice(&c.color.map(|x| x as f64));
-                4
-            }
-            cap if c.on(cap) => one(out, 1.0),
-            GL_DEPTH_TEST | GL_CULL_FACE | GL_BLEND | GL_ALPHA_TEST | GL_SCISSOR_TEST | GL_TEXTURE_2D | GL_DITHER => one(out, 0.0),
-            _ => {
-                c.err(GL_INVALID_ENUM);
-                0
-            }
-        }
-    })
 }
 
 // -----| matrices |-----
@@ -2140,6 +1988,12 @@ pub extern "system" fn glBegin(mode: u32) {
         } else {
             c.prim = Some(mode);
             c.verts.clear();
+            let fbo = c.x.draw_fbo;
+            if c.fbo_status(fbo) != 0x8CD5 {
+                c.err(GL_INVALID_FRAMEBUFFER);
+            }
+            c.x.imm_slots = c.modern(mode == GL_POINTS).then(|| c.immediate_slots());
+            c.x.imm.clear();
             c.select.line_reset = true;
             c.stipple_count = 0.0;
         }
@@ -2154,17 +2008,34 @@ pub extern "system" fn glEnd() {
             c.err(GL_INVALID_OPERATION);
             return;
         };
+        if c.x.imm_slots.is_some() {
+            c.draw_immediate(mode);
+            c.x.imm_slots = None;
+            return;
+        }
         let v = core::mem::take(&mut c.verts);
         c.assemble(mode, &v);
         c.verts = v;
     })
 }
 
+impl Ctx {
+    /// glVertex: to GL 1.1's vertex stage, or kept for the shader engine.
+    pub(crate) fn vertex_in(&mut self, v: [f32; 4]) {
+        let Some(slots) = self.x.imm_slots.take() else { return self.vertex(v) };
+        for &s in &slots {
+            let x = if s == A_VERTEX { v.map(f32::to_bits) } else { self.current_value(s) };
+            self.x.imm.push(x);
+        }
+        self.x.imm_slots = Some(slots);
+    }
+}
+
 fn vertex(x: f32, y: f32, z: f32, w: f32) {
     rec!(vertex(x, y, z, w));
     with(|c| {
         if c.prim.is_some() {
-            c.vertex([x, y, z, w]);
+            c.vertex_in([x, y, z, w]);
         }
     })
 }
@@ -2239,6 +2110,16 @@ pub extern "system" fn glNormal3d(x: f64, y: f64, z: f64) {
 fn rect(x1: f32, y1: f32, x2: f32, y2: f32) {
     rec!(rect(x1, y1, x2, y2));
     outside(|c| {
+        if c.modern(false) {
+            c.x.imm_slots = Some(c.immediate_slots());
+            c.x.imm.clear();
+            for (x, y) in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)] {
+                c.vertex_in([x, y, 0.0, 1.0]);
+            }
+            c.draw_immediate(GL_POLYGON);
+            c.x.imm_slots = None;
+            return;
+        }
         c.verts.clear();
         for (x, y) in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)] {
             c.vertex([x, y, 0.0, 1.0]);
@@ -2260,8 +2141,10 @@ fn client_state(a: u32, on: bool) {
         let i = match a {
             GL_VERTEX_ARRAY => A_VERTEX,
             GL_COLOR_ARRAY => A_COLOR,
-            GL_TEXTURE_COORD_ARRAY => if c.client_unit == 1 { A_TEXCOORD2 } else { A_TEXCOORD },
+            GL_TEXTURE_COORD_ARRAY => tc_array(c.client_unit),
             GL_NORMAL_ARRAY => A_NORMAL,
+            0x845E => A_SECOND,
+            0x8457 => A_FOG,
             _ => {
                 // Index and edge flag arrays: accepted, never used.
                 return;
@@ -2283,428 +2166,126 @@ pub extern "system" fn glDisableClientState(a: u32) {
 
 fn pointer(i: usize, size: i32, kind: u32, stride: i32, ptr: usize) {
     with(|c| {
-        if stride < 0 || !(1..=4).contains(&size) {
+        // (GL_BGRA for colours: from GL 3.2.)
+        let bgra = size == 0x80E1 && matches!(i, A_COLOR | A_SECOND) && kind == GL_UNSIGNED_BYTE;
+        if stride < 0 || !((1..=4).contains(&size) || bgra) {
             c.err(GL_INVALID_VALUE);
             return;
         }
+        let buf = c.x.buf(0x8892);
         let a = &mut c.arrays[i];
-        a.size = size;
-        a.kind = kind;
-        a.stride = stride;
-        a.ptr = ptr;
+        *a = Array { on: a.on, size: if bgra { 4 } else { size }, kind, stride, ptr, buf, bgra, ..Default::default() };
     })
 }
 
 #[no_mangle] pub extern "system" fn glVertexPointer(size: i32, kind: u32, stride: i32, p: usize) { pointer(A_VERTEX, size, kind, stride, p) }
 #[no_mangle] pub extern "system" fn glColorPointer(size: i32, kind: u32, stride: i32, p: usize) { pointer(A_COLOR, size, kind, stride, p) }
 #[no_mangle] pub extern "system" fn glTexCoordPointer(size: i32, kind: u32, stride: i32, p: usize) {
-    let i = if with(|c| c.client_unit) == 1 { A_TEXCOORD2 } else { A_TEXCOORD };
+    let i = tc_array(with(|c| c.client_unit));
     pointer(i, size, kind, stride, p)
 }
 #[no_mangle] pub extern "system" fn glNormalPointer(kind: u32, stride: i32, p: usize) { pointer(A_NORMAL, 3, kind, stride, p) }
 
 impl Ctx {
+    /// The fixed-function arrays that are on (positions last), and generic
+    /// ones too for a program.
+    fn live_arrays(&self) -> Vec<(usize, draw::Fetch)> {
+        let mut v: Vec<(usize, draw::Fetch)> = (0..NARR).filter(|&i| i != A_VERTEX && i != A_GENERIC && self.arrays[i].on && (i < A_GENERIC || self.x.prog != 0)).map(|i| (i, self.fetch(i))).collect();
+        if self.arrays[A_GENERIC].on && self.x.prog != 0 {
+            v.push((A_GENERIC, self.fetch(A_GENERIC)));
+        } else if self.arrays[A_VERTEX].on {
+            v.push((A_VERTEX, self.fetch(A_VERTEX)));
+        }
+        v
+    }
+
+    /// Attribute `a` takes value `v` (a position: a vertex).
+    fn set_attribute(&mut self, a: usize, v: [u32; 4]) {
+        let f = v.map(f32::from_bits);
+        match a {
+            A_VERTEX => self.vertex_in(f),
+            A_COLOR => self.color = f,
+            A_NORMAL => self.normal = [f[0], f[1], f[2]],
+            A_SECOND => self.x.s.second = f,
+            A_FOG => self.x.s.fog_coord = f[0],
+            a if a >= A_GENERIC => {
+                self.x.cur[a - A_GENERIC] = v;
+                if a == A_GENERIC {
+                    self.vertex_in(f);
+                }
+            }
+            a => self.tc[tc_unit(a)] = f,
+        }
+    }
+
     /// Array element `i`: its attributes become current, then its vertex.
-    fn element(&mut self, i: usize) {
-        let a = self.arrays;
-        unsafe {
-            if a[A_COLOR].on {
-                let mut col = a[A_COLOR].get(i, true);
-                if a[A_COLOR].size == 3 {
-                    col[3] = 1.0;
-                }
-                self.color = col;
-            }
-            if a[A_TEXCOORD].on {
-                self.tc[0] = a[A_TEXCOORD].get(i, false);
-            }
-            if a[A_TEXCOORD2].on {
-                self.tc[1] = a[A_TEXCOORD2].get(i, false);
-            }
-            if a[A_NORMAL].on {
-                let n = a[A_NORMAL].get(i, true);
-                self.normal = [n[0], n[1], n[2]];
-            }
-            if a[A_VERTEX].on {
-                let mut p = a[A_VERTEX].get(i, false);
-                if a[A_VERTEX].size < 3 {
-                    p[2] = 0.0;
-                }
-                if a[A_VERTEX].size < 4 {
-                    p[3] = 1.0;
-                }
-                self.vertex(p);
-            }
+    fn element(&mut self, live: &[(usize, draw::Fetch)], i: usize) {
+        for (a, f) in live {
+            self.set_attribute(*a, f.get(i));
         }
     }
 
     fn draw_elements(&mut self, mode: u32, idx: impl Iterator<Item = usize>) {
-        if mode > GL_POLYGON {
-            self.err(GL_INVALID_ENUM);
-            return;
-        }
         if !self.arrays[A_VERTEX].on {
             return;
         }
-        if self.lists.compiling.is_some() && self.lists.replaying == 0 {
-            // A list keeps what the arrays hold now.
-            let a = self.arrays;
-            let els: Vec<Element> = idx.map(|i| unsafe {
-                Element {
-                    color: a[A_COLOR].on.then(|| {
-                        let mut c = a[A_COLOR].get(i, true);
-                        if a[A_COLOR].size == 3 {
-                            c[3] = 1.0;
-                        }
-                        c
-                    }),
-                    tc: [a[A_TEXCOORD].on.then(|| a[A_TEXCOORD].get(i, false)), a[A_TEXCOORD2].on.then(|| a[A_TEXCOORD2].get(i, false))],
-                    normal: a[A_NORMAL].on.then(|| a[A_NORMAL].get(i, true)),
-                    pos: {
-                        let mut p = a[A_VERTEX].get(i, false);
-                        if a[A_VERTEX].size < 3 {
-                            p[2] = 0.0;
-                        }
-                        if a[A_VERTEX].size < 4 {
-                            p[3] = 1.0;
-                        }
-                        p
-                    },
-                }
-            }).collect();
-            let _ = lists::record(alloc::boxed::Box::new(move || draw_recorded(mode, &els)));
-            return;
-        }
+        let live = self.live_arrays();
         let saved = core::mem::take(&mut self.verts);
         for i in idx {
-            self.element(i);
+            self.element(&live, i);
         }
         let v = core::mem::replace(&mut self.verts, saved);
+        self.stipple_count = 0.0;
         self.assemble(mode, &v);
     }
-}
 
-/// One vertex from the arrays, as a display list keeps it.
-#[derive(Clone, Copy)]
-struct Element {
-    color: Option<[f32; 4]>,
-    tc: [Option<[f32; 4]>; 2],
-    normal: Option<[f32; 4]>,
-    pos: [f32; 4],
-}
-
-fn draw_recorded(mode: u32, els: &[Element]) {
-    outside(|c| {
-        let saved = core::mem::take(&mut c.verts);
-        for e in els {
-            if let Some(col) = e.color {
-                c.color = col;
-            }
-            for u in 0..2 {
-                if let Some(t) = e.tc[u] {
-                    c.tc[u] = t;
-                }
-            }
-            if let Some(n) = e.normal {
-                c.normal = [n[0], n[1], n[2]];
-            }
-            c.vertex(e.pos);
+    /// For a display list: what the arrays hold now, as the calls that
+    /// would give each element.
+    fn record_elements(&mut self, mode: u32, idx: impl Iterator<Item = usize>) {
+        let live = self.live_arrays();
+        if !live.last().is_some_and(|l| matches!(l.0, A_VERTEX | A_GENERIC)) {
+            return;
         }
-        let v = core::mem::replace(&mut c.verts, saved);
-        c.assemble(mode, &v);
-    })
+        let kinds: Vec<usize> = live.iter().map(|l| l.0).collect();
+        let vals: Vec<[u32; 4]> = idx.flat_map(|i| live.iter().map(move |l| l.1.get(i))).collect();
+        let _ = lists::record(alloc::boxed::Box::new(move || {
+            glBegin(mode);
+            with(|c| vals.iter().enumerate().for_each(|(i, v)| c.set_attribute(kinds[i % kinds.len()], *v)));
+            glEnd();
+        }));
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn glArrayElement(i: i32) {
+    if recording() {
+        let v: Vec<(usize, [u32; 4])> = with(|c| c.live_arrays().iter().map(|l| (l.0, l.1.get(i.max(0) as usize))).collect());
+        rec!(with(|c| v.iter().for_each(|x| c.set_attribute(x.0, x.1))));
+    }
     with(|c| {
         if c.prim.is_some() {
-            c.element(i as usize);
+            let live = c.live_arrays();
+            c.element(&live, i.max(0) as usize);
         }
     })
 }
 
-#[no_mangle]
-pub extern "system" fn glDrawArrays(mode: u32, first: i32, count: i32) {
-    outside(|c| {
-        if count < 0 {
-            c.err(GL_INVALID_VALUE);
-            return;
-        }
-        c.draw_elements(mode, (first.max(0) as usize)..(first.max(0) as usize + count as usize));
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glDrawElements(mode: u32, count: i32, kind: u32, indices: usize) {
-    outside(|c| {
-        if count < 0 {
-            c.err(GL_INVALID_VALUE);
-            return;
-        }
-        let n = count as usize;
-        match kind {
-            GL_UNSIGNED_BYTE => c.draw_elements(mode, (0..n).map(|i| unsafe { *(indices as *const u8).add(i) } as usize)),
-            GL_UNSIGNED_SHORT => c.draw_elements(mode, (0..n).map(|i| unsafe { core::ptr::read_unaligned((indices as *const u16).add(i)) } as usize)),
-            GL_UNSIGNED_INT => c.draw_elements(mode, (0..n).map(|i| unsafe { core::ptr::read_unaligned((indices as *const u32).add(i)) } as usize)),
-            _ => c.err(GL_INVALID_ENUM),
-        }
-    })
-}
-
-// -----| textures |-----
-
-#[no_mangle]
-pub unsafe extern "system" fn glGenTextures(n: i32, out: *mut u32) {
-    outside(|c| {
-        if n < 0 {
-            c.err(GL_INVALID_VALUE);
-            return;
-        }
-        for i in 0..n as usize {
-            while c.textures.iter().any(|t| t.0 == c.next_name) {
-                c.next_name += 1;
-            }
-            let name = c.next_name;
-            c.next_name += 1;
-            c.textures.push((name, Tex::new()));
-            unsafe { *out.add(i) = name };
-        }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glDeleteTextures(n: i32, names: *const u32) {
-    outside(|c| {
-        c.flush();
-        for i in 0..n.max(0) as usize {
-            let name = unsafe { *names.add(i) };
-            if name == 0 {
-                continue;
-            }
-            if let Some(p) = c.textures.iter().position(|t| t.0 == name) {
-                let (_, t) = c.textures.remove(p);
-                if t.handle != 0 {
-                    unsafe { NtClose(t.handle) };
-                }
-            }
-            for u in c.bound.iter_mut() {
-                for b in u.iter_mut() {
-                    if *b == name {
-                        *b = 0;
-                    }
-                }
-            }
-        }
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn glIsTexture(name: u32) -> u8 {
-    with(|c| (name != 0 && c.tex(name).is_some()) as u8)
-}
-
-#[no_mangle]
-pub extern "system" fn glBindTexture(target: u32, name: u32) {
-    rec!(glBindTexture(target, name));
-    outside(|c| {
-        let dim = match target {
-            GL_TEXTURE_2D => 0,
-            GL_TEXTURE_1D => 1,
-            _ => {
-                c.err(GL_INVALID_ENUM);
-                return;
-            }
-        };
-        c.flush();
-        let u = c.unit;
-        c.bound[u][dim] = name;
-        c.bound_of(u, dim);
-    })
-}
-
-/// What the internal format keeps of a texel.
-fn internal(fmt: i32, p: u32) -> u32 {
-    let (a, r) = (p >> 24, p >> 16 & 0xFF);
-    match fmt as u32 {
-        1 | GL_LUMINANCE | 0x8040 => 0xFF00_0000 | r * 0x01_0101,
-        2 | GL_LUMINANCE_ALPHA | 0x8045 => a << 24 | r * 0x01_0101,
-        GL_ALPHA | 0x803C => a << 24 | 0xFF_FFFF,
-        3 | GL_RGB | 0x8051 | 0x804F | 0x8050 | 0x8052 | 0x8053 | 0x8054 => p | 0xFF00_0000,
-        _ => p,
+fn tex_env(target: u32, name: u32, v: f32) {
+    if gl3::tex_env(target, name, v) {
+        return;
     }
+    tex_env_mode(target, name, v as u32)
 }
 
-fn valid_internal(fmt: i32) -> bool {
-    matches!(fmt as u32, 1..=4 | GL_ALPHA | GL_RGB | GL_RGBA | GL_LUMINANCE | GL_LUMINANCE_ALPHA | 0x803B..=0x805B)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glTexImage2D(target: u32, level: i32, ifmt: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, pixels: *const u8) {
-    outside(|c| {
-        if target != GL_TEXTURE_2D {
-            c.err(GL_INVALID_ENUM);
-            return;
-        }
-        let pow2 = |n: i32| n > 0 && n & (n - 1) == 0;
-        if level < 0 || border != 0 || !pow2(w) || !pow2(h) || w > MAX_TEXTURE_SIZE || h > MAX_TEXTURE_SIZE || !valid_internal(ifmt) {
-            c.err(GL_INVALID_VALUE);
-            return;
-        }
-        let texels = if pixels.is_null() {
-            Some(vec![0u32; (w * h) as usize])
-        } else {
-            unsafe { unpack(c, w, h, format, kind, pixels) }
-        };
-        let Some(texels) = texels else {
-            c.err(GL_INVALID_ENUM);
-            return;
-        };
-        let texels: Vec<u32> = texels.into_iter().map(|p| internal(ifmt, p)).collect();
-        if c.lists.compiling.is_some() && c.lists.replaying == 0 {
-            let _ = lists::record(alloc::boxed::Box::new(move || tex_image(0, level, w, h, texels.clone())));
-            return;
-        }
-        tex_image_in(c, 0, level, w, h, texels);
-    })
-}
-
-/// A level's texels, already converted (from a display list).
-fn tex_image(dim: usize, level: i32, w: i32, h: i32, texels: Vec<u32>) {
-    outside(|c| tex_image_in(c, dim, level, w, h, texels))
-}
-
-/// The texture dimension a target names: 0 for GL_TEXTURE_2D, 1 for
-/// GL_TEXTURE_1D.
-fn dim_of(target: u32) -> Option<usize> {
-    match target {
-        GL_TEXTURE_2D => Some(0),
-        GL_TEXTURE_1D => Some(1),
-        _ => None,
-    }
-}
-
-fn tex_image_in(c: &mut Ctx, dim: usize, level: i32, w: i32, h: i32, texels: Vec<u32>) {
-    c.flush();
-    let u = c.unit;
-    let t = c.bound_of(u, dim);
-    if level == 0 {
-        t.w = w as u32;
-        t.h = h as u32;
-        t.mips.clear();
-    }
-    let l = level as usize;
-    if l < 16 {
-        if t.mips.len() <= l {
-            t.mips.resize(l + 1, Vec::new());
-        }
-        // A level of the wrong size for level 0 leaves the texture
-        // incomplete, as GL has it.
-        t.mips[l] = if t.level_size(l) == (w as u32, h as u32) { texels } else { Vec::new() };
-    }
-    t.dirty = true;
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn glTexSubImage2D(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, pixels: *const u8) {
-    outside(|c| {
-        if target != GL_TEXTURE_2D {
-            c.err(GL_INVALID_ENUM);
-            return;
-        }
-        let Some(src) = (unsafe { unpack(c, w.max(0), h.max(0), format, kind, pixels) }) else {
-            c.err(GL_INVALID_ENUM);
-            return;
-        };
-        if c.lists.compiling.is_some() && c.lists.replaying == 0 {
-            let _ = lists::record(alloc::boxed::Box::new(move || {
-                let src = src.clone();
-                outside(|c| sub_image(c, 0, level, x, y, w, h, format, &src))
-            }));
-            return;
-        }
-        sub_image(c, 0, level, x, y, w, h, format, &src);
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sub_image(c: &mut Ctx, dim: usize, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, src: &[u32]) {
-    {
-        c.flush();
-        let u = c.unit;
-        let t = c.bound_of(u, dim);
-        let l = level.max(0) as usize;
-        let (lw, lh) = t.level_size(l);
-        if t.mips.get(l).is_none_or(|m| m.len() != (lw * lh) as usize) {
-            c.err(GL_INVALID_OPERATION);
-            return;
-        }
-        if level < 0 || x < 0 || y < 0 || x + w > lw as i32 || y + h > lh as i32 {
-            c.err(GL_INVALID_VALUE);
-            return;
-        }
-        let t = c.bound_of(u, dim);
-        let m = &mut t.mips[l];
-        for row in 0..h as usize {
-            for col in 0..w as usize {
-                let p = src[row * w as usize + col];
-                let at = (y as usize + row) * lw as usize + x as usize + col;
-                // Formats without alpha keep it opaque, as the image has it.
-                m[at] = if m[at] >> 24 == 0xFF && format != GL_RGBA && format != GL_BGRA_EXT { p | 0xFF00_0000 } else { p };
-            }
-        }
-        t.dirty = true;
-    }
-}
-
-fn tex_param(target: u32, name: u32, v: u32) {
-    rec!(tex_param(target, name, v));
-    outside(|c| {
-        let Some(dim) = dim_of(target) else {
-            c.err(GL_INVALID_ENUM);
-            return;
-        };
-        // GL_CLAMP_TO_EDGE (EXT/SGIS_texture_edge_clamp) is how GL_CLAMP
-        // is drawn here.
-        let v = if v == 0x812F { GL_CLAMP } else { v };
-        let ok = match name {
-            GL_TEXTURE_MIN_FILTER => (GL_NEAREST..=GL_LINEAR).contains(&v) || (0x2700..=GL_LINEAR_MIPMAP_LINEAR).contains(&v),
-            GL_TEXTURE_MAG_FILTER => v == GL_NEAREST || v == GL_LINEAR,
-            GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T => v == GL_CLAMP || v == GL_REPEAT,
-            // The border colour and priority: kept nowhere yet.
-            _ => return,
-        };
-        if !ok {
-            c.err(GL_INVALID_ENUM);
-            return;
-        }
-        c.flush();
-        let u = c.unit;
-        let t = c.bound_of(u, dim);
-        match name {
-            GL_TEXTURE_MIN_FILTER => t.min = v,
-            GL_TEXTURE_MAG_FILTER => t.mag = v,
-            GL_TEXTURE_WRAP_S => t.wrap_s = v,
-            _ => t.wrap_t = v,
-        }
-        t.dirty = true;
-    })
-}
-
-#[no_mangle] pub extern "system" fn glTexParameteri(t: u32, n: u32, v: i32) { tex_param(t, n, v as u32) }
-#[no_mangle] pub extern "system" fn glTexParameterf(t: u32, n: u32, v: f32) { tex_param(t, n, v as u32) }
-#[no_mangle] pub unsafe extern "system" fn glTexParameteriv(t: u32, n: u32, v: *const i32) { tex_param(t, n, unsafe { *v } as u32) }
-#[no_mangle] pub unsafe extern "system" fn glTexParameterfv(t: u32, n: u32, v: *const f32) { tex_param(t, n, unsafe { *v } as u32) }
-
-fn tex_env(target: u32, name: u32, v: u32) {
-    rec!(tex_env(target, name, v));
+fn tex_env_mode(target: u32, name: u32, v: u32) {
+    rec!(tex_env_mode(target, name, v));
     outside(|c| {
         if target != GL_TEXTURE_ENV {
             c.err(GL_INVALID_ENUM);
             return;
         }
         if name == GL_TEXTURE_ENV_MODE {
-            if matches!(v, GL_MODULATE | GL_DECAL | GL_REPLACE | GL_BLEND | GL_ADD) {
+            if matches!(v, GL_MODULATE | GL_DECAL | GL_REPLACE | GL_BLEND | GL_ADD | ffp::COMBINE) {
                 c.tex_env[c.unit] = v;
             } else {
                 c.err(GL_INVALID_ENUM);
@@ -2713,15 +2294,15 @@ fn tex_env(target: u32, name: u32, v: u32) {
     })
 }
 
-#[no_mangle] pub extern "system" fn glTexEnvi(t: u32, n: u32, v: i32) { tex_env(t, n, v as u32) }
-#[no_mangle] pub extern "system" fn glTexEnvf(t: u32, n: u32, v: f32) { tex_env(t, n, v as u32) }
+#[no_mangle] pub extern "system" fn glTexEnvi(t: u32, n: u32, v: i32) { tex_env(t, n, v as f32) }
+#[no_mangle] pub extern "system" fn glTexEnvf(t: u32, n: u32, v: f32) { tex_env(t, n, v) }
 #[no_mangle]
 pub unsafe extern "system" fn glTexEnviv(t: u32, n: u32, v: *const i32) {
     if n == GL_TEXTURE_ENV_COLOR {
         let c: [f32; 4] = core::array::from_fn(|i| (unsafe { *v.add(i) } as f64 / 2147483647.0) as f32);
         return env_color(t, c);
     }
-    tex_env(t, n, unsafe { *v } as u32)
+    tex_env(t, n, unsafe { *v } as f32)
 }
 
 #[no_mangle]
@@ -2729,7 +2310,7 @@ pub unsafe extern "system" fn glTexEnvfv(t: u32, n: u32, v: *const f32) {
     if n == GL_TEXTURE_ENV_COLOR {
         return env_color(t, core::array::from_fn(|i| unsafe { *v.add(i) }));
     }
-    tex_env(t, n, unsafe { *v } as u32)
+    tex_env(t, n, unsafe { *v } as f32)
 }
 
 fn env_color(target: u32, c: [f32; 4]) {
@@ -2800,6 +2381,8 @@ fn light_model(name: u32, v: [f32; 4]) {
         GL_LIGHT_MODEL_AMBIENT => c.light.model_ambient = v,
         GL_LIGHT_MODEL_LOCAL_VIEWER => c.light.local_viewer = v[0] != 0.0,
         GL_LIGHT_MODEL_TWO_SIDE => c.light.two_side = v[0] != 0.0,
+        // GL_LIGHT_MODEL_COLOR_CONTROL
+        0x81F8 if matches!(v[0] as u32, 0x81F9 | 0x81FA) => c.x.s.color_control = v[0] as u32,
         _ => c.err(GL_INVALID_ENUM),
     })
 }
@@ -2813,6 +2396,14 @@ fn light_model(name: u32, v: [f32; 4]) {
 fn material(face: u32, name: u32, v: [f32; 4]) {
     rec!(material(face, name, v));
     with(|c| {
+        // Between glBegin and glEnd, the primitives so far have the old one.
+        if let (Some(m), Some(sl)) = (c.prim, c.x.imm_slots.as_ref()) {
+            let n = c.x.imm.len() / sl.len();
+            let k = match m { GL_POINTS => 1, GL_LINES => 2, GL_TRIANGLES => 3, GL_QUADS => 4, _ => usize::MAX };
+            if n > 0 && n % k == 0 {
+                c.draw_immediate(m);
+            }
+        }
         let faces: &[usize] = match face {
             GL_FRONT => &[0],
             GL_BACK => &[1],
@@ -2877,6 +2468,8 @@ fn fog(name: u32, v: [f32; 4]) {
         GL_FOG_START => c.fog.start = v[0],
         GL_FOG_END => c.fog.end = v[0],
         GL_FOG_COLOR => c.fog.color = v.map(clamp01),
+        // GL_FOG_COORD_SRC
+        0x8450 if matches!(v[0] as u32, 0x8451 | 0x8452) => c.x.s.fog_source = v[0] as u32,
         // GL_FOG_INDEX: colour index mode isn't kept.
         0x0B61 => {}
         _ => c.err(GL_INVALID_ENUM),
@@ -2893,13 +2486,13 @@ fn fog(name: u32, v: [f32; 4]) {
 #[no_mangle]
 pub extern "system" fn glLineWidth(w: f32) {
     rec!(glLineWidth(w));
-    outside(|c| if w > 0.0 { c.line_width = w.min(10.0) } else { c.err(GL_INVALID_VALUE) })
+    outside(|c| if w > 0.0 { c.line_width = w } else { c.err(GL_INVALID_VALUE) })
 }
 
 #[no_mangle]
 pub extern "system" fn glPointSize(s: f32) {
     rec!(glPointSize(s));
-    outside(|c| if s > 0.0 { c.point_size = s.min(10.0) } else { c.err(GL_INVALID_VALUE) })
+    outside(|c| if s > 0.0 { c.point_size = s } else { c.err(GL_INVALID_VALUE) })
 }
 
 #[no_mangle]
@@ -2929,6 +2522,8 @@ pub extern "system" fn glStencilFunc(func: u32, r: i32, mask: u32) {
             c.stencil[0] = func;
             c.stencil[1] = r.clamp(0, 255) as u32;
             c.stencil[2] = mask;
+            let f = c.stencil;
+            c.x.s.back[..3].copy_from_slice(&f[..3]);
         } else {
             c.err(GL_INVALID_ENUM);
         }
@@ -2938,12 +2533,13 @@ pub extern "system" fn glStencilFunc(func: u32, r: i32, mask: u32) {
 #[no_mangle]
 pub extern "system" fn glStencilOp(fail: u32, zfail: u32, zpass: u32) {
     rec!(glStencilOp(fail, zfail, zpass));
-    let ok = |o: u32| matches!(o, GL_KEEP | GL_ZERO | GL_REPLACE | GL_INCR | GL_DECR | GL_INVERT);
+    let ok = stencil_op_ok;
     outside(|c| {
         if ok(fail) && ok(zfail) && ok(zpass) {
             c.stencil[4] = fail;
             c.stencil[5] = zfail;
             c.stencil[6] = zpass;
+            c.x.s.back[4..].copy_from_slice(&[fail, zfail, zpass]);
         } else {
             c.err(GL_INVALID_ENUM);
         }
@@ -2953,7 +2549,10 @@ pub extern "system" fn glStencilOp(fail: u32, zfail: u32, zpass: u32) {
 #[no_mangle]
 pub extern "system" fn glStencilMask(mask: u32) {
     rec!(glStencilMask(mask));
-    outside(|c| c.stencil[3] = mask)
+    outside(|c| {
+        c.stencil[3] = mask;
+        c.x.s.back[3] = mask;
+    })
 }
 
 #[no_mangle]
@@ -2962,3 +2561,8 @@ pub extern "system" fn glClearStencil(s: i32) {
     outside(|c| c.clear_stencil = s as u32)
 }
 
+
+/// (With GL 1.4's wrapping ones.)
+pub(crate) fn stencil_op_ok(o: u32) -> bool {
+    matches!(o, GL_KEEP | GL_ZERO | GL_REPLACE | GL_INCR | GL_DECR | GL_INVERT | 0x8507 | 0x8508)
+}

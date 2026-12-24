@@ -45,6 +45,8 @@ pub struct Surf {
     pub samples: i32,
     /// Encode to sRGB when writing (and decode when blending).
     pub srgb: bool,
+    /// A cube's faces as the layers.
+    pub cube: Option<[*mut u8; 6]>,
 }
 
 unsafe impl Send for Surf {}
@@ -53,7 +55,11 @@ unsafe impl Sync for Surf {}
 impl Surf {
     #[inline(always)]
     pub fn at(&self, x: i32, y: i32, layer: u32, s: i32) -> *mut u8 {
-        unsafe { self.p.offset(y as isize * self.row + layer as isize * self.layer + ((x * self.samples + s) as usize * self.f.size()) as isize) }
+        let (p, layer) = match &self.cube {
+            Some(f) => (f[(layer as usize).min(5)], 0),
+            None => (self.p, layer),
+        };
+        unsafe { p.offset(y as isize * self.row + layer as isize * self.layer + ((x * self.samples + s) as usize * self.f.size()) as isize) }
     }
 }
 
@@ -158,6 +164,7 @@ pub struct Raster<'a> {
     pub a2c: bool,
     pub a2one: bool,
     pub coverage: Option<(f32, bool)>,
+    pub sample_mask: u8,
     pub stipple: Option<[u32; 32]>,
     pub upper_left: bool,
     pub pixel_center: bool,
@@ -639,6 +646,9 @@ impl Band<'_, '_> {
             let k = (v * 4.0 + 0.5) as u32;
             let m = ((1u32 << k) - 1) as u8;
             cov.iter_mut().for_each(|c| *c &= if inv { !m } else { m });
+        }
+        if s.ms {
+            cov.iter_mut().for_each(|c| *c &= s.sample_mask);
         }
         if !s.early {
             for i in 0..n {

@@ -6,7 +6,6 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::AtomicU64;
 
 use crate::fmt::half_to_f32;
 use crate::glsl::ast::Interp;
@@ -339,7 +338,6 @@ pub struct Feedback<'a> {
     pub bufs: Vec<(usize, usize, usize)>,
     /// For each captured scalar: its buffer, and place in the vertex.
     pub place: &'a [(usize, usize)],
-    pub mode: u32,
 }
 
 /// The state primitive setup needs.
@@ -1076,8 +1074,7 @@ enum Cut {
 }
 
 /// The fragment shader's inputs in rast.rs's terms.
-pub fn varyings(p: &Program, sprite: &dyn Fn(&Link) -> Option<u8>, flat: bool, noperspective_colors: bool) -> (Vec<Vary>, Vec<Interp>) {
-    let _ = noperspective_colors;
+pub fn varyings(p: &Program, sprite: &dyn Fn(&Link) -> Option<u8>, flat: bool) -> (Vec<Vary>, Vec<Interp>) {
     let v: Vec<Vary> = p.to_fs.iter().map(|l| Vary {
         to: l.to,
         interp: if l.color && flat { Interp::Flat } else { l.interp },
@@ -1087,5 +1084,3 @@ pub fn varyings(p: &Program, sprite: &dyn Fn(&Link) -> Option<u8>, flat: bool, n
     let i = v.iter().map(|v| v.interp).collect();
     (v, i)
 }
-
-pub type Count = AtomicU64;

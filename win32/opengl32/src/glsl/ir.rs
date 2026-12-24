@@ -21,7 +21,6 @@ pub const ZERO: Lane = Lane([0; W]);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Op {
-    Nop,
     // d = f(a), floats.
     Mov, Floor, Ceil, Trunc, Round, RoundEven, Fract, Abs, Neg, Sign, Sqrt, Rsq, Rcp,
     Sin, Cos, Tan, Asin, Acos, Atan, Exp, Log, Exp2, Log2, Sat,
@@ -82,7 +81,7 @@ impl Ins {
 pub fn reads(op: Op) -> u8 {
     use Op::*;
     match op {
-        Nop | Tex | Else | EndIf | Loop | ContPt | LoopEnd | Cont | FnBeg | Ret | FnEnd | Kill | Emit | EndPrim => 0,
+        Tex | Else | EndIf | Loop | ContPt | LoopEnd | Cont | FnBeg | Ret | FnEnd | Kill | Emit | EndPrim => 0,
         Mov | Floor | Ceil | Trunc | Round | RoundEven | Fract | Abs | Neg | Sign | Sqrt | Rsq | Rcp | Sin | Cos | Tan | Asin | Acos | Atan | Exp | Log
         | Exp2 | Log2 | Sat | Not | INeg | IAbs | ISign | FtoI | FtoU | ItoF | UtoF | MovM | DFdx | DFdy | If | LdI | LdU | Break => 1,
         Mad | Mix | Clamp | Sel => 7,
