@@ -345,7 +345,8 @@ pub fn drain_session_events() {
                 // Their text size: the shell is built at it.
                 rebuild_at(crate::gui::personal::text_size(), None);
                 let path = user_script_path(&user);
-                if let Ok(text) = read_text(&path) {
+                // Not in safe mode.
+                if let (false, Ok(text)) = (crate::sys::recovery::safe_mode(), read_text(&path)) {
                     let errs = crate::vsh::vscript::GLOBAL_ENGINE.lock().execute_named(&path, &text);
                     log_errors(&errs);
                     *USER_SCRIPT.lock() = Some(path.clone());
@@ -404,6 +405,15 @@ pub const APPS: &[&str] = &[
     "keyboard",
 ];
 
+/// Does the running shell script have anything on the screen? None: there
+/// is no shell running, or it is busy.
+pub fn has_elements() -> Option<bool> {
+    if !is_active() {
+        return None;
+    }
+    SHELL.try_lock().map(|s| s.len() > 0)
+}
+
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
@@ -413,6 +423,9 @@ pub fn is_active() -> bool {
 // =====================================================================
 
 fn read_text(path: &str) -> Result<String, String> {
+    if let Some(text) = crate::sys::recovery::builtin_file(path) {
+        return Ok(text);
+    }
     // SHELL ON takes any path.
     if !crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
         return Err(format!("{}: permission denied", path));
@@ -463,6 +476,10 @@ pub fn start(path: &str) -> Result<String, String> {
         all.extend(start_errs);
         all.extend(SHELL.lock().take_errors());
         log_errors(&all);
+    }
+    // Safe mode: nothing the script launches as it starts is opened.
+    if crate::sys::recovery::safe_mode() {
+        PENDING.lock().clear();
     }
     *SOURCE.lock() = String::from(path);
     // The taskbar starts from the volume kept, not the script's own number.
@@ -781,7 +798,9 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
             let ask = match args.first().map(|a| &a.value) {
                 None => name != "sleep",
                 Some(VValue::String(s)) if s.eq_ignore_ascii_case("now") => false,
-                Some(other) => return Some(Err(format!("{}(): expected no argument or \"now\", got {}", name, other.to_display()))),
+                // restart("safe"): in safe mode. Asks twice, as a restart does.
+                Some(VValue::String(s)) if name == "restart" && s.eq_ignore_ascii_case("safe") => true,
+                Some(other) => return Some(Err(format!("{}(): expected no argument, \"now\" or (restart) \"safe\", got {}", name, other.to_display()))),
             };
             let me = crate::security::users::SESSION.lock().username.clone();
             let may = me.is_empty() || crate::security::users::USER_DB.lock()
@@ -797,6 +816,8 @@ pub fn host_call(name: &str, args: &[CallArg]) -> Option<Result<VValue, String>>
                     crate::gui::desktop::confirm_twice("Restart", "Choose Restart again to restart")
                 };
             if go {
+                let safe = matches!(args.first().map(|a| &a.value), Some(VValue::String(s)) if s.eq_ignore_ascii_case("safe"));
+                crate::sys::recovery::safe_next(safe);
                 PENDING.lock().push(match name {
                     "shutdown" => OsAction::Shutdown,
                     "sleep" => OsAction::Sleep,
@@ -1309,6 +1330,7 @@ fn run_action(a: OsAction) {
 /// What has to reach the disk before the power goes: users, scheduler
 /// profiles, the audit and app activity logs, and the disk cache last. Also before a restart.
 pub fn save_for_power_off() {
+    crate::sys::recovery::closing();
     crate::security::users::USER_DB.lock().save();
     crate::sched::scheduler::SCHEDULER.lock().flush_profiles();
     crate::security::mode::flush_audit(0);

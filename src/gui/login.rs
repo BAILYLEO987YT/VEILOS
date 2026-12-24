@@ -159,6 +159,9 @@ fn last_user() -> Option<String> {
 
 /// The look for `account` (None: no account chosen yet).
 fn look_for(account: Option<&str>) -> Look {
+    if crate::sys::recovery::safe_mode() {
+        return Look::builtin();
+    }
     let home = |name: &str| users::USER_DB.lock().find(name)
         .filter(|u| u.role != UserRole::Guest)
         .map(|u| format!("{}/login.vsh", u.home_dir));
@@ -607,7 +610,7 @@ const MISSES_KEPT: usize = 32;
 /// A sign-in to a name that is no account: the same time spent (a check
 /// per secret typed), the same back-off and the same answers as a wrong
 /// secret for a real one.
-fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, KeyProof), AuthError> {
+pub fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, KeyProof), AuthError> {
     let name = name.to_ascii_lowercase();
     let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
     let mut misses = MISSES.lock();
@@ -1586,5 +1589,6 @@ pub fn paint(ms: u64) {
         text::draw(Face::Ui, &s, ox + sw - aw - 14, 11, rgb(230, 236, 255));
     }
 
+    crate::sys::recovery::paint_marker();
     commit_dirty_rect(0, 0, full_w as usize, full_h as usize);
 }

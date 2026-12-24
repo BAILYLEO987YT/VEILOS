@@ -101,6 +101,11 @@ def put(image, text, path):
     subprocess.run(["mcopy", "-o", "-i", at, "-", "::" + path], input=text.encode(), check=True)
 
 
+def get(image, path):
+    at = f"{image}@@{parts(image)[-1][0] * 512}"
+    return subprocess.run(["mtype", "-i", at, "::" + path], capture_output=True, text=True, check=True).stdout
+
+
 def tree(image, name):
     """{path: md5} of the VEILOS volume, but its journal."""
     d = f"{T}/tree-{name}"

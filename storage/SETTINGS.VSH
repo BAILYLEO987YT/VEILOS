@@ -327,6 +327,8 @@ var DispKeepBtn:      element.button = { ...SettingsButton, label: "Keep changes
 var DispUndoBtn:      element.button = { ...SettingsButton, label: "Undo", on_click: settings_display_undo };
 var PersonalBtn:      element.button = { ...SettingsSmall, on_click: settings_personal_click };
 var ModeBtn:          element.button = { ...SettingsButton, label: if(S_MODE == "Security", "Switch to Performance...", "Switch to Security"), on_click: settings_mode_switch };
+// For this one start (sys/recovery): nothing on the disk changes.
+var SafeModeBtn:      element.button = { ...SettingsButton, label: "Restart in safe mode...", on_click: { restart("safe"); } };
 var InstallBtn:       element.button = { ...SettingsButton, label: "Install VEILOS on a disk...", visible: S_ADMIN, on_click: settings_install };
 var AppResetBtn:      element.button = { ...SettingsButton, label: "Reset", on_click: settings_app_reset };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
@@ -822,7 +824,9 @@ function settings_build(parent) {
     add element.label(CpuText, parent: sys);
     add element.label(RamText, parent: sys);
     add element.label(DisplayText, parent: sys);
-    add element.label(UptimeText, parent: sys);
+    var up: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(UptimeText, parent: up);
+    add element.button(SafeModeBtn, parent: up);
     var st: element_ref = add element.row(SettingsRow, parent: sys);
     add element.label(SettingsText, parent: st, font_weight: 700, text: "Storage");
     add element.button(InstallBtn, parent: st);

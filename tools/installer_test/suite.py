@@ -69,13 +69,17 @@ def started(v, n=0):
 
 def starts_alone(name, kind, image):
     """The disk by itself: it starts, and its user can sign in."""
-    with VM(name, kind, [copy(os.path.basename(image)[:-4], name)]) as v:
+    disk = copy(os.path.basename(image)[:-4], name)
+    with VM(name, kind, [disk]) as v:
         v.sign_in()
         v.search("terminal")
         for line in ("tz", "users", "ls /home/sam"):
             v.term(line)
         v.shot(name)
         check("/ is disk d0" in v.log(), "/ isn't the new disk")
+        v.power_off()
+    record = get(disk, "/etc/boot.state")
+    check("starts=0" in record and "desktops=0" in record and "fail=" not in record, "a failed start is on record:\n" + record)
 
 
 # -----| cases |-----
@@ -99,7 +103,7 @@ def prepare(kind):
 def install(kind):
     """Over a disk with other systems on it; then that disk alone."""
     src, dst, small = copy(f"ready-{kind}", f"in-src-{kind}"), windows(f"installed-{kind}", kind), blank(f"in-small-{kind}", 1024)
-    for p in STAYS - {"etc/keys/node.key"}:
+    for p in ("etc/drivers.off", "etc/recovery/1/config.vsh"):  # the others are there already
         put(src, "veilos nosuch\n", "/" + p)
     before = outside_volume(src), md5(small)
     with VM(f"in-{kind}", kind, [src, dst, small]) as v:
@@ -111,6 +115,7 @@ def install(kind):
     check("DONE" in end and "on again there: nosuch" in end, end)
     check((outside_volume(src), md5(small)) == before, "another disk changed")
     a, b = tree(src, f"in-a-{kind}"), tree(dst, f"in-b-{kind}")
+    check(STAYS <= set(a), f"not on the source, so nothing is tested: {STAYS - set(a)}")
     check(not STAYS & set(b), f"copied, but this PC's: {STAYS & set(b)}")
     wrong = [p for p in set(a) | set(b) if a.get(p) != b.get(p) and p not in STAYS]
     check(not wrong and "home/sam/letter.txt" in b, f"files differ: {wrong}")

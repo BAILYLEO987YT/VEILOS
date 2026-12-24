@@ -4372,6 +4372,7 @@ pub fn paint_desktop(ms: u64) {
                 }
             }
             crate::gfx::render2d_kernel::paint_test_card_if_enabled();
+            crate::sys::recovery::paint_marker();
             // NOTE: no commit_back_buffer() or draw_cursor_hw() here.
             // gui_refresh_task does ONE commit + cursor draw after this returns.
         }
