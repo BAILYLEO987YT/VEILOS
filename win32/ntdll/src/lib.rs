@@ -68,7 +68,9 @@ syscall_stubs! {
     NtDelayExecution, ZwDelayExecution => sys::NT_DELAY_EXECUTION;
     NtProtectVirtualMemory, ZwProtectVirtualMemory => sys::NT_PROTECT_VIRTUAL_MEMORY;
     NtQueryVirtualMemory, ZwQueryVirtualMemory => sys::NT_QUERY_VIRTUAL_MEMORY;
-    VeilNtCreateFileRaw, ZwVeilNtCreateFileRaw => sys::NT_CREATE_FILE;
+    NtCreateFile, ZwCreateFile => sys::NT_CREATE_FILE;
+    NtOpenFile, ZwOpenFile => sys::NT_OPEN_FILE;
+    NtQueryFullAttributesFile, ZwQueryFullAttributesFile => sys::NT_QUERY_FULL_ATTRIBUTES_FILE;
     NtQueryInformationFile, ZwQueryInformationFile => sys::NT_QUERY_INFORMATION_FILE;
     NtSetInformationFile, ZwSetInformationFile => sys::NT_SET_INFORMATION_FILE;
     NtQueryDirectoryFile, ZwQueryDirectoryFile => sys::NT_QUERY_DIRECTORY_FILE;
@@ -169,7 +171,7 @@ syscall_stubs! {
     NtSetInformationJobObject, ZwSetInformationJobObject => sys::NT_SET_INFORMATION_JOB_OBJECT;
     NtQueryInformationJobObject, ZwQueryInformationJobObject => sys::NT_QUERY_INFORMATION_JOB_OBJECT;
     NtTerminateJobObject, ZwTerminateJobObject => sys::NT_TERMINATE_JOB_OBJECT;
-    VeilSetInformationThread, ZwVeilSetInformationThread => sys::NT_SET_INFORMATION_THREAD;
+    NtSetInformationThread, ZwSetInformationThread => sys::NT_SET_INFORMATION_THREAD;
     VeilSetInformationProcess, ZwVeilSetInformationProcess => sys::NT_SET_INFORMATION_PROCESS;
     NtIsProcessInJob, ZwIsProcessInJob => sys::NT_IS_PROCESS_IN_JOB;
     NtLockFile, ZwLockFile => sys::NT_LOCK_FILE;

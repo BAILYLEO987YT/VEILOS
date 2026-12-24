@@ -386,7 +386,7 @@ pub mod sys {
     /// VEIL_REG(call: *mut reg::RegCall): the registry; returns a Win32 error.
     pub const VEIL_REG: u32 = BASE + 51;
     // (52 and 53 were for views of files, which are sections' now.)
-    /// VEIL_NAME_OBJECT(handle, name*, kind). Kinds: 1 event, 2 mutex, 3 semaphore.
+    /// VEIL_NAME_OBJECT(handle, name*, kind, SECURITY_DESCRIPTOR* or 0). Kinds: 1 event, 2 mutex, 3 semaphore.
     pub const VEIL_NAME_OBJECT: u32 = BASE + 54;
     /// VEIL_OPEN_NAMED(name*, kind, out*, access).
     pub const VEIL_OPEN_NAMED: u32 = BASE + 55;
@@ -639,7 +639,11 @@ pub mod sys {
     pub const NT_SUSPEND_PROCESS: u32 = BASE + 150;
     /// NtResumeProcess(process).
     pub const NT_RESUME_PROCESS: u32 = BASE + 151;
-    pub const END: u32 = BASE + 152;
+    /// NtOpenFile(out*, access, attributes*, iosb*, share, options).
+    pub const NT_OPEN_FILE: u32 = BASE + 152;
+    /// NtQueryFullAttributesFile(attributes*, FILE_NETWORK_OPEN_INFORMATION*).
+    pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = BASE + 153;
+    pub const END: u32 = BASE + 154;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -895,6 +899,11 @@ pub mod pipe {
     pub struct PipeCreate {
         /// "\\\\.\\pipe\\name", NUL-terminated UTF-16; 0: a pipe with no name.
         pub name: u64,
+        /// The handle the name was relative to, which must be the pipe
+        /// folder's (0: none).
+        pub folder: u64,
+        /// Its SECURITY_DESCRIPTOR (0: its maker's default).
+        pub security: u64,
         pub access: u32,
         /// FILE_SHARE_READ: clients may read; FILE_SHARE_WRITE: they may write.
         pub share: u32,

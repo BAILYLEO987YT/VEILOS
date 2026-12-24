@@ -22,7 +22,7 @@ unsafe extern "system" {
 // -----| semaphores |-----
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateSemaphoreExW(_sa: usize, initial: i32, max: i32, name: *const u16, _flags: u32, access: u32) -> Handle {
+pub unsafe extern "system" fn CreateSemaphoreExW(sa: usize, initial: i32, max: i32, name: *const u16, _flags: u32, access: u32) -> Handle {
     if let Some(found) = crate::named_existing(name, crate::KIND_SEMAPHORE) {
         return found;
     }
@@ -32,8 +32,7 @@ pub unsafe extern "system" fn CreateSemaphoreExW(_sa: usize, initial: i32, max: 
         crate::fail(s);
         return 0;
     }
-    crate::name_new(h, name, crate::KIND_SEMAPHORE);
-    h
+    crate::name_new(h, name, crate::KIND_SEMAPHORE, sa)
 }
 
 #[no_mangle]

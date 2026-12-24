@@ -644,6 +644,9 @@ fn read_unicode(us: u64) -> Option<String> {
     }
     let s = unsafe { core::ptr::read_unaligned(us as *const UnicodeString) };
     let units = s.length as usize / 2;
+    if units == 0 {
+        return Some(String::new());
+    }
     if !ptr_ok(s.buffer as u64, units * 2) {
         return None;
     }
@@ -657,7 +660,8 @@ pub fn read_object_name(oa: u64) -> Option<String> {
         return None;
     }
     let attrs = unsafe { &*(oa as *const ObjectAttributes) };
-    read_unicode(attrs.object_name as u64)
+    // (No name: what the root directory's handle is to.)
+    if attrs.object_name as u64 == 0 { Some(String::new()) } else { read_unicode(attrs.object_name as u64) }
 }
 
 /// NT path → VFS path: "\??\C:\a\b" → "/a/b". None if it isn't a drive path.
@@ -691,6 +695,18 @@ pub fn vfs_path(nt: &str) -> Option<String> {
         out.pop();
     }
     Some(out)
+}
+
+/// The path of the file `name`, relative to the directory `root` is a handle to
+/// (0: a whole path).
+fn path_from(proc: &crate::sched::process::Process, root: u64, name: &str) -> Result<String, NtStatus> {
+    if root == 0 {
+        return vfs_path(name).ok_or(status::OBJECT_NAME_INVALID);
+    }
+    match crate::nt::process::object(proc, root) {
+        Some(crate::nt::objects::KernelObjectRef::File(dir)) => Ok(relative_path(&dir.current_path(), name)),
+        _ => Err(status::INVALID_HANDLE),
+    }
 }
 
 /// `name` (backslashes, no drive) from the directory at `dir`: the one path
@@ -738,15 +754,38 @@ fn write_iosb(iosb: u64, status: NtStatus, information: u64) {
 /// AllocationSize*, FileAttributes, ShareAccess, CreateDisposition,
 /// CreateOptions, EaBuffer, EaLength).
 pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64, oa: u64, iosb: u64) -> NtStatus {
-    let (Some(disposition), Some(options)) = (crate::arch::interrupts::syscall_stack_arg(7), crate::arch::interrupts::syscall_stack_arg(8)) else {
-        return status::ACCESS_VIOLATION;
-    };
-    let (disposition, options, access) = (disposition as u32, options as u32, access as u32);
-    let share = crate::arch::interrupts::syscall_stack_arg(6).unwrap_or(0) as u32;
+    use crate::arch::interrupts::syscall_stack_arg as stack;
+    let (Some(disposition), Some(options)) = (stack(7), stack(8)) else { return status::ACCESS_VIOLATION };
+    open_or_create(proc, out, access as u32, oa, iosb, stack(6).unwrap_or(0) as u32, disposition as u32, options as u32)
+}
+
+/// NtOpenFile(FileHandle*, DesiredAccess, ObjectAttributes*, IoStatusBlock*,
+/// ShareAccess, OpenOptions).
+pub fn open_file(proc: &crate::sched::process::Process, out: u64, access: u64, oa: u64, iosb: u64) -> NtStatus {
+    use crate::arch::interrupts::syscall_stack_arg as stack;
+    let (Some(share), Some(options)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
+    open_or_create(proc, out, access as u32, oa, iosb, share as u32, file::OPEN, options as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_or_create(proc: &crate::sched::process::Process, out: u64, access: u32, oa: u64, iosb: u64, share: u32, disposition: u32, options: u32) -> NtStatus {
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
+    // (All of `oa` is there: the name was read.)
+    let (root, attributes) = unsafe { ((*(oa as *const ObjectAttributes)).root_directory as u64, (*(oa as *const ObjectAttributes)).attributes) };
+    // A pipe, or another device that is the kernel's own.
+    if let Some(s) = crate::nt::pipe::open_by_name(proc, root, &name, out, access, options) {
+        if s == status::SUCCESS {
+            // A child holding the write end of its own stdin would never see
+            // the end of it: pipes go to children only if they're to.
+            let h = unsafe { *(out as *const u64) } as u32;
+            proc.handles.lock().set_inheritable(h, attributes & 2 != 0); // OBJ_INHERIT
+            write_iosb(iosb, s, file::OPENED);
+        }
+        return s;
+    }
     // A device a Windows driver made ("\??\Name" from CreateFile("\\.\Name"),
     // or "\Device\Name"): IRP_MJ_CREATE to its driver.
     if let Some(r) = (!crate::security::token::confined(proc)).then(|| crate::nt::ntos::io::open_device(&name)).flatten() {
@@ -763,16 +802,9 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
             Err(s) => s,
         };
     }
-    // OBJECT_ATTRIBUTES.RootDirectory: the name is relative to that directory.
-    let root = unsafe { (*(oa as *const ObjectAttributes)).root_directory } as u64;
-    let path = if root != 0 {
-        let Some(crate::nt::objects::KernelObjectRef::File(dir)) = crate::nt::process::object(proc, root) else { return status::INVALID_HANDLE };
-        relative_path(&dir.current_path(), &name)
-    } else {
-        match vfs_path(&name) {
-            Some(p) => p,
-            None => return status::OBJECT_NAME_INVALID,
-        }
+    let path = match path_from(proc, root, &name) {
+        Ok(p) => p,
+        Err(s) => return s,
     };
     let _name = Naming::new(&path);
     let access = file_access(proc, &path, access);
@@ -1331,19 +1363,48 @@ pub fn query_directory(proc: &crate::sched::process::Process, f: &FileObject) ->
 
 /// NtQueryAttributesFile(ObjectAttributes*, FILE_BASIC_INFORMATION*).
 pub fn query_attributes(proc: &crate::sched::process::Process, oa: u64, out: u64) -> NtStatus {
-    let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
-    let Some(path) = vfs_path(&name) else { return status::OBJECT_NAME_INVALID };
-    if let Err(s) = crate::security::token::may_file(proc, &path, Op::Read) {
-        return s;
-    }
-    let Some((is_dir, _)) = stat(&path) else {
-        return if parent_exists(&path) { status::OBJECT_NAME_NOT_FOUND } else { status::OBJECT_PATH_NOT_FOUND };
+    let (path, is_dir, _) = match look_up(proc, oa) {
+        Ok(f) => f,
+        Err(s) => return s,
     };
     if !ptr_ok(out, 40) {
         return status::ACCESS_VIOLATION;
     }
     put_basic(out, is_dir, mtime_of(&path));
     status::SUCCESS
+}
+
+/// NtQueryFullAttributesFile(ObjectAttributes*, FILE_NETWORK_OPEN_INFORMATION*):
+/// its times, its sizes, then its attributes.
+pub fn query_full_attributes(proc: &crate::sched::process::Process, oa: u64, out: u64) -> NtStatus {
+    let (path, is_dir, size) = match look_up(proc, oa) {
+        Ok(f) => f,
+        Err(s) => return s,
+    };
+    if !ptr_ok(out, 56) {
+        return status::ACCESS_VIOLATION;
+    }
+    // (One that's open may be longer than the disk knows yet.)
+    let open = find_open(&path);
+    let size = if is_dir { 0 } else { open.as_ref().map_or(size, |s| s.file.len()) };
+    let t = open.map(|s| s.file.mtime()).filter(|&t| t != 0).unwrap_or_else(|| mtime_of(&path)) as u64;
+    let info = [t, t, t, t, size.next_multiple_of(4096), size, attributes(is_dir) as u64];
+    unsafe { core::ptr::write_unaligned(out as *mut [u64; 7], info) };
+    status::SUCCESS
+}
+
+/// The file ObjectAttributes names, for asking about it: its path, whether it's
+/// a folder, and its size.
+fn look_up(proc: &crate::sched::process::Process, oa: u64) -> Result<(String, bool, u64), NtStatus> {
+    let name = read_object_name(oa).ok_or(status::ACCESS_VIOLATION)?;
+    let root = unsafe { (*(oa as *const ObjectAttributes)).root_directory } as u64;
+    let path = path_from(proc, root, &name)?;
+    crate::security::token::may_file(proc, &path, Op::Read)?;
+    match stat(&path) {
+        Some((is_dir, size)) => Ok((path, is_dir, size)),
+        None if parent_exists(&path) => Err(status::OBJECT_NAME_NOT_FOUND),
+        None => Err(status::OBJECT_PATH_NOT_FOUND),
+    }
 }
 
 /// NtDeleteFile(ObjectAttributes*): a file, or an empty directory.

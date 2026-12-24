@@ -4,7 +4,7 @@
 //! (avrt.dll's AvSetMmThreadCharacteristics), whatever its process's class.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, AtomicU8, Ordering};
 
 use nt_abi::{priority, status, NtStatus};
 
@@ -93,8 +93,13 @@ pub fn set_thread(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u3
         return if length == 8 { crate::security::token::impersonate(proc, &t, info) } else { status::INFO_LENGTH_MISMATCH };
     }
     if !matches!(class, priority::THREAD_BASE_PRIORITY | priority::THREAD_MEDIA) {
-        // ntdll answers for the others itself.
-        return status::INVALID_INFO_CLASS;
+        // Hints (power throttling, memory and I/O priorities) and names, which
+        // nothing here goes by: taken, and said once each.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_or(1 << (class & 63), Ordering::Relaxed) & 1 << (class & 63) == 0 {
+            crate::serial_println!("[NT] pid {}: NtSetInformationThread class {} is taken and not kept", proc.pid, class);
+        }
+        return status::SUCCESS;
     }
     if length != 4 {
         return status::INFO_LENGTH_MISMATCH;

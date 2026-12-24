@@ -312,78 +312,6 @@ pub unsafe extern "system" fn RtlGetFullPathName_U(dos: *const u16, size: u32, o
 
 // -----| files, tokens, process |-----
 
-type CreateFile = unsafe extern "system" fn(*mut u64, u32, *const u8, *mut u8, *const i64, u32, u32, u32, u32, *const u8, u32) -> NtStatus;
-
-/// NtCreateFile: pipes by name (and the pipe folder) here, everything else
-/// in the kernel.
-#[no_mangle]
-pub unsafe extern "system" fn NtCreateFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, size: *const i64, file_attrs: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> NtStatus {
-    if !attrs.is_null() {
-        if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
-            if s == 0 {
-                unsafe { apply_inherit(handle, attrs) };
-            }
-            return s;
-        }
-    }
-    let raw: CreateFile = unsafe { core::mem::transmute(crate::VeilNtCreateFileRaw as *const ()) };
-    unsafe { raw(handle, access, attrs, iosb, size, file_attrs, share, disposition, options, ea, ea_len) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ZwCreateFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, size: *const i64, file_attrs: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> NtStatus {
-    unsafe { NtCreateFile(handle, access, attrs, iosb, size, file_attrs, share, disposition, options, ea, ea_len) }
-}
-
-/// NtOpenFile: NtCreateFile with FILE_OPEN.
-#[no_mangle]
-pub unsafe extern "system" fn NtOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
-    // Opening the named-pipe folder, or a nameless pipe through its server.
-    if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
-        if s == 0 {
-            unsafe { apply_inherit(handle, attrs) };
-        }
-        return s;
-    }
-    let create: CreateFile = unsafe { core::mem::transmute(crate::VeilNtCreateFileRaw as *const ()) };
-    unsafe { create(handle, access, attrs, iosb, core::ptr::null(), 0, share, 1, options, core::ptr::null(), 0) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ZwOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
-    unsafe { NtOpenFile(handle, access, attrs, iosb, share, options) }
-}
-
-/// NtQueryFullAttributesFile(attrs*, info*): FILE_NETWORK_OPEN_INFORMATION
-/// (times, sizes and attributes) of a file by name.
-#[no_mangle]
-pub unsafe extern "system" fn NtQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const SYNCHRONIZE: u32 = 0x10_0000;
-    const SHARE_ALL: u32 = 7;
-    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let query = stub!(NtQueryInformationFile: unsafe extern "system" fn(u64, *mut u8, *mut u8, u32, u32) -> NtStatus);
-    let close = stub!(NtClose: unsafe extern "system" fn(u64) -> NtStatus);
-    let mut file = 0u64;
-    let mut iosb = [0u64; 2];
-    let iosb = iosb.as_mut_ptr() as *mut u8;
-    unsafe {
-        let s = NtOpenFile(&mut file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, attrs, iosb, SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT);
-        if s != status::SUCCESS {
-            return s;
-        }
-        let s = query(file, iosb, info, 56, FILE_NETWORK_OPEN_INFORMATION);
-        close(file);
-        s
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ZwQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
-    unsafe { NtQueryFullAttributesFile(attrs, info) }
-}
-
 /// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*): an event
 /// set, a mutex released or a semaphore's count raised by one, then the wait.
 /// Two steps here: another thread can run between them.
@@ -448,33 +376,15 @@ unsafe fn pipe_attrs(attrs: *const u8) -> (u64, &'static [u16]) {
     }
 }
 
-fn is_pipe_folder(name: &[u16]) -> bool {
-    const FOLDER: &[u8] = b"\\Device\\NamedPipe\\";
-    name.len() == FOLDER.len() && name.iter().zip(FOLDER).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))
-}
-
-/// Handles this process holds that stand for the pipe folder (an event
-/// each): names relative to them are pipes.
-static PIPE_FOLDERS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-
-fn is_folder_handle(h: u64) -> bool {
-    h != 0 && PIPE_FOLDERS.iter().any(|f| f.load(core::sync::atomic::Ordering::Relaxed) == h)
-}
-
-/// The kernel's name for a pipe, "\\.\pipe\NAME" and a NUL, if `name` (under
-/// `root`) is one: relative to a pipe-folder handle, or under
-/// \Device\NamedPipe\ or \??\pipe\.
+/// The kernel's name for a pipe, "\\\\.\\pipe\\NAME" and a NUL, if `name` (under
+/// `root`) is one: relative to the pipe folder's handle, or under
+/// \\Device\\NamedPipe\\ or \\??\\pipe\\.
 fn pipe_full_name(root: u64, name: &[u16]) -> Option<[u16; 300]> {
     fn strip<'a>(n: &'a [u16], prefix: &[u8]) -> Option<&'a [u16]> {
         (n.len() > prefix.len() && n.iter().zip(prefix).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))).then(|| &n[prefix.len()..])
     }
-    let rest = if is_folder_handle(root) {
-        name
-    } else if root == 0 {
-        strip(name, b"\\Device\\NamedPipe\\").or_else(|| strip(name, b"\\??\\pipe\\"))?
-    } else {
-        return None;
-    };
+    // (The kernel sees to it that `root` is the folder's.)
+    let rest = if root != 0 { name } else { strip(name, b"\\Device\\NamedPipe\\").or_else(|| strip(name, b"\\??\\pipe\\"))? };
     if rest.is_empty() || rest.len() > 280 {
         return None;
     }
@@ -502,40 +412,6 @@ unsafe fn apply_inherit(handle: *mut u64, attrs: *const u8) {
     unsafe { set(*handle, 4, info.as_ptr(), 2) };
 }
 
-unsafe fn open_pipe(handle: *mut u64, access: u32, options: u32, attrs: *const u8) -> Option<NtStatus> {
-    let (root, name) = unsafe { pipe_attrs(attrs) };
-    let how = access as u64 | (options as u64) << 32;
-    const NULL_DEVICE: &[u8] = b"\\Device\\Null";
-    if root == 0 && name.len() == NULL_DEVICE.len() && name.iter().zip(NULL_DEVICE).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b)) {
-        return Some(unsafe { veil_pipe()(np::NUL, handle as u64, 0, 0) });
-    }
-    if is_pipe_folder(name) {
-        // Nothing to open: an event stands for the folder.
-        type CreateEvent = unsafe extern "system" fn(*mut u64, u32, *const u8, u32, u8) -> NtStatus;
-        let create: CreateEvent = unsafe { core::mem::transmute(crate::NtCreateEvent as *const ()) };
-        let s = unsafe { create(handle, 0x1F0003, core::ptr::null(), 0, 0) };
-        if s == 0 {
-            let h = unsafe { *handle };
-            if let Some(slot) = PIPE_FOLDERS.iter().find(|f| f.load(core::sync::atomic::Ordering::Relaxed) == 0) {
-                slot.store(h, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        return Some(s);
-    }
-    // A named pipe's client end.
-    if let Some(full) = pipe_full_name(root, name) {
-        return Some(unsafe { veil_pipe()(np::OPEN, full.as_ptr() as u64, handle as u64, how) });
-    }
-    if root != 0 && name.is_empty() {
-        let s = unsafe { veil_pipe()(np::OPEN_CLIENT_OF, root, handle as u64, how) };
-        // INVALID_HANDLE: the root wasn't a pipe, so it's an ordinary open.
-        if s != nt_abi::status::INVALID_HANDLE {
-            return Some(s);
-        }
-    }
-    None
-}
-
 /// Named (under the pipe folder, as the MSYS2 runtime makes its pipes) or
 /// nameless: then reached through this handle (NtOpenFile with it as root),
 /// as Rust's standard library makes its pipes.
@@ -545,6 +421,8 @@ pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, access: u3
     let full = pipe_full_name(root, name);
     let args = np::PipeCreate {
         name: full.as_ref().map_or(0, |f| f.as_ptr() as u64),
+        folder: if full.is_some() { root } else { 0 },
+        security: if attrs.is_null() { 0 } else { unsafe { core::ptr::read_unaligned(attrs.add(32) as *const u64) } },
         access,
         share,
         disposition,

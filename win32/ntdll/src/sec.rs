@@ -795,15 +795,6 @@ pub unsafe extern "system" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NtSta
 
 // -----| threads, transactions: accepted, or not offered |-----
 
-/// Priorities and impersonation are the kernel's; the rest is accepted.
-#[no_mangle]
-pub extern "system" fn NtSetInformationThread(thread: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
-    match class {
-        nt_abi::priority::THREAD_BASE_PRIORITY | nt_abi::priority::THREAD_MEDIA | nt_abi::token::THREAD_IMPERSONATION => veil(crate::VeilSetInformationThread as *const (), thread, class, info, len),
-        _ => status::SUCCESS,
-    }
-}
-
 /// Call one of the two system calls that set a thread's or a process's
 /// information.
 pub fn veil(call: *const (), object: u64, class: u32, info: *const u8, len: u32) -> NtStatus {

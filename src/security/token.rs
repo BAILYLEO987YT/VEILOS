@@ -643,7 +643,8 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN | sys::NT_ACCESS_CHECK => Ok(()),
         // Files by name: security::mode::require_access and nt/file.rs ask
         // `may_file`; the loader, `may_load`.
-        sys::NT_CREATE_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_QUERY_ATTRIBUTES_FILE | sys::NT_DELETE_FILE
+        sys::NT_CREATE_FILE | sys::NT_OPEN_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_QUERY_ATTRIBUTES_FILE
+        | sys::NT_QUERY_FULL_ATTRIBUTES_FILE | sys::NT_DELETE_FILE
         | sys::VEIL_LOAD_DLL | sys::VEIL_CREATE_PROCESS => Ok(()),
         // Processes and threads by number: nt/process.rs asks `open_process`.
         sys::NT_OPEN_PROCESS | sys::NT_OPEN_THREAD => Ok(()),

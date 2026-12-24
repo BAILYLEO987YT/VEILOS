@@ -501,6 +501,9 @@ pub enum KernelObjectRef {
     Job(Arc<crate::nt::job::JobHandle>),
     /// The NUL device: reads end at once, writes go nowhere.
     Null,
+    /// The folder every named pipe is in (\Device\NamedPipe\): names
+    /// relative to it are pipes'.
+    PipeFolder,
     /// A Winsock socket (nt/socket.rs).
     Socket(Arc<crate::nt::socket::SocketObj>),
     /// A console screen buffer: a console's output side (console.rs).
@@ -534,7 +537,7 @@ impl KernelObjectRef {
             Self::Thread(_)    => ObjectType::Thread,
             Self::Pipe(_)      => ObjectType::File,
             Self::Port(_)      => ObjectType::IoCompletion,
-            Self::Null         => ObjectType::File,
+            Self::Null | Self::PipeFolder => ObjectType::File,
             Self::Socket(_)    => ObjectType::File,
             Self::ConsoleBuffer(_) => ObjectType::Console,
             Self::Directory(_) => ObjectType::Directory,
@@ -1329,7 +1332,7 @@ impl KernelObjectRef {
             ($($kind:ident)*) => {
                 match (self, other) {
                     $((Self::$kind(a), Self::$kind(b)) => Arc::ptr_eq(a, b),)*
-                    (Self::Null, Self::Null) => true,
+                    (Self::Null, Self::Null) | (Self::PipeFolder, Self::PipeFolder) => true,
                     _ => false,
                 }
             };

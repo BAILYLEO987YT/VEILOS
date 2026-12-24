@@ -586,7 +586,7 @@ mod alloc_free {
 // Owned per thread, and recursive: the kernel keeps the count.
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateMutexExW(_sa: usize, name: *const u16, flags: u32, access: u32) -> Handle {
+pub unsafe extern "system" fn CreateMutexExW(sa: usize, name: *const u16, flags: u32, access: u32) -> Handle {
     if let Some(found) = crate::named_existing(name, crate::KIND_MUTEX) {
         return found;
     }
@@ -598,8 +598,7 @@ pub unsafe extern "system" fn CreateMutexExW(_sa: usize, name: *const u16, flags
         fail(s);
         return 0;
     }
-    crate::name_new(h, name, crate::KIND_MUTEX);
-    h
+    crate::name_new(h, name, crate::KIND_MUTEX, sa)
 }
 
 #[no_mangle]

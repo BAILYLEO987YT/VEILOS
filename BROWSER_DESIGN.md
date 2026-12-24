@@ -54,7 +54,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 11 | **Done.** `CreateDIBSection` ignored its section argument. Chromium's software compositor shares pixels between processes this way, so windows would have stayed blank. | `win32/tests/w48` (`view1.exe`) | B4 |
 | 12 | Half done. Image pages are shared between processes now, until one is written to (`nt/demand.rs`). COM still has no classes; it names each that's asked for. Chrome goes without: sound devices, the network list, the firewall, virtual desktops, touch gestures and input methods. | The rig's logs, `[COM]` | B4, B5 |
 | 13 | **Done.** File locks and sharing modes, `ReplaceFileW`, folder watching, job objects and priorities are real (`nt/locks.rs`, `watch.rs`, `job.rs`, `priority.rs`). Threads can be stopped, and their registers read and changed (`nt/suspend.rs`). | `file1.exe`, `job1.exe` (`win32/tests/w50`), `prio1.exe` (`w53`), `thread1.exe` (`w62`) | B5, B6 |
-| 14 | Half done. Chromium's sandbox patches system call stubs that it knows by their bytes. `ntdll`'s are Windows 10's now, byte for byte. But `NtCreateFile`, `NtOpenFile`, `NtQueryFullAttributesFile` and `NtSetInformationThread` aren't stubs: `ntdll` does part of their work (pipes, the NUL device) before it calls the kernel. | Seen: the broker reads 32 bytes of the child's `NtCreateFile`, then ends the child (error 40). `thread1.exe` checks the others | B6 |
+| 14 | **Done.** Chromium's sandbox patches system call stubs that it knows by their bytes. `ntdll`'s are Windows 10's now, byte for byte, and `NtCreateFile`, `NtOpenFile`, `NtQueryFullAttributesFile` and `NtSetInformationThread` are stubs too: `ntdll` used to do part of their work (pipes, the NUL device), which the kernel does now. | Seen: the broker read 32 bytes of the child's `NtCreateFile`, then ended the child (error 40). Now it patches them, and the child runs. `thread1.exe` checks 24 of them | B6 |
 | 15 | **Done.** `brave.exe` and `content_shell.exe` weren't in Security Mode's W^X exemptions (`chrome.exe` and `msedge.exe` were) | `security/mode.rs` | B1 |
 | 16 | **Done.** `CommandLineToArgvW` wasn't found under the API set Chromium asks (`api-ms-win-downlevel-shell32`), which it takes for an empty command line: `--no-sandbox` and every other switch was dropped without a word. | `page1.exe` | B3 |
 | 17 | **Done.** `NtQueryObject` knew only a handle's flags. Chrome's children check that the shared memory they're given is a `Section`, and ended themselves. | `page1.exe` | B3 |
@@ -122,12 +122,15 @@ Stricter than Windows, on purpose: a program of lower integrity can't end one of
 What doesn't hold yet, or isn't there:
 
 - An access list on a file fails to be set, as before, so Chrome says it can't give its network process its folders. What a sandbox may do to a file goes by whose the file is.
-- Access lists given to `CreateEvent` and the like by Win32's calls are dropped, and the object gets its maker's default one. Those given to `ntdll`'s calls are kept. Only confined processes are held to any of them.
+- Access lists given to named events, mutexes, semaphores and pipes as they're made are kept, but only confined processes are held to them. A job's, a section's made by Win32's calls and an existing object's aren't.
 - A registry key's handle doesn't say what it's for, so a confined process is checked at each use, more strictly than on Windows.
 - AppContainer tokens fail, and mitigation policies are still accepted without being kept (`SetProcessMitigationPolicy`): that's a false success, and has to go before Chrome is offered with its sandbox.
 - AVX's upper halves aren't in a thread's context (asking fails), nor hardware breakpoints.
 
-**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`): it makes its tokens, job and desktop, and starts its GPU and network processes with them. It then ends them, because of what's left of #14.
+**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`): it makes its tokens, job and desktop, starts its GPU and network processes with them, patches their system calls, and they run. As they give up what's left of their rights they end themselves, for two reasons:
+
+- **7010:** closing the handles they don't need. They can't list them.
+- **7011:** turning on mitigation policies. Which one fails isn't known yet: no system call is made in between.
 
 ## Risks
 

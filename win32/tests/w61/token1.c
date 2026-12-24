@@ -283,6 +283,7 @@ static void locked(void) {
     check("open an event by name", (e = open_event(0x100000)) == 5, e);
     h = CreateEventW(0, 1, 0, EVENT);
     check("take its name", !h || GetLastError() != 183, (U64)h);
+    check("open an event that's for everybody", (e = !OpenEventW(2, 0, L"token1-open") ? GetLastError() : 0) == 5, e);
     check("connect to a pipe", (e = open_file(PIPE, 0xC0000000, 3)) == 5, e);
     check("make a socket", make_socket(), 0);
     check("make a desktop", make_desktop(), 0);
@@ -346,6 +347,11 @@ static void low(void) {
     check("set it", (e = open_event(2)) == 5, e);
     check("its own event", (h = CreateEventW(0, 1, 0, L"token1-low")) != 0, GetLastError());
     CloseHandle(h);
+    // What was made for lower levels too, by its maker's word.
+    check("an event for everybody", (h = OpenEventW(2, 0, L"token1-open")) != 0 && SetEvent(h), GetLastError());
+    CloseHandle(h);
+    check("a pipe for everybody", !(e = open_file(L"\\\\.\\pipe\\token1-open", 0xC0000000, 3)), e);
+    check("the parent's own pipe", (e = open_file(PIPE, 0xC0000000, 3)) == 5, e);
     check("back to medium", !set_level(token, 0x2000), 0);
     check("down to untrusted", set_level(token, 0), GetLastError());
     check("... it is", level_of(token) == 0, level_of(token));
@@ -463,6 +469,14 @@ void start_(void) {
     check("make a socket", !(e = make_socket()), e);
     check("make a desktop", !(e = make_desktop()), e);
 
+    // The same, for everybody: down to low integrity.
+    void *sd = 0;
+    check("a descriptor", ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", 1, &sd, 0), GetLastError());
+    U64 everybody[3] = {24, (U64)sd, 0};
+    H open_to_all = CreateEventW(everybody, 1, 0, L"token1-open");
+    check("an event for everybody", open_to_all != 0, GetLastError());
+    check("a pipe for everybody", CreateNamedPipeW(L"\\\\.\\pipe\\token1-open", 3, 0, 255, 512, 512, 0, everybody) != BAD, GetLastError());
+
     // What a token says.
     Sid world = make_sid(1, 1, 0, 0), users = make_sid(5, 2, 32, 545), nobody = make_sid(0, 1, 0, 0), restricted = make_sid(5, 1, 12, 0), admins = make_sid(5, 2, 32, 544);
     check("the process's token", OpenProcessToken(ME, 0xF01FF, &token), GetLastError());
@@ -542,6 +556,7 @@ void start_(void) {
     check("the file is as it was", (h = CreateFileW(SECRET, 0x80000000, 7, 0, 3, 0, 0)) != BAD && ReadFile(h, buffer, 6, &got, 0) && got == 6 && *(U32 *)buffer == *(U32 *)secret, got);
     CloseHandle(h);
     check("nothing was made", (e = attributes(MADE)) == 2, e);
+    check("... but the one for everybody was", WaitForSingleObject(open_to_all, 0) == 0, 0);
     check("the event wasn't set", WaitForSingleObject(event, 0) == 258, 0);
     CloseHandle(file);
     DeleteFileW(SECRET);

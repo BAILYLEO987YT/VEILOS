@@ -130,6 +130,7 @@ static const char *const STUBS[] = {
     "NtClose", "NtReadFile", "NtWriteFile", "NtCreateSection", "NtOpenSection", "NtMapViewOfSection", "NtUnmapViewOfSection", "NtSetInformationFile", "NtQueryAttributesFile",
     "NtOpenProcess", "NtOpenThread", "NtOpenProcessToken", "NtOpenProcessTokenEx", "NtOpenThreadToken", "NtOpenThreadTokenEx", "NtProtectVirtualMemory",
     "NtAllocateVirtualMemory", "NtDuplicateObject", "NtSuspendThread", "NtTerminateThread",
+    "NtCreateFile", "NtOpenFile", "NtQueryFullAttributesFile", "NtSetInformationThread",
 };
 static void stubs(void) {
     // B8's number apart, Windows 10's, to the end of the function.

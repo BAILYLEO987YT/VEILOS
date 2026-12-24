@@ -524,11 +524,15 @@ pub fn create_directory(proc: &Process, out: u64, access: u64, attrs: u64) -> Nt
     })
 }
 
-/// VEIL_NAME_OBJECT(handle, name*, kind): give the object at `handle` a name.
-pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64) -> NtStatus {
+/// VEIL_NAME_OBJECT(handle, name*, kind, descriptor*): give the object at
+/// `handle` a name, and say who may open it.
+pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64, descriptor: u64) -> NtStatus {
     let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
     let Some(obj) = crate::nt::process::object(proc, h) else { return status::INVALID_HANDLE };
-    let descriptor = token::effective(proc).default_descriptor();
+    let descriptor = match token::descriptor_for_new(proc, descriptor) {
+        Ok(d) => d,
+        Err(s) => return s,
+    };
     let mut table = NAMED.lock();
     table.retain(|_, (_, o, _)| still_held(o));
     // A sandbox doesn't take a name others may be using.

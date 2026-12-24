@@ -76,7 +76,7 @@ const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     pub(crate) fn VeilReg(call: *mut nt_abi::reg::RegCall) -> i32;
-    pub(crate) fn VeilNameObject(h: Handle, name: *const u16, kind: u64) -> i32;
+    pub(crate) fn VeilNameObject(h: Handle, name: *const u16, kind: u64, descriptor: u64) -> i32;
     pub(crate) fn VeilOpenNamed(name: *const u16, kind: u64, out: *mut Handle, access: u64) -> i32;
     pub(crate) fn VeilWaitAddress(addr: u64, compare: u64, size: u64, ms: u64) -> i32;
     pub(crate) fn VeilWakeAddress(addr: u64) -> i32;
@@ -249,11 +249,24 @@ pub(crate) fn named_existing(name: *const u16, kind: u64) -> Option<Handle> {
     }
 }
 
-pub(crate) fn name_new(h: Handle, name: *const u16, kind: u64) {
+/// The SECURITY_DESCRIPTOR in a SECURITY_ATTRIBUTES (0: neither).
+pub(crate) fn descriptor_in(attributes: usize) -> u64 {
+    if attributes == 0 { 0 } else { unsafe { *((attributes + 8) as *const u64) } }
+}
+
+/// Name the object just made at `h`, for whom `attributes` says: `h`, or 0
+/// (and it's closed) if that can't be done.
+pub(crate) fn name_new(h: Handle, name: *const u16, kind: u64, attributes: usize) -> Handle {
     if !name.is_null() {
-        unsafe { VeilNameObject(h, name, kind) };
+        let s = unsafe { VeilNameObject(h, name, kind, descriptor_in(attributes)) };
+        if s != status::SUCCESS {
+            CloseHandle(h);
+            fail(s);
+            return 0;
+        }
     }
     SetLastError(0);
+    h
 }
 
 pub(crate) fn open_named(name: *const u16, kind: u64, access: u32) -> Handle {

@@ -78,6 +78,16 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             trace_name(&proc, "open", a2, r);
             r
         }
+        sys::NT_OPEN_FILE => {
+            let r = crate::nt::file::open_file(&proc, a0, a1, a2, a3);
+            trace_name(&proc, "open", a2, r);
+            r
+        }
+        sys::NT_QUERY_FULL_ATTRIBUTES_FILE => {
+            let r = crate::nt::file::query_full_attributes(&proc, a0, a1);
+            trace_name(&proc, "full attributes", a0, r);
+            r
+        }
         sys::NT_QUERY_INFORMATION_FILE => {
             let class = stack(4).unwrap_or(0) as u32;
             let r = match crate::nt::pipe::query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
@@ -267,7 +277,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
         sys::VEIL_REG => crate::nt::registry::call(proc.pid, a0, &|own, write| crate::security::token::may_key(&proc, own, write)),
-        sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2),
+        sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2, a3),
         sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2, a3 as u32),
         sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
         sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(&proc, a0),
