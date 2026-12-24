@@ -662,8 +662,8 @@ def by_size(rows):
     rows = rows[len(rows) // 4:]
     xs = [r["cycle"] for r in rows]
     found = []
-    for name in sorted((n for n in rows[0] if n[0] == "b" and n[1:].isdigit()), key=lambda n: int(n[1:])):
-        k, _ = trend(xs, [r[name] for r in rows])
+    for name in sorted((n for n in set().union(*rows) if n[0] == "b" and n[1:].isdigit()), key=lambda n: int(n[1:])):
+        k, _ = trend(xs, [r.get(name, 0) for r in rows])
         if abs(k) >= 0.02:
             found.append("%s B: %+.2f" % (name[1:], k))
     return found
