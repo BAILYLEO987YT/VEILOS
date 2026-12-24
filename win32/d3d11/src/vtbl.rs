@@ -49,6 +49,33 @@ pub const IID_ID3D11CLASSLINKAGE: Guid = Guid(0xddf57cba, 0x9543, 0x46e4, [0xa1,
 pub const IID_ID3D11COMMANDLIST: Guid = Guid(0xa24bc4d1, 0x769e, 0x43f7, [0x80, 0x13, 0x98, 0xff, 0x56, 0x6c, 0x18, 0xe2]);
 pub const IID_ID3D11DEVICECONTEXT: Guid = Guid(0xc0bfa96c, 0xe089, 0x44fb, [0x8e, 0xaf, 0x26, 0xf8, 0x79, 0x61, 0x90, 0xda]);
 pub const IID_ID3D11DEVICE: Guid = Guid(0xdb6f6ddb, 0xac77, 0x4e88, [0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40]);
+pub const IID_ID3D10DEVICECHILD: Guid = Guid(0x9b7e4c00, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10DEPTHSTENCILSTATE: Guid = Guid(0x2b4b1cc8, 0xa4ad, 0x41f8, [0x83, 0x22, 0xca, 0x86, 0xfc, 0x3e, 0xc6, 0x75]);
+pub const IID_ID3D10BLENDSTATE: Guid = Guid(0xedad8d19, 0x8a35, 0x4d6d, [0x85, 0x66, 0x2e, 0xa2, 0x76, 0xcd, 0xe1, 0x61]);
+pub const IID_ID3D10RASTERIZERSTATE: Guid = Guid(0xa2a07292, 0x89af, 0x4345, [0xbe, 0x2e, 0xc5, 0x3d, 0x9f, 0xbb, 0x6e, 0x9f]);
+pub const IID_ID3D10RESOURCE: Guid = Guid(0x9b7e4c01, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10BUFFER: Guid = Guid(0x9b7e4c02, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10TEXTURE1D: Guid = Guid(0x9b7e4c03, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10TEXTURE2D: Guid = Guid(0x9b7e4c04, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10TEXTURE3D: Guid = Guid(0x9b7e4c05, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10VIEW: Guid = Guid(0xc902b03f, 0x60a7, 0x49ba, [0x99, 0x36, 0x2a, 0x3a, 0xb3, 0x7a, 0x7e, 0x33]);
+pub const IID_ID3D10SHADERRESOURCEVIEW: Guid = Guid(0x9b7e4c07, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10RENDERTARGETVIEW: Guid = Guid(0x9b7e4c08, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10DEPTHSTENCILVIEW: Guid = Guid(0x9b7e4c09, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10VERTEXSHADER: Guid = Guid(0x9b7e4c0a, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10GEOMETRYSHADER: Guid = Guid(0x6316be88, 0x54cd, 0x4040, [0xab, 0x44, 0x20, 0x46, 0x1b, 0xc8, 0x1f, 0x68]);
+pub const IID_ID3D10PIXELSHADER: Guid = Guid(0x4968b601, 0x9d00, 0x4cde, [0x83, 0x46, 0x8e, 0x7f, 0x67, 0x58, 0x19, 0xb6]);
+pub const IID_ID3D10INPUTLAYOUT: Guid = Guid(0x9b7e4c0b, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10SAMPLERSTATE: Guid = Guid(0x9b7e4c0c, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10ASYNCHRONOUS: Guid = Guid(0x9b7e4c0d, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10QUERY: Guid = Guid(0x9b7e4c0e, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10PREDICATE: Guid = Guid(0x9b7e4c10, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10COUNTER: Guid = Guid(0x9b7e4c11, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10DEVICE: Guid = Guid(0x9b7e4c0f, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10MULTITHREAD: Guid = Guid(0x9b7e4e00, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10BLENDSTATE1: Guid = Guid(0xedad8d99, 0x8a35, 0x4d6d, [0x85, 0x66, 0x2e, 0xa2, 0x76, 0xcd, 0xe1, 0x61]);
+pub const IID_ID3D10SHADERRESOURCEVIEW1: Guid = Guid(0x9b7e4c87, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+pub const IID_ID3D10DEVICE1: Guid = Guid(0x9b7e4c8f, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
 
 pub static IDXGIOBJECT: Vtbl<7> = Vtbl([
     crate::com::Unk_QueryInterface as *const (),
@@ -173,7 +200,7 @@ pub static IDXGISWAPCHAIN: Vtbl<18> = Vtbl([
     crate::com::DxObj_SetPrivateDataInterface as *const (),
     crate::com::DxObj_GetPrivateData as *const (),
     crate::com::DxObj_GetParent as *const (),
-    crate::com::DxSub_GetDevice as *const (),
+    crate::dxgi::SC_GetDevice as *const (),
     crate::dxgi::SC_Present as *const (),
     crate::dxgi::SC_GetBuffer as *const (),
     crate::dxgi::SC_SetFullscreenState as *const (),
@@ -194,7 +221,7 @@ pub static IDXGISWAPCHAIN1: Vtbl<29> = Vtbl([
     crate::com::DxObj_SetPrivateDataInterface as *const (),
     crate::com::DxObj_GetPrivateData as *const (),
     crate::com::DxObj_GetParent as *const (),
-    crate::com::DxSub_GetDevice as *const (),
+    crate::dxgi::SC_GetDevice as *const (),
     crate::dxgi::SC_Present as *const (),
     crate::dxgi::SC_GetBuffer as *const (),
     crate::dxgi::SC_SetFullscreenState as *const (),
@@ -796,6 +823,523 @@ pub static ID3D11DEVICE: Vtbl<43> = Vtbl([
     crate::device::Dev_GetExceptionMode as *const (),
 ]);
 
+pub static ID3D10DEVICECHILD: Vtbl<7> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+]);
+
+pub static ID3D10DEPTHSTENCILSTATE: Vtbl<8> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XDSS_GetDesc as *const (),
+]);
+
+pub static ID3D10BLENDSTATE: Vtbl<8> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XBS_GetDesc as *const (),
+]);
+
+pub static ID3D10RASTERIZERSTATE: Vtbl<8> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XRS_GetDesc as *const (),
+]);
+
+pub static ID3D10RESOURCE: Vtbl<10> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XRes_GetType as *const (),
+    crate::ten::XRes_SetEvictionPriority as *const (),
+    crate::ten::XRes_GetEvictionPriority as *const (),
+]);
+
+pub static ID3D10BUFFER: Vtbl<13> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XRes_GetType as *const (),
+    crate::ten::XRes_SetEvictionPriority as *const (),
+    crate::ten::XRes_GetEvictionPriority as *const (),
+    crate::ten::XBuf_Map as *const (),
+    crate::ten::XBuf_Unmap as *const (),
+    crate::ten::XBuf_GetDesc as *const (),
+]);
+
+pub static ID3D10TEXTURE1D: Vtbl<13> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XRes_GetType as *const (),
+    crate::ten::XRes_SetEvictionPriority as *const (),
+    crate::ten::XRes_GetEvictionPriority as *const (),
+    crate::ten::XT1_Map as *const (),
+    crate::ten::XT1_Unmap as *const (),
+    crate::ten::XT1_GetDesc as *const (),
+]);
+
+pub static ID3D10TEXTURE2D: Vtbl<13> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XRes_GetType as *const (),
+    crate::ten::XRes_SetEvictionPriority as *const (),
+    crate::ten::XRes_GetEvictionPriority as *const (),
+    crate::ten::XT2_Map as *const (),
+    crate::ten::XT2_Unmap as *const (),
+    crate::ten::XT2_GetDesc as *const (),
+]);
+
+pub static ID3D10TEXTURE3D: Vtbl<13> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XRes_GetType as *const (),
+    crate::ten::XRes_SetEvictionPriority as *const (),
+    crate::ten::XRes_GetEvictionPriority as *const (),
+    crate::ten::XT3_Map as *const (),
+    crate::ten::XT3_Unmap as *const (),
+    crate::ten::XT3_GetDesc as *const (),
+]);
+
+pub static ID3D10VIEW: Vtbl<8> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XView_GetResource as *const (),
+]);
+
+pub static ID3D10SHADERRESOURCEVIEW: Vtbl<9> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XView_GetResource as *const (),
+    crate::ten::XSRV_GetDesc as *const (),
+]);
+
+pub static ID3D10RENDERTARGETVIEW: Vtbl<9> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XView_GetResource as *const (),
+    crate::ten::XRTV_GetDesc as *const (),
+]);
+
+pub static ID3D10DEPTHSTENCILVIEW: Vtbl<9> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XView_GetResource as *const (),
+    crate::ten::XDSV_GetDesc as *const (),
+]);
+
+pub static ID3D10VERTEXSHADER: Vtbl<7> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+]);
+
+pub static ID3D10GEOMETRYSHADER: Vtbl<7> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+]);
+
+pub static ID3D10PIXELSHADER: Vtbl<7> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+]);
+
+pub static ID3D10INPUTLAYOUT: Vtbl<7> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+]);
+
+pub static ID3D10SAMPLERSTATE: Vtbl<8> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XSamp_GetDesc as *const (),
+]);
+
+pub static ID3D10ASYNCHRONOUS: Vtbl<11> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XAsync_Begin as *const (),
+    crate::ten::XAsync_End as *const (),
+    crate::ten::XAsync_GetData as *const (),
+    crate::ten::XAsync_GetDataSize as *const (),
+]);
+
+pub static ID3D10QUERY: Vtbl<12> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XAsync_Begin as *const (),
+    crate::ten::XAsync_End as *const (),
+    crate::ten::XAsync_GetData as *const (),
+    crate::ten::XAsync_GetDataSize as *const (),
+    crate::ten::XQuery_GetDesc as *const (),
+]);
+
+pub static ID3D10PREDICATE: Vtbl<12> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XAsync_Begin as *const (),
+    crate::ten::XAsync_End as *const (),
+    crate::ten::XAsync_GetData as *const (),
+    crate::ten::XAsync_GetDataSize as *const (),
+    crate::ten::XQuery_GetDesc as *const (),
+]);
+
+pub static ID3D10COUNTER: Vtbl<12> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XAsync_Begin as *const (),
+    crate::ten::XAsync_End as *const (),
+    crate::ten::XAsync_GetData as *const (),
+    crate::ten::XAsync_GetDataSize as *const (),
+    stub_XCtr_GetDesc as *const (),
+]);
+
+pub static ID3D10DEVICE: Vtbl<98> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XDev_VSSetConstantBuffers as *const (),
+    crate::ten::XDev_PSSetShaderResources as *const (),
+    crate::ten::XDev_PSSetShader as *const (),
+    crate::ten::XDev_PSSetSamplers as *const (),
+    crate::ten::XDev_VSSetShader as *const (),
+    crate::ten::XDev_DrawIndexed as *const (),
+    crate::ten::XDev_Draw as *const (),
+    crate::ten::XDev_PSSetConstantBuffers as *const (),
+    crate::ten::XDev_IASetInputLayout as *const (),
+    crate::ten::XDev_IASetVertexBuffers as *const (),
+    crate::ten::XDev_IASetIndexBuffer as *const (),
+    crate::ten::XDev_DrawIndexedInstanced as *const (),
+    crate::ten::XDev_DrawInstanced as *const (),
+    crate::ten::XDev_GSSetConstantBuffers as *const (),
+    crate::ten::XDev_GSSetShader as *const (),
+    crate::ten::XDev_IASetPrimitiveTopology as *const (),
+    crate::ten::XDev_VSSetShaderResources as *const (),
+    crate::ten::XDev_VSSetSamplers as *const (),
+    crate::ten::XDev_SetPredication as *const (),
+    crate::ten::XDev_GSSetShaderResources as *const (),
+    crate::ten::XDev_GSSetSamplers as *const (),
+    crate::ten::XDev_OMSetRenderTargets as *const (),
+    crate::ten::XDev_OMSetBlendState as *const (),
+    crate::ten::XDev_OMSetDepthStencilState as *const (),
+    crate::ten::XDev_SOSetTargets as *const (),
+    crate::ten::XDev_DrawAuto as *const (),
+    crate::ten::XDev_RSSetState as *const (),
+    crate::ten::XDev_RSSetViewports as *const (),
+    crate::ten::XDev_RSSetScissorRects as *const (),
+    crate::ten::XDev_CopySubresourceRegion as *const (),
+    crate::ten::XDev_CopyResource as *const (),
+    crate::ten::XDev_UpdateSubresource as *const (),
+    crate::ten::XDev_ClearRenderTargetView as *const (),
+    crate::ten::XDev_ClearDepthStencilView as *const (),
+    crate::ten::XDev_GenerateMips as *const (),
+    crate::ten::XDev_ResolveSubresource as *const (),
+    crate::ten::XDev_VSGetConstantBuffers as *const (),
+    crate::ten::XDev_PSGetShaderResources as *const (),
+    crate::ten::XDev_PSGetShader as *const (),
+    crate::ten::XDev_PSGetSamplers as *const (),
+    crate::ten::XDev_VSGetShader as *const (),
+    crate::ten::XDev_PSGetConstantBuffers as *const (),
+    crate::ten::XDev_IAGetInputLayout as *const (),
+    crate::ten::XDev_IAGetVertexBuffers as *const (),
+    crate::ten::XDev_IAGetIndexBuffer as *const (),
+    crate::ten::XDev_GSGetConstantBuffers as *const (),
+    crate::ten::XDev_GSGetShader as *const (),
+    crate::ten::XDev_IAGetPrimitiveTopology as *const (),
+    crate::ten::XDev_VSGetShaderResources as *const (),
+    crate::ten::XDev_VSGetSamplers as *const (),
+    crate::ten::XDev_GetPredication as *const (),
+    crate::ten::XDev_GSGetShaderResources as *const (),
+    crate::ten::XDev_GSGetSamplers as *const (),
+    crate::ten::XDev_OMGetRenderTargets as *const (),
+    crate::ten::XDev_OMGetBlendState as *const (),
+    crate::ten::XDev_OMGetDepthStencilState as *const (),
+    crate::ten::XDev_SOGetTargets as *const (),
+    crate::ten::XDev_RSGetState as *const (),
+    crate::ten::XDev_RSGetViewports as *const (),
+    crate::ten::XDev_RSGetScissorRects as *const (),
+    crate::ten::XDev_GetDeviceRemovedReason as *const (),
+    crate::ten::XDev_SetExceptionMode as *const (),
+    crate::ten::XDev_GetExceptionMode as *const (),
+    crate::ten::XDev_GetPrivateData as *const (),
+    crate::ten::XDev_SetPrivateData as *const (),
+    crate::ten::XDev_SetPrivateDataInterface as *const (),
+    crate::ten::XDev_ClearState as *const (),
+    crate::ten::XDev_Flush as *const (),
+    crate::ten::XDev_CreateBuffer as *const (),
+    crate::ten::XDev_CreateTexture1D as *const (),
+    crate::ten::XDev_CreateTexture2D as *const (),
+    crate::ten::XDev_CreateTexture3D as *const (),
+    crate::ten::XDev_CreateShaderResourceView as *const (),
+    crate::ten::XDev_CreateRenderTargetView as *const (),
+    crate::ten::XDev_CreateDepthStencilView as *const (),
+    crate::ten::XDev_CreateInputLayout as *const (),
+    crate::ten::XDev_CreateVertexShader as *const (),
+    crate::ten::XDev_CreateGeometryShader as *const (),
+    crate::ten::XDev_CreateGeometryShaderWithStreamOutput as *const (),
+    crate::ten::XDev_CreatePixelShader as *const (),
+    crate::ten::XDev_CreateBlendState as *const (),
+    crate::ten::XDev_CreateDepthStencilState as *const (),
+    crate::ten::XDev_CreateRasterizerState as *const (),
+    crate::ten::XDev_CreateSamplerState as *const (),
+    crate::ten::XDev_CreateQuery as *const (),
+    crate::ten::XDev_CreatePredicate as *const (),
+    stub_XDev_CreateCounter as *const (),
+    crate::ten::XDev_CheckFormatSupport as *const (),
+    crate::ten::XDev_CheckMultisampleQualityLevels as *const (),
+    crate::ten::XDev_CheckCounterInfo as *const (),
+    stub_XDev_CheckCounter as *const (),
+    crate::ten::XDev_GetCreationFlags as *const (),
+    stub_XDev_OpenSharedResource as *const (),
+    crate::ten::XDev_SetTextFilterSize as *const (),
+    crate::ten::XDev_GetTextFilterSize as *const (),
+]);
+
+pub static ID3D10MULTITHREAD: Vtbl<7> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XMT_Enter as *const (),
+    crate::ten::XMT_Leave as *const (),
+    crate::ten::XMT_SetMultithreadProtected as *const (),
+    crate::ten::XMT_GetMultithreadProtected as *const (),
+]);
+
+pub static ID3D10BLENDSTATE1: Vtbl<9> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XBS_GetDesc as *const (),
+    crate::ten::XBS1_GetDesc1 as *const (),
+]);
+
+pub static ID3D10SHADERRESOURCEVIEW1: Vtbl<10> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XChild_GetDevice as *const (),
+    crate::com::Child_GetPrivateData as *const (),
+    crate::com::Child_SetPrivateData as *const (),
+    crate::com::Child_SetPrivateDataInterface as *const (),
+    crate::ten::XView_GetResource as *const (),
+    crate::ten::XSRV_GetDesc as *const (),
+    crate::ten::XSRV1_GetDesc1 as *const (),
+]);
+
+pub static ID3D10DEVICE1: Vtbl<101> = Vtbl([
+    crate::com::Unk_QueryInterface as *const (),
+    crate::com::Unk_AddRef as *const (),
+    crate::com::Unk_Release as *const (),
+    crate::ten::XDev_VSSetConstantBuffers as *const (),
+    crate::ten::XDev_PSSetShaderResources as *const (),
+    crate::ten::XDev_PSSetShader as *const (),
+    crate::ten::XDev_PSSetSamplers as *const (),
+    crate::ten::XDev_VSSetShader as *const (),
+    crate::ten::XDev_DrawIndexed as *const (),
+    crate::ten::XDev_Draw as *const (),
+    crate::ten::XDev_PSSetConstantBuffers as *const (),
+    crate::ten::XDev_IASetInputLayout as *const (),
+    crate::ten::XDev_IASetVertexBuffers as *const (),
+    crate::ten::XDev_IASetIndexBuffer as *const (),
+    crate::ten::XDev_DrawIndexedInstanced as *const (),
+    crate::ten::XDev_DrawInstanced as *const (),
+    crate::ten::XDev_GSSetConstantBuffers as *const (),
+    crate::ten::XDev_GSSetShader as *const (),
+    crate::ten::XDev_IASetPrimitiveTopology as *const (),
+    crate::ten::XDev_VSSetShaderResources as *const (),
+    crate::ten::XDev_VSSetSamplers as *const (),
+    crate::ten::XDev_SetPredication as *const (),
+    crate::ten::XDev_GSSetShaderResources as *const (),
+    crate::ten::XDev_GSSetSamplers as *const (),
+    crate::ten::XDev_OMSetRenderTargets as *const (),
+    crate::ten::XDev_OMSetBlendState as *const (),
+    crate::ten::XDev_OMSetDepthStencilState as *const (),
+    crate::ten::XDev_SOSetTargets as *const (),
+    crate::ten::XDev_DrawAuto as *const (),
+    crate::ten::XDev_RSSetState as *const (),
+    crate::ten::XDev_RSSetViewports as *const (),
+    crate::ten::XDev_RSSetScissorRects as *const (),
+    crate::ten::XDev_CopySubresourceRegion as *const (),
+    crate::ten::XDev_CopyResource as *const (),
+    crate::ten::XDev_UpdateSubresource as *const (),
+    crate::ten::XDev_ClearRenderTargetView as *const (),
+    crate::ten::XDev_ClearDepthStencilView as *const (),
+    crate::ten::XDev_GenerateMips as *const (),
+    crate::ten::XDev_ResolveSubresource as *const (),
+    crate::ten::XDev_VSGetConstantBuffers as *const (),
+    crate::ten::XDev_PSGetShaderResources as *const (),
+    crate::ten::XDev_PSGetShader as *const (),
+    crate::ten::XDev_PSGetSamplers as *const (),
+    crate::ten::XDev_VSGetShader as *const (),
+    crate::ten::XDev_PSGetConstantBuffers as *const (),
+    crate::ten::XDev_IAGetInputLayout as *const (),
+    crate::ten::XDev_IAGetVertexBuffers as *const (),
+    crate::ten::XDev_IAGetIndexBuffer as *const (),
+    crate::ten::XDev_GSGetConstantBuffers as *const (),
+    crate::ten::XDev_GSGetShader as *const (),
+    crate::ten::XDev_IAGetPrimitiveTopology as *const (),
+    crate::ten::XDev_VSGetShaderResources as *const (),
+    crate::ten::XDev_VSGetSamplers as *const (),
+    crate::ten::XDev_GetPredication as *const (),
+    crate::ten::XDev_GSGetShaderResources as *const (),
+    crate::ten::XDev_GSGetSamplers as *const (),
+    crate::ten::XDev_OMGetRenderTargets as *const (),
+    crate::ten::XDev_OMGetBlendState as *const (),
+    crate::ten::XDev_OMGetDepthStencilState as *const (),
+    crate::ten::XDev_SOGetTargets as *const (),
+    crate::ten::XDev_RSGetState as *const (),
+    crate::ten::XDev_RSGetViewports as *const (),
+    crate::ten::XDev_RSGetScissorRects as *const (),
+    crate::ten::XDev_GetDeviceRemovedReason as *const (),
+    crate::ten::XDev_SetExceptionMode as *const (),
+    crate::ten::XDev_GetExceptionMode as *const (),
+    crate::ten::XDev_GetPrivateData as *const (),
+    crate::ten::XDev_SetPrivateData as *const (),
+    crate::ten::XDev_SetPrivateDataInterface as *const (),
+    crate::ten::XDev_ClearState as *const (),
+    crate::ten::XDev_Flush as *const (),
+    crate::ten::XDev_CreateBuffer as *const (),
+    crate::ten::XDev_CreateTexture1D as *const (),
+    crate::ten::XDev_CreateTexture2D as *const (),
+    crate::ten::XDev_CreateTexture3D as *const (),
+    crate::ten::XDev_CreateShaderResourceView as *const (),
+    crate::ten::XDev_CreateRenderTargetView as *const (),
+    crate::ten::XDev_CreateDepthStencilView as *const (),
+    crate::ten::XDev_CreateInputLayout as *const (),
+    crate::ten::XDev_CreateVertexShader as *const (),
+    crate::ten::XDev_CreateGeometryShader as *const (),
+    crate::ten::XDev_CreateGeometryShaderWithStreamOutput as *const (),
+    crate::ten::XDev_CreatePixelShader as *const (),
+    crate::ten::XDev_CreateBlendState as *const (),
+    crate::ten::XDev_CreateDepthStencilState as *const (),
+    crate::ten::XDev_CreateRasterizerState as *const (),
+    crate::ten::XDev_CreateSamplerState as *const (),
+    crate::ten::XDev_CreateQuery as *const (),
+    crate::ten::XDev_CreatePredicate as *const (),
+    stub_XDev1_CreateCounter as *const (),
+    crate::ten::XDev_CheckFormatSupport as *const (),
+    crate::ten::XDev_CheckMultisampleQualityLevels as *const (),
+    crate::ten::XDev_CheckCounterInfo as *const (),
+    stub_XDev1_CheckCounter as *const (),
+    crate::ten::XDev_GetCreationFlags as *const (),
+    stub_XDev1_OpenSharedResource as *const (),
+    crate::ten::XDev_SetTextFilterSize as *const (),
+    crate::ten::XDev_GetTextFilterSize as *const (),
+    crate::ten::XDev1_CreateShaderResourceView1 as *const (),
+    crate::ten::XDev1_CreateBlendState1 as *const (),
+    crate::ten::XDev1_GetFeatureLevel as *const (),
+]);
+
 unsafe extern "system" fn stub_Surf1_GetDC() -> i32 {
     unimplemented(b"IDXGISurface1::GetDC\0");
     E_NOTIMPL
@@ -922,5 +1466,33 @@ unsafe extern "system" fn stub_Dev_OpenSharedResource() -> i32 {
 }
 unsafe extern "system" fn stub_Dev_CheckCounter() -> i32 {
     unimplemented(b"ID3D11Device::CheckCounter\0");
+    E_NOTIMPL
+}
+unsafe extern "system" fn stub_XCtr_GetDesc() -> usize {
+    unimplemented(b"ID3D10Counter::GetDesc\0");
+    0
+}
+unsafe extern "system" fn stub_XDev_CreateCounter() -> i32 {
+    unimplemented(b"ID3D10Device::CreateCounter\0");
+    E_NOTIMPL
+}
+unsafe extern "system" fn stub_XDev_CheckCounter() -> i32 {
+    unimplemented(b"ID3D10Device::CheckCounter\0");
+    E_NOTIMPL
+}
+unsafe extern "system" fn stub_XDev_OpenSharedResource() -> i32 {
+    unimplemented(b"ID3D10Device::OpenSharedResource\0");
+    E_NOTIMPL
+}
+unsafe extern "system" fn stub_XDev1_CreateCounter() -> i32 {
+    unimplemented(b"ID3D10Device1::CreateCounter\0");
+    E_NOTIMPL
+}
+unsafe extern "system" fn stub_XDev1_CheckCounter() -> i32 {
+    unimplemented(b"ID3D10Device1::CheckCounter\0");
+    E_NOTIMPL
+}
+unsafe extern "system" fn stub_XDev1_OpenSharedResource() -> i32 {
+    unimplemented(b"ID3D10Device1::OpenSharedResource\0");
     E_NOTIMPL
 }

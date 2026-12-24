@@ -16,6 +16,7 @@ pub mod ntos;
 pub mod objects;
 pub mod process;
 pub mod pty;
+pub mod raw_input;
 pub mod registry;
 pub mod section;
 pub mod socket;

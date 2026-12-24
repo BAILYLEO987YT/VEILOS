@@ -399,6 +399,8 @@ pub const APPS: &[&str] = &[
     "music",
     // The Task Manager (userland::task_manager).
     "taskmgr",
+    // Install VEILOS on another disk (userland::installer).
+    "installer",
     // The tray's keyboard layout (the next one).
     "keyboard",
 ];
@@ -1273,6 +1275,7 @@ fn run_action(a: OsAction) {
                 "logs" => crate::userland::log_viewer::open(None),
                 "music" => crate::userland::music_player::open(None),
                 "taskmgr" => crate::userland::task_manager::open(),
+                "installer" => crate::userland::installer::open(),
                 "editor" => {
                     crate::userland::apps::open_text_editor(100, 80, 560, 400, 0, "");
                 }

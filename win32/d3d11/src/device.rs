@@ -41,6 +41,8 @@ pub struct Device {
     /// On the GPU (hw/, W6): the driver's device. Resources and views made
     /// on it are the driver's too.
     pub hw: Option<Box<crate::hw::Device>>,
+    /// Made by Direct3D 10: its objects answer to ID3D10* too (ten.rs).
+    pub ten: bool,
 }
 
 pub fn of<'a>(dev: *mut Com) -> &'a mut Device {
@@ -136,7 +138,7 @@ pub unsafe fn create(
     } else {
         None
     };
-    let d = Device { level: lv, flags, ctx: core::ptr::null_mut(), state: Default::default(), batch: Batch::default(), scratch: ((0, 0), 0), hw };
+    let d = Device { level: lv, flags, ctx: core::ptr::null_mut(), state: Default::default(), batch: Batch::default(), scratch: ((0, 0), 0), hw, ten: false };
     let dev = Com::new(&ID3D11DEVICE, &DEVICE_IIDS, ad, Body::Device(Box::new(d)));
     unsafe { release(ad) };
     let c = alias(&ID3D11DEVICECONTEXT, &CONTEXT_IIDS);

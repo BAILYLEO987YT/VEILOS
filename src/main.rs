@@ -962,7 +962,8 @@ async fn gui_refresh_task() {
                 {
                     use core::sync::atomic::Ordering::Relaxed;
                     match sc {
-                        0x5B | 0x5C if extended => {
+                        // Off while a DirectInput program has it so.
+                        0x5B | 0x5C if extended && !crate::nt::raw_input::win_key_off() => {
                             // Its repeats while held don't make it alone again.
                             if !WIN_HELD.swap(true, Relaxed) {
                                 WIN_ALONE.store(true, Relaxed);
@@ -1418,6 +1419,10 @@ async fn gui_refresh_task() {
         crate::gui::window_places::tick(ms);
         // Once a second: windows not responding, the Task Manager's figures.
         if crate::userland::task_manager::tick(ms) {
+            ui_dirty = true;
+        }
+        // Install VEILOS: what was asked for there, and its progress.
+        if crate::userland::installer::tick(ms) {
             ui_dirty = true;
         }
         // Music: the time and what's playing.

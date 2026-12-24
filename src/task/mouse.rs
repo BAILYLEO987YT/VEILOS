@@ -112,7 +112,7 @@ pub fn add_byte_and_process(byte: u8) {
         // A whole packet is movement, a button or the wheel: activity for
         // the idle lock (an atomic store, safe here in the interrupt).
         crate::security::users::note_input();
-        let wheel = if PACKET_SIZE.load(Ordering::Relaxed) == 4 { ISR_PACKET[3] as i8 as i32 } else { 0 };
+        let mut wheel = if PACKET_SIZE.load(Ordering::Relaxed) == 4 { ISR_PACKET[3] as i8 as i32 } else { 0 };
 
         let flags = ISR_PACKET[0];
         let mut dx = ISR_PACKET[1] as i32;
@@ -122,7 +122,15 @@ pub fn add_byte_and_process(byte: u8) {
         if (flags & 0x10) != 0 { dx -= 256; }
         if (flags & 0x20) != 0 { dy -= 256; }
 
-        let (left, right) = ((flags & 0x01) != 0, (flags & 0x02) != 0);
+        // A Windows program reads the mouse itself (DirectInput), and may have
+        // it alone: then the pointer stays and nothing is clicked.
+        let mut buttons = flags & 0x07;
+        if crate::nt::raw_input::mouse(dx, -dy, buttons, -wheel) {
+            (dx, dy, wheel, buttons) = (0, 0, 0, 0);
+        } else {
+            buttons = crate::nt::raw_input::visible_buttons(buttons);
+        }
+        let (left, right) = ((buttons & 0x01) != 0, (buttons & 0x02) != 0);
         note_buttons(left, right);
 
         // try_lock: non-blocking. If the async task holds the lock right now

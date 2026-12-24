@@ -15,7 +15,7 @@ Updated 2026-12-24 from the merged pull requests, and 2026-12-21 from the code, 
 |---|---|---|---|
 | **1.0** | UEFI boot | ✅ | Since 2026-11-18 VEILOS boots through `bootloader` 0.11 (`tools/build.sh` makes `veilos-bios.img` and `veilos-uefi.img` from one build). Both reach the desktop in QEMU (UEFI with OVMF, BIOS with SeaBIOS), and the test PC boots through UEFI. `tools/build.sh --disk SIZE` makes one bootable disk (bootloader partition, then the VEILOS volume as a GPT partition of VEILOS's own type, or MBR slot 3). `--ramdisk SIZE` makes an image whose volume the firmware loads into memory with the kernel (changes are lost at restart). |
 | **1.0** | Boots and runs on at least one real machine | ✅ | The test PC, since 2026-11-19: desktop, USB input, Wi-Fi, sound, Bluetooth audio, sleep, and the GPU through NVIDIA's own driver. It is the only PC the project's notes record; others are untried. |
-| **1.0** | Installer: partition a disk, copy the system, set up boot | ⚠️ | Since 2026-11-21 (`sys/install.rs`): `INSTALL` in the terminal lists the disks, and `INSTALL <disk> ERASE` (administrators) erases one and installs the running system on it, with its users and settings. Checked in QEMU: installed to a SATA disk, which then booted alone. Not yet: a graphical installer, BIOS (MBR) boot disks, installing beside another system. |
+| **1.0** | Installer: partition a disk, copy the system, set up boot | ✅ | Install VEILOS (Search, Settings > System; administrators) or `INSTALL <disk> ERASE` erases a disk and puts the running system on it, with its users and settings; UEFI and BIOS (MBR) disks, the kind the PC was started by. Never the disk VEILOS runs from. Checked in QEMU, both kinds starting alone, and with full, failing and unplugged disks; not on real hardware yet. Installing beside another system isn't possible yet: it needs a UEFI boot entry, which the bootloader gives no way to make (`sys/install.rs` says why). |
 | **1.0** | Graphics from the firmware framebuffer (GOP/VBE) on any GPU | ⚠️ | Since 2026-11-18: boot messages draw on the firmware's framebuffer (no VGA text mode needed), and with no driver for the adapter the desktop runs on it at the firmware's mode (`graphics::bind_firmware_framebuffer`). Only 32-bit BGRX modes carry the desktop; a 24-bit VBE mode keeps the text console. The mode can't be changed. |
 | | Recovery / safe boot when something breaks | ❌ | |
 
@@ -103,7 +103,7 @@ Updated 2026-12-24 from the merged pull requests, and 2026-12-21 from the code, 
 | | Zip/unzip in the GUI | ✅ | Extract here, Extract to folder and Compress to zip on the File Manager's and the desktop's menus, a window to browse a zip and extract some of it, ZIP and UNZIP in the terminal. Stored and deflate, ZIP64; checked against Info-ZIP, 7-Zip and Python. No encrypted zips. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
 | **1.0** | Install software: run common Windows installers (NSIS/Inno setup.exe, MSI) or a package manager that works | ⚠️ | Portable copy-and-run works. Installers are untested. The old `pkgmgr.rs`/`app_repo.rs` (a list of packages that installed nothing, with a keyless "signature") were removed on 2026-12-22. The native package format (`.vpk`, NATIVE_ABI_DESIGN.md §11) now installs signed apps per user with `PKG` or by opening the file (and an installed app can check itself against its install record: `sec.self_check`). |
-| **1.0** | Update VEILOS itself | ⚠️ | Since 2026-11-21 `UPDATE <disk>` upgrades an installed VEILOS from a newer one started from a stick (UEFI disks), keeping users, homes and settings. Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` say there is no update server (until 2026-12-22 they claimed to check and apply updates, with a keyless "signature", and changed nothing). |
+| **1.0** | Update VEILOS itself | ⚠️ | `UPDATE <disk>` or the Install VEILOS window upgrades an installed VEILOS (UEFI or BIOS) from a newer one started from a stick, keeping users, homes and settings, also when the kernel has grown (disks installed since 2026-12-24). Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` say there is no update server. |
 | | Games (D3D/OpenGL) | ⚠️ | Direct3D 9, Direct3D 11 (feature level 11_0) and OpenGL 1.1 are done on the CPU's multi-core renderer (WIN32_DESIGN.md G5, 2026-11-17), and OpenTTD 15.3 runs unchanged. Demanding games need the GPU: see the GPU row in section 2. |
 
 ## 8. Networking
@@ -123,7 +123,7 @@ Done since the first version of this list: UEFI boot, USB, a real PC, power-off 
 
 1. **A browser running.** This will drag in a lot of the remaining Win32 work.
 2. **Installing software**: common Windows installers, or a package manager that works.
-3. **Finish installing and updating VEILOS**: BIOS disks, a graphical installer, updates from inside the OS.
+3. **Finish updating VEILOS**: updates from inside the OS.
 4. **WASAPI/DirectSound**, for Windows media players.
 5. **More real hardware**: NVMe and the Ethernet drivers on real devices, and a second PC.
 6. **Soak test and speed** on real hardware.

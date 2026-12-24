@@ -9,6 +9,7 @@ pub mod timezone;
 pub mod keyboard_layout;
 pub mod debugger;
 pub mod hypervisor;
+pub mod disk_info;
 pub mod install;
 pub mod klog;
 pub mod mce;

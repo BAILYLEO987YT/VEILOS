@@ -2506,6 +2506,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.extend(t);
                     history.push(String::from("  Usage: INSTALL <disk> ERASE   (e.g. INSTALL D2 ERASE)"));
                     history.push(String::from("         INSTALL STATUS"));
+                    history.push(String::from("  Or in a window: Install VEILOS, in Search and Settings > System."));
                 }
             }
         }

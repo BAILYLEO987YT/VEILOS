@@ -1,0 +1,11 @@
+[package]
+name = "dinput8"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS dinput8.dll (and, forwarded, dinput.dll): DirectInput's keyboard and mouse over the kernel's raw input"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nt_abi = { path = "../nt_abi" }
