@@ -10,11 +10,14 @@
 //!
 //! Certificates are checked against Mozilla's roots (webpki-roots) plus any
 //! DER or PEM certificates in C:\system\certs, unless the program asked to
-//! check them itself (SCH_CRED_MANUAL_CRED_VALIDATION). Revocation isn't
-//! checked.
+//! check them itself (SCH_CRED_MANUAL_CRED_VALIDATION). Revocation is checked
+//! when the program asks (SCH_CRED_REVOCATION_CHECK_*), with the OCSP response
+//! the server stapled or by asking (revoke.rs), before the handshake goes on;
+//! as on Windows, not being able to check then fails the handshake unless the
+//! program said to ignore that (SCH_CRED_IGNORE_*).
 //!
 //! It also holds crypt32's certificate and signed-message functions
-//! (certs.rs) and wintrust's Authenticode check (trust.rs): crypt32.dll and
+//! (certs.rs, chain.rs) and wintrust's Authenticode check (trust.rs): crypt32.dll and
 //! wintrust.dll forward to them, since they need the same parsing and
 //! cryptography.
 
@@ -52,6 +55,10 @@ const SEC_E_CERT_EXPIRED: Status = 0x8009_0328u32 as i32;
 const SEC_E_ALGORITHM_MISMATCH: Status = 0x8009_0331u32 as i32;
 const SEC_E_INVALID_PARAMETER: Status = 0x8009_035Du32 as i32;
 
+const CRYPT_E_REVOKED: Status = revoke::CRYPT_E_REVOKED as i32;
+const CRYPT_E_NO_REVOCATION_CHECK: Status = revoke::CRYPT_E_NO_REVOCATION_CHECK as i32;
+const CRYPT_E_REVOCATION_OFFLINE: Status = revoke::CRYPT_E_REVOCATION_OFFLINE as i32;
+
 const SECBUFFER_EMPTY: u32 = 0;
 const SECBUFFER_DATA: u32 = 1;
 const SECBUFFER_TOKEN: u32 = 2;
@@ -66,6 +73,13 @@ const ISC_REQ_ALLOCATE_MEMORY: u32 = 0x100;
 
 const SCH_CRED_NO_SERVERNAME_CHECK: u32 = 0x4;
 const SCH_CRED_MANUAL_CRED_VALIDATION: u32 = 0x8;
+const SCH_CRED_REVOCATION_CHECK_END_CERT: u32 = 0x100;
+const SCH_CRED_REVOCATION_CHECK_CHAIN: u32 = 0x200;
+const SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x400;
+const SCH_CRED_IGNORE_NO_REVOCATION_CHECK: u32 = 0x800;
+const SCH_CRED_IGNORE_REVOCATION_OFFLINE: u32 = 0x1000;
+const SCH_CRED_REVOCATION_CHECK_CACHE_ONLY: u32 = 0x4000;
+const SCH_CRED_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x8000;
 const SP_PROT_TLS1_2_CLIENT: u32 = 0x800;
 const SP_PROT_TLS1_3_CLIENT: u32 = 0x2000;
 
@@ -238,9 +252,35 @@ pub unsafe extern "system" fn EnumerateSecurityPackagesW(count: *mut u32, out: *
 
 // -----| credentials |-----
 
+/// What the program asked about revocation.
+#[derive(Clone, Copy, Debug)]
+struct Revocation {
+    scope: revoke::Scope,
+    options: revoke::Options,
+    policy: revoke::Policy,
+}
+
+fn revocation_of(flags: u32) -> Option<Revocation> {
+    let scope = if flags & SCH_CRED_REVOCATION_CHECK_CHAIN != 0 {
+        revoke::Scope::Chain
+    } else if flags & SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT != 0 {
+        revoke::Scope::ChainExcludeRoot
+    } else if flags & SCH_CRED_REVOCATION_CHECK_END_CERT != 0 {
+        revoke::Scope::EndCertificate
+    } else {
+        return None;
+    };
+    Some(Revocation {
+        scope,
+        options: revoke::Options { cache_only: flags & (SCH_CRED_REVOCATION_CHECK_CACHE_ONLY | SCH_CRED_CACHE_ONLY_URL_RETRIEVAL) != 0, ..Default::default() },
+        policy: revoke::Policy { ignore_no_source: flags & SCH_CRED_IGNORE_NO_REVOCATION_CHECK != 0, ignore_offline: flags & SCH_CRED_IGNORE_REVOCATION_OFFLINE != 0 },
+    })
+}
+
 struct Credentials {
     manual: bool,
     no_name_check: bool,
+    revocation: Option<Revocation>,
     tls12: bool,
     tls13: bool,
 }
@@ -251,7 +291,7 @@ const MAGIC_CTX: usize = 0x5645_494C_4354_5854;
 /// SCHANNEL_CRED (version 4) or SCH_CREDENTIALS (version 5): what's checked,
 /// and which protocol versions.
 unsafe fn read_credentials(auth: *const u8) -> Credentials {
-    let mut c = Credentials { manual: false, no_name_check: false, tls12: true, tls13: true };
+    let mut c = Credentials { manual: false, no_name_check: false, revocation: None, tls12: true, tls13: true };
     if auth.is_null() {
         return c;
     }
@@ -263,6 +303,7 @@ unsafe fn read_credentials(auth: *const u8) -> Credentials {
     };
     c.manual = flags & SCH_CRED_MANUAL_CRED_VALIDATION != 0;
     c.no_name_check = flags & SCH_CRED_NO_SERVERNAME_CHECK != 0;
+    c.revocation = revocation_of(flags);
     if protocols & (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT) != 0 {
         c.tls12 = protocols & SP_PROT_TLS1_2_CLIENT != 0;
         c.tls13 = protocols & SP_PROT_TLS1_3_CLIENT != 0;
@@ -324,15 +365,22 @@ pub unsafe extern "system" fn FreeCredentialsHandle(h: *mut SecHandle) -> Status
 /// with one or more.
 fn roots() -> RootCertStore {
     let mut store = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    for der in added_roots() {
+        let _ = store.add(CertificateDer::from(der));
+    }
+    store
+}
+
+/// The certificates in C:\system\certs.
+fn added_roots() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
     if let Ok(dir) = std::fs::read_dir("C:\\system\\certs") {
         for entry in dir.flatten() {
             let Ok(bytes) = std::fs::read(entry.path()) else { continue };
-            for der in der_certificates(&bytes) {
-                let _ = store.add(CertificateDer::from(der));
-            }
+            out.extend(der_certificates(&bytes));
         }
     }
-    store
+    out
 }
 
 /// The certificates in a file: PEM blocks, or the file itself as DER.
@@ -379,26 +427,78 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// For SCH_CRED_MANUAL_CRED_VALIDATION, where the program checks the chain
-/// itself afterwards, and SCH_CRED_NO_SERVERNAME_CHECK, where the chain is
-/// checked but not the name. The signatures over the handshake are always
-/// checked.
+/// Checks the server's certificate as the program asked: not at all
+/// (SCH_CRED_MANUAL_CRED_VALIDATION: the program does afterwards), without
+/// the name (SCH_CRED_NO_SERVERNAME_CHECK), and with revocation. The
+/// signatures over the handshake are always checked.
 #[derive(Debug)]
-struct Lenient {
+struct Verifier {
     inner: Arc<dyn ServerCertVerifier>,
-    check_chain: bool,
+    roots: Arc<RootCertStore>,
+    manual: bool,
+    no_name_check: bool,
+    revocation: Option<Revocation>,
+    stapled: Stapled,
 }
 
-impl ServerCertVerifier for Lenient {
+/// The OCSP response the server sent with its certificate, for whoever checks
+/// it later (the certificate context carries it, as on Windows).
+type Stapled = Arc<Mutex<Vec<u8>>>;
+
+/// Why the handshake ends when revocation couldn't be checked: carried
+/// through rustls to status_of.
+#[derive(Debug)]
+struct NotChecked(Status);
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "revocation not checked ({:08x})", self.0)
+    }
+}
+impl std::error::Error for NotChecked {}
+
+impl Verifier {
+    /// The chain was found good: has any of it been revoked?
+    fn check_revocation(&self, r: &Revocation, end: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], ocsp: &[u8], now: UnixTime) -> Result<(), rustls::Error> {
+        let broken = || rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding);
+        // The path itself, which rustls's verifier doesn't hand out.
+        let ee = webpki::EndEntityCert::try_from(end).map_err(|_| broken())?;
+        let path = ee.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &self.roots.roots, intermediates, now, webpki::KeyUsage::server_auth(), None, None).map_err(|_| broken())?;
+        let between: Vec<_> = path.intermediate_certificates().map(|c| c.der()).collect();
+        let certs: Vec<&[u8]> = std::iter::once(end.as_ref()).chain(between.iter().map(|c| c.as_ref())).collect();
+        let (subject, spki) = (path.anchor().subject.as_ref(), path.anchor().subject_public_key_info.as_ref());
+        let root = if r.scope == revoke::Scope::Chain { chain::root_certificate(subject, spki) } else { None };
+        let checker = revoke::Checker::new(&revoke::Windows, r.options);
+        let verdicts = revoke::check_path(&checker, &certs, &revoke::Issuer::from_anchor(subject, spki), root.as_deref(), Some(ocsp), r.scope);
+        if tracing() {
+            eprintln!("[schannel] revocation: {verdicts:?}");
+        }
+        r.policy.judge(&verdicts).map_err(|e| {
+            rustls::Error::InvalidCertificate(match e {
+                revoke::Refusal::Revoked => rustls::CertificateError::Revoked,
+                revoke::Refusal::Offline => rustls::CertificateError::Other(rustls::OtherError(Arc::new(NotChecked(CRYPT_E_REVOCATION_OFFLINE)))),
+                revoke::Refusal::NoSource => rustls::CertificateError::Other(rustls::OtherError(Arc::new(NotChecked(CRYPT_E_NO_REVOCATION_CHECK)))),
+            })
+        })
+    }
+}
+
+impl ServerCertVerifier for Verifier {
     fn verify_server_cert(&self, end: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], name: &ServerName<'_>, ocsp: &[u8], now: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
-        if !self.check_chain {
+        *self.stapled.lock().unwrap() = ocsp.to_vec();
+        if self.manual {
             return Ok(ServerCertVerified::assertion());
         }
         match self.inner.verify_server_cert(end, intermediates, name, ocsp, now) {
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName))
-            | Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext { .. })) => Ok(ServerCertVerified::assertion()),
-            r => r,
+            Ok(_) => {}
+            // The name is what's checked last.
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName | rustls::CertificateError::NotValidForNameContext { .. })) if self.no_name_check => {}
+            Err(e) => return Err(e),
         }
+        if let Some(r) = &self.revocation {
+            self.check_revocation(r, end, intermediates, ocsp, now)?;
+        }
+        Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
         self.inner.verify_tls12_signature(message, cert, dss)
@@ -411,7 +511,7 @@ impl ServerCertVerifier for Lenient {
     }
 }
 
-fn config(c: &Credentials, alpn: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, Status> {
+fn config(c: &Credentials, alpn: Vec<Vec<u8>>, stapled: Stapled) -> Result<Arc<ClientConfig>, Status> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut versions: Vec<&'static rustls::SupportedProtocolVersion> = Vec::new();
     if c.tls13 {
@@ -421,13 +521,10 @@ fn config(c: &Credentials, alpn: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, Stat
         versions.push(&rustls::version::TLS12);
     }
     let builder = ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(&versions).map_err(|_| SEC_E_ALGORITHM_MISMATCH)?;
-    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots()), provider).build().map_err(|_| SEC_E_INTERNAL_ERROR)?;
-    let mut cfg = if c.manual || c.no_name_check {
-        let lenient = Lenient { inner: webpki, check_chain: !c.manual };
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(lenient)).with_no_client_auth()
-    } else {
-        builder.with_webpki_verifier(webpki).with_no_client_auth()
-    };
+    let roots = Arc::new(roots());
+    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(roots.clone(), provider).build().map_err(|_| SEC_E_INTERNAL_ERROR)?;
+    let verifier = Verifier { inner: webpki, roots, manual: c.manual, no_name_check: c.no_name_check, revocation: c.revocation, stapled };
+    let mut cfg = builder.dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
     cfg.alpn_protocols = alpn;
     Ok(Arc::new(cfg))
 }
@@ -439,6 +536,8 @@ fn status_of(e: &rustls::Error) -> Status {
             C::UnknownIssuer | C::BadSignature => SEC_E_UNTRUSTED_ROOT,
             C::NotValidForName | C::NotValidForNameContext { .. } => SEC_E_WRONG_PRINCIPAL,
             C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. } => SEC_E_CERT_EXPIRED,
+            C::Revoked => CRYPT_E_REVOKED,
+            C::Other(e) => e.0.downcast_ref::<NotChecked>().map_or(SEC_E_CERT_UNKNOWN, |n| n.0),
             _ => SEC_E_CERT_UNKNOWN,
         },
         rustls::Error::PeerIncompatible(_) => SEC_E_ALGORITHM_MISMATCH,
@@ -451,6 +550,7 @@ fn status_of(e: &rustls::Error) -> Status {
 
 struct Context {
     conn: ClientConnection,
+    stapled: Stapled,
     /// ApplyControlToken(SCHANNEL_SHUTDOWN): the next InitializeSecurityContext
     /// says goodbye.
     shutting_down: bool,
@@ -575,11 +675,12 @@ unsafe fn initialize(cred: *const SecHandle, ctx: *mut SecHandle, target: Vec<u8
             .find(|b| b.kind & SECBUFFER_TYPE_MASK == SECBUFFER_APPLICATION_PROTOCOLS)
             .map(|b| unsafe { alpn_names(b) })
             .unwrap_or_default();
-        let cfg = config(creds, alpn).ok()?;
+        let stapled = Stapled::default();
+        let cfg = config(creds, alpn, stapled.clone()).ok()?;
         let name = String::from_utf8_lossy(&target).to_string();
         let server = ServerName::try_from(if name.is_empty() { "localhost".to_string() } else { name }).ok()?;
         let conn = ClientConnection::new(cfg, server).ok()?;
-        let b: &'static ContextBox = Box::leak(Box::new(ContextBox(Mutex::new(Context { conn, shutting_down: false, closed: false }))));
+        let b: &'static ContextBox = Box::leak(Box::new(ContextBox(Mutex::new(Context { conn, stapled, shutting_down: false, closed: false }))));
         unsafe {
             (*new_ctx).lower = b as *const ContextBox as usize;
             (*new_ctx).upper = MAGIC_CTX;
@@ -710,7 +811,9 @@ pub unsafe extern "system" fn ApplyControlToken(h: *mut SecHandle, input: *mut S
 // crypt32's certificate functions forward there).
 
 mod certs;
+mod chain;
 mod der;
+mod revoke;
 mod trust;
 
 use certs::{make_store, CertContext};
@@ -761,7 +864,11 @@ unsafe fn query(h: *const SecHandle, attr: u32, out: *mut u8) -> Status {
         SECPKG_ATTR_REMOTE_CERT_CONTEXT => match c.conn.peer_certificates() {
             Some(chain) if !chain.is_empty() => {
                 let store = make_store(chain, 1);
-                unsafe { *(out as *mut *const CertContext) = (&(*store).contexts)[0] };
+                unsafe {
+                    let end = (&(*store).contexts)[0];
+                    (*end).stapled = c.stapled.lock().unwrap().clone();
+                    *(out as *mut *const CertContext) = end;
+                }
                 SEC_E_OK
             }
             _ => SEC_E_INTERNAL_ERROR,
@@ -891,11 +998,6 @@ unsafe fn decrypt(h: *mut SecHandle, desc: *mut SecBufferDesc, _seq: u32, _qop: 
         return SEC_I_RENEGOTIATE;
     }
     SEC_E_OK
-}
-
-#[allow(non_snake_case)]
-fn SEC_E_DECRYPT_FAILURE() -> Status {
-    0x8009_0330u32 as i32
 }
 
 // -----| what this package doesn't do |-----
