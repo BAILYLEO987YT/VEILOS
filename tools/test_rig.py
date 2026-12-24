@@ -49,8 +49,10 @@ RIG = os.path.join(REPO, "target", "rig")
 SOURCES = os.path.join(REPO, "tools", "rig")
 CHROMIUM = "https://storage.googleapis.com/chromium-browser-snapshots/Win_x64/1779442/"
 
-# What a target can need: name -> (URL, SHA-256, folder in the zip or None for
-# a plain file, path on the disk).
+# What a target can need: name -> (URL, SHA-256, folder in the zip, None for
+# a plain file or INSTALLER for one to take a browser out of (rig_unpack.py),
+# path on the disk).
+INSTALLER = object()
 DOWNLOADS = {
     "chrome": (CHROMIUM + "chrome-win.zip", "043caaaddedf91cc416a1e42afc357cf2f9420123575ad77aa12f93291995125",
                "chrome-win", "/rig/chrome"),
@@ -58,6 +60,10 @@ DOWNLOADS = {
                       "content-shell", "/rig/content_shell"),
     "node": ("https://nodejs.org/dist/v26.15.1/win-x64/node.exe", "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e",
              None, "/rig/node/node.exe"),
+    # Edge 159.0.4402.78 (stable), from https://edgeupdates.microsoft.com/api/products,
+    # which has the hash too. Microsoft keeps a version's file for a time only.
+    "edge": ("https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/ebc5f4e8-0890-4f7a-9c48-c2bc1da1507f/MicrosoftEdgeEnterpriseX64.msi",
+             "6790c7b0e428dae4900a1d140a5385f780217386eecf3afa1f5ae34a46adbd26", INSTALLER, "/rig/edge"),
 }
 
 
@@ -97,6 +103,9 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Standard\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
+# A child process gives up when the browser hasn't answered it for 15 seconds,
+# which start-up takes on a busy machine that emulates the CPU.
+BROWSER_FLAGS += " --ipc-connection-timeout=120"
 # What Chrome does by itself once it's up has nothing to do with the page.
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
 # The rig's own site, and the one key it has.
@@ -162,6 +171,13 @@ TARGETS = {
         steps=(("the page loaded", r"RIG tab 1 round 1"), ("ten tabs", r"RIG tab 10 round 1"), ("closing", r"^\[AUTORUN\] exit 0x0"))),
 }
 
+# Edge is Chromium with its own parts: the same checks.
+for _name in ("chrome", "chrome-https"):
+    _t = TARGETS[_name]
+    TARGETS[_name.replace("chrome", "edge")] = dataclasses.replace(
+        _t, about=_t.about.replace("Chromium", "Microsoft Edge"), run="/rig/edge/msedge.exe", needs="edge",
+        steps=tuple(("msedge.dll loaded", r"\[MODULES\] msedge\.dll at ") if s[0] == "chrome.dll loaded" else s for s in _t.steps))
+
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
     0xC0000005: "access violation",
@@ -214,7 +230,7 @@ def fetch(name):
     url, want, folder, _ = DOWNLOADS[name]
     # The hash names the folder, so a new pin is a new download.
     home = os.path.join(RIG, "downloads", "%s-%s" % (name, want[:12]))
-    result = os.path.join(home, folder or os.path.basename(url))
+    result = os.path.join(home, "browser" if folder is INSTALLER else folder or os.path.basename(url))
     if os.path.exists(result):
         return result
     os.makedirs(home, exist_ok=True)
@@ -227,7 +243,15 @@ def fetch(name):
         if got != want:
             os.remove(part)
             sys.exit("%s: its SHA-256 is %s, not %s" % (url, got, want))
-    if folder:
+    if folder is INSTALLER:
+        import rig_unpack
+        say("unpacking %s (a minute or two)..." % name)
+        unpacked = os.path.join(home, "unpacking")
+        shutil.rmtree(unpacked, ignore_errors=True)
+        rig_unpack.unpack(part, unpacked)
+        os.rename(unpacked, result)
+        os.remove(part)
+    elif folder:
         unpacked = os.path.join(home, "unpacking")
         shutil.rmtree(unpacked, ignore_errors=True)
         with zipfile.ZipFile(part) as z:
