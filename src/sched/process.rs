@@ -312,6 +312,15 @@ impl ProcessManager {
         self.processes.iter().find(|p| p.pid == pid).cloned()
     }
 
+    /// Take a process that never ran off the list (loader::Listed).
+    pub fn take_out(&mut self, pid: u32) -> Option<Arc<Process>> {
+        if self.current_pid == Some(pid) {
+            self.current_pid = None;
+        }
+        let i = self.processes.iter().position(|p| p.pid == pid)?;
+        Some(self.processes.remove(i))
+    }
+
     pub fn reap_zombies(&mut self) {
         // A process is reaped once it has ended and its last thread is out:
         // an exit code is set before its threads stop (they stop at their

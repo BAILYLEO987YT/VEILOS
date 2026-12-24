@@ -125,6 +125,25 @@ pub struct LaunchOptions {
     pub mode: Option<crate::security::policy::PolicyMode>,
 }
 
+/// A process on the list whose start isn't finished: taken off again if a
+/// later step fails (a cell with no such export, no memory). It never runs, so nothing
+/// would end it, and the reaper takes only ended ones: it stayed listed for
+/// the rest of the boot, with page tables that had been freed.
+struct Listed(Option<u32>);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let Some(pid) = self.0 else { return };
+        let gone = PROCESSOR.lock().take_out(pid);
+        if let Some(p) = &gone {
+            p.terminate(-1);
+        }
+        crate::sched::process::THREAD_MANAGER.lock().remove_threads_for_pid(pid);
+        let tick = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        crate::sched::scheduler::SCHEDULER.lock().on_process_exit(pid, 0, tick);
+    }
+}
+
 /// Load `path` into a fresh address space with `options` and queue its
 /// first thread to run (unless suspended).
 pub fn load_and_spawn_pe_with(
@@ -482,6 +501,7 @@ fn load_and_spawn_pe_inner(
     // list owns it.
     let process = Arc::new(process_inner);
     PROCESSOR.lock().set_active(process.clone());
+    let mut listed = Listed(Some(pid));
 
     // Register the main Win32 thread with the ThreadManager so the
     // OffloadBroker can enumerate it and evaluate best-effort eligibility.
@@ -1016,6 +1036,7 @@ fn load_and_spawn_pe_inner(
     // The process exists now: its hold ends when it is reaped
     // (native::mode::process_gone).
     hold.0 = None;
+    listed.0 = None;
     Ok(process)
 }
 

@@ -414,7 +414,7 @@ def without_dll():
 
 @workload(300, files=lambda: {"/home/rig/nodll.exe": without_dll()})
 def refused(vm, i, base):
-    """a program that can't start: a DLL is missing"""
+    """a program whose DLL is missing, stopped at the first call to it"""
     n = vm.next_sample()["pids"]
     vm.line("run /home/rig/nodll.exe")
     if not vm.until(lambda s: s["pids"] > n, 20):
