@@ -398,6 +398,14 @@ fn chain<'a>(this: *mut Com) -> &'a mut SwapChain {
     }
 }
 
+/// The device it was made for (GetParent is the factory).
+pub unsafe extern "system" fn SC_GetDevice(this: *mut Com, iid: *const Guid, out: *mut *mut Com) -> i32 {
+    if iid.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { query(chain(this).device, &*iid, out) }
+}
+
 pub unsafe extern "system" fn SC_Present(this: *mut Com, _sync: u32, flags: u32) -> i32 {
     let s = chain(this);
     // DXGI_PRESENT_TEST: nothing shown.
