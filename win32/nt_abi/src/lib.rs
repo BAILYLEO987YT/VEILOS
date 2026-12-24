@@ -12,6 +12,7 @@ pub mod cursors;
 pub mod raw;
 pub mod tz;
 pub mod kbd;
+pub mod raw_input;
 
 /// VEIL_USER_QUERY's questions about the displays (`what`'s low byte). A
 /// display's place `n` counts from 0, left to right.

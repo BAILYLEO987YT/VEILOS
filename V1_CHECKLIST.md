@@ -2,7 +2,7 @@
 
 **What 1.0 means here:** someone could install VEILOS on an ordinary PC and use it every day (browse, write, manage files, listen to music, install software, shut down) without going back to Windows for routine things. It doesn't need polish, just the basics.
 
-Updated 2026-12-21 from the code, the commit history and the design docs. Dates in the notes say when each thing was done and checked; nothing was run again for this update.
+Updated 2026-12-24 from the merged pull requests, and 2026-12-21 from the code, the commit history and the design docs. Dates in the notes say when each thing was done and checked; nothing was run again for this update.
 "The test PC" is an i7-6700 with a GTX 745, an Intel 7265 Wi-Fi/Bluetooth card and a Realtek NIC.
 ✅ done · ⚠️ partly done / only in a VM · ❌ missing.
 **1.0** marks items that block a 1.0. The others are nice to have.
@@ -15,7 +15,7 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 |---|---|---|---|
 | **1.0** | UEFI boot | ✅ | Since 2026-11-18 VEILOS boots through `bootloader` 0.11 (`tools/build.sh` makes `veilos-bios.img` and `veilos-uefi.img` from one build). Both reach the desktop in QEMU (UEFI with OVMF, BIOS with SeaBIOS), and the test PC boots through UEFI. `tools/build.sh --disk SIZE` makes one bootable disk (bootloader partition, then the VEILOS volume as a GPT partition of VEILOS's own type, or MBR slot 3). `--ramdisk SIZE` makes an image whose volume the firmware loads into memory with the kernel (changes are lost at restart). |
 | **1.0** | Boots and runs on at least one real machine | ✅ | The test PC, since 2026-11-19: desktop, USB input, Wi-Fi, sound, Bluetooth audio, sleep, and the GPU through NVIDIA's own driver. It is the only PC the project's notes record; others are untried. |
-| **1.0** | Installer: partition a disk, copy the system, set up boot | ⚠️ | Since 2026-11-21 (`sys/install.rs`): `INSTALL` in the terminal lists the disks, and `INSTALL <disk> ERASE` (administrators) erases one and installs the running system on it, with its users and settings. Checked in QEMU: installed to a SATA disk, which then booted alone. Not yet: a graphical installer, BIOS (MBR) boot disks, installing beside another system. |
+| **1.0** | Installer: partition a disk, copy the system, set up boot | ✅ | Install VEILOS (Search, Settings > System; administrators) or `INSTALL <disk> ERASE` erases a disk and puts the running system on it, with its users and settings; UEFI and BIOS (MBR) disks, the kind the PC was started by. Never the disk VEILOS runs from. Checked in QEMU, both kinds starting alone, and with full, failing and unplugged disks; not on real hardware yet. Installing beside another system isn't possible yet: it needs a UEFI boot entry, which the bootloader gives no way to make (`sys/install.rs` says why). |
 | **1.0** | Graphics from the firmware framebuffer (GOP/VBE) on any GPU | ⚠️ | Since 2026-11-18: boot messages draw on the firmware's framebuffer (no VGA text mode needed), and with no driver for the adapter the desktop runs on it at the firmware's mode (`graphics::bind_firmware_framebuffer`). Only 32-bit BGRX modes carry the desktop; a 24-bit VBE mode keeps the text console. The mode can't be changed. |
 | | Recovery / safe boot when something breaks | ❌ | |
 
@@ -50,16 +50,17 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 | **1.0** | Runs for days without leaking or hanging (soak test) | ⚠️ | Never measured. |
 | **1.0** | Fast enough to use on one CPU / a normal PC | ⚠️ | The S6 notes say building in the VM is too slow, and a small `hello.rs` takes about 36 s. Measure this on real hardware. |
 | | Kernel panic screen + saved crash log | ✅ | Since 2026-11-17 (`crash.rs`): a panic stops the other CPUs (NMI), paints a crash screen with the report straight onto the display, and writes the report to `/var/log/crash.log` through sectors set aside at start-up (past the filesystem and the cache, as Windows writes its dump). The next start keeps it as `/var/log/crash-N.log` and says so in a notification. `CRASH TEST` in the terminal (administrators) checks it; checked in QEMU, report kept across the restart. No memory dump. Since 2026-11-18 any key restarts (PS/2, or USB with the firmware's PS/2 emulation). |
+| | Parsers of untrusted data tested off the machine | ✅ | Since 2026-12-23: `tools/hosttests` compiles the kernel's own parser files on Linux, with unit tests, kept regressions and coverage-guided fuzzing under AddressSanitizer, in CI on every push. Fixed with it: loader, NTFS, registry, VSH, clipboard compression, GIF and PCI bugs. |
 
 ## 4. Files and data safety
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
 | ✅ | Read/write FAT32 with long names, rename, handles, seek | ✅ | |
-| **1.0** | Never writes to a volume that isn't VEILOS's (an ESP, Windows, a USB stick) | ✅ | Done 2026-11-18 (`block.rs`). Only a volume with `VEILOS.VOL` at its root becomes `/` and is writable; every other filesystem mounts read-only at `/mnt/d<port>p<n>`, and each disk refuses writes outside the root volume's partition. With no VEILOS volume, boot stops on a screen listing what it found and writes nothing. `tools/mkdisk.py` and `storage/` carry the marker. Checked in QEMU with `tools/mkwindisk.py` (a GPT disk with an ESP, MSR and NTFS, attached before the VEILOS disk): signed in as admin, `MKDIR`/`RM` on both Windows volumes fail in Security and Performance Mode, reads work, and the image's SHA-256 is unchanged. Older disk images need `VEILOS.VOL` copied to their root. |
-| **1.0** | Survives a power cut without corrupting the disk | ❌ | FAT has no journal. Needs a journaled or copy-on-write native FS, or at least fsck-on-boot. |
-| | Write NTFS / exFAT (read Windows disks *and* USB sticks) | ⚠️ | Both are read-only. |
-| **1.0** | File ownership and permissions between users | ✅ | Done 2026-11-28 (`security/access.rs`, [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) A3). FAT stores no owners, so they are kept in `/etc/owners.vdb`. One check covers the terminal, the desktop, scripts and Windows programs, in both modes; `OWNER`, `CHOWN` and `GRANT` in the terminal. Another OS writing to the disk doesn't see or update them. |
+| **1.0** | Never writes to a volume that isn't VEILOS's (an ESP, Windows, a USB stick) | ✅ | Done 2026-11-18 (`block.rs`). Only a volume with `VEILOS.VOL` at its root becomes `/` and is writable; every other filesystem mounts read-only at `/mnt/d<port>p<n>`, and each disk refuses writes outside the root volume's partition. With no VEILOS volume, boot stops on a screen listing what it found and writes nothing. `tools/mkdisk.py` and `storage/` carry the marker. Checked in QEMU with `tools/mkwindisk.py` (a GPT disk with an ESP, MSR and NTFS, attached before the VEILOS disk): signed in as admin, `MKDIR`/`RM` on both Windows volumes fail in Security and Performance Mode, reads work, and the image's SHA-256 is unchanged. Older disk images need `VEILOS.VOL` copied to their root. Since 2026-12-23 an administrator can turn writing on for one exFAT volume at a time (next rows). |
+| **1.0** | Survives a power cut without corrupting the disk | ✅ | Done 2026-12-23 (`CRASH_SAFETY_DESIGN.md`). A metadata journal in a hidden file on the FAT volume, whole-file writes to new clusters, real drive flushes on AHCI, NVMe and USB, and a check that repairs the volume at start if it wasn't closed cleanly. Tested in both modes by cutting after every write (`tools/fscrash`, about 200,000 cuts, judged by `fsck.fat`) and by killing QEMU mid-write. Not yet tried on real drives. |
+| | Write NTFS / exFAT (read Windows disks *and* USB sticks) | ⚠️ | exFAT since 2026-12-23 (`exfat.rs`, `volume_writes.rs`): read-only until an administrator types `VOLUME <path> WRITE ON` for that volume, until it is turned off, unplugged, or the PC sleeps or restarts; never an ESP. Checked in QEMU with `tools/exfat_test/qemu.py` (`fsck.exfat` and contents), not on a real stick. A volume marked dirty stays read-only until checked elsewhere. NTFS is read-only. |
+| **1.0** | File ownership and permissions between users | ✅ | Done 2026-11-28 (`security/access.rs`, [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) A3). FAT stores no owners, so they are kept in `/etc/owners.vdb`. One check covers the terminal, the desktop, scripts and Windows programs, in both modes; `OWNER`, `CHOWN` and `GRANT` in the terminal. Another OS writing to the disk doesn't see or update them. Since 2026-12-23 every file has one path for the check and the filesystem alike (`vfs::clean_path`; `win32/tests/path1`). |
 | | Backups / versioning (your 3-phase ledger) | ❌ | See wishlist. |
 
 ## 5. Users and security
@@ -95,12 +96,13 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. Since then, memory is committed per page, completion ports and pipes behave as Windows' do (stage B2, 2026-12-22), and all of the test rig's Node checks pass. Stage B3 (2026-12-22): unmodified Chromium runs headless with all its processes, and loads, prints and draws a page over HTTPS; there's a `dwrite.dll`. Stage B4 (2026-12-22): Chromium runs in its own window, with mouse, keyboard, scrolling, menus, tabs and pointer lock. Stage B5, in part (2026-12-23): sound, file dialogs, downloads, and a profile kept from one start to the next. Still ❌: it runs only with its sandbox off (B6), and Edge and Brave haven't been tried (B5). |
-| **1.0** | Play music/video | ⚠️ | Sound and `winmm` (waveOut, PlaySound, Beep, MessageBeep) work since 2026-11-11, and HDMI sound through the GTX 745 since 2026-12-22 (with NVIDIA's driver loaded; stereo). A Windows player (e.g. VLC or mpv) would also want WASAPI, which is there since 2026-12-23 as far as Chrome uses it (`mmdevapi.dll`), or DirectSound, which isn't. |
-| | PDF viewer, zip/unzip in the GUI | ❌ | SumatraPDF or 7-Zip through Win32 would cover them. |
+| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. Since then, memory is committed per page, completion ports and pipes behave as Windows' do (stage B2, 2026-12-22), and all of the test rig's Node checks pass. Stage B3 (2026-12-22): unmodified Chromium runs headless with all its processes, and loads, prints and draws a page over HTTPS; there's a `dwrite.dll`. Stage B4 (2026-12-22): Chromium runs in its own window, with mouse, keyboard, scrolling, menus, tabs and pointer lock. Stage B5, in part (2026-12-23): sound, file dialogs, downloads, and a profile kept from one start to the next; Chrome worked with ten busy tabs for an hour (2026-12-24), but in some earlier runs a tab crashed or stopped, and why isn't known. Still ❌: it runs only with its sandbox off (B6), and Edge and Brave haven't been tried (B5). |
+| **1.0** | Play music/video | ⚠️ | Music since 2026-12-23 (`userland/music_player.rs`, `userland/audio/`): a built-in player for WAV, MP3, FLAC and Ogg Vorbis, with seek, volume, a playlist from the file's folder, tags and cover art; double-clicking a sound file opens it. Its decoders match ffmpeg and libvorbis on the host (`tools/audiotest`), and QEMU's captured sound matches them bit for bit. Not tried on real hardware. No video. For Windows programs, `winmm` (waveOut, PlaySound, Beep, MessageBeep) works since 2026-11-11, and HDMI sound through the GTX 745 since 2026-12-22 (with NVIDIA's driver loaded; stereo). A Windows player (e.g. VLC or mpv) would also want WASAPI, which is there since 2026-12-23 as far as Chrome uses it (`mmdevapi.dll`), or DirectSound, which isn't. |
+| | PDF viewer | ✅ | Built in (`src/userland/pdf`, `pdf_viewer.rs`): opens from the File Manager; zoom, find, select and copy, passwords. Not JPEG 2000, JBIG2 or mesh gradients, and no form filling, links or printing. Compared with poppler and fuzzed by `tools/pdftest`. |
+| | Zip/unzip in the GUI | ✅ | Extract here, Extract to folder and Compress to zip on the File Manager's and the desktop's menus, a window to browse a zip and extract some of it, ZIP and UNZIP in the terminal. Stored and deflate, ZIP64; checked against Info-ZIP, 7-Zip and Python. No encrypted zips. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
 | **1.0** | Install software: run common Windows installers (NSIS/Inno setup.exe, MSI) or a package manager that works | ⚠️ | Portable copy-and-run works. Installers are untested. The old `pkgmgr.rs`/`app_repo.rs` (a list of packages that installed nothing, with a keyless "signature") were removed on 2026-12-22. The native package format (`.vpk`, NATIVE_ABI_DESIGN.md §11) now installs signed apps per user with `PKG` or by opening the file (and an installed app can check itself against its install record: `sec.self_check`). |
-| **1.0** | Update VEILOS itself | ⚠️ | Since 2026-11-21 `UPDATE <disk>` upgrades an installed VEILOS from a newer one started from a stick (UEFI disks), keeping users, homes and settings. Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` say there is no update server (until 2026-12-22 they claimed to check and apply updates, with a keyless "signature", and changed nothing). |
+| **1.0** | Update VEILOS itself | ⚠️ | `UPDATE <disk>` or the Install VEILOS window upgrades an installed VEILOS (UEFI or BIOS) from a newer one started from a stick, keeping users, homes and settings, also when the kernel has grown (disks installed since 2026-12-24). Nothing downloads an update: the zip or image is fetched by hand, and `UPDATE CHECK`/`APPLY` say there is no update server. |
 | | Games (D3D/OpenGL) | ⚠️ | Direct3D 9, Direct3D 11 (feature level 11_0) and OpenGL 1.1 are done on the CPU's multi-core renderer (WIN32_DESIGN.md G5, 2026-11-17), and OpenTTD 15.3 runs unchanged. Demanding games need the GPU: see the GPU row in section 2. |
 
 ## 8. Networking
@@ -116,15 +118,14 @@ Updated 2026-12-21 from the code, the commit history and the design docs. Dates 
 
 ## Shortest path to 1.0, roughly in order
 
-Done since the first version of this list: UEFI boot, USB, a real PC, power-off and sleep, sound, the settings, the file manager, keyboard layouts and time zones. What's left:
+Done since the first version of this list: UEFI boot, USB, a real PC, power-off and sleep, sound, the settings, the file manager, keyboard layouts, time zones and a crash-safe filesystem. What's left:
 
-1. **Crash-safe filesystem** (a journal on VEILOS's own FS, or fsck for FAT as a stopgap).
-2. **A browser running.** This will drag in a lot of the remaining Win32 work.
-3. **Installing software**: common Windows installers, or a package manager that works.
-4. **Finish installing and updating VEILOS**: BIOS disks, a graphical installer, updates from inside the OS.
-5. **DirectSound**, and WASAPI beyond what Chrome uses, for Windows media players.
-6. **More real hardware**: NVMe and the Ethernet drivers on real devices, and a second PC.
-7. **Soak test and speed** on real hardware.
+1. **A browser running.** This will drag in a lot of the remaining Win32 work.
+2. **Installing software**: common Windows installers, or a package manager that works.
+3. **Finish updating VEILOS**: updates from inside the OS.
+4. **DirectSound**, and WASAPI beyond what Chrome uses, for Windows media players.
+5. **More real hardware**: NVMe and the Ethernet drivers on real devices, and a second PC.
+6. **Soak test and speed** on real hardware.
 
 ---
 

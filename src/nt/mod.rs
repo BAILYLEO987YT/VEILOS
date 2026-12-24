@@ -23,6 +23,7 @@ pub mod pipe;
 pub mod priority;
 pub mod process;
 pub mod pty;
+pub mod raw_input;
 pub mod registry;
 pub mod section;
 pub mod socket;

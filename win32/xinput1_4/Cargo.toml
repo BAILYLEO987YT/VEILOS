@@ -1,0 +1,12 @@
+[package]
+name = "xinput1_4"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS xinput1_4.dll (xinput1_3.dll and xinput9_1_0.dll jump to it): Xbox controllers, none of them there yet"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# A made-up controller in slot 1, to check the calls (win32/tests/xinput).
+test-pad = []

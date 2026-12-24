@@ -60,7 +60,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Windows drivers** | Kernel drivers (`.sys`) load, answer programs' requests and run PCI devices, isolated by the IOMMU (VT-d) where there is one |
 | **Kernel** | Preemptive multitasking on up to 64 CPUs, per-process address spaces, AVX, S3 sleep and wake, and a crash screen with saved reports |
 | **Accounts and security** | A first-boot wizard, account tiles and a lock screen, passwords, PINs, plug-in sign-in methods, saved keys with a recovery key, file ownership, and security and audit logs ([ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md)) |
-| **Storage** | SATA (AHCI), NVMe and USB drives, GPT and MBR, FAT32 read/write, NTFS and exFAT read-only, `INSTALL` to an internal disk (UEFI) |
+| **Storage** | SATA (AHCI), NVMe and USB drives, GPT and MBR, FAT32 read/write with a journal, exFAT read-only until an administrator turns writing on, NTFS read-only, `INSTALL` to an internal disk (UEFI) |
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
 | **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards. A cable and Wi-Fi work at the same time, each with its own address |
 

@@ -1,0 +1,30 @@
+--- xinput1_4.dll: loaded
+by number: yes
+slot 0: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 1: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 2: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 3: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 4: get 160, set 160, caps 160, battery 160, key 160, dsound 160
+caps for a wheel: 160
+key, any slot: 1167
+audio ids: 1167
+number 100: 1167
+--- xinput1_3.dll: loaded
+by number: yes
+slot 0: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 1: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 2: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 3: get 1167, set 1167, caps 1167, battery 1167, key 1167, dsound 1167
+slot 4: get 160, set 160, caps 160, battery 160, key 160, dsound 160
+caps for a wheel: 160
+key, any slot: 1167
+number 100: 1167
+--- xinput9_1_0.dll: loaded
+by number: -
+slot 0: get 1167, set 1167, caps 1167, dsound 1167
+slot 1: get 1167, set 1167, caps 1167, dsound 1167
+slot 2: get 1167, set 1167, caps 1167, dsound 1167
+slot 3: get 1167, set 1167, caps 1167, dsound 1167
+slot 4: get 160, set 160, caps 160, dsound 160
+caps for a wheel: 160
+done

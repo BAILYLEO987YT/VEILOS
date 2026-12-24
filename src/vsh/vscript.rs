@@ -170,6 +170,9 @@ impl Host for KernelHost {
     /// deadlock against the engine lock the way the old long-held VFS lock
     /// could.
     fn read_file(&mut self, path: &str) -> Result<String, String> {
+        if let Some(text) = crate::sys::recovery::builtin_file(path) {
+            return Ok(text);
+        }
         may_read(path)?;
         let bytes = match crate::fs::vfs::VFS.read_file(path) {
             Ok(b) => b,

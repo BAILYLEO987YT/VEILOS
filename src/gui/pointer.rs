@@ -190,6 +190,10 @@ fn look_at(x: i32, y: i32) -> Option<Look> {
     if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop {
         return Some(ARROW);
     }
+    // A DirectInput program has the mouse to itself.
+    if crate::nt::raw_input::mouse_kept() {
+        return Some(Look::Hidden);
+    }
     let wm = DESKTOP_WM.try_lock()?;
     // Resizing: the resize arrows wherever the pointer goes; moving a
     // window: the arrow.

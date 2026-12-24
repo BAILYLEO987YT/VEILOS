@@ -31,8 +31,13 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
 
 - The kernel currently builds with about 21 warnings. Don't treat them as
   failures, and don't add new ones.
-- There is no host-side unit test suite: `cargo test` doesn't apply to the
-  bare-metal target. Runtime verification is a QEMU boot to the desktop:
+- The kernel's parsers (disks, PE images, fonts, GIF, INF, registry, VSH and
+  more) have host-side tests: `bash tools/hosttests/run.sh test` takes
+  seconds, and `run.sh` alone also fuzzes and reports coverage. Run it after
+  changing a file listed in `tools/hosttests/src/targets.rs`, and
+  `bash tools/fscrash/run.sh quick` (power cuts, about a minute) after changing
+  `src/fs`. `cargo test` doesn't apply to the kernel itself.
+- Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after
   `bash tools/package_release.sh`). This is slow, so run it only when a change
   affects boot or runtime behaviour.
@@ -44,10 +49,10 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   for `tools/mkimage`. See README.md.
 - `sh win32/build.sh` builds the DLLs into `storage/system/`, where the
   prebuilt ones are committed. It runs on Linux (`clang`, `lld-link`,
-  `llvm-objdump`, `python3`), and on Windows in Git Bash. Only `sspicli.dll`
-  (`win32/secur32`: Schannel, crypt32) needs the Windows SDK; elsewhere the
-  committed one is kept, so say so if you change it. `VEILOS_SYSTEM=DIR` builds
-  into another folder: then copy only the DLLs you meant to change.
+  `llvm-objdump`, `python3`), and on Windows in Git Bash. Without the Windows SDK it
+  keeps the committed `sspicli.dll` (`win32/secur32`: Schannel, certificates);
+  after changing that, run `sh win32/secur32/build_linux.sh`. `VEILOS_SYSTEM=DIR`
+  builds into another folder: then copy only the DLLs you meant to change.
 
 ## Reading the repo efficiently
 

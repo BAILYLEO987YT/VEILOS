@@ -1530,6 +1530,11 @@ pub extern "system" fn EnumDisplaySettingsExW(dev: *const u16, mode: u32, dm: *m
     EnumDisplaySettingsW(dev, mode, dm)
 }
 
+#[no_mangle]
+pub extern "system" fn EnumDisplaySettingsExA(dev: *const u8, mode: u32, dm: *mut u8, _flags: u32) -> Bool {
+    EnumDisplaySettingsA(dev, mode, dm)
+}
+
 /// ChangeDisplaySettings: back to the registry's mode, or the mode it is,
 /// succeeds (DISP_CHANGE_SUCCESSFUL); any other is DISP_CHANGE_BADMODE.
 fn change_settings(dm: *const u8, wide: bool) -> i32 {
