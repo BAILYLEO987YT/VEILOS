@@ -8,10 +8,13 @@
 //! - that the signer's messageDigest attribute matches that content, and
 //!   that the signer's certificate signed the attributes;
 //! - that the certificate chains to a code-signing root, with the
-//!   code-signing usage, valid now.
+//!   code-signing usage, valid now;
+//! - that nothing in it has been revoked, when the program asks
+//!   (WTD_REVOKE_WHOLECHAIN or WTD_REVOCATION_CHECK_*; Windows' default is
+//!   not to look). Not being able to look is CERT_E_REVOCATION_FAILURE.
 //!
 //! Not yet: timestamps (a certificate that expired after signing fails),
-//! revocation, catalog signatures, and secondary signatures (the first one
+//! catalog signatures, and secondary signatures (the first one
 //! is checked). The roots are the code-signing roots below: two DigiCert
 //! roots shipped in roots/, and a few from Mozilla's list (webpki-roots).
 //!
@@ -20,6 +23,7 @@
 
 use crate::certs::{self, parse_cert, parse_signed, set_error, Cert, CertStore, Msg};
 use crate::der::{self, Flat, Tlv};
+use crate::revoke;
 use ring::{digest, signature};
 use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
 
@@ -37,6 +41,8 @@ pub const NTE_BAD_SIGNATURE: u32 = 0x8009_0006;
 pub const CERT_E_EXPIRED: u32 = 0x800B_0101;
 pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800B_0109;
 pub const CERT_E_CHAINING: u32 = 0x800B_010A;
+pub const CERT_E_REVOKED: u32 = 0x800B_010C;
+pub const CERT_E_REVOCATION_FAILURE: u32 = 0x800B_010E;
 pub const CERT_E_WRONG_USAGE: u32 = 0x800B_0110;
 
 // -----| the PE file's signature |-----
@@ -159,6 +165,11 @@ fn verify(alg: &'static dyn signature::VerificationAlgorithm, key: &[u8], msg: &
 
 /// Did `issuer`'s key sign `cert`?
 pub fn cert_signed_by(cert: &Cert<'_>, issuer: &Cert<'_>) -> bool {
+    // The algorithm is named twice, and only the inner one is signed: RFC
+    // 5280 wants them equal.
+    if cert.sig_alg.whole != cert.outer_alg.whole {
+        return false;
+    }
     let (Some(alg), Some(key), Some(sig)) = (sig_alg(alg_oid(&cert.outer_alg), None), issuer.key(), cert.signature.body.get(1..)) else { return false };
     verify(alg, key, cert.tbs.whole, sig)
 }
@@ -207,16 +218,16 @@ pub struct Checked {
     pub root_trusted: bool,
 }
 
-pub fn check_file(data: &[u8]) -> Checked {
+pub fn check_file(data: &[u8], revocation: Option<(revoke::Scope, revoke::Options)>) -> Checked {
     let mut out = Checked { result: 0, pkcs7: None, chain: Vec::new(), root_trusted: false };
-    out.result = match check(data, &mut out) {
+    out.result = match check(data, &mut out, revocation) {
         Ok(()) => 0,
         Err(e) => e,
     };
     out
 }
 
-fn check(data: &[u8], out: &mut Checked) -> Result<(), u32> {
+fn check(data: &[u8], out: &mut Checked, revocation: Option<(revoke::Scope, revoke::Options)>) -> Result<(), u32> {
     let pe = pe_signature(data)?;
     out.pkcs7 = Some(pe.pkcs7.to_vec());
     let s = parse_signed(pe.pkcs7).ok_or(TRUST_E_NOSIGNATURE)?;
@@ -289,6 +300,16 @@ fn check(data: &[u8], out: &mut Checked) -> Result<(), u32> {
     }
     if !eku_ok {
         return Err(CERT_E_WRONG_USAGE);
+    }
+    if let Some((scope, options)) = revocation {
+        let between = out.chain.len() - out.root_trusted as usize;
+        let path_certs: Vec<&[u8]> = out.chain[..between].iter().map(|c| c.as_slice()).collect();
+        let anchor = revoke::Issuer::from_anchor(path.anchor().subject.as_ref(), path.anchor().subject_public_key_info.as_ref());
+        let verdicts = revoke::check_path(&revoke::Checker::new(&revoke::Windows, options), &path_certs, &anchor, root, None, scope);
+        revoke::Policy::default().judge(&verdicts).map_err(|e| match e {
+            revoke::Refusal::Revoked => CERT_E_REVOKED,
+            _ => CERT_E_REVOCATION_FAILURE,
+        })?;
     }
     Ok(())
 }
@@ -383,6 +404,32 @@ fn free_state(st: *mut State) {
     }
 }
 
+const WTD_REVOKE_WHOLECHAIN: u32 = 1;
+const WTD_REVOCATION_CHECK_NONE: u32 = 0x10;
+const WTD_REVOCATION_CHECK_END_CERT: u32 = 0x20;
+const WTD_REVOCATION_CHECK_CHAIN: u32 = 0x40;
+const WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x80;
+const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x1000;
+
+/// What WINTRUST_DATA asks about revocation.
+unsafe fn revocation_asked(wvt: *const u8) -> Option<(revoke::Scope, revoke::Options)> {
+    let (whole, flags) = unsafe { (*(wvt.add(0x1C) as *const u32) == WTD_REVOKE_WHOLECHAIN, *(wvt.add(0x48) as *const u32)) };
+    let scope = if flags & WTD_REVOCATION_CHECK_NONE != 0 {
+        return None;
+    } else if flags & WTD_REVOCATION_CHECK_CHAIN != 0 {
+        revoke::Scope::Chain
+    } else if flags & WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT != 0 {
+        revoke::Scope::ChainExcludeRoot
+    } else if flags & WTD_REVOCATION_CHECK_END_CERT != 0 {
+        revoke::Scope::EndCertificate
+    } else if whole {
+        revoke::Scope::Chain
+    } else {
+        return None;
+    };
+    Some((scope, revoke::Options { cache_only: flags & WTD_CACHE_ONLY_URL_RETRIEVAL != 0, ..Default::default() }))
+}
+
 unsafe fn file_path(wvt: *const u8) -> Option<String> {
     if unsafe { *(wvt.add(0x20) as *const u32) } != WTD_CHOICE_FILE {
         return None;
@@ -422,7 +469,7 @@ pub unsafe extern "system" fn WinVerifyTrust(_hwnd: usize, action: *const u8, wv
     }
     let Some(path) = (unsafe { file_path(wvt) }) else { return TRUST_E_SUBJECT_FORM_UNKNOWN as i32 };
     let checked = match std::fs::read(&path) {
-        Ok(d) => check_file(&d),
+        Ok(d) => check_file(&d, unsafe { revocation_asked(wvt) }),
         Err(_) => Checked { result: certs::CRYPT_E_FILE_ERROR, pkcs7: None, chain: Vec::new(), root_trusted: false },
     };
     if state_action == WTD_STATEACTION_VERIFY {

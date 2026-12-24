@@ -1,0 +1,183 @@
+version 0x0700: 0x80070481
+version 0x0900: 0x8007047e
+version 0: 0x80070015
+no instance: 0x80070057
+no out: 0x80004003
+IID_IDirectInputA: 0x80004002
+create: 0x0
+QueryInterface W: 0x0
+EnumDevices, all:
+  mouse: type 0x12, size 580, instance GUID_SysMouse
+  keyboard: type 0x13, size 580, instance GUID_SysKeyboard
+: 0x0
+EnumDevices, keyboards:
+  keyboard: type 0x13, size 580, instance GUID_SysKeyboard
+: 0x0
+EnumDevices, pointers:
+  mouse: type 0x12, size 580, instance GUID_SysMouse
+: 0x0
+EnumDevices, mice by type:
+  mouse: type 0x12, size 580, instance GUID_SysMouse
+: 0x0
+EnumDevices, game controllers:
+: 0x0
+EnumDevices, force feedback:
+: 0x0
+EnumDevices, stopped: 0x0
+  called 1
+EnumDevices, bad class: 0x80070057
+EnumDevices, bad flags: 0x80070057
+EnumDevices, no callback: 0x80070057
+GetDeviceStatus mouse: 0x0
+GetDeviceStatus junk: 0x1
+CreateDevice junk: 0x80040154
+CreateDevice no guid: 0x80004003
+--- mouse
+CreateDevice: 0x0
+QueryInterface W: 0x0
+W GetDeviceInfo: 0x0
+  type: 0x12
+QueryInterface a device: 0x80004002
+GetCapabilities: 0x0
+  attached 1, type 0x12, POVs 0
+  axes 3, buttons 3 or more
+GetCapabilities, bad size: 0x80070057
+GetDeviceInfo: 0x0
+  X: offset 0, type 0x1
+  Y: offset 4, type 0x101
+  Z: offset 8, type 0x201
+EnumObjects: 0x0
+  axes 3, other 0
+  POVs 0
+Acquire, no format: 0x80070057
+GetDeviceState, not acquired: 0x8007000c
+Unacquire, not acquired: 0x1
+SetDataFormat NULL: 0x80004003
+SetDataFormat, the other device's: 0x0
+SetDataFormat: 0x0
+level 0: 0x80070057
+level exclusive and not: 0x80070057
+level without fore/background: 0x80070057
+level foreground, no window: 0x80070006
+level background, no window: 0x0
+level, a child window: 0x80070006
+level, no such window: 0x80070006
+level exclusive background: 0x80004001
+level exclusive foreground: 0x0
+level nonexclusive background: 0x0
+get buffer size: 0x0
+  is: 0x0
+GetDeviceData, no buffer: 0x80040207
+set buffer size: 0x0
+set buffer size, an object: 0x80070057
+get buffer size: 0x0
+  is: 0x10
+GetDeviceData, not acquired: 0x8007000c
+get axis mode: 0x0
+  is: 0x1
+get X granularity: 0x0
+  is: 0x1
+get Z granularity: 0x0
+  is: 0x78
+get X range: 0x0
+  -2147483648 to 2147483647
+get no such object: 0x80070002
+bad header size: 0x80070057
+Acquire: 0x0
+Acquire again: 0x1
+GetDeviceState: 0x0
+GetDeviceState, bad size: 0x80070057
+GetDeviceData, nothing: 0x0
+  0
+GetDeviceData, bad size: 0x80070057
+SetDataFormat, acquired: 0x800700aa
+set buffer size, acquired: 0x800700aa
+SetCooperativeLevel, acquired: 0x800700aa
+SetEventNotification, acquired: 0x800700aa
+Poll: 0x1
+Unacquire: 0x0
+GetForceFeedbackState: 0x80004001
+Release: 0x0
+--- keyboard
+CreateDevice: 0x0
+QueryInterface W: 0x0
+W GetDeviceInfo: 0x0
+  type: 0x13
+QueryInterface a device: 0x80004002
+GetCapabilities: 0x0
+  attached 1, type 0x13, POVs 0
+GetCapabilities, bad size: 0x80070057
+GetDeviceInfo: 0x0
+  key 0x1e: offset 30, type 0x1e04
+  key 0xcd: offset 205, type 0xcd04
+EnumObjects: 0x0
+  axes 0, other 0
+  POVs 0
+Acquire, no format: 0x80070057
+GetDeviceState, not acquired: 0x8007000c
+Unacquire, not acquired: 0x1
+SetDataFormat NULL: 0x80004003
+SetDataFormat, the other device's: 0x80070057
+SetDataFormat: 0x0
+level 0: 0x80070057
+level exclusive and not: 0x80070057
+level without fore/background: 0x80070057
+level foreground, no window: 0x80070006
+level background, no window: 0x0
+level, a child window: 0x80070006
+level, no such window: 0x80070006
+level exclusive background: 0x80004001
+level exclusive foreground: 0x0
+level nonexclusive background: 0x0
+get buffer size: 0x0
+  is: 0x0
+GetDeviceData, no buffer: 0x80040207
+set buffer size: 0x0
+set buffer size, an object: 0x80070057
+get buffer size: 0x0
+  is: 0x10
+GetDeviceData, not acquired: 0x8007000c
+get axis mode: 0x0
+  is: 0x1
+get a key's scan code: 0x0
+get no such object: 0x80070002
+bad header size: 0x80070057
+Acquire: 0x0
+Acquire again: 0x1
+GetDeviceState: 0x0
+GetDeviceState, bad size: 0x80070057
+GetDeviceData, nothing: 0x0
+  0
+GetDeviceData, bad size: 0x80070057
+SetDataFormat, acquired: 0x800700aa
+set buffer size, acquired: 0x800700aa
+SetCooperativeLevel, acquired: 0x800700aa
+SetEventNotification, acquired: 0x800700aa
+Poll: 0x1
+Unacquire: 0x0
+GetForceFeedbackState: 0x80004001
+Release: 0x0
+Release: 0x0
+--- CoCreateInstance
+CLSID_DirectInput8: 0x0
+EnumDevices before Initialize: 0x80070015
+CreateDevice before Initialize: 0x80070015
+Initialize: 0x0
+EnumDevices: 0x0
+a class that isn't there: 0x80040154
+--- dinput.dll
+DirectInputCreateA 0x0800: 0x8007047e
+DirectInputCreateA 0x0500: 0x0
+EnumDevices, all:
+  mouse: type 0x2, size 580, instance GUID_SysMouse
+  keyboard: type 0x3, size 580, instance GUID_SysKeyboard
+: 0x0
+EnumDevices, mice:
+  mouse: type 0x2, size 580, instance GUID_SysMouse
+: 0x0
+CreateDevice: 0x0
+  as IDirectInputDevice7A: 0x0
+  as IDirectInputDevice8A: 0x80004002
+DirectInputCreateEx 0x0700: 0x0
+CreateDeviceEx: 0x0
+done

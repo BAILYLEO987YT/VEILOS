@@ -1,0 +1,16 @@
+[package]
+name = "veil-revocation"
+version = "0.1.0"
+edition = "2021"
+description = "Certificate revocation (OCSP, stapled OCSP, CRLs) for VEILOS: secur32.dll, and the kernel's HTTPS client"
+
+# no_std with alloc: the caller brings the cryptography, the clock, the network
+# and the lock around the cache (the Env trait), so the same code runs in a
+# Windows DLL and in the kernel. The signature algorithms are rustls's own
+# trait, which both have.
+[dependencies]
+pki-types = { package = "rustls-pki-types", version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+ring = "0.17"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }

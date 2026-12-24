@@ -525,6 +525,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if !crate::fs::block::root_mounted() {
         no_system_volume();
     }
+    // Counts this start, and shows the recovery screen if the last ones
+    // failed or F8 was pressed. Before anything is read from the volume.
+    crate::sys::recovery::started();
     crate::fs::vfs::ensure_standard_dirs();
     crate::sched::scheduler::load_profiles();
     crate::sys::crash::prepare();
@@ -549,6 +552,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Phase 13: the network stack (VirtIO-net + smoltcp) starts when its NIC binds.
     crate::hal::bind(crate::hal::DeviceClass::Network);
 
+    crate::sys::recovery::step("system services");
     // Phase 15: initialise the hypervisor (VT-x VMX + EPT).
     // Only detects support; VMX root mode is entered when a VM starts.
     crate::sys::hypervisor::init();
@@ -586,6 +590,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("[GRAPHICS] No supported display adapter. Falling back to VGA Text Mode.");
     }
 
+    crate::sys::recovery::step("subsystems");
     serial_println!("[BOOT] >> exec::dll::init ...");
     crate::exec::dll::init();
     serial_println!("[BOOT] >> nt::objects::init ...");
@@ -610,6 +615,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::security::users::init();
     // Installed sign-in methods, before the login screen needs them.
     crate::security::signin::load_installed();
+    crate::sys::recovery::step("the desktop's parts");
     crate::security::access::init();
     serial_println!("[BOOT] >> gui::gui_toolkit::init ...");
     crate::gui::gui_toolkit::init();
@@ -647,7 +653,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     crate::mm::address_space::log_kernel_layout();
 
     // A laptop's battery, lid and embedded controller, and its backlight.
-    crate::sys::acpi::start();
+    // It runs the firmware's own code: not in safe mode.
+    crate::sys::recovery::step("the firmware's ACPI code");
+    if !crate::sys::recovery::safe_mode() {
+        crate::sys::acpi::start();
+    }
 
     let mut executor = task::executor::Executor::new();
     
@@ -952,7 +962,8 @@ async fn gui_refresh_task() {
                 {
                     use core::sync::atomic::Ordering::Relaxed;
                     match sc {
-                        0x5B | 0x5C if extended => {
+                        // Off while a DirectInput program has it so.
+                        0x5B | 0x5C if extended && !crate::nt::raw_input::win_key_off() => {
                             // Its repeats while held don't make it alone again.
                             if !WIN_HELD.swap(true, Relaxed) {
                                 WIN_ALONE.store(true, Relaxed);
@@ -1291,6 +1302,8 @@ async fn gui_refresh_task() {
         }
         // crate::gui::compositor::COMPOSITOR.lock().tick(ms); // Disabled: competing with new Desktop WM and causing lag.
 
+        // How far this start has got; before a script of the user's runs.
+        crate::sys::recovery::tick(ms);
         // Sign-in, sign-out, lock and unlock: the user's script and the VSH
         // events (vsh::shell), with no lock held.
         crate::vsh::shell::drain_session_events();
@@ -1406,6 +1419,10 @@ async fn gui_refresh_task() {
         crate::gui::window_places::tick(ms);
         // Once a second: windows not responding, the Task Manager's figures.
         if crate::userland::task_manager::tick(ms) {
+            ui_dirty = true;
+        }
+        // Install VEILOS: what was asked for there, and its progress.
+        if crate::userland::installer::tick(ms) {
             ui_dirty = true;
         }
         // Music: the time and what's playing.

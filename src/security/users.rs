@@ -9,7 +9,8 @@
 //                          permanent lock)
 //  Password hashing      — PBKDF built from SHA-256 (sha2 crate, no_std)
 //                          100 000 rounds of SHA-256(salt ‖ password ‖ prev)
-//  Persistence           — /etc/users2.vdb (v2, tab-separated key=value);
+//  Persistence           — /etc/users2.vdb (v2, tab-separated key=value)
+//                          and its copy /etc/users2.bak (security::kept);
 //                          /etc/users.vdb (v1) is read once to migrate and
 //                          left as it was, for older builds on the same disk
 //  authorize             — the one place account permissions are decided
@@ -37,6 +38,18 @@ use crate::security::capability::{Capability, CapabilitySet};
 pub const USERS_VDB_PATH: &str = "/etc/users.vdb";
 /// The v2 user database.
 pub const USERS2_VDB_PATH: &str = "/etc/users2.vdb";
+/// It and its copy.
+pub const USERS_FILE: crate::security::kept::Kept = crate::security::kept::Kept {
+    path: USERS2_VDB_PATH,
+    copy: "/etc/users2.bak",
+    whole: users_text,
+};
+
+/// Every line of `text` reads, and there is an account.
+fn users_text(text: &str) -> bool {
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("@setup=")).peekable();
+    lines.peek().is_some() && lines.all(|l| User::from_line(l).is_some())
+}
 /// VFS path remembering the last logged-in username.
 pub const LAST_USER_PATH: &str = "/etc/last_user";
 
@@ -1035,8 +1048,11 @@ impl User {
                 "steps" => {
                     u.steps = v.split(';').filter(|s| !s.is_empty())
                         .map(|s| Step { methods: s.split('|').filter_map(Method::decode).collect() })
-                        .filter(|s| !s.methods.is_empty())
                         .collect();
+                    // A step that can't be read isn't one less to meet.
+                    if u.steps.iter().any(|s| s.methods.is_empty()) {
+                        return None;
+                    }
                 }
                 "fails" => u.failed_attempts = v.parse().unwrap_or(0),
                 "created" => u.created = String::from(v),
@@ -1091,6 +1107,8 @@ pub struct UserDatabase {
     /// What the pending setup is (gui::login): the first-boot wizard, or
     /// the upgrade step for accounts moved over from v1.
     pub setup: Setup,
+    /// `load` has run: there is something to save.
+    loaded: bool,
 }
 
 /// The setup the login screen still has to show.
@@ -1102,61 +1120,48 @@ pub enum Setup {
     Wizard,
     /// Accounts came from before v2: choose the first admin.
     Upgrade,
+    /// The accounts are there but can't be read: nobody signs in, and the
+    /// files are left as they are.
+    Damaged,
 }
 
 impl UserDatabase {
     pub const fn new() -> Self {
-        Self { users: Vec::new(), setup_pending: false, fresh_install: false, setup: Setup::Done }
+        Self { users: Vec::new(), setup_pending: false, fresh_install: false, setup: Setup::Done, loaded: false }
     }
 
-    /// Load /etc/users2.vdb; else move /etc/users.vdb (v1) over, leaving
-    /// it as it was; else seed first-boot accounts. Either way root and
-    /// guest are there afterwards.
+    /// Load /etc/users2.vdb (or its copy, if it is damaged or gone); else
+    /// move /etc/users.vdb (v1) over, leaving it as it was; else, with none
+    /// of them there, seed first-boot accounts. Either way root and guest
+    /// are there afterwards. Files that are there but can't be relied on are
+    /// left as they are, and nobody signs in (Setup::Damaged).
     pub fn load(&mut self) {
-        let vfs = &crate::fs::vfs::VFS;
+        use crate::security::kept::Found;
         self.users.clear();
-        if let Ok(bytes) = vfs.read_file(USERS2_VDB_PATH) {
-            let text = core::str::from_utf8(&bytes).unwrap_or("");
-            for line in text.lines() {
-                let line = line.trim_end_matches('\r');
-                if let Some(v) = line.strip_prefix("@setup=") {
-                    self.setup = match v {
-                        "wizard" => Setup::Wizard,
-                        "upgrade" => Setup::Upgrade,
-                        // Builds before the wizard: "pending" was either a
-                        // new install (only the seeded admin, classified
-                        // below) or an upgrade.
-                        "pending" => Setup::Upgrade,
-                        _ => Setup::Done,
-                    };
-                    continue;
+        self.setup = Setup::Done;
+        self.fresh_install = false;
+        match USERS_FILE.read() {
+            Found::Text(text) => self.read_text(&text),
+            Found::Copy(text) => {
+                if !USERS_FILE.set_aside() {
+                    println!("[USERS] The damaged file could not be kept");
                 }
-                if line.is_empty() || line.starts_with('#') { continue; }
-                match User::from_line(line) {
-                    Some(u) => self.users.push(u),
-                    None => println!("[USERS] {}: a line could not be read; skipped", USERS2_VDB_PATH),
-                }
+                self.read_text(&text);
+                crate::security::access::warn("The accounts file was damaged. Its copy was used.");
             }
-            println!("[USERS] Loaded {} account(s) from {}", self.users.len(), USERS2_VDB_PATH);
-        } else if let Ok(bytes) = vfs.read_file(USERS_VDB_PATH) {
-            let text = core::str::from_utf8(&bytes).unwrap_or("");
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') { continue; }
-                if let Some(u) = User::from_v1_line(line) {
-                    self.users.push(u);
+            Found::Damaged => self.setup = Setup::Damaged,
+            Found::Nothing => match crate::fs::vfs::VFS.read_file(USERS_VDB_PATH) {
+                Ok(bytes) => self.read_v1(&bytes),
+                Err(crate::fs::vfs::VfsError::FileNotFound) => {
+                    // First boot: no accounts but the built-in ones; the
+                    // first-boot wizard (gui::login) creates the first, an
+                    // Admin.
+                    crate::serial_println!("[USERS] No user database: the first-boot wizard creates the first account");
+                    self.setup = Setup::Wizard;
+                    self.fresh_install = true;
                 }
-            }
-            // The upgrade step (gui::login): choose the first admin.
-            self.setup = Setup::Upgrade;
-            println!("[USERS] Moved {} account(s) from {} to {} (the old file is kept)",
-                self.users.len(), USERS_VDB_PATH, USERS2_VDB_PATH);
-        } else {
-            // First boot: no accounts but the built-in ones; the first-boot
-            // wizard (gui::login) creates the first, an Admin.
-            println!("[USERS] No user database: the first-boot wizard creates the first account");
-            self.setup = Setup::Wizard;
-            self.fresh_install = true;
+                Err(_) => self.setup = Setup::Damaged,
+            },
         }
         self.ensure_builtin();
         // A disk from a build that seeded `admin`/`veilos` before the wizard
@@ -1170,7 +1175,58 @@ impl UserDatabase {
             }
         }
         self.setup_pending = self.setup != Setup::Done;
+        if self.setup == Setup::Damaged {
+            crate::serial_println!("[USERS] The accounts can't be read: nobody can sign in, and nothing is written");
+            for u in self.users.iter_mut() {
+                u.enabled = false;
+            }
+        }
+        self.loaded = true;
         self.save();
+    }
+
+    fn read_text(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(v) = line.strip_prefix("@setup=") {
+                self.setup = match v {
+                    "wizard" => Setup::Wizard,
+                    "upgrade" => Setup::Upgrade,
+                    // Builds before the wizard: "pending" was either a
+                    // new install (only the seeded admin, classified
+                    // in load) or an upgrade.
+                    "pending" => Setup::Upgrade,
+                    _ => Setup::Done,
+                };
+                continue;
+            }
+            if line.is_empty() || line.starts_with('#') { continue; }
+            match User::from_line(line) {
+                Some(u) => self.users.push(u),
+                None => println!("[USERS] {}: a line could not be read; skipped", USERS2_VDB_PATH),
+            }
+        }
+        println!("[USERS] Loaded {} account(s) from {}", self.users.len(), USERS2_VDB_PATH);
+    }
+
+    fn read_v1(&mut self, bytes: &[u8]) {
+        let text = core::str::from_utf8(bytes).unwrap_or("");
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            if let Some(u) = User::from_v1_line(line) {
+                self.users.push(u);
+            }
+        }
+        // It always had at least one account.
+        if self.users.is_empty() {
+            self.setup = Setup::Damaged;
+            return;
+        }
+        // The upgrade step (gui::login): choose the first admin.
+        self.setup = Setup::Upgrade;
+        println!("[USERS] Moved {} account(s) from {} to {} (the old file is kept)",
+            self.users.len(), USERS_VDB_PATH, USERS2_VDB_PATH);
     }
 
     /// The pending setup is finished (gui::login).
@@ -1214,22 +1270,24 @@ impl UserDatabase {
         self.users.iter().map(|u| u.uid).filter(|&id| id >= FIRST_UID).max().map_or(FIRST_UID, |m| m + 1)
     }
 
-    /// Persist to /etc/users2.vdb.
+    /// Persist to /etc/users2.vdb and its copy. Not before they were read
+    /// (a power-off early in the start), nor if they couldn't be: there may
+    /// still be accounts to get back from them.
     pub fn save(&self) {
-        let vfs = &crate::fs::vfs::VFS;
+        if !self.loaded || self.setup == Setup::Damaged {
+            return;
+        }
         let mut text = String::from("# VEILOS users v2 - do not edit by hand\n");
         text.push_str(match self.setup {
             Setup::Wizard => "@setup=wizard\n",
             Setup::Upgrade => "@setup=upgrade\n",
-            Setup::Done => "@setup=done\n",
+            Setup::Done | Setup::Damaged => "@setup=done\n",
         });
         for u in &self.users {
             text.push_str(&u.to_line());
             text.push('\n');
         }
-        if vfs.write_file(USERS2_VDB_PATH, text.as_bytes()).is_err() {
-            println!("[USERS] {} could not be written", USERS2_VDB_PATH);
-        }
+        USERS_FILE.write(&text);
     }
 
     /// Usernames are matched ignoring case: they are unique ignoring case

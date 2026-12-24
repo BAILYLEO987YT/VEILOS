@@ -31,8 +31,15 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
 
 - The kernel currently builds with about 21 warnings. Don't treat them as
   failures, and don't add new ones.
-- There is no host-side unit test suite: `cargo test` doesn't apply to the
-  bare-metal target. Runtime verification is a QEMU boot to the desktop:
+- The kernel's parsers (disks, PE images, fonts, GIF, INF, registry, VSH and
+  more) have host-side tests: `bash tools/hosttests/run.sh test` takes
+  seconds, and `run.sh` alone also fuzzes and reports coverage. Run it after
+  changing a file listed in `tools/hosttests/src/targets.rs`, and
+  `bash tools/fscrash/run.sh quick` (power cuts, about a minute) after changing
+  `src/fs`. After changing how accounts or owners are loaded or saved:
+  `python3 tools/accounts_test/run.py KERNEL.img OUTDIR`.
+  `cargo test` doesn't apply to the kernel itself.
+- Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after
   `bash tools/package_release.sh`). This is slow, so run it only when a change
   affects boot or runtime behaviour.
