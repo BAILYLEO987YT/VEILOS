@@ -457,6 +457,12 @@ pub fn write_back_here() -> bool {
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// tools/hosttests: drop the disks a test made.
+#[cfg(not(target_os = "none"))]
+pub fn forget_disks() {
+    DISKS.lock().clear();
+}
+
 /// Everything written so far onto the media now (FlushFileBuffers, power-off,
 /// leaving Performance Mode): what the filesystems hold back, every disk's
 /// dirty sectors, the drives' caches. False if some of it couldn't be.

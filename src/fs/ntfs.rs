@@ -13,6 +13,7 @@
 //   - UTF-16LE filename decoding
 // =====================================================================
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use alloc::string::String;
 use crate::fs::vfs::{BlockDevice, FileSystem, DirEntry, FileType, VfsError};
@@ -20,6 +21,11 @@ use crate::fs::vfs::{BlockDevice, FileSystem, DirEntry, FileType, VfsError};
 // -----| Constants |-----
 
 const NTFS_OEM_ID: &[u8; 8] = b"NTFS    ";
+
+/// What a BlockDevice reads and writes in.
+const SECTOR: usize = 512;
+/// Sectors asked for at a time when reading a file.
+const RUN_SECTORS: usize = 2048;
 
 /// MFT record magic signature ("FILE")
 const MFT_SIGNATURE: &[u8; 4] = b"FILE";
@@ -120,7 +126,9 @@ pub struct NtfsBootSector {
 
 /// Runtime parameters extracted from the NTFS boot sector.
 /// This is the only state the filesystem driver keeps — everything else
-/// is read directly from disk through the BlockDevice trait.
+/// is read directly from disk through the BlockDevice trait. `detect` has
+/// checked them: sectors of 512 bytes (what a BlockDevice moves), a power of
+/// two of them per cluster, records of 1 to 8 sectors.
 #[derive(Clone, Copy)]
 pub struct NtfsFileSystem {
     pub bytes_per_sector:    u32,
@@ -139,24 +147,25 @@ pub struct NtfsFileSystem {
 impl NtfsFileSystem {
 
     /// Convert a Logical Cluster Number (LCN) to a disk LBA.
-    fn lcn_to_lba(&self, lcn: u64) -> u64 {
-        lcn * self.sectors_per_cluster as u64
+    /// None past what 64 bits hold: the numbers come from the disk.
+    fn lcn_to_lba(&self, lcn: u64) -> Option<u64> {
+        lcn.checked_mul(self.sectors_per_cluster as u64)
     }
 
     /// Return the LBA of the first sector of MFT record `n`.
-    fn mft_record_lba(&self, n: u64) -> u64 {
-        let byte_offset      = n * self.mft_record_size as u64;
+    fn mft_record_lba(&self, n: u64) -> Option<u64> {
+        let byte_offset      = n.checked_mul(self.mft_record_size as u64)?;
         let cluster_index    = byte_offset / self.bytes_per_cluster as u64;
         let cluster_byte_off = byte_offset % self.bytes_per_cluster as u64;
         let sector_off       = cluster_byte_off / self.bytes_per_sector as u64;
-        self.lcn_to_lba(self.mft_lcn + cluster_index) + sector_off
+        self.lcn_to_lba(self.mft_lcn.checked_add(cluster_index)?)?.checked_add(sector_off)
     }
 
     /// Read MFT record `n` from disk, apply the Update Sequence Array
     /// fixup, validate the "FILE" magic, and return the raw bytes.
     fn read_mft_record(&self, device: &dyn BlockDevice, n: u64) -> Result<Vec<u8>, VfsError> {
         let sectors = (self.mft_record_size / self.bytes_per_sector) as u32;
-        let lba     = self.mft_record_lba(n);
+        let lba     = self.mft_record_lba(n).ok_or(VfsError::ReadError)?;
 
         let mut buf = alloc::vec![0u8; self.mft_record_size as usize];
         if !device.read_sectors(lba, sectors, buf.as_mut_ptr() as u64) {
@@ -329,7 +338,11 @@ impl NtfsFileSystem {
         runs:      &[u8],
         real_size: u64,
     ) -> Result<Vec<u8>, VfsError> {
-        let mut result      = Vec::new();
+        // What the kernel can't hold is an error here, not a panic: the size
+        // is the disk's say (and a real file may be larger than the heap).
+        let real_size = usize::try_from(real_size).map_err(|_| VfsError::ReadError)?;
+        let mut result: Vec<u8> = Vec::new();
+        result.try_reserve_exact(real_size).map_err(|_| VfsError::GenericError)?;
         let mut current_lcn = 0i64;
         let mut pos         = 0usize;
 
@@ -346,6 +359,10 @@ impl NtfsFileSystem {
             if len_bytes == 0 || pos + len_bytes + off_bytes > runs.len() {
                 break;
             }
+            // Both are 64-bit numbers at most.
+            if len_bytes > 8 || off_bytes > 8 {
+                return Err(VfsError::ReadError);
+            }
 
             // Run length (unsigned, in clusters)
             let mut run_len: u64 = 0;
@@ -353,14 +370,15 @@ impl NtfsFileSystem {
                 run_len |= (runs[pos + i] as u64) << (i * 8);
             }
             pos += len_bytes;
+            let run_bytes = run_len.checked_mul(self.bytes_per_cluster as u64).ok_or(VfsError::ReadError)?;
+            // Of the run, what the file still needs.
+            let wanted = run_bytes.min((real_size - result.len()) as u64) as usize;
 
             // LCN delta (signed)
             let run_lcn: i64 = if off_bytes == 0 {
                 // Sparse run — all zeroes; skip reading.
-                let sparse_bytes = (run_len * self.bytes_per_cluster as u64)
-                    .min(real_size - result.len() as u64) as usize;
-                result.extend(core::iter::repeat(0u8).take(sparse_bytes));
-                if result.len() as u64 >= real_size {
+                result.resize(result.len() + wanted, 0);
+                if result.len() >= real_size {
                     break;
                 }
                 continue;
@@ -379,25 +397,35 @@ impl NtfsFileSystem {
                 raw
             };
 
-            current_lcn += run_lcn;
+            current_lcn = current_lcn.checked_add(run_lcn).ok_or(VfsError::ReadError)?;
             if current_lcn < 0 {
-                break; // Corrupt run list
+                return Err(VfsError::ReadError); // Corrupt run list
             }
 
-            let lba      = self.lcn_to_lba(current_lcn as u64);
-            let sectors  = (run_len * self.sectors_per_cluster as u64) as u32;
-            let buf_size = (run_len * self.bytes_per_cluster as u64) as usize;
-
-            let mut chunk = alloc::vec![0u8; buf_size];
-            if !device.read_sectors(lba, sectors, chunk.as_mut_ptr() as u64) {
-                return Err(VfsError::ReadError);
+            // Whole sectors straight into the file's own buffer, then the
+            // part of one a file can end with.
+            let lba   = self.lcn_to_lba(current_lcn as u64).ok_or(VfsError::ReadError)?;
+            let at    = result.len();
+            let whole = wanted / SECTOR;
+            result.resize(at + wanted, 0);
+            for first in (0..whole).step_by(RUN_SECTORS) {
+                let n = RUN_SECTORS.min(whole - first);
+                let from = lba.checked_add(first as u64).ok_or(VfsError::ReadError)?;
+                let buf = &mut result[at + first * SECTOR..at + (first + n) * SECTOR];
+                if !device.read_sectors(from, n as u32, buf.as_mut_ptr() as u64) {
+                    return Err(VfsError::ReadError);
+                }
+            }
+            if wanted % SECTOR != 0 {
+                let mut last = [0u8; SECTOR];
+                let from = lba.checked_add(whole as u64).ok_or(VfsError::ReadError)?;
+                if !device.read_sectors(from, 1, last.as_mut_ptr() as u64) {
+                    return Err(VfsError::ReadError);
+                }
+                result[at + whole * SECTOR..].copy_from_slice(&last[..wanted % SECTOR]);
             }
 
-            let remaining  = (real_size - result.len() as u64) as usize;
-            let copy_bytes = remaining.min(buf_size);
-            result.extend_from_slice(&chunk[..copy_bytes]);
-
-            if result.len() as u64 >= real_size {
+            if result.len() >= real_size {
                 break;
             }
         }
@@ -504,7 +532,8 @@ impl NtfsFileSystem {
             None => 0,
             Some(attr) => {
                 if attr[8] == 0 {
-                    // Resident
+                    // Resident (find_attribute only promises 16 bytes)
+                    if attr.len() < 24 { return 0; }
                     u32::from_le_bytes([attr[16], attr[17], attr[18], attr[19]]) as u64
                 } else if attr.len() >= 56 {
                     // Non-resident
@@ -538,7 +567,8 @@ impl NtfsFileSystem {
     ///
     /// `node` must start at the **Index Node Header** (offset 0 = start
     /// offset field), not at the attribute header or INDEX_ROOT header.
-    fn parse_index_node(&self, node: &[u8], out: &mut Vec<RawIndexEntry>) {
+    /// `seen`: the records already in `out`.
+    fn parse_index_node(&self, node: &[u8], out: &mut Vec<RawIndexEntry>, seen: &mut BTreeSet<u64>) {
         if node.len() < 16 {
             return;
         }
@@ -567,8 +597,8 @@ impl NtfsFileSystem {
             let key_len   = u16::from_le_bytes([node[pos+10], node[pos+11]]) as usize;
             let flags     = u16::from_le_bytes([node[pos+12], node[pos+13]]);
 
-            if entry_len == 0 {
-                break;
+            if entry_len < 16 {
+                break; // Shorter than its own header
             }
 
             let is_last = flags & IE_FLAG_LAST != 0;
@@ -593,8 +623,7 @@ impl NtfsFileSystem {
                         let record_num = file_ref & 0x0000_FFFF_FFFF_FFFF;
 
                         // Avoid duplicates from POSIX vs Win32 namespaces
-                        let already = out.iter().any(|e| e.file_ref_num == record_num);
-                        if !already {
+                        if seen.insert(record_num) {
                             out.push(RawIndexEntry { file_ref_num: record_num, name, is_dir });
                         }
                     }
@@ -627,6 +656,7 @@ impl NtfsFileSystem {
         }
 
         let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
 
         // ----------------------------------------------------------------
         // 1. $INDEX_ROOT — resident B-tree root node (always present).
@@ -643,7 +673,7 @@ impl NtfsFileSystem {
             if let Some(val) = self.resident_value(attr) {
                 if val.len() >= 16 {
                     index_block_size = u32::from_le_bytes([val[8], val[9], val[10], val[11]]);
-                    self.parse_index_node(&val[16..], &mut entries);
+                    self.parse_index_node(&val[16..], &mut entries, &mut seen);
                 } else {
                     index_block_size = self.bytes_per_cluster;
                 }
@@ -676,6 +706,10 @@ impl NtfsFileSystem {
                     } else {
                         4096
                     };
+                    // Whole sectors, as Windows makes them (4 KiB, mostly).
+                    if !(SECTOR..=1 << 16).contains(&block_sz) || !block_sz.is_power_of_two() {
+                        return Err(VfsError::ReadError);
+                    }
 
                     let mut offset = 0usize;
                     while offset + block_sz <= ia_data.len() {
@@ -693,7 +727,7 @@ impl NtfsFileSystem {
 
                         // Index Node Header begins at byte 24 in an INDX block.
                         if block_buf.len() > 24 {
-                            self.parse_index_node(&block_buf[24..], &mut entries);
+                            self.parse_index_node(&block_buf[24..], &mut entries, &mut seen);
                         }
                     }
                 }
@@ -742,7 +776,7 @@ impl NtfsFileSystem {
 
 impl FileSystem for NtfsFileSystem {
     fn total_bytes(&self) -> Option<u64> {
-        Some(self.total_sectors * self.bytes_per_sector as u64)
+        Some(self.total_sectors.saturating_mul(self.bytes_per_sector as u64))
     }
 
     fn fs_name(&self) -> &'static str {
@@ -824,17 +858,32 @@ pub fn detect(device: &dyn BlockDevice) -> Option<alloc::boxed::Box<dyn FileSyst
 
     let bpb = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const NtfsBootSector) };
     let bytes_per_sector    = { bpb.bytes_per_sector } as u32;
-    let sectors_per_cluster = { bpb.sectors_per_cluster } as u32;
+    // Reads are in sectors of 512 bytes, into buffers sized from this: any
+    // other size would be written past their end.
+    if bytes_per_sector != SECTOR as u32 {
+        crate::serial_println!("[NTFS] {}-byte sectors not supported", bytes_per_sector);
+        return None;
+    }
+    // Up to 128 as it is; larger clusters (to 2 MiB) as a negative power of two.
+    let sectors_per_cluster = match { bpb.sectors_per_cluster } as u32 {
+        n @ 1..=128 if n.is_power_of_two() => n,
+        n @ 0xF4..=0xFF => 1 << (256 - n),
+        _ => return None,
+    };
     let bytes_per_cluster   = bytes_per_sector * sectors_per_cluster;
 
     // If clusters_per_mft_rec < 0, record size = 2^(-clusters_per_mft_rec).
     // Otherwise, record size = clusters_per_mft_rec * bytes_per_cluster.
     let per_rec = { bpb.clusters_per_mft_rec };
     let mft_record_size = if per_rec < 0 {
-        1u32 << (-(per_rec as i32) as u32)
+        1u32.checked_shl((-(per_rec as i32)) as u32)?
     } else {
         per_rec as u32 * bytes_per_cluster
     };
+    // 1 KiB, or 4 KiB on disks with sectors that size.
+    if !(SECTOR as u32..=4096).contains(&mft_record_size) || !mft_record_size.is_power_of_two() {
+        return None;
+    }
     Some(alloc::boxed::Box::new(NtfsFileSystem {
         bytes_per_sector,
         sectors_per_cluster,

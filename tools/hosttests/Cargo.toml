@@ -1,0 +1,36 @@
+[package]
+name = "hosttests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Host-side unit tests and fuzzing for the kernel's parsers (the kernel's own source files, compiled for Linux)"
+
+# Not part of the kernel's build: run with tools/hosttests/run.sh, which stays
+# clear of the kernel's .cargo/config.toml (bare metal, build-std).
+[workspace]
+
+[dependencies]
+nt_abi = { path = "../../win32/nt_abi" }
+# Stands in for the real x86_64 crate: port I/O reaches a PCI bus kept in memory.
+x86_64 = { path = "shims/x86_64" }
+libc = "0.2"
+# As the kernel's Cargo.toml has them.
+spin = "0.9"
+lazy_static = { version = "1.4.0", features = ["spin_no_std"] }
+hmac = { version = "0.12", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+aes = { version = "0.8", default-features = false }
+blake3 = { version = "1.5.1", default-features = false }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "safe-encode"] }
+
+[dev-dependencies]
+# Reads back what png_write.rs writes (the kernel's own PNG reader).
+zune-png = "0.5.2"
+
+# As the kernel ships (its dev profile): optimised, and an overflow panics.
+[profile.dev]
+opt-level = 2
+debug = 1
+overflow-checks = true
+debug-assertions = true

@@ -421,8 +421,10 @@ pub fn suspend_devices() -> Vec<SavedConfig> {
             }
             let msi = d.pci.find_capability(crate::hal::pci::CAP_ID_MSI).map(|o| {
                 let mut v = [0u32; 6];
+                // The longest MSI capability; a short one may be the last
+                // thing in the 256 bytes.
                 for (i, x) in v.iter_mut().enumerate() {
-                    *x = a.read_u32(o + 4 * i as u8);
+                    *x = o.checked_add(4 * i as u8).map_or(0, |at| a.read_u32(at));
                 }
                 (o, v)
             });
@@ -474,7 +476,9 @@ pub fn resume_devices(saved: &[SavedConfig]) -> Vec<String> {
         }
         if let Some((o, v)) = c.msi {
             for i in 1..6u8 {
-                a.write_u32(o + 4 * i, v[i as usize]);
+                if let Some(at) = o.checked_add(4 * i) {
+                    a.write_u32(at, v[i as usize]);
+                }
             }
             a.write_u16(o + 2, (v[0] >> 16) as u16);
         }
