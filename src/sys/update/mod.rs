@@ -109,6 +109,22 @@ struct Server {
     own: bool,
 }
 
+/// What to do when it can't be found out whether the server's certificate was
+/// revoked. (One known to be revoked is always refused.)
+///
+/// Until releases are signed, the certificate is all that says an update is
+/// VEILOS's. Whoever has a revoked one and sits in the way can also keep the
+/// answer from coming, so no answer refuses: an update can wait, and nothing
+/// but the update waits for it. Once releases are signed, a server that isn't
+/// the right one can't make an update VEILOS takes, and it goes on.
+///
+/// A certificate that names nobody to ask passes either way. Only the
+/// authority that issued it can leave that out, as is done for ones that last
+/// a few days.
+fn revocation_policy() -> https::Policy {
+    https::Policy { ignore_no_source: true, ignore_offline: manifest::root_key().is_some() }
+}
+
 fn server() -> Result<Server, String> {
     let text = VFS.read_file(CONFIG).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
     let get = |k: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().to_string());
@@ -118,7 +134,7 @@ fn server() -> Result<Server, String> {
         None => None,
     };
     let own = base.is_some() || ca.is_some();
-    let trust = https::Trust::new(ca.as_deref()).map_err(|e| e.to_string())?;
+    let trust = https::Trust::new(ca.as_deref(), revocation_policy()).map_err(|e| e.to_string())?;
     let mut base = base.unwrap_or_else(|| SERVER.into());
     if !base.ends_with('/') {
         base.push('/');

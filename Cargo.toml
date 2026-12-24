@@ -69,6 +69,8 @@ sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 # below) and Mozilla's root certificates.
 rustls = { version = "0.23", default-features = false }
 webpki-roots = "1"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
+veil-revocation = { path = "win32/secur32/revocation" }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }

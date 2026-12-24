@@ -3,8 +3,10 @@
 //! GET over HTTP/1.1 and TLS 1.3, with the server's certificate checked:
 //! rustls does the protocol, rustls-webpki the chain up to one of Mozilla's
 //! root certificates (or, for a server the administrator named, a CA they
-//! gave), the names, the validity dates and the CA constraints. A connection
-//! that fails any of it carries nothing. What isn't checked: revocation.
+//! gave), the names, the validity dates and the CA constraints, and
+//! revocation.rs asks whether any of the chain was revoked (what no answer
+//! means is the caller's `Policy`). A connection that fails any of it carries
+//! nothing.
 //!
 //! This doesn't use net/tls.rs, which verifies no certificate.
 //!
@@ -12,6 +14,8 @@
 //! of its own, holding no lock.
 
 mod crypto;
+mod revocation;
+pub use veil_revocation::Policy;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -98,7 +102,7 @@ pub struct Trust(Arc<ClientConfig>);
 
 impl Trust {
     /// Mozilla's root certificates, or only `ca` (DER) if there is one.
-    pub fn new(ca: Option<&[u8]>) -> Res<Trust> {
+    pub fn new(ca: Option<&[u8]>, policy: Policy) -> Res<Trust> {
         let mut roots = RootCertStore::empty();
         match ca {
             Some(der) => roots.add(CertificateDer::from(der.to_vec())).map_err(|e| Error::Tls(format!("the CA certificate can't be used: {:?}", e)))?,
@@ -107,7 +111,8 @@ impl Trust {
         let config = ClientConfig::builder_with_details(crypto::provider(), Arc::new(Clock))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| Error::Tls(format!("{}", e)))?
-            .with_root_certificates(roots)
+            .dangerous()
+            .with_custom_certificate_verifier(revocation::Verifier::new(roots, policy).map_err(Error::Tls)?)
             .with_no_client_auth();
         Ok(Trust(Arc::new(config)))
     }
@@ -166,6 +171,10 @@ struct Tcp(SocketHandle);
 
 impl Tcp {
     fn connect(ip: Ipv4Address, port: u16) -> Res<Tcp> {
+        Tcp::connect_until(ip, port, now() + CONNECT_MS)
+    }
+
+    fn connect_until(ip: Ipv4Address, port: u16, end: u64) -> Res<Tcp> {
         use crate::net::network::{program_allowed, Direction, SocketProto};
         if !program_allowed(0, "veilos-update", Direction::Outbound, SocketProto::Tcp, port) {
             return net("the firewall doesn't let VEILOS connect");
@@ -186,7 +195,6 @@ impl Tcp {
         })?;
         let Some(h) = started else { return net(format!("couldn't connect to {}", ip)) };
         let t = Tcp(h);
-        let end = now() + CONNECT_MS;
         loop {
             match with(|n| n.sockets.get_mut::<tcp::Socket>(h).state())? {
                 tcp::State::Established | tcp::State::CloseWait => return Ok(t),
@@ -276,6 +284,9 @@ fn tls_error(host: &str, e: rustls::Error) -> Error {
                 String::from("its certificate isn't valid at this PC's date and time (check the clock)"),
             C::UnknownIssuer => String::from("its certificate isn't from an authority VEILOS trusts"),
             C::NotValidForName | C::NotValidForNameContext { .. } => String::from("its certificate is for another server"),
+            C::Revoked => String::from("its certificate has been revoked"),
+            C::UnknownRevocationStatus => String::from("whether its certificate was revoked couldn't be found out; try again later"),
+            C::ApplicationVerificationFailure => String::from("its certificate doesn't say where to ask whether it was revoked"),
             other => format!("its certificate was refused ({:?})", other),
         },
         other => format!("{}", other),

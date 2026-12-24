@@ -350,7 +350,7 @@ rsa_sig!(RSA_PSS_SHA256, Sha256, RSA_PSS_SHA256, rsa::Pss::new::<Sha256>());
 rsa_sig!(RSA_PSS_SHA384, Sha384, RSA_PSS_SHA384, rsa::Pss::new::<Sha384>());
 rsa_sig!(RSA_PSS_SHA512, Sha512, RSA_PSS_SHA512, rsa::Pss::new::<Sha512>());
 
-static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+pub(super) static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[
         &ECDSA_P256_SHA256, &ECDSA_P256_SHA384, &ECDSA_P384_SHA256, &ECDSA_P384_SHA384,
         &RSA_PSS_SHA256, &RSA_PSS_SHA384, &RSA_PSS_SHA512,

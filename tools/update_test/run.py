@@ -11,6 +11,9 @@ HTTPS server on this machine. BUILDS is what build.sh made.
   stalls    the new build stops once it has started (it gets five minutes)
   early     shut down before the new build proved itself: it gets another try
   copy      INSTALL from an updated system, and the copy started by itself
+  dropped   the PC is reset just after the new build's desktop came up
+  f8        F8 at the start that would install it
+  disk      UPDATE <disk> onto a disk that was updated online before
   cuts      the power goes at random moments while the update is put in place
   full      no room to download; and the disk filled once it was ready
   settings  the update started from Settings (pictures to look at)
@@ -39,6 +42,7 @@ OVMF = "/usr/share/ovmf/OVMF.fd"
 OLD, NEW = ("aaaaaaa", 1700000000, "2023-11-14"), ("bbbbbbb", 1800000000, "2027-01-15")
 PANICS, STALLS = ("ccccccc", 1800000000, "2027-01-15"), ("ddddddd", 1800000000, "2027-01-15")
 KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus"}
+ACCOUNTS = ("/etc/users2.vdb", "/etc/users2.bak", "/etc/owners.vdb", "/etc/owners.bak")
 MARK = b"kept by the update test\n"
 
 
@@ -55,15 +59,45 @@ def sh(*a):
 
 # -----| the server |-----
 
+def crl_server(files):
+    """Plain HTTP, for the CA's list of revoked certificates: its port."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = files.get(self.path[1:])
+            self.send_response(200 if data else 404)
+            self.send_header("Content-Length", str(len(data or b"")))
+            self.end_headers()
+            self.wfile.write(data or b"")
+
+        def log_message(self, *a):
+            pass
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s.server_port
+
+
 def certificates(d):
     """A CA the guest trusts and one it doesn't; servers for each case."""
+    lists = {}
+    crl = "URI:http://10.0.2.2:%d/" % crl_server(lists)
     os.makedirs(d, exist_ok=True)
     p = lambda n: os.path.join(d, n)
     for ca, alg in (("ca", ["ec", "-pkeyopt", "ec_paramgen_curve:P-384"]), ("other", ["rsa:2048"])):
         sh("openssl", "req", "-x509", "-newkey", *alg, "-nodes", "-keyout", p(ca + ".key"), "-out", p(ca + ".pem"), "-days", "3650",
-           "-subj", "/CN=VEILOS update test " + ca, "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+           "-subj", "/CN=VEILOS update test " + ca, "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     sh("openssl", "x509", "-in", p("ca.pem"), "-outform", "DER", "-out", p("ca.der"))
+    # Only `openssl ca` takes dates (before OpenSSL 3.4), and makes lists.
+    with open(p("ca.cnf"), "w") as f:
+        f.write("[ca]\ndefault_ca=c\n[c]\nnew_certs_dir=%s\ndatabase=%s\nrand_serial=yes\ndefault_md=sha256\npolicy=y\nunique_subject=no\n"
+                "crlnumber=%s\ncrl_extensions=e\n[y]\ncommonName=supplied\n[e]\nauthorityKeyIdentifier=keyid:always\n" % (d, p("index"), p("crlnumber")))
+    open(p("index"), "w").close()
+    open(p("crlnumber"), "w").write("01\n")
+    ca_tool = ("openssl", "ca", "-batch", "-notext", "-config", p("ca.cnf"), "-cert", p("ca.pem"), "-keyfile", p("ca.key"))
+    # "ok" is on nobody's list, "ok-rsa" names no list, "no-answer" one that
+    # isn't there.
     for name, ca, alt, dates, alg in (
+            ("revoked", "ca", "IP:10.0.2.2", [], ["rsa:2048"]),
+            ("no-answer", "ca", "IP:10.0.2.2", [], ["rsa:2048"]),
             ("ok", "ca", "IP:10.0.2.2", [], ["ec", "-pkeyopt", "ec_paramgen_curve:P-256"]),
             ("ok-rsa", "ca", "IP:10.0.2.2", [], ["rsa:3072"]),
             ("untrusted", "other", "IP:10.0.2.2", [], ["rsa:2048"]),
@@ -72,16 +106,17 @@ def certificates(d):
         sh("openssl", "req", "-newkey", *alg, "-nodes", "-keyout", p(name + ".key"), "-out", p("csr"), "-subj", "/CN=10.0.2.2")
         with open(p("ext"), "w") as f:
             f.write("subjectAltName=%s\nbasicConstraints=CA:FALSE\n" % alt)
+            if name in ("ok", "revoked", "no-answer"):
+                f.write("crlDistributionPoints=%s%s\n" % (crl, "gone.crl" if name == "no-answer" else "ca.crl"))
         if dates:
-            # Only `openssl ca` takes dates (before OpenSSL 3.4).
-            with open(p("ca.cnf"), "w") as f:
-                f.write("[ca]\ndefault_ca=c\n[c]\nnew_certs_dir=%s\ndatabase=%s\nrand_serial=yes\ndefault_md=sha256\npolicy=y\n[y]\ncommonName=supplied\n" % (d, p("index")))
-            open(p("index"), "w").close()
-            sh("openssl", "ca", "-batch", "-notext", "-config", p("ca.cnf"), "-in", p("csr"), "-cert", p(ca + ".pem"), "-keyfile", p(ca + ".key"), "-out", p("crt"), "-extfile", p("ext"), *dates)
+            sh(*ca_tool, "-in", p("csr"), "-out", p("crt"), "-extfile", p("ext"), *dates)
         else:
             sh("openssl", "x509", "-req", "-in", p("csr"), "-CA", p(ca + ".pem"), "-CAkey", p(ca + ".key"), "-out", p("crt"), "-extfile", p("ext"), "-days", "300")
         with open(p(name + ".pem"), "wb") as f:
             f.write(open(p("crt"), "rb").read() + open(p(ca + ".pem"), "rb").read())
+    sh(*ca_tool, "-revoke", p("revoked.pem"))
+    sh(*ca_tool, "-gencrl", "-crldays", "30", "-out", p("crl.pem"))
+    lists["ca.crl"] = sh("openssl", "crl", "-in", p("crl.pem"), "-outform", "DER")
 
 
 class Server:
@@ -94,7 +129,7 @@ class Server:
         self.plain = False   # redirect to http
         self.log = []
         contexts = {}
-        for n in ("ok", "ok-rsa", "untrusted", "wrong-name", "expired"):
+        for n in ("ok", "ok-rsa", "untrusted", "wrong-name", "expired", "revoked", "no-answer"):
             c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             c.load_cert_chain(os.path.join(certs, n + ".pem"), os.path.join(certs, n + ".key"))
             contexts[n] = c
@@ -306,6 +341,9 @@ class Test:
         os.makedirs(new + "/etc", exist_ok=True)
         open(new + "/etc/update-test.txt", "wb").write(b"the build's\n")
         open(new + "/config.vsh", "ab").write(b"\n// the new build's\n")
+        # A package must never bring accounts, whatever it holds.
+        for n in ACCOUNTS:
+            open(new + n, "wb").write(b"from the package\n")
         conf = os.path.join(work, "update.conf")
         open(conf, "w").write("server=https://10.0.2.2:%d/latest/\nca=/etc/update-ca.der\n" % self.server.port)
         users = os.path.join(work, "users2.vdb")
@@ -339,6 +377,10 @@ class Test:
         for folder, _, names in os.walk(self.storage["new"]):
             for n in names:
                 rel = os.path.relpath(os.path.join(folder, n), self.storage["new"])
+                if "/" + rel in ACCOUNTS:
+                    if b"from the package" in (d.read("/" + rel) or b""):
+                        bad.append("the package's /%s was installed" % rel)
+                    continue
                 keep = rel.startswith(("etc", "config.vsh"))
                 want = os.path.join(self.storage["old"] if keep else have, rel)
                 want = open(want, "rb").read() if os.path.exists(want) else None
@@ -346,6 +388,8 @@ class Test:
                     want = MARK
                 if d.read("/" + rel) != want:
                     bad.append("/%s isn't the %s build's" % (rel, "new" if new else "old"))
+        if b"user=rig" not in (d.read("/etc/users2.vdb") or b""):
+            bad.append("the accounts are gone")
         if d.read("/home/rig/mine.txt") != MARK:
             bad.append("/home/rig/mine.txt changed")
         left = d.names("/var/update") - {"state.0", "state.1", "shipped"}
@@ -379,7 +423,8 @@ class Test:
         pc = Pc(self, "1")
         pc.desktop()
         pc.terminal()
-        for cert, says in (("untrusted", "isn't from an authority"), ("wrong-name", "is for another server"), ("expired", "isn't valid at this PC's date")):
+        for cert, says in (("untrusted", "isn't from an authority"), ("wrong-name", "is for another server"), ("expired", "isn't valid at this PC's date"),
+                           ("revoked", "has been revoked"), ("no-answer", "couldn't be found out")):
             s.cert = cert
             pc.update("check", "Failed: no safe connection.*" + says)
             print("  refused:", cert)
@@ -387,6 +432,9 @@ class Test:
         pc.update("check", "Failed: not an https address")
         s.plain = False
         print("  refused: a redirect to http")
+        pc.update("check", "is available")
+        print("  accepted: a certificate that names no list")
+        s.cert = "ok"
         text = s.files["VEILOS-update.txt"]
         s.files["VEILOS-update.txt"] = text.replace(b"built=%d" % NEW[1], b"built=1600000000")
         pc.update("check", "is up to date")
@@ -439,22 +487,98 @@ class Test:
         self.judge(True)
 
     def fails(self, pc, after, why):
-        """The new build has had its try: the old one is back."""
-        after = pc.wait("VEILOS \\w+ wasn't installed: .*" + why, 400, after, ok_panic=True)
-        pc.wait("gui_refresh_task started", 200, after)
-        time.sleep(12)
+        """The new build has had its try: the old one is back, and isn't
+        blamed for it (sys/recovery)."""
+        after = self.back(pc, after, why)
         pc.picture("back")
         pc.cut()
         self.judge(False)
+
+    def back(self, pc, after, why):
+        after = pc.wait("VEILOS \\w+ wasn't installed: .*" + why, 400, after, ok_panic=True)
+        pc.wait("build aaaaaaa: .* failures in a row: 0 starting, 0 after sign-in", 60, after)
+        pc.wait("gui_refresh_task started", 200, after)
+        time.sleep(12)
+        if "recovery screen" in pc.text():
+            raise Bad("the recovery screen came up: " + pc.log)
+        return after
 
     def panics(self):
         self.install()
         self.release(PANICS, "panics")
         pc = Pc(self, "1")
         pc.desktop()
+        # Three times: more than it takes to bring up the recovery screen.
+        why = "didn't get to a working desktop"
+        for _ in range(2):
+            pc.terminal()
+            self.ready(pc)
+            self.back(pc, self.restart(pc), why)
         pc.terminal()
         self.ready(pc)
-        self.fails(pc, self.restart(pc), "didn't get to a working desktop")
+        self.fails(pc, self.restart(pc), why)
+
+    def dropped(self):
+        """The new build's desktop comes up, and the PC is reset at once."""
+        self.install()
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = pc.wait("this is bbbbbbb from /boot/bbbbbbb", 200, self.restart(pc))
+        pc.wait("gui_refresh_task started", 200, after)
+        time.sleep(6)
+        pc.tell("system_reset")
+        self.fails(pc, after, "didn't get to a working desktop")
+
+    def f8(self):
+        """F8 at the start that would install it: the recovery screen, with
+        nothing installed yet."""
+        self.install()
+        self.release()
+        pc = Pc(self, "1")
+        pc.desktop()
+        pc.terminal()
+        self.ready(pc)
+        after = self.restart(pc)
+        end = time.monotonic() + 90
+        while "recovery screen: Key" not in pc.text()[after:] and time.monotonic() < end:
+            pc.key("f8")
+        pc.wait("F8 was pressed: installed at the next start instead", 5, after)
+        pc.wait("recovery screen: Key", 5, after)
+        time.sleep(2)
+        pc.picture("recovery")
+        pc.cut()
+        pc = Pc(self, "2")
+        pc.wait("VEILOS was updated from aaaaaaa to bbbbbbb", 400)
+        time.sleep(5)
+        pc.cut()
+        self.judge(True)
+
+    def disk(self):
+        """UPDATE <disk>, onto a disk that was updated online before."""
+        self.updated().cut()
+        target, source = self.disk.path, os.path.join(self.work, "source.img")
+        subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", source, "--size", "512M", "--boot", os.path.join(self.builds, "old/veilos-uefi.img"),
+                        "--add", os.path.join(self.work, "users2.vdb") + "=/etc/users2.vdb"], check=True, stdout=subprocess.DEVNULL)
+        self.disk = Disk(source)
+        pc = Pc(self, "2", "-drive", "id=two,if=none,format=raw,file=" + target, "-device", "ide-hd,drive=two,bus=ahci.1")
+        pc.desktop()
+        pc.terminal()
+        pc.line("update d1")
+        pc.wait(r"\[INSTALL\] DONE: The VEILOS on", 400)
+        pc.cut()
+        self.disk = Disk(target)
+        pc = Pc(self, "3")
+        pc.wait("disk d0 partition 0 holds the running kernel")
+        pc.wait("build aaaaaaa: .* failures in a row: 0 starting, 0 after sign-in")
+        pc.desktop()
+        pc.terminal()
+        pc.update("check", "is available")
+        pc.cut()
+        self.storage["new"] = self.storage["old"]
+        self.judge(False)
 
     def stalls(self):
         self.install()

@@ -853,7 +853,7 @@ fn writing(disk: &str, path: &str, e: VfsError) -> String {
 /// pair, and each could pass for the other. The new system makes its own.
 /// Nor the record of what mesh sync has seen in /mesh: what isn't on the
 /// other disk would be taken as deleted there.
-fn stays_here(path: &str) -> bool {
+pub(crate) fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
     let recovery = [BOOT_STATE, DRIVERS_OFF, RECOVERY_DIR];
     // An online update in the making is for this disk's kernel and files.

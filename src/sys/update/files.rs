@@ -31,6 +31,7 @@ use super::journal::DIR;
 use super::manifest::{hex, unhex};
 use crate::fs::vfs::{FileType, VfsError, VfsFile, VFS};
 use crate::sched::kthread::yield_if_slice_used;
+use crate::serial_println;
 use crate::sys::archive::read::{Archive, Failed, Source};
 use crate::sys::install::{mode_for, Mode};
 
@@ -116,7 +117,7 @@ pub fn remove_tree(path: &str) {
         yield_if_slice_used(10);
     }
     if let Err(e) = VFS.delete_file(path) {
-        crate::serial_println!("[UPDATE] {} stays: {:?}", path, e);
+        serial_println!("[UPDATE] {} stays: {:?}", path, e);
     }
 }
 
@@ -272,6 +273,13 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
             continue;
         }
         let path = target(name).ok_or_else(|| format!("the update has a file that can't be put anywhere: {}", name))?;
+        // The accounts and who owns what, and what is this PC's alone: not even
+        // where they are missing (a damaged one is for the next start to mend
+        // from its copy).
+        if crate::sys::install::stays_here(&path) || crate::sys::install::its_own(&path) {
+            serial_println!("[UPDATE] {} is left as it is", path);
+            continue;
+        }
         let now = hash_of(&path)?;
         let what = match now {
             Some(h) if h == *hash => continue,
@@ -305,7 +313,7 @@ pub fn prepare(package: &str, slot: &str, stop: &dyn Fn() -> bool, progress: &dy
     if !crate::fs::block::flush_all() {
         return Err("the disk didn't confirm a write".into());
     }
-    crate::serial_println!("[UPDATE] prepared: {} of {} files change", plan.len(), files.len() - 2);
+    serial_println!("[UPDATE] prepared: {} of {} files change", plan.len(), files.len() - 2);
     Ok(Sha256::digest(text.as_bytes()).into())
 }
 
@@ -418,7 +426,7 @@ pub fn roll_back(plan: &Hash) -> Result<usize, String> {
         match one() {
             Ok(changed) => count += changed as usize,
             Err(e) => {
-                crate::serial_println!("[UPDATE] putting back: {}", e);
+                serial_println!("[UPDATE] putting back: {}", e);
                 wrong.push(e);
             }
         }
