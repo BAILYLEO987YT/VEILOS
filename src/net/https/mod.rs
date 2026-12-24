@@ -383,7 +383,11 @@ impl<'s> Tls<'s> {
         Ok(())
     }
 
-    /// More plaintext into `plain`; false at the end.
+    /// More plaintext into `plain`; false at the end. The server proved
+    /// itself in the handshake, so a record that doesn't decrypt now was
+    /// damaged on the way: the connection is lost, but what came before it is
+    /// good, and another try checks the server again. (QEMU's user network
+    /// loses a byte when the other end resets a connection.)
     fn more(&mut self, host: &str) -> Res<bool> {
         let before = self.plain.len();
         while self.plain.len() == before {
@@ -391,7 +395,10 @@ impl<'s> Tls<'s> {
                 return Ok(false);
             }
             self.fill()?;
-            self.run(host, None)?;
+            self.run(host, None).map_err(|e| match e {
+                Error::Tls(_) => Error::Network(String::from("the connection was damaged")),
+                e => e,
+            })?;
         }
         Ok(true)
     }
