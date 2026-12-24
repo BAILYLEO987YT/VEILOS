@@ -489,6 +489,8 @@ pub fn deliver(vid: u32, message: u32, wparam: u64, lparam: u64) -> bool {
                 }
             }
         }
+        // The program reads the keyboard itself (DirectInput's exclusive level).
+        WM_CHAR if crate::nt::raw_input::keys_kept(win.pid) => {}
         WM_CHAR => {
             // A typed character (its key went as WM_KEYDOWN/UP): with Ctrl a
             // control character, with Alt WM_SYSCHAR. Enter types CR. Ctrl
@@ -833,6 +835,7 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
     let dialog = target.is_some() && crate::gui::desktop::dialog_has_keys();
     let mut sent = false;
     for &down in presses {
+        crate::nt::raw_input::key(scan, ext, down);
         let was = key_down(vk);
         for v in core::iter::once(vk).chain(side) {
             let k = &KEYS[v as usize];
@@ -849,6 +852,10 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
             continue;
         }
         sent = true;
+        // DirectInput's exclusive level: the program reads the keyboard itself.
+        if crate::nt::raw_input::keys_kept(win.pid) {
+            continue;
+        }
         let alt = key_down(VK_MENU);
         let sys = (alt && !key_down(VK_CONTROL)) || vk == VK_F10 || vk == VK_MENU;
         let message = match (down, sys) {
@@ -1398,8 +1405,17 @@ pub fn clip_get(pid: u32, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
     status::SUCCESS
 }
 
+/// The process of desktop window `vid`, if it's a Windows program's.
+pub fn pid_of_window(vid: u32) -> Option<u32> {
+    by_vid(vid).map(|w| w.pid)
+}
+
 /// VEIL_USER_QUERY(what, out*).
 pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
+    use nt_abi::raw_input as ri;
+    if what as u32 & 0xFF == ri::READ {
+        return crate::nt::raw_input::read(pid, (what >> 32) as u32, what as u32 & ri::FROM_NOW != 0, out);
+    }
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
@@ -1463,6 +1479,7 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
                 }
                 q::MAP_VK => [kl::map_virtual_key(w >> 16, (w >> 8) & 0xFF) as i32, 0],
                 q::VK_SCAN => [kl::vk_key_scan((w >> 8) as u16) as i32, 0],
+                ri::GRAB => [crate::nt::raw_input::grab(pid, w >> 8) as i32, 0],
                 _ => return status::INVALID_PARAMETER,
             }
         }

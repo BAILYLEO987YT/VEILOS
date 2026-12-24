@@ -291,6 +291,7 @@ fn setup_port(
         }
         let model_str = core::str::from_utf8(&model).unwrap_or("Unknown Model");
         println!("     - Model: {}", model_str.trim());
+        crate::sys::disk_info::note(&alloc::format!("d{}", port_num), model_str);
 
         // Hand the port to the block layer: one shared, locked device per
         // disk. It reads the partition table and mounts every filesystem it

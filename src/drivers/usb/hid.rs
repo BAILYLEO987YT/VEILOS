@@ -97,10 +97,16 @@ pub fn mouse_report(report: &[u8]) {
     if report.len() < 3 {
         return;
     }
-    let buttons = report[0];
-    let dx = report[1] as i8 as i32;
-    let dy = report[2] as i8 as i32;
-    let wheel = report.get(3).map_or(0, |&w| w as i8 as i32);
+    let mut buttons = report[0] & 0x1F;
+    let mut dx = report[1] as i8 as i32;
+    let mut dy = report[2] as i8 as i32;
+    let mut wheel = report.get(3).map_or(0, |&w| w as i8 as i32);
+    // As for the PS/2 mouse (task::mouse::add_byte_and_process).
+    if crate::nt::raw_input::mouse(dx, dy, buttons, wheel) {
+        (dx, dy, wheel, buttons) = (0, 0, 0, 0);
+    } else {
+        buttons = crate::nt::raw_input::visible_buttons(buttons);
+    }
     // MouseState's wheel counts notches towards the user (scrolling down).
     crate::task::mouse::add_motion(dx, dy, buttons & 1 != 0, buttons & 2 != 0, -wheel);
 }

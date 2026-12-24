@@ -12,10 +12,10 @@
 //!             kernel, before anything else reads the volume: the new files go
 //!             in place, the boot record gives the new kernel one try, restart
 //!
-//! The new kernel's try ends well when its desktop has been up STABLE_MS. If
-//! it ends any other way than by shutting down or restarting properly, the
-//! boot selector is already back on the old kernel, whose `at_boot` puts the
-//! old files back.
+//! The new kernel's try ends well with a good start, which is sys/recovery's
+//! to say (`proved`). If it ends any other way than by shutting down or
+//! restarting properly, the boot selector is already back on the old kernel,
+//! whose `at_boot` puts the old files back.
 
 pub mod bootslot;
 mod files;
@@ -27,7 +27,7 @@ mod record;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use sha2::Digest;
 use spin::Mutex;
 
@@ -35,6 +35,7 @@ use crate::fs::vfs::VFS;
 use crate::net::https;
 use crate::{println, serial_println};
 use journal::{Phase, State};
+pub use journal::DIR;
 use manifest::Manifest;
 use record::Name;
 
@@ -54,8 +55,6 @@ const DESCRIPTION: &str = "VEILOS-update.txt";
 const SIGNATURE: &str = "VEILOS-update.sig";
 const PACKAGE: &str = "/var/update/package.zip";
 
-/// The desktop up this long after sign-in: the new build works.
-const STABLE_MS: u64 = 10_000;
 /// A new build that isn't at the sign-in screen after this long is stuck.
 const START_MS: u64 = 5 * 60_000;
 /// Applying was started this often and never finished: give up on it.
@@ -413,9 +412,7 @@ pub fn step(what: &str) -> Result<(), String> {
 // -----| starting |-----
 
 static ON_TRIAL: AtomicBool = AtomicBool::new(false);
-/// The sign-in screen came up (ms), and the desktop after it.
-static SIGN_IN_AT: AtomicU64 = AtomicU64::new(0);
-static DESKTOP_AT: AtomicU64 = AtomicU64::new(0);
+static WENT_BACK: AtomicBool = AtomicBool::new(false);
 
 /// Restart from here, where accounts and settings aren't loaded and so
 /// mustn't be saved (power::reboot would).
@@ -428,7 +425,7 @@ fn restart() -> ! {
 /// Early in every start, the volume mounted and nothing read from it: go on
 /// with an update, or put the old system back.
 pub fn at_boot() {
-    if VFS.stat(journal::DIR).is_none() {
+    if VFS.stat(DIR).is_none() {
         return;
     }
     let mut s = State::load();
@@ -457,6 +454,11 @@ pub fn at_boot() {
         return;
     }
     match s.phase {
+        // F8: the recovery screen first. The update waits for the next start.
+        Phase::Scheduled if from && crate::sys::recovery::wanted() => {
+            serial_println!("[UPDATE] F8 was pressed: installed at the next start instead");
+            LIVE.lock().text = waiting(&s);
+        }
         Phase::Scheduled | Phase::Applying if from => {
             s.attempts += 1;
             if s.attempts > ATTEMPTS {
@@ -550,6 +552,7 @@ fn back(mut s: State, why: &str) {
     }) {
         serial_println!("[UPDATE] {}", e);
     }
+    WENT_BACK.store(true, Ordering::Release);
     match files::roll_back(&s.plan) {
         Ok(n) => {
             serial_println!("[UPDATE] {} files put back", n);
@@ -597,19 +600,15 @@ pub fn on_trial() -> bool {
     ON_TRIAL.load(Ordering::Acquire)
 }
 
-/// From the GUI loop.
-pub fn tick(now_ms: u64) {
-    use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE};
-    if !on_trial() {
-        return;
-    }
-    let _ = SIGN_IN_AT.compare_exchange(0, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed);
-    if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop {
-        DESKTOP_AT.store(0, Ordering::Release);
-        return;
-    }
-    let since = DESKTOP_AT.compare_exchange(0, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed).unwrap_or_else(|s| s);
-    if since != 0 && now_ms.saturating_sub(since) >= STABLE_MS && ON_TRIAL.swap(false, Ordering::AcqRel) {
+/// Was an update taken back at this start (its files, and the boot record)?
+pub fn went_back() -> bool {
+    WENT_BACK.load(Ordering::Acquire)
+}
+
+/// A good start (sys/recovery decides what that is): a new build on trial
+/// has proved itself.
+pub fn proved() {
+    if ON_TRIAL.swap(false, Ordering::AcqRel) {
         crate::sched::kthread::spawn("update", confirm);
     }
 }
@@ -640,10 +639,10 @@ fn confirmed(s: State) {
     tell(false, &text);
 }
 
-/// Before a proper restart or shutdown: a new build left at the sign-in
-/// screen did nothing wrong, and gets another try.
-pub fn closing() {
-    if on_trial() && SIGN_IN_AT.load(Ordering::Acquire) != 0 {
+/// Restarted or shut down on purpose, at the sign-in screen or later
+/// (sys/recovery): a new build did nothing wrong, and gets another try.
+pub fn closed_on_purpose() {
+    if on_trial() {
         let r = bootslot::change(|r| {
             if !r.trial.is_none() {
                 r.tries = 1;
@@ -656,7 +655,7 @@ pub fn closing() {
 /// From the other CPU's timer (sys/watchdog): a new build that doesn't get to
 /// the sign-in screen is stuck. Restarting goes back to the old one.
 pub fn watch(now_ms: u64) {
-    if on_trial() && SIGN_IN_AT.load(Ordering::Relaxed) == 0 && now_ms > START_MS {
+    if on_trial() && !crate::sys::recovery::gui_up() && now_ms > START_MS {
         ON_TRIAL.store(false, Ordering::Release);
         serial_println!("[UPDATE] no sign-in screen after {} s: back to the old system", START_MS / 1000);
         crate::sys::power::reset(crate::sys::power::Method::Any);

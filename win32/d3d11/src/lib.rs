@@ -24,6 +24,7 @@
 //!   tess.rs    the tessellator (hull and domain shaders run in draw.rs)
 //!   draw.rs    the input assembler, clipping, the viewport, the states as
 //!              the kernel's, and the draw calls
+//!   ten.rs     Direct3D 10: its interfaces as aliases of the objects above
 //!   hw/        the GPU path (W6): a device on the adapter's own user-mode
 //!              display driver, through the D3D11 DDI
 
@@ -48,6 +49,7 @@ mod ps;
 mod res;
 mod shader;
 mod state;
+mod ten;
 mod tess;
 mod vm;
 mod vtbl;
@@ -70,7 +72,7 @@ pub fn alias_for(main: *mut Com, iid: &Guid) -> Option<*mut Com> {
         Body::Device(_) if DXGI_DEVICE_IIDS.contains(iid) => Some(alias(&IDXGIDEVICE1, &DXGI_DEVICE_IIDS)),
         Body::Resource(_) if DXGI_RESOURCE_IIDS[2] == *iid => Some(alias(&IDXGIRESOURCE, &DXGI_RESOURCE_IIDS)),
         Body::Resource(r) if r.dim == res::DIM_TEXTURE2D && DXGI_SURFACE_IIDS[2..].contains(iid) => Some(alias(&IDXGISURFACE1, &DXGI_SURFACE_IIDS)),
-        _ => None,
+        _ => ten::alias_for(main, iid),
     }
 }
 
@@ -167,4 +169,67 @@ pub extern "system" fn D3D11On12CreateDevice() -> i32 {
 #[no_mangle]
 pub extern "system" fn D3D11CoreCreateDevice() -> i32 {
     E_NOTIMPL
+}
+
+// -----| Direct3D 10 (d3d10.dll, d3d10core.dll, d3d10_1.dll forward here) |-----
+
+/// D3D10_SDK_VERSION and D3D10_1_SDK_VERSION.
+const SDK_10: u32 = 29;
+const SDK_10_1: u32 = 0x20;
+
+#[no_mangle]
+pub unsafe extern "system" fn D3D10CreateDevice(adapter: *mut Com, driver: u32, software: usize, flags: u32, sdk: u32, out: *mut *mut Com) -> i32 {
+    if sdk != SDK_10 {
+        return E_INVALIDARG;
+    }
+    unsafe { ten::create(adapter, driver, software, flags, device::LEVEL_10_0, out) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn D3D10CreateDevice1(adapter: *mut Com, driver: u32, software: usize, flags: u32, level: u32, sdk: u32, out: *mut *mut Com) -> i32 {
+    if sdk != SDK_10_1 {
+        return E_INVALIDARG;
+    }
+    unsafe { ten::create(adapter, driver, software, flags, level, out) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn D3D10CreateDeviceAndSwapChain(
+    adapter: *mut Com,
+    driver: u32,
+    software: usize,
+    flags: u32,
+    sdk: u32,
+    desc: *const dxgi::SwapChainDesc,
+    swap: *mut *mut Com,
+    out: *mut *mut Com,
+) -> i32 {
+    if sdk != SDK_10 {
+        return E_INVALIDARG;
+    }
+    unsafe { ten::create_with_swap_chain(adapter, driver, software, flags, device::LEVEL_10_0, desc, swap, out) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn D3D10CreateDeviceAndSwapChain1(
+    adapter: *mut Com,
+    driver: u32,
+    software: usize,
+    flags: u32,
+    level: u32,
+    sdk: u32,
+    desc: *const dxgi::SwapChainDesc,
+    swap: *mut *mut Com,
+    out: *mut *mut Com,
+) -> i32 {
+    if sdk != SDK_10_1 {
+        return E_INVALIDARG;
+    }
+    unsafe { ten::create_with_swap_chain(adapter, driver, software, flags, level, desc, swap, out) }
+}
+
+/// d3d10core.dll's one export, which d3d10.dll's go through on Windows.
+#[no_mangle]
+pub unsafe extern "system" fn D3D10CoreCreateDevice(_factory: *mut Com, adapter: *mut Com, flags: u32, level: u32, out: *mut *mut Com) -> i32 {
+    unsafe { ten::create(adapter, 0, 0, flags, level, out) }
 }

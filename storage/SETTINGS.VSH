@@ -340,6 +340,9 @@ var UpdateBtn:        element.button = { ...SettingsButton, visible: S_ADMIN and
     label: if(UPDATE_NEXT == "download", "Download", if(UPDATE_NEXT == "install", "Install at next start", if(UPDATE_NEXT == "restart", "Restart now...", if(UPDATE_NEXT == "stop", "Stop", "Look for updates")))),
     on_click: settings_update_step };
 var UpdateCancelBtn:  element.button = { ...SettingsButton, label: "Cancel", visible: S_ADMIN and (UPDATE_NEXT == "install" or UPDATE_NEXT == "restart"), on_click: settings_update_cancel };
+// For this one start (sys/recovery): nothing on the disk changes.
+var SafeModeBtn:      element.button = { ...SettingsButton, label: "Restart in safe mode...", on_click: { restart("safe"); } };
+var InstallBtn:       element.button = { ...SettingsButton, label: "Install VEILOS on a disk...", visible: S_ADMIN, on_click: settings_install };
 var AppResetBtn:      element.button = { ...SettingsButton, label: "Reset", on_click: settings_app_reset };
 var AccountDeleteBtn: element.button = { ...SettingsButton, label: "Delete", color: THEME[danger], on_click: settings_delete_account };
 
@@ -585,6 +588,11 @@ function settings_app_reset(self) {
 }
 
 // The dialogs are terminal windows: close the panel so it doesn't cover them.
+function settings_install() {
+    SETTINGS_OPEN = false;
+    launch("installer");
+}
+
 function settings_password() {
     SETTINGS_OPEN = false;
     request_password_change();
@@ -841,15 +849,19 @@ function settings_build(parent) {
     add element.label(CpuText, parent: sys);
     add element.label(RamText, parent: sys);
     add element.label(DisplayText, parent: sys);
-    add element.label(UptimeText, parent: sys);
-    add element.label(SettingsTitle, parent: sys, text: "Updates");
     var up: element_ref = add element.row(SettingsRow, parent: sys);
-    add element.button(UpdateBtn, parent: up);
-    add element.button(UpdateCancelBtn, parent: up);
+    add element.label(UptimeText, parent: up);
+    add element.button(SafeModeBtn, parent: up);
+    add element.label(SettingsTitle, parent: sys, text: "Updates");
+    var upd: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.button(UpdateBtn, parent: upd);
+    add element.button(UpdateCancelBtn, parent: upd);
     add element.label(UpdateText1, parent: sys);
     add element.label(UpdateText2, parent: sys);
     add element.label(UpdateText3, parent: sys);
-    add element.label(SettingsTitle, parent: sys, text: "Storage");
+    var st: element_ref = add element.row(SettingsRow, parent: sys);
+    add element.label(SettingsText, parent: st, font_weight: 700, text: "Storage");
+    add element.button(InstallBtn, parent: st);
     settings_storage_ref = add element.column(ChoiceList, parent: sys);
 
     // Admin: the system's rules, the network, the accounts.

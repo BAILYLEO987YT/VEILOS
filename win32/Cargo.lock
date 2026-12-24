@@ -11,6 +11,10 @@ name = "comdlg32"
 version = "0.1.0"
 
 [[package]]
+name = "d3d10"
+version = "0.1.0"
+
+[[package]]
 name = "d3d11"
 version = "0.1.0"
 dependencies = [
@@ -22,6 +26,13 @@ name = "d3d9"
 version = "0.1.0"
 dependencies = [
  "gfx3d",
+]
+
+[[package]]
+name = "dinput8"
+version = "0.1.0"
+dependencies = [
+ "nt_abi",
 ]
 
 [[package]]
@@ -121,6 +132,10 @@ version = "0.1.0"
 dependencies = [
  "nt_abi",
 ]
+
+[[package]]
+name = "xinput1_4"
+version = "0.1.0"
 
 [[package]]
 name = "zune-core"

@@ -387,6 +387,10 @@ fn save(home: &str, p: &Personal) -> bool {
 /// At sign-in: the user's look (the theme by the shell's `login` handler).
 pub fn start_session(home: Option<String>) {
     let Some(home) = home else { return };
+    // Safe mode: the built-in look, not the user's.
+    if crate::sys::recovery::safe_mode() {
+        return;
+    }
     let p = VFS.read_file(&crate::userland::apps::join_in(&home, FILE)).ok()
         .and_then(|b| String::from_utf8(b).ok())
         .map(|t| parse(&t))

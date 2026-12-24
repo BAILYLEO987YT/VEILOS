@@ -2991,6 +2991,7 @@ pub fn sign_out() {
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
+    crate::nt::raw_input::forget();
 }
 
 /// Lock the desktop from anywhere (e.g. Super+L shortcut).
@@ -3007,6 +3008,7 @@ pub fn lock_desktop() {
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+        crate::nt::raw_input::forget();
         crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
     }
 }
@@ -3129,6 +3131,8 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::pdf_viewer::PDF_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::installer::owns(window_id) {
+        crate::userland::installer::INSTALLER_POOL[0].lock().handle_click(x, y);
     } else if let Some(zip) = crate::userland::zip_viewer::of(window_id) {
         zip.lock().handle_click(x, y);
     } else {
@@ -3826,6 +3830,8 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::installer::owns(id) {
+                crate::userland::installer::INSTALLER_POOL[0].lock().on_raw(key);
             } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
                 zip.lock().on_raw(key);
             }
@@ -3970,6 +3976,10 @@ pub fn dispatch_key(ch: char) {
                 }
                 if crate::userland::task_manager::owns(id) {
                     crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if crate::userland::installer::owns(id) {
+                    crate::userland::installer::INSTALLER_POOL[0].lock().on_key(ch);
                     return;
                 }
                 if let Some(zip) = crate::userland::zip_viewer::of(id) {
@@ -4129,6 +4139,7 @@ pub fn paint_desktop(ms: u64) {
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+            crate::nt::raw_input::forget();
             crate::gui::login::paint(ms);
             return;
         }
@@ -4271,6 +4282,8 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if crate::userland::installer::owns(win_id) {
+                        crate::userland::installer::INSTALLER_POOL[0].lock().paint();
                     } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
                         zip.lock().paint();
                     } else if crate::native::ui::paint(win_id) {
@@ -4362,6 +4375,7 @@ pub fn paint_desktop(ms: u64) {
                 }
             }
             crate::gfx::render2d_kernel::paint_test_card_if_enabled();
+            crate::sys::recovery::paint_marker();
             // NOTE: no commit_back_buffer() or draw_cursor_hw() here.
             // gui_refresh_task does ONE commit + cursor draw after this returns.
         }
