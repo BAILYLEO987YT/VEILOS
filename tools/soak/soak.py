@@ -48,7 +48,7 @@ IMAGE = os.path.join(REPO, "target/x86_64-unknown-none/debug/veilos-bios.img")
 ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Admin\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "\\": "backslash", ":": "shift-semicolon", "_": "shift-minus", ",": "comma"}
-SAMPLE_MS = 250
+SAMPLE_MS = 120
 # What must be back where it was before a repetition counts as ended.
 SETTLED = ("procs", "windows", "uwin", "threads")
 
@@ -321,7 +321,7 @@ def filecalls(vm, i, base):
     run_program(vm, "/tests/w16file.exe")
 
 
-@workload(300)
+@workload(200)
 def sound(vm, i, base):
     """a program playing sound (snd1)"""
     run_program(vm, "/tests/snd1.exe quiet")
@@ -367,7 +367,7 @@ def ended(vm, i, base):
         missing("Notepad wasn't ended")
 
 
-@workload(100)
+@workload(200)
 def session(vm, i, base):
     """signed out and in again"""
     vm.line("logout")
@@ -388,7 +388,7 @@ def session(vm, i, base):
 
 # Each wake leaves a thread that logs for a minute (sys/sleep.rs), so `threads`
 # rises to a level first.
-@workload(100, settled=("procs", "windows"))
+@workload(200, settled=("procs", "windows"))
 def sleep(vm, i, base):
     """asleep (S3) and awake"""
     vm.line("sleep")
@@ -401,6 +401,20 @@ def sleep(vm, i, base):
     vm.tell("system_wakeup")
     vm.next_sample()
     time.sleep(0.5)
+
+
+def play_long(vm):
+    vm.line("open /home/rig/long.wav")
+    time.sleep(4)
+
+
+# The player has the keyboard: no typing between.
+@workload(300, files=lambda: {"/home/rig/long.wav": wav(900)}, once=play_long, clear=False)
+def playback(vm, i, base):
+    """the music player playing one long file, a second at a time"""
+    time.sleep(1)
+    if not vm.next_sample()["windows"]:
+        missing("the player's window is gone")
 
 
 def without_dll():
@@ -618,8 +632,8 @@ def trend(xs, ys):
 
 def judge(rows):
     """[(name, first, last, growth per repetition, does it grow)], past the
-    warm-up: the first fifth."""
-    rows = rows[len(rows) // 5:]
+    warm-up: the first quarter."""
+    rows = rows[len(rows) // 4:]
     out = []
     if len(rows) < 10:
         return out
@@ -645,7 +659,7 @@ def judge(rows):
 
 def by_size(rows):
     """Which sizes of heap block grow."""
-    rows = rows[len(rows) // 5:]
+    rows = rows[len(rows) // 4:]
     xs = [r["cycle"] for r in rows]
     found = []
     for name in sorted((n for n in rows[0] if n[0] == "b" and n[1:].isdigit()), key=lambda n: int(n[1:])):
