@@ -1025,14 +1025,23 @@ fn holds_running_kernel(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition)
     Some(fs.stat(device, RAMDISK_FILE).is_some())
 }
 
-/// The slot of an online update (sys/update: `/boot/<slot>` on a VEILOS
-/// volume) that holds the running kernel, if one does.
+/// Where online updates (sys/update) put kernels on a VEILOS volume:
+/// `/boot/<slot>/kernel-x86_64`.
+pub const UPDATE_SLOTS: &str = "/boot";
+/// The slot the running kernel was found in, by `mount_disk`.
+static UPDATE_SLOT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The slot the running kernel came from; None: a boot partition's own.
+pub fn update_slot() -> Option<String> {
+    UPDATE_SLOT.lock().clone()
+}
+
+/// The slot on this volume that holds the running kernel, if one does.
 fn update_slot_running(fs: &dyn crate::fs::vfs::FileSystem, device: &Partition) -> Option<String> {
-    use crate::sys::update::bootslot::{KERNEL, SLOTS};
     let running = running_kernel()?;
-    fs.stat(device, SLOTS)?;
-    fs.list_dir(device, SLOTS).ok()?.into_iter().map(|e| e.name).find(|slot| {
-        let path = format!("{}/{}/{}", SLOTS, slot, KERNEL);
+    fs.stat(device, UPDATE_SLOTS)?;
+    fs.list_dir(device, UPDATE_SLOTS).ok()?.into_iter().map(|e| e.name).find(|slot| {
+        let path = format!("{}/{}{}", UPDATE_SLOTS, slot, KERNEL_FILE);
         fs.stat(device, &path).is_some_and(|s| !s.is_dir && s.size == running.len() as u64)
             && fs.read_file(device, &path).is_ok_and(|file| same_kernel(running, &file))
     })
@@ -1069,7 +1078,7 @@ pub fn mount_disk(disk: Arc<Disk>) {
             let settled = CHOICE.lock().settled;
             if let Some(slot) = (!settled).then(|| update_slot_running(&*fs, &device)).flatten() {
                 crate::serial_println!("[BLOCK]   /boot/{} on disk {} partition {} holds the running kernel", slot, disk.name, n);
-                crate::sys::update::bootslot::note_running(&disk.name, &slot);
+                UPDATE_SLOT.lock().get_or_insert(slot);
                 CHOICE.lock().boot_disks.push((disk.name.clone(), false));
             }
             let mut choice = CHOICE.lock();

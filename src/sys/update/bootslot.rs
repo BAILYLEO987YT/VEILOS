@@ -3,7 +3,7 @@
 //! slot this kernel was started from.
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use spin::Mutex;
 
@@ -12,24 +12,13 @@ use crate::fs::block::{Disk, Partition};
 
 const FILE: &str = "/veilos/bootsel.dat";
 /// Where the slots are, on the VEILOS volume.
-pub const SLOTS: &str = "/boot";
+pub use crate::fs::block::UPDATE_SLOTS as SLOTS;
 pub const KERNEL: &str = "kernel-x86_64";
 pub const LOADER: &str = "loader.efi";
 
-/// The slot holding the running kernel, on which disk (block::choose_root's
-/// search tells). None: it came from a boot partition.
-static RUNNING: Mutex<Option<(String, String)>> = Mutex::new(None);
-
-pub fn note_running(disk: &str, slot: &str) {
-    let mut r = RUNNING.lock();
-    if r.is_none() {
-        *r = Some((disk.to_string(), slot.to_string()));
-    }
-}
-
-/// "" if the running kernel is the boot partition's own.
+/// The slot this kernel was started from; "" if it is the boot partition's own.
 pub fn running() -> String {
-    RUNNING.lock().as_ref().map(|r| r.1.clone()).unwrap_or_default()
+    crate::fs::block::update_slot().unwrap_or_default()
 }
 
 /// The record's two sectors, on the disk `/` is on.
