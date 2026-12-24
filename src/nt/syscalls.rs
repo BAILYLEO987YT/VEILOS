@@ -849,7 +849,7 @@ fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtS
 /// NtSetEvent / NtResetEvent(EventHandle, PreviousState*).
 fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
     let Some(KernelObjectRef::Event(ev)) = object(proc, h) else { return status::INVALID_HANDLE };
-    let was = ev.signaled.load(core::sync::atomic::Ordering::Acquire);
+    let was = ev.is_signaled();
     if set { ev.set() } else { ev.reset() }
     if ptr_ok(prev, 4) {
         unsafe { *(prev as *mut i32) = was as i32 };

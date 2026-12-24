@@ -109,7 +109,7 @@ fn program_event(h: u64) -> Option<usize> {
         if k.is_null() {
             return None;
         }
-        super::ke::KeInitializeEvent(k, e.auto_reset as u32, e.signaled.load(Ordering::Acquire) as u8);
+        super::ke::KeInitializeEvent(k, e.auto_reset as u32, e.is_signaled() as u8);
         list.push((k as usize, e));
         Some(k as usize)
     })
