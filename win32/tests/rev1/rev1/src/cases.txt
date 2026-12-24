@@ -1,0 +1,26 @@
+good-ocsp        looked up by OCSP, not revoked
+revoked-ocsp     looked up by OCSP, revoked (reason keyCompromise)
+expired-ocsp     the responder's answer ran out nine days ago
+wrong-ocsp       the answer is signed by somebody else
+wrong-nonce      a well-signed answer to another request
+unknown-ocsp     the responder doesn't know the certificate
+delegated-ocsp   signed by a responder the CA appointed
+refused          OCSP and CRL at a port nobody listens on
+silent           a server that takes the request and never answers
+good-crl         looked up in a CRL, not on it
+revoked-crl      looked up in a CRL, on it
+expired-crl      the CRL ran out
+wrong-crl        the CRL is signed by somebody else
+https-crl        the CRL is at an https: address
+fallback         OCSP refused, the CRL answers
+no-source        the certificate doesn't say where to ask
+stapled-good     stapled; the addresses in the certificate don't answer
+stapled-revoked  stapled, revoked
+stapled-expired  stapled, but ran out; the addresses don't answer
+stapled-wrong    stapled, signed by somebody else; the addresses don't answer
+middle-good      through an intermediate CA, nothing revoked
+middle-revoked   the intermediate CA itself is revoked
+expired          the certificate ran out
+wrong-name       for another name than asked for
+untrusted        from a CA nobody trusts
+client-only      not for servers (extended key usage)
