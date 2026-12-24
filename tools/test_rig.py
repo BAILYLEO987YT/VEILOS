@@ -97,6 +97,9 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Standard\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
+# A child process gives up when the browser hasn't answered it for 15 seconds,
+# which start-up takes on a busy machine that emulates the CPU.
+BROWSER_FLAGS += " --ipc-connection-timeout=120"
 # What Chrome does by itself once it's up has nothing to do with the page.
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
 # The rig's own site, and the one key it has.
