@@ -9,14 +9,14 @@ LLVM="/c/Program Files/LLVM/bin"
 OUT=target/x86_64-pc-windows-msvc/release
 # Each DLL's preferred base, so it's at the same address in every process (the
 # MSYS2 runtime relies on that, as on Windows): 16 MiB apart from 0x7E0000000000.
-# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E and veil 0x0F (their build.rs), secur32 0x0A, and the
+# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F, dinput8 0x60 and xinput1_4 0x61 (their build.rs), secur32 0x0A, and the
 # ones made here count on from 0x10.
 BASE_N=16
 next_base() { BASE=$(printf '0x%x' $((0x7E0000000000 + BASE_N * 0x1000000))); BASE_N=$((BASE_N + 1)); }
 cargo build --release
 mkdir -p ../storage/system
 # veil.dll is the native app ABI (NATIVE_ABI_DESIGN.md), not a Windows DLL.
-for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm d3d9 d3d11 veil; do
+for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm d3d9 d3d11 dinput8 xinput1_4 veil; do
     cp "$OUT/$dll.dll" "../storage/system/$dll.dll"
 done
 
@@ -243,3 +243,10 @@ EXTRA= fwd powrprof.dll PowerDeterminePlatformRole GetPwrCapabilities
 printf 'LIBRARY wintrust.dll\nEXPORTS\n' > target/forwarders/wintrust.dll.def
 for f in WinVerifyTrust WinVerifyTrustEx WTHelperProvDataFromStateData WTHelperGetProvSignerFromChain WTHelperGetProvCertFromChain; do printf '    %s=secur32.%s\n' "$f" "$f" >> target/forwarders/wintrust.dll.def; done
 fwd_link wintrust.dll
+# dinput.dll: DirectInput before 8, which dinput8.dll has too.
+printf 'LIBRARY dinput.dll\nEXPORTS\n' > target/forwarders/dinput.dll.def
+for f in DirectInputCreateA DirectInputCreateW DirectInputCreateEx DllGetClassObject DllCanUnloadNow; do printf '    %s=dinput8.%s\n' "$f" "$f" >> target/forwarders/dinput.dll.def; done
+fwd_link dinput.dll
+# xinput1_3.dll and xinput9_1_0.dll: XInput's older names, by Windows' numbers.
+thunk_dll xinput1_3.dll xinput1_4.dll.lib XInputGetState:2 XInputSetState:3 XInputGetCapabilities:4 XInputEnable:5 XInputGetDSoundAudioDeviceGuids:6 XInputGetBatteryInformation:7 XInputGetKeystroke:8 XInputGetStateEx:100 XInputWaitForGuideButton:101 XInputCancelGuideButtonWait:102 XInputPowerOffController:103
+thunk_dll xinput9_1_0.dll xinput1_4.dll.lib XInputGetCapabilities:2 XInputGetDSoundAudioDeviceGuids:3 XInputGetState:4 XInputSetState:5

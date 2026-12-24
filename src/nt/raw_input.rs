@@ -180,6 +180,11 @@ pub fn keys_kept(pid: u32) -> bool {
     kept(GRAB_KEYS) && GRAB_PID.load(Ordering::Acquire) == pid
 }
 
+/// A program has the mouse to itself: the pointer isn't shown.
+pub fn mouse_kept() -> bool {
+    kept(GRAB_MOUSE)
+}
+
 /// The Windows key is off, for the program in front.
 pub fn win_key_off() -> bool {
     kept(GRAB_WIN_KEY)

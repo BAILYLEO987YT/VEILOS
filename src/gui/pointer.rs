@@ -28,6 +28,8 @@ pub enum Shape {
     SizeNS,
     SizeNWSE,
     SizeNESW,
+    /// Not shown: a DirectInput program has the mouse to itself.
+    Hidden,
 }
 
 impl Shape {
@@ -38,6 +40,7 @@ impl Shape {
             3 => Shape::SizeNS,
             4 => Shape::SizeNWSE,
             5 => Shape::SizeNESW,
+            6 => Shape::Hidden,
             _ => Shape::Arrow,
         }
     }
@@ -150,6 +153,7 @@ impl Picture {
             Shape::SizeNS => p(SIZE_WE, (4, 10), true, false),
             Shape::SizeNWSE => p(SIZE_NWSE, (6, 6), false, false),
             Shape::SizeNESW => p(SIZE_NWSE, (6, 6), false, true),
+            Shape::Hidden => p(&[], (0, 0), false, false),
         }
     }
 
@@ -251,6 +255,9 @@ fn shape_at(x: i32, y: i32) -> Option<Shape> {
     use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE, DESKTOP_WM, NOTIF_SYS, CONTEXT_MENU};
     if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop {
         return Some(Shape::Arrow);
+    }
+    if crate::nt::raw_input::mouse_kept() {
+        return Some(Shape::Hidden);
     }
     let wm = DESKTOP_WM.try_lock()?;
     // Resizing: the resize arrows wherever the pointer goes; moving a
