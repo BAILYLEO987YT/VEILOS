@@ -34,6 +34,7 @@ mod dllrt;
 mod attrib;
 mod eval;
 mod ext;
+mod glsl;
 mod light;
 mod lists;
 mod more;
