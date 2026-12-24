@@ -1416,6 +1416,7 @@ async fn gui_refresh_task() {
         if crate::userland::pdf_viewer::tick(ms) {
             ui_dirty = true;
         }
+        crate::userland::apps::release_closed_tick(ms);
         // Sound: headphones plugged in or out, the test tone, the settings
         // kept.
         crate::drivers::audio::poll(ms);

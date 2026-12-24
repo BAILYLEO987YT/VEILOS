@@ -585,6 +585,47 @@ pub fn open_media_viewer(path: &str, data: Vec<u8>) -> Option<(u32, usize)> {
     pool_full(id, "Viewers")
 }
 
+/// `release_closed`, once a second.
+pub fn release_closed_tick(ms: u64) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if ms.wrapping_sub(LAST.load(Ordering::Relaxed)) >= 1000 {
+        LAST.store(ms, Ordering::Relaxed);
+        release_closed();
+    }
+}
+
+/// Let go of what closed picture viewers and Text Editors held: a decoded
+/// picture (15 MB for the wallpaper) or a file's text stayed until another
+/// window took the slot, through a sign-out too. From the desktop's loop
+/// (release_closed_tick) and at sign-out. Call holding neither the window
+/// manager's lock nor a slot's.
+pub fn release_closed() {
+    // The slots before the windows: one that opens in between isn't taken
+    // for closed, as its window is made first.
+    let used: alloc::vec::Vec<(bool, usize, u32)> = MEDIA_VIEWER_POOL.iter().enumerate()
+        .filter_map(|(i, s)| Some((true, i, s.try_lock()?.window_id)))
+        .chain(TEXT_EDITOR_POOL.iter().enumerate().filter_map(|(i, s)| Some((false, i, s.try_lock()?.window_id))))
+        .filter(|u| u.2 != 0)
+        .collect();
+    if used.is_empty() {
+        return;
+    }
+    let live: alloc::vec::Vec<u32> = crate::gui::desktop::DESKTOP_WM.lock().windows.iter().map(|w| w.id).collect();
+    for (media, i, id) in used {
+        if live.contains(&id) {
+            continue;
+        }
+        if media {
+            if let Some(mut v) = MEDIA_VIEWER_POOL[i].try_lock().filter(|v| v.window_id == id) {
+                *v = MediaViewer::new();
+            }
+        } else if let Some(mut e) = TEXT_EDITOR_POOL[i].try_lock().filter(|e| e.window_id == id) {
+            *e = TextEditorState::new_const();
+        }
+    }
+}
+
 pub fn media_viewer_slot_for_window(id: u32) -> Option<usize> {
     for (idx, slot) in MEDIA_VIEWER_POOL.iter().enumerate() {
         if let Some(mv) = slot.try_lock() {
@@ -4630,6 +4671,7 @@ pub fn clear_session_apps() {
             *f = FileManagerState::new_const();
         }
     }
+    release_closed();
 }
 
 pub static TERMINAL_POOL: [Mutex<TerminalEmulator>; MAX_TERMINALS] = [
