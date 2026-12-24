@@ -61,6 +61,7 @@ pub fn read() -> Vec<(&'static str, u64)> {
         ("list", heap.list_used as u64),
         ("frames", crate::mm::memory::free_frame_count() as u64),
         ("threads", crate::sched::kthread::thread_count() as u64),
+        ("ended", crate::sched::kthread::ended_count() as u64),
         ("pids", next_pid as u64),
         ("procs", listed as u64),
         ("procmem", PROCESSES.load(Ordering::Relaxed) as u64),
@@ -118,6 +119,16 @@ pub fn command(args: &[&str]) -> Vec<String> {
             let l = heap_line();
             crate::serial_println!("{}", l);
             l.split(' ').skip(1).collect::<Vec<_>>().chunks(5).map(|c| alloc::format!("  {}", c.join("  "))).collect()
+        }
+        #[cfg(feature = "heap-trace")]
+        ["TRACE"] => {
+            crate::mm::heap_trace::start();
+            alloc::vec![String::from("  noting who allocates")]
+        }
+        #[cfg(feature = "heap-trace")]
+        ["SITES", n] => {
+            crate::mm::heap_trace::print(n.parse().unwrap_or(1));
+            alloc::vec![String::from("  on the serial port")]
         }
         ["OFF"] => {
             EVERY.store(0, Ordering::Relaxed);

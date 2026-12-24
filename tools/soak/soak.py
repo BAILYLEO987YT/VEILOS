@@ -18,6 +18,8 @@ started is 4 MiB after a thousand, here within minutes.
   --out DIR    logs, the samples (NAME.csv) and a screenshot of each
                (default target/soak)
   --from FILE  fit an earlier NAME.csv again
+  --trace      say who allocated what grows: needs a kernel built with
+               sh tools/build.sh --bios --features heap-trace
 
 Exit status: 0 nothing grows, 1 something does or a repetition didn't end,
 2 a machine crashed, hung or didn't start. Needs QEMU (no KVM).
@@ -66,6 +68,12 @@ class Vm:
         with open(self.path("users2.vdb"), "w", newline="\n") as f:
             f.write(ACCOUNTS)
         adds = [self.path("users2.vdb") + "=/etc/users2.vdb"]
+        # What `warm` reads to fill the block cache.
+        os.mkdir(self.path("warm"))
+        for n in range(48):
+            with open(self.path("warm/%d.txt" % n), "w") as f:
+                f.write(("line %d\n" % n) * 3500)
+        adds.append(self.path("warm") + "=/home/rig/warm")
         for guest, data in extra_files.items():
             host = self.path(os.path.basename(guest))
             with open(host, "wb") as f:
@@ -191,6 +199,18 @@ class Vm:
         # The desktop's first frames, the shell's scripts and the fonts.
         time.sleep(12)
         self.terminal()
+
+    def warm(self):
+        """Fill the disk's block cache, which would go on filling (to its
+        limit) during the first hundreds of repetitions."""
+        self.line("zip /home/rig/warm.zip /home/rig/warm")
+        full = 0
+        for _ in range(240):
+            n = self.next_sample()["cached"]
+            full = full + 1 if n >= 1900 else 0
+            if full >= 8:
+                return
+        print("  %s: the block cache didn't fill (%d sectors)" % (self.name, n), flush=True)
 
     def terminal(self):
         """Open a terminal and have it print the counters."""
@@ -435,6 +455,7 @@ def soak(args, name):
         server = subprocess.Popen([sys.executable, REPO + "/win32/tests/w19/w19srv.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         vm.start()
+        vm.warm()
         if w["once"]:
             w["once"](vm)
         time.sleep(2)
@@ -451,6 +472,8 @@ def soak(args, name):
                 if len(notes) >= 5:
                     break
             took = time.monotonic() - t
+            if args.trace and i == cycles // 4:
+                vm.line("counters trace")
             if i == cycles // 2:
                 vm.shot("middle.png")
             row, late = settle(vm, base, w["settled"])
@@ -458,15 +481,20 @@ def soak(args, name):
                 notes.append("repetition %d left %s" % (i, ", ".join(late)))
             # The disk's block cache fills to its limit whatever is done: not
             # what this looks for (`cached` has it).
-            row["heap"] -= 512 * row["cached"]
-            row["blocks"] -= row["cached"]
-            row["b512"] = row.get("b512", 0) - row["cached"]
+            # Nor are the last 1024 ended threads' objects (kthread.rs ENDED).
+            for held, size in (("cached", 512), ("ended", 64)):
+                n = row.get(held, 0)
+                row["heap"] -= size * n
+                row["blocks"] -= n
+                row["b%d" % size] = row.get("b%d" % size, 0) - n
             # What a later repetition is held to: the state now.
             base = {k: max(base[k], row[k]) for k in base if k in row}
             rows.append({"cycle": i, "secs": round(took, 3)} | {k: v for k, v in row.items() if k != "wall"})
             if (i + 1) % 25 == 0:
                 print("  %-10s %d/%d" % (name, i + 1, cycles), flush=True)
         vm.shot("end.png")
+        if args.trace:
+            sites(vm, (cycles - cycles // 4) // 2, args.boot)
     except Trouble as e:
         trouble = "after %d repetitions: %s" % (len(rows), e)
         try:
@@ -483,6 +511,31 @@ def soak(args, name):
     return rows, notes, trouble
 
 
+def sites(vm, least, boot):
+    """COUNTERS SITES, with the functions' names from the kernel beside the
+    boot image (or IMAGE.elf for a renamed copy)."""
+    vm.line("counters sites %d" % max(least, 2))
+    found, end = [], time.monotonic() + 60
+    while time.monotonic() < end:
+        lines = vm.poll()
+        found += [l for l in lines if "[SITE] " in l]
+        if any("[SITES] " in l for l in lines):
+            break
+        time.sleep(0.1)
+    elf = os.path.splitext(boot)[0] + ".elf"
+    if not os.path.exists(elf):
+        elf = os.path.join(os.path.dirname(boot), "VEIL-OS")
+    for l in found:
+        m = re.search(r"\[SITE\] (\d+) (\d+) \[(.*?)\]", l)
+        if not m:
+            continue
+        at = ["0x%x" % (0xFFFFFFFF80000000 + int(a, 16) - 1) for a in m[3].split(", ") if a != "0"]
+        names = subprocess.run(["addr2line", "-Cfse", elf] + at, capture_output=True, text=True).stdout.splitlines()
+        where = ["%s (%s)" % (re.sub(r"::h[0-9a-f]{16}$", "", f), w) for f, w in zip(names[::2], names[1::2])]
+        where = [w for w in where if not re.match(r"_?<?(alloc::(alloc|raw_vec)|__rust|_R.*___rust|<VEIL_OS::mm::allocator)", w)]
+        print("  %s blocks, %s bytes, from\n      %s" % (m[1], m[2], "\n      ".join(where)), flush=True)
+
+
 def save(path, rows):
     names = list(dict.fromkeys(k for r in rows for k in r))
     with open(path, "w", newline="") as f:
@@ -494,7 +547,7 @@ def save(path, rows):
 # -----| the fit |-----
 
 # Not judged: clocks and totals that only count up.
-SKIP = {"cycle", "ms", "pids", "cached", "list"}
+SKIP = {"cycle", "ms", "pids", "cached", "ended", "list"}
 # Growth a repetition below this is nothing (the unit of each).
 FLOOR = {"heap": 16, "frames": 0.05, "secs": 0.002, "blocks": 0.1}
 
@@ -574,6 +627,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(REPO, "target/soak"))
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--from", dest="again")
+    ap.add_argument("--trace", action="store_true")
     args = ap.parse_args()
     if args.list:
         for n, w in WORKLOADS.items():

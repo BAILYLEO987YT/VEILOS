@@ -910,6 +910,11 @@ pub struct ThreadInfo {
     pub state: &'static str,
 }
 
+/// Ended threads' objects kept (sys/counters.rs).
+pub fn ended_count() -> usize {
+    without_interrupts(|| ENDED.lock().len())
+}
+
 /// Threads there are on every CPU, ended ones not reaped yet included
 /// (sys/counters.rs).
 pub fn thread_count() -> usize {

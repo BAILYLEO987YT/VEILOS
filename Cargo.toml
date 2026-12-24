@@ -7,6 +7,9 @@ authors = ["Baily Hyslop"]
 [features]
 # File churn for the power-cut test (tools/fscrash/qemu.py). Never shipped.
 fs-crash-test = []
+# Who allocated each heap block still in use, for the soak test's --trace
+# (src/mm/heap_trace.rs). Slow and never shipped.
+heap-trace = []
 
 # -----| dependencies |-----
 [dependencies]

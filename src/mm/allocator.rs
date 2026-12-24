@@ -29,19 +29,26 @@ struct IrqSafeHeap(LockedHeap);
 
 unsafe impl GlobalAlloc for IrqSafeHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        without_interrupts(|| match slab::class_of(layout) {
-            Some(c) => slab::alloc(c, &self.0),
-            None => {
-                let p = unsafe { self.0.alloc(layout) };
-                if !p.is_null() {
-                    LARGE[large_class(layout)].fetch_add(1, Ordering::Relaxed);
+        without_interrupts(|| {
+            let p = match slab::class_of(layout) {
+                Some(c) => slab::alloc(c, &self.0),
+                None => {
+                    let p = unsafe { self.0.alloc(layout) };
+                    if !p.is_null() {
+                        LARGE[large_class(layout)].fetch_add(1, Ordering::Relaxed);
+                    }
+                    p
                 }
-                p
-            }
+            };
+            #[cfg(feature = "heap-trace")]
+            crate::mm::heap_trace::allocated(p, layout.size());
+            p
         })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        #[cfg(feature = "heap-trace")]
+        without_interrupts(|| crate::mm::heap_trace::freed(ptr));
         without_interrupts(|| match slab::class_of(layout) {
             Some(c) => unsafe { slab::dealloc(c, ptr, &self.0) },
             None => {
