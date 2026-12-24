@@ -655,16 +655,23 @@ fn confirmed(s: State) {
     tell(false, &text);
 }
 
-/// Restarted or shut down on purpose, at the sign-in screen or later
-/// (sys/recovery): a new build did nothing wrong, and gets another try.
-pub fn closed_on_purpose() {
-    if on_trial() {
-        let r = bootslot::change(|r| {
-            if !r.trial.is_none() {
-                r.tries = 1;
-            }
-        });
-        serial_println!("[UPDATE] closed before it was proved: {}", if r.is_ok() { "it gets another try" } else { "back to the old one" });
+/// Does a new build on trial get another try if this start ends here?
+/// sys/recovery says so when it is ended on purpose (at the sign-in screen or
+/// later, or for the recovery screen), and takes it back when starting goes
+/// on from that screen.
+pub fn keep_try(keep: bool) {
+    if !on_trial() {
+        return;
+    }
+    let r = bootslot::change(|r| {
+        if !r.trial.is_none() {
+            r.tries = keep as u32;
+        }
+    });
+    match r {
+        Ok(_) if keep => serial_println!("[UPDATE] ending here isn't the new build's fault: it gets another try"),
+        Ok(_) => serial_println!("[UPDATE] the new build is on its try again"),
+        Err(e) => serial_println!("[UPDATE] {}", e),
     }
 }
 

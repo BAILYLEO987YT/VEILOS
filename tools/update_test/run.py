@@ -12,7 +12,7 @@ HTTPS server on this machine. BUILDS is what build.sh made.
   early     shut down before the new build proved itself: it gets another try
   copy      INSTALL from an updated system, and the copy started by itself
   dropped   the PC is reset just after the new build's desktop came up
-  f8        F8 at the start that would install it
+  f8        F8 at the start that would install it, and at the new build's first
   disk      UPDATE <disk> onto a disk that was updated online before
   cuts      the power goes at random moments while the update is put in place
   full      no room to download; and the disk filled once it was ready
@@ -541,14 +541,19 @@ class Test:
         pc.desktop()
         pc.terminal()
         self.ready(pc)
-        after = self.restart(pc)
-        end = time.monotonic() + 90
-        while "recovery screen: Key" not in pc.text()[after:] and time.monotonic() < end:
-            pc.key("f8")
-        pc.wait("F8 was pressed: installed at the next start instead", 5, after)
-        pc.wait("recovery screen: Key", 5, after)
+        after = pc.wait("SSE enabled", 120, self.restart(pc))
+        pc.key("f8")
+        pc.wait("F8 was pressed: installed at the next start instead", 60, after)
+        pc.wait("recovery screen: Key", 30, after)
         time.sleep(2)
         pc.picture("recovery")
+        pc.tell("system_reset")
+        # And in the new build's own first start: turned off at the screen.
+        after = pc.wait("this is bbbbbbb from /boot/bbbbbbb", 300, after)
+        pc.key("f8")
+        pc.wait("it gets another try", 60, after)
+        pc.wait("recovery screen: Key", 100, after)
+        time.sleep(2)
         pc.cut()
         pc = Pc(self, "2")
         pc.wait("VEILOS was updated from aaaaaaa to bbbbbbb", 400)
@@ -632,7 +637,7 @@ class Test:
         pc.wait("gui_refresh_task started", 200, after)
         time.sleep(2)
         pc.tell("system_powerdown")
-        pc.wait("closed before it was proved: it gets another try", 60, after)
+        pc.wait("it gets another try", 60, after)
         if "was updated" in pc.text():
             raise Bad("it had proved itself already")
         time.sleep(5)

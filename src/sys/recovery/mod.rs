@@ -48,7 +48,7 @@
 //! it takes the new build's one try away before starting it. Whether that
 //! try went well is decided here alone: a good start is what confirms the
 //! update (`tick`), and ending on purpose at the sign-in screen or later
-//! gives it another try (`closing`). While a build is on trial its failures
+//! gives it another try (`closing`), as does stopping at the recovery screen. While a build is on trial its failures
 //! don't bring up the recovery screen, since the next start goes back; and
 //! the build it goes back to isn't charged with them (`started`).
 
@@ -248,11 +248,14 @@ pub fn started() {
         r.desktops = r.desktops.min(LIMIT - 1);
         r.save();
         crate::serial_println!("[RECOVERY] recovery screen: {:?}", why);
+        // Nor is it a new build's one try: that is used again from here.
+        crate::sys::update::keep_try(true);
         let mode = screen::run(why, &r).unwrap_or_else(|| {
             crate::serial_println!("[RECOVERY] no framebuffer to show it on: starting in safe mode");
             SAFE
         });
         F8_SEEN.store(false, Ordering::Relaxed);
+        crate::sys::update::keep_try(false);
         mode
     } else if next == Next::Safe {
         SAFE
@@ -298,6 +301,7 @@ fn late_key() {
     r.next = Next::Recovery;
     if r.save() {
         crate::serial_println!("[RECOVERY] F8: restarting into the recovery screen");
+        crate::sys::update::keep_try(true);
         close_disks();
         crate::sys::power::reset(crate::sys::power::Method::Any);
     }
@@ -494,7 +498,7 @@ pub fn closing() {
     }
     drop(g);
     if got_there {
-        crate::sys::update::closed_on_purpose();
+        crate::sys::update::keep_try(true);
     }
 }
 

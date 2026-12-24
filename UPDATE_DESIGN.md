@@ -35,7 +35,16 @@ use `net/https`: rustls, TLS 1.3 only, with rustls-webpki checking the chain up 
 Mozilla's roots, the name, the dates and the CA constraints. Redirects are followed
 to https only. A connection cut without TLS's own ending counts as cut.
 
-Not checked: revocation.
+**Revocation** (`net/https/revocation.rs`, with the crate Schannel uses): stapled
+answers, OCSP and CRLs, for the whole chain. A certificate known to be revoked is
+always refused. When it can't be found out:
+
+- *No answer came*: refused, until releases are signed. The certificate is then
+  all that says an update is VEILOS's, and whoever holds a revoked one and sits in
+  the way can also keep the answer from coming. An update can wait. With a root key
+  built in, a wrong server can't make an update VEILOS takes, and it goes on.
+- *The certificate names nobody to ask*: accepted. Only the authority that issued
+  it can leave that out, as is done for certificates that last a few days.
 
 ## What it guarantees
 
@@ -74,12 +83,15 @@ it back sooner except a new root key.
    volume: the files are copied into place, the new kernel is given one try, and
    the PC restarts. Contents are told by hash and nothing is moved, so after a power
    cut it is simply run again (three times at most, then the old files go back).
-4. **Try.** The new kernel has proved itself when the desktop has been up 10 s after
-   sign-in. Then the boot record makes it the one to start, and what is left over goes.
+4. **Try.** The new kernel has proved itself with what `sys/recovery` calls a good
+   start: the desktop up 20 s after sign-in. Then the boot record makes it the one
+   to start, and what is left over goes.
 
 As with `UPDATE <disk>`, `/etc`, `/home`, `/var`, `/tmp`, `/net` and `/config.vsh` only
 get files they lack. Unlike it, files the new build no longer has are removed only
-if an online update brought them and they are unchanged since.
+if an online update brought them and they are unchanged since. The accounts and
+owners files with their copies, and what is this PC's alone, are never touched,
+not even where they are missing (`install::its_own`, `stays_here`).
 
 ## Falling back
 
@@ -106,11 +118,24 @@ the old files back and says so.
 
 ### With safe boot (`sys/recovery`)
 
-The two count different things and can live side by side. The boot record must stay
-the updater's: it also covers builds that die before a volume is mounted, which
-`/etc/boot.state` can't. To join them, `update::tick` could take
-`recovery`'s "good start" as its proof instead of its own timer, and recovery's
-screen could stay away while `update::on_trial()`.
+Safe boot alone decides whether a start went well; the updater listens.
+
+- A good start confirms the update (`update::proved`). Ending on purpose at the
+  sign-in screen or later, or at the recovery screen, gives it another try
+  (`update::keep_try`): pressing F8 must not cost a good build its only one.
+- The boot record on the boot partition isn't a second opinion: it only makes sure
+  that a build that says nothing at all, not even that it started, isn't started
+  again. `/etc/boot.state` can't do that before a volume is mounted.
+- While a build is on trial, failed starts don't bring up the recovery screen: the
+  next start is the old build's anyway. F8 still does.
+- When an update is taken back, the failures in a row are forgotten. They were the
+  new build's, and would otherwise bring up the recovery screen for the old one.
+  RECOVERY in a terminal still lists them, with the build.
+- F8 at the start that would install an update shows the recovery screen, and the
+  update waits for the next start.
+
+`INSTALL` and `UPDATE <disk>` copy the boot partition with the selector and its
+record, and `/boot`; not `/var/update`. They are refused while a build is on trial.
 
 ## Limits
 
@@ -120,6 +145,7 @@ screen could stay away while `update::on_trial()`.
   `UPDATE <disk>`. That kernel is the last resort if both slots are gone, and
   gets older with every online update.
 - What a new build changed in `/etc` or a home folder during a failed try stays.
+  The accounts and owners files are readable by older builds and the other way round.
 - The volume must be FAT32, and the firmware must read it (every UEFI must read
   FAT). If it can't, the try fails and nothing is lost.
 - About 165 MB must be free.
@@ -127,5 +153,5 @@ screen could stay away while `update::on_trial()`.
 ## Testing
 
     sh tools/update_test/build.sh builds
-    python3 tools/update_test/run.py builds good panics dead hangs stalls early copy cuts full settings
+    python3 tools/update_test/run.py builds good panics dead hangs stalls dropped early f8 copy disk cuts full settings
     bash tools/update_test/signing.sh
