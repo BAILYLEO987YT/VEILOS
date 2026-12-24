@@ -288,6 +288,8 @@ fn change_heads() -> bool {
 pub fn presented(head: &Head, x: usize, y: usize, w: usize, h: usize) {
     if let Some(a) = head.wddm {
         crate::nt::dxgk::present(a, head.source, x, y, w, h);
+    } else {
+        crate::gfx::fw_copy::present(head.fb.base_addr, x, y, w, h);
     }
 }
 
@@ -505,8 +507,8 @@ fn resume_display(dev: &pci::PciDevice) -> Result<(), alloc::string::String> {
 
 /// Make the framebuffer the firmware (UEFI GOP, or VBE on BIOS) set up the
 /// display head, when no driver knows the adapter. The mode can't change: it
-/// is whatever the firmware chose. Only 32-bit BGRX is drawn by the desktop;
-/// anything else stays the boot console's.
+/// is whatever the firmware chose. 32-bit BGRX is drawn on directly; other
+/// formats the boot console draws go through a copy (fw_copy.rs).
 pub fn bind_firmware_framebuffer() {
     use x86_64::structures::paging::Translate;
     let Some(fw) = crate::gfx::vga_buffer::firmware_framebuffer() else {
@@ -514,8 +516,22 @@ pub fn bind_firmware_framebuffer() {
         return;
     };
     if fw.bytes_per_pixel != 4 || fw.pixels != crate::gfx::vga_buffer::Pixels::Bgr {
-        crate::serial_println!("[GRAPHICS] firmware framebuffer is {:?} at {} bytes/pixel: the desktop can't draw it",
-            fw.pixels, fw.bytes_per_pixel);
+        if fw.bytes_per_pixel == 2 {
+            crate::serial_println!("[GRAPHICS] firmware framebuffer is {:?} at 2 bytes/pixel: the desktop can't draw it", fw.pixels);
+            return;
+        }
+        crate::gfx::vga_buffer::stop_drawing();
+        let fb = crate::gfx::fw_copy::attach(fw);
+        let mut heads = HEADS.lock();
+        heads.push(Head {
+            fb, x: 0, vram_base: fb.base_addr, vram_size: fw.width * fw.height * 4, location: alloc::string::String::from("firmware (converted)"),
+            wddm: None, source: 0, direct: fb, regs: None, max: (fw.width, fw.height),
+        });
+        let (tw, th) = arrange(&mut heads, &config());
+        drop(heads);
+        crate::gui::ui::set_screen_size(tw, th);
+        crate::serial_println!("[GRAPHICS] firmware framebuffer {}x{}, {:?} at {} bytes/pixel: drawn through a copy (fixed mode)",
+            fw.width, fw.height, fw.pixels, fw.bytes_per_pixel);
         return;
     }
     let mapper = unsafe { crate::mm::memory::get_mapper() };
@@ -817,6 +833,10 @@ impl DisplayConfig {
 static CONFIG: Mutex<Option<DisplayConfig>> = Mutex::new(None);
 
 fn config() -> DisplayConfig {
+    // Safe mode: the firmware's mode, as it is.
+    if crate::sys::recovery::safe_mode() {
+        return DisplayConfig::default();
+    }
     let mut g = CONFIG.lock();
     if g.is_none() {
         let cfg = crate::fs::vfs::VFS.read_file(DISPLAY_CONFIG_PATH).ok()

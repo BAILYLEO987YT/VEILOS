@@ -198,6 +198,7 @@ pub fn tick() -> bool {
             *guard = None;
             finish_flags();
             drop(guard);
+            crate::sys::recovery::safe_next(false);
             crate::serial_println!("[SESSION] {:?} cancelled", action);
             let title = alloc::format!("{} cancelled", action.verb());
             crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, &title, &why);
