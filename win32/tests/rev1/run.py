@@ -12,6 +12,7 @@ import argparse, json, os, re, shutil, socket, struct, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(HERE + "/../../..")
 sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
 import revsrv
 
 KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "\\": "backslash", ":": "shift-semicolon", "_": "shift-minus", ">": "shift-dot"}
