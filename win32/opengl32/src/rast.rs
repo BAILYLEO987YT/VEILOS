@@ -17,7 +17,7 @@ use crate::fmt::{self, Base, Fmt, K};
 use crate::glsl::ast::Interp;
 use crate::glsl::ir::{Lane, W, ZERO};
 use crate::glsl::link::Unit;
-use crate::glsl::simd::{self, sp, F};
+use crate::glsl::simd::{sp, F};
 use crate::glsl::vm;
 use crate::pool;
 use crate::sample::Units;
