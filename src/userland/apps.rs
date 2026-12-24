@@ -3599,7 +3599,8 @@ pub struct TerminalEmulator {
     recall:           Option<usize>,
     draft:            String,
     /// The first line on show when scrolled back; None follows the output.
-    /// `history` only grows at the end, so a line number keeps its place.
+    /// `history` grows at the end, so a line number keeps its place until
+    /// `trim_history` drops lines, which moves this and the selection too.
     pub scroll_anchor: Option<usize>,
     thumb_grab:       Option<i32>,
     pub cursor_blink: bool,
@@ -3652,6 +3653,11 @@ struct ConsoleGeometry {
     height: usize,
     window_top: usize,
 }
+
+/// Lines of output a terminal keeps, and how many go at once past that
+/// (moving the rest down each time a line came would cost more).
+const TERM_HISTORY: usize = 10_000;
+const TERM_HISTORY_DROP: usize = 1_000;
 
 const TERM_ROW_H: i32 = 16;
 /// A console cell's width: draw_text's pen moves 9 pixels a character.
@@ -4073,6 +4079,30 @@ impl TerminalEmulator {
         moved || scrolled
     }
 
+    /// Drop the oldest lines past TERM_HISTORY: nothing else did, so a
+    /// terminal left open grew with everything run in it.
+    fn trim_history(&mut self) {
+        if self.history.len() <= TERM_HISTORY + TERM_HISTORY_DROP {
+            return;
+        }
+        let n = self.history.len() - TERM_HISTORY;
+        self.history.drain(..n);
+        self.scroll_anchor = self.scroll_anchor.map(|a| a.saturating_sub(n));
+        if self.sel_console {
+            return;
+        }
+        if let (Some(a), Some(b)) = (self.selection_start, self.selection_end) {
+            if a.0 < n || b.0 < n {
+                self.selection_start = None;
+                self.selection_end = None;
+                self.selecting = false;
+            } else {
+                self.selection_start = Some((a.0 - n, a.1));
+                self.selection_end = Some((b.0 - n, b.1));
+            }
+        }
+    }
+
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
         let mut done = crate::task::terminal::take_driver_output();
@@ -4082,6 +4112,7 @@ impl TerminalEmulator {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
         }
+        self.trim_history();
         if ms.wrapping_sub(self.blink_tick) > 500 {
             self.cursor_blink = !self.cursor_blink;
             self.blink_tick   = ms;
