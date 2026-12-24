@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""soak.py [WORKLOAD ...] [--cycles N] [--jobs N] -- does VEILOS leak or slow down?
+
+    sh tools/build.sh --bios && python3 tools/soak/soak.py
+
+Boots VEILOS in QEMU once per workload, repeats the workload's work N times by
+typing in the terminal and pressing keys as a person would, and after each
+repetition reads what the kernel holds from the serial port (the COUNTERS
+command, src/sys/counters.rs): heap, free frames, threads, processes, handles,
+windows, sockets, open files... Then, past the warm-up, it fits a line to each
+number and to the time a repetition takes, and prints what grows.
+
+Real days show the same growth, only slower: a leak of 4 KiB for each program
+started is 4 MiB after a thousand, here within minutes.
+
+  --list       the workloads
+  --jobs N     how many VMs at once (default 2; each has two CPUs)
+  --out DIR    logs, the samples (NAME.csv) and a screenshot of each
+               (default target/soak)
+  --from FILE  fit an earlier NAME.csv again
+
+Exit status: 0 nothing grows, 1 something does or a repetition didn't end,
+2 a machine crashed, hung or didn't start. Needs QEMU (no KVM).
+"""
+import argparse
+import concurrent.futures
+import csv
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+IMAGE = os.path.join(REPO, "target/x86_64-unknown-none/debug/veilos-bios.img")
+# One Admin, signed in without a password.
+ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
+            "user=rig\trole=Admin\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
+KEYS = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "\\": "backslash", ":": "shift-semicolon", "_": "shift-minus", ",": "comma"}
+SAMPLE_MS = 250
+# What must be back where it was before a repetition counts as ended.
+SETTLED = ("procs", "windows", "uwin", "threads")
+
+
+class Trouble(Exception):
+    """The machine crashed, hung or never started."""
+
+
+# -----| the machine |-----
+
+class Vm:
+    def __init__(self, args, name, extra_files):
+        self.name, self.dir = name, os.path.join(args.out, name)
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+        disk = self.path("disk.img")
+        with open(self.path("users2.vdb"), "w", newline="\n") as f:
+            f.write(ACCOUNTS)
+        adds = [self.path("users2.vdb") + "=/etc/users2.vdb"]
+        for guest, data in extra_files.items():
+            host = self.path(os.path.basename(guest))
+            with open(host, "wb") as f:
+                f.write(data)
+            adds.append(host + "=" + guest)
+        subprocess.run([sys.executable, REPO + "/tools/mkdisk.py", disk, "--size", "1G"] + [a for s in adds for a in ("--add", s)],
+                       check=True, stdout=subprocess.DEVNULL)
+        self.serial, self.at, self.rest = self.path("serial.log"), 0, ""
+        # AF_UNIX paths are short; a relative one always fits.
+        self.qemu = subprocess.Popen(
+            ["qemu-system-x86_64", "-cpu", "qemu64", "-smp", "2", "-m", "1G", "-accel", "tcg,thread=multi", "-vga", "std", "-display", "none",
+             "-drive", "format=raw,snapshot=on,file=" + os.path.abspath(args.boot),
+             "-device", "usb-ehci,id=usb", "-device", "usb-tablet,bus=usb.0",
+             "-drive", "id=disk,if=none,format=raw,file=disk.img", "-device", "ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
+             "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
+             "-audiodev", "none,id=snd0", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0",
+             "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
+            cwd=self.dir, stdin=subprocess.DEVNULL, stdout=open(self.path("qemu.out"), "w"), stderr=subprocess.STDOUT)
+        self.samples, self.heap, self.sock = [], {}, None
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def close(self):
+        self.qemu.kill()
+        self.qemu.wait()
+        os.unlink(self.path("disk.img"))
+
+    # The serial port.
+
+    def poll(self):
+        """Read what's new; the counters into `samples`."""
+        try:
+            with open(self.serial, "rb") as f:
+                f.seek(self.at)
+                new = f.read()
+        except FileNotFoundError:
+            new = b""
+        self.at += len(new)
+        lines = (self.rest + new.decode("utf-8", "replace")).split("\n")
+        self.rest = lines.pop()
+        for l in lines:
+            if "KERNEL PANIC" in l or "[WATCHDOG]" in l:
+                raise Trouble(l.strip()[:200])
+            at = l.find("[COUNT] ")
+            if at >= 0:
+                s = dict(re.findall(r"(\w+)=(\d+)", l[at:]))
+                if "cached" in s:  # the last one: a whole line
+                    self.samples.append({k: int(v) for k, v in s.items()} | {"wall": time.monotonic()})
+            at = l.find("[HEAP] ")
+            if at >= 0 and self.samples:
+                self.samples[-1].update({"b" + k: int(v) for k, v in re.findall(r"(\d+):(\d+)", l[at:])})
+        if self.qemu.poll() is not None:
+            raise Trouble("QEMU ended: " + open(self.path("qemu.out")).read()[-300:])
+        return lines
+
+    def wait_text(self, text, limit):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if any(text in l for l in self.poll()):
+                return
+            time.sleep(0.1)
+        raise Trouble("%r not seen on the serial port in %d s" % (text, limit))
+
+    def next_sample(self, limit=60):
+        """The next counters: the desktop's loop still runs."""
+        n, end = len(self.samples), time.monotonic() + limit
+        while len(self.samples) <= n:
+            self.poll()
+            if time.monotonic() > end:
+                raise Trouble("hang: no counters for %d s" % limit)
+            time.sleep(0.03)
+        return self.samples[-1]
+
+    def until(self, test, limit):
+        """The first sample passing `test`, or None after `limit` s."""
+        end = time.monotonic() + limit
+        while True:
+            s = self.next_sample()
+            if test(s):
+                return s
+            if time.monotonic() > end:
+                return None
+
+    # The keyboard and the rest of QMP.
+
+    def tell(self, execute, **arguments):
+        if self.sock is None:
+            self.sock = socket.socket(socket.AF_UNIX)
+            here = os.open(self.dir, os.O_RDONLY)
+            try:
+                self.sock.connect("/proc/self/fd/%d/qmp" % here)
+            finally:
+                os.close(here)
+            self.replies = self.sock.makefile()
+            self.replies.readline()
+            self.tell("qmp_capabilities")
+        self.sock.sendall(json.dumps({"execute": execute, "arguments": arguments}).encode())
+        while "event" in (a := json.loads(self.replies.readline())):
+            pass
+        if "error" in a:
+            raise Trouble("QMP: %s" % a)
+        return a["return"]
+
+    def key(self, keys, gap=0.03):
+        codes = [{"type": "qcode", "data": k} for k in keys.split("-")]
+        for down in (True, False):
+            self.tell("input-send-event", events=[{"type": "key", "data": {"down": down, "key": c}} for c in (codes if down else codes[::-1])])
+            time.sleep(gap / 2)
+
+    def line(self, text):
+        for c in text:
+            self.key("shift-" + c.lower() if c.isupper() else KEYS.get(c, c))
+        self.key("ret")
+
+    def shot(self, name):
+        self.tell("screendump", filename=self.path(name), format="png")
+
+    # The desktop.
+
+    def start(self):
+        self.wait_text("gui_refresh_task started", 240)
+        # The desktop's first frames, the shell's scripts and the fonts.
+        time.sleep(12)
+        self.terminal()
+
+    def terminal(self):
+        """Open a terminal and have it print the counters."""
+        for _ in range(3):
+            self.key("meta_l-s")
+            time.sleep(1.5)
+            self.line("terminal")
+            time.sleep(2.5)
+            self.line("counters every %d" % SAMPLE_MS)
+            try:
+                return self.next_sample(8)
+            except Trouble as e:
+                if "hang" not in str(e):
+                    raise
+        self.shot("start.png")
+        raise Trouble("no terminal: see start.png")
+
+
+# -----| the workloads |-----
+#
+# Each: files it needs on the disk, `once` before the first repetition, and
+# `cycle(vm, i, base)`, which does the work and returns when it has ended
+# (soak() then waits for the counters to settle). `base` is the first settled
+# sample.
+
+WORKLOADS = {}
+
+
+def workload(cycles, files=None, once=None, settled=SETTLED):
+    def add(f):
+        WORKLOADS[f.__name__] = dict(cycle=f, cycles=cycles, files=files or (lambda: {}), once=once, settled=settled, about=f.__doc__.strip())
+        return f
+    return add
+
+
+def missing(what):
+    raise RuntimeError("the repetition didn't end: " + what)
+
+
+def run_program(vm, command, limit=60):
+    """RUN a program and wait for it to end."""
+    pids = vm.next_sample()["pids"]
+    procs = vm.samples[-1]["procs"]
+    vm.line("run " + command)
+    if not vm.until(lambda s: s["pids"] > pids and s["procs"] <= procs, limit):
+        missing(command)
+
+
+def window(vm, command, limit=30):
+    """A command that opens a window, and Alt+F4 once it is there."""
+    n = vm.next_sample()["windows"]
+    vm.line(command) if not command.startswith("ctrl-") else vm.key(command)
+    if not vm.until(lambda s: s["windows"] > n, limit):
+        missing("no window from " + command)
+    time.sleep(0.4)
+    vm.key("alt-f4")
+    if not vm.until(lambda s: s["windows"] <= n, limit):
+        missing("the window of %r stayed" % command)
+
+
+@workload(300)
+def idle(vm, i, base):
+    """nothing at all: what the desktop itself does over time"""
+    time.sleep(0.5)
+
+
+@workload(300)
+def console(vm, i, base):
+    """a console Windows program, started and ended"""
+    run_program(vm, "/tests/w2hello.exe")
+
+
+@workload(300)
+def children(vm, i, base):
+    """a program that starts others, with pipes and waits"""
+    run_program(vm, "/tests/w6proc.exe")
+
+
+@workload(300)
+def threads(vm, i, base):
+    """a program that makes threads, events and locks"""
+    run_program(vm, "/tests/w6thread.exe" if i % 2 else "/tests/w4sync.exe")
+
+
+@workload(300)
+def notepad(vm, i, base):
+    """Windows' Notepad, opened and closed"""
+    window(vm, "run /notepad.exe")
+
+
+@workload(300)
+def terminals(vm, i, base):
+    """built-in windows: a terminal, the File Manager, the launcher, the Task Manager"""
+    window(vm, ("open terminal", "open explorer", "open launcher", "ctrl-shift-esc")[i % 4])
+
+
+@workload(300)
+def files(vm, i, base):
+    """files and folders made, copied, listed and deleted"""
+    for c in ("mkdir /home/rig/s", "cp /tests/unicode.txt /home/rig/s/a.txt", "cp /tests/w5cpp.exe /home/rig/s/b.exe",
+              "ls /home/rig/s", "rm /home/rig/s/a.txt", "rm /home/rig/s/b.exe", "rm /home/rig/s"):
+        vm.line(c)
+
+
+@workload(200)
+def filecalls(vm, i, base):
+    """a Windows program using files every way (w16file)"""
+    run_program(vm, "/tests/w16file.exe")
+
+
+@workload(300)
+def sound(vm, i, base):
+    """a program playing sound (snd1)"""
+    run_program(vm, "/tests/snd1.exe quiet")
+
+
+@workload(300)
+def clipboard(vm, i, base):
+    """the clipboard and OLE, from a program (clipole)"""
+    run_program(vm, "/tests/clipole.exe")
+
+
+@workload(200)
+def network(vm, i, base):
+    """sockets to a server on this machine, and to itself (w19net)"""
+    run_program(vm, "/tests/w19net.exe 10.0.2.2")
+
+
+@workload(300)
+def interrupted(vm, i, base):
+    """a console program waiting for a line, ended with Ctrl+C"""
+    n = vm.next_sample()["procs"]
+    vm.line("run /tests/w3echo.exe")
+    if not vm.until(lambda s: s["procs"] > n, 30):
+        missing("w3echo.exe didn't start")
+    time.sleep(0.6)
+    vm.key("ctrl-c")
+    if not vm.until(lambda s: s["procs"] <= n, 30):
+        missing("w3echo.exe didn't end")
+
+
+@workload(200)
+def ended(vm, i, base):
+    """Notepad ended from the terminal (KILL) while it waits for input"""
+    s = vm.next_sample()
+    vm.line("run /notepad.exe")
+    if not vm.until(lambda t: t["uwin"] > s["uwin"], 30):
+        missing("no Notepad")
+    time.sleep(0.5)
+    vm.key("alt-tab")  # back to the terminal
+    time.sleep(0.4)
+    vm.line("kill %d" % (s["pids"] + 1))
+    if not vm.until(lambda t: t["procs"] <= s["procs"], 20):
+        missing("Notepad wasn't ended")
+
+
+@workload(100)
+def session(vm, i, base):
+    """signed out and in again"""
+    vm.line("logout")
+    if not vm.until(lambda s: s["windows"] == 0, 30):
+        missing("still signed in")
+    time.sleep(1.5)
+    vm.key("ret")  # the account's tile
+    time.sleep(1)
+    vm.key("ret")  # it has no password
+    time.sleep(3)
+    vm.key("meta_l-s")
+    time.sleep(1)
+    vm.line("terminal")
+    if not vm.until(lambda s: s["windows"] >= 1, 20):
+        missing("no terminal after signing in")
+    time.sleep(1)
+
+
+@workload(100)
+def sleep(vm, i, base):
+    """asleep (S3) and awake"""
+    vm.line("sleep")
+    end = time.monotonic() + 30
+    while vm.tell("query-status")["status"] != "suspended":
+        if time.monotonic() > end:
+            missing("it didn't sleep")
+        time.sleep(0.05)
+    time.sleep(0.2)
+    vm.tell("system_wakeup")
+    vm.next_sample()
+    time.sleep(0.5)
+
+
+def wav(secs=30, rate=22050):
+    n = secs * rate
+    body = b"".join(struct.pack("<h", int(8000 * math.sin(i * 0.12))) for i in range(rate)) * secs
+    return b"RIFF" + struct.pack("<I", 36 + 2 * n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, 2 * rate, 2, 16) + b"data" + struct.pack("<I", 2 * n) + body
+
+
+def pdf():
+    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+               b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 300]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>",
+               b"<</Length 44>>stream\nBT /F 24 Tf 40 200 Td (Soak test page) Tj ET \nendstream", b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, at = b"%PDF-1.4\n", []
+    for n, o in enumerate(objects, 1):
+        at.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, o)
+    x = len(out)
+    return out + b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % a for a in at) + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % x
+
+
+def zipped():
+    import io
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in range(20):
+            z.writestr("folder/file%d.txt" % n, "line %d\n" % n * 500)
+    return b.getvalue()
+
+
+@workload(300, files=lambda: {"/home/rig/t.wav": wav(), "/home/rig/t.pdf": pdf(), "/home/rig/t.zip": zipped()})
+def viewers(vm, i, base):
+    """the music player, PDF viewer, archive viewer, picture viewer and text editor"""
+    window(vm, "run /home/rig/t." + ("wav", "pdf", "zip")[i % 5] if i % 5 < 3 else ("run /wallpapr.jpg", "run /tests/unicode.txt")[i % 5 - 3])
+
+
+# -----| the run |-----
+
+def settle(vm, base, names, limit=20):
+    """The sample to keep for a repetition: everything ended, and the heap
+    the smallest of a few (the desktop's own frames come and go)."""
+    s = vm.until(lambda s: all(s[k] <= base[k] for k in names), limit)
+    late = [] if s else ["%s=%d (was %d)" % (k, vm.samples[-1][k], base[k]) for k in names if vm.samples[-1][k] > base[k]]
+    best = min([s or vm.samples[-1], vm.next_sample(), vm.next_sample()], key=lambda s: s["heap"])
+    return dict(best), late
+
+
+def soak(args, name):
+    w = WORKLOADS[name]
+    rows, notes, trouble = [], [], None
+    cycles = args.cycles or w["cycles"]
+    vm = Vm(args, name, w["files"]())
+    server = None
+    if name == "network":
+        server = subprocess.Popen([sys.executable, REPO + "/win32/tests/w19/w19srv.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        vm.start()
+        if w["once"]:
+            w["once"](vm)
+        time.sleep(2)
+        base = None
+        for i in range(cycles):
+            if base is None:
+                base = vm.next_sample()
+            t = time.monotonic()
+            try:
+                w["cycle"](vm, i, base)
+            except RuntimeError as e:
+                vm.shot("stuck%d.png" % i)
+                notes.append("repetition %d: %s" % (i, e))
+                if len(notes) >= 5:
+                    break
+            took = time.monotonic() - t
+            if i == cycles // 2:
+                vm.shot("middle.png")
+            row, late = settle(vm, base, w["settled"])
+            if late and i:
+                notes.append("repetition %d left %s" % (i, ", ".join(late)))
+            # The disk's block cache fills to its limit whatever is done: not
+            # what this looks for (`cached` has it).
+            row["heap"] -= 512 * row["cached"]
+            row["blocks"] -= row["cached"]
+            row["b512"] = row.get("b512", 0) - row["cached"]
+            # What a later repetition is held to: the state now.
+            base = {k: max(base[k], row[k]) for k in base if k in row}
+            rows.append({"cycle": i, "secs": round(took, 3)} | {k: v for k, v in row.items() if k != "wall"})
+            if (i + 1) % 25 == 0:
+                print("  %-10s %d/%d" % (name, i + 1, cycles), flush=True)
+        vm.shot("end.png")
+    except Trouble as e:
+        trouble = "after %d repetitions: %s" % (len(rows), e)
+        try:
+            vm.shot("trouble.png")
+        except Exception:
+            pass
+    finally:
+        vm.close()
+        if server:
+            server.kill()
+            server.wait()
+    if rows:
+        save(os.path.join(args.out, name + ".csv"), rows)
+    return rows, notes, trouble
+
+
+def save(path, rows):
+    names = list(dict.fromkeys(k for r in rows for k in r))
+    with open(path, "w", newline="") as f:
+        out = csv.DictWriter(f, names, restval=0)
+        out.writeheader()
+        out.writerows(rows)
+
+
+# -----| the fit |-----
+
+# Not judged: clocks and totals that only count up.
+SKIP = {"cycle", "ms", "pids", "cached", "list"}
+# Growth a repetition below this is nothing (the unit of each).
+FLOOR = {"heap": 16, "frames": 0.05, "secs": 0.002, "blocks": 0.1}
+
+
+def trend(xs, ys):
+    """Theil and Sen's line: (growth per step, how much points stray from it)."""
+    step = max(1, len(xs) // 150)
+    slopes = [(ys[j] - ys[i]) / (xs[j] - xs[i]) for i in range(0, len(xs), step) for j in range(i + 1, len(xs), step)]
+    k = statistics.median(slopes)
+    c = statistics.median(y - k * x for x, y in zip(xs, ys))
+    return k, statistics.median(abs(y - k * x - c) for x, y in zip(xs, ys))
+
+
+def judge(rows):
+    """[(name, first, last, growth per repetition, does it grow)], past the
+    warm-up: the first fifth."""
+    rows = rows[len(rows) // 5:]
+    out = []
+    if len(rows) < 10:
+        return out
+    xs = [r["cycle"] for r in rows]
+    third = len(rows) // 3
+    for name in rows[0]:
+        if name in SKIP or (name[0] == "b" and name[1:].isdigit()):
+            continue
+        ys = [r[name] for r in rows]
+        k, stray = trend(xs, ys)
+        # Free memory leaks downwards.
+        up = -k if name == "frames" else k
+        # Real growth goes on: the last third's middle is above the middle
+        # third's, and that above the first's, each by more than the noise.
+        m = [statistics.median(ys[i * third:(i + 1) * third]) for i in range(3)]
+        if name == "frames":
+            m = [-v for v in m]
+        noise = max(stray, FLOOR.get(name, 0.004) * third / 2)
+        grows = up > FLOOR.get(name, 0.004) and m[1] - m[0] > noise and m[2] - m[1] > noise
+        out.append((name, ys[0], ys[-1], k, grows))
+    return out
+
+
+def by_size(rows):
+    """Which sizes of heap block grow."""
+    rows = rows[len(rows) // 5:]
+    xs = [r["cycle"] for r in rows]
+    found = []
+    for name in sorted((n for n in rows[0] if n[0] == "b" and n[1:].isdigit()), key=lambda n: int(n[1:])):
+        k, _ = trend(xs, [r[name] for r in rows])
+        if abs(k) >= 0.02:
+            found.append("%s B: %+.2f" % (name[1:], k))
+    return found
+
+
+def report(name, rows, notes, trouble):
+    out = ["", "%s: %s" % (name, WORKLOADS[name]["about"] if name in WORKLOADS else ""), "  %d repetitions" % len(rows)]
+    grew = False
+    for n, first, last, k, grows in judge(rows):
+        grew |= grows
+        if grows or n in ("heap", "frames", "secs"):
+            out.append("  %-9s %12s -> %-12s %+10.3f a repetition%s" % (n, first, last, k, "   GROWS" if grows else ""))
+    if grew:
+        out.append("  blocks a repetition, by size: " + (", ".join(by_size(rows)) or "none"))
+    out += ["  " + n for n in notes[:10]]
+    if len(notes) > 10:
+        out.append("  ... and %d more" % (len(notes) - 10))
+    if trouble:
+        out.append("  FAILED " + trouble)
+    print("\n".join(out), flush=True)
+    return 2 if trouble else 1 if grew or notes else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("workloads", nargs="*")
+    ap.add_argument("--cycles", type=int, default=0)
+    ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--boot", default=IMAGE)
+    ap.add_argument("--out", default=os.path.join(REPO, "target/soak"))
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--from", dest="again")
+    args = ap.parse_args()
+    if args.list:
+        for n, w in WORKLOADS.items():
+            print("%-10s %4d  %s" % (n, w["cycles"], w["about"]))
+        return 0
+    if args.again:
+        with open(args.again) as f:
+            rows = [{k: float(v) for k, v in r.items()} for r in csv.DictReader(f)]
+        return report(os.path.splitext(os.path.basename(args.again))[0], rows, [], None)
+    names = args.workloads or list(WORKLOADS)
+    for n in names:
+        if n not in WORKLOADS:
+            ap.error("no workload %s: see --list" % n)
+    if not os.path.exists(args.boot):
+        ap.error("no %s: run sh tools/build.sh --bios" % args.boot)
+    args.out = os.path.abspath(args.out)
+    os.makedirs(args.out, exist_ok=True)
+    worst = 0
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
+        jobs = {ex.submit(soak, args, n): n for n in names}
+        for j in concurrent.futures.as_completed(jobs):
+            worst = max(worst, report(jobs[j], *j.result()))
+    return worst
+
+
+if __name__ == "__main__":
+    sys.exit(main())
