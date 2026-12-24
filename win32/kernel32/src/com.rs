@@ -36,31 +36,92 @@ const COINIT_APARTMENTTHREADED: u32 = 2;
 static MAIN_STA: AtomicU64 = AtomicU64::new(0);
 static IN_MTA: AtomicU64 = AtomicU64::new(0);
 
-/// The calling thread's apartment, in TEB.ReservedForOle: how many times it
-/// has been entered, and (bit 32) that it's the thread's own.
-fn apartment() -> *mut u64 {
+/// What TEB.ReservedForOle points to, as far as Windows' own is known:
+/// Chromium reads the flags through it to learn a thread's apartment. Here
+/// once the thread has entered one.
+#[repr(C)]
+struct OleData {
+    _thread_base: usize,
+    _allocator: usize,
+    /// The thread's id in an apartment of its own, else 0.
+    apartment: u32,
+    flags: u32,
+    _tls: [usize; 2],
+    /// How many times the thread has entered its apartment.
+    entered: u32,
+}
+const OLETLS_APARTMENTTHREADED: u32 = 0x80;
+const OLETLS_MULTITHREADED: u32 = 0x140;
+/// Room for what comes after on Windows, all zero.
+const OLE_DATA_SIZE: usize = 0x200;
+
+fn reserved_for_ole() -> *mut *mut OleData {
     let teb: u64;
     unsafe { core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly)) };
-    (teb + 0x1758) as *mut u64
+    (teb + 0x1758) as *mut *mut OleData
 }
-const OWN: u64 = 1 << 32;
+
+/// The calling thread's own, if it's in an apartment.
+fn entered() -> Option<&'static mut OleData> {
+    unsafe { (*reserved_for_ole()).as_mut() }.filter(|d| d.entered != 0)
+}
+
+impl OleData {
+    fn own(&self) -> bool {
+        self.flags & OLETLS_APARTMENTTHREADED != 0
+    }
+
+    fn leave(&mut self) {
+        if self.own() {
+            let _ = MAIN_STA.compare_exchange(self.apartment as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            IN_MTA.fetch_sub(1, Ordering::Relaxed);
+        }
+        (self.apartment, self.flags, self.entered) = (0, 0, 0);
+    }
+}
+
+/// The thread is ending: out of its apartment, however often it entered.
+pub fn thread_ends() {
+    let at = reserved_for_ole();
+    if let Some(d) = entered() {
+        d.leave();
+    }
+    unsafe {
+        if !(*at).is_null() {
+            crate::util::free(core::mem::replace(&mut *at, core::ptr::null_mut()) as *mut u8);
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "system" fn CoInitializeEx(_reserved: usize, model: u32) -> HResult {
-    let at = apartment();
-    let now = unsafe { *at };
     let own = model & COINIT_APARTMENTTHREADED != 0;
-    if now != 0 {
-        if (now & OWN != 0) != own {
+    if let Some(d) = entered() {
+        if d.own() != own {
             return RPC_E_CHANGED_MODE;
         }
-        unsafe { *at = now + 1 };
+        d.entered += 1;
         return S_FALSE;
     }
-    unsafe { *at = 1 | if own { OWN } else { 0 } };
+    let at = reserved_for_ole();
+    let d = unsafe {
+        if (*at).is_null() {
+            let p = crate::util::alloc(OLE_DATA_SIZE);
+            if p.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            core::ptr::write_bytes(p, 0, OLE_DATA_SIZE);
+            *at = p as *mut OleData;
+        }
+        &mut **at
+    };
+    d.entered = 1;
     if own {
-        let _ = MAIN_STA.compare_exchange(0, crate::GetCurrentThreadId() as u64, Ordering::Relaxed, Ordering::Relaxed);
+        (d.apartment, d.flags) = (crate::GetCurrentThreadId(), OLETLS_APARTMENTTHREADED);
+        let _ = MAIN_STA.compare_exchange(0, d.apartment as u64, Ordering::Relaxed, Ordering::Relaxed);
     } else {
+        d.flags = OLETLS_MULTITHREADED;
         IN_MTA.fetch_add(1, Ordering::Relaxed);
     }
     S_OK
@@ -78,19 +139,10 @@ pub extern "system" fn OleInitialize(reserved: usize) -> HResult {
 
 #[no_mangle]
 pub extern "system" fn CoUninitialize() {
-    let at = apartment();
-    let now = unsafe { *at };
-    match now & (OWN - 1) {
-        0 => {}
-        1 => {
-            unsafe { *at = 0 };
-            if now & OWN == 0 {
-                IN_MTA.fetch_sub(1, Ordering::Relaxed);
-            } else {
-                let _ = MAIN_STA.compare_exchange(crate::GetCurrentThreadId() as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
-            }
-        }
-        _ => unsafe { *at = now - 1 },
+    match entered() {
+        Some(d) if d.entered > 1 => d.entered -= 1,
+        Some(d) => d.leave(),
+        None => {}
     }
 }
 
@@ -106,10 +158,10 @@ pub unsafe extern "system" fn CoGetApartmentType(kind: *mut u32, qualifier: *mut
     if kind.is_null() || qualifier.is_null() {
         return E_INVALIDARG;
     }
-    let now = unsafe { *apartment() };
-    let (k, q) = if now & OWN != 0 {
+    let now = entered().map(|d| d.own());
+    let (k, q) = if now == Some(true) {
         (if MAIN_STA.load(Ordering::Relaxed) == crate::GetCurrentThreadId() as u64 { 3 } else { 0 }, 0)
-    } else if now != 0 {
+    } else if now == Some(false) {
         (1, 0)
     } else if IN_MTA.load(Ordering::Relaxed) != 0 {
         (1, 1)
@@ -192,7 +244,7 @@ unsafe fn no_clsid(clsid: *const [u8; 16]) {
 /// The class named by an HSTRING.
 unsafe fn no_winrt_class(name: usize) {
     let mut n = 0u32;
-    let p = unsafe { WindowsGetStringRawBuffer(name, &mut n) };
+    let p = unsafe { crate::hstring::WindowsGetStringRawBuffer(name, &mut n) };
     no_class(alloc::string::String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n as usize) }));
 }
 
@@ -230,8 +282,7 @@ unsafe fn server(clsid: *const [u8; 16]) -> Option<alloc::vec::Vec<u16>> {
 
 /// Is the thread in an apartment, its own or the one all share?
 fn in_apartment() -> bool {
-    let own = unsafe { *apartment() };
-    own != 0 || IN_MTA.load(Ordering::Relaxed) != 0
+    entered().is_some() || IN_MTA.load(Ordering::Relaxed) != 0
 }
 
 const CLSCTX_INPROC_SERVER: u32 = 1;
@@ -403,66 +454,7 @@ pub unsafe extern "system" fn StringFromGUID2(g: *const [u8; 16], out: *mut u16,
     39
 }
 
-// -----| WinRT strings (HSTRING) |-----
-//
-// An HSTRING is a heap block: length (u32), then the text with a NUL. A
-// "reference" string is the same, made by the caller's header buffer.
-
-#[no_mangle]
-pub unsafe extern "system" fn WindowsCreateString(s: *const u16, len: u32, out: *mut usize) -> HResult {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
-    if len == 0 {
-        unsafe { *out = 0 };
-        return S_OK;
-    }
-    let p = alloc(8 + (len as usize + 1) * 2);
-    if p.is_null() {
-        return E_OUTOFMEMORY;
-    }
-    unsafe {
-        *(p as *mut u32) = len;
-        core::ptr::copy_nonoverlapping(s, p.add(8) as *mut u16, len as usize);
-        *(p.add(8) as *mut u16).add(len as usize) = 0;
-        *out = p as usize;
-    }
-    S_OK
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn WindowsCreateStringReference(s: *const u16, len: u32, _header: *mut u8, out: *mut usize) -> HResult {
-    // A real copy is as good (the header buffer is the caller's to keep).
-    unsafe { WindowsCreateString(s, len, out) }
-}
-
-#[no_mangle]
-pub extern "system" fn WindowsDeleteString(h: usize) -> HResult {
-    if h != 0 {
-        free(h as *mut u8);
-    }
-    S_OK
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn WindowsGetStringRawBuffer(h: usize, len: *mut u32) -> *const u16 {
-    static EMPTY: u16 = 0;
-    if h == 0 {
-        if !len.is_null() {
-            unsafe { *len = 0 };
-        }
-        return &EMPTY;
-    }
-    if !len.is_null() {
-        unsafe { *len = *(h as *const u32) };
-    }
-    (h + 8) as *const u16
-}
-
-#[no_mangle]
-pub extern "system" fn WindowsGetStringLen(h: usize) -> u32 {
-    if h == 0 { 0 } else { unsafe { *(h as *const u32) } }
-}
+// -----| the Windows Runtime |-----
 
 #[no_mangle]
 pub extern "system" fn RoInitialize(_kind: u32) -> HResult {

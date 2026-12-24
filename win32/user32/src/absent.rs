@@ -1,5 +1,5 @@
 //! Functions programs link to that VEILOS doesn't do: global hot keys,
-//! DDE, touch and pens, themes. Each fails,
+//! DDE, touch and pens, shared input, icons in files, themes. Each fails,
 //! saying its name in the debug output unless failing is the whole answer.
 //! And the desktop window manager's questions (dwmapi), some of which it can
 //! answer.
@@ -33,14 +33,18 @@ macro_rules! missing {
 missing! {
     // DDE: DdeInitializeW answers an error (DMLERR_SYS_ERROR).
     DdeInitializeW -> 0x400F, DdeUninitialize -> 0, DdeGetLastError -> 0x400F, DdeConnect -> 0, DdeDisconnect -> 0,
-    DdeClientTransaction -> 0, DdeCreateStringHandleW -> 0, DdeFreeStringHandle -> 0,
+    DdeClientTransaction -> 0, DdeCreateStringHandleW -> 0, DdeFreeStringHandle -> 0, DdeAbandonTransaction -> 0,
     // Input a program makes up, and hot keys.
-    SendInput -> 0, RegisterHotKey -> 0, UnregisterHotKey -> 0,
+    SendInput -> 0, keybd_event -> 0, RegisterHotKey -> 0, UnregisterHotKey -> 0, AttachThreadInput -> 0,
     // Touch and pens.
-    CloseTouchInputHandle -> 0, GetPointerDevice -> 0, GetPointerPenInfo -> 0, GetPointerType -> 0, RegisterPointerDeviceNotifications -> 0,
+    CloseTouchInputHandle -> 0, GetPointerDevice -> 0, GetPointerInfo -> 0, GetPointerInputTransform -> 0, GetPointerPenInfo -> 0, GetPointerType -> 0, RegisterPointerDeviceNotifications -> 0,
     // Windows.
     PrintWindow -> 0, SetWindowDisplayAffinity -> 0, FlashWindowEx -> 0,
-    WindowFromDC -> 0, IsWindowArranged -> 0,
+    IsWindowArranged -> 0, RegisterShellHookWindow -> 0, DeregisterShellHookWindow -> 0,
+    // Where a popup window would go.
+    CalculatePopupWindowPosition -> 0,
+    // Icons in files: how many it got.
+    PrivateExtractIconsW -> 0,
 }
 
 /// WDA_NONE: any window can be captured.
@@ -50,6 +54,50 @@ pub unsafe extern "system" fn GetWindowDisplayAffinity(hwnd: Hwnd, out: *mut u32
         return 0;
     }
     unsafe { *out = 0 };
+    1
+}
+
+/// No program's messages are kept from another's windows for its integrity
+/// level, so there's nothing to let through (1) or put back (0). Keeping one
+/// out (2) can't be done. `status` is { size, what the filter did: nothing }.
+#[no_mangle]
+pub unsafe extern "system" fn ChangeWindowMessageFilterEx(hwnd: Hwnd, _msg: u32, action: u32, status: *mut [u32; 2]) -> Bool {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    let why = if crate::window::IsWindow(hwnd) == 0 {
+        ERROR_INVALID_WINDOW_HANDLE
+    } else if action > 2 || !status.is_null() && unsafe { (*status)[0] } != 8 {
+        ERROR_INVALID_PARAMETER
+    } else if action == 2 {
+        ERROR_NOT_SUPPORTED
+    } else {
+        if !status.is_null() {
+            unsafe { (*status)[1] = 0 };
+        }
+        return 1;
+    };
+    unsafe { SetLastError(why) };
+    0
+}
+
+/// Every window is drawn at 96 dots an inch (GetDpiForWindow), so a point is
+/// the same both ways.
+#[no_mangle]
+pub unsafe extern "system" fn PhysicalToLogicalPointForPerMonitorDPI(hwnd: Hwnd, point: *mut [i32; 2]) -> Bool {
+    (!point.is_null() && (hwnd == 0 || crate::window::IsWindow(hwnd) != 0)) as Bool
+}
+
+/// Restores a minimized window, and activates it.
+#[no_mangle]
+pub extern "system" fn OpenIcon(hwnd: Hwnd) -> Bool {
+    const SW_RESTORE: i32 = 9;
+    if crate::window::IsWindow(hwnd) == 0 {
+        return 0;
+    }
+    if crate::window::IsIconic(hwnd) != 0 {
+        crate::window::ShowWindow(hwnd, SW_RESTORE);
+    }
     1
 }
 

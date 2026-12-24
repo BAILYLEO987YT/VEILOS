@@ -8,6 +8,7 @@
 
 #![no_std]
 
+mod address;
 mod exception;
 mod heap;
 mod registry;

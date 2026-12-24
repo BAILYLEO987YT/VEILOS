@@ -82,15 +82,15 @@ unsup() {
 }
 # advapi32.dll: the registry, tokens, ETW and the rest kernel32 implements.
 # Not kept: adding to an ACL in place, services, LSA (claude.exe's sandbox).
-EXTRA="$(unsup VeilCryptUnsupported AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW       GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl AccessCheck AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW SetFileSecurityW SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
-$(unsup VeilErrorNotSupported SetEntriesInAclA)
+EXTRA="$(unsup VeilCryptUnsupported ChangeServiceConfigW EnumServicesStatusExW QueryServiceStatusEx ImpersonateLoggedOnUser PerfCreateInstance AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW       GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl AccessCheck AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW SetFileSecurityW SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
+$(unsup VeilErrorNotSupported SetEntriesInAclA EnumerateTraceGuids PerfDeleteInstance PerfSetCounterRefValue PerfSetCounterSetInfo PerfStartProviderEx PerfStopProvider)
 $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaNtStatusToWinError=kernel32.LsaNtStatusToWinError
     LsaOpenPolicy=kernel32.LsaOpenPolicy
     LsaClose=kernel32.LsaClose
     LsaQueryInformationPolicy=kernel32.LsaQueryInformationPolicy
     LsaFreeMemory=kernel32.LsaFreeMemory
-" fwd advapi32.dll CreateRestrictedToken DuplicateTokenEx CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom \
+" fwd advapi32.dll DeleteAce GetSidIdentifierAuthority IsTokenRestricted CreateRestrictedToken DuplicateTokenEx CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom \
     CryptCreateHash CryptHashData CryptGetHashParam CryptDestroyHash CreateProcessAsUserW DecryptFileW DuplicateEncryptionInfoFile GetFileSecurityW     GetSecurityDescriptorOwner GetTokenInformation GetUserNameA GetUserNameW IsTextUnicode OpenProcessToken     OpenThreadToken RevertToSelf AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA LookupAccountSidW InitializeAcl \
     InitializeSecurityDescriptor IsValidAcl GetAce GetAclInformation AddMandatoryAce BuildTrusteeWithSidW BuildExplicitAccessWithNameW BuildSecurityDescriptorW SetEntriesInAclW RegDisablePredefinedCache \
     IsValidSecurityDescriptor GetSecurityDescriptorControl GetSecurityDescriptorDacl \
@@ -103,7 +103,7 @@ $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     RegRestoreKeyW RegSetKeySecurity RegNotifyChangeKeyValue RegCloseKey RegCreateKeyA RegCreateKeyExA RegCreateKeyExW RegCreateKeyW     RegDeleteKeyExW RegDeleteValueW RegEnumKeyExW RegEnumValueW RegGetValueW RegOpenKeyExA RegOpenKeyExW     RegOpenKeyW RegQueryInfoKeyW RegQueryValueExA RegQueryValueExW RegSetKeyValueA RegSetKeyValueW     RegSetValueExW EventActivityIdControl EventEnabled EventProviderEnabled EventRegister     EventSetInformation EventUnregister EventWrite EventWriteEx EventWriteTransfer \
     RegisterTraceGuidsW UnregisterTraceGuids GetTraceLoggerHandle GetTraceEnableFlags GetTraceEnableLevel TraceEvent CreateWellKnownSid \
     ConvertStringSecurityDescriptorToSecurityDescriptorW ConvertStringSecurityDescriptorToSecurityDescriptorA ConvertStringSidToSidW GetSecurityDescriptorLength
-EXTRA="$(unsup VeilHresultNotImpl CoInternetCreateSecurityManager)
+EXTRA="$(unsup VeilHresultNotImpl CoInternetCreateSecurityManager CreateUri)
 " fwd urlmon.dll FindMimeFromData
 # What the Rust toolchain loads besides.
 fwd bcryptprimitives.dll ProcessPrng
@@ -123,7 +123,7 @@ fwd_link bcrypt.dll
 # (sspicli keeps them); no system certificate stores yet.
 printf 'LIBRARY crypt32.dll\nEXPORTS\n' > target/forwarders/crypt32.dll.def
 for f in CertCloseStore CertEnumCertificatesInStore CertFreeCertificateContext CertDuplicateCertificateContext CertFindCertificateInStore CertGetNameStringA CertGetNameStringW CertGetIssuerCertificateFromStore CryptQueryObject CryptMsgGetParam CryptMsgClose CertAddCertificateContextToStore CertCreateCertificateChainEngine CertFreeCertificateChain CertFreeCertificateChainEngine CertGetCertificateChain CertOpenStore CertCreateCertificateContext CertVerifyCertificateChainPolicy CertAddEncodedCertificateToStore CertDuplicateCertificateChain CertVerifyRevocation; do printf '    %s=sspicli.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
-for f in CertGetEnhancedKeyUsage CertSerializeCertificateStoreElement CryptHashCertificate2 CertFindExtension CertFreeCRLContext CertFreeCTLContext CertOpenSystemStoreA CertOpenSystemStoreW CryptDecodeObjectEx CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA CryptBinaryToStringW PFXImportCertStore CertGetCertificateContextProperty CertAddStoreToCollection CertCompareCertificateName CertControlStore CertFindChainInStore CertGetIntendedKeyUsage CertVerifyTimeValidity CryptAcquireCertificatePrivateKey CryptProtectMemory CryptUnprotectMemory CryptVerifyCertificateSignatureEx; do printf '    %s=kernel32.VeilCryptUnsupported\n' "$f" >> target/forwarders/crypt32.dll.def; done
+for f in CertGetEnhancedKeyUsage CertSerializeCertificateStoreElement CryptHashCertificate2 CertFindExtension CertFreeCRLContext CertFreeCTLContext CertOpenSystemStoreA CertOpenSystemStoreW CryptDecodeObjectEx CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA CryptBinaryToStringW PFXImportCertStore CertGetCertificateContextProperty CertAddStoreToCollection CertCompareCertificateName CertControlStore CertFindChainInStore CertGetIntendedKeyUsage CertVerifyTimeValidity CryptAcquireCertificatePrivateKey CryptProtectMemory CryptUnprotectMemory CryptVerifyCertificateSignatureEx CertSetCertificateContextProperty CryptDecodeObject CryptFindOIDInfo CertCreateSelfSignCertificate CertStrToNameW CryptEncodeObjectEx CryptExportPublicKeyInfo CryptSignAndEncodeCertificate; do printf '    %s=kernel32.VeilCryptUnsupported\n' "$f" >> target/forwarders/crypt32.dll.def; done
 for f in CryptProtectData CryptUnprotectData; do printf '    %s=kernel32.%s\n' "$f" "$f" >> target/forwarders/crypt32.dll.def; done
 fwd_link crypt32.dll
 # wldap32.dll: no LDAP.
@@ -134,7 +134,7 @@ fwd_link wldap32.dll
 # iphlpapi.dll: interface names have no numbers here (0 is "not found").
 printf 'LIBRARY iphlpapi.dll\nEXPORTS\n    if_nametoindex=kernel32.VeilCryptUnsupported\n    if_indextoname=kernel32.VeilCryptUnsupported\n    FreeMibTable=kernel32.VeilNothingToFree\n' > target/forwarders/iphlpapi.dll.def
 # The adapters and their addresses; no route or connection tables yet.
-unsup VeilErrorNotSupported CancelMibChangeNotify2 ConvertInterfaceIndexToLuid ConvertInterfaceLuidToNameW GetBestRoute2 GetUnicastIpAddressTable NotifyIpInterfaceChange NotifyAddrChange GetAdaptersInfo GetIfTable2 GetInterfaceInfo IpReleaseAddress IpRenewAddress GetIfEntry GetIpAddrTable GetIpForwardTable GetTcpTable GetTcp6Table GetUdpTable >> target/forwarders/iphlpapi.dll.def
+unsup VeilErrorNotSupported GetBestInterfaceEx GetExtendedTcpTable GetIpForwardTable2 CancelMibChangeNotify2 ConvertInterfaceIndexToLuid ConvertInterfaceLuidToNameW GetBestRoute2 GetUnicastIpAddressTable NotifyIpInterfaceChange NotifyAddrChange GetAdaptersInfo GetIfTable2 GetInterfaceInfo IpReleaseAddress IpRenewAddress GetIfEntry GetIpAddrTable GetIpForwardTable GetTcpTable GetTcp6Table GetUdpTable >> target/forwarders/iphlpapi.dll.def
 printf '    GetNetworkParams=kernel32.GetNetworkParams
     GetAdaptersAddresses=kernel32.GetAdaptersAddresses
     CancelIPChangeNotify=kernel32.VeilCryptUnsupported
@@ -158,11 +158,11 @@ unsup VeilNothingToFree DsRoleFreeMemory NetFreeAadJoinInformation >> target/for
 unsup VeilHresultNotImpl NetGetAadJoinInformation >> target/forwarders/netapi32.dll.def
 for f in DsRoleGetPrimaryDomainInformation NetGetJoinInformation NetLocalGroupAdd NetLocalGroupAddMembers NetLocalGroupDel NetLocalGroupGetMembers NetUserAdd NetUserDel NetUserGetInfo NetUserModalsGet NetUserSetInfo; do printf '    %s=kernel32.VeilErrorNotSupported\n' "$f" >> target/forwarders/netapi32.dll.def; done
 fwd_link netapi32.dll
-printf 'LIBRARY wtsapi32.dll\nEXPORTS\n    WTSFreeMemory=kernel32.VeilNothingToFree\n    WTSQuerySessionInformationW=kernel32.VeilCryptUnsupported\n    WTSRegisterSessionNotification=kernel32.VeilCryptUnsupported\n    WTSUnRegisterSessionNotification=kernel32.VeilCryptUnsupported\n' > target/forwarders/wtsapi32.dll.def
+printf 'LIBRARY wtsapi32.dll\nEXPORTS\n    WTSFreeMemory=kernel32.VeilNothingToFree\n    WTSQuerySessionInformationW=kernel32.VeilCryptUnsupported\n    WTSRegisterSessionNotification=kernel32.VeilCryptUnsupported\n    WTSUnRegisterSessionNotification=kernel32.VeilCryptUnsupported\n    WTSEnumerateSessionsW=kernel32.VeilCryptUnsupported\n    WTSQueryUserToken=kernel32.VeilCryptUnsupported\n' > target/forwarders/wtsapi32.dll.def
 fwd_link wtsapi32.dll
 EXTRA="$(unsup VeilCryptUnsupported DeleteProfileW CreateEnvironmentBlock DestroyEnvironmentBlock EnterCriticalPolicySection LeaveCriticalPolicySection \
     RegisterGPNotification UnregisterGPNotification)
-$(unsup VeilHresultNotImpl DeriveAppContainerSidFromAppContainerName)
+$(unsup VeilHresultNotImpl CreateAppContainerProfile DeriveAppContainerSidFromAppContainerName)
 " fwd userenv.dll GetUserProfileDirectoryW GetProfileType
 # A DLL of one-jump thunks, for exports that must keep Windows' ordinals
 # (lld numbers forwarded exports itself): thunk_dll OUT IMPORT_LIB name:ordinal...
@@ -190,19 +190,21 @@ EXPORTS
     cp "target/forwarders/$out" "$SYSTEM/$out"
 }
 # oleaut32.dll: imported by number.
-thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 VariantCopy:10 SafeArrayCreate:15 SafeArrayDestroy:16 SafeArrayGetDim:17 SafeArrayGetElemsize:18 SafeArrayGetUBound:19 SafeArrayGetLBound:20 SafeArrayLock:21 SafeArrayUnlock:22 SafeArrayAccessData:23 SafeArrayUnaccessData:24 SafeArrayGetElement:25 SafeArrayPutElement:26 SafeArrayCopy:27 SafeArrayGetVartype:77 SysStringByteLen:149 SysAllocStringByteLen:150 LoadRegTypeLib:162 SafeArrayCreateVector:411 GetErrorInfo:200 SetErrorInfo:201 VarBstrCmp:314
+thunk_dll oleaut32.dll kernel32.dll.lib SysAllocString:2 SysAllocStringLen:4 SysFreeString:6 SysStringLen:7 VariantInit:8 VariantClear:9 VariantCopy:10 SafeArrayCreate:15 SafeArrayDestroy:16 SafeArrayGetDim:17 SafeArrayGetElemsize:18 SafeArrayGetUBound:19 SafeArrayGetLBound:20 SafeArrayLock:21 SafeArrayUnlock:22 SafeArrayAccessData:23 SafeArrayUnaccessData:24 SafeArrayGetElement:25 SafeArrayPutElement:26 SafeArrayCopy:27 SafeArrayGetVartype:77 SysStringByteLen:149 SysAllocStringByteLen:150 LoadRegTypeLib:162 SafeArrayCreateVector:411 GetActiveObject=VeilHresultNotImpl:35 VariantTimeToSystemTime:185 GetErrorInfo:200 SetErrorInfo:201 VarBstrCmp:314
 # ole32.dll: COM's basics from kernel32; OLE's clipboard and drag-and-drop
 # from user32 (ole.rs), where the windows and the clipboard are.
 EXTRA="$(unsup VeilHresultNotImpl CreateStreamOnHGlobal GetHGlobalFromStream CoGetInterfaceAndReleaseStream CoMarshalInterThreadInterfaceInStream \
     CoRegisterInitializeSpy CoRevokeInitializeSpy CoRegisterMessageFilter CoAllowSetForegroundWindow CoSetProxyBlanket CreateILockBytesOnHGlobal \
-    GetHGlobalFromILockBytes StgCreateDocfileOnILockBytes PropVariantCopy RoGetAgileReference)
+    GetHGlobalFromILockBytes StgCreateDocfileOnILockBytes PropVariantCopy RoGetAgileReference \
+    CoGetObject CoIncrementMTAUsage CoMarshalInterface CoUnmarshalInterface CreateBindCtx StgOpenStorageOnILockBytes)
+$(unsup VeilNothingToFree CoFreeUnusedLibrariesEx)
 $(unsup VeilCryptUnsupported OleDuplicateData)
 $(for f in RegisterDragDrop RevokeDragDrop DoDragDrop OleSetClipboard OleGetClipboard OleFlushClipboard OleIsCurrentClipboard ReleaseStgMedium; do printf '    %s=user32.%s\n' "$f" "$f"; done)
 " fwd ole32.dll CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize CoTaskMemFree CoCreateFreeThreadedMarshaler \
-    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString StringFromCLSID CoGetApartmentType
+    CoInitialize OleInitialize OleUninitialize CoGetClassObject CoTaskMemAlloc CoTaskMemRealloc PropVariantClear CoWaitForMultipleHandles StringFromGUID2 CLSIDFromString IIDFromString StringFromCLSID CoGetApartmentType
 fwd authz.dll AuthzInitializeResourceManager AuthzFreeResourceManager AuthzInitializeContextFromSid AuthzFreeContext AuthzAccessCheck
-fwd version.dll GetFileVersionInfoSizeW GetFileVersionInfoSizeA GetFileVersionInfoW GetFileVersionInfoA VerQueryValueW VerQueryValueA
-EXTRA="$(unsup VeilHresultNotImpl InitPropVariantFromCLSID InitPropVariantFromStringVector PSCreateMemoryPropertyStore PSGetPropertyKeyFromName)
+fwd version.dll GetFileVersionInfoSizeW GetFileVersionInfoSizeA GetFileVersionInfoW GetFileVersionInfoA GetFileVersionInfoSizeExW GetFileVersionInfoExW VerQueryValueW VerQueryValueA
+EXTRA="$(unsup VeilHresultNotImpl InitPropVariantFromCLSID InitPropVariantFromStringVector PSCreateMemoryPropertyStore PSFormatForDisplayAlloc PSGetPropertyKeyFromName)
 " fwd propsys.dll VariantCompare PSGetPropertyDescriptionListFromString PropVariantToStringVectorAlloc
  EXTRA=
 # wsock32.dll: Winsock 1, by number, which ws2_32 carries under the same numbers.
@@ -218,7 +220,7 @@ cp target/forwarders/KernelBase.dll "$SYSTEM/KernelBase.dll"
 # dbghelp.dll (symbols, minidumps): not here. (winmm.dll is a crate of its own.)
 { printf 'LIBRARY dbghelp.dll
 EXPORTS
-'; unsup VeilNothingToFree SymGetOptions SymSetOptions; unsup VeilCryptUnsupported MiniDumpWriteDump StackWalk64 SymCleanup SymFromAddr SymFunctionTableAccess64 SymGetLineFromAddr64 SymGetModuleBase64 SymGetModuleInfo64 SymGetSearchPathW SymInitialize SymSetSearchPathW SymSrvGetFileIndexInfo; } > target/forwarders/dbghelp.dll.def
+'; unsup VeilNothingToFree SymGetOptions SymSetOptions; unsup VeilCryptUnsupported MiniDumpWriteDump StackWalk64 SymCleanup SymFromAddr SymFunctionTableAccess64 SymGetLineFromAddr64 SymGetModuleBase64 SymGetModuleInfo64 SymGetModuleInfoW64 SymGetSearchPathW SymInitialize SymSetSearchPathW SymSrvGetFileIndexInfo; } > target/forwarders/dbghelp.dll.def
 fwd_link dbghelp.dll
 # dxgi.dll: DXGI lives in d3d11.dll (one device object answers to both).
 printf 'LIBRARY dxgi.dll
@@ -283,15 +285,16 @@ for f in WinVerifyTrust WinVerifyTrustEx WTHelperProvDataFromStateData WTHelperG
 unsup VeilCryptUnsupported CryptCATAdminAcquireContext CryptCATAdminCalcHashFromFileHandle CryptCATAdminEnumCatalogFromHash CryptCATAdminReleaseCatalogContext CryptCATAdminReleaseContext CryptCATCatalogInfoFromContext >> target/forwarders/wintrust.dll.def
 fwd_link wintrust.dll
 # shlwapi.dll: paths and strings, and IsOS and QISearch by number.
-thunk_dll shlwapi.dll kernel32.dll.lib SHCreateMemStream=VeilCryptUnsupported:12 AssocCreate=VeilHresultNotImpl AssocQueryStringW=VeilHresultNotImpl PathFileExistsW PathFileExistsA PathIsFileSpecW PathFindExtensionW PathFindFileNameW PathRemoveFileSpecW PathAddBackslashW \
+thunk_dll shlwapi.dll kernel32.dll.lib SHCreateMemStream=VeilCryptUnsupported:12 AssocCreate=VeilHresultNotImpl AssocQueryStringW=VeilHresultNotImpl PathFileExistsW PathFileExistsA PathIsFileSpecW PathFindExtensionW PathFindFileNameW PathRemoveFileSpecW PathAddBackslashW PathRemoveBackslashW StrTrimW SHCreateStreamOnFileEx=VeilHresultNotImpl \
+    GetAcceptLanguagesA:14 GetAcceptLanguagesW:15 ConnectToConnectionPoint:168 IUnknown_GetWindow:172 SHLoadIndirectString:487 \
     PathAppendW PathIsRelativeW PathIsNetworkPathW PathIsUNCW PathRemoveExtensionW PathRenameExtensionW PathCombineW PathMatchSpecW \
     StrChrW StrChrIW StrRChrW StrToIntW StrCmpIW StrStrIW SHStrDupW QISearch:219 IsOS:437
 # secur32.dll: as on Windows, sspicli.dll's functions under the name programs
 # use, and the account's name. No logons through the LSA.
-{ printf 'LIBRARY secur32.dll\nEXPORTS\n    GetUserNameExW=kernel32.GetUserNameExW\n'
+{ printf 'LIBRARY secur32.dll\nEXPORTS\n    GetUserNameExW=kernel32.GetUserNameExW\n    GetUserNameExA=kernel32.GetUserNameExA\n    SspiLocalFree=kernel32.LocalFree\n'
   objdump -p "$SYSTEM/sspicli.dll" | awk '/^ *[0-9]+ +0x[0-9a-f]+ +[A-Za-z_]/ && $3 !~ /^(Cert|Crypt|WTHelper|WinVerify)/ { print "    " $3 "=sspicli." $3 }'
-  unsup VeilCngUnsupported LsaConnectUntrusted LsaDeregisterLogonProcess LsaLogonUser LsaLookupAuthenticationPackage
-  unsup VeilNothingToFree LsaFreeReturnBuffer
+  unsup VeilCngUnsupported SspiEncodeAuthIdentityAsStrings LsaConnectUntrusted LsaDeregisterLogonProcess LsaLogonUser LsaLookupAuthenticationPackage
+  unsup VeilNothingToFree LsaFreeReturnBuffer SspiFreeAuthIdentity
 } > target/forwarders/secur32.dll.def
 fwd_link secur32.dll
 # dwmapi.dll and uxtheme.dll: the window manager's questions, and that there
@@ -300,6 +303,7 @@ fwd_link secur32.dll
   for f in DwmIsCompositionEnabled DwmGetWindowAttribute DwmSetWindowAttribute DwmExtendFrameIntoClientArea DwmGetCompositionTimingInfo DwmDefWindowProc; do
       printf '    %s=user32.%s\n' "$f" "$f"
   done
+  unsup VeilHresultNotImpl DwmInvalidateIconicBitmaps DwmSetIconicThumbnail
 } > target/forwarders/dwmapi.dll.def
 fwd_link dwmapi.dll
 thunk_dll uxtheme.dll user32.dll.lib IsAppThemed IsThemeActive OpenThemeData CloseThemeData DrawThemeBackground DrawThemeBackgroundEx:47 \
@@ -319,25 +323,29 @@ none() { # none DLL TARGET names... [-- TARGET names...]...
 }
 none bthprops.cpl VeilCryptUnsupported BluetoothEnableDiscovery BluetoothEnableIncomingConnections BluetoothFindDeviceClose BluetoothFindFirstDevice BluetoothFindFirstRadio BluetoothFindNextDevice BluetoothFindRadioClose BluetoothIsConnectable \
     -- VeilErrorNotSupported BluetoothGetRadioInfo BluetoothSdpGetAttributeValue BluetoothSdpGetContainerElementData
-none cfgmgr32.dll VeilNoConfigManager CM_Get_DevNode_PropertyW CM_Get_Device_IDW CM_Get_Parent CM_Locate_DevNodeW
+none cfgmgr32.dll VeilNoConfigManager CM_Get_Child CM_Get_DevNode_Registry_PropertyW CM_Get_DevNode_Status CM_Get_Device_ID_ListW CM_Get_Device_ID_List_SizeW CM_Get_Sibling CM_Open_DevNode_Key CM_Get_DevNode_PropertyW CM_Get_Device_IDW CM_Get_Parent CM_Locate_DevNodeW
 none setupapi.dll VeilNoHandle SetupDiCreateDeviceInfoList SetupDiGetClassDevsW SetupDiOpenDevRegKey \
-    -- VeilCryptUnsupported SetupDiDestroyDeviceInfoList SetupDiEnumDeviceInfo SetupDiEnumDeviceInterfaces SetupDiGetDeviceInterfaceDetailW SetupDiGetDevicePropertyW SetupDiOpenDeviceInfoW SetupDiOpenDeviceInterfaceW
+    -- VeilCryptUnsupported SetupDiDestroyDeviceInfoList SetupDiEnumDeviceInfo SetupDiEnumDeviceInterfaces SetupDiGetDeviceInterfaceDetailW SetupDiGetDevicePropertyW SetupDiGetDeviceRegistryPropertyW SetupDiOpenDeviceInfoW SetupDiOpenDeviceInterfaceW
 none hid.dll VeilCryptUnsupported HidD_FreePreparsedData HidD_GetAttributes HidD_GetPreparsedData HidD_GetProductString HidD_GetSerialNumberString \
     -- VeilCngUnsupported HidP_GetButtonCaps HidP_GetCaps HidP_GetLinkCollectionNodes HidP_GetScaledUsageValue HidP_GetUsageValue HidP_GetUsagesEx HidP_GetValueCaps
 none winusb.dll VeilCryptUnsupported WinUsb_ControlTransfer WinUsb_Free WinUsb_GetAssociatedInterface WinUsb_GetOverlappedResult WinUsb_Initialize WinUsb_ReadPipe WinUsb_ResetPipe WinUsb_SetCurrentAlternateSetting WinUsb_WritePipe
-none tbs.dll VeilNoTpm Tbsi_GetDeviceInfo Tbsip_Submit_Command
-none ncrypt.dll VeilNoKeyStorage NCryptCreateClaim NCryptCreatePersistedKey NCryptExportKey NCryptFinalizeKey NCryptFreeObject NCryptGetProperty NCryptImportKey NCryptIsAlgSupported NCryptOpenKey NCryptOpenStorageProvider NCryptSetProperty NCryptSignHash
-none credui.dll VeilErrorNotSupported CredUIPromptForWindowsCredentialsW
+none tbs.dll VeilNoTpm Tbsi_Get_TCG_Log_Ex Tbsi_GetDeviceInfo Tbsip_Submit_Command
+none ncrypt.dll VeilNoKeyStorage NCryptDecrypt NCryptDeleteKey NCryptCreateClaim NCryptCreatePersistedKey NCryptExportKey NCryptFinalizeKey NCryptFreeObject NCryptGetProperty NCryptImportKey NCryptIsAlgSupported NCryptOpenKey NCryptOpenStorageProvider NCryptSetProperty NCryptSignHash
+none credui.dll VeilErrorNotSupported CredUIPromptForWindowsCredentialsW SspiPromptForCredentialsW
 none cryptui.dll VeilCryptUnsupported CryptUIDlgCertMgr CryptUIDlgViewCertificateW
 none dhcpcsvc.dll VeilErrorNotSupported DhcpCApiInitialize DhcpRequestParams
-none esent.dll VeilNoDatabase JetAttachDatabase2W JetBeginSessionW JetCloseTable JetCreateInstanceW JetGetTableColumnInfoW JetInit JetMove JetOpenDatabaseW JetOpenTableW JetRetrieveColumn JetSetSystemParameterW JetTerm
+none esent.dll VeilNoDatabase JetCloseDatabase JetDetachDatabase2W JetEndSession JetGetSystemParameterW JetAttachDatabase2W JetBeginSessionW JetCloseTable JetCreateInstanceW JetGetTableColumnInfoW JetInit JetMove JetOpenDatabaseW JetOpenTableW JetRetrieveColumn JetSetSystemParameterW JetTerm
 none ndfapi.dll VeilHresultNotImpl NdfCloseIncident NdfCreateWebIncident NdfExecuteDiagnosis
 none pdh.dll VeilErrorNotSupported PdhAddEnglishCounterW PdhCloseQuery PdhCollectQueryData PdhGetFormattedCounterValue PdhOpenQueryW PdhRemoveCounter
-none wevtapi.dll VeilCryptUnsupported EvtClose EvtCreateRenderContext EvtNext EvtQuery EvtRender
-none wininet.dll VeilCryptUnsupported GetUrlCacheEntryInfoExW
-none dcomp.dll VeilHresultNotImpl DCompositionCreateDevice DCompositionCreateSurfaceHandle
+none wevtapi.dll VeilCryptUnsupported EvtCreateBookmark EvtFormatMessage EvtGetChannelConfigProperty EvtGetEventMetadataProperty EvtGetLogInfo EvtGetObjectArrayProperty EvtGetObjectArraySize \
+    EvtGetPublisherMetadataProperty EvtNextChannelPath EvtNextEventMetadata EvtNextPublisherId EvtOpenChannelConfig EvtOpenChannelEnum EvtOpenEventMetadataEnum EvtOpenLog EvtOpenPublisherEnum EvtOpenPublisherMetadata EvtSubscribe EvtUpdateBookmark \
+    EvtClose EvtCreateRenderContext EvtNext EvtQuery EvtRender
+none wininet.dll VeilCryptUnsupported DeleteUrlCacheContainerW FindCloseUrlCache FindFirstUrlCacheEntryA FindNextUrlCacheEntryA InternetCombineUrlW InternetSetCookieExW HttpOpenRequestA HttpQueryInfoA HttpSendRequestA InternetCloseHandle InternetConnectA InternetOpenA InternetReadFile InternetSetOptionW GetUrlCacheEntryInfoExW \
+    -- VeilErrorNotSupported InternetGetCookieEx2 -- VeilNothingToFree InternetFreeCookies \
+    -- VeilMinusOne InternetSetStatusCallbackW
+none dcomp.dll VeilHresultNotImpl DCompositionCreateDevice3 DCompositionCreateDevice DCompositionCreateSurfaceHandle
 none mf.dll VeilHresultNotImpl MFCreateDeviceSource MFEnumDeviceSources
-none mfplat.dll VeilHresultNotImpl MFCreateAlignedMemoryBuffer MFCreateAsyncResult MFCreateAttributes MFCreateDXGIDeviceManager MFCreateDXGISurfaceBuffer MFCreateEventQueue MFCreateMediaEvent MFCreateMediaType MFCreateMemoryBuffer \
+none mfplat.dll VeilHresultNotImpl MFCreateMediaBufferWrapper MFCreateWaveFormatExFromMFMediaType MFInitMediaTypeFromWaveFormatEx MFCreateAlignedMemoryBuffer MFCreateAsyncResult MFCreateAttributes MFCreateDXGIDeviceManager MFCreateDXGISurfaceBuffer MFCreateEventQueue MFCreateMediaEvent MFCreateMediaType MFCreateMemoryBuffer \
     MFCreatePresentationDescriptor MFCreateSample MFCreateStreamDescriptor MFFrameRateToAverageTimePerFrame MFLockDXGIDeviceManager MFSerializeAttributesToStream MFShutdown MFStartup MFTEnumEx MFUnlockDXGIDeviceManager \
     -- MFGetSystemTime MFGetSystemTime
 none mfreadwrite.dll VeilHresultNotImpl MFCreateSourceReaderFromMediaSource
@@ -366,3 +374,15 @@ printf 'LIBRARY d3d10_1.dll\nEXPORTS\n' > target/forwarders/d3d10_1.dll.def
 for f in D3D10CreateDevice1 D3D10CreateDeviceAndSwapChain1; do printf '    %s=d3d11.%s\n' "$f" "$f" >> target/forwarders/d3d10_1.dll.def; done
 for f in D3D10CompileEffectFromMemory D3D10CompileShader D3D10CreateBlob D3D10CreateEffectFromMemory D3D10CreateEffectPoolFromMemory D3D10CreateStateBlock D3D10DisassembleEffect D3D10DisassembleShader D3D10GetGeometryShaderProfile D3D10GetInputAndOutputSignatureBlob D3D10GetInputSignatureBlob D3D10GetOutputSignatureBlob D3D10GetPixelShaderProfile D3D10GetShaderDebugInfo D3D10GetVertexShaderProfile D3D10PreprocessShader D3D10ReflectShader D3D10StateBlockMaskDifference D3D10StateBlockMaskDisableAll D3D10StateBlockMaskDisableCapture D3D10StateBlockMaskEnableAll D3D10StateBlockMaskEnableCapture D3D10StateBlockMaskGetSetting D3D10StateBlockMaskIntersect D3D10StateBlockMaskUnion; do printf '    %s=d3d10.%s\n' "$f" "$f" >> target/forwarders/d3d10_1.dll.def; done
 fwd_link d3d10_1.dll
+# Last, so the DLLs before them keep their base addresses. Camera groups;
+# error reports, which go nowhere; name lookups, which ws2_32 does; Direct2D,
+# which isn't here yet.
+none mfsensorgroup.dll VeilHresultNotImpl MFCreateSensorGroup
+none wer.dll VeilHresultNotImpl WerReportAddDump WerReportAddFile WerReportCloseHandle WerReportCreate WerReportSetParameter WerReportSubmit
+none dnsapi.dll VeilErrorNotSupported DnsQuery_A DnsQuery_W -- VeilNothingToFree DnsFree
+# rpcrt4.dll: UUIDs, and no remote procedure calls (kernel32's uuid.rs).
+EXTRA="$(unsup VeilErrorNotSupported I_RpcOpenClientProcess)
+" fwd rpcrt4.dll UuidCreate UuidCreateNil UuidIsNil UuidEqual UuidToStringA UuidToStringW UuidFromStringA UuidFromStringW RpcStringFreeA RpcStringFreeW
+EXTRA=
+# By number: D2D1CreateFactory.
+thunk_dll d2d1.dll kernel32.dll.lib D2D1CreateFactory=VeilHresultNotImpl:1

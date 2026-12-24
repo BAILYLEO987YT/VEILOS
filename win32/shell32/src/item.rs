@@ -209,6 +209,25 @@ pub unsafe extern "system" fn SHCreateItemFromParsingName(path: *const u16, _bc:
     }
 }
 
+/// A known folder (SHGetKnownFolderPath) as a shell item.
+#[no_mangle]
+pub unsafe extern "system" fn SHGetKnownFolderItem(id: *const [u8; 16], flags: u32, token: u64, iid: *const Guid, out: *mut *mut Head) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = null_mut();
+        let mut path = null_mut();
+        let hr = crate::SHGetKnownFolderPath(id, flags, token, &mut path);
+        if hr < 0 {
+            return hr;
+        }
+        let hr = SHCreateItemFromParsingName(path, 0, iid, out);
+        crate::CoTaskMemFree(path as _);
+        hr
+    }
+}
+
 // -----| IShellItemArray and IEnumShellItems |-----
 
 static ARRAY: Kind = Kind::of::<Vec<Path>, 10>(&[IID_ARRAY], &ARRAY_V);
