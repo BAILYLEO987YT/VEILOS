@@ -1,6 +1,7 @@
 //! VEILOS `d3d10.dll`: what Direct3D 10 has beside its device, which is
 //! d3d11.dll's (win32/d3d11/src/ten.rs) and which this DLL uses only through
-//! ID3D10Device. d3d10_1.dll forwards here.
+//! ID3D10Device (D3D10CreateDevice is forwarded there: build.rs). d3d10_1.dll
+//! forwards here.
 //!
 //!   com.rs     calling COM objects; blobs
 //!   dxbc.rs    the container shaders and effects come in: its parts,
@@ -34,33 +35,4 @@ mod var;
 #[no_mangle]
 pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
     1
-}
-
-// The device's own functions, in d3d11.dll.
-
-#[link(name = "d3d11", kind = "raw-dylib")]
-unsafe extern "system" {
-    #[link_name = "D3D10CreateDevice"]
-    fn create_device(adapter: usize, driver: u32, software: usize, flags: u32, sdk: u32, out: *mut usize) -> i32;
-    #[link_name = "D3D10CreateDeviceAndSwapChain"]
-    fn create_device_and_swap_chain(adapter: usize, driver: u32, software: usize, flags: u32, sdk: u32, desc: usize, swap: *mut usize, out: *mut usize) -> i32;
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn D3D10CreateDevice(adapter: usize, driver: u32, software: usize, flags: u32, sdk: u32, out: *mut usize) -> i32 {
-    unsafe { create_device(adapter, driver, software, flags, sdk, out) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn D3D10CreateDeviceAndSwapChain(
-    adapter: usize,
-    driver: u32,
-    software: usize,
-    flags: u32,
-    sdk: u32,
-    desc: usize,
-    swap: *mut usize,
-    out: *mut usize,
-) -> i32 {
-    unsafe { create_device_and_swap_chain(adapter, driver, software, flags, sdk, desc, swap, out) }
 }

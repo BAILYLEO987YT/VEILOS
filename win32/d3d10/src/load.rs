@@ -17,6 +17,8 @@ use crate::var::*;
 pub enum Bad {
     Data,
     Expression,
+    /// A child effect, without its pool.
+    NoPool,
 }
 
 type Res<T> = Result<T, Bad>;
@@ -429,6 +431,39 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// What a child effect shares: its pool must have each buffer and
+    /// variable, of that size. (The file says no more about them.)
+    fn shared(&mut self, cbs: u32, objects: u32) -> Res<()> {
+        let pool = ok(unsafe { self.fx().pool.as_ref() })?;
+        for _ in 0..cbs {
+            let [name, size, _flags, n, _bind] = self.words()?;
+            let name = ok(dxbc::str_at(self.loose, name as usize))?;
+            let cb = pool.cbs.iter().find(|c| unsafe { cstr((*c.var).name) } == name);
+            if ok(cb)?.data.len() < size as usize || n > MANY {
+                return Err(Bad::Data);
+            }
+            for _ in 0..n {
+                let [name, ty, _semantic, offset, _default, _flags] = self.words()?;
+                self.in_pool(pool, name, ty, offset)?;
+            }
+        }
+        for _ in 0..objects {
+            let [name, ty, _semantic, _bind] = self.words()?;
+            self.in_pool(pool, name, ty, 0)?;
+        }
+        Ok(())
+    }
+
+    fn in_pool(&mut self, pool: &Effect, name: u32, ty: u32, offset: u32) -> Res<()> {
+        let ty = unsafe { &*self.type_at(ty, 0)? };
+        let v = unsafe { &*ok(pool.find(ok(dxbc::str_at(self.loose, name as usize))?))? };
+        let t = v.ty();
+        if (t.kind, t.object, t.total, t.elements, v.offset) != (ty.kind, ty.object, ty.total, ty.elements, offset) {
+            return Err(Bad::Data);
+        }
+        Ok(())
+    }
+
     fn technique(&mut self) -> Res<()> {
         let [name, n] = self.words()?;
         if n > MANY {
@@ -461,10 +496,10 @@ pub fn load(fx: &mut Effect, file: &[u8]) -> Res<()> {
         *w = ok(u32_at(b, i * 4))?;
     }
     let [tag, cbs, _numbers, objects, pool_cbs, pool_numbers, pool_objects, techniques, loose, ..] = h.0;
-    if tag != TAG_4_0 && tag != TAG_4_1 || cbs > MANY || objects > MANY || techniques > MANY {
+    if tag != TAG_4_0 && tag != TAG_4_1 || cbs > MANY || objects > MANY || techniques > MANY || pool_cbs > MANY || pool_objects > MANY {
         return Err(Bad::Data);
     }
-    fx.shared = [pool_cbs, pool_numbers + pool_objects];
+    fx.shared = [pool_cbs, pool_numbers.saturating_add(pool_objects)];
     let loose = ok(b.get(76..76usize + loose as usize))?;
     // Names and shader code are used in place from here on.
     fx.data = loose.to_vec();
@@ -479,6 +514,12 @@ pub fn load(fx: &mut Effect, file: &[u8]) -> Res<()> {
     }
     for _ in 0..objects {
         r.object()?;
+    }
+    if pool_cbs != 0 || pool_objects != 0 {
+        if r.fx().pool.is_null() {
+            return Err(Bad::NoPool);
+        }
+        r.shared(pool_cbs, pool_objects)?;
     }
     for _ in 0..techniques {
         r.technique()?;

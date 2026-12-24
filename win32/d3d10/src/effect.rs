@@ -432,7 +432,7 @@ pub struct Effect {
     refs: AtomicU32,
     dev: *mut Unk,
     /// The pool whose variables it shares (held).
-    pool: *mut Effect,
+    pub pool: *mut Effect,
     /// It is a pool itself.
     pub pooled: bool,
     /// The file's loose data: names and code are used from here.
@@ -676,14 +676,11 @@ unsafe fn create(data: *const u8, len: usize, dev: *mut Unk, pool: *mut Effect, 
     match load::load(&mut fx, unsafe { core::slice::from_raw_parts(data, len) }) {
         Ok(()) => {}
         Err(Bad::Data) => return Err(E_FAIL),
+        Err(Bad::NoPool) => return Err(E_INVALIDARG),
         Err(Bad::Expression) => {
             crate::tools::note(c"d3d10: this effect's states depend on expressions, which aren't done\n");
             return Err(E_NOTIMPL);
         }
-    }
-    // It shares variables, so it needs the pool that has them.
-    if fx.shared != [0; 2] && fx.pool.is_null() {
-        return Err(E_INVALIDARG);
     }
     let r = unsafe { fx.make() };
     if r < 0 { Err(r) } else { Ok(Box::into_raw(fx)) }
