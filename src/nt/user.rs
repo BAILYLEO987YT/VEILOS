@@ -714,13 +714,17 @@ fn client_lparam(win: &UserWindow, x: i32, y: i32) -> u64 {
     ((cy as u16 as u64) << 16) | cx as u16 as u64
 }
 
+/// In a waiting message's `private`: it's a move from the desktop, not one a
+/// program posted, which says what that program wants it to. (Others' are
+/// tokens, counted up from 1.)
+const DESKTOPS: u32 = u32::MAX;
+
 /// A mouse move replaces one the program hasn't taken yet: a slow program
 /// sees where the pointer is now, not everywhere it has been.
-fn post_move(win: &UserWindow, wparam: u64, lparam: u64) {
-    let (x, y) = cursor();
-    let msg = Msg { hwnd: win.hwnd as u64, message: WM_MOUSEMOVE, wparam, lparam, time: now() as u32, pt_x: x, pt_y: y, private: 0 };
+fn post_move(win: &UserWindow, wparam: u64, x: i32, y: i32) {
+    let msg = Msg { hwnd: win.hwnd as u64, message: WM_MOUSEMOVE, wparam, lparam: client_lparam(win, x, y), time: now() as u32, pt_x: x, pt_y: y, private: DESKTOPS };
     with_queue(win.tid, |q| match q.messages.back_mut() {
-        Some(last) if last.message == WM_MOUSEMOVE && last.hwnd == msg.hwnd => *last = msg,
+        Some(last) if last.private == DESKTOPS && last.hwnd == msg.hwnd => *last = msg,
         _ => q.messages.push_back(msg),
     });
     notify(win.tid);
@@ -745,6 +749,41 @@ static FRONT: AtomicU32 = AtomicU32::new(0);
 
 /// Who keeps the pointer in a rectangle (ClipCursor); 0: nobody.
 static CLIPPER: AtomicU32 = AtomicU32::new(0);
+
+/// Is the pointer kept in by the program of window `vid`, with (x, y) in the
+/// window's content? Then that's the program's to the very edge: its clip
+/// ends there, and the desktop's resize border isn't in its way (on Windows
+/// that's outside the client area).
+pub fn keeps_pointer(vid: u32, x: i32, y: i32) -> bool {
+    let clipper = CLIPPER.load(Ordering::Acquire);
+    clipper != 0
+        && WINDOWS.try_lock().and_then(|ws| ws.iter().find(|w| w.vid == vid).cloned())
+            .is_some_and(|w| w.pid == clipper && in_content(&w, x, y))
+}
+
+fn in_content(win: &UserWindow, x: i32, y: i32) -> bool {
+    let [l, t, w, h] = [0, 1, 2, 3].map(|i| win.content[i].load(Ordering::Relaxed));
+    x >= l && y >= t && x < l + w && y < t + h
+}
+
+/// A mouse message is taken from the queue: the program now knows where the
+/// pointer is. A move says where that is now, as on Windows, not where it was
+/// when the desktop last looked, unless (`old`) other mouse messages follow.
+fn tell_mouse(m: &mut Msg, old: bool) {
+    let desktops = m.private == DESKTOPS;
+    if desktops {
+        m.private = 0;
+    }
+    let Some(win) = by_hwnd(m.hwnd) else { return };
+    let mut mouse = crate::task::mouse::MOUSE_STATE.lock();
+    let (x, y) = (mouse.x, mouse.y);
+    // Held down, it's the window's wherever it goes.
+    if desktops && !old && (m.wparam & 3 != 0 || in_content(&win, x, y)) {
+        (m.pt_x, m.pt_y) = (x, y);
+        m.lparam = client_lparam(&win, x, y);
+    }
+    mouse.tell(win.pid, m.pt_x, m.pt_y);
+}
 
 /// VEIL_USER_MOUSE(what, at*).
 pub fn set_mouse(pid: u32, what: u64, at: u64) -> NtStatus {
@@ -775,7 +814,7 @@ pub fn set_mouse(pid: u32, what: u64, at: u64) -> NtStatus {
     }
     let r = r.unwrap();
     if what == 0 {
-        crate::task::mouse::move_to(r[0], r[1]);
+        crate::task::mouse::move_to(pid, r[0], r[1]);
     } else {
         if r[2] <= r[0] || r[3] <= r[1] {
             return status::INVALID_PARAMETER;
@@ -885,7 +924,7 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
                 t.capture = None;
                 t.released = (x, y);
             }
-            Some(win) if moved => post_move(&win, buttons, client_lparam(&win, x, y)),
+            Some(win) if moved => post_move(&win, buttons, x, y),
             Some(_) => {}
             None => t.capture = None,
         }
@@ -906,7 +945,7 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
     }
     let Some(win) = by_vid(under) else { return };
     if moved && t.capture.is_none() {
-        post_move(&win, buttons, client_lparam(&win, x, y));
+        post_move(&win, buttons, x, y);
     }
     if wheel != 0 {
         // One notch is WHEEL_DELTA (120); forward, away from the user, is
@@ -1922,7 +1961,8 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
             q.fetched = t;
             q.waiting = false;
             if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
-                return Ok(if remove { q.messages.remove(i).unwrap() } else { q.messages[i] });
+                let old = q.messages.iter().skip(i + 1).any(is_mouse);
+                return Ok((if remove { q.messages.remove(i).unwrap() } else { q.messages[i] }, old));
             }
             let mut next = again.then_some(t + 1);
             if timers {
@@ -1936,7 +1976,7 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
                         if remove {
                             timer.due = t + timer.interval;
                         }
-                        return Ok(m);
+                        return Ok((m, false));
                     }
                     next = Some(next.map_or(timer.due, |n| n.min(timer.due)));
                 }
@@ -1946,7 +1986,7 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
         })
     };
     let keys = message_keys(tid);
-    let m = loop {
+    let (mut m, old) = loop {
         let next = match look() {
             Ok(m) => break m,
             Err(next) => next,
@@ -1965,8 +2005,16 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
             Err(_) => {}
         }
     };
+    if is_mouse(&m) {
+        tell_mouse(&mut m, old);
+    }
     unsafe { *(out as *mut Msg) = m };
     status::SUCCESS
+}
+
+/// WM_MOUSEMOVE to WM_MOUSEHWHEEL.
+fn is_mouse(m: &Msg) -> bool {
+    (0x200..=0x20E).contains(&m.message)
 }
 
 /// VEIL_USER_TIMER(hwnd, id, interval_ms): set or reset a timer, or (interval
@@ -2052,7 +2100,9 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
     let v: [i32; 2] = match what as u32 {
         0 => [crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32],
         1 => {
-            let (x, y) = cursor();
+            let mut m = crate::task::mouse::MOUSE_STATE.lock();
+            let (x, y) = (m.x, m.y);
+            m.tell(pid, x, y);
             [x, y]
         }
         w if w & 0xFF == 2 => {

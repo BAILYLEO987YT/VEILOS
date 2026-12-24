@@ -435,7 +435,8 @@ impl DesktopWindow {
             if x >= min_x   && x < min_x + 20   { return WindowHit::Minimize; }
         }
 
-        if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized {
+        if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized
+            && !crate::nt::user::keeps_pointer(self.id, x, y) {
             let margin = 6;
             let rx = self.rect.x;
             let ry = self.rect.y;
