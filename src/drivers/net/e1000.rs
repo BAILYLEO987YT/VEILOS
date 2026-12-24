@@ -61,7 +61,7 @@ const STATUS_LU: u32 = 1 << 1;
 const STATUS_LAN_INIT_DONE: u32 = 1 << 9;
 const SWFLAG: u32 = 1 << 5;
 
-const RX_DESC: usize = 64;
+const RX_DESC: usize = 512;
 const TX_DESC: usize = 64;
 const BUF: usize = 2048;
 

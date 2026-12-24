@@ -634,6 +634,8 @@ typedef struct VeilMeshJob {
     const void *input;
     uint64_t input_len;   /* at most VEIL_MESH_INPUT_MAX */
     uint64_t timeout_ms;  /* 0: VEIL_MESH_TIMEOUT_DEFAULT */
+    uint64_t here_ns;     /* one piece here, all CPUs working; 0: not known */
+    uint64_t pieces;      /* in the whole job, those done here too; 0: not known */
 } VeilMeshJob;
 
 /* What veil_mesh_wait writes. Set `size` to sizeof(VeilMeshResult) first. */

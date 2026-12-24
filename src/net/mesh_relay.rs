@@ -180,6 +180,7 @@ fn copy(stack: &mut NetworkStack, from: SocketHandle, to: SocketHandle, held: &m
             Ok(n) if n > 0 => {
                 held.drain(..n);
                 moved = true;
+                crate::net::mesh_link::moved();
             }
             _ => return moved,
         }

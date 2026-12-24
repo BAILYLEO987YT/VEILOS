@@ -116,10 +116,17 @@ fn job_of(sub: &VeilSubsystem, handle: Handle) -> Result<Arc<Job>, Status> {
 /// veil_mesh_submit(job, out).
 pub fn submit(sub: &VeilSubsystem, proc: &Process, spec: u64, out: u64) -> Result<Status, Status> {
     let size: u32 = get(spec)?;
-    if (size as usize) < core::mem::size_of::<MeshJob>() {
+    // `here_ns` and `pieces` came later: an app built before them hasn't
+    // got them, and they stay 0.
+    if (size as usize) < core::mem::offset_of!(MeshJob, here_ns) {
         return Err(status::TOO_SMALL);
     }
-    let spec: MeshJob = get(spec)?;
+    let len = (size as usize).min(core::mem::size_of::<MeshJob>()) & !7;
+    let bytes = read_bytes(spec, len as u64, len)?;
+    let mut job = MeshJob::default();
+    // MeshJob is plain integers, and `bytes` is its first `len` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), &mut job as *mut MeshJob as *mut u8, len) };
+    let spec = job;
     if spec.flags != 0 || spec.export_len == 0 || spec.timeout_ms > mesh::TIMEOUT_MAX {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -144,7 +151,10 @@ pub fn submit(sub: &VeilSubsystem, proc: &Process, spec: u64, out: u64) -> Resul
         status::RUN_LOCALLY
     })?;
     let timeout = if spec.timeout_ms == 0 { mesh::TIMEOUT_DEFAULT } else { spec.timeout_ms };
-    let (job, node) = mesh_kernel::submit(&sub.app.id, sub.app.name_or_id(), module, export, input, timeout).ok_or(status::RUN_LOCALLY)?;
+    let (job, node) = mesh_kernel::submit(&sub.app.id, sub.app.name_or_id(), module, export, input, timeout, (spec.here_ns, spec.pieces), || {
+        // Its id is its developer's: the package's key is pinned to it.
+        crate::native::package::is_entry_of(&sub.app.id, &sub.app.exe)
+    }).ok_or(status::RUN_LOCALLY)?;
     log::allowed(proc, &sub.app, ability::MESH, &alloc::format!("to {}", node));
     let handle = match sub.handles.lock().insert(Object::MeshJob(job.clone())) {
         Some(h) => h,
