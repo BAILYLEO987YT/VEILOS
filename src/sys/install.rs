@@ -17,7 +17,7 @@
 //   4. A new FAT32 VEILOS volume is made after them, to the end of the disk
 //      (at most 2 TiB, FAT32's limit), and every file of `/` is copied onto
 //      it: users, settings, Wi-Fi networks, programs (not this PC's mesh
-//      identity and pairings: see stays_here). It is closed cleanly, as at a
+//      identity and pairings, nor safe boot's record: see stays_here). It is closed cleanly, as at a
 //      shutdown.
 //   5. Last, the partition table.
 //
@@ -852,7 +852,30 @@ fn writing(disk: &str, path: &str, e: VfsError) -> String {
 /// other disk would be taken as deleted there.
 fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
-    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().any(|p| path.eq_ignore_ascii_case(p))
+    let recovery = [BOOT_STATE, DRIVERS_OFF, RECOVERY_DIR];
+    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().chain(&recovery).any(|p| path.eq_ignore_ascii_case(p))
+}
+
+/// Safe boot's files (sys/recovery) stay too: a new disk starts with a clean
+/// record, an updated one keeps its own. The boot record of a running system
+/// says a start is under way: on another disk, that would count as a start
+/// that failed. The drivers turned off are this PC's (`turned_off` tells the
+/// user), and the copies of replaced settings files are this disk's history.
+const BOOT_STATE: &str = "/etc/boot.state";
+const DRIVERS_OFF: &str = "/etc/drivers.off";
+const RECOVERY_DIR: &str = "/etc/recovery";
+
+/// What to tell the user about drivers turned off here, which are on again
+/// on a new disk ("" if there are none).
+fn turned_off(from: Side) -> String {
+    let text = from.fs.read_file(from.dev, DRIVERS_OFF).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    // "veilos NAME" or "windows NAME" a line.
+    let names: Vec<&str> = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(_, n)| n.trim()).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(" Drivers turned off here are on again there: {}.", names.join(", "))
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -1110,12 +1133,13 @@ impl Plan {
         }
         Ok(format!(
             "VEILOS is on {} ({} volume, {} files). Remove the disk or USB stick you started from, then restart. \
-             If the PC doesn't start VEILOS, choose {} in its boot menu ({}).",
+             If the PC doesn't start VEILOS, choose {} in its boot menu ({}).{}",
             name,
             size_text(self.vol_sectors * SECTOR as u64),
             n.written,
             name_or(&crate::sys::disk_info::model(&dst.name), "the disk"),
             if self.gpt.is_some() { "UEFI" } else { "BIOS, or \"legacy\"" },
+            turned_off(from),
         ))
     }
 
