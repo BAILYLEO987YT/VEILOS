@@ -1281,11 +1281,14 @@ pub unsafe extern "system" fn WSAEnumNetworkEvents(s: Socket, event: u64, out: *
         core::ptr::copy_nonoverlapping(errors.as_ptr(), out.add(4) as *mut i32, 10);
     }
     w.signalled = false;
-    if let Some(slot) = WATCHES.lock().iter_mut().find(|x| x.id == w.id) {
-        *slot = w;
-    }
+    // With the watcher held off: once it may set the event again, resetting it
+    // would lose what it told of, and it tells only once.
+    let mut watches = WATCHES.lock();
     if event != 0 {
         unsafe { ResetEvent(event) };
+    }
+    if let Some(slot) = watches.iter_mut().find(|x| x.id == w.id) {
+        *slot = w;
     }
     0
 }
