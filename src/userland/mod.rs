@@ -4,6 +4,7 @@ pub mod apps;
 pub mod audio;
 pub mod distribution;
 pub mod game_sdk;
+pub mod installer;
 pub mod pdf;
 pub mod pdf_viewer;
 pub mod quick_access;
