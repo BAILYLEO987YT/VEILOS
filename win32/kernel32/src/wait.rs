@@ -31,11 +31,14 @@ struct Wait {
     flags: u32,
     cancel: Handle,
     thread: Handle,
-    tid: u32,
+    /// Its thread's, which says so itself: a callback can come before
+    /// CreateThread has returned.
+    tid: AtomicU32,
 }
 
 unsafe extern "system" fn wait_thread(p: u64) -> u32 {
     let w = unsafe { &*(p as *const Wait) };
+    w.tid.store(crate::GetCurrentThreadId(), Ordering::Release);
     let handles = [w.cancel, w.object];
     loop {
         let r = unsafe { crate::process::WaitForMultipleObjects(2, handles.as_ptr(), 0, w.ms) };
@@ -59,10 +62,20 @@ pub unsafe extern "system" fn RegisterWaitForSingleObject(out: *mut Handle, obje
         return 0;
     }
     unsafe {
-        p.write(Wait { object, callback, context, ms, flags, cancel: event(true), thread: 0, tid: 0 });
+        p.write(Wait { object, callback, context, ms, flags, cancel: event(true), thread: 0, tid: AtomicU32::new(0) });
         let mut tid = 0;
-        (*p).thread = thread(wait_thread, p as u64, &mut tid);
-        (*p).tid = tid;
+        let started = if (*p).cancel != 0 { thread(wait_thread, p as u64, &mut tid) } else { 0 };
+        if started == 0 {
+            // (With the error of what couldn't be made.)
+            if (*p).cancel != 0 {
+                let e = crate::GetLastError();
+                crate::CloseHandle((*p).cancel);
+                crate::SetLastError(e);
+            }
+            free(p as *mut u8);
+            return 0;
+        }
+        (*p).thread = started;
         *out = p as Handle;
     }
     1
@@ -79,7 +92,7 @@ pub unsafe extern "system" fn UnregisterWaitEx(wait: Handle, completion: Handle)
     }
     let w = unsafe { &*p };
     crate::sync::SetEvent(w.cancel);
-    let mine = w.tid == crate::GetCurrentThreadId();
+    let mine = w.tid.load(Ordering::Acquire) == crate::GetCurrentThreadId();
     if completion == 0 || mine {
         // Not waited for: the thread ends by itself; its few bytes stay.
         return 1;
