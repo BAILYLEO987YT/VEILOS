@@ -22,3 +22,6 @@ win32/d3d11/ddi/build/
 sdk/examples/*/out/
 sdk/tests/*/build/
 sdk/tests/*/rust/target/
+
+# Python bytecode (the test suites in tools/)
+__pycache__/
