@@ -457,7 +457,13 @@ def native(vm, i, base):
 @workload(200)
 def graphics(vm, i, base):
     """OpenGL and Direct3D programs on the CPU renderer"""
-    run_program(vm, ("/tests/gl1.exe", "/tests/d3d1.exe", "/tests/dx1.exe", "/tests/w9gfx.exe")[i % 4], 120)
+    run_program(vm, ("/tests/gl1.exe", "/tests/d3d1.exe", "/tests/dx1.exe", "/tests/w9gfx.exe", "/tests/d10_dx1.exe", "/tests/fx1.exe")[i % 6], 120)
+
+
+@workload(200)
+def controls(vm, i, base):
+    """DirectInput and XInput (din1, xin1), and certificates (trust1)"""
+    run_program(vm, ("/tests/din1.exe", "/tests/xin1.exe", "/tests/trust1.exe")[i % 3])
 
 
 @workload(300)
@@ -569,15 +575,22 @@ def soak(args, name):
 
 def tidy(row):
     """Leave out what the kernel keeps on purpose, up to a limit: the last
-    1024 ended threads' objects (kthread.rs, ENDED) and the block cache. The
-    cache drops a quarter of its sectors at a time, and those and the nodes of
-    its index are all blocks of 512 bytes, so blocks of that size are judged
-    by themselves (`half_k`), and `heap` and `blocks` are all the others."""
-    half_k = row.pop("b512", 0)
-    row["heap"] -= 512 * half_k + 64 * row.get("ended", 0)
-    row["blocks"] -= half_k + row.get("ended", 0)
-    row["b64"] = row.get("b64", 0) - row.get("ended", 0)
-    row["half_k"] = half_k - row["cached"]
+    1024 ended threads' objects and the queue they are in, which doubles as it
+    fills (kthread.rs, ENDED), and the block cache. The cache drops a quarter
+    of its sectors at a time, and those and the nodes of its index, one for 6
+    sectors, are all blocks of 512 bytes, so blocks of that size are judged by
+    themselves (`half_k`), and `heap` and `blocks` are all the others."""
+    half_k, ended = row.pop("b512", 0), row.get("ended", 0)
+    row["heap"] -= 512 * half_k + 64 * ended + 8 * queue_room(ended)
+    row["blocks"] -= half_k + ended
+    row["b64"] = row.get("b64", 0) - ended
+    row["half_k"] = half_k - row["cached"] - row["cached"] // 6
+
+
+def queue_room(n):
+    """A VecDeque's capacity with `n` in it. A full one of 1024 has had one
+    more, for a moment."""
+    return max(4, 1 << (n if n >= 1024 else max(n - 1, 0)).bit_length())
 
 
 def sites(vm, least, age, boot):
