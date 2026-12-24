@@ -537,31 +537,26 @@ unsafe extern "system" fn GetRawValue(this: *mut Var, data: *mut u8, offset: u32
 
 // -----| numbers |-----
 
-/// `x`, a number of type `from`, as `to` has it. A Boolean in a constant
-/// buffer is all ones; one read as another type is 1.
+/// `x`, a number of type `from`, as `to` has it. True is all ones: -1, also
+/// as a number. A BOOL that's kept or given as one stays what it was, and
+/// unsigned numbers count as signed ones.
 pub fn convert(x: u32, from: Scalar, to: Scalar) -> u32 {
     use Scalar::*;
     match (from, to) {
-        (Float, Float) | (Int | Uint, Int | Uint) => x,
+        (Float, Float) | (Int | Uint, Int | Uint) | (Bool, Bool) => x,
         (Float, Bool) => if f32::from_bits(x) != 0.0 { u32::MAX } else { 0 },
-        (_, Bool) => if x != 0 { u32::MAX } else { 0 },
+        (_, Bool) | (Bool, Int | Uint) => if x != 0 { u32::MAX } else { 0 },
         (Float, _) => f32::from_bits(x) as i32 as u32,
-        (Int, Float) => (x as i32 as f32).to_bits(),
-        (Uint, Float) => (x as f32).to_bits(),
-        (Bool, Float) => ((x != 0) as u32 as f32).to_bits(),
-        (Bool, _) => (x != 0) as u32,
+        (Int | Uint, Float) => (x as i32 as f32).to_bits(),
+        (Bool, Float) => if x != 0 { (-1f32).to_bits() } else { 0 },
     }
 }
 
-/// How the program has a number: `Scalar`, but BOOLs are given out as 1.
-fn to_program(x: u32, from: Scalar, to: Scalar) -> u32 {
-    let v = convert(x, from, to);
-    if to == Scalar::Bool { (v != 0) as u32 } else { v }
-}
-
 /// `n` elements of scalars or vectors from `first`, between the variable and
-/// the program's `data`, where each takes `apart` numbers.
-unsafe fn numbers(this: *mut Var, data: *mut u32, first: u32, n: u32, t: Scalar, apart: usize, set: bool) -> HResult {
+/// the program's `data`, where they follow each other without gaps (a float3
+/// array has three numbers for each, whatever the headers' annotations say).
+/// Elements past the array's end are left out, and that is no error.
+unsafe fn numbers(this: *mut Var, data: *mut u32, first: u32, n: u32, t: Scalar, set: bool) -> HResult {
     if data.is_null() {
         return E_INVALIDARG;
     }
@@ -570,9 +565,8 @@ unsafe fn numbers(this: *mut Var, data: *mut u32, first: u32, n: u32, t: Scalar,
     if !v.valid() {
         return E_FAIL;
     }
-    if first.checked_add(n).is_none_or(|e| e > ty.count()) {
-        return E_INVALIDARG;
-    }
+    let n = n.min(ty.count().saturating_sub(first));
+    let apart = ty.columns as usize;
     let place = |i: u32, c: u32| ((first + i) * ty.stride * (ty.elements != 0) as u32 + 4 * c) as usize;
     if set {
         let Some(b) = v.bytes_mut() else { return E_FAIL };
@@ -584,7 +578,7 @@ unsafe fn numbers(this: *mut Var, data: *mut u32, first: u32, n: u32, t: Scalar,
         let Some(b) = v.bytes() else { return E_FAIL };
         for (i, c) in (0..n).flat_map(|i| (0..ty.columns).map(move |c| (i, c))) {
             let x = u32::from_le_bytes(b[place(i, c)..][..4].try_into().unwrap());
-            unsafe { data.add(i as usize * apart + c as usize).write_unaligned(to_program(x, ty.scalar, t)) };
+            unsafe { data.add(i as usize * apart + c as usize).write_unaligned(convert(x, ty.scalar, t)) };
         }
     }
     S_OK
@@ -594,16 +588,16 @@ macro_rules! scalars {
     ($($t:ident $r:ty: $set:ident $get:ident $seta:ident $geta:ident)*) => {
         $(unsafe extern "system" fn $set(this: *mut Var, v: $r) -> HResult {
             let mut x = v;
-            unsafe { numbers(this, &mut x as *mut $r as *mut u32, 0, 1, Scalar::$t, 1, true) }
+            unsafe { numbers(this, &mut x as *mut $r as *mut u32, 0, 1, Scalar::$t, true) }
         }
         unsafe extern "system" fn $get(this: *mut Var, out: *mut u32) -> HResult {
-            unsafe { numbers(this, out, 0, 1, Scalar::$t, 1, false) }
+            unsafe { numbers(this, out, 0, 1, Scalar::$t, false) }
         }
         unsafe extern "system" fn $seta(this: *mut Var, data: *mut u32, first: u32, n: u32) -> HResult {
-            unsafe { numbers(this, data, first, n, Scalar::$t, 1, true) }
+            unsafe { numbers(this, data, first, n, Scalar::$t, true) }
         }
         unsafe extern "system" fn $geta(this: *mut Var, data: *mut u32, first: u32, n: u32) -> HResult {
-            unsafe { numbers(this, data, first, n, Scalar::$t, 1, false) }
+            unsafe { numbers(this, data, first, n, Scalar::$t, false) }
         })*
     };
 }
@@ -614,20 +608,20 @@ scalars! {
     Bool i32: SetBool GetBool SetBoolArray GetBoolArray
 }
 
-/// Vectors: one as long as the variable's, or an array of four numbers each.
+/// Vectors, as long as the variable's.
 macro_rules! vectors {
     ($($t:ident: $set:ident $get:ident $seta:ident $geta:ident)*) => {
         $(unsafe extern "system" fn $set(this: *mut Var, data: *mut u32) -> HResult {
-            unsafe { numbers(this, data, 0, 1, Scalar::$t, 4, true) }
+            unsafe { numbers(this, data, 0, 1, Scalar::$t, true) }
         }
         unsafe extern "system" fn $get(this: *mut Var, data: *mut u32) -> HResult {
-            unsafe { numbers(this, data, 0, 1, Scalar::$t, 4, false) }
+            unsafe { numbers(this, data, 0, 1, Scalar::$t, false) }
         }
         unsafe extern "system" fn $seta(this: *mut Var, data: *mut u32, first: u32, n: u32) -> HResult {
-            unsafe { numbers(this, data, first, n, Scalar::$t, 4, true) }
+            unsafe { numbers(this, data, first, n, Scalar::$t, true) }
         }
         unsafe extern "system" fn $geta(this: *mut Var, data: *mut u32, first: u32, n: u32) -> HResult {
-            unsafe { numbers(this, data, first, n, Scalar::$t, 4, false) }
+            unsafe { numbers(this, data, first, n, Scalar::$t, false) }
         })*
     };
 }
@@ -639,7 +633,7 @@ vectors! {
 }
 
 /// `n` matrices from `first`: the program's are 4x4, by rows (`transpose`:
-/// by columns). What the variable hasn't is left out, or read as 0.
+/// by columns). What the variable hasn't is left alone.
 unsafe fn matrices(this: *mut Var, data: *mut f32, first: u32, n: u32, transpose: bool, set: bool) -> HResult {
     if data.is_null() {
         return E_INVALIDARG;
@@ -649,9 +643,7 @@ unsafe fn matrices(this: *mut Var, data: *mut f32, first: u32, n: u32, transpose
     if !v.valid() {
         return E_FAIL;
     }
-    if first.checked_add(n).is_none_or(|e| e > ty.count()) {
-        return E_INVALIDARG;
-    }
+    let n = n.min(ty.count().saturating_sub(first));
     let base = |i: u32| (first + i) * ty.stride * (ty.elements != 0) as u32;
     let place = |i: u32, r: u32, c: u32| (base(i) + if ty.column_major { 16 * c + 4 * r } else { 16 * r + 4 * c }) as usize;
     let theirs = |i: u32, r: u32, c: u32| (16 * i + if transpose { 4 * c + r } else { 4 * r + c }) as usize;
@@ -664,13 +656,9 @@ unsafe fn matrices(this: *mut Var, data: *mut f32, first: u32, n: u32, transpose
         }
     } else {
         let Some(b) = v.bytes() else { return E_FAIL };
-        for (i, r, c) in all {
-            let x = if r < ty.rows && c < ty.columns {
-                let x = u32::from_le_bytes(b[place(i, r, c)..][..4].try_into().unwrap());
-                f32::from_bits(convert(x, ty.scalar, Scalar::Float))
-            } else {
-                0.0
-            };
+        for (i, r, c) in all.filter(|x| x.1 < ty.rows && x.2 < ty.columns) {
+            let x = u32::from_le_bytes(b[place(i, r, c)..][..4].try_into().unwrap());
+            let x = f32::from_bits(convert(x, ty.scalar, Scalar::Float));
             unsafe { data.add(theirs(i, r, c)).write_unaligned(x) };
         }
     }

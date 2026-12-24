@@ -169,7 +169,7 @@ pub unsafe extern "system" fn D3D10GetShaderDebugInfo(code: *const u8, len: usiz
     unsafe { clear(out) };
     match dxbc::part(unsafe { core::slice::from_raw_parts(code, len) }, &[b"SDBG"]) {
         Some((_, p)) => unsafe { blob(p.to_vec(), out) },
-        None => DXGI_ERROR_NOT_FOUND,
+        None => E_FAIL,
     }
 }
 

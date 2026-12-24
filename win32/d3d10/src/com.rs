@@ -11,7 +11,6 @@ pub const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
 pub const E_NOINTERFACE: HResult = 0x8000_4002u32 as i32;
 pub const E_FAIL: HResult = 0x8000_4005u32 as i32;
 pub const E_INVALIDARG: HResult = 0x8007_0057u32 as i32;
-pub const DXGI_ERROR_NOT_FOUND: HResult = 0x887A_0002u32 as i32;
 /// D3DERR_INVALIDCALL, the effect framework's for calls it can't take.
 pub const D3DERR_INVALIDCALL: HResult = 0x8876_086Cu32 as i32;
 

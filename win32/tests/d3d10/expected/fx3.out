@@ -1,0 +1,54 @@
+f default: float 2 2, int 2, bool -1 -1, raw 40000000
+f = -2.7: float -2.7 -2.7, int -2, bool -1 -1, raw c02ccccd
+f = -5: float -5 -5, int -5, bool -1 -1, raw c0a00000
+f = TRUE: float -1 -1, int -1, bool -1 -1, raw bf800000
+f = BOOL 2: float -1 -1, int -1, bool -1 -1, raw bf800000
+f = BOOLs 3: float -1 -1, int -1, bool -1 -1, raw bf800000
+i default: float 3 3, int 3, bool -1 -1, raw 3
+i = -2.7: float -2 -2, int -2, bool -1 -1, raw fffffffe
+i = -5: float -5 -5, int -5, bool -1 -1, raw fffffffb
+i = TRUE: float -1 -1, int -1, bool -1 -1, raw ffffffff
+i = BOOL 2: float -1 -1, int -1, bool -1 -1, raw ffffffff
+i = BOOLs 3: float -1 -1, int -1, bool -1 -1, raw ffffffff
+b default: float -1 -1, int -1, bool 1 1, raw 1
+b = -2.7: float -1 -1, int -1, bool -1 -1, raw ffffffff
+b = -5: float -1 -1, int -1, bool -1 -1, raw ffffffff
+b = TRUE: float -1 -1, int -1, bool 1 1, raw 1
+b = BOOL 2: float -1 -1, int -1, bool 2 2, raw 2
+b = BOOLs 3: float -1 -1, int -1, bool 3 3, raw 3
+u default: float -1.29497e+09 -1.29497e+09, int -1294967296, bool -1 -1, raw b2d05e00
+u = -2.7: float -2 -2, int -2, bool -1 -1, raw fffffffe
+u = -5: float -5 -5, int -5, bool -1 -1, raw fffffffb
+u = TRUE: float -1 -1, int -1, bool -1 -1, raw ffffffff
+u = BOOL 2: float -1 -1, int -1, bool -1 -1, raw ffffffff
+u = BOOLs 3: float -1 -1, int -1, bool -1 -1, raw ffffffff
+fv default: float 1 2 3 77, int 1 2 3 77, bool -1 -1 -1 77, raw 3f800000 40000000
+fv = floats: float -2.7 3.5 0 77, int -2 3 0 77, bool -1 -1 0 77, raw c02ccccd 40600000
+fv = ints: float -5 6 0 77, int -5 6 0 77, bool -1 -1 0 77, raw c0a00000 40c00000
+fv = BOOLs: float -1 -1 0 77, int -1 -1 0 77, bool -1 -1 0 77, raw bf800000 bf800000
+iv default: float 7 8 77 77, int 7 8 77 77, bool -1 -1 77 77, raw 7 8
+iv = floats: float -2 3 77 77, int -2 3 77 77, bool -1 -1 77 77, raw fffffffe 3
+iv = ints: float -5 6 77 77, int -5 6 77 77, bool -1 -1 77 77, raw fffffffb 6
+iv = BOOLs: float -1 -1 77 77, int -1 -1 77 77, bool -1 -1 77 77, raw ffffffff ffffffff
+bv default: float -1 0 77 77, int -1 0 77 77, bool 1 0 77 77, raw 1 0
+bv = floats: float -1 -1 77 77, int -1 -1 77 77, bool -1 -1 77 77, raw ffffffff ffffffff
+bv = ints: float -1 -1 77 77, int -1 -1 77 77, bool -1 -1 77 77, raw ffffffff ffffffff
+bv = BOOLs: float -1 -1 77 77, int -1 -1 77 77, bool 1 2 77 77, raw 1 2
+fv array: 0x0 1 2 3 0 4 5 6 0 7 8 9
+back: 0x0 1 2 3 4 5 6 7 8 9 77 77 77 77 77 77 77
+past the end: 0x0 0x0 0x0 4 5 6 7 8 9 77 77 77 77 77 77 77 77 77 77
+m: 1 2 3 77 4 5 6 77 77 77 77 77 77 77 77 77
+transposed: 1 4 77 77 2 5 77 77 3 6 77 77 77 77 77 77
+both: 1 2 3 77 4 5 6 77 77 77 77 77 77 77 77 77 7 8 9 77 10 11 12 77 77 77 77 77 77 77 77 77
+raw: 1 4 0 0 2 5 0 0 3 6 0 0 7 10 0 0 8 11 0 0 9 12
+r: 1 2 3 77 4 5 6 77 77 77 77 77 77 77 77 77
+transposed: 1 4 77 77 2 5 77 77 3 6 77 77 77 77 77 77
+raw: 1 2 3 0 4 5 6
+s: 1 2 3
+n: 1 2 3 4 5 6 7 8
+blend 0x0: 0 0 0 0 0 0 0 0 0 5 6 1 5 6 1 f0f0f0f f0f0f0f
+add 0x0: 0 1 0 0 0 0 0 0 0 2 2 2 5 6 1 f0f0f0f f0f0f0f
+depth 0x0: 1 1 2, 0 ff ff, 1 1 1 8 1 1 1 8
+raster 0x0: 3 3 0 0 0 0 1 0 0 0
+sampler0 0x0: 0 1 1 1 0 10 1 0 0 0 0 0 7f7fffff
+done

@@ -212,8 +212,6 @@ impl<'a> Reader<'a> {
                     }
                     t.members.push(Member { name: self.name(name)?, semantic: self.name(semantic)?, offset, ty });
                 }
-                t.columns = t.members.iter().map(|m| unsafe { (*m.ty).rows * (*m.ty).columns * (*m.ty).elements.max(1) }).sum();
-                t.rows = 1;
                 if elements > 1 && (stride as u64 * (elements as u64 - 1)) >= total as u64 {
                     return Err(Bad::Data);
                 }
@@ -238,11 +236,38 @@ impl<'a> Reader<'a> {
                 v.at = self.strings(t.count())?;
             } else {
                 let off = self.word()? as usize;
-                v.default = ok(self.loose.get(off..off + t.total as usize))?.as_ptr();
+                let mut b = alloc::vec![0u8; t.total as usize];
+                self.numbers(t, off, &mut b)?;
+                // Boxed: it doesn't move when `defaults` grows.
+                let b = b.into_boxed_slice();
+                v.default = b.as_ptr();
+                self.fx().defaults.push(b);
             }
             all.push(self.fx().keep(v));
         }
         Ok(all)
+    }
+
+    /// A default value, at `off` with its numbers one after another (a
+    /// matrix by rows, whichever way it's kept), put where a constant buffer
+    /// has them. Gives where the next one is.
+    fn numbers(&self, t: &Type, mut off: usize, to: &mut [u8]) -> Res<usize> {
+        for i in 0..t.count() as usize {
+            let to = ok(to.get_mut(i * t.stride as usize * (t.elements != 0) as usize..))?;
+            if t.kind == Kind::Struct {
+                for m in &t.members {
+                    off = self.numbers(unsafe { &*m.ty }, off, ok(to.get_mut(m.offset as usize..))?)?;
+                }
+                continue;
+            }
+            for (r, c) in (0..t.rows.max(1)).flat_map(|r| (0..t.columns).map(move |c| (r, c))) {
+                let at = if t.column_major { 16 * c + 4 * r } else { 16 * r + 4 * c } as usize;
+                let x = ok(off.checked_add(4).and_then(|e| self.loose.get(off..e)))?;
+                ok(to.get_mut(at..at + 4))?.copy_from_slice(x);
+                off += 4;
+            }
+        }
+        Ok(off)
     }
 
     /// `n` offsets of strings: their place among the effect's.
@@ -293,7 +318,12 @@ impl<'a> Reader<'a> {
                         })?;
                         v.push((t, x));
                     }
-                    Value::Constant(v)
+                    if matches!(state, 6..=8) {
+                        // SetVertexShader(NULL): a shader without code.
+                        self.nameless(state, 0, 0)?
+                    } else {
+                        Value::Constant(v)
+                    }
                 }
                 2 => Value::Variable(self.variable(off)?, 0),
                 3 => {
@@ -311,25 +341,30 @@ impl<'a> Reader<'a> {
                 5 | 6 => return Err(Bad::Expression),
                 7 => {
                     let [code, so] = self.loose_words(off)?;
-                    // VertexShader, PixelShader, GeometryShader.
-                    let (stage, svt) = ok(match state {
-                        6 => Some((VS, OT_VERTEX_SHADER)),
-                        7 => Some((PS, OT_PIXEL_SHADER)),
-                        8 => Some((GS, OT_GEOMETRY_SHADER)),
-                        _ => None,
-                    })?;
-                    let at = self.shader(code, so, stage, true)?;
-                    // A variable without a name, for GetVertexShaderDesc.
-                    let ty = self.fx().shader_type(svt, svt_of_object(svt));
-                    let mut v = Var::new(self.fx, ty, core::ptr::null());
-                    v.at = at;
-                    Value::Variable(self.fx().keep(v), 0)
+                    self.nameless(state, code, so)?
                 }
                 _ => return Err(Bad::Data),
             };
             all.push(Assign { state, index, value });
         }
         Ok(all)
+    }
+
+    /// The shader of a pass's `state`, written there: a variable without a
+    /// name, for GetVertexShaderDesc.
+    fn nameless(&mut self, state: u32, code: u32, so: u32) -> Res<Value> {
+        let (stage, object) = ok(match state {
+            6 => Some((VS, OT_VERTEX_SHADER)),
+            7 => Some((PS, OT_PIXEL_SHADER)),
+            8 => Some((GS, OT_GEOMETRY_SHADER)),
+            _ => None,
+        })?;
+        // (NULL doesn't count as written in the pass.)
+        let at = self.shader(code, so, stage, code != 0)?;
+        let ty = self.fx().shader_type(object, svt_of_object(object));
+        let mut v = Var::new(self.fx, ty, core::ptr::null());
+        v.at = at;
+        Ok(Value::Variable(self.fx().keep(v), 0))
     }
 
     fn variable(&self, name: u32) -> Res<*mut Var> {
@@ -348,8 +383,9 @@ impl<'a> Reader<'a> {
         (ty.kind, ty.object, ty.svc) = (Kind::ConstantBuffer, OT_CONSTANT_BUFFER, 4);
         // D3D10_SVT_CBUFFER, _TBUFFER.
         ty.svt = if tbuffer { 27 } else { 26 };
-        (ty.total, ty.stride, ty.packed, ty.fields) = (size, size, size, n);
-        let ty = self.fx().own_type(ty);
+        (ty.total, ty.stride, ty.fields) = (size, size, n);
+        let own = self.fx().own_type(ty);
+        let ty = own as *const Type;
         let mut v = Var::new(self.fx, ty, self.name(name)?);
         v.at = at;
         v.bind(bind);
@@ -361,6 +397,7 @@ impl<'a> Reader<'a> {
             let [name, ty, semantic, offset, default, flags] = self.words()?;
             let ty = self.type_at(ty, 0)?;
             let total = unsafe { (*ty).total };
+            unsafe { (*own).packed = (*own).packed.saturating_add((*ty).packed) };
             let end = offset.checked_add(total);
             if end.is_none_or(|e| e > size) || unsafe { (*ty).svc } == 4 {
                 return Err(Bad::Data);
@@ -373,8 +410,8 @@ impl<'a> Reader<'a> {
                 v.bind = offset;
             }
             if default != 0 {
-                let d = ok(self.loose.get(default as usize..default as usize + total as usize))?;
-                self.fx().cbs[at].data[offset as usize..][..d.len()].copy_from_slice(d);
+                let to = unsafe { &mut (&mut (*self.fx).cbs)[at].data[offset as usize..][..total as usize] };
+                self.numbers(unsafe { &*ty }, default as usize, to)?;
             }
             v.annotations = self.annotations()?;
             let v = self.fx().keep(v);

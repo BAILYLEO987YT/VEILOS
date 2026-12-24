@@ -169,7 +169,7 @@ impl Assign {
             Value::Indexed(v, by) => {
                 let by = unsafe { &**by };
                 let x = u32::from_le_bytes(by.bytes()?.get(..4)?.try_into().ok()?);
-                (*v, convert(x, by.ty().scalar, Scalar::Uint))
+                (*v, if by.ty().scalar == Scalar::Bool { (x != 0) as u32 } else { convert(x, by.ty().scalar, Scalar::Uint) })
             }
         };
         Some((unsafe { &*v }, i))
@@ -254,7 +254,9 @@ impl Block {
         Block { kind, assigns, object: NULL, made: None }
     }
 
-    /// Direct3D's defaults, then the assignments. The states are numbered on
+    /// The defaults, then the assignments. Effects have defaults of their own
+    /// for blending (by alpha) and samplers (point, wrapped, from the first
+    /// level), as Wine's have; Effects 11 later took Direct3D's. The states are numbered on
     /// through the kinds, in the order of each description's fields.
     pub fn describe(&self) -> Describe {
         match self.kind {
@@ -262,7 +264,7 @@ impl Block {
                 let mut d = [0u32; 66];
                 d[1] = 1;
                 for t in d[2..].chunks_exact_mut(8) {
-                    t.copy_from_slice(&[0, 2, 1, 1, 2, 1, 1, 0xF]);
+                    t.copy_from_slice(&[0, 5, 6, 1, 5, 6, 1, 0xF]);
                 }
                 for a in &self.assigns {
                     let t = a.index.min(7) as usize;
@@ -314,7 +316,7 @@ impl Block {
                 Describe::Rasterizer(d)
             }
             _ => {
-                let mut d = [0x15, 3, 3, 3, 0, 16, 1, 0, 0, 0, 0, (-f32::MAX).to_bits(), f32::MAX.to_bits()];
+                let mut d = [0, 1, 1, 1, 0, 16, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()];
                 for a in &self.assigns {
                     match a.state {
                         45..=48 | 50 | 51 => d[a.state as usize - 45] = a.numbers(Scalar::Uint)[0],
@@ -445,6 +447,8 @@ pub struct Effect {
     all: Vec<*mut Var>,
     pub cbs: Vec<Box<Cb>>,
     pub strings: Vec<*const u8>,
+    /// Annotations' numbers.
+    pub defaults: Vec<Box<[u8]>>,
     pub views: Vec<*mut Unk>,
     pub shaders: Vec<Shader>,
     pub blocks: Vec<Block>,
@@ -462,9 +466,9 @@ impl Effect {
         v
     }
 
-    pub fn own_type(&mut self, t: Type) -> *const Type {
+    pub fn own_type(&mut self, t: Type) -> *mut Type {
         self.made_types.push(Box::new(t));
-        &**self.made_types.last().unwrap()
+        &mut **self.made_types.last_mut().unwrap()
     }
 
     /// The type of a shader without a name.
@@ -666,6 +670,7 @@ unsafe fn create(data: *const u8, len: usize, dev: *mut Unk, pool: *mut Effect, 
         all: Vec::new(),
         cbs: Vec::new(),
         strings: Vec::new(),
+        defaults: Vec::new(),
         views: Vec::new(),
         shaders: Vec::new(),
         blocks: Vec::new(),
@@ -676,7 +681,7 @@ unsafe fn create(data: *const u8, len: usize, dev: *mut Unk, pool: *mut Effect, 
     match load::load(&mut fx, unsafe { core::slice::from_raw_parts(data, len) }) {
         Ok(()) => {}
         Err(Bad::Data) => return Err(E_FAIL),
-        Err(Bad::NoPool) => return Err(E_INVALIDARG),
+        Err(Bad::NoPool) => return Err(E_FAIL),
         Err(Bad::Expression) => {
             crate::tools::note(c"d3d10: this effect's states depend on expressions, which aren't done\n");
             return Err(E_NOTIMPL);
@@ -1008,8 +1013,9 @@ impl Pass {
         self.assign(S_STENCIL_REF).map_or(0, |a| a.numbers(Scalar::Uint)[0])
     }
 
+    /// 0 if the pass doesn't say (SetBlendState, which uses it, always does).
     fn sample_mask(&self) -> u32 {
-        self.assign(S_SAMPLE_MASK).map_or(u32::MAX, |a| a.numbers(Scalar::Uint)[0])
+        self.assign(S_SAMPLE_MASK).map_or(0, |a| a.numbers(Scalar::Uint)[0])
     }
 
     fn blend_factor(&self) -> [f32; 4] {
