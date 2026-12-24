@@ -325,17 +325,26 @@ fn apply(notes: Vec<Note>) {
             }
             Note::Took(node, kind, ms, t) => {
                 let l = load_of(&mut loads, node);
-                let ms = match l.took.iter().position(|k| k.kind == kind) {
-                    Some(i) => {
-                        let old = l.took.remove(i);
-                        if t.saturating_sub(old.at) < TOOK_OLD_MS { (old.ms + ms) / 2 } else { ms }
+                // (It's still counted: Ended comes after.)
+                let beside = l.in_flight.max(1);
+                let mut new = Took { kind, ms, beside, at: t, said: None };
+                if let Some(i) = l.took.iter().position(|k| k.kind.like(&new.kind)) {
+                    let old = l.took.remove(i);
+                    if t.saturating_sub(old.at) < TOOK_OLD_MS {
+                        new.said = old.said;
+                        // Pieces share the node's cores and the network, so
+                        // one with fewer beside it says less.
+                        if old.beside > beside {
+                            new = old;
+                        } else if old.beside == beside {
+                            new.ms = (old.ms + ms) / 2;
+                        }
                     }
-                    None => ms,
-                };
+                }
                 if l.took.len() >= TOOK_MAX {
                     l.took.remove(0);
                 }
-                l.took.push(Took { kind, ms, at: t });
+                l.took.push(new);
             }
             Note::Pause(node, until) => {
                 let l = load_of(&mut loads, node);
@@ -431,46 +440,82 @@ pub fn deny(app_id: &str) -> bool {
 
 // -----| is sharing worth it |-----
 
-/// A kind of piece, for how long it takes on a node: the kernel, and the
-/// size of its input and of its time here (powers of two), as one kernel
-/// may do work of every size.
-#[derive(Clone, PartialEq, Eq)]
+/// A kind of piece, for how long it takes on a node: the kernel, the size
+/// of its input (a power of two) and its time here, as one kernel may do
+/// work of every size.
+#[derive(Clone)]
 struct Kind {
     module: [u8; 32],
     export: String,
     input: u32,
-    here: u32,
+    here_ns: u64,
+}
+
+impl Kind {
+    /// The same, give or take: a piece's time here varies by up to half.
+    fn like(&self, o: &Kind) -> bool {
+        self.module == o.module && self.export == o.export && self.input == o.input
+            && self.here_ns.max(o.here_ns) <= self.here_ns.min(o.here_ns).saturating_mul(3) / 2
+    }
 }
 
 /// How long a piece of `kind` took there and back (ms), and when that was.
 struct Took {
     kind: Kind,
     ms: u64,
+    /// How many of this PC's pieces were there, itself included.
+    beside: u32,
     at: u64,
+    /// What the log was last told: worth it or not.
+    said: Option<bool>,
 }
 
 const TOOK_MAX: usize = 32;
 /// How long that is gone by; then one piece finds out again.
 const TOOK_OLD_MS: u64 = 600_000;
 
+/// How much faster (per cent) a job of `pieces` gets with a node that does
+/// `slots` of them in `there` ns, while this PC does one in `here` ns.
+/// 0 pieces: a job without end.
+fn gain_of(here: u64, there: u64, slots: u64, pieces: u64) -> u64 {
+    let (here, there) = (here.max(1), there.max(1));
+    if pieces == 0 {
+        return slots.saturating_mul(here).saturating_mul(100) / there;
+    }
+    // The node's work comes back a round of `slots` at a time. Only rounds
+    // that are back before this PC is done with the rest count.
+    let alone = pieces.saturating_mul(here);
+    let rounds = alone / there.saturating_add(slots.saturating_mul(here));
+    let rest = pieces.saturating_sub(rounds.saturating_mul(slots)).saturating_mul(here);
+    let best = rounds.saturating_mul(there).max(rest).max(1);
+    (alone.saturating_mul(100) / best).saturating_sub(100)
+}
+
 impl Load {
-    /// May a piece that takes this PC `here_ns` (all its CPUs working) go to
+    /// May a piece of `kind`, one of `pieces` in its job, go to
     /// this node? Only if the node would make the job faster by what this
     /// PC's MESH GAIN asks, and by what the node's own does. Not known yet:
-    /// one piece goes, to find out.
-    fn worth(&self, kind: &Kind, here_ns: u64, t: u64) -> bool {
+    /// one piece goes, to find out. If that looks good, as many go as the
+    /// node has room for, and how long those take settles it.
+    fn worth(&mut self, kind: &Kind, pieces: u64, t: u64) -> bool {
         let need = crate::net::mesh_config::gain().max(self.min_gain) as u64;
         if need == 0 {
             return true;
         }
+        let here_ns = kind.here_ns;
         if here_ns == 0 {
             return false;
         }
-        match self.took.iter().find(|k| k.kind == *kind && t.saturating_sub(k.at) < TOOK_OLD_MS) {
+        match self.took.iter_mut().find(|k| k.kind.like(kind) && t.saturating_sub(k.at) < TOOK_OLD_MS) {
             Some(k) => {
-                // The node does `slots` pieces in `ms`; this PC one in here_ns.
-                let gain = (self.slots as u64).saturating_mul(here_ns).saturating_mul(100) / k.ms.max(1).saturating_mul(1_000_000);
-                gain >= need
+                let gain = gain_of(here_ns, k.ms.max(1).saturating_mul(1_000_000), self.slots as u64, pieces);
+                let ok = gain >= need;
+                if k.said != Some(ok) {
+                    k.said = Some(ok);
+                    crate::serial_println!("[MESHK] {} on {}: {}% to gain, {}% asked for: {} ({} ms there with {} of {} at once, {} ms here, {} pieces)",
+                        kind.export, self.node.to_hex(), gain, need, if ok { "shared" } else { "kept here" }, k.ms, k.beside, self.slots, here_ns / 1_000_000, pieces);
+                }
+                ok
             }
             None => self.in_flight == 0,
         }
@@ -501,7 +546,7 @@ static FLIGHTS: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
 
 /// Send `export` of `module` on `input` to a paired node that has room.
 /// None: it stays here (the policy says so, or no node has room); the
-/// caller says RUN_LOCALLY. Else the job and the node's name. `here_ns`: how
+/// caller says RUN_LOCALLY. Else the job and the node's name. `here`: how
 /// long this PC takes a piece with every CPU at it (0: not known).
 /// `installed`: is the program an installed package's?
 pub fn submit(
@@ -511,7 +556,7 @@ pub fn submit(
     export: String,
     input: Vec<u8>,
     timeout_ms: u64,
-    here_ns: u64,
+    (here_ns, pieces): (u64, u64),
     installed: impl FnOnce() -> bool,
 ) -> Option<(Arc<Job>, String)> {
     if !crate::net::network::is_ready() || !permitted(app_id, app_name, &module.hash, installed) {
@@ -534,7 +579,7 @@ pub fn submit(
         module: module.hash,
         export: export.clone(),
         input: input.len().checked_ilog2().unwrap_or(0),
-        here: here_ns.checked_ilog2().unwrap_or(0),
+        here_ns,
     };
     // The one with the most room (in proportion), reserved.
     let (node, ip, dh, name) = {
@@ -542,7 +587,7 @@ pub fn submit(
         let mut best: Option<(usize, u32, u32)> = None;
         for (i, n) in nodes.iter().enumerate() {
             let l = load_of(&mut loads, n.0);
-            if l.in_flight >= l.slots || l.pause_until > t || l.bad.iter().any(|(h, until)| *h == module.hash && *until > t) || !l.worth(&kind, here_ns, t) {
+            if l.in_flight >= l.slots || l.pause_until > t || l.bad.iter().any(|(h, until)| *h == module.hash && *until > t) || !l.worth(&kind, pieces, t) {
                 continue;
             }
             let (used, slots) = (l.in_flight, l.slots);

@@ -670,7 +670,11 @@ kernel*: a function in a native module with a fixed shape,
   own is in its announcements (capabilities, bits 16 up) and with its slots, and the higher of the two counts. The kernel
   keeps how long each kind of piece took on each node, against `here_ns` from
   the app's side (`VeilMeshJob`, optional). With a gain set and nothing known
-  yet (or for 10 minutes), one piece goes to find out.
+  yet (or for 10 minutes), one piece goes to find out. If that looks worth
+  it, as many go as the helper has room for, and their time decides: pieces
+  share its cores and the network, so one alone looks too good.
+  The gain is for the whole job (`pieces`, optional): work comes back a
+  round at a time, so a job of few rounds gains less than a long one.
 - *Policy*: `MESH SHARE ASK|ALL|OFF` (or the mesh manager), kept across
   restarts; until it's set, `MESH_OFFLOAD_POLICY` (default "ask"), whose
   "disabled" always holds. Under "off" nothing leaves. Under "all" every app

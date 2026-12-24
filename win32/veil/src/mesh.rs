@@ -42,6 +42,10 @@ const IN_FLIGHT_MAX: usize = 32;
 const POLL_MS: u64 = 5;
 /// How often a mesh that had no room is asked again.
 const ASK_AGAIN_NS: u64 = 100_000_000;
+/// `Run::here`: a count in the low bits, microseconds above (one word, so a
+/// reader never sees one without the other).
+const HERE_BITS: u32 = 20;
+const HERE_COUNT: u64 = (1 << HERE_BITS) - 1;
 
 struct Run {
     export: u64,
@@ -53,9 +57,8 @@ struct Run {
     ctx: u64,
     /// The first piece nobody has claimed.
     next: AtomicU64,
-    /// Pieces run here, and the time they took.
+    /// Pieces run here, and the time they took (HERE_BITS).
     here: AtomicU64,
-    here_ns: AtomicU64,
 }
 
 impl Run {
@@ -74,8 +77,9 @@ impl Run {
 
     /// How long a piece takes here, once one has been done.
     fn piece_ns(&self) -> Option<u64> {
-        let n = self.here.load(Ordering::Acquire);
-        (n != 0).then(|| self.here_ns.load(Ordering::Acquire) / n)
+        let h = self.here.load(Ordering::Acquire);
+        let n = h & HERE_COUNT;
+        (n != 0).then(|| (h >> HERE_BITS).saturating_mul(1000) / n)
     }
 }
 
@@ -132,8 +136,10 @@ fn run_here(r: &Run, i: u64) {
         // Its output didn't fit: on a node that's a failure too.
         code = buf.short as i32;
     }
-    r.here_ns.fetch_add(sys::clock().saturating_sub(t0), Ordering::AcqRel);
-    r.here.fetch_add(1, Ordering::AcqRel);
+    if r.here.load(Ordering::Relaxed) & HERE_COUNT < HERE_COUNT / 2 {
+        let us = sys::clock().saturating_sub(t0) / 1000;
+        r.here.fetch_add((us << HERE_BITS) + 1, Ordering::AcqRel);
+    }
     unsafe { (r.done)(r.ctx as *mut u8, i, code, buf.ptr as *const u8, buf.len, 0) };
     sys::free(buf.ptr);
 }
@@ -211,6 +217,7 @@ impl Feeder {
                 input_len: input.len,
                 timeout_ms: 0,
                 here_ns: r.piece_ns().unwrap_or(0) / self.workers.max(1),
+                pieces: r.count,
             };
             let mut handle = 0u64;
             let s = sys::mesh_submit(&job, &mut handle);
@@ -313,7 +320,6 @@ pub fn for_each_mesh(export: *const u8, export_len: u64, kernel: Option<KernelFn
         ctx: ctx as u64,
         next: AtomicU64::new(0),
         here: AtomicU64::new(0),
-        here_ns: AtomicU64::new(0),
     };
     let workers = crew::workers() as u64;
     let feeds_only = workers != 0 && !crew::is_worker();

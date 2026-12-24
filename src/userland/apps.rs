@@ -5412,6 +5412,7 @@ impl MeshManagerState {
                     10..=19 => 20,
                     20..=29 => 30,
                     30..=49 => 50,
+                    50..=99 => 100,
                     _ => 0,
                 };
                 notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_gain(next));
