@@ -113,6 +113,7 @@ pub fn ap_tick() {
     }
     let ticks = crate::arch::interrupts::bsp_timer_irqs();
     let now = crate::arch::time::now_ms();
+    crate::sys::update::watch(now);
     if ticks == 0 {
         return; // the BSP's timer hasn't started
     }

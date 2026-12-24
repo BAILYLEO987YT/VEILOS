@@ -21,4 +21,5 @@ pub mod sleep;
 pub mod wakevga;
 pub mod sampler;
 pub mod stability;
+pub mod update;
 pub mod watchdog;

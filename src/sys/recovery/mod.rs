@@ -42,8 +42,15 @@
 //! often in a row this build and the one before it failed, and how far each
 //! ever got. `Boots::never_started` is the question to ask. It covers what
 //! the counting covers: a build that dies before the volume is mounted
-//! leaves no trace here, so an updater that must survive that has to have
-//! the boot loader fall back.
+//! leaves no trace here.
+//!
+//! **Online updates** (sys/update) therefore have the boot loader fall back:
+//! it takes the new build's one try away before starting it. Whether that
+//! try went well is decided here alone: a good start is what confirms the
+//! update (`tick`), and ending on purpose at the sign-in screen or later
+//! gives it another try (`closing`), as does stopping at the recovery screen. While a build is on trial its failures
+//! don't bring up the recovery screen, since the next start goes back; and
+//! the build it goes back to isn't charged with them (`started`).
 
 mod repair;
 mod screen;
@@ -207,10 +214,17 @@ pub fn started() {
         r.before = (!was.id.is_empty()).then_some(was);
     }
 
+    // The failures were a new build's, and the update has been taken back.
+    if crate::sys::update::went_back() {
+        r.starts = 0;
+        r.desktops = 0;
+    }
+
     let next = core::mem::replace(&mut r.next, Next::Normal);
     let key = key || next == Next::Recovery;
-    let safe_failed = last == Phase::SafeStarting;
-    let limit = r.starts >= LIMIT || r.desktops >= LIMIT;
+    let safe_failed = last == Phase::SafeStarting && !crate::sys::update::went_back();
+    let trial = crate::sys::update::on_trial();
+    let limit = !trial && (r.starts >= LIMIT || r.desktops >= LIMIT);
     crate::serial_println!("[RECOVERY] build {}: the last start ended at {:?}{}; failures in a row: {} starting, {} after sign-in",
         BUILD, last, if failed { " (failed)" } else { "" }, r.starts, r.desktops);
 
@@ -234,11 +248,14 @@ pub fn started() {
         r.desktops = r.desktops.min(LIMIT - 1);
         r.save();
         crate::serial_println!("[RECOVERY] recovery screen: {:?}", why);
+        // Nor is it a new build's one try: that is used again from here.
+        crate::sys::update::keep_try(true);
         let mode = screen::run(why, &r).unwrap_or_else(|| {
             crate::serial_println!("[RECOVERY] no framebuffer to show it on: starting in safe mode");
             SAFE
         });
         F8_SEEN.store(false, Ordering::Relaxed);
+        crate::sys::update::keep_try(false);
         mode
     } else if next == Next::Safe {
         SAFE
@@ -284,6 +301,7 @@ fn late_key() {
     r.next = Next::Recovery;
     if r.save() {
         crate::serial_println!("[RECOVERY] F8: restarting into the recovery screen");
+        crate::sys::update::keep_try(true);
         close_disks();
         crate::sys::power::reset(crate::sys::power::Method::Any);
     }
@@ -395,6 +413,7 @@ pub fn tick(ms: u64) {
                 r.build.reached = Reached::Desktop;
             });
             enter(SETTLED);
+            crate::sys::update::proved();
             crate::serial_println!("[RECOVERY] a good start: the desktop has been up {} s", STABLE_MS / 1000);
         }
         _ => {}
@@ -465,6 +484,7 @@ pub fn closing() {
     let mut g = RECORD.lock();
     let Some(r) = g.as_mut() else { return };
     let open = matches!(r.phase, Phase::Starting | Phase::SafeStarting | Phase::SignIn | Phase::Desktop);
+    let got_there = matches!(r.phase, Phase::SignIn | Phase::Desktop | Phase::Safe);
     if open {
         r.phase = Phase::Closed;
         // Sleep comes through here too: the desktop is counted again after.
@@ -476,6 +496,21 @@ pub fn closing() {
         r.next = if safe { Next::Safe } else { Next::Normal };
         r.save();
     }
+    drop(g);
+    if got_there {
+        crate::sys::update::keep_try(true);
+    }
+}
+
+/// F8 was pressed: whoever starts VEILOS wants the recovery screen.
+pub fn wanted() -> bool {
+    waiting_key();
+    F8_SEEN.load(Ordering::Relaxed)
+}
+
+/// Has the GUI loop begun (the sign-in screen, or the desktop)?
+pub fn gui_up() -> bool {
+    !LISTENING.load(Ordering::Relaxed)
 }
 
 // -----| for the updater (online updates) |-----

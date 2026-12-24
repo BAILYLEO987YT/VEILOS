@@ -525,6 +525,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if !crate::fs::block::root_mounted() {
         no_system_volume();
     }
+    // An online update waiting to be installed, tried or taken back: before the start
+    // is counted, so that what a failed new build did isn't put down to this.
+    crate::sys::update::at_boot();
     // Counts this start, and shows the recovery screen if the last ones
     // failed or F8 was pressed. Before anything is read from the volume.
     crate::sys::recovery::started();
@@ -1626,6 +1629,7 @@ fn panic(info: &PanicInfo) -> ! {
     serial_println!("\n!!! KERNEL PANIC !!!\n{}", info);
     // Stop the other CPUs, show the crash screen, save the report (crash.rs).
     crate::sys::crash::on_panic(info);
+    crate::sys::update::after_panic();
 
     // Tell the user on the screen! (best-effort: if VGA_WRITER is itself the
     // thing that was locked when we panicked, this could still hang here —

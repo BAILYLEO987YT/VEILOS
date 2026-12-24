@@ -11,3 +11,5 @@ publish = false
 [dependencies]
 bootloader = "0.11.17"
 anyhow = "1"
+# The version bootloader uses.
+fatfs = "0.3.6"

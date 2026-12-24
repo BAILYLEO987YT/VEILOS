@@ -21,6 +21,7 @@ use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
 use crate::nt::io::{Ended, Request, Waiting};
+use crate::security::access::{may_list, Actor};
 
 // What happened (FILE_ACTION_*).
 pub const ADDED: u32 = 1;
@@ -51,6 +52,8 @@ struct State {
 pub struct Watch {
     /// The folder's VFS path (its file object's: it follows a rename).
     dir: Arc<Mutex<String>>,
+    /// Whose program it is. What's in a folder they may not open isn't told.
+    who: Actor,
     tree: bool,
     filter: u32,
     room: usize,
@@ -113,12 +116,12 @@ impl State {
 }
 
 impl Watch {
-    pub fn new(dir: Arc<Mutex<String>>, tree: bool, filter: u32, room: usize) -> Result<Arc<Self>, NtStatus> {
+    pub fn new(dir: Arc<Mutex<String>>, who: Actor, tree: bool, filter: u32, room: usize) -> Result<Arc<Self>, NtStatus> {
         if filter == 0 || filter & !ALL != 0 {
             return Err(status::INVALID_PARAMETER);
         }
         let state = State { events: VecDeque::new(), bytes: 0, lost: false, gone: false, waiting: VecDeque::new() };
-        let w = Arc::new(Watch { dir, tree, filter, room, state: Mutex::new(state) });
+        let w = Arc::new(Watch { dir, who, tree, filter, room, state: Mutex::new(state) });
         let mut all = WATCHES.lock();
         all.push(Arc::downgrade(&w));
         COUNT.store(all.len(), Ordering::Release);
@@ -152,11 +155,16 @@ impl Watch {
 
     /// `path` as named from the folder, if it's in there and looked at.
     fn name_of(&self, path: &str) -> Option<String> {
-        let dir = self.dir.lock();
+        let dir = self.dir.lock().clone();
         let dir = dir.trim_end_matches('/');
         let head = path.get(..dir.len())?;
         let name = path[dir.len()..].strip_prefix('/')?;
         if !head.eq_ignore_ascii_case(dir) || name.is_empty() || !self.tree && name.contains('/') {
+            return None;
+        }
+        // Whoever may list the folder it's in may know its name.
+        let folder = &path[..path.len() - name.rsplit('/').next().map_or(0, str::len)];
+        if !may_list(self.who, folder) {
             return None;
         }
         Some(name.replace('/', "\\"))
