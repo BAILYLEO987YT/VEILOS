@@ -257,7 +257,7 @@ pub extern "win64" fn KeSetTimerEx(t: *mut u8, due: i64, period: i32, dpc: *mut 
         let before = list.len();
         list.retain(|&(x, _)| x != t as usize);
         unsafe {
-            (t.add(4) as *mut i32).write(0);
+            ke::set_signal(t, 0);
             field(t, TIMER_DUE).write(at);
             field(t, TIMER_DPC).write(dpc as u64);
             (t.add(TIMER_PERIOD) as *mut i32).write(period.max(0));
@@ -312,7 +312,7 @@ pub fn tick(now: u64) {
     for (t, _) in due {
         let t = t as *mut u8;
         unsafe {
-            (t.add(4) as *mut i32).write_volatile(1);
+            ke::set_signal(t, 1);
             let dpc = field(t, TIMER_DPC).read() as *mut u8;
             if !dpc.is_null() {
                 let st = ke::system_time() as u64;
