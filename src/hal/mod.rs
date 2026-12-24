@@ -127,6 +127,15 @@ pub fn init() {
     *DEVICES.lock() = devices;
 }
 
+/// The drivers that match a device this PC has, each once.
+pub fn drivers_here() -> Vec<(&'static str, DeviceClass)> {
+    let devices = DEVICES.lock();
+    DRIVERS.iter()
+        .filter(|drv| devices.iter().any(|d| d.class == drv.class && d.state != DeviceState::Removed && (drv.matches)(&d.pci)))
+        .map(|drv| (drv.name, drv.class))
+        .collect()
+}
+
 /// Offer every device of `class` to the drivers.
 pub fn bind(class: DeviceClass) {
     let candidates: Vec<(usize, PciDevice)> = DEVICES
@@ -151,6 +160,14 @@ fn bind_one(id: usize, pci: &PciDevice) {
     let Some(driver) = DRIVERS.iter().find(|drv| drv.class == class && (drv.matches)(pci)) else {
         return;
     };
+    // Safe mode, or turned off in recovery: left alone.
+    if let Some(why) = crate::sys::recovery::refuse_driver(driver.name, class) {
+        crate::serial_println!("[HAL] {:02x}:{:02x}.{} {:?}: {} {}", pci.bus, pci.device, pci.function, class, driver.name, why);
+        let mut devices = DEVICES.lock();
+        devices[id].driver = Some(driver.name);
+        devices[id].state = DeviceState::Failed(why);
+        return;
+    }
     // Firmware or a previous OS may have left it asleep.
     if pci.power_state().is_some_and(|s| s != crate::hal::pci::PowerState::D0) {
         pci.set_power_state(crate::hal::pci::PowerState::D0);
@@ -421,8 +438,10 @@ pub fn suspend_devices() -> Vec<SavedConfig> {
             }
             let msi = d.pci.find_capability(crate::hal::pci::CAP_ID_MSI).map(|o| {
                 let mut v = [0u32; 6];
+                // The longest MSI capability; a short one may be the last
+                // thing in the 256 bytes.
                 for (i, x) in v.iter_mut().enumerate() {
-                    *x = a.read_u32(o + 4 * i as u8);
+                    *x = o.checked_add(4 * i as u8).map_or(0, |at| a.read_u32(at));
                 }
                 (o, v)
             });
@@ -474,7 +493,9 @@ pub fn resume_devices(saved: &[SavedConfig]) -> Vec<String> {
         }
         if let Some((o, v)) = c.msi {
             for i in 1..6u8 {
-                a.write_u32(o + 4 * i, v[i as usize]);
+                if let Some(at) = o.checked_add(4 * i) {
+                    a.write_u32(at, v[i as usize]);
+                }
             }
             a.write_u16(o + 2, (v[0] >> 16) as u16);
         }

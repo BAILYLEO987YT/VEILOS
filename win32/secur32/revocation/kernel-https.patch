@@ -1,0 +1,223 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 875c032..d102a8c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -69,6 +69,8 @@ sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+ # below) and Mozilla's root certificates.
+ rustls = { version = "0.23", default-features = false }
+ webpki-roots = "1"
++webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
++veil-revocation = { path = "win32/secur32/revocation" }
+ p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
+ p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+ rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+diff --git a/src/net/https/crypto.rs b/src/net/https/crypto.rs
+index c45e4b3..5c79eff 100644
+--- a/src/net/https/crypto.rs
++++ b/src/net/https/crypto.rs
+@@ -350,7 +350,7 @@ rsa_sig!(RSA_PSS_SHA256, Sha256, RSA_PSS_SHA256, rsa::Pss::new::<Sha256>());
+ rsa_sig!(RSA_PSS_SHA384, Sha384, RSA_PSS_SHA384, rsa::Pss::new::<Sha384>());
+ rsa_sig!(RSA_PSS_SHA512, Sha512, RSA_PSS_SHA512, rsa::Pss::new::<Sha512>());
+ 
+-static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
++pub(super) static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+     all: &[
+         &ECDSA_P256_SHA256, &ECDSA_P256_SHA384, &ECDSA_P384_SHA256, &ECDSA_P384_SHA384,
+         &RSA_PSS_SHA256, &RSA_PSS_SHA384, &RSA_PSS_SHA512,
+diff --git a/src/net/https/mod.rs b/src/net/https/mod.rs
+index b566848..4aeb45b 100644
+--- a/src/net/https/mod.rs
++++ b/src/net/https/mod.rs
+@@ -12,6 +12,8 @@
+ //! of its own, holding no lock.
+ 
+ mod crypto;
++mod revocation;
++pub use veil_revocation::Policy;
+ 
+ use alloc::format;
+ use alloc::string::{String, ToString};
+@@ -98,7 +100,7 @@ pub struct Trust(Arc<ClientConfig>);
+ 
+ impl Trust {
+     /// Mozilla's root certificates, or only `ca` (DER) if there is one.
+-    pub fn new(ca: Option<&[u8]>) -> Res<Trust> {
++    pub fn new(ca: Option<&[u8]>, policy: Policy) -> Res<Trust> {
+         let mut roots = RootCertStore::empty();
+         match ca {
+             Some(der) => roots.add(CertificateDer::from(der.to_vec())).map_err(|e| Error::Tls(format!("the CA certificate can't be used: {:?}", e)))?,
+@@ -107,7 +109,8 @@ impl Trust {
+         let config = ClientConfig::builder_with_details(crypto::provider(), Arc::new(Clock))
+             .with_protocol_versions(&[&rustls::version::TLS13])
+             .map_err(|e| Error::Tls(format!("{}", e)))?
+-            .with_root_certificates(roots)
++            .dangerous()
++            .with_custom_certificate_verifier(revocation::Verifier::new(roots, policy).map_err(Error::Tls)?)
+             .with_no_client_auth();
+         Ok(Trust(Arc::new(config)))
+     }
+@@ -166,6 +169,10 @@ struct Tcp(SocketHandle);
+ 
+ impl Tcp {
+     fn connect(ip: Ipv4Address, port: u16) -> Res<Tcp> {
++        Tcp::connect_until(ip, port, now() + CONNECT_MS)
++    }
++
++    fn connect_until(ip: Ipv4Address, port: u16, end: u64) -> Res<Tcp> {
+         use crate::net::network::{program_allowed, Direction, SocketProto};
+         if !program_allowed(0, "veilos-update", Direction::Outbound, SocketProto::Tcp, port) {
+             return net("the firewall doesn't let VEILOS connect");
+@@ -186,7 +193,6 @@ impl Tcp {
+         })?;
+         let Some(h) = started else { return net(format!("couldn't connect to {}", ip)) };
+         let t = Tcp(h);
+-        let end = now() + CONNECT_MS;
+         loop {
+             match with(|n| n.sockets.get_mut::<tcp::Socket>(h).state())? {
+                 tcp::State::Established | tcp::State::CloseWait => return Ok(t),
+@@ -276,6 +282,9 @@ fn tls_error(host: &str, e: rustls::Error) -> Error {
+                 String::from("its certificate isn't valid at this PC's date and time (check the clock)"),
+             C::UnknownIssuer => String::from("its certificate isn't from an authority VEILOS trusts"),
+             C::NotValidForName | C::NotValidForNameContext { .. } => String::from("its certificate is for another server"),
++            C::Revoked => String::from("its certificate has been revoked"),
++            C::UnknownRevocationStatus => String::from("whether its certificate was revoked couldn't be found out"),
++            C::ApplicationVerificationFailure => String::from("its certificate doesn't say where to ask whether it was revoked"),
+             other => format!("its certificate was refused ({:?})", other),
+         },
+         other => format!("{}", other),
+diff --git a/src/net/https/revocation.rs b/src/net/https/revocation.rs
+new file mode 100644
+index 0000000..59591b0
+--- /dev/null
++++ b/src/net/https/revocation.rs
+@@ -0,0 +1,117 @@
++//! Certificate revocation for the kernel's HTTPS client: the veil-revocation
++//! crate (win32/secur32/revocation, which Schannel uses too) over smoltcp and
++//! the RustCrypto signatures in crypto.rs.
++//!
++//! Checked inside the handshake, on the caller's thread: at most 20 seconds
++//! for a chain. The lookups are plain HTTP on connections of their own, never
++//! through this client, so they can't lead back here.
++
++use alloc::string::ToString;
++use alloc::sync::Arc;
++use alloc::vec::Vec;
++
++use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
++use rustls::client::WebPkiServerVerifier;
++use rustls::pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
++use rustls::{CertificateError, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
++use sha2::Digest;
++use spin::Mutex;
++use veil_revocation::{check_path, Cache, Checker, Env, Hash, Issuer, Options, Policy, Refusal, Scope};
++
++static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
++
++struct Kernel;
++
++impl Env for Kernel {
++    fn digest(&self, hash: Hash, data: &[u8]) -> Option<Vec<u8>> {
++        Some(match hash {
++            Hash::Sha1 => sha1::Sha1::digest(data).to_vec(),
++            Hash::Sha256 => sha2::Sha256::digest(data).to_vec(),
++            Hash::Sha384 => sha2::Sha384::digest(data).to_vec(),
++            Hash::Sha512 => sha2::Sha512::digest(data).to_vec(),
++        })
++    }
++    fn algorithms(&self) -> &[&'static dyn SignatureVerificationAlgorithm] {
++        super::crypto::SIGNATURES.all
++    }
++    fn random(&self, out: &mut [u8]) -> bool {
++        crate::security::entropy::fill(out);
++        true
++    }
++    fn now(&self) -> u64 {
++        // No clock: every answer is from the future, so none counts.
++        super::unix_now().unwrap_or(0)
++    }
++    fn millis(&self) -> u64 {
++        super::now()
++    }
++    fn exchange(&self, host: &str, port: u16, request: &[u8], enough: &dyn Fn(&[u8]) -> bool, limit: usize, timeout: u64) -> Result<Vec<u8>, ()> {
++        let end = super::now() + timeout;
++        let ip = *super::resolve(host).map_err(drop)?.first().ok_or(())?;
++        let tcp = super::Tcp::connect_until(ip, port, end).map_err(drop)?;
++        tcp.send(request).map_err(drop)?;
++        let mut out = Vec::new();
++        while !enough(&out) {
++            if tcp.receive(&mut out, &|| super::now() >= end).map_err(drop)? == 0 {
++                break;
++            }
++            if out.len() > limit {
++                return Err(());
++            }
++        }
++        Ok(out)
++    }
++    fn cache(&self, f: &mut dyn FnMut(&mut Cache)) {
++        f(&mut CACHE.lock())
++    }
++}
++
++/// rustls's own checks, then revocation of the whole chain.
++#[derive(Debug)]
++pub struct Verifier {
++    inner: Arc<WebPkiServerVerifier>,
++    roots: Arc<RootCertStore>,
++    policy: Policy,
++}
++
++impl Verifier {
++    pub fn new(roots: RootCertStore, policy: Policy) -> Result<Arc<Self>, alloc::string::String> {
++        let roots = Arc::new(roots);
++        let inner = WebPkiServerVerifier::builder_with_provider(roots.clone(), super::crypto::provider()).build().map_err(|e| e.to_string())?;
++        Ok(Arc::new(Verifier { inner, roots, policy }))
++    }
++}
++
++impl ServerCertVerifier for Verifier {
++    fn verify_server_cert(&self, end: &CertificateDer<'_>, between: &[CertificateDer<'_>], name: &ServerName<'_>, ocsp: &[u8], now: UnixTime) -> Result<ServerCertVerified, Error> {
++        let ok = self.inner.verify_server_cert(end, between, name, ocsp, now)?;
++        // The path rustls found, which it doesn't hand out.
++        let broken = |_| Error::InvalidCertificate(CertificateError::BadEncoding);
++        let ee = webpki::EndEntityCert::try_from(end).map_err(broken)?;
++        let path = ee.verify_for_usage(super::crypto::SIGNATURES.all, &self.roots.roots, between, now, webpki::KeyUsage::server_auth(), None, None).map_err(broken)?;
++        let middle: Vec<_> = path.intermediate_certificates().map(|c| c.der()).collect();
++        let certs: Vec<&[u8]> = core::iter::once(end.as_ref()).chain(middle.iter().map(|c| c.as_ref())).collect();
++        let anchor = Issuer::from_anchor(path.anchor().subject.as_ref(), path.anchor().subject_public_key_info.as_ref());
++        let verdicts = check_path(&Checker::new(&Kernel, Options::default()), &certs, &anchor, None, Some(ocsp), Scope::ChainExcludeRoot);
++        crate::serial_println!("[HTTPS] revocation: {:?}", verdicts);
++        self.policy.judge(&verdicts).map_err(|r| {
++            Error::InvalidCertificate(match r {
++                Refusal::Revoked => CertificateError::Revoked,
++                Refusal::Offline => CertificateError::UnknownRevocationStatus,
++                // rustls's word for "your verifier says no"; only this one
++                // does (without std it can't carry an error of our own).
++                Refusal::NoSource => CertificateError::ApplicationVerificationFailure,
++            })
++        })?;
++        Ok(ok)
++    }
++    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
++        self.inner.verify_tls12_signature(m, c, d)
++    }
++    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
++        self.inner.verify_tls13_signature(m, c, d)
++    }
++    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
++        self.inner.supported_verify_schemes()
++    }
++}
+diff --git a/src/sys/update/mod.rs b/src/sys/update/mod.rs
+index 39ce4e8..869f2bd 100644
+--- a/src/sys/update/mod.rs
++++ b/src/sys/update/mod.rs
+@@ -119,7 +119,7 @@ fn server() -> Result<Server, String> {
+         None => None,
+     };
+     let own = base.is_some() || ca.is_some();
+-    let trust = https::Trust::new(ca.as_deref()).map_err(|e| e.to_string())?;
++    let trust = https::Trust::new(ca.as_deref(), https::Policy::default()).map_err(|e| e.to_string())?;
+     let mut base = base.unwrap_or_else(|| SERVER.into());
+     if !base.ends_with('/') {
+         base.push('/');

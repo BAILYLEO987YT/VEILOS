@@ -173,8 +173,10 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
                 || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::music_player::MUSIC_POOL, id, rect, by)
                 || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
-                || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by);
+                || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::installer::INSTALLER_POOL, id, rect, by);
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -213,9 +215,12 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::music_player::MUSIC_POOL, y, left);
+    crate::userland::music_player::drag(x, left);
     drag_in(&crate::userland::pdf_viewer::PDF_POOL, y, left);
     crate::userland::pdf_viewer::drag(x, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
+    drag_in(&crate::userland::installer::INSTALLER_POOL, y, left);
     drag_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, y, left);
 }
 
@@ -227,8 +232,10 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::music_player::MUSIC_POOL, id, rect, x, y)
         || click_in(&crate::userland::pdf_viewer::PDF_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::installer::INSTALLER_POOL, id, rect, x, y)
         || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)
 }
 
@@ -454,7 +461,10 @@ impl MediaViewer {
     pub fn prepare(&mut self) {
         let upper = self.path.to_uppercase();
         if upper.ends_with(".GIF") {
-            if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&self.media_data) {
+            if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&self.media_data, crate::mm::allocator::heap_size() / 16) {
+                if !decoded.complete {
+                    crate::serial_println!("[MEDIA] {}: only its first {} frames fit in memory", self.path, decoded.frames.len());
+                }
                 self.frame_count = decoded.frames.len() as u32;
                 self.is_animated = self.frame_count > 1;
                 if self.is_animated {
@@ -5581,6 +5591,9 @@ pub fn init() {
 /// Load and execute /config.vsh, then fire the 'start' event.
 /// Called exactly once from gui_refresh_task() after the VFS is mounted.
 pub fn load_config_vsh() {
+    if crate::sys::recovery::safe_mode() {
+        return crate::sys::recovery::start_safe_shell();
+    }
     let config_bytes = crate::fs::vfs::VFS.read_file("/config.vsh");
     match config_bytes {
         Ok(bytes) => {

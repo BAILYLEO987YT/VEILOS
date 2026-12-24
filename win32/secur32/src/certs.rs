@@ -10,6 +10,8 @@
 //! CertFindCertificateInStore free the `prev` context passed to them).
 
 use crate::der::{self, Flat, Tlv};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -156,6 +158,9 @@ pub struct CertContext {
     info: *const u8,
     pub store: *mut CertStore,
     info_buf: Box<[u64]>,
+    /// The OCSP response that came with it (CERT_OCSP_RESPONSE_PROP_ID on
+    /// Windows); empty when there was none.
+    pub stapled: Vec<u8>,
 }
 
 impl CertContext {
@@ -167,19 +172,40 @@ impl CertContext {
 pub struct CertStore {
     pub contexts: Vec<*mut CertContext>,
     ders: Vec<Vec<u8>>,
-    refs: usize,
+    refs: AtomicUsize,
+}
+
+/// Held while a store's list is read or added to: programs share stores
+/// between threads.
+static LISTS: Mutex<()> = Mutex::new(());
+
+fn list_lock() -> MutexGuard<'static, ()> {
+    LISTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A store holding these certificates, with `refs` references to begin with.
 pub fn make_store<D: AsRef<[u8]>>(certs: &[D], refs: usize) -> *mut CertStore {
-    let store = Box::into_raw(Box::new(CertStore { contexts: Vec::new(), ders: certs.iter().map(|c| c.as_ref().to_vec()).collect(), refs }));
-    let s = unsafe { &mut *store };
-    for d in &s.ders {
-        let info_buf = parse_cert(d).map(|c| cert_info(&c).boxed()).unwrap_or_else(|| vec![0u64; 0xD0 / 8].into_boxed_slice());
-        let ctx = Box::into_raw(Box::new(CertContext { encoding: X509_PKCS7, der: d.as_ptr(), der_len: d.len() as u32, info: info_buf.as_ptr() as *const u8, store, info_buf }));
-        s.contexts.push(ctx);
+    let store = Box::into_raw(Box::new(CertStore { contexts: Vec::new(), ders: Vec::new(), refs: AtomicUsize::new(refs) }));
+    for c in certs {
+        push(store, c.as_ref().to_vec());
     }
     store
+}
+
+/// One more certificate at the end of a store.
+fn push(store: *mut CertStore, d: Vec<u8>) {
+    let info_buf = parse_cert(&d).map(|c| cert_info(&c).boxed()).unwrap_or_else(|| vec![0u64; 0xD0 / 8].into_boxed_slice());
+    let ctx = Box::into_raw(Box::new(CertContext { encoding: X509_PKCS7, der: d.as_ptr(), der_len: d.len() as u32, info: info_buf.as_ptr() as *const u8, store, info_buf, stapled: Vec::new() }));
+    let s = unsafe { &mut *store };
+    // The bytes stay where they are when the list of them grows.
+    s.ders.push(d);
+    s.contexts.push(ctx);
+}
+
+/// The certificates in a store, copied.
+pub fn store_certs(store: *const CertStore) -> Vec<Vec<u8>> {
+    let _l = list_lock();
+    if store.is_null() { Vec::new() } else { unsafe { (*store).ders.clone() } }
 }
 
 fn context_of<'a>(ctx: *const CertContext) -> Option<&'a CertContext> {
@@ -191,11 +217,9 @@ fn release(store: *mut CertStore) {
     if store.is_null() {
         return;
     }
-    let s = unsafe { &mut *store };
-    s.refs = s.refs.saturating_sub(1);
-    if s.refs == 0 {
+    if unsafe { (*store).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
         unsafe {
-            for &c in &s.contexts {
+            for &c in &(*store).contexts {
                 drop(Box::from_raw(c));
             }
             drop(Box::from_raw(store));
@@ -205,8 +229,8 @@ fn release(store: *mut CertStore) {
 
 /// Hands out a store's certificate: one more reference.
 fn hand_out(store: *mut CertStore, i: usize) -> *const CertContext {
-    let s = unsafe { &mut *store };
-    s.refs += 1;
+    let s = unsafe { &*store };
+    s.refs.fetch_add(1, Ordering::Relaxed);
     s.contexts[i]
 }
 
@@ -217,10 +241,12 @@ unsafe fn find_after(store: *mut CertStore, prev: *const CertContext, matches: i
         set_error(E_INVALIDARG);
         return std::ptr::null();
     }
+    let lock = list_lock();
     let s = unsafe { &*store };
     let start = if prev.is_null() { 0 } else { s.contexts.iter().position(|&c| c as *const _ == prev).map_or(s.contexts.len(), |i| i + 1) };
     let found = (start..s.contexts.len()).find(|&i| matches(unsafe { &*s.contexts[i] }));
     let out = found.map_or(std::ptr::null(), |i| hand_out(store, i));
+    drop(lock);
     if let Some(p) = context_of(prev) {
         release(p.store);
     }
@@ -240,7 +266,7 @@ pub unsafe extern "system" fn CertEnumCertificatesInStore(store: *mut CertStore,
 pub unsafe extern "system" fn CertDuplicateCertificateContext(ctx: *const CertContext) -> *const CertContext {
     if let Some(c) = context_of(ctx) {
         if !c.store.is_null() {
-            unsafe { (*c.store).refs += 1 };
+            unsafe { (*c.store).refs.fetch_add(1, Ordering::Relaxed) };
         }
     }
     ctx
@@ -258,6 +284,80 @@ pub unsafe extern "system" fn CertFreeCertificateContext(ctx: *const CertContext
 pub unsafe extern "system" fn CertCloseStore(store: *mut CertStore, _flags: u32) -> i32 {
     release(store);
     1
+}
+
+const CERT_STORE_PROV_MEMORY: usize = 2;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const CRYPT_E_EXISTS: u32 = 0x8009_2005;
+const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B;
+
+/// Memory stores only: there are no system certificate stores.
+#[no_mangle]
+pub unsafe extern "system" fn CertOpenStore(provider: usize, _encoding: u32, _crypt: usize, _flags: u32, _para: *const u8) -> *mut CertStore {
+    let memory = provider == CERT_STORE_PROV_MEMORY || (provider > 0xFFFF && unsafe { ansi(provider as *const u8) } == "Memory");
+    if !memory {
+        set_error(ERROR_FILE_NOT_FOUND);
+        return std::ptr::null_mut();
+    }
+    make_store::<Vec<u8>>(&[], 1)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn CertCreateCertificateContext(_encoding: u32, der: *const u8, len: u32) -> *const CertContext {
+    let d = if der.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(der, len as usize) } };
+    if parse_cert(d).is_none() {
+        set_error(CRYPT_E_ASN1_BADTAG);
+        return std::ptr::null();
+    }
+    unsafe { (&(*make_store(&[d], 1)).contexts)[0] }
+}
+
+/// Adds a copy of a certificate. The dispositions differ in what happens when
+/// the store has it already (the same issuer and serial number):
+/// CERT_STORE_ADD_NEW (1) fails, USE_EXISTING (2) keeps it, REPLACE_EXISTING
+/// (3) isn't offered here once there is one, and ALWAYS (4) adds another.
+unsafe fn add(store: *mut CertStore, d: &[u8], disposition: u32, out: *mut *const CertContext) -> i32 {
+    if store.is_null() || !(1..=4).contains(&disposition) {
+        set_error(E_INVALIDARG);
+        return 0;
+    }
+    let Some(new) = parse_cert(d) else {
+        set_error(CRYPT_E_ASN1_BADTAG);
+        return 0;
+    };
+    let _l = list_lock();
+    let have = unsafe { &(*store).ders }.iter().position(|e| parse_cert(e).is_some_and(|c| c.issuer.whole == new.issuer.whole && c.serial.body == new.serial.body));
+    let i = match (have, disposition) {
+        (Some(i), 2) => i,
+        (Some(i), 3) if unsafe { (&(*store).ders)[i] == d } => i,
+        (Some(_), 1 | 3) => {
+            set_error(CRYPT_E_EXISTS);
+            return 0;
+        }
+        _ => {
+            push(store, d.to_vec());
+            unsafe { (*store).ders.len() - 1 }
+        }
+    };
+    if !out.is_null() {
+        unsafe { *out = hand_out(store, i) };
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn CertAddCertificateContextToStore(store: *mut CertStore, ctx: *const CertContext, disposition: u32, out: *mut *const CertContext) -> i32 {
+    let Some(c) = context_of(ctx) else {
+        set_error(E_INVALIDARG);
+        return 0;
+    };
+    unsafe { add(store, &c.bytes().to_vec(), disposition, out) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn CertAddEncodedCertificateToStore(store: *mut CertStore, _encoding: u32, der: *const u8, len: u32, disposition: u32, out: *mut *const CertContext) -> i32 {
+    let d = if der.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(der, len as usize) } };
+    unsafe { add(store, d, disposition, out) }
 }
 
 /// An integer blob (least significant byte first) without its high zeros.
@@ -286,7 +386,7 @@ const CERT_FIND_SUBJECT_STR_W: u32 = 0x8_0007;
 const CERT_FIND_ISSUER_STR_A: u32 = 0x7_0004;
 const CERT_FIND_ISSUER_STR_W: u32 = 0x8_0004;
 
-unsafe fn wide(p: *const u16) -> String {
+pub unsafe fn wide(p: *const u16) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -297,7 +397,7 @@ unsafe fn wide(p: *const u16) -> String {
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
 }
 
-unsafe fn ansi(p: *const u8) -> String {
+pub unsafe fn ansi(p: *const u8) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -793,14 +893,14 @@ pub unsafe extern "system" fn CryptQueryObject(
                 }
             }
             if !store_out.is_null() {
-                (*store).refs += 1;
+                (*store).refs.fetch_add(1, Ordering::Relaxed);
                 *store_out = store;
             }
             if !ctx_out.is_null() {
                 *ctx_out = hand_out(store, 0);
             }
-            if (*store).refs == 0 {
-                (*store).refs = 1;
+            if (*store).refs.load(Ordering::Relaxed) == 0 {
+                (*store).refs.store(1, Ordering::Relaxed);
                 release(store);
             }
         }

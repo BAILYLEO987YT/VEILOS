@@ -170,6 +170,10 @@ impl Host for KernelHost {
     /// deadlock against the engine lock the way the old long-held VFS lock
     /// could.
     fn read_file(&mut self, path: &str) -> Result<String, String> {
+        if let Some(text) = crate::sys::recovery::builtin_file(path) {
+            return Ok(text);
+        }
+        may_read(path)?;
         let bytes = match crate::fs::vfs::VFS.read_file(path) {
             Ok(b) => b,
             Err(_) => return Err(format!("cannot read '{}'", path)),
@@ -184,6 +188,16 @@ impl Host for KernelHost {
 // =====================================================================
 // -----| `set NAME = value` system settings |-----
 // =====================================================================
+
+/// A script reaches files as the signed-in user (with nobody signed in,
+/// the system: /config.vsh).
+fn may_read(path: &str) -> Result<(), String> {
+    if crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
+        Ok(())
+    } else {
+        Err(format!("'{}': permission denied", path))
+    }
+}
 
 fn want_str<'a>(name: &str, v: &'a VValue) -> Result<&'a str, String> {
     match v {
@@ -248,11 +262,13 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
         }
         "DESKTOP_DIR" => {
             let s = want_str(name, v)?;
+            may_read(s)?;
             crate::gui::desktop::DESKTOP_BG.lock().set_desktop_dir(s);
             Ok(())
         }
         "WALLPAPER_PATH" => {
             let s = want_str(name, v)?;
+            may_read(s)?;
             let shown = {
                 let mut bg = crate::gui::desktop::DESKTOP_BG.lock();
                 bg.set_wallpaper(s);

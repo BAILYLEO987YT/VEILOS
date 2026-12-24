@@ -32,6 +32,24 @@ const MAX_PARSE_DEPTH: u32 = 48;
 const MAX_CALL_DEPTH: usize = 24;
 /// Maximum statements + calls executed per top-level entry (load / event).
 const MAX_STEPS: u64 = 500_000;
+/// Maximum nesting of blocks while parsing.
+const MAX_BLOCK_DEPTH: u32 = 32;
+/// Maximum height of a parsed expression. `1 + 1 + 1 ...` and `a.b.c ...`
+/// nest without parentheses: dropping, copying and evaluating them recurses
+/// all the same.
+const MAX_EXPR_HEIGHT: u32 = 256;
+/// Maximum statements and expressions being evaluated inside each other, over
+/// all the calls in progress (protects the kernel stack).
+const MAX_EVAL_DEPTH: u32 = 256;
+/// Maximum size (bytes, about) and nesting of a value a script makes, and
+/// size of all its variables together: the kernel's heap is everyone's.
+const MAX_VALUE_BYTES: usize = 1 << 20;
+const MAX_VALUE_DEPTH: usize = 64;
+const MAX_HELD_BYTES: usize = 16 << 20;
+/// A variable this small isn't worth adding up all the others for.
+const SMALL_VALUE_BYTES: usize = 4096;
+/// Copying this much of a value counts as a step.
+const BYTES_PER_STEP: usize = 256;
 /// Maximum nested `import` depth.
 const MAX_IMPORT_DEPTH: usize = 8;
 
@@ -129,6 +147,24 @@ impl VValue {
             VValue::Ref(id) => format!("<ref #{}>", id),
             VValue::None => String::new(),
         }
+    }
+
+    /// About how many bytes it takes, and how deeply it nests.
+    fn measure(&self) -> (usize, usize) {
+        let all = |items: &mut dyn Iterator<Item = (usize, usize)>| {
+            items.fold((0, 0), |(b, d), (bytes, depth)| (b + bytes, d.max(depth)))
+        };
+        let (bytes, depth) = match self {
+            VValue::String(s) => (s.len(), 0),
+            VValue::Array(a) => all(&mut a.iter().map(|v| v.measure())),
+            VValue::Object(m) => all(&mut m.iter().map(|(k, v)| {
+                let (b, d) = v.measure();
+                (b + k.len() + core::mem::size_of::<String>(), d)
+            })),
+            VValue::ElementDef(d) => (d.kind.len(), 0),
+            _ => (0, 0),
+        };
+        (bytes + core::mem::size_of::<VValue>(), depth + 1)
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -695,7 +731,8 @@ pub enum StmtKind {
     VarDecl { name: String, ty: Option<Type>, value: Option<Expr> },
     Assign { target: Target, value: Expr },
     SetSystem { name: String, value: Expr },
-    If { cond: Expr, then_body: Vec<Stmt>, else_body: Option<Vec<Stmt>> },
+    /// `if`, each `else if`, then the `else`.
+    If { branches: Vec<Branch>, else_body: Option<Vec<Stmt>> },
     For { var: String, iter: Expr, body: Vec<Stmt> },
     Return(Option<Expr>),
     Break,
@@ -706,6 +743,13 @@ pub enum StmtKind {
     Func(Arc<FuncDef>),
     /// Top level only; hoisted at load.
     Event(Arc<EventDef>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Branch {
+    pub cond: Expr,
+    pub body: Vec<Stmt>,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -735,6 +779,8 @@ struct Parser {
     toks: Vec<Token>,
     pos: usize,
     depth: u32,
+    /// The tallest expression parsed since the enclosing one began.
+    height: u32,
     /// Nesting of blocks, so function/on_event/import are top-level only.
     block_depth: u32,
     last_line: u32,
@@ -742,7 +788,7 @@ struct Parser {
 
 fn parse_program(tokens: Vec<Token>) -> Result<Vec<Stmt>, String> {
     let last_line = tokens.last().map(|t| t.line).unwrap_or(1);
-    let mut p = Parser { toks: tokens, pos: 0, depth: 0, block_depth: 0, last_line };
+    let mut p = Parser { toks: tokens, pos: 0, depth: 0, height: 0, block_depth: 0, last_line };
     let mut out = Vec::new();
     while !p.at_end() {
         out.push(p.parse_stmt()?);
@@ -813,6 +859,9 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(&Tok::LBrace, "'{'")?;
+        if self.block_depth >= MAX_BLOCK_DEPTH {
+            return self.err("blocks nested too deeply");
+        }
         self.block_depth += 1;
         let mut body = Vec::new();
         while !self.at_end() && !self.check(&Tok::RBrace) {
@@ -961,22 +1010,23 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<StmtKind, String> {
-        self.pos += 1; // if
-        let cond = self.parse_expr()?;
-        let then_body = self.parse_block()?;
-        let else_body = if self.eat_kw(Kw::Else) {
-            if self.check(&Tok::Kw(Kw::If)) {
-                let line = self.line();
-                let kind = self.parse_if()?;
-                Some(alloc::vec![Stmt { kind, line }])
-            } else {
-                Some(self.parse_block()?)
+        // An `else if` is another branch, not an `if` inside the `else`:
+        // a long list of them isn't nesting.
+        let mut branches = Vec::new();
+        let mut else_body = None;
+        loop {
+            let line = self.line();
+            self.pos += 1; // if
+            let cond = self.parse_expr()?;
+            branches.push(Branch { cond, body: self.parse_block()?, line });
+            if !self.eat_kw(Kw::Else) { break; }
+            if !self.check(&Tok::Kw(Kw::If)) {
+                else_body = Some(self.parse_block()?);
+                break;
             }
-        } else {
-            None
-        };
+        }
         self.skip_semi();
-        Ok(StmtKind::If { cond, then_body, else_body })
+        Ok(StmtKind::If { branches, else_body })
     }
 
     fn parse_var(&mut self) -> Result<StmtKind, String> {
@@ -1007,9 +1057,20 @@ impl Parser {
             self.depth -= 1;
             return self.err("expression nested too deeply");
         }
+        let outer = core::mem::replace(&mut self.height, 0);
         let r = self.parse_or();
         self.depth -= 1;
-        r
+        let r = r?;
+        self.taller()?;
+        self.height = self.height.max(outer);
+        Ok(r)
+    }
+
+    /// One more expression around the tallest so far.
+    fn taller(&mut self) -> Result<(), String> {
+        self.height += 1;
+        if self.height > MAX_EXPR_HEIGHT { return self.err("expression too long (split it up)"); }
+        Ok(())
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -1017,6 +1078,7 @@ impl Parser {
         loop {
             if self.eat_kw(Kw::Or) || self.eat(&Tok::OrOr) {
                 let rhs = self.parse_and()?;
+                self.taller()?;
                 lhs = Expr::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs));
             } else { break; }
         }
@@ -1028,6 +1090,7 @@ impl Parser {
         loop {
             if self.eat_kw(Kw::And) || self.eat(&Tok::AndAnd) {
                 let rhs = self.parse_equality()?;
+                self.taller()?;
                 lhs = Expr::Binary(BinOp::And, Box::new(lhs), Box::new(rhs));
             } else { break; }
         }
@@ -1041,6 +1104,7 @@ impl Parser {
                      else if self.eat(&Tok::NotEq) { BinOp::Ne }
                      else { break };
             let rhs = self.parse_comparison()?;
+            self.taller()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
@@ -1055,6 +1119,7 @@ impl Parser {
                      else if self.eat(&Tok::Ge) { BinOp::Ge }
                      else { break };
             let rhs = self.parse_additive()?;
+            self.taller()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
@@ -1067,6 +1132,7 @@ impl Parser {
                      else if self.eat(&Tok::Minus) { BinOp::Sub }
                      else { break };
             let rhs = self.parse_multiplicative()?;
+            self.taller()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
@@ -1080,6 +1146,7 @@ impl Parser {
                      else if self.eat(&Tok::Percent) { BinOp::Rem }
                      else { break };
             let rhs = self.parse_unary()?;
+            self.taller()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
@@ -1130,9 +1197,11 @@ impl Parser {
             if self.eat(&Tok::LBracket) {
                 let key = self.parse_expr()?;
                 self.expect(&Tok::RBracket, "']'")?;
+                self.taller()?;
                 e = Expr::Index(Box::new(e), Box::new(key));
             } else if self.check(&Tok::Dot) {
                 self.pos += 1;
+                self.taller()?;
                 let name = match self.key_name() {
                     Some(n) => { self.pos += 1; n }
                     None => return self.err("expected a property or method name after '.'"),
@@ -1162,11 +1231,12 @@ impl Parser {
                 StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
                 StrPart::Interp(toks) => {
                     let last_line = toks.last().map(|t| t.line).unwrap_or(self.line());
-                    let mut sub = Parser { toks, pos: 0, depth: self.depth, block_depth: 0, last_line };
+                    let mut sub = Parser { toks, pos: 0, depth: self.depth, height: 0, block_depth: self.block_depth, last_line };
                     let e = sub.parse_expr()?;
                     if !sub.at_end() {
                         return sub.err("unexpected tokens after the expression inside '{...}'");
                     }
+                    self.height = self.height.max(sub.height);
                     out.push(InterpPart::Expr(e));
                 }
             }
@@ -1429,6 +1499,8 @@ pub struct Interp {
     /// "undefined variable" errors can say why.
     failed_decls: BTreeSet<String>,
     steps: u64,
+    /// Statements and expressions being evaluated inside each other.
+    eval_depth: u32,
     anon_counter: u64,
     /// Bumped on every variable write, `set`, load and unload. The UI runtime
     /// re-evaluates live properties only when this changes (nothing is polled).
@@ -1507,6 +1579,7 @@ impl Interp {
             source_stack: Vec::new(),
             failed_decls: BTreeSet::new(),
             steps: 0,
+            eval_depth: 0,
             anon_counter: 0,
             generation: 0,
             untracked_gen: 0,
@@ -1921,6 +1994,47 @@ impl Interp {
         Ok(())
     }
 
+    /// Go one deeper, for `f`.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err("nested too deeply".to_string());
+        }
+        self.eval_depth += 1;
+        let r = f(self);
+        self.eval_depth -= 1;
+        r
+    }
+
+    /// Count the copying of `bytes` as the steps it's worth.
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        self.steps += (bytes / BYTES_PER_STEP) as u64;
+        self.tick(0)
+    }
+
+    /// A value a script is putting together, with `v` now in it: its size
+    /// and nesting so far.
+    fn grow(&mut self, so_far: &mut usize, v: &VValue) -> Result<(), String> {
+        let (bytes, depth) = v.measure();
+        *so_far += bytes;
+        if *so_far > MAX_VALUE_BYTES || depth >= MAX_VALUE_DEPTH {
+            return Err("value too large or nested too deeply".to_string());
+        }
+        self.charge(bytes)
+    }
+
+    /// Is there room for a variable of `bytes` more?
+    fn room_for(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes <= SMALL_VALUE_BYTES {
+            return Ok(());
+        }
+        let locals = self.frames.iter().flat_map(|f| &f.scopes).flat_map(|s| s.values()).map(|b| &b.value);
+        let held: usize = self.variables.values().chain(locals).map(|v| v.measure().0).sum();
+        if held + bytes > MAX_HELD_BYTES {
+            return Err("the script's variables take too much memory".to_string());
+        }
+        self.charge(held)
+    }
+
     fn exec_stmts(&mut self, stmts: &[Stmt], host: &mut dyn Host) -> Result<Flow, String> {
         for s in stmts {
             match self.exec_stmt(s, host)? {
@@ -1940,6 +2054,10 @@ impl Interp {
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt, host: &mut dyn Host) -> Result<Flow, String> {
+        self.deeper(|s| s.exec_stmt_inner(stmt, host))
+    }
+
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, host: &mut dyn Host) -> Result<Flow, String> {
         self.tick(stmt.line)?;
         let line = stmt.line;
         let wrap = |e: String| -> String {
@@ -1955,6 +2073,7 @@ impl Interp {
                         return Err(e);
                     }
                 };
+                self.room_for(v.measure().0).map_err(wrap)?;
                 self.failed_decls.remove(name);
                 self.declare(name, v, ty.clone());
                 Ok(Flow::Normal)
@@ -1976,14 +2095,18 @@ impl Interp {
                 }
                 Ok(Flow::Normal)
             }
-            StmtKind::If { cond, then_body, else_body } => {
-                let c = self.eval(cond, host).map_err(wrap)?;
-                if truthy(&c).map_err(wrap)? {
-                    self.exec_block(then_body, host)
-                } else if let Some(eb) = else_body {
-                    self.exec_block(eb, host)
-                } else {
-                    Ok(Flow::Normal)
+            StmtKind::If { branches, else_body } => {
+                for (i, b) in branches.iter().enumerate() {
+                    if i > 0 { self.tick(b.line)?; }
+                    let at = |e: String| if e.starts_with("line ") { e } else { format!("line {}: {}", b.line, e) };
+                    let c = self.eval(&b.cond, host).map_err(at)?;
+                    if truthy(&c).map_err(at)? {
+                        return self.exec_block(&b.body, host);
+                    }
+                }
+                match else_body {
+                    Some(eb) => self.exec_block(eb, host),
+                    None => Ok(Flow::Normal),
                 }
             }
             StmtKind::For { var, iter, body } => {
@@ -2113,6 +2236,17 @@ impl Interp {
             }
         }
 
+        let (bytes, depth) = value.measure();
+        self.room_for(bytes)?;
+        if !keys.is_empty() {
+            // It goes inside another value, which gets that much larger.
+            let b = self.binding_mut(&target.name).map_or(0, |(v, _)| v.measure().0);
+            if b + bytes > MAX_VALUE_BYTES || keys.len() + depth > MAX_VALUE_DEPTH {
+                return Err(format!("'{}' would be too large or nested too deeply", target.name));
+            }
+            self.charge(b)?;
+        }
+
         let (slot, ty) = match self.binding_mut(&target.name) {
             Some(x) => x,
             None => return Err(format!(
@@ -2173,58 +2307,19 @@ impl Interp {
     // ---------------- expressions ----------------
 
     fn eval(&mut self, expr: &Expr, host: &mut dyn Host) -> Result<VValue, String> {
+        self.deeper(|s| s.eval_inner(expr, host))
+    }
+
+    fn eval_inner(&mut self, expr: &Expr, host: &mut dyn Host) -> Result<VValue, String> {
         match expr {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::Var(name) => self.eval_var(name),
-            Expr::Object(entries) => {
-                let mut obj = BTreeMap::new();
-                for entry in entries {
-                    match entry {
-                        ObjEntry::Prop(k, e) => {
-                            let v = self.eval(e, host)?;
-                            obj.insert(k.clone(), v);
-                        }
-                        ObjEntry::Spread(e) => match self.eval(e, host)? {
-                            VValue::Object(m) => { for (k, v) in m { obj.insert(k, v); } }
-                            other => return Err(format!("cannot spread {} into an object", other.type_name())),
-                        },
-                    }
-                }
-                Ok(VValue::Object(obj))
-            }
-            Expr::Array(items) => {
-                let mut v = Vec::with_capacity(items.len());
-                for e in items { v.push(self.eval(e, host)?); }
-                Ok(VValue::Array(v))
-            }
-            Expr::Interp(parts) => {
-                let mut s = String::new();
-                for p in parts {
-                    match p {
-                        InterpPart::Lit(l) => s.push_str(l),
-                        InterpPart::Expr(e) => s.push_str(&self.eval(e, host)?.to_display()),
-                    }
-                }
-                Ok(VValue::String(s))
-            }
-            Expr::Concat(list) => {
-                let mut s = String::new();
-                for e in list { s.push_str(&self.eval(e, host)?.to_display()); }
-                Ok(VValue::String(s))
-            }
+            Expr::Object(entries) => self.eval_object(entries, host),
+            Expr::Array(items) => self.eval_array(items, host),
+            Expr::Interp(parts) => self.eval_interp(parts, host),
+            Expr::Concat(list) => self.eval_concat(list, host),
             Expr::Format(e) => Ok(VValue::String(self.eval(e, host)?.to_display())),
-            Expr::Unary(op, e) => {
-                let v = self.eval(e, host)?;
-                match op {
-                    UnOp::Not => Ok(VValue::Boolean(!truthy(&v)?)),
-                    UnOp::Neg => match v {
-                        VValue::Integer(i) => i.checked_neg().map(VValue::Integer).ok_or_else(|| "integer overflow".to_string()),
-                        VValue::IndexVar(i) => i.checked_neg().map(VValue::IndexVar).ok_or_else(|| "integer overflow".to_string()),
-                        VValue::Float(f) => Ok(VValue::Float(-f)),
-                        other => Err(format!("cannot negate {}", other.type_name())),
-                    },
-                }
-            }
+            Expr::Unary(op, e) => self.eval_unary(*op, e, host),
             Expr::Binary(op, l, r) => self.eval_binary(*op, l, r, host),
             Expr::IfExpr(c, a, b) => {
                 let cv = self.eval(c, host)?;
@@ -2245,8 +2340,91 @@ impl Interp {
         }
     }
 
-    fn eval_var(&self, name: &str) -> Result<VValue, String> {
-        if let Some(v) = self.lookup(name) { return Ok(v.clone()); }
+    // The larger arms are functions of their own: `eval_inner`'s frame is on
+    // the stack once for every expression around the one being evaluated.
+
+    #[inline(never)]
+    fn eval_object(&mut self, entries: &[ObjEntry], host: &mut dyn Host) -> Result<VValue, String> {
+        let mut obj = BTreeMap::new();
+        let mut size = 0;
+        for entry in entries {
+            match entry {
+                ObjEntry::Prop(k, e) => {
+                    let v = self.eval(e, host)?;
+                    self.grow(&mut size, &v)?;
+                    obj.insert(k.clone(), v);
+                }
+                ObjEntry::Spread(e) => match self.eval(e, host)? {
+                    VValue::Object(m) => {
+                        for (k, v) in m {
+                            self.grow(&mut size, &v)?;
+                            obj.insert(k, v);
+                        }
+                    }
+                    other => return Err(format!("cannot spread {} into an object", other.type_name())),
+                },
+            }
+        }
+        Ok(VValue::Object(obj))
+    }
+
+    #[inline(never)]
+    fn eval_array(&mut self, items: &[Expr], host: &mut dyn Host) -> Result<VValue, String> {
+        let mut v = Vec::with_capacity(items.len());
+        let mut size = 0;
+        for e in items {
+            let x = self.eval(e, host)?;
+            self.grow(&mut size, &x)?;
+            v.push(x);
+        }
+        Ok(VValue::Array(v))
+    }
+
+    #[inline(never)]
+    fn eval_interp(&mut self, parts: &[InterpPart], host: &mut dyn Host) -> Result<VValue, String> {
+        let mut s = String::new();
+        for p in parts {
+            match p {
+                InterpPart::Lit(l) => s.push_str(l),
+                InterpPart::Expr(e) => s.push_str(&self.eval(e, host)?.to_display()),
+            }
+            if s.len() > MAX_VALUE_BYTES { return Err("text too long".to_string()); }
+        }
+        self.charge(s.len())?;
+        Ok(VValue::String(s))
+    }
+
+    #[inline(never)]
+    fn eval_concat(&mut self, list: &[Expr], host: &mut dyn Host) -> Result<VValue, String> {
+        let mut s = String::new();
+        for e in list {
+            s.push_str(&self.eval(e, host)?.to_display());
+            if s.len() > MAX_VALUE_BYTES { return Err("text too long".to_string()); }
+        }
+        self.charge(s.len())?;
+        Ok(VValue::String(s))
+    }
+
+    #[inline(never)]
+    fn eval_unary(&mut self, op: UnOp, e: &Expr, host: &mut dyn Host) -> Result<VValue, String> {
+        let v = self.eval(e, host)?;
+        match op {
+            UnOp::Not => Ok(VValue::Boolean(!truthy(&v)?)),
+            UnOp::Neg => match v {
+                VValue::Integer(i) => i.checked_neg().map(VValue::Integer).ok_or_else(|| "integer overflow".to_string()),
+                VValue::IndexVar(i) => i.checked_neg().map(VValue::IndexVar).ok_or_else(|| "integer overflow".to_string()),
+                VValue::Float(f) => Ok(VValue::Float(-f)),
+                other => Err(format!("cannot negate {}", other.type_name())),
+            },
+        }
+    }
+
+    #[inline(never)]
+    fn eval_var(&mut self, name: &str) -> Result<VValue, String> {
+        if let Some(v) = self.lookup(name).cloned() {
+            self.charge(v.measure().0)?;
+            return Ok(v);
+        }
         if let Some((_, f)) = self.functions.get(name) {
             return Ok(VValue::Handler(Handler::Func(f.clone())));
         }
@@ -2261,6 +2439,7 @@ impl Interp {
         }
     }
 
+    #[inline(never)]
     fn field_value(&mut self, t: VValue, name: &str, host: &mut dyn Host) -> Result<VValue, String> {
         match t {
             VValue::Object(map) => Ok(map.get(name).cloned().unwrap_or(VValue::None)),
@@ -2274,6 +2453,7 @@ impl Interp {
         }
     }
 
+    #[inline(never)]
     fn index_value(&mut self, t: VValue, key: &Expr, host: &mut dyn Host) -> Result<VValue, String> {
         // A bare identifier key that is not a variable means the key NAME.
         let name_container = matches!(t, VValue::Object(_) | VValue::Ref(_));
@@ -2317,6 +2497,7 @@ impl Interp {
         }
     }
 
+    #[inline(never)]
     fn eval_binary(&mut self, op: BinOp, l: &Expr, r: &Expr, host: &mut dyn Host) -> Result<VValue, String> {
         // Short-circuit logic first.
         if op == BinOp::And {
@@ -2333,10 +2514,21 @@ impl Interp {
         }
         let lv = self.eval(l, host)?;
         let rv = self.eval(r, host)?;
+        self.combine(op, lv, rv)
+    }
+
+    /// `lv op rv`, for all but `and` and `or`. Not part of `eval_binary`,
+    /// which is on the stack once for each operator in a long sum.
+    #[inline(never)]
+    fn combine(&mut self, op: BinOp, lv: VValue, rv: VValue) -> Result<VValue, String> {
         match op {
             BinOp::Eq => Ok(VValue::Boolean(values_equal(&lv, &rv))),
             BinOp::Ne => Ok(VValue::Boolean(!values_equal(&lv, &rv))),
-            BinOp::Add => self.add_values(lv, rv),
+            BinOp::Add => {
+                let v = self.add_values(lv, rv)?;
+                self.grow(&mut 0, &v)?;
+                Ok(v)
+            }
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => self.arith(op, &lv, &rv),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let ord = match (&lv, &rv) {
@@ -2423,12 +2615,16 @@ impl Interp {
 
     fn eval_args(&mut self, args: &[Arg], host: &mut dyn Host) -> Result<Vec<CallArg>, String> {
         let mut out = Vec::with_capacity(args.len());
+        let mut size = 0;
         for a in args {
-            out.push(CallArg { name: a.name.clone(), value: self.eval(&a.value, host)? });
+            let value = self.eval(&a.value, host)?;
+            self.grow(&mut size, &value)?;
+            out.push(CallArg { name: a.name.clone(), value });
         }
         Ok(out)
     }
 
+    #[inline(never)]
     fn eval_call(&mut self, name: &str, args: &[Arg], host: &mut dyn Host) -> Result<VValue, String> {
         self.tick(0)?;
         let evaluated = self.eval_args(args, host)?;
@@ -2468,6 +2664,7 @@ impl Interp {
         if self.frames.len() >= MAX_CALL_DEPTH {
             return Err("call depth limit exceeded".to_string());
         }
+        self.room_for(args.iter().map(|a| a.measure().0).sum())?;
         let mut scope: BTreeMap<String, Binding> = BTreeMap::new();
         let mut it = args.into_iter();
         for p in &f.params {
@@ -2530,6 +2727,7 @@ impl Interp {
         }
     }
 
+    #[inline(never)]
     fn eval_add(&mut self, kind: &str, args: &[Arg], host: &mut dyn Host) -> Result<VValue, String> {
         self.tick(0)?;
         if !host.is_element_kind(kind) {
@@ -2576,6 +2774,7 @@ impl Interp {
         host.add_element(kind, &def, &named, &snapshot)
     }
 
+    #[inline(never)]
     fn eval_method(&mut self, target: &Expr, name: &str, args: &[Arg], host: &mut dyn Host) -> Result<VValue, String> {
         self.tick(0)?;
         let evaluated = self.eval_args(args, host)?;

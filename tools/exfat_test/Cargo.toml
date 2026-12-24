@@ -1,0 +1,15 @@
+[package]
+name = "exfat_test"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A host program, not part of the kernel's build (as tools/mkimage). Run it
+# with tools/exfat_test/run.sh.
+[workspace]
+
+[profile.dev]
+opt-level = 2
+
+[dependencies]
+spin = "0.9"

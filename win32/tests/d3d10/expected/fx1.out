@@ -1,0 +1,230 @@
+D3D10CreateDevice: 0x0
+wrong SDK version: 0x80070057
+ID3D10Multithread: 0x0
+protected: 1
+IDXGIDevice: 0x0
+its adapter: 0x0
+the adapter's factory: 0x0
+half an effect: 0x80004005
+D3D10CreateEffectFromMemory: 0x0
+child 0, buffers 2 + 0, variables 25 + 0, techniques 2
+buffer 0:
+  $Globals: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type cbuffer: class 4, type 26, elements 0, members 1, 0x0, packed 4, unpacked 16, stride 16
+buffer 1:
+  PerObject: semantic (null), flags 4, annotations 0, offset 0, bind point 2
+    type cbuffer: class 4, type 26, elements 0, members 8, 0x0, packed 260, unpacked 304, stride 304
+variable 0:
+  gain: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type float: class 0, type 3, elements 0, members 0, 1x1, packed 4, unpacked 4, stride 16
+variable 1:
+  world: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type float4x4: class 3, type 3, elements 0, members 0, 4x4, packed 64, unpacked 64, stride 64
+variable 2:
+  view: semantic (null), flags 0, annotations 0, offset 64, bind point 0
+    type float4x4: class 2, type 3, elements 0, members 0, 4x4, packed 64, unpacked 64, stride 64
+variable 3:
+  tint: semantic (null), flags 0, annotations 3, offset 128, bind point 0
+    type float4: class 1, type 3, elements 0, members 0, 1x4, packed 16, unpacked 16, stride 16
+    annotation UIName (flags 2): "Tint"
+    annotation UIMin (flags 2): 3f000000 0 0 0
+    annotation q (flags 2): 1 2 3 4
+variable 4:
+  lights: semantic (null), flags 0, annotations 0, offset 144, bind point 0
+    type float3: class 1, type 3, elements 3, members 0, 1x3, packed 36, unpacked 44, stride 16
+variable 5:
+  swap: semantic (null), flags 0, annotations 0, offset 188, bind point 0
+    type bool: class 0, type 1, elements 0, members 0, 1x1, packed 4, unpacked 4, stride 16
+variable 6:
+  count: semantic (null), flags 0, annotations 0, offset 192, bind point 0
+    type int: class 0, type 2, elements 0, members 0, 1x1, packed 4, unpacked 4, stride 16
+variable 7:
+  small: semantic (null), flags 0, annotations 0, offset 208, bind point 0
+    type float3x2: class 3, type 3, elements 2, members 0, 3x2, packed 48, unpacked 60, stride 32
+variable 8:
+  nested: semantic (null), flags 0, annotations 0, offset 272, bind point 0
+    type <unnamed>: class 5, type 0, elements 2, members 2, 0x0, packed 24, unpacked 28, stride 16
+      member a, semantic (null)
+        type float: class 0, type 3, elements 0, members 0, 1x1, packed 4, unpacked 4, stride 16
+      member b, semantic FOO
+        type float2: class 1, type 3, elements 0, members 0, 1x2, packed 8, unpacked 8, stride 16
+variable 9:
+  tex: semantic DIFFUSE, flags 0, annotations 0, offset 0, bind point 0
+    type Texture2D: class 4, type 7, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 10:
+  pair: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type Texture2D: class 4, type 7, elements 2, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 11:
+  smooth: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type SamplerState: class 4, type 10, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 12:
+  sharp: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type SamplerState: class 4, type 10, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 13:
+  plain: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type SamplerState: class 4, type 10, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 14:
+  over: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type BlendState: class 4, type 24, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 15:
+  off: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type BlendState: class 4, type 24, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 16:
+  nodepth: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type DepthStencilState: class 4, type 23, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 17:
+  mark: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type DepthStencilState: class 4, type 23, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 18:
+  marked: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type DepthStencilState: class 4, type 23, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 19:
+  solid: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type RasterizerState: class 4, type 22, elements 2, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 20:
+  target: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type RenderTargetView: class 4, type 30, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 21:
+  depth: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type DepthStencilView: class 4, type 31, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 22:
+  note: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type String: class 4, type 4, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 23:
+  shared_vs: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type VertexShader: class 4, type 16, elements 2, members 0, 0x0, packed 0, unpacked 0, stride 0
+variable 24:
+  streamer: semantic (null), flags 0, annotations 0, offset 0, bind point 0
+    type GeometryShader: class 4, type 21, elements 0, members 0, 0x0, packed 0, unpacked 0, stride 0
+technique Main: passes 8, annotations 1
+    annotation order (flags 2): 3 0 0 0
+  pass Colour: annotations 1, signature yes 148, stencil 0, mask ffffffff, factor 0 0 0 0
+    annotation what (flags 2): "plain"
+    VS: 0x0, valid 1, index 0, inline 1, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1052 bytes, in 3, out 1, SO (null)
+  pass Texture: annotations 0, signature yes 148, stencil 0, mask 0, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1392 bytes, in 3, out 1, SO (null)
+  pass Two: annotations 0, signature yes 148, stencil 0, mask 0, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1336 bytes, in 3, out 1, SO (null)
+  pass Blend: annotations 0, signature yes 148, stencil 0, mask ffffffff, factor 0 0.5 0 1
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1052 bytes, in 3, out 1, SO (null)
+  pass Vars: annotations 0, signature yes 148, stencil 0, mask ffffffff, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1176 bytes, in 3, out 1, SO (null)
+  pass Shrink: annotations 0, signature yes 148, stencil 0, mask 0, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 1, 872 bytes, in 3, out 3, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1052 bytes, in 3, out 1, SO (null)
+  pass Mark: annotations 0, signature yes 148, stencil 5, mask 0, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 1, 872 bytes, in 3, out 3, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1052 bytes, in 3, out 1, SO (null)
+  pass Marked: annotations 0, signature yes 148, stencil 5, mask 0, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+    PS: 0x0, valid 1, index 0, inline 1, 1392 bytes, in 3, out 1, SO (null)
+technique Other: passes 1, annotations 0
+  pass (null): annotations 0, signature yes 148, stencil 0, mask 0, factor 0 0 0 0
+    VS: 0x0, valid 1, index 1, inline 0, 1500 bytes, in 3, out 3, SO (null)
+    GS: 0x0, valid 1, index 0, inline 0, 1500 bytes, in 3, out 3, SO SV_Position.xyzw; COLOR.xy; TEXCOORD0.xy
+    PS: 0x0, valid 1, index 0, inline 0, 0 bytes, in 0, out 0, SO (null)
+--- values
+gain: 2, 2, -1
+SetInt: 0x0
+  3
+SetBool: 0x0
+  -1
+count SetFloat 4.75: 0x0
+  4
+swap from 0.5: 1, -1
+swap off: 0
+lights SetFloatVectorArray: 0x0
+  4 5 6, 8 9 0
+  raw 1 2 3 / 4 / 9
+lights[2] SetFloatVector: 0x0
+  lights: semantic (null), flags 0, annotations 0, offset 176, bind point 0
+    type float3: class 1, type 3, elements 0, members 0, 1x3, packed 12, unpacked 12, stride 16
+  raw 9 8 7
+small SetMatrixArray: 0x0
+  raw 1 5 9 / 2 6 10
+  1 2 6 7 / 5 6 / 9 10 / 0
+view: 1 5 9 13
+  raw 1 5
+  b: semantic FOO, flags 0, annotations 0, offset 292, bind point 0
+    type float2: class 1, type 3, elements 0, members 0, 1x2, packed 8, unpacked 8, stride 16
+  b: semantic FOO, flags 0, annotations 0, offset 292, bind point 0
+    type float2: class 1, type 3, elements 0, members 0, 1x2, packed 8, unpacked 8, stride 16
+parent buffer valid: 0x1
+note: hello
+--- what isn't there
+valid: 0x0
+GetDesc: 0x80004005
+AsMatrix valid: 0x0
+SetMatrix: 0x80004005
+a scalar as a texture: 0x0
+technique: 0x0
+buffer: 0x0
+semantic: 0x1
+--- states
+over: 0x0
+  0, 1 0, 5 6 1, 5 6 1, f 7
+smooth: 0x0
+  15, 1 2 1, 0, 16, 1, 0 0 0 0, 0 3.40282e+38
+sharp: 0x0
+  0, 4 1 1, 0, 16, 1, 1 0 0.5 1, 0 3.40282e+38
+plain: 0x0
+  0, 1 1 1, 0, 16, 1, 0 0 0 0, 0 3.40282e+38
+solid[1]: 0x0
+  2 1 0, -3 0 0, 1 0 0 0
+nodepth: 0x0
+  0 1 2, 0 3 ff, 1 1 1 8, 1 1 1 2
+--- helpers
+sizeof mask: 0x4c
+EnableCapture: 0x0
+EnableCapture, too many: 0x80070057
+  0 1 14 0
+union 1e, intersection 8, difference 16
+ComputeStateBlockMask: 0x0
+  VS 1, GS 1, PS 1, textures 3, samplers 1, VS buffers 4, PS buffers 4, blend 0
+D3D10CreateStateBlock: 0x0
+Capture: 0x0
+Apply: 0x0
+  viewport 1 2 3 4, topology 3, pixel shader back, sampler back
+D3D10GetInputSignatureBlob: 0x0
+  148 bytes, checksum 16352276f08dfe054b65c44f555b6e83
+D3D10GetShaderDebugInfo: 0x80004005
+profiles: vs_4_0 gs_4_0 ps_4_0
+--- a pool
+child without its pool: 0x80004005
+D3D10CreateEffectPoolFromMemory: 0x0
+IsPool: 1
+child 1: 0x0
+child 2: 0x0
+set in one: 0x0
+pooled: 1
+seen in the other: 0.25 0.5 0.75 1
+Apply: 0x0
+Apply (stream output): 0x0
+  -0.650 0.590 0.500 1.000 | 1 0 | 0 0
+  0.790 0.750 0.500 1.000 | 0 1 | 1 0
+  0.950 -0.690 0.500 1.000 | 0 0 | 1 1
+--- drawn
+CreateInputLayout from the pass: 0x0
+pass Colour: as Direct3D 11, drawn
+pass Texture: as Direct3D 11, drawn
+pass Two: as Direct3D 11, drawn
+pass Blend: as Direct3D 11, drawn
+pass Vars: as Direct3D 11, drawn
+pass Shrink: as Direct3D 11, drawn
+pass Mark: as Direct3D 11, drawn
+pass Marked: as Direct3D 11, drawn
+effect's references left: 0
+passed

@@ -255,12 +255,18 @@ pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
 
 /// A new stream, added to the mixer. None for a format it doesn't take.
 pub fn open_stream(rate: u32, channels: u16, bits: u16) -> Option<Arc<Stream>> {
+    open_stream_with(rate, channels, bits, 250)
+}
+
+/// The same, with room for about `ms` of sound (open_stream has 250): for
+/// one whose filler may wait longer than that for its turn on a CPU.
+pub fn open_stream_with(rate: u32, channels: u16, bits: u16, ms: usize) -> Option<Arc<Stream>> {
     if !(1000..=192_000).contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
         return None;
     }
     let frame = channels as usize * bits as usize / 8;
-    // About 250 ms, at least 8 KiB.
-    let cap = ((rate as usize / 4) * frame).max(8192) / frame * frame;
+    // At least 8 KiB.
+    let cap = ((rate as usize * ms / 1000) * frame).max(8192) / frame * frame;
     let s = Arc::new(Stream {
         state: Mutex::new(StreamState {
             rate,

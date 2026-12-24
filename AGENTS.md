@@ -31,8 +31,15 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
 
 - The kernel currently builds with about 21 warnings. Don't treat them as
   failures, and don't add new ones.
-- There is no host-side unit test suite: `cargo test` doesn't apply to the
-  bare-metal target. Runtime verification is a QEMU boot to the desktop:
+- The kernel's parsers (disks, PE images, fonts, GIF, INF, registry, VSH and
+  more) have host-side tests: `bash tools/hosttests/run.sh test` takes
+  seconds, and `run.sh` alone also fuzzes and reports coverage. Run it after
+  changing a file listed in `tools/hosttests/src/targets.rs`, and
+  `bash tools/fscrash/run.sh quick` (power cuts, about a minute) after changing
+  `src/fs`. After changing how accounts or owners are loaded or saved:
+  `python3 tools/accounts_test/run.py KERNEL.img OUTDIR`.
+  `cargo test` doesn't apply to the kernel itself.
+- Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after
   `bash tools/package_release.sh`). This is slow, so run it only when a change
   affects boot or runtime behaviour.
@@ -64,6 +71,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   - device model, PCI, hot-plug, power → `HAL_DESIGN.md`
   - overall vision, Security/Performance modes → `VEILOS_DESIGN.md`
   - native app ABI → `NATIVE_ABI_DESIGN.md`
+  - online updates, the boot selector, release signing → `UPDATE_DESIGN.md`
   - what's left for v1 → `V1_CHECKLIST.md` (update its row when a change
     finishes or alters one)
 - Syscall numbers and layouts shared by the kernel and `ntdll.dll` live in

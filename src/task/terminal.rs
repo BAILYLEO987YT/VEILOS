@@ -812,7 +812,9 @@ pub fn save_kernel_log_now(why: &str) {
     crate::serial_println!("[NTOS] the kernel log is saved {}", why);
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(DRIVER_LOAD_LOG, text.as_bytes()) {
-        Ok(()) => crate::fs::block::flush_all(),
+        Ok(()) => {
+            crate::fs::block::flush_all();
+        }
         Err(e) => crate::serial_println!("[NTOS] {} not saved: {:?}", DRIVER_LOAD_LOG, e),
     }
 }
@@ -889,7 +891,7 @@ const LOCAL_ONLY: &[&str] = &[
     "USERADD", "USERDEL", "USERMOD", "USERS", "PASSWD", "UNLOCK", "GUEST", "LOGOUT", "MODE", "KEYS", "VAULT",
     "PKG", "CHOWN", "GRANT", "ELEVATE", "SIGNIN", "FIREWALL",
     // Admin tasks: with an admin signed in, a peer would run these as them.
-    "DRIVER", "INSTALL", "UPDATE", "CRASH", "WIFI",
+    "DRIVER", "INSTALL", "UPDATE", "CRASH", "WIFI", "VOLUME", "RECOVERY",
     // A paired node is trusted by this one, not by the others it is paired with.
     "EXEC", "DFSGET", "DFSPUT",
     // These go on after the command, and report to a terminal here.
@@ -925,7 +927,7 @@ pub const COMMANDS: &[&str] = &[
     "INSTALL", "DRIVER", "USB", "DEVICES", "FREE", "NET", "PEERS", "DIAG", "PING", "EXEC",
     "DFSGET", "DFSPUT", "MODE", "WIFI", "DMESG", "REBOOT", "RESTART", "BATTERY", "BRIGHTNESS", "CRASH", "SYSPROF",
     "SAMPLE", "OPEN", "THREADS", "BROKER", "CHECKPOINT", "MESH_OFFLOAD_APPROVE",
-    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP",
+    "MESH_OFFLOAD_DENY", "OFFLOAD", "CAPSULE", "SHELL", "APPLOG", "APPUI", "MESH", "FIREWALL", "ZIP", "UNZIP", "VOLUME", "RECOVERY",
 ];
 
 /// MESH: this node's identity, pairing, and the paired list
@@ -1445,6 +1447,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from("VEILOS shell commands (type them in any case):"));
             history.push(String::from(" Files:   LS [path]  CAT [file]  HEAD [file]  MKDIR [dir]  CP [from] [to]  RM [file]  PWD"));
             history.push(String::from("          ZIP <archive> <file or folder>...  UNZIP [-L|-T|-O] <archive> [folder]"));
+            history.push(String::from(" Disks:   VOLUME  VOLUME <path> WRITE ON|OFF  (exFAT sticks; administrators)"));
             history.push(String::from(" Procs:   PS  KILL [pid]  CAPS [pid]"));
             history.push(String::from(" HW:      DEVICES  USB  INSTALL  UPDATE  DISPLAYS  SLOTS  WORKERS  GPUTEST  SOUND [volume|TEST|OUTPUT]  BT [SCAN|PAIR|PLAY|STOP]  CPU  RUN"));
             history.push(String::from(" Apps:    PKG [LIST]  PKG INFO|INSTALL <file.vpk>  PKG REMOVE <app id> [ALL]  PKG FORGET <app id>"));
@@ -1462,6 +1465,7 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             history.push(String::from(" Wi-Fi:   WIFI [STATUS|UP|SCAN]"));
             history.push(String::from(" Power:   REBOOT  REBOOT [ACPI|CF9|KBD|TRIPLE]  (one reset method, to check a machine)"));
             history.push(String::from("          SLEEP  (S3; the power button wakes)  SLEEP STATUS  BATTERY  BRIGHTNESS [5-100]"));
+            history.push(String::from("          RECOVERY  RECOVERY SAFE  (restart in safe mode)  RECOVERY DRIVERS  RECOVERY DRIVER <name> ON|OFF"));
             history.push(String::from(" Mesh:    PING [ip]  EXEC [id/alias] [cmd] [args]  DFSGET [id/alias] [path] [local]  DFSPUT [local] [id/alias] [path]  (see PEERS for aliases like peer1)"));
             history.push(String::from("          MESH [STATUS]  MESH PAIR [peerN|ip]  MESH PAIR CONFIRM|CANCEL  MESH PAIRED  MESH UNPAIR [fingerprint]  MESH RESET  MESH SYNC [ON|OFF]"));
             history.push(String::from("          MESH ROLE [role] [node]  MESH SHARE [ASK|ALL|OFF]  MESH GAIN [ANY|percent]  MESH ALLOW [app id] [ONCE]  MESH DENY <app id>"));
@@ -1907,26 +1911,31 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
 
         // -----| distribution / update |-----
         "UPDATE" => {
+            // Online (sys/update): CHECK, DOWNLOAD, APPLY, CANCEL.
             // UPDATE <DISK>: upgrade the VEILOS installed on another disk
             // from this one, keeping its users and data (install.rs).
-            // UPDATE STATUS: how far that is (the installer's status), and
-            // UPDATE alone: the disks it could update. CHECK, APPLY and
-            // ENROLL-LTS once claimed to check, apply and subscribe to an
-            // update channel with nothing behind them; they now say so.
+            // UPDATE STATUS: how far either is, and UPDATE alone: what there
+            // is and the disks it could update.
+            use crate::sys::update;
             let admin = users::authorize(Action::AdminTask).is_ok();
+            let begun = |r: Result<(), String>, what: &str| match r {
+                Ok(()) => alloc::format!("{} UPDATE STATUS shows how far it is.", what),
+                Err(e) => alloc::format!("UPDATE: {}", e),
+            };
+            let said = |r: Result<String, String>| r.unwrap_or_else(|e| alloc::format!("UPDATE: {}", e));
             match parts.get(1).copied() {
-                Some("CHECK" | "APPLY" | "ENROLL-LTS") => {
-                    history.extend(wrap_lines(
-                        "UPDATE: there is no update server yet, so VEILOS can't check for, download or apply an update \
-                         by itself. To update, download a newer VEILOS, start it (from a stick), and run UPDATE <disk> \
-                         there; UPDATE alone lists the disks it can update.",
-                    ));
-                }
                 Some("STATUS") => {
+                    for l in update::status() {
+                        history.extend(wrap_lines(&l));
+                    }
                     let s = crate::sys::install::state();
-                    if s.is_empty() { history.push(String::from("  No install or update has run.")) } else { history.extend(wrap_lines(&s)) }
+                    if !s.is_empty() { history.extend(wrap_lines(&alloc::format!("INSTALL or UPDATE <disk>: {}", s))) }
                 }
                 Some(_) if !admin => history.push(String::from("UPDATE: administrators only")),
+                Some("CHECK") => history.extend(wrap_lines(&begun(update::check(), "Looking for a newer VEILOS."))),
+                Some("DOWNLOAD") => history.extend(wrap_lines(&begun(update::download(), "Downloading. Nothing is installed until UPDATE APPLY."))),
+                Some("APPLY") => history.extend(wrap_lines(&said(update::schedule()))),
+                Some("CANCEL") => history.extend(wrap_lines(&said(update::cancel()))),
                 Some(disk) => match crate::sys::install::start_update(disk) {
                     Ok(()) => {
                         history.extend(wrap_lines(&alloc::format!(
@@ -1937,7 +1946,9 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     Err(e) => history.extend(wrap_lines(&alloc::format!("UPDATE: {}", e))),
                 },
                 None => {
-                    history.push(String::from("  Upgrade the VEILOS installed on another disk to this build."));
+                    history.push(String::from("  Update this VEILOS from the internet: UPDATE CHECK, then DOWNLOAD, then"));
+                    history.push(String::from("  APPLY (at the next start). UPDATE CANCEL throws a download away."));
+                    history.push(String::from("  Or upgrade the VEILOS installed on another disk to this build."));
                     history.push(String::from("  Keeps its users, home folders, Wi-Fi networks and settings. Disks:"));
                     let t = crate::sys::install::update_targets();
                     if t.is_empty() {
@@ -2615,8 +2626,37 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                     history.extend(t);
                     history.push(String::from("  Usage: INSTALL <disk> ERASE   (e.g. INSTALL D2 ERASE)"));
                     history.push(String::from("         INSTALL STATUS"));
+                    history.push(String::from("  Or in a window: Install VEILOS, in Search and Settings > System."));
                 }
             }
+        }
+        "VOLUME" => {
+            // VOLUME: what is mounted. VOLUME <path> WRITE ON|OFF: let an
+            // exFAT stick be written to, until then (fs/volume_writes.rs).
+            use crate::fs::volume_writes;
+            let done = match (typed.get(1), parts.get(2).copied(), parts.get(3).copied()) {
+                (None, ..) => {
+                    history.extend(volume_writes::describe());
+                    history.push(String::from("  Usage: VOLUME <path> WRITE ON|OFF   (exFAT only)"));
+                    return;
+                }
+                (Some(p), Some("WRITE"), Some(on @ ("ON" | "OFF"))) => {
+                    let path = normalize_path(p);
+                    if on == "ON" {
+                        users::authorize(Action::AdminTask)
+                            .map_err(String::from)
+                            .and_then(|_| volume_writes::turn_on(&path))
+                            .map(|p| alloc::format!("{} can be written to now. Before unplugging it: VOLUME {} WRITE OFF", p, p))
+                    } else {
+                        // Anyone may: it only takes rights away.
+                        volume_writes::turn_off(&path).map(|p| alloc::format!("{} is read-only again: safe to unplug", p))
+                    }
+                }
+                _ => Err(String::from("usage: VOLUME <path> WRITE ON|OFF")),
+            };
+            let line = done.unwrap_or_else(|e| e);
+            crate::serial_println!("[VOLUME] {}", line);
+            history.extend(wrap_lines(&alloc::format!("VOLUME: {}", line)));
         }
         "DRIVER" => {
             // Windows kernel drivers (ntos, WDDM_DESIGN.md W1).
@@ -3054,8 +3094,14 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
             // DMESG SAVE <path>: all of it to a file, to take off the machine.
             if parts.get(1).copied() == Some("SAVE") {
                 let path = typed.get(2).map(|p| normalize_path(p)).unwrap_or_else(|| String::from("/dmesg.txt"));
+                if !may(&path, Op::Write, history) { return; }
                 let text = crate::sys::klog::text();
-                match crate::fs::vfs::VFS.write_file(&path, text.as_bytes()) {
+                let fresh = VFS.stat(&path).is_none();
+                let saved = VFS.write_file(&path, text.as_bytes());
+                if fresh && saved.is_ok() {
+                    crate::security::access::note_created(crate::security::access::session_uid(), &path);
+                }
+                match saved {
                     Ok(()) => history.push(alloc::format!("DMESG: {} bytes saved to {}", text.len(), path)),
                     Err(e) => history.push(alloc::format!("DMESG SAVE: {:?}", e)),
                 }
@@ -3100,6 +3146,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 }
             }
         }
+        // Failed starts, safe mode, drivers turned off (sys/recovery).
+        "RECOVERY" => crate::sys::recovery::terminal(&typed[1..], history),
         "REBOOT" | "RESTART" => {
             // Saves like power-off, then resets (power.rs). A method name
             // tries only that one, then the triple fault.

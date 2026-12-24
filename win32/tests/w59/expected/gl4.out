@@ -1,0 +1,34 @@
+version at least 2.1: yes
+GLSL at least 1.20: yes
+an undeclared name: refused, the log names it: yes
+a syntax error: refused, the log names it: yes
+a wrong type: refused, the log names it: yes
+a missing function: refused, the log names it: yes
+varyings that differ: refused
+using it: 0x502
+active uniforms: 3
+v[0]: length 4, 3 of 0x8b51
+a uniform read back: 0.25 0.50 0.75 1.00
+the wrong glUniform: 0x502
+location -1: 0x0
+samples passed: 1728
+through a pixel buffer: 255 255 255
+past its end: 0x502
+a smooth point: covers what it should
+a smooth triangle: covers what it should
+errors left: 0x0
+panel 0 (per-pixel lighting): ok
+panel 1 (loops and derivatives): ok
+panel 2 (cube maps): ok
+panel 3 (3D textures and wrapping): ok
+panel 4 (combiners): ok
+panel 5 (sprites, fog and highlights): ok
+panel 6 (shadow map): ok
+panel 7 (stencil and blending): ok
+panel 8 (uniforms and attributes): ok
+panel 9 (vertex textures and bones): ok
+panel 10 (compressed and sRGB): ok
+panel 11 (lists and sides): ok
+panel 12 (smooth lines): ok
+panel 13 (stippled lines): ok
+errors at the end: 0x0

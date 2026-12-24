@@ -1,0 +1,27 @@
+version at least 3.1: yes
+extensions one by one: yes
+samples 4: yes, colour attachments 8: yes, blocks of 16384: yes
+changing a mapped buffer: 0x0
+unmapped: 1
+copied: 1.5 -2.5
+mapping past the end: 0x501
+an empty framebuffer: 0x8cd7
+clearing it: 0x506
+blocks that differ: refused
+a format with alpha: yes
+set: 1
+current: 1
+alpha bits: 8, cleared: 51, blended: 92 82 122 51, drawn: 10 40, copied: 10 40, error 0x0
+errors left: 0x0
+uniform block: 256 bytes, rot at 144
+transform feedback: 13 of 14 primitives; vertex 5: -0.791 -0.612 0.000 1.150, 0.194 0.984 0.040
+panel 0 (float target): ok
+panel 1 (several targets): ok
+panel 2 (multisampling): ok
+panel 3 (array textures): ok
+panel 4 (instances and blocks): ok
+panel 5 (transform feedback): ok
+panel 6 (texture formats): ok
+panel 7 (conditions and depth): ok
+panel 8 (interpolation and blits): ok
+errors at the end: 0x0

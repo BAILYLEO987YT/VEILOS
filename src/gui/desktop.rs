@@ -1525,7 +1525,10 @@ impl DesktopBackground {
                     crate::serial_println!("[DESKTOP] Successfully read wallpaper file, {} bytes.", data.len());
                     let upper = path.to_uppercase();
                     if upper.ends_with(".GIF") {
-                        if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&data) {
+                        if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&data, crate::mm::allocator::heap_size() / 16) {
+                            if !decoded.complete {
+                                crate::serial_println!("[DESKTOP] {}: only its first {} frames fit in memory", path, decoded.frames.len());
+                            }
                             self.wallpaper_path = Some(path.clone());
                             self.frame_count = decoded.frames.len() as u32;
                             self.is_animated = self.frame_count > 1;
@@ -2885,6 +2888,7 @@ pub fn session_started(name: &str, how: &str) {
     crate::gui::personal::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
+    crate::security::access::show_warnings(name);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Login(String::from(name)));
 }
@@ -2974,6 +2978,7 @@ pub fn sign_out() {
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
+    crate::nt::raw_input::forget();
 }
 
 /// Lock the desktop from anywhere (e.g. Super+L shortcut).
@@ -2990,6 +2995,7 @@ pub fn lock_desktop() {
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+        crate::nt::raw_input::forget();
         crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
     }
 }
@@ -3106,10 +3112,14 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::log_viewer::owns(window_id) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::music_player::owns(window_id) {
+        crate::userland::music_player::MUSIC_POOL[0].lock().handle_click(x, y);
     } else if let Some(idx) = crate::userland::pdf_viewer::slot(window_id) {
         crate::userland::pdf_viewer::PDF_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::installer::owns(window_id) {
+        crate::userland::installer::INSTALLER_POOL[0].lock().handle_click(x, y);
     } else if let Some(zip) = crate::userland::zip_viewer::of(window_id) {
         zip.lock().handle_click(x, y);
     } else {
@@ -3801,10 +3811,14 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
             } else if crate::userland::log_viewer::owns(id) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::music_player::owns(id) {
+                crate::userland::music_player::MUSIC_POOL[0].lock().on_raw(key);
             } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
                 crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::installer::owns(id) {
+                crate::userland::installer::INSTALLER_POOL[0].lock().on_raw(key);
             } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
                 zip.lock().on_raw(key);
             }
@@ -3939,12 +3953,20 @@ pub fn dispatch_key(ch: char) {
                     crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
                     return;
                 }
+                if crate::userland::music_player::owns(id) {
+                    crate::userland::music_player::MUSIC_POOL[0].lock().on_key(ch);
+                    return;
+                }
                 if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
                     crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_key(ch);
                     return;
                 }
                 if crate::userland::task_manager::owns(id) {
                     crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if crate::userland::installer::owns(id) {
+                    crate::userland::installer::INSTALLER_POOL[0].lock().on_key(ch);
                     return;
                 }
                 if let Some(zip) = crate::userland::zip_viewer::of(id) {
@@ -4104,6 +4126,7 @@ pub fn paint_desktop(ms: u64) {
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+            crate::nt::raw_input::forget();
             crate::gui::login::paint(ms);
             return;
         }
@@ -4240,10 +4263,14 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
                     } else if crate::userland::log_viewer::owns(win_id) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+                    } else if crate::userland::music_player::owns(win_id) {
+                        crate::userland::music_player::MUSIC_POOL[0].lock().paint();
                     } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
                         crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if crate::userland::installer::owns(win_id) {
+                        crate::userland::installer::INSTALLER_POOL[0].lock().paint();
                     } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
                         zip.lock().paint();
                     } else if crate::native::ui::paint(win_id) {
@@ -4335,6 +4362,7 @@ pub fn paint_desktop(ms: u64) {
                 }
             }
             crate::gfx::render2d_kernel::paint_test_card_if_enabled();
+            crate::sys::recovery::paint_marker();
             // NOTE: no commit_back_buffer() or draw_cursor_hw() here.
             // gui_refresh_task does ONE commit + cursor draw after this returns.
         }

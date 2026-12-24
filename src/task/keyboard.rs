@@ -13,13 +13,14 @@ static WAKER: AtomicWaker = AtomicWaker::new();
 
 /// Called by the `main.rs` initialization routine to quickly set up the Scancode Queue.
 pub(crate) fn initialize() {
-    SCANCODE_QUEUE.try_init_once(|| ArrayQueue::new(100))
-        .expect("Keyboard Scancode_Queue already initialized");
+    // Set up already if the recovery screen was shown (sys/recovery).
+    let _ = SCANCODE_QUEUE.try_init_once(|| ArrayQueue::new(100));
 }
 
 /// Called ONLY by the specific Hardware Interrupt Handler in `interrupts.rs`.
 /// Pushes the raw scancode byte into the queue and instantly wakes the Keyboard Task.
 pub(crate) fn add_scancode(scancode: u8) {
+    crate::sys::recovery::note_key(scancode);
     if let Ok(queue) = SCANCODE_QUEUE.try_get() {
         if queue.push(scancode).is_err() {
             // Use serial_println! — println! locks VGA_WRITER which may already be

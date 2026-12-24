@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub struct Registers {
     pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64,
@@ -68,6 +68,9 @@ pub struct Process {
     /// VEILOS_MISSING_CALLS=zero in its environment: a call to an import
     /// nothing provides returns 0 (and is logged) instead of ending it.
     pub missing_calls_return_zero: core::sync::atomic::AtomicBool,
+    /// The first raw input event it may read (nt::raw_input), with bit 32 set
+    /// once it has asked for any.
+    pub raw_input_start: AtomicU64,
     /// VEILOS_TRACE_SYSCALLS=1 in its environment: its system calls are logged.
     pub trace_syscalls: core::sync::atomic::AtomicBool,
     /// VEILOS_TRACE_NET=1: only its socket calls and waits (quiet enough to
@@ -158,6 +161,7 @@ impl Process {
             unresolved_imports: Mutex::new(alloc::vec::Vec::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
+            raw_input_start: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console:     None,
             linker:      Mutex::new(None),
@@ -246,6 +250,7 @@ impl ProcessManager {
             unresolved_imports: Mutex::new(alloc::vec::Vec::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
+            raw_input_start: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console: None,
             linker: Mutex::new(None),

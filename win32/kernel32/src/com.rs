@@ -3,8 +3,9 @@
 //! -shlwapi-legacy, api-ms-win-shcore-*), hosted here until combase,
 //! shlwapi and shcore exist.
 //!
-//! COM initializes, allocates its task memory and makes GUIDs, but has no
-//! classes registered: CoCreateInstance answers REGDB_E_CLASSNOTREG, and
+//! COM initializes, allocates its task memory and makes GUIDs, but knows
+//! only the classes in CLASSES: for others CoCreateInstance answers
+//! REGDB_E_CLASSNOTREG, and
 //! programs take their fallbacks (a file dialog through GetOpenFileName,
 //! say). WinRT likewise has strings but no activatable classes.
 
@@ -45,20 +46,52 @@ pub extern "system" fn CoUninitialize() {}
 #[no_mangle]
 pub extern "system" fn OleUninitialize() {}
 
+/// The classes that live in DLLs of their own: CLSID (as in memory), DLL.
+const CLASSES: [([u8; 16], &[u8]); 2] = [
+    // CLSID_DirectInput, CLSID_DirectInput8
+    ([0xE0, 0x09, 0xE6, 0x25, 0x59, 0xB2, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0], b"dinput.dll\0"),
+    ([0xE4, 0x09, 0xE6, 0x25, 0x59, 0xB2, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0], b"dinput8.dll\0"),
+];
+
 #[no_mangle]
-pub unsafe extern "system" fn CoCreateInstance(_clsid: *const u8, _outer: usize, _ctx: u32, _iid: *const u8, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
+pub unsafe extern "system" fn CoCreateInstance(clsid: *const u8, outer: usize, ctx: u32, iid: *const u8, out: *mut usize) -> HResult {
+    if out.is_null() {
+        return E_INVALIDARG;
     }
-    REGDB_E_CLASSNOTREG
+    unsafe { *out = 0 };
+    // IID_IClassFactory, then its CreateInstance and Release.
+    let factory_iid: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    let mut f = 0usize;
+    let r = unsafe { CoGetClassObject(clsid, ctx, 0, factory_iid.as_ptr(), &mut f) };
+    if r < 0 {
+        return r;
+    }
+    unsafe {
+        let vtbl = *(f as *const *const usize);
+        let create: unsafe extern "system" fn(usize, usize, *const u8, *mut usize) -> HResult = core::mem::transmute(*vtbl.add(3));
+        let release: unsafe extern "system" fn(usize) -> u32 = core::mem::transmute(*vtbl.add(2));
+        let r = create(f, outer, iid, out);
+        release(f);
+        r
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn CoGetClassObject(_clsid: *const u8, _ctx: u32, _info: usize, _iid: *const u8, out: *mut usize) -> HResult {
-    if !out.is_null() {
-        unsafe { *out = 0 };
+pub unsafe extern "system" fn CoGetClassObject(clsid: *const u8, _ctx: u32, _info: usize, iid: *const u8, out: *mut usize) -> HResult {
+    if out.is_null() || clsid.is_null() {
+        return E_INVALIDARG;
     }
-    REGDB_E_CLASSNOTREG
+    unsafe { *out = 0 };
+    let id = unsafe { *(clsid as *const [u8; 16]) };
+    let Some((_, dll)) = CLASSES.iter().find(|c| c.0 == id) else { return REGDB_E_CLASSNOTREG };
+    unsafe {
+        let p = crate::module::GetProcAddress(crate::module::LoadLibraryA(dll.as_ptr()), b"DllGetClassObject\0".as_ptr());
+        if p == 0 {
+            return REGDB_E_CLASSNOTREG;
+        }
+        let get: unsafe extern "system" fn(*const u8, *const u8, *mut usize) -> HResult = core::mem::transmute(p);
+        get(clsid, iid, out)
+    }
 }
 
 #[no_mangle]

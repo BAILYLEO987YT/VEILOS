@@ -19,6 +19,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nt_abi::{file, status, IoStatusBlock, NtStatus, ObjectAttributes, UnicodeString};
 use spin::Mutex;
 
+use crate::security::access::Op;
+use crate::security::mode::require_access;
 use crate::fs::vfs::{FileType, VfsFile, VFS};
 
 /// A file with at least one handle open, or mapped as an image.
@@ -232,6 +234,7 @@ impl Drop for SharedFile {
 }
 
 const STATUS_NOT_SAME_DEVICE: NtStatus = 0xC000_00D4u32 as NtStatus;
+const STATUS_IO_DEVICE_ERROR: NtStatus = 0xC000_0185u32 as NtStatus;
 
 pub struct FileObject {
     /// VFS path ("/dir/file.txt"), as opened.
@@ -463,11 +466,10 @@ pub fn create_file(proc: &crate::sched::process::Process, out: u64, access: u64,
         }
         // Who owns it (security::access): opening at all needs read,
         // creating or writing write, deleting delete.
-        use crate::security::access::Op;
         let ops = [(true, Op::Read), (creates || writes, Op::Write), (deletes, Op::Delete)];
         for (needed, op) in ops {
             if needed {
-                if let Err(s) = crate::security::mode::require_access(proc, &path, op) {
+                if let Err(s) = require_access(proc, &path, op) {
                     return s;
                 }
             }
@@ -729,7 +731,10 @@ pub fn query_information(f: &FileObject, iosb: u64, out: u64, length: usize, cla
 }
 
 /// NtSetInformationFile(FileHandle, IoStatusBlock*, FileInformation*, Length, Class).
-pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
+///
+/// Any handle gets here, one opened only to read too: whether the file may be
+/// changed or deleted is decided here, by where it is now.
+pub fn set_information(proc: &crate::sched::process::Process, f: &FileObject, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
     if !ptr_ok(info, length) || length == 0 {
         return status::ACCESS_VIOLATION;
     }
@@ -748,6 +753,11 @@ pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, clas
         }
         file::DISPOSITION_INFORMATION => {
             let on = unsafe { *(info as *const u8) } != 0;
+            if on {
+                if let Err(s) = require_access(proc, &f.current_path(), Op::Delete) {
+                    return s;
+                }
+            }
             match f.file() {
                 Some(s) if on && s.images.load(Ordering::Acquire) != 0 => return status::ACCESS_DENIED,
                 Some(s) => s.delete_pending.store(on, Ordering::Release),
@@ -761,7 +771,7 @@ pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, clas
             }
         }
         file::RENAME_INFORMATION if length >= 20 => {
-            let s = rename(f, info, length);
+            let s = rename(proc, f, info, length);
             if s != status::SUCCESS {
                 return s;
             }
@@ -770,6 +780,9 @@ pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, clas
             // Times of 0 and -1 leave a time as it is. Attributes aren't kept.
             let t = unsafe { core::ptr::read_unaligned((info + 16) as *const i64) };
             if t > 0 {
+                if let Err(s) = require_access(proc, &f.current_path(), Op::Write) {
+                    return s;
+                }
                 if let Some(s) = f.file() {
                     let _ = s.file.set_mtime(t);
                 }
@@ -785,7 +798,7 @@ pub fn set_information(f: &FileObject, iosb: u64, info: u64, length: usize, clas
 
 /// FILE_RENAME_INFORMATION: ReplaceIfExists, RootDirectory, FileNameLength,
 /// FileName. The name is a whole NT path.
-fn rename(f: &FileObject, info: u64, length: usize) -> NtStatus {
+fn rename(proc: &crate::sched::process::Process, f: &FileObject, info: u64, length: usize) -> NtStatus {
     let replace = unsafe { *(info as *const u8) } != 0;
     let bytes = unsafe { core::ptr::read_unaligned((info + 16) as *const u32) } as usize;
     if bytes % 2 != 0 || 20 + bytes > length {
@@ -794,10 +807,12 @@ fn rename(f: &FileObject, info: u64, length: usize) -> NtStatus {
     let units: Vec<u16> = (0..bytes / 2).map(|i| unsafe { core::ptr::read_unaligned((info + 20 + i as u64 * 2) as *const u16) }).collect();
     let name: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
     let Some(to) = vfs_path(&name) else { return status::OBJECT_NAME_INVALID };
-    let from = match f.file() {
-        Some(s) => s.path.lock().clone(),
-        None => f.path.lock().clone(),
-    };
+    let from = f.current_path();
+    for (path, op) in [(&from, Op::Delete), (&to, Op::Write)] {
+        if let Err(s) = require_access(proc, path, op) {
+            return s;
+        }
+    }
     let same = from.eq_ignore_ascii_case(&to);
     if !same {
         if !parent_exists(&to) {
@@ -919,9 +934,12 @@ pub fn query_attributes(oa: u64, out: u64) -> NtStatus {
 }
 
 /// NtDeleteFile(ObjectAttributes*): a file, or an empty directory.
-pub fn delete(oa: u64) -> NtStatus {
+pub fn delete(proc: &crate::sched::process::Process, oa: u64) -> NtStatus {
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
     let Some(path) = vfs_path(&name) else { return status::OBJECT_NAME_INVALID };
+    if let Err(s) = require_access(proc, &path, Op::Delete) {
+        return s;
+    }
     // Open somewhere: it goes when the last handle closes.
     if let Some(s) = find_open(&path) {
         if s.images.load(Ordering::Acquire) != 0 {
@@ -943,7 +961,7 @@ pub fn delete(oa: u64) -> NtStatus {
 pub fn flush(f: &FileObject, iosb: u64) -> NtStatus {
     let s = f.flush();
     // FlushFileBuffers means on the disk, write-back cache or not.
-    crate::fs::block::flush_all();
+    let s = if crate::fs::block::flush_all() { s } else { STATUS_IO_DEVICE_ERROR };
     write_iosb(iosb, s, 0);
     s
 }

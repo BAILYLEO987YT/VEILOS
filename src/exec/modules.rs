@@ -49,7 +49,7 @@ use x86_64::VirtAddr;
 use crate::exec::executable::PeFile;
 use crate::mm::memory;
 use alloc::sync::Arc;
-use crate::nt::demand::Sec;
+use crate::exec::image::{Mapped, Sec};
 use crate::nt::file::{ImageHold, SharedFile};
 
 /// DLL images, bump-allocated, 64 KiB aligned.
@@ -78,7 +78,6 @@ const SCN_CNT_CODE: u32 = 0x0000_0020;
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SCN_MEM_WRITE: u32 = 0x8000_0000;
 
-const DIR_TLS: usize = 9;
 const DLL_PROCESS_ATTACH: u64 = 1;
 
 /// The page-table borrows every mapping goes through, plus the list of pages
@@ -189,6 +188,21 @@ struct Module {
     tls_template: Option<(u64, u64, u64)>,
 }
 
+impl Module {
+    /// Its tables, read where it is mapped.
+    fn image(&self) -> Mapped {
+        Mapped { base: self.base, size: self.size }
+    }
+    fn export_by_name(&self, name: &str) -> Option<u32> {
+        self.image().export_by_name(self.pe.export_dir, name)
+    }
+}
+
+/// The loader's own memory (never an address from a file).
+fn write_u64(addr: u64, v: u64) {
+    unsafe { core::ptr::write_unaligned(addr as *mut u64, v) }
+}
+
 /// Built-in function names that must run in user mode (they call back into
 /// the program), mapped to the addresses the loader built for them.
 pub struct UserModeOverrides {
@@ -276,10 +290,11 @@ fn api_set_ordinal(dll: &str, ordinal: u16) -> Option<&'static str> {
 }
 
 /// Whether a module's ordinals are Windows' own: a program's own DLLs, and
-/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32).
+/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32,
+/// xinput1_4, xinput1_3).
 fn ordinals_are_windows(m: &Module) -> bool {
     !m.path.to_ascii_lowercase().starts_with("/system/")
-        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll")
+        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "xinput1_4.dll" | "xinput1_3.dll")
 }
 
 /// Lower-case, with ".dll" added when there's no extension.
@@ -307,94 +322,6 @@ pub fn read_headers(file: &SharedFile) -> Result<Vec<u8>, &'static str> {
     let n = file.read_at(0, &mut headers).map_err(|_| "can't read the image")?;
     headers.truncate(n);
     Ok(headers)
-}
-
-/// IMAGE_IMPORT_DESCRIPTORs of the image at `base`.
-fn read_imports(base: u64, dir: u32) -> Vec<crate::exec::executable::ImportedDll> {
-    let mut out = Vec::new();
-    if dir == 0 {
-        return out;
-    }
-    let mut at = base + dir as u64;
-    loop {
-        let (oft, name, ft) = (read_u32(at), read_u32(at + 12), read_u32(at + 16));
-        if name == 0 && ft == 0 {
-            return out;
-        }
-        out.push(crate::exec::executable::ImportedDll { name: read_cstr(base + name as u64), original_first_thunk: oft, first_thunk: ft });
-        at += 20;
-    }
-}
-
-/// An export's RVA by name: export names are sorted, so a binary search touches
-/// only a few pages of even a very large table.
-fn export_by_name(base: u64, dir: u32, name: &str) -> Option<u32> {
-    if dir == 0 {
-        return None;
-    }
-    let d = base + dir as u64;
-    let (functions, names, ordinals) = (read_u32(d + 28), read_u32(d + 32), read_u32(d + 36));
-    let (mut lo, mut hi) = (0u64, read_u32(d + 24) as u64);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let candidate = read_cstr(base + read_u32(base + names as u64 + mid * 4) as u64);
-        match candidate.as_str().cmp(name) {
-            core::cmp::Ordering::Equal => {
-                let ord = unsafe { core::ptr::read_unaligned((base + ordinals as u64 + mid * 2) as *const u16) } as u64;
-                return Some(read_u32(base + functions as u64 + ord * 4));
-            }
-            core::cmp::Ordering::Less => lo = mid + 1,
-            core::cmp::Ordering::Greater => hi = mid,
-        }
-    }
-    None
-}
-
-fn export_by_ordinal(base: u64, dir: u32, ordinal: u16) -> Option<u32> {
-    if dir == 0 {
-        return None;
-    }
-    let d = base + dir as u64;
-    let (ord_base, count, functions) = (read_u32(d + 16), read_u32(d + 20), read_u32(d + 28));
-    let i = (ordinal as u32).checked_sub(ord_base)?;
-    if i >= count {
-        return None;
-    }
-    Some(read_u32(base + functions as u64 + i as u64 * 4)).filter(|&rva| rva != 0)
-}
-
-fn read_u32(addr: u64) -> u32 {
-    unsafe { core::ptr::read_unaligned(addr as *const u32) }
-}
-fn read_u64(addr: u64) -> u64 {
-    unsafe { core::ptr::read_unaligned(addr as *const u64) }
-}
-fn write_u64(addr: u64, v: u64) {
-    unsafe { core::ptr::write_unaligned(addr as *mut u64, v) }
-}
-
-/// A NUL-terminated ASCII string in mapped memory (at most 512 bytes).
-fn read_cstr(addr: u64) -> String {
-    let mut s = String::new();
-    for i in 0..512 {
-        let b = unsafe { *((addr + i) as *const u8) };
-        if b == 0 {
-            break;
-        }
-        s.push(b as char);
-    }
-    s
-}
-
-/// Offset of the optional header in a mapped or file image.
-fn opt_header(image: u64) -> u64 {
-    image + read_u32(image + 0x3C) as u64 + 24
-}
-
-/// (rva, size) of data directory `index` of a mapped image.
-fn data_dir(base: u64, index: usize) -> (u32, u32) {
-    let d = opt_header(base) + 112 + index as u64 * 8;
-    (read_u32(d), read_u32(d + 4))
 }
 
 impl Linker {
@@ -466,7 +393,7 @@ impl Linker {
         // Only pages that get touched are read from the file (nt/demand.rs).
         crate::nt::demand::add_image(base, size_of_image, file.clone(), size_of_headers, sections, base.wrapping_sub(pe.image_base), pe.reloc_dir);
         // The import table is in the image; reading it brings in those pages.
-        pe.imports = read_imports(base, pe.import_dir);
+        pe.imports = Mapped { base, size: size_of_image }.imports(pe.import_dir)?;
         Ok(size_of_image)
     }
 
@@ -481,17 +408,22 @@ impl Linker {
         let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
         // ASLR (aslr.rs): this boot's place for this program, if it can move
         // and the place is free.
+        let size_of_image = {
+            let pe_off = u32::from_le_bytes(headers[0x3C..0x40].try_into().map_err(|_| "truncated PE header")?) as usize;
+            u32::from_le_bytes(headers[pe_off + 24 + 56..pe_off + 24 + 60].try_into().map_err(|_| "truncated PE header")?) as u64
+        };
         if !crate::mm::aslr::relocs_stripped(headers) {
-            let size_of_image = {
-                let pe_off = u32::from_le_bytes(headers[0x3C..0x40].try_into().map_err(|_| "truncated PE header")?) as usize;
-                u32::from_le_bytes(headers[pe_off + 24 + 56..pe_off + 24 + 60].try_into().map_err(|_| "truncated PE header")?) as u64
-            };
             if let Some(moved) = (0..crate::mm::aslr::TRIES)
-                .map(|t| base + crate::mm::aslr::exe_shift(&name, t))
+                .filter_map(|t| base.checked_add(crate::mm::aslr::exe_shift(&name, t)))
                 .find(|&b| self.base_free(b, size_of_image))
             {
                 base = moved;
             }
+        }
+        // Where the file says, then: which must be somewhere a program can
+        // be. Its pages are about to be made the program's to use.
+        if !self.base_free(base, size_of_image) {
+            return Err("the program's image base can't be used");
         }
         let size = Self::map_image(file, headers, &mut pe, base)?;
         let entry = if pe.entry_point != 0 { base + pe.entry_point } else { 0 };
@@ -576,7 +508,7 @@ impl Linker {
             }
         };
         let (size, stripped) = {
-            let pe_off = read_u32(data.as_ptr() as u64 + 0x3C) as usize;
+            let pe_off = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE header")?) as usize;
             let opt = pe_off + 24;
             let size = u32::from_le_bytes(data[opt + 56..opt + 60].try_into().map_err(|_| "truncated PE header")?) as u64;
             // IMAGE_FILE_RELOCS_STRIPPED: the image can only run at its preferred base.
@@ -584,14 +516,14 @@ impl Linker {
             (size, chars & 0x0001 != 0)
         };
         let base = if stripped {
-            let (lo, hi) = (pe.image_base, pe.image_base + size);
-            if lo < 0x1_0000_0000 || self.modules.iter().any(|m| lo < m.base + m.size && m.base < hi) {
+            let lo = pe.image_base;
+            if !self.base_free(lo, size) {
                 crate::trace_println!("[MODULES] {} can't move (relocations stripped) and its base {:#x} is taken", name, lo);
                 return Ok(None);
             }
             lo
         } else if let Some(b) = (0..crate::mm::aslr::TRIES)
-            .map(|t| pe.image_base + crate::mm::aslr::dll_shift(t))
+            .filter_map(|t| pe.image_base.checked_add(crate::mm::aslr::dll_shift(t)))
             .find(|&b| self.base_free(b, size))
         {
             // Its preferred base moved by one of this boot's ASLR shifts
@@ -624,23 +556,22 @@ impl Linker {
     /// with it, rather than turning up unprepared when GetProcAddress
     /// follows a forwarder (crypt32 to secur32, whose Rust runtime uses TLS).
     fn load_forward_targets<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, idx: usize) -> Result<(), &'static str> {
-        let (base, dir, range) = {
+        let (image, dir, range) = {
             let m = &self.modules[idx];
-            (m.base, m.pe.export_dir, m.pe.export_dir_range)
+            (m.image(), m.pe.export_dir as u64, m.pe.export_dir_range)
         };
         let Some((lo, hi)) = range else { return Ok(()) };
         if dir == 0 {
             return Ok(());
         }
-        let count = read_u32(base + dir as u64 + 0x14) as u64;
-        let functions = base + read_u32(base + dir as u64 + 0x1C) as u64;
+        let (Some(count), Some(functions)) = (image.u32(dir + 0x14), image.u32(dir + 0x1C)) else { return Ok(()) };
         let mut targets: Vec<String> = Vec::new();
-        for i in 0..count.min(0x1_0000) {
-            let rva = read_u32(functions + i * 4);
+        for i in 0..count.min(0x1_0000) as u64 {
+            let Some(rva) = image.u32(functions as u64 + i * 4) else { break };
             if rva < lo || rva >= hi {
                 continue;
             }
-            let target = read_cstr(base + rva as u64);
+            let Some(target) = image.cstr(rva as u64) else { continue };
             if let Some(dot) = target.rfind('.') {
                 let dll = normalize(&target[..dot]);
                 if dll != self.modules[idx].name && !targets.contains(&dll) {
@@ -724,7 +655,8 @@ impl Linker {
 
     /// Resolve every import of module `idx` and write its IAT.
     fn bind_imports<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, idx: usize) -> Result<(), &'static str> {
-        let base = self.modules[idx].base;
+        const BAD: &str = "an import runs outside the image";
+        let image = self.modules[idx].image();
         let imports: Vec<(String, u32, u32)> = self.modules[idx].pe.imports.iter()
             .map(|d| (d.name.clone(), d.original_first_thunk, d.first_thunk)).collect();
         for (dll, oft, ft) in imports {
@@ -734,11 +666,11 @@ impl Linker {
                     self.modules[idx].deps.push(dep);
                 }
             }
-            let names = base + if oft != 0 { oft } else { ft } as u64;
-            let slots = base + ft as u64;
+            let names = if oft != 0 { oft } else { ft } as u64;
+            let slots = ft as u64;
             let mut i = 0u64;
             loop {
-                let entry = read_u64(names + i * 8);
+                let entry = image.u64(names + i * 8).ok_or(BAD)?;
                 if entry == 0 {
                     break;
                 }
@@ -749,11 +681,13 @@ impl Linker {
                         None => Sym::Ordinal(entry as u16),
                     }
                 } else {
-                    name_buf = read_cstr(base + (entry & 0x7FFF_FFFF) + 2);
+                    name_buf = image.cstr((entry & 0x7FFF_FFFF) + 2).ok_or(BAD)?;
                     Sym::Name(&name_buf)
                 };
                 let addr = self.resolve(mem, &provider, sym, 0)?;
-                write_u64(slots + i * 8, addr);
+                if !image.set_u64(slots + i * 8, addr) {
+                    return Err(BAD);
+                }
                 i += 1;
             }
         }
@@ -794,14 +728,14 @@ impl Linker {
         let rva = match sym {
             // ucrtbase's "_o_" entry points (api-ms-win-crt-private) are its
             // ordinary functions under another name.
-            Sym::Name(n) => export_by_name(module.base, module.pe.export_dir, n).or_else(|| {
-                n.strip_prefix("_o_").filter(|_| module.name == "ucrtbase.dll").and_then(|plain| export_by_name(module.base, module.pe.export_dir, plain))
+            Sym::Name(n) => module.export_by_name(n).or_else(|| {
+                n.strip_prefix("_o_").filter(|_| module.name == "ucrtbase.dll").and_then(|plain| module.export_by_name(plain))
             }),
             // Our own system DLLs are numbered by the linker, not as Windows
             // numbers them, except where they say so: an import by number
             // would land on some unrelated function. It's missing instead.
             Sym::Ordinal(_) if !ordinals_are_windows(module) => None,
-            Sym::Ordinal(o) => export_by_ordinal(module.base, module.pe.export_dir, o),
+            Sym::Ordinal(o) => module.image().export_by_ordinal(module.pe.export_dir, o),
         };
         let Some(rva) = rva else { return Ok(None) };
         let base = module.base;
@@ -810,7 +744,7 @@ impl Linker {
             return Ok(Some(base + rva as u64));
         }
         // A forwarder: "DLL.Name" or "DLL.#ordinal".
-        let target = read_cstr(base + rva as u64);
+        let Some(target) = module.image().cstr(rva as u64) else { return Ok(None) };
         let from = module.name.clone();
         if depth >= MAX_FORWARD_DEPTH {
             crate::trace_println!("[MODULES] {}!{}: forwarder chain too long ({})", from, sym.describe(), target);
@@ -901,35 +835,20 @@ impl Linker {
 
     /// Give module `i` a TLS index if it has a TLS directory, and note its
     /// callbacks. Its data range and zero fill come back for making a block.
-    fn assign_tls(&mut self, i: usize) -> Option<(u64, u64, u64)> {
-        let base = self.modules[i].base;
-        let (rva, size) = data_dir(base, DIR_TLS);
-        if rva == 0 || size < 40 {
-            return None;
-        }
-        let dir = base + rva as u64;
-        let (start, end, index_addr, callbacks) = (read_u64(dir), read_u64(dir + 8), read_u64(dir + 16), read_u64(dir + 24));
-        let zero_fill = read_u32(dir + 32) as u64;
+    fn assign_tls(&mut self, i: usize) -> Result<Option<(u64, u64, u64)>, &'static str> {
+        // Checked: the index is written, and the template copied, by the kernel.
+        let Some(tls) = self.modules[i].image().tls()? else { return Ok(None) };
         let index = self.tls_count;
         self.tls_count += 1;
-        if index_addr != 0 {
-            unsafe { core::ptr::write_unaligned(index_addr as *mut u32, index) };
+        if tls.index != 0 {
+            unsafe { core::ptr::write_unaligned(tls.index as *mut u32, index) };
         }
-        let mut cbs = Vec::new();
-        if callbacks != 0 {
-            for k in 0..64 {
-                let cb = read_u64(callbacks + k * 8);
-                if cb == 0 {
-                    break;
-                }
-                cbs.push(cb);
-            }
-        }
+        let (start, end, zero_fill, cbs) = (tls.start, tls.end, tls.zero_fill, tls.callbacks);
         crate::trace_println!("[MODULES] {}: TLS index {}, {} bytes, {} callback(s)", self.modules[i].name, index, end.saturating_sub(start), cbs.len());
         self.modules[i].tls_index = Some(index);
         self.modules[i].tls_callbacks = cbs;
         self.modules[i].tls_template = Some((start, end, zero_fill));
-        Some((start, end, zero_fill))
+        Ok(Some((start, end, zero_fill)))
     }
 
     /// Give every module with a TLS directory an index and a block for the
@@ -938,7 +857,7 @@ impl Linker {
     fn setup_tls<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, teb: u64, peb: u64) -> Result<(), &'static str> {
         let array = self.data_alloc(mem, nt_abi::layout::TLS_ARRAY_SLOTS as u64 * 8)?;
         for i in 0..self.modules.len() {
-            let Some((start, end, zero_fill)) = self.assign_tls(i) else { continue };
+            let Some((start, end, zero_fill)) = self.assign_tls(i)? else { continue };
             let template = end.saturating_sub(start);
             let block = self.data_alloc(mem, template + zero_fill)?;
             if template > 0 {
@@ -1019,7 +938,7 @@ impl Linker {
         if let Some(k) = &self.kernel {
             // A mesh kernel or a cell: the EXE's own code only, so not a forwarder,
             // inside its image, and in a section that is code.
-            let rva = export_by_name(exe.base, exe.pe.export_dir, &k.export).ok_or(NO_SUCH_EXPORT)?;
+            let rva = exe.export_by_name(&k.export).ok_or(NO_SUCH_EXPORT)?;
             // Code means a section protect_images maps executable: a data
             // export is refused here instead of faulting when it runs.
             let forwarded = exe.pe.export_dir_range.is_some_and(|(lo, hi)| rva >= lo && rva < hi);
@@ -1249,7 +1168,10 @@ impl Linker {
         let mut inits = Vec::new();
         for &i in &order {
             // The threads' blocks are ntdll's to make (LdrVeilTlsEnd), before these run.
-            self.assign_tls(i);
+            if let Err(e) = self.assign_tls(i) {
+                crate::serial_println!("[MODULES] {}: {}", self.modules[i].name, e);
+                return Err(nt_abi::status::INVALID_IMAGE_FORMAT);
+            }
             if self.tls_count as usize > nt_abi::layout::TLS_ARRAY_SLOTS {
                 crate::trace_println!("[MODULES] {}: out of TLS indexes", self.modules[i].name);
                 return Err(nt_abi::status::NO_MEMORY);
@@ -1322,51 +1244,6 @@ impl Linker {
         }
         r
     }
-}
-
-/// Apply an image's base relocations for loading at `actual_base` (its
-/// pages must be mapped and writable). Returns the number of fixups.
-pub fn apply_base_relocations(pe: &PeFile, data: &[u8], actual_base: u64) -> usize {
-    const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
-    const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
-    const IMAGE_REL_BASED_DIR64: u16 = 10;
-
-    let delta = actual_base.wrapping_sub(pe.image_base);
-    if delta == 0 {
-        return 0;
-    }
-    // No table: nothing in the image needs fixing (a stripped image is never
-    // moved, see `load_dll`).
-    let Some((reloc_rva, reloc_size)) = pe.reloc_dir else { return 0 };
-    let Some(mut off) = PeFile::rva_to_offset(&pe.sections, reloc_rva) else { return 0 };
-    let end = off + reloc_size as usize;
-    let mut fixups = 0usize;
-    while off + 8 <= end && off + 8 <= data.len() {
-        let page_rva = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
-        let block = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
-        if block < 8 || off + block > data.len() {
-            break;
-        }
-        for i in 0..(block - 8) / 2 {
-            let e = u16::from_le_bytes(data[off + 8 + i * 2..off + 10 + i * 2].try_into().unwrap());
-            let target = actual_base + page_rva as u64 + (e & 0x0FFF) as u64;
-            match e >> 12 {
-                IMAGE_REL_BASED_ABSOLUTE => {}
-                IMAGE_REL_BASED_DIR64 => {
-                    write_u64(target, read_u64(target).wrapping_add(delta));
-                    fixups += 1;
-                }
-                IMAGE_REL_BASED_HIGHLOW => unsafe {
-                    let p = target as *mut u32;
-                    core::ptr::write_unaligned(p, core::ptr::read_unaligned(p).wrapping_add(delta as u32));
-                    fixups += 1;
-                },
-                other => crate::trace_println!("[MODULES] unsupported relocation type {} at {:#X}", other, target),
-            }
-        }
-        off += block;
-    }
-    fixups
 }
 
 /// `dll!name` of unresolved stub `id` for the current process, the first time

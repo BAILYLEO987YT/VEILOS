@@ -1,0 +1,8 @@
+[package]
+name = "d3d10"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS d3d10.dll: Direct3D 10's effects and helpers (its device is in d3d11.dll)"
+
+[lib]
+crate-type = ["cdylib"]
