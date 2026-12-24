@@ -15,6 +15,7 @@ use crate::*;
 const GL_S: u32 = 0x2000;
 
 fn tex_gen(coord: u32, name: u32, v: [f32; 4]) {
+    legacy!();
     rec!(tex_gen(coord, name, v));
     outside(|c| {
         if !(GL_S..GL_S + 4).contains(&coord) {
@@ -99,6 +100,7 @@ pub(crate) fn put<T: Out>(out: *mut T, v: &[f64], n: usize) {
 // -----| clip planes, polygon offset, stipples, logic ops |-----
 
 fn clip_plane(p: u32, eq: [f32; 4]) {
+    legacy!();
     rec!(clip_plane(p, eq));
     outside(|c| {
         if !(GL_CLIP_PLANE0..GL_CLIP_PLANE0 + 8).contains(&p) {
@@ -151,6 +153,7 @@ pub unsafe extern "system" fn glPolygonStipple(mask: *const u8) {
 }
 
 fn polygon_stipple(rows: [u32; 32]) {
+    legacy!();
     rec!(polygon_stipple(rows));
     outside(|c| c.poly_stipple = rows)
 }
@@ -167,6 +170,7 @@ pub unsafe extern "system" fn glGetPolygonStipple(out: *mut u8) {
 
 #[no_mangle]
 pub extern "system" fn glLineStipple(factor: i32, pattern: u16) {
+    legacy!();
     rec!(glLineStipple(factor, pattern));
     outside(|c| c.line_stipple = [factor.clamp(1, 256) as u32, pattern as u32])
 }
@@ -334,6 +338,7 @@ pub unsafe extern "system" fn glGetPointerv(name: u32, out: *mut usize) {
 
 #[no_mangle]
 pub extern "system" fn glInterleavedArrays(format: u32, stride: i32, ptr: usize) {
+    legacy!();
     // (texture size, colour size and type, normal, vertex size) per format.
     let (t, c, ct, n, v): (i32, i32, u32, bool, i32) = match format {
         0x2A20 => (0, 0, 0, false, 2),                 // GL_V2F
@@ -383,6 +388,7 @@ pub extern "system" fn glInterleavedArrays(format: u32, stride: i32, ptr: usize)
 /// glGet but every edge is drawn.
 #[no_mangle]
 pub extern "system" fn glEdgeFlag(f: u8) {
+    legacy!();
     rec!(glEdgeFlag(f));
     with(|c| c.edge_flag = f != 0)
 }

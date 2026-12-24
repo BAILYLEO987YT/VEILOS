@@ -1398,6 +1398,7 @@ pub extern "system" fn glClampColor(target: u32, v: u32) {
 // -----| the rest of GL 1.3 and 1.4 |-----
 
 fn fog_coord(v: f32) {
+    legacy!();
     rec!(fog_coord(v));
     with(|c| c.x.s.fog_coord = v)
 }
@@ -1407,6 +1408,7 @@ pub unsafe extern "system" fn glFogCoordfv(v: *const f32) { fog_coord(unsafe { *
 pub unsafe extern "system" fn glFogCoorddv(v: *const f64) { fog_coord((unsafe { *v }) as f32) }
 
 fn second(r: f32, g: f32, b: f32) {
+    legacy!();
     rec!(second(r, g, b));
     with(|c| c.x.s.second = [r, g, b, 1.0])
 }
@@ -1438,6 +1440,7 @@ pub extern "system" fn glSecondaryColorPointer(size: i32, kind: u32, stride: i32
 }
 
 fn window_pos(x: f32, y: f32, z: f32) {
+    legacy!();
     rec!(window_pos(x, y, z));
     outside(|c| {
         let [n, f] = c.depth_range;

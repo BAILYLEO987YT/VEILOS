@@ -342,8 +342,8 @@ impl Ctx {
         }
         let mut log = Log::default();
         let refs: Vec<&glsl::Shader> = shaders.iter().collect();
-        let empty = l.map(|o| (o.attribs.clone(), o.frag_data.clone())).unwrap_or_default();
-        let mut p = link::link(&refs, &Wishes { attribs: &empty.0, frag_data: &empty.1, feedback: &[] }, &mut log)?;
+        let asked = l.map(|o| (o.attribs.clone(), o.frag_data.clone(), o.feedback.clone())).unwrap_or_default();
+        let mut p = link::link(&refs, &Wishes { attribs: &asked.0, frag_data: &asked.1, feedback: &asked.2 }, &mut log)?;
         // The generated samplers' units.
         for u in &p.uniforms {
             if fs && matches!(u.ty.b, B::Samp(_)) {

@@ -52,6 +52,10 @@ impl Buf {
     pub fn mapped(&self) -> bool {
         self.map.is_some()
     }
+    /// Whether the mapped part has any of these bytes.
+    fn mapped_at(&self, off: isize, len: isize) -> bool {
+        self.map.is_some_and(|m| (off as usize) < m.0 + m.1 && m.0 < (off + len) as usize)
+    }
 }
 
 /// Objects shared by contexts (wglShareLists, wglCreateContextAttribsARB).
@@ -514,7 +518,7 @@ pub unsafe extern "system" fn glBufferSubData(target: u32, off: isize, size: isi
         if off < 0 || size < 0 || off as usize + size as usize > b.data.len() {
             return c.err(GL_INVALID_VALUE);
         }
-        if b.mapped() {
+        if b.mapped_at(off, size) {
             return c.err(GL_INVALID_OPERATION);
         }
         unsafe { core::ptr::copy(p, b.data.as_mut_ptr().add(off as usize), size as usize) };
@@ -528,7 +532,7 @@ pub unsafe extern "system" fn glGetBufferSubData(target: u32, off: isize, size: 
         if off < 0 || size < 0 || off as usize + size as usize > b.data.len() {
             return c.err(GL_INVALID_VALUE);
         }
-        if b.mapped() {
+        if b.mapped_at(off, size) {
             return c.err(GL_INVALID_OPERATION);
         }
         unsafe { core::ptr::copy(b.data.as_ptr().add(off as usize), p, size as usize) };
@@ -545,7 +549,7 @@ pub extern "system" fn glCopyBufferSubData(from: u32, to: u32, ro: isize, wo: is
             return c.err(GL_INVALID_VALUE);
         }
         unsafe {
-            if (*a).mapped() || (*b).mapped() {
+            if (*a).mapped_at(ro, size) || (*b).mapped_at(wo, size) {
                 return c.err(GL_INVALID_OPERATION);
             }
             core::ptr::copy((*a).data.as_ptr().add(ro as usize), (*b).data.as_mut_ptr().add(wo as usize), size as usize);

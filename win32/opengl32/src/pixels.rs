@@ -380,6 +380,7 @@ impl Ctx {
 // -----| the raster position |-----
 
 pub(crate) fn raster_pos(x: f32, y: f32, z: f32, w: f32) {
+    legacy!();
     rec!(raster_pos(x, y, z, w));
     outside(|c| {
         let mv = *c.stacks[0].last().unwrap();
@@ -446,6 +447,7 @@ pub unsafe extern "system" fn glBitmap(w: i32, h: i32, xo: f32, yo: f32, xm: f32
 }
 
 fn bitmap(w: i32, h: i32, xo: f32, yo: f32, xm: f32, ym: f32, mask: Vec<u8>) {
+    legacy!();
     let m2 = mask.clone();
     rec!(bitmap(w, h, xo, yo, xm, ym, m2.clone()));
     outside(|c| {
@@ -472,6 +474,7 @@ fn bitmap(w: i32, h: i32, xo: f32, yo: f32, xm: f32, ym: f32, mask: Vec<u8>) {
 
 #[no_mangle]
 pub unsafe extern "system" fn glDrawPixels(w: i32, h: i32, format: u32, kind: u32, pixels: *const u8) {
+    legacy!();
     if w < 0 || h < 0 {
         return with(|c| c.err(GL_INVALID_VALUE));
     }
@@ -564,6 +567,7 @@ fn draw_pixels(w: i32, h: i32, format: u32, data: Vec<u32>) {
 
 #[no_mangle]
 pub extern "system" fn glCopyPixels(x: i32, y: i32, w: i32, h: i32, kind: u32) {
+    legacy!();
     rec!(glCopyPixels(x, y, w, h, kind));
     outside(|c| {
         if w < 0 || h < 0 {
@@ -605,6 +609,7 @@ pub extern "system" fn glCopyPixels(x: i32, y: i32, w: i32, h: i32, kind: u32) {
 
 #[no_mangle]
 pub extern "system" fn glPixelZoom(x: f32, y: f32) {
+    legacy!();
     rec!(glPixelZoom(x, y));
     outside(|c| c.transfer.zoom = [x, y])
 }
@@ -649,6 +654,7 @@ pub extern "system" fn glPixelStoref(name: u32, v: f32) {
 }
 
 fn pixel_transfer(name: u32, v: f32) {
+    legacy!();
     rec!(pixel_transfer(name, v));
     outside(|c| {
         let t = &mut c.transfer;
@@ -685,6 +691,7 @@ pub extern "system" fn glPixelTransferi(name: u32, v: i32) {
 }
 
 fn pixel_map(map: u32, vals: Vec<f32>) {
+    legacy!();
     let v2 = vals.clone();
     rec!(pixel_map(map, v2.clone()));
     outside(|c| {
@@ -873,6 +880,7 @@ pub extern "system" fn glReadBuffer(b: u32) {
 
 #[no_mangle]
 pub extern "system" fn glClearAccum(r: f32, g: f32, b: f32, a: f32) {
+    legacy!();
     rec!(glClearAccum(r, g, b, a));
     outside(|c| c.clear_accum = [r, g, b, a].map(|v| v.clamp(-1.0, 1.0)))
 }
@@ -895,6 +903,7 @@ impl Ctx {
 
 #[no_mangle]
 pub extern "system" fn glAccum(op: u32, value: f32) {
+    legacy!();
     rec!(glAccum(op, value));
     outside(|c| {
         if c.x.draw_fbo != 0 || c.x.read_fbo != 0 {

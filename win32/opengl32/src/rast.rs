@@ -413,7 +413,8 @@ impl Band<'_, '_> {
         let across = |pa: i64| -> i64 {
             // The line's middle at the pixel's centre, rounded down.
             let num = b0 * da + (pa * 256 + half - a0) * db;
-            num.div_euclid(da * 256)
+            // (Euclid's division rounds down only by a positive number.)
+            if da < 0 { (-num).div_euclid(-da * 256) } else { num.div_euclid(da * 256) }
         };
         let (mut first, mut last) = (a0.div_euclid(256), a1.div_euclid(256));
         let fwd = da > 0;

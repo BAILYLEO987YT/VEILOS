@@ -333,6 +333,7 @@ pub(crate) fn copy(src: &Ctx, dst: &mut Ctx, mask: u32) {
 
 #[no_mangle]
 pub extern "system" fn glPushAttrib(mask: u32) {
+    legacy!();
     rec!(glPushAttrib(mask));
     outside(|c| {
         if c.attrib_stack.len() >= DEPTH {
@@ -345,6 +346,7 @@ pub extern "system" fn glPushAttrib(mask: u32) {
 
 #[no_mangle]
 pub extern "system" fn glPopAttrib() {
+    legacy!();
     rec!(glPopAttrib());
     outside(|c| {
         let Some(s) = c.attrib_stack.pop() else { return c.err(GL_STACK_UNDERFLOW) };
@@ -367,6 +369,7 @@ pub(crate) struct ClientSaved {
 
 #[no_mangle]
 pub extern "system" fn glPushClientAttrib(mask: u32) {
+    legacy!();
     outside(|c| {
         if c.client_stack.len() >= DEPTH {
             return c.err(GL_STACK_OVERFLOW);
@@ -378,6 +381,7 @@ pub extern "system" fn glPushClientAttrib(mask: u32) {
 
 #[no_mangle]
 pub extern "system" fn glPopClientAttrib() {
+    legacy!();
     outside(|c| {
         let Some(s) = c.client_stack.pop() else { return c.err(GL_STACK_UNDERFLOW) };
         if s.mask & 1 != 0 {

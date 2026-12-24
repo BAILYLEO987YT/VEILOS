@@ -70,6 +70,7 @@ pub(crate) use rec;
 
 #[no_mangle]
 pub extern "system" fn glNewList(list: u32, mode: u32) {
+    legacy!();
     outside(|c| {
         if list == 0 {
             c.err(GL_INVALID_VALUE);
@@ -85,6 +86,7 @@ pub extern "system" fn glNewList(list: u32, mode: u32) {
 
 #[no_mangle]
 pub extern "system" fn glEndList() {
+    legacy!();
     outside(|c| match c.lists.compiling.take() {
         Some((name, _, cmds)) => {
             c.sh().lists.insert(name, Arc::new(cmds));
@@ -95,6 +97,7 @@ pub extern "system" fn glEndList() {
 
 #[no_mangle]
 pub extern "system" fn glGenLists(range: i32) -> u32 {
+    legacy!();
     outside(|c| {
         if range < 0 {
             c.err(GL_INVALID_VALUE);
@@ -120,6 +123,7 @@ pub extern "system" fn glGenLists(range: i32) -> u32 {
 
 #[no_mangle]
 pub extern "system" fn glDeleteLists(list: u32, range: i32) {
+    legacy!();
     outside(|c| {
         if range < 0 {
             c.err(GL_INVALID_VALUE);
@@ -133,11 +137,13 @@ pub extern "system" fn glDeleteLists(list: u32, range: i32) {
 
 #[no_mangle]
 pub extern "system" fn glIsList(list: u32) -> u8 {
+    legacy!();
     outside(|c| c.sh().lists.contains_key(&list) as u8)
 }
 
 #[no_mangle]
 pub extern "system" fn glListBase(base: u32) {
+    legacy!();
     rec!(glListBase(base));
     outside(|c| c.lists.base = base)
 }
@@ -169,6 +175,7 @@ pub fn recording() -> bool {
 
 #[no_mangle]
 pub extern "system" fn glCallList(list: u32) {
+    legacy!();
     rec!(glCallList(list));
     call(list);
 }
@@ -210,6 +217,7 @@ pub unsafe extern "system" fn glCallLists(n: i32, kind: u32, lists: *const u8) {
 }
 
 fn call_lists(names: &[u32]) {
+    legacy!();
     let base = with(|c| c.lists.base);
     for &n in names {
         call(base.wrapping_add(n));

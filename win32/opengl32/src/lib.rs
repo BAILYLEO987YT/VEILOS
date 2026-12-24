@@ -43,6 +43,16 @@ extern crate alloc;
 
 #[path = "../../dllrt.rs"]
 mod dllrt;
+/// At the start of what the core profile did away with: there it only sets
+/// GL_INVALID_OPERATION.
+macro_rules! legacy {
+    () => {
+        if crate::removed() {
+            return Default::default();
+        }
+    };
+}
+
 mod attrib;
 mod caps;
 mod compressed;
@@ -1341,6 +1351,15 @@ fn with<R: Default>(f: impl FnOnce(&mut Ctx) -> R) -> R {
     }
 }
 
+fn removed() -> bool {
+    current().is_some_and(|c| {
+        if c.x.core {
+            c.err(GL_INVALID_OPERATION);
+        }
+        c.x.core
+    })
+}
+
 /// As `with`, but an error if called between glBegin and glEnd.
 fn outside<R: Default>(f: impl FnOnce(&mut Ctx) -> R) -> R {
     with(|c| {
@@ -1761,6 +1780,7 @@ pub extern "system" fn glDepthMask(on: u8) {
 
 #[no_mangle]
 pub extern "system" fn glAlphaFunc(f: u32, r: f32) {
+    legacy!();
     rec!(glAlphaFunc(f, r));
     outside(|c| {
         if is_func(f) {
@@ -1786,6 +1806,7 @@ pub extern "system" fn glFrontFace(m: u32) {
 
 #[no_mangle]
 pub extern "system" fn glShadeModel(m: u32) {
+    legacy!();
     rec!(glShadeModel(m));
     outside(|c| if m == GL_FLAT || m == GL_SMOOTH { c.shade_model = m } else { c.err(GL_INVALID_ENUM) })
 }
@@ -1819,12 +1840,14 @@ pub extern "system" fn glFinish() {
 
 #[no_mangle]
 pub extern "system" fn glMatrixMode(m: u32) {
+    legacy!();
     rec!(glMatrixMode(m));
     outside(|c| if matches!(m, GL_MODELVIEW | GL_PROJECTION | GL_TEXTURE) { c.matrix_mode = m } else { c.err(GL_INVALID_ENUM) })
 }
 
 #[no_mangle]
 pub extern "system" fn glLoadIdentity() {
+    legacy!();
     rec!(glLoadIdentity());
     outside(|c| *c.top() = IDENTITY)
 }
@@ -1835,6 +1858,7 @@ pub unsafe extern "system" fn glLoadMatrixf(m: *const f32) {
 }
 
 fn load_matrix(m: Mat, mult: bool) {
+    legacy!();
     rec!(load_matrix(m, mult));
     outside(|c| if mult { c.mult(&m) } else { *c.top() = m })
 }
@@ -1856,6 +1880,7 @@ pub unsafe extern "system" fn glMultMatrixd(m: *const f64) {
 
 #[no_mangle]
 pub extern "system" fn glPushMatrix() {
+    legacy!();
     rec!(glPushMatrix());
     outside(|c| {
         let i = c.stack();
@@ -1870,6 +1895,7 @@ pub extern "system" fn glPushMatrix() {
 
 #[no_mangle]
 pub extern "system" fn glPopMatrix() {
+    legacy!();
     rec!(glPopMatrix());
     outside(|c| {
         let i = c.stack();
@@ -1883,6 +1909,7 @@ pub extern "system" fn glPopMatrix() {
 
 #[no_mangle]
 pub extern "system" fn glTranslatef(x: f32, y: f32, z: f32) {
+    legacy!();
     rec!(glTranslatef(x, y, z));
     let mut m = IDENTITY;
     m[12] = x;
@@ -1898,6 +1925,7 @@ pub extern "system" fn glTranslated(x: f64, y: f64, z: f64) {
 
 #[no_mangle]
 pub extern "system" fn glScalef(x: f32, y: f32, z: f32) {
+    legacy!();
     rec!(glScalef(x, y, z));
     let mut m = IDENTITY;
     m[0] = x;
@@ -1913,6 +1941,7 @@ pub extern "system" fn glScaled(x: f64, y: f64, z: f64) {
 
 #[no_mangle]
 pub extern "system" fn glRotatef(angle: f32, x: f32, y: f32, z: f32) {
+    legacy!();
     rec!(glRotatef(angle, x, y, z));
     let len = sqrt((x * x + y * y + z * z) as f64);
     if len == 0.0 {
@@ -1938,6 +1967,7 @@ pub extern "system" fn glRotated(angle: f64, x: f64, y: f64, z: f64) {
 
 #[no_mangle]
 pub extern "system" fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
+    legacy!();
     rec!(glOrtho(l, r, b, t, n, f));
     outside(|c| {
         if l == r || b == t || n == f {
@@ -1957,6 +1987,7 @@ pub extern "system" fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
 
 #[no_mangle]
 pub extern "system" fn glFrustum(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
+    legacy!();
     rec!(glFrustum(l, r, b, t, n, f));
     outside(|c| {
         if n <= 0.0 || f <= 0.0 || l == r || b == t || n == f {
@@ -1979,6 +2010,7 @@ pub extern "system" fn glFrustum(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64)
 
 #[no_mangle]
 pub extern "system" fn glBegin(mode: u32) {
+    legacy!();
     rec!(glBegin(mode));
     with(|c| {
         if c.prim.is_some() {
@@ -2059,6 +2091,7 @@ fn vertex(x: f32, y: f32, z: f32, w: f32) {
 #[no_mangle] pub unsafe extern "system" fn glVertex4fv(v: *const f32) { unsafe { vertex(*v, *v.add(1), *v.add(2), *v.add(3)) } }
 
 fn color(r: f32, g: f32, b: f32, a: f32) {
+    legacy!();
     rec!(color(r, g, b, a));
     with(|c| c.color = [r, g, b, a])
 }
@@ -2079,6 +2112,7 @@ fn ub(x: u8) -> f32 {
 #[no_mangle] pub unsafe extern "system" fn glColor4ubv(v: *const u8) { unsafe { color(ub(*v), ub(*v.add(1)), ub(*v.add(2)), ub(*v.add(3))) } }
 
 fn texcoord(s: f32, t: f32, r: f32, q: f32) {
+    legacy!();
     rec!(texcoord(s, t, r, q));
     with(|c| c.tc[c.unit] = [s, t, r, q])
 }
@@ -2092,6 +2126,7 @@ fn texcoord(s: f32, t: f32, r: f32, q: f32) {
 
 #[no_mangle]
 pub extern "system" fn glNormal3f(x: f32, y: f32, z: f32) {
+    legacy!();
     rec!(glNormal3f(x, y, z));
     with(|c| c.normal = [x, y, z])
 }
@@ -2108,6 +2143,7 @@ pub extern "system" fn glNormal3d(x: f64, y: f64, z: f64) {
 
 /// glRect*: a polygon in the z = 0 plane.
 fn rect(x1: f32, y1: f32, x2: f32, y2: f32) {
+    legacy!();
     rec!(rect(x1, y1, x2, y2));
     outside(|c| {
         if c.modern(false) {
@@ -2137,6 +2173,7 @@ fn rect(x1: f32, y1: f32, x2: f32, y2: f32) {
 // -----| vertex arrays |-----
 
 fn client_state(a: u32, on: bool) {
+    legacy!();
     with(|c| {
         let i = match a {
             GL_VERTEX_ARRAY => A_VERTEX,
@@ -2165,6 +2202,7 @@ pub extern "system" fn glDisableClientState(a: u32) {
 }
 
 fn pointer(i: usize, size: i32, kind: u32, stride: i32, ptr: usize) {
+    legacy!();
     with(|c| {
         // (GL_BGRA for colours: from GL 3.2.)
         let bgra = size == 0x80E1 && matches!(i, A_COLOR | A_SECOND) && kind == GL_UNSIGNED_BYTE;
@@ -2258,6 +2296,7 @@ impl Ctx {
 
 #[no_mangle]
 pub extern "system" fn glArrayElement(i: i32) {
+    legacy!();
     if recording() {
         let v: Vec<(usize, [u32; 4])> = with(|c| c.live_arrays().iter().map(|l| (l.0, l.1.get(i.max(0) as usize))).collect());
         rec!(with(|c| v.iter().for_each(|x| c.set_attribute(x.0, x.1))));
@@ -2271,6 +2310,7 @@ pub extern "system" fn glArrayElement(i: i32) {
 }
 
 fn tex_env(target: u32, name: u32, v: f32) {
+    legacy!();
     if gl3::tex_env(target, name, v) {
         return;
     }
@@ -2314,6 +2354,7 @@ pub unsafe extern "system" fn glTexEnvfv(t: u32, n: u32, v: *const f32) {
 }
 
 fn env_color(target: u32, c: [f32; 4]) {
+    legacy!();
     rec!(env_color(target, c));
     outside(|ctx| if target == GL_TEXTURE_ENV { ctx.env_color[ctx.unit] = c.map(clamp01) } else { ctx.err(GL_INVALID_ENUM) })
 }
@@ -2322,6 +2363,7 @@ fn env_color(target: u32, c: [f32; 4]) {
 
 /// glLight*: `v` holds as many values as the parameter takes.
 fn light(n: u32, name: u32, v: [f32; 4]) {
+    legacy!();
     rec!(light(n, name, v));
     outside(|c| {
         if !(GL_LIGHT0..GL_LIGHT0 + 8).contains(&n) {
@@ -2376,6 +2418,7 @@ unsafe fn floats<T: Copy + Into<f64>>(name: u32, v: *const T, ints_are_colors: b
 #[no_mangle] pub unsafe extern "system" fn glLightiv(n: u32, name: u32, v: *const i32) { light(n, name, unsafe { floats(name, v, true) }) }
 
 fn light_model(name: u32, v: [f32; 4]) {
+    legacy!();
     rec!(light_model(name, v));
     outside(|c| match name {
         GL_LIGHT_MODEL_AMBIENT => c.light.model_ambient = v,
@@ -2394,6 +2437,7 @@ fn light_model(name: u32, v: [f32; 4]) {
 
 /// glMaterial*. (Allowed between glBegin and glEnd.)
 fn material(face: u32, name: u32, v: [f32; 4]) {
+    legacy!();
     rec!(material(face, name, v));
     with(|c| {
         // Between glBegin and glEnd, the primitives so far have the old one.
@@ -2439,6 +2483,7 @@ fn material(face: u32, name: u32, v: [f32; 4]) {
 
 #[no_mangle]
 pub extern "system" fn glColorMaterial(face: u32, mode: u32) {
+    legacy!();
     rec!(glColorMaterial(face, mode));
     outside(|c| {
         if !matches!(face, GL_FRONT | GL_BACK | GL_FRONT_AND_BACK) || !matches!(mode, GL_AMBIENT | GL_DIFFUSE | GL_SPECULAR | GL_EMISSION | GL_AMBIENT_AND_DIFFUSE) {
@@ -2453,6 +2498,7 @@ pub extern "system" fn glColorMaterial(face: u32, mode: u32) {
 // -----| fog |-----
 
 fn fog(name: u32, v: [f32; 4]) {
+    legacy!();
     rec!(fog(name, v));
     outside(|c| match name {
         GL_FOG_MODE => {

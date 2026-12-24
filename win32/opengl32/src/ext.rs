@@ -64,10 +64,12 @@ pub extern "system" fn glActiveTextureARB(unit: u32) {
 
 #[no_mangle]
 pub extern "system" fn glClientActiveTextureARB(unit: u32) {
+    legacy!();
     with(|c| if (GL_TEXTURE0..GL_TEXTURE0 + UNITS as u32).contains(&unit) { c.client_unit = (unit - GL_TEXTURE0) as usize } else { c.err(GL_INVALID_ENUM) })
 }
 
 pub(crate) fn multi_tc(unit: u32, s: f32, t: f32, r: f32, q: f32) {
+    legacy!();
     rec!(multi_tc(unit, s, t, r, q));
     with(|c| if (GL_TEXTURE0..GL_TEXTURE0 + UNITS as u32).contains(&unit) { c.tc[(unit - GL_TEXTURE0) as usize] = [s, t, r, q] } else { c.err(GL_INVALID_ENUM) })
 }
