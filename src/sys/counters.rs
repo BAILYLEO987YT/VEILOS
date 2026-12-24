@@ -52,6 +52,13 @@ pub fn read() -> Vec<(&'static str, u64)> {
     let (sockets, tcp) = crate::net::network::NETWORK.lock().as_ref().map_or((0, 0), |n| (n.sockets.iter().count(), n.socket_meta.len()));
     let (uwin, queues) = crate::nt::user::counts();
     let windows = crate::gui::desktop::DESKTOP_WM.lock().windows.len();
+    // Something is drawing with it: as it was last time.
+    static GLYPHS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    if let Some(g) = crate::gfx::render2d_kernel::GLYPHS.try_lock() {
+        let (n, bytes) = g.heap_use();
+        GLYPHS[0].store(n as u64, Ordering::Relaxed);
+        GLYPHS[1].store(bytes as u64, Ordering::Relaxed);
+    }
     alloc::vec![
         ("ms", crate::arch::time::now_ms()),
         // Bytes in use, slabs counted by block rather than by chunk.
@@ -79,6 +86,9 @@ pub fn read() -> Vec<(&'static str, u64)> {
         ("streams", crate::drivers::audio::stream_count() as u64),
         ("sleepers", crate::arch::interrupts::sleeper_count() as u64),
         ("cached", crate::fs::block::cached_sectors() as u64),
+        // The bitmaps of drawn characters kept (font.rs, up to 2 MB).
+        ("glyphs", GLYPHS[0].load(Ordering::Relaxed)),
+        ("glyphmem", GLYPHS[1].load(Ordering::Relaxed)),
     ]
 }
 

@@ -492,6 +492,14 @@ def rings(vm, i, base):
         # The program has this terminal: the switches are typed in the other.
         vm.key("alt-tab")
         time.sleep(0.5)
+        vm.line("clear")
+        # Leaving Security Mode needs a proof of who it is every 10 minutes;
+        # this account has no password.
+        if i % 20 == 19:
+            vm.line("elevate")
+            time.sleep(0.5)
+            vm.key("ret")
+            time.sleep(0.5)
         for asked, to in (("now switch me", "security"), ("a new ring is refused", "performance")):
             if not vm.until(lambda s: any(asked in l for l in vm.said), 60):
                 missing("ring_test.exe didn't say %r" % asked)
@@ -627,10 +635,12 @@ def tidy(row):
     fills (kthread.rs, ENDED), and the block cache. The cache drops a quarter
     of its sectors at a time, and those and the nodes of its index, one for 6
     sectors, are all blocks of 512 bytes, so blocks of that size are judged by
-    themselves (`half_k`), and `heap` and `blocks` are all the others."""
+    themselves (`half_k`), and `heap` and `blocks` are all the others. The
+    third is the bitmaps of the characters drawn so far (font.rs)."""
     half_k, ended = row.pop("b512", 0), row.get("ended", 0)
     row["heap"] -= 512 * half_k + 64 * ended + 8 * queue_room(ended)
-    row["blocks"] -= half_k + ended
+    row["blocks"] -= half_k + ended + row.get("glyphs", 0)
+    row["heap"] -= row.get("glyphmem", 0)
     row["b64"] = row.get("b64", 0) - ended
     row["half_k"] = half_k - row["cached"] - row["cached"] // 6
 
@@ -677,7 +687,7 @@ def save(path, rows):
 # -----| the fit |-----
 
 # Not judged: clocks and totals that only count up.
-SKIP = {"cycle", "ms", "pids", "cached", "ended", "list"}
+SKIP = {"cycle", "ms", "pids", "cached", "ended", "list", "glyphs", "glyphmem"}
 # Growth a repetition below this is nothing (the unit of each).
 FLOOR = {"heap": 16, "frames": 0.05, "secs": 0.002, "blocks": 0.1, "half_k": 0.1}
 
