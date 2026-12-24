@@ -1,10 +1,14 @@
 //! Pixel formats and SwapBuffers: gdi32's side of OpenGL (WIN32_DESIGN.md
-//! G5). Two formats, both drawn by opengl32.dll's software rasterizer:
+//! G5). Three formats, all drawn by opengl32.dll's software rasterizer:
 //!
 //!   1  a window, double-buffered (SwapBuffers shows the frame)
 //!   2  a window or a bitmap (a DIB section in a memory DC), single-buffered
+//!   3  as 1, with 8 bits of alpha: for programs that ask for them through
+//!      wglChoosePixelFormatARB. (ChoosePixelFormat gives 1 all the same:
+//!      GL 1.1's faster path keeps no alpha, and programs of its time set
+//!      cAlphaBits by habit.)
 //!
-//! 32-bit colour with no alpha bits, a 24-bit depth buffer, an 8-bit stencil
+//! 32-bit colour, a 24-bit depth buffer, an 8-bit stencil
 //! buffer, a 64-bit accumulation buffer. SwapBuffers is
 //! opengl32's: it hands it over with `VeilGdiSetSwapHook` when loaded.
 
@@ -19,9 +23,10 @@ const PFD_SUPPORT_GDI: u32 = 0x10;
 const PFD_SUPPORT_OPENGL: u32 = 0x20;
 const PFD_GENERIC_FORMAT: u32 = 0x40;
 
-const FORMATS: [u32; 2] = [
+const FORMATS: [u32; 3] = [
     PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER | PFD_GENERIC_FORMAT,
     PFD_DRAW_TO_WINDOW | PFD_DRAW_TO_BITMAP | PFD_SUPPORT_GDI | PFD_SUPPORT_OPENGL | PFD_GENERIC_FORMAT,
+    PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER | PFD_GENERIC_FORMAT,
 ];
 
 /// The format set on each DC.
@@ -36,6 +41,9 @@ fn describe(n: i32, out: *mut u8) {
     d[4..8].copy_from_slice(&FORMATS[n as usize - 1].to_le_bytes());
     d[9] = 32; // cColorBits
     (d[10], d[11], d[12], d[13], d[14], d[15]) = (8, 16, 8, 8, 8, 0);
+    if n == 3 {
+        (d[16], d[17]) = (8, 24); // cAlphaBits, cAlphaShift
+    }
     d[23] = 24; // cDepthBits
     d[24] = 8; // cStencilBits
     // cAccumBits and each channel's.

@@ -1,0 +1,27 @@
+layered: 0x8cd5
+an attribute past its buffer: 0 0 0 1, error 0x0
+an offset past its buffer: 0 0 0 1, error 0x0
+an offset of -4: 0 0 0 1, error 0x0
+a huge stride: 0 0 0 1, error 0x0
+instances past the buffer: 0 0 0 1, error 0x0
+wild indices: 0 0 0 1, error 0x0
+a wild base: error 0x0
+indices past their buffer: nothing drawn: 9 9 9 9, error 0x0
+reading [0]: 1 1 1 1, error 0x0
+reading [1000000000]: 0 0 0 0, error 0x0
+reading [-1]: 0 0 0 0, error 0x0
+reading [-1000000000]: 0 0 0 0, error 0x0
+reading [5]: 0 0 0 0, error 0x0
+writing [2]: 1 2 7 4, error 0x0
+writing [1000000000]: 1 2 3 4, error 0x0
+writing [-1]: 1 2 3 4, error 0x0
+writing [-1000000000]: 1 2 3 4, error 0x0
+writing [5]: 1 2 3 4, error 0x0
+layer 1000000000: error 0x0
+layer -1: error 0x0
+layer -1000000000: error 0x0
+layer 5: error 0x0
+the first layer: 9 9 9 9, error 0x0
+the first layer after drawing in the second: 9 9 9 9, error 0x0
+a layer where there are none: 5 5 5 5, error 0x0
+all done
