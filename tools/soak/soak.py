@@ -207,8 +207,8 @@ class Vm:
         full = 0
         for _ in range(240):
             n = self.next_sample()["cached"]
-            full = full + 1 if n >= 1900 else 0
-            if full >= 8:
+            full = full + 1 if n >= 1500 else 0
+            if full >= 6:
                 return
         print("  %s: the block cache didn't fill (%d sectors)" % (self.name, n), flush=True)
 
@@ -239,9 +239,9 @@ class Vm:
 WORKLOADS = {}
 
 
-def workload(cycles, files=None, once=None, settled=SETTLED):
+def workload(cycles, files=None, once=None, settled=SETTLED, clear=True):
     def add(f):
-        WORKLOADS[f.__name__] = dict(cycle=f, cycles=cycles, files=files or (lambda: {}), once=once, settled=settled, about=f.__doc__.strip())
+        WORKLOADS[f.__name__] = dict(cycle=f, cycles=cycles, files=files or (lambda: {}), once=once, settled=settled, clear=clear, about=f.__doc__.strip())
         return f
     return add
 
@@ -386,7 +386,9 @@ def session(vm, i, base):
     time.sleep(1)
 
 
-@workload(100)
+# Each wake leaves a thread that logs for a minute (sys/sleep.rs), so `threads`
+# rises to a level first.
+@workload(100, settled=("procs", "windows"))
 def sleep(vm, i, base):
     """asleep (S3) and awake"""
     vm.line("sleep")
@@ -405,6 +407,31 @@ def wav(secs=30, rate=22050):
     n = secs * rate
     body = b"".join(struct.pack("<h", int(8000 * math.sin(i * 0.12))) for i in range(rate)) * secs
     return b"RIFF" + struct.pack("<I", 36 + 2 * n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, 2 * rate, 2, 16) + b"data" + struct.pack("<I", 2 * n) + body
+
+
+@workload(300, clear=False)
+def output(vm, i, base):
+    """thousands of lines written in one terminal, never cleared"""
+    vm.line("ls /system")
+    vm.line("ls /tests")
+
+
+@workload(200)
+def native(vm, i, base):
+    """native VEILOS apps: a console one, one with threads and cells"""
+    run_program(vm, ("/tests/hello_native_c.exe", "/tests/hello_native_rs.exe", "/tests/cell_test.exe", "/tests/ring_test.exe")[i % 4])
+
+
+@workload(200)
+def graphics(vm, i, base):
+    """OpenGL and Direct3D programs on the CPU renderer"""
+    run_program(vm, ("/tests/gl1.exe", "/tests/d3d1.exe", "/tests/dx1.exe", "/tests/w9gfx.exe")[i % 4], 120)
+
+
+@workload(300)
+def faults(vm, i, base):
+    """a program that raises exceptions and handles them (w5seh)"""
+    run_program(vm, "/tests/w5seh.exe")
 
 
 def pdf():
@@ -472,6 +499,8 @@ def soak(args, name):
                 if len(notes) >= 5:
                     break
             took = time.monotonic() - t
+            if w["clear"]:
+                vm.line("clear")  # the terminal's own lines
             if args.trace and i == cycles // 4:
                 vm.line("counters trace")
             if i == cycles // 2:
@@ -479,14 +508,7 @@ def soak(args, name):
             row, late = settle(vm, base, w["settled"])
             if late and i:
                 notes.append("repetition %d left %s" % (i, ", ".join(late)))
-            # The disk's block cache fills to its limit whatever is done: not
-            # what this looks for (`cached` has it).
-            # Nor are the last 1024 ended threads' objects (kthread.rs ENDED).
-            for held, size in (("cached", 512), ("ended", 64)):
-                n = row.get(held, 0)
-                row["heap"] -= size * n
-                row["blocks"] -= n
-                row["b%d" % size] = row.get("b%d" % size, 0) - n
+            tidy(row)
             # What a later repetition is held to: the state now.
             base = {k: max(base[k], row[k]) for k in base if k in row}
             rows.append({"cycle": i, "secs": round(took, 3)} | {k: v for k, v in row.items() if k != "wall"})
@@ -509,6 +531,19 @@ def soak(args, name):
     if rows:
         save(os.path.join(args.out, name + ".csv"), rows)
     return rows, notes, trouble
+
+
+def tidy(row):
+    """Leave out what the kernel keeps on purpose, up to a limit: the last
+    1024 ended threads' objects (kthread.rs, ENDED) and the block cache. The
+    cache drops a quarter of its sectors at a time, and those and the nodes of
+    its index are all blocks of 512 bytes, so blocks of that size are judged
+    by themselves (`half_k`), and `heap` and `blocks` are all the others."""
+    half_k = row.pop("b512", 0)
+    row["heap"] -= 512 * half_k + 64 * row.get("ended", 0)
+    row["blocks"] -= half_k + row.get("ended", 0)
+    row["b64"] = row.get("b64", 0) - row.get("ended", 0)
+    row["half_k"] = half_k - row["cached"]
 
 
 def sites(vm, least, boot):
@@ -549,7 +584,7 @@ def save(path, rows):
 # Not judged: clocks and totals that only count up.
 SKIP = {"cycle", "ms", "pids", "cached", "ended", "list"}
 # Growth a repetition below this is nothing (the unit of each).
-FLOOR = {"heap": 16, "frames": 0.05, "secs": 0.002, "blocks": 0.1}
+FLOOR = {"heap": 16, "frames": 0.05, "secs": 0.002, "blocks": 0.1, "half_k": 0.1}
 
 
 def trend(xs, ys):
@@ -605,7 +640,7 @@ def report(name, rows, notes, trouble):
     grew = False
     for n, first, last, k, grows in judge(rows):
         grew |= grows
-        if grows or n in ("heap", "frames", "secs"):
+        if grows or n in ("heap", "blocks", "half_k", "frames", "secs"):
             out.append("  %-9s %12s -> %-12s %+10.3f a repetition%s" % (n, first, last, k, "   GROWS" if grows else ""))
     if grew:
         out.append("  blocks a repetition, by size: " + (", ".join(by_size(rows)) or "none"))
