@@ -8,6 +8,8 @@ def off(fw,img):
 def put(img,fw,files,rm=()):
     o=off(fw,img)
     for p,b in files.items():
+        # Edited by a test: as written by hand, without the checksum (security::kept).
+        if p.endswith('.vdb'): b=re.sub(rb'(?m)^@crc=.*\n',b'',b)
         t=f'{img}.tmp'; open(t,'wb').write(b)
         parts=p.strip('/').split('/')[:-1]
         for i in range(len(parts)): subprocess.run(['mmd','-D','s','-i',f'{img}@@{o}','::/'+'/'.join(parts[:i+1])],capture_output=True)
@@ -29,8 +31,8 @@ CASES={
  'fonts-garbage':dict(files={'/FONTS/'+f:G for f in os.listdir(STO+'FONTS') if f.lower().endswith('ttf')}),
  'greeter-black':dict(files={'/etc/greeter.vsh':b'set LOGIN_BACKGROUND = #000000;\nset LOGIN_TEXT = #000000;\n'}),
  'display-huge':dict(files={'/etc/display.cfg':b'VDS1\nmode *=60000x60000\n'}), 'display-tiny':dict(files={'/etc/display.cfg':b'VDS1\nmode *=8x8\nscale=300\n'}),
- 'cfgs-garbage':dict(files={'/etc/'+f:G for f in ('timezone.cfg','sound.cfg','network.cfg','keyboard.cfg','registry.dat','policy.vdb','firewall.txt','owners.vdb')}),
- 'users-garbage':dict(files={'/etc/users2.vdb':G}),
+ 'cfgs-garbage':dict(files={'/etc/'+f:G for f in ('timezone.cfg','sound.cfg','network.cfg','keyboard.cfg','registry.dat','policy.vdb','firewall.txt','owners.vdb','owners.bak')}),
+ 'users-garbage':dict(files={'/etc/users2.vdb':G,'/etc/users2.bak':G}),
  'drv-fault':dict(files=D('fault')), 'drv-spin':dict(files=D('spin')), 'drv-fail':dict(files=D('fail')),
  'uservsh-cover':dict(files={'/home/ann/user.vsh':cover.replace(b'COVER',b'home/ann/cover'),'/home/ann/cover.VSH':COVER}),
  'k-preroot':dict(gdb=('VEIL_OS::hal::pci::init$',UD2)), 'k-net-panic':dict(gdb=('VEIL_OS::net::tls::init$',UD2)),

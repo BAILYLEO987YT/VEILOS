@@ -36,7 +36,9 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
   seconds, and `run.sh` alone also fuzzes and reports coverage. Run it after
   changing a file listed in `tools/hosttests/src/targets.rs`, and
   `bash tools/fscrash/run.sh quick` (power cuts, about a minute) after changing
-  `src/fs`. `cargo test` doesn't apply to the kernel itself.
+  `src/fs`. After changing how accounts or owners are loaded or saved:
+  `python3 tools/accounts_test/run.py KERNEL.img OUTDIR`.
+  `cargo test` doesn't apply to the kernel itself.
 - Runtime verification is a QEMU boot to the desktop:
   `bash tools/boot_test.sh DIR tcg` (CI does this after
   `bash tools/package_release.sh`). This is slow, so run it only when a change

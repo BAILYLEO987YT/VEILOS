@@ -144,6 +144,7 @@ pub mod sched {
 }
 
 pub mod security {
+    pub use crate::sys::kept;
     pub mod access {
         pub const MESH_SHARED: &str = "/mesh";
         pub const MESH_CACHE: &str = "/var/cache/mesh";

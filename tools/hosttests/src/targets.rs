@@ -24,6 +24,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "compress", files: &["src/sys/compression.rs"], run: compress, seeds: compress_seeds, words: &["false", "\u{0}", "MZ"], max_len: 1 << 14, fixed: false },
     Target { name: "text", files: &["src/userland/text_encoding.rs", "src/userland/text_buffer.rs"], run: text, seeds: text_seeds, words: &["\r\n", "\n", "\u{FEFF}", "é"], max_len: 1 << 13, fixed: false },
     Target { name: "timezone", files: &["src/sys/timezone.rs", "win32/nt_abi/src/tz.rs"], run: timezone, seeds: timezone_seeds, words: &["VTZ1\n", "zone=", "UTC", "rtc=local"], max_len: 1 << 10, fixed: false },
+    Target { name: "kept", files: &["src/security/kept.rs"], run: kept, seeds: || vec![sys_kept_seed()], words: &["@crc=", "\n"], max_len: 1 << 11, fixed: false },
     Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
     Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
@@ -586,6 +587,19 @@ pub fn timezone(d: &[u8]) {
     // Only in the hour daylight time repeats can it be the other one.
     assert!((back - utc).abs() <= 3600, "{raw:?}: {utc} is {local} is {back}");
     let _ = set_clock(&raw);
+}
+
+fn sys_kept_seed() -> Vec<u8> {
+    crate::security::kept::seal("# VEILOS users v2\n@setup=done\nuser=ann\tuid=1000\n").into_bytes()
+}
+
+/// A file from a damaged disk: what opens with a checksum is what was sealed.
+pub fn kept(d: &[u8]) {
+    use crate::security::kept::{open, seal};
+    if let Some(text) = open(d, |_| false) {
+        assert_eq!(seal(&text).as_bytes(), d);
+    }
+    open(d, |_| true);
 }
 
 // -----| devices |-----
