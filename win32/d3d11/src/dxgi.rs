@@ -82,16 +82,24 @@ pub unsafe fn create_factory(iid: *const Guid, out: *mut *mut Com) -> i32 {
     if out.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
-    let f = Com::new(&IDXGIFACTORY2, &FACTORY_IIDS, core::ptr::null_mut(), Body::Factory);
+    let f = new_factory();
     let r = unsafe { query(f, &*iid, out) };
     unsafe { release(f) };
     r
 }
 
 /// The adapter, its parent `factory` (a new object each time, as cheap as
-/// the real ones are equal).
+/// the real ones are equal). Without one, a factory of its own: programs go
+/// from the device through its adapter to the factory.
 pub fn adapter(factory: *mut Com) -> *mut Com {
-    Com::new(&IDXGIADAPTER1, &ADAPTER_IIDS, factory, Body::Adapter)
+    let own = if factory.is_null() { new_factory() } else { core::ptr::null_mut() };
+    let a = Com::new(&IDXGIADAPTER1, &ADAPTER_IIDS, if own.is_null() { factory } else { own }, Body::Adapter);
+    unsafe { release(own) };
+    a
+}
+
+fn new_factory() -> *mut Com {
+    Com::new(&IDXGIFACTORY2, &FACTORY_IIDS, core::ptr::null_mut(), Body::Factory)
 }
 
 // -----| IDXGIFactory, 1, 2 |-----

@@ -3,6 +3,8 @@ wrong SDK version: 0x80070057
 ID3D10Multithread: 0x0
 protected: 1
 IDXGIDevice: 0x0
+its adapter: 0x0
+the adapter's factory: 0x0
 half an effect: 0x80004005
 D3D10CreateEffectFromMemory: 0x0
 child 0, buffers 2 + 0, variables 25 + 0, techniques 2

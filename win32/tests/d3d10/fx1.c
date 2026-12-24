@@ -577,7 +577,15 @@ int main(int argc, char **argv)
     P("ID3D10Multithread", ID3D10Device_QueryInterface(dev, &IID_ID3D10Multithread, (void **)&mt));
     if (mt) { printf("protected: %d\n", mt->lpVtbl->GetMultithreadProtected(mt)); mt->lpVtbl->Enter(mt); mt->lpVtbl->Leave(mt); mt->lpVtbl->Release(mt); }
     P("IDXGIDevice", ID3D10Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&u));
-    if (u) IUnknown_Release(u);
+    if (u) {
+        /* The way programs find the factory of the device they have. */
+        IDXGIAdapter *ad = NULL;
+        IDXGIFactory *fac = NULL;
+        P("its adapter", IDXGIDevice_GetParent((IDXGIDevice *)u, &IID_IDXGIAdapter, (void **)&ad));
+        if (ad) { P("the adapter's factory", IDXGIAdapter_GetParent(ad, &IID_IDXGIFactory, (void **)&fac)); IDXGIAdapter_Release(ad); }
+        if (fac) IDXGIFactory_Release(fac); else bad++;
+        IUnknown_Release(u);
+    }
 
     memcpy(cut, fx1, sizeof cut);
     P("half an effect", D3D10CreateEffectFromMemory(cut, sizeof cut, 0, dev, NULL, &fx));
