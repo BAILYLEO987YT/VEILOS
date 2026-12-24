@@ -115,6 +115,9 @@ TARGETS = {
     "page1": Target(
         "what Chromium needs of Windows to show a page (win32/tests/w47)",
         "/tests/page1.exe", expect=(r"page1: pass",)),
+    "lock1": Target(
+        "a locked pointer: every move is heard (win32/tests/w49)",
+        "/tests/lock1.exe", drive=lambda hands: use_lock1(hands), expect=(r"lock1: presses 1",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -623,7 +626,10 @@ def use_lock(hands, page):
         hands.wait(r"RIG locked")
         time.sleep(1)
         for _ in range(4):
-            hands.by(-300, 40)
+            # Chrome puts the pointer back only when it's near the edge of the
+            # page, which stops it, as on Windows: a hand that jumped over
+            # what's left would lose the rest. (lock1 is the harder test.)
+            hands.by(-300, 40, step=20)
             time.sleep(0.5)
         hands.type("M")
         m = hands.wait(r"RIG moved (-?\d+) (-?\d+) in")
@@ -631,6 +637,34 @@ def use_lock(hands, page):
             raise Stuck("locked%s, the page heard (%s, %s) of (-1200, 160)" % (", raw" * raw, m[1], m[2]))
         hands.type("U")
         hands.wait(r"RIG unlocked")
+
+
+def use_lock1(hands):
+    """lock1.exe: every move is heard, however busy the program is, and at
+    the very edge of where it keeps the pointer."""
+    wrong = []
+    for how in ("by its messages", "by asking where the pointer is"):
+        hands.wait(r"lock1: ready", 120)
+        for _ in range(5):
+            hands.by(-300, 40)
+            hands.by(500, 60)
+        m = hands.wait(r"lock1: heard (-?\d+) (-?\d+)", 60)
+        if (int(m[1]), int(m[2])) != (1000, 500):
+            wrong.append("%s, it heard (%s, %s) of (1000, 500)" % (how, m[1], m[2]))
+    hands.wait(r"lock1: ready")
+    for way in ((2000, 0), (0, 2000), (0, -2000), (-2000, 500)):
+        hands.by(*way)
+        time.sleep(0.3)
+    m = hands.wait(r"lock1: edges (-?\d+) (-?\d+) (-?\d+) (-?\d+)")
+    if m.groups() != ("0",) * 4:
+        wrong.append("the moves stopped short of the edges (left, top, right, bottom) by %s" % (m.groups(),))
+    hands.wait(r"lock1: press$")
+    hands.button(True)
+    hands.button(False)
+    if hands.wait(r"lock1: presses (\d+)")[1] == "0":
+        wrong.append("it didn't hear a press at the edge")
+    if wrong:
+        raise Stuck("; ".join(wrong))
 
 
 def use_chrome(hands):
