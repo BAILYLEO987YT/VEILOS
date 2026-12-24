@@ -173,8 +173,8 @@ fn wait_done(t: &ThreadObj, until: Option<u64>) -> bool {
             }
             Ok(Waited::TimedOut) => return t.done.load(Ordering::Acquire),
             Ok(Waited::Stopped) | Err(()) => {
-                // Asked to stop (the app is ending): that ends this call.
-                crate::exec::loader::kill_if_requested();
+                // Asked to stop (the app is ending): the thread ends as
+                // the call returns.
                 return t.done.load(Ordering::Acquire);
             }
         }
@@ -308,10 +308,8 @@ pub fn wait(sub: &VeilSubsystem, proc: &Process, addr: u64, expected: u32, timeo
         Err(()) => Err(status::BAD_POINTER),
         Ok(Waited::Woken) | Ok(Waited::Changed) => Ok(status::OK),
         Ok(Waited::TimedOut) => Err(status::TIMEOUT),
-        Ok(Waited::Stopped) => {
-            crate::exec::loader::kill_if_requested();
-            Ok(status::OK)
-        }
+        // The thread ends as the call returns.
+        Ok(Waited::Stopped) => Ok(status::OK),
     }
 }
 

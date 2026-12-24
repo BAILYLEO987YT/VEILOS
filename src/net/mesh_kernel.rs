@@ -207,8 +207,7 @@ impl Job {
                 Ok(Waited::Woken) | Ok(Waited::Changed) => {}
                 Ok(Waited::TimedOut) => return self.ended.load(Ordering::Acquire),
                 Ok(Waited::Stopped) | Err(()) => {
-                    // The app is ending: that ends this call.
-                    crate::exec::loader::kill_if_requested();
+                    // The app is ending: the thread does as the call returns.
                     return self.ended.load(Ordering::Acquire);
                 }
             }

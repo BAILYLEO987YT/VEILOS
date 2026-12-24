@@ -703,7 +703,9 @@ pub fn wait_address(addr: u64, compare: u64, size: u64, ms: u64) -> NtStatus {
         if until.is_some_and(|t| crate::arch::time::now_ms() >= t) {
             return STATUS_TIMEOUT;
         }
-        crate::exec::loader::kill_if_requested();
+        if crate::sched::kthread::kill_pending() {
+            return crate::nt::process::STOPPED;
+        }
         note.tick();
         crate::nt::syscalls::wait_a_little();
     }
@@ -932,7 +934,9 @@ pub fn pipe_call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 return STATUS_PIPE_CONNECTED;
             }
             while d.instance.state.load(Ordering::Acquire) != CONNECTED {
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return crate::nt::process::STOPPED;
+                }
                 crate::nt::syscalls::wait_a_little();
             }
             status::SUCCESS
@@ -984,7 +988,9 @@ pub fn pipe_call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 if crate::arch::time::now_ms() >= until {
                     return STATUS_IO_TIMEOUT;
                 }
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return crate::nt::process::STOPPED;
+                }
                 crate::nt::syscalls::wait_a_little();
             }
         }

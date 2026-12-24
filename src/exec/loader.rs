@@ -1378,15 +1378,16 @@ pub fn has_exec_context() -> bool {
 /// locked forever — so we force-release the tracked ones first.  See
 /// `lock_guard`.
 /// End process `pid` from outside: its thread stops the next time a timer
-/// interrupt finds it in user mode (within a tick), when a blocking syscall
-/// it's waiting in checks, or as any syscall returns (`kill_if_requested`). Its exit code must
-/// already be set.
+/// interrupt finds it in user mode (within a tick), or as any syscall returns
+/// (`kill_if_requested`), which one that is waiting then does at once
+/// (nt::process::STOPPED). Its exit code must already be set.
 pub fn request_kill(pid: u32) {
     crate::sched::kthread::kill_pid(pid);
 }
 
-/// Called with the running thread in ring 3 (timer ISRs), waiting in a
-/// syscall, or at the end of any syscall (interrupts::syscall_dispatch):
+/// Called with the running thread in ring 3 (timer ISRs), or at the end of any
+/// syscall (interrupts::syscall_dispatch), never inside one, whose stack would
+/// be left with no Drop run:
 /// carries out a pending `request_kill` the way ExitProcess would.
 /// Returns if nothing is pending.
 pub fn kill_if_requested() {

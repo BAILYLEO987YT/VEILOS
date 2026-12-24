@@ -436,7 +436,9 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
                 if !console.is_live() {
                     return status::END_OF_FILE;
                 }
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return crate::nt::process::STOPPED;
+                }
                 wait_a_little();
             };
             let data = alloc::string::String::from_utf16_lossy(&units);
@@ -474,7 +476,9 @@ fn delay_execution(interval: u64) -> NtStatus {
         return status::SUCCESS;
     }
     while crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) < until {
-        crate::exec::loader::kill_if_requested();
+        if crate::sched::kthread::kill_pending() {
+            return crate::nt::process::STOPPED;
+        }
         wait_a_little();
     }
     status::SUCCESS

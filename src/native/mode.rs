@@ -321,7 +321,7 @@ pub fn next_event(sub: &VeilSubsystem, out: u64, timeout_ms: u64) -> Result<Stat
         match futex::wait(q.key(), || Some(q.pending.load(Ordering::Acquire) == 0), until) {
             Ok(Waited::TimedOut) => return Err(status::TIMEOUT),
             Ok(Waited::Stopped) => {
-                crate::exec::loader::kill_if_requested();
+                // The thread ends as the call returns.
                 return Err(status::TIMEOUT);
             }
             Ok(Waited::Woken) | Ok(Waited::Changed) | Err(()) => {}

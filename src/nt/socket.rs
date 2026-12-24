@@ -36,6 +36,8 @@ use crate::sched::process::Process;
 
 // -----| errors |-----
 
+/// Only for a thread that is ending (nt::process::STOPPED).
+const WSAEINTR: u32 = 10004;
 pub(crate) const WSAEACCES: u32 = 10013;
 pub(crate) const WSAEFAULT: u32 = 10014;
 pub(crate) const WSAEINVAL: u32 = 10022;
@@ -286,7 +288,9 @@ pub(crate) fn wait<T>(nonblocking: bool, deadline: Option<u64>, mut ready: impl 
         if deadline.is_some_and(|d| now() >= d) {
             return Err(WSAETIMEDOUT);
         }
-        crate::exec::loader::kill_if_requested();
+        if crate::sched::kthread::kill_pending() {
+            return Err(WSAEINTR);
+        }
         crate::nt::syscalls::wait_a_little();
     }
 }

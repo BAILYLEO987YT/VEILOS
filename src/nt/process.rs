@@ -431,6 +431,15 @@ pub fn object_or_self(proc: &Arc<Process>, handle: u64) -> Option<KernelObjectRe
     }
 }
 
+/// What a call answers when its thread is asked to stop while it waits
+/// (STATUS_THREAD_IS_TERMINATING). The program never sees it: the thread
+/// ends as the call returns (interrupts::syscall_dispatch). A wait returns
+/// this rather than ending the thread itself (loader::kill_if_requested),
+/// which leaves the kernel stack by a long jump and runs no Drop: the pipe
+/// end, socket or event waited on stayed open for the rest of the boot, and
+/// whoever was at its other end never heard that it closed.
+pub const STOPPED: NtStatus = 0xC000_004Bu32 as NtStatus;
+
 /// Is `obj` signalled? Auto-reset events are consumed if `take`.
 fn signalled(obj: &KernelObjectRef, take: bool) -> bool {
     match obj {
@@ -490,7 +499,9 @@ pub fn wait(objs: &[KernelObjectRef], all: bool, until: Option<u64>) -> NtStatus
         if until.is_some_and(|u| crate::arch::interrupts::TICKS.load(Ordering::Relaxed) >= u) {
             return status::TIMEOUT;
         }
-        crate::exec::loader::kill_if_requested();
+        if crate::sched::kthread::kill_pending() {
+            return STOPPED;
+        }
         note.tick();
         crate::nt::syscalls::wait_a_little();
     }
@@ -812,7 +823,9 @@ pub fn pipe_io(end: &PipeEnd, buffer: u64, length: usize, writing: bool) -> (NtS
                 done += room;
             }
             if done < length {
-                crate::exec::loader::kill_if_requested();
+                if crate::sched::kthread::kill_pending() {
+                    return (STOPPED, done);
+                }
                 note.tick();
                 crate::nt::syscalls::wait_a_little();
             }
@@ -839,7 +852,9 @@ pub fn pipe_io(end: &PipeEnd, buffer: u64, length: usize, writing: bool) -> (NtS
             if length == 0 {
                 return (status::SUCCESS, 0);
             }
-            crate::exec::loader::kill_if_requested();
+            if crate::sched::kthread::kill_pending() {
+                return (STOPPED, 0);
+            }
             note.tick();
             crate::nt::syscalls::wait_a_little();
         }

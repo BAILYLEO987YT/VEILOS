@@ -313,7 +313,7 @@ pub fn wait(sub: &VeilSubsystem, h: Handle, timeout_ms: u64, code: u64) -> Resul
         }
         match futex::wait(c.key(ENDED_KEY), || Some(!c.has_ended()), deadline(timeout_ms)) {
             Ok(Waited::Stopped) => {
-                crate::exec::loader::kill_if_requested();
+                // The thread ends as the call returns.
                 return Err(status::TIMEOUT);
             }
             Ok(Waited::TimedOut) if !c.has_ended() => return Err(status::TIMEOUT),

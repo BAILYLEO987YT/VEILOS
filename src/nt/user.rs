@@ -1336,7 +1336,9 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
         if until.is_some_and(|u| now() >= u) {
             return status::TIMEOUT;
         }
-        crate::exec::loader::kill_if_requested();
+        if crate::sched::kthread::kill_pending() {
+            return crate::nt::process::STOPPED;
+        }
         crate::nt::syscalls::wait_a_little();
     }
 }
