@@ -172,7 +172,7 @@ TARGETS = {
 }
 
 # Edge is Chromium with its own parts: the same checks.
-for _name in ("chrome", "chrome-https"):
+for _name in [n for n in TARGETS if n.startswith("chrome")]:
     _t = TARGETS[_name]
     TARGETS[_name.replace("chrome", "edge")] = dataclasses.replace(
         _t, about=_t.about.replace("Chromium", "Microsoft Edge"), run="/rig/edge/msedge.exe", needs="edge",
