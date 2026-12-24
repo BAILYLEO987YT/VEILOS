@@ -97,6 +97,12 @@ pub struct UserWindow {
 static WINDOWS: Mutex<Vec<Arc<UserWindow>>> = Mutex::new(Vec::new());
 static NEXT_HWND: AtomicU32 = AtomicU32::new(0x0001_0010);
 
+/// Windows and message queues there are (sys/counters.rs).
+pub fn counts() -> (usize, usize) {
+    let windows = WINDOWS.lock().len();
+    (windows, QUEUES.lock().len())
+}
+
 fn by_hwnd(hwnd: u64) -> Option<Arc<UserWindow>> {
     WINDOWS.lock().iter().find(|w| w.hwnd as u64 == hwnd).cloned()
 }

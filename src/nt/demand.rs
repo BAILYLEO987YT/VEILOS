@@ -89,6 +89,9 @@ struct Space {
 /// By page-table root.
 static SPACES: Mutex<BTreeMap<u64, Arc<Space>>> = Mutex::new(BTreeMap::new());
 
+/// Address spaces with regions here (sys/counters.rs).
+pub fn space_count() -> usize { SPACES.lock().len() }
+
 fn space(cr3: u64) -> Arc<Space> {
     SPACES.lock().entry(cr3).or_default().clone()
 }

@@ -457,6 +457,12 @@ pub fn write_back_here() -> bool {
 static DISKS: Mutex<Vec<Arc<Disk>>> = Mutex::new(Vec::new());
 static LAST_FLUSH_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Sectors every disk's cache holds (sys/counters.rs).
+pub fn cached_sectors() -> usize {
+    let disks = DISKS.lock().clone();
+    disks.iter().map(|d| d.inner.lock().cache.map.len()).sum()
+}
+
 /// tools/hosttests: drop the disks a test made.
 #[cfg(not(target_os = "none"))]
 pub fn forget_disks() {

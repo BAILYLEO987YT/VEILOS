@@ -782,6 +782,11 @@ impl DuplexEnd {
 
 static PIPES: Mutex<Vec<alloc::sync::Weak<Instance>>> = Mutex::new(Vec::new());
 
+/// Pipe instances listed, ended ones included until the next search, and
+/// named objects (sys/counters.rs).
+pub fn pipe_count() -> usize { PIPES.lock().len() }
+pub fn named_count() -> usize { NAMED.lock().len() }
+
 fn find_listening(name: &str) -> (bool, Option<Arc<Instance>>) {
     let mut pipes = PIPES.lock();
     pipes.retain(|w| w.strong_count() != 0);

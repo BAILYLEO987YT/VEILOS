@@ -321,8 +321,13 @@ pub struct VfsFile {
     written: core::sync::atomic::AtomicBool,
 }
 
+/// Files open, through any path (sys/counters.rs).
+pub fn open_count() -> usize { OPEN.load(Ordering::Relaxed) }
+static OPEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for VfsFile {
     fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::Relaxed);
         if *self.written.get_mut() {
             let path = &self.state.get_mut().path;
             note_changed(&alloc::format!("{}/{}", self.mount.path.trim_end_matches('/'), path.trim_start_matches('/')));
@@ -739,6 +744,7 @@ impl VfsManager {
     pub fn open(&self, path: &str) -> Result<VfsFile, VfsError> {
         let (mount, rel) = self.resolve(path).ok_or(VfsError::FileNotFound)?;
         let state = mount.fs.open_file(&*mount.device, &rel)?;
+        OPEN.fetch_add(1, Ordering::Relaxed);
         Ok(VfsFile { mount, state: spin::Mutex::new(state), written: core::sync::atomic::AtomicBool::new(false) })
     }
 

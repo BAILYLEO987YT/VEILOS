@@ -216,6 +216,9 @@ pub struct Stream {
 /// runs in the timer interrupt and spins on these locks).
 static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 
+/// Streams in the mixer (sys/counters.rs).
+pub fn stream_count() -> usize { without_interrupts(|| STREAMS.lock().len()) }
+
 /// Is there a device to play on?
 pub fn present() -> bool {
     PRESENT.load(Ordering::Relaxed) || BLUETOOTH.load(Ordering::Relaxed)

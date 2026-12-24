@@ -443,6 +443,9 @@ impl HandleTable {
         Self { entries }
     }
 
+    /// Handles open in the table.
+    pub fn count(&self) -> usize { self.entries.iter().flatten().count() }
+
     /// Allocate a new handle for the given object. Returns the opaque handle value.
     pub fn allocate_ref(&mut self, object: KernelObjectRef, access_mask: u32, attributes: u32) -> Handle {
         for (i, slot) in self.entries.iter_mut().enumerate().skip(1) {

@@ -4,6 +4,7 @@ pub mod acpi;
 pub mod aml;
 pub mod archive;
 pub mod compression;
+pub mod counters;
 pub mod crash;
 pub mod timezone;
 pub mod keyboard_layout;

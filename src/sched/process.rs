@@ -107,6 +107,8 @@ pub struct Process {
 
     // -----| Lifecycle |-----
     pub exit_code: Mutex<Option<i32>>,
+    /// Counts it while it is in memory (sys/counters.rs).
+    pub counted: crate::sys::counters::Counted,
 }
 
 /// The process whose system call the running thread is in: the reference
@@ -173,6 +175,7 @@ impl Process {
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code:   Mutex::new(None),
+            counted: crate::sys::counters::Counted::new(),
         }
     }
 
@@ -261,6 +264,7 @@ impl ProcessManager {
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code: Mutex::new(None),
+            counted: crate::sys::counters::Counted::new(),
         });
         self.processes.push(kernel_process);
         crate::println!("[PROC] Kernel process (PID 0) registered with CAP_KERNEL");
@@ -295,6 +299,9 @@ impl ProcessManager {
         };
         self.find(pid)
     }
+
+    /// How many process ids have been given out.
+    pub fn pids_given(&self) -> u32 { self.next_pid - 1 }
 
     /// Every process there is (the kernel's too).
     pub fn all(&self) -> alloc::vec::Vec<Arc<Process>> {
