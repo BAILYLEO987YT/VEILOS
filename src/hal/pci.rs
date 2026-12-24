@@ -337,6 +337,18 @@ pub struct MsixInfo {
     pub pba_offset: u32,
 }
 
+/// How many bytes capability `id` has, given the word after its header (MSI
+/// is longer with a 64-bit address, and with per-vector masks).
+fn capability_len(id: u8, control: u16) -> usize {
+    match id {
+        CAP_ID_POWER_MGMT => 8,
+        CAP_ID_MSI => 10 + if control & 1 << 7 != 0 { 4 } else { 0 } + if control & 1 << 8 != 0 { 10 } else { 0 },
+        CAP_ID_MSIX => 12,
+        CAP_ID_PCIE => 20,
+        _ => 2,
+    }
+}
+
 fn walk_capabilities(addr: PciAddress) -> Vec<Capability> {
     let mut caps = Vec::new();
     if addr.read_u16(REG_STATUS) & STATUS_CAP_LIST == 0 {
@@ -348,7 +360,11 @@ fn walk_capabilities(addr: PciAddress) -> Vec<Capability> {
     // malformed (looping) list from hanging boot.
     for _ in 0..48 {
         if ptr < 0x40 { break; }
-        let header = addr.read_u16(ptr);
+        let first = addr.read_u32(ptr);
+        let header = first as u16;
+        // One whose registers would run past the 256 bytes there are isn't
+        // one: what reads them adds their offsets to this.
+        if ptr as usize + capability_len(header as u8, (first >> 16) as u16) > 256 { break; }
         caps.push(Capability { id: header as u8, offset: ptr });
         ptr = ((header >> 8) as u8) & 0xFC;
     }

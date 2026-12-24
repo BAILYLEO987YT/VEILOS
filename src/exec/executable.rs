@@ -168,14 +168,27 @@ pub struct PeFile {
     pub export_dir: u32,
 }
 
+/// More DLLs than any program imports, and longer names than any DLL or
+/// function has: past them the file is damaged, or made to use up memory.
+pub const MAX_IMPORTS: usize = 4096;
+pub const MAX_NAME: usize = 512;
+
+/// The NUL-terminated ASCII string at `at` in the file (its first `MAX_NAME`
+/// bytes).
+fn c_string(data: &[u8], at: usize) -> alloc::string::String {
+    data.get(at..).unwrap_or_default().iter().take(MAX_NAME).take_while(|&&b| b != 0).map(|&b| b as char).collect()
+}
+
 impl PeFile {
+    /// Where `rva` is in the file. The sections are the file's own say, so
+    /// the sums are made in 64 bits; the offset may still be past its end.
     pub fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usize> {
         for sec in sections {
-            let max_v_size = (sec.virtual_size + 4095) & !4095;
-            if rva >= sec.virtual_address && rva < sec.virtual_address + max_v_size {
+            let max_v_size = (sec.virtual_size as u64).next_multiple_of(4096);
+            if rva >= sec.virtual_address && (rva as u64) < sec.virtual_address as u64 + max_v_size {
                 let offset = rva - sec.virtual_address;
                 if offset < sec.size_of_raw_data {
-                    return Some((sec.pointer_to_raw_data + offset) as usize);
+                    return Some(sec.pointer_to_raw_data as usize + offset as usize);
                 } else {
                     // The RVA lands in the zero-filled tail of the section
                     // (virtual_size > size_of_raw_data).  There is no file
@@ -300,14 +313,10 @@ impl PeFile {
                     // A null descriptor terminates the array
                     if desc.name == 0 && desc.first_thunk == 0 { break; }
                     
-                    let mut name = alloc::string::String::new();
-                    if let Some(name_off) = Self::rva_to_offset(&sections, desc.name) {
-                        let mut i = name_off;
-                        while i < data.len() && data[i] != 0 {
-                            name.push(data[i] as char);
-                            i += 1;
-                        }
+                    if imports.len() == MAX_IMPORTS {
+                        return Err("too many imported DLLs");
                     }
+                    let name = Self::rva_to_offset(&sections, desc.name).map(|at| c_string(data, at)).unwrap_or_default();
                     
                     imports.push(ImportedDll {
                         name,
@@ -334,12 +343,16 @@ impl PeFile {
                     core::ptr::read_unaligned(data.as_ptr().add(offset) as *const ImageExportDirectory)
                 };
                 let ord_base      = export_dir.base as u16;
-                let num_funcs     = export_dir.number_of_functions as usize;
-                let num_names     = export_dir.number_of_names as usize;
+                // Ordinals are 16 bits, so there are no more functions than that.
+                let num_funcs     = (export_dir.number_of_functions as usize).min(0x1_0000);
+                let num_names     = (export_dir.number_of_names as usize).min(0x1_0000);
                 let func_off_opt  = Self::rva_to_offset(&sections, export_dir.address_of_functions);
 
                 // Pass 1 — named exports.
-                let mut named_ordinals: Vec<u16> = Vec::new();
+                let mut named = alloc::vec![false; num_funcs];
+                // Names lie one after another in the file; entries that all
+                // point at one long name would add up to more than it holds.
+                let mut name_bytes = 0;
                 if let (Some(func_off), Some(name_off), Some(ord_off)) = (
                     func_off_opt,
                     Self::rva_to_offset(&sections, export_dir.address_of_names),
@@ -354,16 +367,15 @@ impl PeFile {
                         let func_rva    = unsafe { core::ptr::read_unaligned(data.as_ptr().add(func_off + (ordinal_val as usize)*4) as *const u32) };
                         if func_rva == 0 { continue; }
 
-                        let mut name = alloc::string::String::new();
-                        if let Some(n_off) = Self::rva_to_offset(&sections, name_rva) {
-                            let mut k = n_off;
-                            while k < data.len() && data[k] != 0 {
-                                name.push(data[k] as char);
-                                k += 1;
-                            }
-                        }
+                        let name = Self::rva_to_offset(&sections, name_rva).map(|at| c_string(data, at)).unwrap_or_default();
 
-                        named_ordinals.push(ordinal_val);
+                        name_bytes += name.len();
+                        if name_bytes > data.len() * 2 {
+                            return Err("export names overlap");
+                        }
+                        if let Some(n) = named.get_mut(ordinal_val as usize) {
+                            *n = true;
+                        }
                         exports.push(ExportedFunction {
                             name: Some(name),
                             rva: func_rva,
@@ -375,7 +387,7 @@ impl PeFile {
                 // Pass 2 — ordinal-only exports (no entry in the name table).
                 if let Some(func_off) = func_off_opt {
                     for idx in 0..num_funcs {
-                        if named_ordinals.contains(&(idx as u16)) { continue; }
+                        if named[idx] { continue; }
                         if func_off + idx*4 + 4 > data.len() { break; }
                         let func_rva = unsafe { core::ptr::read_unaligned(data.as_ptr().add(func_off + idx*4) as *const u32) };
                         if func_rva == 0 { continue; }   // hole in the table
@@ -391,7 +403,7 @@ impl PeFile {
         }
 
         let export_dir_range = if export_dir_rva != 0 && export_dir_size != 0 {
-            Some((export_dir_rva, export_dir_rva + export_dir_size))
+            Some((export_dir_rva, export_dir_rva.saturating_add(export_dir_size)))
         } else {
             None
         };
@@ -491,8 +503,8 @@ impl ElfFile {
 
         let mut segments = Vec::new();
         for i in 0..header.ph_num as usize {
-            let offset = header.ph_offset as usize + i * header.ph_entry_size as usize;
-            if data.len() < offset + core::mem::size_of::<ElfProgramHeader64>() {
+            let offset = (header.ph_offset as usize).saturating_add(i * header.ph_entry_size as usize);
+            if data.len() < offset.saturating_add(core::mem::size_of::<ElfProgramHeader64>()) {
                 break;
             }
             let program = unsafe { &*(data.as_ptr().add(offset) as *const ElfProgramHeader64) };

@@ -1,0 +1,60 @@
+# The kernel's parsers on Linux: unit tests, the inputs that once broke them,
+# and a short fuzz of each (tools/hosttests/README.md). No kernel build and
+# no QEMU: a few minutes. Longer by hand: Actions > Host tests > Run workflow.
+name: Host tests
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      secs:
+        description: Seconds of fuzzing for each parser
+        default: "120"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOSTTESTS_TOOLCHAIN: nightly-2026-05-11 # as release.yml's RUSTUP_TOOLCHAIN
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: rustup toolchain install "$HOSTTESTS_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/hosttests
+
+      - name: Test, fuzz, measure
+        env:
+          SECS: ${{ inputs.secs || '15' }}
+        run: |
+          set -o pipefail
+          bash tools/hosttests/run.sh all --secs "$SECS" 2>&1 | tee hosttests.log
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -E '^(FOUND|KNOWN|DONE)|%|^parser' hosttests.log | cut -c1-220 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload what was found
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: hosttests-found
+          path: tools/hosttests/target/fuzz/found/
+          if-no-files-found: ignore
