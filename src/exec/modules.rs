@@ -50,6 +50,8 @@ use crate::exec::executable::PeFile;
 use crate::mm::memory;
 use alloc::sync::Arc;
 use crate::exec::image::{Mapped, Sec};
+use crate::exec::sxs;
+use crate::fs::vfs::VFS;
 use crate::nt::file::{ImageHold, SharedFile};
 
 /// DLL images, bump-allocated, 64 KiB aligned.
@@ -215,6 +217,8 @@ pub struct UserModeOverrides {
 pub struct Linker {
     modules: Vec<Module>,
     exe_dir: String,
+    /// Its private assemblies' DLLs (exec/sxs.rs): (name, path).
+    private: Vec<(String, String)>,
     dll_next: u64,
     /// Ranges the process already uses besides modules (its VAD, for loads
     /// at run time): a DLL's preferred base must be clear of them too.
@@ -359,6 +363,7 @@ impl Linker {
         Linker {
             modules: Vec::new(),
             exe_dir,
+            private: Vec::new(),
             dll_next: DLL_REGION,
             taken: Vec::new(),
             init: Bump::new(INIT_ENTRY, INIT_ENTRY + INIT_REGION_SIZE),
@@ -446,9 +451,29 @@ impl Linker {
             return Err("the program's image base can't be used");
         }
         let size = Self::map_image(file, headers, &mut pe, base)?;
+        if !self.native {
+            self.private = self.private_dlls(path, &Mapped { base, size });
+        }
         let entry = if pe.entry_point != 0 { base + pe.entry_point } else { 0 };
         self.push_module(name, String::from(path), base, size, entry, true, pe);
         Ok(base)
+    }
+
+    /// What the manifest of the program mapped at `image` says of DLLs in
+    /// folders of their own: the one inside it, else the one beside it.
+    fn private_dlls(&self, path: &str, image: &Mapped) -> Vec<(String, String)> {
+        let file = |path: &str| {
+            let there = VFS.stat(path).is_some_and(|s| !s.is_dir && s.size <= sxs::MAX_MANIFEST as u64);
+            there.then(|| VFS.read_file(path).ok()).flatten()
+        };
+        let dir = image.data_dir(2).filter(|d| d.0 != 0);
+        let inside = dir.and_then(|(rva, _)| sxs::embedded(rva, &|rva, len| image.bytes(rva as u64, len)));
+        let Some(text) = inside.or_else(|| file(&format!("{path}.manifest"))) else { return Vec::new() };
+        let dlls = sxs::private_dlls(&self.exe_dir, &sxs::parse(&text), &file);
+        for (name, path) in &dlls {
+            crate::serial_println!("[MODULES] {} is {} (the program's manifest)", name, path);
+        }
+        dlls
     }
 
     /// The program's own file name ("w1test.exe").
@@ -484,8 +509,12 @@ impl Linker {
             (true, true) => &system_only,
             (true, false) => &own_only,
         };
-        for &dir in dirs {
-            let path = if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
+        let mut paths: Vec<String> = dirs.iter().map(|dir| format!("{}/{}", dir.trim_end_matches('/'), name)).collect();
+        // A private assembly's comes before the program's folder.
+        if let Some((_, path)) = self.private.iter().find(|p| p.0 == name) {
+            paths.insert(1, path.clone());
+        }
+        for path in paths {
             if let Ok(file) = crate::nt::file::open_mapped(&path) {
                 // Sealed before anything is read from it (load_found).
                 let sealed = ImageHold::new(file.clone());

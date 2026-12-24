@@ -83,7 +83,7 @@ unsup() {
 # advapi32.dll: the registry, tokens, ETW and the rest kernel32 implements.
 # Not kept: adding to an ACL in place, services, LSA (claude.exe's sandbox).
 EXTRA="$(unsup VeilCryptUnsupported ChangeServiceConfigW EnumServicesStatusExW QueryServiceStatusEx ImpersonateLoggedOnUser PerfCreateInstance AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW       GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl AccessCheck AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW SetFileSecurityW SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
-$(unsup VeilErrorNotSupported SetEntriesInAclA EnumerateTraceGuids PerfDeleteInstance PerfSetCounterRefValue PerfSetCounterSetInfo PerfStartProviderEx PerfStopProvider)
+$(unsup VeilErrorNotSupported NotifyServiceStatusChangeW SetEntriesInAclA EnumerateTraceGuids PerfDeleteInstance PerfSetCounterRefValue PerfSetCounterSetInfo PerfStartProviderEx PerfStopProvider)
 $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaNtStatusToWinError=kernel32.LsaNtStatusToWinError
     LsaOpenPolicy=kernel32.LsaOpenPolicy
@@ -386,3 +386,5 @@ EXTRA="$(unsup VeilErrorNotSupported I_RpcOpenClientProcess)
 EXTRA=
 # By number: D2D1CreateFactory.
 thunk_dll d2d1.dll kernel32.dll.lib D2D1CreateFactory=VeilHresultNotImpl:1
+# Dial-up and VPN connections.
+none rasapi32.dll VeilErrorNotSupported RasConnectionNotificationW RasDeleteEntryW RasDialW RasEnumConnectionsW RasGetConnectStatusW RasGetCredentialsW RasGetErrorStringW RasHangUpW RasSetCredentialsW RasSetEntryPropertiesW RasValidateEntryNameW

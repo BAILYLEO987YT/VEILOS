@@ -519,3 +519,33 @@ fn kept_files() {
         assert_eq!(file.read(), found, "{files:?}");
     }
 }
+
+/// Chrome's, Edge's and Brave's chrome_elf.dll is in a folder named after
+/// their version, which only their manifests say.
+#[test]
+fn private_assemblies() {
+    use hosttests::{exec::sxs::*, targets::{SXS_ASSEMBLY, SXS_PROGRAM}};
+    let program = parse(SXS_PROGRAM.as_bytes());
+    assert_eq!(program.needs.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Microsoft.Windows.Common-Controls", "159.1.101.68"]);
+    let find = |home: &'static str, text: &'static str| {
+        private_dlls("/apps/brave", &program, &move |p| (p == format!("{home}/159.1.101.68.manifest")).then(|| text.into()))
+    };
+    let dll = |at: &str| vec![("chrome_elf.dll".to_string(), format!("{at}/chrome_elf.dll"))];
+    assert_eq!(find("/apps/brave/159.1.101.68", SXS_ASSEMBLY), dll("/apps/brave/159.1.101.68"));
+    assert_eq!(find("/apps/brave", SXS_ASSEMBLY), dll("/apps/brave"));
+    assert_eq!(find("/elsewhere", SXS_ASSEMBLY), []);
+    // Another version, and a file that isn't in the folder.
+    assert_eq!(find("/apps/brave", "<assemblyIdentity name='159.1.101.68' version='1'/><file name='a.dll'/>"), []);
+    assert_eq!(find("/apps/brave", "<assemblyIdentity name='159.1.101.68' version='159.1.101.68'/><file name='../a.dll'/>"), []);
+
+    // The manifest in a program: type 24, the first name, the first language.
+    let mut r = vec![0u8; 0x90];
+    let mut put = |at: usize, v: u32| r[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    for (at, v) in [(12, 2 << 16), (16, 3), (20, 0x8000_0080), (24, 24), (28, 0x8000_0020), (0x2C, 1 << 16), (0x30, 1), (0x34, 0x8000_0040),
+        (0x4C, 1 << 16), (0x50, 1033), (0x54, 0x60), (0x60, 0x70), (0x64, 5)] {
+        put(at, v);
+    }
+    r[0x70..0x75].copy_from_slice(b"<abc>");
+    let read = |rva: u32, len: usize| r.get(rva as usize..rva as usize + len).map(<[u8]>::to_vec);
+    assert_eq!(embedded(0, &read).unwrap(), b"<abc>");
+}

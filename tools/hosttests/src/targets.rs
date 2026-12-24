@@ -13,6 +13,7 @@ pub static TARGETS: &[Target] = &[
     Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
     Target { name: "pe", files: &["src/exec/executable.rs"], run: pe, seeds: || vec![images::pe(), images::elf()], words: &[], max_len: 1 << 14, fixed: true },
     Target { name: "image", files: &["src/exec/image.rs"], run: image, seeds: || vec![images::pe()], words: &[], max_len: 1 << 14, fixed: true },
+    Target { name: "sxs", files: &["src/exec/sxs.rs"], run: sxs, seeds: || vec![SXS_PROGRAM.into(), SXS_ASSEMBLY.into()], words: &["<file name='", "<dependentAssembly>", "<assemblyIdentity name=\"", "<!--", "/>"], max_len: 1 << 13, fixed: false },
     Target { name: "ntfs", files: &["src/fs/ntfs.rs"], run: ntfs, seeds: || vec![images::ntfs().to_input()], words: &[], max_len: 1 << 16, fixed: true },
     Target { name: "exfat", files: &["src/fs/exfat.rs"], run: exfat, seeds: || vec![images::exfat().to_input()], words: &[], max_len: 1 << 16, fixed: true },
     Target { name: "fat", files: &["src/fs/fat.rs", "src/fs/fat_check.rs", "src/fs/journal.rs"], run: fat, seeds: fat_seeds, words: &[], max_len: 1 << 16, fixed: true },
@@ -139,6 +140,33 @@ pub fn pe(d: &[u8]) {
     if let Ok(e) = ElfFile::parse(d) {
         e.print_info();
     }
+}
+
+/// What brave.exe's manifest says of its DLLs, and the manifest it means.
+pub const SXS_PROGRAM: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"/></dependentAssembly></dependency>
+<!-- <assemblyIdentity name="not.this" version="1"/> --><dependency><dependentAssembly><assemblyIdentity type="win32" name="159.1.101.68" version="159.1.101.68" language="*"/></dependentAssembly></dependency></assembly>"#;
+pub const SXS_ASSEMBLY: &str = "<assembly
+  xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>
+  <assemblyIdentity
+      name='159.1.101.68'
+      version='159.1.101.68'
+      type='win32'/>
+  <file name='chrome_elf.dll'/>
+</assembly>";
+
+/// Any bytes as a program's manifest and as its assembly's, and as the
+/// resources of an image.
+pub fn sxs(d: &[u8]) {
+    use crate::exec::sxs::*;
+    let m = parse(d);
+    let whole = |dll: &(String, String)| {
+        let name = dll.1.strip_prefix("/app/").expect("outside the program's folder");
+        assert!(name.split('/').count() <= 2 && !name.split('/').any(|p| p == ".." || p.contains('\\')), "{name}");
+    };
+    private_dlls("/app", &m, &|_| Some(d.to_vec())).iter().for_each(whole);
+    private_dlls("/app", &parse(SXS_PROGRAM.as_bytes()), &|_| Some(d.to_vec())).iter().for_each(whole);
+    embedded(0, &|rva, len| d.get(rva as usize..(rva as usize).checked_add(len)?).map(<[u8]>::to_vec));
 }
 
 struct Bin<'a>(&'a [u8]);
