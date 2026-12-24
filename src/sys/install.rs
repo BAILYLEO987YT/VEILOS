@@ -856,15 +856,11 @@ fn writing(disk: &str, path: &str, e: VfsError) -> String {
 pub(crate) fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
     let recovery = [BOOT_STATE, DRIVERS_OFF, RECOVERY_DIR];
-<<<<<<< HEAD
     // An online update in the making is for this disk's kernel and files.
     let update = [crate::sys::update::DIR];
     [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().chain(&recovery).chain(&update).any(|p| path.eq_ignore_ascii_case(p))
-=======
-    [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().chain(&recovery).any(|p| path.eq_ignore_ascii_case(p))
         // Damaged files kept (security::kept).
         || (path.starts_with("/etc/") && path.ends_with(".bad"))
->>>>>>> origin/main
 }
 
 /// Safe boot's files (sys/recovery) stay too: a new disk starts with a clean

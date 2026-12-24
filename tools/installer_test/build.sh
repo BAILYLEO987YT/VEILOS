@@ -11,7 +11,8 @@ sh "$repo/tools/build.sh"
 cp "$out/VEIL-OS.boot" "$d/newer/kernel"
 head -c 3145728 /dev/urandom >> "$d/newer/kernel"
 (cd "$d" && cargo "+${MKIMAGE_TOOLCHAIN:-nightly-2026-11-01}" run --quiet --release \
-    --manifest-path "$repo/tools/mkimage/Cargo.toml" -- "$d/newer/kernel" "$d/newer" --bios --uefi)
+    --manifest-path "$repo/tools/mkimage/Cargo.toml" -- "$d/newer/kernel" "$d/newer" --bios --uefi \
+    --selector "$repo/tools/bootselect/target/x86_64-unknown-uefi/release/bootselect.efi")
 rm -rf "$d/newer/storage"
 cp -r "$repo/storage" "$d/newer/storage"
 rm "$d/newer/storage/system/KernelBase.dll"
