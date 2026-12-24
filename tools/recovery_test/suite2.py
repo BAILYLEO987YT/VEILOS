@@ -73,7 +73,7 @@ def c_net_safe(fw):
 def c_state(fw):
     n='state-'+fw; img=disk(n,fw,{'/etc/boot.state':G[:512],'/etc/drivers.off':G}); v=boot(n,fw,img); m=v.wait(UP,40).group(0); time.sleep(6); l=v.log(); v.kill(); ok('damaged boot.state and drivers.off',fw,starts='gui' in m,said='boot.state is damaged' in l,new='phase=signin' in state(img,fw)); os.remove(img)
 def c_users(fw):
-    n='users-'+fw; img=disk(n,fw,{'/etc/users2.vdb':G}); v,_=to_recovery(n,fw,img,key=True); v.key('6'); v.key('ret'); time.sleep(.5); rec_signin(v); v.shot('dam'); same=get(img,fw,'/etc/users2.vdb')==G; v.kill(); ok('damaged accounts file: refused, left as it was',fw,same=same); os.remove(img)
+    n='users-'+fw; img=disk(n,fw,{'/etc/users2.vdb':G,'/etc/users2.bak':G}); v,_=to_recovery(n,fw,img,key=True); v.key('6'); v.key('ret'); time.sleep(.5); rec_signin(v); v.shot('dam'); same=get(img,fw,'/etc/users2.vdb')==G; v.kill(); ok('damaged accounts file: refused, left as it was',fw,same=same); os.remove(img)
 F2.update(user=c_user,security=c_security,standard=c_standard,notfail=c_notfail,usb=c_usb,late=c_late,safenext=c_safenext,netsafe=c_net_safe,state=c_state,users=c_users)
 if __name__=='__main__':
     sym('VEIL_OS::kernel_main'); a=sys.argv[1:]; fws=[x for x in a if x in('uefi','bios')] or ['uefi','bios']; pick=[x for x in a if x not in fws]

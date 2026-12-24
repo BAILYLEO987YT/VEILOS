@@ -854,6 +854,8 @@ fn stays_here(path: &str) -> bool {
     use crate::net::mesh_trust::{NODE_KEY_PATH, PAIRED_PATH};
     let recovery = [BOOT_STATE, DRIVERS_OFF, RECOVERY_DIR];
     [NODE_KEY_PATH, PAIRED_PATH, crate::net::mesh_sync::STATE_PATH].iter().chain(&recovery).any(|p| path.eq_ignore_ascii_case(p))
+        // Damaged files kept (security::kept).
+        || (path.starts_with("/etc/") && path.ends_with(".bad"))
 }
 
 /// Safe boot's files (sys/recovery) stay too: a new disk starts with a clean
@@ -893,20 +895,20 @@ const PER_FILE: u64 = 16 << 10;
 
 /// What a copy of `dir` and all in it will write: (progress, room it needs
 /// beyond what is there), where `mode` and `to` are as for `copy_tree`.
-fn measure(from: Side, to: Option<Side>, dir: &str, mode: Mode, cluster: u64) -> Result<(u64, i64), String> {
+fn measure(from: Side, to: Option<Side>, dir: &str, mode: Mode, updating: bool, cluster: u64) -> Result<(u64, i64), String> {
     let mut sum = (0u64, 0i64);
     for entry in from.fs.list_dir(from.dev, dir).map_err(|e| reading(dir, e))? {
         if entry.name == "." || entry.name == ".." {
             continue;
         }
         let child = join(dir, &entry.name);
-        if stays_here(&child) {
+        if stays_here(&child) || (updating && its_own(&child)) {
             continue;
         }
         let mode = if dir == "/" { mode_for(&entry.name) } else { mode };
         let there = to.and_then(|t| t.fs.stat(t.dev, &child));
         if entry.file_type == FileType::Directory {
-            let m = measure(from, to.filter(|_| there.is_some()), &child, mode, cluster)?;
+            let m = measure(from, to.filter(|_| there.is_some()), &child, mode, updating, cluster)?;
             sum.0 += m.0;
             sum.1 += m.1 + if there.is_some() { 0 } else { cluster as i64 };
         } else if there.is_none() || mode != Mode::MissingOnly {
@@ -950,9 +952,17 @@ fn mode_for(name: &str) -> Mode {
     }
 }
 
+/// The accounts and who owns what, with their copies: never taken from this
+/// disk by UPDATE, even where the target has none. It may have lost them, or
+/// have them as an older build wrote them; its own next start sees to that.
+fn its_own(path: &str) -> bool {
+    [crate::security::users::USERS_FILE, crate::security::access::OWNERS_FILE].iter()
+        .any(|k| k.path.eq_ignore_ascii_case(path) || k.copy.eq_ignore_ascii_case(path))
+}
+
 /// Copy directory `dir` of `from`, and everything in it, onto `to` (on the
 /// disk called `disk`).
-fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, n: &mut Counts) -> Result<(), String> {
+fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, updating: bool, n: &mut Counts) -> Result<(), String> {
     let mut names = Vec::new();
     for entry in from.fs.list_dir(from.dev, dir).map_err(|e| reading(dir, e))? {
         if entry.name == "." || entry.name == ".." {
@@ -960,13 +970,13 @@ fn copy_tree(from: Side, to: Side, disk: &str, dir: &str, mode: Mode, n: &mut Co
         }
         names.push(entry.name.to_ascii_lowercase());
         let child = join(dir, &entry.name);
-        if stays_here(&child) {
+        if stays_here(&child) || (updating && its_own(&child)) {
             continue;
         }
         let mode = if dir == "/" { mode_for(&entry.name) } else { mode };
         if entry.file_type == FileType::Directory {
             to.fs.create_dir(to.dev, &child).map_err(|e| writing(disk, &child, e))?;
-            copy_tree(from, to, disk, &child, mode, n)?;
+            copy_tree(from, to, disk, &child, mode, updating, n)?;
             continue;
         }
         if mode == Mode::MissingOnly && to.fs.stat(to.dev, &child).is_some() {
@@ -1087,7 +1097,7 @@ impl Plan {
         let root = crate::fs::vfs::VFS.root_mount().ok_or_else(|| String::from("Nothing is mounted at /"))?;
         let from = Side { fs: &*root.fs, dev: &*root.device };
         let room = fat32_room(self.vol_sectors);
-        let (work, need) = measure(from, None, "/", Mode::Overwrite, room.1)?;
+        let (work, need) = measure(from, None, "/", Mode::Overwrite, false, room.1)?;
         if need as u64 > room.0 {
             return Err(format!(
                 "{} is too small: the files of this VEILOS take {}, and it has room for {}",
@@ -1119,7 +1129,7 @@ impl Plan {
             .ok_or_else(|| format!("The new volume on {} doesn't read back: the disk may be faulty", name))?;
         step("Copying VEILOS, its users and settings");
         let mut n = Counts::default();
-        copy_tree(from, Side { fs: &*fs, dev: &volume }, &name, "/", Mode::Overwrite, &mut n)?;
+        copy_tree(from, Side { fs: &*fs, dev: &volume }, &name, "/", Mode::Overwrite, false, &mut n)?;
         close(&*fs, &volume)?;
         finish(dst)?;
         status(format!("copied {} files ({} MiB)", n.written, n.bytes >> 20));
@@ -1278,7 +1288,7 @@ impl Update {
         if !dst.read(self.volume.first, &mut bpb) {
             return Err(format!("{} can't be read", name));
         }
-        let (work, need) = measure(from, Some(to), "/", Mode::Overwrite, (bpb[13].max(1) as usize * SECTOR) as u64)?;
+        let (work, need) = measure(from, Some(to), "/", Mode::Overwrite, true, (bpb[13].max(1) as usize * SECTOR) as u64)?;
         if let Some(free) = fs.free_bytes(&volume).filter(|&f| need > f as i64) {
             return Err(format!("{} has {} free, and the update needs {}", name, size_text(free), size_text(need as u64)));
         }
@@ -1294,7 +1304,7 @@ impl Update {
         // 2. The system's files onto its volume, keeping its people's.
         step("Updating the system files");
         let mut n = Counts::default();
-        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, &mut n);
+        let copied = copy_tree(from, to, &name, "/", Mode::Overwrite, true, &mut n);
         // Closed even if that stopped: its users' files are on it.
         let closed = close(&*fs, &volume);
         copied.and(closed)?;

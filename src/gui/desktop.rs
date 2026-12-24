@@ -2976,6 +2976,7 @@ pub fn session_started(name: &str, how: &str) {
     crate::gui::personal::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
+    crate::security::access::show_warnings(name);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Login(String::from(name)));
 }
