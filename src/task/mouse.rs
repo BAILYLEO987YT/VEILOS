@@ -82,14 +82,21 @@ pub fn translate_keys_again() {
         if command_port.read() == 0xFF {
             return; // no 8042
         }
-        wait_input();
-        command_port.write(0xAD); // no key between the command and its answer
-        wait_input();
-        for _ in 0..64 {
-            if command_port.read() & 0x01 == 0 {
-                break;
+        // Keys pressed before now came without translation: dropped, while
+        // the port is on (the keyboard has more than the one byte waiting).
+        // Then no key between the command and its answer.
+        for command in [None, Some(0xAD)] {
+            if let Some(c) = command {
+                wait_input();
+                command_port.write(c);
+                wait_input();
             }
-            data_port.read();
+            for _ in 0..64 {
+                if command_port.read() & 0x01 == 0 {
+                    break;
+                }
+                data_port.read();
+            }
         }
         command_port.write(0x20);
         if wait_output() {
