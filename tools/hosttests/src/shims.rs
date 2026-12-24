@@ -31,6 +31,16 @@ pub fn log(a: core::fmt::Arguments) {
 }
 
 pub mod arch {
+    pub mod smp {
+        pub static CPU_ONLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        pub fn cpu_index() -> usize {
+            0
+        }
+        /// KeGetCurrentThread: a number for each test thread.
+        pub fn current_thread() -> u64 {
+            crate::shims::cpu::THREAD.with(|t| *t)
+        }
+    }
     pub mod time {
         use std::cell::Cell;
         thread_local!(static NOW: Cell<u64> = const { Cell::new(0) });
@@ -40,7 +50,28 @@ pub mod arch {
         pub fn delay_ms(ms: u64) {
             NOW.set(NOW.get() + ms);
         }
+        pub fn tsc_hz() -> u64 {
+            1_000_000_000
+        }
+        pub fn spin_until(_us: u64, _done: impl Fn() -> bool) {}
     }
+}
+
+/// A CPU's IRQL (ntos/ke.rs): each test thread is a CPU of its own.
+pub mod cpu {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        pub static IRQL: Cell<u8> = const { Cell::new(0) };
+        pub static THREAD: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+pub fn irql() -> u8 {
+    cpu::IRQL.get()
+}
+pub fn set_irql(l: u8) {
+    cpu::IRQL.set(l)
 }
 
 pub mod drivers {
@@ -66,6 +97,11 @@ pub mod drivers {
 }
 
 pub mod net {
+    pub mod network {
+        pub fn wall_clock_us() -> i64 {
+            0
+        }
+    }
     pub mod mesh_sync {
         pub fn noted(_path: &str) {}
     }
@@ -126,6 +162,9 @@ pub mod nt {
     }
     pub mod kusd {
         pub fn resync() {}
+        pub fn system_time() -> u64 {
+            1
+        }
     }
     pub use crate::kernel::{ntos, registry};
     // Nobody watches a folder here.
@@ -151,6 +190,15 @@ pub mod sched {
         pub fn mode_pid() -> u32 {
             0
         }
+        /// A wait's pause: another thread's turn, and 1 ms on this one's clock.
+        pub fn idle_yield() -> bool {
+            crate::arch::time::delay_ms(1);
+            std::thread::yield_now();
+            true
+        }
+        pub fn yield_if_slice_used(_ms: u64) {}
+        pub fn woke() {}
+        pub fn halted(_tsc: u64) {}
     }
 }
 

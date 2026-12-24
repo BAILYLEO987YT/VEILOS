@@ -74,6 +74,11 @@ pub mod instructions {
         pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
             f()
         }
+        pub fn are_enabled() -> bool {
+            true
+        }
+        pub fn disable() {}
+        pub fn enable_and_hlt() {}
     }
     pub mod port {
         pub struct Port<T>(u16, core::marker::PhantomData<T>);
