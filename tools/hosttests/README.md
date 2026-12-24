@@ -30,6 +30,8 @@ metal.
 - `tests/units.rs`: published vectors and known answers. `tests/stack.rs`: how
   much stack the recursive ones take. `tests/regressions.rs`: every file in
   `regressions/PARSER/`.
+- `tests/waits.rs`: not a parser: drivers' waits (`src/nt/ntos/ke.rs`) on real
+  threads, each a CPU to the kernel's code.
 
 ## When something is found
 
