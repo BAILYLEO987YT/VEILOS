@@ -11,3 +11,11 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 opt-level = "s"
+
+# The shader engine's inner loops (and the rasterizer it shares) are worth
+# their size.
+[profile.release.package.opengl32]
+opt-level = 3
+
+[profile.release.package.gfx3d]
+opt-level = 3
