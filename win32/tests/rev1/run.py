@@ -79,6 +79,7 @@ def main():
     ap.add_argument("case", nargs="*")
     ap.add_argument("--work", default="/tmp/rev1")
     ap.add_argument("--also", action="append", default=[])
+    ap.add_argument("--until", help="also wait for this (a regular expression) on the serial log")
     ap.add_argument("--secs", type=int, default=600)
     a = ap.parse_args()
     shutil.rmtree(a.work, ignore_errors=True)
@@ -118,6 +119,8 @@ def main():
                 pc.key("esc")
             time.sleep(2)
         pc.picture("rev1")
+        if a.until:
+            pc.wait(a.until, a.secs)
         for i, c in enumerate(a.also):
             pc.line(c)
             time.sleep(25)

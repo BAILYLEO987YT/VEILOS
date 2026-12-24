@@ -85,7 +85,7 @@ OLD = "-10d"
 def make(ca):
     """Each case's certificate, and its server's extra arguments."""
     servers = []
-    base = "subjectAltName=DNS:rev.test\nbasicConstraints=CA:FALSE\n"
+    base = "subjectAltName=DNS:rev.test,IP:10.0.2.2\nbasicConstraints=CA:FALSE\n"
     for case in CASES:
         issuer, names, ext, more = "ca", base, "", []
         ocsp = lambda u: "authorityInfoAccess=OCSP;URI:%s\n" % u
