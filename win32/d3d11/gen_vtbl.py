@@ -20,6 +20,14 @@ SHORT = {
     'ID3D11PixelShader': 'PS', 'ID3D11ComputeShader': 'CS', 'ID3D11InputLayout': 'IL', 'ID3D11SamplerState': 'Samp',
     'ID3D11Asynchronous': 'Async', 'ID3D11Query': 'Query', 'ID3D11Predicate': 'Pred', 'ID3D11Counter': 'Ctr',
     'ID3D11ClassLinkage': 'CL', 'ID3D11CommandList': 'CmdL', 'ID3D11DeviceContext': 'Ctx', 'ID3D11Device': 'Dev',
+    # Direct3D 10's (ten.rs).
+    'ID3D10DeviceChild': 'XChild', 'ID3D10DepthStencilState': 'XDSS', 'ID3D10BlendState': 'XBS', 'ID3D10BlendState1': 'XBS1',
+    'ID3D10RasterizerState': 'XRS', 'ID3D10Resource': 'XRes', 'ID3D10Buffer': 'XBuf', 'ID3D10Texture1D': 'XT1',
+    'ID3D10Texture2D': 'XT2', 'ID3D10Texture3D': 'XT3', 'ID3D10View': 'XView', 'ID3D10ShaderResourceView': 'XSRV',
+    'ID3D10ShaderResourceView1': 'XSRV1', 'ID3D10RenderTargetView': 'XRTV', 'ID3D10DepthStencilView': 'XDSV',
+    'ID3D10VertexShader': 'XVS', 'ID3D10GeometryShader': 'XGS', 'ID3D10PixelShader': 'XPS', 'ID3D10InputLayout': 'XIL',
+    'ID3D10SamplerState': 'XSamp', 'ID3D10Asynchronous': 'XAsync', 'ID3D10Query': 'XQuery', 'ID3D10Predicate': 'XPred',
+    'ID3D10Counter': 'XCtr', 'ID3D10Device': 'XDev', 'ID3D10Device1': 'XDev1', 'ID3D10Multithread': 'XMT',
 }
 
 ifaces, order, guids = {}, [], {}
@@ -48,6 +56,10 @@ for f in sorted(os.listdir(os.path.join(HERE, 'src'))):
         for n in [x.strip() for x in m.group(1).split(',')]:
             if re.fullmatch(r'\w+_\w+', n):
                 names.append((n, n.split('_', 1)[0], n.split('_', 1)[1]))
+    # And ten.rs's lists (`getters! { XDev_GetX = ...; }`).
+    for m in re.finditer(r'\w+! \{\n(.*?)\n\}', text, re.S):
+        for n in re.findall(r'\bX\w+_\w+', m.group(1)):
+            names.append((n, n.split('_', 1)[0], n.split('_', 1)[1]))
     for m in names:
         if m[1] in SHORT.values():
             impls[m[0]] = f'crate::{mod}::{m[0]}' if mod != 'lib' else f'crate::{m[0]}'

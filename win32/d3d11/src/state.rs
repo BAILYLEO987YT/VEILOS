@@ -403,7 +403,7 @@ pub unsafe extern "system" fn Dev_CreatePredicate(this: *mut Com, d: *const [u32
     S_OK
 }
 
-fn query_kind(p: *mut Com) -> u32 {
+pub fn query_kind(p: *mut Com) -> u32 {
     match body(p) {
         Body::Query(q) => q.kind,
         _ => 0,
