@@ -11,6 +11,10 @@ name = "comdlg32"
 version = "0.1.0"
 
 [[package]]
+name = "d3d10"
+version = "0.1.0"
+
+[[package]]
 name = "d3d11"
 version = "0.1.0"
 dependencies = [
