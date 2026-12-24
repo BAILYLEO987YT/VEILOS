@@ -32,6 +32,14 @@ cp tools/release/README.txt tools/release/run-windows.bat tools/release/run.sh "
     git log -1 --format='%s%n%cd' --date=iso
 } > "$out/VERSION.txt"
 
+# What VEILOS updates itself from (src/sys/update), beside the zip.
+"$python" tools/mkupdate.py dist/update --storage "$storage" \
+    --kernel target/x86_64-unknown-none/debug/VEIL-OS.boot \
+    --loader target/x86_64-unknown-none/debug/loader.efi \
+    --commit "$(git rev-parse --short HEAD)" \
+    --built "$(git log -1 --format=%ct)" \
+    --date "$(git log -1 --format=%cd --date=short)"
+
 "$python" - <<'EOF'
 import os, zipfile
 with zipfile.ZipFile("dist/VEILOS.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

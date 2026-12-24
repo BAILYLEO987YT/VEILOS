@@ -1,0 +1,19 @@
+[package]
+name = "bootselect"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A UEFI program, built by tools/build.sh from outside the repo (the root's
+# .cargo/config.toml is for the kernel).
+[workspace]
+
+[dependencies]
+# As the bootloader's own UEFI stage.
+uefi = { version = "0.38", default-features = false }
+uefi-raw = "0.15"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
