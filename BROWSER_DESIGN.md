@@ -95,13 +95,19 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | **B2: memory and IPC ✅** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures, which needed pending socket I/O (#9). | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window ✅** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. `GetAdaptersAddresses`. The absent load-time imports, and security descriptors from text (SDDL). | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
 | **B4: a window ✅** | #11, #20 to #25, shared image pages. `UpdateLayeredWindow`, regions, frames that programs draw themselves, and which window takes the mouse. Drawing in another process's window. Pointer shapes, pointer lock, raw input, `ToUnicodeEx`. None of the COM classes Chrome asks for turned out to be needed. | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
-| **B5: daily use** (Chrome's part done but #33) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
+| **B5: daily use** (all three browsers do the "working" list; the hour with ten tabs is done for Chrome only, and #33 is open) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
 | **B7: after** | An Electron app; compositing on the GPU; installers (`setup.exe`); Firefox | Each on its own | not sized |
 
 **Dates.** B0 to B4, the first browser window, add up to about 4 to 7 weeks at November's pace: **mid-January to early February 2027**. Through B6 it's about 8 to 14 weeks. A browser by Christmas Eve 2026 isn't realistic. **B0, plus a start on B1, is.**
 
 **Electron** apps can be tried from B4, and don't need B5's Edge and Brave work. They add Node's side, which B2 covers.
+
+## Edge and Brave
+
+- **`chrome_elf.dll` is in a folder named after the version.** Only the program's manifest says so (a private side-by-side assembly), and `exec/sxs.rs` finds it. Chrome as its installer leaves it is the same.
+- **What they ask for beyond Chromium** is mostly refused by name. What was needed: `rpcrt4.dll`'s UUIDs, `WindowFromDC`, and strings of the Windows Runtime laid out as Windows does, since C++/WinRT builds and reads them itself (`win32/tests/w60`, `edge1.exe`).
+- **Neither draws with the GPU.** Their GPU process gives up after a few tries (ANGLE wants DXGI 1.2 to present to another process's window) and they draw in software.
 
 ## Risks
 
@@ -131,6 +137,8 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
 | `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails now and then:** see #33. The last nine runs of 3 minutes passed, and so did one of an hour: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
+| `edge`, `edge-https`, `edge-window`, `edge-daily`, `edge-tabs` | (2026-12-24, Edge 159.0.4402.78) The same checks in Edge, all passed; ten tabs for 3 minutes. `edge-local` hasn't been run. Its installer is taken apart by `tools/rig_unpack.py` |
+| `brave`, `brave-https`, `brave-window`, `brave-daily`, `brave-tabs` | (2026-12-24, Brave 1.101.68) The same in Brave, all passed; ten tabs for 3 minutes. Brave never carries out `--dump-dom` or `--screenshot` (nor on Linux), has no `showSaveFilePicker`, asks where each download goes, and asks before it closes several tabs: the rig allows for each |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |
 
