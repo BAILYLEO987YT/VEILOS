@@ -1,0 +1,444 @@
+//! What each parser makes of well-formed input, against published vectors
+//! or values worked out independently.
+
+use hosttests::fs::{block, exfat, fat, ntfs, vfs::{FileSystem, FileType}};
+use hosttests::{images, targets::repo};
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+// -----| Wi-Fi |-----
+
+#[test]
+fn wpa_published_vectors() {
+    use hosttests::drivers::net::wpa::*;
+    // IEEE 802.11-2016 J.4.2.
+    assert_eq!(pmk(b"password", b"IEEE")[..], hex("f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"));
+    assert_eq!(pmk(b"ThisIsAPassword", b"ThisIsASSID")[..], hex("0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af"));
+    // RFC 2202, HMAC-SHA1 cases 1 and 2.
+    assert_eq!(hmac_sha1(&[0x0B; 20], &[b"Hi ", b"There"])[..], hex("b617318655057264e28bc0b6fb378c8ef146be00"));
+    assert_eq!(hmac_sha1(b"Jefe", &[b"what do ya want for nothing?"])[..], hex("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"));
+    // IEEE 802.11's PRF-512 test.
+    assert_eq!(prf(&[0x0B; 20], b"prefix", b"Hi There", 64), hex("bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a"));
+    // RFC 3394 4.1.
+    let kek: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let wrapped = hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5");
+    assert_eq!(aes_unwrap(&kek, &wrapped).unwrap(), hex("00112233445566778899aabbccddeeff"));
+    for i in 0..wrapped.len() {
+        let mut bad = wrapped.clone();
+        bad[i] ^= 1;
+        assert_eq!(aes_unwrap(&kek, &bad), None);
+    }
+    assert!(self_test());
+}
+
+#[test]
+fn wpa_group_key() {
+    use hosttests::drivers::net::wpa::find_gtk;
+    let kde = [&[0x30, 1, 9, 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 2, 0][..], &[7; 16], &[0xDD, 0, 0]].concat();
+    assert_eq!(find_gtk(&kde), Some((2, vec![7; 16])));
+    assert_eq!(find_gtk(&kde[..20]), None);
+}
+
+#[test]
+fn wpa_handshake() {
+    use hosttests::{drivers::net::wpa::mic_ok, targets::AccessPoint};
+    let mut ap = AccessPoint::new();
+    let gtk = |k: u8| [&[0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 1, 0][..], &[k; 16]].concat();
+    // Message 3 before 1 is for nobody.
+    let early = ap.frame(0x13CA, 1, &ap.wrap(&gtk(7)));
+    assert!(ap.station.handle(&early).is_none());
+    // 1: answered with ours, signed.
+    let m1 = ap.frame(0x008A, 1, &[]);
+    let s = ap.station.handle(&m1).unwrap();
+    assert!(ap.station.begun() && mic_ok(&s.reply.unwrap(), &ap.keys.kck) && s.tk.is_none());
+    // 3 from one without the password: refused, no keys.
+    let mut forged = ap.frame(0x13CA, 2, &ap.wrap(&gtk(7)));
+    forged[90] ^= 1;
+    assert!(ap.station.handle(&forged).is_none_or(|s| s.tk.is_none() && s.gtk.is_none() && s.reply.is_none()));
+    // 3: both keys.
+    let m3 = ap.frame(0x13CA, 2, &ap.wrap(&gtk(7)));
+    let s = ap.station.handle(&m3).unwrap();
+    assert_eq!((s.tk, s.gtk), (Some(ap.keys.tk), Some((1, vec![7; 16]))));
+    assert!(mic_ok(&s.reply.unwrap(), &ap.keys.kck));
+    // Played again (the KRACK attack): nothing is installed a second time.
+    assert!(ap.station.handle(&m3).is_none());
+    // A new group key.
+    let g = ap.frame(0x1382, 3, &ap.wrap(&gtk(9)));
+    let s = ap.station.handle(&g).unwrap();
+    assert_eq!((s.tk, s.gtk), (None, Some((1, vec![9; 16]))));
+}
+
+// -----| Bluetooth audio |-----
+
+#[test]
+fn sbc_frames() {
+    use hosttests::drivers::usb::sbc::Encoder;
+    // 440 Hz at 44.1 kHz. ffmpeg's and BlueZ's decoders were given these
+    // frames when this was written (README.md); the hash keeps them the same.
+    let pcm: Vec<i16> = (0..Encoder::SAMPLES * 100).flat_map(|i| {
+        let v = ((i as f64 * 440.0 * std::f64::consts::TAU / 44100.0).sin() * 12000.0).round() as i16;
+        [v, v / 2]
+    }).collect();
+    let mut e = Encoder::new(2, true, false, 53);
+    let mut out = Vec::new();
+    for f in pcm.chunks(Encoder::SAMPLES * 2) {
+        e.encode(f, &mut out);
+    }
+    // A2DP's high quality: joint stereo, bit pool 53, 119 bytes a frame.
+    assert_eq!((e.frame_len(), out.len()), (119, 11900));
+    assert!(out.chunks(119).all(|f| f[0] == 0x9C && f[2] == 53));
+    if let Some(p) = std::env::var_os("SBC_OUT") {
+        std::fs::write(p, &out).unwrap();
+    }
+    assert_eq!(hosttests::engine::hash(&out), "f221fe75f08b5f18");
+}
+
+// -----| disks |-----
+
+fn names(fs: &dyn FileSystem, d: &images::Sparse, path: &str) -> Vec<(String, u64, bool)> {
+    let mut v: Vec<_> = fs.list_dir(d, path).unwrap().into_iter().map(|e| (e.name, e.size, e.file_type == FileType::Directory)).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn ntfs_reads() {
+    let d = images::ntfs();
+    let fs = ntfs::detect(&d).unwrap();
+    assert_eq!(names(&*fs, &d, "/"), [("folder".into(), 0, true), ("runs.bin".into(), 1900, false), ("small.txt".into(), 26, false)]);
+    assert_eq!(fs.read_file(&d, "/SMALL.txt").unwrap(), b"hello from a resident file");
+    assert_eq!(fs.read_file(&d, "/folder/again.txt").unwrap(), b"hello from a resident file");
+    // Two clusters, a hole, and part of one more.
+    assert_eq!(fs.read_file(&d, "/runs.bin").unwrap(), [vec![b'A'; 1024], vec![0; 512], vec![b'B'; 364]].concat());
+}
+
+#[test]
+fn ntfs_refuses_what_it_cannot_read() {
+    // (offset, value): sector sizes, cluster sizes, record sizes.
+    for (at, v) in [(0x0B, 0x00), (0x0C, 0x01), (0x0C, 0x10), (0x0D, 0), (0x0D, 3), (0x0D, 0x81), (0x40, 0x80), (0x40, 0), (0x40, 0xFF), (0x40, 100)] {
+        let d = images::ntfs();
+        let mut boot = [0u8; 512];
+        d.read_into(0, &mut boot);
+        boot[at] = v;
+        d.write(0, &boot);
+        let same = at == 0x0B; // 512's low byte is 0 already
+        assert_eq!(ntfs::detect(&d).is_some(), same, "{at:#x} = {v:#x}");
+    }
+}
+
+#[test]
+fn exfat_reads() {
+    let d = images::exfat();
+    let fs = exfat::detect(&d).unwrap();
+    assert_eq!(names(&*fs, &d, "/").iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["folder", "two clusters, long name.txt"]);
+    assert_eq!(fs.read_file(&d, "/two clusters, long name.txt").unwrap(), [b'x'; 700]);
+    assert_eq!(fs.read_file(&d, "/FOLDER/inner.txt").unwrap(), b"inner");
+    assert!(fs.write_file(&d, "/new.txt", b"no").is_err(), "writing isn't on yet");
+    fs.begin_writes(&d, d.sectors).unwrap();
+    let long: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+    fs.write_file(&d, "/folder/new.txt", &long).unwrap();
+    fs.rename(&d, "/folder/new.txt", "/moved.txt").unwrap();
+    assert_eq!(fs.read_file(&d, "/moved.txt").unwrap(), long);
+    fs.delete_file(&d, "/moved.txt").unwrap();
+    assert!(fs.stat(&d, "/moved.txt").is_none());
+}
+
+#[test]
+fn fat_reads_and_writes_all_three_kinds() {
+    for (clusters, kind) in [(200, "FAT12"), (5000, "FAT16"), (66000, "FAT32")] {
+        let d = images::fat(clusters, 1);
+        let (fs, name) = fat::detect(&d).unwrap();
+        assert_eq!(name, kind);
+        assert_eq!(fs.read_file(&d, "/short.txt").unwrap(), [b's'; 700]);
+        assert_eq!(fs.read_file(&d, "/folder WITH a long name/inside.bin").unwrap(), b"inner");
+        let long: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+        fs.write_file(&d, "/Folder with a long name/päth.bin", &long).unwrap();
+        fs.rename(&d, "/Folder with a long name/päth.bin", "/moved.bin").unwrap();
+        assert_eq!(fs.read_file(&d, "/moved.bin").unwrap(), long);
+        fs.delete_file(&d, "/moved.bin").unwrap();
+        assert!(fs.stat(&d, "/moved.bin").is_none());
+    }
+}
+
+#[test]
+fn partition_tables() {
+    for (gpt, kind) in [(false, "MBR #1 type 0x01"), (true, "GPT #1 'VEILOS'")] {
+        let d = images::partitioned(gpt);
+        let sectors = d.sectors;
+        let disk = block::Disk::new(Box::new(images::DiskOf(d)), "t".into(), sectors);
+        let p = block::read_partitions(&disk);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].start, p[0].sectors, p[0].kind.as_str()), (64, sectors - 128, kind));
+    }
+}
+
+// -----| programs |-----
+
+#[test]
+fn a_program_image() {
+    use hosttests::exec::{executable::PeFile, image::*};
+    struct F(Vec<u8>);
+    impl ImageFile for F {
+        fn read_at(&self, off: u64, b: &mut [u8]) -> Option<usize> {
+            let r = self.0.get(off as usize..).unwrap_or_default();
+            let n = r.len().min(b.len());
+            b[..n].copy_from_slice(&r[..n]);
+            Some(n)
+        }
+    }
+    let load = |f: &F, pe: &PeFile, size: usize| {
+        let secs: Vec<Sec> = pe.sections.iter().map(|s| Sec { va: s.virtual_address, vsize: s.virtual_size, raw_ptr: s.pointer_to_raw_data, raw_size: s.size_of_raw_data, chars: s.characteristics }).collect();
+        let relocs = index_relocs(f, &secs, pe.reloc_dir);
+        let mut mem = vec![0u8; size.next_multiple_of(4096)];
+        let base = mem.as_mut_ptr() as u64;
+        for (i, p) in mem.chunks_mut(4096).enumerate() {
+            fill_page(f, 0x200, &secs, base.wrapping_sub(pe.image_base), &relocs, i as u32 * 4096, p);
+        }
+        (mem, Mapped { base, size: size as u64 })
+    };
+    let f = F(images::pe());
+    let pe = PeFile::parse(&f.0).unwrap();
+    assert_eq!((pe.imports.len(), pe.imports[0].name.as_str(), pe.exports.len()), (1, "kernel32.dll", 3));
+    let (mem, m) = load(&f, &pe, 0x3000);
+    assert_eq!(m.imports(pe.import_dir).unwrap()[0].name, "kernel32.dll");
+    assert_eq!((m.export_by_name(pe.export_dir, "alpha"), m.export_by_name(pe.export_dir, "beta"), m.export_by_name(pe.export_dir, "gamma")), (Some(0x1300), Some(0x1170), None));
+    assert_eq!((m.export_by_ordinal(pe.export_dir, 3), m.export_by_ordinal(pe.export_dir, 0), m.export_by_ordinal(pe.export_dir, 4)), (Some(0x1310), None, None));
+    let t = m.tls().unwrap().unwrap();
+    assert_eq!((t.start - m.base, t.end - m.base, t.zero_fill, t.index - m.base, t.callbacks), (0x1240, 0x1250, 8, 0x1260, vec![m.base + 0x1300]));
+    // The relocation that crosses a page.
+    assert_eq!(u64::from_le_bytes(mem[0x1FFC..0x2004].try_into().unwrap()), m.base + 0x1234);
+
+    // A TLS directory that names the kernel's memory, each way it can.
+    for (at, v) in [(0x1208, u64::MAX), (0x1210, 0xFFFF_FFFF_8000_0000), (0x1210, 0x1000), (0x1218, 0xFFFF_8000_0000_0000), (0x1210, m.base + 0x2FFD)] {
+        let (_keep, m) = load(&f, &pe, 0x3000);
+        assert!(m.set_u64(at, v));
+        assert!(m.tls().is_err(), "{at:#x} = {v:#x}");
+    }
+    assert!(m.imports(0x2FF0).is_err() && m.imports(u32::MAX).is_err());
+
+    // Every program and DLL shipped: what the loader reads from the mapped
+    // image is what the file says.
+    let mut n = 0;
+    for dir in ["storage/system", "storage/tests", "storage"] {
+        for e in std::fs::read_dir(repo(dir)).unwrap().flatten() {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x == "exe" || x == "dll") {
+                continue;
+            }
+            let f = F(std::fs::read(&p).unwrap());
+            let pe = PeFile::parse(&f.0).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            let opt = u32::from_le_bytes(f.0[0x3C..0x40].try_into().unwrap()) as usize + 24;
+            let size = u32::from_le_bytes(f.0[opt + 56..opt + 60].try_into().unwrap()) as usize;
+            let (_mem, m) = load(&f, &pe, size);
+            let list = |v: &[hosttests::exec::executable::ImportedDll]| v.iter().map(|i| (i.name.clone(), i.first_thunk)).collect::<Vec<_>>();
+            assert_eq!(list(&m.imports(pe.import_dir).unwrap()), list(&pe.imports), "{}", p.display());
+            m.tls().unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            for x in pe.exports.iter().filter(|x| x.name.is_some()) {
+                assert_eq!(m.export_by_name(pe.export_dir, x.name.as_ref().unwrap()), Some(x.rva), "{}: {:?}", p.display(), x.name);
+            }
+            n += 1;
+        }
+    }
+    assert!(n > 100, "{n} images");
+}
+
+// -----| pictures and fonts |-----
+
+#[test]
+fn gifs() {
+    use hosttests::gfx::gif_decoder::*;
+    let g = decode_gif(&images::gif(), 1000).unwrap();
+    assert_eq!((g.width, g.height, g.frames.len(), g.complete), (4, 4, 2, true));
+    assert_eq!((g.frames[0].delay_ms, g.frames[1].delay_ms), (100, 50));
+    let row = [[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].concat();
+    assert_eq!(g.frames[0].pixels, row.repeat(4));
+    // Room for the canvas and one frame, then for none.
+    let g = decode_gif(&images::gif(), 32).unwrap();
+    assert_eq!((g.frames.len(), g.complete), (1, false));
+    assert!(decode_gif(&images::gif(), 31).is_none());
+    let spin = decode_gif(&std::fs::read(repo("storage/SPIN.gif")).unwrap(), 32 << 20).unwrap();
+    assert_eq!((spin.width, spin.frames.len(), spin.complete), (640, 14, true));
+}
+
+#[test]
+fn pngs_read_back() {
+    let mut r = hosttests::engine::Rng::new(3);
+    for (w, h) in [(1usize, 1usize), (7, 5), (640, 3), (300, 300)] {
+        for noisy in [false, true] {
+            let px: Vec<u32> = (0..w * h).map(|i| if noisy { r.next() as u32 & 0xFF_FFFF } else { (i / 50 * 0x010305) as u32 & 0xFF_FFFF }).collect();
+            let png = hosttests::gfx::png_write::encode_rgb(&px, w, h);
+            let mut d = zune_png::PngDecoder::new(zune_png::zune_core::bytestream::ZCursor::new(&png));
+            let rgb = d.decode_raw().unwrap();
+            assert_eq!(d.dimensions(), Some((w, h)));
+            assert_eq!(rgb, px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn fonts() {
+    use hosttests::gfx::font::*;
+    let f = Font::parse(images::font()).unwrap();
+    assert_eq!((f.family.as_str(), f.units_per_em, f.num_glyphs(), f.weight), ("Test", 1000, 4, 500));
+    assert_eq!((f.glyph_index('A'), f.glyph_index('B'), f.glyph_index('1'), f.glyph_index('z')), (1, 2, 3, 0));
+    assert_eq!((f.kern(1, 2), f.kern(2, 1)), (-80, -30));
+    for name in ["Poppins-Medium.ttf", "CascadiaMono.ttf"] {
+        let f = Font::parse(std::fs::read(repo("storage/FONTS").join(name)).unwrap()).unwrap();
+        for c in ' '..='~' {
+            let g = render_glyph(&f, f.glyph_index(c), 16 * 64, 0).unwrap();
+            assert!(f.has_glyph(c) && (c == ' ' || g.data.iter().any(|&v| v > 128)), "{name} {c}");
+        }
+    }
+}
+
+// -----| text, time, data |-----
+
+#[test]
+fn text_encodings() {
+    use hosttests::userland::text_encoding::*;
+    // Windows-1252 (Unicode's CP1252.TXT).
+    assert_eq!(decode(b"\x80 \x93q\x94 \xE9").unwrap(), ("€ “q” é".into(), Encoding::Ansi));
+    assert_eq!(decode(b"\xFF\xFEa\0\x3D\xD8\0\xDE").unwrap(), ("a😀".into(), Encoding::Utf16Le));
+    assert_eq!(decode(b"\xFE\xFF\0a").unwrap(), ("a".into(), Encoding::Utf16Be));
+    assert_eq!(decode(b"MZ\x90\0\x03\0\0\0"), None);
+    assert_eq!(encode("日", Encoding::Ansi), Err('日'));
+}
+
+#[test]
+fn time_zones() {
+    use hosttests::gui::ui_runtime::DateTime;
+    use hosttests::sys::timezone::*;
+    let at = |year, month, day, hour, minute| secs_of(&DateTime { year, month, day, hour, minute, second: 0 });
+    // 1970-01-01 is 11644473600 s after 1601.
+    assert_eq!(at(1970, 1, 1, 0, 0), 11_644_473_600);
+    let bias = |key: &str, utc| nt_abi::tz::bias_at(&ZONES.iter().find(|z| z.key == key).unwrap().rule, utc);
+    // 2026: Europe changed on 29 March and 25 October at 01:00 UTC, the US
+    // on 8 March and 1 November at 02:00 local, Sydney on 5 April and 4 October.
+    assert_eq!((bias("GMT Standard Time", at(2026, 3, 29, 0, 59)), bias("GMT Standard Time", at(2026, 3, 29, 1, 0))), ((0, false), (-60, true)));
+    assert_eq!((bias("GMT Standard Time", at(2026, 10, 25, 0, 59)), bias("GMT Standard Time", at(2026, 10, 25, 1, 0))), ((-60, true), (0, false)));
+    assert_eq!((bias("Eastern Standard Time", at(2026, 3, 8, 6, 59)), bias("Eastern Standard Time", at(2026, 3, 8, 7, 0))), ((300, false), (240, true)));
+    assert_eq!((bias("AUS Eastern Standard Time", at(2026, 4, 4, 15, 59)), bias("AUS Eastern Standard Time", at(2026, 4, 4, 16, 0))), ((-660, true), (-600, false)));
+}
+
+#[test]
+fn compression_gives_everything_back() {
+    use hosttests::sys::compression::*;
+    // Counts that double: the deepest Huffman tree there is, past 15 bits.
+    let deep: Vec<u8> = (0..20u32).flat_map(|i| vec![i as u8; 1 << i]).collect();
+    assert_eq!(huffman_decode(&huffman_encode(&deep)).unwrap(), deep);
+    let text = std::fs::read(repo("README.md")).unwrap();
+    let packed = huffman_encode(&text);
+    assert!(packed.len() < text.len() * 3 / 4);
+    assert_eq!(huffman_decode(&packed).unwrap(), text);
+    assert_eq!(huffman_decode(&packed[..packed.len() - 1]), None);
+    // The clipboard: the same text stored with and without Huffman.
+    let mut p = CompressionPipeline::new();
+    let (a, b) = (p.compress_fast(b"some text", "a"), p.compress(b"some text", "b", &LayerConfig { transforms: vec![], dict_enabled: false, huffman_enabled: true, chunk_size: 0 }));
+    assert_eq!((p.decompress(a).unwrap(), p.decompress(b).unwrap()), (b"some text".to_vec(), b"some text".to_vec()));
+}
+
+// -----| Windows' files, scripts, devices |-----
+
+#[test]
+fn inf_and_registry() {
+    use hosttests::nt::{ntos::inf::*, registry::*};
+    let text = String::from_utf8((hosttests::targets::named("inf").seeds)().remove(0)).unwrap();
+    images::files(&[]);
+    restart();
+    let id = |s: &str| [String::from(s)];
+    assert!(install_service("test", "/drv/test.inf", &text, &id("PCI\\VEN_1234")).is_none());
+    install_service("test", "/drv/test.inf", &text, &id("pci\\ven_10de")).unwrap();
+    let key = r"HKLM\SYSTEM\CurrentControlSet\Services\test";
+    let sz = |s: &str| s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+    assert_eq!(kernel_get(key, "ImagePath"), Some((2, sz("/drv\\test.sys"))));
+    assert_eq!(kernel_get(key, "Start"), Some((4, vec![3, 0, 0, 0])));
+    install_device("test", &id("PCI\\VEN_10DE"), r"HKLM\D", r"HKLM\H").unwrap();
+    assert_eq!(kernel_get(r"HKLM\D\Sub", "Bin"), Some((3, vec![1, 2, 3])));
+    assert_eq!(kernel_get(r"HKLM\D", "Multi"), Some((7, [sz("a"), sz("b\"c"), vec![0, 0]].concat())));
+    assert_eq!(kernel_get(r"HKLM\SOFTWARE\Test", "Text"), Some((1, sz("A name 100%"))));
+    assert_eq!(kernel_get(r"HKLM\H\Device Parameters", "Expand"), Some((2, sz(r"\SystemRoot\System32\drivers\x"))));
+    // Across a restart.
+    tick(10_000);
+    restart();
+    assert_eq!(kernel_get(key, "Start"), Some((4, vec![3, 0, 0, 0])));
+    forget("test");
+}
+
+struct Desk(Vec<String>);
+impl hosttests::vsh::vsh_lang::Host for Desk {
+    fn set_system(&mut self, _: &str, _: &hosttests::vsh::vsh_lang::VValue) -> Result<(), String> {
+        Ok(())
+    }
+    fn call(&mut self, name: &str, args: &[hosttests::vsh::vsh_lang::CallArg]) -> Option<Result<hosttests::vsh::vsh_lang::VValue, String>> {
+        if name == "print" {
+            self.0.push(args.iter().map(|a| a.value.to_display()).collect::<Vec<_>>().join(" "));
+        }
+        Some(Ok(hosttests::vsh::vsh_lang::VValue::None))
+    }
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        std::fs::read_to_string(repo("storage").join(path.trim_start_matches('/'))).map_err(|e| e.to_string())
+    }
+}
+
+fn vsh(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut d = Desk(Vec::new());
+    let e = hosttests::vsh::vsh_lang::Interp::new().load("t", text, &mut d);
+    (d.0, e)
+}
+
+#[test]
+fn vsh_language() {
+    let (out, errors) = vsh("function f(n) { if n < 2 { return n; } else if n == 2 { return 1; } else { return f(n - 1) + f(n - 2); } }\n\
+        var l = []; for i in (1, 2, 3) { l.append(i * i); }\nprint(f(12), l, \"{l[2]} and {len(l)}\", 7 % 4, 1 + 2 * 3, not (1 == 2));");
+    assert_eq!((out, errors), (vec!["144 [1, 4, 9] 9 and 3 3 7 true".into()], vec![]));
+    // An else-if chain longer than blocks may nest; a sum longer than any in use.
+    let chain: String = (0..200).map(|i| format!("if x == {i} {{ print({i}); }} else ")).collect();
+    assert_eq!(vsh(&format!("var x = 150; {chain} {{ print(\"none\"); }}")).0, ["150"]);
+    assert_eq!(vsh(&format!("print({}1);", "1 + ".repeat(200))).0, ["201"]);
+}
+
+#[test]
+fn vsh_limits_say_so() {
+    for (text, why) in [
+        ("var s = \"ab\"; for i in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22) { s = s + s; }", "too large"),
+        ("var l = [1]; for a in (1,2,3,4,5,6,7,8,9,10) { for b in (1,2,3,4,5,6,7,8,9,10) { l = [l]; } }", "nested too deeply"),
+        ("var o: object; o.a = 1; for a in (1,2,3,4,5,6,7,8,9,10) { for b in (1,2,3,4,5,6,7,8,9,10) { o.a = o; } }", "nested too deeply"),
+        ("function f(a) { return f(a); } f(1);", "call depth"),
+    ] {
+        let (_, errors) = vsh(text);
+        assert!(errors.len() == 1 && errors[0].contains(why), "{text}: {errors:?}");
+    }
+    for (text, why) in [("1+".repeat(2000), "too long"), ("if 1 {".repeat(50), "nested too deeply"), ("(".repeat(100), "nested too deeply")] {
+        let (_, errors) = vsh(&text);
+        assert!(errors[0].contains(why), "{errors:?}");
+    }
+}
+
+/// None of the scripts shipped comes near a limit.
+#[test]
+fn vsh_scripts_shipped() {
+    let mut n = 0;
+    for p in ["config.vsh", "SHELL.VSH", "SETTINGS.VSH", "THEMES/DARK.VSH", "THEMES/LIGHT.VSH", "THEMES/HIGH_CONTRAST.VSH", "tests/ui_demo/ui.vsh", "tests/shape_demo/ui.vsh", "tests/input_test/input.vsh"] {
+        let (_, errors) = vsh(&std::fs::read_to_string(repo("storage").join(p)).unwrap());
+        for e in errors {
+            assert!(!e.contains("LEX") && !e.contains("PARSE") && !e.contains("nested") && !e.contains("too l") && !e.contains("memory"), "{p}: {e}");
+        }
+        n += 1;
+    }
+    assert_eq!(n, 9);
+}
+
+#[test]
+fn pci_devices() {
+    use hosttests::hal::pci::*;
+    (hosttests::targets::named("pci").run)(&(hosttests::targets::named("pci").seeds)()[0]);
+    let all = devices();
+    assert_eq!(all.len(), 3);
+    let d = all.iter().find(|d| d.bus == 1).unwrap();
+    assert_eq!((d.bars[0].kind, d.bars[0].base, d.bars[0].size), (BarKind::Mem32, 0xF000_0000, 16 << 20));
+    assert_eq!((d.bars[1].kind, d.bars[1].base, d.bars[1].prefetchable), (BarKind::Mem64, 0xE000_0000, true));
+    assert_eq!((d.bars[5].kind, d.bars[5].io_port(), d.bars[5].size), (BarKind::Io, Some(0xD000), 128));
+    assert_eq!((d.find_capability(1), d.find_capability(5), d.find_capability(0x11)), (Some(0x60), Some(0x68), Some(0xB0)));
+}

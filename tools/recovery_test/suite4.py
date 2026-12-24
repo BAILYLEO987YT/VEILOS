@@ -2,7 +2,8 @@
 from suite3 import *
 def c_button(fw):
     n='btn-'+fw; img=disk(n,fw); v=boot(n,fw,img); desktop(v); v.key('meta_l'); time.sleep(.8)
-    for _ in range(8): v.key('down')
+    # Settings' row in the Start menu.
+    for _ in range([m for m in re.findall(r'add element.button\((Menu\w+),', sh.decode())].index('MenuSettings')): v.key('down')
     v.key('ret'); time.sleep(1.5); mouse(v,645,82); click(v); time.sleep(1); v.shot('system'); mouse(v,500,378); click(v); time.sleep(.8); v.shot('ask'); once='SESSION] Restart' in v.log(); click(v)
     m=v.wait('starting in safe mode',30); up=v.wait('gui_refresh',30); time.sleep(3); v.shot('safe'); v.kill(); ok('Settings: Restart in safe mode',fw,asks_twice=not once,safe=bool(m and up)); os.remove(img)
 def c_ram(fw):

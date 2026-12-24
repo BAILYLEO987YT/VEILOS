@@ -424,6 +424,10 @@ fn read_text(path: &str) -> Result<String, String> {
     if let Some(text) = crate::sys::recovery::builtin_file(path) {
         return Ok(text);
     }
+    // SHELL ON takes any path.
+    if !crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
+        return Err(format!("{}: permission denied", path));
+    }
     let bytes = {
         let vfs = &crate::fs::vfs::VFS;
         vfs.read_file(path)

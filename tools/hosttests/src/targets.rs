@@ -1,0 +1,773 @@
+//! What is fuzzed: for each parser, how an input reaches it, and what must
+//! hold of the answer.
+
+use std::collections::BTreeMap;
+
+use crate::engine::{KERNEL_HEAP, Target};
+use crate::fs::vfs::{BlockDevice, FileSystem, FileType};
+use crate::images::{self, Sparse};
+
+pub static TARGETS: &[Target] = &[
+    Target { name: "gif", files: &["src/gfx/gif_decoder.rs"], run: gif, seeds: gif_seeds, words: &[], max_len: 1 << 16, fixed: false },
+    Target { name: "font", files: &["src/gfx/font.rs"], run: font, seeds: || vec![images::font()], words: &[], max_len: 1 << 14, fixed: true },
+    Target { name: "png", files: &["src/gfx/png_write.rs"], run: png, seeds: || vec![vec![7; 300], (0..=255).collect()], words: &[], max_len: 1 << 14, fixed: false },
+    Target { name: "pe", files: &["src/exec/executable.rs"], run: pe, seeds: || vec![images::pe(), images::elf()], words: &[], max_len: 1 << 14, fixed: true },
+    Target { name: "image", files: &["src/exec/image.rs"], run: image, seeds: || vec![images::pe()], words: &[], max_len: 1 << 14, fixed: true },
+    Target { name: "ntfs", files: &["src/fs/ntfs.rs"], run: ntfs, seeds: || vec![images::ntfs().to_input()], words: &[], max_len: 1 << 16, fixed: true },
+    Target { name: "exfat", files: &["src/fs/exfat.rs"], run: exfat, seeds: || vec![images::exfat().to_input()], words: &[], max_len: 1 << 16, fixed: true },
+    Target { name: "fat", files: &["src/fs/fat.rs", "src/fs/fat_check.rs", "src/fs/journal.rs"], run: fat, seeds: fat_seeds, words: &[], max_len: 1 << 16, fixed: true },
+    Target { name: "disk", files: &["src/fs/block.rs"], run: disk, seeds: disk_seeds, words: &[], max_len: 1 << 16, fixed: true },
+    Target { name: "inf", files: &["src/nt/ntos/inf.rs"], run: inf, seeds: inf_seeds, words: INF_WORDS, max_len: 1 << 13, fixed: false },
+    Target { name: "regfile", files: &["src/nt/registry.rs"], run: regfile, seeds: regfile_seeds, words: &[], max_len: 1 << 16, fixed: false },
+    Target { name: "regcalls", files: &["src/nt/registry.rs"], run: regcalls, seeds: regcalls_seeds, words: &["\\", "HKLM", "a\\a\\a\\a\\"], max_len: 1 << 13, fixed: false },
+    Target { name: "vsh", files: &["src/vsh/vsh_lang.rs"], run: vsh, seeds: vsh_seeds, words: VSH_WORDS, max_len: 1 << 16, fixed: false },
+    Target { name: "compress", files: &["src/sys/compression.rs"], run: compress, seeds: compress_seeds, words: &["false", "\u{0}", "MZ"], max_len: 1 << 14, fixed: false },
+    Target { name: "text", files: &["src/userland/text_encoding.rs", "src/userland/text_buffer.rs"], run: text, seeds: text_seeds, words: &["\r\n", "\n", "\u{FEFF}", "é"], max_len: 1 << 13, fixed: false },
+    Target { name: "timezone", files: &["src/sys/timezone.rs", "win32/nt_abi/src/tz.rs"], run: timezone, seeds: timezone_seeds, words: &["VTZ1\n", "zone=", "UTC", "rtc=local"], max_len: 1 << 10, fixed: false },
+    Target { name: "wpa", files: &["src/drivers/net/wpa.rs"], run: wpa, seeds: wpa_seeds, words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "sbc", files: &["src/drivers/usb/sbc.rs"], run: sbc, seeds: || vec![[&[2, 1, 0, 53][..], &[0x55; 512]].concat(), vec![0, 0, 1, 250]], words: &[], max_len: 1 << 11, fixed: false },
+    Target { name: "pci", files: &["src/hal/pci.rs"], run: pci, seeds: pci_seeds, words: &[], max_len: 1 << 13, fixed: true },
+];
+
+/// Kernel files another open pull request is changing, and which: what is
+/// found in them is reported as known, not as a failure.
+pub const ELSEWHERE: &[(&str, &str)] = &[];
+
+pub fn known(at: &str) -> Option<&'static str> {
+    ELSEWHERE.iter().find(|(f, _)| at.contains(f)).map(|(_, pr)| *pr)
+}
+
+pub fn named(name: &str) -> &'static Target {
+    TARGETS.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no target {name}"))
+}
+
+/// Takes an input apart.
+struct Bytes<'a>(&'a [u8]);
+
+impl<'a> Bytes<'a> {
+    fn u8(&mut self) -> u8 {
+        self.take(1).first().copied().unwrap_or(0)
+    }
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes([self.u8(), self.u8()])
+    }
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let (a, b) = self.0.split_at(n.min(self.0.len()));
+        self.0 = b;
+        a
+    }
+}
+
+// -----| pictures |-----
+
+fn gif_seeds() -> Vec<Vec<u8>> {
+    vec![images::gif()]
+}
+
+pub fn gif(d: &[u8]) {
+    use crate::gfx::gif_decoder::{decode_gif, decode_gif_first};
+    let first = decode_gif_first(d, KERNEL_HEAP / 16);
+    if let Some(g) = &first {
+        assert_eq!(g.frames.len(), 1);
+    }
+    drop(first);
+    if let Some(g) = decode_gif(d, KERNEL_HEAP / 16) {
+        assert!(!g.frames.is_empty());
+        for f in &g.frames {
+            assert_eq!(f.pixels.len(), f.width as usize * f.height as usize * 4);
+        }
+    }
+}
+
+/// Stands for the PNG decoder the host gives the engine: width, height,
+/// then the colour every pixel has.
+fn fake_png(d: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let (w, h) = (*d.first()? as u32, *d.get(1)? as u32);
+    Some((w, h, vec![u32::from_be_bytes([*d.get(3)?, 1, 2, *d.get(2)?]); (w * h) as usize]))
+}
+
+pub fn font(d: &[u8]) {
+    use crate::gfx::font::*;
+    set_png_decoder(fake_png);
+    let Ok(f) = Font::parse(d.to_vec()) else { return };
+    let n = f.num_glyphs();
+    for gid in (0..n.min(6)).chain([n - 1, n, u16::MAX]) {
+        for size in [64, 13 * 64, 256 * 64, 0] {
+            if let Some(g) = render_glyph(&f, gid, size, 64) {
+                assert_eq!(g.data.len(), (g.w * g.h) as usize);
+            }
+        }
+        f.advance(gid);
+    }
+    for (a, b) in [(1, 2), (2, 1), (0, 0), (n - 1, 3)] {
+        f.kern(a, b);
+    }
+    let text = "AB 1A\tB\u{1F600}\u{FE0F}é12\n";
+    for style in [TextStyle::px(14), TextStyle::px(200).tabular().spacing(20), TextStyle::px(13).cells(8 * 64)] {
+        let w = measure(&f, text, &style);
+        fit_with_ellipsis(&f, text, &style, w / 2);
+        f.metrics(style.size_q6);
+        f.baseline_for_centre(100, style.size_q6);
+    }
+    let mut lib = FontLibrary::new();
+    lib.add(f);
+    lib.pick("Test", 700, true).unwrap();
+}
+
+pub fn png(d: &[u8]) {
+    let w = d.first().map_or(0, |&b| b as usize % 40);
+    let px: Vec<u32> = d.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let h = if w == 0 { 0 } else { px.len() / w };
+    let out = crate::gfx::png_write::encode_rgb(&px, w, h);
+    assert_eq!(out[16..24], [(w as u32).to_be_bytes(), (h as u32).to_be_bytes()].concat());
+}
+
+// -----| programs |-----
+
+pub fn pe(d: &[u8]) {
+    use crate::exec::executable::{ElfFile, PeFile};
+    if let Ok(p) = PeFile::parse(d) {
+        p.print_info();
+        for rva in [0, 0x1000, p.entry_point as u32, u32::MAX] {
+            if let Some(at) = PeFile::rva_to_offset(&p.sections, rva) {
+                // It may be past the file's end, which callers check.
+                let _ = d.get(at..);
+            }
+        }
+    }
+    if let Ok(e) = ElfFile::parse(d) {
+        e.print_info();
+    }
+}
+
+struct Bin<'a>(&'a [u8]);
+
+impl crate::exec::image::ImageFile for Bin<'_> {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+        let rest = self.0.get(usize::try_from(off).ok()?..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        Some(n)
+    }
+}
+
+/// As modules.rs loads a DLL: its headers, its pages brought in from the
+/// file and relocated, then its tables read where it is mapped.
+pub fn image(d: &[u8]) {
+    use crate::exec::executable::PeFile;
+    use crate::exec::image::*;
+    let Ok(pe) = PeFile::parse(d) else { return };
+    let opt = u32::from_le_bytes(d[0x3C..0x40].try_into().unwrap()) as usize + 24;
+    let Some(size) = d.get(opt + 56..opt + 60).map(|b| u32::from_le_bytes(b.try_into().unwrap())) else { return };
+    let Some(headers) = d.get(opt + 60..opt + 64).map(|b| u32::from_le_bytes(b.try_into().unwrap())) else { return };
+    let sections: Vec<Sec> = pe.sections.iter().map(|s| Sec {
+        va: s.virtual_address,
+        vsize: s.virtual_size,
+        raw_ptr: s.pointer_to_raw_data,
+        raw_size: s.size_of_raw_data,
+        chars: s.characteristics,
+    }).collect();
+    let file = Bin(d);
+    let relocs = index_relocs(&file, &sections, pe.reloc_dir);
+    // The pages at the end of what 32 bits reach.
+    for rva in [0xFFFF_F000u32, 0xFFFF_E000, 0x8000_0000] {
+        if rva < size {
+            fill_page(&file, headers, &sections, 0x1_0000, &relocs, rva, &mut [0; 4096]);
+        }
+    }
+    if size == 0 || size > 0x10_0000 {
+        return;
+    }
+    let mut mem = vec![0u8; size as usize];
+    let base = mem.as_mut_ptr() as u64;
+    let delta = base.wrapping_sub(pe.image_base);
+    for (i, page) in mem.chunks_mut(4096).enumerate() {
+        let mut b = [0u8; 4096];
+        fill_page(&file, headers, &sections, delta, &relocs, i as u32 * 4096, &mut b);
+        page.copy_from_slice(&b[..page.len()]);
+    }
+    walk(base, size as u64, &pe);
+}
+
+fn walk(base: u64, size: u64, pe: &crate::exec::executable::PeFile) {
+    use crate::exec::image::*;
+    let image = Mapped { base, size };
+    for i in image.imports(pe.import_dir).unwrap_or_default() {
+        assert!(i.name.chars().count() <= 512);
+    }
+    for name in ["alpha", "beta", ""] {
+        image.export_by_name(pe.export_dir, name);
+    }
+    for ordinal in [1, 2, 3, 0xFFFF] {
+        image.export_by_ordinal(pe.export_dir, ordinal);
+    }
+    if let Ok(Some(t)) = image.tls() {
+        // What the loader does with it: writes the index, copies the template.
+        if t.index != 0 {
+            unsafe { core::ptr::write_unaligned(t.index as *mut u32, 7) };
+        }
+        if t.end > t.start {
+            let mut copy = vec![0u8; (t.end - t.start) as usize];
+            unsafe { core::ptr::copy_nonoverlapping(t.start as *const u8, copy.as_mut_ptr(), copy.len()) };
+        }
+    }
+    // An import's slot, wherever its table says.
+    for at in [0, pe.import_dir as u64, size.wrapping_sub(8), size, u64::MAX] {
+        image.set_u64(at, image.u64(at).unwrap_or(0));
+    }
+}
+
+// -----| disks |-----
+
+/// Read everything on a volume the way the desktop's file list, a copy and
+/// a program do: list, stat, whole files, pieces of open ones.
+fn read_volume(fs: &dyn FileSystem, dev: &dyn BlockDevice) {
+    fs.total_bytes();
+    fs.free_bytes(dev);
+    let mut dirs = vec![(String::from("/"), 0)];
+    let mut left = 24;
+    while let Some((dir, depth)) = dirs.pop() {
+        let Ok(list) = fs.list_dir(dev, &dir) else { continue };
+        for e in list.into_iter().take(8) {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            let path = format!("{}/{}", dir.trim_end_matches('/'), e.name);
+            fs.stat(dev, &path);
+            if e.file_type == FileType::Directory {
+                if depth < 3 {
+                    dirs.push((path, depth + 1));
+                }
+                continue;
+            }
+            let _ = fs.read_file(dev, &path);
+            if let Ok(mut f) = fs.open_file(dev, &path) {
+                let mut buf = [0u8; 700];
+                for off in [0, 1, 511, f.size.saturating_sub(3), f.size, u64::MAX] {
+                    let n = fs.read_at(dev, &mut f, off, &mut buf).unwrap_or(0);
+                    assert!(n <= buf.len());
+                }
+            }
+        }
+    }
+}
+
+/// And change it: a file system written to can have been damaged elsewhere.
+/// `old` is a file on it, `folder` a folder.
+fn change_volume(fs: &dyn FileSystem, dev: &dyn BlockDevice, old: &str, folder: &str) {
+    let _ = fs.write_file(dev, "/A new file.txt", &[1; 1500]);
+    let _ = fs.write_file(dev, old, &[2; 100]);
+    let _ = fs.create_dir(dev, &format!("{folder}/sub"));
+    let _ = fs.rename(dev, old, &format!("{folder}/moved.txt"));
+    if let Ok(mut f) = fs.open_file(dev, "/A new file.txt") {
+        let _ = fs.write_at(dev, &mut f, 1400, &[3; 700]);
+        let _ = fs.set_len(dev, &mut f, 10);
+        let _ = fs.sync(dev, &mut f);
+    }
+    let _ = fs.delete_file(dev, "/A new file.txt");
+    let _ = fs.delete_file(dev, folder);
+}
+
+pub fn ntfs(d: &[u8]) {
+    let Some(dev) = Sparse::from_input(d) else { return };
+    if let Some(fs) = crate::fs::ntfs::detect(&dev) {
+        read_volume(&*fs, &dev);
+    }
+}
+
+pub fn exfat(d: &[u8]) {
+    let Some(dev) = Sparse::from_input(d) else { return };
+    if let Some(fs) = crate::fs::exfat::detect(&dev) {
+        read_volume(&*fs, &dev);
+        // Writing turned on, as an administrator does for a stick.
+        images::exfat_checksum(&dev);
+        let _ = fs.begin_writes(&dev, dev.sectors);
+        change_volume(&*fs, &dev, "/two clusters, long name.txt", "/folder");
+        read_volume(&*fs, &dev);
+    }
+}
+
+fn fat_seeds() -> Vec<Vec<u8>> {
+    vec![images::fat(200, 1).to_input(), images::fat(5000, 1).to_input(), images::fat(66000, 1).to_input()]
+}
+
+pub fn fat(d: &[u8]) {
+    let Some(dev) = Sparse::from_input(d) else { return };
+    let Some((fs, _)) = crate::fs::fat::detect(&dev) else { return };
+    read_volume(&*fs, &dev);
+    change_volume(&*fs, &dev, "/SHORT.TXT", "/Folder with a long name");
+    read_volume(&*fs, &dev);
+}
+
+fn disk_seeds() -> Vec<Vec<u8>> {
+    vec![images::partitioned(false).to_input(), images::partitioned(true).to_input(), images::fat(200, 1).to_input()]
+}
+
+pub fn disk(d: &[u8]) {
+    use crate::fs::block::*;
+    let Some(dev) = Sparse::from_input(d) else { return };
+    let sectors = dev.sectors;
+    forget_disks();
+    let disk = Disk::new(Box::new(images::DiskOf(dev)), String::from("test"), sectors);
+    for p in read_partitions(&disk) {
+        assert!(p.start.checked_add(p.sectors).is_some_and(|e| e <= sectors), "a partition past the disk's end");
+        let part = Partition { disk: disk.clone(), start: p.start, sectors: p.sectors };
+        open_veilos_volume(&part);
+        let mut b = [0u8; 512];
+        part.read_sectors(p.sectors.wrapping_sub(1), 1, b.as_mut_ptr() as u64);
+    }
+    forget_disks();
+}
+
+// -----| Windows' files |-----
+
+const INF_WORDS: &[&str] = &[
+    "[Version]", "[Manufacturer]", "[Strings]", "[", "]", "=", ",", "%", "%13%", "%name%", "\"", "\"\"", "\\", "\\\n", ";", "\n", "NTamd64", ".NTamd64", ".Services", ".HW",
+    "AddReg=", "DelReg=", "AddService=", "HKR,", "HKLM,", "0x00010000", "0x00010001", "0x00010008", "0x2000", "-1", "ServiceBinary=", "DriverVer=",
+];
+
+const INF: &str = "[Version]\nSignature=\"$Windows NT$\"\nProvider=%name%\nDriverVer=01/02/2026,1.2.3.4\n[Manufacturer]\n%name%=Models,NTamd64,NTx86\n\
+[Models.NTamd64]\n%dev%=Install,PCI\\VEN_10DE&DEV_1382,PCI\\VEN_10DE\n[Install.NTamd64]\nAddReg=Reg,Reg2 ; both\nDelReg=Del\n[Install.NTamd64.HW]\nAddReg=Reg2\n\
+[Install.NTamd64.Services]\nAddService=test,0x2,Svc\n[Svc]\nDisplayName=%name%\nServiceType=1\nStartType=3\nErrorControl=1\nServiceBinary=%13%\\test.sys\nAddReg=Reg\n\
+[Reg]\nHKR,,Value,0x00010001,1\nHKR,Sub,Bin,1,01,02, \\\n 03\nHKR,,Multi,0x00010008,\"a\",\"b\"\"c\"\nHKLM,SOFTWARE\\Test,Text,,\"%name% 100%%\"\n[Reg2]\nHKR,,Expand,0x00020000,%12%\\x\nHKR,Gone,,0x10\n\
+[Del]\nHKR,,Old\nHKR,OldKey\n[Strings]\nname=\"A name\"\ndev=\"A device\"\n";
+
+fn inf_seeds() -> Vec<Vec<u8>> {
+    vec![INF.into()]
+}
+
+pub fn inf(d: &[u8]) {
+    use crate::nt::ntos::inf::*;
+    images::files(&[("/drv/test.inf", d), ("/drv/other.inf", d)]);
+    crate::nt::registry::restart();
+    let ids = [String::from("PCI\\VEN_10DE&DEV_1382"), String::from("PCI\\VEN_10DE")];
+    for sys in ["/drv/test.sys", "/drv/third.sys"] {
+        if let Some((path, text)) = find_for(sys) {
+            if install_service("test", &path, &text, &ids).is_some() {
+                install_device("test", &ids, r"HKLM\SYSTEM\Class\0000", r"HKLM\SYSTEM\Enum\PCI\0");
+            }
+        }
+    }
+    forget("test");
+}
+
+fn regfile_seeds() -> Vec<Vec<u8>> {
+    // What the kernel itself writes for a new system.
+    images::files(&[]);
+    crate::nt::registry::restart();
+    crate::nt::registry::kernel_key(r"HKLM\SOFTWARE\Test", true);
+    crate::nt::registry::tick(10_000);
+    vec![images::file("/etc/registry.dat").expect("the registry's file"), b"VREG1\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()]
+}
+
+pub fn regfile(d: &[u8]) {
+    use crate::nt::registry::*;
+    images::files(&[("/etc/registry.dat", d)]);
+    restart();
+    // Whatever was in the file, there is a registry, it can be changed, and
+    // what is written is read again.
+    assert_eq!(kernel_key(r"HKLM\SOFTWARE\Host tests", true).is_some(), true);
+    assert!(kernel_set(r"HKLM\SOFTWARE\Host tests", "v", 1, vec![1, 2, 3]));
+    fn all(path: &str, left: &mut u32) {
+        kernel_values(path);
+        for k in kernel_subkeys(path).unwrap_or_default() {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
+            all(&format!(r"{path}\{k}"), left);
+        }
+    }
+    all("HKLM", &mut 100);
+    tick(10_000);
+    restart();
+    assert_eq!(kernel_get(r"HKLM\SOFTWARE\Host tests", "v"), Some((1, vec![1, 2, 3])));
+}
+
+fn regcalls_seeds() -> Vec<Vec<u8>> {
+    let call = |op: u8, key: u8, flags: u8, name: &[u8], data: &[u8]| [&[op, key, flags, name.len() as u8, data.len() as u8][..], name, data].concat();
+    vec![[
+        call(2, 2, 0, b"SOFTWARE\\Mine\\Deep", b""), call(5, 8, 1, b"value", b"some data"), call(4, 8, 0, b"VALUE", b""), call(9, 8, 0, b"", b""), call(10, 8, 0, b"", b""),
+        call(1, 2, 0, b"software", b""), call(8, 9, 0, b"", b""), call(12, 9, 0, b"Mine", b"n\0e\0w\0"), call(7, 9, 1, b"new", b""), call(6, 8, 0, b"value", b""), call(3, 8, 0, b"", b""), call(11, 2, 0, b"", b""),
+    ].concat()]
+}
+
+/// A program's registry system calls: each op, on a predefined key or a
+/// handle an earlier call gave.
+pub fn regcalls(d: &[u8]) {
+    use crate::nt::registry::*;
+    use nt_abi::reg::RegCall;
+    images::files(&[]);
+    restart();
+    let mut b = Bytes(d);
+    let mut handles: Vec<u64> = (0..8).map(|i| 0x8000_0000 + i).collect();
+    while !b.0.is_empty() {
+        let (op, key, flags) = (b.u8() as u32 % 14, b.u8() as usize, b.u8() as u32);
+        let (n, len) = (b.u8() as usize, b.u8() as usize);
+        // A long name from a short input: its bytes over and over.
+        let times = if flags & 0x80 != 0 { 64 } else { 1 };
+        let name: Vec<u16> = b.take(n).iter().map(|&c| c as u16).collect::<Vec<_>>().repeat(times);
+        let mut data = b.take(len).to_vec();
+        data.resize(len.next_multiple_of(2), 0);
+        // Read as characters by RENAME.
+        let mut data: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let mut out_name = [0u16; 64];
+        let mut c = RegCall {
+            op, flags: flags & 1, key: handles[key % handles.len()], name: name.as_ptr() as u64, name_len: name.len() as u32, kind: 1,
+            data: data.as_mut_ptr() as u64, data_len: if op == nt_abi::reg::RENAME { len as u32 / 2 } else { len as u32 }, index: flags >> 1,
+            out_name: out_name.as_mut_ptr() as u64, out_name_cap: 64, ..RegCall::default()
+        };
+        if call(1, &mut c as *mut RegCall as u64) == 0 && matches!(op, 1 | 2) {
+            handles.push(c.out_key);
+        }
+    }
+    process_exited(1);
+    tick(10_000);
+}
+
+// -----| scripts |-----
+
+const VSH_WORDS: &[&str] = &[
+    "var ", "x", " = ", ";", ": int", ": element.button", ": list", ": object", "{", "}", "(", ")", "[", "]", ",", ".", "if ", "if(", "else ", "else if ", "for i in ", "return ", "break;", "continue;",
+    "function f(a) {", "f(", "on_event start {", "on_event key(k=\"A\", v) {", "import \"a\";", "set ACCENT = ", "add element.button(", "on_click: {", "...", "\"", "\"{x}\"", "\\\"", "+", "-", "*", "/", "%",
+    "==", "!=", "<=", " and ", " or ", " not ", "!", "1", "0", "1.5", "9223372036854775807", "#ff0000", "true", ".append(", ".remove(", ".clear()", ".len()", ".contains(", "format(float, ", "format(int, ", "len(", "/*", "//", "\n",
+];
+
+fn vsh_seeds() -> Vec<Vec<u8>> {
+    let all = "import \"lib\";\nvar n: int = 3; var l = [1, 2.5, \"s\", #ff0000, {a: 1, b: (1, 2)}];\nvar b: element.button = { x: n * 2, text: \"n is {n + 1}\", on_click: { n = n + 1; } };\n\
+function f(a, c) { if a > 2 and not (c == 1) { return a; } else if a { l.append(a); } else { return; } for i in l { if i == 2 { break; } continue; } return {a}{c}; }\n\
+on_event start { var r = add element.button(b, x: 5); print(r[window_id], f(n, 1)); l[0] = -n; l[4].a = 9; }\non_event key(k = \"A\", v) { set ACCENT = #00ff00; print(v); }\n\
+print(format(float, 1.5, 3), format(int, 2), len(l), if(n > 1, \"yes\", \"no\"), \"a\" + 1, 7 % 4, 7.5 / 2, l.contains(2.5), {...{z: 1}, y: 2});\n";
+    let grow = "var s = \"ab\"; var l = [1];\nfor i in (1,2,3,4,5) { s = s + s; l = l + l; }\nprint(len(s), l.len(), s[1]);\n";
+    vec![all.into(), grow.into(), std::fs::read(repo("storage/THEMES/DARK.VSH")).unwrap(), std::fs::read(repo("storage/tests/ui_demo/ui.vsh")).unwrap()]
+}
+
+/// A file of the repository.
+pub fn repo(path: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
+}
+
+pub fn vsh(d: &[u8]) {
+    use crate::vsh::vsh_lang::*;
+    struct Desk(u32);
+    impl Host for Desk {
+        fn set_system(&mut self, _: &str, v: &VValue) -> Result<(), String> {
+            v.to_display();
+            Ok(())
+        }
+        fn call(&mut self, name: &str, args: &[CallArg]) -> Option<Result<VValue, String>> {
+            for a in args {
+                a.value.to_display();
+            }
+            (name == "print").then_some(Ok(VValue::None))
+        }
+        fn add_element(&mut self, _: &str, _: &ElementDef, _: &[CallArg], _: &[(String, Result<VValue, String>)]) -> Result<VValue, String> {
+            self.0 += 1;
+            Ok(VValue::Ref(self.0))
+        }
+        fn snapshot_key(&self, k: &str) -> bool {
+            k == "x"
+        }
+        fn element_prop(&mut self, id: u32, _: &str) -> Result<VValue, String> {
+            Ok(VValue::Integer(id as i64))
+        }
+        fn read_file(&mut self, path: &str) -> Result<String, String> {
+            Ok(if path == "a" { "import \"b\"; var from_a = 1;".into() } else { "var from_lib = 2;".into() })
+        }
+    }
+    let text = String::from_utf8_lossy(d);
+    let (mut i, mut host) = (Interp::new(), Desk(0));
+    i.load("test", &text, &mut host);
+    let payload: BTreeMap<String, VValue> = [("k".into(), VValue::String("A".into())), ("v".into(), VValue::Integer(1))].into();
+    i.trigger("start", None, &payload, &mut host);
+    i.trigger("key", None, &payload, &mut host);
+    i.load("test", &text, &mut host);
+    i.unload("test");
+}
+
+// -----| data |-----
+
+fn compress_seeds() -> Vec<Vec<u8>> {
+    use crate::sys::compression::*;
+    let text = b"pub fn main() { return \"value\": \"name\"; } // [INFO] 2026-12-23        end".repeat(4);
+    vec![[&[0], &text[..]].concat(), [&[1], &huffman_encode(&text)[..]].concat(), [&[2], &lz4_compress(&text)[..]].concat(), [&[3], &dict_encode(&text)[..]].concat(), [&[4], &text[..]].concat()]
+}
+
+pub fn compress(d: &[u8]) {
+    use crate::sys::compression::*;
+    let Some((&what, d)) = d.split_first() else { return };
+    match what % 5 {
+        0 => {
+            assert_eq!(dict_decode(&dict_encode(d)), d, "dictionary");
+            assert_eq!(huffman_decode(&huffman_encode(d)).as_deref(), Some(d), "Huffman");
+            assert_eq!(lz4_decompress(&lz4_compress(d)).as_deref(), Some(d), "LZ4");
+        }
+        1 => drop(huffman_decode(d)),
+        2 => drop(lz4_decompress(d)),
+        3 => drop(dict_decode(d)),
+        _ => {
+            // One store for all: a chunk another config stored is shared.
+            let mut p = CompressionPipeline::new();
+            for config in [LayerConfig::default_text(), LayerConfig::default_binary(), LayerConfig::fast(), LayerConfig { transforms: vec![3, 1, 2, 4], dict_enabled: true, huffman_enabled: false, chunk_size: 100 }] {
+                let i = p.compress(d, "test", &config);
+                assert_eq!(p.decompress(i).as_deref(), Some(d), "pipeline {:?}", config.transforms);
+            }
+        }
+    }
+}
+
+fn text_seeds() -> Vec<Vec<u8>> {
+    use crate::userland::text_encoding::*;
+    let t = "First line\r\nzweite Zeile äöü €\n\nend";
+    let mut out: Vec<Vec<u8>> = [Encoding::Utf8, Encoding::Utf8Bom, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Ansi].iter().map(|&e| encode(t, e).unwrap()).collect();
+    out.push(t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect());
+    out
+}
+
+pub fn text(d: &[u8]) {
+    use crate::userland::{text_buffer::TextBuffer, text_encoding::*};
+    for n in [d.len(), d.len() / 2, d.len().saturating_sub(1)] {
+        decode_part(&d[..n], true);
+    }
+    if let Some((s, enc)) = decode(d) {
+        // Written back it is the same file (but for a missing byte order mark).
+        let back = encode(&s, enc).expect("a text read in an encoding can be written in it");
+        assert_eq!(decode(&back), Some((s.clone(), enc)));
+        if back.len() == d.len() {
+            assert_eq!(back, d);
+        }
+    }
+    // The editor's buffer, against a plain list of characters.
+    let mut b = Bytes(d);
+    let (mut buf, mut plain) = (TextBuffer::new(), Vec::<char>::new());
+    while !b.0.is_empty() {
+        let (what, at, n) = (b.u8(), b.u16() as usize % 600, b.u8() as usize);
+        if what % 3 != 0 {
+            let s = String::from_utf8_lossy(b.take(n % 40)).into_owned();
+            let p = at.min(plain.len());
+            assert_eq!(buf.insert(at, &s), s.chars().count());
+            plain.splice(p..p, s.chars());
+        } else {
+            buf.remove(at, at + n);
+            let hi = (at + n).min(plain.len());
+            plain.drain(at.min(hi)..hi);
+        }
+        assert_eq!(buf.len(), plain.len());
+    }
+    assert!(buf.chars(0, usize::MAX).eq(plain.iter().copied()));
+    let starts: Vec<usize> = std::iter::once(0).chain(plain.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i + 1)).collect();
+    assert_eq!(buf.line_count(), starts.len());
+    for (l, &s) in starts.iter().enumerate() {
+        assert_eq!((buf.line_start(l), buf.line_of(s)), (s, l));
+        assert!(buf.line_end(l) >= s);
+    }
+}
+
+fn timezone_seeds() -> Vec<Vec<u8>> {
+    vec![b"VTZ1\nzone=GMT Standard Time\nrtc=local\n\xEA\x07\x0C\x17\x0C\x22\x38".to_vec(), b"VTZ1\nzone=AUS Eastern Standard Time\nrtc=utc\n\xEA\x07\x01\x01\x00\x00\x00".to_vec()]
+}
+
+/// The file kept in /etc, and whatever the clock chip answers.
+pub fn timezone(d: &[u8]) {
+    use crate::gui::ui_runtime::DateTime;
+    use crate::sys::timezone::*;
+    crate::nt::registry::restart();
+    let (cfg, clock) = d.split_at(d.len().saturating_sub(7));
+    images::files(&[("/etc/timezone.cfg", cfg)]);
+    load();
+    let mut b = Bytes(clock);
+    let raw = DateTime { year: b.u16(), month: b.u8(), day: b.u8(), hour: b.u8(), minute: b.u8(), second: b.u8() };
+    let utc = utc_from_rtc(&raw);
+    local_from_rtc(&raw);
+    bias_now(utc);
+    let local = utc_to_local(utc);
+    let back = local_to_utc(local);
+    // Only in the hour daylight time repeats can it be the other one.
+    assert!((back - utc).abs() <= 3600, "{raw:?}: {utc} is {local} is {back}");
+    let _ = set_clock(&raw);
+}
+
+// -----| devices |-----
+
+fn wpa_seeds() -> Vec<Vec<u8>> {
+    // RFC 3394 4.1's key and ciphertext; then a GTK KDE among others.
+    let mut a: Vec<u8> = (0..16).collect();
+    a.extend([0x1F, 0xA6, 0x8B, 0x0A, 0x81, 0x12, 0xB4, 0x47, 0xAE, 0xF3, 0x4B, 0xD8, 0xFB, 0x5A, 0x7B, 0x82, 0x9D, 0x3E, 0x86, 0x23, 0x71, 0xD2, 0xCF, 0xE5]);
+    let mut b = vec![0x30, 2, 1, 0, 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 1, 0];
+    b.extend([0x42; 16]);
+    b.extend([0xDD, 0, 0, 0]);
+    // Messages 1 and 3 of the handshake, then a new group key.
+    let mut c = Vec::new();
+    for (how, info, replay, data) in [(1u8, 0x008Au16, 1u8, &[][..]), (2, 0x13CA, 2, &b[4..]), (2, 0x1382, 3, &b[4..])] {
+        c.push(how);
+        c.extend(info.to_le_bytes());
+        c.extend([replay, data.len() as u8]);
+        c.extend_from_slice(data);
+    }
+    vec![a, b, c]
+}
+
+/// The access point's side of a handshake, for the station's to answer.
+pub struct AccessPoint {
+    pub keys: crate::drivers::net::wpa::Ptk,
+    pub station: crate::drivers::net::wpa::Handshake,
+}
+
+pub const ANONCE: [u8; 32] = [0xA5; 32];
+
+impl AccessPoint {
+    pub fn new() -> Self {
+        use crate::drivers::net::wpa::*;
+        // As pmk() gives for "password" at "IEEE"; its 4096 rounds each time would be most of a run.
+        let (pmk, ap, us, snonce) = ([0xF4; 32], [2; 6], [4; 6], [0x5A; 32]);
+        AccessPoint { keys: ptk(&pmk, &ap, &us, &ANONCE, &snonce), station: Handshake::new(pmk, ap, us, snonce, vec![0x30, 2, 1, 0]) }
+    }
+
+    /// RFC 3394 AES key wrap, the other way of wpa.rs's aes_unwrap.
+    pub fn wrap(&self, data: &[u8]) -> Vec<u8> {
+        use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+        let cipher = aes::Aes128::new(GenericArray::from_slice(&self.keys.kek));
+        let mut a = [0xA6u8; 8];
+        let mut r: Vec<[u8; 8]> = data.chunks_exact(8).map(|c| c.try_into().unwrap()).collect();
+        let n = r.len();
+        for j in 0..6 {
+            for (i, block) in r.iter_mut().enumerate() {
+                let mut b = GenericArray::clone_from_slice(&[a, *block].concat());
+                cipher.encrypt_block(&mut b);
+                a = (u64::from_be_bytes(b[..8].try_into().unwrap()) ^ (n * j + i + 1) as u64).to_be_bytes();
+                block.copy_from_slice(&b[8..]);
+            }
+        }
+        [&a[..], &r.concat()].concat()
+    }
+
+    pub fn frame(&self, info: u16, replay: u64, data: &[u8]) -> Vec<u8> {
+        crate::drivers::net::wpa::eapol_key(info, replay, &ANONCE, data, &self.keys.kck)
+    }
+}
+
+/// Frames from the air: as they are, or from one who knows the password (a
+/// right MIC, and key data wrapped with the right key).
+fn wpa_frames(d: &[u8]) {
+    let mut ap = AccessPoint::new();
+    let mut b = Bytes(d);
+    while !b.0.is_empty() {
+        let (how, info, replay, n) = (b.u8(), b.u16(), b.u8() as u64, b.u8() as usize);
+        let data = b.take(n);
+        let mut f = match how % 4 {
+            0 => data.to_vec(),
+            1 => ap.frame(info, replay, data),
+            _ => ap.frame(info, replay, &ap.wrap(data)),
+        };
+        if how & 0x80 != 0 {
+            // Cut short, or with a length that isn't so.
+            f.truncate(n);
+        }
+        if let Some(s) = ap.station.handle(&f) {
+            if let Some(r) = &s.reply {
+                assert!(crate::drivers::net::wpa::mic_ok(r, &ap.keys.kck) || info & 0x100 == 0, "{}", s.what);
+            }
+            assert!(s.tk.is_none_or(|k| k == ap.keys.tk), "a key that isn't the access point's");
+        }
+    }
+}
+
+pub fn wpa(d: &[u8]) {
+    use crate::drivers::net::wpa::*;
+    wpa_frames(d);
+    if let Some((id, key)) = find_gtk(d) {
+        assert!(id < 4 && key.len() <= d.len());
+    }
+    if d.len() >= 16 {
+        let kek = d[..16].try_into().unwrap();
+        aes_unwrap(&kek, &d[16..]);
+        mic(&kek, d);
+        // As long a PRF as 802.11 has (PRF-512).
+        assert_eq!(prf(&kek, b"label", d, d[0] as usize % 65).len(), d[0] as usize % 65);
+    }
+}
+
+pub fn sbc(d: &[u8]) {
+    use crate::drivers::usb::sbc::Encoder;
+    let mut b = Bytes(d);
+    let mut e = Encoder::new(b.u8() & 3, b.u8() & 1 != 0, b.u8() & 1 != 0, b.u8());
+    let pcm: Vec<i16> = b.0.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+    for part in pcm.chunks(Encoder::SAMPLES * 2).chain([&[][..]]) {
+        let mut out = Vec::new();
+        e.encode(part, &mut out);
+        // The bit pool the encoder is given is in the range the format has.
+        if (2..=250).contains(&e.bitpool) {
+            assert_eq!(out.len(), e.frame_len(), "bit pool {}", e.bitpool);
+        }
+    }
+}
+
+fn pci_seeds() -> Vec<Vec<u8>> {
+    // A host bridge, a bridge to bus 1, and a device there with power
+    // management, MSI and MSI-X; what is writable: BARs, command, bus numbers.
+    let f = |class: u32, header: u8, bars: &[(usize, u32, u32)], caps: &[(u8, u8, u8)]| {
+        let (mut b, mut w) = ([0u8; 256], [0u8; 256]);
+        images::put32(&mut b, 0, 0x1234_8086);
+        images::put32(&mut b, 8, class << 8);
+        b[0x0E] = header;
+        w[4] = 7;
+        for &(i, v, mask) in bars {
+            images::put32(&mut b, 0x10 + i * 4, v);
+            images::put32(&mut w, 0x10 + i * 4, mask);
+        }
+        if let Some(c) = caps.first() {
+            b[6] = 0x10;
+            b[0x34] = c.0;
+        }
+        for &(at, id, next) in caps {
+            b[at as usize] = id;
+            b[at as usize + 1] = next;
+        }
+        if header & 1 != 0 {
+            b[0x19] = 1;
+            b[0x1A] = 1;
+        }
+        [b, w].concat()
+    };
+    let mut d = vec![3u8];
+    for (bdf, bytes) in [
+        (0x0000u16, f(0x060000, 0, &[], &[])),
+        (0x0008, f(0x060400, 1, &[], &[])),
+        (0x0100, f(0x030000, 0, &[(0, 0xF000_0000, 0xFF00_0000), (1, 0xE000_000C, 0xF000_0000), (2, 0, u32::MAX), (5, 0xD001, 0xFF80)], &[(0x60, 1, 0x68), (0x68, 5, 0xB0), (0xB0, 0x11, 0)])),
+    ] {
+        d.extend(bdf.to_le_bytes());
+        d.extend(bytes);
+    }
+    vec![d]
+}
+
+/// The configuration spaces of what is plugged in: count, then for each its
+/// bus/device/function, 256 bytes, and which bits a write changes.
+pub fn pci(d: &[u8]) {
+    use crate::hal::pci::*;
+    x86_64::config::reset();
+    let mut b = Bytes(d);
+    for _ in 0..b.u8() % 8 {
+        let bdf = b.u16();
+        let mut f = x86_64::config::Function { bytes: [0; 256], writable: [0; 256] };
+        for to in [&mut f.bytes, &mut f.writable] {
+            let from = b.take(256);
+            to[..from.len()].copy_from_slice(from);
+        }
+        x86_64::config::set((bdf >> 8) as u8, (bdf >> 3) as u8 & 31, bdf as u8 & 7, f);
+    }
+    init();
+    for d in devices() {
+        d.power_state();
+        d.set_power_state(PowerState::D0);
+        d.set_power_state(PowerState::D3hot);
+        d.msi();
+        d.msix();
+        d.enable_msi(0x40, 0);
+        d.enable_for_driver();
+        open_path_to(&d);
+    }
+    verify_present();
+    assert!(x86_64::config::accesses() < 1_000_000);
+}
