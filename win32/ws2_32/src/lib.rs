@@ -52,6 +52,7 @@ pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -
 const WSAEINTR: u32 = 10004;
 const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
+const WSAEACCES: u32 = 10013;
 const WSAENOTSOCK: u32 = 10038;
 const WSAENOPROTOOPT: u32 = 10042;
 const WSAEPROTONOSUPPORT: u32 = 10043;
@@ -84,6 +85,8 @@ fn error_of(s: NtStatus) -> u32 {
     let s = s as u32;
     if s & 0xF000_0000 == 0xE000_0000 {
         s & 0xFFFF
+    } else if s == nt_abi::status::ACCESS_DENIED as u32 {
+        WSAEACCES // (A sandbox that may not have one.)
     } else {
         WSAENOTSOCK
     }

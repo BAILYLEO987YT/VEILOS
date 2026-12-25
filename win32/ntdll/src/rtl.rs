@@ -312,78 +312,6 @@ pub unsafe extern "system" fn RtlGetFullPathName_U(dos: *const u16, size: u32, o
 
 // -----| files, tokens, process |-----
 
-type CreateFile = unsafe extern "system" fn(*mut u64, u32, *const u8, *mut u8, *const i64, u32, u32, u32, u32, *const u8, u32) -> NtStatus;
-
-/// NtCreateFile: pipes by name (and the pipe folder) here, everything else
-/// in the kernel.
-#[no_mangle]
-pub unsafe extern "system" fn NtCreateFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, size: *const i64, file_attrs: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> NtStatus {
-    if !attrs.is_null() {
-        if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
-            if s == 0 {
-                unsafe { apply_inherit(handle, attrs) };
-            }
-            return s;
-        }
-    }
-    let raw: CreateFile = unsafe { core::mem::transmute(crate::VeilNtCreateFileRaw as *const ()) };
-    unsafe { raw(handle, access, attrs, iosb, size, file_attrs, share, disposition, options, ea, ea_len) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ZwCreateFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, size: *const i64, file_attrs: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> NtStatus {
-    unsafe { NtCreateFile(handle, access, attrs, iosb, size, file_attrs, share, disposition, options, ea, ea_len) }
-}
-
-/// NtOpenFile: NtCreateFile with FILE_OPEN.
-#[no_mangle]
-pub unsafe extern "system" fn NtOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
-    // Opening the named-pipe folder, or a nameless pipe through its server.
-    if let Some(s) = unsafe { open_pipe(handle, access, options, attrs) } {
-        if s == 0 {
-            unsafe { apply_inherit(handle, attrs) };
-        }
-        return s;
-    }
-    let create: CreateFile = unsafe { core::mem::transmute(crate::VeilNtCreateFileRaw as *const ()) };
-    unsafe { create(handle, access, attrs, iosb, core::ptr::null(), 0, share, 1, options, core::ptr::null(), 0) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ZwOpenFile(handle: *mut u64, access: u32, attrs: *const u8, iosb: *mut u8, share: u32, options: u32) -> NtStatus {
-    unsafe { NtOpenFile(handle, access, attrs, iosb, share, options) }
-}
-
-/// NtQueryFullAttributesFile(attrs*, info*): FILE_NETWORK_OPEN_INFORMATION
-/// (times, sizes and attributes) of a file by name.
-#[no_mangle]
-pub unsafe extern "system" fn NtQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const SYNCHRONIZE: u32 = 0x10_0000;
-    const SHARE_ALL: u32 = 7;
-    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let query = stub!(NtQueryInformationFile: unsafe extern "system" fn(u64, *mut u8, *mut u8, u32, u32) -> NtStatus);
-    let close = stub!(NtClose: unsafe extern "system" fn(u64) -> NtStatus);
-    let mut file = 0u64;
-    let mut iosb = [0u64; 2];
-    let iosb = iosb.as_mut_ptr() as *mut u8;
-    unsafe {
-        let s = NtOpenFile(&mut file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, attrs, iosb, SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT);
-        if s != status::SUCCESS {
-            return s;
-        }
-        let s = query(file, iosb, info, 56, FILE_NETWORK_OPEN_INFORMATION);
-        close(file);
-        s
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn ZwQueryFullAttributesFile(attrs: *const u8, info: *mut u8) -> NtStatus {
-    unsafe { NtQueryFullAttributesFile(attrs, info) }
-}
-
 /// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*): an event
 /// set, a mutex released or a semaphore's count raised by one, then the wait.
 /// Two steps here: another thread can run between them.
@@ -412,18 +340,22 @@ pub unsafe extern "system" fn ZwSignalAndWaitForSingleObject(signal: u64, wait: 
     unsafe { NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout) }
 }
 
-// Threads can't be stopped where they are and started again yet
-// (BROWSER_DESIGN.md, 13), and there are no ALPC ports.
-
+/// RtlGetUnloadEventTraceEx(entry size**, count**, entries**): the DLLs that
+/// were unloaded, for crash reports. They aren't kept, so there are none:
+/// what these lead to says so.
 #[no_mangle]
-pub extern "system" fn NtSuspendProcess(_process: u64) -> NtStatus {
-    status::NOT_IMPLEMENTED
+pub unsafe extern "system" fn RtlGetUnloadEventTraceEx(size: *mut *const u32, count: *mut *const u32, trace: *mut *const *const u8) {
+    static ENTRY_SIZE: u32 = 0x68; // RTL_UNLOAD_EVENT_TRACE
+    static COUNT: u32 = 0;
+    static TRACE: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    unsafe {
+        *size = &ENTRY_SIZE;
+        *count = &COUNT;
+        *trace = TRACE.as_ptr() as *const *const u8;
+    }
 }
 
-#[no_mangle]
-pub extern "system" fn NtResumeProcess(_process: u64) -> NtStatus {
-    status::NOT_IMPLEMENTED
-}
+// There are no ALPC ports.
 
 #[no_mangle]
 pub extern "system" fn NtAlpcConnectPort(_port: *mut u64, _name: *const u8, _attrs: *const u8, _port_attrs: *const u8, _flags: u32, _sid: *const u8, _message: *mut u8, _length: *mut usize, _out: *mut u8, _in: *mut u8, _timeout: *const i64) -> NtStatus {
@@ -444,33 +376,15 @@ unsafe fn pipe_attrs(attrs: *const u8) -> (u64, &'static [u16]) {
     }
 }
 
-fn is_pipe_folder(name: &[u16]) -> bool {
-    const FOLDER: &[u8] = b"\\Device\\NamedPipe\\";
-    name.len() == FOLDER.len() && name.iter().zip(FOLDER).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))
-}
-
-/// Handles this process holds that stand for the pipe folder (an event
-/// each): names relative to them are pipes.
-static PIPE_FOLDERS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-
-fn is_folder_handle(h: u64) -> bool {
-    h != 0 && PIPE_FOLDERS.iter().any(|f| f.load(core::sync::atomic::Ordering::Relaxed) == h)
-}
-
-/// The kernel's name for a pipe, "\\.\pipe\NAME" and a NUL, if `name` (under
-/// `root`) is one: relative to a pipe-folder handle, or under
-/// \Device\NamedPipe\ or \??\pipe\.
+/// The kernel's name for a pipe, "\\\\.\\pipe\\NAME" and a NUL, if `name` (under
+/// `root`) is one: relative to the pipe folder's handle, or under
+/// \\Device\\NamedPipe\\ or \\??\\pipe\\.
 fn pipe_full_name(root: u64, name: &[u16]) -> Option<[u16; 300]> {
     fn strip<'a>(n: &'a [u16], prefix: &[u8]) -> Option<&'a [u16]> {
         (n.len() > prefix.len() && n.iter().zip(prefix).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))).then(|| &n[prefix.len()..])
     }
-    let rest = if is_folder_handle(root) {
-        name
-    } else if root == 0 {
-        strip(name, b"\\Device\\NamedPipe\\").or_else(|| strip(name, b"\\??\\pipe\\"))?
-    } else {
-        return None;
-    };
+    // (The kernel sees to it that `root` is the folder's.)
+    let rest = if root != 0 { name } else { strip(name, b"\\Device\\NamedPipe\\").or_else(|| strip(name, b"\\??\\pipe\\"))? };
     if rest.is_empty() || rest.len() > 280 {
         return None;
     }
@@ -498,40 +412,6 @@ unsafe fn apply_inherit(handle: *mut u64, attrs: *const u8) {
     unsafe { set(*handle, 4, info.as_ptr(), 2) };
 }
 
-unsafe fn open_pipe(handle: *mut u64, access: u32, options: u32, attrs: *const u8) -> Option<NtStatus> {
-    let (root, name) = unsafe { pipe_attrs(attrs) };
-    let how = access as u64 | (options as u64) << 32;
-    const NULL_DEVICE: &[u8] = b"\\Device\\Null";
-    if root == 0 && name.len() == NULL_DEVICE.len() && name.iter().zip(NULL_DEVICE).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b)) {
-        return Some(unsafe { veil_pipe()(np::NUL, handle as u64, 0, 0) });
-    }
-    if is_pipe_folder(name) {
-        // Nothing to open: an event stands for the folder.
-        type CreateEvent = unsafe extern "system" fn(*mut u64, u32, *const u8, u32, u8) -> NtStatus;
-        let create: CreateEvent = unsafe { core::mem::transmute(crate::NtCreateEvent as *const ()) };
-        let s = unsafe { create(handle, 0x1F0003, core::ptr::null(), 0, 0) };
-        if s == 0 {
-            let h = unsafe { *handle };
-            if let Some(slot) = PIPE_FOLDERS.iter().find(|f| f.load(core::sync::atomic::Ordering::Relaxed) == 0) {
-                slot.store(h, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        return Some(s);
-    }
-    // A named pipe's client end.
-    if let Some(full) = pipe_full_name(root, name) {
-        return Some(unsafe { veil_pipe()(np::OPEN, full.as_ptr() as u64, handle as u64, how) });
-    }
-    if root != 0 && name.is_empty() {
-        let s = unsafe { veil_pipe()(np::OPEN_CLIENT_OF, root, handle as u64, how) };
-        // INVALID_HANDLE: the root wasn't a pipe, so it's an ordinary open.
-        if s != nt_abi::status::INVALID_HANDLE {
-            return Some(s);
-        }
-    }
-    None
-}
-
 /// Named (under the pipe folder, as the MSYS2 runtime makes its pipes) or
 /// nameless: then reached through this handle (NtOpenFile with it as root),
 /// as Rust's standard library makes its pipes.
@@ -541,6 +421,8 @@ pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, access: u3
     let full = pipe_full_name(root, name);
     let args = np::PipeCreate {
         name: full.as_ref().map_or(0, |f| f.as_ptr() as u64),
+        folder: if full.is_some() { root } else { 0 },
+        security: if attrs.is_null() { 0 } else { unsafe { core::ptr::read_unaligned(attrs.add(32) as *const u64) } },
         access,
         share,
         disposition,
@@ -570,188 +452,6 @@ pub unsafe extern "system" fn NtCreateNamedPipeFile(handle: *mut u64, access: u3
 #[no_mangle]
 pub extern "system" fn RtlGetLastNtStatus() -> NtStatus {
     0
-}
-
-const STATUS_NO_TOKEN: NtStatus = 0xC000_007Cu32 as i32;
-
-/// Threads don't impersonate, so they have no token.
-#[no_mangle]
-pub extern "system" fn NtOpenThreadToken(_thread: u64, _access: u32, _as_self: u8, token: *mut u64) -> NtStatus {
-    if !token.is_null() {
-        unsafe { *token = 0 };
-    }
-    STATUS_NO_TOKEN
-}
-
-#[no_mangle]
-pub extern "system" fn NtOpenThreadTokenEx(thread: u64, access: u32, as_self: u8, _attrs: u32, token: *mut u64) -> NtStatus {
-    NtOpenThreadToken(thread, access, as_self, token)
-}
-
-// -----| the token: one user, the same everywhere |-----
-//
-// Every token call answers for the one user, S-1-5-21-1000-1000-1000-1001,
-// whose primary group is ...-513, at medium integrity. A token is a handle
-// from NtOpenProcessToken, or a pseudo handle: the process's (-4), the
-// thread's (-5, which has none of its own) or whichever counts (-6).
-
-/// Is it a token?
-fn token_status(token: u64) -> NtStatus {
-    match token as i64 {
-        -4 | -6 => status::SUCCESS,
-        -5 => STATUS_NO_TOKEN,
-        _ => {
-            let check = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
-            unsafe { check(1, token, core::ptr::null_mut()) }
-        }
-    }
-}
-const STATUS_BUFFER_TOO_SMALL_: NtStatus = 0xC000_0023u32 as i32;
-
-use nt_abi::USER_SID;
-const GROUP_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0x01, 2, 0, 0];
-const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-const USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
-const AUTH_USERS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
-const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
-
-#[no_mangle]
-pub extern "system" fn NtOpenProcessToken(_process: u64, _access: u32, token: *mut u64) -> NtStatus {
-    let open = stub!(VeilToken: unsafe extern "system" fn(u64, u64, *mut u64) -> NtStatus);
-    unsafe { open(0, 0, token) }
-}
-
-#[no_mangle]
-pub extern "system" fn NtOpenProcessTokenEx(process: u64, access: u32, _attrs: u32, token: *mut u64) -> NtStatus {
-    NtOpenProcessToken(process, access, token)
-}
-
-/// A token answer: fixed part, then SIDs it points at (offsets from the
-/// start become pointers once it's in the caller's buffer).
-struct Answer {
-    buf: [u8; 256],
-    len: usize,
-    /// Where a pointer goes, and the offset it points at.
-    ptrs: [(usize, usize); 8],
-    n_ptrs: usize,
-}
-
-impl Answer {
-    fn new(fixed: usize) -> Self {
-        Self { buf: [0; 256], len: fixed, ptrs: [(0, 0); 8], n_ptrs: 0 }
-    }
-    fn u32_at(&mut self, at: usize, v: u32) {
-        self.buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    /// Append a SID; the pointer at `ptr_at` will point at it.
-    fn sid(&mut self, ptr_at: usize, sid: &[u8]) {
-        let at = self.len.next_multiple_of(4);
-        self.buf[at..at + sid.len()].copy_from_slice(sid);
-        self.len = at + sid.len();
-        self.ptrs[self.n_ptrs] = (ptr_at, at);
-        self.n_ptrs += 1;
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn NtQueryInformationToken(token: u64, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> NtStatus {
-    let s = token_status(token);
-    if s != status::SUCCESS {
-        return s;
-    }
-    let a = match class {
-        // TokenUser, TokenIntegrityLevel: a SID_AND_ATTRIBUTES.
-        1 | 25 => {
-            let mut a = Answer::new(16);
-            if class == 25 {
-                a.u32_at(8, 0x20); // SE_GROUP_INTEGRITY
-                a.sid(0, &MEDIUM_SID);
-            } else {
-                a.sid(0, &USER_SID);
-            }
-            a
-        }
-        // TokenGroups: the primary group, Everyone, Users, Authenticated Users.
-        2 => {
-            let groups: [&[u8]; 4] = [&GROUP_SID, &EVERYONE_SID, &USERS_SID, &AUTH_USERS_SID];
-            let mut a = Answer::new(8 + 16 * groups.len());
-            a.u32_at(0, groups.len() as u32);
-            for (i, g) in groups.iter().enumerate() {
-                a.u32_at(8 + 16 * i + 8, 7); // mandatory, enabled by default, enabled
-                a.sid(8 + 16 * i, g);
-            }
-            a
-        }
-        // TokenPrivileges: none listed.
-        3 => Answer::new(4),
-        // TokenOwner, TokenPrimaryGroup: a pointer to a SID.
-        4 | 5 => {
-            let mut a = Answer::new(8);
-            a.sid(0, if class == 4 { &USER_SID } else { &GROUP_SID });
-            a
-        }
-        // TokenDefaultDacl: none (a NULL ACL pointer).
-        6 => Answer::new(8),
-        // TokenSource: "User32  " and a LUID.
-        7 => {
-            let mut a = Answer::new(16);
-            a.buf[..8].copy_from_slice(b"User32  ");
-            a
-        }
-        // TokenType: primary.
-        8 => {
-            let mut a = Answer::new(4);
-            a.u32_at(0, 1);
-            a
-        }
-        // TokenStatistics: ids, type primary, the group count.
-        10 => {
-            let mut a = Answer::new(56);
-            a.u32_at(0, 0x1000);
-            a.u32_at(8, 0x3E7);
-            a.buf[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
-            a.u32_at(24, 1);
-            a.u32_at(40, 4);
-            a
-        }
-        // TokenSessionId: 1.
-        12 => {
-            let mut a = Answer::new(4);
-            a.u32_at(0, 1);
-            a
-        }
-        // TokenElevationType: default.
-        18 => {
-            let mut a = Answer::new(4);
-            a.u32_at(0, 1);
-            a
-        }
-        // TokenElevation: not elevated; TokenIsAppContainer: no.
-        20 | 29 => Answer::new(4),
-        _ => return status::INVALID_INFO_CLASS,
-    };
-    unsafe {
-        if !ret.is_null() {
-            *ret = a.len as u32;
-        }
-        if (len as usize) < a.len || info.is_null() {
-            return STATUS_BUFFER_TOO_SMALL_;
-        }
-        core::ptr::copy_nonoverlapping(a.buf.as_ptr(), info, a.len);
-        for &(at, target) in &a.ptrs[..a.n_ptrs] {
-            core::ptr::write_unaligned(info.add(at) as *mut u64, info.add(target) as u64);
-        }
-    }
-    status::SUCCESS
-}
-
-/// The priority class is the kernel's; the rest (error mode, ...) is accepted.
-#[no_mangle]
-pub extern "system" fn NtSetInformationProcess(process: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
-    if class == nt_abi::priority::PROCESS_PRIORITY_CLASS {
-        return crate::sec::veil(crate::VeilSetInformationProcess as *const (), process, class, info, len);
-    }
-    status::SUCCESS
 }
 
 /// One packet: NtRemoveIoCompletionEx's, in its older form.
@@ -897,15 +597,3 @@ pub extern "system" fn RtlGrowFunctionTable(_table: u64, _count: u32) {}
 
 #[no_mangle]
 pub extern "system" fn RtlDeleteGrowableFunctionTable(_table: u64) {}
-
-/// Security descriptors aren't kept.
-
-#[no_mangle]
-pub extern "system" fn NtQuerySecurityObject(_h: u64, _info: u32, _sd: *mut u8, _length: u32, _ret: *mut u32) -> NtStatus {
-    status::NOT_IMPLEMENTED
-}
-
-#[no_mangle]
-pub extern "system" fn NtSetSecurityObject(_h: u64, _info: u32, _sd: *const u8) -> NtStatus {
-    status::SUCCESS // accepted; nothing enforces security descriptors
-}

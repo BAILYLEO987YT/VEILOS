@@ -27,6 +27,7 @@ use nt_abi::{status, NtStatus};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{dns, tcp, udp};
 use smoltcp::time::Duration;
+use crate::security::token;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 use spin::Mutex;
 
@@ -376,7 +377,7 @@ fn own_ip() -> [u8; 4] {
 
 fn write_out(p: u64, v: u64) {
     if p != 0 && ptr_ok(p, 8) {
-        unsafe { *(p as *mut u64) = v };
+        unsafe { (p as *mut u64).write_unaligned(v) };
     }
 }
 
@@ -408,6 +409,9 @@ fn reach(proc: &Process, s: &SocketObj, listen: bool, (ip, port): ([u8; 4], u16)
 /// May `proc` reach `to` (connecting, or `sending` a datagram)?
 pub(super) fn may_reach(proc: &Process, s: &SocketObj, to: ([u8; 4], u16), sending: bool) -> Res<()> {
     let (ip, _) = to;
+    if !token::may_net(proc, token::Net::To(ip)) {
+        return Err(WSAEACCES);
+    }
     if is_loopback(ip) {
         return Ok(());
     }
@@ -432,6 +436,9 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 net_cap(proc, Capability::NetBind, "listening on the network")?;
                 // A fixed port is a server's; port 0 a client's.
                 if port != 0 {
+                    if !token::may_net(proc, token::Net::Serve) {
+                        return Err(WSAEACCES);
+                    }
                     reach(proc, &s, true, (ip, port))?;
                 }
             }
@@ -447,6 +454,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             let r = connect(&s, to, nonblocking, None, false);
             if nonblocking && s.kind == KIND_TCP && r.is_ok() { Err(WSAEWOULDBLOCK) } else { r }
         }),
+        3 | 14 if !token::may_net(proc, if op == 3 { token::Net::Serve } else { token::Net::Any }) => Err(WSAEACCES),
         3 => socket_of(proc, a).and_then(|s| {
             let local = s.state.lock().local;
             if let Some(at) = local.filter(|&(ip, _)| !is_loopback(ip)) {
@@ -1105,7 +1113,7 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
     }
     let mut sockets = Vec::with_capacity(count);
     for i in 0..count {
-        let h = unsafe { *((list + i as u64 * 16) as *const u64) };
+        let h = unsafe { ((list + i as u64 * 16) as *const u64).read_unaligned() };
         sockets.push(socket_of(proc, h)?);
     }
     let deadline = if timeout == u64::MAX { None } else { Some(now() + timeout) };
@@ -1113,9 +1121,9 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
         let mut n = 0;
         for (i, s) in sockets.iter().enumerate() {
             let p = list + i as u64 * 16;
-            let wanted = unsafe { *((p + 8) as *const u32) };
+            let wanted = unsafe { ((p + 8) as *const u32).read_unaligned() };
             let got = readiness(s) & (wanted | POLL_ERROR | POLL_HUP);
-            unsafe { *((p + 12) as *mut u32) = got };
+            unsafe { ((p + 12) as *mut u32).write_unaligned(got) };
             n += (got != 0) as usize;
         }
         (n > 0).then_some(Ok(n))

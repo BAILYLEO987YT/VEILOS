@@ -586,7 +586,7 @@ mod alloc_free {
 // Owned per thread, and recursive: the kernel keeps the count.
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateMutexExW(_sa: usize, name: *const u16, flags: u32, access: u32) -> Handle {
+pub unsafe extern "system" fn CreateMutexExW(sa: usize, name: *const u16, flags: u32, access: u32) -> Handle {
     if let Some(found) = crate::named_existing(name, crate::KIND_MUTEX) {
         return found;
     }
@@ -598,8 +598,7 @@ pub unsafe extern "system" fn CreateMutexExW(_sa: usize, name: *const u16, flags
         fail(s);
         return 0;
     }
-    crate::name_new(h, name, crate::KIND_MUTEX);
-    h
+    crate::name_new(h, name, crate::KIND_MUTEX, sa)
 }
 
 #[no_mangle]
@@ -622,8 +621,8 @@ pub extern "system" fn ReleaseMutex(h: Handle) -> Bool {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn OpenMutexW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    crate::open_named(name, crate::KIND_MUTEX)
+pub unsafe extern "system" fn OpenMutexW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    crate::open_named(name, crate::KIND_MUTEX, access)
 }
 
 #[no_mangle]
@@ -703,17 +702,6 @@ pub unsafe extern "system" fn ApiSetQueryApiSetPresence(_name: *const u8, presen
 }
 
 // -----| security, debugging, topology: simple answers |-----
-
-#[no_mangle]
-pub extern "system" fn GetFileSecurityW(_name: *const u16, _info: u32, _sd: *mut u8, _len: u32, _needed: *mut u32) -> Bool {
-    crate::SetLastError(ERROR_NOT_SUPPORTED);
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn RevertToSelf() -> Bool {
-    1
-}
 
 /// Every process is in the one processor group, group 0.
 #[no_mangle]
@@ -812,7 +800,7 @@ pub unsafe extern "system" fn ReadProcessMemory(p: Handle, addr: usize, buf: *mu
 
 #[no_mangle]
 pub unsafe extern "system" fn CreateProcessAsUserW(
-    _token: Handle,
+    token: Handle,
     application: *const u16,
     command_line: *mut u16,
     psa: usize,
@@ -824,7 +812,12 @@ pub unsafe extern "system" fn CreateProcessAsUserW(
     startup: *const u8,
     info: *mut u8,
 ) -> Bool {
-    unsafe { crate::process::CreateProcessW(application, command_line, psa, tsa, inherit, flags, environment, current_dir, startup, info) }
+    if token == 0 {
+        crate::SetLastError(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    let _ = (psa, tsa);
+    unsafe { crate::process::create(token, application, command_line, inherit, flags, environment, current_dir, startup, info) }
 }
 
 #[no_mangle]

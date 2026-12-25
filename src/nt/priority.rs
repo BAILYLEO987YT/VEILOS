@@ -4,7 +4,7 @@
 //! (avrt.dll's AvSetMmThreadCharacteristics), whatever its process's class.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, AtomicU8, Ordering};
 
 use nt_abi::{priority, status, NtStatus};
 
@@ -89,9 +89,17 @@ fn without_privilege(class: u8) -> u8 {
 /// NtSetInformationThread(handle, class, info*, length).
 pub fn set_thread(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u32) -> NtStatus {
     let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
+    if class == nt_abi::token::THREAD_IMPERSONATION {
+        return if length == 8 { crate::security::token::impersonate(proc, &t, info) } else { status::INFO_LENGTH_MISMATCH };
+    }
     if !matches!(class, priority::THREAD_BASE_PRIORITY | priority::THREAD_MEDIA) {
-        // ntdll answers for the others itself.
-        return status::INVALID_INFO_CLASS;
+        // Hints (power throttling, memory and I/O priorities) and names, which
+        // nothing here goes by: taken, and said once each.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_or(1 << (class & 63), Ordering::Relaxed) & 1 << (class & 63) == 0 {
+            crate::serial_println!("[NT] pid {}: NtSetInformationThread class {} is taken and not kept", proc.pid, class);
+        }
+        return status::SUCCESS;
     }
     if length != 4 {
         return status::INFO_LENGTH_MISMATCH;
@@ -127,8 +135,27 @@ pub fn set_thread(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u3
 /// from programs here) and its class.
 pub fn set_process(proc: &Arc<Process>, h: u64, class: u32, info: u64, length: u32) -> NtStatus {
     let Some(KernelObjectRef::Process(p)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
+    if class == nt_abi::mitigation::CLASS {
+        // A process's own, and only by itself: whoever starts it says the rest.
+        if p.pid != proc.pid {
+            return status::ACCESS_DENIED;
+        }
+        if length != 8 {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if !ptr_ok(info, 8) {
+            return status::ACCESS_VIOLATION;
+        }
+        let [which, flags] = unsafe { core::ptr::read_unaligned(info as *const [u32; 2]) };
+        return crate::security::mitigation::set(&p, which as usize, flags).err().unwrap_or(status::SUCCESS);
+    }
     if class != priority::PROCESS_PRIORITY_CLASS {
-        return status::INVALID_INFO_CLASS;
+        // As for threads: hints (error mode, memory and I/O priority).
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_or(1 << (class & 63), Ordering::Relaxed) & 1 << (class & 63) == 0 {
+            crate::serial_println!("[NT] pid {}: NtSetInformationProcess class {} is taken and not kept", proc.pid, class);
+        }
+        return status::SUCCESS;
     }
     if length != 2 {
         return status::INFO_LENGTH_MISMATCH;

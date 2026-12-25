@@ -18,33 +18,35 @@
 // process can't take (no dispatcher, or no room on its stack): it ends.
 
 use crate::arch::interrupts;
+use crate::nt::suspend::Registers;
 use core::sync::atomic::Ordering;
 
 /// What the entry stubs saved, lowest address first.
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct Trap {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rdi: u64,
-    rsi: u64,
-    rbp: u64,
-    rbx: u64,
-    rdx: u64,
-    rcx: u64,
-    rax: u64,
-    vector: u64,
-    error: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
 // A fault in ring 3 goes to `common_entry` (a Windows exception for the
@@ -167,6 +169,33 @@ unsafe extern "C" fn kernel_entry() {
     )
 }
 
+/// The timer's stubs, on the first CPU and the others: from the kernel, the
+/// old handler; from a program, with all its registers saved, since it may be
+/// stopped there (nt/suspend.rs).
+macro_rules! timer {
+    ($name:ident, $vector:expr, $old:path) => {
+        #[unsafe(naked)]
+        pub unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "test qword ptr [rsp + 8], 3",
+                "jz {old}",
+                "push 0",
+                "push {vector}",
+                "jmp {common}",
+                old = sym $old,
+                vector = const $vector,
+                common = sym common_entry,
+            )
+        }
+    };
+}
+
+/// (Below 128: `push` would extend the sign.)
+const TIMER: u64 = 32;
+const AP_TIMER: u64 = interrupts::AP_TIMER_VECTOR as u64;
+timer!(timer, TIMER, interrupts::timer_interrupt_handler);
+timer!(ap_timer, AP_TIMER, interrupts::ap_timer_interrupt_handler);
+
 entry!(divide_error, 0, interrupts::divide_error_handler, no_error);
 entry!(breakpoint, 3, interrupts::breakpoint_handler, no_error);
 entry!(overflow, 4, interrupts::overflow_handler, no_error);
@@ -206,7 +235,6 @@ unsafe extern "C" fn common_entry() {
         "sub rsp, 512",
         "fxsave [rsp]",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 512]",
         "call {deliver}",
         "fxrstor [rsp]",
         "add rsp, 512",
@@ -306,7 +334,13 @@ fn describe(t: &Trap, fx: &[u8; 512]) -> (u32, u64, [u64; 2], u32) {
 
 /// Send the fault in `t` to the process's KiUserExceptionDispatcher by
 /// rewriting the interrupt frame. Ends the process if it can't take it.
-extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
+extern "C" fn deliver(r: &mut Registers) {
+    if matches!(r.trap.vector, TIMER | AP_TIMER) {
+        crate::nt::suspend::enter(r);
+        if r.trap.vector == TIMER { interrupts::timer_tick(r.trap.rip, true) } else { interrupts::ap_timer_tick(true) }
+        return crate::nt::suspend::leave(r);
+    }
+    let Registers { fx, trap: t } = r;
     // SMAP (smp.rs): delivering reads the TEB and writes the record onto the
     // thread's stack. The interrupted context's flags come back with IRETQ.
     crate::arch::smp::user_access_begin();
@@ -374,6 +408,27 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
             crate::nt::demand::tell(params[1]);
         }
     }
+    write_frame(fx, t, base, dispatcher, code, address, params, nparams);
+}
+
+/// Send exception `code`, raised where `r` is, to the running program. False:
+/// it has nobody to take it, or no room.
+pub fn send(r: &mut Registers, code: u32) -> bool {
+    let dispatcher = crate::sched::process::PROCESSOR.lock().get_active().map_or(0, |p| p.exception_dispatcher.load(Ordering::Acquire));
+    let base = r.trap.rsp.wrapping_sub(FRAME_SIZE) & !0xF;
+    if dispatcher == 0 || !crate::mm::memory::user_ptr_ok(base, FRAME_SIZE as usize) {
+        return false;
+    }
+    let Registers { fx, trap } = r;
+    let address = trap.rip;
+    write_frame(fx, trap, base, dispatcher, code, address, [0; 2], 0);
+    true
+}
+
+/// The CONTEXT, EXCEPTION_RECORD and machine frame at `base` on the program's
+/// stack, and `t` to go on in the dispatcher with them.
+#[allow(clippy::too_many_arguments)]
+fn write_frame(fx: &[u8; 512], t: &mut Trap, base: u64, dispatcher: u64, code: u32, address: u64, params: [u64; 2], nparams: u32) {
     unsafe {
         core::ptr::write_bytes(base as *mut u8, 0, FRAME_SIZE as usize);
         let c = base + CONTEXT;
@@ -425,7 +480,7 @@ fn after_call(at: u64) -> bool {
 
 /// The registers and the stack around a delivered exception, for the log.
 fn log_context(t: &Trap, data: u64) {
-    let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { *(t.rsp as *const u64) } } else { 0 };
+    let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { (t.rsp as *const u64).read_unaligned() } } else { 0 };
     crate::serial_println!(
         "[EXCEPTION]   data {:#x} error {:#x} rsp {:#x} [rsp] {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r11 {:#x}",
         data, t.error, t.rsp, top, t.rax, t.rcx, t.rdx, t.r8, t.r11
@@ -440,7 +495,7 @@ fn log_context(t: &Trap, data: u64) {
             if found == 40 || !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
                 break;
             }
-            let v = unsafe { *((t.rsp + i * 8) as *const u64) };
+            let v = unsafe { ((t.rsp + i * 8) as *const u64).read_unaligned() };
             let Some((name, offset)) = linker.as_ref().and_then(|l| l.as_ref()).and_then(|l| l.module_at(v)) else { continue };
             if after_call(v) {
                 trail.push_str(&alloc::format!(" {}+{:#x}", name, offset));
@@ -458,7 +513,7 @@ fn log_context(t: &Trap, data: u64) {
             if !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
                 break;
             }
-            raw.push_str(&alloc::format!(" {:x}", unsafe { *((t.rsp + i * 8) as *const u64) }));
+            raw.push_str(&alloc::format!(" {:x}", unsafe { ((t.rsp + i * 8) as *const u64).read_unaligned() }));
         }
         crate::serial_println!("[EXCEPTION]   raw:{}", raw);
         if crate::mm::memory::user_ptr_ok(t.rip, 16) {

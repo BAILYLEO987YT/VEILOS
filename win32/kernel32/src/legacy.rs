@@ -8,7 +8,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::util::{widen, wstr};
 use crate::{Bool, Handle};
 
-const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NONE_MAPPED: u32 = 1332;
 
@@ -449,8 +448,4 @@ pub extern "system" fn LookupAccountSidW(_system: *const u16, _sid: *const u8, _
     0
 }
 
-#[no_mangle]
-pub extern "system" fn SetNamedSecurityInfoW(_name: *const u16, _kind: u32, _info: u32, _o: *const u8, _g: *const u8, _d: *const u8, _s: *const u8) -> u32 {
-    ERROR_NOT_SUPPORTED
-}
 

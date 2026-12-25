@@ -82,7 +82,7 @@ unsup() {
 }
 # advapi32.dll: the registry, tokens, ETW and the rest kernel32 implements.
 # Not kept: adding to an ACL in place, services, LSA (claude.exe's sandbox).
-EXTRA="$(unsup VeilCryptUnsupported AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW       GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl AccessCheck AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW SetFileSecurityW SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
+EXTRA="$(unsup VeilCryptUnsupported AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW       ImpersonateAnonymousToken LookupAccountNameW     SetSecurityDescriptorControl AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
 $(unsup VeilErrorNotSupported SetEntriesInAclA)
 $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaNtStatusToWinError=kernel32.LsaNtStatusToWinError
@@ -90,8 +90,8 @@ $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaClose=kernel32.LsaClose
     LsaQueryInformationPolicy=kernel32.LsaQueryInformationPolicy
     LsaFreeMemory=kernel32.LsaFreeMemory
-" fwd advapi32.dll CreateRestrictedToken DuplicateTokenEx CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom \
-    CryptCreateHash CryptHashData CryptGetHashParam CryptDestroyHash CreateProcessAsUserW DecryptFileW DuplicateEncryptionInfoFile GetFileSecurityW     GetSecurityDescriptorOwner GetTokenInformation GetUserNameA GetUserNameW IsTextUnicode OpenProcessToken     OpenThreadToken RevertToSelf AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA LookupAccountSidW InitializeAcl \
+" fwd advapi32.dll CreateRestrictedToken DuplicateToken DuplicateTokenEx IsTokenRestricted SetTokenInformation SetThreadToken ImpersonateLoggedOnUser ImpersonateSelf AccessCheck CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom \
+    CryptCreateHash CryptHashData CryptGetHashParam CryptDestroyHash CreateProcessAsUserW DecryptFileW DuplicateEncryptionInfoFile GetFileSecurityW SetFileSecurityW GetKernelObjectSecurity SetKernelObjectSecurity     GetSecurityDescriptorOwner GetTokenInformation GetUserNameA GetUserNameW IsTextUnicode OpenProcessToken     OpenThreadToken RevertToSelf AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA LookupAccountSidW InitializeAcl \
     InitializeSecurityDescriptor IsValidAcl GetAce GetAclInformation AddMandatoryAce BuildTrusteeWithSidW BuildExplicitAccessWithNameW BuildSecurityDescriptorW SetEntriesInAclW RegDisablePredefinedCache \
     IsValidSecurityDescriptor GetSecurityDescriptorControl GetSecurityDescriptorDacl \
     GetSecurityDescriptorGroup GetSecurityDescriptorSacl SetSecurityDescriptorDacl SetSecurityDescriptorGroup \
@@ -162,8 +162,7 @@ printf 'LIBRARY wtsapi32.dll\nEXPORTS\n    WTSFreeMemory=kernel32.VeilNothingToF
 fwd_link wtsapi32.dll
 EXTRA="$(unsup VeilCryptUnsupported DeleteProfileW CreateEnvironmentBlock DestroyEnvironmentBlock EnterCriticalPolicySection LeaveCriticalPolicySection \
     RegisterGPNotification UnregisterGPNotification)
-$(unsup VeilHresultNotImpl DeriveAppContainerSidFromAppContainerName)
-" fwd userenv.dll GetUserProfileDirectoryW GetProfileType
+" fwd userenv.dll GetUserProfileDirectoryW GetProfileType DeriveAppContainerSidFromAppContainerName
 # A DLL of one-jump thunks, for exports that must keep Windows' ordinals
 # (lld numbers forwarded exports itself): thunk_dll OUT IMPORT_LIB name:ordinal...
 # A function without one is numbered from 5001, which no Windows DLL uses.

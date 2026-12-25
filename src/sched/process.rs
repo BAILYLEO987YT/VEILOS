@@ -112,6 +112,16 @@ pub struct Process {
     /// signed in.
     pub uid: core::sync::atomic::AtomicU32,
 
+    /// Who it acts as, and how far it's trusted (security/token.rs).
+    pub token: Mutex<alloc::sync::Arc<crate::security::token::Token>>,
+    /// Its token allows less than the user's own: its system calls go
+    /// through `token::gate`. Never cleared.
+    pub confined: core::sync::atomic::AtomicBool,
+    /// What it has given up (security/mitigation.rs).
+    pub mitigations: crate::security::mitigation::Policies,
+    /// Who may open it, and its threads.
+    pub security: Mutex<crate::security::token::Descriptor>,
+
     // -----| Lifecycle |-----
     pub exit_code: Mutex<Option<i32>>,
 
@@ -119,6 +129,8 @@ pub struct Process {
     pub place: Mutex<Option<crate::nt::winsta::Place>>,
     /// The innermost job it's in (nt/job.rs).
     pub job: Mutex<Option<alloc::sync::Arc<crate::nt::job::Job>>>,
+    /// What its jobs keep it from doing on the screen (job::UI_*).
+    pub ui_limits: core::sync::atomic::AtomicU32,
 }
 
 /// The process whose system call the running thread is in: the reference
@@ -193,9 +205,14 @@ impl Process {
             ended: core::sync::atomic::AtomicBool::new(false),
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
+            token:       Mutex::new(crate::security::token::Token::for_user()),
+            confined:    core::sync::atomic::AtomicBool::new(false),
+            mitigations: Default::default(),
+            security:    Mutex::new(crate::security::token::Descriptor::for_user()),
             exit_code:   Mutex::new(None),
             place:       Mutex::new(None),
             job:         Mutex::new(None),
+            ui_limits: core::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -286,9 +303,14 @@ impl ProcessManager {
             ended: core::sync::atomic::AtomicBool::new(false),
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
+            token:       Mutex::new(crate::security::token::Token::for_user()),
+            confined:    core::sync::atomic::AtomicBool::new(false),
+            mitigations: Default::default(),
+            security:    Mutex::new(crate::security::token::Descriptor::for_user()),
             exit_code: Mutex::new(None),
             place: Mutex::new(None),
             job: Mutex::new(None),
+            ui_limits: core::sync::atomic::AtomicU32::new(0),
         });
         self.processes.push(kernel_process);
         crate::println!("[PROC] Kernel process (PID 0) registered with CAP_KERNEL");

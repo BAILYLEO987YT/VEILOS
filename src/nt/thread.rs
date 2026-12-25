@@ -87,7 +87,7 @@ pub const BASE_PRIORITY: [u32; 7] = [
 pub fn effective_priority(process_class: u32, level: i32) -> u32 {
     let idx    = (process_class as usize).min(BASE_PRIORITY.len() - 1);
     let base   = BASE_PRIORITY[idx] as i32;
-    (base + level).clamp(0, 31) as u32
+    base.saturating_add(level).clamp(0, 31) as u32
 }
 
 // =====================================================================

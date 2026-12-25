@@ -111,6 +111,16 @@ fn with_name<R>(name: &[u16], f: impl FnOnce(&ObjectAttributes) -> R) -> R {
     f(&oa)
 }
 
+/// NtOpenFile on a DOS path, a file's or a folder's, with just this access.
+pub(crate) fn open_exactly(name: &[u16], access: u32) -> Result<Handle, NtStatus> {
+    with_name(name, |oa| {
+        let mut h: Handle = 0;
+        let mut iosb = IoStatusBlock::default();
+        let s = unsafe { crate::NtCreateFile(&mut h, access, oa, &mut iosb, core::ptr::null(), 0, SHARE_ALL, nf::OPEN, 0, 0, 0) };
+        if status::is_success(s) { Ok(h) } else { Err(s) }
+    })
+}
+
 /// NtCreateFile on a DOS path: (handle, IO_STATUS_BLOCK.Information).
 fn open(name: &[u16], access: u32, share: u32, disposition: u32, options: u32) -> Result<(Handle, u64), NtStatus> {
     with_name(name, |oa| {

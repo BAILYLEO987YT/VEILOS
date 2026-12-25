@@ -19,11 +19,16 @@ use spin::Mutex;
 use crate::nt::file::ptr_ok;
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
+use crate::security::token::{self, Descriptor, Rights};
 
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = status::OBJECT_NAME_NOT_FOUND;
 const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as NtStatus;
 const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 const NAME_MAX: usize = 520;
+/// The longest whole name, that of the directories it's in included: with what
+/// `full_name` puts before it, it fits a UNICODE_STRING (65,534 bytes).
+const PATH_MAX: usize = 32_000;
+const NAME_TOO_LONG: NtStatus = 0xC000_0106u32 as NtStatus;
 
 /// A NUL-terminated UTF-16 string from the caller.
 pub fn read_name(p: u64) -> Option<String> {
@@ -58,13 +63,13 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             let free = crate::mm::memory::free_frame_count() as u64 * 4096;
             let total = crate::mm::memory::total_frame_count() as u64 * 4096;
             unsafe {
-                *(out as *mut u64) = total.max(free);
-                *(out as *mut u64).add(1) = free;
+                (out as *mut u64).write_unaligned(total.max(free));
+                (out as *mut u64).add(1).write_unaligned(free);
                 if size >= 40 {
                     let own = crate::nt::demand::committed_bytes(crate::mm::address_space::active());
-                    *(out as *mut u64).add(2) = crate::nt::commit::limit();
-                    *(out as *mut u64).add(3) = crate::nt::commit::committed();
-                    *(out as *mut u64).add(4) = own;
+                    (out as *mut u64).add(2).write_unaligned(crate::nt::commit::limit());
+                    (out as *mut u64).add(3).write_unaligned(crate::nt::commit::committed());
+                    (out as *mut u64).add(4).write_unaligned(own);
                 }
             }
             status::SUCCESS
@@ -152,7 +157,18 @@ fn fill_random(out: &mut [u8]) {
 
 // -----| named objects |-----
 
-static NAMED: Mutex<BTreeMap<String, (u32, KernelObjectRef)>> = Mutex::new(BTreeMap::new());
+/// With each, who may open it (only a sandbox is held to that so far:
+/// security/token.rs).
+static NAMED: Mutex<BTreeMap<String, (u32, KernelObjectRef, Descriptor)>> = Mutex::new(BTreeMap::new());
+
+/// What the access rights of a kind of object mean.
+fn rights_of(kind: u32) -> Rights {
+    match kind {
+        KIND_SECTION => Rights::SECTION,
+        KIND_DIRECTORY | KIND_LINK => Rights::DIRECTORY,
+        _ => Rights::SYNC,
+    }
+}
 
 fn still_held(o: &KernelObjectRef) -> bool {
     match o {
@@ -220,8 +236,8 @@ fn read_unicode_string(us: u64) -> Option<String> {
     if len > NAME_MAX || (len > 0 && !ptr_ok(buf, len * 2)) {
         return None;
     }
-    let units = unsafe { core::slice::from_raw_parts(buf as *const u16, len) };
-    Some(char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('?')).collect())
+    let units = unsafe { crate::arch::usercopy::list::<u16>(buf, len) };
+    Some(char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect())
 }
 
 /// The name OBJECT_ATTRIBUTES give (ObjectName under RootDirectory, if a
@@ -254,7 +270,22 @@ pub fn attr_name(proc: &Process, attrs: u64) -> Result<(Option<String>, u32), Nt
     } else {
         name
     };
-    Ok((Some(canonical(&full)), flags))
+    let whole = own_name(proc, &full);
+    if whole.encode_utf16().count() > PATH_MAX {
+        return Err(NAME_TOO_LONG);
+    }
+    Ok((Some(whole), flags))
+}
+
+/// `canonical`, for a name `proc` gives: an AppContainer's are its own, but
+/// for those it says are global (or whole).
+fn own_name(proc: &Process, name: &str) -> String {
+    let is_global = ["Global\\", "\\BaseNamedObjects\\Global\\"].iter().any(|p| name.get(..p.len()).is_some_and(|n| n.eq_ignore_ascii_case(p)));
+    let c = canonical(name);
+    match token::names_of(proc) {
+        Some(own) if !c.is_empty() && !is_global && !c.starts_with(&own) => own + &c,
+        _ => c,
+    }
 }
 
 /// Whether its security descriptor lets nobody open it.
@@ -273,21 +304,31 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
         Ok(n) => n,
         Err(s) => return s,
     };
+    // (attr_name has seen that all of `attrs` is there.)
+    let descriptor = if attrs == 0 { 0 } else { unsafe { core::ptr::read_unaligned((attrs + 32) as *const u64) } };
+    let named = name.as_ref().is_some_and(|n| !n.is_empty());
+    let descriptor = match if named { token::descriptor_for_new(proc, descriptor) } else { Ok(Descriptor::default()) } {
+        Ok(d) => d,
+        Err(s) => return s,
+    };
     let mut table = NAMED.lock();
     let (obj, st) = match name {
         Some(name) if !name.is_empty() => {
-            table.retain(|_, (_, o)| still_held(o));
+            table.retain(|_, (_, o, _)| still_held(o));
             match table.get(&name) {
-                Some((k, o)) if *k == kind && flags & OBJ_OPENIF != 0 => {
+                Some((k, o, d)) if *k == kind && flags & OBJ_OPENIF != 0 => {
                     if guarded(o) {
                         return status::ACCESS_DENIED;
+                    }
+                    if let Err(s) = token::may_open(proc, d, rights_of(kind), access as u32, &name) {
+                        return s;
                     }
                     (o.clone(), STATUS_OBJECT_NAME_EXISTS)
                 }
                 Some(_) => return STATUS_OBJECT_NAME_COLLISION,
                 None => {
                     let o = make();
-                    table.insert(name, (kind, o.clone()));
+                    table.insert(name, (kind, o.clone(), descriptor));
                     (o, status::SUCCESS)
                 }
             }
@@ -296,7 +337,7 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
     };
     drop(table);
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     if proc.trace_syscalls.load(Ordering::Relaxed) {
         let name = attr_name(proc, attrs).ok().and_then(|(n, _)| n).unwrap_or_default();
         // Who asked: code addresses among the caller's first stack words.
@@ -339,17 +380,20 @@ pub fn open_by_attrs(proc: &Process, out: u64, access: u64, attrs: u64, kind: u3
         KernelObjectRef::Directory(Arc::new(crate::nt::objects::DirectoryObject { name }))
     } else {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         match table.get(&name) {
             None => return STATUS_OBJECT_NAME_NOT_FOUND,
-            Some((k, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
-            Some((_, o)) if guarded(o) => return status::ACCESS_DENIED,
-            Some((_, o)) => o.clone(),
+            Some((k, _, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
+            Some((_, o, _)) if guarded(o) => return status::ACCESS_DENIED,
+            Some((_, o, d)) => match token::may_open(proc, d, rights_of(kind), access as u32, &name) {
+                Ok(()) => o.clone(),
+                Err(s) => return s,
+            },
         }
     };
     let access = if kind == KIND_SECTION { crate::nt::section::map_generic(access as u32) as u64 } else { access };
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     status::SUCCESS
 }
 
@@ -363,7 +407,7 @@ pub fn create_link(proc: &Process, out: u64, access: u64, attrs: u64, target: u6
     if len > NAME_MAX || (len > 0 && !ptr_ok(buf, len * 2)) {
         return status::ACCESS_VIOLATION;
     }
-    let units = unsafe { core::slice::from_raw_parts(buf as *const u16, len) }.to_vec();
+    let units = unsafe { crate::arch::usercopy::list::<u16>(buf, len) };
     create_named(proc, out, access, attrs, KIND_LINK, move || {
         KernelObjectRef::Link(Arc::new(crate::nt::objects::LinkObject { target: units }))
     })
@@ -385,7 +429,7 @@ pub fn query_link(proc: &Process, h: u64, target: u64, ret: u64) -> NtStatus {
         return status::BUFFER_TOO_SMALL;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(link.target.as_ptr(), buf as *mut u16, link.target.len());
+        crate::arch::usercopy::put_list(buf, &link.target);
         core::ptr::write_unaligned(target as *mut u16, bytes as u16);
     }
     status::SUCCESS
@@ -427,10 +471,10 @@ pub fn query_directory(proc: &Process, h: u64, buf: u64, len: u64, single: u64, 
     let prefix = if dir.name.is_empty() { String::new() } else { alloc::format!("{}\\", dir.name).to_ascii_lowercase() };
     let entries: Vec<(Vec<u16>, &'static str)> = {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         table
             .iter()
-            .filter_map(|(name, (kind, _))| {
+            .filter_map(|(name, (kind, _, _))| {
                 let lower = name.to_ascii_lowercase();
                 let rest = lower.strip_prefix(prefix.as_str()).map(|_| &name[prefix.len()..])?;
                 (!rest.is_empty() && !rest.contains('\\')).then(|| (rest.encode_utf16().collect(), type_name(*kind)))
@@ -499,34 +543,49 @@ pub fn create_directory(proc: &Process, out: u64, access: u64, attrs: u64) -> Nt
     })
 }
 
-/// VEIL_NAME_OBJECT(handle, name*, kind): give the object at `handle` a name.
-pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64) -> NtStatus {
-    let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
+/// The name `o` goes by, if it has one.
+pub fn name_of(o: &KernelObjectRef) -> Option<String> {
+    NAMED.lock().iter().find(|(_, (_, held, _))| held.same(o)).map(|(name, _)| name.clone())
+}
+
+/// VEIL_NAME_OBJECT(handle, name*, kind, descriptor*): give the object at
+/// `handle` a name, and say who may open it.
+pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64, descriptor: u64) -> NtStatus {
+    let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
     let Some(obj) = crate::nt::process::object(proc, h) else { return status::INVALID_HANDLE };
+    let descriptor = match token::descriptor_for_new(proc, descriptor) {
+        Ok(d) => d,
+        Err(s) => return s,
+    };
     let mut table = NAMED.lock();
-    table.retain(|_, (_, o)| still_held(o));
-    table.insert(name, (kind as u32, obj));
+    table.retain(|_, (_, o, _)| still_held(o));
+    // A sandbox doesn't take a name others may be using.
+    if token::confined(proc) && table.contains_key(&name) {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    table.insert(name, (kind as u32, obj, descriptor));
     status::SUCCESS
 }
 
-/// VEIL_OPEN_NAMED(name*, kind, out*). A name held by another kind of object
+/// VEIL_OPEN_NAMED(name*, kind, out*, access). A name held by another kind of object
 /// is STATUS_OBJECT_TYPE_MISMATCH.
-pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64) -> NtStatus {
+pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64, access: u32) -> NtStatus {
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
+    let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
     let found = {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         table.get(&name).cloned()
     };
     match found {
         None => STATUS_OBJECT_NAME_NOT_FOUND,
-        Some((k, _)) if k != kind as u32 => STATUS_OBJECT_TYPE_MISMATCH,
-        Some((_, obj)) => {
-            let h = proc.handles.lock().allocate_ref(obj, 0x1F_0003, 0);
-            unsafe { *(out as *mut u64) = h as u64 };
+        Some((k, _, _)) if k != kind as u32 => STATUS_OBJECT_TYPE_MISMATCH,
+        Some((k, _, d)) if token::may_open(proc, &d, rights_of(k), access, &name).is_err() => status::ACCESS_DENIED,
+        Some((_, obj, _)) => {
+            let h = proc.handles.lock().allocate_ref(obj, rights_of(kind as u32).map(access), 0);
+            unsafe { (out as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
     }
@@ -692,7 +751,7 @@ pub fn mutex_call(proc: &Process, op: u64, a: u64, b: u64) -> NtStatus {
                 m.try_acquire(MutexObject::current_owner());
             }
             let h = proc.handles.lock().allocate_mutex(m, 0x1F_0001);
-            unsafe { *(b as *mut u64) = h as u64 };
+            unsafe { (b as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         1 => match crate::nt::process::object(proc, a) {
