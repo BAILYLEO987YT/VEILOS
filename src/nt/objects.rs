@@ -1450,9 +1450,11 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
             info.resize(16, 0u8);
             if let Some(name) = object.full_name() {
                 let name: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-                info[0..2].copy_from_slice(&(name.len() as u16 - 2).to_le_bytes());
-                info[2..4].copy_from_slice(&(name.len() as u16).to_le_bytes());
-                info[8..16].copy_from_slice(&(out + 16).to_le_bytes());
+                // Its lengths are 16 bits.
+                let Ok(size) = u16::try_from(name.len()) else { return 0xC000_0106u32 as nt_abi::NtStatus }; // STATUS_NAME_TOO_LONG
+                info[0..2].copy_from_slice(&(size - 2).to_le_bytes());
+                info[2..4].copy_from_slice(&size.to_le_bytes());
+                info[8..16].copy_from_slice(&(out.wrapping_add(16)).to_le_bytes());
                 info.extend_from_slice(&name);
             }
         }
@@ -1463,7 +1465,7 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
             info.resize(104, 0u8);
             info[0..2].copy_from_slice(&(name.len() as u16 - 2).to_le_bytes());
             info[2..4].copy_from_slice(&(name.len() as u16).to_le_bytes());
-            info[8..16].copy_from_slice(&(out + 104).to_le_bytes());
+            info[8..16].copy_from_slice(&out.wrapping_add(104).to_le_bytes());
             info.extend_from_slice(&name);
         }
         4 => info.extend_from_slice(&[inherit as u8, 0]), // Inherit, ProtectFromClose

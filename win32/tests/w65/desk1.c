@@ -46,6 +46,9 @@ IMP int GetSystemMetrics(int);
 IMP int OpenClipboard(H);
 IMP int EmptyClipboard(void);
 IMP int CloseClipboard(void);
+IMP H CreateJobObjectW(void *, const W *);
+IMP int SetInformationJobObject(H, U32, const void *, U32);
+IMP int AssignProcessToJobObject(H, H);
 
 static int failed;
 static const char *who = "the user's";
@@ -76,6 +79,22 @@ static int sees_key(void) {
     return 0;
 }
 
+// The system calls themselves: user32 looks first, a sandbox needn't.
+static U32 raw(U32 id, U64 a, U64 b, U64 c) {
+    register U64 r10 __asm__("r10") = a;
+    register U64 r8 __asm__("r8") = c;
+    U64 r = 0x02000000 + id;
+    __asm__ volatile("sub $0x60, %%rsp\n syscall\n add $0x60, %%rsp" : "+a"(r), "+r"(r10), "+r"(r8), "+d"(b) : : "rcx", "r9", "r11", "memory", "cc");
+    return (U32)r;
+}
+#define DENIED 0xC0000022
+static int left_alone(H theirs) {
+    static const int place[4] = {7, 7, 70, 70};
+    int alone = raw(40, (U64)theirs, (U64)place, 3) == DENIED;
+    for (int how = 0; how < 10; how++) alone &= raw(38, (U64)theirs, how, 0) == DENIED;
+    return alone;
+}
+
 static void child(W kind, H theirs) {
     int r[4] = {0}, before[4] = {0};
     if (kind == 'u') { // Untrusted, as renderers are: nothing of the desktop.
@@ -95,6 +114,7 @@ static void child(W kind, H theirs) {
         SetWindowTextW(theirs, L"taken");
         ShowWindow(theirs, 0);
         DestroyWindow(theirs);
+        check("move, size or show it by the system calls", left_alone(theirs), 0);
         check("close it", !PostMessageW(theirs, 0x10, 0, 0), 0);
         check("the clipboard", !(OpenClipboard(own) && EmptyClipboard()), 0);
         CloseClipboard();
@@ -104,6 +124,12 @@ static void child(W kind, H theirs) {
         check("not by a hidden window of its own", GetForegroundWindow() != own, 0);
     } else {
         check("what's typed", sees_key(), 0);
+        // In a job that keeps to its own windows (JOB_OBJECT_UILIMIT_HANDLES).
+        H job = CreateJobObjectW(0, 0); U32 limit = 1;
+        check("a job", SetInformationJobObject(job, 4, &limit, 4) && AssignProcessToJobObject(job, ME), GetLastError());
+        check("move, size or show it from a job", left_alone(theirs), 0);
+        int place[4] = {510, 310, 210, 110};
+        check("but its own", !raw(40, (U64)own, (U64)place, 3) && !raw(38, (U64)own, 1, 0), 0);
     }
     DestroyWindow(own);
     ExitProcess(failed);
@@ -144,7 +170,11 @@ void start(void) {
     for (int i = 0; i < 50 && GetForegroundWindow() != w; i++) { pump(); Sleep(20); }
     check("in front", GetForegroundWindow() == w, GetForegroundWindow());
     OpenProcessToken(ME, 0xF01FF, &token);
+    int was[4], is[4];
+    GetWindowRect(w, was);
     start_child(token, 0x2000, 'm', w); // (Medium: the user's own. The rig's keys do arrive.)
+    pump();
+    check("it's as it was", GetWindowRect(w, is) && is[0] == was[0] && is[1] == was[1] && is[2] == was[2] && is[3] == was[3] && IsWindowVisible(w), is[0]);
     start_child(token, 0x1000, 'l', w);
     start_child(token, 0, 'u', w);
     W title[40];

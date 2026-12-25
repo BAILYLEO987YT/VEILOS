@@ -874,7 +874,12 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         // Its own messages and timers.
         sys::VEIL_USER_GET_MESSAGE | sys::VEIL_USER_TIMER | sys::VEIL_USER_WAIT | sys::VEIL_USER_REPLY => Ok(()),
         sys::VEIL_USER_CREATE_WINDOW => screen(0, 2),
-        sys::VEIL_USER_DESTROY_WINDOW | sys::VEIL_USER_SHOW_WINDOW | sys::VEIL_USER_SET_TEXT | sys::VEIL_USER_SET_POS
+        sys::VEIL_USER_SHOW_WINDOW | sys::VEIL_USER_SET_POS => {
+            screen(0, 0x81)?;
+            to_window(a0)
+        }
+        // (The others that change a window look whose it is.)
+        sys::VEIL_USER_DESTROY_WINDOW | sys::VEIL_USER_SET_TEXT
         | sys::VEIL_USER_GET_POS | sys::VEIL_USER_PRESENT | sys::VEIL_USER_QUERY | sys::VEIL_USER_SECURE | sys::VEIL_USER_LOOK
         | sys::VEIL_USER_INFO | sys::VEIL_USER_SURFACE | sys::VEIL_USER_OPEN_SURFACE | sys::VEIL_USER_LAYER | sys::VEIL_USER_SHAPE
         | sys::VEIL_USER_AT | sys::VEIL_USER_CURSOR => screen(0, 0x81),

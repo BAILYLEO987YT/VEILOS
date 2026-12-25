@@ -17,6 +17,9 @@ IMP char *GetCommandLineA(void);
 IMP H CreateFileW(const U16 *, U32, U32, void *, U32, U32, H);
 IMP H LoadLibraryA(const char *);
 IMP void *GetProcAddress(H, const char *);
+IMP int NtClose(H);
+IMP int NtCreateDirectoryObject(H *, U32, void *);
+IMP int NtQueryObject(H, U32, void *, U32, U32 *);
 IMP int NtCreateEvent(H *, U32, void *, U32, U32);
 
 // ntdll's calls (win32/nt_abi): the first, how many, and one of them.
@@ -111,6 +114,39 @@ int start(void) {
         for (int w = 0; w < 5; w++) f(ways[w], ways[w], ways[w], ways[w]), f(1, ways[w], 16, ways[w]), f(ways[w], 1, ways[w], 16);
     }
     if (!only) number("built-in functions tried", found);
+    // Directories in directories, until the name is as long as one may be: it's
+    // told whole, or there's none so long.
+    if (!only) {
+        static U16 part[500];
+        static U8 told[0x11000];
+        struct { U16 n, room; U16 *at; } name = {1000, 1000, part};
+        for (int i = 0; i < 500; i++) part[i] = 'd';
+        H at = 0; U64 length = 0; int e = 0, last = 499;
+        for (int deep = 0; deep < 80; deep++) {
+            // Near the end by one letter at a time, to meet every length.
+            if (length > 32230) last = 0;
+            name.n = (U16)((last + 1) * 2);
+            struct { U64 n; H root; void *name; U64 flags, sd, q; } o = {48, at, &name, 0, 0, 0};
+            H next = 0;
+            for (int more = 0; more < 700; more++) {
+                e = NtCreateDirectoryObject(&next, 0xF000F, &o);
+                if (e) break;
+                U32 got = 0;
+                int q = NtQueryObject(next, 1, told, sizeof told, &got);
+                U16 *us = (U16 *)told;
+                length = us[0] / 2;
+                if (!q && (us[1] != us[0] + 2 || got != 16u + us[1])) check("a long name is told whole", 0), more = 700;
+                if (last) break;
+                NtClose(next), name.n += 2;
+                if (name.n > 1000) break;
+            }
+            if (e || !last) break;
+            at = next;
+        }
+        check("names get long", length > 30000);
+        check("... and then are refused", e < 0);
+        number("the longest", length);
+    }
     // ntdll's calls, with odd addresses of the program's own: each kind of
     // question, about each kind of thing, and an answer with room and without.
     if (!only) {

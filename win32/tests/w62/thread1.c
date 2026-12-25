@@ -94,6 +94,7 @@ static U32 spinner(void *p) { (void)p; left_with = loop_run(&spins, 0, &left_xmm
 static H event;
 static volatile U32 woke, given;
 static U32 waiter(void *p) { (void)p; WaitForSingleObject(event, ~0u); woke = 1; return 6; }
+static U32 caller(void *p) { while (!*(volatile int *)p) Sleep(0); return 0; }
 static U32 taker(void *p) { given = (U32)(U64)p; return 7; }
 static volatile U32 before, after;
 static U32 stopper(void *p) { (void)p; before = 1; after = 1 + SuspendThread(GetCurrentThread()); return 8; }
@@ -272,6 +273,16 @@ void start(void) {
         check("... it runs", (e = SuspendThread(s.thread)) == 0, e);
         check("end it, stopped", TerminateProcess(s.process, 3) && WaitForSingleObject(s.process, 5000) == 0, GetLastError());
     } else check("start a child", 0, GetLastError());
+
+    // One that's in and out of system calls all the time is never "ending".
+    static volatile int enough;
+    t = CreateThread(0, 0, caller, (void *)&enough, 0, 0);
+    U32 asked = 0, ending = 0;
+    for (U32 end = GetTickCount() + 4000; GetTickCount() < end; asked++) if (!get(t, &c, FULL) || !SetThreadContext(t, &c)) ending++;
+    enough = 1;
+    check("its registers, whenever", !ending, ending);
+    check("it ends", WaitForSingleObject(t, 10000) == 0, 0);
+    out("asked 0x"); hex(asked); out(" times: done\n");
 
     // Threads stopped over and over, wherever they are.
     H all[4];

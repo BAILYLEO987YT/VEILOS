@@ -25,6 +25,10 @@ const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = status::OBJECT_NAME_NOT_FOUND;
 const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as NtStatus;
 const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 const NAME_MAX: usize = 520;
+/// The longest whole name, that of the directories it's in included: with what
+/// `full_name` puts before it, it fits a UNICODE_STRING (65,534 bytes).
+const PATH_MAX: usize = 32_000;
+const NAME_TOO_LONG: NtStatus = 0xC000_0106u32 as NtStatus;
 
 /// A NUL-terminated UTF-16 string from the caller.
 pub fn read_name(p: u64) -> Option<String> {
@@ -266,7 +270,11 @@ pub fn attr_name(proc: &Process, attrs: u64) -> Result<(Option<String>, u32), Nt
     } else {
         name
     };
-    Ok((Some(own_name(proc, &full)), flags))
+    let whole = own_name(proc, &full);
+    if whole.encode_utf16().count() > PATH_MAX {
+        return Err(NAME_TOO_LONG);
+    }
+    Ok((Some(whole), flags))
 }
 
 /// `canonical`, for a name `proc` gives: an AppContainer's are its own, but

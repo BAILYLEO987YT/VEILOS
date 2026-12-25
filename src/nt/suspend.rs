@@ -312,10 +312,20 @@ fn with_registers(t: &ThreadObj, f: impl FnOnce(&mut Registers, bool) -> Result<
     if !own {
         s.hold()?;
     }
-    let r = if own { Ok(()) } else { s.stopped() }.and_then(|_| {
-        let mut next = s.next.lock();
-        // (Held, or it's this thread: what it is now it stays.)
-        let frame = s.frame.load(Ordering::SeqCst);
+    // Held, it doesn't go on. But one that was in a system call may be done
+    // with it meanwhile, and is RUNNING for a moment on its way to where it
+    // waits (`leave`): then wait for that too.
+    let still = || loop {
+        if !own {
+            s.stopped()?;
+        }
+        let next = s.next.lock();
+        match s.frame.load(Ordering::SeqCst) {
+            RUNNING if !own => drop(next),
+            frame => return Ok((next, frame)),
+        }
+    };
+    let r = still().and_then(|(mut next, frame)| {
         let mut now = match (&*next, frame) {
             (_, GONE | RUNNING) => return Err(THREAD_IS_TERMINATING),
             (Some(n), _) => (**n).clone(),

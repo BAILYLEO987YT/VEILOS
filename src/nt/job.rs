@@ -247,7 +247,8 @@ pub fn ui_allowed(proc: &Process, id: u32, a0: u64, a1: u64) -> bool {
         sys::VEIL_CLIP_GET | sys::VEIL_CLIP_FORMATS | sys::VEIL_CLIP_READ => abi::UI_READ_CLIPBOARD,
         sys::VEIL_CLIP_SET | sys::VEIL_CLIP_PUBLISH => abi::UI_WRITE_CLIPBOARD,
         sys::VEIL_WINSTA if matches!(a0, winsta::CREATE_DESKTOP | winsta::SWITCH_DESKTOP) => abi::UI_DESKTOP,
-        sys::VEIL_USER_POST | sys::VEIL_USER_INFO | sys::VEIL_USER_GET_POS | sys::VEIL_USER_OPEN_SURFACE if others(a0) => abi::UI_HANDLES,
+        sys::VEIL_USER_POST | sys::VEIL_USER_INFO | sys::VEIL_USER_GET_POS | sys::VEIL_USER_OPEN_SURFACE
+        | sys::VEIL_USER_SHOW_WINDOW | sys::VEIL_USER_SET_POS if others(a0) => abi::UI_HANDLES,
         sys::VEIL_USER_SENT if a0 == sent::ASK && others(a1) => abi::UI_HANDLES,
         _ => 0,
     };
