@@ -464,7 +464,7 @@ pub mod sys {
     /// VEIL_SOUND(op, a, b, c): sound streams (src/nt/sound.rs). Ops: 0 open
     /// (rate, frames of room << 32 | bits << 8 | channels, handle out*), 1 write (stream,
     /// SoundWrite*), 2 info (stream, SoundInfo* out), 3 control (stream,
-    /// 0 pause / 1 resume / 2 flush / 3 volume, value), 4 device
+    /// 0 pause / 1 resume / 2 flush / 3 volume / 4 rate, value), 4 device
     /// (SoundDevice* out), 5 event (stream, event, frames between signals), 6
     /// heard (stream, u64* out: bytes played). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
     pub const VEIL_SOUND: u32 = BASE + 88;

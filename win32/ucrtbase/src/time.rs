@@ -53,6 +53,43 @@ pub unsafe extern "C" fn _time32(out: *mut i32) -> i32 {
     t
 }
 
+/// struct __timeb64.
+#[repr(C)]
+pub struct TimeB {
+    time: i64,
+    millitm: u16,
+    timezone: i16,
+    dstflag: i16,
+}
+
+/// The time with its milliseconds, the standard time zone in minutes west of
+/// Greenwich, and whether daylight saving time is in effect.
+#[no_mangle]
+pub unsafe extern "C" fn _ftime64_s(out: *mut TimeB) -> i32 {
+    if out.is_null() {
+        crate::invalid_parameter();
+        return crate::errno::EINVAL;
+    }
+    let mut ft = 0u64;
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    let ms = ft.saturating_sub(UNIX_EPOCH) / 10_000;
+    let time = (ms / 1000) as i64;
+    let (rule, _, _) = zone();
+    let (_, dst) = tz::bias_at(&rule, time + SECS_1601_TO_1970);
+    unsafe {
+        (*out).time = time;
+        (*out).millitm = (ms % 1000) as u16;
+        (*out).timezone = (rule.bias + rule.standard_bias) as i16;
+        (*out).dstflag = dst as i16;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn _ftime64(out: *mut TimeB) {
+    unsafe { _ftime64_s(out) };
+}
+
 static mut START_TICKS: u64 = 0;
 
 pub fn init() {

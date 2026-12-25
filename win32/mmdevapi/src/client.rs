@@ -4,8 +4,9 @@
 //!
 //! Shared mode, as Windows does it: the mixer runs at 48 kHz stereo and hands
 //! out buffers every 10 ms. A program plays at that rate with that many
-//! channels, in any sample type, or asks for conversion (AUTOCONVERTPCM) and
-//! plays any PCM.
+//! channels, in any sample type; or asks for a rate of its own (RATEADJUST,
+//! as SDL 2 does), which it may change while it plays; or asks for conversion
+//! (AUTOCONVERTPCM) and plays any PCM.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -25,6 +26,7 @@ const IID_RENDER: Guid = Guid(0xF294ACFC, 0x3146, 0x4483, [0xA7, 0xBF, 0xAD, 0xD
 const IID_CAPTURE: Guid = Guid(0xC8ADBD64, 0xE71E, 0x48A0, [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17]);
 const IID_CLOCK: Guid = Guid(0xCD63314F, 0x3FBA, 0x4A1B, [0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7]);
 const IID_CLOCK2: Guid = Guid(0x6F49FF73, 0x6727, 0x49AC, [0xA0, 0x08, 0xD9, 0x8C, 0xF5, 0xE7, 0x00, 0x48]);
+const IID_ADJUSTMENT: Guid = Guid(0xF6E4C0A0, 0x46D9, 0x4FB8, [0xBE, 0x21, 0x57, 0xA3, 0xEF, 0x2B, 0x62, 0x6C]);
 const IID_STREAM_VOLUME: Guid = Guid(0x93014887, 0x242D, 0x4068, [0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3]);
 pub const IIDS: [Guid; 3] = [IID_CLIENT, IID_CLIENT2, IID_CLIENT3];
 
@@ -51,6 +53,7 @@ const E_OFFLOAD_MODE_ONLY: HResult = code(0x24);
 
 const LOOPBACK: u32 = 0x2_0000;
 const EVENTCALLBACK: u32 = 0x4_0000;
+const RATEADJUST: u32 = 0x10_0000;
 const AUTOCONVERTPCM: u32 = 0x8000_0000;
 /// CROSSPROCESS, NOPERSIST, SRC_DEFAULT_QUALITY and the session flags: true
 /// here either way (a session is the process's, nothing is kept).
@@ -107,6 +110,8 @@ struct Stream {
     /// The buffer the program asked for, in frames.
     room: u32,
     by_event: bool,
+    /// Asked for with RATEADJUST: it has an IAudioClockAdjustment.
+    adjustable: bool,
     event: Handle,
     started: bool,
     /// What GetBuffer hands out, and how many frames of it are out.
@@ -269,11 +274,12 @@ unsafe extern "system" fn initialize(this: This, mode: u32, flags: u32, duration
         say(b"[mmdevapi] recording what's played (loopback) isn't implemented yet\n\0");
         return E_NOTIMPL;
     }
-    if flags & !(EVENTCALLBACK | AUTOCONVERTPCM | HARMLESS) != 0 {
+    if flags & !(EVENTCALLBACK | RATEADJUST | AUTOCONVERTPCM | HARMLESS) != 0 {
         return E_INVALID_STREAM_FLAG;
     }
     let Some(fmt) = (unsafe { parse(wfx) }) else { return E_UNSUPPORTED_FORMAT };
-    if flags & AUTOCONVERTPCM == 0 && !native(&fmt) {
+    let taken = native(&fmt) || flags & AUTOCONVERTPCM != 0 || (flags & RATEADJUST != 0 && fmt.channels == 2);
+    if !taken {
         return E_UNSUPPORTED_FORMAT;
     }
     if !present() {
@@ -292,6 +298,7 @@ unsafe extern "system" fn initialize(this: This, mode: u32, flags: u32, duration
         handle,
         room,
         by_event: flags & EVENTCALLBACK != 0,
+        adjustable: flags & RATEADJUST != 0,
         event: 0,
         started: false,
         buf: vec![0; room as usize * fmt.block],
@@ -442,6 +449,12 @@ unsafe extern "system" fn get_service(this: This, iid: *const Guid, out: *mut *m
             IID_RENDER => new(&RENDER, me.clone()) as *mut Head,
             IID_CLOCK => new_clock(me.clone()) as *mut Head,
             IID_STREAM_VOLUME => new(&VOLUME, me.clone()) as *mut Head,
+            IID_ADJUSTMENT => {
+                if !with(me, |s| Ok(s.adjustable)).unwrap_or(false) {
+                    return E_INVALIDARG;
+                }
+                new(&ADJUSTMENT, me.clone()) as *mut Head
+            }
             IID_CAPTURE => return E_WRONG_ENDPOINT_TYPE,
             // The session's: its volume and controls.
             _ => match session::service(&*iid, me) {
@@ -639,6 +652,23 @@ unsafe extern "system" fn clock_frames(this: *mut Side, out: *mut u64, when: *mu
         now(when);
         hr
     }
+}
+
+// -----| IAudioClockAdjustment |-----
+
+static ADJUSTMENT: Kind = Kind::of::<Shared, 4>(&[IID_ADJUSTMENT], &ADJUSTMENT_V);
+static ADJUSTMENT_V: Vtbl<4> = vtbl!(set_sample_rate);
+
+/// Play the stream's frames at `rate` a second from now on. What its clock
+/// counts by stays the rate it began with.
+unsafe extern "system" fn set_sample_rate(this: This, rate: f32) -> HResult {
+    if !(100.0..=200_000.0).contains(&rate) {
+        return E_INVALIDARG;
+    }
+    hr(with(unsafe { &(*this).body }, |s| {
+        s.control(4, (rate + 0.5) as u64);
+        Ok(S_OK)
+    }))
 }
 
 // -----| IAudioStreamVolume |-----

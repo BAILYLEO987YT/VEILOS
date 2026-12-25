@@ -32,6 +32,7 @@ pub struct PerThread {
     pub wcstok: *mut u16,
     pub rand: u32,
     pub eh: crate::eh::EhState,
+    pub invalid_parameter: crate::InvalidParameterHandler,
 }
 
 static mut SLOT: u32 = u32::MAX;
@@ -58,6 +59,7 @@ pub fn this() -> &'static mut PerThread {
             wcstok: core::ptr::null_mut(),
             rand: 1,
             eh: crate::eh::EhState::new(),
+            invalid_parameter: None,
         });
         TlsSetValue(SLOT, p as *mut u8);
         &mut *p

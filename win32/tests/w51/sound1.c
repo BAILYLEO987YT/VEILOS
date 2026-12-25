@@ -1,8 +1,8 @@
 // WASAPI as Windows has it (BROWSER_DESIGN.md, B5): how browsers play sound.
 // sound1: the endpoint and its properties, the formats, a stream fed by its
 // event (440 Hz left, 1000 Hz right), one fed by asking for room and turned
-// to half volume, one converted from 44.1 kHz mono 16-bit, the clock, and the
-// errors. The test rig keeps what's played (sound.wav), so the tones can be
+// to half volume, one converted from 44.1 kHz mono 16-bit, one at a rate of
+// its own (as SDL 2 plays) that is then changed, the clock, and the errors. The test rig keeps what's played (sound.wav), so the tones can be
 // looked at. No C runtime and no SDK (build.sh).
 typedef unsigned long long U64;
 typedef long long I64;
@@ -67,6 +67,7 @@ static const GUID RENDER = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC,
 static const GUID CAPTURE = {0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
 static const GUID CLOCK = {0xCD63314F, 0x3FBA, 0x4A1B, {0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7}};
 static const GUID CLOCK2 = {0x6F49FF73, 0x6727, 0x49AC, {0xA0, 0x08, 0xD9, 0x8C, 0xF5, 0xE7, 0x00, 0x48}};
+static const GUID ADJUSTMENT = {0xF6E4C0A0, 0x46D9, 0x4FB8, {0xBE, 0x21, 0x57, 0xA3, 0xEF, 0x2B, 0x62, 0x6C}};
 static const GUID VOLUME = {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
 static const GUID CONTROL = {0xF4B1A599, 0x7266, 0x4319, {0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD}};
 typedef struct { GUID id; U32 n; } KEY;
@@ -76,6 +77,7 @@ static const KEY NONE = {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0
 #define E(n) (0x88890000u | (n))
 #define EVENTS 0x40000
 #define CONVERT 0x80000000u
+#define ADJUST 0x100000
 #define AT(p, o, T) (*(T *)((U8 *)(p) + (o)))
 
 // A sine by turning a point: no maths library.
@@ -261,6 +263,45 @@ static void converted(void) {
     RELEASE(k); RELEASE(r); RELEASE(c);
 }
 
+// 24 kHz float stereo with RATEADJUST, 700 Hz; then twice as fast, 1400 Hz.
+static void adjusted(void *format) {
+    U8 f[40];
+    for (int i = 0; i < 40; i++) f[i] = ((U8 *)format)[i];
+    AT(f, 4, U32) = 24000;
+    AT(f, 8, U32) = 24000 * 8;
+    void *c = client(), *r, *k, *a = 0;
+    U32 room = 0;
+    float *b;
+    IS("another rate without asking", initialize(c, 0, 10000000, f), E(8));
+    OK("Initialize with a rate of its own", initialize(c, ADJUST, 10000000, f));
+    OK("GetBufferSize", M(c, 4, U32 *)(c, &room));
+    IS("a second of room", room, 24000);
+    r = service(c, &RENDER);
+    k = service(c, &CLOCK);
+    a = service(c, &ADJUSTMENT);
+    TONE t = tone(700, 24000);
+    OK("GetBuffer", M(r, 3, U32, void **)(r, room, (void **)&b));
+    for (U32 i = 0; i < room; i++) b[2 * i] = b[2 * i + 1] = 0.5f * turn(&t);
+    OK("ReleaseBuffer", M(r, 4, U32, U32)(r, room, 0));
+    IS("a rate there isn't", M(a, 3, float)(a, 1.0f), 0x80070057);
+    U64 began = GetTickCount64();
+    OK("Start", M0(c, 10));
+    for (int i = 0; i < 300 && position(k) < 12000 * 8; i++) Sleep(10);
+    U64 half = GetTickCount64() - began;
+    OK("SetSampleRate", M(a, 3, float)(a, 48000.0f));
+    for (int i = 0; i < 300 && position(k) < room * 8; i++) Sleep(10);
+    U64 took = GetTickCount64() - began;
+    IS("all of it is heard", position(k), room * 8);
+    check("half of it in half a second", half > 450 && half < 1500, half);
+    check("the rest in less", took - half < half, took - half);
+    RELEASE(a); RELEASE(k); RELEASE(r); RELEASE(c);
+    c = client();
+    void *no = 0;
+    OK("Initialize", initialize(c, 0, 0, format));
+    IS("no adjusting without asking", M(c, 14, const GUID *, void **)(c, &ADJUSTMENT, &no), 0x80070057);
+    RELEASE(c);
+}
+
 void start(void) {
     void *en = 0, *list = 0, *p = 0, *props = 0, *c3 = 0;
     void *format = 0;
@@ -328,6 +369,8 @@ void start(void) {
     out("by asking: done\n");
     converted();
     out("converted: done\n");
+    adjusted(format);
+    out("adjusted: done\n");
     CoTaskMemFree(format);
     RELEASE(device);
     IS("the enumerator's last reference", RELEASE(en), 0);
