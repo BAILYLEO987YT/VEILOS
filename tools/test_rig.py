@@ -803,12 +803,12 @@ def use_daily(hands, brave=False):
     # That done, Chrome is started a second time (`beside`): it hands what it
     # was to open to the one running, and ends.
     # (In any order.)
-    since = hands.seen
-    hands.wait(r"^\[AUTORUN\] beside 0x0", 60)
-    ended, hands.seen = hands.seen, since
-    hands.wait(r"RIG hidden", 60)
-    hands.wait(r"RIG another tab #beside", 60)
-    hands.seen = max(hands.seen, ended)
+    since, ends = hands.seen, []
+    for sign in (r"^\[AUTORUN\] beside 0x0", r"RIG hidden", r"RIG another tab #beside"):
+        hands.seen = since
+        hands.wait(sign, 60)
+        ends.append(hands.seen)
+    hands.seen = max(ends)
     hands.picture("beside")
     hands.key("ctrl-w")
     hands.wait(r"RIG visible")
