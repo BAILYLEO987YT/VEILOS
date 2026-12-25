@@ -209,8 +209,9 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 match (op == OP_WRITE_CELLS, attrs) {
                     (true, false) => cell.ch = unsafe { core::ptr::read_unaligned(p) } as u32,
                     (true, true) => cell.attr = unsafe { core::ptr::read_unaligned(p) },
-                    (false, false) => unsafe { core::ptr::write_unaligned(p, cell.utf16()) },
-                    (false, true) => unsafe { core::ptr::write_unaligned(p, cell.attr) },
+                    // (By usercopy: a fault here would leave the console locked.)
+                    (false, false) => _ = crate::arch::usercopy::put(p as u64, cell.utf16()),
+                    (false, true) => _ = crate::arch::usercopy::put(p as u64, cell.attr),
                 }
             }
             drop(s);
@@ -529,10 +530,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                         s.cells[y * w + x] = Cell { ch: ch as u32, attr, bold: false };
                     } else {
                         let cell = s.cells[y * s.width + x];
-                        unsafe {
-                            core::ptr::write_unaligned(p, cell.utf16());
-                            core::ptr::write_unaligned(p.add(1), cell.attr);
-                        }
+                        crate::arch::usercopy::put(p as u64, [cell.utf16(), cell.attr]);
                     }
                 }
             }

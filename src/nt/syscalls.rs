@@ -740,6 +740,9 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(alloc_type), Some(protect)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().allocate(base, size as usize, alloc_type as u32, protect as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc {:#x}+{:#x} type {:#x} protect {:#x} -> {:x?}", target.pid, base, size, alloc_type, protect, r);
@@ -764,6 +767,9 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
     let (Some(protect), Some(params), Some(count)) = (stack(4), stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let (protect, alloc_type, count) = (protect as u32, alloc_type as u32, count as u32 as usize);
     let (Some(mut base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     if count > 16 || (count != 0 && !ptr_ok(params, count * 16)) {
         return status::INVALID_PARAMETER;
     }
@@ -809,6 +815,9 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
 fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().free(base, size as usize, free_type as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
@@ -837,6 +846,9 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let old_ptr = stack(4).unwrap_or(0);
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || {
         // Pages not read from their file yet would lose the new protection.
         if target.vad.lock().is_mapped_range(base, size as usize) {

@@ -88,6 +88,12 @@ fn read<T>(p: u64) -> Option<T> {
     ptr_ok(p, core::mem::size_of::<T>()).then(|| unsafe { core::ptr::read_unaligned(p as *const T) })
 }
 
+/// Pixels to the program's memory (checked). False if it's not there or not
+/// to be written any more: the target's lock is held, so no fault here.
+fn put_row(dst: u64, row: &[u32]) -> bool {
+    crate::arch::usercopy::write(dst, unsafe { core::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4) })
+}
+
 fn new_handle(proc: &Process, o: Gpu3d, out: u64) -> NtStatus {
     if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
@@ -191,7 +197,9 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                     return status::ACCESS_VIOLATION;
                 }
                 let src = &t.color[y as usize * t.w + x0..y as usize * t.w + x1];
-                unsafe { crate::arch::usercopy::put_list(dst, src) };
+                if !put_row(dst, src) {
+                    return status::ACCESS_VIOLATION;
+                }
             }
             status::SUCCESS
         }
@@ -250,7 +258,8 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             }
             let row = pa.w as usize * 4;
             for r in 0..pa.h as i64 {
-                if !ptr_ok((pa.ptr as i64 + r * pa.stride) as u64, row) {
+                let at = (pa.ptr as i64 + r * pa.stride) as u64;
+                if !(if op == 5 { ptr_ok(at, row) } else { out_ok(at, row) }) {
                     return status::ACCESS_VIOLATION;
                 }
             }
@@ -267,7 +276,9 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 read_pixels(buf, &pa, &mut vals);
                 for r in 0..pa.h as usize {
                     let dst = (pa.ptr as i64 + r as i64 * pa.stride) as u64;
-                    unsafe { crate::arch::usercopy::put_list(dst, &vals[r * pa.w as usize..(r + 1) * pa.w as usize]) };
+                    if !put_row(dst, &vals[r * pa.w as usize..(r + 1) * pa.w as usize]) {
+                        return status::ACCESS_VIOLATION;
+                    }
                 }
             }
             status::SUCCESS
