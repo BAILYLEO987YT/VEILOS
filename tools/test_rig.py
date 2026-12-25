@@ -135,6 +135,9 @@ TARGETS = {
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
+    "keys1": Target(
+        "each key's character comes with it, however late a program looks",
+        "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -697,6 +700,12 @@ def use_tsf1(hands):
     """tsf1.exe: keys are traced, and typed all the same."""
     hands.wait(r"tsf1: type", 120)
     hands.type("ab")
+
+
+def use_keys1(hands):
+    """keys1.exe: keys typed while it's busy."""
+    hands.wait(r"keys1: type", 120)
+    hands.type("abcdefgh")
 
 
 def use_lock1(hands):

@@ -1971,7 +1971,17 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
             // Asking (and waiting) for messages: responding.
             q.fetched = t;
             q.waiting = false;
-            if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
+            // On Windows a key's character is made as its key-down is
+            // translated, so a program that asks for characters alone never
+            // finds that of a key whose key-down it hasn't taken yet.
+            let mut key_waits = false;
+            let first = q.messages.iter().position(|m| {
+                let typed = matches!(m.message, WM_CHAR | WM_SYSCHAR) && m.lparam & nt_abi::CHAR_TYPED != 0;
+                let found = wanted(m) && !(typed && key_waits);
+                key_waits |= matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                found
+            });
+            if let Some(i) = first {
                 let old = q.messages.iter().skip(i + 1).any(is_mouse);
                 return Ok((if remove { q.messages.remove(i).unwrap() } else { q.messages[i] }, old));
             }
