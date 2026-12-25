@@ -50,6 +50,8 @@ use crate::exec::executable::PeFile;
 use crate::mm::memory;
 use alloc::sync::Arc;
 use crate::exec::image::{Mapped, Sec};
+use crate::exec::sxs;
+use crate::fs::vfs::VFS;
 use crate::nt::file::{ImageHold, SharedFile};
 
 /// DLL images, bump-allocated, 64 KiB aligned.
@@ -215,6 +217,8 @@ pub struct UserModeOverrides {
 pub struct Linker {
     modules: Vec<Module>,
     exe_dir: String,
+    /// Its private assemblies' DLLs (exec/sxs.rs): (name, path).
+    private: Vec<(String, String)>,
     /// Which folders the DLL being loaded, and what it needs, may come from
     /// (nt_abi::dll_dirs; 0: the system's and the program's), and the folder
     /// of the DLL itself, if that's one of them.
@@ -313,11 +317,11 @@ fn api_set_ordinal(dll: &str, ordinal: u16) -> Option<&'static str> {
 }
 
 /// Whether a module's ordinals are Windows' own: a program's own DLLs, and
-/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32, shlwapi, uxtheme, shell32, winspool, d3d12, mmdevapi,
+/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32, shlwapi, uxtheme, shell32, winspool, d3d12, d2d1, mmdevapi,
 /// xinput1_4, xinput1_3).
 fn ordinals_are_windows(m: &Module) -> bool {
     !m.path.to_ascii_lowercase().starts_with("/system/")
-        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "shlwapi.dll" | "uxtheme.dll" | "shell32.dll" | "winspool.drv" | "d3d12.dll" | "mmdevapi.dll" | "dsound.dll" | "xinput1_4.dll" | "xinput1_3.dll")
+        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "shlwapi.dll" | "uxtheme.dll" | "shell32.dll" | "winspool.drv" | "d3d12.dll" | "d2d1.dll" | "mmdevapi.dll" | "dsound.dll" | "xinput1_4.dll" | "xinput1_3.dll")
 }
 
 /// Lower-case, with ".dll" added when there's no extension.
@@ -368,6 +372,7 @@ impl Linker {
         Linker {
             modules: Vec::new(),
             exe_dir,
+            private: Vec::new(),
             dirs: 0,
             dll_dir: None,
             vouched: None,
@@ -459,9 +464,29 @@ impl Linker {
             return Err("the program's image base can't be used");
         }
         let size = Self::map_image(file, headers, &mut pe, base)?;
+        if !self.native {
+            self.private = self.private_dlls(path, &Mapped { base, size });
+        }
         let entry = if pe.entry_point != 0 { base + pe.entry_point } else { 0 };
         self.push_module(name, String::from(path), base, size, entry, true, pe);
         Ok(base)
+    }
+
+    /// What the manifest of the program mapped at `image` says of DLLs in
+    /// folders of their own: the one inside it, else the one beside it.
+    fn private_dlls(&self, path: &str, image: &Mapped) -> Vec<(String, String)> {
+        let file = |path: &str| {
+            let there = VFS.stat(path).is_some_and(|s| !s.is_dir && s.size <= sxs::MAX_MANIFEST as u64);
+            there.then(|| VFS.read_file(path).ok()).flatten()
+        };
+        let dir = image.data_dir(2).filter(|d| d.0 != 0);
+        let inside = dir.and_then(|(rva, _)| sxs::embedded(rva, &|rva, len| image.bytes(rva as u64, len)));
+        let Some(text) = inside.or_else(|| file(&format!("{path}.manifest"))) else { return Vec::new() };
+        let dlls = sxs::private_dlls(&self.exe_dir, &sxs::parse(&text), &file);
+        for (name, path) in &dlls {
+            crate::serial_println!("[MODULES] {} is {} (the program's manifest)", name, path);
+        }
+        dlls
     }
 
     /// The program's own file name ("w1test.exe").
@@ -504,8 +529,13 @@ impl Linker {
             (true, true) => &system_only,
             (true, false) => &own_only,
         };
-        for &dir in dirs {
-            let path = if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
+        let mut paths: Vec<String> = dirs.iter().map(|dir| format!("{}/{}", dir.trim_end_matches('/'), name)).collect();
+        // A private assembly's comes after the system's, wherever else the
+        // program looks.
+        if let Some((_, path)) = self.private.iter().find(|p| p.0 == name) {
+            paths.insert(dirs.iter().take_while(|dir| **dir == "/SYSTEM").count(), path.clone());
+        }
+        for path in paths {
             if !crate::security::token::may_load(&path) {
                 continue;
             }

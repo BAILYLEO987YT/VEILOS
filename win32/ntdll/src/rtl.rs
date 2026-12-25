@@ -135,6 +135,64 @@ pub unsafe extern "system" fn RtlGetVersion(info: *mut u32) -> NtStatus {
     status::SUCCESS
 }
 
+/// RTL_UNLOAD_EVENT_TRACE: a DLL that was unloaded.
+#[repr(C)]
+struct Unloaded {
+    base: u64,
+    size: u64,
+    sequence: u32,
+    time_date_stamp: u32,
+    checksum: u32,
+    name: [u16; 32],
+    version: [u32; 2],
+}
+const UNLOADED: usize = 64;
+/// The last ones unloaded: none, since a DLL stays until its program ends
+/// (kernel32's FreeLibrary). A crash reporter finds the list in its own
+/// ntdll and reads it at the same place in the program that crashed.
+static UNLOAD_TRACE: [Unloaded; UNLOADED] =
+    [const { Unloaded { base: 0, size: 0, sequence: 0, time_date_stamp: 0, checksum: 0, name: [0; 32], version: [0; 2] } }; UNLOADED];
+struct Shared<T>(T);
+unsafe impl<T> Sync for Shared<T> {}
+static UNLOAD_TRACE_AT: Shared<*const Unloaded> = Shared(UNLOAD_TRACE.as_ptr());
+static UNLOAD_SIZE: u32 = core::mem::size_of::<Unloaded>() as u32;
+static UNLOAD_COUNT: u32 = UNLOADED as u32;
+
+/// Where the list's three facts are kept: the size of an entry, how many
+/// there's room for, and the address of the first.
+#[no_mangle]
+pub unsafe extern "system" fn RtlGetUnloadEventTraceEx(size: *mut *const u32, count: *mut *const u32, trace: *mut *const u8) {
+    unsafe {
+        *size = &UNLOAD_SIZE;
+        *count = &UNLOAD_COUNT;
+        *trace = &raw const UNLOAD_TRACE_AT as *const u8;
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn RtlGetUnloadEventTrace() -> *const u8 {
+    UNLOAD_TRACE.as_ptr() as *const u8
+}
+
+/// What kind of device: Windows' version (four 16-bit parts), a desktop, and
+/// no word on its form. Edge doesn't start without an answer.
+#[no_mangle]
+pub unsafe extern "system" fn RtlGetDeviceFamilyInfoEnum(version: *mut u64, family: *mut u32, form: *mut u32) {
+    const DEVICEFAMILYINFOENUM_DESKTOP: u32 = 3;
+    const DEVICEFAMILYDEVICEFORM_UNKNOWN: u32 = 0;
+    unsafe {
+        if !version.is_null() {
+            *version = 10 << 48 | 19041 << 16 | 1;
+        }
+        if !family.is_null() {
+            *family = DEVICEFAMILYINFOENUM_DESKTOP;
+        }
+        if !form.is_null() {
+            *form = DEVICEFAMILYDEVICEFORM_UNKNOWN;
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut u32, build: *mut u32) {
     unsafe {
@@ -338,21 +396,6 @@ pub unsafe extern "system" fn NtSignalAndWaitForSingleObject(signal: u64, wait: 
 #[no_mangle]
 pub unsafe extern "system" fn ZwSignalAndWaitForSingleObject(signal: u64, wait: u64, alertable: u8, timeout: *const i64) -> NtStatus {
     unsafe { NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout) }
-}
-
-/// RtlGetUnloadEventTraceEx(entry size**, count**, entries**): the DLLs that
-/// were unloaded, for crash reports. They aren't kept, so there are none:
-/// what these lead to says so.
-#[no_mangle]
-pub unsafe extern "system" fn RtlGetUnloadEventTraceEx(size: *mut *const u32, count: *mut *const u32, trace: *mut *const *const u8) {
-    static ENTRY_SIZE: u32 = 0x68; // RTL_UNLOAD_EVENT_TRACE
-    static COUNT: u32 = 0;
-    static TRACE: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-    unsafe {
-        *size = &ENTRY_SIZE;
-        *count = &COUNT;
-        *trace = TRACE.as_ptr() as *const *const u8;
-    }
 }
 
 // There are no ALPC ports.

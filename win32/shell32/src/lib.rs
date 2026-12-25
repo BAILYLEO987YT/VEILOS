@@ -37,6 +37,7 @@ unsafe extern "system" {
     fn VeilHomeFolder(out: *mut u16) -> u32;
     fn CoTaskMemAlloc(size: usize) -> *mut u8;
     fn CoTaskMemFree(p: *mut u8);
+    fn GetLastError() -> u32;
     fn LocalAlloc(flags: u32, size: usize) -> *mut u8;
     fn GetModuleHandleW(name: *const u16) -> u64;
     fn LoadLibraryExW(name: *const u16, file: u64, flags: u32) -> u64;
@@ -334,6 +335,66 @@ pub unsafe extern "system" fn SHGetSpecialFolderLocation(_hwnd: Hwnd, _csidl: i3
         unsafe { *out = 0 };
     }
     E_NOTIMPL
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SHGetIDListFromObject(_object: usize, out: *mut usize) -> HResult {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    E_NOTIMPL
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SHGetNameFromIDList(_pidl: usize, _form: u32, out: *mut *mut u16) -> HResult {
+    if !out.is_null() {
+        unsafe { *out = core::ptr::null_mut() };
+    }
+    E_NOTIMPL
+}
+
+/// Files' properties aren't there yet.
+#[no_mangle]
+pub unsafe extern "system" fn SHGetPropertyStoreFromParsingName(_path: *const u16, _bc: usize, _flags: u32, _iid: *const [u8; 16], out: *mut usize) -> HResult {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+    E_NOTIMPL
+}
+
+/// A folder and those above it that aren't there: an error's number, or 0.
+#[no_mangle]
+pub unsafe extern "system" fn SHCreateDirectoryExW(_hwnd: Hwnd, path: *const u16, security: usize) -> i32 {
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_BAD_PATHNAME: i32 = 161;
+    if path.is_null() {
+        return ERROR_BAD_PATHNAME;
+    }
+    let mut p: Vec<u16> = (0..).map(|i| unsafe { *path.add(i) }).take_while(|&c| c != 0).collect();
+    let sep = |c: u16| c == b'\\' as u16 || c == b'/' as u16;
+    // It must say where it is ("C:\\...").
+    if p.len() < 3 || p[1] != b':' as u16 || !sep(p[2]) {
+        return ERROR_BAD_PATHNAME;
+    }
+    while p.len() > 3 && sep(p[p.len() - 1]) {
+        p.pop();
+    }
+    p.push(0);
+    // 0, or why not.
+    let make = |p: &[u16]| unsafe { if CreateDirectoryW(p.as_ptr(), security) != 0 { 0 } else { GetLastError() } };
+    let mut e = make(&p);
+    if e == ERROR_PATH_NOT_FOUND {
+        for i in 3..p.len() - 1 {
+            if sep(p[i]) {
+                let c = core::mem::replace(&mut p[i], 0);
+                // (One that's there already is no matter; what is, the last says.)
+                make(&p);
+                p[i] = c;
+            }
+        }
+        e = make(&p);
+    }
+    e as i32
 }
 
 #[no_mangle]

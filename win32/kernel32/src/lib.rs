@@ -27,11 +27,13 @@ mod container;
 mod cred;
 mod chromium;
 mod console;
+mod edge;
 mod env;
 mod job;
 mod legacy;
 mod exception;
 mod fiber;
+mod hstring;
 mod iocp;
 mod token;
 mod toolchain;
@@ -59,6 +61,7 @@ mod sync;
 mod time;
 mod umd;
 mod util;
+mod uuid;
 mod wait;
 mod watch;
 
@@ -348,6 +351,10 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
         if env_is(b"VEILOS_TRACE_NET", b"1") {
             unsafe { VeilSysInfo(4, 0, 0) };
         }
+    }
+    // DLL_THREAD_DETACH.
+    if reason == 3 {
+        com::thread_ends();
     }
     1
 }

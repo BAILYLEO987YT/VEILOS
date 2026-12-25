@@ -1198,7 +1198,9 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
         KeyState::Up => &[false],
         KeyState::SingleShot => &[true, false],
     };
-    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    // Waits for the window list: passed over, the key would be lost.
+    let focused = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    let target = focused.and_then(by_vid);
     // A context menu or a question above the windows has the keyboard: what
     // is pressed there isn't typed into the program behind it too. A release
     // still goes, for a key pressed before the menu opened.
@@ -1259,7 +1261,8 @@ pub fn mask_alt() {
     if !key_down(VK_MENU) {
         return;
     }
-    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    let focused = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    let target = focused.and_then(by_vid);
     let Some(win) = target else { return };
     post_to(win.tid, win.hwnd as u64, WM_SYSKEYDOWN, 0xFF, 1 | 1 << 29);
     post_to(win.tid, win.hwnd as u64, WM_SYSKEYUP, 0xFF, 1 | 1 << 29 | 1 << 30 | 1 << 31);
@@ -1974,7 +1977,17 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
             // Asking (and waiting) for messages: responding.
             q.fetched = t;
             q.waiting = false;
-            if let Some(i) = q.messages.iter().position(|m| wanted(m)) {
+            // On Windows a key's character is made as its key-down is
+            // translated, so a program that asks for characters alone never
+            // finds that of a key whose key-down it hasn't taken yet.
+            let mut key_waits = false;
+            let first = q.messages.iter().position(|m| {
+                let typed = matches!(m.message, WM_CHAR | WM_SYSCHAR) && m.lparam & nt_abi::CHAR_TYPED != 0;
+                let found = wanted(m) && !(typed && key_waits);
+                key_waits |= matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                found
+            });
+            if let Some(i) = first {
                 let old = q.messages.iter().skip(i + 1).any(is_mouse);
                 return Ok((if remove { q.messages.remove(i).unwrap() } else { q.messages[i] }, old));
             }
