@@ -66,6 +66,8 @@ pub unsafe extern "system" fn CreateNamedPipeW(name: *const u16, open: u32, mode
     };
     let args = np::PipeCreate {
         name: name as u64,
+        folder: 0,
+        security: crate::descriptor_in(sa),
         access,
         share,
         disposition: if open & FILE_FLAG_FIRST_PIPE_INSTANCE != 0 { nf::CREATE } else { nf::OPEN_IF },

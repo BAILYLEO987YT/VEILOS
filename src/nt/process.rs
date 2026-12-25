@@ -31,7 +31,7 @@ use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
 use x86_64::VirtAddr;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::{KernelObjectRef, MutexObject};
 use crate::sched::process::Process;
 
@@ -51,8 +51,10 @@ pub struct ThreadObj {
     pub pid: u32,
     pub teb: u64,
     pub start: Start,
-    /// Created suspended and not started yet.
+    /// Created suspended and not started yet: it has no kthread.
     pub suspended: AtomicBool,
+    /// Its suspend count, and its registers while it's stopped.
+    pub stop: crate::nt::suspend::Stop,
     /// The kthread running it (0 until started).
     pub kthread: AtomicU64,
     pub exit_code: Mutex<Option<u32>>,
@@ -68,6 +70,8 @@ pub struct ThreadObj {
     /// Its desktop and the handle it was set by, if not its process's
     /// (nt/winsta.rs).
     pub desktop: Mutex<Option<(Arc<crate::nt::winsta::Desktop>, u32)>>,
+    /// What it acts by instead of its process's token (security/token.rs).
+    pub token: Mutex<Option<Arc<crate::security::token::Token>>>,
 }
 
 static NEXT_TID: AtomicU32 = AtomicU32::new(1);
@@ -85,6 +89,7 @@ impl ThreadObj {
             teb: start.teb,
             start,
             suspended: AtomicBool::new(suspended),
+            stop: crate::nt::suspend::Stop::new(suspended),
             kthread: AtomicU64::new(0),
             exit_code: Mutex::new(None),
             done: AtomicBool::new(false),
@@ -93,6 +98,7 @@ impl ThreadObj {
             pages: Mutex::new(pages),
             stack: AtomicU64::new(0),
             desktop: Mutex::new(None),
+            token: Mutex::new(None),
         }
     }
 }
@@ -137,10 +143,12 @@ pub fn run_thread_on(cpu: usize, process: Arc<Process>, thread: Arc<ThreadObj>) 
             let user = crate::sched::kthread::current_user();
             (*user).dying = &process.dying as *const AtomicBool as usize;
             (*user).tid = t.tid;
+            (*user).stop = &t.stop as *const crate::nt::suspend::Stop as usize;
         }
-        if !process.dying.load(Ordering::Acquire) {
-            let s = t.start;
-            unsafe { crate::exec::loader::launch_into_usermode_with(s.rip, s.rsp, s.teb, s.rcx, s.rdx, s.r8) };
+        // Suspended before it began, it waits here.
+        let registers = if process.dying.load(Ordering::Acquire) { None } else { crate::nt::suspend::begin(&t) };
+        if let Some(registers) = registers {
+            unsafe { crate::exec::loader::launch_with_registers(&registers, t.start.teb) };
             // Back here by the long jump out of ring 3 (thread or process
             // exit, a fault, a kill), with interrupts still off.
             x86_64::instructions::interrupts::enable();
@@ -170,6 +178,7 @@ fn thread_stopped(process: &Arc<Process>, thread: &Arc<ThreadObj>) {
     crate::nt::user::thread_exited(thread.tid);
     process.io.thread_stopped(thread.tid);
     *thread.desktop.lock() = None;
+    *thread.token.lock() = None;
     let last = process.live_threads.fetch_sub(1, Ordering::AcqRel) == 1;
     if last {
         if process.is_alive() {
@@ -281,13 +290,13 @@ fn map_user(base: u64, pages: u64, exec: bool, out: &mut Vec<u64>) -> Result<(),
 
 /// VEIL_CREATE_THREAD(start, parameter, flags, result*).
 pub fn create_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64, result: u64) -> NtStatus {
-    if !ptr_ok(result, core::mem::size_of::<ThreadResult>()) {
+    if !out_ok(result, core::mem::size_of::<ThreadResult>()) {
         return status::ACCESS_VIOLATION;
     }
     match spawn_thread(proc, start, param, flags) {
         Ok(t) => {
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(t.clone()), 0x001F_FFFF, 0);
-            unsafe { *(result as *mut ThreadResult) = ThreadResult { handle: h as u64, tid: t.tid as u64 } };
+            unsafe { (result as *mut ThreadResult).write_unaligned(ThreadResult { handle: h as u64, tid: t.tid as u64 }) };
             status::SUCCESS
         }
         Err(s) => s,
@@ -421,6 +430,7 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
     }
     if t.suspended.swap(false, Ordering::AcqRel) {
         // Never started: nothing runs, it's simply over.
+        t.stop.let_go();
         t.done.store(true, Ordering::Release);
         return status::SUCCESS;
     }
@@ -428,22 +438,28 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
     status::SUCCESS
 }
 
-/// NtResumeThread(handle, previous_count*): starts a thread created suspended.
+/// NtResumeThread(handle, previous_count*).
 pub fn resume_thread(proc: &Arc<Process>, handle: u64, prev: u64) -> NtStatus {
-    let Some(KernelObjectRef::Thread(t)) = object(proc, handle) else { return status::INVALID_HANDLE };
-    let was = t.suspended.swap(false, Ordering::AcqRel);
-    if ptr_ok(prev, 4) {
-        unsafe { *(prev as *mut u32) = was as u32 };
-    }
-    if was {
-        // It may belong to a child process created suspended.
-        let owner = if t.pid == proc.pid { Some(proc.clone()) } else { crate::sched::process::PROCESSOR.lock().find(t.pid) };
-        if let Some(owner) = owner {
-            owner.live_threads.fetch_add(1, Ordering::AcqRel);
-            start_thread(owner, t);
-        }
+    let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, handle) else { return status::INVALID_HANDLE };
+    let was = resume(&t);
+    if out_ok(prev, 4) {
+        unsafe { (prev as *mut u32).write_unaligned(was) };
     }
     status::SUCCESS
+}
+
+/// One suspension less: the last lets the thread run, or start, if it was
+/// created suspended. How many there were.
+pub fn resume(t: &Arc<ThreadObj>) -> u32 {
+    let was = t.stop.let_go();
+    if was == 1 && t.suspended.swap(false, Ordering::AcqRel) {
+        // (It may belong to a child process created suspended.)
+        if let Some(owner) = crate::sched::process::PROCESSOR.lock().find(t.pid) {
+            owner.live_threads.fetch_add(1, Ordering::AcqRel);
+            start_thread(owner, t.clone());
+        }
+    }
+    was
 }
 
 // -----| objects, waits and queries |-----
@@ -693,37 +709,83 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         if length != 2 {
             return status::INFO_LENGTH_MISMATCH;
         }
-        if !ptr_ok(out, 2) {
+        if !out_ok(out, 2) {
             return status::ACCESS_VIOLATION;
         }
-        unsafe { *(out as *mut [u8; 2]) = [0, p.priority_class.load(Ordering::Relaxed)] };
-        if ptr_ok(ret_len, 4) {
-            unsafe { *(ret_len as *mut u32) = 2 };
+        unsafe { (out as *mut [u8; 2]).write_unaligned([0, p.priority_class.load(Ordering::Relaxed)]) };
+        if out_ok(ret_len, 4) {
+            unsafe { (ret_len as *mut u32).write_unaligned(2) };
         }
         return status::SUCCESS;
     }
+    if class == nt_abi::mitigation::CLASS {
+        if length != 8 {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if !out_ok(out, 8) {
+            return status::ACCESS_VIOLATION;
+        }
+        let which = unsafe { core::ptr::read_unaligned(out as *const u32) } as usize;
+        return match crate::security::mitigation::query(&p, which) {
+            Ok(flags) => {
+                unsafe { core::ptr::write_unaligned((out + 4) as *mut u32, flags) };
+                status::SUCCESS
+            }
+            Err(s) => s,
+        };
+    }
+    // ProcessHandleInformation and ProcessHandleTable: its handles. (Not those
+    // to registry keys, which aren't in the table: nt/registry.rs.)
+    if class == 51 || class == 58 {
+        let list = p.handles.lock().list();
+        let mut info: Vec<u8> = Vec::new();
+        if class == 58 {
+            list.iter().for_each(|h| info.extend_from_slice(&h.0.to_le_bytes()));
+        } else {
+            info.extend_from_slice(&(list.len() as u64).to_le_bytes());
+            info.extend_from_slice(&0u64.to_le_bytes());
+            for (h, access, inherit) in &list {
+                // The handle; how many handles and references its object has
+                // (not kept); its access, its type's number (not kept),
+                // attributes, 0.
+                [*h as u64, 1, 1].iter().for_each(|v| info.extend_from_slice(&v.to_le_bytes()));
+                [*access, 0, if *inherit { 2 } else { 0 }, 0].iter().for_each(|v| info.extend_from_slice(&v.to_le_bytes()));
+            }
+        }
+        if out_ok(ret_len, 4) {
+            unsafe { (ret_len as *mut u32).write_unaligned(info.len() as u32) };
+        }
+        if (length as usize) < info.len() {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if info.is_empty() {
+            return status::SUCCESS;
+        }
+        return if out_ok(out, info.len()) && crate::arch::usercopy::write(out, &info) { status::SUCCESS } else { status::ACCESS_VIOLATION };
+    }
     if class != 0 {
+        crate::serial_println!("[NT] pid {}: NtQueryInformationProcess class {} isn't implemented yet", proc.pid, class);
         return status::INVALID_INFO_CLASS;
     }
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, 48) {
+    if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
     let exit = if p.ended.load(Ordering::Acquire) { p.exit_code.lock().unwrap_or(0) } else { status::PENDING };
     unsafe {
         let o = out as *mut u64;
         core::ptr::write_bytes(o as *mut u8, 0, 48);
-        *o = exit as u32 as u64;
-        *o.add(1) = p.nt_env.lock().peb_base;
-        *o.add(2) = 1;
-        *o.add(3) = 8;
-        *o.add(4) = p.pid as u64;
-        *o.add(5) = p.parent_pid.load(Ordering::Relaxed) as u64;
+        o.write_unaligned(exit as u32 as u64);
+        o.add(1).write_unaligned(p.nt_env.lock().peb_base);
+        o.add(2).write_unaligned(1);
+        o.add(3).write_unaligned(8);
+        o.add(4).write_unaligned(p.pid as u64);
+        o.add(5).write_unaligned(p.parent_pid.load(Ordering::Relaxed) as u64);
     }
-    if ptr_ok(ret_len, 4) {
-        unsafe { *(ret_len as *mut u32) = 48 };
+    if out_ok(ret_len, 4) {
+        unsafe { (ret_len as *mut u32).write_unaligned(48) };
     }
     status::SUCCESS
 }
@@ -735,7 +797,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
 pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) -> NtStatus {
     let read_out = stack(4).unwrap_or(0);
     let Some(KernelObjectRef::Process(p)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
-    if !ptr_ok(buf, size as usize) {
+    if !out_ok(buf, size as usize) {
         return status::ACCESS_VIOLATION;
     }
     let mut done = 0u64;
@@ -766,8 +828,8 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
         unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), (buf + done) as *mut u8, n) };
         done += n as u64;
     }
-    if ptr_ok(read_out, 8) {
-        unsafe { *(read_out as *mut u64) = done };
+    if out_ok(read_out, 8) {
+        unsafe { (read_out as *mut u64).write_unaligned(done) };
     }
     result
 }
@@ -798,23 +860,23 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, 48) {
+    if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
     let exit = if t.done.load(Ordering::Acquire) { t.exit_code.lock().unwrap_or(0) as i32 } else { status::PENDING };
     unsafe {
         let o = out as *mut u64;
         core::ptr::write_bytes(o as *mut u8, 0, 48);
-        *o = exit as u32 as u64;
-        *o.add(1) = t.teb;
-        *o.add(2) = t.pid as u64;
-        *o.add(3) = t.tid as u64;
-        *o.add(4) = 1;
-        *(o.add(5) as *mut u32) = crate::sched::process::PROCESSOR.lock().find(t.pid).map_or(0, |p| crate::nt::priority::level(&p, &t)) as u32;
-        *((o.add(5) as *mut i32).add(1)) = t.priority.base();
+        o.write_unaligned(exit as u32 as u64);
+        o.add(1).write_unaligned(t.teb);
+        o.add(2).write_unaligned(t.pid as u64);
+        o.add(3).write_unaligned(t.tid as u64);
+        o.add(4).write_unaligned(1);
+        (o.add(5) as *mut u32).write_unaligned(crate::sched::process::PROCESSOR.lock().find(t.pid).map_or(0, |p| crate::nt::priority::level(&p, &t)) as u32);
+        (o.add(5) as *mut i32).add(1).write_unaligned(t.priority.base());
     }
-    if ptr_ok(ret_len, 4) {
-        unsafe { *(ret_len as *mut u32) = 48 };
+    if out_ok(ret_len, 4) {
+        unsafe { (ret_len as *mut u32).write_unaligned(48) };
     }
     status::SUCCESS
 }
@@ -824,11 +886,15 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
 /// this process or one it has a handle to.
 /// NtOpenProcess: a process by its id. One that has ended is still found while
 /// this process holds a handle to it, as a parent does for its child.
-pub fn open_process(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u64) -> NtStatus {
-    if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
+pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, client_id: u64) -> NtStatus {
+    if !out_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
     }
-    let pid = unsafe { *(client_id as *const u64) } as u32;
+    let pid = unsafe { (client_id as *const u64).read_unaligned() } as u32;
+    // The kernel's own isn't for programs (Windows' answer for its idle one).
+    if pid == 0 {
+        return status::INVALID_PARAMETER;
+    }
     let found = if pid == proc.pid {
         Some(proc.clone())
     } else {
@@ -838,28 +904,37 @@ pub fn open_process(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u
     };
     let Some(target) = found else { return status::INVALID_PARAMETER };
     // OBJECT_ATTRIBUTES.Attributes; OBJ_INHERIT.
-    let inherit = ptr_ok(attributes, 48) && unsafe { *((attributes + 24) as *const u32) } & 2 != 0;
+    let inherit = ptr_ok(attributes, 48) && unsafe { ((attributes + 24) as *const u32).read_unaligned() } & 2 != 0;
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
-    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Process(target), 0x001F_FFFF, kept);
-    unsafe { *(out as *mut u64) = h as u64 };
+    let access = match crate::security::token::open_process(proc, &target, crate::security::token::Rights::PROCESS, access) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Process(target), access, kept);
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     status::SUCCESS
 }
 
 /// NtOpenThread: a running thread by its id (and its process's, if given).
-pub fn open_thread(proc: &Arc<Process>, out: u64, attributes: u64, client_id: u64) -> NtStatus {
+pub fn open_thread(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, client_id: u64) -> NtStatus {
     const STATUS_INVALID_CID: NtStatus = 0xC000_000Bu32 as NtStatus;
-    if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
+    if !out_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
     }
     let [pid, tid] = unsafe { core::ptr::read_unaligned(client_id as *const [u64; 2]) };
     let all = crate::sched::process::PROCESSOR.lock().all();
-    let found = all.iter().filter(|p| pid == 0 || p.pid as u64 == pid).find_map(|p| {
-        p.threads.lock().iter().find(|t| t.tid as u64 == tid && !t.done.load(Ordering::Acquire)).cloned()
+    let found = all.iter().filter(|p| p.pid != 0 && (pid == 0 || p.pid as u64 == pid)).find_map(|p| {
+        let t = p.threads.lock().iter().find(|t| t.tid as u64 == tid && !t.done.load(Ordering::Acquire)).cloned()?;
+        Some((p.clone(), t))
     });
-    let Some(thread) = found else { return STATUS_INVALID_CID };
+    let Some((owner, thread)) = found else { return STATUS_INVALID_CID };
+    let access = match crate::security::token::open_process(proc, &owner, crate::security::token::Rights::THREAD, access) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
     let inherit = ptr_ok(attributes, 48) && unsafe { core::ptr::read_unaligned((attributes + 24) as *const u32) } & 2 != 0;
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
-    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(thread), 0x001F_FFFF, kept);
+    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(thread), access, kept);
     unsafe { core::ptr::write_unaligned(out as *mut u64, h as u64) };
     status::SUCCESS
 }
@@ -872,7 +947,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
         if size < v.len() as u64 * 8 {
             return status::BUFFER_TOO_SMALL;
         }
-        if !ptr_ok(out, v.len() * 8) {
+        if !out_ok(out, v.len() * 8) {
             return status::ACCESS_VIOLATION;
         }
         for (i, &v) in v.iter().enumerate() {
@@ -885,7 +960,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
         if (size as usize) < units.len() * 2 {
             return status::BUFFER_TOO_SMALL;
         }
-        if !ptr_ok(out, units.len() * 2) {
+        if !out_ok(out, units.len() * 2) {
             return status::ACCESS_VIOLATION;
         }
         unsafe { core::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, out as *mut u8, units.len() * 2) };
@@ -928,7 +1003,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
             }
         }
         pinfo::WORKING_SET => {
-            if size % 16 != 0 || !ptr_ok(out, size as usize) {
+            if size % 16 != 0 || !out_ok(out, size as usize) {
                 return if size % 16 != 0 { status::INVALID_PARAMETER } else { status::ACCESS_VIOLATION };
             }
             for i in 0..size as usize / 16 {
@@ -988,7 +1063,36 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
             }
             asked
         }
-        _ => 0x001F_FFFF,
+        // More of a process or thread than the source has is a new opening
+        // of it, by whoever asks.
+        KernelObjectRef::Process(_) | KernelObjectRef::Thread(_) => {
+            use crate::security::token::{open_process, Rights};
+            let (rights, pid) = match &obj {
+                KernelObjectRef::Process(p) => (Rights::PROCESS, p.pid),
+                KernelObjectRef::Thread(t) => (Rights::THREAD, t.pid),
+                _ => unreachable!(),
+            };
+            let asked = if asked & 0x0200_0000 != 0 { had } else { rights.map(asked) };
+            if asked & !had != 0 {
+                let owner = if pid == proc.pid { Some(proc.clone()) } else { crate::sched::process::PROCESSOR.lock().find(pid) };
+                if owner.is_none_or(|o| open_process(proc, &o, rights, asked).is_err()) {
+                    return status::ACCESS_DENIED;
+                }
+            }
+            asked
+        }
+        // What was asked for: a handle only to wait by, given to a sandbox, is
+        // no good for more. (Only a sandbox is held to that so far:
+        // security/token.rs.) One can't ask for more than it has.
+        _ => {
+            const ALL: u32 = 0x1200_0000; // GENERIC_ALL, MAXIMUM_ALLOWED
+            let generic = if asked & 0x4000_0000 != 0 { 2 } else { 0 } | if asked & 0x8000_0000 != 0 { 1 } else { 0 };
+            let asked = if asked & ALL != 0 { had } else { asked & 0x001F_FFFF | generic };
+            if asked & !had != 0 && crate::security::token::confined(proc) {
+                return status::ACCESS_DENIED;
+            }
+            asked
+        }
     };
     // DUPLICATE_SAME_ATTRIBUTES keeps the source's; otherwise OBJ_INHERIT says.
     let inherit = if options & 4 != 0 {
@@ -1002,8 +1106,8 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
         // DUPLICATE_CLOSE_SOURCE
         source.close_handle(src as u32);
     }
-    if ptr_ok(out, 8) {
-        unsafe { *(out as *mut u64) = h as u64 };
+    if out_ok(out, 8) {
+        unsafe { (out as *mut u64).write_unaligned(h as u64) };
     }
     status::SUCCESS
 }
@@ -1060,7 +1164,7 @@ const CREATE_BREAKAWAY_FROM_JOB: u64 = 0x0100_0000;
 
 /// VEIL_CREATE_PROCESS(params*, result*).
 pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
-    if !ptr_ok(params, core::mem::size_of::<ProcessParams>()) || !ptr_ok(result, core::mem::size_of::<ProcessResult>()) {
+    if !ptr_ok(params, core::mem::size_of::<ProcessParams>()) || !out_ok(result, core::mem::size_of::<ProcessResult>()) {
         return status::ACCESS_VIOLATION;
     }
     let p = unsafe { core::ptr::read_unaligned(params as *const ProcessParams) };
@@ -1135,7 +1239,23 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         crate::serial_println!("[NT] CreateProcess {}: no desktop {:?}", path, desktop.unwrap_or_default());
         return status::OBJECT_NAME_NOT_FOUND;
     };
+    if let Err(s) = crate::security::token::may_file(proc, &path, crate::security::access::Op::Read) {
+        return s;
+    }
+    let token = match p.token {
+        0 => None,
+        h => match crate::security::token::for_child(proc, h, p.less_privileged != 0) {
+            Ok(t) => Some(t),
+            Err(s) => return s,
+        },
+    };
+    let mitigations = crate::security::mitigation::Wanted { bits: p.mitigations, no_children: p.no_children != 0 };
+    if let Err(s) = mitigations.check() {
+        return s;
+    }
     let options = crate::exec::loader::LaunchOptions {
+        token,
+        mitigations,
         command_line: read_wide(p.command_line, 32_000),
         current_dir: read_wide(p.current_directory, 520),
         environment: read_environment(p.environment),
@@ -1163,11 +1283,17 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         }
     };
     let Some(main) = child.threads.lock().first().cloned() else { return status::INVALID_IMAGE_FORMAT };
+    // Whoever traces a program wants its children too, and Chromium's don't get
+    // the variable that asks for it.
+    if proc.trace_syscalls.load(Ordering::Relaxed) {
+        child.trace_syscalls.store(true, Ordering::Relaxed);
+        crate::trace_println!("[NT] pid {} is {}", child.pid, read_wide(p.command_line, 32_000).unwrap_or_default());
+    }
     let mut handles = proc.handles.lock();
     let ph = handles.allocate_ref(KernelObjectRef::Process(child.clone()), 0x001F_FFFF, 0);
     let th = handles.allocate_ref(KernelObjectRef::Thread(main.clone()), 0x001F_FFFF, 0);
     unsafe {
-        *(result as *mut ProcessResult) = ProcessResult { process: ph as u64, thread: th as u64, pid: child.pid as u64, tid: main.tid as u64 };
+        (result as *mut ProcessResult).write_unaligned(ProcessResult { process: ph as u64, thread: th as u64, pid: child.pid as u64, tid: main.tid as u64 });
     }
     crate::serial_println!("[NT] pid {} started pid {} ({})", proc.pid, child.pid, path);
     status::SUCCESS
@@ -1188,7 +1314,7 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
         Some(KernelObjectRef::Null) => 0x15,       // FILE_DEVICE_NULL
         Some(KernelObjectRef::File(_)) => 0x07,    // FILE_DEVICE_DISK
         Some(KernelObjectRef::Console(_)) | Some(KernelObjectRef::ConsoleBuffer(_)) => 0x50, // FILE_DEVICE_CONSOLE
-        Some(KernelObjectRef::Pipe(_)) => 0x11,    // FILE_DEVICE_NAMED_PIPE
+        Some(KernelObjectRef::Pipe(_) | KernelObjectRef::PipeFolder) => 0x11, // FILE_DEVICE_NAMED_PIPE
         Some(_) => 0x22,                           // FILE_DEVICE_UNKNOWN
         None => return status::INVALID_HANDLE,
     };
@@ -1246,12 +1372,12 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
             return status::BUFFER_TOO_SMALL;
         }
     }
-    if !ptr_ok(out, info.len()) {
+    if !out_ok(out, info.len()) {
         return status::ACCESS_VIOLATION;
     }
     unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), out as *mut u8, info.len()) };
-    if ptr_ok(iosb, 16) {
-        unsafe { *(iosb as *mut nt_abi::IoStatusBlock) = nt_abi::IoStatusBlock { status: st as u32 as u64, information: info.len() as u64 } };
+    if out_ok(iosb, 16) {
+        unsafe { (iosb as *mut nt_abi::IoStatusBlock).write_unaligned(nt_abi::IoStatusBlock { status: st as u32 as u64, information: info.len() as u64 }) };
     }
     st
 }

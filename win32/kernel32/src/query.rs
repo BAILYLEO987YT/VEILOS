@@ -394,25 +394,6 @@ pub unsafe extern "system" fn ReplaceFileW(replaced: *const u16, replacement: *c
     1
 }
 
-// -----| DLLs |-----
-
-/// SetDefaultDllDirectories(flags): DLLs are looked for in the system folder,
-/// then the program's, and never in the current directory or PATH. That's what
-/// the application and default flags ask for. The system folder alone can't be
-/// had.
-#[no_mangle]
-pub extern "system" fn SetDefaultDllDirectories(flags: u32) -> Bool {
-    const APPLICATION_DIR: u32 = 0x200;
-    const USER_DIRS: u32 = 0x400;
-    const SYSTEM32: u32 = 0x800;
-    const DEFAULT_DIRS: u32 = 0x1000;
-    if flags == 0 || flags & !(APPLICATION_DIR | USER_DIRS | SYSTEM32 | DEFAULT_DIRS) != 0 {
-        return invalid();
-    }
-    let both = APPLICATION_DIR | SYSTEM32;
-    if flags & DEFAULT_DIRS != 0 || flags & both == both { 1 } else { not_supported() }
-}
-
 // -----| not here yet |-----
 
 /// Programs aren't told of a shutdown in any order.

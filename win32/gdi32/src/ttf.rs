@@ -21,6 +21,7 @@ use crate::font::{Font as Face, GlyphCache};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn GetProcessMitigationPolicy(process: u64, policy: u32, out: *mut u32, size: usize) -> i32;
     fn FindFirstFileW(name: *const u16, data: *mut u8) -> u64;
     fn FindNextFileW(find: u64, data: *mut u8) -> i32;
     fn FindClose(find: u64) -> i32;
@@ -451,6 +452,12 @@ pub fn draw_glyph(c: &crate::draw::Canvas, r: &Realized, glyph: u32, x_q6: i32, 
 /// AddFontResourceEx: a .ttf file's face joins the library (once per
 /// file); its (family, weight, italic).
 pub fn add_file(path: &[u16]) -> Option<(String, i32, bool)> {
+    // A program that has given up fonts of its own (ProcessFontDisablePolicy).
+    let mut only_system = 0u32;
+    unsafe { GetProcessMitigationPolicy(u64::MAX, nt_abi::mitigation::FONTS as u32, &mut only_system, 4) };
+    if only_system & 1 != 0 {
+        return None;
+    }
     let mut lib = LIB.lock();
     lib.load();
     let key: Vec<u16> = path.iter().copied().take_while(|&c| c != 0).map(|c| if (b'a' as u16..=b'z' as u16).contains(&c) { c - 32 } else { c }).collect();

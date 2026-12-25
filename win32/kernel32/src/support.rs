@@ -22,7 +22,7 @@ unsafe extern "system" {
 // -----| semaphores |-----
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateSemaphoreExW(_sa: usize, initial: i32, max: i32, name: *const u16, _flags: u32, access: u32) -> Handle {
+pub unsafe extern "system" fn CreateSemaphoreExW(sa: usize, initial: i32, max: i32, name: *const u16, _flags: u32, access: u32) -> Handle {
     if let Some(found) = crate::named_existing(name, crate::KIND_SEMAPHORE) {
         return found;
     }
@@ -32,8 +32,7 @@ pub unsafe extern "system" fn CreateSemaphoreExW(_sa: usize, initial: i32, max: 
         crate::fail(s);
         return 0;
     }
-    crate::name_new(h, name, crate::KIND_SEMAPHORE);
-    h
+    crate::name_new(h, name, crate::KIND_SEMAPHORE, sa)
 }
 
 #[no_mangle]
@@ -51,8 +50,8 @@ pub unsafe extern "system" fn CreateSemaphoreA(sa: usize, initial: i32, max: i32
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn OpenSemaphoreW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    crate::open_named(name, crate::KIND_SEMAPHORE)
+pub unsafe extern "system" fn OpenSemaphoreW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    crate::open_named(name, crate::KIND_SEMAPHORE, access)
 }
 
 #[no_mangle]
@@ -79,63 +78,6 @@ pub unsafe extern "system" fn OpenProcessToken(process: Handle, access: u32, out
         return 0;
     }
     crate::check(unsafe { NtOpenProcessToken(process, access, out) })
-}
-
-/// Whether `h` is a token (or stands for one), for calls that take one.
-fn is_token(h: Handle) -> bool {
-    let (mut kind, mut n) = (0u32, 0u32);
-    unsafe { GetTokenInformation(h, 8, &mut kind as *mut u32 as *mut u8, 4, &mut n) != 0 } // TokenType
-}
-
-/// Tokens here all stand for the same thing, the account, with no
-/// privileges. So a token with privileges taken out is another of them;
-/// one with groups turned off or restricting SIDs added can't be had yet.
-#[no_mangle]
-pub unsafe extern "system" fn CreateRestrictedToken(
-    token: Handle,
-    flags: u32,
-    disable_count: u32,
-    _disable: *const u8,
-    _delete_count: u32,
-    _delete: *const u8,
-    restrict_count: u32,
-    _restrict: *const u8,
-    out: *mut Handle,
-) -> Bool {
-    const DISABLE_MAX_PRIVILEGE: u32 = 1;
-    if out.is_null() || !is_token(token) {
-        return 0;
-    }
-    if flags & !DISABLE_MAX_PRIVILEGE != 0 || disable_count != 0 || restrict_count != 0 {
-        let line = alloc::format!("[ADVAPI32] CreateRestrictedToken(flags {flags:#x}, {disable_count} disabled, {restrict_count} restricting) isn't implemented yet\0");
-        unsafe { crate::process::OutputDebugStringA(line.as_ptr()) };
-        crate::SetLastError(50); // ERROR_NOT_SUPPORTED
-        return 0;
-    }
-    unsafe { OpenProcessToken(u64::MAX, 0xF_01FF, out) }
-}
-
-/// Another primary token; threads don't impersonate, so no tokens for that.
-#[no_mangle]
-pub unsafe extern "system" fn DuplicateTokenEx(token: Handle, access: u32, _attributes: usize, _level: u32, kind: u32, out: *mut Handle) -> Bool {
-    if out.is_null() || !is_token(token) {
-        return 0;
-    }
-    if kind != 1 {
-        crate::SetLastError(50);
-        return 0;
-    }
-    unsafe { OpenProcessToken(u64::MAX, access, out) }
-}
-
-/// Threads don't impersonate.
-#[no_mangle]
-pub unsafe extern "system" fn OpenThreadToken(_thread: Handle, _access: u32, _self: Bool, out: *mut Handle) -> Bool {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    crate::SetLastError(ERROR_NO_TOKEN);
-    0
 }
 
 /// The user's SID: S-1-5-21-1000-1000-1000-1001, as a local account.
@@ -303,18 +245,58 @@ pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
     matches!(feature, 3 | 6 | 7 | 8 | 10 | 12 | 13 | 17 | 23) as Bool
 }
 
-/// No mitigations: the policy structure all zero.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSetInformationProcess(process: Handle, class: u32, info: *const u8, len: u32) -> i32;
+    fn NtQueryInformationProcess(process: Handle, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+}
+
+/// What a mitigation policy says of a process: its flags (and for DEP, that
+/// it's for good).
 #[no_mangle]
-pub unsafe extern "system" fn GetProcessMitigationPolicy(_p: Handle, _policy: u32, out: *mut u8, size: usize) -> Bool {
-    if !out.is_null() {
-        unsafe { core::ptr::write_bytes(out, 0, size) };
+pub unsafe extern "system" fn GetProcessMitigationPolicy(process: Handle, policy: u32, out: *mut u8, size: usize) -> Bool {
+    if out.is_null() || size < 4 {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if policy as usize == nt_abi::mitigation::OPTIONS_MASK {
+        if size != 8 && size != 16 {
+            crate::SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(nt_abi::mitigation::KEPT.as_ptr() as *const u8, out, size) };
+        return 1;
+    }
+    let mut info = [policy, 0u32];
+    let s = unsafe { NtQueryInformationProcess(process, nt_abi::mitigation::CLASS, info.as_mut_ptr() as *mut u8, 8, core::ptr::null_mut()) };
+    if s != 0 {
+        return crate::fail(s);
+    }
+    unsafe {
+        core::ptr::write_bytes(out, 0, size);
+        (out as *mut u32).write_unaligned(info[1]);
+        if policy as usize == nt_abi::mitigation::DEP && size > 4 {
+            *out.add(4) = 1;
+        }
     }
     1
 }
 
+/// Turn a policy on for this program, for good. One the kernel doesn't keep
+/// fails (src/security/mitigation.rs).
 #[no_mangle]
-pub extern "system" fn SetProcessMitigationPolicy(_policy: u32, _p: usize, _size: usize) -> Bool {
-    1
+pub unsafe extern "system" fn SetProcessMitigationPolicy(policy: u32, flags: *const u32, size: usize) -> Bool {
+    // (Policies with numbers from Windows only: ntdll's own isn't one.)
+    if flags.is_null() || size < 4 || policy as usize >= nt_abi::mitigation::HEAP {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_policy(policy, unsafe { flags.read_unaligned() })
+}
+
+pub(crate) fn set_policy(policy: u32, flags: u32) -> Bool {
+    let info = [policy, flags];
+    crate::check(unsafe { NtSetInformationProcess(u64::MAX as Handle, nt_abi::mitigation::CLASS, info.as_ptr() as *const u8, 8) })
 }
 
 // -----| text |-----
@@ -614,17 +596,6 @@ pub unsafe extern "system" fn IsWellKnownSid(sid: *const u8, kind: u32) -> Bool 
     (n == want.len() && unsafe { core::slice::from_raw_parts(sid, n) } == want) as Bool
 }
 
-/// The one user is in no group a program would ask about, but is itself.
-#[no_mangle]
-pub unsafe extern "system" fn CheckTokenMembership(_token: Handle, sid: *const u8, member: *mut Bool) -> Bool {
-    if sid.is_null() || member.is_null() {
-        crate::SetLastError(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    unsafe { *member = EqualSid(sid, USER_SID.as_ptr()) };
-    1
-}
-
 /// "S-1-5-18", returning its length.
 unsafe fn sid_text(sid: *const u8, out: &mut [u8; 192]) -> usize {
     fn number(out: &mut [u8; 192], at: &mut usize, mut v: u64) {
@@ -700,21 +671,6 @@ pub unsafe extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *
         *out = p;
     }
     1
-}
-
-/// FAT keeps no owners, so everything belongs to the user: the owner and group
-/// of any file that exists are the user's SID, and there is no DACL. The caller
-/// frees `descriptor` with LocalFree; the SID pointers point into it.
-#[no_mangle]
-pub unsafe extern "system" fn GetNamedSecurityInfoW(name: *const u16, kind: u32, _info: u32, owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
-    const SE_FILE_OBJECT: u32 = 1;
-    if kind != SE_FILE_OBJECT || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    if unsafe { crate::file::GetFileAttributesW(name) } == u32::MAX {
-        return crate::GetLastError();
-    }
-    unsafe { user_descriptor(owner, group, dacl, sacl, descriptor) }
 }
 
 /// A security descriptor owned by the user with no DACL, and pointers into it.

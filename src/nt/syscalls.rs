@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use nt_abi::{status, sys, IoStatusBlock, NtStatus, CURRENT_PROCESS};
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 
@@ -40,15 +40,19 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     if let Err(s) = permitted(&proc, id as u32, a0, a1, a2, a3) {
         return ret(s);
     }
+    // Said before anything is done: how it went couldn't be, after.
+    if status_block(id as u32, a1, a2, a3).is_some_and(|iosb| iosb != 0 && !out_ok(iosb, core::mem::size_of::<IoStatusBlock>())) {
+        return ret(status::ACCESS_VIOLATION);
+    }
     let s = match id as u32 {
         sys::NT_TERMINATE_PROCESS => terminate_process(&proc, a0, a1 as NtStatus),
         sys::NT_WRITE_FILE => io(&proc, a0, a1, a2, a3, true),
         sys::NT_READ_FILE => io(&proc, a0, a1, a2, a3, false),
         sys::NT_CREATE_IO_COMPLETION => {
-            if ptr_ok(a0, 8) {
+            if out_ok(a0, 8) {
                 let port = KernelObjectRef::Port(Arc::new(crate::nt::io::PortHandle::new()));
                 let h = proc.handles.lock().allocate_ref(port, a1 as u32, 0);
-                unsafe { *(a0 as *mut u64) = h as u64 };
+                unsafe { (a0 as *mut u64).write_unaligned(h as u64) };
                 status::SUCCESS
             } else {
                 status::ACCESS_VIOLATION
@@ -62,7 +66,10 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
         sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(&proc, a0, a1, a2, a3),
         sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
-        sys::VEIL_TOKEN => crate::nt::objects::token(&proc, a0, a1, a2),
+        sys::NT_OPEN_PROCESS_TOKEN | sys::NT_OPEN_PROCESS_TOKEN_EX | sys::NT_OPEN_THREAD_TOKEN | sys::NT_OPEN_THREAD_TOKEN_EX
+        | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN
+        | sys::NT_ACCESS_CHECK | sys::NT_CREATE_LOW_BOX_TOKEN
+        | sys::NT_QUERY_SECURITY_OBJECT | sys::NT_SET_SECURITY_OBJECT => crate::security::token::call(&proc, id as u32, a0, a1, a2, a3),
         sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_CLOSE => close(&proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),
@@ -74,6 +81,16 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_CREATE_FILE => {
             let r = crate::nt::file::create_file(&proc, a0, a1, a2, a3);
             trace_name(&proc, "open", a2, r);
+            r
+        }
+        sys::NT_OPEN_FILE => {
+            let r = crate::nt::file::open_file(&proc, a0, a1, a2, a3);
+            trace_name(&proc, "open", a2, r);
+            r
+        }
+        sys::NT_QUERY_FULL_ATTRIBUTES_FILE => {
+            let r = crate::nt::file::query_full_attributes(&proc, a0, a1);
+            trace_name(&proc, "full attributes", a0, r);
             r
         }
         sys::NT_QUERY_INFORMATION_FILE => {
@@ -90,7 +107,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_SET_INFORMATION_FILE => set_file(&proc, a0, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32),
         sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, |f| crate::nt::file::query_directory(&proc, f)),
         sys::NT_QUERY_ATTRIBUTES_FILE => {
-            let r = crate::nt::file::query_attributes(a0, a1);
+            let r = crate::nt::file::query_attributes(&proc, a0, a1);
             trace_name(&proc, "attributes", a0, r);
             r
         }
@@ -164,10 +181,15 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         ),
         sys::NT_QUERY_TIMER => crate::nt::ipc::query_timer(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_QUERY_INFORMATION_THREAD => crate::nt::process::query_thread(&proc, a0, a1, a2, a3),
+        sys::NT_SUSPEND_THREAD => crate::nt::suspend::suspend_thread(&proc, a0, a1),
+        sys::NT_GET_CONTEXT_THREAD => crate::nt::suspend::get_context(&proc, a0, a1),
+        sys::NT_SET_CONTEXT_THREAD => crate::nt::suspend::set_context(&proc, a0, a1),
+        sys::NT_SUSPEND_PROCESS => crate::nt::suspend::suspend_process(&proc, a0),
+        sys::NT_RESUME_PROCESS => crate::nt::suspend::resume_process(&proc, a0),
         sys::NT_RESUME_THREAD => crate::nt::process::resume_thread(&proc, a0, a1),
         sys::NT_DUPLICATE_OBJECT => crate::nt::process::duplicate(&proc, a0, a1, a2, a3),
-        sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a2, a3),
-        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a2, a3),
+        sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a1 as u32, a2, a3),
+        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a1 as u32, a2, a3),
         sys::NT_QUERY_SECTION => crate::nt::section::query_section(&proc, a0, a1, a2, a3),
         sys::VEIL_PROCESS_INFO => crate::nt::process::process_info(&proc, a0, a1, a2, a3),
         sys::VEIL_WINSTA => crate::nt::winsta::call(&proc, a0, a1, a2, a3),
@@ -199,8 +221,8 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_RELEASE_SEMAPHORE => match object(&proc, a0) {
             Some(KernelObjectRef::Semaphore(sem)) => match sem.release(a1 as u32 as i32) {
                 Ok(prev) => {
-                    if ptr_ok(a2, 4) {
-                        unsafe { *(a2 as *mut i32) = prev };
+                    if out_ok(a2, 4) {
+                        unsafe { (a2 as *mut i32).write_unaligned(prev) };
                     }
                     status::SUCCESS
                 }
@@ -259,9 +281,9 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_DRAG => crate::nt::clip::drag(proc.pid as u32, a0),
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
-        sys::VEIL_REG => crate::nt::registry::call(proc.pid as u32, a0),
-        sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2),
-        sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2),
+        sys::VEIL_REG => crate::nt::registry::call(proc.pid, a0, &|own, write| crate::security::token::may_key(&proc, own, write)),
+        sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2, a3),
+        sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2, a3 as u32),
         sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
         sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(&proc, a0),
         sys::VEIL_PIPE => crate::nt::pipe::call(&proc, a0, a1, a2, a3),
@@ -274,11 +296,42 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     ret(s)
 }
 
+/// The IO_STATUS_BLOCK a call on a file is given, if it's one that has it.
+fn status_block(id: u32, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+    match id {
+        sys::NT_CREATE_FILE | sys::NT_OPEN_FILE => Some(a3),
+        sys::NT_QUERY_INFORMATION_FILE
+        | sys::NT_SET_INFORMATION_FILE
+        | sys::NT_QUERY_VOLUME_INFORMATION_FILE
+        | sys::NT_FLUSH_BUFFERS_FILE
+        | sys::NT_UNLOCK_FILE
+        | sys::NT_CANCEL_IO_FILE => Some(a1),
+        sys::NT_CANCEL_IO_FILE_EX | sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => Some(a2),
+        sys::NT_READ_FILE
+        | sys::NT_WRITE_FILE
+        | sys::NT_QUERY_DIRECTORY_FILE
+        | sys::NT_LOCK_FILE
+        | sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE
+        | sys::NT_FS_CONTROL_FILE
+        | sys::NT_DEVICE_IO_CONTROL_FILE => stack(4),
+        _ => None,
+    }
+}
+
 /// NTSTATUS in rax: the 32-bit value, zero-extended.
 /// Security Mode (security/mode.rs): the capability a call needs, checked before
 /// it runs. Opening files is checked in nt_file::create_file, sockets in
 /// nt/socket.rs.
-fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, a3: u64) -> Result<(), NtStatus> {
+fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<(), NtStatus> {
+    // A sandbox's calls, and what any handle allows (security/token.rs).
+    if crate::security::token::confined(proc) {
+        crate::security::token::gate(proc, id, a0, a1, a2, a3)?;
+    }
+    crate::security::token::handle_rights(proc, id, a0, a1, a2)?;
+    crate::security::mitigation::call_allowed(proc, id)?;
+    if !crate::nt::job::ui_allowed(proc, id, a0, a1) {
+        return Err(status::ACCESS_DENIED);
+    }
     use crate::security::capability::Capability as C;
     use crate::security::mode::{require, require_on};
     // The process a handle names, when it isn't this one.
@@ -300,6 +353,12 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, a3: u64) 
         _ => None,
     };
     if let Some(p) = protect {
+        // (Whose memory it is counts, not who asks.)
+        let whose = if id == sys::NT_MAP_VIEW_OF_SECTION { a1 } else { a0 };
+        match object(proc, whose) {
+            Some(KernelObjectRef::Process(target)) => crate::security::mitigation::code_allowed(&target, p as u32)?,
+            _ => crate::security::mitigation::code_allowed(proc, p as u32)?,
+        }
         crate::security::mode::wx_check(proc, p as u32)?;
     }
     match id {
@@ -320,11 +379,20 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, a3: u64) 
             None => Ok(()),
         },
         // A thread another process's id led to (NtOpenThread).
-        sys::NT_TERMINATE_THREAD | sys::NT_RESUME_THREAD => match object(proc, a0) {
+        sys::NT_TERMINATE_THREAD | sys::NT_RESUME_THREAD | sys::NT_SUSPEND_THREAD => match object(proc, a0) {
             Some(KernelObjectRef::Thread(t)) if t.pid != proc.pid => {
-                require_on(proc, t.pid, C::ProcKill, "ending or starting another program's thread")
+                require_on(proc, t.pid, C::ProcKill, "ending, stopping or starting another program's thread")
             }
             _ => Ok(()),
+        },
+        // What it's doing, and making it do something else.
+        sys::NT_GET_CONTEXT_THREAD | sys::NT_SET_CONTEXT_THREAD => match object(proc, a0) {
+            Some(KernelObjectRef::Thread(t)) if t.pid != proc.pid => require_on(proc, t.pid, C::ProcTrace, "another program's registers"),
+            _ => Ok(()),
+        },
+        sys::NT_SUSPEND_PROCESS | sys::NT_RESUME_PROCESS => match other(a0) {
+            Some(pid) => require_on(proc, pid, C::ProcKill, "stopping another program"),
+            None => Ok(()),
         },
         sys::VEIL_PROCESS_INFO if matches!(a0, nt_abi::pinfo::MAPPED_FILE | nt_abi::pinfo::WORKING_SET) => match other(a1) {
             Some(pid) => require_on(proc, pid, C::ProcTrace, "another program's memory"),
@@ -404,8 +472,8 @@ fn with_file(proc: &Process, handle: u64, f: impl FnOnce(&crate::nt::file::FileO
 fn set_file(proc: &Process, h: u64, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
     let Some(obj) = object(proc, h) else { return status::INVALID_HANDLE };
     if let Some(s) = crate::nt::io::file_io(&obj).and_then(|io| io.set_information(proc, info, length, class)) {
-        if ptr_ok(iosb, 16) {
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: 0 } };
+        if out_ok(iosb, 16) {
+            unsafe { (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: s as u32 as u64, information: 0 }) };
         }
         return s;
     }
@@ -456,7 +524,7 @@ fn io(proc: &Process, handle: u64, event: u64, apc: u64, context: u64, writing: 
         Err(s) => return s,
     };
     let s = io_on(proc, obj, handle, crate::nt::pipe::Caller { iosb, event: 0, context: 0 }, writing);
-    let n = if ptr_ok(iosb, 16) { unsafe { (*(iosb as *const IoStatusBlock)).information } } else { 0 };
+    let n = if ptr_ok(iosb, 16) { unsafe { (iosb as *const IoStatusBlock).read_unaligned().information } } else { 0 };
     match file {
         Some(f) => f.ended_now(event.as_deref(), context, s, n),
         None => {
@@ -475,11 +543,11 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
     let (Some(buffer), Some(length)) = (stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let offset = stack(7).unwrap_or(0);
     let length = length as u32 as usize;
-    if !ptr_ok(buffer, length) || !ptr_ok(iosb, core::mem::size_of::<IoStatusBlock>()) {
+    if !(if writing { ptr_ok(buffer, length) } else { out_ok(buffer, length) }) || !out_ok(iosb, core::mem::size_of::<IoStatusBlock>()) {
         return status::ACCESS_VIOLATION;
     }
     if writing && proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        let at = if ptr_ok(offset, 8) { unsafe { *(offset as *const i64) } } else { -99 };
+        let at = if ptr_ok(offset, 8) { unsafe { (offset as *const i64).read_unaligned() } } else { -99 };
         let n = length.min(40);
         // Secret memory (sec.secret) stays out of the trace.
         let text: alloc::string::String = if proc.vad.lock().is_secret(buffer, n as u64) {
@@ -496,7 +564,7 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
         KernelObjectRef::File(f) => crate::nt::file::read(&f, access, iosb, buffer, length, offset),
         KernelObjectRef::Null => {
             let (s, n) = if writing { (status::SUCCESS, length) } else { (status::END_OF_FILE, 0) };
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
+            unsafe { (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: s as u32 as u64, information: n as u64 }) };
             s
         }
         // (A pipe opened the other way answers for itself.)
@@ -506,14 +574,14 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
         KernelObjectRef::ConsoleBuffer(b) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
             b.write_utf8(&data);
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: length as u64 } };
+            unsafe { (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: 0, information: length as u64 }) };
             status::SUCCESS
         }
         KernelObjectRef::ConsoleBuffer(_) => 0xC000_0010u32 as NtStatus, // STATUS_INVALID_DEVICE_REQUEST
         KernelObjectRef::Console(console) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
             console.write(&data);
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: length as u64 } };
+            unsafe { (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: 0, information: length as u64 }) };
             status::SUCCESS
         }
         KernelObjectRef::Console(console) => {
@@ -536,7 +604,7 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
             let n = data.len().min(length);
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), buffer as *mut u8, n);
-                *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: n as u64 };
+                (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: 0, information: n as u64 });
             }
             status::SUCCESS
         }
@@ -608,7 +676,7 @@ impl WaitNote {
             if !crate::mm::memory::user_ptr_ok(at, 8) {
                 break;
             }
-            let v = unsafe { *(at as *const u64) };
+            let v = unsafe { (at as *const u64).read_unaligned() };
             if (0x1_4000_0000..0x1_5000_0000).contains(&v) || (0x2_0000_0000..0x3_0000_0000).contains(&v) {
                 trail.push_str(&alloc::format!(" {:#x}", v));
             }
@@ -650,7 +718,7 @@ fn read_u64(p: u64) -> Option<u64> {
 }
 
 fn write_u64(p: u64, v: u64) {
-    if ptr_ok(p, 8) {
+    if out_ok(p, 8) {
         unsafe { core::ptr::write_unaligned(p as *mut u64, v) };
     }
 }
@@ -672,6 +740,9 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(alloc_type), Some(protect)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().allocate(base, size as usize, alloc_type as u32, protect as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc {:#x}+{:#x} type {:#x} protect {:#x} -> {:x?}", target.pid, base, size, alloc_type, protect, r);
@@ -696,6 +767,9 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
     let (Some(protect), Some(params), Some(count)) = (stack(4), stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let (protect, alloc_type, count) = (protect as u32, alloc_type as u32, count as u32 as usize);
     let (Some(mut base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     if count > 16 || (count != 0 && !ptr_ok(params, count * 16)) {
         return status::INVALID_PARAMETER;
     }
@@ -741,6 +815,9 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
 fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().free(base, size as usize, free_type as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
@@ -769,6 +846,9 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let old_ptr = stack(4).unwrap_or(0);
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || {
         // Pages not read from their file yet would lose the new protection.
         if target.vad.lock().is_mapped_range(base, size as usize) {
@@ -783,8 +863,8 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
         Ok((old, base, size)) => {
             write_u64(base_ptr, base);
             write_u64(size_ptr, size);
-            if ptr_ok(old_ptr, 4) {
-                unsafe { *(old_ptr as *mut u32) = old };
+            if out_ok(old_ptr, 4) {
+                unsafe { (old_ptr as *mut u32).write_unaligned(old) };
             }
             status::SUCCESS
         }
@@ -803,7 +883,7 @@ fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtS
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, 48) {
+    if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
     let Some(m) = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_query(addr)) else {
@@ -833,23 +913,31 @@ fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
     let Some(KernelObjectRef::Event(ev)) = object(proc, h) else { return status::INVALID_HANDLE };
     let was = ev.is_signaled();
     if set { ev.set() } else { ev.reset() }
-    if ptr_ok(prev, 4) {
-        unsafe { *(prev as *mut i32) = was as i32 };
+    if out_ok(prev, 4) {
+        unsafe { (prev as *mut i32).write_unaligned(was as i32) };
     }
     status::SUCCESS
 }
 
 // -----| run-time loading |-----
 
-/// VEIL_LOAD_DLL(name*, name_chars, base_out*, inits*, inits_capacity, count_out*).
+/// VEIL_LOAD_DLL(name*, name_chars, base_out*, inits*, inits_capacity, count_out*,
+/// dirs, image section or 0).
 fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) -> NtStatus {
-    let (Some(capacity), Some(count_out)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
+    let (Some(capacity), Some(count_out), Some(dirs), Some(section)) = (stack(4), stack(5), stack(6), stack(7)) else { return status::ACCESS_VIOLATION };
     let chars = chars as usize;
-    if chars == 0 || chars > 520 || !ptr_ok(name, chars * 2) || !ptr_ok(base_out, 8) || !ptr_ok(count_out, 4) {
+    if chars == 0 || chars > 520 || !ptr_ok(name, chars * 2) || !out_ok(base_out, 8) || !out_ok(count_out, 4) {
         return status::ACCESS_VIOLATION;
     }
-    let units = unsafe { core::slice::from_raw_parts(name as *const u16, chars) };
-    let name: alloc::string::String = char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('?')).collect();
+    let units = unsafe { crate::arch::usercopy::list::<u16>(name, chars) };
+    let name: alloc::string::String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
+    let image = match section {
+        0 => None,
+        h => match crate::nt::section::image_of(proc, h) {
+            Ok(f) => Some(f),
+            Err(s) => return s,
+        },
+    };
     let mut linker = proc.linker.lock();
     let Some(linker) = linker.as_mut() else { return status::DLL_NOT_FOUND };
     let mut mapper = unsafe { crate::mm::memory::get_mapper() };
@@ -858,7 +946,7 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
     let mut mem = crate::exec::modules::Mem { mapper: &mut mapper, fa: &mut fa, pages: &mut pages };
     // What the process already uses, so a DLL's preferred base isn't taken over it.
     linker.taken = proc.vad.lock().ranges();
-    let (base, calls) = match linker.load_at_runtime(&mut mem, &name) {
+    let (base, calls) = match linker.load_at_runtime(&mut mem, &name, dirs as u32, image) {
         Ok(r) => r,
         Err(s) => {
             crate::trace_println!("[MODULES] pid {}: LoadLibrary({}) failed: {:#x}", proc.pid, name, s as u32);
@@ -866,15 +954,15 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
         }
     };
     let n = calls.len().min(capacity as usize);
-    if n > 0 && !ptr_ok(inits, n * core::mem::size_of::<nt_abi::InitCall>()) {
+    if n > 0 && !out_ok(inits, n * core::mem::size_of::<nt_abi::InitCall>()) {
         return status::ACCESS_VIOLATION;
     }
     for (i, (routine, module)) in calls.iter().take(n).enumerate() {
-        unsafe { *((inits as *mut nt_abi::InitCall).add(i)) = nt_abi::InitCall { routine: *routine, module: *module } };
+        unsafe { (inits as *mut nt_abi::InitCall).add(i).write_unaligned(nt_abi::InitCall { routine: *routine, module: *module }) };
     }
     unsafe {
-        *(base_out as *mut u64) = base;
-        *(count_out as *mut u32) = n as u32;
+        (base_out as *mut u64).write_unaligned(base);
+        (count_out as *mut u32).write_unaligned(n as u32);
     }
     // VirtualAlloc must not hand out what was just mapped.
     let mut vad = proc.vad.lock();
@@ -888,14 +976,14 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
 
 /// VEIL_GET_PROC_ADDRESS(module_base, name* or ordinal, address_out*).
 fn get_proc_address(proc: &Process, base: u64, name: u64, out: u64) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let symbol = if name < 0x10000 {
         None
     } else {
         match crate::mm::memory::user_cstr_len(name, 256) {
-            Some(n) => Some(alloc::string::String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(name as *const u8, n) }).into_owned()),
+            Some(n) => Some(alloc::string::String::from_utf8_lossy(unsafe { crate::arch::usercopy::bytes(name, n) }).into_owned()),
             None => return status::ACCESS_VIOLATION,
         }
     };
@@ -910,7 +998,7 @@ fn get_proc_address(proc: &Process, base: u64, name: u64, out: u64) -> NtStatus 
             if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
                 crate::trace_println!("[MODULES] pid {}: GetProcAddress({:#x}, {}) = {:#x}", proc.pid, base, symbol.as_deref().unwrap_or("#"), addr);
             }
-            unsafe { *(out as *mut u64) = addr };
+            unsafe { (out as *mut u64).write_unaligned(addr) };
             status::SUCCESS
         }
         None => {

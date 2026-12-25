@@ -14,7 +14,7 @@ use nt_abi::{status, NtStatus};
 use crate::nt::conbuf::Cell;
 use crate::nt::console::{BufferObj, Console, InputRecord};
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 
@@ -91,7 +91,7 @@ fn put<T: Copy>(p: u64, v: T) -> Result<(), NtStatus> {
     if p == 0 {
         return Ok(());
     }
-    if !ptr_ok(p, core::mem::size_of::<T>()) {
+    if !out_ok(p, core::mem::size_of::<T>()) {
         return Err(status::ACCESS_VIOLATION);
     }
     unsafe { core::ptr::write_unaligned(p as *mut T, v) };
@@ -200,7 +200,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             }
             let start = y * s.width + x;
             let n = (b as usize).min(s.cells.len() - start);
-            if n > 0 && !ptr_ok(a, n * 2) {
+            if !(if op == OP_WRITE_CELLS { ptr_ok(a, n * 2) } else { out_ok(a, n * 2) }) {
                 return Err(status::ACCESS_VIOLATION);
             }
             for i in 0..n {
@@ -209,8 +209,9 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 match (op == OP_WRITE_CELLS, attrs) {
                     (true, false) => cell.ch = unsafe { core::ptr::read_unaligned(p) } as u32,
                     (true, true) => cell.attr = unsafe { core::ptr::read_unaligned(p) },
-                    (false, false) => unsafe { core::ptr::write_unaligned(p, cell.utf16()) },
-                    (false, true) => unsafe { core::ptr::write_unaligned(p, cell.attr) },
+                    // (By usercopy: a fault here would leave the console locked.)
+                    (false, false) => _ = crate::arch::usercopy::put(p as u64, cell.utf16()),
+                    (false, true) => _ = crate::arch::usercopy::put(p as u64, cell.attr),
                 }
             }
             drop(s);
@@ -250,7 +251,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             let con = input(proc, h)?;
             let peek = d & 1 != 0;
             let wait = d & 2 == 0;
-            if b > 0 && !ptr_ok(a, b as usize * 20) {
+            if b > 0 && !out_ok(a, b as usize * 20) {
                 return Err(status::ACCESS_VIOLATION);
             }
             let records = loop {
@@ -354,7 +355,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             if w == 0 || hgt == 0 {
                 return Err(status::INVALID_PARAMETER);
             }
-            if !ptr_ok(c, 8) {
+            if !out_ok(c, 8) {
                 return Err(status::ACCESS_VIOLATION);
             }
             let input = pipe_end(proc, h, false)?;
@@ -417,7 +418,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             if proc.current_console().is_some() {
                 return Err(status::ACCESS_DENIED);
             }
-            if !ptr_ok(a, 8) || !ptr_ok(b, 8) {
+            if !out_ok(a, 8) || !out_ok(b, 8) {
                 return Err(status::ACCESS_VIOLATION);
             }
             let con = Console::new(proc.pid);
@@ -469,10 +470,10 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             let con = proc.current_console().ok_or(status::INVALID_HANDLE)?;
             let t = con.title.lock().clone();
             let n = t.len().min(b as usize);
-            if n > 0 && !ptr_ok(a, n * 2) {
+            if n > 0 && !out_ok(a, n * 2) {
                 return Err(status::ACCESS_VIOLATION);
             }
-            unsafe { core::ptr::copy_nonoverlapping(t.as_ptr(), a as *mut u16, n) };
+            unsafe { crate::arch::usercopy::put_list(a, &t[..n]) };
             put(c, t.len() as u32)
         }
         OP_SET_TITLE => {
@@ -487,7 +488,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
         // (h, units*, capacity, read*): ReadConsole, waiting for text.
         OP_READ_TEXT => {
             let con = input(proc, h)?;
-            if b > 0 && !ptr_ok(a, b as usize * 2) {
+            if b > 0 && !out_ok(a, b as usize * 2) {
                 return Err(status::ACCESS_VIOLATION);
             }
             let text = loop {
@@ -500,7 +501,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 crate::exec::loader::kill_if_requested();
                 crate::nt::syscalls::wait_a_little();
             };
-            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), a as *mut u16, text.len()) };
+            unsafe { crate::arch::usercopy::put_list(a, &text) };
             put(c, text.len() as u32)
         }
         // WriteConsoleOutput / ReadConsoleOutput: (h, CHAR_INFO*, size coord, from coord, SMALL_RECT* in/out)
@@ -508,7 +509,8 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             let buf = output(proc, h)?;
             let (bw, bh) = coord(b);
             let (fx, fy) = coord(c);
-            if !ptr_ok(d, 8) || !ptr_ok(a, bw * bh * 4) {
+            let cells = if op == OP_WRITE_BLOCK { ptr_ok(a, bw * bh * 4) } else { out_ok(a, bw * bh * 4) };
+            if !out_ok(d, 8) || !cells {
                 return Err(status::ACCESS_VIOLATION);
             }
             let r: [i16; 4] = unsafe { core::ptr::read_unaligned(d as *const [i16; 4]) };
@@ -528,10 +530,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                         s.cells[y * w + x] = Cell { ch: ch as u32, attr, bold: false };
                     } else {
                         let cell = s.cells[y * s.width + x];
-                        unsafe {
-                            core::ptr::write_unaligned(p, cell.utf16());
-                            core::ptr::write_unaligned(p.add(1), cell.attr);
-                        }
+                        crate::arch::usercopy::put(p as u64, [cell.utf16(), cell.attr]);
                     }
                 }
             }

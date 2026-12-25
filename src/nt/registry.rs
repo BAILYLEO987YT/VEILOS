@@ -14,7 +14,7 @@ use nt_abi::reg::{self, RegCall};
 use nt_abi::NtStatus;
 use spin::Mutex;
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 
 const FILE: &str = "/etc/registry.dat";
 const MAGIC: &[u8; 5] = b"VREG1";
@@ -407,7 +407,7 @@ fn read_str(p: u64, n: u32) -> Option<Vec<u16>> {
     if n as usize > MAX_NAME || !ptr_ok(p, n as usize * 2) {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts(p as *const u16, n as usize) }.to_vec())
+    Some(unsafe { crate::arch::usercopy::list(p, n as usize) })
 }
 
 fn write_name(c: &mut RegCall, name: &[u16]) -> i32 {
@@ -419,12 +419,12 @@ fn write_name(c: &mut RegCall, name: &[u16]) -> i32 {
     if (c.out_name_cap as usize) <= name.len() {
         return ERROR_MORE_DATA;
     }
-    if !ptr_ok(c.out_name, (name.len() + 1) * 2) {
+    if !out_ok(c.out_name, (name.len() + 1) * 2) {
         return ERROR_NOACCESS;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(name.as_ptr(), c.out_name as *mut u16, name.len());
-        *(c.out_name as *mut u16).add(name.len()) = 0;
+        crate::arch::usercopy::put_list(c.out_name, name);
+        (c.out_name as *mut u16).add(name.len()).write_unaligned(0);
     }
     ERROR_SUCCESS
 }
@@ -439,20 +439,24 @@ fn write_data(c: &mut RegCall, kind: u32, data: &[u8]) -> i32 {
     if room < data.len() {
         return ERROR_MORE_DATA;
     }
-    if !ptr_ok(c.data, data.len()) {
+    if !out_ok(c.data, data.len()) {
         return ERROR_NOACCESS;
     }
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), c.data as *mut u8, data.len()) };
     ERROR_SUCCESS
 }
 
+/// Whether the calling program may look at (or, the second, change) a key:
+/// the first says if it's the user's own or the machine's.
+pub type Allowed<'a> = &'a dyn Fn(bool, bool) -> bool;
+
 /// VEIL_REG(call*): a Win32 error code.
-pub fn call(pid: u32, p: u64) -> NtStatus {
-    if !ptr_ok(p, core::mem::size_of::<RegCall>()) {
+pub fn call(pid: u32, p: u64, allowed: Allowed) -> NtStatus {
+    if !out_ok(p, core::mem::size_of::<RegCall>()) {
         return ERROR_NOACCESS;
     }
     let mut c = unsafe { core::ptr::read_unaligned(p as *const RegCall) };
-    let r = run(pid, &mut c);
+    let r = run(pid, &mut c, allowed);
     unsafe { core::ptr::write_unaligned(p as *mut RegCall, c) };
     r
 }
@@ -462,7 +466,7 @@ fn changed() {
     CHANGED_AT.store(crate::arch::time::now_ms(), Ordering::Relaxed);
 }
 
-fn run(pid: u32, c: &mut RegCall) -> i32 {
+fn run(pid: u32, c: &mut RegCall, allowed: Allowed) -> i32 {
     let mut guard = REGISTRY.lock();
     if guard.is_none() {
         *guard = Some(Registry { root: load(), handles: BTreeMap::new() });
@@ -482,6 +486,24 @@ fn run(pid: u32, c: &mut RegCall) -> i32 {
     }
     let Some(base) = key_path(r, pid, c.key) else { return ERROR_INVALID_HANDLE };
     let Some(name) = read_str(c.name, c.name_len) else { return ERROR_NOACCESS };
+    // A sandbox's token (security/token.rs) is asked about at each call, not
+    // only as a key is opened: a handle here doesn't say what it's for.
+    if c.op != reg::FLUSH {
+        let mut path = base.clone();
+        if matches!(c.op, reg::OPEN | reg::CREATE | reg::DELETE_KEY | reg::RENAME) {
+            path.extend(split(&name));
+        }
+        user_alias(&mut path);
+        let own = path.first().is_some_and(|hive| same(hive, &w("HKU")));
+        let write = match c.op {
+            reg::CREATE => r.root.walk(&path).is_none(),
+            reg::SET_VALUE | reg::DELETE_VALUE | reg::DELETE_KEY | reg::RENAME => true,
+            _ => false,
+        };
+        if !allowed(own, write) {
+            return ERROR_ACCESS_DENIED;
+        }
+    }
     match c.op {
         reg::OPEN | reg::CREATE => {
             let mut path = base;

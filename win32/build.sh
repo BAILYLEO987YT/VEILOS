@@ -30,13 +30,13 @@ link_dll() { next_base; lld /nologo /Brepro /DLL /NOENTRY /NODEFAULTLIB /MACHINE
 OUT=target/x86_64-pc-windows-msvc/release
 # Each DLL's preferred base, so it's at the same address in every process (the
 # MSYS2 runtime relies on that, as on Windows): 16 MiB apart from 0x7E0000000000.
-# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F, dinput8 0x60, xinput1_4 0x61, d3d10 0x62, dwrite 0x63, mmdevapi 0x64 and msctf 0x65 (their build.rs), secur32 0x0A, and the
+# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F, dinput8 0x60, xinput1_4 0x61, d3d10 0x62, dwrite 0x63, mmdevapi 0x64, msctf 0x65 and dsound 0x66 (their build.rs), secur32 0x0A, and the
 # ones made here count on from 0x10.
 BASE_N=16
 next_base() { BASE=$(printf '0x%x' $((0x7E0000000000 + BASE_N * 0x1000000))); BASE_N=$((BASE_N + 1)); }
 cargo build --release
 # veil.dll is the native app ABI (NATIVE_ABI_DESIGN.md), not a Windows DLL.
-for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm mmdevapi msctf d3d9 d3d11 d3d10 dinput8 xinput1_4 dwrite veil; do
+for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm mmdevapi dsound msctf d3d9 d3d11 d3d10 dinput8 xinput1_4 dwrite veil; do
     cp "$OUT/$dll.dll" "$SYSTEM/$dll.dll"
 done
 
@@ -82,7 +82,7 @@ unsup() {
 }
 # advapi32.dll: the registry, tokens, ETW and the rest kernel32 implements.
 # Not kept: adding to an ACL in place, services, LSA (claude.exe's sandbox).
-EXTRA="$(unsup VeilCryptUnsupported ChangeServiceConfigW EnumServicesStatusExW QueryServiceStatusEx ImpersonateLoggedOnUser PerfCreateInstance AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW       GetKernelObjectSecurity ImpersonateAnonymousToken LookupAccountNameW SetKernelObjectSecurity     SetSecurityDescriptorControl AccessCheck AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW SetFileSecurityW SetThreadToken SetTokenInformation QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
+EXTRA="$(unsup VeilCryptUnsupported ChangeServiceConfigW EnumServicesStatusExW QueryServiceStatusEx PerfCreateInstance AddAccessAllowedAce AddAccessAllowedAceEx AddAccessDeniedAceEx AddAce     ConvertSecurityDescriptorToStringSecurityDescriptorW CreateProcessWithLogonW        ImpersonateAnonymousToken LookupAccountNameW      SetSecurityDescriptorControl  AddConditionalAce AllocateLocallyUniqueId CreateProcessWithTokenW CryptGetProvParam CryptSetHashParam CryptSignHashW DeregisterEventSource RegisterEventSourceA ReportEventA ImpersonateNamedPipeClient LogonUserW    QueryServiceConfigW QueryServiceStatus     CloseServiceHandle SaferiIsExecutableFileType OpenSCManagerW OpenServiceW)
 $(unsup VeilErrorNotSupported NotifyServiceStatusChangeW SetEntriesInAclA EnumerateTraceGuids PerfDeleteInstance PerfSetCounterRefValue PerfSetCounterSetInfo PerfStartProviderEx PerfStopProvider)
 $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaNtStatusToWinError=kernel32.LsaNtStatusToWinError
@@ -90,8 +90,8 @@ $(unsup VeilCngUnsupported LsaAddAccountRights LsaRemoveAccountRights)
     LsaClose=kernel32.LsaClose
     LsaQueryInformationPolicy=kernel32.LsaQueryInformationPolicy
     LsaFreeMemory=kernel32.LsaFreeMemory
-" fwd advapi32.dll DeleteAce GetSidIdentifierAuthority IsTokenRestricted CreateRestrictedToken DuplicateTokenEx CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom \
-    CryptCreateHash CryptHashData CryptGetHashParam CryptDestroyHash CreateProcessAsUserW DecryptFileW DuplicateEncryptionInfoFile GetFileSecurityW     GetSecurityDescriptorOwner GetTokenInformation GetUserNameA GetUserNameW IsTextUnicode OpenProcessToken     OpenThreadToken RevertToSelf AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA LookupAccountSidW InitializeAcl \
+" fwd advapi32.dll DeleteAce GetSidIdentifierAuthority IsTokenRestricted CreateRestrictedToken DuplicateTokenEx CredWriteW CredReadW CredEnumerateW CredDeleteW CredFree CredGetSessionTypes CryptImportKey CryptEncrypt CryptDestroyKey IsValidSid GetLengthSid EqualSid CopySid AllocateAndInitializeSid FreeSid IsWellKnownSid CheckTokenMembership ConvertSidToStringSidA ConvertSidToStringSidW SystemFunction036 CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom DuplicateToken SetTokenInformation SetThreadToken ImpersonateLoggedOnUser ImpersonateSelf AccessCheck \
+    CryptCreateHash CryptHashData CryptGetHashParam CryptDestroyHash CreateProcessAsUserW DecryptFileW DuplicateEncryptionInfoFile GetFileSecurityW     GetSecurityDescriptorOwner GetTokenInformation GetUserNameA GetUserNameW IsTextUnicode OpenProcessToken     OpenThreadToken RevertToSelf AdjustTokenPrivileges LookupPrivilegeValueW LookupPrivilegeValueA LookupAccountSidW InitializeAcl SetFileSecurityW GetKernelObjectSecurity SetKernelObjectSecurity \
     InitializeSecurityDescriptor IsValidAcl GetAce GetAclInformation AddMandatoryAce BuildTrusteeWithSidW BuildExplicitAccessWithNameW BuildSecurityDescriptorW SetEntriesInAclW RegDisablePredefinedCache \
     IsValidSecurityDescriptor GetSecurityDescriptorControl GetSecurityDescriptorDacl \
     GetSecurityDescriptorGroup GetSecurityDescriptorSacl SetSecurityDescriptorDacl SetSecurityDescriptorGroup \
@@ -162,8 +162,8 @@ printf 'LIBRARY wtsapi32.dll\nEXPORTS\n    WTSFreeMemory=kernel32.VeilNothingToF
 fwd_link wtsapi32.dll
 EXTRA="$(unsup VeilCryptUnsupported DeleteProfileW CreateEnvironmentBlock DestroyEnvironmentBlock EnterCriticalPolicySection LeaveCriticalPolicySection \
     RegisterGPNotification UnregisterGPNotification)
-$(unsup VeilHresultNotImpl CreateAppContainerProfile DeriveAppContainerSidFromAppContainerName)
-" fwd userenv.dll GetUserProfileDirectoryW GetProfileType
+$(unsup VeilHresultNotImpl CreateAppContainerProfile)
+" fwd userenv.dll GetUserProfileDirectoryW GetProfileType DeriveAppContainerSidFromAppContainerName
 # A DLL of one-jump thunks, for exports that must keep Windows' ordinals
 # (lld numbers forwarded exports itself): thunk_dll OUT IMPORT_LIB name:ordinal...
 # A function without one is numbered from 5001, which no Windows DLL uses.

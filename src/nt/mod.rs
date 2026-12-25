@@ -30,6 +30,7 @@ pub mod socket;
 pub mod sockio;
 pub mod sound;
 pub mod subsystem;
+pub mod suspend;
 pub mod syscalls;
 pub mod sysprof;
 pub mod thread;

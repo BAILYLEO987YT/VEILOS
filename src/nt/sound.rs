@@ -1,14 +1,14 @@
 // -----| Sound streams for Win32 programs |-----
 //
 // VEIL_SOUND(op, a, b, c): what winmm.dll (waveOut, PlaySound),
-// mmdevapi.dll (WASAPI) and kernel32's Beep stand on. A stream is a handle object; closing its last
-// handle (or the process ending) takes it out of the mixer (audio.rs).
+// mmdevapi.dll (WASAPI), dsound.dll and kernel32's Beep stand on. A stream
+// is a handle object; closing its last handle (or the process ending) takes it out of the mixer (audio.rs).
 
 use alloc::sync::Arc;
 
 use nt_abi::{status, NtStatus};
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 
@@ -70,20 +70,20 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             if !crate::drivers::audio::present() {
                 return NO_DEVICE;
             }
-            if !ptr_ok(c, 8) {
+            if !out_ok(c, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let Some(s) = crate::drivers::audio::open_stream(a as u32, (b & 0xFF) as u16, ((b >> 8) & 0xFF) as u16, (b >> 32) as u32) else {
                 return status::INVALID_PARAMETER;
             };
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Sound(Arc::new(SoundHandle(s))), 0x001F_0003, 0);
-            unsafe { *(c as *mut u64) = h as u64 };
+            unsafe { (c as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         // Write: a = stream, b = SoundWrite*.
         1 => {
             let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
-            if !ptr_ok(b, core::mem::size_of::<SoundWrite>()) {
+            if !out_ok(b, core::mem::size_of::<SoundWrite>()) {
                 return status::ACCESS_VIOLATION;
             }
             let mut w = unsafe { core::ptr::read_unaligned(b as *const SoundWrite) };
@@ -108,7 +108,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         // Info: a = stream, b = SoundInfo* out.
         2 => {
             let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
-            if !ptr_ok(b, core::mem::size_of::<SoundInfo>()) {
+            if !out_ok(b, core::mem::size_of::<SoundInfo>()) {
                 return status::ACCESS_VIOLATION;
             }
             let i = crate::drivers::audio::with_stream(&s.0, |st| SoundInfo {
@@ -120,24 +120,29 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             status::SUCCESS
         }
         // Control: a = stream, b = what, c = value. 0 pause, 1 resume,
-        // 2 flush the queue, 3 volume (c = left | right << 16, 0-0xFFFF).
+        // 2 flush the queue, 3 volume (c = left | right << 16, 0-0xFFFF),
+        // 4 rate (c = 100-200,000 a second).
         3 => {
             let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
-            crate::drivers::audio::with_stream(&s.0, |st| match b {
-                0 => st.paused = true,
-                1 => st.paused = false,
-                2 => st.flush(),
-                3 => {
-                    let g = |v: u64| -> i64 { let v = (v & 0xFFFF) as i64; if v == 0xFFFF { 0x10000 } else { v } };
-                    st.gain = [g(c), g(c >> 16)];
+            let ok = crate::drivers::audio::with_stream(&s.0, |st| {
+                match b {
+                    0 => st.paused = true,
+                    1 => st.paused = false,
+                    2 => st.flush(),
+                    3 => {
+                        let g = |v: u64| -> i64 { let v = (v & 0xFFFF) as i64; if v == 0xFFFF { 0x10000 } else { v } };
+                        st.gain = [g(c), g(c >> 16)];
+                    }
+                    4 => return u32::try_from(c).is_ok_and(|rate| st.set_rate(rate)),
+                    _ => return false,
                 }
-                _ => {}
+                true
             });
-            if b > 3 { status::INVALID_PARAMETER } else { status::SUCCESS }
+            if ok { status::SUCCESS } else { status::INVALID_PARAMETER }
         }
         // Device: a = SoundDevice* out.
         4 => {
-            if !ptr_ok(a, core::mem::size_of::<SoundDevice>()) {
+            if !out_ok(a, core::mem::size_of::<SoundDevice>()) {
                 return status::ACCESS_VIOLATION;
             }
             let d = SoundDevice { present: crate::drivers::audio::present() as u32, volume: crate::drivers::audio::get_volume() as u32 };
@@ -163,7 +168,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         // the device since the stream opened.
         6 => {
             let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
-            if !ptr_ok(b, 8) {
+            if !out_ok(b, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let n = crate::drivers::audio::heard(&s.0);

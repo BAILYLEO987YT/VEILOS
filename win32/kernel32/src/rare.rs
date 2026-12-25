@@ -288,11 +288,6 @@ pub extern "system" fn SetSystemTime(_time: *const u8) -> Bool {
     0
 }
 
-/// Changing another thread's registers isn't offered (threads can't be suspended yet).
-#[no_mangle]
-pub extern "system" fn SetThreadContext(_thread: Handle, _context: *const u8) -> Bool { unsupported() }
-
-
 // -----| what Cygwin loads from KernelBase by name |-----
 
 /// Interrupt time in 100 ns units, from the performance counter.
@@ -375,8 +370,6 @@ pub unsafe extern "system" fn IsWow64Process2(_p: Handle, process_machine: *mut 
 
 #[no_mangle]
 pub extern "system" fn ContinueDebugEvent(_pid: u32, _tid: u32, _status: u32) -> Bool { unsupported() }
-#[no_mangle]
-pub extern "system" fn ImpersonateLoggedOnUser(_token: Handle) -> Bool { unsupported() }
 #[no_mangle]
 pub extern "system" fn ImpersonateNamedPipeClient(_pipe: Handle) -> Bool { unsupported() }
 

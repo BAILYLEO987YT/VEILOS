@@ -1145,10 +1145,10 @@ pub fn dispatch_win32_user_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: 
             let hwnd = arg0 as u32;
             let title: alloc::string::String = if arg1 > 0x1000 {
                 // Read the null-terminated string from user memory (max 256 bytes).
-                let ptr = arg1 as *const u8;
+                let ptr = crate::arch::usercopy::User::<u8>::at(arg1);
                 let mut s = alloc::string::String::new();
                 for i in 0..256usize {
-                    let byte = unsafe { *ptr.add(i) };
+                    let byte = ptr.add(i).get();
                     if byte == 0 { break; }
                     s.push(byte as char);
                 }
@@ -1240,24 +1240,24 @@ pub fn dispatch_win32_user_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: 
             // loader::lock_guard, but validating up front means we never hit
             // that path for something this easy to check).
             let write_msg = |ptr: u64, m: &Msg| -> bool {
-                if !crate::mm::memory::user_ptr_ok(ptr, 0x2C) { return false; }
+                if !crate::mm::memory::user_ptr_writable(ptr, 0x2C) { return false; }
                 unsafe {
                     let b = ptr as *mut u8;
-                    *(b.add(0x00) as *mut u64) = m.hwnd as u64;
-                    *(b.add(0x08) as *mut u32) = m.message;
-                    *(b.add(0x0C) as *mut u32) = 0; // padding
-                    *(b.add(0x10) as *mut u64) = m.w_param;
-                    *(b.add(0x18) as *mut u64) = m.l_param as u64;
-                    *(b.add(0x20) as *mut u32) = m.time;
-                    *(b.add(0x24) as *mut i32) = m.pt_x;
-                    *(b.add(0x28) as *mut i32) = m.pt_y;
+                    (b.add(0x00) as *mut u64).write_unaligned(m.hwnd as u64);
+                    (b.add(0x08) as *mut u32).write_unaligned(m.message);
+                    (b.add(0x0C) as *mut u32).write_unaligned(0); // padding
+                    (b.add(0x10) as *mut u64).write_unaligned(m.w_param);
+                    (b.add(0x18) as *mut u64).write_unaligned(m.l_param as u64);
+                    (b.add(0x20) as *mut u32).write_unaligned(m.time);
+                    (b.add(0x24) as *mut i32).write_unaligned(m.pt_x);
+                    (b.add(0x28) as *mut i32).write_unaligned(m.pt_y);
                 }
                 true
             };
 
             // arg0 = lpMsg pointer (user-mode address of MSG struct)
             let msg_ptr = arg0;
-            if !crate::mm::memory::user_ptr_ok(msg_ptr, 0x2C) {
+            if !crate::mm::memory::user_ptr_writable(msg_ptr, 0x2C) {
                 crate::serial_println!("[WIN32] GetMessageA: bad lpMsg {:#X}", msg_ptr);
                 return STATUS_ACCESS_DENIED;
             }

@@ -524,6 +524,13 @@ fn formats() -> Vec<u32> {
 
 #[no_mangle]
 pub extern "system" fn OpenClipboard(hwnd: Hwnd) -> Bool {
+    // A sandbox that may not look at it would find it empty and fill a copy
+    // nobody else sees. (So for a job that keeps only reading from it, too.)
+    let mut n = 0u32;
+    if unsafe { VeilClipFormats(nt_abi::clip::CLIPBOARD, core::ptr::null_mut(), 0, &mut n) } == nt_abi::status::ACCESS_DENIED {
+        crate::set_error(5);
+        return 0;
+    }
     let mut c = CLIP.lock();
     if c.open.is_some() {
         crate::set_error(5);

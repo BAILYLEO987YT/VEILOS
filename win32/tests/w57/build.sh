@@ -6,9 +6,9 @@ set -e
 cd "$(dirname "$0")"
 OUT=../../../storage/tests
 mkdir -p build "$OUT"
-printf 'LIBRARY kernel32.dll\nEXPORTS\n GetStdHandle\n WriteFile\n ExitProcess\n GetCommandLineA\n GetModuleHandleA\n GetProcAddress\n AddVectoredExceptionHandler\n' > build/kernel32.def
-printf 'LIBRARY ntdll.dll\nEXPORTS\n NtAllocateVirtualMemory\n NtFreeVirtualMemory\n NtProtectVirtualMemory\n NtReadVirtualMemory\n NtWriteVirtualMemory\n NtCreateSection\n NtMapViewOfSection\n NtUnmapViewOfSection\n' > build/ntdll.def
+printf 'LIBRARY kernel32.dll\nEXPORTS\n GetStdHandle\n WriteFile\n ExitProcess\n GetCommandLineA\n GetModuleHandleA\n GetProcAddress\n AddVectoredExceptionHandler\n CreateFileW\n' > build/kernel32.def
+printf 'LIBRARY ntdll.dll\nEXPORTS\n NtAllocateVirtualMemory\n NtFreeVirtualMemory\n NtProtectVirtualMemory\n NtReadVirtualMemory\n NtWriteVirtualMemory\n NtCreateSection\n NtMapViewOfSection\n NtUnmapViewOfSection\n NtCreateEvent\n NtSetEvent\n NtQueryInformationProcess\n NtOpenProcess\n NtClose\n' > build/ntdll.def
 for d in kernel32 ntdll; do llvm-dlltool -m i386:x86-64 -d build/$d.def -l build/$d.lib; done
-clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -fno-builtin -c ptr1.c -o build/ptr1.obj
+clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -fno-builtin -fshort-wchar -c ptr1.c -o build/ptr1.obj
 lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/ptr1.exe build/ptr1.obj build/kernel32.lib build/ntdll.lib
 cp build/ptr1.exe "$OUT/"

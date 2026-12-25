@@ -1,3 +1,4 @@
+use crate::arch::usercopy::{self, User};
 use crate::println;
 use crate::nt::objects;
 use crate::nt::memory;
@@ -19,11 +20,6 @@ use crate::nt::win32_user;
 // calls Mapper::unmap() + TlbFlush on each page to remove the PTE.
 // ---------------------------------------------------------------------------
 
-use alloc::collections::BTreeMap;
-use spin::Mutex;
-
-static CRT_ALLOC_MAP: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
-
 /// Fetch a copy of the active process's NT environment (TEB/PEB/_initterm
 /// trampoline addresses, __argc/__argv data pointers).
 ///
@@ -42,47 +38,45 @@ fn active_nt_env() -> crate::exec::loader::NtEnv {
         .unwrap_or_default()
 }
 
-/// Record a new CRT allocation so free() can find its page count.
-fn crt_track_alloc(base: u64, num_pages: usize) {
-    CRT_ALLOC_MAP.lock().insert(base, num_pages);
+/// Zeroed memory for the calling program, from its own address space's account
+/// (nt/memory.rs), which has the commit limit and gives it all back when the
+/// program ends. 0 if there's none.
+fn give_memory(addr: u64, size: u64, kind: u32, protect: u32) -> u64 {
+    let Some(p) = crate::sched::process::syscall_process() else { return 0 };
+    if size == 0 || size > usize::MAX as u64 >> 1 { return 0; }
+    p.vad.lock().virtual_alloc(addr, size as usize, kind, protect).unwrap_or(0)
 }
 
-/// Unmap and de-register a CRT allocation.  Returns true if the address was
-/// found in the tracker (i.e. it was a valid live allocation).
-fn crt_free(base: u64) -> bool {
-    let num_pages = match CRT_ALLOC_MAP.lock().remove(&base) {
-        Some(n) => n,
-        None    => return false, // not a tracked CRT allocation — ignore
-    };
+/// What `give_memory` gave: reserved and committed, to read and write.
+fn give_block(size: u64) -> u64 {
+    give_memory(0, size, memory::MEM_RESERVE | memory::MEM_COMMIT, objects::PAGE_READWRITE)
+}
 
-    if num_pages == 0 || base < 0x1000 { return true; }
-
-    unsafe {
-        use x86_64::structures::paging::{Mapper, Page};
-        use x86_64::VirtAddr;
-
-        let mut mapper = crate::mm::memory::get_mapper();
-
-        for i in 0..num_pages {
-            let vaddr = VirtAddr::new(base + i as u64 * 4096);
-            let page  = Page::<x86_64::structures::paging::Size4KiB>::containing_address(vaddr);
-
-            // Zero the page contents before unmapping so physical frames
-            // can't be read through a future alias (defensive scrubbing).
-            core::ptr::write_bytes(vaddr.as_mut_ptr::<u8>(), 0, 4096);
-
-            // Remove the PTE.  unmap() returns the frame + flush token;
-            // we flush immediately and let the frame stay in the bump
-            // allocator's used-but-unmapped pool (no deallocate_frame).
-            if let Ok((_frame, flush)) = mapper.unmap(page) {
-                flush.flush();
-            }
-        }
+/// Take a block back. One that isn't the program's is left alone.
+fn take_block(addr: u64) {
+    const MEM_RELEASE: u32 = 0x8000;
+    if let Some(p) = crate::sched::process::syscall_process().filter(|_| addr != 0) {
+        let _ = p.vad.lock().virtual_free(addr, 0, MEM_RELEASE);
     }
-    // The program's other threads, on other CPUs, may still have the pages
-    // in their TLBs; the range can be handed out again once they've flushed.
-    let _ = crate::mm::address_space::flush_everywhere(crate::mm::address_space::active());
-    true
+}
+
+/// A block of `size` bytes with what was in the one at `addr` (0: none), which
+/// is taken back; the same one if it has room. 0: there's none, and the old
+/// one is as it was.
+fn resize_block(addr: u64, size: u64) -> u64 {
+    if addr == 0 { return give_block(size); }
+    let Some(p) = crate::sched::process::syscall_process() else { return 0 };
+    let old = match p.vad.lock().virtual_query(addr) {
+        Some(m) if m.allocation_base == addr => m.region_size as u64,
+        _ => return 0,
+    };
+    if size <= old { return addr; }
+    let new = give_block(size);
+    if new != 0 {
+        usercopy::copy(new, addr, old as usize);
+        take_block(addr);
+    }
+    new
 }
 
 // -----| subsystem personalities |-----
@@ -162,29 +156,10 @@ fn native_call_without_manifest(id: u64) -> u64 {
     veil_abi::status::DENIED as u64
 }
 
-/// Allocate a zeroed page for a threadpool object stub.
-/// Returns a pointer to 4096 zeroed bytes so callers can safely
-/// read/write any field offset without faulting.
+/// A zeroed page for a threadpool object that isn't one: its caller may read
+/// and write any field of it.
 fn tpool_alloc() -> u64 {
-    static TPOOL_BUMP: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0xB_0000_0000);
-    let addr = TPOOL_BUMP.fetch_add(0x2000, core::sync::atomic::Ordering::Relaxed); // 4K obj + 4K guard
-    let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-    let mut fa = crate::mm::memory::GlobalFrameAllocator;
-    let page = x86_64::structures::paging::Page::containing_address(
-        x86_64::VirtAddr::new(addr));
-    if let Some(frame) = crate::mm::memory::allocate_frame() {
-        crate::mm::memory::map_page(page, frame,
-            x86_64::structures::paging::PageTableFlags::PRESENT |
-            x86_64::structures::paging::PageTableFlags::WRITABLE |
-            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-            x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
-            &mut mapper, &mut fa);
-        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, 4096); }
-        addr
-    } else {
-        0
-    }
+    give_block(4096)
 }
 
 /// An OutputDebugString argument: ASCII, or UTF-16 if its second byte is 0.
@@ -251,6 +226,16 @@ impl Subsystem for WindowsSubsystem {
 
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
 
+        // A sandbox has only ntdll's calls (security/token.rs, `gate`), and
+        // the one that ends it for calling a function nothing provides.
+        let missing = (crate::exec::modules::UNRESOLVED_SYSCALL_BASE..crate::exec::modules::UNRESOLVED_SYSCALL_BASE + 0x0100_0000).contains(&id);
+        if !missing && !crate::nt::syscalls::handles(id) {
+            if let Some(p) = crate::sched::process::syscall_process().filter(|p| crate::security::token::confined(p)) {
+                crate::security::token::refused(p, &alloc::format!("system call {:#x}", id));
+                return nt_abi::status::ACCESS_DENIED as u32 as u64;
+            }
+        }
+
         // ---- The native calls (veil.dll), through the bridge ----
         if veil_abi::is_veil_call(id) {
             return match &self.bridge {
@@ -267,6 +252,19 @@ impl Subsystem for WindowsSubsystem {
         // ---- An import nothing provides (modules.rs stub) ----
         if (crate::exec::modules::UNRESOLVED_SYSCALL_BASE..crate::exec::modules::UNRESOLVED_SYSCALL_BASE + 0x0100_0000).contains(&id) {
             return missing_call(id);
+        }
+
+        // ---- The older calls, by number ----
+        // A program has those of the built-in functions it's linked to. The
+        // rest were for what the real DLLs do now, and trusted what they were
+        // given: `memcpy` was one (win32/tests/w69).
+        match crate::sched::process::syscall_process() {
+            Some(p) if crate::exec::modules::links_builtin(p, id) => {}
+            Some(p) => {
+                crate::security::token::refused(p, &alloc::format!("system call {:#x}", id));
+                return nt_abi::status::ACCESS_DENIED as u32 as u64;
+            }
+            None => return nt_abi::status::ACCESS_DENIED as u32 as u64,
         }
 
         // ---- Anti-Cheat compatibility layer (Phase 14) ----
@@ -368,84 +366,18 @@ impl Subsystem for WindowsSubsystem {
             // --- Memory Management ---
             0x1010 => {
                 // VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)
-                let size = arg1 as usize;
-                if size == 0 { return 0; }
-                // An address the program chose: never the kernel's.
-                if arg0 != 0 && !crate::nt::memory::user_may_map(arg0, size) { return 0; }
-                let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-                let mut fa     = crate::mm::memory::GlobalFrameAllocator;
-                let num_pages = core::cmp::max((size + 4095) / 4096, 1);
-                // Was `static mut` — a plain global bumped without
-                // synchronisation.  Two CPUs (or two threads on this core, if
-                // preemption is ever added) calling VirtualAlloc concurrently
-                // could hand out the same address twice.  This never freed
-                // address space either (matching real VirtualAlloc's model of
-                // reserve+commit is a bigger job than the current bug hunt),
-                // but it is at least now safe to call from more than one place.
-                static VALLOC_PTR: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0x9_0000_0000);
-                let addr = if arg0 != 0 {
-                    arg0
-                } else {
-                    VALLOC_PTR.fetch_add(
-                        (num_pages as u64 * 4096) + 4096,
-                        core::sync::atomic::Ordering::Relaxed,
-                    )
-                };
-                // Always writable (this path never could change protection),
-                // executable only for a PAGE_EXECUTE_* protection (DEP).
-                let mut flags = x86_64::structures::paging::PageTableFlags::PRESENT
-                    | x86_64::structures::paging::PageTableFlags::WRITABLE
-                    | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
-                if !matches!(arg3 as u32 & 0xFF, 0x10 | 0x20 | 0x40 | 0x80) {
-                    flags |= x86_64::structures::paging::PageTableFlags::NO_EXECUTE;
-                }
-                for i in 0..num_pages {
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(addr + (i as u64 * 4096)));
-                    if let Some(frame) = crate::mm::memory::allocate_frame() {
-                        crate::mm::memory::map_page(page, frame, flags, &mut mapper, &mut fa);
-                    } else { return 0; }
-                }
-                // Zero the allocated memory (MEM_COMMIT zeroes pages)
-                unsafe { core::ptr::write_bytes(addr as *mut u8, 0, num_pages * 4096); }
-                addr
+                // (Committing what isn't reserved, at no address, reserves it.)
+                let kind = arg2 as u32 | if arg0 == 0 { memory::MEM_RESERVE } else { 0 };
+                give_memory(arg0, arg1, kind, arg3 as u32)
             }
             0x1011 => memory::dispatch_nt_memory_syscall(0x001E, arg0, arg1, arg2, 0),
             0x1012 => memory::dispatch_nt_memory_syscall(0x0050, arg0, arg1, arg2, 0),
             0x1013 => {
                 // HeapAlloc(hHeap, dwFlags, dwBytes)
-                // Route through same allocator as malloc
-                let size = arg2 as usize;
-                if size == 0 { return 0; }
-                let flags = arg1 as u32;
-                let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-                let mut fa     = crate::mm::memory::GlobalFrameAllocator;
-                let num_pages = core::cmp::max((size + 4095) / 4096, 1);
-                static HEAP_ALLOC_PTR: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0x9_8000_0000);
-                let addr = HEAP_ALLOC_PTR.fetch_add(
-                    (num_pages as u64 * 4096) + 4096,
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-                for i in 0..num_pages {
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(addr + (i as u64 * 4096)));
-                    if let Some(frame) = crate::mm::memory::allocate_frame() {
-                        crate::mm::memory::map_page(page, frame,
-                            x86_64::structures::paging::PageTableFlags::PRESENT |
-                            x86_64::structures::paging::PageTableFlags::WRITABLE |
-                            x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-                            x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
-                            &mut mapper, &mut fa);
-                    } else { return 0; }
-                }
-                // HEAP_ZERO_MEMORY flag = 0x08
-                if flags & 0x08 != 0 {
-                    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, num_pages * 4096); }
-                }
-                addr
+                give_block(arg2)
             }
+            // HeapFree(hHeap, dwFlags, lpMem)
+            0x1014 => { take_block(arg2); 1 }
 
             // --- Threading & Sync ---
             0x1020 => thread::dispatch_nt_thread_syscall(0x4B, arg0, arg1, arg2),
@@ -461,14 +393,12 @@ impl Subsystem for WindowsSubsystem {
             //   +0x20  SpinCount      (ULONG_PTR)
             0x1021 => {
                 if arg0 > 0x1000 {
-                    let cs = arg0 as *mut u64;
-                    unsafe {
-                        *cs.add(0) = 0xFFFF_FFFF_FFFF_FFFFu64; // DebugInfo = -1 (no debug)
-                        *cs.add(1) = 0x0000_0000_FFFF_FFFFu64; // LockCount=-1 | RecursionCount=0
-                        *cs.add(2) = 0u64;  // OwningThread = NULL
-                        *cs.add(3) = 0u64;  // LockSemaphore = NULL
-                        *cs.add(4) = 0u64;  // SpinCount = 0
-                    }
+                    let cs = User::<u64>::at(arg0);
+                    cs.add(0).put(0xFFFF_FFFF_FFFF_FFFFu64); // DebugInfo = -1 (no debug)
+                    cs.add(1).put(0x0000_0000_FFFF_FFFFu64); // LockCount=-1 | RecursionCount=0
+                    cs.add(2).put(0u64);  // OwningThread = NULL
+                    cs.add(3).put(0u64);  // LockSemaphore = NULL
+                    cs.add(4).put(0u64);  // SpinCount = 0
                 }
                 0
             }
@@ -476,11 +406,11 @@ impl Subsystem for WindowsSubsystem {
             // EnterCriticalSection — single-threaded: always succeeds immediately
             0x1022 => {
                 if arg0 > 0x1000 {
-                    unsafe {
+                    {
                         // Set LockCount to 0 (locked once) and OwningThread to our fake TID
-                        let cs = arg0 as *mut i32;
-                        *cs.add(2) = 0;   // LockCount = 0
-                        *cs.add(3) += 1;  // RecursionCount++
+                        let cs = User::<i32>::at(arg0);
+                        cs.add(2).put(0);   // LockCount = 0
+                        cs.add(3).put(cs.add(3).get().wrapping_add(1));  // RecursionCount++
                     }
                 }
                 0
@@ -488,12 +418,12 @@ impl Subsystem for WindowsSubsystem {
             // LeaveCriticalSection — single-threaded: always succeeds
             0x1023 => {
                 if arg0 > 0x1000 {
-                    unsafe {
-                        let cs = arg0 as *mut i32;
-                        *cs.add(3) -= 1;  // RecursionCount--
-                        if *cs.add(3) <= 0 {
-                            *cs.add(2) = -1; // LockCount back to -1 (unlocked)
-                            *cs.add(3) = 0;
+                    {
+                        let cs = User::<i32>::at(arg0);
+                        cs.add(3).put(cs.add(3).get().wrapping_sub(1));  // RecursionCount--
+                        if cs.add(3).get() <= 0 {
+                            cs.add(2).put(-1); // LockCount back to -1 (unlocked)
+                            cs.add(3).put(0);
                         }
                     }
                 }
@@ -506,7 +436,7 @@ impl Subsystem for WindowsSubsystem {
             // DeleteCriticalSection — zero the struct so stale pointers crash cleanly
             0x1025 => {
                 if arg0 > 0x1000 {
-                    unsafe { core::ptr::write_bytes(arg0 as *mut u8, 0, 40); }
+                    usercopy::fill(arg0, 0, 40);
                 }
                 0
             }
@@ -514,14 +444,12 @@ impl Subsystem for WindowsSubsystem {
             0x1086 => {
                 // Same as InitializeCriticalSection but with spin count (arg1)
                 if arg0 > 0x1000 {
-                    let cs = arg0 as *mut u64;
-                    unsafe {
-                        *cs.add(0) = 0xFFFF_FFFF_FFFF_FFFFu64;
-                        *cs.add(1) = 0x0000_0000_FFFF_FFFFu64;
-                        *cs.add(2) = 0u64;
-                        *cs.add(3) = 0u64;
-                        *cs.add(4) = arg1; // SpinCount
-                    }
+                    let cs = User::<u64>::at(arg0);
+                    cs.add(0).put(0xFFFF_FFFF_FFFF_FFFFu64);
+                    cs.add(1).put(0x0000_0000_FFFF_FFFFu64);
+                    cs.add(2).put(0u64);
+                    cs.add(3).put(0u64);
+                    cs.add(4).put(arg1); // SpinCount
                 }
                 1 // returns TRUE
             }
@@ -533,19 +461,15 @@ impl Subsystem for WindowsSubsystem {
             0x1032 => { 1 }  // DuplicateHandle → TRUE (stub, doesn't actually duplicate)
             0x1033 => { 1 }  // SetHandleInformation → TRUE
             0x1034 => { 1 }  // GetProcessHeap → fake heap handle (1)
-            0x1035 => {       // HeapReAlloc(heap, flags, ptr, size) — realloc via page alloc
-                // For now return the existing pointer unchanged (safe if size ≤ original).
-                // A real implementation would copy to a new region.
-                arg2  // Return original pointer
-            }
+            0x1035 => resize_block(arg2, arg3), // HeapReAlloc(heap, flags, ptr, size)
             // Error
             0x1040 => { 0 }  // GetLastError → 0 (ERROR_SUCCESS)
             0x1041 => { 0 }  // SetLastError → void, return 0
             0x1042 => {       // GetModuleFileNameW → write L"VEILAPP" to buffer
                 if arg1 > 0x1000 {
-                    let buf = arg1 as *mut u16;
+                    let buf = User::<u16>::at(arg1);
                     let name: &[u16] = &[b'V' as u16, b'E' as u16, b'I' as u16, b'L' as u16, 0];
-                    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len()); }
+                    buf.put_all(name);
                 }
                 4  // len
             }
@@ -557,11 +481,11 @@ impl Subsystem for WindowsSubsystem {
             // Time
             0x1050 => {       // QueryPerformanceCounter → write tick count to *arg0
                 let ticks = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-                if arg0 > 0x1000 { unsafe { *(arg0 as *mut u64) = ticks; } }
+                if arg0 > 0x1000 { User::<u64>::at(arg0).put(ticks); }
                 1  // TRUE
             }
             0x1051 => {       // QueryPerformanceFrequency → write 1_000_000 (1MHz) to *arg0
-                if arg0 > 0x1000 { unsafe { *(arg0 as *mut u64) = 1_000_000; } }
+                if arg0 > 0x1000 { User::<u64>::at(arg0).put(1_000_000); }
                 1
             }
             0x1052 => {       // GetSystemTimeAsFileTime → write FILETIME to *arg0
@@ -569,83 +493,53 @@ impl Subsystem for WindowsSubsystem {
                 // Approximate: use tick counter * 10000 (ms→100ns) + epoch offset.
                 let ticks = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
                 let filetime: u64 = 132_000_000_000_000_000u64 + ticks * 10_000;
-                if arg0 > 0x1000 { unsafe { *(arg0 as *mut u64) = filetime; } }
+                if arg0 > 0x1000 { User::<u64>::at(arg0).put(filetime); }
                 0
             }
             // String / encoding
             0x1060 => {       // WideCharToMultiByte — naive: copy low byte of each wchar
-                let src_w = arg1 as *const u16;
+                let src_w = User::<u16>::at(arg1);
                 let src_len = arg2 as usize;
-                let dst = arg3 as *mut u8;
+                let dst = User::<u8>::at(arg3);
                 let dst_len = {
                     // arg4 / arg5 passed on Windows stack — unreachable; use src_len
                     core::cmp::min(src_len, 256)
                 };
-                if src_w as u64 > 0x1000 && dst as u64 > 0x1000 {
+                if arg1 > 0x1000 && arg3 > 0x1000 {
                     for i in 0..dst_len {
-                        let wc = unsafe { *src_w.add(i) };
-                        unsafe { *dst.add(i) = (wc & 0xFF) as u8; }
+                        let wc = src_w.add(i).get();
+                        dst.add(i).put((wc & 0xFF) as u8);
                     }
                 }
                 dst_len as u64
             }
             0x1061 => {       // MultiByteToWideChar — naive: zero-extend each byte
-                let src = arg1 as *const u8;
+                let src = User::<u8>::at(arg1);
                 let src_len = arg2 as usize;
-                let dst_w = arg3 as *mut u16;
+                let dst_w = User::<u16>::at(arg3);
                 let out_len = core::cmp::min(src_len, 256);
-                if src as u64 > 0x1000 && dst_w as u64 > 0x1000 {
+                if arg1 > 0x1000 && arg3 > 0x1000 {
                     for i in 0..out_len {
-                        let b = unsafe { *src.add(i) };
-                        unsafe { *dst_w.add(i) = b as u16; }
+                        let b = src.add(i).get();
+                        dst_w.add(i).put(b as u16);
                     }
                 }
                 out_len as u64
             }
             0x1062 => {       // lstrlenW
                 if arg0 < 0x1000 { return 0; }
-                let ptr = arg0 as *const u16;
+                let ptr = User::<u16>::at(arg0);
                 let mut len = 0usize;
-                while len < 65535 && unsafe { *ptr.add(len) } != 0 { len += 1; }
+                while len < 65535 && ptr.add(len).get() != 0 { len += 1; }
                 len as u64
             }
             0x1063 => { 0 }  // CompareStringOrdinal → CSTR_EQUAL(2) or 0 stub
             0x1064 => { 0 }  // FormatMessageW → 0 (fail)
             // Global heap
             0x1070 => {       // GlobalAlloc(flags, size) — route through our malloc stub
-                let size = arg1 as usize;
-                if size == 0 { return 0; }
-                // Reuse 0x9001 (malloc) logic inline
-                let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-                let mut fa = crate::mm::memory::GlobalFrameAllocator;
-                let num_pages = (size + 4095) / 4096;
-                static GLOBAL_ALLOC_PTR: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0xA_0000_0000);
-                let addr = GLOBAL_ALLOC_PTR.fetch_add(
-                    (num_pages as u64 * 4096) + 4096,
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-                for i in 0..num_pages {
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(addr + i as u64 * 4096));
-                    let frame = match crate::mm::memory::allocate_frame() {
-                        Some(f) => f,
-                        None => { crate::serial_println!("[UCRT] GlobalAlloc: out of frames"); return 0; }
-                    };
-                    crate::mm::memory::map_page(page, frame,
-                        x86_64::structures::paging::PageTableFlags::PRESENT |
-                        x86_64::structures::paging::PageTableFlags::WRITABLE |
-                        x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-                        x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
-                        &mut mapper, &mut fa);
-                }
-                // Zero pages — frames contain physical memory leftovers.
-                if num_pages > 0 {
-                    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, num_pages * 4096); }
-                }
-                addr
+                give_block(arg1)
             }
-            0x1071 => { 1 }  // GlobalFree → NULL on success
+            0x1071 => { take_block(arg0); 0 }  // GlobalFree → NULL on success
             0x1072 => { arg0 }  // GlobalLock → return the pointer itself (no locking needed)
             0x1073 => { 1 }  // GlobalUnlock → TRUE
             0x1074 => { 4096 }  // GlobalSize → return 4096 as conservative estimate
@@ -676,17 +570,15 @@ impl Subsystem for WindowsSubsystem {
                 //  +0x24  dwProcessorType = 8664
                 //  +0x28  dwAllocationGranularity = 65536
                 if arg0 > 0x1000 {
-                    let p = arg0 as *mut u32;
-                    unsafe {
-                        *p.add(0)  = 9u32;          // PROCESSOR_ARCHITECTURE_AMD64 in low word
-                        *p.add(1)  = 4096u32;        // dwPageSize
-                        *(arg0 as *mut u64).add(1) = 0x10000u64;   // lpMinimumApplicationAddress
-                        *(arg0 as *mut u64).add(2) = 0x7FFF_FFFF_FFFFu64; // lpMaximumApplicationAddress
-                        *(arg0 as *mut u64).add(3) = 1u64;          // dwActiveProcessorMask
-                        *p.add(8)  = 1u32;           // dwNumberOfProcessors
-                        *p.add(9)  = 8664u32;        // dwProcessorType
-                        *p.add(10) = 65536u32;       // dwAllocationGranularity
-                    }
+                    let p = User::<u32>::at(arg0);
+                    p.add(0).put(9u32);          // PROCESSOR_ARCHITECTURE_AMD64 in low word
+                    p.add(1).put(4096u32);        // dwPageSize
+                    User::<u64>::at(arg0).add(1).put(0x10000u64);   // lpMinimumApplicationAddress
+                    User::<u64>::at(arg0).add(2).put(0x7FFF_FFFF_FFFFu64); // lpMaximumApplicationAddress
+                    User::<u64>::at(arg0).add(3).put(1u64);          // dwActiveProcessorMask
+                    p.add(8).put(1u32);           // dwNumberOfProcessors
+                    p.add(9).put(8664u32);        // dwProcessorType
+                    p.add(10).put(65536u32);       // dwAllocationGranularity
                 }
                 0
             }
@@ -726,37 +618,16 @@ impl Subsystem for WindowsSubsystem {
             // LMEM_FIXED=0, LMEM_ZEROINIT=0x40
             0x10F3 => {
                 // LocalAlloc(uFlags, uBytes) → ptr
-                let bytes = arg1;
-                if bytes == 0 { return 0; }
-                let layout_size = bytes.max(16); // minimum 16 bytes — avoid 1-byte alloc corruption
-                let ptr = crate::nt::memory::dispatch_nt_memory_syscall(0x0018, 0, layout_size, 0x3000, 0x04);
-                if ptr != 0 {
-                    // Always zero — physical frames may contain leftovers even after mapping
-                    let pages = ((layout_size as usize + 4095) / 4096).max(1);
-                    unsafe { core::ptr::write_bytes(ptr as *mut u8, 0, pages * 4096); }
-                }
-                ptr
+                give_block(arg1)
             }
             0x10F4 => {
                 // LocalFree(hMem) → NULL on success
-                if arg0 == 0 { return 0; }
-                crate::nt::memory::dispatch_nt_memory_syscall(0x001E, arg0, 0x8000, 0, 0);
+                take_block(arg0);
                 0 // NULL = success
             }
             0x10F5 => {
                 // LocalReAlloc(hMem, uBytes, uFlags)
-                let new_bytes = arg1.max(1);
-                let new_ptr = crate::nt::memory::dispatch_nt_memory_syscall(0x0018, 0, new_bytes, 0x3000, 0x40);
-                if new_ptr != 0 && arg0 != 0 {
-                    // Copy old data — we don't know the old size so copy min(new,old)
-                    unsafe {
-                        let src = arg0 as *const u8;
-                        let dst = new_ptr as *mut u8;
-                        core::ptr::copy_nonoverlapping(src, dst, new_bytes as usize);
-                    }
-                    crate::nt::memory::dispatch_nt_memory_syscall(0x001E, arg0, 0x8000, 0, 0);
-                }
-                new_ptr
+                resize_block(arg0, arg1.max(1))
             }
             0x10F6 => { arg0 }  // LocalLock → return ptr (fixed memory, no locking needed)
             0x10F7 => { 1 }     // LocalUnlock → TRUE
@@ -767,13 +638,11 @@ impl Subsystem for WindowsSubsystem {
             // Only cb (size) and dwFlags need plausible values.
             0x10F9 => {
                 if arg0 > 0x1000 {
-                    let ptr = arg0 as *mut u32;
-                    unsafe {
-                        // cb = sizeof(STARTUPINFOW) = 104 bytes (x64)
-                        *ptr = 104;
-                        // Zero the rest (dwFlags, wShowWindow, etc.)
-                        core::ptr::write_bytes(ptr.add(1) as *mut u8, 0, 100);
-                    }
+                    let ptr = User::<u32>::at(arg0);
+                    // cb = sizeof(STARTUPINFOW) = 104 bytes (x64)
+                    ptr.put(104);
+                    // Zero the rest (dwFlags, wShowWindow, etc.)
+                    ptr.add(1).cast::<[u32; 25]>().put([0; 25]);
                 }
                 0
             }
@@ -784,16 +653,15 @@ impl Subsystem for WindowsSubsystem {
             0x10FB => {
                 // WriteFile(hFile, lpBuffer, nNumberOfBytesPerWrite, lpBytesWritten, lpOverlapped)
                 let handle = arg0;
-                let buf_ptr = arg1 as *const u8;
+                let buf_ptr = User::<u8>::at(arg1);
                 let count   = arg2 as usize;
-                if (handle == 1 || handle == 0xFFFF_FFF5) && count > 0 && buf_ptr as u64 > 0x1000 {
+                if (handle == 1 || handle == 0xFFFF_FFF5) && count > 0 && arg1 > 0x1000 {
                     // StdOut / console — echo to serial
-                    let s = unsafe { core::slice::from_raw_parts(buf_ptr, count.min(1024)) };
-                    for &b in s {
-                        crate::serial_print!("{}", b as char);
+                    for i in 0..count.min(1024) {
+                        crate::serial_print!("{}", buf_ptr.add(i).get() as char);
                     }
                     if arg3 > 0x1000 {
-                        unsafe { *(arg3 as *mut u32) = count as u32; }
+                        User::<u32>::at(arg3).put(count as u32);
                     }
                     return count as u64;
                 }
@@ -811,28 +679,24 @@ impl Subsystem for WindowsSubsystem {
                 // GetLocalTime / GetSystemTime → write SYSTEMTIME to arg0
                 // SYSTEMTIME: wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds
                 if arg0 > 0x1000 {
-                    let ptr = arg0 as *mut u16;
-                    unsafe {
-                        *ptr.add(0) = 2025; // wYear
-                        *ptr.add(1) = 1;    // wMonth (January)
-                        *ptr.add(2) = 1;    // wDayOfWeek (Monday)
-                        *ptr.add(3) = 1;    // wDay
-                        *ptr.add(4) = 0;    // wHour
-                        *ptr.add(5) = 0;    // wMinute
-                        *ptr.add(6) = 0;    // wSecond
-                        *ptr.add(7) = 0;    // wMilliseconds
-                    }
+                    let ptr = User::<u16>::at(arg0);
+                    ptr.add(0).put(2025); // wYear
+                    ptr.add(1).put(1);    // wMonth (January)
+                    ptr.add(2).put(1);    // wDayOfWeek (Monday)
+                    ptr.add(3).put(1);    // wDay
+                    ptr.add(4).put(0);    // wHour
+                    ptr.add(5).put(0);    // wMinute
+                    ptr.add(6).put(0);    // wSecond
+                    ptr.add(7).put(0);    // wMilliseconds
                 }
                 0
             }
             0x1102 | 0x1103 => {
                 // GetDateFormatW / GetTimeFormatW → write "00:00" stub to output buffer
                 if arg3 > 0x1000 && arg2 > 0 {
-                    let out = arg3 as *mut u16;
+                    let out = User::<u16>::at(arg3);
                     let placeholder: &[u16] = &[b'0' as u16, b'0' as u16, b':' as u16, b'0' as u16, b'0' as u16, 0];
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(placeholder.as_ptr(), out, placeholder.len());
-                    }
+                    out.put_all(placeholder);
                     return placeholder.len() as u64 - 1; // chars written, not counting NUL
                 }
                 0
@@ -842,7 +706,7 @@ impl Subsystem for WindowsSubsystem {
                 // GetTempPathW → write L"C:\Temp\" to buffer
                 if arg1 > 0x1000 {
                     let path: &[u16] = &[b'C' as u16, b':' as u16, b'\\' as u16, b'T' as u16, b'e' as u16, b'm' as u16, b'p' as u16, b'\\' as u16, 0];
-                    unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), arg1 as *mut u16, path.len()); }
+                    User::<u16>::at(arg1).put_all(path);
                     return (path.len() - 1) as u64;
                 }
                 0
@@ -858,7 +722,7 @@ impl Subsystem for WindowsSubsystem {
             0x110E => { 1 }    // SetEndOfFile → TRUE
             0x110F => {
                 // GetFileSizeEx(hFile, lpFileSize) → write 0 to LARGE_INTEGER
-                if arg1 > 0x1000 { unsafe { *(arg1 as *mut u64) = 0; } }
+                if arg1 > 0x1000 { User::<u64>::at(arg1).put(0); }
                 1
             }
             0x1110 => { 1 }    // SetFilePointerEx → TRUE
@@ -897,7 +761,7 @@ impl Subsystem for WindowsSubsystem {
             0x111C => {
                 // InitializeThreadpoolEnvironment(pcbe) — zero the struct in-place
                 if arg0 > 0x1000 {
-                    unsafe { core::ptr::write_bytes(arg0 as *mut u8, 0, 64); }
+                    usercopy::fill(arg0, 0, 64);
                 }
                 0
             }
@@ -925,12 +789,12 @@ impl Subsystem for WindowsSubsystem {
             // Layout (x64 packed): hwnd@0(4), message@4(4), wParam@8(8), lParam@16(8), time@24(4), ptX@28(4), ptY@32(4)
             0x2005 => {
                 if arg0 > 0x1000 {
-                    let base = arg0 as *const u8;
-                    let (hwnd, message, wparam, lparam) = unsafe {
-                        let hwnd    = *(base.add(0x00) as *const u64) as u32;
-                        let message = *(base.add(0x08) as *const u32);
-                        let wparam  = *(base.add(0x10) as *const u64);
-                        let lparam  = *(base.add(0x18) as *const u64);
+                    let base = User::<u8>::at(arg0);
+                    let (hwnd, message, wparam, lparam) = {
+                        let hwnd    = base.add(0x00).cast::<u64>().get() as u32;
+                        let message = base.add(0x08).cast::<u32>().get();
+                        let wparam  = base.add(0x10).cast::<u64>().get();
+                        let lparam  = base.add(0x18).cast::<u64>().get();
                         (hwnd, message, wparam, lparam)
                     };
                     if crate::arch::interrupts::syscall_trace() {
@@ -1030,22 +894,22 @@ impl Subsystem for WindowsSubsystem {
                 let mut class_name_str = alloc::string::String::from("Win32Class");
 
                 if arg0 > 0x1000 {
-                    let base = arg0 as *const u8;
+                    let base = User::<u8>::at(arg0);
                     // Detect WNDCLASSEX vs WNDCLASS:
                     // 0x200A = RegisterClassEx, 0x200B = RegisterClass
                     let proc_offset: usize = if id == 0x200A { 0x10 } else { 0x08 };
                     let classname_offset: usize = if id == 0x200A { 0x48 } else { 0x40 };
 
-                    unsafe {
-                        wnd_proc = *(base.add(proc_offset) as *const u64);
+                    {
+                        wnd_proc = base.add(proc_offset).cast::<u64>().get();
 
                         // Read class name as wide string (null-terminated UTF-16)
-                        let name_ptr = *(base.add(classname_offset) as *const u64);
+                        let name_ptr = base.add(classname_offset).cast::<u64>().get();
                         if name_ptr > 0x1000 {
-                            let wstr = name_ptr as *const u16;
+                            let wstr = User::<u16>::at(name_ptr);
                             let mut s = alloc::string::String::new();
                             for i in 0..128 {
-                                let ch = *wstr.add(i);
+                                let ch = wstr.add(i).get();
                                 if ch == 0 { break; }
                                 s.push(char::from_u32(ch as u32).unwrap_or('?'));
                             }
@@ -1102,7 +966,7 @@ impl Subsystem for WindowsSubsystem {
                 // If caller provided a PAINTSTRUCT pointer, write the HDC into it
                 // (hdc is the first field at offset 0).
                 if arg1 > 0x1000 {
-                    unsafe { *(arg1 as *mut u64) = hdc; }
+                    User::<u64>::at(arg1).put(hdc);
                 }
                 hdc
             }
@@ -1111,7 +975,7 @@ impl Subsystem for WindowsSubsystem {
             0x200F => {
                 // Read hdc from PAINTSTRUCT (field 0) and release it.
                 if arg1 > 0x1000 {
-                    let hdc = unsafe { *(arg1 as *const u64) };
+                    let hdc = User::<u64>::at(arg1).get();
                     if hdc > 0 && hdc != 0x0DC0_FFEE {
                         win32_user::dispatch_win32_user_syscall(0x400D, arg0, hdc, 0, 0);
                     }
@@ -1131,13 +995,11 @@ impl Subsystem for WindowsSubsystem {
                         .find_window(arg0 as u32)
                         .map(|w| (w.w, w.h))
                         .unwrap_or((800, 600));
-                    let rect = arg1 as *mut i32;
-                    unsafe {
-                        *rect.add(0) = 0;
-                        *rect.add(1) = 0;
-                        *rect.add(2) = w as i32;
-                        *rect.add(3) = h as i32;
-                    }
+                    let rect = User::<i32>::at(arg1);
+                    rect.add(0).put(0);
+                    rect.add(1).put(0);
+                    rect.add(2).put(w as i32);
+                    rect.add(3).put(h as i32);
                 }
                 1
             }
@@ -1223,22 +1085,20 @@ impl Subsystem for WindowsSubsystem {
             // Only the first few fields matter for most apps; we set height=16, avgWidth=8.
             0x400B => {
                 if arg1 > 0x1000 {
-                    let ptr = arg1 as *mut i32;
-                    unsafe {
-                        *ptr.add(0)  = 16; // tmHeight
-                        *ptr.add(1)  = 12; // tmAscent
-                        *ptr.add(2)  = 4;  // tmDescent
-                        *ptr.add(3)  = 0;  // tmInternalLeading
-                        *ptr.add(4)  = 0;  // tmExternalLeading
-                        *ptr.add(5)  = 8;  // tmAveCharWidth
-                        *ptr.add(6)  = 16; // tmMaxCharWidth
-                        *ptr.add(7)  = 400; // tmWeight (FW_NORMAL)
-                        *ptr.add(8)  = 0;  // tmOverhang
-                        *ptr.add(9)  = 96; // tmDigitizedAspectX
-                        *ptr.add(10) = 96; // tmDigitizedAspectY
-                        // Rest zeroed (tmFirstChar, tmLastChar, etc.)
-                        core::ptr::write_bytes(ptr.add(11) as *mut u8, 0, 16);
-                    }
+                    let ptr = User::<i32>::at(arg1);
+                    ptr.add(0).put(16); // tmHeight
+                    ptr.add(1).put(12); // tmAscent
+                    ptr.add(2).put(4);  // tmDescent
+                    ptr.add(3).put(0);  // tmInternalLeading
+                    ptr.add(4).put(0);  // tmExternalLeading
+                    ptr.add(5).put(8);  // tmAveCharWidth
+                    ptr.add(6).put(16); // tmMaxCharWidth
+                    ptr.add(7).put(400); // tmWeight (FW_NORMAL)
+                    ptr.add(8).put(0);  // tmOverhang
+                    ptr.add(9).put(96); // tmDigitizedAspectX
+                    ptr.add(10).put(96); // tmDigitizedAspectY
+                    // Rest zeroed (tmFirstChar, tmLastChar, etc.)
+                    ptr.add(11).cast::<[u8; 16]>().put([0; 16]);
                 }
                 1 // TRUE
             }
@@ -1246,10 +1106,10 @@ impl Subsystem for WindowsSubsystem {
             // arg0=hdc, arg1=x, arg2=y, arg3=lpString (pointer into user-mode)
             0x400C => {
                 let text: alloc::string::String = if arg3 > 0x1000 {
-                    let ptr = arg3 as *const u16;
+                    let ptr = User::<u16>::at(arg3);
                     let mut s = alloc::string::String::new();
                     for i in 0..512usize {
-                        let ch = unsafe { *ptr.add(i) };
+                        let ch = ptr.add(i).get();
                         if ch == 0 { break; }
                         s.push(char::from_u32(ch as u32).unwrap_or('?'));
                     }
@@ -1262,13 +1122,11 @@ impl Subsystem for WindowsSubsystem {
             // arg0=hdc, arg1=lpString, arg2=c (char count), arg3=lpSize (LPSIZE)
             // Write approximate SIZE{w,h} based on 8×16 monospace glyph.
             0x400D => {
-                let char_count = arg2 as i32;
+                let char_count = (arg2 as i32).clamp(0, 0xFFFF);
                 if arg3 > 0x1000 {
-                    let ptr = arg3 as *mut i32;
-                    unsafe {
-                        *ptr.add(0) = char_count * 8;  // cx (width)
-                        *ptr.add(1) = 16;               // cy (height)
-                    }
+                    let ptr = User::<i32>::at(arg3);
+                    ptr.add(0).put(char_count * 8);  // cx (width)
+                    ptr.add(1).put(16);               // cy (height)
                 }
                 1 // TRUE
             }
@@ -1290,7 +1148,7 @@ impl Subsystem for WindowsSubsystem {
             // GetObjectW/A (0x4014) — write a BITMAP/LOGFONT stub
             0x4014 => {
                 if arg2 > 0x1000 && arg1 > 0 {
-                    unsafe { core::ptr::write_bytes(arg2 as *mut u8, 0, arg1 as usize); }
+                    usercopy::fill(arg2, 0, arg1 as usize);
                 }
                 arg1 // return bytes filled
             }
@@ -1311,14 +1169,14 @@ impl Subsystem for WindowsSubsystem {
                 // arg0=hdc, arg1=lpchText, arg2=cchText, arg3=lprc (RECT*), (nFormat on stack - inaccessible)
                 // Read left/top from RECT
                 let (rx, ry) = if arg3 > 0x1000 {
-                    unsafe { (*(arg3 as *const i32), *(arg3 as *const i32).add(1)) }
+                    (User::<i32>::at(arg3).get(), User::<i32>::at(arg3).add(1).get())
                 } else { (0, 0) };
                 let text: alloc::string::String = if arg1 > 0x1000 {
-                    let ptr = arg1 as *const u16;
+                    let ptr = User::<u16>::at(arg1);
                     let count = if arg2 as i32 == -1 { 256 } else { (arg2 as usize).min(512) };
                     let mut s = alloc::string::String::new();
                     for i in 0..count {
-                        let ch = unsafe { *ptr.add(i) };
+                        let ch = ptr.add(i).get();
                         if ch == 0 { break; }
                         s.push(char::from_u32(ch as u32).unwrap_or('?'));
                     }
@@ -1349,8 +1207,8 @@ impl Subsystem for WindowsSubsystem {
             // GetClipBox (0x4027) — write full-window RECT
             0x4027 => {
                 if arg1 > 0x1000 {
-                    let r = arg1 as *mut i32;
-                    unsafe { *r = 0; *r.add(1) = 0; *r.add(2) = 1920; *r.add(3) = 1080; }
+                    let r = User::<i32>::at(arg1);
+                    r.put(0); r.add(1).put(0); r.add(2).put(1920); r.add(3).put(1080);
                 }
                 1
             }
@@ -1383,111 +1241,35 @@ impl Subsystem for WindowsSubsystem {
             0x8001 => { println!("[WS2_32] WSAStartup"); 0 }
 
             // ---- Universal C Runtime (0x9000) ----
-            0x9001 => {
-                // malloc(size)
-                let size = arg0 as usize;
-                if size == 0 { return 0; }
-                let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-                let mut fa     = crate::mm::memory::GlobalFrameAllocator;
-
-                let num_pages = core::cmp::max((size + 4095) / 4096, 1);
-                static MALLOC_PTR: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0x8_0000_0000);
-                let addr = MALLOC_PTR.fetch_add(
-                    (num_pages as u64 * 4096) + 4096,
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-
-                for i in 0..num_pages {
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(addr + (i as u64 * 4096)));
-                    let frame = match crate::mm::memory::allocate_frame() {
-                        Some(f) => f,
-                        None    => return 0, // OOM
-                    };
-                    crate::mm::memory::map_page(page, frame,
-                        x86_64::structures::paging::PageTableFlags::PRESENT |
-                        x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-                        x86_64::structures::paging::PageTableFlags::WRITABLE |
-                        x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
-                        &mut mapper, &mut fa);
-                }
-                // Register so free() can unmap the correct number of pages.
-                crt_track_alloc(addr, num_pages);
-                addr
-            }
+            0x9001 => give_block(arg0), // malloc(size)
             0x9002 => {
-                // free(ptr) — unmap pages and scrub memory to prevent leaks.
-                // crt_free() looks up the page count from the tracker, zeros
-                // each page, then removes the PTEs and flushes the TLB.
-                // Returns 0 (void in C) regardless of whether the pointer was
-                // a valid tracked allocation (mirrors C free() semantics).
-                if arg0 != 0 {
-                    crt_free(arg0);
-                }
+                take_block(arg0); // free(ptr)
                 0
             }
-            0x9003 => {
-                // calloc(count, size) — allocate zeroed memory
-                let count = arg0 as usize;
-                let elem_size = arg1 as usize;
-                let total = count.saturating_mul(elem_size);
-                if total == 0 { return 0; }
-                let mut mapper = unsafe { crate::mm::memory::get_mapper() };
-                let mut fa     = crate::mm::memory::GlobalFrameAllocator;
-                let num_pages = core::cmp::max((total + 4095) / 4096, 1);
-                static CALLOC_PTR: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0x8_8000_0000);
-                let addr = CALLOC_PTR.fetch_add(
-                    (num_pages as u64 * 4096) + 4096,
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-                for i in 0..num_pages {
-                    let page = x86_64::structures::paging::Page::containing_address(
-                        x86_64::VirtAddr::new(addr + (i as u64 * 4096)));
-                    let frame = match crate::mm::memory::allocate_frame() {
-                        Some(f) => f,
-                        None    => return 0,
-                    };
-                    crate::mm::memory::map_page(page, frame,
-                        x86_64::structures::paging::PageTableFlags::PRESENT |
-                        x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE |
-                        x86_64::structures::paging::PageTableFlags::WRITABLE |
-                        x86_64::structures::paging::PageTableFlags::NO_EXECUTE,
-                        &mut mapper, &mut fa);
-                }
-                // calloc guarantees zero-initialised memory.
-                unsafe { core::ptr::write_bytes(addr as *mut u8, 0, num_pages * 4096); }
-                // Register for free().
-                crt_track_alloc(addr, num_pages);
-                addr
-            }
-            
+            0x9003 => give_block(arg0.saturating_mul(arg1)), // calloc(count, size)
+
+            0x9004 => resize_block(arg0, arg1), // realloc(ptr, size)
+
             0x9301 => {
                 // memset(dest, value, size)
-                let dest = arg0 as *mut u8;
                 let val  = arg1 as u8;
                 let len  = arg2 as usize;
-                unsafe { core::ptr::write_bytes(dest, val, len); }
+                usercopy::fill(arg0, val, len);
                 arg0
             }
             0x9302 => {
                 // memcpy(dest, src, size)
-                let dest = arg0 as *mut u8;
-                let src  = arg1 as *const u8;
                 let len  = arg2 as usize;
-                if len > 0 && dest as u64 > 0x1000 && src as u64 > 0x1000 {
-                    unsafe { core::ptr::copy_nonoverlapping(src, dest, len); }
+                if len > 0 && arg0 > 0x1000 && arg1 > 0x1000 {
+                    usercopy::copy(arg0, arg1, len);
                 }
                 arg0
             }
             0x9303 => {
                 // memmove(dest, src, size) — handles overlapping regions
-                let dest = arg0 as *mut u8;
-                let src  = arg1 as *const u8;
                 let len  = arg2 as usize;
-                if len > 0 && dest as u64 > 0x1000 && src as u64 > 0x1000 {
-                    unsafe { core::ptr::copy(src, dest, len); }
+                if len > 0 && arg0 > 0x1000 && arg1 > 0x1000 {
+                    usercopy::copy(arg0, arg1, len);
                 }
                 arg0
             }
@@ -1503,12 +1285,7 @@ impl Subsystem for WindowsSubsystem {
             // ---- Bcrypt primitives (0xA000) ----
             0xA001 => {
                 // ProcessPrng(buffer, size)
-                let buf = arg0 as *mut u8;
-                let len = arg1 as usize;
-                for i in 0..len {
-                    unsafe { *buf.add(i) = (crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) & 0xFF) as u8; }
-                }
-                1 
+                (crate::nt::ipc::sys_info(0, arg0, arg1) == nt_abi::status::SUCCESS) as u64
             }
 
             // ---- DWM / UXTheme / IMM32 (0xC000+) ----
@@ -1529,7 +1306,7 @@ impl Subsystem for WindowsSubsystem {
             // SRW Locks — InitializeSRWLock zeros the SRWLOCK in-place (it's just a PVOID)
             0x1026 => {
                 // InitializeSRWLock(SRWLOCK*) — zero the lock word
-                if arg0 > 0x1000 { unsafe { *(arg0 as *mut u64) = 0; } }
+                if arg0 > 0x1000 { User::<u64>::at(arg0).put(0); }
                 0
             }
             0x1027 | 0x1029 => { 0 }  // Acquire SRW Exclusive/Shared — always succeed (single-threaded)
@@ -1709,13 +1486,11 @@ impl Subsystem for WindowsSubsystem {
                         .find_window(arg0 as u32)
                         .map(|win| (win.x, win.y, win.w as i32, win.h as i32))
                         .unwrap_or((0, 0, 800, 600));
-                    let rect = arg1 as *mut i32;
-                    unsafe {
-                        *rect.add(0) = x;
-                        *rect.add(1) = y;
-                        *rect.add(2) = x + w;
-                        *rect.add(3) = y + h;
-                    }
+                    let rect = User::<i32>::at(arg1);
+                    rect.add(0).put(x);
+                    rect.add(1).put(y);
+                    rect.add(2).put(x + w);
+                    rect.add(3).put(y + h);
                 }
                 1
             }
@@ -1724,10 +1499,8 @@ impl Subsystem for WindowsSubsystem {
             0x2025 => {       // GetCursorPos → write current mouse position to POINT*
                 if arg0 > 0x1000 {
                     let s = crate::task::mouse::MOUSE_STATE.lock();
-                    unsafe {
-                        *(arg0 as *mut i32)           = s.x as i32;
-                        *((arg0 + 4) as *mut i32)     = s.y as i32;
-                    }
+                    User::<i32>::at(arg0).put(s.x as i32);
+                    User::<i32>::at(arg0).add(1).put(s.y as i32);
                 }
                 1
             }
@@ -1778,7 +1551,7 @@ impl Subsystem for WindowsSubsystem {
             // ── LoadStringW/A + menu stubs (Patch 2) ──────────────────────
             0x2060 => {
                 // LoadStringW(hInstance, uID, lpBuffer, cchBufferMax)
-                if arg2 > 0x1000 && arg3 > 0 { unsafe { *(arg2 as *mut u16) = 0; } }
+                if arg2 > 0x1000 && arg3 > 0 { User::<u16>::at(arg2).put(0); }
                 0
             }
             0x2061 => { 0 }   // GetMenuString
@@ -1795,7 +1568,7 @@ impl Subsystem for WindowsSubsystem {
             0x206C => { arg1 } // CharLowerBuffW → nLength
             0x206D => { 1 }    // IsCharAlphaNumericW
             0x206E | 0x206F => {
-                if arg0 > 0x1000 { unsafe { *(arg0 as *mut u16) = 0; } }
+                if arg0 > 0x1000 { User::<u16>::at(arg0).put(0); }
                 0
             }  // wsprintfW / wvsprintfW
 
@@ -1808,13 +1581,12 @@ impl Subsystem for WindowsSubsystem {
                 MUTEX_CTR.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
             }
             0x1126 => {
-                // MulDiv(nNumber, nNumerator, nDenominator)
-                let n = arg0 as i64;
-                let num = arg1 as i64;
-                let den = arg2 as i64;
+                // MulDiv(nNumber, nNumerator, nDenominator), rounded
+                let [n, num, den] = [arg0, arg1, arg2].map(|v| v as i32 as i64);
                 if den == 0 { return (-1i32) as u64; }
-                let result = (n * num + den / 2) / den;
-                result as i32 as u64
+                let (p, d) = (n * num, den.abs());
+                let result = (p.abs() + d / 2) / d * if (p < 0) != (den < 0) { -1 } else { 1 };
+                i32::try_from(result).unwrap_or(-1) as u64
             }
             0x1127 => { 1 }  // HeapSetInformation → TRUE
             0x1128 => {
@@ -1825,9 +1597,9 @@ impl Subsystem for WindowsSubsystem {
                 // GetFileAttributesExW(lpFileName, fInfoLevel, lpFileInformation)
                 // Write a plausible WIN32_FILE_ATTRIBUTE_DATA to arg2
                 if arg2 > 0x1000 {
-                    unsafe { core::ptr::write_bytes(arg2 as *mut u8, 0, 36); }
+                    usercopy::fill(arg2, 0, 36);
                     // dwFileAttributes = FILE_ATTRIBUTE_NORMAL (0x80)
-                    unsafe { *(arg2 as *mut u32) = 0x80; }
+                    User::<u32>::at(arg2).put(0x80);
                 }
                 1 // TRUE
             }
@@ -1838,14 +1610,14 @@ impl Subsystem for WindowsSubsystem {
             0x112B => {
                 // FoldStringW — copy src to dst unchanged (stub: no case folding)
                 if arg2 > 0x1000 && arg3 > 0x1000 {
-                    let src = arg2 as *const u16;
-                    let dst = arg3 as *mut u16;
+                    let src = User::<u16>::at(arg2);
+                    let dst = User::<u16>::at(arg3);
                     let max_len = (arg1 as usize).min(4096);
                     let mut n = 0usize;
-                    unsafe {
+                    {
                         while n < max_len {
-                            let ch = *src.add(n);
-                            *dst.add(n) = ch;
+                            let ch = src.add(n).get();
+                            dst.add(n).put(ch);
                             n += 1;
                             if ch == 0 { break; }
                         }
@@ -1870,7 +1642,7 @@ impl Subsystem for WindowsSubsystem {
                 // FindFirstFileW(lpFileName, lpFindFileData) → INVALID_HANDLE_VALUE
                 // Write empty WIN32_FIND_DATAW (592 bytes) so caller doesn't read garbage
                 if arg1 > 0x1000 {
-                    unsafe { core::ptr::write_bytes(arg1 as *mut u8, 0, 592); }
+                    usercopy::fill(arg1, 0, 592);
                 }
                 0xFFFF_FFFF_FFFF_FFFFu64 // INVALID_HANDLE_VALUE
             }
@@ -1885,7 +1657,7 @@ impl Subsystem for WindowsSubsystem {
             0x1139 => {
                 // GetDiskFreeSpaceExW — write 1GB free to all three ULARGE_INTEGER ptrs
                 for ptr in [arg1, arg2, arg3] {
-                    if ptr > 0x1000 { unsafe { *(ptr as *mut u64) = 1 << 30; } }
+                    if ptr > 0x1000 { User::<u64>::at(ptr).put(1 << 30); }
                 }
                 1
             }
@@ -1894,10 +1666,10 @@ impl Subsystem for WindowsSubsystem {
                 // GetLongPathNameW / GetShortPathNameW — copy src to dst unchanged
                 if arg1 > 0x1000 && arg2 > 0x1000 {
                     let mut n = 0usize;
-                    unsafe {
+                    {
                         while n < (arg3 as usize).min(4096) {
-                            let ch = *(arg1 as *const u16).add(n);
-                            *(arg2 as *mut u16).add(n) = ch;
+                            let ch = User::<u16>::at(arg1).add(n).get();
+                            User::<u16>::at(arg2).add(n).put(ch);
                             n += 1;
                             if ch == 0 { break; }
                         }
@@ -1912,7 +1684,7 @@ impl Subsystem for WindowsSubsystem {
             0x1142 => {
                 // GetProcessTimes — write zero FILETIME structs
                 for ptr in [arg1, arg2, arg3] {
-                    if ptr > 0x1000 { unsafe { *(ptr as *mut u64) = 0; } }
+                    if ptr > 0x1000 { User::<u64>::at(ptr).put(0); }
                 }
                 1
             }
@@ -1941,23 +1713,17 @@ impl Subsystem for WindowsSubsystem {
             0x1148 => { 0 }  // CoWaitForMultipleHandles → S_OK
             0x1149 => { 0 }  // PropVariantClear → S_OK
             0x114A => {
-                // CoTaskMemAlloc(cb) — allocate via VirtualAlloc
-                let size = arg0.max(16);
-                let ptr = crate::nt::memory::dispatch_nt_memory_syscall(0x0018, 0, size, 0x3000, 0x04);
-                if ptr != 0 {
-                    let pages = ((size as usize + 4095) / 4096).max(1);
-                    unsafe { core::ptr::write_bytes(ptr as *mut u8, 0, pages * 4096); }
-                }
-                ptr
+                // CoTaskMemAlloc(cb)
+                give_block(arg0.max(16))
             }
-            0x114B => { 0 }  // CoTaskMemFree → void
+            0x114B => { take_block(arg0); 0 }  // CoTaskMemFree → void
             0x114C => { 0 }  // CoCreateFreeThreadedMarshaler → S_OK stub
             0x114D => {
                 // CoCreateGuid(pguid) — write a deterministic pseudo-GUID
                 if arg0 > 0x1000 {
                     let tick = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-                    let guid = arg0 as *mut u64;
-                    unsafe { *guid = tick ^ 0xDEAD_BEEF_CAFE_1234; *guid.add(1) = tick.wrapping_add(1); }
+                    let guid = User::<u64>::at(arg0);
+                    guid.put(tick ^ 0xDEAD_BEEF_CAFE_1234); guid.add(1).put(tick.wrapping_add(1));
                 }
                 0  // S_OK
             }
@@ -1969,14 +1735,14 @@ impl Subsystem for WindowsSubsystem {
             0x1151 => {
                 // WindowsCreateString(src, len, phstring)
                 // phstring = pointer where we store an HSTRING (just store a copy of src ptr)
-                if arg2 > 0x1000 { unsafe { *(arg2 as *mut u64) = arg0; } }
+                if arg2 > 0x1000 { User::<u64>::at(arg2).put(arg0); }
                 0  // S_OK
             }
             0x1152 => { 0 }  // WindowsDeleteString → S_OK
             0x1153 => { arg0 }  // WindowsGetStringRawBuffer → return the ptr itself
             0x1154 => {
                 // WindowsCreateStringReference — write src ptr as HSTRING
-                if arg3 > 0x1000 { unsafe { *(arg3 as *mut u64) = arg0; } }
+                if arg3 > 0x1000 { User::<u64>::at(arg3).put(arg0); }
                 0  // S_OK
             }
             0x1155 => { 0 }  // SetRestrictedErrorInfo / RoGetMatchingRestrictedErrorInfo
@@ -2016,12 +1782,12 @@ impl Subsystem for WindowsSubsystem {
                 // wcscpy_s / wcsncpy_s(dst, dstSize, src, count)
                 if arg0 > 0x1000 && arg2 > 0x1000 {
                     let max = (arg1 as usize).min(arg3 as usize).min(4096);
-                    unsafe {
-                        let src = arg2 as *const u16;
-                        let dst = arg0 as *mut u16;
+                    {
+                        let src = User::<u16>::at(arg2);
+                        let dst = User::<u16>::at(arg0);
                         let mut i = 0;
-                        while i < max { let c = *src.add(i); *dst.add(i) = c; i += 1; if c == 0 { break; } }
-                        if i == max { *dst.add(max-1) = 0; }
+                        while i < max { let c = src.add(i).get(); dst.add(i).put(c); i += 1; if c == 0 { break; } }
+                        if i == max { dst.add(max-1).put(0); }
                     }
                 }
                 0
@@ -2030,9 +1796,9 @@ impl Subsystem for WindowsSubsystem {
                 // wcsnlen(s, maxlen) — count wide chars up to maxlen
                 if arg0 > 0x1000 {
                     let max = (arg1 as usize).min(65536);
-                    let ptr = arg0 as *const u16;
+                    let ptr = User::<u16>::at(arg0);
                     let mut n = 0;
-                    unsafe { while n < max && *ptr.add(n) != 0 { n += 1; } }
+                    while n < max && ptr.add(n).get() != 0 { n += 1; }
                     n as u64
                 } else { 0 }
             }
@@ -2040,14 +1806,14 @@ impl Subsystem for WindowsSubsystem {
                 // memcpy_s / memmove_s(dst, dstSize, src, count)
                 if arg0 > 0x1000 && arg2 > 0x1000 {
                     let n = (arg1 as usize).min(arg3 as usize);
-                    unsafe { core::ptr::copy(arg2 as *const u8, arg0 as *mut u8, n); }
+                    usercopy::copy(arg0, arg2, n);
                 }
                 0
             }
             0x1167 => {
                 // memmove(dst, src, n)
                 if arg0 > 0x1000 && arg1 > 0x1000 {
-                    unsafe { core::ptr::copy(arg1 as *const u8, arg0 as *mut u8, arg2 as usize); }
+                    usercopy::copy(arg0, arg1, arg2 as usize);
                 }
                 arg0
             }
@@ -2055,11 +1821,11 @@ impl Subsystem for WindowsSubsystem {
                 // memcmp(a, b, n)
                 if arg0 > 0x1000 && arg1 > 0x1000 {
                     let n = arg2 as usize;
-                    let a = arg0 as *const u8;
-                    let b = arg1 as *const u8;
-                    unsafe {
+                    let a = User::<u8>::at(arg0);
+                    let b = User::<u8>::at(arg1);
+                    {
                         for i in 0..n {
-                            let diff = *a.add(i) as i32 - *b.add(i) as i32;
+                            let diff = a.add(i).get() as i32 - b.add(i).get() as i32;
                             if diff != 0 { return diff as u64; }
                         }
                     }
@@ -2069,9 +1835,9 @@ impl Subsystem for WindowsSubsystem {
             0x1169 => {
                 // strlen(s)
                 if arg0 > 0x1000 {
-                    let ptr = arg0 as *const u8;
+                    let ptr = User::<u8>::at(arg0);
                     let mut n = 0;
-                    unsafe { while *ptr.add(n) != 0 { n += 1; } }
+                    while ptr.add(n).get() != 0 { n += 1; }
                     n as u64
                 } else { 0 }
             }
@@ -2079,12 +1845,12 @@ impl Subsystem for WindowsSubsystem {
                 // strncpy_s(dst, dstSize, src, count)
                 if arg0 > 0x1000 && arg2 > 0x1000 {
                     let max = (arg1 as usize).min(arg3 as usize).min(4096);
-                    unsafe {
-                        let src = arg2 as *const u8;
-                        let dst = arg0 as *mut u8;
+                    {
+                        let src = User::<u8>::at(arg2);
+                        let dst = User::<u8>::at(arg0);
                         let mut i = 0;
-                        while i < max { let c = *src.add(i); *dst.add(i) = c; i += 1; if c == 0 { break; } }
-                        if i == max { *dst.add(max-1) = 0; }
+                        while i < max { let c = src.add(i).get(); dst.add(i).put(c); i += 1; if c == 0 { break; } }
+                        if i == max { dst.add(max-1).put(0); }
                     }
                 }
                 0
@@ -2092,13 +1858,13 @@ impl Subsystem for WindowsSubsystem {
             0x116B => {
                 // wcscmp(s1, s2)
                 if arg0 > 0x1000 && arg1 > 0x1000 {
-                    let a = arg0 as *const u16;
-                    let b = arg1 as *const u16;
-                    unsafe {
+                    let a = User::<u16>::at(arg0);
+                    let b = User::<u16>::at(arg1);
+                    {
                         let mut i = 0;
                         loop {
-                            let ca = *a.add(i);
-                            let cb = *b.add(i);
+                            let ca = a.add(i).get();
+                            let cb = b.add(i).get();
                             if ca != cb { return (ca as i32 - cb as i32) as u64; }
                             if ca == 0 { break; }
                             i += 1;
@@ -2160,7 +1926,7 @@ impl Subsystem for WindowsSubsystem {
             0x20A1 | 0x20A2 => { 1 }  // ShowCaret / HideCaret → TRUE
             0x20A3 => {
                 // GetCaretPos(POINT*) — write 0,0
-                if arg0 > 0x1000 { unsafe { *(arg0 as *mut u64) = 0; } }
+                if arg0 > 0x1000 { User::<u64>::at(arg0).put(0); }
                 1
             }
             0x20A4 | 0x20A5 | 0x20A6 => { 1 }  // OpenIcon / CloseWindow / ArrangeIconicWindows
@@ -2200,22 +1966,22 @@ impl Subsystem for WindowsSubsystem {
 
             // ── vcruntime extras ──────────────────────────────────────────────
             0x9306 => {       // memcmp
-                let a   = arg0 as *const u8;
-                let b   = arg1 as *const u8;
+                let a   = User::<u8>::at(arg0);
+                let b   = User::<u8>::at(arg1);
                 let len = arg2 as usize;
                 let mut result = 0i64;
                 for i in 0..len {
-                    let va = unsafe { *a.add(i) } as i64;
-                    let vb = unsafe { *b.add(i) } as i64;
+                    let va = a.add(i).get() as i64;
+                    let vb = b.add(i).get() as i64;
                     if va != vb { result = va - vb; break; }
                 }
                 result as u64
             }
             0x9307 => {       // wcslen
                 if arg0 < 0x1000 { return 0; }
-                let ptr = arg0 as *const u16;
+                let ptr = User::<u16>::at(arg0);
                 let mut len = 0usize;
-                while len < 65535 && unsafe { *ptr.add(len) } != 0 { len += 1; }
+                while len < 65535 && ptr.add(len).get() != 0 { len += 1; }
                 len as u64
             }
             0x9403 | 0x9404 => { 0 }  // __C_specific_handler / __CxxFrameHandler3 → 0

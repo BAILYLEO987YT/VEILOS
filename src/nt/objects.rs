@@ -350,13 +350,21 @@ pub struct SectionObject {
     /// Made with a security descriptor that lets nobody open it: a handle
     /// can be duplicated with the access it has, or less, but no more.
     pub guarded: bool,
+    /// An image's (SEC_IMAGE): the file it's of, which can't change while
+    /// this lives. Made only by a program that could load that file itself,
+    /// so another that's given it may load it too (nt/section.rs).
+    pub image: Option<crate::nt::file::ImageHold>,
 }
 
 impl SectionObject {
+    pub fn of_image(size: u64, page_protection: u32, image: crate::nt::file::ImageHold) -> Self {
+        Self { name: None, size, page_protection, frames: Mutex::new(Vec::new()), file: None, guarded: false, image: Some(image) }
+    }
+
     pub fn new(size: u64, page_protection: u32, file: Option<Arc<crate::nt::file::SharedFile>>) -> Self {
         let pages = if file.is_some() { 0 } else { size.div_ceil(4096) as usize };
         let file = file.map(crate::nt::file::MappedFile::new);
-        Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false }
+        Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false, image: None }
     }
 
     /// Whether views of it can write to its pages.
@@ -501,6 +509,9 @@ pub enum KernelObjectRef {
     Job(Arc<crate::nt::job::JobHandle>),
     /// The NUL device: reads end at once, writes go nowhere.
     Null,
+    /// The folder every named pipe is in (\Device\NamedPipe\): names
+    /// relative to it are pipes'.
+    PipeFolder,
     /// A Winsock socket (nt/socket.rs).
     Socket(Arc<crate::nt::socket::SocketObj>),
     /// A console screen buffer: a console's output side (console.rs).
@@ -517,9 +528,8 @@ pub enum KernelObjectRef {
     /// A window station, and a desktop in one (nt/winsta.rs).
     Station(Arc<crate::nt::winsta::Station>),
     Desktop(Arc<crate::nt::winsta::Desktop>),
-    /// The access token. Every process runs as the one user, so there's
-    /// nothing in it: ntdll answers for it.
-    Token,
+    /// An access token (security/token.rs).
+    Token(Arc<crate::security::token::Token>),
 }
 
 impl KernelObjectRef {
@@ -535,7 +545,7 @@ impl KernelObjectRef {
             Self::Thread(_)    => ObjectType::Thread,
             Self::Pipe(_)      => ObjectType::File,
             Self::Port(_)      => ObjectType::IoCompletion,
-            Self::Null         => ObjectType::File,
+            Self::Null | Self::PipeFolder => ObjectType::File,
             Self::Socket(_)    => ObjectType::File,
             Self::ConsoleBuffer(_) => ObjectType::Console,
             Self::Directory(_) => ObjectType::Directory,
@@ -546,7 +556,7 @@ impl KernelObjectRef {
             Self::Device(_)    => ObjectType::File,
             Self::Station(_)   => ObjectType::WindowStation,
             Self::Desktop(_)   => ObjectType::Desktop,
-            Self::Token        => ObjectType::Token,
+            Self::Token(_)     => ObjectType::Token,
             Self::Job(_)       => ObjectType::Job,
         }
     }
@@ -722,6 +732,12 @@ impl HandleTable {
     /// events/mutants/sections were never actually released.
     pub fn take_all(&mut self) -> Vec<HandleEntry> {
         self.entries.iter_mut().filter_map(|e| e.take()).collect()
+    }
+
+    /// Every handle, its access, and whether children get it.
+    pub fn list(&self) -> Vec<(Handle, u32, bool)> {
+        let one = |(i, e): (usize, &Option<HandleEntry>)| e.as_ref().map(|e| ((i * 4) as Handle, e.access_mask, e.attributes & HANDLE_NO_INHERIT == 0));
+        self.entries.iter().enumerate().filter_map(one).collect()
     }
 
     pub fn live_count(&self) -> usize {
@@ -1080,10 +1096,10 @@ pub fn dispatch_nt_object_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
                 // null-terminated ASCII or UTF-16LE string.
                 // We read it as ASCII (byte-by-byte, stopping at NUL or NUL-word).
                 let name = {
-                    let ptr = arg0 as *const u8;
+                    let ptr = crate::arch::usercopy::User::<u8>::at(arg0);
                     let mut s = alloc::string::String::new();
                     for i in 0..256usize {
-                        let b = unsafe { *ptr.add(i) };
+                        let b = ptr.add(i).get();
                         if b == 0 { break; }
                         // Skip the high byte of UTF-16LE pairs (every odd byte = 0x00
                         // for ASCII-range names).
@@ -1325,17 +1341,17 @@ pub fn dispatch_nt_object_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
 
 impl KernelObjectRef {
     /// Are they the same object, not only alike?
-    fn same(&self, other: &Self) -> bool {
+    pub fn same(&self, other: &Self) -> bool {
         macro_rules! same {
             ($($kind:ident)*) => {
                 match (self, other) {
                     $((Self::$kind(a), Self::$kind(b)) => Arc::ptr_eq(a, b),)*
-                    (Self::Null, Self::Null) | (Self::Token, Self::Token) => true,
+                    (Self::Null, Self::Null) | (Self::PipeFolder, Self::PipeFolder) => true,
                     _ => false,
                 }
             };
         }
-        same!(Event Mutex Semaphore Section Console File Process Thread Pipe Port Socket ConsoleBuffer Directory Timer Link Gpu3d Sound Device Station Desktop)
+        same!(Event Mutex Semaphore Section Console File Process Thread Pipe Port Socket ConsoleBuffer Directory Timer Link Gpu3d Sound Device Station Desktop Token)
     }
 }
 
@@ -1347,24 +1363,6 @@ pub fn compare(proc: &crate::sched::process::Process, a: u64, b: u64) -> nt_abi:
         (Some(a), Some(b)) if a.same(&b) => status::SUCCESS,
         (Some(_), Some(_)) => NOT_SAME_OBJECT,
         _ => status::INVALID_HANDLE,
-    }
-}
-
-/// VEIL_TOKEN(op, handle, out*).
-pub fn token(proc: &crate::sched::process::Process, op: u64, handle: u64, out: u64) -> nt_abi::NtStatus {
-    match op {
-        0 if !crate::mm::memory::user_ptr_ok(out, 8) => status::ACCESS_VIOLATION,
-        0 => {
-            let h = proc.handles.lock().allocate_ref(KernelObjectRef::Token, 0x000F_01FF, HANDLE_NO_INHERIT);
-            unsafe { core::ptr::write_unaligned(out as *mut u64, h as u64) };
-            status::SUCCESS
-        }
-        1 => match crate::nt::process::object(proc, handle) {
-            Some(KernelObjectRef::Token) => status::SUCCESS,
-            Some(_) => status::OBJECT_TYPE_MISMATCH,
-            None => status::INVALID_HANDLE,
-        },
-        _ => status::INVALID_PARAMETER,
     }
 }
 
@@ -1393,14 +1391,37 @@ impl KernelObjectRef {
             ObjectType::Job => "Job",
         }
     }
+
+    /// Its whole name among NT's (`\Device\...`), if it has one.
+    fn full_name(&self) -> Option<String> {
+        use crate::nt::ipc::canonical;
+        const SESSION: &str = "\\Sessions\\1";
+        Some(match self {
+            Self::File(f) => alloc::format!("\\Device\\HarddiskVolume0{}", f.current_path().replace('/', "\\")),
+            Self::Pipe(p) if p.name().is_empty() => String::from("\\Device\\NamedPipe"),
+            Self::Pipe(p) => alloc::format!("\\Device\\NamedPipe\\{}", p.name().trim_start_matches("\\\\.\\pipe\\")),
+            Self::PipeFolder => String::from("\\Device\\NamedPipe\\"),
+            Self::Null => String::from("\\Device\\Null"),
+            Self::Console(_) | Self::ConsoleBuffer(_) => String::from("\\Device\\ConDrv"),
+            Self::Socket(_) => String::from("\\Device\\Afd"),
+            Self::Station(s) => alloc::format!("{SESSION}\\Windows\\WindowStations\\{}", s.name()),
+            Self::Desktop(d) => alloc::format!("\\{}", d.name()),
+            Self::Directory(d) if canonical(&d.name).is_empty() => alloc::format!("{SESSION}\\BaseNamedObjects"),
+            Self::Directory(d) => alloc::format!("{SESSION}\\BaseNamedObjects\\{}", canonical(&d.name)),
+            _ => {
+                let name = crate::nt::ipc::name_of(self)?;
+                if name.starts_with("AppContainerNamedObjects\\") { alloc::format!("{SESSION}\\{name}") } else { alloc::format!("{SESSION}\\BaseNamedObjects\\{name}") }
+            }
+        })
+    }
 }
 
 /// NtQueryObject(handle, class, out*, length, ReturnLength*):
-/// ObjectBasicInformation, ObjectTypeInformation and
+/// ObjectBasicInformation, ObjectNameInformation, ObjectTypeInformation and
 /// ObjectHandleFlagInformation.
 pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out: u64, length: usize, needed: u64) -> nt_abi::NtStatus {
     use crate::arch::usercopy;
-    use crate::mm::memory::user_ptr_ok;
+    use crate::mm::memory::user_ptr_writable;
     let Some(object) = crate::nt::process::object(proc, handle) else { return status::INVALID_HANDLE };
     // (The pseudo-handles aren't in the table.)
     let small = u32::try_from(handle).ok();
@@ -1423,6 +1444,20 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
                 info[i * 4..i * 4 + 4].copy_from_slice(&u32::to_le_bytes(v));
             }
         }
+        1 => {
+            // OBJECT_NAME_INFORMATION: a UNICODE_STRING (all zeros: no name),
+            // then its text.
+            info.resize(16, 0u8);
+            if let Some(name) = object.full_name() {
+                let name: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                // Its lengths are 16 bits.
+                let Ok(size) = u16::try_from(name.len()) else { return 0xC000_0106u32 as nt_abi::NtStatus }; // STATUS_NAME_TOO_LONG
+                info[0..2].copy_from_slice(&(size - 2).to_le_bytes());
+                info[2..4].copy_from_slice(&size.to_le_bytes());
+                info[8..16].copy_from_slice(&(out.wrapping_add(16)).to_le_bytes());
+                info.extend_from_slice(&name);
+            }
+        }
         2 => {
             // OBJECT_TYPE_INFORMATION: 104 bytes, of which the name is what's
             // known here, then its text.
@@ -1430,7 +1465,7 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
             info.resize(104, 0u8);
             info[0..2].copy_from_slice(&(name.len() as u16 - 2).to_le_bytes());
             info[2..4].copy_from_slice(&(name.len() as u16).to_le_bytes());
-            info[8..16].copy_from_slice(&(out + 104).to_le_bytes());
+            info[8..16].copy_from_slice(&out.wrapping_add(104).to_le_bytes());
             info.extend_from_slice(&name);
         }
         4 => info.extend_from_slice(&[inherit as u8, 0]), // Inherit, ProtectFromClose
@@ -1439,13 +1474,13 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
             return status::INVALID_INFO_CLASS;
         }
     }
-    if needed != 0 && !(user_ptr_ok(needed, 4) && usercopy::write(needed, &(info.len() as u32).to_le_bytes())) {
+    if needed != 0 && !(user_ptr_writable(needed, 4) && usercopy::write(needed, &(info.len() as u32).to_le_bytes())) {
         return status::ACCESS_VIOLATION;
     }
     if length < info.len() {
         return status::INFO_LENGTH_MISMATCH;
     }
-    if !user_ptr_ok(out, info.len()) || !usercopy::write(out, &info) {
+    if !user_ptr_writable(out, info.len()) || !usercopy::write(out, &info) {
         return status::ACCESS_VIOLATION;
     }
     status::SUCCESS

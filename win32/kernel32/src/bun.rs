@@ -46,12 +46,6 @@ pub unsafe extern "system" fn GetThreadDescription(_thread: Handle, out: *mut *m
     0
 }
 
-/// Register contents of another thread: not kept (threads can't be suspended yet).
-#[no_mangle]
-pub extern "system" fn GetThreadContext(_thread: Handle, _context: *mut u8) -> Bool {
-    unsupported()
-}
-
 /// Everything runs in session 1 (the interactive one).
 #[no_mangle]
 pub unsafe extern "system" fn ProcessIdToSessionId(_pid: u32, session: *mut u32) -> Bool {

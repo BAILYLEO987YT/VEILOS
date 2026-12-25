@@ -45,6 +45,7 @@
 
 extern crate alloc;
 
+use crate::arch::usercopy::User;
 use alloc::vec::Vec;
 // use alloc::vec;
 use alloc::string::String;
@@ -173,21 +174,16 @@ fn handle_query_system_info(info_class: u32, buf_ptr: u64, buf_len: u32) -> u64 
             // Return a minimal SYSTEM_BASIC_INFORMATION structure.
             // Anti-cheats read NumberOfProcessors and PhysicalPageSize.
             if buf_len < 44 { return STATUS_INVALID_INFO_CLASS; }
-            let buf = unsafe {
-                core::slice::from_raw_parts_mut(buf_ptr as *mut u8, 44)
-            };
-            buf.fill(0);
+            let mut buf = [0u8; 44];
             buf[40..44].copy_from_slice(&4u32.to_le_bytes()); // NumberOfProcessors = 4
+            User::<u8>::at(buf_ptr).put_all(&buf);
             println!("[AC] NtQuerySystemInformation(BasicInfo) -> OK");
             STATUS_SUCCESS
         }
         SYSTEM_HYPERVISOR_INFORMATION | SYSTEM_HYPERVISOR_QUERY => {
             // Report: no hypervisor. Hides VHV from anti-cheat.
             if buf_len >= 4 {
-                let buf = unsafe {
-                    core::slice::from_raw_parts_mut(buf_ptr as *mut u8, 4)
-                };
-                buf.copy_from_slice(&0u32.to_le_bytes());
+                User::<u32>::at(buf_ptr).put(0);
             }
             println!("[AC] NtQuerySystemInformation(HypervisorInfo) -> no hypervisor");
             STATUS_SUCCESS
@@ -206,7 +202,7 @@ fn handle_query_process_info(
         PROCESS_DEBUG_PORT => {
             // Always return 0 (no debug port) regardless of actual state.
             if buf_ptr != 0 {
-                unsafe { (buf_ptr as *mut u64).write_volatile(0); }
+                User::<u64>::at(buf_ptr).put(0);
             }
             println!("[AC] NtQueryInformationProcess(DebugPort) -> 0 (hidden)");
             STATUS_SUCCESS
@@ -215,15 +211,13 @@ fn handle_query_process_info(
             // Return minimal PROCESS_BASIC_INFORMATION. Anti-cheats read
             // the PEB address and UniqueProcessId from this.
             if buf_ptr != 0 {
-                unsafe {
-                    let buf = core::slice::from_raw_parts_mut(buf_ptr as *mut u8, 48);
-                    buf.fill(0);
-                    // UniqueProcessId at offset 16.
-                    if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                        let pid = proc.pid as u64;
-                        buf[16..24].copy_from_slice(&pid.to_le_bytes());
-                    }
+                let mut buf = [0u8; 48];
+                // UniqueProcessId at offset 16.
+                if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
+                    let pid = proc.pid as u64;
+                    buf[16..24].copy_from_slice(&pid.to_le_bytes());
                 }
+                User::<u8>::at(buf_ptr).put_all(&buf);
             }
             STATUS_SUCCESS
         }
@@ -282,10 +276,7 @@ impl EacCompat {
         match ioctl {
             IOCTL_EAC_GET_VERSION => {
                 if buf_ptr != 0 {
-                    unsafe {
-                        let buf = core::slice::from_raw_parts_mut(buf_ptr as *mut u8, 4);
-                        buf.copy_from_slice(&Self::DRIVER_VERSION);
-                    }
+                    User::<u8>::at(buf_ptr).put_all(&Self::DRIVER_VERSION);
                 }
                 println!("[AC/EAC] GetVersion -> {:?}", Self::DRIVER_VERSION);
                 STATUS_SUCCESS
@@ -328,10 +319,7 @@ impl BattleEyeCompat {
             IOCTL_BE_GET_STATUS => {
                 // Return: status = OK (0), flags = 0 (no cheats detected).
                 if buf_ptr != 0 {
-                    unsafe {
-                        let buf = core::slice::from_raw_parts_mut(buf_ptr as *mut u8, 8);
-                        buf.fill(0); // status=0, flags=0
-                    }
+                    User::<u64>::at(buf_ptr).put(0); // status=0, flags=0
                 }
                 println!("[AC/BE] GetStatus -> OK, no cheats");
                 STATUS_SUCCESS

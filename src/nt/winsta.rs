@@ -12,8 +12,10 @@
 // exist, get messages and can be drawn in, and are never seen
 // (nt/user.rs, `create_window`). Switching to another desktop fails.
 //
-// A security descriptor set on one of these objects is kept and given back,
-// not enforced: like the rest of the Windows layer, this has one user.
+// A security descriptor set on one of these objects is kept, given back, and
+// what a sandbox's token is checked against (security/token.rs): as it opens
+// one, and at each call that uses the screen or the clipboard (`allows`). One
+// with none is its user's.
 //
 // `VEIL_WINSTA` (nt_abi::winsta) answers with Win32 error codes, as user32's
 // calls report them.
@@ -25,9 +27,10 @@ use nt_abi::{winsta as op, NtStatus};
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::{KernelObjectRef, HANDLE_NO_INHERIT};
 use crate::sched::process::Process;
+use crate::security::token::{Descriptor, Rights, Token};
 
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -57,7 +60,17 @@ pub struct Desktop {
     security: Mutex<Vec<u8>>,
 }
 
+impl Station {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 impl Desktop {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Is it the one on the screen?
     pub fn on_screen(self: &Arc<Self>) -> bool {
         Arc::ptr_eq(self, &fixed().default)
@@ -147,6 +160,36 @@ pub fn place_for_child(parent: &Process, wanted: Option<&str>) -> Option<Place> 
     Some(Place::new(station, desktop))
 }
 
+/// `descriptor` for a desktop. The user's is for programs of low integrity
+/// too, as on Windows: they have their windows there, and what they may do to
+/// others' is seen to call by call (nt/user.rs, `token::gate`). The station
+/// isn't: it has the clipboard.
+fn desktop_descriptor(d: &Arc<Desktop>) -> Option<Descriptor> {
+    let own = descriptor(&d.security);
+    if Arc::ptr_eq(d, &fixed().default) { own.map(Descriptor::for_low) } else { own }
+}
+
+/// Who may use a station or desktop, by the descriptor set on it. One that
+/// can't be read lets nobody in.
+fn descriptor(security: &Mutex<Vec<u8>>) -> Option<Descriptor> {
+    let bytes = security.lock().clone();
+    if bytes.is_empty() { Some(Descriptor::for_user()) } else { Descriptor::parse(&bytes).ok() }
+}
+
+/// Does `token` have these rights to the station `proc` is on, and to the
+/// calling thread's desktop?
+pub fn allows(proc: &Process, token: &Token, station: u32, desktop: u32) -> bool {
+    let on = with_place(proc, |p| p.station.clone());
+    let may = |d: Option<Descriptor>, rights, wanted| wanted == 0 || d.is_some_and(|d| token.check(&d, rights, wanted).is_ok());
+    may(descriptor(&on.security), Rights::STATION, station) && may(desktop_descriptor(&current_desktop(proc)), Rights::DESKTOP, desktop)
+}
+
+/// A sandbox opening one, or changing who may (WRITE_DAC).
+fn may_open(proc: &Process, security: &Mutex<Vec<u8>>, rights: Rights, wanted: u32, name: &str) -> Result<(), i32> {
+    let d = descriptor(security).ok_or(ERROR_ACCESS_DENIED)?;
+    crate::security::token::may_open(proc, &d, rights, wanted, name).map_err(|_| ERROR_ACCESS_DENIED)
+}
+
 /// The calling thread's desktop.
 pub fn current_desktop(proc: &Process) -> Arc<Desktop> {
     let own = crate::nt::process::current_thread(proc).and_then(|t| t.desktop.lock().as_ref().map(|(d, _)| d.clone()));
@@ -203,7 +246,7 @@ fn read_name(p: u64) -> Result<String, i32> {
 }
 
 fn write_u64s(p: u64, v: &[u64]) -> i32 {
-    if !ptr_ok(p, v.len() * 8) {
+    if !out_ok(p, v.len() * 8) {
         return ERROR_NOACCESS;
     }
     for (i, &v) in v.iter().enumerate() {
@@ -215,7 +258,7 @@ fn write_u64s(p: u64, v: &[u64]) -> i32 {
 /// `data` into the caller's buffer, and its size to `needed`.
 fn write_out(data: &[u8], out: u64, size: u64, needed: u64) -> i32 {
     if needed != 0 {
-        if !ptr_ok(needed, 4) {
+        if !out_ok(needed, 4) {
             return ERROR_NOACCESS;
         }
         unsafe { core::ptr::write_unaligned(needed as *mut u32, data.len() as u32) };
@@ -223,7 +266,7 @@ fn write_out(data: &[u8], out: u64, size: u64, needed: u64) -> i32 {
     if (size as usize) < data.len() {
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if !ptr_ok(out, data.len()) {
+    if !out_ok(out, data.len()) {
         return ERROR_NOACCESS;
     }
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out as *mut u8, data.len()) };
@@ -247,10 +290,10 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
         _ => Err(ERROR_INVALID_HANDLE),
     };
     // Checked before anything is made: a handle nobody was told of leaks.
-    let out_ok = |p: u64, n: usize| if ptr_ok(p, n * 8) { Ok(()) } else { Err(ERROR_NOACCESS) };
+    let room = |p: u64, n: usize| if out_ok(p, n * 8) { Ok(()) } else { Err(ERROR_NOACCESS) };
     Ok(match what {
         op::PROCESS_STATION => {
-            out_ok(a, 1)?;
+            room(a, 1)?;
             let h = with_place(proc, |p| {
                 let good = station_of(proc, p.station_handle as u64).is_some_and(|s| Arc::ptr_eq(&s, &p.station));
                 if !good {
@@ -269,7 +312,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             ERROR_SUCCESS
         }
         op::CREATE_STATION => {
-            out_ok(d, 2)?;
+            room(d, 2)?;
             let name = if a == 0 { String::new() } else { crate::nt::ipc::read_name(a).ok_or(ERROR_NOACCESS)? };
             // Unnamed: after the logon session, one for each.
             let name = if name.is_empty() { String::from("Service-0x0-3e9$") } else { name };
@@ -289,8 +332,9 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             write_u64s(d, &[h as u64, existed as u64])
         }
         op::OPEN_STATION => {
-            out_ok(c, 1)?;
+            room(c, 1)?;
             let s = find_station(&read_name(a)?).ok_or(ERROR_FILE_NOT_FOUND)?;
+            may_open(proc, &s.security, Rights::STATION, Rights::STATION.read, &s.name)?;
             write_u64s(c, &[give(proc, KernelObjectRef::Station(s), b != 0) as u64])
         }
         op::CLOSE_STATION => {
@@ -302,7 +346,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             ERROR_SUCCESS
         }
         op::CREATE_DESKTOP => {
-            out_ok(c, 2)?;
+            room(c, 2)?;
             let name = read_name(a)?;
             let station = with_place(proc, |p| p.station.clone());
             let (desktop, existed) = match find_desktop(&station, &name) {
@@ -317,16 +361,17 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             write_u64s(c, &[give(proc, KernelObjectRef::Desktop(desktop), b != 0) as u64, existed as u64])
         }
         op::OPEN_DESKTOP => {
-            out_ok(c, 1)?;
+            room(c, 1)?;
             let station = with_place(proc, |p| p.station.clone());
             let d = find_desktop(&station, &read_name(a)?).ok_or(ERROR_FILE_NOT_FOUND)?;
             if Arc::ptr_eq(&d, &fixed().winlogon) {
                 return Err(ERROR_ACCESS_DENIED);
             }
+            may_open(proc, &d.security, Rights::DESKTOP, Rights::DESKTOP.read, &d.name)?;
             write_u64s(c, &[give(proc, KernelObjectRef::Desktop(d), b != 0) as u64])
         }
         op::OPEN_INPUT_DESKTOP => {
-            out_ok(b, 1)?;
+            room(b, 1)?;
             // Only from the station that has the screen.
             if !with_place(proc, |p| Arc::ptr_eq(&p.station, &fixed().station)) {
                 return Err(ERROR_ACCESS_DENIED);
@@ -342,7 +387,7 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
             ERROR_SUCCESS
         }
         op::THREAD_DESKTOP => {
-            out_ok(b, 1)?;
+            room(b, 1)?;
             // This process's threads: the handle is one it has already.
             let t = proc.threads.lock().iter().find(|t| t.tid as u64 == a).cloned().ok_or(ERROR_INVALID_PARAMETER)?;
             let mut own = t.desktop.lock();
@@ -428,6 +473,12 @@ fn run(proc: &Arc<Process>, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -
                 return Err(ERROR_NOACCESS);
             }
             let data = unsafe { core::slice::from_raw_parts(b as *const u8, n) }.to_vec();
+            const WRITE_DAC_OWNER: u32 = 0xC_0000;
+            match &o {
+                KernelObjectRef::Station(s) => may_open(proc, &s.security, Rights::STATION, WRITE_DAC_OWNER, &s.name)?,
+                KernelObjectRef::Desktop(d) => may_open(proc, &d.security, Rights::DESKTOP, WRITE_DAC_OWNER, &d.name)?,
+                _ => {}
+            }
             match o {
                 KernelObjectRef::Station(s) => *s.security.lock() = data,
                 KernelObjectRef::Desktop(d) => *d.security.lock() = data,

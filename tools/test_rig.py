@@ -13,7 +13,7 @@ and says how far it got and what stopped it (BROWSER_DESIGN.md, stage B0):
 Exit status: 0 if every target did what it should.
 
 It builds a kernel that starts what QEMU tells it to (tools/build.sh
---autorun), downloads the pinned browser builds the targets need (about 720 MB
+--autorun), downloads the pinned browser builds the targets need (about 1.3 GB
 for all of them, checked against the hashes below), and makes a disk of them
 and storage/. All of it is kept in target/rig/; each run's whole serial log
 and last screen are in target/rig/runs/TARGET/.
@@ -84,6 +84,9 @@ class Target:
     beside: tuple = ()
     # It did what it should when all of these are in what it logged.
     expect: tuple = ()
+    # And these are in the whole log, what the system says included, and not.
+    logged: tuple = ()
+    unwanted: tuple = ()
     # It doesn't end by itself: that's when it's done.
     stays: bool = False
     # On the way there, in order: (what it got to, what the log then says).
@@ -107,12 +110,23 @@ class Target:
 ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Standard\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 
+# Programs in containers may read and run these, as what's in C:\\Program Files:
+# what an installer sets up, or icacls /grant "*S-1-15-2-2:(OI)(CI)(RX)". Chrome's
+# network process isn't started in its container otherwise, there or on Windows.
+ACCESS = ("# VEILOS access lists - path, how (- or c cut off, o open), entries (a|d flags rights sid), label (flags policy level)\n"
+          "/rig/chrome\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n")
+
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # A child process gives up when the browser hasn't answered it for 15 seconds,
 # which start-up takes on a busy machine that emulates the CPU.
 BROWSER_FLAGS += " --ipc-connection-timeout=120"
 # What Chrome does by itself once it's up has nothing to do with the page.
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
+# With the sandbox: as people run it.
+SANDBOX_FLAGS = CHROME_FLAGS.replace("--no-sandbox ", "")
+# Its network process has a container then. When that doesn't start or ends,
+# Chrome says little, and goes on with one that nothing holds.
+CONTAINED = dict(logged=(r"\[SANDBOX\] pid \d+ is in container ",), unwanted=(r"Network service crashed",))
 # The rig's own site, and the one key it has.
 SITE = " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
@@ -121,6 +135,12 @@ TARGETS = {
     "ptr1": Target(
         "bad addresses given to the kernel (win32/tests/w57): the rig's own check",
         "/tests/ptr1.exe", expect=(r"ptr1: pass",)),
+    "old1": Target(
+        "system calls by number: the old ones refused, the others given bad addresses (win32/tests/w69)",
+        "/tests/old1.exe", expect=(r"old1: pass",)),
+    "only1": Target(
+        "memory a program may only read, given to system calls to write to (win32/tests/w71)",
+        "/tests/only1.exe", expect=(r"only1: ok",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -132,9 +152,15 @@ TARGETS = {
     "lock1": Target(
         "a locked pointer: every move is heard (win32/tests/w49)",
         "/tests/lock1.exe", drive=lambda hands: use_lock1(hands), expect=(r"lock1: presses 1",)),
+    "desk1": Target(
+        "what a low program may do on the user's desktop (win32/tests/w65)",
+        "/tests/desk1.exe", drive=lambda hands: use_desk1(hands), expect=(r"desk1: all passed",)),
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
+    "keys1": Target(
+        "each key's character comes with it, however late a program looks",
+        "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -149,11 +175,27 @@ TARGETS = {
         "/rig/chrome/chrome.exe", "--headless --dump-dom " + CHROME_FLAGS + " file:///C:/rig/page.html",
         needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-sandbox": Target(
+        "the same with its sandbox (stage B6)",
+        "/rig/chrome/chrome.exe", "--headless --dump-dom " + SANDBOX_FLAGS + " file:///C:/rig/page.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-renderer": Target(
+        "what one of its sandboxed renderers can reach (win32/tests/w64)",
+        "/tests/rend1.exe", needs="chrome", expect=(r"rend1: all passed",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a renderer gave up its rights", r"rend1: found a renderer"))),
     "chrome-https": Target(
         "Chromium, headless: load a page over HTTPS, and draw it",
         "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + CHROME_FLAGS
         + SITE + "/type.html",
         needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
+        files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
+    "chrome-sandbox-https": Target(
+        "the same with its sandbox (stage B6): the network process in its container gets the page",
+        "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + SANDBOX_FLAGS
+        + SITE + "/type.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
         files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
     "chrome-local": Target(
@@ -165,6 +207,12 @@ TARGETS = {
         "Chromium in a window: typing, clicking, scrolling, menus, moving, sizing and closing it",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/window.html",
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
+               ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-window": Target(
+        "the same with its sandbox (stage B6)",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/window.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
     "chrome-daily": Target(
@@ -301,7 +349,11 @@ def make_disk(needs, adds):
     accounts = os.path.join(RIG, "users2.vdb")
     with open(accounts, "w", newline="\n") as f:
         f.write(ACCOUNTS)
-    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "4G", "--add", SOURCES + "=/rig", "--add", accounts + "=/etc/users2.vdb"]
+    access = os.path.join(RIG, "access.vdb")
+    with open(access, "w", newline="\n") as f:
+        f.write(ACCESS)
+    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "4G", "--add", SOURCES + "=/rig", "--add", accounts + "=/etc/users2.vdb",
+               "--add", access + "=/etc/access.vdb"]
     for name in needs:
         command += ["--add", "%s=%s" % (fetch(name), DOWNLOADS[name][3])]
     for spec in adds:
@@ -316,19 +368,19 @@ def make_disk(needs, adds):
 DOWNLOAD = b"".join(hashlib.sha256(b"rig %d" % i).digest() for i in range(8 * 1024))
 
 
-def serve_https():
-    """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
+def serve_https(home):
+    """tools/rig over HTTPS, for the run in `home`: (its port, its key's hash for Chrome). The
     certificate is made anew each time, and Chrome is told of this one key:
     with any other it would refuse the page. What it's asked, and when, is
-    in server.log: each connection by its port."""
-    key, cert = os.path.join(RIG, "https.key"), os.path.join(RIG, "https.pem")
+    in its server.log: each connection by its port."""
+    key, cert = os.path.join(home, "https.key"), os.path.join(home, "https.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
                     "-subj", "/CN=VEILOS test rig", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     public = subprocess.run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], check=True, stdout=subprocess.PIPE).stdout
     der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public, check=True, stdout=subprocess.PIPE).stdout
 
-    log = open(os.path.join(RIG, "server.log"), "w", buffering=1)
+    log = open(os.path.join(home, "server.log"), "w", buffering=1)
 
     class Logged(http.server.SimpleHTTPRequestHandler):
         def log_message(self, what, *args):
@@ -573,6 +625,15 @@ class Hands:
         tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": name + ".png", "format": "png"}})
         return read_png(os.path.join(self.home, name + ".png"))[2]
 
+    def strip(self, top, bottom):
+        """These rows of the screen, as bytes."""
+        tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": "strip.ppm", "format": "ppm"}})
+        with open(os.path.join(self.home, "strip.ppm"), "rb") as f:
+            data = f.read()
+        width, height = map(int, data.split(None, 3)[1:3])
+        rows = data[-width * height * 3:]
+        return rows[top * width * 3:bottom * width * 3]
+
 
 # What tools/rig/rig.js logs.
 PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+)((?: \w+ -?\d+ -?\d+)+)"
@@ -596,6 +657,23 @@ class Page:
         self.window = n[4:8]
         for name, x, y in re.findall(r"(\w+) (-?\d+) (-?\d+)", spots):
             setattr(self, name, (self.x + int(x), self.y + int(y)))
+
+
+def open_address(hands, page, address):
+    """Type an address and open it, with Enter only once the address bar has
+    taken all of it: Chromium that's still behind may open an address from
+    its history that begins like it (on Linux too)."""
+    hands.type(address)
+    looks, since, end = [], time.monotonic(), time.monotonic() + 60
+    while time.monotonic() - since < 3:
+        if time.monotonic() > end:
+            raise Stuck("the address bar doesn't come to rest")
+        look = hands.strip(page.y - 44, page.y - 4)
+        if look not in looks[-2:]:  # the caret blinks
+            looks.append(look)
+            since = time.monotonic()
+        time.sleep(0.2)
+    hands.key("ret")
 
 
 def expect_colour(hands, name, at, want):
@@ -699,6 +777,12 @@ def use_tsf1(hands):
     hands.type("ab")
 
 
+def use_keys1(hands):
+    """keys1.exe: keys typed while it's busy."""
+    hands.wait(r"keys1: type", 120)
+    hands.type("abcdefgh")
+
+
 def use_lock1(hands):
     """lock1.exe: every move is heard, however busy the program is, and at
     the very edge of where it keeps the pointer."""
@@ -726,6 +810,18 @@ def use_lock1(hands):
         wrong.append("it didn't hear a press at the edge")
     if wrong:
         raise Stuck("; ".join(wrong))
+
+
+def use_desk1(hands):
+    """desk1.exe: K is pressed while each of its three programs looks for it."""
+    for _ in range(3):
+        hands.wait(r"desk1: press$", 60)
+        said = lambda: hands.log().count("desk1: enough")
+        before = said()
+        for _ in range(120):
+            if said() > before:
+                break
+            hands.key("k")
 
 
 def use_chrome(hands):
@@ -813,12 +909,14 @@ def use_daily(hands, brave=False):
     # That done, Chrome is started a second time (`beside`): it hands what it
     # was to open to the one running, and ends.
     # (In any order.)
-    since, ends = hands.seen, []
-    for sign in (r"^\[AUTORUN\] beside 0x0", r"RIG hidden", r"RIG another tab #beside"):
+    since = hands.seen
+    hands.wait(r"^\[AUTORUN\] beside 0x0", 60)
+    last = hands.seen
+    for sign in (r"RIG hidden", r"RIG another tab #beside"):
         hands.seen = since
         hands.wait(sign, 60)
-        ends.append(hands.seen)
-    hands.seen = max(ends)
+        last = max(last, hands.seen)
+    hands.seen = last
     hands.picture("beside")
     hands.key("ctrl-w")
     hands.wait(r"RIG visible")
@@ -827,7 +925,7 @@ def use_daily(hands, brave=False):
     hands.key("ctrl-t")
     hands.wait(r"RIG hidden")
     time.sleep(3)
-    hands.type("https://10.0.2.2:%d/tab.html\n" % hands.port)
+    open_address(hands, page, "https://10.0.2.2:%d/tab.html" % hands.port)
     hands.wait(r"RIG another tab", 60)
     hands.picture("tabs")
     hands.key("ctrl-w")
@@ -865,7 +963,7 @@ def use_tabs(hands, brave=False):
         # What's typed before the new tab is there goes to the old one.
         hands.wait(r"RIG tab %d hidden" % (n - 1), 60)
         time.sleep(3)
-        hands.type("https://10.0.2.2:%d/busy.html#%d\n" % (hands.port, n))
+        open_address(hands, page, "https://10.0.2.2:%d/busy.html#%d" % (hands.port, n))
         hands.wait(r"RIG tab %d round 1\D" % n, 90)
 
     def rounds():
@@ -919,7 +1017,7 @@ def boot(name, target, disk, options):
     serial = os.path.join(home, "serial.log")
     runs, port = [target.args, *target.then], None
     if "{port}" in runs[0]:
-        port, key = serve_https()
+        port, key = serve_https(home)
         fill = lambda args: args.format(port=port, key=key)
         runs = [fill(args) for args in runs]
     else:
@@ -1083,6 +1181,8 @@ def judge(name, target, text, timed_out, stuck):
     if not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
+    wrong += ["the log doesn't say " + e for e in target.logged if not re.search(e, text)]
+    wrong += ["the log says " + e for e in target.unwanted if re.search(e, text)]
     wrong += stuck
     ok = ok and not wrong and "\n[RIG] QEMU crashed: " not in text
 
@@ -1106,6 +1206,34 @@ def judge(name, target, text, timed_out, stuck):
     if dropped := re.findall(r"^\[SERIAL\] (\d+ bytes of output dropped)", text, re.M):
         lines.append("  the log isn't whole: " + ", ".join(dropped))
     return ok, "\n".join(lines)
+
+
+# A boot sector that writes the function `mov ax, 1111h; ret` at 8FFFh, so that
+# the number is on the next page; calls it; changes the number to 2222h; and
+# calls it again. It writes N if it got the new number and O if the old one.
+SECTOR = bytes.fromhex(
+    "fa31c08ed88ec08ed0bc0070"          # cli; ds, es and ss 0; sp 7000h
+    "c606ff8fb8c70600901111c6060290c3"  # the function
+    "bbff8fffd3ffd3"                    # call it, twice
+    "c70600902222ffd3"                  # the new number; call it
+    "3d2222b04e7402b04fe6e9"            # N or O, to port E9h
+    "b010e6f4f4ebfd").ljust(510, b"\0") + b"\x55\xaa"
+
+
+def runs_old_code():
+    """Has this QEMU the bug that crashed Chrome's pages (BROWSER_DESIGN.md,
+    #33)? Emulating (TCG), it doesn't notice a change to the second page of an
+    instruction that's on two, and goes on running the old one."""
+    sector = os.path.join(RIG, "sector.img")
+    with open(sector, "wb") as f:
+        f.write(SECTOR)
+    try:
+        r = subprocess.run(["qemu-system-x86_64", "-accel", "tcg", "-display", "none", "-no-reboot", "-drive", "format=raw,snapshot=on,file=" + sector,
+                            "-debugcon", "stdio", "-global", "isa-debugcon.iobase=0xe9", "-device", "isa-debug-exit,iobase=0xf4"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.stdout.strip() == b"O"
 
 
 def main():
@@ -1151,6 +1279,9 @@ def main():
         sys.exit("QEMU isn't installed (qemu-system-x86_64)")
 
     os.makedirs(RIG, exist_ok=True)
+    if runs_old_code():
+        say("WARNING: this QEMU sometimes runs old code after a program has changed it, which can\n"
+            "crash Chrome's pages. That isn't VEILOS's doing. QEMU 8.2.6, 9.0.2, 9.1 and later don't.")
     if not options.no_build:
         build_kernel()
     disk = make_disk(sorted({t.needs for t in chosen.values() if t.needs}), options.add)

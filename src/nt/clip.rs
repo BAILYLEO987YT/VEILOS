@@ -20,7 +20,7 @@ use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
 use crate::gui::clipboard::{self as cb, FormatKey, CLIPBOARD};
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 
 /// The most formats one publish carries.
 const MAX_ITEMS: u64 = 64;
@@ -48,7 +48,7 @@ fn units(p: u64, n: usize) -> Option<Vec<u16>> {
     if !ptr_ok(p, n * 2) {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts(p as *const u16, n) }.to_vec())
+    Some(unsafe { crate::arch::usercopy::list(p, n) })
 }
 
 fn key_of(format: u32, name: u64, name_len: u32) -> Option<FormatKey> {
@@ -69,7 +69,7 @@ pub fn publish(pid: u32, items: u64, count: u64, to: u64, token_out: u64) -> NtS
     let list = if count == 0 {
         Vec::new()
     } else {
-        unsafe { core::slice::from_raw_parts(items as *const clip::Item, count as usize) }.to_vec()
+        unsafe { crate::arch::usercopy::list::<clip::Item>(items, count as usize) }
     };
     let mut formats: Vec<(FormatKey, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
@@ -93,7 +93,7 @@ pub fn publish(pid: u32, items: u64, count: u64, to: u64, token_out: u64) -> NtS
             status::SUCCESS
         }
         1 => {
-            if !ptr_ok(token_out, 8) {
+            if !out_ok(token_out, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let token = NEXT_DRAG.fetch_add(1, Ordering::Relaxed);
@@ -102,7 +102,7 @@ pub fn publish(pid: u32, items: u64, count: u64, to: u64, token_out: u64) -> NtS
             // ended is over.
             d.retain(|x| x.pid != pid);
             d.push(DragData { token, pid, formats, over: None, readers: Vec::new() });
-            unsafe { *(token_out as *mut u64) = token };
+            unsafe { (token_out as *mut u64).write_unaligned(token) };
             status::SUCCESS
         }
         _ => status::INVALID_PARAMETER,
@@ -141,14 +141,14 @@ fn list_of(pid: u32, source: u64) -> Vec<(FormatKey, usize)> {
 /// VEIL_CLIP_FORMATS(source, out, cap, n_out).
 pub fn formats(pid: u32, source: u64, out: u64, cap: u64, n_out: u64) -> NtStatus {
     let f = list_of(pid, source);
-    if ptr_ok(n_out, 4) {
-        unsafe { *(n_out as *mut u32) = f.len() as u32 };
+    if out_ok(n_out, 4) {
+        unsafe { (n_out as *mut u32).write_unaligned(f.len() as u32) };
     }
     let n = f.len().min(cap as usize);
     if n == 0 {
         return status::SUCCESS;
     }
-    if !ptr_ok(out, n * core::mem::size_of::<clip::Format>()) {
+    if !out_ok(out, n * core::mem::size_of::<clip::Format>()) {
         return status::ACCESS_VIOLATION;
     }
     for (i, (k, size)) in f.iter().take(n).enumerate() {
@@ -161,17 +161,17 @@ pub fn formats(pid: u32, source: u64, out: u64, cap: u64, n_out: u64) -> NtStatu
                 e.name_len = u.len() as u32;
             }
         }
-        unsafe { *(out as *mut clip::Format).add(i) = e };
+        unsafe { (out as *mut clip::Format).add(i).write_unaligned(e) };
     }
     status::SUCCESS
 }
 
 /// VEIL_CLIP_READ(req).
 pub fn read(pid: u32, req: u64) -> NtStatus {
-    if !ptr_ok(req, core::mem::size_of::<clip::Read>()) {
+    if !out_ok(req, core::mem::size_of::<clip::Read>()) {
         return status::ACCESS_VIOLATION;
     }
-    let mut r = unsafe { *(req as *const clip::Read) };
+    let mut r = unsafe { (req as *const clip::Read).read_unaligned() };
     let Some(key) = key_of(r.format, r.name, r.name_len) else { return status::INVALID_PARAMETER };
     let found = if r.source == clip::CLIPBOARD {
         let mut c = CLIPBOARD.lock();
@@ -183,12 +183,12 @@ pub fn read(pid: u32, req: u64) -> NtStatus {
     r.len = data.len() as u64;
     let n = data.len().min(r.cap as usize);
     if n > 0 {
-        if !ptr_ok(r.buf, n) {
+        if !out_ok(r.buf, n) {
             return status::ACCESS_VIOLATION;
         }
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), r.buf as *mut u8, n) };
     }
-    unsafe { *(req as *mut clip::Read) = r };
+    unsafe { (req as *mut clip::Read).write_unaligned(r) };
     status::SUCCESS
 }
 
@@ -213,10 +213,10 @@ fn leave(token: u64, hwnd: u32) {
 
 /// VEIL_DRAG(req).
 pub fn drag(pid: u32, req: u64) -> NtStatus {
-    if !ptr_ok(req, core::mem::size_of::<clip::Drag>()) {
+    if !out_ok(req, core::mem::size_of::<clip::Drag>()) {
         return status::ACCESS_VIOLATION;
     }
-    let mut r = unsafe { *(req as *const clip::Drag) };
+    let mut r = unsafe { (req as *const clip::Drag).read_unaligned() };
     let mine = DRAGS.lock().iter().any(|d| d.token == r.token && d.pid == pid);
     let result = match r.op {
         drag::ANSWER => match crate::nt::user::answer(r.question) {
@@ -314,7 +314,7 @@ pub fn drag(pid: u32, req: u64) -> NtStatus {
         }
         _ => status::INVALID_PARAMETER,
     };
-    unsafe { *(req as *mut clip::Drag) = r };
+    unsafe { (req as *mut clip::Drag).write_unaligned(r) };
     result
 }
 

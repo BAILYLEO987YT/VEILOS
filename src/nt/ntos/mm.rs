@@ -206,9 +206,12 @@ pub extern "win64" fn MmBuildMdlForNonPagedPool(mdl: *mut u8) {
 
 /// Lock (find) the pages of the buffer an MDL describes: a program's or the
 /// kernel's. A page that isn't there raises STATUS_ACCESS_VIOLATION into
-/// the caller's __try.
+/// the caller's __try, and so does one of a program's that it may only read,
+/// if the driver is to write to it: (mdl, mode, operation), 0 being to read.
 fn probe_and_lock(args: *const u64, c: *mut seh::Context) {
+    use crate::mm::memory::{user_ptr_ok, user_ptr_writable};
     let mdl = unsafe { *args } as *mut u8;
+    let writes = unsafe { *args.add(2) } as u32 != 0;
     unsafe {
         let start: u64 = rd(mdl, MDL_START_VA);
         for i in 0..mdl_pages(mdl) {
@@ -220,6 +223,10 @@ fn probe_and_lock(args: *const u64, c: *mut seh::Context) {
                     crate::arch::smp::user_access(|| core::ptr::read_volatile(va as *const u8));
                     pa = phys_of(va);
                 }
+            }
+            // What a program may only read, its driver doesn't write to either.
+            if writes && va < seh::MM_USER_PROBE_ADDRESS && user_ptr_ok(va, 1) && !user_ptr_writable(va, 1) {
+                pa = None;
             }
             match pa {
                 Some(p) => pfn_array(mdl).add(i as usize).write(p >> 12),
