@@ -31,7 +31,7 @@ use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
 use x86_64::VirtAddr;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::{KernelObjectRef, MutexObject};
 use crate::sched::process::Process;
 
@@ -290,7 +290,7 @@ fn map_user(base: u64, pages: u64, exec: bool, out: &mut Vec<u64>) -> Result<(),
 
 /// VEIL_CREATE_THREAD(start, parameter, flags, result*).
 pub fn create_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64, result: u64) -> NtStatus {
-    if !ptr_ok(result, core::mem::size_of::<ThreadResult>()) {
+    if !out_ok(result, core::mem::size_of::<ThreadResult>()) {
         return status::ACCESS_VIOLATION;
     }
     match spawn_thread(proc, start, param, flags) {
@@ -442,7 +442,7 @@ pub fn terminate_thread(proc: &Arc<Process>, handle: u64, code: u64) -> NtStatus
 pub fn resume_thread(proc: &Arc<Process>, handle: u64, prev: u64) -> NtStatus {
     let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, handle) else { return status::INVALID_HANDLE };
     let was = resume(&t);
-    if ptr_ok(prev, 4) {
+    if out_ok(prev, 4) {
         unsafe { (prev as *mut u32).write_unaligned(was) };
     }
     status::SUCCESS
@@ -709,11 +709,11 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         if length != 2 {
             return status::INFO_LENGTH_MISMATCH;
         }
-        if !ptr_ok(out, 2) {
+        if !out_ok(out, 2) {
             return status::ACCESS_VIOLATION;
         }
         unsafe { (out as *mut [u8; 2]).write_unaligned([0, p.priority_class.load(Ordering::Relaxed)]) };
-        if ptr_ok(ret_len, 4) {
+        if out_ok(ret_len, 4) {
             unsafe { (ret_len as *mut u32).write_unaligned(2) };
         }
         return status::SUCCESS;
@@ -722,7 +722,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         if length != 8 {
             return status::INFO_LENGTH_MISMATCH;
         }
-        if !ptr_ok(out, 8) {
+        if !out_ok(out, 8) {
             return status::ACCESS_VIOLATION;
         }
         let which = unsafe { core::ptr::read_unaligned(out as *const u32) } as usize;
@@ -752,7 +752,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
                 [*access, 0, if *inherit { 2 } else { 0 }, 0].iter().for_each(|v| info.extend_from_slice(&v.to_le_bytes()));
             }
         }
-        if ptr_ok(ret_len, 4) {
+        if out_ok(ret_len, 4) {
             unsafe { (ret_len as *mut u32).write_unaligned(info.len() as u32) };
         }
         if (length as usize) < info.len() {
@@ -761,7 +761,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         if info.is_empty() {
             return status::SUCCESS;
         }
-        return if ptr_ok(out, info.len()) && crate::arch::usercopy::write(out, &info) { status::SUCCESS } else { status::ACCESS_VIOLATION };
+        return if out_ok(out, info.len()) && crate::arch::usercopy::write(out, &info) { status::SUCCESS } else { status::ACCESS_VIOLATION };
     }
     if class != 0 {
         crate::serial_println!("[NT] pid {}: NtQueryInformationProcess class {} isn't implemented yet", proc.pid, class);
@@ -770,7 +770,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, 48) {
+    if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
     let exit = if p.ended.load(Ordering::Acquire) { p.exit_code.lock().unwrap_or(0) } else { status::PENDING };
@@ -784,7 +784,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         o.add(4).write_unaligned(p.pid as u64);
         o.add(5).write_unaligned(p.parent_pid.load(Ordering::Relaxed) as u64);
     }
-    if ptr_ok(ret_len, 4) {
+    if out_ok(ret_len, 4) {
         unsafe { (ret_len as *mut u32).write_unaligned(48) };
     }
     status::SUCCESS
@@ -797,7 +797,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
 pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) -> NtStatus {
     let read_out = stack(4).unwrap_or(0);
     let Some(KernelObjectRef::Process(p)) = object_or_self(proc, h) else { return status::INVALID_HANDLE };
-    if !ptr_ok(buf, size as usize) {
+    if !out_ok(buf, size as usize) {
         return status::ACCESS_VIOLATION;
     }
     let mut done = 0u64;
@@ -828,7 +828,7 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
         unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), (buf + done) as *mut u8, n) };
         done += n as u64;
     }
-    if ptr_ok(read_out, 8) {
+    if out_ok(read_out, 8) {
         unsafe { (read_out as *mut u64).write_unaligned(done) };
     }
     result
@@ -860,7 +860,7 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, 48) {
+    if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
     let exit = if t.done.load(Ordering::Acquire) { t.exit_code.lock().unwrap_or(0) as i32 } else { status::PENDING };
@@ -875,7 +875,7 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
         (o.add(5) as *mut u32).write_unaligned(crate::sched::process::PROCESSOR.lock().find(t.pid).map_or(0, |p| crate::nt::priority::level(&p, &t)) as u32);
         (o.add(5) as *mut i32).add(1).write_unaligned(t.priority.base());
     }
-    if ptr_ok(ret_len, 4) {
+    if out_ok(ret_len, 4) {
         unsafe { (ret_len as *mut u32).write_unaligned(48) };
     }
     status::SUCCESS
@@ -887,7 +887,7 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
 /// NtOpenProcess: a process by its id. One that has ended is still found while
 /// this process holds a handle to it, as a parent does for its child.
 pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, client_id: u64) -> NtStatus {
-    if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
+    if !out_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
     }
     let pid = unsafe { (client_id as *const u64).read_unaligned() } as u32;
@@ -918,7 +918,7 @@ pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64,
 /// NtOpenThread: a running thread by its id (and its process's, if given).
 pub fn open_thread(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, client_id: u64) -> NtStatus {
     const STATUS_INVALID_CID: NtStatus = 0xC000_000Bu32 as NtStatus;
-    if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
+    if !out_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
     }
     let [pid, tid] = unsafe { core::ptr::read_unaligned(client_id as *const [u64; 2]) };
@@ -947,7 +947,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
         if size < v.len() as u64 * 8 {
             return status::BUFFER_TOO_SMALL;
         }
-        if !ptr_ok(out, v.len() * 8) {
+        if !out_ok(out, v.len() * 8) {
             return status::ACCESS_VIOLATION;
         }
         for (i, &v) in v.iter().enumerate() {
@@ -960,7 +960,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
         if (size as usize) < units.len() * 2 {
             return status::BUFFER_TOO_SMALL;
         }
-        if !ptr_ok(out, units.len() * 2) {
+        if !out_ok(out, units.len() * 2) {
             return status::ACCESS_VIOLATION;
         }
         unsafe { core::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, out as *mut u8, units.len() * 2) };
@@ -1003,7 +1003,7 @@ pub fn process_info(proc: &Arc<Process>, op: u64, h: u64, out: u64, size: u64) -
             }
         }
         pinfo::WORKING_SET => {
-            if size % 16 != 0 || !ptr_ok(out, size as usize) {
+            if size % 16 != 0 || !out_ok(out, size as usize) {
                 return if size % 16 != 0 { status::INVALID_PARAMETER } else { status::ACCESS_VIOLATION };
             }
             for i in 0..size as usize / 16 {
@@ -1106,7 +1106,7 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
         // DUPLICATE_CLOSE_SOURCE
         source.close_handle(src as u32);
     }
-    if ptr_ok(out, 8) {
+    if out_ok(out, 8) {
         unsafe { (out as *mut u64).write_unaligned(h as u64) };
     }
     status::SUCCESS
@@ -1164,7 +1164,7 @@ const CREATE_BREAKAWAY_FROM_JOB: u64 = 0x0100_0000;
 
 /// VEIL_CREATE_PROCESS(params*, result*).
 pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus {
-    if !ptr_ok(params, core::mem::size_of::<ProcessParams>()) || !ptr_ok(result, core::mem::size_of::<ProcessResult>()) {
+    if !ptr_ok(params, core::mem::size_of::<ProcessParams>()) || !out_ok(result, core::mem::size_of::<ProcessResult>()) {
         return status::ACCESS_VIOLATION;
     }
     let p = unsafe { core::ptr::read_unaligned(params as *const ProcessParams) };
@@ -1372,11 +1372,11 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
             return status::BUFFER_TOO_SMALL;
         }
     }
-    if !ptr_ok(out, info.len()) {
+    if !out_ok(out, info.len()) {
         return status::ACCESS_VIOLATION;
     }
     unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), out as *mut u8, info.len()) };
-    if ptr_ok(iosb, 16) {
+    if out_ok(iosb, 16) {
         unsafe { (iosb as *mut nt_abi::IoStatusBlock).write_unaligned(nt_abi::IoStatusBlock { status: st as u32 as u64, information: info.len() as u64 }) };
     }
     st

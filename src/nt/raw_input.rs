@@ -162,7 +162,7 @@ fn focused(pid: u32) -> bool {
 
 /// READ for process `pid`.
 pub fn read(pid: u32, since: u32, from_now: bool, out: u64) -> nt_abi::NtStatus {
-    if !crate::nt::file::ptr_ok(out, core::mem::size_of::<Batch>()) {
+    if !crate::nt::file::out_ok(out, core::mem::size_of::<Batch>()) {
         return status::ACCESS_VIOLATION;
     }
     let Some(process) = crate::sched::process::PROCESSOR.lock().find(pid) else { return status::ACCESS_DENIED };
