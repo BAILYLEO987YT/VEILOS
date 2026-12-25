@@ -122,7 +122,7 @@ fn other_dc(hwnd: Hwnd, frame: bool) -> u64 {
     let (f, n) = (i.look.frame, i.look.inset);
     let (ox, oy, area) = if frame { (-f[0], -f[1], [0, 0, w, h]) } else { (n[0], n[1], [n[0], n[1], w - n[2], h - n[3]]) };
     let hdc = unsafe { crate::VeilGdiCreateDC(s.as_ptr(), w, h, s.stride, ox, oy, &area) };
-    DCS.lock().push((hdc, hwnd, area));
+    DCS.lock().push((hdc, hwnd, area, hwnd));
     hdc
 }
 
@@ -215,8 +215,20 @@ pub fn present_if_due() {
 // -----| DCs |-----
 
 /// DCs handed out by GetDC/BeginPaint: (hdc, top-level window, what it can
-/// draw on).
-static DCS: crate::dllrt::Lock<Vec<(u64, Hwnd, [i32; 4])>> = crate::dllrt::Lock::new(Vec::new());
+/// draw on, the window it was asked for).
+static DCS: crate::dllrt::Lock<Vec<(u64, Hwnd, [i32; 4], Hwnd)>> = crate::dllrt::Lock::new(Vec::new());
+/// The ones on the screen.
+static SCREEN_DCS: crate::dllrt::Lock<Vec<u64>> = crate::dllrt::Lock::new(Vec::new());
+
+/// The window a DC from GetDC or BeginPaint draws on (the desktop's, for the
+/// screen); none for any other DC.
+#[no_mangle]
+pub extern "system" fn WindowFromDC(hdc: u64) -> Hwnd {
+    if let Some(d) = DCS.lock().iter().find(|d| d.0 == hdc) {
+        return d.3;
+    }
+    if hdc != 0 && SCREEN_DCS.lock().contains(&hdc) { DESKTOP } else { 0 }
+}
 
 /// A DC on `hwnd`'s client area, drawing only inside `clip` (client
 /// coordinates, None: all of it); `frame`: on the whole window rectangle
@@ -224,7 +236,9 @@ static DCS: crate::dllrt::Lock<Vec<(u64, Hwnd, [i32; 4])>> = crate::dllrt::Lock:
 fn make_dc(hwnd: Hwnd, clip: Option<[i32; 4]>, frame: bool) -> u64 {
     if hwnd == 0 || hwnd == DESKTOP {
         let (w, h) = crate::screen_size();
-        return unsafe { crate::VeilGdiCreateDC(core::ptr::null_mut(), w, h, w as usize, 0, 0, core::ptr::null()) };
+        let hdc = unsafe { crate::VeilGdiCreateDC(core::ptr::null_mut(), w, h, w as usize, 0, 0, core::ptr::null()) };
+        SCREEN_DCS.lock().push(hdc);
+        return hdc;
     }
     let mut s = state();
     let root = s.root(hwnd);
@@ -256,7 +270,7 @@ fn make_dc(hwnd: Hwnd, clip: Option<[i32; 4]>, frame: bool) -> u64 {
     }
     drop(s);
     let hdc = unsafe { crate::VeilGdiCreateDC(ptr, w, h, stride, ox, oy, &area) };
-    DCS.lock().push((hdc, root, area));
+    DCS.lock().push((hdc, root, area, hwnd));
     hdc
 }
 
@@ -264,7 +278,7 @@ fn release(hdc: u64) -> bool {
     let (root, area, others) = {
         let mut dcs = DCS.lock();
         let Some(i) = dcs.iter().position(|d| d.0 == hdc) else { return false };
-        let (_, root, area) = dcs.swap_remove(i);
+        let (_, root, area, _) = dcs.swap_remove(i);
         (root, area, dcs.iter().any(|d| d.1 == root))
     };
     unsafe { crate::DeleteDC(hdc) };
@@ -298,7 +312,7 @@ pub extern "system" fn GetWindowDC(hwnd: Hwnd) -> u64 {
 #[no_mangle]
 pub extern "system" fn ReleaseDC(_hwnd: Hwnd, hdc: u64) -> i32 {
     if !release(hdc) {
-        // The screen DC isn't in the list.
+        SCREEN_DCS.lock().retain(|&d| d != hdc);
         unsafe { crate::DeleteDC(hdc) };
     }
     1

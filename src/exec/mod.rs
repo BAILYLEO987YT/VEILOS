@@ -4,3 +4,4 @@ pub mod executable;
 pub mod image;
 pub mod loader;
 pub mod modules;
+pub mod sxs;

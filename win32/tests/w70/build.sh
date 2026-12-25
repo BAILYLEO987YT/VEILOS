@@ -1,8 +1,7 @@
 #!/bin/sh
-# Build the W70 test, left1.exe (the functions the
-# kernel used to stand in for), and copy it to
-# storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
-# runtime and no SDK. Run from anywhere.
+# Build the W70 test, keys1.exe (keys and their characters, taken as a browser
+# does), and copy it to storage/tests. Needs clang, lld-link and llvm-dlltool only: it
+# uses no C runtime and no SDK. Run from anywhere.
 set -e
 cd "$(dirname "$0")"
 OUT=../../../storage/tests
@@ -10,11 +9,11 @@ mkdir -p build "$OUT"
 # The DLL each IMP function comes from; kernel32 unless it's said here.
 dll() {
     case $1 in
-        *Window*|*Message*|GetKeyName*|*ClipCursor|OpenIcon|IsIconic|GetSystemMetrics) echo user32 ;;
-        *) echo kernel32 ;;
+        GetStdHandle|WriteFile|ExitProcess|GetLastError|SetLastError|GetModuleHandleW|GetCommandLineW|Sleep|GetTickCount) echo kernel32 ;;
+        *) echo user32 ;;
     esac
 }
-for t in left1; do
+for t in keys1; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
     for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9]*\)(.*/\1/p' $t.c); do
@@ -27,7 +26,7 @@ for t in left1; do
         llvm-dlltool -m i386:x86-64 -d "$def" -l "${def%.def}.lib"
         LIBS="$LIBS ${def%.def}.lib"
     done
-    clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -fno-builtin -fshort-wchar -c $t.c -o build/$t/$t.obj
+    clang --target=x86_64-pc-windows-msvc -O2 -Wall -Wno-deprecated-non-prototype -ffreestanding -fno-builtin -fshort-wchar -c $t.c -o build/$t/$t.obj
     lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/$t/$t.exe build/$t/$t.obj $LIBS
     cp build/$t/$t.exe "$OUT/"
 done

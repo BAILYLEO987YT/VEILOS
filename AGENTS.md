@@ -46,7 +46,7 @@ cargo +nightly-2026-05-11 check                  # kernel (repo root), ~45 s col
 - To run one Windows program in QEMU and get its output, exit code and a
   screenshot: `python3 tools/test_rig.py --run /tests/w1test.exe` (a path on the
   VEILOS disk). With no arguments it runs the browser targets
-  (`BROWSER_DESIGN.md`), which downloads about 720 MB the first time.
+  (`BROWSER_DESIGN.md`), which downloads about 1.3 GB the first time.
 - Building boot images (`sh tools/build.sh`) also needs `nightly-2026-11-01`
   for `tools/mkimage`. See README.md.
 - `sh win32/build.sh` builds the DLLs into `storage/system/`, where the
