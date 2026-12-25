@@ -69,6 +69,7 @@ def drive():
     time.sleep(2)
     key("y")
     time.sleep(2)
+    tell("screendump", filename="ended.png", format="png")
 
 
 def main():
