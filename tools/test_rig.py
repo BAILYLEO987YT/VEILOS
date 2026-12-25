@@ -646,7 +646,8 @@ def use_lock1(hands):
     """lock1.exe: every move is heard, however busy the program is, and at
     the very edge of where it keeps the pointer."""
     wrong = []
-    for how in ("by its messages", "by asking where the pointer is"):
+    for how in ("by its messages", "by asking where the pointer is",
+                "by its messages, asking too", "by asking at each message"):
         hands.wait(r"lock1: ready", 120)
         for _ in range(5):
             hands.by(-300, 40)
@@ -896,6 +897,8 @@ def boot(name, target, disk, options):
         if driver and not stuck:
             # (It's waiting for the end too.)
             driver.join(5)
+            if driver.is_alive() and not stuck and not crashed:
+                stuck.append("the rig wasn't done with it yet")
         if qemu.poll() is None:
             screenshot(home, "screen.png")
     finally:
@@ -955,10 +958,10 @@ def why_stopped(text, timed_out, stuck):
         return why
     if timed_out:
         return "still running when time ran out" if "[AUTORUN] pid" in text else "VEILOS didn't reach the desktop in time"
-    if stuck:
-        return "the rig gave up, having got stuck"
     if m := re.search(r"^\[RIG\] QEMU crashed: (\S+)", text, re.M):
         return "QEMU itself crashed (%s), which says nothing about VEILOS: run it again" % m.group(1)
+    if stuck:
+        return "the rig gave up, having got stuck"
     return "QEMU stopped by itself (the machine reset, or turned itself off)"
 
 
@@ -984,7 +987,7 @@ def judge(name, target, text, timed_out, stuck):
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
     wrong += stuck
-    ok = ok and not wrong
+    ok = ok and not wrong and "\n[RIG] QEMU crashed: " not in text
 
     reached = "nothing"
     for label, sign in (("the desktop", r"^\[AUTORUN\] \S+"), ("the program started", r"^\[AUTORUN\] pid"), *target.steps):
@@ -1029,7 +1032,9 @@ def main():
     options = ap.parse_args()
     global minutes
     minutes = options.minutes
-    TARGETS["chrome-tabs"].timeout += 60 * minutes
+    for name in TARGETS:
+        if name.endswith("-tabs"):
+            TARGETS[name].timeout += 60 * minutes
 
     if options.list:
         for name, t in TARGETS.items():
