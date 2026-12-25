@@ -111,6 +111,7 @@ impl Records {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     self.out.drain(..n);
+                    moved();
                     self.last_progress = now();
                 }
             }
@@ -127,6 +128,7 @@ impl Records {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     self.inbuf.extend_from_slice(&buf[..n]);
+                    moved();
                     self.last_progress = now();
                 }
             }
@@ -333,6 +335,20 @@ impl Link {
         let rest = self.plain.split_off(12 + len);
         Ok(Some(core::mem::replace(&mut self.plain, rest)))
     }
+}
+
+// -----| data on the move |-----
+
+/// Set when a mesh connection sent or received something.
+static MOVED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn moved() {
+    MOVED.store(true, Ordering::Relaxed);
+}
+
+/// Has anything moved since this was last asked?
+pub(crate) fn take_moved() -> bool {
+    MOVED.swap(false, Ordering::Relaxed)
 }
 
 // -----| the blocking client |-----

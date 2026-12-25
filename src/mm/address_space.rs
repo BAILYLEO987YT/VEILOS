@@ -90,6 +90,23 @@ pub fn is_kernel_slot(va: u64) -> bool {
     }
 }
 
+/// If any of `base..base + size` is in a slot shared with the kernel, the
+/// end of the first such slot: where to look next for a user address.
+/// Firmware may put devices' registers anywhere, a whole 512 GiB slot up
+/// included, so nothing that picks an address may skip this.
+pub fn past_kernel_slot(base: u64, size: u64) -> Option<u64> {
+    const GIB: u64 = 1 << 30;
+    let mut p = base & !(GIB - 1);
+    while p < base.saturating_add(size) {
+        if is_kernel_slot(p) {
+            let slot = if p >> 39 == 0 { GIB } else { 1 << 39 };
+            return Some((p & !(slot - 1)) + slot);
+        }
+        p += GIB;
+    }
+    None
+}
+
 /// Build a new address space: kernel mappings shared, nothing else mapped.
 /// Returns the physical address of its PML4.
 pub fn create() -> Option<u64> {

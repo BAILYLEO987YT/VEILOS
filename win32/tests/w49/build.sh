@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build the W49 test, window1.exe (windows, the pointer and raw input), and copy it to
+# Build the W49 tests, window1.exe (windows, the pointer and raw input) and
+# lock1.exe (a locked pointer: the test rig's lock1 moves the mouse), and copy them to
 # storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
 # runtime and no SDK. Run from anywhere.
 set -e
@@ -17,7 +18,7 @@ dll() {
         *) echo user32 ;;
     esac
 }
-for t in window1; do
+for t in window1 lock1; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
     for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9]*\)(.*/\1/p' $t.c); do

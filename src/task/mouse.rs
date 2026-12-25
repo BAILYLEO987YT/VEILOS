@@ -16,6 +16,38 @@ pub struct MouseState {
     pub dy: i32,
     /// Wheel notches not yet delivered (positive: towards the user).
     pub wheel: i32,
+    /// Who was last told where the pointer is (`tell`), and when.
+    told: (u32, u64),
+    /// The movement since (logical pixels), wherever the pointer could go.
+    since: (i32, i32),
+}
+
+/// Movement a program hasn't heard of is kept for its SetCursorPos if it
+/// was told where the pointer was at most this long (ms) before.
+const FOLLOWING_MS: u64 = 250;
+
+impl MouseState {
+    /// The mouse moved by this much (logical pixels).
+    fn moved(&mut self, dx: i32, dy: i32) {
+        self.since = (self.since.0.saturating_add(dx), self.since.1.saturating_add(dy));
+        self.x = (self.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
+        self.y = (self.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
+        // Not below a shorter display, nor out of a program's clip.
+        (self.x, self.y) = confine(self.x, self.y);
+    }
+
+    /// Program `pid` is told that the pointer is at (x, y), where it was a
+    /// moment ago or is now.
+    pub fn tell(&mut self, pid: u32, x: i32, y: i32) {
+        self.told = (pid, crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
+        self.since = (self.x - x, self.y - y);
+    }
+
+    /// Has the mouse moved since a program was last told? The pointer may be
+    /// where it was all the same: put back, and moved as far again.
+    pub fn untold(&self) -> bool {
+        self.since != (0, 0)
+    }
 }
 
 pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
@@ -26,6 +58,8 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
     dx: 0,
     dy: 0,
     wheel: 0,
+    told: (0, 0),
+    since: (0, 0),
 });
 
 /// The buttons as the last report had them (bit 0 left, bit 1 right), and
@@ -143,10 +177,7 @@ pub fn add_byte_and_process(byte: u8) {
             let dy = dy + PENDING_DY.swap(0, Ordering::Relaxed);
             state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
             let (dx, dy) = to_logical(dx, -dy); // PS/2 Y is inverted
-            state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-            state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
-            // Not below a shorter display, nor out of a program's clip.
-            (state.x, state.y) = confine(state.x, state.y);
+            state.moved(dx, dy);
             state.left_button  = left;
             state.right_button = right;
         } else {
@@ -174,10 +205,7 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         let dy = dy - PENDING_DY.swap(0, Ordering::Relaxed);
         state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
         let (dx, dy) = to_logical(dx, dy);
-        state.x = (state.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-        state.y = (state.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
-        // Not below a shorter display, nor out of a program's clip.
-        (state.x, state.y) = confine(state.x, state.y);
+        state.moved(dx, dy);
         state.left_button = left;
         state.right_button = right;
     } else {
@@ -224,12 +252,23 @@ fn confine(x: i32, y: i32) -> (i32, i32) {
     crate::gui::desktop::clamp_to_displays(x, y)
 }
 
-/// Put the pointer at (x, y), or as near as it may be.
-pub fn move_to(x: i32, y: i32) {
+/// Program `pid` puts the pointer at (x, y), or as near as it may be.
+///
+/// One that follows the mouse and puts the pointer back each time (a locked
+/// pointer) adds up how far it moved. Movement that came after it was last
+/// told is done from the new place, as if it had come just after: the
+/// program can't tell the two apart, and dropped it would never be counted.
+pub fn move_to(pid: u32, x: i32, y: i32) {
     let mut m = MOUSE_STATE.lock();
-    let x = x.clamp(0, crate::gui::ui::screen_w() as i32 - 1);
-    let y = y.clamp(0, crate::gui::ui::screen_h() as i32 - 1);
-    (m.x, m.y) = confine(x, y);
+    let (who, when) = m.told;
+    let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+    if who != pid || now.saturating_sub(when) > FOLLOWING_MS {
+        m.since = (0, 0);
+    }
+    let (dx, dy) = m.since;
+    let clamp = |x: i32, y: i32| confine(x.clamp(0, crate::gui::ui::screen_w() as i32 - 1), y.clamp(0, crate::gui::ui::screen_h() as i32 - 1));
+    let (x, y) = clamp(x, y);
+    (m.x, m.y) = clamp(x.saturating_add(dx), y.saturating_add(dy));
 }
 
 /// What's left over of the movement, in the mouse's own counts, below one

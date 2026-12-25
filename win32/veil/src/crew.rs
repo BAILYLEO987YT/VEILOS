@@ -643,6 +643,11 @@ pub fn workers() -> u32 {
     ensure()
 }
 
+/// Is the calling thread one of the crew's?
+pub fn is_worker() -> bool {
+    me().is_some()
+}
+
 pub fn shutdown() -> i64 {
     if me().is_some() {
         return status::INVALID_ARGUMENT;

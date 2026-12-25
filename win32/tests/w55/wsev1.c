@@ -12,6 +12,8 @@ IMP int WriteFile(H, const void *, U32, U32 *, void *);
 IMP H CreateEventW(void *, int, int, const W *);
 IMP U32 WaitForSingleObject(H, U32);
 IMP void Sleep(U32);
+IMP H CreateThread(void *, U64, U32 (*)(void *), void *, U32, U32 *);
+IMP int SwitchToThread(void);
 IMP void ExitProcess(U32);
 IMP int WSAStartup(W, void *);
 IMP int WSAGetLastError(void);
@@ -63,6 +65,57 @@ static void pair(U64 *mine, U64 *theirs) {
     *mine = socket(2, 1, 6);
     check("connect here", connect(*mine, &where, 16) == 0, WSAGetLastError());
     *theirs = accept(server, 0, 0);
+}
+
+/* Data that comes just as a program asks what happened is told of too. Eight
+ * connections at once, each sent single bytes with a random gap between them:
+ * the thread that watches them then has little rest. */
+enum { STREAMS = 8, SECONDS = 20 };
+typedef struct { U64 from, to; volatile U32 sent, taken; volatile int ended, lost; } Stream;
+static Stream streams[STREAMS];
+static volatile int stop;
+static U32 sender(void *p) {
+    Stream *t = p;
+    U32 seed = (U32)(t - streams) + 1;
+    while (!stop) {
+        if (t->sent - t->taken > 4) { SwitchToThread(); continue; }
+        seed = seed * 1103515245 + 12345;
+        for (volatile U32 k = (seed >> 16) % 3000; k; k--) ;
+        t->sent++;
+        while (send(t->to, "x", 1, 0) != 1) Sleep(1);
+    }
+    return 0;
+}
+static U32 reader(void *p) {
+    Stream *t = p;
+    char data[64];
+    H e = CreateEventW(0, 1, 0, 0);
+    WSAEventSelect(t->from, e, READ | CLOSE);
+    CreateThread(0, 0, sender, t, 0, 0);
+    while (!stop) {
+        if (!set(e, 3000) && !stop) { t->lost = recv(t->from, data, sizeof data, 0) > 0; break; }
+        ask(t->from, e);
+        int n;
+        while ((n = recv(t->from, data, sizeof data, 0)) > 0) t->taken += n;
+    }
+    t->ended = 1;
+    return 0;
+}
+static void pour(void) {
+    int total = 0;
+    for (int i = 0; i < STREAMS; i++) {
+        pair(&streams[i].from, &streams[i].to);
+        CreateThread(0, 0, reader, &streams[i], 0, 0);
+    }
+    for (int s = 0; s < SECONDS; s++) Sleep(1000);
+    stop = 1;
+    for (int i = 0; i < STREAMS; i++) {
+        for (int k = 0; k < 400 && !streams[i].ended; k++) Sleep(10);
+        check("told of all that came, but stopped after", !streams[i].lost, streams[i].taken);
+        total += streams[i].taken;
+    }
+    check("they moved", total > 1000, total);
+    num(total), out(" bytes\n");
 }
 
 void start(void) {
@@ -157,6 +210,8 @@ void start(void) {
         closesocket(mine);
         check("closed", closesocket(mine) == -1 && WSAGetLastError() == 10038, WSAGetLastError());
     }
+    out("streams\n");
+    pour();
     out(bad ? "wsev1: FAILED\n" : "wsev1: all passed\n");
     ExitProcess(bad != 0);
 }
