@@ -20,7 +20,7 @@ use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
 use crate::gui::clipboard::{self as cb, FormatKey, CLIPBOARD};
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 
 /// The most formats one publish carries.
 const MAX_ITEMS: u64 = 64;
@@ -93,7 +93,7 @@ pub fn publish(pid: u32, items: u64, count: u64, to: u64, token_out: u64) -> NtS
             status::SUCCESS
         }
         1 => {
-            if !ptr_ok(token_out, 8) {
+            if !out_ok(token_out, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let token = NEXT_DRAG.fetch_add(1, Ordering::Relaxed);
@@ -141,14 +141,14 @@ fn list_of(pid: u32, source: u64) -> Vec<(FormatKey, usize)> {
 /// VEIL_CLIP_FORMATS(source, out, cap, n_out).
 pub fn formats(pid: u32, source: u64, out: u64, cap: u64, n_out: u64) -> NtStatus {
     let f = list_of(pid, source);
-    if ptr_ok(n_out, 4) {
+    if out_ok(n_out, 4) {
         unsafe { (n_out as *mut u32).write_unaligned(f.len() as u32) };
     }
     let n = f.len().min(cap as usize);
     if n == 0 {
         return status::SUCCESS;
     }
-    if !ptr_ok(out, n * core::mem::size_of::<clip::Format>()) {
+    if !out_ok(out, n * core::mem::size_of::<clip::Format>()) {
         return status::ACCESS_VIOLATION;
     }
     for (i, (k, size)) in f.iter().take(n).enumerate() {
@@ -168,7 +168,7 @@ pub fn formats(pid: u32, source: u64, out: u64, cap: u64, n_out: u64) -> NtStatu
 
 /// VEIL_CLIP_READ(req).
 pub fn read(pid: u32, req: u64) -> NtStatus {
-    if !ptr_ok(req, core::mem::size_of::<clip::Read>()) {
+    if !out_ok(req, core::mem::size_of::<clip::Read>()) {
         return status::ACCESS_VIOLATION;
     }
     let mut r = unsafe { (req as *const clip::Read).read_unaligned() };
@@ -183,7 +183,7 @@ pub fn read(pid: u32, req: u64) -> NtStatus {
     r.len = data.len() as u64;
     let n = data.len().min(r.cap as usize);
     if n > 0 {
-        if !ptr_ok(r.buf, n) {
+        if !out_ok(r.buf, n) {
             return status::ACCESS_VIOLATION;
         }
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), r.buf as *mut u8, n) };
@@ -213,7 +213,7 @@ fn leave(token: u64, hwnd: u32) {
 
 /// VEIL_DRAG(req).
 pub fn drag(pid: u32, req: u64) -> NtStatus {
-    if !ptr_ok(req, core::mem::size_of::<clip::Drag>()) {
+    if !out_ok(req, core::mem::size_of::<clip::Drag>()) {
         return status::ACCESS_VIOLATION;
     }
     let mut r = unsafe { (req as *const clip::Drag).read_unaligned() };

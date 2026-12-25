@@ -30,7 +30,7 @@ use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
 use crate::nt::exception::Trap;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::nt::process::{object_or_self, ThreadObj};
 use crate::sched::futex::{self, Waited};
@@ -370,7 +370,7 @@ pub fn suspend_thread(proc: &Arc<Process>, h: u64, previous: u64) -> NtStatus {
             t.stop.let_go();
             return Err(e);
         }
-        if ptr_ok(previous, 4) {
+        if out_ok(previous, 4) {
             unsafe { core::ptr::write_unaligned(previous as *mut u32, was) };
         }
         Ok(())
@@ -429,8 +429,9 @@ const SERVICE_ACTIVE: u32 = 0x1000_0000;
 
 /// The parts a CONTEXT's flags ask for. AVX's upper halves (CONTEXT_XSTATE)
 /// aren't given: asking fails.
-fn parts(context: u64) -> Result<u32, NtStatus> {
-    if !ptr_ok(context, CONTEXT_SIZE) {
+/// `filled`: the CONTEXT is to be written to.
+fn parts(context: u64, filled: bool) -> Result<u32, NtStatus> {
+    if !(if filled { out_ok(context, CONTEXT_SIZE) } else { ptr_ok(context, CONTEXT_SIZE) }) {
         return Err(status::ACCESS_VIOLATION);
     }
     let flags = unsafe { core::ptr::read_unaligned((context + 0x30) as *const u32) };
@@ -456,7 +457,7 @@ fn no_secrets(proc: &Process, t: &ThreadObj, what: &str) -> Result<(), NtStatus>
 /// NtGetContextThread(thread, context*).
 pub fn get_context(proc: &Arc<Process>, h: u64, context: u64) -> NtStatus {
     answer(thread(proc, h).and_then(|t| {
-        let flags = parts(context)?;
+        let flags = parts(context, true)?;
         no_secrets(proc, &t, "read a thread's registers beside")?;
         let mut got = None;
         with_registers(&t, |r, call| {
@@ -501,7 +502,7 @@ pub fn get_context(proc: &Arc<Process>, h: u64, context: u64) -> NtStatus {
 /// NtSetContextThread(thread, context*).
 pub fn set_context(proc: &Arc<Process>, h: u64, context: u64) -> NtStatus {
     answer(thread(proc, h).and_then(|t| {
-        let flags = parts(context)?;
+        let flags = parts(context, false)?;
         no_secrets(proc, &t, "change a thread's registers beside")?;
         let c = unsafe { core::slice::from_raw_parts(context as *const u8, CONTEXT_SIZE) }.to_vec();
         let u64_at = |off: usize| u64::from_le_bytes(c[off..off + 8].try_into().unwrap());

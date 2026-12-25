@@ -1240,7 +1240,7 @@ pub fn dispatch_win32_user_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: 
             // loader::lock_guard, but validating up front means we never hit
             // that path for something this easy to check).
             let write_msg = |ptr: u64, m: &Msg| -> bool {
-                if !crate::mm::memory::user_ptr_ok(ptr, 0x2C) { return false; }
+                if !crate::mm::memory::user_ptr_writable(ptr, 0x2C) { return false; }
                 unsafe {
                     let b = ptr as *mut u8;
                     (b.add(0x00) as *mut u64).write_unaligned(m.hwnd as u64);
@@ -1257,7 +1257,7 @@ pub fn dispatch_win32_user_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: 
 
             // arg0 = lpMsg pointer (user-mode address of MSG struct)
             let msg_ptr = arg0;
-            if !crate::mm::memory::user_ptr_ok(msg_ptr, 0x2C) {
+            if !crate::mm::memory::user_ptr_writable(msg_ptr, 0x2C) {
                 crate::serial_println!("[WIN32] GetMessageA: bad lpMsg {:#X}", msg_ptr);
                 return STATUS_ACCESS_DENIED;
             }

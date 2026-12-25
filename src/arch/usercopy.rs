@@ -117,12 +117,13 @@ pub fn get<T: Copy + Default>(src: u64) -> Option<T> {
 
 // -----| for calls that take what a program says |-----
 
-use crate::mm::memory::user_ptr_ok;
+use crate::mm::memory::{user_ptr_ok, user_ptr_writable};
 
 /// An address a program gave, for a `T`, looked at each time it's used: what
-/// isn't the program's own memory reads as `T`'s default and isn't written.
-/// Any address will do, odd ones too. (For the older system calls, which
-/// have no error to give for a bad one; the NT ones check first and say so.)
+/// isn't the program's own memory reads as `T`'s default and isn't written;
+/// nor is what it may only read. Any address will do, odd ones too. (For the
+/// older system calls, which have no error to give for a bad one; the NT ones
+/// check first and say so.)
 #[derive(Clone, Copy)]
 pub struct User<T>(u64, core::marker::PhantomData<T>);
 
@@ -148,7 +149,7 @@ impl<T: Copy + Default> User<T> {
     }
 
     pub fn put(self, value: T) {
-        if user_ptr_ok(self.0, core::mem::size_of::<T>()) {
+        if user_ptr_writable(self.0, core::mem::size_of::<T>()) {
             put(self.0, value);
         }
     }
@@ -156,7 +157,7 @@ impl<T: Copy + Default> User<T> {
     /// All of `list`, from here on, or none of it.
     pub fn put_all(self, list: &[T]) {
         let len = core::mem::size_of_val(list);
-        if user_ptr_ok(self.0, len) {
+        if user_ptr_writable(self.0, len) {
             write(self.0, unsafe { core::slice::from_raw_parts(list.as_ptr() as *const u8, len) });
         }
     }
@@ -164,21 +165,22 @@ impl<T: Copy + Default> User<T> {
 
 /// `len` bytes of the program's at `dst` set to `byte`, if all are its own.
 pub fn fill(dst: u64, byte: u8, len: usize) {
-    if user_ptr_ok(dst, len) {
+    if user_ptr_writable(dst, len) {
         unsafe { core::ptr::write_bytes(dst as *mut u8, byte, len) };
     }
 }
 
 /// `len` bytes from `src` to `dst`, both the program's own, overlapping or not.
 pub fn copy(dst: u64, src: u64, len: usize) {
-    if user_ptr_ok(src, len) && user_ptr_ok(dst, len) {
+    if user_ptr_ok(src, len) && user_ptr_writable(dst, len) {
         unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, len) };
     }
 }
 
-// What a call has checked with `user_ptr_ok`, or has no bytes: x86 doesn't
-// mind an odd address, nor any address for nothing, but a Rust slice or
-// reference made of one is undefined.
+// What a call has checked with `user_ptr_ok` (to write to it, with
+// `user_ptr_writable`), or has no bytes: x86 doesn't mind an odd address, nor
+// any address for nothing, but a Rust slice or reference made of one is
+// undefined.
 
 /// `n` of `T` at `src`, copied out.
 ///

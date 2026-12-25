@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use nt_abi::{status, sys, IoStatusBlock, NtStatus, CURRENT_PROCESS};
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
 
@@ -40,12 +40,16 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     if let Err(s) = permitted(&proc, id as u32, a0, a1, a2, a3) {
         return ret(s);
     }
+    // Said before anything is done: how it went couldn't be, after.
+    if status_block(id as u32, a1, a2, a3).is_some_and(|iosb| iosb != 0 && !out_ok(iosb, core::mem::size_of::<IoStatusBlock>())) {
+        return ret(status::ACCESS_VIOLATION);
+    }
     let s = match id as u32 {
         sys::NT_TERMINATE_PROCESS => terminate_process(&proc, a0, a1 as NtStatus),
         sys::NT_WRITE_FILE => io(&proc, a0, a1, a2, a3, true),
         sys::NT_READ_FILE => io(&proc, a0, a1, a2, a3, false),
         sys::NT_CREATE_IO_COMPLETION => {
-            if ptr_ok(a0, 8) {
+            if out_ok(a0, 8) {
                 let port = KernelObjectRef::Port(Arc::new(crate::nt::io::PortHandle::new()));
                 let h = proc.handles.lock().allocate_ref(port, a1 as u32, 0);
                 unsafe { (a0 as *mut u64).write_unaligned(h as u64) };
@@ -217,7 +221,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_RELEASE_SEMAPHORE => match object(&proc, a0) {
             Some(KernelObjectRef::Semaphore(sem)) => match sem.release(a1 as u32 as i32) {
                 Ok(prev) => {
-                    if ptr_ok(a2, 4) {
+                    if out_ok(a2, 4) {
                         unsafe { (a2 as *mut i32).write_unaligned(prev) };
                     }
                     status::SUCCESS
@@ -290,6 +294,28 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         _ => status::NOT_IMPLEMENTED,
     };
     ret(s)
+}
+
+/// The IO_STATUS_BLOCK a call on a file is given, if it's one that has it.
+fn status_block(id: u32, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+    match id {
+        sys::NT_CREATE_FILE | sys::NT_OPEN_FILE => Some(a3),
+        sys::NT_QUERY_INFORMATION_FILE
+        | sys::NT_SET_INFORMATION_FILE
+        | sys::NT_QUERY_VOLUME_INFORMATION_FILE
+        | sys::NT_FLUSH_BUFFERS_FILE
+        | sys::NT_UNLOCK_FILE
+        | sys::NT_CANCEL_IO_FILE => Some(a1),
+        sys::NT_CANCEL_IO_FILE_EX | sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => Some(a2),
+        sys::NT_READ_FILE
+        | sys::NT_WRITE_FILE
+        | sys::NT_QUERY_DIRECTORY_FILE
+        | sys::NT_LOCK_FILE
+        | sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE
+        | sys::NT_FS_CONTROL_FILE
+        | sys::NT_DEVICE_IO_CONTROL_FILE => stack(4),
+        _ => None,
+    }
 }
 
 /// NTSTATUS in rax: the 32-bit value, zero-extended.
@@ -446,7 +472,7 @@ fn with_file(proc: &Process, handle: u64, f: impl FnOnce(&crate::nt::file::FileO
 fn set_file(proc: &Process, h: u64, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
     let Some(obj) = object(proc, h) else { return status::INVALID_HANDLE };
     if let Some(s) = crate::nt::io::file_io(&obj).and_then(|io| io.set_information(proc, info, length, class)) {
-        if ptr_ok(iosb, 16) {
+        if out_ok(iosb, 16) {
             unsafe { (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: s as u32 as u64, information: 0 }) };
         }
         return s;
@@ -517,7 +543,7 @@ fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe
     let (Some(buffer), Some(length)) = (stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let offset = stack(7).unwrap_or(0);
     let length = length as u32 as usize;
-    if !ptr_ok(buffer, length) || !ptr_ok(iosb, core::mem::size_of::<IoStatusBlock>()) {
+    if !(if writing { ptr_ok(buffer, length) } else { out_ok(buffer, length) }) || !out_ok(iosb, core::mem::size_of::<IoStatusBlock>()) {
         return status::ACCESS_VIOLATION;
     }
     if writing && proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
@@ -692,7 +718,7 @@ fn read_u64(p: u64) -> Option<u64> {
 }
 
 fn write_u64(p: u64, v: u64) {
-    if ptr_ok(p, 8) {
+    if out_ok(p, 8) {
         unsafe { core::ptr::write_unaligned(p as *mut u64, v) };
     }
 }
@@ -714,6 +740,9 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(alloc_type), Some(protect)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().allocate(base, size as usize, alloc_type as u32, protect as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc {:#x}+{:#x} type {:#x} protect {:#x} -> {:x?}", target.pid, base, size, alloc_type, protect, r);
@@ -738,6 +767,9 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
     let (Some(protect), Some(params), Some(count)) = (stack(4), stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let (protect, alloc_type, count) = (protect as u32, alloc_type as u32, count as u32 as usize);
     let (Some(mut base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     if count > 16 || (count != 0 && !ptr_ok(params, count * 16)) {
         return status::INVALID_PARAMETER;
     }
@@ -783,6 +815,9 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
 fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().free(base, size as usize, free_type as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
@@ -811,6 +846,9 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let old_ptr = stack(4).unwrap_or(0);
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let r = crate::mm::address_space::with(target.cr3, || {
         // Pages not read from their file yet would lose the new protection.
         if target.vad.lock().is_mapped_range(base, size as usize) {
@@ -825,7 +863,7 @@ fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u6
         Ok((old, base, size)) => {
             write_u64(base_ptr, base);
             write_u64(size_ptr, size);
-            if ptr_ok(old_ptr, 4) {
+            if out_ok(old_ptr, 4) {
                 unsafe { (old_ptr as *mut u32).write_unaligned(old) };
             }
             status::SUCCESS
@@ -845,7 +883,7 @@ fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtS
     if length < 48 {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, 48) {
+    if !out_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
     let Some(m) = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_query(addr)) else {
@@ -875,7 +913,7 @@ fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
     let Some(KernelObjectRef::Event(ev)) = object(proc, h) else { return status::INVALID_HANDLE };
     let was = ev.is_signaled();
     if set { ev.set() } else { ev.reset() }
-    if ptr_ok(prev, 4) {
+    if out_ok(prev, 4) {
         unsafe { (prev as *mut i32).write_unaligned(was as i32) };
     }
     status::SUCCESS
@@ -888,7 +926,7 @@ fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
 fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) -> NtStatus {
     let (Some(capacity), Some(count_out), Some(dirs), Some(section)) = (stack(4), stack(5), stack(6), stack(7)) else { return status::ACCESS_VIOLATION };
     let chars = chars as usize;
-    if chars == 0 || chars > 520 || !ptr_ok(name, chars * 2) || !ptr_ok(base_out, 8) || !ptr_ok(count_out, 4) {
+    if chars == 0 || chars > 520 || !ptr_ok(name, chars * 2) || !out_ok(base_out, 8) || !out_ok(count_out, 4) {
         return status::ACCESS_VIOLATION;
     }
     let units = unsafe { crate::arch::usercopy::list::<u16>(name, chars) };
@@ -916,7 +954,7 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
         }
     };
     let n = calls.len().min(capacity as usize);
-    if n > 0 && !ptr_ok(inits, n * core::mem::size_of::<nt_abi::InitCall>()) {
+    if n > 0 && !out_ok(inits, n * core::mem::size_of::<nt_abi::InitCall>()) {
         return status::ACCESS_VIOLATION;
     }
     for (i, (routine, module)) in calls.iter().take(n).enumerate() {
@@ -938,7 +976,7 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
 
 /// VEIL_GET_PROC_ADDRESS(module_base, name* or ordinal, address_out*).
 fn get_proc_address(proc: &Process, base: u64, name: u64, out: u64) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let symbol = if name < 0x10000 {
