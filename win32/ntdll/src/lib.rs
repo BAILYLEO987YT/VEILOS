@@ -172,7 +172,7 @@ syscall_stubs! {
     NtQueryInformationJobObject, ZwQueryInformationJobObject => sys::NT_QUERY_INFORMATION_JOB_OBJECT;
     NtTerminateJobObject, ZwTerminateJobObject => sys::NT_TERMINATE_JOB_OBJECT;
     NtSetInformationThread, ZwSetInformationThread => sys::NT_SET_INFORMATION_THREAD;
-    VeilSetInformationProcess, ZwVeilSetInformationProcess => sys::NT_SET_INFORMATION_PROCESS;
+    NtSetInformationProcess, ZwSetInformationProcess => sys::NT_SET_INFORMATION_PROCESS;
     NtIsProcessInJob, ZwIsProcessInJob => sys::NT_IS_PROCESS_IN_JOB;
     NtLockFile, ZwLockFile => sys::NT_LOCK_FILE;
     NtUnlockFile, ZwUnlockFile => sys::NT_UNLOCK_FILE;
@@ -342,6 +342,7 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::PROCEDURE_NOT_FOUND => 127,     // ERROR_PROC_NOT_FOUND
         status::PIPE_BROKEN => 109,             // ERROR_BROKEN_PIPE
         status::INVALID_IMAGE_FORMAT => 193,    // ERROR_BAD_EXE_FORMAT
+        status::INVALID_IMAGE_HASH => 577,      // ERROR_INVALID_IMAGE_HASH
         status::INFO_LENGTH_MISMATCH => 24,     // ERROR_BAD_LENGTH
         status::NOT_SUPPORTED => 50,            // ERROR_NOT_SUPPORTED
         status::QUOTA_EXCEEDED => 1816,         // ERROR_NOT_ENOUGH_QUOTA
@@ -390,7 +391,11 @@ pub unsafe extern "system" fn RtlFreeHeap(heap: *mut Heap, _flags: u32, p: *mut 
     if heap.is_null() {
         return 0;
     }
-    unsafe { (*heap).free(p) as u8 }
+    let ok = unsafe { (*heap).free(p) };
+    if !ok {
+        heap_damaged();
+    }
+    ok as u8
 }
 
 #[no_mangle]
@@ -402,6 +407,21 @@ pub unsafe extern "system" fn RtlReAllocateHeap(heap: *mut Heap, flags: u32, p: 
         return unsafe { (*heap).alloc(size, flags) };
     }
     unsafe { (*heap).realloc(p, size, flags) }
+}
+
+/// Something was freed that isn't a block. A program that asked to (Heap-
+/// EnableTerminationOnCorruption, or a policy it was started with) ends.
+fn heap_damaged() {
+    use nt_abi::mitigation;
+    type Query = unsafe extern "system" fn(u64, u32, *mut [u32; 2], u32, *mut u32) -> NtStatus;
+    type End = unsafe extern "system" fn(u64, NtStatus) -> NtStatus;
+    let (query, end) = unsafe { (core::mem::transmute::<*const (), Query>(NtQueryInformationProcess as *const ()), core::mem::transmute::<*const (), End>(NtTerminateProcess as *const ())) };
+    let mut info = [mitigation::HEAP as u32, 0];
+    unsafe {
+        if query(u64::MAX, mitigation::CLASS, &mut info, 8, core::ptr::null_mut()) == status::SUCCESS && info[1] != 0 {
+            end(u64::MAX, 0xC000_0374u32 as NtStatus); // STATUS_HEAP_CORRUPTION
+        }
+    }
 }
 
 /// The size the block at `p` was allocated with, or (SIZE_T)-1.

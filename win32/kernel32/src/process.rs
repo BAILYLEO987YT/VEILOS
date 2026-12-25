@@ -453,6 +453,17 @@ pub(crate) unsafe fn create(
     };
     let (handles, handle_count) = given(PROC_THREAD_ATTRIBUTE_HANDLE_LIST);
     let (jobs, job_count) = given(PROC_THREAD_ATTRIBUTE_JOB_LIST);
+    // What it gives up from the start: one or two numbers, or (the second) one
+    // of 32 bits.
+    let mitigations = match given(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY) {
+        (0, _) => [0; 2],
+        (p, n) => unsafe { [*(p as *const u64), if n > 1 { *(p as *const u64).add(1) } else { 0 }] },
+    };
+    let no_children = match given(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY) {
+        (0, _) => 0,
+        // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED; not OVERRIDE, 2.
+        (p, _) => (unsafe { *(p as *const u32) } & 3 == 1) as u64,
+    };
     // There, the caller's console handles mean nothing: the program gets the
     // pseudo-console's (redirected ones pass on, as on Windows).
     let std_handles = if pseudo != 0 && !use_given {
@@ -480,6 +491,8 @@ pub(crate) unsafe fn create(
         jobs,
         job_count,
         token: token as u64,
+        mitigations,
+        no_children,
         desktop: if startup.is_null() { 0 } else { unsafe { *(startup.add(16) as *const u64) } }, // lpDesktop
     };
     let mut result = ProcessResult::default();
@@ -690,6 +703,14 @@ const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
+const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
+const PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
+/// Which CPUs it's best on: hints, and VEILOS has its own ways.
+const PROC_THREAD_ATTRIBUTE_PREFERRED_NODE: usize = 0x0002_0004;
+const PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY: usize = 0x0003_0003;
+const PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0005;
+/// COMPONENT_KTM: no kernel transactions. There are none.
+const PROC_THREAD_ATTRIBUTE_COMPONENT_FILTER: usize = 0x0002_001A;
 
 /// An attribute that's an array of handles: where it is and how many.
 unsafe fn array_attribute(list: *const u8, which: usize) -> (u64, u64) {
@@ -737,6 +758,18 @@ pub unsafe extern "system" fn InitializeProcThreadAttributeList(list: *mut u8, c
 pub unsafe extern "system" fn UpdateProcThreadAttribute(list: *mut u8, _flags: u32, which: usize, value: *const u8, size: usize, _previous: *mut u8, _ret: *mut usize) -> Bool {
     if list.is_null() {
         crate::SetLastError(87);
+        return 0;
+    }
+    // One that isn't kept is refused: whoever asks may count on it.
+    if !matches!(
+        which,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE | PROC_THREAD_ATTRIBUTE_HANDLE_LIST | PROC_THREAD_ATTRIBUTE_JOB_LIST
+            | PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY | PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY | PROC_THREAD_ATTRIBUTE_COMPONENT_FILTER
+            | PROC_THREAD_ATTRIBUTE_PREFERRED_NODE | PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY | PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR
+    ) {
+        let line = alloc::format!("[KERNEL32] UpdateProcThreadAttribute({which:#x}) isn't implemented yet\0");
+        unsafe { OutputDebugStringA(line.as_ptr()) };
+        crate::SetLastError(50); // ERROR_NOT_SUPPORTED
         return 0;
     }
     let (room, used) = unsafe { (*(list as *const u32) as usize, *(list.add(4) as *const u32) as usize) };

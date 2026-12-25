@@ -215,6 +215,15 @@ pub struct UserModeOverrides {
 pub struct Linker {
     modules: Vec<Module>,
     exe_dir: String,
+    /// Which folders the DLL being loaded, and what it needs, may come from
+    /// (nt_abi::dll_dirs; 0: the system's and the program's), and the folder
+    /// of the DLL itself, if that's one of them.
+    dirs: u32,
+    dll_dir: Option<String>,
+    /// The file of the image section the caller has, which lets it load that
+    /// one; and why a DLL that's there wasn't loaded.
+    vouched: Option<Arc<SharedFile>>,
+    refused: Option<nt_abi::NtStatus>,
     dll_next: u64,
     /// Ranges the process already uses besides modules (its VAD, for loads
     /// at run time): a DLL's preferred base must be clear of them too.
@@ -359,6 +368,10 @@ impl Linker {
         Linker {
             modules: Vec::new(),
             exe_dir,
+            dirs: 0,
+            dll_dir: None,
+            vouched: None,
+            refused: None,
             dll_next: DLL_REGION,
             taken: Vec::new(),
             init: Bump::new(INIT_ENTRY, INIT_ENTRY + INIT_REGION_SIZE),
@@ -472,15 +485,22 @@ impl Linker {
         self.modules.len() - 1
     }
 
-    /// The DLL file for `name`: /SYSTEM first, then the EXE's folder. A
-    /// native app gets veil.dll from /SYSTEM and nothing else there (the
-    /// Windows DLLs live there too), and its own DLLs from its folder.
+    /// The DLL file for `name`: /SYSTEM first, then the folder of the DLL
+    /// being loaded if that was asked for, then the EXE's folder; only those
+    /// the program still looks in (`dirs`). A native app gets veil.dll from
+    /// /SYSTEM and nothing else there (the Windows DLLs live there too), and
+    /// its own DLLs from its folder.
     fn find_dll_file(&self, name: &str) -> Option<(String, Arc<SharedFile>, Vec<u8>, ImageHold)> {
         let system_only = ["/SYSTEM"];
         let own_only = [self.exe_dir.as_str()];
-        let both = ["/SYSTEM", self.exe_dir.as_str()];
+        let looked_in = |dir| self.dirs == 0 || self.dirs & dir != 0;
+        let windows: Vec<&str> = [
+            looked_in(nt_abi::dll_dirs::SYSTEM).then_some("/SYSTEM"),
+            self.dll_dir.as_deref(),
+            looked_in(nt_abi::dll_dirs::APPLICATION).then_some(self.exe_dir.as_str()),
+        ].into_iter().flatten().collect();
         let dirs: &[&str] = match (self.native, name == veil_abi::DLL_NAME) {
-            (false, _) => &both,
+            (false, _) => &windows,
             (true, true) => &system_only,
             (true, false) => &own_only,
         };
@@ -527,6 +547,23 @@ impl Linker {
         self.load_found(mem, name, String::from(path), file, data, sealed)
     }
 
+    /// Load the file of the caller's image section.
+    fn load_vouched<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>) -> Result<Option<usize>, nt_abi::NtStatus> {
+        let Some(file) = self.vouched.clone() else { return Ok(None) };
+        let path = file.path();
+        if let Some(i) = self.modules.iter().position(|m| m.path.eq_ignore_ascii_case(&path)) {
+            return Ok(Some(i));
+        }
+        let name = normalize(path.rsplit('/').next().unwrap_or(&path));
+        let sealed = ImageHold::new(file.clone());
+        let data = read_headers(&file).map_err(|_| nt_abi::status::INVALID_IMAGE_FORMAT)?;
+        match self.load_found(mem, &name, path, file, data, sealed) {
+            Ok(Some(i)) => Ok(Some(i)),
+            Ok(None) => Err(self.refused.unwrap_or(nt_abi::status::INVALID_IMAGE_FORMAT)),
+            Err(_) => Err(nt_abi::status::NO_MEMORY),
+        }
+    }
+
     /// Map the DLL file that was found, and bind what it imports. `_sealed`
     /// has kept the file from changing since its headers were read, until
     /// its mapping holds it (nt/demand.rs): what runs is what was read.
@@ -546,6 +583,11 @@ impl Linker {
             let chars = u16::from_le_bytes(data[pe_off + 22..pe_off + 24].try_into().map_err(|_| "truncated PE header")?);
             (size, chars & 0x0001 != 0)
         };
+        let vouched = self.vouched.as_ref().is_some_and(|v| Arc::ptr_eq(v, &file));
+        if let Err(s) = crate::security::mitigation::image_allowed(&path, stripped, vouched) {
+            self.refused = Some(s);
+            return Ok(None);
+        }
         let base = if stripped {
             let lo = pe.image_base;
             if !self.base_free(lo, size) {
@@ -1151,17 +1193,39 @@ impl Linker {
         Ok(())
     }
 
-    /// LoadLibrary: load `name` (a file name or path; the folder is ignored,
-    /// DLLs are found as at startup) into the running process. Returns its
-    /// base and the init calls (TLS callbacks, then DllMain, dependencies
-    /// first) for the caller to run in user mode.
-    pub fn load_at_runtime<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str) -> Result<(u64, Vec<(u64, u64)>), nt_abi::NtStatus> {
+    /// LoadLibrary: load `name` (a file name or path) into the running
+    /// process, it and what it needs from the folders `dirs` says
+    /// (nt_abi::dll_dirs; 0: as at startup). `image`: the file itself, which
+    /// the caller has a section of. Returns its base and the init calls (TLS
+    /// callbacks, then DllMain, dependencies first) for the caller to run in
+    /// user mode.
+    pub fn load_at_runtime<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str, dirs: u32, image: Option<Arc<SharedFile>>) -> Result<(u64, Vec<(u64, u64)>), nt_abi::NtStatus> {
+        if dirs & nt_abi::dll_dirs::OF_THE_DLL != 0 {
+            let path = crate::nt::file::vfs_path(name).filter(|_| name.contains(['\\', '/']));
+            let Some(path) = path else { return Err(nt_abi::status::INVALID_PARAMETER) };
+            self.dll_dir = path.rfind('/').map(|i| String::from(&path[..i.max(1)]));
+        }
+        self.dirs = dirs;
+        self.vouched = image;
+        self.refused = None;
+        let r = self.load_from_dirs(mem, name);
+        self.dirs = 0;
+        self.dll_dir = None;
+        self.vouched = None;
+        match (r, self.refused) {
+            (Err(nt_abi::status::DLL_NOT_FOUND), Some(why)) => Err(why),
+            (r, _) => r,
+        }
+    }
+
+    fn load_from_dirs<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str) -> Result<(u64, Vec<(u64, u64)>), nt_abi::NtStatus> {
         let file = name.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(name);
         let n = normalize(file);
         let first = self.modules.len();
         // A full path means that file. If nothing is there (C:\Windows\System32
         // doesn't exist here), the name is looked for as usual.
         let exact = match crate::nt::file::vfs_path(name) {
+            _ if self.vouched.is_some() => self.load_vouched(mem)?,
             Some(path) if file.len() != name.len() => self.load_dll_at(mem, &path, &n).map_err(|_| nt_abi::status::NO_MEMORY)?,
             _ => None,
         };

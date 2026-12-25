@@ -60,7 +60,17 @@ pub struct Desktop {
     security: Mutex<Vec<u8>>,
 }
 
+impl Station {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 impl Desktop {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Is it the one on the screen?
     pub fn on_screen(self: &Arc<Self>) -> bool {
         Arc::ptr_eq(self, &fixed().default)

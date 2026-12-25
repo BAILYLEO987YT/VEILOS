@@ -228,6 +228,8 @@ pub mod status {
     pub const DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101u32 as i32;
     pub const NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
     pub const DLL_NOT_FOUND: NtStatus = 0xC000_0135u32 as i32;
+    /// It isn't signed as it has to be (the signature policy).
+    pub const INVALID_IMAGE_HASH: NtStatus = 0xC000_0428u32 as i32;
     pub const PROCEDURE_NOT_FOUND: NtStatus = 0xC000_007Au32 as i32;
     pub const PENDING: NtStatus = 0x0000_0103;
     pub const PIPE_BROKEN: NtStatus = 0xC000_014Bu32 as i32;
@@ -307,7 +309,8 @@ pub mod sys {
     pub const NT_YIELD_EXECUTION: u32 = BASE + 20;
     /// VEILOS-specific: load a DLL into the calling process
     /// (name: *const u16, name_chars, base_out: *mut u64,
-    ///  inits: *mut InitCall, inits_capacity, inits_count_out: *mut u32).
+    ///  inits: *mut InitCall, inits_capacity, inits_count_out: *mut u32,
+    ///  where to look (`dll_dirs`), a section of the file as an image or 0).
     /// The caller runs the returned init calls (TLS callbacks, DllMain).
     pub const VEIL_LOAD_DLL: u32 = BASE + 21;
     /// VEILOS-specific: an export of a loaded module, following forwarders
@@ -718,6 +721,41 @@ pub mod priority {
         [(0x20, NORMAL), (0x40, IDLE), (0x80, HIGH), (0x100, REALTIME), (0x4000, BELOW_NORMAL), (0x8000, ABOVE_NORMAL)];
 }
 
+/// Mitigation policies (PROCESS_MITIGATION_POLICY): NtSetInformationProcess and
+/// NtQueryInformationProcess with class `CLASS` take [which, flags].
+pub mod mitigation {
+    pub const CLASS: u32 = 52;
+    pub const DEP: usize = 0;
+    pub const ASLR: usize = 1;
+    pub const DYNAMIC_CODE: usize = 2;
+    pub const STRICT_HANDLES: usize = 3;
+    /// Those that are win32k's on Windows.
+    pub const SYSTEM_CALLS: usize = 4;
+    /// ProcessMitigationOptionsMask: `KEPT`, for programs that ask first.
+    pub const OPTIONS_MASK: usize = 5;
+    pub const EXTENSION_POINTS: usize = 6;
+    pub const CONTROL_FLOW: usize = 7;
+    pub const SIGNATURES: usize = 8;
+    pub const FONTS: usize = 9;
+    pub const IMAGE_LOAD: usize = 10;
+    pub const CHILD_PROCESSES: usize = 13;
+    pub const BRANCHES: usize = 14;
+    pub const SHADOW_STACKS: usize = 15;
+    /// VEILOS's own number, for ntdll: end if the heap is damaged.
+    pub const HEAP: usize = 31;
+    pub const COUNT: usize = 32;
+
+    /// The bits of PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY's two numbers that
+    /// mean something here: DEP, and four for each of the others but control
+    /// flow guard (40). None of the second number's.
+    pub const KEPT: [u64; 2] = [0x3333_3033_3333_3307, 0];
+
+    pub const ASLR_BOTTOM_UP: u32 = 1;
+    pub const ASLR_FORCE_RELOCATE: u32 = 2;
+    pub const ASLR_HIGH_ENTROPY: u32 = 4;
+    pub const ASLR_NO_STRIPPED: u32 = 8;
+}
+
 /// Tokens (NtSetInformationThread).
 pub mod token {
     /// ThreadImpersonationToken: a token's handle, or 0 to stop.
@@ -981,6 +1019,10 @@ pub struct ProcessParams {
     /// The token it runs with (CreateProcessAsUser; 0: a copy of the
     /// caller's).
     pub token: u64,
+    /// Mitigation policies it starts with (PROC_THREAD_ATTRIBUTE_
+    /// MITIGATION_POLICY's two numbers), and whether it may start no others.
+    pub mitigations: [u64; 2],
+    pub no_children: u64,
 }
 
 /// Job objects (NtSetInformationJobObject and friends).
@@ -1188,6 +1230,19 @@ pub struct IoStatusBlock {
     pub status: u64,
     /// Bytes transferred, or a FILE_* disposition result.
     pub information: u64,
+}
+
+/// Where VEIL_LOAD_DLL looks: LoadLibraryEx's LOAD_LIBRARY_SEARCH_* flags.
+pub mod dll_dirs {
+    /// The folder of the DLL being loaded, for what it needs.
+    pub const OF_THE_DLL: u32 = 0x100;
+    pub const APPLICATION: u32 = 0x200;
+    /// Those of AddDllDirectory, which there is none of: no folder.
+    pub const USER: u32 = 0x400;
+    pub const SYSTEM: u32 = 0x800;
+    /// The three above.
+    pub const DEFAULT: u32 = 0x1000;
+    pub const ALL: u32 = 0x1F00;
 }
 
 /// One init call returned by VEIL_LOAD_DLL: `routine(module, DLL_PROCESS_ATTACH, 0)`.

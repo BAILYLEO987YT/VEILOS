@@ -408,6 +408,27 @@ extern "C" fn deliver(r: &mut Registers) {
             crate::nt::demand::tell(params[1]);
         }
     }
+    write_frame(fx, t, base, dispatcher, code, address, params, nparams);
+}
+
+/// Send exception `code`, raised where `r` is, to the running program. False:
+/// it has nobody to take it, or no room.
+pub fn send(r: &mut Registers, code: u32) -> bool {
+    let dispatcher = crate::sched::process::PROCESSOR.lock().get_active().map_or(0, |p| p.exception_dispatcher.load(Ordering::Acquire));
+    let base = r.trap.rsp.wrapping_sub(FRAME_SIZE) & !0xF;
+    if dispatcher == 0 || !crate::mm::memory::user_ptr_ok(base, FRAME_SIZE as usize) {
+        return false;
+    }
+    let Registers { fx, trap } = r;
+    let address = trap.rip;
+    write_frame(fx, trap, base, dispatcher, code, address, [0; 2], 0);
+    true
+}
+
+/// The CONTEXT, EXCEPTION_RECORD and machine frame at `base` on the program's
+/// stack, and `t` to go on in the dispatcher with them.
+#[allow(clippy::too_many_arguments)]
+fn write_frame(fx: &[u8; 512], t: &mut Trap, base: u64, dispatcher: u64, code: u32, address: u64, params: [u64; 2], nparams: u32) {
     unsafe {
         core::ptr::write_bytes(base as *mut u8, 0, FRAME_SIZE as usize);
         let c = base + CONTEXT;

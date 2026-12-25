@@ -493,6 +493,13 @@ extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64, fram
         // call can end normally after the request, e.g. a join woken because
         // the thread it waited for was the one that died.
         crate::exec::loader::kill_if_requested();
+        // STATUS_INVALID_HANDLE, for a program with strict handles.
+        if result as u32 == 0xC000_0008 && crate::nt::syscalls::handles(id) {
+            let own = crate::sched::process::PROCESSOR.lock().get_active();
+            if own.is_some_and(|p| crate::security::mitigation::bad_handle(&p, id as u32, a0, a1)) {
+                crate::nt::suspend::raise(user, frame, result as u32);
+            }
+        }
         crate::nt::suspend::leave_call(user, frame, result);
         result
     } else {

@@ -111,8 +111,10 @@ pub extern "system" fn HeapValidate(_heap: Handle, _flags: u32, _p: *mut u8) -> 
 }
 
 #[no_mangle]
-pub extern "system" fn HeapSetInformation(_heap: Handle, _class: u32, _info: usize, _length: usize) -> Bool {
-    1
+pub extern "system" fn HeapSetInformation(_heap: Handle, class: u32, _info: usize, _length: usize) -> Bool {
+    const TERMINATE_ON_CORRUPTION: u32 = 1;
+    // (Class 0 asks for a faster heap: there's one kind.)
+    if class == TERMINATE_ON_CORRUPTION { crate::support::set_policy(nt_abi::mitigation::HEAP as u32, 1) } else { 1 }
 }
 
 // Local and Global memory, from the process heap. A fixed block's handle

@@ -135,6 +135,8 @@ pub struct LaunchOptions {
     /// The token it runs with (security/token.rs). None: a copy of its
     /// parent's.
     pub token: Option<Arc<crate::security::token::Token>>,
+    /// The mitigation policies it starts with.
+    pub mitigations: crate::security::mitigation::Wanted,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -469,6 +471,7 @@ fn load_and_spawn_pe_inner(
     {
         let parent = (options.parent_pid != 0).then(|| PROCESSOR.lock().find(options.parent_pid)).flatten();
         crate::security::token::start(&process_inner, options.token.clone(), parent.as_deref());
+        options.mitigations.apply(&process_inner);
     }
     if options.kernel.is_some() {
         // A mesh kernel run is nobody's: no user here asked for it, and it
@@ -483,7 +486,7 @@ fn load_and_spawn_pe_inner(
             .then(|| PROCESSOR.lock().find(options.parent_pid))
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
-        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance);
+        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance && !options.mitigations.random_places());
         let mut vad = process_inner.vad.lock();
         *vad = stack;
         vad.set_bottom_up(offset);

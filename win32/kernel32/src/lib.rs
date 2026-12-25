@@ -118,7 +118,7 @@ unsafe extern "system" {
     pub(crate) fn LdrUnlockLoaderLock(flags: u32, cookie: u64) -> NtStatus;
     pub(crate) fn LdrVeilTlsBegin();
     pub(crate) fn LdrVeilTlsEnd();
-    pub(crate) fn VeilLoadDll(name: *const u16, chars: usize, base: *mut u64, inits: *mut nt_abi::InitCall, capacity: usize, count: *mut u32) -> NtStatus;
+    pub(crate) fn VeilLoadDll(name: *const u16, chars: usize, base: *mut u64, inits: *mut nt_abi::InitCall, capacity: usize, count: *mut u32, dirs: usize, image: Handle) -> NtStatus;
     pub(crate) fn VeilGetProcAddress(module: u64, name: *const u8, address: *mut u64) -> NtStatus;
     pub(crate) fn RtlNtStatusToDosError(status: NtStatus) -> u32;
     pub(crate) fn RtlCreateHeap(flags: u32, base: usize, reserve: usize, commit: usize, lock: usize, params: usize) -> usize;

@@ -350,13 +350,21 @@ pub struct SectionObject {
     /// Made with a security descriptor that lets nobody open it: a handle
     /// can be duplicated with the access it has, or less, but no more.
     pub guarded: bool,
+    /// An image's (SEC_IMAGE): the file it's of, which can't change while
+    /// this lives. Made only by a program that could load that file itself,
+    /// so another that's given it may load it too (nt/section.rs).
+    pub image: Option<crate::nt::file::ImageHold>,
 }
 
 impl SectionObject {
+    pub fn of_image(size: u64, page_protection: u32, image: crate::nt::file::ImageHold) -> Self {
+        Self { name: None, size, page_protection, frames: Mutex::new(Vec::new()), file: None, guarded: false, image: Some(image) }
+    }
+
     pub fn new(size: u64, page_protection: u32, file: Option<Arc<crate::nt::file::SharedFile>>) -> Self {
         let pages = if file.is_some() { 0 } else { size.div_ceil(4096) as usize };
         let file = file.map(crate::nt::file::MappedFile::new);
-        Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false }
+        Self { name: None, size, page_protection, frames: Mutex::new(alloc::vec![0; pages]), file, guarded: false, image: None }
     }
 
     /// Whether views of it can write to its pages.
@@ -724,6 +732,12 @@ impl HandleTable {
     /// events/mutants/sections were never actually released.
     pub fn take_all(&mut self) -> Vec<HandleEntry> {
         self.entries.iter_mut().filter_map(|e| e.take()).collect()
+    }
+
+    /// Every handle, its access, and whether children get it.
+    pub fn list(&self) -> Vec<(Handle, u32, bool)> {
+        let one = |(i, e): (usize, &Option<HandleEntry>)| e.as_ref().map(|e| ((i * 4) as Handle, e.access_mask, e.attributes & HANDLE_NO_INHERIT == 0));
+        self.entries.iter().enumerate().filter_map(one).collect()
     }
 
     pub fn live_count(&self) -> usize {
@@ -1327,7 +1341,7 @@ pub fn dispatch_nt_object_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
 
 impl KernelObjectRef {
     /// Are they the same object, not only alike?
-    fn same(&self, other: &Self) -> bool {
+    pub fn same(&self, other: &Self) -> bool {
         macro_rules! same {
             ($($kind:ident)*) => {
                 match (self, other) {
@@ -1377,10 +1391,30 @@ impl KernelObjectRef {
             ObjectType::Job => "Job",
         }
     }
+
+    /// Its whole name among NT's (`\Device\...`), if it has one.
+    fn full_name(&self) -> Option<String> {
+        use crate::nt::ipc::canonical;
+        const SESSION: &str = "\\Sessions\\1";
+        Some(match self {
+            Self::File(f) => alloc::format!("\\Device\\HarddiskVolume0{}", f.current_path().replace('/', "\\")),
+            Self::Pipe(p) if p.name().is_empty() => String::from("\\Device\\NamedPipe"),
+            Self::Pipe(p) => alloc::format!("\\Device\\NamedPipe\\{}", p.name().trim_start_matches("\\\\.\\pipe\\")),
+            Self::PipeFolder => String::from("\\Device\\NamedPipe\\"),
+            Self::Null => String::from("\\Device\\Null"),
+            Self::Console(_) | Self::ConsoleBuffer(_) => String::from("\\Device\\ConDrv"),
+            Self::Socket(_) => String::from("\\Device\\Afd"),
+            Self::Station(s) => alloc::format!("{SESSION}\\Windows\\WindowStations\\{}", s.name()),
+            Self::Desktop(d) => alloc::format!("\\{}", d.name()),
+            Self::Directory(d) if canonical(&d.name).is_empty() => alloc::format!("{SESSION}\\BaseNamedObjects"),
+            Self::Directory(d) => alloc::format!("{SESSION}\\BaseNamedObjects\\{}", canonical(&d.name)),
+            _ => alloc::format!("{SESSION}\\BaseNamedObjects\\{}", crate::nt::ipc::name_of(self)?),
+        })
+    }
 }
 
 /// NtQueryObject(handle, class, out*, length, ReturnLength*):
-/// ObjectBasicInformation, ObjectTypeInformation and
+/// ObjectBasicInformation, ObjectNameInformation, ObjectTypeInformation and
 /// ObjectHandleFlagInformation.
 pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out: u64, length: usize, needed: u64) -> nt_abi::NtStatus {
     use crate::arch::usercopy;
@@ -1405,6 +1439,18 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
             info.resize(56, 0u8);
             for (i, v) in [if inherit { 2 } else { 0 }, access, handles, handles].into_iter().enumerate() {
                 info[i * 4..i * 4 + 4].copy_from_slice(&u32::to_le_bytes(v));
+            }
+        }
+        1 => {
+            // OBJECT_NAME_INFORMATION: a UNICODE_STRING (all zeros: no name),
+            // then its text.
+            info.resize(16, 0u8);
+            if let Some(name) = object.full_name() {
+                let name: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                info[0..2].copy_from_slice(&(name.len() as u16 - 2).to_le_bytes());
+                info[2..4].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                info[8..16].copy_from_slice(&(out + 16).to_le_bytes());
+                info.extend_from_slice(&name);
             }
         }
         2 => {

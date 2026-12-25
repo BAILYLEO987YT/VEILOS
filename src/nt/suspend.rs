@@ -209,6 +209,18 @@ pub fn leave_call(user: *mut UserCtx, f: &mut CallFrame, answer: u64) {
     }
 }
 
+/// The running thread's system call ends with exception `code`: its registers,
+/// once it leaves, are those that go to the program's handlers.
+pub fn raise(user: *mut UserCtx, f: &mut CallFrame, code: u32) {
+    let Some(s) = mine(user) else { return };
+    f.rax = code as u64;
+    let mut r = Registers::of_call(f);
+    if crate::nt::exception::send(&mut r, code) {
+        *s.next.lock() = Some(Box::new(r));
+        s.changed.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Enter the program with these registers from within a system call.
 #[unsafe(naked)]
 unsafe extern "C" fn resume(_r: &Registers) -> ! {

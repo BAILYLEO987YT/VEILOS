@@ -454,15 +454,6 @@ pub extern "system" fn RtlGetLastNtStatus() -> NtStatus {
     0
 }
 
-/// The priority class is the kernel's; the rest (error mode, ...) is accepted.
-#[no_mangle]
-pub extern "system" fn NtSetInformationProcess(process: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
-    if class == nt_abi::priority::PROCESS_PRIORITY_CLASS {
-        return crate::sec::veil(crate::VeilSetInformationProcess as *const (), process, class, info, len);
-    }
-    status::SUCCESS
-}
-
 /// One packet: NtRemoveIoCompletionEx's, in its older form.
 #[no_mangle]
 pub unsafe extern "system" fn NtRemoveIoCompletion(port: u64, key: *mut u64, context: *mut u64, iosb: *mut nt_abi::IoStatusBlock, timeout: *const i64) -> NtStatus {

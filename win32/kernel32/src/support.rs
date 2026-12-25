@@ -245,18 +245,58 @@ pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
     matches!(feature, 3 | 6 | 7 | 8 | 10 | 12 | 13 | 17 | 23) as Bool
 }
 
-/// No mitigations: the policy structure all zero.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSetInformationProcess(process: Handle, class: u32, info: *const u8, len: u32) -> i32;
+    fn NtQueryInformationProcess(process: Handle, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+}
+
+/// What a mitigation policy says of a process: its flags (and for DEP, that
+/// it's for good).
 #[no_mangle]
-pub unsafe extern "system" fn GetProcessMitigationPolicy(_p: Handle, _policy: u32, out: *mut u8, size: usize) -> Bool {
-    if !out.is_null() {
-        unsafe { core::ptr::write_bytes(out, 0, size) };
+pub unsafe extern "system" fn GetProcessMitigationPolicy(process: Handle, policy: u32, out: *mut u8, size: usize) -> Bool {
+    if out.is_null() || size < 4 {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if policy as usize == nt_abi::mitigation::OPTIONS_MASK {
+        if size != 8 && size != 16 {
+            crate::SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(nt_abi::mitigation::KEPT.as_ptr() as *const u8, out, size) };
+        return 1;
+    }
+    let mut info = [policy, 0u32];
+    let s = unsafe { NtQueryInformationProcess(process, nt_abi::mitigation::CLASS, info.as_mut_ptr() as *mut u8, 8, core::ptr::null_mut()) };
+    if s != 0 {
+        return crate::fail(s);
+    }
+    unsafe {
+        core::ptr::write_bytes(out, 0, size);
+        (out as *mut u32).write_unaligned(info[1]);
+        if policy as usize == nt_abi::mitigation::DEP && size > 4 {
+            *out.add(4) = 1;
+        }
     }
     1
 }
 
+/// Turn a policy on for this program, for good. One the kernel doesn't keep
+/// fails (src/security/mitigation.rs).
 #[no_mangle]
-pub extern "system" fn SetProcessMitigationPolicy(_policy: u32, _p: usize, _size: usize) -> Bool {
-    1
+pub unsafe extern "system" fn SetProcessMitigationPolicy(policy: u32, flags: *const u32, size: usize) -> Bool {
+    // (Policies with numbers from Windows only: ntdll's own isn't one.)
+    if flags.is_null() || size < 4 || policy as usize >= nt_abi::mitigation::HEAP {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_policy(policy, unsafe { flags.read_unaligned() })
+}
+
+pub(crate) fn set_policy(policy: u32, flags: u32) -> Bool {
+    let info = [policy, flags];
+    crate::check(unsafe { NtSetInformationProcess(u64::MAX as Handle, nt_abi::mitigation::CLASS, info.as_ptr() as *const u8, 8) })
 }
 
 // -----| text |-----

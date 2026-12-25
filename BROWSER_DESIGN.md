@@ -78,6 +78,10 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 
 | 35 | **Done.** `CreateRestrictedToken` failed for the tokens Chromium's sandbox makes, and tokens said the same of every program. | The rig's `chrome-sandbox`: "GPU process launch failed: error_code=49"; `token1.exe` (`win32/tests/w61`) | B6 |
 | 36 | **Done.** A job couldn't limit what each process commits, or what it does on the screen. | `chrome-sandbox`, error 47; `job1.exe` | B6 |
+| 37 | **Done.** A program couldn't list its own handles, and `SetProcessMitigationPolicy` said yes and did nothing. | `chrome-sandbox`: its children ended with 7010, then 7011; `policy1.exe` (`win32/tests/w63`) | B6 |
+| 38 | **Done.** `SetDefaultDllDirectories` couldn't leave out the program's own folder, and `LoadLibraryEx`'s flags for where to look were ignored. Both hold now. | `chrome-sandbox`: 7011; `policy1.exe` | B6 |
+| 39 | **Done.** No sections of images (`SEC_IMAGE`), which is how Chrome's browser lets its renderers have `chrome.dll` and nothing else that isn't Windows'. `NtQueryObject` didn't give an object's name either. | `chrome-sandbox`: every renderer's start failed, without a word; `policy1.exe`, `page1.exe` | B6 |
+| 40 | **Done.** Any program could stop the whole system: an odd address given to a system call, or `WriteFile(h, NULL, 0)`, hit a check of Rust's own in the kernel, which panicked. The CPU does both, so the kernel is built without those checks (`.cargo/config.toml`). And `OpenProcess` for process 0 gave the kernel's own. | Seen as Chrome's sandbox handed over an odd address; `ptr1.exe` | B6 |
 
 ## Approach
 
@@ -115,6 +119,8 @@ What stands (B6, begun 2026-12-24), each part tested by trying to get past it fr
 | **Tokens** | Restricted tokens (SIDs that only deny, restricting SIDs), integrity levels, impersonation, and `AccessCheck`, decided as Windows does. A process with a reduced token is *confined*: files, the registry, named objects, processes, threads, pipes, sockets, the screen and the clipboard are checked against an access list, and only system calls that have been gone through are open to it. The rest are refused, VEILOS's older and native ones included | `security/token.rs`; `token1.exe` |
 | **Handles** | What a process's or thread's handle allows is what it was opened or duplicated for, for every program | `token::handle_rights` |
 | **Jobs** | Memory for each process; other programs' windows, the clipboard, desktops | `nt/job.rs`; `job1.exe` |
+| **Mitigation policies** | What a program gives up for good, or is started without: making code, closing handles that aren't there, windows and the screen, DLLs that aren't the system's, starting programs, DLLs that can't move, fonts of its own, going on with a damaged heap. A policy that isn't kept (control flow guard, shadow stacks, signatures from the Store and others) is refused | `security/mitigation.rs`; `policy1.exe` |
+| **DLL folders** | Which folders DLLs come from, for the program or one call | `exec/modules.rs`; `policy1.exe` |
 | **Stopped threads** | `SuspendThread`, `GetThreadContext`, `SetThreadContext`, `NtSuspendProcess` | `nt/suspend.rs`; `thread1.exe` |
 
 Stricter than Windows, on purpose: a program of lower integrity can't end one of higher (there, `PROCESS_TERMINATE` counts as executing).
@@ -122,15 +128,14 @@ Stricter than Windows, on purpose: a program of lower integrity can't end one of
 What doesn't hold yet, or isn't there:
 
 - An access list on a file fails to be set, as before, so Chrome says it can't give its network process its folders. What a sandbox may do to a file goes by whose the file is.
-- Access lists given to named events, mutexes, semaphores and pipes as they're made are kept, but only confined processes are held to them. A job's, a section's made by Win32's calls and an existing object's aren't.
+- Access lists given to named events, mutexes, semaphores and pipes as they're made are kept, but only confined processes are held to them. A job's and an existing object's aren't.
 - A registry key's handle doesn't say what it's for, so a confined process is checked at each use, more strictly than on Windows.
-- AppContainer tokens fail, and mitigation policies are still accepted without being kept (`SetProcessMitigationPolicy`): that's a false success, and has to go before Chrome is offered with its sandbox.
+- AppContainer tokens fail. Chrome says "Network service crashed", then runs its network process without a sandbox. Its renderers don't need one.
+- What a program loads as it starts (its EXE's own imports) is its parent's choice: the signature policy counts from then on.
+- A section of an image can be made, handed over and loaded from, but not mapped as a view.
 - AVX's upper halves aren't in a thread's context (asking fails), nor hardware breakpoints.
 
-**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`): it makes its tokens, job and desktop, starts its GPU and network processes with them, patches their system calls, and they run. As they give up what's left of their rights they end themselves, for two reasons:
-
-- **7010:** closing the handles they don't need. They can't list them.
-- **7011:** turning on mitigation policies. Which one fails isn't known yet: no system call is made in between.
+**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. Left: AppContainers, for its network process; and a test with a renderer's own token that it can't open the user's files.
 
 ## Risks
 
@@ -159,7 +164,7 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `chrome-window` | All of that in Chrome's own window, then a context menu, sizing by the corner, moving by the tab strip, maximizing and restoring, minimizing and back from the taskbar, and closing, each checked to the pixel |
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
 | `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails now and then:** see #33. The last nine runs of 3 minutes passed, and so did one of an hour: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
-| `chrome-sandbox` | (2026-12-24) `chrome` without `--no-sandbox`. **Fails:** see "The sandbox" |
+| `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |

@@ -7,6 +7,7 @@ pub mod credentials;
 pub mod encryption;
 pub mod entropy;
 pub mod kept;
+pub mod mitigation;
 pub mod mode;
 pub mod policy;
 pub mod sandbox;

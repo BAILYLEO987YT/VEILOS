@@ -795,14 +795,6 @@ pub unsafe extern "system" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NtSta
 
 // -----| threads, transactions: accepted, or not offered |-----
 
-/// Call one of the two system calls that set a thread's or a process's
-/// information.
-pub fn veil(call: *const (), object: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
-    type Set = unsafe extern "system" fn(u64, u32, *const u8, u32) -> NtStatus;
-    let call: Set = unsafe { core::mem::transmute(call) };
-    unsafe { call(object, class, info, len) }
-}
-
 #[no_mangle]
 pub extern "system" fn NtCreateTransaction(_out: *mut u64, _access: u32, _attrs: *const u8, _uow: *const u8, _tm: u64, _options: u32, _isolation: u32, _flags: u32, _timeout: *const i64, _desc: *const u8) -> NtStatus {
     STATUS_NOT_SUPPORTED

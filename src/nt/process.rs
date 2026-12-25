@@ -718,7 +718,53 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         }
         return status::SUCCESS;
     }
+    if class == nt_abi::mitigation::CLASS {
+        if length != 8 {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if !ptr_ok(out, 8) {
+            return status::ACCESS_VIOLATION;
+        }
+        let which = unsafe { core::ptr::read_unaligned(out as *const u32) } as usize;
+        return match crate::security::mitigation::query(&p, which) {
+            Ok(flags) => {
+                unsafe { core::ptr::write_unaligned((out + 4) as *mut u32, flags) };
+                status::SUCCESS
+            }
+            Err(s) => s,
+        };
+    }
+    // ProcessHandleInformation and ProcessHandleTable: its handles. (Not those
+    // to registry keys, which aren't in the table: nt/registry.rs.)
+    if class == 51 || class == 58 {
+        let list = p.handles.lock().list();
+        let mut info: Vec<u8> = Vec::new();
+        if class == 58 {
+            list.iter().for_each(|h| info.extend_from_slice(&h.0.to_le_bytes()));
+        } else {
+            info.extend_from_slice(&(list.len() as u64).to_le_bytes());
+            info.extend_from_slice(&0u64.to_le_bytes());
+            for (h, access, inherit) in &list {
+                // The handle; how many handles and references its object has
+                // (not kept); its access, its type's number (not kept),
+                // attributes, 0.
+                [*h as u64, 1, 1].iter().for_each(|v| info.extend_from_slice(&v.to_le_bytes()));
+                [*access, 0, if *inherit { 2 } else { 0 }, 0].iter().for_each(|v| info.extend_from_slice(&v.to_le_bytes()));
+            }
+        }
+        if ptr_ok(ret_len, 4) {
+            unsafe { *(ret_len as *mut u32) = info.len() as u32 };
+        }
+        if (length as usize) < info.len() {
+            return status::INFO_LENGTH_MISMATCH;
+        }
+        if info.is_empty() {
+            return status::SUCCESS;
+        }
+        return if ptr_ok(out, info.len()) && crate::arch::usercopy::write(out, &info) { status::SUCCESS } else { status::ACCESS_VIOLATION };
+    }
     if class != 0 {
+        crate::serial_println!("[NT] pid {}: NtQueryInformationProcess class {} isn't implemented yet", proc.pid, class);
         return status::INVALID_INFO_CLASS;
     }
     if length < 48 {
@@ -845,6 +891,10 @@ pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64,
         return status::ACCESS_VIOLATION;
     }
     let pid = unsafe { *(client_id as *const u64) } as u32;
+    // The kernel's own isn't for programs (Windows' answer for its idle one).
+    if pid == 0 {
+        return status::INVALID_PARAMETER;
+    }
     let found = if pid == proc.pid {
         Some(proc.clone())
     } else {
@@ -873,7 +923,7 @@ pub fn open_thread(proc: &Arc<Process>, out: u64, access: u32, attributes: u64, 
     }
     let [pid, tid] = unsafe { core::ptr::read_unaligned(client_id as *const [u64; 2]) };
     let all = crate::sched::process::PROCESSOR.lock().all();
-    let found = all.iter().filter(|p| pid == 0 || p.pid as u64 == pid).find_map(|p| {
+    let found = all.iter().filter(|p| p.pid != 0 && (pid == 0 || p.pid as u64 == pid)).find_map(|p| {
         let t = p.threads.lock().iter().find(|t| t.tid as u64 == tid && !t.done.load(Ordering::Acquire)).cloned()?;
         Some((p.clone(), t))
     });
@@ -1199,8 +1249,13 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
             Err(s) => return s,
         },
     };
+    let mitigations = crate::security::mitigation::Wanted { bits: p.mitigations, no_children: p.no_children != 0 };
+    if let Err(s) = mitigations.check() {
+        return s;
+    }
     let options = crate::exec::loader::LaunchOptions {
         token,
+        mitigations,
         command_line: read_wide(p.command_line, 32_000),
         current_dir: read_wide(p.current_directory, 520),
         environment: read_environment(p.environment),
@@ -1228,6 +1283,12 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
         }
     };
     let Some(main) = child.threads.lock().first().cloned() else { return status::INVALID_IMAGE_FORMAT };
+    // Whoever traces a program wants its children too, and Chromium's don't get
+    // the variable that asks for it.
+    if proc.trace_syscalls.load(Ordering::Relaxed) {
+        child.trace_syscalls.store(true, Ordering::Relaxed);
+        crate::trace_println!("[NT] pid {} is {}", child.pid, read_wide(p.command_line, 32_000).unwrap_or_default());
+    }
     let mut handles = proc.handles.lock();
     let ph = handles.allocate_ref(KernelObjectRef::Process(child.clone()), 0x001F_FFFF, 0);
     let th = handles.allocate_ref(KernelObjectRef::Thread(main.clone()), 0x001F_FFFF, 0);

@@ -301,6 +301,7 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         crate::security::token::gate(proc, id, a0, a1, a2, a3)?;
     }
     crate::security::token::handle_rights(proc, id, a0, a1, a2)?;
+    crate::security::mitigation::call_allowed(proc, id)?;
     if !crate::nt::job::ui_allowed(proc, id, a0, a1) {
         return Err(status::ACCESS_DENIED);
     }
@@ -325,6 +326,12 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         _ => None,
     };
     if let Some(p) = protect {
+        // (Whose memory it is counts, not who asks.)
+        let whose = if id == sys::NT_MAP_VIEW_OF_SECTION { a1 } else { a0 };
+        match object(proc, whose) {
+            Some(KernelObjectRef::Process(target)) => crate::security::mitigation::code_allowed(&target, p as u32)?,
+            _ => crate::security::mitigation::code_allowed(proc, p as u32)?,
+        }
         crate::security::mode::wx_check(proc, p as u32)?;
     }
     match id {
@@ -875,15 +882,23 @@ fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
 
 // -----| run-time loading |-----
 
-/// VEIL_LOAD_DLL(name*, name_chars, base_out*, inits*, inits_capacity, count_out*).
+/// VEIL_LOAD_DLL(name*, name_chars, base_out*, inits*, inits_capacity, count_out*,
+/// dirs, image section or 0).
 fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) -> NtStatus {
-    let (Some(capacity), Some(count_out)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
+    let (Some(capacity), Some(count_out), Some(dirs), Some(section)) = (stack(4), stack(5), stack(6), stack(7)) else { return status::ACCESS_VIOLATION };
     let chars = chars as usize;
     if chars == 0 || chars > 520 || !ptr_ok(name, chars * 2) || !ptr_ok(base_out, 8) || !ptr_ok(count_out, 4) {
         return status::ACCESS_VIOLATION;
     }
     let units = unsafe { core::slice::from_raw_parts(name as *const u16, chars) };
     let name: alloc::string::String = char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('?')).collect();
+    let image = match section {
+        0 => None,
+        h => match crate::nt::section::image_of(proc, h) {
+            Ok(f) => Some(f),
+            Err(s) => return s,
+        },
+    };
     let mut linker = proc.linker.lock();
     let Some(linker) = linker.as_mut() else { return status::DLL_NOT_FOUND };
     let mut mapper = unsafe { crate::mm::memory::get_mapper() };
@@ -892,7 +907,7 @@ fn load_dll(proc: &Process, name: u64, chars: u64, base_out: u64, inits: u64) ->
     let mut mem = crate::exec::modules::Mem { mapper: &mut mapper, fa: &mut fa, pages: &mut pages };
     // What the process already uses, so a DLL's preferred base isn't taken over it.
     linker.taken = proc.vad.lock().ranges();
-    let (base, calls) = match linker.load_at_runtime(&mut mem, &name) {
+    let (base, calls) = match linker.load_at_runtime(&mut mem, &name, dirs as u32, image) {
         Ok(r) => r,
         Err(s) => {
             crate::trace_println!("[MODULES] pid {}: LoadLibrary({}) failed: {:#x}", proc.pid, name, s as u32);

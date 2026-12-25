@@ -345,6 +345,11 @@ pub struct PipeEnd {
 }
 
 impl PipeEnd {
+    /// The pipe's name (none if it's an anonymous one).
+    pub fn name(&self) -> &str {
+        &self.named.name
+    }
+
     fn conn(&self) -> Arc<Conn> {
         match (&self.client, &self.instance) {
             (Some(c), _) => c.clone(),

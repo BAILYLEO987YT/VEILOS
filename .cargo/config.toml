@@ -19,6 +19,10 @@ rustflags = [
     # Disable CPU features that cause SIMD intrinsics the bare-metal target can't lower.
     "-C", "target-feature=-sse4.1,-sse4.2,-avx,-avx2,-aes,-pclmulqdq,-sha",
     "-C", "no-redzone",
+    # Programs may pass odd addresses, and no address with a length of 0: x86
+    # allows both. The debug checks for them made each a kernel panic
+    # (win32/tests/w57). Overflow checks and debug_assert! stay on.
+    "-Z", "ub-checks=no",
     # Force pure-Rust software backends for all RustCrypto crates.
     "--cfg", "polyval_force_soft",
     "--cfg", "aes_force_soft",

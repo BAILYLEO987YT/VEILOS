@@ -524,6 +524,11 @@ pub fn create_directory(proc: &Process, out: u64, access: u64, attrs: u64) -> Nt
     })
 }
 
+/// The name `o` goes by, if it has one.
+pub fn name_of(o: &KernelObjectRef) -> Option<String> {
+    NAMED.lock().iter().find(|(_, (_, held, _))| held.same(o)).map(|(name, _)| name.clone())
+}
+
 /// VEIL_NAME_OBJECT(handle, name*, kind, descriptor*): give the object at
 /// `handle` a name, and say who may open it.
 pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64, descriptor: u64) -> NtStatus {

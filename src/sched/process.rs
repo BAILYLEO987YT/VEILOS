@@ -117,6 +117,8 @@ pub struct Process {
     /// Its token allows less than the user's own: its system calls go
     /// through `token::gate`. Never cleared.
     pub confined: core::sync::atomic::AtomicBool,
+    /// What it has given up (security/mitigation.rs).
+    pub mitigations: crate::security::mitigation::Policies,
     /// Who may open it, and its threads.
     pub security: Mutex<crate::security::token::Descriptor>,
 
@@ -205,6 +207,7 @@ impl Process {
             uid: core::sync::atomic::AtomicU32::new(0),
             token:       Mutex::new(crate::security::token::Token::for_user()),
             confined:    core::sync::atomic::AtomicBool::new(false),
+            mitigations: Default::default(),
             security:    Mutex::new(crate::security::token::Descriptor::for_user()),
             exit_code:   Mutex::new(None),
             place:       Mutex::new(None),
@@ -302,6 +305,7 @@ impl ProcessManager {
             uid: core::sync::atomic::AtomicU32::new(0),
             token:       Mutex::new(crate::security::token::Token::for_user()),
             confined:    core::sync::atomic::AtomicBool::new(false),
+            mitigations: Default::default(),
             security:    Mutex::new(crate::security::token::Descriptor::for_user()),
             exit_code: Mutex::new(None),
             place: Mutex::new(None),
