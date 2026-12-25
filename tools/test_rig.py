@@ -1095,6 +1095,34 @@ def judge(name, target, text, timed_out, stuck):
     return ok, "\n".join(lines)
 
 
+# A boot sector that writes the function `mov ax, 1111h; ret` at 8FFFh, so that
+# the number is on the next page; calls it; changes the number to 2222h; and
+# calls it again. It writes N if it got the new number and O if the old one.
+SECTOR = bytes.fromhex(
+    "fa31c08ed88ec08ed0bc0070"          # cli; ds, es and ss 0; sp 7000h
+    "c606ff8fb8c70600901111c6060290c3"  # the function
+    "bbff8fffd3ffd3"                    # call it, twice
+    "c70600902222ffd3"                  # the new number; call it
+    "3d2222b04e7402b04fe6e9"            # N or O, to port E9h
+    "b010e6f4f4ebfd").ljust(510, b"\0") + b"\x55\xaa"
+
+
+def runs_old_code():
+    """Has this QEMU the bug that crashed Chrome's pages (BROWSER_DESIGN.md,
+    #33)? Emulating (TCG), it doesn't notice a change to the second page of an
+    instruction that's on two, and goes on running the old one."""
+    sector = os.path.join(RIG, "sector.img")
+    with open(sector, "wb") as f:
+        f.write(SECTOR)
+    try:
+        r = subprocess.run(["qemu-system-x86_64", "-accel", "tcg", "-display", "none", "-no-reboot", "-drive", "format=raw,snapshot=on,file=" + sector,
+                            "-debugcon", "stdio", "-global", "isa-debugcon.iobase=0xe9", "-device", "isa-debug-exit,iobase=0xf4"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.stdout.strip() == b"O"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("targets", nargs="*", metavar="TARGET")
@@ -1137,6 +1165,9 @@ def main():
         sys.exit("QEMU isn't installed (qemu-system-x86_64)")
 
     os.makedirs(RIG, exist_ok=True)
+    if runs_old_code():
+        say("WARNING: this QEMU sometimes runs old code after a program has changed it, which can\n"
+            "crash Chrome's pages. That isn't VEILOS's doing. QEMU 8.2.6, 9.0.2, 9.1 and later don't.")
     if not options.no_build:
         build_kernel()
     disk = make_disk(sorted({t.needs for t in chosen.values() if t.needs}), options.add)
