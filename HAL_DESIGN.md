@@ -121,9 +121,18 @@ the other ports' events and every general-purpose event the firmware left on are
 and the log says what was on (`[WAKE]`), before sleeping and after waking. Turning the PC off
 stops the devices the same way, with none left able to wake it.
 
-`SLEEP TEST` finds what wakes a PC that doesn't stay asleep: it sleeps six times by itself, each
-time letting other signals through, and the clock wakes it (`sys/sleeptest.rs`). `SLEEP STATUS`
-and `/sleeptest.txt` have the answers.
+USB keyboards and mice wake it too, unless `SLEEP INPUT OFF` (`KEYBOARD`: only keyboards; kept
+across restarts). `usb/xhci.rs` tells each one that can to signal (remote wakeup), suspends every
+port and arms the controller. Nothing else plugged in may wake the PC, nor plugging something in
+or out. Some Intel controllers (Sunrise Point and a few others) keep their wake signal on until a
+register of their own is written, which is done before sleeping and after waking. A mouse decides
+for itself whether moving it is enough or it takes a click, and the test PC's does neither: it
+says it can wake a PC, and doesn't (2026-12-25, cause not found). PS/2 and Bluetooth ones don't wake it.
+
+`SLEEP TEST` finds what wakes a PC that doesn't stay asleep: it sleeps four times by itself, each
+time letting other devices wake it, and the clock ends it (`sys/sleeptest.rs`); `SLEEP TEST ALL`
+tries each of the chipset's signals too, in nine. `SLEEP STATUS` and `/sleeptest.txt` have the
+answers.
 
 QEMU's cards can't wake it, so tests wake the VM from outside when a right packet goes by. The
 chipset's own Intel LAN (e1000e, Pch) comes back but can't wake the PC.

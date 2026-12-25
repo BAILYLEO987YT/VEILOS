@@ -1,7 +1,8 @@
 // -----| Devices that wake the PC from S3 |-----
 //
 // A device's driver says, in its `suspend`, that it was left able to wake
-// the PC (`arm`: a network card listening for a magic packet). Then:
+// the PC (`arm`: a network card listening for a magic packet, a USB
+// controller with a keyboard or mouse). Then:
 //
 //   - `before_sleep`, once every configuration has been read: no device may
 //     signal but the armed ones, whatever the firmware left on; PME is
@@ -34,6 +35,29 @@ static ASKED: AtomicBool = AtomicBool::new(true);
 /// Did the PC last wake with nothing known asking for it?
 pub fn unasked() -> bool {
     !ASKED.load(Ordering::Relaxed)
+}
+
+/// A USB keyboard or mouse asked for the last wake.
+static INPUT: AtomicBool = AtomicBool::new(false);
+
+pub fn by_input() -> bool {
+    INPUT.load(Ordering::Relaxed)
+}
+
+/// Which USB input devices wake the PC (SLEEP INPUT).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Off,
+    Keyboards,
+    All,
+}
+
+/// Those that may wake it from the sleep being entered.
+pub fn input_wanted() -> Input {
+    if TURNING_OFF.load(Ordering::Relaxed) || crate::sys::sleeptest::round().is_some_and(|a| !a.input) {
+        return Input::Off;
+    }
+    crate::net::mesh_config::wake_input()
 }
 
 /// What held a wake event on before the last sleep.
@@ -325,6 +349,7 @@ pub fn woke_by() -> String {
     let mut v: Vec<String> = Vec::new();
     // The power button, the sleep button or the clock.
     ASKED.store(pm1 & (1 << 8 | 1 << 9 | 1 << 10) != 0, Ordering::Relaxed);
+    INPUT.store(false, Ordering::Relaxed);
     for (bit, name) in [(8, "the power button"), (9, "the sleep button"), (10, "the clock"), (14, "PCI Express")] {
         if pm1 & 1 << bit != 0 {
             v.push(String::from(name));
@@ -364,7 +389,7 @@ pub fn woke_by() -> String {
 /// The PC is being turned off, not put to sleep.
 static TURNING_OFF: AtomicBool = AtomicBool::new(false);
 
-/// May a device be left able to wake the PC? Not when it's being turned
+/// May a network card be left able to wake the PC? Not when it's being turned
 /// off, nor in the parts of SLEEP TEST without.
 pub fn wanted() -> bool {
     !TURNING_OFF.load(Ordering::Relaxed) && crate::sys::sleeptest::round().map_or(true, |a| a.card)
@@ -398,6 +423,8 @@ pub fn awake(dev: &PciDevice) {
     dev.set_power_state(PowerState::D0);
     if csr.is_some_and(|c| c & PME_STATUS != 0) {
         ASKED.store(true, Ordering::Relaxed);
+        // Serial bus, USB.
+        INPUT.fetch_or(dev.class == 0x0C && dev.subclass == 0x03, Ordering::Relaxed);
     }
     crate::serial_println!(
         "[WAKE] {:02x}:{:02x}.{} {} (power state register {:#06x})",

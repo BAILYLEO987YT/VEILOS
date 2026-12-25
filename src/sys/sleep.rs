@@ -685,6 +685,16 @@ pub fn summary() -> String {
     }
 }
 
+/// SLEEP INPUT's setting, in words.
+pub fn wake_input_line() -> String {
+    use crate::hal::wake::Input;
+    String::from(match crate::net::mesh_config::wake_input() {
+        Input::All => "  A USB keyboard or mouse wakes it.",
+        Input::Keyboards => "  A USB keyboard wakes it; a mouse doesn't.",
+        Input::Off => "  No keyboard or mouse wakes it.",
+    })
+}
+
 // -----| wake progress marks |-----
 //
 // How far the last wake got, kept in the RTC's seconds-alarm (stage) and
