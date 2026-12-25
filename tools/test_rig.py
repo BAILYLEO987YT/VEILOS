@@ -132,6 +132,9 @@ TARGETS = {
     "lock1": Target(
         "a locked pointer: every move is heard (win32/tests/w49)",
         "/tests/lock1.exe", drive=lambda hands: use_lock1(hands), expect=(r"lock1: presses 1",)),
+    "tsf1": Target(
+        "the Text Services Framework, and keys typed through it (win32/tests/w61)",
+        "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -688,6 +691,12 @@ def use_lock(hands, page):
             raise Stuck("locked%s, the page heard (%s, %s) of (-1200, 160)" % (", raw" * raw, m[1], m[2]))
         hands.type("U")
         hands.wait(r"RIG unlocked")
+
+
+def use_tsf1(hands):
+    """tsf1.exe: keys are traced, and typed all the same."""
+    hands.wait(r"tsf1: type", 120)
+    hands.type("ab")
 
 
 def use_lock1(hands):

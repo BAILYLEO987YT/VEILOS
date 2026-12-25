@@ -6,6 +6,7 @@
 //! for windows with an update rectangle. Order: posted and input messages,
 //! then WM_PAINT, then WM_TIMER, as on Windows.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::vec::Vec;
 use nt_abi::Msg;
 
@@ -798,7 +799,23 @@ fn deliver(out: *mut Msg, mut m: Msg, taken: bool) -> bool {
     if !out.is_null() {
         unsafe { *out = m };
     }
+    if taken && matches!(m.message, WM_KEYDOWN | WM_KEYUP) {
+        // The text framework hears of keys first, as on Windows.
+        let told = TEXT_KEYS.load(Ordering::Acquire);
+        if told != 0 {
+            unsafe { core::mem::transmute::<usize, extern "system" fn(u32, u64, i64)>(told)(m.message, m.wparam as u64, m.lparam as i64) };
+        }
+    }
     true
+}
+
+/// Who to tell of the keys that threads take from their queues: msctf.dll,
+/// which calls this once a program asks to trace them.
+static TEXT_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "system" fn VeilTextKeys(told: usize) {
+    TEXT_KEYS.store(told, Ordering::Release);
 }
 
 fn get(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> Bool {

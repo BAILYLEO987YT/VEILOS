@@ -1384,7 +1384,10 @@ pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u6
                 dw.rect = crate::gui::gui_toolkit::Rect::new(p.x, p.y, cw, ch);
             }
         }
-        if popup || off_screen {
+        // Nor does one that isn't shown take the keyboard: what is typed
+        // would go where nobody sees it. user32 creates every window hidden,
+        // and ShowWindow gives it the focus if it's to have it.
+        if popup || off_screen || p.flags & nt_abi::WINDOW_VISIBLE == 0 {
             wm.focused_id = focused;
         }
         if p.flags & nt_abi::WINDOW_OWNED != 0 || off_screen {
