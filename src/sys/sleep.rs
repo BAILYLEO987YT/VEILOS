@@ -446,7 +446,22 @@ pub fn unavailable() -> Option<String> {
     if crate::nt::dxgk::adapters_running() {
         return Some(String::from("a Windows display driver is running; it can't be put to sleep yet"));
     }
+    if !ANYWAY.load(Ordering::Relaxed) {
+        if let Some(why) = crate::sys::wakevga::stays_dark() {
+            return Some(format!("the screen would stay dark after waking: {} (SLEEP ANYWAY sleeps all the same)", why));
+        }
+    }
     None
+}
+
+/// Sleep even if the screen won't come back (SLEEP ANYWAY).
+static ANYWAY: AtomicBool = AtomicBool::new(false);
+
+pub fn suspend_anyway() -> Result<String, String> {
+    ANYWAY.store(true, Ordering::Relaxed);
+    let r = suspend();
+    ANYWAY.store(false, Ordering::Relaxed);
+    r
 }
 
 /// Sleep (S3) until the power button, or a device armed for it (a network

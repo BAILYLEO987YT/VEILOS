@@ -3206,7 +3206,8 @@ fn execute_command(cmd: &str, history: &mut Vec<String>) {
                 crate::net::mesh_config::set_wake_input(which);
                 history.push(crate::sys::sleep::wake_input_line());
             } else {
-                match crate::sys::sleep::suspend() {
+                let anyway = parts.get(1).copied() == Some("ANYWAY");
+                match if anyway { crate::sys::sleep::suspend_anyway() } else { crate::sys::sleep::suspend() } {
                     Ok(text) => {
                         for l in text.lines() {
                             history.push(l.chars().take(110).collect());

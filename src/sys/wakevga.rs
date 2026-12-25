@@ -625,6 +625,30 @@ pub fn legacy_video_bios() -> bool {
     }
 }
 
+/// Why the screen would stay dark after waking, if it would: nothing can set
+/// the card up again. Looked up once: reading a card's ROM turns its memory
+/// off for a moment. A PC with no screen has nothing to lose.
+pub fn stays_dark() -> Option<String> {
+    static KNOWN: spin::Mutex<Option<Option<String>>> = spin::Mutex::new(None);
+    let mut known = KNOWN.lock();
+    if let Some(k) = known.as_ref() {
+        return k.clone();
+    }
+    let find = || {
+        if !crate::mm::memory::uefi_boot() || crate::gfx::vga_buffer::firmware_framebuffer().is_none() {
+            return None;
+        }
+        let gpu = crate::hal::devices().iter().map(|d| d.pci.clone()).find(|p| p.class == 0x03 && p.subclass == 0x00)?;
+        if PciAddress::new(0, 0, 0).read_u32(0) & 0xFFFF != 0x8086 {
+            return Some(String::from("VEILOS can't run a video BIOS on this chipset"));
+        }
+        rom_image(&gpu).err()
+    };
+    let why = find();
+    *known = Some(why.clone());
+    why
+}
+
 /// The card's legacy image, kept from the first sleep. Once its video BIOS
 /// has run again after a wake, the card may not show its ROM any more (the
 /// GTX 745 then reads ef be 00 00...), and the second wake had no image to run.

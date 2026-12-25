@@ -755,7 +755,14 @@ impl Controller {
         for (slot, name) in todo {
             // SET_FEATURE, DEVICE_REMOTE_WAKEUP.
             match self.control_out(slot, Setup { request_type: 0, request: 3, value: 1, index: 0, length: 0 }) {
-                Ok(()) => armed.push(name),
+                Ok(()) => {
+                    // GET_STATUS, bit 1: some take the request and ignore it.
+                    let st = self.control_in(slot, Setup { request_type: 0x80, request: 0, value: 0, index: 0, length: 2 });
+                    if !matches!(&st, Ok(s) if s.first().is_some_and(|b| b & 2 != 0)) {
+                        crate::serial_println!("[XHCI] {}: {} was told to wake the PC, but doesn't say it will: {:02x?}", self.name, name, st);
+                    }
+                    armed.push(name)
+                }
                 Err(why) => crate::serial_println!("[XHCI] {}: {} won't wake the PC: {}", self.name, name, why),
             }
         }
