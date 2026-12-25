@@ -32,6 +32,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
+use crate::arch::usercopy;
 use crate::net::network::{NetworkStack, NETWORK};
 use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::KernelObjectRef;
@@ -1108,7 +1109,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
 /// Entries of { handle: u64, wanted: u32, got: u32 }; the count of entries
 /// with something to report. `timeout` is milliseconds, u64::MAX for ever.
 fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
-    if count > 4096 || (count > 0 && !ptr_ok(list, count * 16)) {
+    if count > 4096 || (count > 0 && !out_ok(list, count * 16)) {
         return Err(WSAEFAULT);
     }
     let mut sockets = Vec::with_capacity(count);
@@ -1121,9 +1122,12 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
         let mut n = 0;
         for (i, s) in sockets.iter().enumerate() {
             let p = list + i as u64 * 16;
-            let wanted = unsafe { ((p + 8) as *const u32).read_unaligned() };
+            // It can be a long wait: the list may be gone or read-only by now.
+            let Some(wanted) = usercopy::get::<u32>(p + 8) else { return Some(Err(WSAEFAULT)) };
             let got = readiness(s) & (wanted | POLL_ERROR | POLL_HUP);
-            unsafe { ((p + 12) as *mut u32).write_unaligned(got) };
+            if !usercopy::put(p + 12, got) {
+                return Some(Err(WSAEFAULT));
+            }
             n += (got != 0) as usize;
         }
         (n > 0).then_some(Ok(n))

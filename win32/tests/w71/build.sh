@@ -10,7 +10,7 @@ mkdir -p build "$OUT"
 # The DLL each IMP function comes from; kernel32 unless it's said here.
 dll() {
     case $1 in
-        GetStdHandle|WriteFile|ExitProcess|GetLastError|SetLastError|GetModuleHandleW|GetCommandLineW|Sleep|GetTickCount|ReadFile|CreateFileW|CreateProcessW|WaitForSingleObject|GetExitCodeProcess|GetProcAddress|SetFilePointer|WriteConsoleW|SetConsoleTitleW) echo kernel32 ;;
+        GetStdHandle|WriteFile|ExitProcess|GetLastError|SetLastError|GetModuleHandleW|GetCommandLineW|Sleep|GetTickCount|ReadFile|CreateFileW|CreateProcessW|WaitForSingleObject|GetExitCodeProcess|GetProcAddress|SetFilePointer|WriteConsoleW|SetConsoleTitleW|VirtualAlloc|VirtualProtect|CreateThread) echo kernel32 ;;
         *) echo user32 ;;
     esac
 }

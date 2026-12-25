@@ -977,6 +977,9 @@ fn start_offset(f: &FileObject, access: u32, offset_ptr: u64, len: u64) -> u64 {
     }
 }
 
+/// The most read from a file at a time.
+const READ_PART: usize = 256 * 1024;
+
 pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
     let Some(shared) = f.file() else { return status::FILE_IS_A_DIRECTORY };
     if !can_read(access) {
@@ -992,11 +995,25 @@ pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, 
         write_iosb(iosb, status::END_OF_FILE, 0);
         return status::END_OF_FILE;
     }
-    let buf = unsafe { crate::arch::usercopy::bytes_mut(buffer, length) };
-    let Ok(n) = shared.read_at(start, buf) else {
-        write_iosb(iosb, status::ACCESS_DENIED, 0);
-        return status::ACCESS_DENIED;
-    };
+    // By way of the kernel's memory: the file is locked while it's read, and
+    // would stay so if another thread took the buffer away meanwhile.
+    let mut part = alloc::vec![0u8; length.min(READ_PART)];
+    let mut n = 0;
+    while n < length {
+        let want = (length - n).min(part.len());
+        let Ok(got) = shared.read_at(start + n as u64, &mut part[..want]) else {
+            write_iosb(iosb, status::ACCESS_DENIED, 0);
+            return status::ACCESS_DENIED;
+        };
+        if !crate::arch::usercopy::write(buffer + n as u64, &part[..got]) {
+            write_iosb(iosb, status::ACCESS_VIOLATION, 0);
+            return status::ACCESS_VIOLATION;
+        }
+        n += got;
+        if got < want {
+            break;
+        }
+    }
     *f.position.lock() = start + n as u64;
     write_iosb(iosb, status::SUCCESS, n as u64);
     status::SUCCESS

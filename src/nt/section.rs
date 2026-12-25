@@ -331,6 +331,10 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
         return status::SECTION_PROTECTION;
     }
     let Some(target) = process_of(proc, process) else { return status::INVALID_HANDLE };
+    // Both are written to once the view is there.
+    if !out_ok(base_ptr, 8) || !out_ok(size_ptr, 8) {
+        return status::ACCESS_VIOLATION;
+    }
     let (Some(want), Some(view)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let offset = if offset_ptr != 0 { read_u64(offset_ptr).ok_or(status::ACCESS_VIOLATION).unwrap_or(u64::MAX) } else { 0 };
     if offset == u64::MAX {
