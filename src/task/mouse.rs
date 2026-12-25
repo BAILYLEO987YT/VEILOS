@@ -20,6 +20,13 @@ pub struct MouseState {
     told: (u32, u64),
     /// The movement since (logical pixels), wherever the pointer could go.
     since: (i32, i32),
+    /// The move a thread took from its queue last, while it's at it: the
+    /// thread, when, and where the move said the pointer was.
+    at_move: (u32, u64, (i32, i32)),
+    /// Who put the pointer somewhere last, since it's kept in (`set_clip`).
+    putter: u32,
+    /// The pointer went somewhere since the desktop last looked (`stirred`).
+    stirred: bool,
 }
 
 /// Movement a program hasn't heard of is kept for its SetCursorPos if it
@@ -29,11 +36,24 @@ const FOLLOWING_MS: u64 = 250;
 impl MouseState {
     /// The mouse moved by this much (logical pixels).
     fn moved(&mut self, dx: i32, dy: i32) {
+        let from = (self.x, self.y);
         self.since = (self.since.0.saturating_add(dx), self.since.1.saturating_add(dy));
         self.x = (self.x + dx).clamp(0, crate::gui::ui::screen_w() as i32 - 1);
         self.y = (self.y + dy).clamp(0, crate::gui::ui::screen_h() as i32 - 1);
         // Not below a shorter display, nor out of a program's clip.
-        (self.x, self.y) = confine(self.x, self.y);
+        let to = confine(self.x, self.y);
+        self.stirred |= to != from;
+        (self.x, self.y) = to;
+    }
+
+    /// Do what the reports so far say.
+    pub fn catch_up(&mut self) {
+        let (dx, dy) = (PENDING_DX.swap(0, Ordering::Relaxed), PENDING_DY.swap(0, Ordering::Relaxed));
+        self.wheel += PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        if (dx, dy) != (0, 0) {
+            let (dx, dy) = to_logical(dx, dy);
+            self.moved(dx, dy);
+        }
     }
 
     /// Program `pid` is told that the pointer is at (x, y), where it was a
@@ -43,11 +63,43 @@ impl MouseState {
         self.since = (self.x - x, self.y - y);
     }
 
-    /// Has the mouse moved since a program was last told? The pointer may be
-    /// where it was all the same: put back, and moved as far again.
-    pub fn untold(&self) -> bool {
-        self.since != (0, 0)
+    /// Thread `tid` took a move from its queue, which says (x, y).
+    pub fn took_move(&mut self, tid: u32, x: i32, y: i32) {
+        self.at_move = (tid, crate::arch::interrupts::TICKS.load(Ordering::Relaxed), (x, y));
+        AT_MOVE.store(tid, Ordering::Relaxed);
     }
+
+    /// Where the pointer is, for thread `tid` of program `pid`, which asks.
+    ///
+    /// A program that keeps the pointer in (`keeps`) and puts it back after
+    /// each move goes by the move or by what it's told here, and which can't
+    /// be told when it does put it back (`move_to`). So while it's at a move,
+    /// both say the same; what came since is carried over as ever.
+    pub fn asked(&mut self, pid: u32, tid: u32, keeps: bool) -> (i32, i32) {
+        let (at, when, place) = self.at_move;
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        if keeps && self.putter == pid && at == tid && AT_MOVE.load(Ordering::Relaxed) == tid && now.saturating_sub(when) <= FOLLOWING_MS {
+            return place;
+        }
+        let (x, y) = (self.x, self.y);
+        self.tell(pid, x, y);
+        (x, y)
+    }
+
+    /// Did the pointer go anywhere since the last call? It may be where it
+    /// was all the same: put back, and moved as far again.
+    pub fn stirred(&mut self) -> bool {
+        core::mem::take(&mut self.stirred)
+    }
+}
+
+/// Whose `at_move` is, if anyone's (0). Not only in MOUSE_STATE, so that a
+/// thread that looks at its queue all the time needn't lock that.
+static AT_MOVE: AtomicU32 = AtomicU32::new(0);
+
+/// Thread `tid` is done with the move it took: it looks at its queue again.
+pub fn done_with_move(tid: u32) {
+    let _ = AT_MOVE.compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
@@ -60,6 +112,9 @@ pub static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState {
     wheel: 0,
     told: (0, 0),
     since: (0, 0),
+    at_move: (0, 0, (0, 0)),
+    putter: 0,
+    stirred: false,
 });
 
 /// The buttons as the last report had them (bit 0 left, bit 1 right), and
@@ -116,8 +171,7 @@ pub fn add_byte(byte: u8) {
 // These three statics hold the in-progress PS/2 packet for the ISR path.
 // They are only ever written from the mouse ISR (single CPU, interrupts
 // disabled during ISR), so no locking is needed.
-/// Movement from packets that arrived while MOUSE_STATE was locked by the interrupted code.
-/// Folded into the next packet that does get the lock, so no movement is lost.
+/// Movement not yet in MOUSE_STATE (`report`), mouse counts, screen directions.
 static PENDING_DX: AtomicI32 = AtomicI32::new(0);
 static PENDING_DY: AtomicI32 = AtomicI32::new(0);
 static mut ISR_PACKET: [u8; 4] = [0u8; 4];
@@ -167,25 +221,7 @@ pub fn add_byte_and_process(byte: u8) {
         let (left, right) = ((buttons & 0x01) != 0, (buttons & 0x02) != 0);
         note_buttons(left, right);
 
-        // try_lock: non-blocking. If the async task holds the lock right now
-        // we skip this packet rather than spinning inside an ISR. The next
-        // packet (a few milliseconds later) will catch up on position; the
-        // buttons are in BUTTONS already.
-        if let Some(mut state) = MOUSE_STATE.try_lock() {
-            // Fold in movement from any packets that arrived while the lock was busy.
-            let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
-            let dy = dy + PENDING_DY.swap(0, Ordering::Relaxed);
-            state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
-            let (dx, dy) = to_logical(dx, -dy); // PS/2 Y is inverted
-            state.moved(dx, dy);
-            state.left_button  = left;
-            state.right_button = right;
-        } else {
-            // Lock busy: remember the movement instead of dropping it.
-            PENDING_DX.fetch_add(dx, Ordering::Relaxed);
-            PENDING_DY.fetch_add(dy, Ordering::Relaxed);
-            PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
-        }
+        report(dx, -dy, left, right, wheel); // PS/2 Y is inverted
     }
 }
 
@@ -199,19 +235,21 @@ pub fn add_motion(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
         crate::security::users::note_input();
     }
     note_buttons(left, right);
+    report(dx, dy, left, right, wheel);
+}
+
+/// A mouse's report (mouse counts, screen directions), from an interrupt:
+/// never waits for the lock. If that's taken, the movement and wheel are done
+/// with the next report or the desktop's next look, whichever is first; the
+/// buttons are in BUTTONS already.
+fn report(dx: i32, dy: i32, left: bool, right: bool, wheel: i32) {
+    PENDING_DX.fetch_add(dx, Ordering::Relaxed);
+    PENDING_DY.fetch_add(dy, Ordering::Relaxed);
+    PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
     if let Some(mut state) = MOUSE_STATE.try_lock() {
-        let dx = dx + PENDING_DX.swap(0, Ordering::Relaxed);
-        // PENDING_DY holds PS/2 (upwards) units.
-        let dy = dy - PENDING_DY.swap(0, Ordering::Relaxed);
-        state.wheel += wheel + PENDING_WHEEL.swap(0, Ordering::Relaxed);
-        let (dx, dy) = to_logical(dx, dy);
-        state.moved(dx, dy);
+        state.catch_up();
         state.left_button = left;
         state.right_button = right;
-    } else {
-        PENDING_DX.fetch_add(dx, Ordering::Relaxed);
-        PENDING_DY.fetch_add(-dy, Ordering::Relaxed);
-        PENDING_WHEEL.fetch_add(wheel, Ordering::Relaxed);
     }
 }
 
@@ -233,7 +271,10 @@ static CLIPPED: AtomicBool = AtomicBool::new(false);
 /// Keep the pointer inside `rect`, or let it go anywhere.
 pub fn set_clip(rect: Option<[i32; 4]>) {
     CLIPPED.store(false, Ordering::Release);
-    let Some(r) = rect else { return };
+    let Some(r) = rect else {
+        MOUSE_STATE.lock().putter = 0;
+        return;
+    };
     for (c, v) in CLIP.iter().zip(r) {
         c.store(v, Ordering::Relaxed);
     }
@@ -268,7 +309,11 @@ pub fn move_to(pid: u32, x: i32, y: i32) {
     let (dx, dy) = m.since;
     let clamp = |x: i32, y: i32| confine(x.clamp(0, crate::gui::ui::screen_w() as i32 - 1), y.clamp(0, crate::gui::ui::screen_h() as i32 - 1));
     let (x, y) = clamp(x, y);
-    (m.x, m.y) = clamp(x.saturating_add(dx), y.saturating_add(dy));
+    let to = clamp(x.saturating_add(dx), y.saturating_add(dy));
+    m.stirred |= to != (m.x, m.y);
+    (m.x, m.y) = to;
+    m.putter = pid;
+    AT_MOVE.store(0, Ordering::Relaxed);
 }
 
 /// What's left over of the movement, in the mouse's own counts, below one
