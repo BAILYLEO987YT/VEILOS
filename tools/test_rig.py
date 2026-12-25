@@ -525,10 +525,10 @@ class Stuck(Exception):
     pass
 
 
-def tell_qemu(home, *commands):
+def tell_qemu(home, *commands, seconds=10):
     """QMP commands to the VM of the run in `home`."""
     with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(10)
+        s.settimeout(seconds)
         # Relative: a socket's path can't be longer than 107 bytes.
         s.connect(os.path.relpath(os.path.join(home, "qmp")))
         answers = s.makefile("r")
@@ -950,7 +950,7 @@ def close_all(hands):
 
 
 TABS = 10
-# How long chrome-tabs goes on (--minutes).
+# How long the -tabs targets go on (--minutes).
 minutes = 5
 
 
@@ -999,6 +999,15 @@ def screenshot(home, name):
         say("no screenshot: %s" % e)
 
 
+def keep_memory(home):
+    """Leave the VM's memory and CPUs as memory.elf in its folder, for gdb:
+    what a program that got stuck was waiting for is only there."""
+    try:
+        tell_qemu(home, {"execute": "dump-guest-memory", "arguments": {"paging": False, "protocol": "file:memory.elf"}}, seconds=600)
+    except (OSError, ValueError) as e:
+        say("its memory wasn't kept: %s" % e)
+
+
 def boot(name, target, disk, options):
     """Run `target` in a VM: (its serial log, whether time ran out, where
     using it got stuck)."""
@@ -1040,6 +1049,8 @@ def boot(name, target, disk, options):
          # A sound card; what it plays is kept.
          "-audiodev", "wav,id=sound,path=sound.wav,out.frequency=48000,out.channels=2,out.format=s16",
          "-device", "intel-hda", "-device", "hda-output,audiodev=sound",
+         # The start of every packet, by which server.log can be checked.
+         *(["-object", "filter-dump,id=packets,netdev=net0,file=net.pcap,maxlen=128"] if port else []),
          "-qmp", "unix:qmp,server=on,wait=off", "-serial", "file:serial.log"],
         cwd=home, stdin=subprocess.DEVNULL, stdout=open(os.path.join(home, "qemu.log"), "w"), stderr=subprocess.STDOUT)
     end = time.monotonic() + (options.timeout or target.timeout)
@@ -1083,6 +1094,8 @@ def boot(name, target, disk, options):
                 stuck.append("the rig wasn't done with it yet")
         if qemu.poll() is None:
             screenshot(home, "screen.png")
+            if options.keep_memory and (stuck or timed_out):
+                keep_memory(home)
     finally:
         if qemu.poll() is None:
             qemu.kill()
@@ -1236,10 +1249,11 @@ def main():
     ap.add_argument("--performance", action="store_true", help="hold it in Performance Mode")
     ap.add_argument("--zero", action="store_true", help="missing functions return 0 instead of ending it")
     ap.add_argument("--timeout", type=int, metavar="SECONDS", help="for each target, boot included")
-    ap.add_argument("--minutes", type=int, default=5, help="how long chrome-tabs goes on, once they're open (default %(default)s)")
+    ap.add_argument("--minutes", type=int, default=5, help="how long the -tabs targets go on, once they're open (default %(default)s)")
     ap.add_argument("--cpus", type=int, default=2, help="each VM's (default 2: programs run on all but the first)")
     ap.add_argument("--memory", default="4G", help="each VM's (default 4G)")
     ap.add_argument("--jobs", type=int, default=max(1, min(3, (os.cpu_count() or 2) // 2)), help="VMs at once (default %(default)s)")
+    ap.add_argument("--keep-memory", action="store_true", help="of a VM that got stuck, keep the memory too (memory.elf, as large as --memory)")
     ap.add_argument("--no-build", action="store_true", help="use the kernel already built")
     options = ap.parse_args()
     global minutes
