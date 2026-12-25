@@ -3283,6 +3283,7 @@ pub fn poll_input() {
 
     let (mx, my, wheel) = {
         let mut state = crate::task::mouse::MOUSE_STATE.lock();
+        state.catch_up();
         (state.x as usize, state.y as usize, core::mem::replace(&mut state.wheel, 0))
     };
     // A press since the last poll is a press now, even if the button is up

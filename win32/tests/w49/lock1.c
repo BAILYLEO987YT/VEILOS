@@ -48,7 +48,7 @@ static void num(int v) {
 }
 static void say(void) { text("\n"); line[at] = 0; out(line); at = 0; }
 
-enum { MESSAGES, POLLING, EDGES };
+enum { MESSAGES, POLLING, ASKING, ASKED, EDGES };
 static int mode, presses;
 static Rect box, seen;        // the client area on the screen; how far the moves went in it
 static Point last, total;     // where it was heard to be; how far it moved
@@ -61,6 +61,10 @@ static void moved(int x, int y) {
     int cx = (box.l + box.r) / 2, cy = (box.t + box.b) / 2;
     if (mode != EDGES && (x - cx > 60 || cx - x > 60 || y - cy > 60 || cy - y > 60)) {
         Sleep(20); // busy with it, while the mouse goes on
+        if (mode == ASKING) { // where it is by now, only out of interest (Chrome does)
+            Point p;
+            GetCursorPos(&p);
+        }
         SetCursorPos(cx, cy);
         last.x = cx, last.y = cy;
     }
@@ -73,7 +77,9 @@ static I64 proc(H w, U32 m, U64 wp, I64 lp) {
         if (y < seen.t) seen.t = y;
         if (x > seen.r) seen.r = x;
         if (y > seen.b) seen.b = y;
-        moved(x + box.l, y + box.t);
+        Point p = {x + box.l, y + box.t};
+        if (mode == ASKED) Sleep(20), GetCursorPos(&p); // goes by that, told by the move
+        moved(p.x, p.y);
         return 0;
     }
     return DefWindowProcW(w, m, wp, lp);

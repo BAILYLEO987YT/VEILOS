@@ -693,7 +693,8 @@ def use_lock1(hands):
     """lock1.exe: every move is heard, however busy the program is, and at
     the very edge of where it keeps the pointer."""
     wrong = []
-    for how in ("by its messages", "by asking where the pointer is"):
+    for how in ("by its messages", "by asking where the pointer is",
+                "by its messages, asking too", "by asking at each message"):
         hands.wait(r"lock1: ready", 120)
         for _ in range(5):
             hands.by(-300, 40)
@@ -802,12 +803,12 @@ def use_daily(hands, brave=False):
     # That done, Chrome is started a second time (`beside`): it hands what it
     # was to open to the one running, and ends.
     # (In any order.)
-    since = hands.seen
-    hands.wait(r"^\[AUTORUN\] beside 0x0", 60)
-    ended, hands.seen = hands.seen, since
-    hands.wait(r"RIG hidden", 60)
-    hands.wait(r"RIG another tab #beside", 60)
-    hands.seen = max(hands.seen, ended)
+    since, ends = hands.seen, []
+    for sign in (r"^\[AUTORUN\] beside 0x0", r"RIG hidden", r"RIG another tab #beside"):
+        hands.seen = since
+        hands.wait(sign, 60)
+        ends.append(hands.seen)
+    hands.seen = max(ends)
     hands.picture("beside")
     hands.key("ctrl-w")
     hands.wait(r"RIG visible")
@@ -979,6 +980,8 @@ def boot(name, target, disk, options):
         if driver and not stuck:
             # (It's waiting for the end too.)
             driver.join(5)
+            if driver.is_alive() and not stuck and not crashed:
+                stuck.append("the rig wasn't done with it yet")
         if qemu.poll() is None:
             screenshot(home, "screen.png")
             if options.keep_memory and (stuck or timed_out):
@@ -1040,10 +1043,10 @@ def why_stopped(text, timed_out, stuck):
         return why
     if timed_out:
         return "still running when time ran out" if "[AUTORUN] pid" in text else "VEILOS didn't reach the desktop in time"
-    if stuck:
-        return "the rig gave up, having got stuck"
     if m := re.search(r"^\[RIG\] QEMU crashed: (\S+)", text, re.M):
         return "QEMU itself crashed (%s), which says nothing about VEILOS: run it again" % m.group(1)
+    if stuck:
+        return "the rig gave up, having got stuck"
     return "QEMU stopped by itself (the machine reset, or turned itself off)"
 
 
@@ -1069,7 +1072,7 @@ def judge(name, target, text, timed_out, stuck):
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
     wrong += stuck
-    ok = ok and not wrong
+    ok = ok and not wrong and "\n[RIG] QEMU crashed: " not in text
 
     reached = "nothing"
     for label, sign in (("the desktop", r"^\[AUTORUN\] \S+"), ("the program started", r"^\[AUTORUN\] pid"), *target.steps):
