@@ -1004,6 +1004,11 @@ pub fn create_window(pid: u32, params: u64, out: u64) -> NtStatus {
                 dw.resizable = false;
                 dw.rect = crate::gui::gui_toolkit::Rect::new(p.x, p.y, cw, ch);
             }
+        }
+        // Nor does one that isn't shown take the keyboard: what is typed
+        // would go where nobody sees it. user32 creates every window hidden,
+        // and ShowWindow gives it the focus if it's to have it.
+        if popup || p.flags & nt_abi::WINDOW_VISIBLE == 0 {
             wm.focused_id = focused;
         }
         if p.flags & nt_abi::WINDOW_OWNED != 0 {
