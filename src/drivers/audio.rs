@@ -18,8 +18,8 @@
 // is mixed at once after the timer was held up.
 //
 // Programs play through streams (`Stream`, made by VEIL_SOUND in
-// nt/sound.rs): each has its own rate (1-192 kHz), 8 or 16 bits, mono or
-// stereo, a queue of up to about 250 ms and a volume. The mixer converts each
+// nt/sound.rs): each has its own rate (1-192 kHz; DirectSound may change it
+// to 100 Hz-200 kHz while it plays), 8 or 16 bits, mono or stereo, a queue of up to about 250 ms and a volume. The mixer converts each
 // one to 48 kHz stereo (linear interpolation), adds them, applies the master
 // volume (the Quick Settings slider) and clips. Everything is integer: the
 // kernel doesn't use SSE.
@@ -182,6 +182,17 @@ impl StreamState {
                 e.set();
             }
         }
+    }
+
+    /// Play what's queued, and what comes, at another rate
+    /// (IDirectSoundBuffer::SetFrequency). False for one it doesn't take.
+    pub fn set_rate(&mut self, rate: u32) -> bool {
+        if !(100..=200_000).contains(&rate) {
+            return false;
+        }
+        self.rate = rate;
+        self.step = ((rate as u64) << 32) / OUT_RATE as u64;
+        true
     }
 
     /// Drop everything queued (waveOutReset).

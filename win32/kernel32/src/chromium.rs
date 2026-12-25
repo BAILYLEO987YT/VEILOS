@@ -151,6 +151,11 @@ pub unsafe extern "system" fn SetDllDirectoryW(folder: *const u16) -> Bool {
     if folder.is_null() || unsafe { *folder } == 0 { 1 } else { error(ERROR_NOT_SUPPORTED) }
 }
 
+#[no_mangle]
+pub unsafe extern "system" fn SetDllDirectoryA(folder: *const u8) -> Bool {
+    if folder.is_null() || unsafe { *folder } == 0 { 1 } else { error(ERROR_NOT_SUPPORTED) }
+}
+
 /// The one session (ProcessIdToSessionId's).
 #[no_mangle]
 pub extern "system" fn WTSGetActiveConsoleSessionId() -> u32 {

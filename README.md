@@ -34,7 +34,7 @@ For the full vision, see [VEILOS_DESIGN.md](VEILOS_DESIGN.md).
 You don't need Rust. Every push to `main` is built and boot-tested in CI, then published as a zip.
 
 1. Download **[VEILOS.zip](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS.zip)** and unzip it.
-2. Install [QEMU](https://www.qemu.org/download/) (`brew install qemu` on macOS, `sudo apt install qemu-system-x86` on Debian/Ubuntu).
+2. Install [QEMU](https://www.qemu.org/download/) (`brew install qemu` on macOS, `sudo apt install qemu-system-x86` on Debian/Ubuntu). Versions 8.1 to 8.2.5, 9.0.0 and 9.0.1 (Ubuntu 24.04 has 8.2.2) have a bug that can crash Chrome and other programs that compile code as they run; newer ones don't.
 3. Run it:
    - **Windows:** double-click `run-windows.bat`
    - **macOS / Linux:** `sh run.sh`

@@ -641,6 +641,14 @@ static WIDE_EMPTY: [u16; 1] = [0];
 
 static mut LCONV: Lconv = Lconv { strings: [core::ptr::null(); 10], chars: [127; 8], wide: [core::ptr::null(); 10] };
 
+/// For programs whose `char` is unsigned (their startup code calls it): the
+/// "not said" values of struct lconv are their CHAR_MAX, 255 (msvcrt's).
+#[no_mangle]
+pub extern "C" fn __lconv_init() -> i32 {
+    unsafe { LCONV.chars = [255; 8] };
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn localeconv() -> *mut Lconv {
     unsafe {

@@ -36,6 +36,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsound"
+version = "0.1.0"
+dependencies = [
+ "nt_abi",
+]
+
+[[package]]
 name = "dwrite"
 version = "0.1.0"
 
