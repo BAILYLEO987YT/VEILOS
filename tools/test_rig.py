@@ -123,6 +123,9 @@ TARGETS = {
     "lock1": Target(
         "a locked pointer: every move is heard (win32/tests/w49)",
         "/tests/lock1.exe", drive=lambda hands: use_lock1(hands), expect=(r"lock1: presses 1",)),
+    "desk1": Target(
+        "what a low program may do on the user's desktop (win32/tests/w65)",
+        "/tests/desk1.exe", drive=lambda hands: use_desk1(hands), expect=(r"desk1: all passed",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -161,6 +164,12 @@ TARGETS = {
     "chrome-window": Target(
         "Chromium in a window: typing, clicking, scrolling, menus, moving, sizing and closing it",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/window.html",
+        needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
+               ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-window": Target(
+        "the same with its sandbox (stage B6)",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/window.html",
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
@@ -682,6 +691,18 @@ def use_lock1(hands):
         raise Stuck("; ".join(wrong))
 
 
+def use_desk1(hands):
+    """desk1.exe: K is pressed while each of its three programs looks for it."""
+    for _ in range(3):
+        hands.wait(r"desk1: press$", 60)
+        said = lambda: hands.log().count("desk1: enough")
+        before = said()
+        for _ in range(120):
+            if said() > before:
+                break
+            hands.key("k")
+
+
 def use_chrome(hands):
     """Chrome's own window: what's in it, and moving, sizing and closing it."""
     hands.wait(r"RIG ready", 200)
@@ -755,10 +776,12 @@ def use_daily(hands):
     # (In any order.)
     since = hands.seen
     hands.wait(r"^\[AUTORUN\] beside 0x0", 60)
-    ended, hands.seen = hands.seen, since
-    hands.wait(r"RIG hidden", 60)
-    hands.wait(r"RIG another tab #beside", 60)
-    hands.seen = max(hands.seen, ended)
+    last = hands.seen
+    for sign in (r"RIG hidden", r"RIG another tab #beside"):
+        hands.seen = since
+        hands.wait(sign, 60)
+        last = max(last, hands.seen)
+    hands.seen = last
     hands.picture("beside")
     hands.key("ctrl-w")
     hands.wait(r"RIG visible")

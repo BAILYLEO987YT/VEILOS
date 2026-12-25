@@ -160,6 +160,15 @@ pub fn place_for_child(parent: &Process, wanted: Option<&str>) -> Option<Place> 
     Some(Place::new(station, desktop))
 }
 
+/// `descriptor` for a desktop. The user's is for programs of low integrity
+/// too, as on Windows: they have their windows there, and what they may do to
+/// others' is seen to call by call (nt/user.rs, `token::gate`). The station
+/// isn't: it has the clipboard.
+fn desktop_descriptor(d: &Arc<Desktop>) -> Option<Descriptor> {
+    let own = descriptor(&d.security);
+    if Arc::ptr_eq(d, &fixed().default) { own.map(Descriptor::for_low) } else { own }
+}
+
 /// Who may use a station or desktop, by the descriptor set on it. One that
 /// can't be read lets nobody in.
 fn descriptor(security: &Mutex<Vec<u8>>) -> Option<Descriptor> {
@@ -171,8 +180,8 @@ fn descriptor(security: &Mutex<Vec<u8>>) -> Option<Descriptor> {
 /// calling thread's desktop?
 pub fn allows(proc: &Process, token: &Token, station: u32, desktop: u32) -> bool {
     let on = with_place(proc, |p| p.station.clone());
-    let may = |s: &Mutex<Vec<u8>>, rights, wanted| wanted == 0 || descriptor(s).is_some_and(|d| token.check(&d, rights, wanted).is_ok());
-    may(&on.security, Rights::STATION, station) && may(&current_desktop(proc).security, Rights::DESKTOP, desktop)
+    let may = |d: Option<Descriptor>, rights, wanted| wanted == 0 || d.is_some_and(|d| token.check(&d, rights, wanted).is_ok());
+    may(descriptor(&on.security), Rights::STATION, station) && may(desktop_descriptor(&current_desktop(proc)), Rights::DESKTOP, desktop)
 }
 
 /// A sandbox opening one, or changing who may (WRITE_DAC).

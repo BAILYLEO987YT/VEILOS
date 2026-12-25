@@ -1384,7 +1384,9 @@ pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u6
                 dw.rect = crate::gui::gui_toolkit::Rect::new(p.x, p.y, cw, ch);
             }
         }
-        if popup || off_screen {
+        // Nor does one that isn't shown yet take it (a program could have the
+        // keys unseen).
+        if popup || off_screen || p.flags & nt_abi::WINDOW_VISIBLE == 0 {
             wm.focused_id = focused;
         }
         if p.flags & nt_abi::WINDOW_OWNED != 0 || off_screen {
@@ -2109,6 +2111,8 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
             let (x, y) = crate::task::mouse::MOUSE_STATE.lock().asked(pid, current_tid(), keeps);
             [x, y]
         }
+        // What's typed elsewhere isn't a sandbox's to see.
+        w if w & 0xFF == 2 && crate::sched::process::syscall_process().is_some_and(|p| crate::security::token::confined(p)) && in_front() != Some(pid) => [0, 0],
         w if w & 0xFF == 2 => {
             let vk = (w >> 8) & 0xFF;
             // While a password is typed, others see the keys as they were.

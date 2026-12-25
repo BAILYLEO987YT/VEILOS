@@ -85,6 +85,8 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 42 | **Done.** Any program could stop the whole system: an odd address given to a system call, or `WriteFile(h, NULL, 0)`, hit a check of Rust's own in the kernel, which panicked. The CPU does both, so the kernel is built without those checks (`.cargo/config.toml`). And `OpenProcess` for process 0 gave the kernel's own. | Seen as Chrome's sandbox handed over an odd address; `ptr1.exe` | B6 |
 | 43 | **Done.** `WriteProcessMemory` wrote to a DLL's page that every program shares, so one that patched its own `ntdll` patched everybody's; and it wrote to shared memory that a program was only given to read, a sandboxed one too. The page is copied first now, and memory to read refuses. | The rig's `chrome-daily`: on its second start with a profile Chrome patches `ntdll` in itself, and every Chrome crashed at once. `view1.exe` (`win32/tests/w48`) | B6 |
 | 44 | **Done.** Each `LoadLibrary` put back the protection of every DLL's pages, not only the new one's, so what a program had made of its own with `VirtualProtect` was undone. | `chrome-daily`: Chrome's copy of a system call wasn't code any more once `advapi32.dll` had come in. `policy1.exe` | B6 |
+| 45 | **Done.** With its sandbox on, Chrome's window took the mouse and keyboard but stayed white: its GPU process, of low integrity by then, was refused every question about a window, since the user's desktop counted as medium. It's for low programs too now, as on Windows; what's typed into other programs' windows is kept from them. | The rig's `chrome-sandbox-window`; `desk1.exe` (`win32/tests/w65`, a target too, as the rig presses the keys) | B6 |
+| 46 | **Done.** Making a window that isn't shown took the keyboard away from the one in front. `OpenClipboard` worked for a program that may not have the clipboard, which then filled a copy of its own. | `desk1.exe` | B6 |
 
 ## Approach
 
@@ -121,6 +123,7 @@ What stands (B6, begun 2026-12-24), each part tested by trying to get past it fr
 |---|---|---|
 | **Tokens** | Restricted tokens (SIDs that only deny, restricting SIDs), integrity levels, impersonation, and `AccessCheck`, decided as Windows does. A process with a reduced token is *confined*: files, the registry, named objects, processes, threads, pipes, sockets, the screen and the clipboard are checked against an access list, and only system calls that have been gone through are open to it. The rest are refused, VEILOS's older and native ones included | `security/token.rs`; `token1.exe` |
 | **Handles** | What a process's or thread's handle allows is what it was opened or duplicated for, for every program | `token::handle_rights` |
+| **The user's desktop** | A program of low integrity has windows there and sees where others are. It can't change or close them, send them anything, draw in them (but in those of a program that started it), have the clipboard, or read the keys unless its own window is in front. An untrusted one has nothing of it | `nt/winsta.rs`, `nt/user.rs`; `desk1.exe` |
 | **Jobs** | Memory for each process; other programs' windows, the clipboard, desktops | `nt/job.rs`; `job1.exe` |
 | **Mitigation policies** | What a program gives up for good, or is started without: making code, closing handles that aren't there, windows and the screen, DLLs that aren't the system's, starting programs, DLLs that can't move, fonts of its own, going on with a damaged heap. A policy that isn't kept (control flow guard, shadow stacks, signatures from the Store and others) is refused | `security/mitigation.rs`; `policy1.exe` |
 | **DLL folders** | Which folders DLLs come from, for the program or one call | `exec/modules.rs`; `policy1.exe` |
@@ -138,7 +141,7 @@ What doesn't hold yet, or isn't there:
 - A section of an image can be made, handed over and loaded from, but not mapped as a view.
 - AVX's upper halves aren't in a thread's context (asking fails), nor hardware breakpoints.
 
-**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. `chrome-renderer` starts a program with a renderer's own token, and it can't read, change, look at or delete the user's files, list their folder, read Chrome's profile or the page's file, open the browser or another program, run one, write to the registry or open a socket. (It has the token and the limits on system calls, not the renderer's mitigation policies: `policy1.exe` tests those.) Left: AppContainers, for its network process.
+**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it, and in its own window (`chrome-sandbox-window`) everything `chrome-window` checks works. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. `chrome-renderer` starts a program with a renderer's own token, and it can't read, change, look at or delete the user's files, list their folder, read Chrome's profile or the page's file, open the browser or another program, run one, write to the registry or open a socket. (It has the token and the limits on system calls, not the renderer's mitigation policies: `policy1.exe` tests those.) Left: AppContainers, for its network process.
 
 ## Risks
 
@@ -168,6 +171,8 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
 | `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails now and then:** see #33. The last nine runs of 3 minutes passed, and so did one of an hour: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
 | `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
+| `chrome-sandbox-window` | (2026-12-25) `chrome-window` with the sandbox: all of it |
+| `desk1` | (2026-12-25) What a low program may do on the user's desktop: passes |
 | `chrome-renderer` | (2026-12-25) What a renderer's token can reach of the user's: nothing. See "The sandbox" |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |

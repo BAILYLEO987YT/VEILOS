@@ -137,6 +137,7 @@ pub struct Descriptor {
     label: Option<(u32, u32)>,
 }
 
+const LOW: u32 = 0x1000;
 const MEDIUM: u32 = 0x2000;
 const NO_WRITE_UP: u32 = 1;
 const NO_READ_UP: u32 = 2;
@@ -186,6 +187,13 @@ impl Descriptor {
     pub fn for_user() -> Descriptor {
         let list = [user(), system(), logon()].map(|sid| Ace { deny: false, mask: GENERIC_ALL, sid }).to_vec();
         Descriptor { owner: Some(user()), dacl: Some(list), label: None }
+    }
+
+    /// The same, but for programs of low integrity too, if nothing else is
+    /// said of it.
+    pub fn for_low(mut self) -> Descriptor {
+        self.label.get_or_insert((LOW, NO_WRITE_UP));
+        self
     }
 
     fn of(owner: Sid, allowed: &[(Sid, u32)]) -> Descriptor {
