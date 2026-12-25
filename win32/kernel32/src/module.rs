@@ -37,6 +37,15 @@ fn image_base() -> u64 {
 }
 
 /// The module called `name` ("kernel32", "KERNEL32.DLL", "C:\x\a.dll").
+fn is_kernel_base(name: &[u16]) -> bool {
+    let is = |s: &str| {
+        let mut w = WBuf::new();
+        w.push_str(s);
+        eq_ignore_case(name, w.as_slice())
+    };
+    is("kernelbase") || is("kernelbase.dll")
+}
+
 fn find(name: &[u16]) -> Option<u64> {
     let file = match name.iter().rposition(|&u| u == b'\\' as u16 || u == b'/' as u16) {
         Some(i) => &name[i + 1..],
@@ -65,6 +74,9 @@ pub unsafe extern "system" fn GetModuleHandleW(name: *const u16) -> Handle {
     }
     match find(unsafe { wstr(name) }) {
         Some(b) => b,
+        // In every process on Windows, as kernel32 needs it. Here it's the
+        // other way round, so it comes in once somebody asks.
+        None if is_kernel_base(unsafe { wstr(name) }) => unsafe { LoadLibraryExW(name, 0, nt_abi::dll_dirs::SYSTEM) },
         None => {
             crate::SetLastError(126); // ERROR_MOD_NOT_FOUND
             0

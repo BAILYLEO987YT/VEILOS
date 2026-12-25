@@ -266,7 +266,18 @@ pub fn attr_name(proc: &Process, attrs: u64) -> Result<(Option<String>, u32), Nt
     } else {
         name
     };
-    Ok((Some(canonical(&full)), flags))
+    Ok((Some(own_name(proc, &full)), flags))
+}
+
+/// `canonical`, for a name `proc` gives: an AppContainer's are its own, but
+/// for those it says are global (or whole).
+fn own_name(proc: &Process, name: &str) -> String {
+    let is_global = ["Global\\", "\\BaseNamedObjects\\Global\\"].iter().any(|p| name.get(..p.len()).is_some_and(|n| n.eq_ignore_ascii_case(p)));
+    let c = canonical(name);
+    match token::names_of(proc) {
+        Some(own) if !c.is_empty() && !is_global && !c.starts_with(&own) => own + &c,
+        _ => c,
+    }
 }
 
 /// Whether its security descriptor lets nobody open it.
@@ -532,7 +543,7 @@ pub fn name_of(o: &KernelObjectRef) -> Option<String> {
 /// VEIL_NAME_OBJECT(handle, name*, kind, descriptor*): give the object at
 /// `handle` a name, and say who may open it.
 pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64, descriptor: u64) -> NtStatus {
-    let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
+    let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
     let Some(obj) = crate::nt::process::object(proc, h) else { return status::INVALID_HANDLE };
     let descriptor = match token::descriptor_for_new(proc, descriptor) {
         Ok(d) => d,
@@ -554,7 +565,7 @@ pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64, access: u32) -
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
+    let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
     let found = {
         let mut table = NAMED.lock();
         table.retain(|_, (_, o, _)| still_held(o));

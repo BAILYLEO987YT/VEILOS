@@ -464,6 +464,22 @@ pub(crate) unsafe fn create(
         // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED; not OVERRIDE, 2.
         (p, _) => (unsafe { *(p as *const u32) } & 3 == 1) as u64,
     };
+    // An AppContainer to start it in, and whether as a less privileged one.
+    let mut boxed: Handle = 0;
+    if let (what @ 1.., _) = given(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES) {
+        let s = unsafe { crate::container::boxed(token, what as *const u8, &mut boxed) };
+        if s != status::SUCCESS {
+            if !owned_env.is_null() {
+                if environment.is_null() { crate::env::FreeEnvironmentStringsW(owned_env) } else { crate::util::free(owned_env as *mut u8); 1 };
+            }
+            return fail(s);
+        }
+    }
+    let less_privileged = match given(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY) {
+        (0, _) => 0,
+        // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT.
+        (p, _) => (unsafe { *(p as *const u32) } & 1) as u64,
+    };
     // There, the caller's console handles mean nothing: the program gets the
     // pseudo-console's (redirected ones pass on, as on Windows).
     let std_handles = if pseudo != 0 && !use_given {
@@ -490,13 +506,17 @@ pub(crate) unsafe fn create(
         handle_count,
         jobs,
         job_count,
-        token: token as u64,
+        token: if boxed != 0 { boxed } else { token } as u64,
         mitigations,
         no_children,
+        less_privileged,
         desktop: if startup.is_null() { 0 } else { unsafe { *(startup.add(16) as *const u64) } }, // lpDesktop
     };
     let mut result = ProcessResult::default();
     let s = unsafe { VeilCreateProcess(&params, &mut result) };
+    if boxed != 0 {
+        unsafe { crate::NtClose(boxed) };
+    }
     if !owned_env.is_null() {
         if environment.is_null() {
             crate::env::FreeEnvironmentStringsW(owned_env);
@@ -705,6 +725,8 @@ const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
 const PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
+const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+const PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: usize = 0x0002_000F;
 /// Which CPUs it's best on: hints, and VEILOS has its own ways.
 const PROC_THREAD_ATTRIBUTE_PREFERRED_NODE: usize = 0x0002_0004;
 const PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY: usize = 0x0003_0003;
@@ -764,6 +786,7 @@ pub unsafe extern "system" fn UpdateProcThreadAttribute(list: *mut u8, _flags: u
     if !matches!(
         which,
         PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE | PROC_THREAD_ATTRIBUTE_HANDLE_LIST | PROC_THREAD_ATTRIBUTE_JOB_LIST
+            | PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES | PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY
             | PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY | PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY | PROC_THREAD_ATTRIBUTE_COMPONENT_FILTER
             | PROC_THREAD_ATTRIBUTE_PREFERRED_NODE | PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY | PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR
     ) {

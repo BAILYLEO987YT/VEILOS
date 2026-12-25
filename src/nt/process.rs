@@ -1244,7 +1244,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
     }
     let token = match p.token {
         0 => None,
-        h => match crate::security::token::for_child(proc, h) {
+        h => match crate::security::token::for_child(proc, h, p.less_privileged != 0) {
             Ok(t) => Some(t),
             Err(s) => return s,
         },

@@ -23,6 +23,7 @@ mod acl;
 mod bun;
 mod com;
 mod crypt;
+mod container;
 mod cred;
 mod chromium;
 mod console;

@@ -646,7 +646,10 @@ pub mod sys {
     pub const NT_OPEN_FILE: u32 = BASE + 152;
     /// NtQueryFullAttributesFile(attributes*, FILE_NETWORK_OPEN_INFORMATION*).
     pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = BASE + 153;
-    pub const END: u32 = BASE + 154;
+    /// NtCreateLowBoxToken(out*, token, access, attributes*, package_sid,
+    /// capability_count, capabilities*, handle_count, handles*).
+    pub const NT_CREATE_LOW_BOX_TOKEN: u32 = BASE + 154;
+    pub const END: u32 = BASE + 155;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -1023,6 +1026,9 @@ pub struct ProcessParams {
     /// MITIGATION_POLICY's two numbers), and whether it may start no others.
     pub mitigations: [u64; 2],
     pub no_children: u64,
+    /// Its token is an AppContainer's, which isn't to have what's for every
+    /// container (PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT).
+    pub less_privileged: u64,
 }
 
 /// Job objects (NtSetInformationJobObject and friends).

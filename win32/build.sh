@@ -162,8 +162,7 @@ printf 'LIBRARY wtsapi32.dll\nEXPORTS\n    WTSFreeMemory=kernel32.VeilNothingToF
 fwd_link wtsapi32.dll
 EXTRA="$(unsup VeilCryptUnsupported DeleteProfileW CreateEnvironmentBlock DestroyEnvironmentBlock EnterCriticalPolicySection LeaveCriticalPolicySection \
     RegisterGPNotification UnregisterGPNotification)
-$(unsup VeilHresultNotImpl DeriveAppContainerSidFromAppContainerName)
-" fwd userenv.dll GetUserProfileDirectoryW GetProfileType
+" fwd userenv.dll GetUserProfileDirectoryW GetProfileType DeriveAppContainerSidFromAppContainerName
 # A DLL of one-jump thunks, for exports that must keep Windows' ordinals
 # (lld numbers forwarded exports itself): thunk_dll OUT IMPORT_LIB name:ordinal...
 # A function without one is numbered from 5001, which no Windows DLL uses.

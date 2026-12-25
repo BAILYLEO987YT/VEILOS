@@ -284,7 +284,7 @@ void start(void) {
     check("which there are", GetProcessMitigationPolicy(ME, 5, mask, 16) && mask[0] >> 36 & 1 && !(mask[0] >> 40 & 1) && !mask[1], mask[0]);
     size = sizeof list;
     InitializeProcThreadAttributeList(list, 1, 0, &size);
-    check("so is an attribute", !UpdateProcThreadAttribute(list, 0, 0x20009, bits, 16, 0, 0) && GetLastError() == 50, GetLastError());
+    check("so is an attribute", !UpdateProcThreadAttribute(list, 0, 0x20010, bits, 16, 0, 0) && GetLastError() == 50, GetLastError());
     check("and setting it later", !set(FLOW, 1) && GetLastError() == 50, GetLastError());
     check("or a kind of one", !set(CALLS, 3) && GetLastError() == 50, GetLastError());
     check("data is never code", is(DEP) == 1, is(DEP));

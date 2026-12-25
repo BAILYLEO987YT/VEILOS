@@ -64,7 +64,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
         sys::NT_OPEN_PROCESS_TOKEN | sys::NT_OPEN_PROCESS_TOKEN_EX | sys::NT_OPEN_THREAD_TOKEN | sys::NT_OPEN_THREAD_TOKEN_EX
         | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN
-        | sys::NT_ACCESS_CHECK => crate::security::token::call(&proc, id as u32, a0, a1, a2, a3),
+        | sys::NT_ACCESS_CHECK | sys::NT_CREATE_LOW_BOX_TOKEN => crate::security::token::call(&proc, id as u32, a0, a1, a2, a3),
         sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_CLOSE => close(&proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),

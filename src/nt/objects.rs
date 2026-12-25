@@ -1408,7 +1408,10 @@ impl KernelObjectRef {
             Self::Desktop(d) => alloc::format!("\\{}", d.name()),
             Self::Directory(d) if canonical(&d.name).is_empty() => alloc::format!("{SESSION}\\BaseNamedObjects"),
             Self::Directory(d) => alloc::format!("{SESSION}\\BaseNamedObjects\\{}", canonical(&d.name)),
-            _ => alloc::format!("{SESSION}\\BaseNamedObjects\\{}", crate::nt::ipc::name_of(self)?),
+            _ => {
+                let name = crate::nt::ipc::name_of(self)?;
+                if name.starts_with("AppContainerNamedObjects\\") { alloc::format!("{SESSION}\\{name}") } else { alloc::format!("{SESSION}\\BaseNamedObjects\\{name}") }
+            }
         })
     }
 }

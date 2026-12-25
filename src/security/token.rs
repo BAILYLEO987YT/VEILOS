@@ -27,8 +27,16 @@
 //
 // As on Windows, handles it was given stay good for what they allow.
 //
-// Not here: AppContainer tokens, capabilities and privileges (nobody holds one
-// but SeChangeNotifyPrivilege). Asking for them fails.
+// An AppContainer's token (NtCreateLowBoxToken) names the container it's for
+// and what that may do (capabilities). An access list has to let the user in
+// *and*, by an entry of its own, the container, one of its capabilities or
+// every container; a "less privileged" one isn't counted among every
+// container. So what nobody thought of is closed to it. Stricter than Windows:
+// an object with no access list at all is closed too, and so is the user's
+// desktop. The network goes by capabilities: `may_net`.
+//
+// Not here: privileges (nobody holds one but SeChangeNotifyPrivilege).
+// Asking for them fails.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -60,6 +68,31 @@ fn users() -> Sid { sid(5, &[32, 545]) }
 fn authenticated() -> Sid { sid(5, &[11]) }
 /// Restricted code: what an access list names to let restricted tokens in.
 fn restricted() -> Sid { sid(5, &[12]) }
+/// Every AppContainer, but the less privileged; and those too.
+fn all_packages() -> Sid { sid(15, &[2, 1]) }
+fn all_restricted_packages() -> Sid { sid(15, &[2, 2]) }
+/// The capability `registryRead`: S-1-15-3-1024 and the SHA-256 of its name.
+fn registry_read() -> Sid {
+    sid(15, &[3, 1024, 1065365936, 1281604716, 3511738428, 1654721687, 432734479, 3232135806, 4053264122, 3456934681])
+}
+/// What a container may do on the network: be a client on the internet, a
+/// server too, and reach this machine and those near it.
+const INTERNET_CLIENT: u32 = 1;
+const INTERNET_SERVER: u32 = 2;
+const PRIVATE_NETWORK: u32 = 3;
+
+/// A package's SID: S-1-15-2 and seven or eleven numbers more.
+fn is_package(s: &[u8]) -> bool {
+    matches!(s.len(), 40 | 56) && s[7] == 15 && s[8..12] == [2, 0, 0, 0]
+}
+
+/// "S-1-15-2-...".
+fn sid_text(s: &[u8]) -> alloc::string::String {
+    let mut t = alloc::format!("S-1-{}", s.get(7).copied().unwrap_or(0));
+    s.get(8..).unwrap_or(&[]).chunks_exact(4).for_each(|c| t.push_str(&alloc::format!("-{}", u32::from_le_bytes(c.try_into().unwrap()))));
+    t
+}
+
 /// The user's sign-in. There's one session, so one of these.
 fn logon() -> Sid { sid(5, &[5, 0, 0x3E7]) }
 /// The primary group of the user's account.
@@ -252,6 +285,23 @@ const GROUP_LOGON: u32 = 0xC000_0000;
 /// SeChangeNotifyPrivilege, on by default: the one everybody has.
 const CHANGE_NOTIFY: (u64, u32) = (23, 3);
 
+/// An AppContainer: its package's SID, and its capabilities.
+#[derive(Clone)]
+struct Container {
+    sid: Sid,
+    capabilities: Vec<(Sid, u32)>,
+    /// Not one of ALL APPLICATION PACKAGES.
+    less: bool,
+    number: u32,
+}
+
+impl Container {
+    fn has(&self, s: &Sid) -> bool {
+        *s == self.sid || *s == all_restricted_packages() || !self.less && *s == all_packages()
+            || self.capabilities.iter().any(|(c, how)| c == s && how & GROUP_ENABLED != 0)
+    }
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0x1_0000);
 
 pub struct Token {
@@ -265,6 +315,7 @@ pub struct Token {
     /// The restricting SIDs count for writing only.
     write_restricted: bool,
     privileges: Vec<(u64, u32)>,
+    container: Option<Container>,
     /// The impersonation level; None: a primary token, a process's.
     level: Option<u32>,
     integrity: AtomicU32,
@@ -296,6 +347,7 @@ impl Token {
             restricting: None,
             write_restricted: false,
             privileges: alloc::vec![CHANGE_NOTIFY],
+            container: None,
             level: None,
             integrity: AtomicU32::new(MEDIUM),
             default_dacl: Mutex::new(Some(acl(&[(user(), GENERIC_ALL), (system(), GENERIC_ALL), (logon(), 0xA000_0000)]))),
@@ -314,6 +366,7 @@ impl Token {
             restricting: self.restricting.clone(),
             write_restricted: self.write_restricted,
             privileges: self.privileges.clone(),
+            container: self.container.clone(),
             level,
             integrity: AtomicU32::new(self.integrity()),
             default_dacl: Mutex::new(self.default_dacl.lock().clone()),
@@ -338,12 +391,17 @@ impl Token {
             (None, Some(_)) => false,
             (Some(a), Some(b)) => a.iter().all(|s| b.contains(s)) && (!self.write_restricted || other.write_restricted),
         };
-        self.integrity() <= other.integrity() && restricted && denied(other).iter().all(|s| own.contains(s))
+        let contained = match (&self.container, &other.container) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => a.sid == b.sid && (a.less || !b.less) && a.capabilities.iter().all(|c| b.capabilities.contains(c)),
+        };
+        self.integrity() <= other.integrity() && restricted && contained && denied(other).iter().all(|s| own.contains(s))
     }
 
     /// Does it allow less than the user's own?
     pub fn reduced(&self) -> bool {
-        self.user_deny_only || self.restricting.is_some() || self.integrity() < MEDIUM || self.groups.iter().any(|g| g.1 & GROUP_DENY_ONLY != 0)
+        self.user_deny_only || self.container.is_some() || self.restricting.is_some() || self.integrity() < MEDIUM || self.groups.iter().any(|g| g.1 & GROUP_DENY_ONLY != 0)
     }
 
     /// Whether `sid` is one it has, for being let in or being kept out.
@@ -376,6 +434,11 @@ impl Token {
             let second = pass(&|s, _| list.contains(s));
             let free = if self.write_restricted { rights.read | rights.execute } else { 0 };
             all &= second | free;
+        }
+        if let Some(c) = &self.container {
+            // What lets the container in does so whatever the integrity level
+            // (they're all low): giving it a folder is enough.
+            return if d.dacl.is_none() { 0 } else { all & rights.all & pass(&|s, _| c.has(s)) };
         }
         let (level, policy) = d.label.unwrap_or((MEDIUM, NO_WRITE_UP));
         if self.integrity() < level {
@@ -462,10 +525,18 @@ pub fn refused(proc: &Process, what: &str) {
 
 /// What Windows would have on a file kept there, for one that the account may
 /// do `op` to already.
-fn file_descriptor(kept: Keeping) -> Descriptor {
+fn file_descriptor(path: &str) -> Descriptor {
+    let kept = crate::security::access::kept(path);
+    let p = crate::fs::vfs::clean_path(path).to_ascii_lowercase();
+    let in_system = ["/system", "/fonts"].iter().any(|d| p.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
     let f = Rights::FILE;
     match kept {
-        // C:\Windows, C:\Program Files: read and run by everybody.
+        // C:\Windows: by containers too.
+        Keeping::System if in_system => {
+            let everybody = f.read | f.execute;
+            Descriptor::of(system(), &[(system(), GENERIC_ALL), (users(), everybody), (user(), GENERIC_ALL), (all_packages(), everybody), (all_restricted_packages(), everybody)])
+        }
+        // C:\Program Files: read and run by everybody.
         Keeping::System => Descriptor::of(system(), &[(system(), GENERIC_ALL), (users(), f.read | f.execute), (user(), GENERIC_ALL)]),
         Keeping::Shared => Descriptor::of(system(), &[(system(), GENERIC_ALL), (authenticated(), f.read | f.write | f.execute | 0x1_0000)]),
         Keeping::Private => Descriptor::of(user(), &[(user(), GENERIC_ALL), (system(), GENERIC_ALL)]),
@@ -481,7 +552,7 @@ pub fn may_file(proc: &Process, path: &str, op: Op) -> Result<(), NtStatus> {
         Op::Write => Rights::FILE.write,
         Op::Delete => 0x1_0000,
     };
-    let r = token.check(&file_descriptor(crate::security::access::kept(path)), Rights::FILE, wanted);
+    let r = token.check(&file_descriptor(path), Rights::FILE, wanted);
     if r.is_err() {
         refused(proc, &alloc::format!("{:?} {}", op, path));
     }
@@ -500,9 +571,9 @@ pub fn may_key(proc: &Process, users_own: bool, write: bool) -> bool {
     let Some(token) = reduced(proc) else { return true };
     let k = Rights::KEY;
     let d = if users_own {
-        Descriptor::of(user(), &[(user(), GENERIC_ALL), (system(), GENERIC_ALL), (restricted(), k.read)])
+        Descriptor::of(user(), &[(user(), GENERIC_ALL), (system(), GENERIC_ALL), (restricted(), k.read), (all_packages(), k.read), (registry_read(), k.read)])
     } else {
-        Descriptor::of(system(), &[(user(), GENERIC_ALL), (system(), GENERIC_ALL), (users(), k.read)])
+        Descriptor::of(system(), &[(user(), GENERIC_ALL), (system(), GENERIC_ALL), (users(), k.read), (all_packages(), k.read), (registry_read(), k.read)])
     };
     token.check(&d, k, if write { k.write } else { k.read }).is_ok()
 }
@@ -556,7 +627,45 @@ fn may_session(proc: &Process, what: &str) -> Result<(), NtStatus> {
 
 /// What Windows lets everybody open: the socket and named pipe devices.
 fn may_device(proc: &Process, what: &str) -> Result<(), NtStatus> {
-    may_open(proc, &Descriptor::of(system(), &[(everyone(), GENERIC_ALL)]).labelled(0), Rights::FILE, 0xC000_0000, what)
+    let everybody = [everyone(), all_packages(), all_restricted_packages()].map(|s| (s, GENERIC_ALL));
+    may_open(proc, &Descriptor::of(system(), &everybody).labelled(0), Rights::FILE, 0xC000_0000, what)
+}
+
+/// Where a socket's to go.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Net {
+    /// Not said yet: a socket, or a name to look up.
+    Any,
+    /// Out to an address.
+    To([u8; 4]),
+    /// Others are to come to it.
+    Serve,
+}
+
+/// May an AppContainer use the network so? Others may, as far as this goes.
+/// (Windows closes this machine to them unless it's told otherwise; here it's
+/// one of the near ones.)
+pub fn may_net(proc: &Process, net: Net) -> bool {
+    let t = effective(proc);
+    let Some(c) = &t.container else { return true };
+    let can = |n: u32| c.capabilities.iter().any(|(s, how)| *s == sid(15, &[3, n]) && how & GROUP_ENABLED != 0);
+    let near = |ip: [u8; 4]| matches!(ip, [127, ..] | [10, ..] | [192, 168, ..] | [169, 254, ..] | [0, ..] | [224..=255, ..]) || ip[0] == 172 && ip[1] & 0xF0 == 16;
+    let ok = match net {
+        Net::Any => can(INTERNET_CLIENT) || can(INTERNET_SERVER) || can(PRIVATE_NETWORK),
+        Net::To(ip) if near(ip) => can(PRIVATE_NETWORK),
+        Net::To(_) => can(INTERNET_CLIENT) || can(INTERNET_SERVER),
+        Net::Serve => can(INTERNET_SERVER) || can(PRIVATE_NETWORK),
+    };
+    if !ok {
+        refused(proc, "the network");
+    }
+    ok
+}
+
+/// What a container's names for objects are kept under, so that they're its
+/// own; whoever knows the container can name them so.
+pub fn names_of(proc: &Process) -> Option<alloc::string::String> {
+    proc.token.lock().container.as_ref().map(|c| alloc::format!("AppContainerNamedObjects\\{}\\", sid_text(&c.sid)))
 }
 
 impl Descriptor {
@@ -648,7 +757,8 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         sys::NT_SET_EVENT | sys::NT_RESET_EVENT | sys::NT_RELEASE_SEMAPHORE => handle_has(proc, a0, 2),
         // Tokens: checked here, below.
         sys::NT_OPEN_PROCESS_TOKEN | sys::NT_OPEN_PROCESS_TOKEN_EX | sys::NT_OPEN_THREAD_TOKEN | sys::NT_OPEN_THREAD_TOKEN_EX
-        | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN | sys::NT_ACCESS_CHECK => Ok(()),
+        | sys::NT_DUPLICATE_TOKEN | sys::NT_FILTER_TOKEN | sys::NT_QUERY_INFORMATION_TOKEN | sys::NT_SET_INFORMATION_TOKEN | sys::NT_ACCESS_CHECK
+        | sys::NT_CREATE_LOW_BOX_TOKEN => Ok(()),
         // Files by name: security::mode::require_access and nt/file.rs ask
         // `may_file`; the loader, `may_load`.
         sys::NT_CREATE_FILE | sys::NT_OPEN_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_QUERY_ATTRIBUTES_FILE
@@ -666,7 +776,7 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         // The registry asks `may_key`.
         sys::VEIL_REG => Ok(()),
         sys::VEIL_SOCKET if a0 != 0 => Ok(()),
-        sys::VEIL_SOCKET => may_device(proc, "a socket"),
+        sys::VEIL_SOCKET => may_device(proc, "a socket").and_then(|_| if may_net(proc, Net::Any) { Ok(()) } else { Err(status::ACCESS_DENIED) }),
         sys::VEIL_PIPE => match a0 {
             // Opening one: nt/pipe.rs asks `may_open`.
             np::OPEN | np::OPEN_CLIENT_OF | np::NUL | np::PROCESS_ID | np::WAIT => Ok(()),
@@ -801,7 +911,8 @@ fn give(proc: &Process, t: Arc<Token>, access: u32, attributes: u32, out: u64) -
 
 /// The token for a new process: `h`, a primary one with TOKEN_ASSIGN_PRIMARY.
 /// A confined caller may only pass on what was made from its own.
-pub fn for_child(proc: &Process, h: u64) -> Result<Arc<Token>, NtStatus> {
+/// `less`: an AppContainer's, and not one of ALL APPLICATION PACKAGES.
+pub fn for_child(proc: &Process, h: u64, less: bool) -> Result<Arc<Token>, NtStatus> {
     let t = token_at(proc, h, TOKEN_ASSIGN_PRIMARY)?;
     if t.level.is_some() {
         return Err(BAD_TOKEN_TYPE);
@@ -809,7 +920,13 @@ pub fn for_child(proc: &Process, h: u64) -> Result<Arc<Token>, NtStatus> {
     if confined(proc) && !t.from.contains(&proc.token.lock().id) {
         return Err(PRIVILEGE_NOT_HELD);
     }
-    Ok(Arc::new(t.copy(None)))
+    let mut t = t.copy(None);
+    match &mut t.container {
+        Some(c) => c.less |= less,
+        None if less => return Err(status::INVALID_PARAMETER),
+        None => {}
+    }
+    Ok(Arc::new(t))
 }
 
 /// NtSetInformationThread(thread, ThreadImpersonationToken, token*): the thread
@@ -832,6 +949,11 @@ pub fn impersonate(proc: &Process, thread: &crate::nt::process::ThreadObj, info:
         let process = if thread.pid == proc.pid { proc.token.lock().clone() } else {
             crate::sched::process::PROCESSOR.lock().find(thread.pid).ok_or(status::INVALID_HANDLE)?.token.lock().clone()
         };
+        // A container's threads act for the same container.
+        let same = |c: &Container| t.container.as_ref().is_some_and(|o| o.sid == c.sid);
+        if process.container.as_ref().is_some_and(|c| !same(c)) {
+            return Err(status::ACCESS_DENIED);
+        }
         if t.integrity() > process.integrity() || t.restricting.is_some() != process.restricting.is_some() {
             return Err(status::ACCESS_DENIED);
         }
@@ -857,6 +979,7 @@ pub fn call(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) ->
         sys::NT_FILTER_TOKEN => filter(proc, a0, a1 as u32, a2, a3),
         sys::NT_QUERY_INFORMATION_TOKEN => query(proc, a0, a1 as u32, a2, a3 as u32 as usize),
         sys::NT_SET_INFORMATION_TOKEN => set(proc, a0, a1 as u32, a2, a3 as u32 as usize),
+        sys::NT_CREATE_LOW_BOX_TOKEN => low_box(proc, a0, a1, a2 as u32, a3),
         sys::NT_ACCESS_CHECK => access_check(proc, a0, a1, a2 as u32, a3),
         _ => Err(status::NOT_IMPLEMENTED),
     };
@@ -957,6 +1080,44 @@ fn filter(proc: &Process, h: u64, flags: u32, disable: u64, delete: u64) -> Resu
     give(proc, Arc::new(t), access, 0, out)
 }
 
+/// NtCreateLowBoxToken(out*, token, access, attributes*, package, count,
+/// capabilities*, handle_count, handles*): `token`, for a container. (The
+/// handles are ones for the token to keep open: there's no need here, so none
+/// can be given.)
+fn low_box(proc: &Process, out: u64, h: u64, access: u32, attributes: u64) -> Result<(), NtStatus> {
+    let more = |i| stack(i).ok_or(status::ACCESS_VIOLATION);
+    let (package, count, list, handles) = (more(4)?, more(5)? as u32, more(6)?, more(7)? as u32);
+    if handles != 0 || count > MANY {
+        return Err(status::INVALID_PARAMETER);
+    }
+    let package = read_sid(package)?;
+    if !is_package(&package) {
+        return Err(INVALID_SID);
+    }
+    let old = token_at(proc, h, TOKEN_DUPLICATE)?;
+    if old.container.is_some() {
+        return Err(status::ACCESS_DENIED); // One in one: no.
+    }
+    let capabilities: Vec<(Sid, u32)> = (0..count as u64).map(|i| {
+        let s = read_sid(read_u64(list + 16 * i)?)?;
+        // Only capabilities: S-1-15-3-...
+        if s[7] != 15 || s.get(8..12) != Some(&[3, 0, 0, 0]) { Err(status::INVALID_PARAMETER) } else { Ok((s, GROUP_ENABLED)) }
+    }).collect::<Result<_, _>>()?;
+    static NUMBER: AtomicU32 = AtomicU32::new(1);
+    let mut t = old.copy(old.level);
+    // What it makes, it can open again.
+    let mut dacl = match &*old.default_dacl.lock() {
+        Some(acl) => entries(acl)?.into_iter().filter(|e| e.0 == 0).map(|(_, _, mask, sid)| (sid, mask)).collect(),
+        None => alloc::vec![(user(), GENERIC_ALL), (system(), GENERIC_ALL)],
+    };
+    dacl.push((package.clone(), GENERIC_ALL));
+    t.default_dacl = Mutex::new(Some(acl(&dacl)));
+    t.integrity = AtomicU32::new(old.integrity().min(LOW));
+    t.container = Some(Container { sid: package, capabilities, less: false, number: NUMBER.fetch_add(1, Ordering::Relaxed) });
+    let inherit = if attributes != 0 { read_u32(attributes + 24)? } else { 0 };
+    give(proc, Arc::new(t), access, inherit, out)
+}
+
 /// What NtQueryInformationToken answers with: a fixed part, then what its
 /// pointers lead to.
 struct Answer {
@@ -1036,9 +1197,19 @@ fn query(proc: &Process, h: u64, class: u32, out: u64, length: usize) -> Result<
         }
         // TokenSessionId, TokenElevationType (default).
         12 | 18 => Answer::numbers(&[1]),
+        // TokenIsAppContainer, TokenCapabilities, TokenAppContainerSid (none:
+        // null), TokenAppContainerNumber, TokenIsLessPrivilegedAppContainer.
+        29 => Answer::numbers(&[t.container.is_some() as u32]),
+        30 => Answer::groups(t.container.as_ref().map_or(&[], |c| &c.capabilities[..])),
+        31 => match &t.container {
+            Some(c) => Answer::new(8).lead(0, &c.sid),
+            None => Answer::new(8),
+        },
+        32 => Answer::numbers(&[t.container.as_ref().map_or(0, |c| c.number)]),
+        46 => Answer::numbers(&[t.container.as_ref().is_some_and(|c| c.less) as u32]),
         // TokenSandBoxInert, TokenElevation, TokenVirtualizationAllowed and
-        // Enabled, TokenUIAccess, TokenIsAppContainer: no.
-        15 | 20 | 23 | 24 | 26 | 29 => Answer::numbers(&[0]),
+        // Enabled, TokenUIAccess: no.
+        15 | 20 | 23 | 24 | 26 => Answer::numbers(&[0]),
         // TokenHasRestrictions: whether it was ever filtered.
         21 => Answer::numbers(&[t.reduced() as u32]),
         // TokenIntegrityLevel.

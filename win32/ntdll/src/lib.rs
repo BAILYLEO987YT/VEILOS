@@ -207,6 +207,7 @@ syscall_stubs! {
     NtQueryInformationToken, ZwQueryInformationToken => sys::NT_QUERY_INFORMATION_TOKEN;
     NtSetInformationToken, ZwSetInformationToken => sys::NT_SET_INFORMATION_TOKEN;
     NtAccessCheck, ZwAccessCheck => sys::NT_ACCESS_CHECK;
+    NtCreateLowBoxToken, ZwCreateLowBoxToken => sys::NT_CREATE_LOW_BOX_TOKEN;
     NtCompareObjects, ZwCompareObjects => sys::NT_COMPARE_OBJECTS;
 }
 
