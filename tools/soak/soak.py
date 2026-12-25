@@ -516,6 +516,13 @@ def graphics(vm, i, base):
     run_program(vm, ("/tests/gl1.exe", "/tests/d3d1.exe", "/tests/dx1.exe", "/tests/w9gfx.exe", "/tests/d10_dx1.exe", "/tests/fx1.exe")[i % 6], 120)
 
 
+@workload(210)
+def groundwork(vm, i, base):
+    """what browsers need: pipes and completion ports, jobs, file locks and
+    watching, messages between programs, socket events, memory, file views"""
+    run_program(vm, "/tests/%s.exe" % ("ipc1", "job1", "file1", "msg1", "wsev1", "mem1", "view1")[i % 7], 120)
+
+
 @workload(200)
 def controls(vm, i, base):
     """DirectInput and XInput (din1, xin1), and certificates (trust1)"""
