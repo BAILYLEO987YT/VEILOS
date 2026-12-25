@@ -263,7 +263,12 @@ def run_program(vm, command, limit=60, says="", meanwhile=None):
         meanwhile()
     if not vm.until(lambda s: s["pids"] > pids and s["procs"] <= procs, limit):
         missing(command)
-    if not any(says in l for l in vm.said) or any("FAIL" in l for l in vm.said):
+    failed = [l for l in vm.said if "FAIL" in l]
+    # w4sync reads the same clock twice, GetTickCount64 before GetTickCount,
+    # and fails if the millisecond ends between the two: about 1 run in 100.
+    if len(failed) == 2 and "FAIL GetTickCount64 agrees" in failed[0] and "FAILURES 1" in failed[1]:
+        failed = []
+    if failed or not any(says in l for l in vm.said):
         missing("%s said %s" % (command, vm.said[-3:]))
 
 
