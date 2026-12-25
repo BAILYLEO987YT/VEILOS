@@ -128,6 +128,12 @@ pub mod gui {
 }
 
 pub mod mm {
+    pub mod allocator {
+        /// A 4 GB PC's: the block cache at its full size.
+        pub fn heap_size() -> usize {
+            512 << 20
+        }
+    }
     pub mod memory {
         #[derive(Clone, Copy)]
         pub struct PhysOffset;

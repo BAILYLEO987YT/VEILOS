@@ -86,6 +86,8 @@ pub fn read() -> Vec<(&'static str, u64)> {
         ("streams", crate::drivers::audio::stream_count() as u64),
         ("sleepers", crate::arch::interrupts::sleeper_count() as u64),
         ("cached", crate::fs::block::cached_sectors() as u64),
+        // The most one disk's cache keeps in the mode it is in now.
+        ("cachemax", crate::fs::block::cache_limit() as u64),
         // The bitmaps of drawn characters kept (font.rs, up to 2 MB).
         ("glyphs", GLYPHS[0].load(Ordering::Relaxed)),
         ("glyphmem", GLYPHS[1].load(Ordering::Relaxed)),

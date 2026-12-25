@@ -180,7 +180,8 @@ const BOUNCE_BYTES: usize = 64 * 1024;
 const BOUNCE_SECTORS: u32 = (BOUNCE_BYTES / SECTOR) as u32;
 
 /// Sectors kept in each disk's cache: 1 MiB in Security Mode, 64 MiB in
-/// Performance Mode (P2).
+/// Performance Mode (P2), or less there on a PC with little memory
+/// (`cache_limit`).
 const CACHE_SECTORS: usize = 2048;
 const CACHE_SECTORS_PERF: usize = 131_072;
 /// Reads larger than this bypass the cache (bulk file data would only evict
@@ -192,9 +193,17 @@ const WRITE_BACK_MS: u64 = 1000;
 
 /// How many sectors the cache keeps: Performance Mode's size while anything
 /// runs in it (the system, or a program held in it), so what such a program
-/// wrote back isn't squeezed out at once.
-fn cache_limit() -> usize {
-    if crate::security::policy::any_performance() { CACHE_SECTORS_PERF } else { CACHE_SECTORS }
+/// wrote back isn't squeezed out at once. But at most a quarter of the
+/// kernel's heap, which is what it is kept in, an eighth of the PC's memory:
+/// with 512 MB, 64 MiB of sectors is more than all of it. (Each sector is a
+/// block of its own, and its index a node of as much again for every 6.)
+pub fn cache_limit() -> usize {
+    if crate::security::policy::any_performance() {
+        let room = crate::mm::allocator::heap_size() / 4 / (SECTOR + SECTOR / 6);
+        CACHE_SECTORS_PERF.min(room)
+    } else {
+        CACHE_SECTORS
+    }
 }
 
 struct Entry {

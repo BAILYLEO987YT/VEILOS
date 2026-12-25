@@ -485,6 +485,16 @@ def performance(vm):
 
 
 # ring_test asks for a switch to Security Mode and back.
+# Each copy is 4096 sectors: after about 14 the cache is full (1 GB of memory).
+@workload(200, files=lambda: {"/home/rig/big.bin": os.urandom(2 << 20)}, once=lambda vm: vm.line("mode performance"))
+def cache(vm, i, base):
+    """2 MB files copied in Performance Mode, which keeps much more of the disk
+    in memory"""
+    vm.line("cp /home/rig/big.bin /home/rig/copy%d.bin" % (i % 40))
+    time.sleep(1)
+    vm.next_sample()
+
+
 @workload(200, once=performance)
 def rings(vm, i, base):
     """a native app's rings, in Performance Mode, switched out of it and back"""
@@ -610,6 +620,9 @@ def soak(args, name):
             row, late = settle(vm, base, w["settled"])
             if late and i:
                 notes.append("repetition %d left %s" % (i, ", ".join(late)))
+            # (A large write goes in whole before the oldest go.)
+            if row["cached"] > row.get("cachemax", 2048) + 1024:
+                notes.append("repetition %d: %d sectors cached, over the limit of %d" % (i, row["cached"], row["cachemax"]))
             tidy(row)
             # What a later repetition is held to: the state now.
             base = {k: max(base[k], row[k]) for k in base if k in row}
@@ -650,6 +663,8 @@ def tidy(row):
     row["heap"] -= row.get("glyphmem", 0)
     row["b64"] = row.get("b64", 0) - ended
     row["half_k"] = half_k - row["cached"] - row["cached"] // 6
+    # What the heap's blocks take with the gaps between them.
+    row["held"] = row.pop("list") - 512 * (row["cached"] + row["cached"] // 6)
 
 
 def queue_room(n):
@@ -694,9 +709,9 @@ def save(path, rows):
 # -----| the fit |-----
 
 # Not judged: clocks and totals that only count up.
-SKIP = {"cycle", "ms", "pids", "cached", "ended", "list", "glyphs", "glyphmem"}
+SKIP = {"cycle", "ms", "pids", "cached", "cachemax", "ended", "glyphs", "glyphmem"}
 # Growth a repetition below this is nothing (the unit of each).
-FLOOR = {"heap": 16, "frames": 0.05, "secs": 0.002, "blocks": 0.1, "half_k": 0.1}
+FLOOR = {"heap": 16, "held": 2048, "frames": 0.05, "secs": 0.002, "blocks": 0.1, "half_k": 0.1}
 
 
 def trend(xs, ys):
@@ -752,7 +767,7 @@ def report(name, rows, notes, trouble):
     grew = False
     for n, first, last, k, grows in judge(rows):
         grew |= grows
-        if grows or n in ("heap", "blocks", "half_k", "frames", "secs"):
+        if grows or n in ("heap", "held", "blocks", "half_k", "frames", "secs"):
             out.append("  %-9s %12s -> %-12s %+10.3f a repetition%s" % (n, first, last, k, "   GROWS" if grows else ""))
     if grew:
         out.append("  blocks a repetition, by size: " + (", ".join(by_size(rows)) or "none"))
