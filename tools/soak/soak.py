@@ -545,6 +545,13 @@ def groundwork(vm, i, base):
 
 
 @workload(200)
+def sandbox(vm, i, base):
+    """what Chrome's sandbox needs: tokens, AppContainers, file access lists,
+    jobs, threads stopped and changed"""
+    run_program(vm, "/tests/%s.exe" % ("token1", "box1", "acl1", "job1", "thread1")[i % 5], 120)
+
+
+@workload(200)
 def controls(vm, i, base):
     """DirectInput and XInput (din1, xin1), and certificates (trust1)"""
     run_program(vm, ("/tests/din1.exe", "/tests/xin1.exe", "/tests/trust1.exe")[i % 3])
