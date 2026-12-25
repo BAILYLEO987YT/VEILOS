@@ -1017,6 +1017,39 @@ pub fn mapped_file(addr: u64) -> Option<alloc::string::String> {
     }
 }
 
+/// Where to write to the page at `addr` of the active address space for
+/// NtWriteVirtualMemory, which writes past a page's protection: its physical
+/// address. One of an image's pages that every program has becomes this one's
+/// own first; a shared view's takes it only if the view can write. (The page
+/// has been brought in.)
+pub fn for_writing(addr: u64) -> Option<u64> {
+    let page = addr & !(PAGE - 1);
+    let s = current()?;
+    let cr3 = address_space::active();
+    let region = s.region(page);
+    let _entries = s.private.lock();
+    if memory::large_page_at(page).is_some() {
+        // (Always this program's own.)
+        use x86_64::structures::paging::Translate;
+        return unsafe { memory::get_mapper() }.translate_addr(VirtAddr::new(addr)).map(|p| p.as_u64());
+    }
+    let e = entry(cr3, page).filter(|e| e.flags().contains(USER))?;
+    if !e.flags().contains(OWNED) {
+        match region.as_ref().map(|r| &r.backing) {
+            Some(Backing::Section { .. }) if !e.flags().contains(PageTableFlags::WRITABLE) => return None,
+            Some(Backing::Section { .. }) => {}
+            _ => {
+                let copy = memory::allocate_frame()?;
+                frame_bytes(copy.start_address().as_u64()).copy_from_slice(frame_bytes(e.addr().as_u64()));
+                let flags = e.flags() | OWNED;
+                e.set_addr(copy.start_address(), flags);
+                let _ = address_space::flush_everywhere(cr3);
+            }
+        }
+    }
+    Some(e.addr().as_u64() + (addr - page))
+}
+
 /// PSAPI_WORKING_SET_EX_BLOCK for the page at `addr` in the active address
 /// space: valid (bit 0) if it's in memory now, how many share it (1-3), its
 /// protection (4-14), and whether it's shareable (15). 0 if it isn't there.

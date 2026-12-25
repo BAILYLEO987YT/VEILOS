@@ -142,6 +142,10 @@ TARGETS = {
         "/rig/chrome/chrome.exe", "--headless --dump-dom " + SANDBOX_FLAGS + " file:///C:/rig/page.html",
         needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-renderer": Target(
+        "what one of its sandboxed renderers can reach (win32/tests/w64)",
+        "/tests/rend1.exe", needs="chrome", expect=(r"rend1: all passed",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a renderer gave up its rights", r"rend1: found a renderer"))),
     "chrome-https": Target(
         "Chromium, headless: load a page over HTTPS, and draw it",
         "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + CHROME_FLAGS

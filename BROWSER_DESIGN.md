@@ -83,6 +83,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 40 | **Done.** `SetDefaultDllDirectories` couldn't leave out the program's own folder, and `LoadLibraryEx`'s flags for where to look were ignored. Both hold now. | `chrome-sandbox`: 7011; `policy1.exe` | B6 |
 | 41 | **Done.** No sections of images (`SEC_IMAGE`), which is how Chrome's browser lets its renderers have `chrome.dll` and nothing else that isn't Windows'. `NtQueryObject` didn't give an object's name either. | `chrome-sandbox`: every renderer's start failed, without a word; `policy1.exe`, `page1.exe` | B6 |
 | 42 | **Done.** Any program could stop the whole system: an odd address given to a system call, or `WriteFile(h, NULL, 0)`, hit a check of Rust's own in the kernel, which panicked. The CPU does both, so the kernel is built without those checks (`.cargo/config.toml`). And `OpenProcess` for process 0 gave the kernel's own. | Seen as Chrome's sandbox handed over an odd address; `ptr1.exe` | B6 |
+| 43 | **Done.** `WriteProcessMemory` wrote to a DLL's page that every program shares, so one that patched its own `ntdll` patched everybody's; and it wrote to shared memory that a program was only given to read, a sandboxed one too. The page is copied first now, and memory to read refuses. | The rig's `chrome-daily`: on its second start with a profile Chrome patches `ntdll` in itself, and every Chrome crashed at once. `view1.exe` (`win32/tests/w48`) | B6 |
 
 ## Approach
 
@@ -136,7 +137,7 @@ What doesn't hold yet, or isn't there:
 - A section of an image can be made, handed over and loaded from, but not mapped as a view.
 - AVX's upper halves aren't in a thread's context (asking fails), nor hardware breakpoints.
 
-**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. Left: AppContainers, for its network process; and a test with a renderer's own token that it can't open the user's files.
+**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. `chrome-renderer` starts a program with a renderer's own token, and it can't read, change, look at or delete the user's files, list their folder, read Chrome's profile or the page's file, open the browser or another program, run one, write to the registry or open a socket. (It has the token and the limits on system calls, not the renderer's mitigation policies: `policy1.exe` tests those.) Left: AppContainers, for its network process.
 
 ## Risks
 
@@ -166,6 +167,7 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
 | `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails now and then:** see #33. The last nine runs of 3 minutes passed, and so did one of an hour: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
 | `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
+| `chrome-renderer` | (2026-12-25) What a renderer's token can reach of the user's: nothing. See "The sandbox" |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |

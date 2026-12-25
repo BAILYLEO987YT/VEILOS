@@ -15,7 +15,9 @@
 //
 // NtWriteVirtualMemory, for a process starting a child (Cygwin's fork copies
 // its memory into the child this way), writes through the physical map, so a
-// read-only page takes the write as Windows' does.
+// read-only page takes the write as Windows' does. A DLL's page that programs
+// share becomes the target's own first, and shared memory that the target can
+// only read doesn't take it (nt/demand.rs, `for_writing`).
 //
 // A section of an image (SEC_IMAGE) is a promise that its file was one its
 // maker could load, and that it stays as it was. The loader takes one from a
@@ -25,8 +27,7 @@
 
 use alloc::sync::Arc;
 use nt_abi::{status, NtStatus};
-use x86_64::structures::paging::{PageTableFlags, Translate};
-use x86_64::VirtAddr;
+use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::nt::file::ptr_ok;
@@ -408,9 +409,8 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
             if !ptr_ok(at, n) {
                 return false;
             }
-            let mapper = unsafe { crate::mm::memory::get_mapper() };
-            let Some(phys) = mapper.translate_addr(VirtAddr::new(at)) else { return false };
-            let dst = (crate::mm::memory::get_phys_mem_offset().as_u64() + phys.as_u64()) as *mut u8;
+            let Some(phys) = crate::nt::demand::for_writing(at) else { return false };
+            let dst = (crate::mm::memory::get_phys_mem_offset().as_u64() + phys) as *mut u8;
             unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), dst, n) };
             true
         });
