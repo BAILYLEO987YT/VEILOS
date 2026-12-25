@@ -283,6 +283,11 @@ pub fn set_clip(rect: Option<[i32; 4]>) {
     (m.x, m.y) = confine(m.x, m.y);
 }
 
+/// Where it's kept in now; None: anywhere.
+pub fn clip() -> Option<[i32; 4]> {
+    CLIPPED.load(Ordering::Acquire).then(|| [0, 1, 2, 3].map(|i| CLIP[i].load(Ordering::Relaxed)))
+}
+
 fn confine(x: i32, y: i32) -> (i32, i32) {
     let (mut x, mut y) = (x, y);
     if CLIPPED.load(Ordering::Acquire) {

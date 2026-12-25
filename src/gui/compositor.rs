@@ -59,7 +59,7 @@ pub type SurfaceId = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceKind {
-    /// Owned by a Win32 window (maps from WindowEntry in win32_user).
+    /// Owned by a Win32 window (nt/user.rs).
     Window,
     /// Desktop wallpaper / root surface.
     Desktop,

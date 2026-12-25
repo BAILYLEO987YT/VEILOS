@@ -12,11 +12,10 @@
 //     forwarders ("w1dep.dep_mul", "NTDLL.RtlAllocateHeap").
 //   * API-set names (api-ms-win-core-*, api-ms-win-crt-*) map to the DLL that
 //     implements them (`api_set_host`).
-//   * A name no DLL on disk exports falls back to the kernel's built-in Win32
-//     functions (`dll::DLL_REGISTRY`): a `mov r10,rcx; mov eax,ID; syscall;
-//     ret` thunk. Anything else gets its own stub, which returns 0 and logs
-//     the name the first time it's called; the stub is writable, so a data
-//     import nothing provides can still be written.
+//   * A name no DLL exports gets its own stub, which ends the program and says
+//     which function it was, if it's called (nt/subsystem.rs, `missing_call`);
+//     the stub is writable, so a data import nothing provides can still be
+//     written.
 //   * Static TLS: each module with a TLS directory gets an index and a block
 //     for the main thread (TEB.ThreadLocalStoragePointer).
 //   * Startup: a generated routine at INIT_ENTRY calls every module's TLS
@@ -27,14 +26,13 @@
 //   * Sections get their own protection (read-only / writable, NX unless
 //     executable) once linking is done.
 //   * The Linker stays with the process (Process::linker) for LoadLibrary
-//     and GetProcAddress later (`load_at_runtime`, `proc_address`). A DLL
-//     that exists only as kernel built-ins gets a pseudo module handle.
+//     and GetProcAddress later (`load_at_runtime`, `proc_address`).
 //
 // A native VEILOS app (NATIVE_ABI_DESIGN.md, `Linker::new_native`) is linked
 // by stricter rules, as it has no Windows layer to fall back on: veil.dll
 // comes from /SYSTEM only, any other DLL from the app's own folder only, and
-// every import must be found in a real export (no API sets, built-in thunks
-// or unresolved stubs): anything else fails the load, naming the import in
+// every import must be found in a real export (no API sets or
+// unresolved stubs): anything else fails the load, naming the import in
 // the serial log. Its startup ends with veil_exit instead of ExitProcess.
 //
 // Regions (per process, so fixed addresses don't collide between processes):
@@ -57,16 +55,10 @@ const DLL_REGION: u64 = 0x2_0000_0000;
 /// The startup routine (TLS callbacks, DllMains, then the EXE entry point).
 pub const INIT_ENTRY: u64 = 0x3_0000_0000;
 const INIT_REGION_SIZE: u64 = 0x1_0000;
-/// Syscall thunks for built-in functions (read-execute once linked).
-const THUNK_REGION: u64 = INIT_ENTRY + INIT_REGION_SIZE;
 /// One 32-byte slot per unresolved import (writable: data imports land here).
 const UNRESOLVED_REGION: u64 = 0x5_0000_0000;
 /// LDR entries, strings, TLS blocks and the TLS pointer array (read-write, NX).
 const LOADER_DATA_REGION: u64 = 0x6_0000_0000;
-/// Pseudo module handles for DLLs that exist only as kernel built-ins
-/// (never mapped: GetProcAddress recognises them).
-const BUILTIN_HANDLE_BASE: u64 = 0x4_0000_0000;
-
 /// Syscall IDs `UNRESOLVED_SYSCALL_BASE + n` mean "unresolved import n was
 /// called" (`subsystem::WindowsSubsystem`).
 pub const UNRESOLVED_SYSCALL_BASE: u64 = 0x0100_0000;
@@ -165,8 +157,6 @@ impl Sym<'_> {
 struct Provider {
     /// A loaded module (index into `Linker::modules`).
     real: Option<usize>,
-    /// Built-in DLL names to try, in order (the requested name, then its host).
-    builtin: Vec<String>,
     /// The name as imported, for log lines.
     label: String,
 }
@@ -205,13 +195,6 @@ fn write_u64(addr: u64, v: u64) {
     unsafe { core::ptr::write_unaligned(addr as *mut u64, v) }
 }
 
-/// Built-in function names that must run in user mode (they call back into
-/// the program), mapped to the addresses the loader built for them.
-pub struct UserModeOverrides {
-    pub initterm: u64,
-    pub initterm_e: u64,
-}
-
 pub struct Linker {
     modules: Vec<Module>,
     exe_dir: String,
@@ -229,21 +212,16 @@ pub struct Linker {
     /// at run time): a DLL's preferred base must be clear of them too.
     pub taken: Vec<(u64, u64)>,
     init: Bump,
-    thunks: Bump,
     unresolved_slots: Bump,
     data: Bump,
-    thunk_by_id: BTreeMap<u32, u64>,
     unresolved_by_name: BTreeMap<String, u64>,
     /// "dll!name" for each unresolved stub, by index.
     pub unresolved: Vec<String>,
     tls_count: u32,
-    overrides: UserModeOverrides,
     stats: Stats,
     /// PEB.Ldr, and the modules initialised so far, in order.
     ldr: u64,
     initialized: Vec<usize>,
-    /// Pseudo handles handed out for built-in-only DLLs.
-    builtin_handles: Vec<String>,
     /// A native app: native linking rules (see the top of this file).
     native: bool,
     /// A mesh kernel run (net/mesh_kernel.rs) or a cell (native/cell.rs):
@@ -267,7 +245,6 @@ pub const EXPORT_NOT_CODE: &str = "the export isn't code in the module";
 #[derive(Default)]
 struct Stats {
     to_modules: usize,
-    to_builtin: usize,
     unresolved: usize,
 }
 
@@ -375,18 +352,14 @@ impl Linker {
             dll_next: DLL_REGION,
             taken: Vec::new(),
             init: Bump::new(INIT_ENTRY, INIT_ENTRY + INIT_REGION_SIZE),
-            thunks: Bump::new(THUNK_REGION, UNRESOLVED_REGION),
             unresolved_slots: Bump::new(UNRESOLVED_REGION, LOADER_DATA_REGION),
             data: Bump::new(LOADER_DATA_REGION, LOADER_DATA_REGION + 0x1000_0000),
-            thunk_by_id: BTreeMap::new(),
             unresolved_by_name: BTreeMap::new(),
             unresolved: Vec::new(),
             tls_count: 0,
-            overrides: UserModeOverrides { initterm: 0, initterm_e: 0 },
             stats: Stats::default(),
             ldr: 0,
             initialized: Vec::new(),
-            builtin_handles: Vec::new(),
             native: false,
             kernel: None,
         }
@@ -401,12 +374,6 @@ impl Linker {
     /// the EXE's entry point. Before `link`.
     pub fn set_kernel_entry(&mut self, k: KernelEntry) {
         self.kernel = Some(k);
-    }
-
-    /// Set the user-mode `_initterm`/`_initterm_e` (built with the TEB, after
-    /// the EXE is mapped).
-    pub fn set_user_mode_overrides(&mut self, o: UserModeOverrides) {
-        self.overrides = o;
     }
 
     /// Map an image's headers and sections at `base` (writable for now) and
@@ -697,7 +664,7 @@ impl Linker {
         if self.native {
             // No API sets, no built-ins: the DLL itself, or the load fails.
             return match self.load_dll(mem, &name)? {
-                Some(i) => Ok(Provider { real: Some(i), builtin: Vec::new(), label: name }),
+                Some(i) => Ok(Provider { real: Some(i), label: name }),
                 None => {
                     crate::serial_println!("[MODULES] native app: {} not found ({})", name,
                         if name == veil_abi::DLL_NAME { "in /SYSTEM" } else { "in the app's folder" });
@@ -719,11 +686,7 @@ impl Linker {
                 real = self.load_dll(mem, h)?;
             }
         }
-        let mut builtin = alloc::vec![name.clone()];
-        if let Some(h) = host {
-            builtin.push(String::from(h));
-        }
-        Ok(Provider { real, builtin, label: name })
+        Ok(Provider { real, label: name })
     }
 
     /// Resolve every import of module `idx` and write its IAT.
@@ -788,10 +751,6 @@ impl Linker {
                 "a native app imports something its own DLL doesn't export"
             });
         }
-        if let Some(addr) = self.builtin_address(mem, p, sym)? {
-            self.stats.to_builtin += 1;
-            return Ok(addr);
-        }
         self.unresolved_stub(mem, &p.label, sym)
     }
 
@@ -835,45 +794,8 @@ impl Linker {
                 return Ok(Some(addr));
             }
         }
-        if !self.native {
-            if let Some(addr) = self.builtin_address(mem, &provider, fsym)? {
-                return Ok(Some(addr));
-            }
-        }
         crate::trace_println!("[MODULES] {}!{} forwards to {}, which isn't available", from, sym.describe(), target);
         Ok(None)
-    }
-
-    /// A kernel thunk for `sym` if a built-in DLL in `p` provides it.
-    fn builtin_address<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, p: &Provider, sym: Sym) -> Result<Option<u64>, &'static str> {
-        let wanted = match sym {
-            Sym::Name(n) => String::from(n),
-            Sym::Ordinal(o) => format!("Ordinal#{}", o),
-        };
-        // These call back into the program, so they run in user mode.
-        match wanted.as_str() {
-            "_initterm" if self.overrides.initterm != 0 => return Ok(Some(self.overrides.initterm)),
-            "_initterm_e" if self.overrides.initterm_e != 0 => return Ok(Some(self.overrides.initterm_e)),
-            _ => {}
-        }
-        let id = {
-            let reg = crate::exec::dll::DLL_REGISTRY.lock();
-            p.builtin.iter()
-                .filter_map(|n| reg.get_dll(n))
-                .find_map(|d| d.symbols.iter().find(|s| s.name == wanted).map(|s| s.syscall_id as u32))
-        };
-        let Some(id) = id else { return Ok(None) };
-        if let Some(&addr) = self.thunk_by_id.get(&id) {
-            return Ok(Some(addr));
-        }
-        let addr = self.thunks.alloc(mem, 16, 16)?;
-        let mut code = [0u8; 16];
-        code[..6].copy_from_slice(&[0x49, 0x89, 0xCA, 0x48, 0xC7, 0xC0]); // mov r10, rcx; mov rax, imm32
-        code[6..10].copy_from_slice(&id.to_le_bytes());
-        code[10..13].copy_from_slice(&[0x0F, 0x05, 0xC3]); // syscall; ret
-        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, 16) };
-        self.thunk_by_id.insert(id, addr);
-        Ok(Some(addr))
     }
 
     /// A stub for an import nothing provides: called, it logs "dll!name" once
@@ -1157,12 +1079,11 @@ impl Linker {
                 mem.protect(m.base + p as u64 * 4096, flags);
             }
         }
-        // Thunks and the startup routine: read-execute. Loader data: NX.
+        // The startup routine: read-execute. Loader data: NX.
         let rx = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        for (start, len) in [self.thunks.used(THUNK_REGION), self.init.used(INIT_ENTRY)] {
-            for p in 0..(len as u64 / 4096) {
-                mem.protect(start + p * 4096, rx);
-            }
+        let (start, len) = self.init.used(INIT_ENTRY);
+        for p in 0..(len as u64 / 4096) {
+            mem.protect(start + p * 4096, rx);
         }
         let (start, len) = self.data.used(LOADER_DATA_REGION);
         for p in 0..(len as u64 / 4096) {
@@ -1189,8 +1110,8 @@ impl Linker {
         self.protect_images(mem, 0);
         let names: Vec<&str> = order.iter().map(|&i| self.modules[i].name.as_str()).collect();
         crate::trace_println!("[MODULES] linked {} module(s), init order: {}", self.modules.len(), names.join(", "));
-        crate::trace_println!("[MODULES] imports: {} from modules, {} built-in, {} unresolved",
-            self.stats.to_modules, self.stats.to_builtin, self.stats.unresolved);
+        crate::trace_println!("[MODULES] imports: {} from modules, {} unresolved",
+            self.stats.to_modules, self.stats.unresolved);
         Ok(())
     }
 
@@ -1231,24 +1152,11 @@ impl Linker {
             _ => None,
         };
         let p = match exact {
-            Some(i) => Provider { real: Some(i), builtin: Vec::new(), label: n.clone() },
+            Some(i) => Provider { real: Some(i), label: n.clone() },
             None => self.provider(mem, &n).map_err(|_| nt_abi::status::NO_MEMORY)?,
         };
         let Some(idx) = p.real else {
-            // Only the kernel's built-ins: a pseudo handle GetProcAddress knows.
-            let reg = crate::exec::dll::DLL_REGISTRY.lock();
-            if !p.builtin.iter().any(|b| reg.get_dll(b).is_some()) {
-                return Err(nt_abi::status::DLL_NOT_FOUND);
-            }
-            drop(reg);
-            let i = match self.builtin_handles.iter().position(|b| *b == n) {
-                Some(i) => i,
-                None => {
-                    self.builtin_handles.push(n.clone());
-                    self.builtin_handles.len() - 1
-                }
-            };
-            return Ok((BUILTIN_HANDLE_BASE + i as u64 * 0x10000, Vec::new()));
+            return Err(nt_abi::status::DLL_NOT_FOUND);
         };
         if idx < first {
             return Ok((self.modules[idx].base, Vec::new())); // already loaded
@@ -1295,31 +1203,17 @@ impl Linker {
     }
 
     /// GetProcAddress: `sym` exported by the module at `base` (forwarders
-    /// followed), or a built-in with that name. None if neither has it.
+    /// followed).
     pub fn proc_address<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, base: u64, sym_name: Option<&str>, ordinal: u16) -> Option<u64> {
         let sym = match sym_name {
             Some(n) => Sym::Name(n),
             None => Sym::Ordinal(ordinal),
         };
-        let name = if base >= BUILTIN_HANDLE_BASE && base < BUILTIN_HANDLE_BASE + 0x1_0000_0000 {
-            self.builtin_handles.get(((base - BUILTIN_HANDLE_BASE) / 0x10000) as usize)?.clone()
-        } else {
-            let i = self.modules.iter().position(|m| m.base == base)?;
-            if let Ok(Some(addr)) = self.export_address(mem, i, sym, 0) {
-                return Some(addr);
-            }
-            self.modules[i].name.clone()
-        };
-        let mut builtin = alloc::vec![name.clone()];
-        if let Some(h) = api_set_host(&name) {
-            builtin.push(String::from(h));
-        }
-        let p = Provider { real: None, builtin, label: name };
-        self.builtin_address(mem, &p, sym).ok().flatten()
+        let i = self.modules.iter().position(|m| m.base == base)?;
+        self.export_address(mem, i, sym, 0).ok().flatten()
     }
 
-    /// An export of a loaded module by name ("ntdll.dll", "KiUserExceptionDispatcher"),
-    /// without falling back to built-ins.
+    /// An export of a loaded module by name ("ntdll.dll", "KiUserExceptionDispatcher").
     pub fn module_export<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, dll: &str, sym: &str) -> Option<u64> {
         let i = self.modules.iter().position(|m| m.name == dll)?;
         self.export_address(mem, i, Sym::Name(sym), 0).ok().flatten()
@@ -1338,7 +1232,7 @@ impl Linker {
     /// never hands them out).
     pub fn regions(&self) -> Vec<(u64, usize)> {
         let mut r: Vec<(u64, usize)> = self.modules.iter().map(|m| (m.base, m.size as usize)).collect();
-        for (start, b) in [(INIT_ENTRY, &self.init), (THUNK_REGION, &self.thunks), (UNRESOLVED_REGION, &self.unresolved_slots), (LOADER_DATA_REGION, &self.data)] {
+        for (start, b) in [(INIT_ENTRY, &self.init), (UNRESOLVED_REGION, &self.unresolved_slots), (LOADER_DATA_REGION, &self.data)] {
             let (s, len) = b.used(start);
             if len > 0 {
                 r.push((s, len));
@@ -1346,13 +1240,6 @@ impl Linker {
         }
         r
     }
-}
-
-/// Was the built-in function behind the old system call `id` linked into the
-/// current process? Only names no DLL of ours exports are (`builtin_address`):
-/// few are left, and the other old numbers aren't for programs to call.
-pub fn links_builtin(proc: &crate::sched::process::Process, id: u64) -> bool {
-    u32::try_from(id).is_ok_and(|id| proc.linker.lock().as_ref().is_some_and(|l| l.thunk_by_id.contains_key(&id)))
 }
 
 /// The "dll!name" behind a missing import's syscall in the current process,

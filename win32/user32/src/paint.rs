@@ -1356,6 +1356,16 @@ pub extern "system" fn ClipCursor(r: *const [i32; 4]) -> Bool {
     mouse(1, r)
 }
 
+/// The whole screen, if nothing keeps it in.
+#[no_mangle]
+pub extern "system" fn GetClipCursor(out: *mut [i32; 4]) -> Bool {
+    if out.is_null() {
+        crate::set_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    mouse(2, out)
+}
+
 /// The sound for a message box type, played by winmm (loaded on first use,
 /// as Windows' user32 does): MB_OK the default sound, the icons theirs.
 #[no_mangle]

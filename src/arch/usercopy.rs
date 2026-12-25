@@ -162,20 +162,6 @@ impl<T: Copy + Default> User<T> {
     }
 }
 
-/// `len` bytes of the program's at `dst` set to `byte`, if all are its own.
-pub fn fill(dst: u64, byte: u8, len: usize) {
-    if user_ptr_ok(dst, len) {
-        unsafe { core::ptr::write_bytes(dst as *mut u8, byte, len) };
-    }
-}
-
-/// `len` bytes from `src` to `dst`, both the program's own, overlapping or not.
-pub fn copy(dst: u64, src: u64, len: usize) {
-    if user_ptr_ok(src, len) && user_ptr_ok(dst, len) {
-        unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, len) };
-    }
-}
-
 // What a call has checked with `user_ptr_ok`, or has no bytes: x86 doesn't
 // mind an odd address, nor any address for nothing, but a Rust slice or
 // reference made of one is undefined.

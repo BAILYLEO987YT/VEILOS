@@ -40,7 +40,7 @@ missing! {
     CloseTouchInputHandle -> 0, GetPointerDevice -> 0, GetPointerPenInfo -> 0, GetPointerType -> 0, RegisterPointerDeviceNotifications -> 0,
     // Windows.
     PrintWindow -> 0, SetWindowDisplayAffinity -> 0, FlashWindowEx -> 0,
-    WindowFromDC -> 0, IsWindowArranged -> 0,
+    WindowFromDC -> 0, IsWindowArranged -> 0, ArrangeIconicWindows -> 0,
 }
 
 /// WDA_NONE: any window can be captured.

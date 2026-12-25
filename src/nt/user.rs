@@ -790,8 +790,16 @@ fn tell_mouse(m: &mut Msg, old: bool) {
 
 /// VEIL_USER_MOUSE(what, at*).
 pub fn set_mouse(pid: u32, what: u64, at: u64) -> NtStatus {
-    if what > 1 || what == 0 && at == 0 {
+    if what > 2 || what != 1 && at == 0 {
         return status::INVALID_PARAMETER;
+    }
+    if what == 2 {
+        if !ptr_ok(at, 16) {
+            return status::ACCESS_VIOLATION;
+        }
+        let all = [0, 0, crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32];
+        unsafe { (at as *mut [i32; 4]).write_unaligned(crate::task::mouse::clip().unwrap_or(all)) };
+        return status::SUCCESS;
     }
     let r = if at == 0 {
         None
@@ -2204,4 +2212,45 @@ pub fn control_key_state(extended: bool) -> u32 {
     if toggled(0x14) { s |= 0x80; } // CAPSLOCK_ON
     if extended { s |= 0x100; } // ENHANCED_KEY
     s
+}
+
+// -----| ending an app whose window the user closed |-----
+//
+// Clicking the close button sends WM_CLOSE. A well-behaved app destroys its
+// window, leaves its message loop and exits. Some never exit (gui_test.exe
+// spins in `jmp $` after its loop): on Windows they linger invisibly until
+// Task Manager ends them. VEILOS ends such a process itself, like an automatic
+// "End task", once it has gone CLOSE_GRACE_MS with no windows left. An app
+// that keeps its window (it asked to save, or hid itself) is left alone.
+
+const CLOSE_GRACE_MS: u64 = 3000;
+
+/// (pid, deadline) of the app the user last closed.
+static CLOSE_WATCH: Mutex<Option<(u32, u64)>> = Mutex::new(None);
+
+/// The user closed one of `pid`'s windows.
+pub fn watch_close(pid: u32) {
+    let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    *CLOSE_WATCH.lock() = Some((pid, now + CLOSE_GRACE_MS));
+}
+
+/// Call often (the GUI loop does): end the watched app if it outlived its
+/// windows by CLOSE_GRACE_MS.
+pub fn check_close_watch() {
+    let Some((pid, deadline)) = *CLOSE_WATCH.lock() else { return };
+    let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    if now < deadline {
+        return;
+    }
+    *CLOSE_WATCH.lock() = None;
+    let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) else { return };
+    if proc.exit_code.lock().is_some() {
+        return; // already exiting
+    }
+    if has_windows(pid) {
+        return; // it kept a window open: its choice
+    }
+    crate::serial_println!("[WIN32] pid {} still running {} ms after its last window closed: ending it", pid, CLOSE_GRACE_MS);
+    proc.terminate(0);
+    crate::exec::loader::request_kill(pid);
 }

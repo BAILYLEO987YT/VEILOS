@@ -61,7 +61,7 @@ pub struct Process {
     pub image_base: u64,
     pub registers: Mutex<Registers>,
     pub mapped_pages: Mutex<Vec<u64>>,
-    /// Per-process NT environment (TEB/PEB/_initterm trampolines).
+    /// Per-process NT environment (TEB, PEB and what they lead to).
     /// These used to be `static mut` globals shared by every process.
     pub nt_env: Mutex<crate::exec::loader::NtEnv>,
     /// The missing imports (by syscall id, modules.rs) it has called: with
@@ -592,13 +592,6 @@ impl ThreadManager {
     pub fn reap_finished(&mut self) {
         self.threads.retain(|t| {
             let dead = matches!(t.state, ThreadState::Finished | ThreadState::Failed);
-            if dead && t.subsystem == ThreadSubsystem::Win32 {
-                // try_lock: a syscall handler on another CPU may hold
-                // WIN32_USER; skip the cleanup rather than stall the reaper.
-                if let Some(mut w) = crate::nt::win32_user::WIN32_USER.try_lock() {
-                    w.cleanup_thread(t.thread_id);
-                }
-            }
             !dead
         });
     }
@@ -612,11 +605,6 @@ impl ThreadManager {
         let mut removed = 0usize;
         self.threads.retain(|t| {
             if t.owner_pid == pid {
-                if t.subsystem == ThreadSubsystem::Win32 {
-                    if let Some(mut w) = crate::nt::win32_user::WIN32_USER.try_lock() {
-                        w.cleanup_thread(t.thread_id);
-                    }
-                }
                 removed += 1;
                 false
             } else {

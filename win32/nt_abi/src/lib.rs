@@ -282,8 +282,8 @@ pub mod status {
     }
 }
 
-/// Syscall numbers. They sit above the kernel's built-in Win32 functions
-/// (below 0x1_0000) and the loader's unresolved-import stubs (0x0100_0000+).
+/// Syscall numbers. They sit above the loader's unresolved-import stubs
+/// (0x0100_0000+). Below those there are none (there used to be).
 pub mod sys {
     pub const BASE: u32 = 0x0200_0000;
     pub const NT_TERMINATE_PROCESS: u32 = BASE;
@@ -584,8 +584,8 @@ pub mod sys {
     /// given, or none (0).
     pub const VEIL_USER_CURSOR: u32 = BASE + 122;
     /// VEIL_USER_MOUSE(what, at: *const [i32; 4]): 0 puts the pointer at
-    /// at[0], at[1]; 1 keeps it inside the rectangle (null: anywhere). For
-    /// the program in front only.
+    /// at[0], at[1]; 1 keeps it inside the rectangle (null: anywhere): both
+    /// for the program in front only. 2 says where it's kept.
     pub const VEIL_USER_MOUSE: u32 = BASE + 123;
     /// VEIL_USER_RAW(device: raw::MOUSE or KEYBOARD, how: raw::OFF, IN_FRONT
     /// or ALWAYS, hwnd): WM_INPUT for the calling process, to `hwnd`, or (0)

@@ -343,7 +343,7 @@ none mfreadwrite.dll VeilHresultNotImpl MFCreateSourceReaderFromMediaSource
 # Accessibility: no screen reader asks through these yet.
 none oleacc.dll VeilHresultNotImpl AccessibleChildren AccessibleObjectFromWindow CreateStdAccessibleObject LresultFromObject WindowFromAccessibleObject
 none uiautomationcore.dll VeilHresultNotImpl UiaDisconnectAllProviders UiaDisconnectProvider UiaGetReservedMixedAttributeValue UiaGetReservedNotSupportedValue UiaHostProviderFromHwnd UiaRaiseAutomationEvent \
-    UiaRaiseAutomationPropertyChangedEvent UiaRaiseStructureChangedEvent -- VeilCryptUnsupported UiaReturnRawElementProvider
+    UiaRaiseAutomationPropertyChangedEvent UiaRaiseStructureChangedEvent -- VeilCryptUnsupported UiaLookupId UiaReturnRawElementProvider
 # avrt.dll: threads that play sound (win32/kernel32/src/priority.rs).
 thunk_dll avrt.dll kernel32.dll.lib AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvSetMmMaxThreadCharacteristicsA AvSetMmMaxThreadCharacteristicsW AvSetMmThreadPriority AvRevertMmThreadCharacteristics AvQuerySystemResponsiveness
 # By number: D3D12CreateDevice.
