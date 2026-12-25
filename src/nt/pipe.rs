@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use nt_abi::{file as nf, pipe as np, status, NtStatus};
 use spin::Mutex;
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::io::{finish_all, key_of, Ended, FileIo, Request, Waiting};
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::futex::{self, Waited};
@@ -718,7 +718,7 @@ fn connect(named: &Arc<Named>, instance: &Instance, pid: u32, access: u32, optio
 
 /// NtCreateNamedPipeFile.
 fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
-    if !ptr_ok(args, core::mem::size_of::<np::PipeCreate>()) || !ptr_ok(out, 8) {
+    if !ptr_ok(args, core::mem::size_of::<np::PipeCreate>()) || !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let c = unsafe { (args as *const np::PipeCreate).read_unaligned() };
@@ -849,7 +849,7 @@ const PREFIX: &str = "\\\\.\\pipe\\";
 
 /// A client's end of the nameless pipe whose server's end is `h`.
 fn open_client_of(proc: &Process, h: u64, out: u64, how: u64) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     // (INVALID_HANDLE: it's no pipe's handle.)
@@ -866,7 +866,7 @@ fn open_client_of(proc: &Process, h: u64, out: u64, how: u64) -> NtStatus {
 }
 
 fn open_named(proc: &Process, name: &str, out: u64, how: u64) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let Some(named) = find(name) else { return status::OBJECT_NAME_NOT_FOUND };
@@ -917,7 +917,7 @@ fn wait_for_instance(name: &str, ms: u64) -> NtStatus {
 
 /// VEIL_CREATE_PIPE(read_out*, write_out*, size): CreatePipe.
 pub fn create_anonymous(proc: &Process, read_out: u64, write_out: u64, size: u64) -> NtStatus {
-    if !ptr_ok(read_out, 8) || !ptr_ok(write_out, 8) {
+    if !out_ok(read_out, 8) || !out_ok(write_out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let quotas = [size as u32 as usize; 2];
@@ -962,7 +962,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         },
         np::OPEN_CLIENT_OF => open_client_of(proc, a, b, c),
         np::NUL => {
-            if !ptr_ok(a, 8) {
+            if !out_ok(a, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Null, 0x0012_019F, 0);
@@ -971,7 +971,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         }
         // Redirected or not: its input (CONIN$) or active screen buffer (CONOUT$).
         np::CONSOLE => {
-            if !ptr_ok(a, 8) {
+            if !out_ok(a, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let Some(console) = proc.current_console() else { return status::INVALID_HANDLE };
@@ -981,7 +981,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             status::SUCCESS
         }
         np::PROCESS_ID => {
-            if !ptr_ok(b, 4) {
+            if !out_ok(b, 4) {
                 return status::ACCESS_VIOLATION;
             }
             match end_of(proc, a) {
@@ -1003,7 +1003,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
 // -----| system calls on a pipe's handle |-----
 
 fn put_iosb(iosb: u64, st: NtStatus, information: u64) {
-    if ptr_ok(iosb, 16) {
+    if out_ok(iosb, 16) {
         crate::arch::usercopy::put(iosb, [st as u32 as u64, information]);
     }
 }
@@ -1049,7 +1049,7 @@ fn run(
         }
     };
     if let Some(data) = data {
-        if !ptr_ok(buffer, data.len()) || !crate::arch::usercopy::write(buffer, &data) {
+        if !out_ok(buffer, data.len()) || !crate::arch::usercopy::write(buffer, &data) {
             st = status::ACCESS_VIOLATION;
         }
     }
@@ -1113,7 +1113,7 @@ pub fn flush(proc: &Process, end: Arc<PipeEnd>, iosb: u64) -> NtStatus {
 
 /// NtFsControlFile on any handle.
 pub fn control(proc: &Process, h: u64, who: Caller, code: u32, input: (u64, usize), output: (u64, usize)) -> NtStatus {
-    if (input.1 > 0 && !ptr_ok(input.0, input.1)) || (output.1 > 0 && !ptr_ok(output.0, output.1)) || !ptr_ok(who.iosb, 16) {
+    if (input.1 > 0 && !ptr_ok(input.0, input.1)) || (output.1 > 0 && !out_ok(output.0, output.1)) || !out_ok(who.iosb, 16) {
         return status::ACCESS_VIOLATION;
     }
     if code == np::FSCTL_WAIT {
@@ -1246,7 +1246,7 @@ pub fn query(proc: &Process, h: u64, iosb: u64, out: u64, length: usize, class: 
     if length < info.len() {
         return Some(status::BUFFER_TOO_SMALL);
     }
-    if !ptr_ok(out, info.len()) || !crate::arch::usercopy::write(out, &info) {
+    if !out_ok(out, info.len()) || !crate::arch::usercopy::write(out, &info) {
         return Some(status::ACCESS_VIOLATION);
     }
     put_iosb(iosb, st, info.len() as u64);

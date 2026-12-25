@@ -1423,7 +1423,7 @@ impl KernelObjectRef {
 /// ObjectHandleFlagInformation.
 pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out: u64, length: usize, needed: u64) -> nt_abi::NtStatus {
     use crate::arch::usercopy;
-    use crate::mm::memory::user_ptr_ok;
+    use crate::mm::memory::user_ptr_writable;
     let Some(object) = crate::nt::process::object(proc, handle) else { return status::INVALID_HANDLE };
     // (The pseudo-handles aren't in the table.)
     let small = u32::try_from(handle).ok();
@@ -1476,13 +1476,13 @@ pub fn query(proc: &crate::sched::process::Process, handle: u64, class: u32, out
             return status::INVALID_INFO_CLASS;
         }
     }
-    if needed != 0 && !(user_ptr_ok(needed, 4) && usercopy::write(needed, &(info.len() as u32).to_le_bytes())) {
+    if needed != 0 && !(user_ptr_writable(needed, 4) && usercopy::write(needed, &(info.len() as u32).to_le_bytes())) {
         return status::ACCESS_VIOLATION;
     }
     if length < info.len() {
         return status::INFO_LENGTH_MISMATCH;
     }
-    if !user_ptr_ok(out, info.len()) || !usercopy::write(out, &info) {
+    if !user_ptr_writable(out, info.len()) || !usercopy::write(out, &info) {
         return status::ACCESS_VIOLATION;
     }
     status::SUCCESS

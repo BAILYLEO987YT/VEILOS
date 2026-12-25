@@ -254,9 +254,9 @@ pub fn user_ptr_ok(ptr: u64, len: usize) -> bool {
 
 /// `user_ptr_ok`, and every page also writable: for a buffer the kernel will
 /// write into. A write to a read-only user page from a system call faults
-/// (CR0.WP), which ends the process instead of answering it with an error.
-/// (Copy-on-write views read as not writable here; only the NT layer maps
-/// those, and it doesn't use this.)
+/// (CR0.WP, `smp::enable_write_protect`), which ends the process instead of
+/// answering it with an error. (A page that's copied before it's written to
+/// has its copy by the time it's mapped: see nt/demand.rs.)
 pub fn user_ptr_writable(ptr: u64, len: usize) -> bool {
     if !user_ptr_ok(ptr, len) {
         return false;

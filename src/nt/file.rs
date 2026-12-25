@@ -640,6 +640,14 @@ pub fn ptr_ok(p: u64, len: usize) -> bool {
     len == 0 || crate::mm::memory::user_ptr_ok(p, len)
 }
 
+/// The same for memory the kernel is to write to: the program must be
+/// allowed to write there itself. (`ptr_ok` alone would let a program have a
+/// system call write to what it may only read, such as the code of ntdll.dll,
+/// whose pages every program shares.)
+pub fn out_ok(p: u64, len: usize) -> bool {
+    len == 0 || crate::mm::memory::user_ptr_writable(p, len)
+}
+
 /// A UNICODE_STRING at `us` (user memory).
 fn read_unicode(us: u64) -> Option<String> {
     if !ptr_ok(us, core::mem::size_of::<UnicodeString>()) {
@@ -748,7 +756,7 @@ fn parent_exists(path: &str) -> bool {
 // -----| services |-----
 
 fn write_iosb(iosb: u64, status: NtStatus, information: u64) {
-    if ptr_ok(iosb, 16) {
+    if out_ok(iosb, 16) {
         unsafe { (iosb as *mut IoStatusBlock).write_unaligned(IoStatusBlock { status: status as u32 as u64, information }) };
     }
 }
@@ -772,7 +780,7 @@ pub fn open_file(proc: &crate::sched::process::Process, out: u64, access: u64, o
 
 #[allow(clippy::too_many_arguments)]
 fn open_or_create(proc: &crate::sched::process::Process, out: u64, access: u32, oa: u64, iosb: u64, share: u32, disposition: u32, options: u32) -> NtStatus {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let Some(name) = read_object_name(oa) else { return status::ACCESS_VIOLATION };
@@ -972,6 +980,9 @@ fn start_offset(f: &FileObject, access: u32, offset_ptr: u64, len: u64) -> u64 {
     }
 }
 
+/// The most read from a file at a time.
+const READ_PART: usize = 256 * 1024;
+
 pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, offset_ptr: u64) -> NtStatus {
     let Some(shared) = f.file() else { return status::FILE_IS_A_DIRECTORY };
     if !can_read(access) {
@@ -987,11 +998,25 @@ pub fn read(f: &FileObject, access: u32, iosb: u64, buffer: u64, length: usize, 
         write_iosb(iosb, status::END_OF_FILE, 0);
         return status::END_OF_FILE;
     }
-    let buf = unsafe { crate::arch::usercopy::bytes_mut(buffer, length) };
-    let Ok(n) = shared.read_at(start, buf) else {
-        write_iosb(iosb, status::ACCESS_DENIED, 0);
-        return status::ACCESS_DENIED;
-    };
+    // By way of the kernel's memory: the file is locked while it's read, and
+    // would stay so if another thread took the buffer away meanwhile.
+    let mut part = alloc::vec![0u8; length.min(READ_PART)];
+    let mut n = 0;
+    while n < length {
+        let want = (length - n).min(part.len());
+        let Ok(got) = shared.read_at(start + n as u64, &mut part[..want]) else {
+            write_iosb(iosb, status::ACCESS_DENIED, 0);
+            return status::ACCESS_DENIED;
+        };
+        if !crate::arch::usercopy::write(buffer + n as u64, &part[..got]) {
+            write_iosb(iosb, status::ACCESS_VIOLATION, 0);
+            return status::ACCESS_VIOLATION;
+        }
+        n += got;
+        if got < want {
+            break;
+        }
+    }
     *f.position.lock() = start + n as u64;
     write_iosb(iosb, status::SUCCESS, n as u64);
     status::SUCCESS
@@ -1165,7 +1190,7 @@ pub fn query_information(f: &FileObject, access: u32, iosb: u64, out: u64, lengt
     } else if length < info.len() {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, info.len()) {
+    if !out_ok(out, info.len()) {
         return status::ACCESS_VIOLATION;
     }
     unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), out as *mut u8, info.len()) };
@@ -1357,7 +1382,7 @@ pub fn query_directory(proc: &crate::sched::process::Process, f: &FileObject) ->
     if length < need {
         return status::BUFFER_TOO_SMALL;
     }
-    if !ptr_ok(out, need) {
+    if !out_ok(out, need) {
         return status::ACCESS_VIOLATION;
     }
     *next += 1;
@@ -1380,7 +1405,7 @@ pub fn query_attributes(proc: &crate::sched::process::Process, oa: u64, out: u64
         Ok(f) => f,
         Err(s) => return s,
     };
-    if !ptr_ok(out, 40) {
+    if !out_ok(out, 40) {
         return status::ACCESS_VIOLATION;
     }
     put_basic(out, is_dir, mtime_of(&path));
@@ -1394,7 +1419,7 @@ pub fn query_full_attributes(proc: &crate::sched::process::Process, oa: u64, out
         Ok(f) => f,
         Err(s) => return s,
     };
-    if !ptr_ok(out, 56) {
+    if !out_ok(out, 56) {
         return status::ACCESS_VIOLATION;
     }
     // (One that's open may be longer than the disk knows yet.)
@@ -1509,7 +1534,7 @@ fn request(
         None => request.wait(what),
     };
     if let Some(data) = data {
-        if !ptr_ok(buffer, data.len()) || !crate::arch::usercopy::write(buffer, &data) {
+        if !out_ok(buffer, data.len()) || !crate::arch::usercopy::write(buffer, &data) {
             st = status::ACCESS_VIOLATION;
         }
     }
@@ -1581,7 +1606,7 @@ pub fn notify_change(proc: &crate::sched::process::Process, f: Arc<FileObject>, 
     if !can_read(access) {
         return status::ACCESS_DENIED; // FILE_LIST_DIRECTORY
     }
-    if !ptr_ok(buffer, len) {
+    if !out_ok(buffer, len) {
         return status::ACCESS_VIOLATION;
     }
     let watch = {

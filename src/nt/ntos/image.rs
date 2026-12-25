@@ -194,8 +194,8 @@ pub fn map(file: &[u8]) -> Result<Mapped, String> {
     // Each section's protection, now that relocations, imports and the
     // cookie are written: code executable and read-only, data writable and
     // not executable, read-only data neither, headers read-only. A page two
-    // sections share gets both's rights. (Ring 0 only honours read-only with
-    // CR0.WP, which VEILOS doesn't set yet; no-execute always holds.)
+    // sections share gets both's rights. (Ring 0 honours read-only because of
+    // CR0.WP: smp::enable_write_protect.)
     {
         use x86_64::structures::paging::PageTableFlags as F;
         let pages = (image_size as usize).div_ceil(4096);
