@@ -901,7 +901,11 @@ impl Linker {
         code[..6].copy_from_slice(&[0x49, 0x89, 0xCA, 0x48, 0xC7, 0xC0]); // mov r10, rcx; mov rax, imm32
         code[6..10].copy_from_slice(&id.to_le_bytes());
         code[10..13].copy_from_slice(&[0x0F, 0x05, 0xC3]); // syscall; ret
-        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, 16) };
+        // By way of the page's frame: the page itself is read-only once the
+        // program runs, which can still ask for one (GetProcAddress).
+        let Some((frame, _)) = memory::translate_with_flags(addr) else { return Err("the thunks' page is gone") };
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), (memory::get_phys_mem_offset() + frame).as_mut_ptr::<u8>(), 16) };
+        mem.protect(addr, PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE);
         self.thunk_by_id.insert(id, addr);
         Ok(Some(addr))
     }

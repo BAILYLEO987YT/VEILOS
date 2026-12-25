@@ -622,6 +622,15 @@ class Hands:
         tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": name + ".png", "format": "png"}})
         return read_png(os.path.join(self.home, name + ".png"))[2]
 
+    def strip(self, top, bottom):
+        """These rows of the screen, as bytes."""
+        tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": "strip.ppm", "format": "ppm"}})
+        with open(os.path.join(self.home, "strip.ppm"), "rb") as f:
+            data = f.read()
+        width, height = map(int, data.split(None, 3)[1:3])
+        rows = data[-width * height * 3:]
+        return rows[top * width * 3:bottom * width * 3]
+
 
 # What tools/rig/rig.js logs.
 PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+)((?: \w+ -?\d+ -?\d+)+)"
@@ -645,6 +654,23 @@ class Page:
         self.window = n[4:8]
         for name, x, y in re.findall(r"(\w+) (-?\d+) (-?\d+)", spots):
             setattr(self, name, (self.x + int(x), self.y + int(y)))
+
+
+def open_address(hands, page, address):
+    """Type an address and open it, with Enter only once the address bar has
+    taken all of it: Chromium that's still behind may open an address from
+    its history that begins like it (on Linux too)."""
+    hands.type(address)
+    looks, since, end = [], time.monotonic(), time.monotonic() + 60
+    while time.monotonic() - since < 3:
+        if time.monotonic() > end:
+            raise Stuck("the address bar doesn't come to rest")
+        look = hands.strip(page.y - 44, page.y - 4)
+        if look not in looks[-2:]:  # the caret blinks
+            looks.append(look)
+            since = time.monotonic()
+        time.sleep(0.2)
+    hands.key("ret")
 
 
 def expect_colour(hands, name, at, want):
@@ -896,7 +922,7 @@ def use_daily(hands, brave=False):
     hands.key("ctrl-t")
     hands.wait(r"RIG hidden")
     time.sleep(3)
-    hands.type("https://10.0.2.2:%d/tab.html\n" % hands.port)
+    open_address(hands, page, "https://10.0.2.2:%d/tab.html" % hands.port)
     hands.wait(r"RIG another tab", 60)
     hands.picture("tabs")
     hands.key("ctrl-w")
@@ -934,7 +960,7 @@ def use_tabs(hands, brave=False):
         # What's typed before the new tab is there goes to the old one.
         hands.wait(r"RIG tab %d hidden" % (n - 1), 60)
         time.sleep(3)
-        hands.type("https://10.0.2.2:%d/busy.html#%d\n" % (hands.port, n))
+        open_address(hands, page, "https://10.0.2.2:%d/busy.html#%d" % (hands.port, n))
         hands.wait(r"RIG tab %d round 1\D" % n, 90)
 
     def rounds():
