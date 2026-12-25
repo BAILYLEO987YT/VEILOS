@@ -1192,7 +1192,9 @@ pub fn key_event(key: pc_keyboard::KeyCode, state: pc_keyboard::KeyState) -> boo
         KeyState::Up => &[false],
         KeyState::SingleShot => &[true, false],
     };
-    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    // Waits for the window list: passed over, the key would be lost.
+    let focused = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    let target = focused.and_then(by_vid);
     // A context menu or a question above the windows has the keyboard: what
     // is pressed there isn't typed into the program behind it too. A release
     // still goes, for a key pressed before the menu opened.
@@ -1253,7 +1255,8 @@ pub fn mask_alt() {
     if !key_down(VK_MENU) {
         return;
     }
-    let target = crate::gui::desktop::DESKTOP_WM.try_lock().and_then(|wm| wm.focused_id).and_then(by_vid);
+    let focused = crate::gui::desktop::DESKTOP_WM.lock().focused_id;
+    let target = focused.and_then(by_vid);
     let Some(win) = target else { return };
     post_to(win.tid, win.hwnd as u64, WM_SYSKEYDOWN, 0xFF, 1 | 1 << 29);
     post_to(win.tid, win.hwnd as u64, WM_SYSKEYUP, 0xFF, 1 | 1 << 29 | 1 << 30 | 1 << 31);
