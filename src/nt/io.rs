@@ -235,7 +235,7 @@ impl FileIo {
                 if length < 16 || !ptr_ok(info, 16) {
                     return Some(status::INVALID_PARAMETER);
                 }
-                let (h, key) = unsafe { (*(info as *const u64), *((info + 8) as *const u64)) };
+                let (h, key) = unsafe { ((info as *const u64).read_unaligned(), ((info + 8) as *const u64).read_unaligned()) };
                 let replace = class == f::REPLACE_COMPLETION_INFORMATION;
                 if self.sync {
                     return Some(status::INVALID_PARAMETER);
@@ -260,7 +260,7 @@ impl FileIo {
                     return Some(status::INVALID_PARAMETER);
                 }
                 // Once set, a mode stays (as on Windows).
-                let modes = unsafe { *(info as *const u32) };
+                let modes = unsafe { (info as *const u32).read_unaligned() };
                 if modes & !3 != 0 {
                     return Some(status::INVALID_PARAMETER);
                 }

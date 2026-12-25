@@ -93,7 +93,7 @@ fn new_handle(proc: &Process, o: Gpu3d, out: u64) -> NtStatus {
         return status::ACCESS_VIOLATION;
     }
     let h = proc.handles.lock().allocate_ref(KernelObjectRef::Gpu3d(Arc::new(o)), 0x001F_0003, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     status::SUCCESS
 }
 
@@ -132,18 +132,10 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             {
                 return status::ACCESS_VIOLATION;
             }
-            let mut attrs: Vec<f32> = Vec::with_capacity(an);
-            unsafe {
-                core::ptr::copy_nonoverlapping(args.attrs as *const f32, attrs.as_mut_ptr(), an);
-                attrs.set_len(an);
-            }
+            let attrs: Vec<f32> = unsafe { crate::arch::usercopy::list(args.attrs, an) };
             // Copied in: the bands run on CPUs that can't see this process.
             let groups: Vec<Group> = (0..gn).map(|i| unsafe { core::ptr::read_unaligned((args.groups as *const Group).add(i)) }).collect();
-            let mut tris: Vec<Tri> = Vec::with_capacity(tn);
-            unsafe {
-                core::ptr::copy_nonoverlapping(args.tris as *const Tri, tris.as_mut_ptr(), tn);
-                tris.set_len(tn);
-            }
+            let tris: Vec<Tri> = unsafe { crate::arch::usercopy::list(args.tris, tn) };
             let tex_of = |h: u64| -> Option<Arc<Texture>> {
                 if h == 0 {
                     return None;
@@ -199,7 +191,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                     return status::ACCESS_VIOLATION;
                 }
                 let src = &t.color[y as usize * t.w + x0..y as usize * t.w + x1];
-                unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u32, x1 - x0) };
+                unsafe { crate::arch::usercopy::put_list(dst, src) };
             }
             status::SUCCESS
         }
@@ -217,8 +209,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             if !ptr_ok(ta.texels, n * 4) {
                 return status::ACCESS_VIOLATION;
             }
-            let mut texels = vec![0u32; n];
-            unsafe { core::ptr::copy_nonoverlapping(ta.texels as *const u32, texels.as_mut_ptr(), n) };
+            let texels: Vec<u32> = unsafe { crate::arch::usercopy::list(ta.texels, n) };
             let tex = Arc::new(texture(&ta, texels));
             if a == 0 {
                 new_handle(proc, Gpu3d::Texture(Mutex::new(tex)), c)
@@ -268,15 +259,15 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             let buf = t.buffers();
             if op == 5 {
                 for r in 0..pa.h as usize {
-                    let src = (pa.ptr as i64 + r as i64 * pa.stride) as *const u32;
-                    unsafe { core::ptr::copy_nonoverlapping(src, vals.as_mut_ptr().add(r * pa.w as usize), pa.w as usize) };
+                    let src = (pa.ptr as i64 + r as i64 * pa.stride) as *const u8;
+                    unsafe { core::ptr::copy_nonoverlapping(src, vals.as_mut_ptr().add(r * pa.w as usize) as *mut u8, row) };
                 }
                 write_pixels(buf, &pa, &vals);
             } else {
                 read_pixels(buf, &pa, &mut vals);
                 for r in 0..pa.h as usize {
-                    let dst = (pa.ptr as i64 + r as i64 * pa.stride) as *mut u32;
-                    unsafe { core::ptr::copy_nonoverlapping(vals.as_ptr().add(r * pa.w as usize), dst, pa.w as usize) };
+                    let dst = (pa.ptr as i64 + r as i64 * pa.stride) as u64;
+                    unsafe { crate::arch::usercopy::put_list(dst, &vals[r * pa.w as usize..(r + 1) * pa.w as usize]) };
                 }
             }
             status::SUCCESS

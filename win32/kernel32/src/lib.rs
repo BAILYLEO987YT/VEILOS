@@ -23,6 +23,7 @@ mod acl;
 mod bun;
 mod com;
 mod crypt;
+mod container;
 mod cred;
 mod chromium;
 mod console;
@@ -32,6 +33,7 @@ mod legacy;
 mod exception;
 mod fiber;
 mod iocp;
+mod token;
 mod toolchain;
 mod file;
 mod locale;
@@ -75,8 +77,8 @@ const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     pub(crate) fn VeilReg(call: *mut nt_abi::reg::RegCall) -> i32;
-    pub(crate) fn VeilNameObject(h: Handle, name: *const u16, kind: u64) -> i32;
-    pub(crate) fn VeilOpenNamed(name: *const u16, kind: u64, out: *mut Handle) -> i32;
+    pub(crate) fn VeilNameObject(h: Handle, name: *const u16, kind: u64, descriptor: u64) -> i32;
+    pub(crate) fn VeilOpenNamed(name: *const u16, kind: u64, out: *mut Handle, access: u64) -> i32;
     pub(crate) fn VeilWaitAddress(addr: u64, compare: u64, size: u64, ms: u64) -> i32;
     pub(crate) fn VeilWakeAddress(addr: u64) -> i32;
     pub(crate) fn VeilPipe(op: u64, a: u64, b: u64, c: u64) -> i32;
@@ -117,7 +119,7 @@ unsafe extern "system" {
     pub(crate) fn LdrUnlockLoaderLock(flags: u32, cookie: u64) -> NtStatus;
     pub(crate) fn LdrVeilTlsBegin();
     pub(crate) fn LdrVeilTlsEnd();
-    pub(crate) fn VeilLoadDll(name: *const u16, chars: usize, base: *mut u64, inits: *mut nt_abi::InitCall, capacity: usize, count: *mut u32) -> NtStatus;
+    pub(crate) fn VeilLoadDll(name: *const u16, chars: usize, base: *mut u64, inits: *mut nt_abi::InitCall, capacity: usize, count: *mut u32, dirs: usize, image: Handle) -> NtStatus;
     pub(crate) fn VeilGetProcAddress(module: u64, name: *const u8, address: *mut u64) -> NtStatus;
     pub(crate) fn RtlNtStatusToDosError(status: NtStatus) -> u32;
     pub(crate) fn RtlCreateHeap(flags: u32, base: usize, reserve: usize, commit: usize, lock: usize, params: usize) -> usize;
@@ -235,36 +237,49 @@ pub(crate) fn named_existing(name: *const u16, kind: u64) -> Option<Handle> {
         return None;
     }
     let mut h: Handle = 0;
-    match unsafe { VeilOpenNamed(name, kind, &mut h) } {
+    match unsafe { VeilOpenNamed(name, kind, &mut h, 0x1F_0003) } {
         0 => {
             SetLastError(183);
             Some(h)
         }
         s if s == status::OBJECT_NAME_NOT_FOUND => None,
-        _ => {
-            SetLastError(6); // ERROR_INVALID_HANDLE
+        s => {
+            SetLastError(if s == status::ACCESS_DENIED { 5 } else { 6 }); // ERROR_INVALID_HANDLE
             Some(0)
         }
     }
 }
 
-pub(crate) fn name_new(h: Handle, name: *const u16, kind: u64) {
-    if !name.is_null() {
-        unsafe { VeilNameObject(h, name, kind) };
-    }
-    SetLastError(0);
+/// The SECURITY_DESCRIPTOR in a SECURITY_ATTRIBUTES (0: neither).
+pub(crate) fn descriptor_in(attributes: usize) -> u64 {
+    if attributes == 0 { 0 } else { unsafe { *((attributes + 8) as *const u64) } }
 }
 
-pub(crate) fn open_named(name: *const u16, kind: u64) -> Handle {
+/// Name the object just made at `h`, for whom `attributes` says: `h`, or 0
+/// (and it's closed) if that can't be done.
+pub(crate) fn name_new(h: Handle, name: *const u16, kind: u64, attributes: usize) -> Handle {
+    if !name.is_null() {
+        let s = unsafe { VeilNameObject(h, name, kind, descriptor_in(attributes)) };
+        if s != status::SUCCESS {
+            CloseHandle(h);
+            fail(s);
+            return 0;
+        }
+    }
+    SetLastError(0);
+    h
+}
+
+pub(crate) fn open_named(name: *const u16, kind: u64, access: u32) -> Handle {
     let mut h: Handle = 0;
-    match unsafe { VeilOpenNamed(name, kind, &mut h) } {
+    match unsafe { VeilOpenNamed(name, kind, &mut h, access as u64) } {
         0 => h,
         s if s == status::OBJECT_NAME_NOT_FOUND => {
             SetLastError(2);
             0
         }
-        _ => {
-            SetLastError(6);
+        s => {
+            SetLastError(if s == status::ACCESS_DENIED { 5 } else { 6 });
             0
         }
     }

@@ -474,7 +474,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             if n > 0 && !ptr_ok(a, n * 2) {
                 return Err(status::ACCESS_VIOLATION);
             }
-            unsafe { core::ptr::copy_nonoverlapping(t.as_ptr(), a as *mut u16, n) };
+            unsafe { crate::arch::usercopy::put_list(a, &t[..n]) };
             put(c, t.len() as u32)
         }
         OP_SET_TITLE => {
@@ -504,7 +504,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
                 }
                 crate::nt::syscalls::wait_a_little();
             };
-            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), a as *mut u16, text.len()) };
+            unsafe { crate::arch::usercopy::put_list(a, &text) };
             put(c, text.len() as u32)
         }
         // WriteConsoleOutput / ReadConsoleOutput: (h, CHAR_INFO*, size coord, from coord, SMALL_RECT* in/out)

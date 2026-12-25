@@ -183,6 +183,8 @@ pub struct UserCtx {
     pub dying: usize,
     /// Its Windows thread id.
     pub tid: u32,
+    /// Address of its thread's `nt::suspend::Stop` (0: none).
+    pub stop: usize,
     /// A kernel thread doing a program's work for it (closing a finished
     /// program's files, `acting_for`): whose mode its disk writes take
     /// (0: its own). Only this thread reads or writes it.
@@ -203,7 +205,7 @@ pub struct UserCtx {
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
     }
 }
 

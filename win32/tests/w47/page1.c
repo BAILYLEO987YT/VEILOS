@@ -117,6 +117,14 @@ static int is_a(H h, const W *type) {
     return n == len(type) * 2 && same((W *)b[1], type, n / 2);
 }
 
+// Its name is `prefix` and then `name`.
+static int is_named(H h, const W *prefix, const W *name) {
+    static U64 b[200];
+    U32 need = 0, n = len(prefix), m = len(name);
+    if (NtQueryObject(h, 1, b, sizeof b, &need)) return 0;
+    return *(W *)b == (n + m) * 2 && need == 16 + (n + m + 1) * 2 && same((W *)b[1], prefix, n) && same((W *)b[1] + n, name, m);
+}
+
 static U32 access_of(H h) {
     U32 b[14];
     return NtQueryObject(h, 0, b, sizeof b, 0) ? 0 : b[1];
@@ -129,6 +137,12 @@ static void handles(void) {
     check("an event's type", is_a(event, L"Event"), 0);
     check("a pipe's type", is_a(pipe, L"File"), 0);
     check("a section's type", is_a(section, L"Section"), 0);
+    U64 none[2] = {1, 1};
+    check("no name", !NtQueryObject(section, 1, none, 16, &need) && need == 16 && !none[0] && !none[1], need);
+    check("a pipe's name", is_named(pipe, L"\\Device\\NamedPipe\\", L"page1"), 0);
+    H named = CreateEventW(0, 1, 0, L"Local\\page1 event");
+    check("an event's name", is_named(named, L"\\Sessions\\1\\BaseNamedObjects\\", L"page1 event"), 0);
+    CloseHandle(named);
     int s = NtQueryObject(section, 2, small, 8, &need);
     check("a type with no room for it", s == (int)0xC0000004 && need == 104 + 16, (U32)s);
     check("a type of no handle", NtQueryObject((H)0x7ffc, 2, big, 200, 0) == (int)0xC0000008, 0);
@@ -138,6 +152,8 @@ static void handles(void) {
     H file = CreateFileW(L"C:\\tests\\page1.exe", 0x80000000, 7, 0, 3, 0x80, 0);
     check("a file opened to read", (access_of(file) & 0x117) == 1, access_of(file));
     check("and is no good for writing by a view", !CreateFileMappingW(file, 0, 4, 0, 0, 0) && GetLastError() == 5, GetLastError());
+    check("its name", is_named(file, L"\\Device\\HarddiskVolume0\\", L"tests\\page1.exe"), 0);
+    check("a name with no room for it", NtQueryObject(file, 1, none, 16, &need) == (int)0xC0000004 && need > 60, need);
     H view = CreateFileMappingW(file, 0, 2, 0, 0, 0);
     check("but is for reading by one", view != 0, GetLastError());
     CloseHandle(view);

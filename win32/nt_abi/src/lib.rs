@@ -228,6 +228,8 @@ pub mod status {
     pub const DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101u32 as i32;
     pub const NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
     pub const DLL_NOT_FOUND: NtStatus = 0xC000_0135u32 as i32;
+    /// It isn't signed as it has to be (the signature policy).
+    pub const INVALID_IMAGE_HASH: NtStatus = 0xC000_0428u32 as i32;
     pub const PROCEDURE_NOT_FOUND: NtStatus = 0xC000_007Au32 as i32;
     pub const PENDING: NtStatus = 0x0000_0103;
     pub const PIPE_BROKEN: NtStatus = 0xC000_014Bu32 as i32;
@@ -307,7 +309,8 @@ pub mod sys {
     pub const NT_YIELD_EXECUTION: u32 = BASE + 20;
     /// VEILOS-specific: load a DLL into the calling process
     /// (name: *const u16, name_chars, base_out: *mut u64,
-    ///  inits: *mut InitCall, inits_capacity, inits_count_out: *mut u32).
+    ///  inits: *mut InitCall, inits_capacity, inits_count_out: *mut u32,
+    ///  where to look (`dll_dirs`), a section of the file as an image or 0).
     /// The caller runs the returned init calls (TLS callbacks, DllMain).
     pub const VEIL_LOAD_DLL: u32 = BASE + 21;
     /// VEILOS-specific: an export of a loaded module, following forwarders
@@ -386,9 +389,9 @@ pub mod sys {
     /// VEIL_REG(call: *mut reg::RegCall): the registry; returns a Win32 error.
     pub const VEIL_REG: u32 = BASE + 51;
     // (52 and 53 were for views of files, which are sections' now.)
-    /// VEIL_NAME_OBJECT(handle, name*, kind). Kinds: 1 event, 2 mutex, 3 semaphore.
+    /// VEIL_NAME_OBJECT(handle, name*, kind, SECURITY_DESCRIPTOR* or 0). Kinds: 1 event, 2 mutex, 3 semaphore.
     pub const VEIL_NAME_OBJECT: u32 = BASE + 54;
-    /// VEIL_OPEN_NAMED(name*, kind, out*).
+    /// VEIL_OPEN_NAMED(name*, kind, out*, access).
     pub const VEIL_OPEN_NAMED: u32 = BASE + 55;
     /// VEIL_WAIT_ADDRESS(addr, compare*, size, ms).
     pub const VEIL_WAIT_ADDRESS: u32 = BASE + 56;
@@ -543,9 +546,9 @@ pub mod sys {
     /// returning: the event is set and the file's completion port told, as
     /// for one the kernel did.
     pub const VEIL_IO_DONE: u32 = BASE + 110;
-    /// VEIL_TOKEN(op, handle, out*). Op 0: a handle to the process token in
-    /// `out`. Op 1: is `handle` a token?
-    pub const VEIL_TOKEN: u32 = BASE + 111;
+    /// NtOpenProcessToken(process, access, out*) (the kernel's
+    /// security/token.rs, with the rest of the token calls below).
+    pub const NT_OPEN_PROCESS_TOKEN: u32 = BASE + 111;
     /// NtCompareObjects(first, second): SUCCESS or NOT_SAME_OBJECT.
     pub const NT_COMPARE_OBJECTS: u32 = BASE + 112;
     /// NtFlushVirtualMemory(process, base*, size*, iosb*): what a view changed
@@ -611,7 +614,46 @@ pub mod sys {
     /// VEIL_USER_SENT(op, a, b, c, [d]): messages between programs' windows
     /// (`sent`).
     pub const VEIL_USER_SENT: u32 = BASE + 138;
-    pub const END: u32 = BASE + 139;
+    /// NtOpenProcessTokenEx(process, access, attributes, out*).
+    pub const NT_OPEN_PROCESS_TOKEN_EX: u32 = BASE + 139;
+    /// NtOpenThreadToken(thread, access, as_self, out*).
+    pub const NT_OPEN_THREAD_TOKEN: u32 = BASE + 140;
+    /// NtOpenThreadTokenEx(thread, access, as_self, attributes, out*).
+    pub const NT_OPEN_THREAD_TOKEN_EX: u32 = BASE + 141;
+    /// NtDuplicateToken(token, access, attributes*, effective_only, type, out*).
+    pub const NT_DUPLICATE_TOKEN: u32 = BASE + 142;
+    /// NtFilterToken(token, flags, disable*, delete*, restrict*, out*).
+    pub const NT_FILTER_TOKEN: u32 = BASE + 143;
+    /// NtQueryInformationToken(token, class, out*, length, needed*).
+    pub const NT_QUERY_INFORMATION_TOKEN: u32 = BASE + 144;
+    /// NtSetInformationToken(token, class, info*, length).
+    pub const NT_SET_INFORMATION_TOKEN: u32 = BASE + 145;
+    /// NtAccessCheck(descriptor*, token, wanted, mapping*, privileges*,
+    /// length*, granted*, answer*).
+    pub const NT_ACCESS_CHECK: u32 = BASE + 146;
+    /// NtSuspendThread(thread, previous count*) (the kernel's nt/suspend.rs,
+    /// with the four after it).
+    pub const NT_SUSPEND_THREAD: u32 = BASE + 147;
+    /// NtGetContextThread(thread, context*).
+    pub const NT_GET_CONTEXT_THREAD: u32 = BASE + 148;
+    /// NtSetContextThread(thread, context*).
+    pub const NT_SET_CONTEXT_THREAD: u32 = BASE + 149;
+    /// NtSuspendProcess(process).
+    pub const NT_SUSPEND_PROCESS: u32 = BASE + 150;
+    /// NtResumeProcess(process).
+    pub const NT_RESUME_PROCESS: u32 = BASE + 151;
+    /// NtOpenFile(out*, access, attributes*, iosb*, share, options).
+    pub const NT_OPEN_FILE: u32 = BASE + 152;
+    /// NtQueryFullAttributesFile(attributes*, FILE_NETWORK_OPEN_INFORMATION*).
+    pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = BASE + 153;
+    /// NtCreateLowBoxToken(out*, token, access, attributes*, package_sid,
+    /// capability_count, capabilities*, handle_count, handles*).
+    pub const NT_CREATE_LOW_BOX_TOKEN: u32 = BASE + 154;
+    /// NtQuerySecurityObject(file or token, information, descriptor*, length, needed*).
+    pub const NT_QUERY_SECURITY_OBJECT: u32 = BASE + 155;
+    /// NtSetSecurityObject(file or token, information, descriptor*).
+    pub const NT_SET_SECURITY_OBJECT: u32 = BASE + 156;
+    pub const END: u32 = BASE + 157;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
@@ -684,6 +726,47 @@ pub mod priority {
     /// What CreateProcess, GetPriorityClass and SetPriorityClass call them.
     pub const FLAGS: [(u32, u8); 6] =
         [(0x20, NORMAL), (0x40, IDLE), (0x80, HIGH), (0x100, REALTIME), (0x4000, BELOW_NORMAL), (0x8000, ABOVE_NORMAL)];
+}
+
+/// Mitigation policies (PROCESS_MITIGATION_POLICY): NtSetInformationProcess and
+/// NtQueryInformationProcess with class `CLASS` take [which, flags].
+pub mod mitigation {
+    pub const CLASS: u32 = 52;
+    pub const DEP: usize = 0;
+    pub const ASLR: usize = 1;
+    pub const DYNAMIC_CODE: usize = 2;
+    pub const STRICT_HANDLES: usize = 3;
+    /// Those that are win32k's on Windows.
+    pub const SYSTEM_CALLS: usize = 4;
+    /// ProcessMitigationOptionsMask: `KEPT`, for programs that ask first.
+    pub const OPTIONS_MASK: usize = 5;
+    pub const EXTENSION_POINTS: usize = 6;
+    pub const CONTROL_FLOW: usize = 7;
+    pub const SIGNATURES: usize = 8;
+    pub const FONTS: usize = 9;
+    pub const IMAGE_LOAD: usize = 10;
+    pub const CHILD_PROCESSES: usize = 13;
+    pub const BRANCHES: usize = 14;
+    pub const SHADOW_STACKS: usize = 15;
+    /// VEILOS's own number, for ntdll: end if the heap is damaged.
+    pub const HEAP: usize = 31;
+    pub const COUNT: usize = 32;
+
+    /// The bits of PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY's two numbers that
+    /// mean something here: DEP, and four for each of the others but control
+    /// flow guard (40). None of the second number's.
+    pub const KEPT: [u64; 2] = [0x3333_3033_3333_3307, 0];
+
+    pub const ASLR_BOTTOM_UP: u32 = 1;
+    pub const ASLR_FORCE_RELOCATE: u32 = 2;
+    pub const ASLR_HIGH_ENTROPY: u32 = 4;
+    pub const ASLR_NO_STRIPPED: u32 = 8;
+}
+
+/// Tokens (NtSetInformationThread).
+pub mod token {
+    /// ThreadImpersonationToken: a token's handle, or 0 to stop.
+    pub const THREAD_IMPERSONATION: u32 = 5;
 }
 
 /// The one user's SID, as text (the registry's name for their keys).
@@ -861,6 +944,11 @@ pub mod pipe {
     pub struct PipeCreate {
         /// "\\\\.\\pipe\\name", NUL-terminated UTF-16; 0: a pipe with no name.
         pub name: u64,
+        /// The handle the name was relative to, which must be the pipe
+        /// folder's (0: none).
+        pub folder: u64,
+        /// Its SECURITY_DESCRIPTOR (0: its maker's default).
+        pub security: u64,
         pub access: u32,
         /// FILE_SHARE_READ: clients may read; FILE_SHARE_WRITE: they may write.
         pub share: u32,
@@ -935,6 +1023,16 @@ pub struct ProcessParams {
     /// Jobs to start it in, each inside the one before.
     pub jobs: u64,
     pub job_count: u64,
+    /// The token it runs with (CreateProcessAsUser; 0: a copy of the
+    /// caller's).
+    pub token: u64,
+    /// Mitigation policies it starts with (PROC_THREAD_ATTRIBUTE_
+    /// MITIGATION_POLICY's two numbers), and whether it may start no others.
+    pub mitigations: [u64; 2],
+    pub no_children: u64,
+    /// Its token is an AppContainer's, which isn't to have what's for every
+    /// container (PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT).
+    pub less_privileged: u64,
 }
 
 /// Job objects (NtSetInformationJobObject and friends).
@@ -955,19 +1053,29 @@ pub mod job {
     pub const LIMIT_FLAGS: usize = 16;
     pub const LIMIT_ACTIVE_PROCESSES: usize = 40;
     pub const BASIC_LIMIT_SIZE: usize = 64;
+    pub const LIMIT_PROCESS_MEMORY: usize = 112;
     pub const EXTENDED_LIMIT_SIZE: usize = 144;
     // JOB_OBJECT_LIMIT_*
     pub const ACTIVE_PROCESS: u32 = 0x0008;
+    pub const PROCESS_MEMORY: u32 = 0x0100;
     pub const DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0400;
     pub const BREAKAWAY_OK: u32 = 0x0800;
     pub const SILENT_BREAKAWAY_OK: u32 = 0x1000;
     pub const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    // JOB_OBJECT_UILIMIT_*: other programs' windows, the clipboard, system
+    // settings, the display's, global atoms, desktops, ending the session.
+    pub const UI_HANDLES: u32 = 0x01;
+    pub const UI_READ_CLIPBOARD: u32 = 0x02;
+    pub const UI_WRITE_CLIPBOARD: u32 = 0x04;
+    pub const UI_DESKTOP: u32 = 0x40;
+    pub const UI_ALL: u32 = 0xFF;
     // JOB_OBJECT_MSG_*
     pub const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
     pub const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
     pub const MSG_NEW_PROCESS: u32 = 6;
     pub const MSG_EXIT_PROCESS: u32 = 7;
     pub const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+    pub const MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
 }
 
 /// VEIL_USER_CREATE_WINDOW's parameters: the window's title, screen
@@ -1132,6 +1240,19 @@ pub struct IoStatusBlock {
     pub status: u64,
     /// Bytes transferred, or a FILE_* disposition result.
     pub information: u64,
+}
+
+/// Where VEIL_LOAD_DLL looks: LoadLibraryEx's LOAD_LIBRARY_SEARCH_* flags.
+pub mod dll_dirs {
+    /// The folder of the DLL being loaded, for what it needs.
+    pub const OF_THE_DLL: u32 = 0x100;
+    pub const APPLICATION: u32 = 0x200;
+    /// Those of AddDllDirectory, which there is none of: no folder.
+    pub const USER: u32 = 0x400;
+    pub const SYSTEM: u32 = 0x800;
+    /// The three above.
+    pub const DEFAULT: u32 = 0x1000;
+    pub const ALL: u32 = 0x1F00;
 }
 
 /// One init call returned by VEIL_LOAD_DLL: `routine(module, DLL_PROCESS_ATTACH, 0)`.

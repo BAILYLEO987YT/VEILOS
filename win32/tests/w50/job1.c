@@ -38,6 +38,9 @@ IMP int CreateProcessW(const W *, W *, void *, void *, int, U32, void *, const W
 IMP U32 GetModuleFileNameW(H, W *, U32);
 IMP W *GetCommandLineW(void);
 IMP void Sleep(U32);
+IMP void *VirtualAlloc(void *, U64, U32, U32);
+IMP int VirtualFree(void *, U64, U32);
+IMP H CreateDesktopW(const W *, void *, void *, U32, U32, void *);
 IMP U32 GetLastError(void);
 IMP void SetLastError(U32);
 IMP void ExitProcess(U32);
@@ -139,6 +142,14 @@ static int play(W what, H handle) {
     case 'c':                                                 // starts one that waits
         return start_child('w', 0, 0, 0, 0, &pi) ? (Sleep(60000), 1) : GetLastError();
     case 'b': return start_child('q', BREAKAWAY, 0, 0, 0, &pi) ? 0 : GetLastError();
+    case 'm': {                                               // commits 4 MiB at a time: how many
+        int n = 0;
+        while (n < 100 && VirtualAlloc(0, 4 << 20, 0x3000, 4)) n++;
+        // More room again, once some is let go of.
+        void *p = VirtualAlloc(0, 64 << 20, 0x2000, 4);
+        return p ? n : 1000;
+    }
+    case 'd': return CreateDesktopW(L"job1", 0, 0, 0, 0x1FF, 0) != 0;
     case 'h': return GetHandleInformation(handle, &flags) ? 1 : GetLastError();
     }
     return 99;
@@ -300,6 +311,33 @@ void start(void) {
     done(&a);
     SetHandleInformation(e1, 1, 0);
     FAILS("not one that's for nobody", start_child('h', 0, 1, attrs, e1, &a), 87);
+
+    // What a program in it may commit, and do on the screen.
+    out("memory and the screen\n");
+    LIMIT l = {.flags = 0x100, .memory = {40 << 20}};
+    job = CreateJobObjectW(0, 0);
+    OK("a memory limit", SetInformationJobObject(job, LIMITS, &l, sizeof l));
+    memset(&l, 0, sizeof l);
+    OK("... it's kept", QueryInformationJobObject(job, LIMITS, &l, sizeof l, 0) && l.flags == 0x100 && l.memory[0] == 40 << 20);
+    a = child('m', 0);
+    IS("without one, a program has more", code(a.process), 100);
+    done(&a);
+    a = child('m', SUSPENDED);
+    OK("one that's held to it", AssignProcessToJobObject(job, a.process));
+    ResumeThread(a.thread);
+    U32 had = code(a.process);
+    check("... commits that much and no more", had >= 5 && had <= 10, had);
+    done(&a);
+    U32 ui = 0xFF;
+    a = child('d', SUSPENDED);
+    AssignProcessToJobObject(job, a.process), ResumeThread(a.thread);
+    IS("a desktop of its own", code(a.process), 1);
+    done(&a);
+    OK("off the screen", SetInformationJobObject(job, 4, &ui, 4));
+    a = child('d', SUSPENDED);
+    AssignProcessToJobObject(job, a.process), ResumeThread(a.thread);
+    IS("no desktops", code(a.process), 0);
+    done(&a);
 
     out(failed ? "FAILED\n" : "job1: all passed\n");
     ExitProcess(failed != 0);

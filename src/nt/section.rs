@@ -15,12 +15,19 @@
 //
 // NtWriteVirtualMemory, for a process starting a child (Cygwin's fork copies
 // its memory into the child this way), writes through the physical map, so a
-// read-only page takes the write as Windows' does.
+// read-only page takes the write as Windows' does. A DLL's page that programs
+// share becomes the target's own first, and shared memory that the target can
+// only read doesn't take it (nt/demand.rs, `for_writing`).
+//
+// A section of an image (SEC_IMAGE) is a promise that its file was one its
+// maker could load, and that it stays as it was. The loader takes one from a
+// program that can't load the file by itself (LoadLibrary, under the signature
+// policy: security/mitigation.rs): that's how Chromium's browser lets its
+// renderers have chrome.dll. It can't be mapped as a view.
 
 use alloc::sync::Arc;
 use nt_abi::{status, NtStatus};
-use x86_64::structures::paging::{PageTableFlags, Translate};
-use x86_64::VirtAddr;
+use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
 use crate::nt::file::ptr_ok;
@@ -32,6 +39,7 @@ const STATUS_INVALID_VIEW_SIZE: NtStatus = 0xC000_001Fu32 as NtStatus;
 const STATUS_NOT_MAPPED_VIEW: NtStatus = 0xC000_0019u32 as NtStatus;
 const STATUS_MAPPED_ALIGNMENT: NtStatus = 0xC000_0220u32 as NtStatus;
 const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as NtStatus;
+const STATUS_SECTION_NOT_IMAGE: NtStatus = 0xC000_0049u32 as NtStatus;
 const STATUS_PARTIAL_COPY: NtStatus = 0x8000_000Du32 as NtStatus;
 
 pub const SECTION_QUERY: u32 = 1;
@@ -99,7 +107,7 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     let alloc_attrs = stack(5).unwrap_or(0) as u32;
     let file = stack(6).unwrap_or(0);
     if alloc_attrs & SEC_IMAGE != 0 {
-        return STATUS_NOT_SUPPORTED; // images are mapped by the loader
+        return create_image(proc, out, access, attrs, protect, file);
     }
     let shared = if file != 0 {
         match crate::nt::process::object(proc, file) {
@@ -138,6 +146,57 @@ pub fn create_section(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, ma
     })
 }
 
+/// NtCreateSection for SEC_IMAGE. The file's handle has to allow running it.
+fn create_image(proc: &Arc<Process>, out: u64, access: u64, attrs: u64, protect: u32, file: u64) -> NtStatus {
+    const FILE_EXECUTE: u32 = 0x20;
+    let shared = match crate::nt::process::object(proc, file) {
+        Some(KernelObjectRef::File(f)) => match f.shared() {
+            Some(s) => s,
+            None => return status::INVALID_PARAMETER,
+        },
+        Some(_) => return status::OBJECT_TYPE_MISMATCH,
+        None => return status::INVALID_HANDLE,
+    };
+    let had = proc.handles.lock().access(file as u32).unwrap_or(0);
+    let runs = matches!(protect & 0xFF, 0x10 | 0x20 | 0x40 | 0x80);
+    if !(had & FILE_EXECUTE != 0 || !runs && crate::nt::file::can_read(had)) {
+        return status::ACCESS_DENIED;
+    }
+    if !crate::security::mitigation::may_vouch_for(proc, &shared.path()) {
+        return status::INVALID_IMAGE_HASH;
+    }
+    // Held before it's read: what was looked at is what will be loaded.
+    let hold = crate::nt::file::ImageHold::new(shared.clone());
+    let size = match crate::exec::modules::read_headers(&shared) {
+        Ok(h) if crate::exec::executable::PeFile::parse(&h).is_ok() => size_of_image(&h),
+        _ => None,
+    };
+    let Some(size) = size else { return status::INVALID_IMAGE_FORMAT };
+    crate::nt::ipc::create_named(proc, out, map_generic(access as u32) as u64, attrs, crate::nt::ipc::KIND_SECTION, move || {
+        KernelObjectRef::Section(Arc::new(SectionObject::of_image(size, protect, hold)))
+    })
+}
+
+/// SizeOfImage, from an image's headers.
+fn size_of_image(headers: &[u8]) -> Option<u64> {
+    let word = |at: usize| headers.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    word(word(0x3C)? as usize + 24 + 56).map(u64::from)
+}
+
+/// The file of the image section `h`, for the loader: the handle has to let
+/// it be mapped to run.
+pub fn image_of(proc: &Process, h: u64) -> Result<Arc<crate::nt::file::SharedFile>, NtStatus> {
+    let sec = match crate::nt::process::object(proc, h) {
+        Some(KernelObjectRef::Section(s)) => s,
+        Some(_) => return Err(status::OBJECT_TYPE_MISMATCH),
+        None => return Err(status::INVALID_HANDLE),
+    };
+    if !allows(proc, h, SECTION_MAP_EXECUTE) {
+        return Err(status::ACCESS_DENIED);
+    }
+    sec.image.as_ref().map(|i| i.file().clone()).ok_or(STATUS_SECTION_NOT_IMAGE)
+}
+
 /// NtQuerySection(section, class, info*, length, return_length*):
 /// SectionBasicInformation (base, allocation attributes, size).
 pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u64) -> NtStatus {
@@ -154,7 +213,8 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
     }
     match class as u32 {
         0 => {}
-        1 => return 0xC000_0049u32 as NtStatus, // SectionImageInformation: STATUS_SECTION_NOT_IMAGE
+        1 if sec.image.is_none() => return STATUS_SECTION_NOT_IMAGE, // SectionImageInformation
+        1 => return STATUS_NOT_SUPPORTED,
         _ => return status::INVALID_INFO_CLASS,
     }
     if length < 24 {
@@ -163,7 +223,11 @@ pub fn query_section(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
     if !ptr_ok(out, 24) || (ret != 0 && !ptr_ok(ret, 8)) {
         return status::ACCESS_VIOLATION;
     }
-    let attributes = if sec.file.is_some() { SEC_FILE } else { SEC_COMMIT };
+    let attributes = match (&sec.image, &sec.file) {
+        (Some(_), _) => SEC_FILE | SEC_IMAGE as u64,
+        (_, Some(_)) => SEC_FILE,
+        _ => SEC_COMMIT,
+    };
     unsafe {
         core::ptr::write_unaligned(out as *mut [u64; 3], [0, attributes, sec.size]);
         if ret != 0 {
@@ -226,7 +290,7 @@ pub fn flush_view(proc: &Arc<Process>, process: u64, base_ptr: u64, size_ptr: u6
         Some(Err(_)) => status::DISK_FULL,
         _ => status::SUCCESS,
     };
-    unsafe { *(iosb as *mut nt_abi::IoStatusBlock) = nt_abi::IoStatusBlock { status: s as u32 as u64, information: 0 } };
+    unsafe { (iosb as *mut nt_abi::IoStatusBlock).write_unaligned(nt_abi::IoStatusBlock { status: s as u32 as u64, information: 0 }) };
     s
 }
 
@@ -259,6 +323,10 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
     if !allows(proc, section, view_access(protect)) {
         return status::ACCESS_DENIED;
     }
+    if sec.image.is_some() {
+        crate::serial_println!("[NT] pid {}: a view of an image's section isn't implemented", proc.pid);
+        return STATUS_NOT_SUPPORTED;
+    }
     if !fits(sec.page_protection, protect) {
         return status::SECTION_PROTECTION;
     }
@@ -288,8 +356,8 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
     match mapped {
         Ok(base) => {
             unsafe {
-                *(base_ptr as *mut u64) = base;
-                *(size_ptr as *mut u64) = size;
+                (base_ptr as *mut u64).write_unaligned(base);
+                (size_ptr as *mut u64).write_unaligned(size);
             }
             status::SUCCESS
         }
@@ -341,9 +409,8 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
             if !ptr_ok(at, n) {
                 return false;
             }
-            let mapper = unsafe { crate::mm::memory::get_mapper() };
-            let Some(phys) = mapper.translate_addr(VirtAddr::new(at)) else { return false };
-            let dst = (crate::mm::memory::get_phys_mem_offset().as_u64() + phys.as_u64()) as *mut u8;
+            let Some(phys) = crate::nt::demand::for_writing(at) else { return false };
+            let dst = (crate::mm::memory::get_phys_mem_offset().as_u64() + phys) as *mut u8;
             unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), dst, n) };
             true
         });
@@ -354,7 +421,7 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
         done += n as u64;
     }
     if ptr_ok(written_out, 8) {
-        unsafe { *(written_out as *mut u64) = done };
+        unsafe { (written_out as *mut u64).write_unaligned(done) };
     }
     result
 }

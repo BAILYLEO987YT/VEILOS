@@ -29,6 +29,10 @@ IMP U8 *MapViewOfFile(H, U32, U32, U32, U64);
 IMP int FlushViewOfFile(const void *, U64);
 IMP int UnmapViewOfFile(const void *);
 IMP int VirtualProtect(void *, U64, U32, U32 *);
+IMP int WriteProcessMemory(H, void *, const void *, U64, U64 *);
+IMP int ReadProcessMemory(H, const void *, void *, U64, U64 *);
+IMP H GetModuleHandleW(const W *);
+IMP void *GetProcAddress(H, const char *);
 IMP U32 GetEnvironmentVariableW(const W *, W *, U32);
 IMP U32 GetModuleFileNameW(H, W *, U32);
 IMP W *GetCommandLineW(void);
@@ -115,6 +119,10 @@ static void files(void) {
     check("a copy is its own", c[30] == 'H' && r[30] == 'a' && at(f, 30, 'a'), r[30]);
 
     check("no writing by a mapping to read", !MapViewOfFile(ro, WRITE, 0, 0, 0) && GetLastError() == 5, GetLastError());
+    U64 n;
+    check("nor by writing to this process", !WriteProcessMemory((H)-1, (void *)(r + 50), "x", 1, &n) && r[50] == 'a' && at(f, 50, 'a'), r[50]);
+    check("one to write takes that", WriteProcessMemory((H)-1, (void *)(w + 60), "x", 1, &n) && r[60] == 'x', r[60]);
+    check("a copy keeps it", WriteProcessMemory((H)-1, (void *)(c + 70), "x", 1, &n) && c[70] == 'x' && r[70] == 'a', r[70]);
     U32 old;
     check("nor by changing the view", !VirtualProtect((void *)r, 1, 4, &old), 0);
     check("a mapping to read isn't longer than its file", !CreateFileMappingW(g, 0, 2, 0, 9000, 0) && GetLastError() == 8, GetLastError());
@@ -147,11 +155,25 @@ static void files(void) {
     CloseHandle(f);
 }
 
+// A DLL's code is in memory once for every program: one that writes to it (as
+// Chrome's sandbox does, to system calls) gets its own.
+static U64 code_at(void) {
+    U64 b = 0;
+    void *p = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryTimer");
+    return ReadProcessMemory((H)-1, p, &b, 8, 0) ? b : 0;
+}
+static int writes_code(void) {
+    U64 n, to = 0xCCCCCCCCCCCCCCCC;
+    void *p = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryTimer");
+    return WriteProcessMemory((H)-1, p, &to, 8, &n) && code_at() == to;
+}
+
 static void processes(void) {
     H f = CreateFileW(path, 0xC0000000, 7, 0, 2, 0x80, 0);
     H map = CreateFileMappingW(f, 0, 4, 0, 8192, L"view1-map");
     volatile U8 *v = MapViewOfFile(map, WRITE, 0, 0, 0);
     v[4096] = 1;
+    U64 before = code_at();
     static W line[400], self[300];
     GetModuleFileNameW(0, self, 300);
     W *p = join(join(line, L"view1 child "), path);
@@ -162,11 +184,13 @@ static void processes(void) {
     WaitForSingleObject((H)pi[0], 30000);
     GetExitCodeProcess((H)pi[0], &code);
     check("sees and changes the same pages", code == 0 && v[4096] == 2 && v[1] == 3, (U64)code << 16 | v[4096] << 8 | v[1]);
+    check("a DLL it wrote to is as it was here", before && code_at() == before, code_at());
     UnmapViewOfFile((void *)v), CloseHandle(map), CloseHandle(f);
 }
 static int child(const W *name) {
     H named = OpenFileMappingW(WRITE | READ, 0, L"view1-map");
     volatile U8 *v = named ? MapViewOfFile(named, WRITE, 0, 0, 0) : 0;
+    if (!writes_code()) return 3;
     if (!v || v[4096] != 1) return 1;
     v[4096] = 2;
     // And by the file, not the name.

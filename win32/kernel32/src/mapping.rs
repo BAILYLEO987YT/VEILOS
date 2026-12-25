@@ -7,7 +7,7 @@ use nt_abi::status;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn NtCreateSection(out: *mut Handle, access: u32, attrs: *const u8, size: *const i64, protect: u32, alloc: u32, file: Handle) -> i32;
+    pub(crate) fn NtCreateSection(out: *mut Handle, access: u32, attrs: *const u8, size: *const i64, protect: u32, alloc: u32, file: Handle) -> i32;
     fn NtOpenSection(out: *mut Handle, access: u32, attrs: *const u8) -> i32;
     fn NtMapViewOfSection(section: Handle, process: Handle, base: *mut usize, zero_bits: usize, commit: usize, offset: *const i64, size: *mut usize, inherit: u32, alloc: u32, protect: u32) -> i32;
     fn NtFlushVirtualMemory(process: Handle, base: *mut usize, size: *mut usize, iosb: *mut nt_abi::IoStatusBlock) -> i32;

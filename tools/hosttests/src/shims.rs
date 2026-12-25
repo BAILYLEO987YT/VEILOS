@@ -31,6 +31,7 @@ pub fn log(a: core::fmt::Arguments) {
 }
 
 pub mod arch {
+    pub use crate::usercopy;
     pub mod smp {
         pub static CPU_ONLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         pub fn cpu_index() -> usize {
@@ -144,6 +145,10 @@ pub mod mm {
         }
         pub fn get_phys_mem_offset() -> PhysOffset {
             PhysOffset
+        }
+        /// The callers here pass their own buffers.
+        pub fn user_ptr_ok(p: u64, len: usize) -> bool {
+            p != 0 && len != 0
         }
         pub struct DmaRegion;
         impl DmaRegion {

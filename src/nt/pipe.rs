@@ -277,6 +277,9 @@ struct Named {
     quotas: [usize; 2],
     /// WaitNamedPipe's default, in milliseconds.
     timeout_ms: u64,
+    /// Who may connect to it, or make another instance (a sandbox is held to
+    /// it: security/token.rs).
+    security: crate::security::token::Descriptor,
     instances: Mutex<Vec<Weak<Instance>>>,
 }
 
@@ -345,6 +348,11 @@ pub struct PipeEnd {
 }
 
 impl PipeEnd {
+    /// The pipe's name (none if it's an anonymous one).
+    pub fn name(&self) -> &str {
+        &self.named.name
+    }
+
     fn conn(&self) -> Arc<Conn> {
         match (&self.client, &self.instance) {
             (Some(c), _) => c.clone(),
@@ -713,7 +721,7 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
     if !ptr_ok(args, core::mem::size_of::<np::PipeCreate>()) || !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let c = unsafe { *(args as *const np::PipeCreate) };
+    let c = unsafe { (args as *const np::PipeCreate).read_unaligned() };
     let name = if c.name == 0 {
         String::new()
     } else {
@@ -721,6 +729,13 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
             Some(n) => n,
             None => return status::ACCESS_VIOLATION,
         }
+    };
+    if c.folder != 0 && !matches!(crate::nt::process::object(proc, c.folder), Some(KernelObjectRef::PipeFolder)) {
+        return status::OBJECT_TYPE_MISMATCH;
+    }
+    let security = match crate::security::token::descriptor_for_new(proc, c.security) {
+        Ok(d) => d,
+        Err(s) => return s,
     };
     let (inbound, outbound) = (c.share & 2 != 0, c.share & 1 != 0);
     let messages = c.message_type != 0;
@@ -736,6 +751,10 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
             if c.disposition == nf::CREATE || n.inbound != inbound || n.outbound != outbound || n.messages != messages {
                 return status::ACCESS_DENIED;
             }
+            // (FILE_CREATE_PIPE_INSTANCE.)
+            if let Err(s) = allowed(proc, &n, 4) {
+                return s;
+            }
             if n.count() >= n.max_instances {
                 return status::INSTANCE_NOT_AVAILABLE;
             }
@@ -750,6 +769,7 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
                 outbound,
                 max_instances: c.max_instances,
                 quotas,
+                security,
                 timeout_ms: (c.timeout as i64).unsigned_abs() / 10_000,
                 instances: Mutex::new(Vec::new()),
             });
@@ -778,17 +798,85 @@ fn client_access(named: &Named, how: u64) -> Result<(u32, u32), NtStatus> {
     Ok((access, options))
 }
 
+/// A sandbox's opening of a pipe by name, by the pipe's descriptor.
+fn allowed(proc: &Process, named: &Named, access: u32) -> Result<(), NtStatus> {
+    use crate::security::token::{may_open, Rights};
+    may_open(proc, &named.security, Rights::FILE, access, &named.name)
+}
+
 /// CreateFile on a pipe's name.
 fn open(proc: &Process, name: u64, out: u64, how: u64) -> NtStatus {
+    match crate::nt::ipc::read_name(name) {
+        Some(name) => open_named(proc, &name, out, how),
+        None => status::ACCESS_VIOLATION,
+    }
+}
+
+/// NtCreateFile and NtOpenFile by a name under `root` (0: none) that isn't a
+/// file's: a pipe's client end, the folder all pipes are in, a nameless pipe
+/// through its server's handle, or the NUL device. None: none of them.
+pub fn open_by_name(proc: &Process, root: u64, name: &str, out: u64, access: u32, options: u32) -> Option<NtStatus> {
+    const FOLDER: &str = "\\Device\\NamedPipe\\";
+    let how = access as u64 | (options as u64) << 32;
+    let give = |object, access| {
+        let h = proc.handles.lock().allocate_ref(object, access, 0);
+        if !crate::arch::usercopy::put(out, h as u64) {
+            proc.close_handle(h);
+            return status::ACCESS_VIOLATION;
+        }
+        status::SUCCESS
+    };
+    let under = |folder: &str| name.get(..folder.len()).filter(|p| p.eq_ignore_ascii_case(folder)).map(|p| &name[p.len()..]);
+    if root != 0 {
+        return match crate::nt::process::object(proc, root) {
+            Some(KernelObjectRef::PipeFolder) if name.is_empty() => Some(give(KernelObjectRef::PipeFolder, 0x0012_0089)),
+            Some(KernelObjectRef::PipeFolder) => Some(open_named(proc, &alloc::format!("{}{}", PREFIX, name), out, how)),
+            Some(KernelObjectRef::Pipe(_)) if name.is_empty() => Some(open_client_of(proc, root, out, how)),
+            _ => None,
+        };
+    }
+    if name.eq_ignore_ascii_case("\\Device\\Null") {
+        return Some(give(KernelObjectRef::Null, 0x0012_019F));
+    }
+    match under(FOLDER).or_else(|| under("\\??\\pipe\\"))? {
+        "" => Some(give(KernelObjectRef::PipeFolder, 0x0012_0089)),
+        pipe => Some(open_named(proc, &alloc::format!("{}{}", PREFIX, pipe), out, how)),
+    }
+}
+
+/// How every pipe's name begins, as it's kept.
+const PREFIX: &str = "\\\\.\\pipe\\";
+
+/// A client's end of the nameless pipe whose server's end is `h`.
+fn open_client_of(proc: &Process, h: u64, out: u64, how: u64) -> NtStatus {
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let Some(name) = crate::nt::ipc::read_name(name) else { return status::ACCESS_VIOLATION };
-    let Some(named) = find(&name) else { return status::OBJECT_NAME_NOT_FOUND };
+    // (INVALID_HANDLE: it's no pipe's handle.)
+    let Ok(server) = end_of(proc, h) else { return status::INVALID_HANDLE };
+    let Some(instance) = &server.instance else { return status::INVALID_PARAMETER };
+    let (access, options) = match client_access(&server.named, how) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    match connect(&server.named, instance, proc.pid, access, options) {
+        Some(end) => put_end(proc, end, out),
+        None => status::PIPE_NOT_AVAILABLE,
+    }
+}
+
+fn open_named(proc: &Process, name: &str, out: u64, how: u64) -> NtStatus {
+    if !ptr_ok(out, 8) {
+        return status::ACCESS_VIOLATION;
+    }
+    let Some(named) = find(name) else { return status::OBJECT_NAME_NOT_FOUND };
     let (access, options) = match client_access(&named, how) {
         Ok(a) => a,
         Err(s) => return s,
     };
+    if let Err(s) = allowed(proc, &named, access) {
+        return s;
+    }
     for i in named.all() {
         if let Some(end) = connect(&named, &i, proc.pid, access, options) {
             return put_end(proc, end, out);
@@ -840,6 +928,7 @@ pub fn create_anonymous(proc: &Process, read_out: u64, write_out: u64, size: u64
         outbound: false,
         max_instances: 1,
         quotas,
+        security: Default::default(),
         timeout_ms: 0,
         instances: Mutex::new(Vec::new()),
     });
@@ -871,28 +960,13 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             Some(name) => wait_for_instance(&name, b),
             None => status::ACCESS_VIOLATION,
         },
-        np::OPEN_CLIENT_OF => {
-            if !ptr_ok(b, 8) {
-                return status::ACCESS_VIOLATION;
-            }
-            // (INVALID_HANDLE tells ntdll it's no pipe's handle.)
-            let Ok(server) = end_of(proc, a) else { return status::INVALID_HANDLE };
-            let Some(instance) = &server.instance else { return status::INVALID_PARAMETER };
-            let (access, options) = match client_access(&server.named, c) {
-                Ok(a) => a,
-                Err(s) => return s,
-            };
-            match connect(&server.named, instance, proc.pid, access, options) {
-                Some(end) => put_end(proc, end, b),
-                None => status::PIPE_NOT_AVAILABLE,
-            }
-        }
+        np::OPEN_CLIENT_OF => open_client_of(proc, a, b, c),
         np::NUL => {
             if !ptr_ok(a, 8) {
                 return status::ACCESS_VIOLATION;
             }
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Null, 0x0012_019F, 0);
-            unsafe { *(a as *mut u64) = h as u64 };
+            unsafe { (a as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         // Redirected or not: its input (CONIN$) or active screen buffer (CONOUT$).
@@ -903,7 +977,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             let Some(console) = proc.current_console() else { return status::INVALID_HANDLE };
             let object = if b == 1 { KernelObjectRef::ConsoleBuffer(console.active()) } else { KernelObjectRef::Console(console) };
             let h = proc.handles.lock().allocate_ref(object, 0x0012_019F, 0);
-            unsafe { *(a as *mut u64) = h as u64 };
+            unsafe { (a as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         np::PROCESS_ID => {
@@ -916,7 +990,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                     if pid == 0 {
                         return status::PIPE_DISCONNECTED;
                     }
-                    unsafe { *(b as *mut u32) = pid };
+                    unsafe { (b as *mut u32).write_unaligned(pid) };
                     status::SUCCESS
                 }
                 Err(s) => s,
@@ -1184,7 +1258,7 @@ pub fn set_modes(end: &PipeEnd, iosb: u64, info: u64, length: usize) -> NtStatus
     if length < 8 || !ptr_ok(info, 8) {
         return status::INVALID_PARAMETER;
     }
-    let (whole, no_wait) = unsafe { (*(info as *const u32), *((info + 4) as *const u32)) };
+    let (whole, no_wait) = unsafe { ((info as *const u32).read_unaligned(), ((info + 4) as *const u32).read_unaligned()) };
     if whole > 1 || no_wait > 1 || (whole == 1 && !end.named.messages) {
         return status::INVALID_PARAMETER;
     }
