@@ -12,6 +12,7 @@ use crate::{check, Bool, Handle};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn NtOpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> NtStatus;
     fn NtCreateLowBoxToken(out: *mut Handle, token: Handle, access: u32, attributes: *const u8, package: *const u8, count: u32, capabilities: *const u8, handles: u32, list: *const Handle) -> NtStatus;
 }
 
@@ -112,9 +113,19 @@ pub unsafe extern "system" fn AppContainerUnregisterSid(sid: *const u8) -> i32 {
 /// `token` (0: this process's) for the container `what` (SECURITY_CAPABILITIES)
 /// says.
 pub(crate) unsafe fn boxed(token: Handle, what: *const u8, out: *mut Handle) -> NtStatus {
-    const OWN: Handle = -4i64 as Handle;
+    const TOKEN_DUPLICATE: u32 = 2;
+    if token == 0 {
+        let mut own = 0;
+        let s = unsafe { NtOpenProcessToken(crate::CURRENT_PROCESS, TOKEN_DUPLICATE, &mut own) };
+        if s != 0 {
+            return s;
+        }
+        let s = unsafe { boxed(own, what, out) };
+        unsafe { crate::NtClose(own) };
+        return s;
+    }
     let c = unsafe { read_unaligned(what as *const Capabilities) };
-    unsafe { NtCreateLowBoxToken(out, if token == 0 { OWN } else { token }, MAXIMUM_ALLOWED, null(), c.package, c.count, c.capabilities, 0, null()) }
+    unsafe { NtCreateLowBoxToken(out, token, MAXIMUM_ALLOWED, null(), c.package, c.count, c.capabilities, 0, null()) }
 }
 
 /// CreateAppContainerToken(token, SECURITY_CAPABILITIES*, out*).

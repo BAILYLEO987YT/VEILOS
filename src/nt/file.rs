@@ -834,7 +834,17 @@ fn open_or_create(proc: &crate::sched::process::Process, out: u64, access: u32, 
         }
         // Who owns it (security::access): opening at all needs read,
         // creating or writing write, deleting delete.
-        let ops = [(true, Op::Read), (creates || writes, Op::Write), (deletes, Op::Delete)];
+        // Opening it only to see or change who may use it doesn't (the one
+        // whose it is always may), but by the account's rules.
+        const ABOUT: u32 = 0x1E_0000; // READ_CONTROL, WRITE_DAC, WRITE_OWNER, SYNCHRONIZE
+        let reads = creates || access & !ABOUT != 0;
+        if !reads && !may_access(process_actor(proc), &path, Op::Read) {
+            return status::ACCESS_DENIED;
+        }
+        if let Err(s) = crate::security::token::may_see_list(proc, &path, access) {
+            return s;
+        }
+        let ops = [(reads, Op::Read), (creates || writes, Op::Write), (deletes, Op::Delete)];
         for (needed, op) in ops {
             if needed {
                 if let Err(s) = require_access(proc, &path, op) {

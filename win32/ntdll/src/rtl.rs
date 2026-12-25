@@ -597,15 +597,3 @@ pub extern "system" fn RtlGrowFunctionTable(_table: u64, _count: u32) {}
 
 #[no_mangle]
 pub extern "system" fn RtlDeleteGrowableFunctionTable(_table: u64) {}
-
-/// Security descriptors aren't kept.
-
-#[no_mangle]
-pub extern "system" fn NtQuerySecurityObject(_h: u64, _info: u32, _sd: *mut u8, _length: u32, _ret: *mut u32) -> NtStatus {
-    status::NOT_IMPLEMENTED
-}
-
-#[no_mangle]
-pub extern "system" fn NtSetSecurityObject(_h: u64, _info: u32, _sd: *const u8) -> NtStatus {
-    status::SUCCESS // accepted; nothing enforces security descriptors
-}

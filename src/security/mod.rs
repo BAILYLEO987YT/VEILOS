@@ -6,6 +6,7 @@ pub mod capability;
 pub mod credentials;
 pub mod encryption;
 pub mod entropy;
+pub mod file_acl;
 pub mod kept;
 pub mod mitigation;
 pub mod mode;

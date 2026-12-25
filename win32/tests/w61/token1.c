@@ -8,6 +8,7 @@ typedef unsigned long long U64;
 typedef long long I64;
 typedef unsigned int U32;
 typedef unsigned short W;
+typedef unsigned short U16;
 typedef unsigned char U8;
 typedef void *H;
 #define IMP __declspec(dllimport)
@@ -60,6 +61,8 @@ IMP int RevertToSelf(void);
 IMP int ImpersonateLoggedOnUser(H);
 IMP int IsTokenRestricted(H);
 IMP int CheckTokenMembership(H, void *, int *);
+IMP int GetKernelObjectSecurity(H, U32, void *, U32, U32 *);
+IMP int SetKernelObjectSecurity(H, U32, void *);
 IMP int AccessCheck(void *, H, U32, void *, void *, U32 *, U32 *, int *);
 IMP int ConvertStringSecurityDescriptorToSecurityDescriptorW(const W *, U32, void **, U32 *);
 IMP int RegCreateKeyExW(H, const W *, U32, W *, U32, U32, void *, H *, U32 *);
@@ -254,7 +257,7 @@ static U32 finish(Started *s) {
 
 // What the parent tells its children: ids, and handles they inherit.
 static U32 parent, parent_thread;
-static H readable, waitable, limited, secret_at;
+static H readable, waitable, limited, secret_at, handed;
 
 // -----| the children |-----
 
@@ -304,8 +307,11 @@ static void locked(void) {
     check("use its token", !OpenProcessToken(limited, 0xF01FF, &h), 0);
 
     // By its own token.
-    H token, other;
-    check("its own token", OpenProcessToken(ME, 0xF01FF, &token), GetLastError());
+    // (Its list has the user and their session, which it's neither of.)
+    H token = handed, other;
+    check("open its own token", !OpenProcessToken(ME, 0xF01FF, &h) && GetLastError() == 5, GetLastError());
+    check("... to look", !OpenProcessToken(ME, 8, &h) && GetLastError() == 5, GetLastError());
+    check("a token like it, that it was given", DuplicateTokenEx(token, 0xF01FF, 0, 0, 1, &other), GetLastError());
     check("... is restricted", IsTokenRestricted(token), 0);
     U32 level = level_of(token);
     check("raise its level", !set_level(token, 0x2000) || level_of(token) <= level, level_of(token));
@@ -433,7 +439,7 @@ void start_(void) {
     if (mode) {
         c++;
         parent = number(&c); parent_thread = number(&c);
-        readable = (H)number(&c); waitable = (H)number(&c); limited = (H)number(&c); secret_at = (H)number(&c);
+        readable = (H)number(&c); waitable = (H)number(&c); limited = (H)number(&c); secret_at = (H)number(&c); handed = (H)number(&c);
         switch (mode) {
             case 'l': who = "locked"; locked(); break;
             case 'w': who = "low"; low(); break;
@@ -503,6 +509,29 @@ void start_(void) {
     access_checks(imp);
     check("a primary token can't be put on a thread", !SetThreadToken(0, token) && GetLastError() == 1349, GetLastError());
 
+    // Who may open a token: what its list says, its own process or not.
+    H listed, opened; U32 length;
+    DuplicateTokenEx(token, 0xF01FF, 0, 2, 2, &listed);
+    check("a token on this thread", SetThreadToken(0, listed), GetLastError());
+    check("... is opened", OpenThreadToken(GetCurrentThread(), 0xF01FF, 1, &opened), GetLastError());
+    static const struct { const W *list; U32 may, not_; } LISTS[] = {{L"D:(A;;0x8;;;WD)", 0x8, 0xC}, {L"D:(D;;0x2;;;WD)(A;;GA;;;WD)", 0xC, 0x2}, {L"D:", 0x20000, 0x8}};
+    for (int i = 0; i < 3; i++) {
+        void *list;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(LISTS[i].list, 1, &list, 0);
+        check("set a token's list", SetKernelObjectSecurity(listed, 4, list), GetLastError());
+        check("... it's kept", GetKernelObjectSecurity(listed, 4, buffer, sizeof buffer, &length) && ((U16 *)((U8 *)buffer + ((U32 *)buffer)[4]))[2] == (i == 2 ? 0 : i + 1), GetLastError());
+        check("... what it allows", OpenThreadToken(GetCurrentThread(), LISTS[i].may, 1, &opened), GetLastError());
+        check("... and doesn't", !OpenThreadToken(GetCurrentThread(), LISTS[i].not_, 1, &opened) && GetLastError() == 5, GetLastError());
+    }
+    H looking;
+    OpenProcessToken(ME, 8, &looking);
+    void *open_list;
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)", 1, &open_list, 0);
+    check("set it by a handle for looking", !SetKernelObjectSecurity(looking, 4, open_list) && GetLastError() == 5, GetLastError());
+    RevertToSelf();
+    check("a copy by the process's pseudo-handle", !DuplicateTokenEx((H)-4, 0xF01FF, 0, 2, 2, &opened) && GetLastError() == 5, GetLastError());
+    check("... which is for looking", info((H)-4, 1) != 0, GetLastError());
+
     // The lesser ones.
     H lock, lower, less, first, first_imp, other;
     Group none = {&nobody, 0, 0}, some[4] = {{&world, 0, 0}, {&users, 0, 0}, {&restricted, 0, 0}, {kept[logon], 0, 0}};
@@ -533,14 +562,16 @@ void start_(void) {
     H file = CreateFileW(SECRET, 0x80000000, 7, inherit, 3, 0, 0), wait, look;
     check("a handle for reading", file != BAD, GetLastError());
     check("one for waiting", DuplicateHandle(ME, event, ME, &wait, 0x100000, 1, 0), GetLastError());
+    H lent;
+    check("the locked one's token", DuplicateHandle(ME, lock, ME, &lent, 0, 1, 2), GetLastError());
     check("one for looking", DuplicateHandle(ME, ME, ME, &look, 0x1000, 1, 0), GetLastError());
     static const struct { W mode; int which; U32 flags; const char *name; } CHILDREN[] = {{'l', 0, 0x4, "locked"}, {'w', 1, 0, "low"}, {'g', 2, 0, "limited"}, {'s', 0, 0x4, "warm"}, {'d', 3, 0, "denied"}};
     H tokens[4] = {lock, lower, less, other};
     for (int i = 0; i < 5; i++) {
         W args[200], *q = args;
         *q++ = CHILDREN[i].mode;
-        U64 v[6] = {GetCurrentProcessId(), GetCurrentThreadId(), (U64)file, (U64)wait, (U64)look, (U64)secret};
-        for (int k = 0; k < 6; k++) { *q++ = ' '; q = decimal(q, v[k]); }
+        U64 v[7] = {GetCurrentProcessId(), GetCurrentThreadId(), (U64)file, (U64)wait, (U64)look, (U64)secret, (U64)lent};
+        for (int k = 0; k < 7; k++) { *q++ = ' '; q = decimal(q, v[k]); }
         Started s;
         who = CHILDREN[i].name;
         // (Handles this one has and the children don't need go to them too, as

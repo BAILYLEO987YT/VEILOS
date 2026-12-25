@@ -194,9 +194,9 @@ fn norm(path: &str) -> String {
 }
 
 /// A path to look the table's entries up by.
-struct Place {
+pub(super) struct Place {
     /// As `norm` has it.
-    path: String,
+    pub(super) path: String,
     /// What to compare instead, on a volume that ignores the case of more
     /// than ASCII letters (vfs::case_key). Entries are kept as `norm` has
     /// them, and folded only to compare: their volume may not be there.
@@ -204,7 +204,7 @@ struct Place {
 }
 
 impl Place {
-    fn of(path: &str) -> Place {
+    pub(super) fn of(path: &str) -> Place {
         let path = norm(path);
         let key = crate::fs::vfs::VFS.case_key(&path);
         Place { path, key }
@@ -220,7 +220,7 @@ impl Place {
     }
 
     /// Is this place the entry's, or inside it?
-    fn inside(&self, entry: &str) -> bool {
+    pub(super) fn inside(&self, entry: &str) -> bool {
         match self.key {
             None => under(&self.path, entry),
             Some(_) => under(self.mine(), &self.theirs(entry)),
@@ -228,14 +228,14 @@ impl Place {
     }
 
     /// Is the entry's path this place, or inside it?
-    fn holds(&self, entry: &str) -> bool {
+    pub(super) fn holds(&self, entry: &str) -> bool {
         match self.key {
             None => under(entry, &self.path),
             Some(_) => under(&self.theirs(entry), self.mine()),
         }
     }
 
-    fn is(&self, entry: &str) -> bool {
+    pub(super) fn is(&self, entry: &str) -> bool {
         match self.key {
             None => self.path == entry,
             Some(_) => self.mine() == self.theirs(entry),
@@ -377,6 +377,7 @@ impl Owners {
 
 /// Load (or make) the ownership table. After users::init.
 pub fn init() {
+    crate::security::file_acl::init();
     let mut o = OWNERS.lock();
     o.load();
     // Tables made before the mesh's shared folder existed: mark it shared
@@ -678,6 +679,7 @@ pub fn note_created(uid: u32, path: &str) {
 
 /// A file or folder was deleted: drop its entries (and those under it).
 pub fn note_deleted(path: &str) {
+    crate::security::file_acl::deleted(path);
     let at = Place::of(path);
     let mut o = OWNERS.lock();
     if !o.loaded {
@@ -703,6 +705,7 @@ pub fn set_default_owner(uid: u32) {
 
 /// A file or folder was renamed: its entries (and those under it) follow.
 pub fn note_renamed(from: &str, to: &str) {
+    crate::security::file_acl::renamed(from, to);
     let (at, t) = (Place::of(from), norm(to));
     let depth = at.path.matches('/').count();
     let mut o = OWNERS.lock();

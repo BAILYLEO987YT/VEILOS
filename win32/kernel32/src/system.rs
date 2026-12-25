@@ -703,12 +703,6 @@ pub unsafe extern "system" fn ApiSetQueryApiSetPresence(_name: *const u8, presen
 
 // -----| security, debugging, topology: simple answers |-----
 
-#[no_mangle]
-pub extern "system" fn GetFileSecurityW(_name: *const u16, _info: u32, _sd: *mut u8, _len: u32, _needed: *mut u32) -> Bool {
-    crate::SetLastError(ERROR_NOT_SUPPORTED);
-    0
-}
-
 /// Every process is in the one processor group, group 0.
 #[no_mangle]
 pub unsafe extern "system" fn GetProcessGroupAffinity(_process: Handle, count: *mut u16, groups: *mut u16) -> Bool {

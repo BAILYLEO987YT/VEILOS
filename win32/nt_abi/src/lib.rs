@@ -649,7 +649,11 @@ pub mod sys {
     /// NtCreateLowBoxToken(out*, token, access, attributes*, package_sid,
     /// capability_count, capabilities*, handle_count, handles*).
     pub const NT_CREATE_LOW_BOX_TOKEN: u32 = BASE + 154;
-    pub const END: u32 = BASE + 155;
+    /// NtQuerySecurityObject(file or token, information, descriptor*, length, needed*).
+    pub const NT_QUERY_SECURITY_OBJECT: u32 = BASE + 155;
+    /// NtSetSecurityObject(file or token, information, descriptor*).
+    pub const NT_SET_SECURITY_OBJECT: u32 = BASE + 156;
+    pub const END: u32 = BASE + 157;
 }
 
 /// VEIL_USER_SENT's ops: SendMessage to another process's window, and the

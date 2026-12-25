@@ -50,6 +50,7 @@ use crate::nt::objects::{KernelObjectRef, HANDLE_NO_INHERIT};
 use crate::nt::process::object;
 use crate::sched::process::Process;
 use crate::security::access::{Keeping, Op};
+use crate::security::file_acl;
 
 // -----| SIDs |-----
 
@@ -110,6 +111,8 @@ fn sid_in(b: &[u8]) -> Option<Sid> {
 
 const READ_CONTROL: u32 = 0x2_0000;
 const WRITE_DAC: u32 = 0x4_0000;
+const DELETE: u32 = 0x1_0000;
+const WRITE_OWNER: u32 = 0x8_0000;
 const ACCESS_SYSTEM_SECURITY: u32 = 0x100_0000;
 const MAXIMUM_ALLOWED: u32 = 0x200_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
@@ -321,6 +324,8 @@ pub struct Token {
     integrity: AtomicU32,
     /// An ACL, for what's made without a descriptor (None: anybody).
     default_dacl: Mutex<Option<Vec<u8>>>,
+    /// Who may open the token itself.
+    security: Mutex<Descriptor>,
 }
 
 fn acl(allowed: &[(Sid, u32)]) -> Vec<u8> {
@@ -351,6 +356,7 @@ impl Token {
             level: None,
             integrity: AtomicU32::new(MEDIUM),
             default_dacl: Mutex::new(Some(acl(&[(user(), GENERIC_ALL), (system(), GENERIC_ALL), (logon(), 0xA000_0000)]))),
+            security: Mutex::new(Descriptor::for_user()),
         })
     }
 
@@ -370,6 +376,7 @@ impl Token {
             level,
             integrity: AtomicU32::new(self.integrity()),
             default_dacl: Mutex::new(self.default_dacl.lock().clone()),
+            security: Mutex::new(self.security.lock().clone()),
         }
     }
 
@@ -462,6 +469,15 @@ impl Token {
         Ok(if wanted & MAXIMUM_ALLOWED != 0 { all } else { need })
     }
 
+    /// Who may open this token: as said of it, but it's never of a higher
+    /// level than what it allows, and lower ones don't look at it either.
+    fn descriptor(&self) -> Descriptor {
+        let mut d = self.security.lock().clone();
+        let (level, policy) = d.label.unwrap_or((MEDIUM, 0));
+        d.label = Some((level.min(self.integrity()), policy | NO_WRITE_UP | NO_READ_UP));
+        d
+    }
+
     /// The descriptor of something made with this token, and given none.
     pub fn default_descriptor(&self) -> Descriptor {
         let dacl = self.default_dacl.lock().as_ref().map(|a| dacl_of(a).unwrap_or_default());
@@ -500,7 +516,9 @@ pub fn start(process: &Process, given: Option<Arc<Token>>, parent: Option<&Proce
         (Some(t), _) => t,
         (None, Some(p)) => {
             let t = p.token.lock().clone();
-            Arc::new(t.copy(None))
+            let new = t.copy(None);
+            *new.security.lock() = effective(p).default_descriptor();
+            Arc::new(new)
         }
         (None, None) => Token::for_user(),
     };
@@ -523,40 +541,94 @@ pub fn refused(proc: &Process, what: &str) {
     }
 }
 
-/// What Windows would have on a file kept there, for one that the account may
-/// do `op` to already.
-fn file_descriptor(path: &str) -> Descriptor {
+/// What Windows would have on a file there to begin with, for one that the
+/// account may do `op` to already: its owner, and who's let in.
+fn begins_with(path: &str) -> (Sid, Vec<(Sid, u32)>) {
+    let f = Rights::FILE;
     let kept = crate::security::access::kept(path);
     let p = crate::fs::vfs::clean_path(path).to_ascii_lowercase();
-    let in_system = ["/system", "/fonts"].iter().any(|d| p.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
-    let f = Rights::FILE;
+    let in_system = ["/system", "/fonts", "/program files", "/program files (x86)"].iter().any(|d| p.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
+    let everybody = f.read | f.execute;
     match kept {
-        // C:\Windows: by containers too.
-        Keeping::System if in_system => {
-            let everybody = f.read | f.execute;
-            Descriptor::of(system(), &[(system(), GENERIC_ALL), (users(), everybody), (user(), GENERIC_ALL), (all_packages(), everybody), (all_restricted_packages(), everybody)])
+        // Read and run by everybody; C:\Windows and C:\Program Files by
+        // containers too.
+        Keeping::System => {
+            let mut list = alloc::vec![(system(), GENERIC_ALL), (users(), everybody), (user(), GENERIC_ALL)];
+            if in_system {
+                list.extend([(all_packages(), everybody), (all_restricted_packages(), everybody)]);
+            }
+            (system(), list)
         }
-        // C:\Program Files: read and run by everybody.
-        Keeping::System => Descriptor::of(system(), &[(system(), GENERIC_ALL), (users(), f.read | f.execute), (user(), GENERIC_ALL)]),
-        Keeping::Shared => Descriptor::of(system(), &[(system(), GENERIC_ALL), (authenticated(), f.read | f.write | f.execute | 0x1_0000)]),
-        Keeping::Private => Descriptor::of(user(), &[(user(), GENERIC_ALL), (system(), GENERIC_ALL)]),
+        // (Whose it is isn't known: the one who asks may as well be.)
+        Keeping::Shared => (user(), alloc::vec![(system(), GENERIC_ALL), (authenticated(), f.read | f.write | f.execute | DELETE)]),
+        Keeping::Private => (user(), alloc::vec![(user(), GENERIC_ALL), (system(), GENERIC_ALL)]),
     }
+}
+
+/// A file's or folder's list as Windows would show it: its owner, the entries
+/// (None: anybody may do anything), whether it's cut off from above, and its
+/// label.
+fn file_list(path: &str, folder: bool) -> (Sid, Option<Vec<file_acl::Entry>>, bool, Option<file_acl::Label>) {
+    let (owner, begins) = begins_with(path);
+    let set = file_acl::of(path, folder);
+    let label = set.as_ref().and_then(|l| l.label);
+    if set.as_ref().is_some_and(|l| l.open) {
+        return (owner, None, set.is_some_and(|l| l.cut_off), label);
+    }
+    let (mut list, add, cut_off) = set.map_or((Vec::new(), true, false), |l| (l.entries, l.begins, l.cut_off));
+    if add {
+        let flags = file_acl::FROM_ABOVE | if folder { file_acl::FOR_FILES | file_acl::FOR_FOLDERS } else { 0 };
+        list.extend(begins.into_iter().map(|(sid, mask)| file_acl::Entry { deny: false, flags, mask: Rights::FILE.map(mask), sid }));
+    }
+    (owner, Some(list), cut_off, label)
+}
+
+fn file_descriptor(path: &str, folder: bool) -> Descriptor {
+    let (owner, list, _, label) = file_list(path, folder);
+    let aces = |l: Vec<file_acl::Entry>| l.into_iter().filter(|e| e.flags & file_acl::ONLY_INSIDE == 0).map(|e| Ace { deny: e.deny, mask: e.mask, sid: e.sid }).collect();
+    let label = label.filter(|l| l.flags & file_acl::ONLY_INSIDE == 0).map(|l| (l.level, l.policy));
+    Descriptor { owner: Some(owner), dacl: list.map(aces), label }
 }
 
 /// `op` on the file at `path`, for the running thread (its account's rules
 /// have been asked already).
 pub fn may_file(proc: &Process, path: &str, op: Op) -> Result<(), NtStatus> {
-    let Some(token) = reduced(proc) else { return Ok(()) };
+    let token = effective(proc);
+    // What's to be asked of a file with no list of its own or from above has
+    // been: the account's rules.
+    if !token.reduced() && file_acl::of(path, false).is_none() {
+        return Ok(());
+    }
+    let folder = |p: &str| crate::fs::vfs::VFS.stat(p).is_some_and(|s| s.is_dir);
     let wanted = match op {
         Op::Read => Rights::FILE.read,
         Op::Write => Rights::FILE.write,
-        Op::Delete => 0x1_0000,
+        Op::Delete => DELETE,
     };
-    let r = token.check(&file_descriptor(path), Rights::FILE, wanted);
+    let mut r = token.check(&file_descriptor(path, folder(path)), Rights::FILE, wanted);
+    if r.is_err() && op == Op::Delete {
+        // Or the folder it's in lets what's inside be deleted.
+        const DELETE_CHILD: u32 = 0x40;
+        if let Some((dir, _)) = path.trim_end_matches('/').rsplit_once('/').filter(|(d, _)| !d.is_empty()) {
+            r = token.check(&file_descriptor(dir, true), Rights::FILE, DELETE_CHILD);
+        }
+    }
     if r.is_err() {
         refused(proc, &alloc::format!("{:?} {}", op, path));
     }
     r.map(|_| ())
+}
+
+/// Opening the file at `path` with what of `access` is about its list.
+pub fn may_see_list(proc: &Process, path: &str, access: u32) -> Result<(), NtStatus> {
+    let about = access & (READ_CONTROL | WRITE_DAC | WRITE_OWNER);
+    let token = effective(proc);
+    // (Read access brings READ_CONTROL with it: that's `may_file`'s.)
+    if about & !READ_CONTROL == 0 && access & 1 != 0 || about == 0 || !token.reduced() && file_acl::of(path, false).is_none() {
+        return Ok(());
+    }
+    let folder = crate::fs::vfs::VFS.stat(path).is_some_and(|s| s.is_dir);
+    token.check(&file_descriptor(path, folder), Rights::FILE, about).map(|_| ())
 }
 
 /// `may_file` for reading, by whichever process's call the running thread is
@@ -764,6 +836,8 @@ pub fn gate(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, _a3: u64) 
         sys::NT_CREATE_FILE | sys::NT_OPEN_FILE | sys::NT_SET_INFORMATION_FILE | sys::NT_QUERY_ATTRIBUTES_FILE
         | sys::NT_QUERY_FULL_ATTRIBUTES_FILE | sys::NT_DELETE_FILE
         | sys::VEIL_LOAD_DLL | sys::VEIL_CREATE_PROCESS => Ok(()),
+        // A file's or token's list by its handle: checked below.
+        sys::NT_QUERY_SECURITY_OBJECT | sys::NT_SET_SECURITY_OBJECT => Ok(()),
         // Processes and threads by number: nt/process.rs asks `open_process`.
         sys::NT_OPEN_PROCESS | sys::NT_OPEN_THREAD => Ok(()),
         // Named objects: nt/ipc.rs asks `may_open`.
@@ -884,9 +958,10 @@ const TOKEN_QUERY: u32 = 8;
 const TOKEN_ADJUST_DEFAULT: u32 = 0x80;
 
 /// The token `h` stands for, if it allows `need`: a handle, or the process's
-/// (-4), the thread's (-5) or whichever counts (-6).
+/// (-4), the thread's (-5) or whichever counts (-6), which are for looking.
 fn token_at(proc: &Process, h: u64, need: u32) -> Result<Arc<Token>, NtStatus> {
     match h as i64 {
+        -6..=-4 if need != TOKEN_QUERY => return Err(status::ACCESS_DENIED),
         -4 => return Ok(proc.token.lock().clone()),
         -5 => return crate::nt::process::current_thread(proc).and_then(|t| t.token.lock().clone()).ok_or(NO_TOKEN),
         -6 => return Ok(effective(proc)),
@@ -973,13 +1048,15 @@ pub fn call(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) ->
     let r = match id {
         sys::NT_OPEN_PROCESS_TOKEN => open_process_token(proc, a0, a1 as u32, 0, a2),
         sys::NT_OPEN_PROCESS_TOKEN_EX => open_process_token(proc, a0, a1 as u32, a2 as u32, a3),
-        sys::NT_OPEN_THREAD_TOKEN => open_thread_token(proc, a0, a1 as u32, 0, a3),
-        sys::NT_OPEN_THREAD_TOKEN_EX => open_thread_token(proc, a0, a1 as u32, a3 as u32, stack(4).unwrap_or(0)),
+        sys::NT_OPEN_THREAD_TOKEN => open_thread_token(proc, a0, a1 as u32, a2 as u8 != 0, 0, a3),
+        sys::NT_OPEN_THREAD_TOKEN_EX => open_thread_token(proc, a0, a1 as u32, a2 as u8 != 0, a3 as u32, stack(4).unwrap_or(0)),
         sys::NT_DUPLICATE_TOKEN => duplicate(proc, a0, a1 as u32, a2),
         sys::NT_FILTER_TOKEN => filter(proc, a0, a1 as u32, a2, a3),
         sys::NT_QUERY_INFORMATION_TOKEN => query(proc, a0, a1 as u32, a2, a3 as u32 as usize),
         sys::NT_SET_INFORMATION_TOKEN => set(proc, a0, a1 as u32, a2, a3 as u32 as usize),
         sys::NT_CREATE_LOW_BOX_TOKEN => low_box(proc, a0, a1, a2 as u32, a3),
+        sys::NT_QUERY_SECURITY_OBJECT => query_security(proc, a0, a1 as u32, a2, a3 as u32 as usize),
+        sys::NT_SET_SECURITY_OBJECT => set_security(proc, a0, a1 as u32, a2),
         sys::NT_ACCESS_CHECK => access_check(proc, a0, a1, a2 as u32, a3),
         _ => Err(status::NOT_IMPLEMENTED),
     };
@@ -989,20 +1066,25 @@ pub fn call(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) ->
 fn open_process_token(proc: &Arc<Process>, h: u64, access: u32, attributes: u32, out: u64) -> Result<(), NtStatus> {
     let Some(KernelObjectRef::Process(p)) = crate::nt::process::object_or_self(proc, h) else { return Err(status::INVALID_HANDLE) };
     handle_has(proc, h, 0x1400)?; // PROCESS_QUERY_INFORMATION, or _LIMITED_
-    if p.pid != proc.pid {
-        // By the same access list as the process: its session may look at a
-        // token, and do nothing with it.
-        open_process(proc, &p, Rights::TOKEN, access)?;
-    }
     let t = p.token.lock().clone();
+    let access = may_token(proc, &effective(proc), &t, access)?;
     give(proc, t, access, attributes, out)
 }
 
-fn open_thread_token(proc: &Arc<Process>, h: u64, access: u32, attributes: u32, out: u64) -> Result<(), NtStatus> {
+/// What `who` gets of token `t` when asking for `access`. (A process's own is
+/// no exception: its list may leave it out, as Chromium's sandbox has it.)
+fn may_token(proc: &Process, who: &Token, t: &Token, access: u32) -> Result<u32, NtStatus> {
+    who.check(&t.descriptor(), Rights::TOKEN, access).inspect_err(|_| refused(proc, "opening a token"))
+}
+
+/// `as_self`: asking as the process, whoever its thread acts for.
+fn open_thread_token(proc: &Arc<Process>, h: u64, access: u32, as_self: bool, attributes: u32, out: u64) -> Result<(), NtStatus> {
     write(out, 0u64)?;
     let Some(KernelObjectRef::Thread(t)) = crate::nt::process::object_or_self(proc, h) else { return Err(status::INVALID_HANDLE) };
     handle_has(proc, h, 0x840)?;
     let token = t.token.lock().clone().ok_or(NO_TOKEN)?;
+    let who = if as_self { proc.token.lock().clone() } else { effective(proc) };
+    let access = may_token(proc, &who, &token, access)?;
     give(proc, token, access, attributes, out)
 }
 
@@ -1011,9 +1093,10 @@ fn duplicate(proc: &Process, h: u64, access: u32, attributes: u64) -> Result<(),
     let (kind, out) = (stack(4).unwrap_or(0) as u32, stack(5).unwrap_or(0));
     let t = token_at(proc, h, TOKEN_DUPLICATE)?;
     // OBJECT_ATTRIBUTES: its flags, and SECURITY_QUALITY_OF_SERVICE's level.
-    let (mut flags, mut level) = (0, 0);
+    let (mut flags, mut level, mut given) = (0, 0, 0);
     if attributes != 0 {
         flags = read_u32(attributes + 24)?;
+        given = read_u64(attributes + 32)?;
         let service = read_u64(attributes + 40)?;
         if service != 0 {
             level = read_u32(service + 4)?;
@@ -1027,8 +1110,10 @@ fn duplicate(proc: &Process, h: u64, access: u32, attributes: u64) -> Result<(),
         _ => return Err(status::INVALID_PARAMETER),
     };
     // (DUPLICATE_SAME_ACCESS is spelt 0 here.)
-    let had = if (h as i64) < 0 { Rights::TOKEN.all } else { proc.handles.lock().access(h as u32).unwrap_or(0) };
-    give(proc, Arc::new(t.copy(level)), if access == 0 { had } else { access }, flags, out)
+    let had = proc.handles.lock().access(h as u32).unwrap_or(0);
+    let new = t.copy(level);
+    *new.security.lock() = descriptor_for_new(proc, given)?;
+    give(proc, Arc::new(new), if access == 0 { had } else { access }, flags, out)
 }
 
 /// NtFilterToken(token, flags, SIDs to disable*, privileges to delete*,
@@ -1076,7 +1161,8 @@ fn filter(proc: &Process, h: u64, flags: u32, disable: u64, delete: u64) -> Resu
     }
     // Everything a token's maker may do with it, but no more than it could with
     // the one it was made from.
-    let access = if (h as i64) < 0 { Rights::TOKEN.all } else { proc.handles.lock().access(h as u32).unwrap_or(0) };
+    let access = proc.handles.lock().access(h as u32).unwrap_or(0);
+    *t.security.lock() = descriptor_for_new(proc, 0)?;
     give(proc, Arc::new(t), access, 0, out)
 }
 
@@ -1111,11 +1197,210 @@ fn low_box(proc: &Process, out: u64, h: u64, access: u32, attributes: u64) -> Re
         None => alloc::vec![(user(), GENERIC_ALL), (system(), GENERIC_ALL)],
     };
     dacl.push((package.clone(), GENERIC_ALL));
+    // The token too: a process in a container may open its own.
+    let (inherit, given) = if attributes != 0 { (read_u32(attributes + 24)?, read_u64(attributes + 32)?) } else { (0, 0) };
+    let mut security = descriptor_for_new(proc, given)?;
+    if let Some(list) = security.dacl.as_mut().filter(|_| given == 0) {
+        list.push(Ace { deny: false, mask: Rights::TOKEN.all, sid: package.clone() });
+    }
+    t.security = Mutex::new(security);
     t.default_dacl = Mutex::new(Some(acl(&dacl)));
     t.integrity = AtomicU32::new(old.integrity().min(LOW));
     t.container = Some(Container { sid: package, capabilities, less: false, number: NUMBER.fetch_add(1, Ordering::Relaxed) });
-    let inherit = if attributes != 0 { read_u32(attributes + 24)? } else { 0 };
     give(proc, Arc::new(t), access, inherit, out)
+}
+
+const OWNER: u32 = 1;
+const GROUP: u32 = 2;
+const DACL: u32 = 4;
+const LABEL: u32 = 0x10;
+const SE_SACL_PRESENT: u16 = 0x10;
+const SE_DACL_PRESENT: u16 = 4;
+const SE_DACL_AUTO_INHERITED: u16 = 0x400;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const SE_SELF_RELATIVE: u16 = 0x8000;
+
+/// What has a list that can be told and changed.
+enum Listed {
+    /// By its path, and whether it's a folder.
+    File(alloc::string::String, bool),
+    Token(Arc<Token>),
+}
+
+/// The file, folder or token `h` is, by a handle that allows `need`.
+fn listed(proc: &Process, h: u64, need: u32) -> Result<Listed, NtStatus> {
+    match object(proc, h) {
+        Some(KernelObjectRef::File(f)) => handle_has(proc, h, need).map(|_| Listed::File(f.current_path(), f.shared().is_none())),
+        Some(KernelObjectRef::Token(t)) => handle_has(proc, h, need).map(|_| Listed::Token(t)),
+        // Other objects' lists are given as they're made, and aren't told or
+        // changed later (but a window station's and desktop's: nt/winsta.rs).
+        Some(_) => Err(status::NOT_SUPPORTED),
+        None => Err(status::INVALID_HANDLE),
+    }
+}
+
+/// NtQuerySecurityObject(file or token, information, descriptor*, length, needed*).
+fn query_security(proc: &Process, h: u64, info: u32, out: u64, length: usize) -> Result<(), NtStatus> {
+    let needed = stack(4).unwrap_or(0);
+    let mut control = SE_SELF_RELATIVE;
+    let (owner, list, cut_off, label) = match listed(proc, h, READ_CONTROL)? {
+        Listed::File(path, folder) => {
+            if info & DACL != 0 {
+                control |= SE_DACL_AUTO_INHERITED;
+            }
+            file_list(&path, folder)
+        }
+        Listed::Token(t) => {
+            let d = t.descriptor();
+            let list = d.dacl.map(|l| l.into_iter().map(|a| file_acl::Entry { deny: a.deny, flags: 0, mask: Rights::TOKEN.map(a.mask), sid: a.sid }).collect());
+            (d.owner.unwrap_or_else(user), list, false, d.label.map(|(level, policy)| file_acl::Label { flags: 0, policy, level }))
+        }
+    };
+    let mut b = alloc::vec![0u8; 20];
+    b[0] = 1;
+    let part = |b: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+        let to = b.len() as u32;
+        b[at..at + 4].copy_from_slice(&to.to_le_bytes());
+        b.extend_from_slice(bytes);
+    };
+    if info & OWNER != 0 {
+        part(&mut b, 4, &owner);
+    }
+    if info & GROUP != 0 {
+        part(&mut b, 8, &primary_group());
+    }
+    if info & DACL != 0 {
+        control |= SE_DACL_PRESENT | if cut_off { SE_DACL_PROTECTED } else { 0 };
+        if let Some(list) = list {
+            let mut acl = alloc::vec![2u8, 0, 0, 0];
+            acl.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for e in &list {
+                acl.extend_from_slice(&[e.deny as u8, e.flags]);
+                acl.extend_from_slice(&(8 + e.sid.len() as u16).to_le_bytes());
+                acl.extend_from_slice(&e.mask.to_le_bytes());
+                acl.extend_from_slice(&e.sid);
+            }
+            let n = u16::try_from(acl.len()).map_err(|_| INVALID_ACL)?;
+            acl[2..4].copy_from_slice(&n.to_le_bytes());
+            part(&mut b, 16, &acl);
+        }
+    }
+    if let Some(l) = label.filter(|_| info & LABEL != 0) {
+        control |= SE_SACL_PRESENT;
+        let mut acl = alloc::vec![2u8, 0, 28, 0, 1, 0, 0, 0, 0x11, l.flags, 20, 0];
+        acl.extend_from_slice(&l.policy.to_le_bytes());
+        acl.extend_from_slice(&sid(16, &[l.level]));
+        part(&mut b, 12, &acl);
+    }
+    b[2..4].copy_from_slice(&control.to_le_bytes());
+    if needed != 0 {
+        write(needed, b.len() as u32)?;
+    }
+    if length < b.len() {
+        return Err(status::BUFFER_TOO_SMALL);
+    }
+    if !ptr_ok(out, b.len()) {
+        return Err(status::ACCESS_VIOLATION);
+    }
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, b.len()) };
+    Ok(())
+}
+
+/// NtSetSecurityObject(file, information, descriptor*): its access list, and
+/// its label, no higher than the caller's own. Not its owner, which goes by
+/// whose the folder is.
+fn set_security(proc: &Process, h: u64, info: u32, descriptor: u64) -> Result<(), NtStatus> {
+    const PROTECTED: u32 = 0x8000_0000;
+    const UNPROTECTED: u32 = 0x2000_0000;
+    if info & !(DACL | LABEL | PROTECTED | UNPROTECTED) != 0 || info & (DACL | LABEL) == 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    let need = if info & DACL != 0 { WRITE_DAC } else { 0 } | if info & LABEL != 0 { WRITE_OWNER } else { 0 };
+    // (Each of them: `file_at` is content with one.)
+    [WRITE_DAC, WRITE_OWNER].into_iter().filter(|r| need & r != 0).try_for_each(|r| listed(proc, h, r).map(|_| ()))?;
+    let object = listed(proc, h, need)?;
+    let token = effective(proc);
+    let rights = match &object {
+        Listed::File(path, folder) => {
+            // The account may change the file, and the token its list.
+            let who = crate::security::access::process_actor(proc);
+            if !crate::security::access::may_access(who, path, Op::Write) {
+                return Err(status::ACCESS_DENIED);
+            }
+            token.check(&file_descriptor(path, *folder), Rights::FILE, need).inspect_err(|_| refused(proc, &alloc::format!("changing who may use {}", path)))?;
+            Rights::FILE
+        }
+        Listed::Token(_) => Rights::TOKEN,
+    };
+    let head = bytes(descriptor, 20)?;
+    let control = u16::from_le_bytes([head[2], head[3]]);
+    // Where a part is, and None if there's none or it's null: in a
+    // self-relative descriptor by an offset, otherwise an address.
+    let part = |bit: u16, relative: u64, absolute: u64| -> Result<Option<u64>, NtStatus> {
+        let at = match control & SE_SELF_RELATIVE != 0 {
+            true => match read_u32(descriptor + relative)? { 0 => 0, n => descriptor.wrapping_add(n as u64) },
+            false => read_u64(descriptor + absolute)?,
+        };
+        Ok(Some(at).filter(|&a| a != 0 && control & bit != 0))
+    };
+    let mut dacl = None;
+    if info & DACL != 0 {
+        dacl = Some(match part(SE_DACL_PRESENT, 16, 32)? {
+            None => None,
+            Some(at) => {
+                let acl = read_acl(at)?;
+                let list = entries(&acl)?;
+                // One of a kind that isn't understood wouldn't be kept.
+                if list.len() != u16::from_le_bytes([acl[4], acl[5]]) as usize || list.iter().any(|e| e.0 > 1) {
+                    return Err(INVALID_ACL);
+                }
+                Some(list.into_iter().map(|(kind, flags, mask, sid)| file_acl::Entry { deny: kind == 1, flags: flags & 0x1F, mask: rights.map(mask), sid }).collect::<Vec<_>>())
+            }
+        });
+    }
+    let mut label = None;
+    if info & LABEL != 0 {
+        label = Some(match part(SE_SACL_PRESENT, 12, 24)? {
+            None => None,
+            Some(at) => match entries(&read_acl(at)?)?.into_iter().find(|e| e.0 == 0x11) {
+                None => None,
+                Some((_, flags, policy, sid)) => {
+                    let level = level_in(&sid).ok_or(INVALID_SID)?;
+                    if level > token.integrity() {
+                        return Err(PRIVILEGE_NOT_HELD);
+                    }
+                    Some(file_acl::Label { flags: flags & 0xF, policy: policy & 7, level })
+                }
+            },
+        });
+    }
+    let path = match object {
+        Listed::File(path, _) => path,
+        Listed::Token(t) => {
+            // (Nothing's in a token to pass entries on to: their flags say
+            // nothing, but that one isn't for the token itself.)
+            const INHERIT_ONLY: u8 = 8;
+            let mut d = t.security.lock();
+            if let Some(list) = dacl {
+                d.dacl = list.map(|l| l.into_iter().filter(|e| e.flags & INHERIT_ONLY == 0).map(|e| Ace { deny: e.deny, mask: e.mask, sid: e.sid }).collect());
+            }
+            if let Some(label) = label {
+                d.label = label.map(|l| (l.level, l.policy));
+            }
+            return Ok(());
+        }
+    };
+    file_acl::change(&path, |own| {
+        if let Some(list) = dacl {
+            own.open = list.is_none();
+            own.entries = list.unwrap_or_default();
+            own.cut_off = info & PROTECTED != 0 || info & UNPROTECTED == 0 && (own.cut_off || control & SE_DACL_PROTECTED != 0);
+        }
+        if let Some(label) = label {
+            own.label = label;
+        }
+    });
+    Ok(())
 }
 
 /// What NtQueryInformationToken answers with: a fixed part, then what its

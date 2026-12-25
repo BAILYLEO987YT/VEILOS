@@ -96,6 +96,12 @@ class Target:
 ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Standard\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 
+# Programs in containers may read and run these, as what's in C:\\Program Files:
+# what an installer sets up, or icacls /grant "*S-1-15-2-2:(OI)(CI)(RX)". Chrome's
+# network process isn't started in its container otherwise, there or on Windows.
+ACCESS = ("# VEILOS access lists - path, how (- or c cut off, o open), entries (a|d flags rights sid), label (flags policy level)\n"
+          "/rig/chrome\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n")
+
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # A child process gives up when the browser hasn't answered it for 15 seconds,
 # which start-up takes on a busy machine that emulates the CPU.
@@ -271,7 +277,11 @@ def make_disk(needs, adds):
     accounts = os.path.join(RIG, "users2.vdb")
     with open(accounts, "w", newline="\n") as f:
         f.write(ACCOUNTS)
-    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "4G", "--add", SOURCES + "=/rig", "--add", accounts + "=/etc/users2.vdb"]
+    access = os.path.join(RIG, "access.vdb")
+    with open(access, "w", newline="\n") as f:
+        f.write(ACCESS)
+    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "4G", "--add", SOURCES + "=/rig", "--add", accounts + "=/etc/users2.vdb",
+               "--add", access + "=/etc/access.vdb"]
     for name in needs:
         command += ["--add", "%s=%s" % (fetch(name), DOWNLOADS[name][3])]
     for spec in adds:

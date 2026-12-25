@@ -673,21 +673,6 @@ pub unsafe extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *
     1
 }
 
-/// FAT keeps no owners, so everything belongs to the user: the owner and group
-/// of any file that exists are the user's SID, and there is no DACL. The caller
-/// frees `descriptor` with LocalFree; the SID pointers point into it.
-#[no_mangle]
-pub unsafe extern "system" fn GetNamedSecurityInfoW(name: *const u16, kind: u32, _info: u32, owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
-    const SE_FILE_OBJECT: u32 = 1;
-    if kind != SE_FILE_OBJECT || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    if unsafe { crate::file::GetFileAttributesW(name) } == u32::MAX {
-        return crate::GetLastError();
-    }
-    unsafe { user_descriptor(owner, group, dacl, sacl, descriptor) }
-}
-
 /// A security descriptor owned by the user with no DACL, and pointers into it.
 pub(crate) unsafe fn user_descriptor(owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
     // A self-relative SECURITY_DESCRIPTOR: revision, control, then offsets to
