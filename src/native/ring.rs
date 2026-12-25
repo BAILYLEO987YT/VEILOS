@@ -423,8 +423,7 @@ pub fn destroy(sub: &VeilSubsystem, proc: &Process, h: Handle) -> Result<Status,
 /// a call of the app's) and forget it.
 fn tear_down(sub: &VeilSubsystem, proc: &Process, r: &Arc<Ring>) {
     r.shut_down();
-    if let Some((_, stale)) = crate::nt::demand::remove_section_view(r.base) {
-        stale.finish(proc.cr3);
+    if crate::nt::demand::remove_section_view(r.base).is_some() {
         let _ = proc.vad.lock().unmap_view_of_section(r.base);
     }
     sub.rings.lock().retain(|x| !Arc::ptr_eq(x, r));

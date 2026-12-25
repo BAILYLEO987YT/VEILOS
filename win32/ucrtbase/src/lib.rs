@@ -91,6 +91,8 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetStartupInfoW(info: *mut u8);
     fn Sleep(ms: u32);
+    fn LockFile(h: Handle, lo: u32, hi: u32, n_lo: u32, n_hi: u32) -> i32;
+    fn UnlockFile(h: Handle, lo: u32, hi: u32, n_lo: u32, n_hi: u32) -> i32;
 }
 
 // -----| errno |-----

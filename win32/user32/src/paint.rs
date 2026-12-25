@@ -14,22 +14,147 @@ use crate::{empty, intersect, state, union, Bool, Hwnd, Wnd};
 
 const DESKTOP: Hwnd = 0x0001_0000;
 
+/// Pixels in a section, `stride` to a row: a top-level window's, where its
+/// program, and those it starts, draw it (GetDC on another process's window).
+/// A browser's windows are drawn by its GPU process.
+#[derive(Default)]
+pub struct Surface {
+    section: u64,
+    ptr: usize,
+    pub stride: usize,
+    pub rows: usize,
+    serial: u32,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateFileMappingW(file: u64, sa: usize, protect: u32, hi: u32, lo: u32, name: *const u16) -> u64;
+    fn MapViewOfFile(h: u64, access: u32, hi: u32, lo: u32, bytes: usize) -> *mut u32;
+    fn UnmapViewOfFile(at: usize) -> Bool;
+    fn CloseHandle(h: u64) -> Bool;
+}
+
+impl Surface {
+    fn new(stride: usize, rows: usize) -> Option<Self> {
+        const PAGE_READWRITE: u32 = 4;
+        let bytes = stride * rows * 4;
+        let section = unsafe { CreateFileMappingW(u64::MAX, 0, PAGE_READWRITE, (bytes >> 32) as u32, bytes as u32, core::ptr::null()) };
+        Self::map(section, stride, rows, 0)
+    }
+
+    /// Takes `section` over.
+    fn map(section: u64, stride: usize, rows: usize, serial: u32) -> Option<Self> {
+        const FILE_MAP_WRITE: u32 = 2;
+        if section == 0 {
+            return None;
+        }
+        let s = Surface { section, ptr: unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0) } as usize, stride, rows, serial };
+        (s.ptr != 0).then_some(s)
+    }
+
+    pub fn as_ptr(&self) -> *mut u32 {
+        self.ptr as *mut u32
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            if self.ptr != 0 {
+                UnmapViewOfFile(self.ptr);
+            }
+            if self.section != 0 {
+                CloseHandle(self.section);
+            }
+        }
+    }
+}
+
 /// Give a top-level window room for its client area. The pixels never
 /// move while big enough (a DC may still point at them), and are kept
 /// (leaked) when they must grow.
 pub fn ensure_surface(w: &mut Wnd) {
     let (sw, sh) = w.surface_size();
     let (cw, ch) = (sw as usize, sh as usize);
-    let rows = if w.stride == 0 { 0 } else { w.surface.len() / w.stride };
-    if cw <= w.stride && ch <= rows {
+    if cw <= w.surface.stride && ch <= w.surface.rows {
         return;
     }
     let (sw, sh) = crate::screen_size();
-    let stride = cw.max(sw as usize).max(w.stride);
-    let rows = ch.max(sh as usize).max(rows);
-    let old = core::mem::replace(&mut w.surface, alloc::vec![0x00FF_FFFF; stride * rows]);
-    core::mem::forget(old);
-    w.stride = stride;
+    let stride = cw.max(sw as usize).max(w.surface.stride);
+    let rows = ch.max(sh as usize).max(w.surface.rows);
+    let Some(new) = Surface::new(stride, rows) else { return };
+    unsafe { core::slice::from_raw_parts_mut(new.as_ptr(), stride * rows) }.fill(0x00FF_FFFF);
+    let r = nt_abi::SurfaceRef { section: new.section, stride: stride as u32, rows: rows as u32, ..Default::default() };
+    unsafe { crate::VeilUserSurface(w.hwnd, &r) };
+    core::mem::forget(core::mem::replace(&mut w.surface, new));
+}
+
+/// Other processes' windows this one draws in.
+static OTHERS: crate::dllrt::Lock<Vec<(Hwnd, Surface)>> = crate::dllrt::Lock::new(Vec::new());
+
+/// A DC on another process's top-level window. The kernel lets a program
+/// draw only in windows of those that started it.
+fn other_dc(hwnd: Hwnd, frame: bool) -> u64 {
+    let Some(i) = crate::window::other(hwnd) else {
+        crate::set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    let mut others = OTHERS.lock();
+    let known = others.iter().position(|o| o.0 == hwnd);
+    let mut r = nt_abi::SurfaceRef { serial: known.map_or(0, |k| others[k].1.serial), ..Default::default() };
+    if unsafe { crate::VeilUserOpenSurface(hwnd, &mut r) } != 0 {
+        crate::set_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    if r.section != 0 {
+        let Some(new) = Surface::map(r.section, r.stride as usize, r.rows as usize, r.serial) else { return 0 };
+        match known {
+            // A DC may still be out on the old one.
+            Some(k) if DCS.lock().iter().any(|d| d.1 == hwnd) => core::mem::forget(core::mem::replace(&mut others[k].1, new)),
+            Some(k) => others[k].1 = new,
+            None => others.push((hwnd, new)),
+        }
+        // Those of windows long gone.
+        others.retain(|o| o.0 == hwnd || crate::window::other(o.0).is_some() || DCS.lock().iter().any(|d| d.1 == o.0));
+    }
+    let Some((_, s)) = others.iter().find(|o| o.0 == hwnd) else { return 0 };
+    let (w, h) = ((i.place.w as i32).min(s.stride as i32), (i.place.h as i32).min(s.rows as i32));
+    let (f, n) = (i.look.frame, i.look.inset);
+    let (ox, oy, area) = if frame { (-f[0], -f[1], [0, 0, w, h]) } else { (n[0], n[1], [n[0], n[1], w - n[2], h - n[3]]) };
+    let hdc = unsafe { crate::VeilGdiCreateDC(s.as_ptr(), w, h, s.stride, ox, oy, &area) };
+    DCS.lock().push((hdc, hwnd, area));
+    hdc
+}
+
+/// `area` of `hwnd`'s pixels become those of DC `from` at `at`, alpha and
+/// all, and are shown.
+pub fn copy_with_alpha(hwnd: Hwnd, area: [i32; 4], from: u64, at: [i32; 2]) {
+    let hdc = {
+        let mut s = state();
+        let Some(w) = s.get_mut(hwnd) else { return };
+        let (sw, sh) = (w.surface.stride as i32, w.surface.rows as i32);
+        let area = intersect(area, [0, 0, sw, sh]);
+        for y in area[1]..area[3] {
+            unsafe { w.surface.as_ptr().add(y as usize * w.surface.stride + area[0] as usize).write_bytes(0, (area[2] - area[0]) as usize) };
+        }
+        w.dirty = Some(union(w.dirty, area));
+        unsafe { crate::VeilGdiCreateDC(w.surface.as_ptr(), sw, sh, w.surface.stride, 0, 0, &area) }
+    };
+    let (w, h) = (area[2] - area[0], area[3] - area[1]);
+    // AC_SRC_OVER on nothing, with the source's alpha: the source.
+    unsafe {
+        crate::GdiAlphaBlend(hdc, area[0], area[1], w, h, from, at[0], at[1], w, h, 0x01FF_0000);
+        crate::DeleteDC(hdc);
+    }
+    present(hwnd);
+}
+
+/// What was drawn in another process's window goes on the screen.
+fn present_other(hwnd: Hwnd, area: [i32; 4]) {
+    let others = OTHERS.lock();
+    let Some((_, s)) = others.iter().find(|o| o.0 == hwnd) else { return };
+    let rect = [area[0], area[1], area[2] - area[0], area[3] - area[1]];
+    unsafe { crate::VeilUserPresent(hwnd, s.as_ptr(), s.stride as u64, &rect) };
 }
 
 /// Send the drawn part of a top-level window's pixels to the kernel.
@@ -47,7 +172,7 @@ pub fn present(root: Hwnd) {
         return;
     }
     let rect = [d[0], d[1], d[2] - d[0], d[3] - d[1]];
-    unsafe { crate::VeilUserPresent(root, w.surface.as_ptr(), w.stride as u64, &rect) };
+    unsafe { crate::VeilUserPresent(root, w.surface.as_ptr(), w.surface.stride as u64, &rect) };
 }
 
 /// Present everything this thread has drawn.
@@ -103,6 +228,10 @@ fn make_dc(hwnd: Hwnd, clip: Option<[i32; 4]>, frame: bool) -> u64 {
     }
     let mut s = state();
     let root = s.root(hwnd);
+    if root == 0 {
+        drop(s);
+        return other_dc(hwnd, frame);
+    }
     let (mut ox, mut oy) = s.client_origin(hwnd);
     let mut area = s.visible_clip(hwnd);
     if frame {
@@ -120,7 +249,8 @@ fn make_dc(hwnd: Hwnd, clip: Option<[i32; 4]>, frame: bool) -> u64 {
     }
     let Some(r) = s.get_mut(root) else { return 0 };
     let (w, h) = r.surface_size();
-    let (ptr, stride) = (r.surface.as_mut_ptr(), r.stride);
+    let (ptr, stride) = (r.surface.as_ptr(), r.surface.stride);
+    let (w, h) = (w.min(stride as i32), h.min(r.surface.rows as i32));
     if !empty(area) {
         r.dirty = Some(union(r.dirty, area));
     }
@@ -131,13 +261,17 @@ fn make_dc(hwnd: Hwnd, clip: Option<[i32; 4]>, frame: bool) -> u64 {
 }
 
 fn release(hdc: u64) -> bool {
-    let others = {
+    let (root, area, others) = {
         let mut dcs = DCS.lock();
         let Some(i) = dcs.iter().position(|d| d.0 == hdc) else { return false };
-        let root = dcs.swap_remove(i).1;
-        dcs.iter().any(|d| d.1 == root)
+        let (_, root, area) = dcs.swap_remove(i);
+        (root, area, dcs.iter().any(|d| d.1 == root))
     };
     unsafe { crate::DeleteDC(hdc) };
+    if state().get(root).is_none() {
+        present_other(root, area);
+        return true;
+    }
     // The message loop presents when the program goes idle. Not in the middle
     // of another DC's drawing (a paint measuring text through GetDC, say).
     if !others {
@@ -1085,6 +1219,55 @@ pub extern "system" fn GetMonitorInfoA(mon: u64, out: *mut u8) -> Bool {
     monitor_info(mon, out, false)
 }
 
+/// The display adapter's outputs, by number: one for each monitor. Given an
+/// output's name, the monitor on it.
+#[no_mangle]
+pub unsafe extern "system" fn EnumDisplayDevicesW(device: *const u16, index: u32, out: *mut u8, _flags: u32) -> Bool {
+    const SIZE: usize = 840; // DISPLAY_DEVICEW
+    const ACTIVE: u32 = 1;
+    const PRIMARY: u32 = 4;
+    if out.is_null() || (unsafe { *(out as *const u32) } as usize) < SIZE {
+        return 0;
+    }
+    let ms = monitors();
+    let output = |n: usize| alloc::format!("\\\\.\\DISPLAY{}", n + 1);
+    let (name, text, state) = if device.is_null() {
+        let Some(m) = ms.get(index as usize) else { return 0 };
+        (output(index as usize), "VEILOS Display", ACTIVE | if m.primary { PRIMARY } else { 0 })
+    } else {
+        let mut n = 0;
+        while unsafe { *device.add(n) } != 0 {
+            n += 1;
+        }
+        let given = alloc::string::String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(device, n) });
+        if index != 0 || !(0..ms.len()).any(|n| output(n).eq_ignore_ascii_case(&given)) {
+            return 0;
+        }
+        (alloc::format!("{given}\\Monitor0"), "Generic PnP Monitor", ACTIVE)
+    };
+    unsafe {
+        core::ptr::write_bytes(out.add(4), 0, SIZE - 4);
+        // DeviceName, DeviceString, StateFlags; the ID and key stay empty.
+        for (at, s) in [(4, &name[..]), (68, text)] {
+            for (i, u) in s.encode_utf16().enumerate() {
+                *(out.add(at + 2 * i) as *mut u16) = u;
+            }
+        }
+        *(out.add(324) as *mut u32) = state;
+    }
+    1
+}
+
+/// AR_NOSENSOR: the display doesn't turn by itself.
+#[no_mangle]
+pub unsafe extern "system" fn GetAutoRotationState(state: *mut u32) -> Bool {
+    if state.is_null() {
+        return 0;
+    }
+    unsafe { *state = 0x10 };
+    1
+}
+
 /// Each monitor (the part of it in `clip`, if one is given), until the
 /// callback returns FALSE.
 #[no_mangle]
@@ -1155,13 +1338,22 @@ pub extern "system" fn GetCursorPos(out: *mut [i32; 2]) -> Bool {
 }
 
 #[no_mangle]
-pub extern "system" fn SetCursorPos(_x: i32, _y: i32) -> Bool {
-    1
+pub extern "system" fn SetCursorPos(x: i32, y: i32) -> Bool {
+    mouse(0, &[x, y, 0, 0])
+}
+
+/// ERROR_ACCESS_DENIED unless this program is the one in front.
+fn mouse(what: u32, at: *const [i32; 4]) -> Bool {
+    let ok = unsafe { crate::VeilUserMouse(what, at) } == 0;
+    if !ok {
+        crate::set_error(5);
+    }
+    ok as Bool
 }
 
 #[no_mangle]
-pub extern "system" fn ClipCursor(_r: *const [i32; 4]) -> Bool {
-    1
+pub extern "system" fn ClipCursor(r: *const [i32; 4]) -> Bool {
+    mouse(1, r)
 }
 
 /// The sound for a message box type, played by winmm (loaded on first use,
@@ -1266,7 +1458,8 @@ pub extern "system" fn EqualRect(a: *const Rect, b: *const Rect) -> Bool {
 }
 
 #[no_mangle]
-pub extern "system" fn PtInRect(r: *const Rect, x: i32, y: i32) -> Bool {
+pub extern "system" fn PtInRect(r: *const Rect, p: crate::Point) -> Bool {
+    let (x, y) = (p.x, p.y);
     rect_arg(r).is_some_and(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) as Bool
 }
 
@@ -1335,6 +1528,11 @@ pub extern "system" fn EnumDisplaySettingsA(_dev: *const u8, mode: u32, dm: *mut
 #[no_mangle]
 pub extern "system" fn EnumDisplaySettingsExW(dev: *const u16, mode: u32, dm: *mut u8, _flags: u32) -> Bool {
     EnumDisplaySettingsW(dev, mode, dm)
+}
+
+#[no_mangle]
+pub extern "system" fn EnumDisplaySettingsExA(dev: *const u8, mode: u32, dm: *mut u8, _flags: u32) -> Bool {
+    EnumDisplaySettingsA(dev, mode, dm)
 }
 
 /// ChangeDisplaySettings: back to the registry's mode, or the mode it is,

@@ -25,6 +25,7 @@ mod font;
 mod font_data;
 mod kmt;
 mod pixfmt;
+mod region;
 mod render2d;
 mod text;
 mod ttf;
@@ -43,6 +44,7 @@ const OBJ_DC: u32 = 3;
 const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
+const OBJ_REGION: u32 = 8;
 const OBJ_MEMDC: u32 = 10;
 
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
@@ -166,6 +168,7 @@ pub(crate) enum Obj {
     Bitmap(Bitmap),
     /// Colors as pixels.
     Palette(Vec<u32>),
+    Region(Vec<region::Rect>),
     Dc(Box<Dc>),
 }
 
@@ -177,6 +180,7 @@ impl Obj {
             Obj::Font(_) => OBJ_FONT,
             Obj::Bitmap(_) => OBJ_BITMAP,
             Obj::Palette(_) => OBJ_PAL,
+            Obj::Region(_) => OBJ_REGION,
             Obj::Dc(_) => OBJ_DC,
         }
     }
@@ -531,7 +535,7 @@ pub extern "system" fn CreateBitmap(w: i32, h: i32, _planes: u32, bpp: u32, bits
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let p = match bpp {
-                    32 => (unsafe { *(bits.add(y * row + x * 4) as *const u32) }) & 0xFF_FFFF,
+                    32 => unsafe { *(bits.add(y * row + x * 4) as *const u32) },
                     24 => unsafe {
                         let q = bits.add(y * row + x * 3);
                         (*q as u32) | (*q.add(1) as u32) << 8 | (*q.add(2) as u32) << 16
@@ -1234,18 +1238,6 @@ pub extern "system" fn IntersectClipRect(hdc: Handle, l: i32, t: i32, r: i32, b:
 }
 
 #[no_mangle]
-pub extern "system" fn SelectClipRgn(hdc: Handle, rgn: Handle) -> i32 {
-    match TABLE.lock().dc(hdc) {
-        Some(dc) if rgn == 0 => {
-            dc.s.clip = None;
-            2
-        }
-        Some(_) => 2,
-        None => 0,
-    }
-}
-
-#[no_mangle]
 pub extern "system" fn GetClipBox(hdc: Handle, out: *mut [i32; 4]) -> i32 {
     let mut t = TABLE.lock();
     let Some(c) = t.canvas(hdc) else {
@@ -1493,12 +1485,26 @@ fn blt(dst: Handle, dx: i32, dy: i32, dw: i32, dh: i32, src: Handle, sx: i32, sy
         let mut v = Vec::with_capacity(((sxb - sxa) * (syb - sya)) as usize);
         for y in sya..syb {
             for x in sxa..sxb {
-                v.push(s.get(x, y).unwrap_or(0));
+                v.push(s.get_all(x, y).unwrap_or(0));
             }
         }
         v
     });
     let ((xa, xb), (ya, yb)) = (draw::span(x0, dw), draw::span(y0, dh));
+    // A plain copy from elsewhere: whole rows.
+    if let (0xCC, None, Some(s)) = (code, &snapshot, &src_canvas) {
+        if dw == sw && dh == sh && dw > 0 && dh > 0 {
+            let (ox, oy) = (sx0 - x0, sy0 - y0);
+            let (xa, xb) = (xa.max(c.x0).max(s.x0 - ox), xb.min(c.x1).min(s.x1 - ox));
+            for y in ya.max(c.y0).max(s.y0 - oy)..yb.min(c.y1).min(s.y1 - oy) {
+                if xa < xb {
+                    unsafe { core::ptr::copy(s.at(xa + ox, y + oy), c.at(xa, y), (xb - xa) as usize) };
+                }
+            }
+            t.done(dst);
+            return 1;
+        }
+    }
     for y in ya.max(c.y0)..yb.min(c.y1) {
         let ry = draw::source(sy0, sh, dh, draw::step(y0, dh, y));
         for x in xa.max(c.x0)..xb.min(c.x1) {
@@ -1510,7 +1516,7 @@ fn blt(dst: Handle, dx: i32, dy: i32, dw: i32, dh: i32, src: Handle, sx: i32, sy
                     }
                     v[((ry - sya) * (sxb - sxa) + rx - sxa) as usize]
                 }
-                (None, Some(s)) => match s.get(rx, ry) {
+                (None, Some(s)) => match s.get_all(rx, ry) {
                     Some(p) => p,
                     // Outside the source: left alone.
                     None => continue,

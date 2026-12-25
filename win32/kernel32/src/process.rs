@@ -78,14 +78,17 @@ pub extern "system" fn ResumeThread(thread: Handle) -> u32 {
     prev
 }
 
-/// Suspending a running thread isn't supported: report it as not suspended.
+/// Stopping a running thread isn't supported yet, and saying it had worked
+/// would let its caller walk a stack that's still moving: the failure value,
+/// which profilers and garbage collectors look for.
 #[no_mangle]
 pub extern "system" fn SuspendThread(_thread: Handle) -> u32 {
-    0
+    fail(status::NOT_SUPPORTED);
+    u32::MAX
 }
 
 /// THREAD_BASIC_INFORMATION: exit status, TEB, process and thread ids.
-fn thread_info(thread: Handle) -> Option<[u64; 6]> {
+pub(crate) fn thread_info(thread: Handle) -> Option<[u64; 6]> {
     let mut info = [0u64; 6];
     let s = unsafe { NtQueryInformationThread(thread, 0, info.as_mut_ptr() as *mut u8, 48, core::ptr::null_mut()) };
     if s != status::SUCCESS {
@@ -126,16 +129,6 @@ pub extern "system" fn GetThreadId(thread: Handle) -> u32 {
 #[no_mangle]
 pub extern "system" fn GetProcessIdOfThread(thread: Handle) -> u32 {
     thread_info(thread).map_or(0, |i| i[2] as u32)
-}
-
-#[no_mangle]
-pub extern "system" fn GetThreadPriority(_thread: Handle) -> i32 {
-    0 // THREAD_PRIORITY_NORMAL
-}
-
-#[no_mangle]
-pub extern "system" fn SetThreadPriority(_thread: Handle, _priority: i32) -> Bool {
-    1
 }
 
 #[no_mangle]
@@ -419,6 +412,13 @@ pub unsafe extern "system" fn CreateProcessW(
     } else {
         0
     };
+    // Which handles it inherits, if not all, and the jobs it starts in.
+    let given = |which: usize| {
+        let list = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 && !startup.is_null() { unsafe { *(startup.add(104) as *const *const u8) } } else { core::ptr::null() };
+        unsafe { array_attribute(list, which) }
+    };
+    let (handles, handle_count) = given(PROC_THREAD_ATTRIBUTE_HANDLE_LIST);
+    let (jobs, job_count) = given(PROC_THREAD_ATTRIBUTE_JOB_LIST);
     // There, the caller's console handles mean nothing: the program gets the
     // pseudo-console's (redirected ones pass on, as on Windows).
     let std_handles = if pseudo != 0 && !use_given {
@@ -441,6 +441,11 @@ pub unsafe extern "system" fn CreateProcessW(
         runtime_data: if startup.is_null() { 0 } else { unsafe { *(startup.add(72) as *const u64) } },
         runtime_size: if startup.is_null() { 0 } else { (unsafe { *(startup.add(66) as *const u16) }) as u64 },
         console: pseudo,
+        handles,
+        handle_count,
+        jobs,
+        job_count,
+        desktop: if startup.is_null() { 0 } else { unsafe { *(startup.add(16) as *const u64) } }, // lpDesktop
     };
     let mut result = ProcessResult::default();
     let s = unsafe { VeilCreateProcess(&params, &mut result) };
@@ -481,6 +486,23 @@ pub unsafe extern "system" fn CreateProcessA(
     let app = (!application.is_null()).then(|| unsafe { crate::util::widen(application) });
     let mut line = (!command_line.is_null()).then(|| unsafe { crate::util::widen(command_line) });
     let dir = (!current_dir.is_null()).then(|| unsafe { crate::util::widen(current_dir) });
+    // STARTUPINFOA is STARTUPINFOW but for its strings; of those lpDesktop, at
+    // 16, is the one that's used. (An EX one is 112 bytes.)
+    let desktop;
+    let mut info_w = [0u64; 14];
+    let startup = if startup.is_null() {
+        startup
+    } else {
+        unsafe {
+            let size = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 { 112 } else { 104 };
+            core::ptr::copy_nonoverlapping(startup, info_w.as_mut_ptr() as *mut u8, size);
+            if info_w[2] != 0 {
+                desktop = crate::util::widen(info_w[2] as *const u8);
+                info_w[2] = desktop.as_ptr() as u64;
+            }
+        }
+        info_w.as_ptr() as *const u8
+    };
     unsafe {
         CreateProcessW(
             app.as_ref().map_or(core::ptr::null(), |a| a.as_ptr()),
@@ -625,11 +647,28 @@ pub extern "system" fn NeedCurrentDirectoryForExePathA(_name: *const u8) -> Bool
 // -----| process/thread attribute lists (STARTUPINFOEX) |-----
 //
 // Kept as given: a 24-byte header (room, used) and 24 bytes per attribute
-// (number, size, value). Only the pseudo-console changes how VEILOS starts a
-// program; the others (parent process, handle list, ...) are kept and unused.
+// (number, size, value). The pseudo-console, the handle list and the job list
+// change how VEILOS starts a program; the others (parent process, mitigation
+// policy, ...) are kept and unused.
 
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
+
+/// An attribute that's an array of handles: where it is and how many.
+unsafe fn array_attribute(list: *const u8, which: usize) -> (u64, u64) {
+    if list.is_null() {
+        return (0, 0);
+    }
+    let used = unsafe { *(list.add(4) as *const u32) } as usize;
+    (0..used)
+        .find_map(|i| unsafe {
+            let e = list.add(24 + i * 24) as *const u64;
+            (*e as usize == which).then(|| (*e.add(2), *e.add(1) / 8))
+        })
+        .unwrap_or((0, 0))
+}
 
 /// An attribute's value in a list (the pointer-sized value itself).
 unsafe fn attribute(list: *const u8, which: usize) -> Option<u64> {

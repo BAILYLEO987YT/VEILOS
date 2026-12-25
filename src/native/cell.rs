@@ -176,8 +176,7 @@ fn unmap_app_view(proc: &Process, c: &Cell) {
     if base == 0 {
         return;
     }
-    if let Some((_, stale)) = crate::nt::demand::remove_section_view(base) {
-        stale.finish(proc.cr3);
+    if crate::nt::demand::remove_section_view(base).is_some() {
         let _ = proc.vad.lock().unmap_view_of_section(base);
     }
 }
@@ -389,10 +388,7 @@ pub(super) fn refresh_cells(sub: &VeilSubsystem, to_security: bool) {
             continue;
         }
         if to_security {
-            let ranges = crate::mm::address_space::with(p.cr3, || p.vad.lock().revoke_writable_code());
-            for &(a, b) in &ranges {
-                crate::arch::smp::tlb_shootdown(p.cr3, a, b);
-            }
+            crate::mm::address_space::with(p.cr3, crate::nt::demand::revoke_writable_code);
         }
         if let Some(v) = p.subsystem.veil() {
             super::grants::refresh(&p, v, to_security);

@@ -694,16 +694,11 @@ pub fn dispatch_nt_thread_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
             match fiber {
                 Some(f) => {
                     f.terminated.store(true, Ordering::Release);
-                    // Free the fiber's stack, once the process's threads on
-                    // other CPUs have forgotten its pages (and with the VAD's
-                    // lock released, at the end of the `let`).
+                    // Free the fiber's stack.
                     if f.stack_size > 0 {
-                        let freed = process.vad.lock().virtual_free(
+                        let _ = process.vad.lock().virtual_free(
                             f.stack_base, 0, crate::nt::memory::MEM_RELEASE,
                         );
-                        if let Ok(stale) = freed {
-                            stale.finish(crate::mm::address_space::active());
-                        }
                     }
                     println!("[NTTHRD] DeleteFiber: fid={}", fid);
                     STATUS_SUCCESS

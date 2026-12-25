@@ -105,9 +105,7 @@ pub fn commit() {
     if let Some(&(id, _)) = s.windows.get(s.pick) {
         let mut wm = DESKTOP_WM.lock();
         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-            if w.state == WindowState::Minimized {
-                w.state = WindowState::Normal;
-            }
+            w.unminimize();
             w.dirty = true;
             wm.focus(id);
             wm.z_order_dirty = true;

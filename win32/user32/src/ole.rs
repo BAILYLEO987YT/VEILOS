@@ -1015,7 +1015,7 @@ pub unsafe extern "system" fn DoDragDrop(obj: u64, source: u64, ok: u32, out: *m
             if token == 0 || kernel_drag(&mut r) != 0 {
                 // Nothing published (no data that can leave): this
                 // program's own windows only.
-                let under = crate::window::WindowFromPoint(x, y);
+                let under = crate::window::WindowFromPoint(crate::Point { x, y });
                 r.hwnd = if under != 0 { state().root(under) } else { 0 };
                 r.at = if r.hwnd != 0 { drag::AT_OWN } else { drag::AT_NOTHING };
             }

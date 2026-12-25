@@ -554,7 +554,7 @@ the following:
   `CryptQueryObject` on the file's embedded signature, the signer info,
   `CertFindCertificateInStore`, and a test that the signer's name starts
   "NVIDIA ". It resolves `WinVerifyTrust` but doesn't call it.
-  - Both are real now, in secur32 (`certs.rs`, `trust.rs`); crypt32.dll and
+  - Both are real now, in `win32/secur32` (`certs.rs`, `trust.rs`; its DLL is `sspicli.dll` since 2026-12-22, and `secur32.dll` forwards there); crypt32.dll and
     a new `wintrust.dll` forward there.
   - `WinVerifyTrust` checks the Authenticode image hash, the signer's
     signature over its attributes, and the chain to a code-signing root, for

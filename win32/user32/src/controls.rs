@@ -386,7 +386,7 @@ pub fn register_classes() {
             instance: 0,
             icon: 0,
             icon_sm: 0,
-            cursor: 0,
+            cursor: crate::image::standard_handle(if name == "Edit" { nt_abi::cursors::IBEAM_ID } else { nt_abi::cursors::ARROW_ID }, true),
             brush,
             menu_name: 0,
         });
@@ -406,7 +406,7 @@ pub fn register_classes() {
         instance: 0,
         icon: 0,
         icon_sm: 0,
-        cursor: 0,
+        cursor: crate::image::standard_handle(nt_abi::cursors::ARROW_ID, true),
         brush: 0,
         menu_name: 0,
     });

@@ -280,6 +280,7 @@ const SE_GROUP_DEFAULTED: u16 = 0x2;
 const SE_DACL_PRESENT: u16 = 0x4;
 const SE_DACL_DEFAULTED: u16 = 0x8;
 const SE_SACL_PRESENT: u16 = 0x10;
+const SE_SACL_DEFAULTED: u16 = 0x20;
 const SE_SELF_RELATIVE: u16 = 0x8000;
 
 unsafe fn control(sd: *const u8) -> u16 {
@@ -341,6 +342,32 @@ pub unsafe extern "system" fn RtlSetDaclSecurityDescriptor(sd: *mut u8, present:
         }
         let c = control(sd);
         write_unaligned(sd.add(2) as *mut u16, if defaulted != 0 && present != 0 { c | SE_DACL_DEFAULTED } else { c & !SE_DACL_DEFAULTED });
+    }
+    status::SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn RtlSetSaclSecurityDescriptor(sd: *mut u8, present: u8, sacl: *const u8, defaulted: u8) -> NtStatus {
+    unsafe {
+        let s = set_sd_field(sd, 2, if present != 0 { sacl } else { core::ptr::null() }, SE_SACL_PRESENT, present != 0);
+        if s != status::SUCCESS {
+            return s;
+        }
+        let c = control(sd);
+        write_unaligned(sd.add(2) as *mut u16, if defaulted != 0 && present != 0 { c | SE_SACL_DEFAULTED } else { c & !SE_SACL_DEFAULTED });
+    }
+    status::SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn RtlGetSaclSecurityDescriptor(sd: *const u8, present: *mut u8, sacl: *mut *mut u8, defaulted: *mut u8) -> NtStatus {
+    unsafe {
+        let c = control(sd);
+        *present = (c & SE_SACL_PRESENT != 0) as u8;
+        if c & SE_SACL_PRESENT != 0 {
+            *sacl = sd_field(sd, 2);
+            *defaulted = (c & SE_SACL_DEFAULTED != 0) as u8;
+        }
     }
     status::SUCCESS
 }
@@ -598,11 +625,44 @@ pub unsafe extern "system" fn RtlUnicodeStringToAnsiString(dst: *mut UnicodeStri
     status::SUCCESS
 }
 
+/// The other way: every ANSI character is one UTF-16 unit (Latin-1, as in the
+/// rest of the DLLs).
+#[no_mangle]
+pub unsafe extern "system" fn RtlAnsiStringToUnicodeString(dst: *mut UnicodeString, src: *const UnicodeString, allocate: u8) -> NtStatus {
+    const STATUS_INVALID_PARAMETER_2: NtStatus = 0xC000_00F0u32 as i32;
+    unsafe {
+        let n = (*src).length as usize;
+        let from = (*src).buffer as *const u8;
+        if n * 2 + 2 > 0xFFFF {
+            return STATUS_INVALID_PARAMETER_2;
+        }
+        if allocate != 0 {
+            let buf = alloc(n * 2 + 2);
+            if buf.is_null() {
+                return STATUS_NO_MEMORY;
+            }
+            (*dst).buffer = buf as *mut u16;
+            (*dst).maximum_length = (n * 2 + 2) as u16;
+        } else if ((*dst).maximum_length as usize) < n * 2 {
+            return 0x8000_0005u32 as i32; // STATUS_BUFFER_OVERFLOW
+        }
+        let out = (*dst).buffer;
+        for i in 0..n {
+            write_unaligned(out.add(i), *from.add(i) as u16);
+        }
+        if (*dst).maximum_length as usize >= n * 2 + 2 {
+            write_unaligned(out.add(n), 0);
+        }
+        (*dst).length = (n * 2) as u16;
+    }
+    status::SUCCESS
+}
+
 // -----| critical sections: kernel32's own scheme, on the same layout |-----
 //
 // DebugInfo (8), LockCount (4), RecursionCount (4), OwningThread (8), ...
 
-fn thread_id() -> u64 {
+pub(crate) fn thread_id() -> u64 {
     let t: u64;
     unsafe { core::arch::asm!("mov {}, gs:[0x48]", out(reg) t, options(nostack, readonly)) };
     t
@@ -634,6 +694,21 @@ pub unsafe extern "system" fn RtlEnterCriticalSection(cs: *mut u8) -> NtStatus {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Enter it only if it's free, or this thread's already.
+#[no_mangle]
+pub unsafe extern "system" fn RtlTryEnterCriticalSection(cs: *mut u8) -> i32 {
+    let me = thread_id();
+    let owner = unsafe { AtomicU64::from_ptr(cs.add(16) as *mut u64) };
+    if owner.load(Ordering::Acquire) != me && owner.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return 0;
+    }
+    unsafe {
+        *(cs.add(12) as *mut i32) += 1;
+        *(cs.add(8) as *mut i32) = 0;
+    }
+    1
 }
 
 #[no_mangle]
@@ -741,39 +816,23 @@ pub unsafe extern "system" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NtSta
     status::SUCCESS
 }
 
-// -----| threads, jobs, transactions: accepted, or not offered |-----
+// -----| threads, transactions: accepted, or not offered |-----
 
+/// Priorities are the kernel's; the rest is accepted.
 #[no_mangle]
-pub extern "system" fn NtSetInformationThread(_thread: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
-    status::SUCCESS
+pub extern "system" fn NtSetInformationThread(thread: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
+    match class {
+        nt_abi::priority::THREAD_BASE_PRIORITY | nt_abi::priority::THREAD_MEDIA => veil(crate::VeilSetInformationThread as *const (), thread, class, info, len),
+        _ => status::SUCCESS,
+    }
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn NtCreateJobObject(out: *mut u64, _access: u32, _attrs: *const u8) -> NtStatus {
-    // A job is only a handle here (kernel32 does the same).
-    let create: unsafe extern "system" fn(*mut u64, u32, *const u8, u32, u8) -> NtStatus =
-        unsafe { core::mem::transmute(crate::NtCreateEvent as *const ()) };
-    unsafe { create(out, 0x1F_0003, core::ptr::null(), 0, 0) }
-}
-
-#[no_mangle]
-pub extern "system" fn NtOpenJobObject(_out: *mut u64, _access: u32, _attrs: *const u8) -> NtStatus {
-    0xC000_0034u32 as i32 // STATUS_OBJECT_NAME_NOT_FOUND
-}
-
-#[no_mangle]
-pub extern "system" fn NtAssignProcessToJobObject(_job: u64, _process: u64) -> NtStatus {
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub extern "system" fn NtSetInformationJobObject(_job: u64, _class: u32, _info: *const u8, _len: u32) -> NtStatus {
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub extern "system" fn NtQueryInformationJobObject(_job: u64, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
-    STATUS_NOT_SUPPORTED
+/// Call one of the two system calls that set a thread's or a process's
+/// information.
+pub fn veil(call: *const (), object: u64, class: u32, info: *const u8, len: u32) -> NtStatus {
+    type Set = unsafe extern "system" fn(u64, u32, *const u8, u32) -> NtStatus;
+    let call: Set = unsafe { core::mem::transmute(call) };
+    unsafe { call(object, class, info, len) }
 }
 
 #[no_mangle]
@@ -831,26 +890,7 @@ pub unsafe extern "system" fn NtQueryTimerResolution(max: *mut u32, min: *mut u3
     status::SUCCESS
 }
 
-// -----| files and memory: accepted, or not offered |-----
-
-unsafe fn iosb_ok(iosb: *mut u8) {
-    if !iosb.is_null() {
-        unsafe { core::ptr::write_bytes(iosb, 0, 16) };
-    }
-}
-
-/// Byte-range locks aren't kept: every lock is granted.
-#[no_mangle]
-pub unsafe extern "system" fn NtLockFile(_file: u64, _event: u64, _apc: u64, _ctx: u64, iosb: *mut u8, _offset: *const i64, _len: *const i64, _key: u32, _fail: u8, _exclusive: u8) -> NtStatus {
-    unsafe { iosb_ok(iosb) };
-    status::SUCCESS
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn NtUnlockFile(_file: u64, iosb: *mut u8, _offset: *const i64, _len: *const i64, _key: u32) -> NtStatus {
-    unsafe { iosb_ok(iosb) };
-    status::SUCCESS
-}
+// -----| files and memory: not offered |-----
 
 #[no_mangle]
 pub extern "system" fn NtQueryEaFile(_file: u64, _iosb: *mut u8, _buf: *mut u8, _len: u32, _single: u8, _list: *const u8, _list_len: u32, _index: *const u32, _restart: u8) -> NtStatus {
@@ -888,7 +928,7 @@ pub extern "system" fn NtUnlockVirtualMemory(_process: u64, _base: *mut u64, _si
     status::SUCCESS
 }
 
-// -----| the registry through ntdll, and debug buffers: not yet |-----
+// -----| RtlQueryRegistryValues and debug buffers: not yet |-----
 
 #[no_mangle]
 pub extern "system" fn RtlCheckRegistryKey(_relative_to: u32, _path: *const u16) -> NtStatus {
@@ -916,29 +956,6 @@ pub extern "system" fn RtlDestroyQueryDebugBuffer(_buffer: *mut u8) -> NtStatus 
 }
 
 
-// -----| registry keys through ntdll: not yet |-----
-// (kernel32's registry calls work; these answer as for keys that aren't there.)
-
-#[no_mangle]
-pub extern "system" fn NtOpenKey(_out: *mut u64, _access: u32, _attrs: *const u8) -> NtStatus {
-    0xC000_0034u32 as i32 // STATUS_OBJECT_NAME_NOT_FOUND
-}
-
-#[no_mangle]
-pub extern "system" fn NtCreateKey(_out: *mut u64, _access: u32, _attrs: *const u8, _index: u32, _class: *const u8, _options: u32, _disposition: *mut u32) -> NtStatus {
-    0xC000_0034u32 as i32
-}
-
-#[no_mangle]
-pub extern "system" fn NtQueryValueKey(_key: u64, _name: *const u8, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> NtStatus {
-    status::INVALID_HANDLE
-}
-
-#[no_mangle]
-pub extern "system" fn NtSetValueKey(_key: u64, _name: *const u8, _index: u32, _kind: u32, _data: *const u8, _len: u32) -> NtStatus {
-    status::INVALID_HANDLE
-}
-
 // -----| what Cygwin loads from ntdll by name |-----
 
 // -----| the current directory's FAST_CWD pointer |-----
@@ -953,15 +970,21 @@ pub extern "system" fn NtSetValueKey(_key: u64, _name: *const u8, _index: u32, _
 // with the instructions it looks for: lea rcx,[lock]; call
 // RtlEnterCriticalSection; mov rbx,[pointer]; test rbx,rbx.
 
-/// FastPebLock: a CRITICAL_SECTION (40 bytes; LockCount -1 when free).
+/// A CRITICAL_SECTION (40 bytes; LockCount -1 when free).
 #[repr(C, align(16))]
-struct Lock([u8; 40]);
-static mut FAST_PEB_LOCK: Lock = Lock([0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+pub(crate) struct Lock([u8; 40]);
+
+impl Lock {
+    pub(crate) const FREE: Self = Self([0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+/// FastPebLock.
+static mut FAST_PEB_LOCK: Lock = Lock::FREE;
 /// The FAST_CWD pointer (only programs that keep their own write it).
 static mut FAST_CWD: u64 = 0;
 
 pub fn fast_peb_lock() -> *mut u8 {
-    unsafe { core::ptr::addr_of_mut!(FAST_PEB_LOCK) as *mut u8 }
+    core::ptr::addr_of_mut!(FAST_PEB_LOCK) as *mut u8
 }
 
 /// The FAST_CWD pointer, read under FastPebLock.

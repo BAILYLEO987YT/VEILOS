@@ -176,7 +176,7 @@ impl Format {
                 _ => {
                     let v = core::ptr::read_unaligned(row.add(x * 4) as *const u32);
                     if self.masks == [0xFF_0000, 0xFF00, 0xFF] {
-                        v & 0x00FF_FFFF
+                        v // (With its top byte: a copy keeps it.)
                     } else {
                         channel(v, self.masks[0]) << 16 | channel(v, self.masks[1]) << 8 | channel(v, self.masks[2])
                     }
@@ -231,6 +231,7 @@ impl Format {
                     *q.add(1) = g as u8;
                     *q.add(2) = r as u8;
                 }
+                _ if self.direct() => core::ptr::write_unaligned(row.add(x * 4) as *mut u32, p),
                 _ => {
                     let v = unchannel(r, self.masks[0]) | unchannel(g, self.masks[1]) | unchannel(b, self.masks[2]);
                     core::ptr::write_unaligned(row.add(x * 4) as *mut u32, v);
@@ -245,15 +246,57 @@ impl Format {
     }
 }
 
-/// A DIB section's bits (owned here, written by the program too).
+/// Where a DIB section's bits are.
+pub enum Memory {
+    Own(Vec<u32>),
+    /// In a file mapping the program gave, which other processes may draw in:
+    /// the view of it, and how far into that they start.
+    Shared { view: *mut u8, at: usize },
+}
+
+// The view belongs to the process, not a thread.
+unsafe impl Send for Memory {}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Memory::Shared { view, .. } = *self {
+            unsafe { UnmapViewOfFile(view) };
+        }
+    }
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn MapViewOfFile(mapping: Handle, access: u32, high: u32, low: u32, size: usize) -> *mut u8;
+    fn UnmapViewOfFile(view: *mut u8) -> Bool;
+}
+
+impl Memory {
+    /// `size` bytes of `mapping` from `offset`; None if it hasn't those.
+    fn shared(mapping: Handle, offset: u32, size: usize) -> Option<Memory> {
+        const FILE_MAP_WRITE: u32 = 2;
+        // Views start on 64 KiB; the bits can start on any DWORD.
+        let at = offset as usize & 0xFFFF;
+        if offset % 4 != 0 {
+            return None;
+        }
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, offset - at as u32, at + size) };
+        (!view.is_null()).then_some(Memory::Shared { view, at })
+    }
+}
+
+/// A DIB section's bits (written by the program too).
 pub struct Section {
-    pub mem: Vec<u32>,
+    pub mem: Memory,
     pub fmt: Format,
 }
 
 impl Section {
     pub fn ptr(&self) -> *mut u8 {
-        self.mem.as_ptr() as *mut u8
+        match &self.mem {
+            Memory::Own(v) => v.as_ptr() as *mut u8,
+            Memory::Shared { view, at } => unsafe { view.add(*at) },
+        }
     }
 
     /// Bits into 32bpp top-down pixels.
@@ -283,15 +326,20 @@ impl Section {
 // -----| DIB sections |-----
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateDIBSection(_hdc: Handle, bmi: *const u8, usage: u32, out: *mut *mut u8, _section: u64, _offset: u32) -> Handle {
-    let Some(fmt) = (unsafe { Format::parse(bmi, usage) }) else {
+pub unsafe extern "system" fn CreateDIBSection(_hdc: Handle, bmi: *const u8, usage: u32, out: *mut *mut u8, section: Handle, offset: u32) -> Handle {
+    let made = unsafe { Format::parse(bmi, usage) }.and_then(|fmt| {
+        let mem = match section {
+            0 => Memory::Own(alloc::vec![0; (fmt.size() + 3) / 4]),
+            mapping => Memory::shared(mapping, offset, fmt.size())?,
+        };
+        Some(Section { mem, fmt })
+    });
+    let Some(sec) = made else {
         if !out.is_null() {
             unsafe { *out = core::ptr::null_mut() };
         }
         return 0;
     };
-    let words = (fmt.size() + 3) / 4;
-    let sec = Section { mem: alloc::vec![0; words], fmt };
     let ptr = sec.ptr();
     let (w, h, bpp) = (sec.fmt.w, sec.fmt.h, sec.fmt.bpp);
     let direct = sec.fmt.direct();
@@ -424,7 +472,7 @@ pub unsafe extern "system" fn GetDIBits(_hdc: Handle, hbm: Handle, start: u32, l
         let row = unsafe { bits.add((scan - start) as usize * f.stride) };
         let y = if f.bottom_up { f.h - 1 - scan as i32 } else { scan as i32 };
         for x in 0..f.w.min(bm.w) {
-            f.put(row, x, c.get(x, y).unwrap_or(0), &mut cache);
+            f.put(row, x, c.get_all(x, y).unwrap_or(0), &mut cache);
         }
         done += 1;
     }
@@ -455,7 +503,7 @@ pub unsafe extern "system" fn GetBitmapBits(hbm: Handle, size: i32, out: *mut u8
     let n = (size.max(0) as usize / 4).min((bm.w * bm.h) as usize);
     for i in 0..n {
         let (x, y) = (i as i32 % bm.w, i as i32 / bm.w);
-        unsafe { *(out.add(i * 4) as *mut u32) = c.get(x, y).unwrap_or(0) };
+        unsafe { *(out.add(i * 4) as *mut u32) = c.get_all(x, y).unwrap_or(0) };
     }
     (n * 4) as i32
 }
@@ -469,7 +517,7 @@ pub unsafe extern "system" fn SetBitmapBits(hbm: Handle, size: u32, src: *const 
     let n = (size as usize / 4).min((bm.w * bm.h) as usize);
     for i in 0..n {
         let (x, y) = (i as i32 % bm.w, i as i32 / bm.w);
-        c.put(x, y, unsafe { *(src.add(i * 4) as *const u32) } & 0x00FF_FFFF, crate::draw::R2_COPYPEN);
+        c.put(x, y, unsafe { *(src.add(i * 4) as *const u32) }, crate::draw::R2_COPYPEN);
     }
     bm.written();
     (n * 4) as i32

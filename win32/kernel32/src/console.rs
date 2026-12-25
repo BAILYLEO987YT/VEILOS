@@ -534,8 +534,9 @@ impl<T> SpinCell<T> {
     }
     fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         use core::sync::atomic::Ordering;
+        let mut spins = 0;
         while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
+            crate::sync::wait_a_turn(&mut spins);
         }
         let r = f(unsafe { &mut *self.value.get() });
         self.locked.store(false, Ordering::Release);

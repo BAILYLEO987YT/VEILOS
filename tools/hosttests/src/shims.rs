@@ -167,6 +167,17 @@ pub mod nt {
         }
     }
     pub use crate::kernel::{ntos, registry};
+    // Nobody watches a folder here.
+    pub mod watch {
+        pub const ADDED: u32 = 1;
+        pub const REMOVED: u32 = 2;
+        pub const SIZE: u32 = 0x08;
+        pub const LAST_WRITE: u32 = 0x10;
+        pub fn any() -> bool { false }
+        pub fn named(_: u32, _: &str, _: bool) {}
+        pub fn modified(_: &str, _: u32) {}
+        pub fn renamed(_: &str, _: &str, _: bool) {}
+    }
 }
 
 pub mod sched {

@@ -97,8 +97,8 @@ Updated 2026-12-24 from the merged pull requests, and 2026-12-21 from the code, 
 
 | | Requirement | Status | Notes |
 |---|---|---|---|
-| **1.0** | **A web browser** | ❌ | The biggest single gap. The realistic route is running a Windows browser (Firefox or a Chromium build) with software rendering. That needs more Win32 (DirectWrite/D2D or GDI fallbacks, COM, more of `ws2_32` overlapped I/O) and is a good target to drive the work. |
-| **1.0** | Play music/video | ⚠️ | Music since 2026-12-23 (`userland/music_player.rs`, `userland/audio/`): a built-in player for WAV, MP3, FLAC and Ogg Vorbis, with seek, volume, a playlist from the file's folder, tags and cover art; double-clicking a sound file opens it. Its decoders match ffmpeg and libvorbis on the host (`tools/audiotest`), and QEMU's captured sound matches them bit for bit. Not tried on real hardware. No video. For Windows programs, `winmm` (waveOut, PlaySound, Beep, MessageBeep) works since 2026-11-11, and HDMI sound through the GTX 745 since 2026-12-22 (with NVIDIA's driver loaded; stereo). A Windows player (e.g. VLC or mpv) would also want WASAPI or DirectSound, which aren't there yet. |
+| **1.0** | **A web browser** | ❌ | The biggest single gap. The plan is [BROWSER_DESIGN.md](BROWSER_DESIGN.md) (2026-12-21): Chromium first (Chrome, Edge, Brave), drawn in software, then its sandbox, then the GPU. Measured that day: Chromium loads and starts, and stops early in its start-up. Since then, memory is committed per page, completion ports and pipes behave as Windows' do (stage B2, 2026-12-22), and all of the test rig's Node checks pass. Stage B3 (2026-12-22): unmodified Chromium runs headless with all its processes, and loads, prints and draws a page over HTTPS; there's a `dwrite.dll`. Stage B4 (2026-12-22): Chromium runs in its own window, with mouse, keyboard, scrolling, menus, tabs and pointer lock. Stage B5, in part (2026-12-23): sound, file dialogs, downloads, and a profile kept from one start to the next; Chrome worked with ten busy tabs for an hour (2026-12-24), but in some earlier runs a tab crashed or stopped, and why isn't known. Still ❌: it runs only with its sandbox off (B6), and Edge and Brave haven't been tried (B5). |
+| **1.0** | Play music/video | ⚠️ | Music since 2026-12-23 (`userland/music_player.rs`, `userland/audio/`): a built-in player for WAV, MP3, FLAC and Ogg Vorbis, with seek, volume, a playlist from the file's folder, tags and cover art; double-clicking a sound file opens it. Its decoders match ffmpeg and libvorbis on the host (`tools/audiotest`), and QEMU's captured sound matches them bit for bit. Not tried on real hardware. No video. For Windows programs, `winmm` (waveOut, PlaySound, Beep, MessageBeep) works since 2026-11-11, and HDMI sound through the GTX 745 since 2026-12-22 (with NVIDIA's driver loaded; stereo). A Windows player (e.g. VLC or mpv) would also want WASAPI, which is there since 2026-12-23 as far as Chrome uses it (`mmdevapi.dll`), or DirectSound, which isn't. |
 | | PDF viewer | ✅ | Built in (`src/userland/pdf`, `pdf_viewer.rs`): opens from the File Manager; zoom, find, select and copy, passwords. Not JPEG 2000, JBIG2 or mesh gradients, and no form filling, links or printing. Compared with poppler and fuzzed by `tools/pdftest`. |
 | | Zip/unzip in the GUI | ✅ | Extract here, Extract to folder and Compress to zip on the File Manager's and the desktop's menus, a window to browse a zip and extract some of it, ZIP and UNZIP in the terminal. Stored and deflate, ZIP64; checked against Info-ZIP, 7-Zip and Python. No encrypted zips. |
 | ✅ | Classic Win32 GUI programs, console programs | ✅ | Notepad, regedit, cmd, git, cargo, curl, claude.exe. |
@@ -112,7 +112,7 @@ Updated 2026-12-24 from the merged pull requests, and 2026-12-21 from the code, 
 |---|---|---|---|
 | ✅ | DHCP, TCP/UDP, DNS, TLS (rustls + Schannel) | ✅ | |
 | | IPv6 | ❌ | |
-| | Overlapped sockets, `AcceptEx`/`ConnectEx` | ❌ | Browsers and Node/libuv want them. |
+| | Overlapped sockets, `AcceptEx`/`ConnectEx` | ✅ | Done 2026-12-22 (`nt/sockio.rs`): they stay pending, and end at the event or completion port. Node listens and connects on 127.0.0.1 with them. Completion routines aren't supported yet. |
 | | Network settings UI that's real | ✅ | Done 2026-12-07: DHCP or a static address, DNS servers and status, in Settings, the tray's flyout and `NET`. IPv4 only; joining Wi-Fi is terminal only. |
 
 ---
@@ -124,7 +124,7 @@ Done since the first version of this list: UEFI boot, USB, a real PC, power-off 
 1. **A browser running.** This will drag in a lot of the remaining Win32 work.
 2. **Installing software**: common Windows installers, or a package manager that works.
 3. **Finish updating VEILOS**: updates from inside the OS.
-4. **WASAPI/DirectSound**, for Windows media players.
+4. **DirectSound**, and WASAPI beyond what Chrome uses, for Windows media players.
 5. **More real hardware**: NVMe and the Ethernet drivers on real devices, and a second PC.
 6. **Soak test and speed** on real hardware.
 

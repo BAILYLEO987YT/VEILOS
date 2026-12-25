@@ -10,12 +10,15 @@
 //   this machine. (smoltcp has no loopback on the virtio interface.)
 //   DNS is smoltcp's resolver, waited on here.
 //
+// Operations that go on after their call returns (overlapped ones) are in
+// sockio.rs.
+//
 // Errors come back as 0xE000_0000 | the Winsock error number, which ws2_32
 // hands to WSASetLastError. Blocking calls wait in the kernel, polling the
 // stack themselves, and honour the socket's non-blocking flag and timeouts.
 
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
@@ -53,7 +56,7 @@ pub(crate) const WSAENOBUFS: u32 = 10055;
 pub(crate) const WSAEISCONN: u32 = 10056;
 pub(crate) const WSAENOTCONN: u32 = 10057;
 pub(crate) const WSAESHUTDOWN: u32 = 10058;
-const WSAEMSGSIZE: u32 = 10040;
+pub(crate) const WSAEMSGSIZE: u32 = 10040;
 pub(crate) const WSAETIMEDOUT: u32 = 10060;
 pub(crate) const WSAECONNREFUSED: u32 = 10061;
 pub(crate) const WSAHOST_NOT_FOUND: u32 = 11001;
@@ -73,7 +76,7 @@ const UDP_SLOTS: usize = 64;
 const UDP_BUFFER: usize = 64 * 1024;
 /// How long a connection attempt may take before WSAETIMEDOUT (Windows gives
 /// up after about 21 seconds).
-const CONNECT_MS: u64 = 21_000;
+pub(super) const CONNECT_MS: u64 = 21_000;
 /// How long a lookup waits for the DNS server.
 const RESOLVE_MS: u64 = 10_000;
 /// A closed connection's last data and FIN get this long to go out.
@@ -129,6 +132,9 @@ pub struct LoopPair {
     up: Mutex<Flow>,
     down: Mutex<Flow>,
     client_port: u16,
+    /// The client's socket and the server's, for what they wait for
+    /// (sockio.rs).
+    pub(super) ends: [Mutex<Weak<SocketObj>>; 2],
 }
 
 impl LoopPair {
@@ -145,13 +151,14 @@ struct LoopListener {
     port: u16,
     backlog: usize,
     pending: Arc<Mutex<VecDeque<Arc<LoopPair>>>>,
+    at: Weak<SocketObj>,
 }
 
 static LOOP_LISTENERS: Mutex<Vec<LoopListener>> = Mutex::new(Vec::new());
 
 // -----| the socket object |-----
 
-enum Conn {
+pub(super) enum Conn {
     /// Made, not yet connected or listening.
     Fresh,
     /// A smoltcp TCP socket: connecting, connected, or done.
@@ -164,17 +171,17 @@ enum Conn {
     Udp(SocketHandle),
 }
 
-struct State {
-    conn: Conn,
+pub(super) struct State {
+    pub(super) conn: Conn,
     /// Address and port given by bind (or chosen at connect).
-    local: Option<([u8; 4], u16)>,
+    pub(super) local: Option<([u8; 4], u16)>,
     /// Where a connected (or UDP default) peer is.
-    peer: Option<([u8; 4], u16)>,
+    pub(super) peer: Option<([u8; 4], u16)>,
     connecting: bool,
     /// When the attempt `connecting` is about started (ticks, ms): it is
     /// given up CONNECT_MS after.
-    connect_started: u64,
-    shut_read: bool,
+    pub(super) connect_started: u64,
+    pub(super) shut_read: bool,
     shut_write: bool,
     /// SO_ERROR: the last asynchronous failure, read once.
     error: u32,
@@ -182,7 +189,11 @@ struct State {
 
 pub struct SocketObj {
     pub(crate) kind: u32,
-    state: Mutex<State>,
+    /// Itself.
+    pub(super) me: Weak<SocketObj>,
+    pub(super) state: Mutex<State>,
+    /// Overlapped operations under way (sockio.rs).
+    pub(super) waits: crate::nt::sockio::Waits,
     nonblocking: AtomicBool,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds; 0 means wait for ever.
     recv_timeout: AtomicU32,
@@ -194,19 +205,24 @@ pub struct SocketObj {
     /// endpoint under perf.flows (native/net.rs): not checked again while
     /// the program's abilities stay as they were.
     pub(crate) flows: crate::native::net::FlowCache,
+    /// Its completion port (nt/io.rs).
+    pub io: Arc<crate::nt::io::FileIo>,
 }
 
 impl SocketObj {
-    fn new(kind: u32, conn: Conn) -> Self {
-        SocketObj {
+    fn new(kind: u32, conn: Conn) -> Arc<Self> {
+        Arc::new_cyclic(|me| SocketObj {
             kind,
+            me: me.clone(),
+            waits: Default::default(),
             state: Mutex::new(State { conn, local: None, peer: None, connecting: false, connect_started: 0, shut_read: false, shut_write: false, error: 0 }),
             nonblocking: AtomicBool::new(false),
             recv_timeout: AtomicU32::new(0),
             send_timeout: AtomicU32::new(0),
             options: Mutex::new([0, 0, 65536, 65536, 0, 0, 0, 0]),
             flows: crate::native::net::FlowCache::new(),
-        }
+            io: crate::nt::io::FileIo::new(false),
+        })
     }
 
     /// A new socket, TCP or UDP (`kind`).
@@ -214,7 +230,18 @@ impl SocketObj {
         if kind != KIND_TCP && kind != KIND_UDP {
             return Err(WSAEOPNOTSUPP);
         }
-        Ok(Arc::new(SocketObj::new(kind, Conn::Fresh)))
+        Ok(SocketObj::new(kind, Conn::Fresh))
+    }
+
+    /// A new socket becomes the server's end of a connection.
+    pub(super) fn become_connection(&self, conn: Conn, local: ([u8; 4], u16), peer: ([u8; 4], u16)) {
+        if let Conn::Loop { pair, .. } = &conn {
+            *pair.ends[1].lock() = self.me.clone();
+        }
+        let mut st = self.state.lock();
+        st.conn = conn;
+        st.local = Some(local);
+        st.peer = Some(peer);
     }
 
     /// Where it is bound (or was given at connect).
@@ -230,6 +257,7 @@ impl SocketObj {
 
 impl Drop for SocketObj {
     fn drop(&mut self) {
+        crate::nt::sockio::abandon(self);
         let state = self.state.get_mut();
         match core::mem::replace(&mut state.conn, Conn::Fresh) {
             Conn::Fresh => {}
@@ -238,9 +266,11 @@ impl Drop for SocketObj {
             Conn::Listen { waiting, pending, .. } => {
                 LOOP_LISTENERS.lock().retain(|l| !Arc::ptr_eq(&l.pending, &pending));
                 // Connections never accepted are refused now.
-                for pair in pending.lock().drain(..) {
+                let refused = core::mem::take(&mut *pending.lock());
+                for pair in refused {
                     pair.down.lock().finished = true;
                     pair.up.lock().abandoned = true;
+                    crate::nt::sockio::pump_end(&pair, false);
                 }
                 net_quiet(|s| {
                     for h in waiting {
@@ -252,6 +282,7 @@ impl Drop for SocketObj {
             Conn::Loop { pair, server } => {
                 pair.outgoing(server).lock().finished = true;
                 pair.incoming(server).lock().abandoned = true;
+                crate::nt::sockio::pump_end(&pair, !server);
             }
         }
     }
@@ -293,7 +324,7 @@ pub(crate) fn wait<T>(nonblocking: bool, deadline: Option<u64>, mut ready: impl 
 
 // -----| addresses |-----
 
-fn read_sockaddr(p: u64) -> Res<([u8; 4], u16)> {
+pub(super) fn read_sockaddr(p: u64) -> Res<([u8; 4], u16)> {
     if !ptr_ok(p, 16) {
         return Err(WSAEFAULT);
     }
@@ -304,14 +335,20 @@ fn read_sockaddr(p: u64) -> Res<([u8; 4], u16)> {
     Ok(([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[2], b[3]])))
 }
 
-fn write_sockaddr(p: u64, (ip, port): ([u8; 4], u16)) {
-    if p == 0 || !ptr_ok(p, 16) {
-        return;
-    }
+/// A sockaddr_in.
+pub(super) fn sockaddr((ip, port): ([u8; 4], u16)) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0] = 2;
     b[2..4].copy_from_slice(&port.to_be_bytes());
     b[4..8].copy_from_slice(&ip);
+    b
+}
+
+fn write_sockaddr(p: u64, at: ([u8; 4], u16)) {
+    if p == 0 || !ptr_ok(p, 16) {
+        return;
+    }
+    let b = sockaddr(at);
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, 16) };
 }
 
@@ -345,7 +382,7 @@ fn write_out(p: u64, v: u64) {
 
 // -----| the syscall |-----
 
-fn socket_of(proc: &Process, h: u64) -> Res<Arc<SocketObj>> {
+pub(super) fn socket_of(proc: &Process, h: u64) -> Res<Arc<SocketObj>> {
     match crate::nt::process::object(proc, h) {
         Some(KernelObjectRef::Socket(s)) => Ok(s),
         _ => Err(WSAENOTSOCK),
@@ -368,6 +405,20 @@ fn reach(proc: &Process, s: &SocketObj, listen: bool, (ip, port): ([u8; 4], u16)
     crate::native::net::check(proc, Some(&s.flows), s.kind == KIND_UDP, how, ip, port).map(|_| ()).map_err(|_| WSAEACCES)
 }
 
+/// May `proc` reach `to` (connecting, or `sending` a datagram)?
+pub(super) fn may_reach(proc: &Process, s: &SocketObj, to: ([u8; 4], u16), sending: bool) -> Res<()> {
+    let (ip, _) = to;
+    if is_loopback(ip) {
+        return Ok(());
+    }
+    net_cap(proc, Capability::NetConnect, if sending { "sending to the network" } else { "connecting to the network" })?;
+    reach(proc, s, false, to)?;
+    if !sending {
+        crate::security::mode::audit(proc.pid, &alloc::format!("connects to {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
+    }
+    Ok(())
+}
+
 /// VEIL_SOCKET(op, a, b, c, [d, e]): see nt_abi.
 pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
     let d = stack(4).unwrap_or(0);
@@ -388,13 +439,13 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         }),
         2 => socket_of(proc, a).and_then(|s| {
             let to = read_sockaddr(b)?;
-            if !is_loopback(to.0) {
-                net_cap(proc, Capability::NetConnect, "connecting to the network")?;
-                reach(proc, &s, false, to)?;
-                let ip = to.0;
-                crate::security::mode::audit(proc.pid, &alloc::format!("connects to {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
-            }
-            connect(&s, to, s.nonblocking.load(Ordering::Relaxed), None, false)
+            may_reach(proc, &s, to, false)?;
+            // Winsock's never finishes a non-blocking connect in the call,
+            // even one on this machine: Chrome takes that for a bug of its
+            // own, and ends its network process.
+            let nonblocking = s.nonblocking.load(Ordering::Relaxed);
+            let r = connect(&s, to, nonblocking, None, false);
+            if nonblocking && s.kind == KIND_TCP && r.is_ok() { Err(WSAEWOULDBLOCK) } else { r }
         }),
         3 => socket_of(proc, a).and_then(|s| {
             let local = s.state.lock().local;
@@ -409,10 +460,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         6 => socket_of(proc, a).and_then(|s| recv_user(&s, b, c as usize, e as u32, None)).map(|n| write_out(d, n as u64)),
         7 => socket_of(proc, a).and_then(|s| {
             let to = read_sockaddr(e)?;
-            if !is_loopback(to.0) {
-                net_cap(proc, Capability::NetConnect, "sending to the network")?;
-                reach(proc, &s, false, to)?;
-            }
+            may_reach(proc, &s, to, true)?;
             send_user(&s, b, c as usize, Some(to))
         }).map(|n| write_out(d, n as u64)),
         8 => socket_of(proc, a).and_then(|s| recv_user(&s, b, c as usize, 0, Some(e))).map(|n| write_out(d, n as u64)),
@@ -423,6 +471,10 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
         13 => socket_of(proc, a).and_then(|s| get_option(&s, b as u32)).map(|v| write_out(c, v)),
         14 => net_cap(proc, Capability::NetConnect, "looking up a host name")
             .and_then(|_| resolve_user(proc, a, b, c as usize)).map(|n| write_out(d, n as u64)),
+        nt_abi::socket::IO => match socket_of(proc, a).and_then(|s| crate::nt::sockio::begin(proc, &s, b)) {
+            Ok(st) => return st,
+            Err(e) => Err(e),
+        },
         _ => Err(WSAEINVAL),
     };
     match r {
@@ -500,11 +552,19 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
             if pending.len() >= l.backlog {
                 return Err(WSAECONNREFUSED);
             }
-            let pair = Arc::new(LoopPair { up: Mutex::new(Flow::new()), down: Mutex::new(Flow::new()), client_port });
+            let ends = [Mutex::new(s.me.clone()), Mutex::new(Weak::new())];
+            let pair = Arc::new(LoopPair { up: Mutex::new(Flow::new()), down: Mutex::new(Flow::new()), client_port, ends });
+            let listener = l.at.clone();
             pending.push_back(pair.clone());
             st.conn = Conn::Loop { pair, server: false };
             st.local = Some((LOOPBACK, client_port));
             st.peer = Some(to);
+            drop(pending);
+            drop(listeners);
+            drop(st);
+            if let Some(l) = listener.upgrade() {
+                crate::nt::sockio::pump(l);
+            }
             return Ok(());
         }
         let local_port = st.local.map(|l| l.1).unwrap_or_else(ephemeral_port);
@@ -526,6 +586,11 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
         st.connect_started = now();
         st.connect_started
     };
+    if nonblocking && !native {
+        // How it went is for the program to ask, however soon that's known.
+        let _ = net(|_| ());
+        return Err(WSAEWOULDBLOCK);
+    }
     let given_up = started + CONNECT_MS;
     let deadline = limit.map_or(given_up, |l| l.min(given_up));
     let mut r = wait(nonblocking, Some(deadline), || connect_done(s));
@@ -534,22 +599,26 @@ pub(crate) fn connect(s: &SocketObj, to: ([u8; 4], u16), nonblocking: bool, limi
         r = Err(WSAEWOULDBLOCK);
     }
     if r.is_err() && r != Err(WSAEWOULDBLOCK) {
-        // A blocking connect that failed leaves the socket as if never tried.
-        let mut st = s.state.lock();
-        if let Conn::Tcp(h) = core::mem::replace(&mut st.conn, Conn::Fresh) {
-            net_quiet(|n| {
-                n.sockets.get_mut::<tcp::Socket>(h).abort();
-                n.close_tcp_gracefully(h, now());
-            });
-        }
-        st.connecting = false;
-        st.peer = None;
+        undo_connect(s);
     }
     r
 }
 
+/// A connect that failed leaves the socket as if never tried.
+pub(super) fn undo_connect(s: &SocketObj) {
+    let mut st = s.state.lock();
+    if let Conn::Tcp(h) = core::mem::replace(&mut st.conn, Conn::Fresh) {
+        net_quiet(|n| {
+            n.sockets.get_mut::<tcp::Socket>(h).abort();
+            n.close_tcp_gracefully(h, now());
+        });
+    }
+    st.connecting = false;
+    st.peer = None;
+}
+
 /// Has a TCP connection attempt finished? Some(Err) when it failed.
-fn connect_done(s: &SocketObj) -> Option<Res<()>> {
+pub(super) fn connect_done(s: &SocketObj) -> Option<Res<()>> {
     let mut st = s.state.lock();
     let Conn::Tcp(h) = st.conn else { return Some(Ok(())) };
     if !st.connecting {
@@ -591,7 +660,7 @@ pub(crate) fn listen(s: &SocketObj, backlog: usize) -> Res<()> {
             return Err(WSAEADDRINUSE);
         }
         let pending = Arc::new(Mutex::new(VecDeque::new()));
-        listeners.push(LoopListener { port, backlog, pending: pending.clone() });
+        listeners.push(LoopListener { port, backlog, pending: pending.clone(), at: s.me.clone() });
         st.conn = Conn::Listen { port, waiting: Vec::new(), pending };
     }
     // Bound to 127.0.0.1 only: nothing on the network can reach it.
@@ -617,7 +686,7 @@ pub(crate) fn listen(s: &SocketObj, backlog: usize) -> Res<()> {
 }
 
 /// A connection that's ready to be accepted, if there is one.
-fn take_connection(s: &SocketObj) -> Option<Res<(Conn, ([u8; 4], u16), ([u8; 4], u16))>> {
+pub(super) fn take_connection(s: &SocketObj) -> Option<Res<(Conn, ([u8; 4], u16), ([u8; 4], u16))>> {
     let mut st = s.state.lock();
     let Conn::Listen { port, waiting, pending } = &mut st.conn else { return Some(Err(WSAEINVAL)) };
     let port = *port;
@@ -665,13 +734,9 @@ fn accept(proc: &Process, s: &SocketObj, out: u64, sa: u64) -> Res<()> {
 /// socket: its socket and where it comes from.
 pub(crate) fn accept_one(s: &SocketObj, nonblocking: bool, deadline: Option<u64>) -> Res<(Arc<SocketObj>, ([u8; 4], u16))> {
     let (conn, local, peer) = wait(nonblocking, deadline, || take_connection(s))?;
-    let obj = SocketObj::new(KIND_TCP, conn);
-    {
-        let mut st = obj.state.lock();
-        st.local = Some(local);
-        st.peer = Some(peer);
-    }
-    Ok((Arc::new(obj), peer))
+    let obj = SocketObj::new(KIND_TCP, Conn::Fresh);
+    obj.become_connection(conn, local, peer);
+    Ok((obj, peer))
 }
 
 /// Copy from the program first: nothing touches its memory with the stack locked.
@@ -695,59 +760,59 @@ pub(crate) fn send(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>, nonbl
     if s.kind == KIND_UDP {
         return send_udp(s, &data, to);
     }
-    if s.state.lock().shut_write {
-        return Err(WSAESHUTDOWN);
-    }
     let mut done = 0;
     // A blocking send takes it all; a non-blocking one what fits now.
-    let r = wait(nonblocking && done == 0, deadline, || {
-        let st = s.state.lock();
-        let step = match &st.conn {
-            Conn::Loop { pair, server } => {
-                let mut flow = pair.outgoing(*server).lock();
-                if flow.abandoned {
-                    return Some(Err(WSAECONNRESET));
-                }
-                let room = LOOP_BUFFER.saturating_sub(flow.data.len()).min(data.len() - done);
-                flow.data.extend(&data[done..done + room]);
-                Ok(room)
-            }
-            Conn::Tcp(h) => {
-                let h = *h;
-                net(|n| {
-                    let sock = n.sockets.get_mut::<tcp::Socket>(h);
-                    if !sock.may_send() {
-                        return if matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) { Ok(0) } else { Err(WSAECONNRESET) };
-                    }
-                    Ok(sock.send_slice(&data[done..]).unwrap_or(0))
-                })
-                .and_then(|r| r)
-            }
-            _ => Err(WSAENOTCONN),
-        };
-        match step {
-            Err(e) => Some(Err(e)),
-            Ok(n) => {
-                done += n;
-                if done == data.len() || (nonblocking && done > 0) {
-                    Some(Ok(()))
-                } else {
-                    None
-                }
-            }
+    let r = wait(nonblocking, deadline, || match send_some(s, &data[done..]) {
+        Err(WSAEWOULDBLOCK) => None,
+        Err(e) => Some(Err(e)),
+        Ok(n) => {
+            done += n;
+            crate::nt::sockio::pump_peer(s);
+            (done == data.len() || nonblocking).then_some(Ok(()))
         }
     });
     // Let it start out now rather than at the next tick.
     let _ = net(|_| ());
     match r {
         Ok(()) => Ok(done),
-        Err(e) if done > 0 && e == WSAEWOULDBLOCK => Ok(done),
         Err(e) if done > 0 && e == WSAETIMEDOUT && partial => Ok(done),
         Err(e) => Err(e),
     }
 }
 
-fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -> Res<usize> {
+/// As much of `data` as a TCP connection takes now: at least a byte of it,
+/// or WSAEWOULDBLOCK.
+pub(super) fn send_some(s: &SocketObj, data: &[u8]) -> Res<usize> {
+    let st = s.state.lock();
+    if st.shut_write {
+        return Err(WSAESHUTDOWN);
+    }
+    let n = match &st.conn {
+        Conn::Loop { pair, server } => {
+            let mut flow = pair.outgoing(*server).lock();
+            if flow.abandoned {
+                return Err(WSAECONNRESET);
+            }
+            let room = LOOP_BUFFER.saturating_sub(flow.data.len()).min(data.len());
+            flow.data.extend(&data[..room]);
+            room
+        }
+        Conn::Tcp(h) => {
+            let h = *h;
+            net(|n| {
+                let sock = n.sockets.get_mut::<tcp::Socket>(h);
+                if !sock.may_send() {
+                    return if matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) { Ok(0) } else { Err(WSAECONNRESET) };
+                }
+                Ok(sock.send_slice(data).unwrap_or(0))
+            })??
+        }
+        _ => return Err(WSAENOTCONN),
+    };
+    if n == 0 && !data.is_empty() { Err(WSAEWOULDBLOCK) } else { Ok(n) }
+}
+
+pub(super) fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -> Res<usize> {
     let mut st = s.state.lock();
     let Some(to) = to.or(st.peer) else { return Err(WSAEDESTADDRREQ) };
     if is_loopback(to.0) {
@@ -773,7 +838,7 @@ fn send_udp(s: &SocketObj, data: &[u8], to: Option<([u8; 4], u16)>) -> Res<usize
     Ok(data.len())
 }
 
-const MSG_PEEK: u32 = 2;
+pub(super) const MSG_PEEK: u32 = 2;
 
 fn recv_user(s: &SocketObj, buf: u64, len: usize, flags: u32, from: Option<u64>) -> Res<usize> {
     if len > 0 && !ptr_ok(buf, len) {
@@ -807,6 +872,14 @@ pub(crate) struct Received {
 /// Reads at most `len` bytes (at most 1 MiB at once), waiting until
 /// `deadline` (None: for ever) for some. A stream at its end reads none.
 pub(crate) fn recv(s: &SocketObj, len: usize, flags: u32, nonblocking: bool, deadline: Option<u64>) -> Res<Received> {
+    let r = recv_quietly(s, len, flags, nonblocking, deadline);
+    // There's room for what the other end has waiting.
+    crate::nt::sockio::pump_peer(s);
+    r
+}
+
+/// [`recv`], without telling the other end.
+pub(super) fn recv_quietly(s: &SocketObj, len: usize, flags: u32, nonblocking: bool, deadline: Option<u64>) -> Res<Received> {
     let mut got = vec![0u8; len.min(1 << 20)];
     let mut peer = None;
     let mut truncated = false;
@@ -888,7 +961,7 @@ pub(crate) fn recv(s: &SocketObj, len: usize, flags: u32, nonblocking: bool, dea
 
 /// A receive of nothing asks how the connection is, and doesn't wait for data.
 /// (Bun does this once a connect looks finished, to catch one that failed.)
-fn empty_recv(s: &SocketObj, nonblocking: bool) -> Res<usize> {
+pub(super) fn empty_recv(s: &SocketObj, nonblocking: bool) -> Res<usize> {
     let st = s.state.lock();
     let live = match &st.conn {
         Conn::Loop { .. } => true,
@@ -928,6 +1001,11 @@ pub(crate) fn shutdown(s: &SocketObj, how: u32) -> Res<()> {
             Conn::Fresh | Conn::Listen { .. } if s.kind == KIND_TCP => return Err(WSAENOTCONN),
             _ => {}
         }
+    }
+    drop(st);
+    crate::nt::sockio::pump_peer(s);
+    if let Some(s) = s.me.upgrade() {
+        crate::nt::sockio::pump(s); // its own receives, if it won't have more
     }
     Ok(())
 }
@@ -974,6 +1052,7 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
         Conn::Tcp(h) => {
             let h = *h;
             let connecting = st.connecting;
+            let failed = st.error != 0;
             let r = net(|n| {
                 let sock = n.sockets.get::<tcp::Socket>(h);
                 let state = sock.state();
@@ -981,7 +1060,9 @@ pub(crate) fn readiness(s: &SocketObj) -> u32 {
                 match state {
                     tcp::State::SynSent | tcp::State::SynReceived => {}
                     tcp::State::Closed => {
-                        bits |= if connecting { POLL_ERROR } else { POLL_READ | POLL_HUP };
+                        // A connect that failed stays failed until the
+                        // program asks why (SO_ERROR).
+                        bits |= if connecting || failed { POLL_ERROR } else { POLL_READ | POLL_HUP };
                     }
                     _ => {
                         if sock.can_recv() || !sock.may_recv() {

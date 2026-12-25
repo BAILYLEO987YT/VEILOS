@@ -127,10 +127,36 @@ fn kernel_place(hwnd: Hwnd) -> Option<WindowPlace> {
     (unsafe { crate::VeilUserGetPos(hwnd, &mut p) } == 0).then_some(p)
 }
 
+/// Tell the kernel what it, and other programs, should know of a top-level
+/// window, if that changed.
+fn publish(hwnd: Hwnd) {
+    let mut s = state();
+    let Some(w) = s.get_mut(hwnd).filter(|w| w.kernel) else { return };
+    let look = nt_abi::WindowLook { frame: w.frame(), inset: w.inset(), owner: w.owner, style: w.style, ex_style: w.ex_style, bare: w.bare() as u32, reserved: 0 };
+    if look != w.look {
+        w.look = look;
+        unsafe { crate::VeilUserLook(hwnd, &look) };
+    }
+}
+
+/// Another process's top-level window, as far as it can be known here.
+pub fn other(hwnd: Hwnd) -> Option<nt_abi::WindowInfo> {
+    let mut i = nt_abi::WindowInfo::default();
+    (hwnd != 0 && unsafe { crate::VeilUserInfo(hwnd, &mut i) } == 0).then_some(i)
+}
+
+/// Its window rectangle on the screen.
+fn other_rect(i: &nt_abi::WindowInfo) -> [i32; 4] {
+    let (p, f) = (i.place, i.look.frame);
+    [p.x - f[0], p.y - f[1], p.x + p.w as i32 + f[2], p.y + p.h as i32 + f[3]]
+}
+
 /// Move/size kernel window `hwnd` to match its window rectangle (`flags`:
 /// 1 move, 2 size).
 fn kernel_sync(hwnd: Hwnd, flags: u32) {
-    let Some((x, y, popup, f, (sw, sh))) = state().get(hwnd).filter(|w| w.kernel).map(|w| (w.x, w.y, w.popup, w.frame(), w.surface_size())) else {
+    // (Whether the desktop's frame is around it first.)
+    publish(hwnd);
+    let Some((x, y, popup, f, (sw, sh))) = state().get(hwnd).filter(|w| w.kernel).map(|w| (w.x, w.y, w.popup || w.bare(), w.frame(), w.surface_size())) else {
         return;
     };
     // VEIL_USER_SET_POS takes the desktop frame's corner.
@@ -236,6 +262,16 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
             h = p.h as i32 + f[1] + f[3];
         }
         hwnd
+    } else if message_only {
+        // The kernel knows it too, for other programs to find.
+        let class = state().classes[ci].name.clone();
+        match crate::sent::new_window(&class) {
+            Some(hwnd) => hwnd,
+            None => {
+                set_error(8);
+                return 0;
+            }
+        }
     } else {
         let mut s = state();
         s.next_child += 4;
@@ -264,6 +300,7 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
             w,
             h,
             margins,
+            normal_frame: [0; 4],
             visible: false,
             enabled: style & WS_DISABLED == 0,
             minimized: false,
@@ -272,8 +309,11 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
             update: None,
             erase: false,
             destroying: false,
-            surface: Vec::new(),
-            stride: 0,
+            look: Default::default(),
+            layer: None,
+            glass: false,
+            region: 0,
+            surface: Default::default(),
             dirty: None,
             kernel,
             popup,
@@ -346,6 +386,7 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
     if state().get(hwnd).is_none() {
         return 0;
     }
+    publish(hwnd);
     if want_visible {
         ShowWindow(hwnd, 5);
     }
@@ -357,9 +398,10 @@ fn set_margins(hwnd: Hwnd, m: [i32; 4]) {
     let mut s = state();
     let Some(w) = s.get_mut(hwnd) else { return };
     if w.margins == m {
+        w.set_margins(m); // (The first ones.)
         return;
     }
-    w.margins = m;
+    w.set_margins(m);
     if w.kernel {
         crate::paint::ensure_surface(w);
         drop(s);
@@ -416,6 +458,7 @@ fn destroy_now(hwnd: Hwnd) {
     }
     s.timer_procs.retain(|t| !all.contains(&t.0));
     let kernel: Vec<Hwnd> = all.iter().copied().filter(|h| s.get(*h).is_some_and(|w| w.kernel)).collect();
+    let message_only: Vec<Hwnd> = all.iter().copied().filter(|h| s.get(*h).is_some_and(|w| w.parent == 0 && !w.kernel)).collect();
     let menus: Vec<(Hwnd, u64)> = all.iter().filter_map(|h| s.get(*h).map(|w| (w.hwnd, if w.parent == 0 { w.menu } else { 0 }))).collect();
     s.windows.retain(|w| !all.contains(&w.hwnd));
     let st = &mut *s;
@@ -430,6 +473,9 @@ fn destroy_now(hwnd: Hwnd) {
     }
     for h in kernel {
         unsafe { crate::VeilUserDestroyWindow(h) };
+    }
+    for h in message_only {
+        crate::sent::window_destroyed(h);
     }
     // The menu bar and system menu go with the window.
     for (h, menu) in menus {
@@ -562,7 +608,7 @@ pub fn set_window_pos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32,
         w.y = ny;
         w.w = nw;
         w.h = nh;
-        w.margins = margins;
+        w.set_margins(margins);
         if show {
             w.visible = true;
             w.style |= WS_VISIBLE;
@@ -580,6 +626,7 @@ pub fn set_window_pos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32,
         (w.parent, old_rect)
     };
     if kernel {
+        publish(hwnd);
         let moved = out_flags & SWP_NOCLIENTMOVE == 0;
         let sized = out_flags & SWP_NOCLIENTSIZE == 0;
         if moved || sized || margins != old_margins {
@@ -788,14 +835,11 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool {
                 set_window_pos(hwnd, 0, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
             }
             if !minimized {
-                if let Some(w) = state().get_mut(hwnd) {
-                    w.minimized = true;
-                    w.style |= WS_MINIMIZE;
-                }
+                set_minimized(hwnd, true);
                 if top {
                     unsafe { crate::VeilUserShowWindow(hwnd, 2) };
                 }
-                send(hwnd, WM_SIZE, 1, 0);
+                state_changed(hwnd);
             }
         }
         3 => {
@@ -803,15 +847,19 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool {
                 send(hwnd, WM_SHOWWINDOW, 1, 0);
                 set_window_pos(hwnd, 0, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE | extra);
             }
-            if !maximized {
+            if !maximized || minimized {
                 if let Some(w) = state().get_mut(hwnd) {
                     w.maximized = true;
                     w.minimized = false;
                     w.style = (w.style | WS_MAXIMIZE) & !WS_MINIMIZE;
                 }
-                // The desktop resizes it; the new size arrives as a geometry notice.
                 if top {
+                    publish(hwnd);
                     unsafe { crate::VeilUserShowWindow(hwnd, 3) };
+                    geometry_changed(hwnd);
+                }
+                if minimized {
+                    state_changed(hwnd);
                 }
             }
         }
@@ -823,13 +871,22 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool {
                 activate(hwnd);
             }
             if (minimized || (maximized && matches!(cmd, 1 | 9))) && top {
-                if let Some(w) = state().get_mut(hwnd) {
-                    w.minimized = false;
-                    w.maximized = false;
-                    w.style &= !(WS_MINIMIZE | WS_MAXIMIZE);
+                // SW_RESTORE of a minimized window that was maximized is
+                // back to that; SW_SHOWNORMAL is to its own size.
+                let own_size = cmd == 1 || !minimized;
+                set_minimized(hwnd, false);
+                if own_size {
+                    if let Some(w) = state().get_mut(hwnd) {
+                        w.maximized = false;
+                        w.style &= !WS_MAXIMIZE;
+                    }
+                    publish(hwnd);
                 }
-                unsafe { crate::VeilUserShowWindow(hwnd, 4) };
+                unsafe { crate::VeilUserShowWindow(hwnd, if own_size { 5 } else { 4 }) };
                 geometry_changed(hwnd);
+                if minimized {
+                    state_changed(hwnd);
+                }
             }
         }
     }
@@ -841,10 +898,68 @@ pub extern "system" fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> Bool {
     ShowWindow(hwnd, cmd)
 }
 
-/// The kernel says the desktop moved or resized top-level window `hwnd`.
+/// Note `hwnd` as minimized or not. (Its style says maximized only while it
+/// isn't minimized, as on Windows; `maximized` keeps what it goes back to.)
+fn set_minimized(hwnd: Hwnd, on: bool) {
+    if let Some(w) = state().get_mut(hwnd) {
+        w.minimized = on;
+        w.style &= !(WS_MINIMIZE | WS_MAXIMIZE);
+        w.style |= if on { WS_MINIMIZE } else if w.maximized { WS_MAXIMIZE } else { 0 };
+    }
+    publish(hwnd);
+}
+
+/// `hwnd` was minimized or brought back: tell it, as Windows does with the
+/// change of size that is there.
+fn state_changed(hwnd: Hwnd) {
+    const SWP_STATECHANGED: u32 = 0x8000;
+    set_window_pos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_STATECHANGED);
+    let Some((kind, w, h)) = state().get(hwnd).map(|w| match (w.minimized, w.maximized) {
+        (true, _) => (1, 0, 0),
+        (_, max) => (if max { 2 } else { 0 }, w.client_w(), w.client_h()),
+    }) else { return };
+    send(hwnd, WM_SIZE, kind, ((h as u16 as i64) << 16) | w as u16 as i64);
+}
+
+/// The kernel says the desktop moved or resized top-level window `hwnd`,
+/// minimized it or brought it back.
 pub fn geometry_changed(hwnd: Hwnd) {
-    let Some(p) = kernel_place(hwnd) else { return };
-    let Some(f) = state().get(hwnd).map(|w| w.frame()) else { return };
+    let Some(i) = other(hwnd) else { return };
+    let Some((visible, minimized)) = state().get(hwnd).map(|w| (w.visible, w.minimized)) else { return };
+    // By the desktop: the taskbar, its switcher.
+    let turned = visible && minimized != (i.state == 1);
+    if turned {
+        set_minimized(hwnd, i.state == 1);
+    }
+    place_changed(hwnd, &i);
+    if turned {
+        state_changed(hwnd);
+    }
+}
+
+fn place_changed(hwnd: Hwnd, i: &nt_abi::WindowInfo) {
+    let p = i.place;
+    let f = {
+        let mut s = state();
+        let Some(w) = s.get_mut(hwnd) else { return };
+        // Maximized or restored by the desktop's own button or keys.
+        if i.state != 1 && !w.minimized && w.maximized != (i.state == 2) {
+            w.maximized = i.state == 2;
+            w.style = if w.maximized { w.style | WS_MAXIMIZE } else { w.style & !WS_MAXIMIZE };
+        }
+        let mut f = w.frame();
+        if w.bare() {
+            // Maximized, its borders are off the screen on every side
+            // (Windows' maximized windows are that much larger than it).
+            // Otherwise they're what they were.
+            f = w.normal_frame;
+            if w.maximized {
+                f = frame_margins(w.style, w.ex_style, true);
+                f[1] = f[0];
+            }
+        }
+        f
+    };
     let (x, y) = (p.x - f[0], p.y - f[1]);
     let (w, h) = (p.w as i32 + f[0] + f[2], p.h as i32 + f[1] + f[3]);
     let Some(old) = state().get(hwnd).map(|w| (w.x, w.y, w.w, w.h)) else { return };
@@ -974,7 +1089,7 @@ pub extern "system" fn IsWindowEnabled(hwnd: Hwnd) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn IsWindow(hwnd: Hwnd) -> Bool {
-    state().get(hwnd).is_some() as Bool
+    (state().get(hwnd).is_some() || crate::sent::owner(hwnd).is_some()) as Bool
 }
 
 /// The window's procedure takes Unicode messages.
@@ -985,6 +1100,9 @@ pub extern "system" fn IsWindowUnicode(hwnd: Hwnd) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn IsWindowVisible(hwnd: Hwnd) -> Bool {
+    if state().get(hwnd).is_none() {
+        return other(hwnd).is_some_and(|i| i.look.style & WS_VISIBLE != 0) as Bool;
+    }
     let s = state();
     let mut h = hwnd;
     loop {
@@ -1002,12 +1120,14 @@ pub extern "system" fn IsWindowVisible(hwnd: Hwnd) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn IsIconic(hwnd: Hwnd) -> Bool {
-    state().get(hwnd).is_some_and(|w| w.minimized) as Bool
+    let own = state().get(hwnd).map(|w| w.minimized);
+    own.unwrap_or_else(|| other(hwnd).is_some_and(|i| i.look.style & WS_MINIMIZE != 0)) as Bool
 }
 
 #[no_mangle]
 pub extern "system" fn IsZoomed(hwnd: Hwnd) -> Bool {
-    state().get(hwnd).is_some_and(|w| w.maximized) as Bool
+    let own = state().get(hwnd).map(|w| w.maximized && !w.minimized);
+    own.unwrap_or_else(|| other(hwnd).is_some_and(|i| i.look.style & WS_MAXIMIZE != 0)) as Bool
 }
 
 #[no_mangle]
@@ -1022,7 +1142,14 @@ pub extern "system" fn GetParent(hwnd: Hwnd) -> Hwnd {
 #[no_mangle]
 pub extern "system" fn GetAncestor(hwnd: Hwnd, kind: u32) -> Hwnd {
     let s = state();
-    let Some(w) = s.get(hwnd) else { return 0 };
+    let Some(w) = s.get(hwnd) else {
+        drop(s);
+        return match (kind, other(hwnd)) {
+            (1, Some(_)) => DESKTOP,
+            (2 | 3, Some(_)) => hwnd,
+            _ => 0,
+        };
+    };
     match kind {
         1 => if w.parent == 0 { DESKTOP } else { w.parent },
         2 => s.root(hwnd),
@@ -1063,15 +1190,34 @@ pub extern "system" fn GetShellWindow() -> Hwnd {
     0
 }
 
-/// GetWindow: siblings in creation order (the first created is on top).
+/// This process's top-level windows, topmost first, then its message-only
+/// ones. (The order is the desktop's: the user changes it too.)
+fn stack() -> Vec<Hwnd> {
+    let all: Vec<(Hwnd, bool)> = state().windows.iter().filter(|w| w.parent == 0 && !w.destroying).map(|w| (w.hwnd, w.kernel)).collect();
+    let mut tops: Vec<(i32, Hwnd)> = all.iter().filter(|w| w.1).filter_map(|w| other(w.0).map(|i| (i.order, w.0))).collect();
+    tops.sort_by_key(|w| core::cmp::Reverse(w.0));
+    tops.into_iter().map(|w| w.1).chain(all.iter().filter(|w| !w.1).map(|w| w.0)).collect()
+}
+
+/// The windows whose parent is `parent` (0, the desktop: the top-level
+/// ones; HWND_MESSAGE: the message-only ones), topmost first. Children are
+/// in creation order, as Windows puts each new one under the others.
+fn siblings(parent: Hwnd) -> Vec<Hwnd> {
+    if parent != 0 && parent != HWND_MESSAGE {
+        return state().windows.iter().filter(|w| w.parent == parent && !w.destroying).map(|w| w.hwnd).collect();
+    }
+    let all = stack();
+    let s = state();
+    all.into_iter().filter(|h| s.get(*h).is_some_and(|w| w.kernel == (parent == 0))).collect()
+}
+
+/// GetWindow: siblings are topmost first.
 #[no_mangle]
 pub extern "system" fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd {
-    let s = state();
-    let parent_of = |h: Hwnd| if h == DESKTOP { None } else { s.get(h).map(|w| w.parent) };
-    let siblings = |p: Hwnd| -> Vec<Hwnd> { s.windows.iter().filter(|w| w.parent == p && !w.destroying).map(|w| w.hwnd).collect() };
     match cmd {
         0 | 1 | 2 | 3 => {
-            let Some(p) = parent_of(hwnd) else { return 0 };
+            let parent = state().get(hwnd).map(|w| if w.parent == 0 && !w.kernel { HWND_MESSAGE } else { w.parent });
+            let Some(p) = parent else { return 0 };
             let sib = siblings(p);
             let i = sib.iter().position(|&h| h == hwnd).unwrap_or(0);
             match cmd {
@@ -1081,7 +1227,10 @@ pub extern "system" fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd {
                 _ => if i == 0 { 0 } else { sib[i - 1] },
             }
         }
-        4 => s.get(hwnd).map_or(0, |w| w.owner),
+        4 => {
+            let own = state().get(hwnd).map(|w| w.owner);
+            own.unwrap_or_else(|| other(hwnd).map_or(0, |i| i.look.owner))
+        }
         5 => siblings(if hwnd == DESKTOP { 0 } else { hwnd }).first().copied().unwrap_or(0),
         _ => 0,
     }
@@ -1110,8 +1259,7 @@ fn enumerate(list: Vec<Hwnd>, proc: EnumProc, lp: i64) -> Bool {
 
 #[no_mangle]
 pub extern "system" fn EnumWindows(proc: EnumProc, lp: i64) -> Bool {
-    let list = state().windows.iter().filter(|w| w.parent == 0 && w.kernel).map(|w| w.hwnd).collect();
-    enumerate(list, proc, lp)
+    enumerate(siblings(0), proc, lp)
 }
 
 #[no_mangle]
@@ -1127,22 +1275,41 @@ pub extern "system" fn EnumChildWindows(parent: Hwnd, proc: EnumProc, lp: i64) -
 
 #[no_mangle]
 pub extern "system" fn EnumThreadWindows(tid: u32, proc: EnumProc, lp: i64) -> Bool {
-    let list = state().windows.iter().filter(|w| w.parent == 0 && w.tid == tid).map(|w| w.hwnd).collect();
+    let mut list = siblings(0);
+    {
+        let s = state();
+        list.retain(|h| s.get(*h).is_some_and(|w| w.tid == tid));
+    }
     enumerate(list, proc, lp)
 }
 
+/// This program's windows, then others' message-only ones.
 fn find(parent: Hwnd, after: Hwnd, class: Option<Name>, title: Option<Vec<u16>>) -> Hwnd {
+    let own = after == 0 || state().get(after).is_some();
+    let found = if own { find_own(parent, after, &class, &title) } else { 0 };
+    if found == 0 && (parent == HWND_MESSAGE || parent == 0) {
+        return crate::sent::find(if own { 0 } else { after }, &class, &title);
+    }
+    found
+}
+
+fn find_own(parent: Hwnd, after: Hwnd, class: &Option<Name>, title: &Option<Vec<u16>>) -> Hwnd {
+    // FindWindow looks at the message-only windows too, after the others.
+    let list = match parent {
+        0 if after == 0 => stack(),
+        DESKTOP => siblings(0),
+        p => siblings(p),
+    };
     let s = state();
-    let ci = match &class {
+    let ci = match class {
         Some(n) => match crate::find_class(&s, n) {
             Some(i) => Some(i),
             None => return 0,
         },
         None => None,
     };
-    let p = if parent == DESKTOP { 0 } else { parent };
     let mut past = after == 0;
-    for w in s.windows.iter().filter(|w| w.parent == p && !w.destroying) {
+    for w in list.iter().filter_map(|h| s.get(*h)) {
         if !past {
             past = w.hwnd == after;
             continue;
@@ -1188,9 +1355,10 @@ pub unsafe extern "system" fn FindWindowExA(parent: Hwnd, after: Hwnd, class: *c
 
 #[no_mangle]
 pub unsafe extern "system" fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32 {
-    let Some(tid) = state().get(hwnd).map(|w| w.tid) else { return 0 };
+    let own = state().get(hwnd).map(|w| (w.tid, unsafe { crate::GetCurrentProcessId() }));
+    let Some((tid, process)) = own.or_else(|| crate::sent::owner(hwnd).map(|(pid, tid, _)| (tid, pid))) else { return 0 };
     if !pid.is_null() {
-        unsafe { *pid = crate::GetCurrentProcessId() };
+        unsafe { *pid = process };
     }
     tid
 }
@@ -1227,8 +1395,21 @@ const GWLP_USERDATA: i32 = -21;
 fn get_long(hwnd: Hwnd, index: i32, size: usize) -> i64 {
     let s = state();
     let Some(w) = s.get(hwnd) else {
-        set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
+        drop(s);
+        let Some(i) = other(hwnd) else {
+            set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        };
+        return match index {
+            GWLP_HWNDPARENT => i.look.owner as i64,
+            GWL_STYLE => i.look.style as i32 as i64,
+            GWL_EXSTYLE => i.look.ex_style as i32 as i64,
+            // The rest are its process's own, as on Windows.
+            _ => {
+                set_error(5); // ERROR_ACCESS_DENIED
+                0
+            }
+        };
     };
     match index {
         GWLP_WNDPROC => w.proc as i64,
@@ -1264,6 +1445,7 @@ fn set_long(hwnd: Hwnd, index: i32, value: i64, size: usize, unicode: bool) -> i
                 w.ex_style = new;
             }
         }
+        publish(hwnd);
         let mut ss = [old as u32, new];
         send(hwnd, 0x007D, index as i64 as u64, ss.as_mut_ptr() as i64); // WM_STYLECHANGED
         return old;
@@ -1450,6 +1632,10 @@ pub fn set_text(hwnd: Hwnd, text: Vec<u16>) {
         let mut s = state();
         let Some(w) = s.get_mut(hwnd) else { return };
         w.text = text.clone();
+        if w.parent == 0 && !w.kernel {
+            drop(s);
+            return crate::sent::retitle(hwnd, &text);
+        }
         w.kernel
     };
     if kernel {
@@ -1513,8 +1699,15 @@ pub extern "system" fn GetClientRect(hwnd: Hwnd, out: *mut [i32; 4]) -> Bool {
         let (w, h) = crate::screen_size();
         return write_rect(out, [0, 0, w, h]);
     }
-    match state().get(hwnd) {
-        Some(w) => write_rect(out, [0, 0, w.client_w(), w.client_h()]),
+    let own = state().get(hwnd).map(|w| (w.client_w(), w.client_h()));
+    let size = own.or_else(|| {
+        other(hwnd).map(|i| {
+            let n = i.look.inset;
+            ((i.place.w as i32 - n[0] - n[2]).max(0), (i.place.h as i32 - n[1] - n[3]).max(0))
+        })
+    });
+    match size {
+        Some((w, h)) => write_rect(out, [0, 0, w, h]),
         None => {
             set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
             0
@@ -1530,6 +1723,10 @@ pub extern "system" fn GetWindowRect(hwnd: Hwnd, out: *mut [i32; 4]) -> Bool {
     }
     let s = state();
     let Some(w) = s.get(hwnd) else {
+        drop(s);
+        if let Some(i) = other(hwnd) {
+            return write_rect(out, other_rect(&i));
+        }
         set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     };
@@ -1543,7 +1740,10 @@ fn origin(hwnd: Hwnd) -> Option<(i32, i32)> {
         return Some((0, 0));
     }
     let s = state();
-    s.get(hwnd)?;
+    if s.get(hwnd).is_none() {
+        drop(s);
+        return other(hwnd).map(|i| (i.place.x + i.look.inset[0], i.place.y + i.look.inset[1]));
+    }
     Some(s.client_to_screen(hwnd))
 }
 
@@ -1616,11 +1816,17 @@ pub fn nc_hit(hwnd: Hwnd, x: i32, y: i32) -> u64 {
 /// The deepest visible, enabled child of `top` under its client point
 /// (x, y), or `top`.
 pub fn child_at(s: &State, top: Hwnd, x: i32, y: i32) -> Hwnd {
+    child_not_in(s, top, x, y, &[])
+}
+
+/// The same past the windows in `through`, which said mouse input goes
+/// through them (HTTRANSPARENT).
+pub fn child_not_in(s: &State, top: Hwnd, x: i32, y: i32, through: &[Hwnd]) -> Hwnd {
     let mut h = top;
     let (mut x, mut y) = (x, y);
     'down: loop {
         // Later siblings lie under earlier ones.
-        for w in s.windows.iter().filter(|w| w.parent == h && w.visible && !w.destroying) {
+        for w in s.windows.iter().filter(|w| w.parent == h && w.visible && !w.destroying && !through.contains(&w.hwnd)) {
             if x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h {
                 x -= w.x + w.margins[0];
                 y -= w.y + w.margins[1];
@@ -1632,44 +1838,76 @@ pub fn child_at(s: &State, top: Hwnd, x: i32, y: i32) -> Hwnd {
     }
 }
 
+/// The window at a point on the screen, any program's; not a disabled child,
+/// nor one of the caller's thread's that lets the mouse through.
 #[no_mangle]
-pub extern "system" fn WindowFromPoint(x: i32, y: i32) -> Hwnd {
-    let s = state();
-    for w in s.windows.iter().filter(|w| w.parent == 0 && w.kernel && w.visible) {
-        let (cx, cy) = (w.x + w.margins[0], w.y + w.margins[1]);
-        if x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h {
-            return child_at(&s, w.hwnd, x - cx, y - cy);
+pub extern "system" fn WindowFromPoint(p: crate::Point) -> Hwnd {
+    const WM_NCHITTEST: u32 = 0x0084;
+    let mut top = 0;
+    unsafe { crate::VeilUserAt(p.x, p.y, &mut top) };
+    let mut through: alloc::vec::Vec<Hwnd> = {
+        let s = state();
+        if s.get(top).is_none() {
+            return top; // Another program's, or none.
         }
+        s.windows.iter().filter(|w| w.parent != 0 && !w.enabled).map(|w| w.hwnd).collect()
+    };
+    loop {
+        let (found, mine) = {
+            let s = state();
+            let (ox, oy) = s.client_to_screen(top);
+            let h = child_not_in(&s, top, p.x - ox, p.y - oy, &through);
+            (h, s.get(h).is_some_and(|w| w.tid == unsafe { crate::GetCurrentThreadId() }))
+        };
+        let screen = (p.y as u16 as i64) << 16 | p.x as u16 as i64;
+        if found == top || !mine || crate::message::send(found, WM_NCHITTEST, 0, screen) != -1 {
+            return found;
+        }
+        through.push(found);
     }
-    0
 }
 
 #[no_mangle]
-pub extern "system" fn ChildWindowFromPoint(hwnd: Hwnd, x: i32, y: i32) -> Hwnd {
+pub extern "system" fn ChildWindowFromPoint(hwnd: Hwnd, p: crate::Point) -> Hwnd {
+    ChildWindowFromPointEx(hwnd, p, 0)
+}
+
+/// The child of `hwnd` at its client point, or itself; 0 outside it.
+#[no_mangle]
+pub extern "system" fn ChildWindowFromPointEx(hwnd: Hwnd, p: crate::Point, skip: u32) -> Hwnd {
+    const INVISIBLE: u32 = 1;
+    const DISABLED: u32 = 2;
+    const TRANSPARENT: u32 = 4;
     let s = state();
-    let Some(p) = s.get(hwnd) else { return 0 };
-    if x < 0 || y < 0 || x >= p.client_w() || y >= p.client_h() {
+    let Some(parent) = s.get(hwnd) else { return 0 };
+    if p.x < 0 || p.y < 0 || p.x >= parent.client_w() || p.y >= parent.client_h() {
         return 0;
     }
     s.windows
         .iter()
-        .find(|w| w.parent == hwnd && x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h)
+        .filter(|w| (skip & INVISIBLE == 0 || w.visible) && (skip & DISABLED == 0 || w.enabled) && (skip & TRANSPARENT == 0 || w.ex_style & 0x20 == 0))
+        .find(|w| w.parent == hwnd && p.x >= w.x && p.x < w.x + w.w && p.y >= w.y && p.y < w.y + w.h)
         .map_or(hwnd, |w| w.hwnd)
-}
-
-#[no_mangle]
-pub extern "system" fn ChildWindowFromPointEx(hwnd: Hwnd, x: i32, y: i32, _flags: u32) -> Hwnd {
-    ChildWindowFromPoint(hwnd, x, y)
 }
 
 /// WINDOWPLACEMENT: length, flags, showCmd, min position, max position,
 /// normal rectangle.
 #[no_mangle]
 pub unsafe extern "system" fn GetWindowPlacement(hwnd: Hwnd, out: *mut i32) -> Bool {
-    let s = state();
-    let Some(w) = s.get(hwnd) else { return 0 };
-    let show = if w.minimized { 2 } else if w.maximized { 3 } else if w.visible { 1 } else { 0 };
-    let v = [44, 0, show, -1, -1, -1, -1, w.x, w.y, w.x + w.w, w.y + w.h];
+    let (mut r, show, flags, f, moved) = {
+        let s = state();
+        let Some(w) = s.get(hwnd) else { return 0 };
+        let show = if w.minimized { 2 } else if w.maximized { 3 } else if w.visible { 1 } else { 0 };
+        let f = w.normal_frame;
+        // WPF_RESTORETOMAXIMIZED
+        let flags = if w.minimized && w.maximized { 2 } else { 0 };
+        ([w.x, w.y, w.x + w.w, w.y + w.h], show, flags, f, w.kernel && w.maximized)
+    };
+    // Its own place, not the one it has while it's maximized.
+    if let Some(n) = other(hwnd).filter(|_| moved).map(|i| i.normal) {
+        r = [n.x - f[0], n.y - f[1], n.x + n.w as i32 + f[2], n.y + n.h as i32 + f[3]];
+    }
+    let v = [44, flags, show, -1, -1, -1, -1, r[0], r[1], r[2], r[3]];
     for (i, x) in v.iter().enumerate() {
         unsafe { *out.add(i) = *x };
     }
@@ -1695,4 +1933,27 @@ pub extern "system" fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd {
         Some(w) if !w.kernel => core::mem::replace(&mut w.parent, parent),
         _ => 0,
     }
+}
+
+/// WM_SYSCOMMAND SC_MOVE and SC_SIZE from the mouse: the window (or its edge
+/// `hit`) follows the pointer until the button is let go, and only then is
+/// this over, as on Windows; the program's other messages go on.
+pub fn drag(hwnd: Hwnd, hit: u32) {
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+    let root = state().root(hwnd);
+    ReleaseCapture();
+    send(root, WM_ENTERSIZEMOVE, 0, 0);
+    if unsafe { crate::VeilUserDrag(root, hit) } == 0 {
+        while unsafe { crate::VeilUserDrag(root, 0) } == nt_abi::status::PENDING {
+            if let Some(code) = crate::message::pump_while_dragging() {
+                crate::message::PostQuitMessage(code);
+                break;
+            }
+            crate::message::wait_for_any(10);
+        }
+        // Where it ended up.
+        crate::message::pump_while_dragging().into_iter().for_each(|code| crate::message::PostQuitMessage(code));
+    }
+    send(root, WM_EXITSIZEMOVE, 0, 0);
 }

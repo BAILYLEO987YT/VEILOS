@@ -29,6 +29,7 @@ pub struct Key {
 
 struct Waiter {
     key: Key,
+    /// Where it began to wait; it may be moved meanwhile (kthread::unblock).
     cpu: usize,
     thread: u64,
     ticket: u64,
@@ -111,21 +112,54 @@ pub fn wake(key: Key, count: u32) -> u32 {
     if count == 0 {
         return 0;
     }
-    let mut woken: Vec<(usize, u64)> = Vec::new();
-    without_interrupts(|| {
-        let mut q = bucket(key).lock();
-        let mut i = 0;
-        while i < q.len() && woken.len() < count as usize {
-            if q[i].key == key {
-                let w = q.remove(i);
-                woken.push((w.cpu, w.thread));
-            } else {
-                i += 1;
-            }
-        }
-    });
-    for &(cpu, thread) in &woken {
+    // Those that came to wait before now: one that looks, finds it isn't its
+    // turn and waits again isn't woken twice. One at a time and allocating
+    // nothing, since a driver's interrupt routine may set an event.
+    let before = NEXT_TICKET.load(Ordering::Relaxed);
+    let mut woken = 0;
+    while woken < count {
+        let next = without_interrupts(|| {
+            let mut q = bucket(key).lock();
+            let i = q.iter().position(|w| w.key == key && w.ticket < before)?;
+            let w = q.remove(i);
+            Some((w.cpu, w.thread))
+        });
+        let Some((cpu, thread)) = next else { break };
         kthread::unblock(cpu, thread);
+        woken += 1;
     }
-    woken.len() as u32
+    woken
+}
+
+/// Sleep until `look` has an answer, looking again each time one of `keys`
+/// is woken, for as long as TICKS is below `until`. For things whose state
+/// changes before their key is woken: `look` runs with the thread already
+/// recorded under every key, so a change it doesn't see wakes it. Err: timed
+/// out (the last look found nothing) or asked to stop. Call holding no
+/// spinlock.
+pub fn wait_any<R>(keys: &[Key], mut look: impl FnMut() -> Option<R>, until: Option<u64>) -> Result<R, Waited> {
+    let (cpu, thread) = kthread::current_ident();
+    loop {
+        kthread::prepare_block();
+        if kthread::kill_pending() {
+            return Err(Waited::Stopped);
+        }
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        for &key in keys {
+            without_interrupts(|| bucket(key).lock().push(Waiter { key, cpu, thread, ticket }));
+        }
+        let found = look();
+        let late = until.is_some_and(|u| crate::arch::interrupts::TICKS.load(Ordering::Relaxed) >= u);
+        if found.is_none() && !late {
+            kthread::block(until);
+        }
+        for &key in keys {
+            without_interrupts(|| bucket(key).lock().retain(|w| w.ticket != ticket));
+        }
+        match found {
+            Some(r) => return Ok(r),
+            None if late => return Err(Waited::TimedOut),
+            None => {}
+        }
+    }
 }

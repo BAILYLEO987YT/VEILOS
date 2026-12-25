@@ -247,7 +247,7 @@ fn window_open() -> Option<bool> {
 }
 
 fn run() {
-    let Some(stream) = mixer::open_stream_with(audio::resample::OUT_RATE, 2, 16, BUFFER_MS) else {
+    let Some(stream) = mixer::open_stream(audio::resample::OUT_RATE, 2, 16, audio::resample::OUT_RATE * BUFFER_MS as u32 / 1000) else {
         SHARED.lock().running = false;
         return;
     };

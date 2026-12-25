@@ -110,7 +110,7 @@ def drive():
     line("cp /home/rig/../../pub/../home/rig/notes.txt /home/rig/mine.txt")
     tell("screendump", filename="copies.png", format="png")
     line("run /tests/path1.exe")
-    time.sleep(15)
+    time.sleep(35)
     tell("screendump", filename="end.png", format="png")
 
 
@@ -140,6 +140,11 @@ def judge(before):
     bad += ["in her folder: " + n for n in sorted(her) if not re.fullmatch(r"secret\.txt|gone\d\.txt", n)]
     bad += ["gone from her folder: gone%d.txt" % n for n in range(1, 10) if "gone%d.txt" % n not in her]
     bad += ["gone from /pub: " + n for n in sorted(KEEP - names("/pub"))]
+    if "machine.key" not in names("/etc/keys"):
+        bad.append("no /etc/keys/machine.key, so watching /etc says nothing")
+    for n in range(1, 4):
+        text = subprocess.run(["mtype", "-i", "disk.img", "::/pub/keep%d.txt" % n], capture_output=True, text=True).stdout
+        bad += [] if text == "kept\n" else ["/pub/keep%d.txt says %r" % (n, text)]
     bad += ["taken from /pub: " + n for n in sorted(me) if n.startswith("taken")]
     if "mine.txt" not in me:
         bad.append("the terminal couldn't copy my own file through ..")

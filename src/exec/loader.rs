@@ -99,17 +99,26 @@ pub struct LaunchOptions {
     pub current_dir: Option<String>,
     /// Its environment block (default: the system's).
     pub environment: Option<Vec<u16>>,
+    /// "NAME=value"s added to the system's block (not to `environment`).
+    pub extra_env: Vec<String>,
     pub console: ConsoleChoice,
-    /// The objects its standard handles refer to (default: its console's).
-    pub std_objects: Option<[Option<crate::nt::objects::KernelObjectRef>; 3]>,
+    /// The objects its standard handles refer to, and the access each has to
+    /// its own (default: its console's).
+    pub std_objects: Option<[Option<(crate::nt::objects::KernelObjectRef, u32)>; 3]>,
     /// Its first thread waits for NtResumeThread.
     pub suspended: bool,
+    /// Its priority class (nt_abi::priority; 0: normal).
+    pub priority_class: u8,
     pub parent_pid: u32,
     /// The caller's handles, copied to the same values (bInheritHandles).
     pub inherited: Option<crate::nt::objects::HandleTable>,
     /// STARTUPINFO's dwFlags and lpReserved2 bytes, for GetStartupInfo.
     pub startup_flags: u32,
     pub runtime_data: Vec<u8>,
+    /// Its window station and desktop (default: what's on the screen).
+    pub place: Option<crate::nt::winsta::Place>,
+    /// Its place in a job (default: none).
+    pub job: spin::Mutex<crate::nt::job::Place>,
     /// Run a mesh kernel of this native module for another node
     /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
     /// kernel's export with its input instead of at the entry point.
@@ -301,15 +310,14 @@ fn load_and_spawn_pe_inner(
     let proc_idx = PROC_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     
     // What the EXE reserves (SizeOfStackReserve; MSYS2 programs ask for 2 MiB),
-    // at least Windows' default 1 MiB, at most 64 MiB. The top 64 KiB is
-    // committed up front; the rest comes in as zero pages when touched.
+    // at least Windows' default 1 MiB, at most 64 MiB. It comes in as zero
+    // pages when touched.
     let reserve = {
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
         let pe32plus = data.get(opt..opt + 2) == Some(&[0x0B, 0x02][..]);
         let r = if pe32plus { data.get(opt + 72..opt + 80).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0) } else { 0 };
         r.clamp(0x10_0000, 0x400_0000).next_multiple_of(0x1_0000)
     };
-    const COMMITTED_PAGES: u64 = 16;
     let stack_size = reserve;
     // A mesh kernel run's or a cell's image and stack come out of its
     // memory budget first (its .bss is in SizeOfImage).
@@ -327,14 +335,10 @@ fn load_and_spawn_pe_inner(
     }
     // Security Mode: a random place in the slot (aslr.rs).
     let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size, performance);
-    crate::nt::demand::add_zero(stack_base, stack_size - COMMITTED_PAGES * 4096);
-
-    for i in (stack_size / 4096 - COMMITTED_PAGES)..stack_size / 4096 {
-        let page = Page::containing_address(VirtAddr::new(stack_base + (i as u64 * 4096)));
-        let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-        let frame = memory::allocate_frame().ok_or("No frames for stack")?;
-        memory::map_page(page, frame, stack_flags, mapper, frame_allocator);
-        mapped_pages.push(page.start_address().as_u64());
+    // The process itself comes later, and takes the range into its VAD then.
+    let mut stack = crate::nt::memory::VadSpace::new();
+    if !stack.record_stack(stack_base, stack_size as usize) {
+        return Err("No memory for stack");
     }
     let stack_top = stack_base + stack_size;
 
@@ -473,7 +477,9 @@ fn load_and_spawn_pe_inner(
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
         let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance);
-        process_inner.vad.lock().set_bottom_up(offset);
+        let mut vad = process_inner.vad.lock();
+        *vad = stack;
+        vad.set_bottom_up(offset);
     }
     crate::security::mode::audit_start(options.parent_pid, pid, &alloc::format!("starts pid {} ({})", pid, path));
     process_inner.stack_base = stack_base;
@@ -571,7 +577,6 @@ fn load_and_spawn_pe_inner(
     {
         let mut vad = process.vad.lock();
         vad.record_image(teb_base, (ENV_PAGES * 0x1000) as usize);
-        vad.record_image(stack_base, stack_size as usize);
     }
 
     // -----| TEB |-----
@@ -682,13 +687,16 @@ fn load_and_spawn_pe_inner(
         *(pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64) = line_base;
 
         // Environment: "NAME=value\0" ... "\0".
+        let (user, home) = crate::nt::ipc::profile_of(process.uid.load(core::sync::atomic::Ordering::Relaxed));
         let cpus = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
         let vars = [
             String::from("ALLUSERSPROFILE=C:\\ProgramData"),
+            alloc::format!("APPDATA={}\\AppData\\Roaming", home),
             String::from("COMPUTERNAME=VEILOS"),
             String::from("ComSpec=C:\\cmd.exe"),
             String::from("HOMEDRIVE=C:"),
-            String::from("HOMEPATH=\\home"),
+            alloc::format!("HOMEPATH={}", &home[2..]),
+            alloc::format!("LOCALAPPDATA={}\\AppData\\Local", home),
             alloc::format!("NUMBER_OF_PROCESSORS={}", cpus),
             String::from("OS=Windows_NT"),
             String::from("Path=C:\\SYSTEM;C:\\"),
@@ -699,8 +707,8 @@ fn load_and_spawn_pe_inner(
             String::from("SystemRoot=C:\\"),
             String::from("TEMP=C:\\tmp"),
             String::from("TMP=C:\\tmp"),
-            String::from("USERNAME=user"),
-            String::from("USERPROFILE=C:\\home"),
+            alloc::format!("USERNAME={}", user),
+            alloc::format!("USERPROFILE={}", home),
             String::from("windir=C:\\"),
         ];
         let mut at = env_base as *mut u16;
@@ -718,7 +726,7 @@ fn load_and_spawn_pe_inner(
                     let _ = crate::fs::vfs::VFS.create_dir(dir);
                 }
             }
-            for v in vars.iter() {
+            for v in vars.iter().chain(&options.extra_env) {
                 for u in v.encode_utf16() {
                     *at = u;
                     at = at.add(1);
@@ -763,11 +771,11 @@ fn load_and_spawn_pe_inner(
             let object = match (&options.std_objects, &process.console) {
                 (Some(objects), _) => objects[i].clone(),
                 // Input: the console; output and errors: its active screen buffer.
-                (None, Some(console)) if i == 0 => Some(crate::nt::objects::KernelObjectRef::Console(console.clone())),
-                (None, Some(console)) => Some(crate::nt::objects::KernelObjectRef::ConsoleBuffer(console.active())),
+                (None, Some(console)) if i == 0 => Some((crate::nt::objects::KernelObjectRef::Console(console.clone()), 0x001F_01FF)),
+                (None, Some(console)) => Some((crate::nt::objects::KernelObjectRef::ConsoleBuffer(console.active()), 0x001F_01FF)),
                 (None, None) => None,
             };
-            let h = object.map_or(0, |o| handles.allocate_ref(o, 0x001F_01FF, 0));
+            let h = object.map_or(0, |(o, access)| handles.allocate_ref(o, access, 0));
             unsafe { *((params_base as usize + offset) as *mut u64) = h as u64 };
         }
     }
@@ -955,6 +963,7 @@ fn load_and_spawn_pe_inner(
             unsafe { *(sink as *mut veil_abi::MeshSink) = veil_abi::MeshSink { write, ctx: 0 } };
         }
     }
+    *process.place.lock() = options.place.clone();
     // Its first thread (its stack and TEB belong to the process).
     process.threads.lock().push(Arc::new(crate::nt::process::ThreadObj::new(
         pid,
@@ -986,7 +995,6 @@ fn load_and_spawn_pe_inner(
         );
         unsafe { *(at as *mut veil_abi::CellStart) = c.start_block(view) };
     }
-    *process.unresolved_imports.lock() = linker.unresolved.iter().map(|n| (n.clone(), false)).collect();
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);
 
@@ -1007,6 +1015,11 @@ fn load_and_spawn_pe_inner(
 
     // 8. Spawn the Process Execution Task onto the Async Executor.
     crate::trace_println!("[LOADER] Spawning Execution Fiber for Pid={}...", pid);
+    if options.priority_class != 0 {
+        process.priority_class.store(options.priority_class, core::sync::atomic::Ordering::Relaxed);
+    }
+    // In its job before it runs a thing.
+    core::mem::take(&mut *options.job.lock()).take(&process);
     if !options.suspended {
         process.live_threads.store(1, core::sync::atomic::Ordering::Release);
         crate::userland::vnr::spawn_fiber(process_execution_task(process.clone(), teb_base));
@@ -1224,6 +1237,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if process.is_alive() {
         process.terminate(0);
     }
+    crate::nt::job::count_time(process);
     // Its CPU-time slot goes back (the Task Manager's figures).
     crate::sched::kthread::forget_cpu_time(process.pid);
     // A drag it started is over (nt::clip).
@@ -1249,6 +1263,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
 
     crate::nt::user::process_exited(process.pid);
     crate::nt::registry::process_exited(process.pid as u32);
+    crate::nt::winsta::process_exited(process);
     crate::nt::dxgk::kmt::process_exited(process.pid as u32, process.exit_code.try_lock().and_then(|c| *c));
 
     // The adaptive scheduler learns from the session that started at launch
@@ -1270,10 +1285,13 @@ pub fn on_process_exit(process: &Arc<Process>) {
     }
     // A native app's files (native/file.rs) are closed and written back.
     process.subsystem.on_exit(process);
-    match process.handles.try_lock() {
-        Some(mut h) => { h.close_all(); }
-        None => crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid),
+    // Its unfinished I/O first: none of it ends in its memory from here on.
+    process.io.close();
+    let handles = process.handles.try_lock().map(|mut h| h.take_all());
+    if handles.is_none() {
+        crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid);
     }
+    drop(handles);
     if let Some(mut vad) = process.vad.try_lock() { vad.release_all(); }
     process.linker.lock().take();
 
