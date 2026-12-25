@@ -245,6 +245,12 @@ pub unsafe extern "system" fn NtSetValueKey(key: u64, name: *const UnicodeString
     }))
 }
 
+#[no_mangle]
+pub unsafe extern "system" fn NtDeleteValueKey(key: u64, name: *const UnicodeString) -> NtStatus {
+    let name = unsafe { units(name) };
+    nt(run(&mut RegCall { op: reg::DELETE_VALUE, key, name: name.as_ptr() as u64, name_len: name.len() as u32, ..RegCall::default() }))
+}
+
 /// RtlFormatCurrentUserKeyPath(path*): NT's name for HKEY_CURRENT_USER, for
 /// the caller to free with RtlFreeUnicodeString.
 #[no_mangle]
@@ -271,6 +277,7 @@ zw! {
     ZwOpenKeyEx = NtOpenKeyEx(out: *mut u64, access: u32, attrs: *const u8, options: u32);
     ZwCreateKey = NtCreateKey(out: *mut u64, access: u32, attrs: *const u8, index: u32, class: *const u8, options: u32, disposition: *mut u32);
     ZwDeleteKey = NtDeleteKey(key: u64);
+    ZwDeleteValueKey = NtDeleteValueKey(key: u64, name: *const UnicodeString);
     ZwQueryValueKey = NtQueryValueKey(key: u64, name: *const UnicodeString, class: u32, info: *mut u8, len: u32, ret: *mut u32);
     ZwSetValueKey = NtSetValueKey(key: u64, name: *const UnicodeString, index: u32, kind: u32, data: *const u8, len: u32);
 }

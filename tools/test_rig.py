@@ -13,7 +13,7 @@ and says how far it got and what stopped it (BROWSER_DESIGN.md, stage B0):
 Exit status: 0 if every target did what it should.
 
 It builds a kernel that starts what QEMU tells it to (tools/build.sh
---autorun), downloads the pinned browser builds the targets need (about 720 MB
+--autorun), downloads the pinned browser builds the targets need (about 1.3 GB
 for all of them, checked against the hashes below), and makes a disk of them
 and storage/. All of it is kept in target/rig/; each run's whole serial log
 and last screen are in target/rig/runs/TARGET/.
@@ -49,8 +49,12 @@ RIG = os.path.join(REPO, "target", "rig")
 SOURCES = os.path.join(REPO, "tools", "rig")
 CHROMIUM = "https://storage.googleapis.com/chromium-browser-snapshots/Win_x64/1779442/"
 
-# What a target can need: name -> (URL, SHA-256, folder in the zip or None for
-# a plain file, path on the disk).
+# What a target can need: name -> (URL, SHA-256, folder in the zip, None for
+# a plain file or INSTALLER for one to take a browser out of (rig_unpack.py),
+# path on the disk).
+INSTALLER = object()
+# In place of a folder: the zip has the program itself at its top.
+LOOSE = object()
 DOWNLOADS = {
     "chrome": (CHROMIUM + "chrome-win.zip", "043caaaddedf91cc416a1e42afc357cf2f9420123575ad77aa12f93291995125",
                "chrome-win", "/rig/chrome"),
@@ -58,6 +62,13 @@ DOWNLOADS = {
                       "content-shell", "/rig/content_shell"),
     "node": ("https://nodejs.org/dist/v26.15.1/win-x64/node.exe", "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e",
              None, "/rig/node/node.exe"),
+    # Edge 159.0.4402.78 (stable), from https://edgeupdates.microsoft.com/api/products,
+    # which has the hash too. Microsoft keeps a version's file for a time only.
+    "edge": ("https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/ebc5f4e8-0890-4f7a-9c48-c2bc1da1507f/MicrosoftEdgeEnterpriseX64.msi",
+             "6790c7b0e428dae4900a1d140a5385f780217386eecf3afa1f5ae34a46adbd26", INSTALLER, "/rig/edge"),
+    # Brave 1.101.68 (stable), from its releases on GitHub, which have the hash too.
+    "brave": ("https://github.com/brave/brave-browser/releases/download/v1.101.68/brave-v1.101.68-win32-x64.zip",
+              "3b0d195a71f5264e5bd22195adc22cd7d97ec1189b217d6e9c1a7b1dab6db891", LOOSE, "/rig/brave"),
 }
 
 
@@ -147,6 +158,9 @@ TARGETS = {
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
+    "keys1": Target(
+        "each key's character comes with it, however late a program looks",
+        "/tests/keys1.exe", drive=lambda hands: use_keys1(hands), expect=(r"keys1: ok",)),
     "content_shell": Target(
         "Chromium's engine in one process, showing a page",
         "/rig/content_shell/content_shell.exe", "--single-process " + BROWSER_FLAGS + " file:///C:/rig/page.html",
@@ -216,6 +230,34 @@ TARGETS = {
         steps=(("the page loaded", r"RIG tab 1 round 1"), ("ten tabs", r"RIG tab 10 round 1"), ("closing", r"^\[AUTORUN\] exit 0x0"))),
 }
 
+# Edge and Brave are Chromium with parts of their own: the same checks.
+for _name, _called, _run, _dll in (("edge", "Microsoft Edge", "/rig/edge/msedge.exe", "msedge.dll"), ("brave", "Brave", "/rig/brave/brave.exe", "chrome.dll")):
+    for _of in [n for n in TARGETS if n.startswith("chrome")]:
+        _t = TARGETS[_of]
+        TARGETS[_of.replace("chrome", _name)] = dataclasses.replace(
+            _t, about=_t.about.replace("Chromium", _called), run=_run, needs=_name,
+            steps=tuple((_dll + " loaded", r"\[MODULES\] %s at " % re.escape(_dll)) if s[0] == "chrome.dll loaded" else s for s in _t.steps))
+
+# Brave loads a page headless, but never carries out --dump-dom or --screenshot
+# (1.101.68, on Linux too). So the page's own script says it's there, and
+# there's no way to show brave-local's page, which has none.
+del TARGETS["brave-local"]
+TARGETS["brave"] = dataclasses.replace(TARGETS["brave"], about="Brave, headless: load a page", args=TARGETS["brave"].args.replace("--dump-dom ", ""),
+                                       expect=(r'"rig page 42", source: file:///C:/rig/page\.html',), stays=True)
+TARGETS["brave-https"] = dataclasses.replace(TARGETS["brave-https"], about="Brave, headless: load a page over HTTPS",
+                                             args=re.sub(r"--screenshot=\S+ ", "", TARGETS["brave-https"].args), stays=True, files=(), check=None)
+# Brave has no showSaveFilePicker, by its makers' choice: a link is saved.
+_t = TARGETS["brave-daily"]
+TARGETS["brave-daily"] = dataclasses.replace(_t, drive=lambda hands: use_daily(hands, brave=True), check=lambda home: kept(home, DOWNLOAD),
+                                             steps=tuple(s for s in _t.steps if s[0] != "saving a file"))
+TARGETS["brave-tabs"] = dataclasses.replace(TARGETS["brave-tabs"], drive=lambda hands: use_tabs(hands, brave=True))
+# Brave tells sites a wrong place for their page on the screen, by which the
+# rig clicks. Only that protection is off here.
+for _name in [n for n in TARGETS if n.startswith("brave")]:
+    _args = lambda args: args.replace(CHROME_FLAGS, CHROME_FLAGS + " --disable-features=BraveBlockScreenFingerprinting")
+    _t = TARGETS[_name]
+    TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
+
 EXIT_NAMES = {
     0x80000003: "breakpoint: a failed check in the program",
     0xC0000005: "access violation",
@@ -268,7 +310,7 @@ def fetch(name):
     url, want, folder, _ = DOWNLOADS[name]
     # The hash names the folder, so a new pin is a new download.
     home = os.path.join(RIG, "downloads", "%s-%s" % (name, want[:12]))
-    result = os.path.join(home, folder or os.path.basename(url))
+    result = os.path.join(home, "browser" if folder in (INSTALLER, LOOSE) else folder or os.path.basename(url))
     if os.path.exists(result):
         return result
     os.makedirs(home, exist_ok=True)
@@ -281,13 +323,21 @@ def fetch(name):
         if got != want:
             os.remove(part)
             sys.exit("%s: its SHA-256 is %s, not %s" % (url, got, want))
-    if folder:
+    if folder is INSTALLER:
+        import rig_unpack
+        say("unpacking %s (a minute or two)..." % name)
+        unpacked = os.path.join(home, "unpacking")
+        shutil.rmtree(unpacked, ignore_errors=True)
+        rig_unpack.unpack(part, unpacked)
+        os.rename(unpacked, result)
+        os.remove(part)
+    elif folder:
         unpacked = os.path.join(home, "unpacking")
         shutil.rmtree(unpacked, ignore_errors=True)
         with zipfile.ZipFile(part) as z:
             z.extractall(unpacked)
-        os.rename(os.path.join(unpacked, folder), result)
-        shutil.rmtree(unpacked)
+        os.rename(unpacked if folder is LOOSE else os.path.join(unpacked, folder), result)
+        shutil.rmtree(unpacked, ignore_errors=True)
         os.remove(part)
     else:
         os.rename(part, result)
@@ -318,19 +368,19 @@ def make_disk(needs, adds):
 DOWNLOAD = b"".join(hashlib.sha256(b"rig %d" % i).digest() for i in range(8 * 1024))
 
 
-def serve_https():
-    """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
+def serve_https(home):
+    """tools/rig over HTTPS, for the run in `home`: (its port, its key's hash for Chrome). The
     certificate is made anew each time, and Chrome is told of this one key:
     with any other it would refuse the page. What it's asked, and when, is
-    in server.log: each connection by its port."""
-    key, cert = os.path.join(RIG, "https.key"), os.path.join(RIG, "https.pem")
+    in its server.log: each connection by its port."""
+    key, cert = os.path.join(home, "https.key"), os.path.join(home, "https.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
                     "-subj", "/CN=VEILOS test rig", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     public = subprocess.run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], check=True, stdout=subprocess.PIPE).stdout
     der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public, check=True, stdout=subprocess.PIPE).stdout
 
-    log = open(os.path.join(RIG, "server.log"), "w", buffering=1)
+    log = open(os.path.join(home, "server.log"), "w", buffering=1)
 
     class Logged(http.server.SimpleHTTPRequestHandler):
         def log_message(self, what, *args):
@@ -453,10 +503,10 @@ def tones(path, *frequencies):
     return counts
 
 
-def kept(home):
+def kept(home, saved=b"saved by the page\n"):
     """What chrome-daily should have left."""
     wrong = []
-    for name, want in (("saved.txt", b"saved by the page\n"), ("rig.bin", DOWNLOAD)):
+    for name, want in (("saved.txt", saved), ("rig.bin", DOWNLOAD)):
         path = os.path.join(home, name)
         if not os.path.exists(path):
             wrong.append("there's no " + name)
@@ -519,7 +569,7 @@ class Hands:
     def input(self, *events):
         tell_qemu(self.home, {"execute": "input-send-event", "arguments": {"events": list(events)}})
 
-    def by(self, dx, dy, step=100):
+    def by(self, dx, dy, step=100, pause=0.03):
         """A mouse moves by distances: in steps small enough for its packets."""
         steps = max(1, -(-max(abs(dx), abs(dy)) // step))
         x = y = 0
@@ -527,7 +577,7 @@ class Hands:
             nx, ny = dx * i // steps, dy * i // steps
             self.input({"type": "rel", "data": {"axis": "x", "value": nx - x}}, {"type": "rel", "data": {"axis": "y", "value": ny - y}})
             x, y = nx, ny
-            time.sleep(0.03)
+            time.sleep(pause)
 
     def move(self, x, y, step=100):
         if self.at is None:
@@ -575,6 +625,15 @@ class Hands:
         tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": name + ".png", "format": "png"}})
         return read_png(os.path.join(self.home, name + ".png"))[2]
 
+    def strip(self, top, bottom):
+        """These rows of the screen, as bytes."""
+        tell_qemu(self.home, {"execute": "screendump", "arguments": {"filename": "strip.ppm", "format": "ppm"}})
+        with open(os.path.join(self.home, "strip.ppm"), "rb") as f:
+            data = f.read()
+        width, height = map(int, data.split(None, 3)[1:3])
+        rows = data[-width * height * 3:]
+        return rows[top * width * 3:bottom * width * 3]
+
 
 # What tools/rig/rig.js logs.
 PLACED = r"RIG placed (-?\d+) (-?\d+) (\d+) (\d+) window (-?\d+) (-?\d+) (\d+) (\d+)((?: \w+ -?\d+ -?\d+)+)"
@@ -598,6 +657,23 @@ class Page:
         self.window = n[4:8]
         for name, x, y in re.findall(r"(\w+) (-?\d+) (-?\d+)", spots):
             setattr(self, name, (self.x + int(x), self.y + int(y)))
+
+
+def open_address(hands, page, address):
+    """Type an address and open it, with Enter only once the address bar has
+    taken all of it: Chromium that's still behind may open an address from
+    its history that begins like it (on Linux too)."""
+    hands.type(address)
+    looks, since, end = [], time.monotonic(), time.monotonic() + 60
+    while time.monotonic() - since < 3:
+        if time.monotonic() > end:
+            raise Stuck("the address bar doesn't come to rest")
+        look = hands.strip(page.y - 44, page.y - 4)
+        if look not in looks[-2:]:  # the caret blinks
+            looks.append(look)
+            since = time.monotonic()
+        time.sleep(0.2)
+    hands.key("ret")
 
 
 def expect_colour(hands, name, at, want):
@@ -683,8 +759,9 @@ def use_lock(hands, page):
         for _ in range(4):
             # Chrome puts the pointer back only when it's near the edge of the
             # page, which stops it, as on Windows: a hand that jumped over
-            # what's left would lose the rest. (lock1 is the harder test.)
-            hands.by(-300, 40, step=20)
+            # what's left would lose the rest, as would one too fast for a
+            # Chrome that's kept waiting. (lock1 is the harder test.)
+            hands.by(-300, 40, step=20, pause=0.1)
             time.sleep(0.5)
         hands.type("M")
         m = hands.wait(r"RIG moved (-?\d+) (-?\d+) in")
@@ -698,6 +775,12 @@ def use_tsf1(hands):
     """tsf1.exe: keys are traced, and typed all the same."""
     hands.wait(r"tsf1: type", 120)
     hands.type("ab")
+
+
+def use_keys1(hands):
+    """keys1.exe: keys typed while it's busy."""
+    hands.wait(r"keys1: type", 120)
+    hands.type("abcdefgh")
 
 
 def use_lock1(hands):
@@ -787,7 +870,7 @@ def use_chrome(hands):
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
 
 
-def use_daily(hands):
+def use_daily(hands, brave=False):
     """daily.html: sound, files, a second Chrome, a second tab; then closed and
     started again."""
     hands.wait(r"RIG remembers no cookie local 0 database 0", 200)
@@ -802,13 +885,27 @@ def use_daily(hands):
     hands.type("C:\\rig\\page.html\n")
     with open(os.path.join(SOURCES, "page.html"), "rb") as f:
         hands.wait(r"RIG chose page\.html " + hashlib.sha256(f.read()).hexdigest())
-    hands.click(*page.save)
+    if not brave:
+        hands.click(*page.save)
+    else:
+        hands.click(*page.download, "right")
+        time.sleep(2)
+        hands.picture("link")
+        hands.type("k")  # Save link as...
     time.sleep(5)
     hands.picture("saving")
     hands.key("ctrl-a")
     hands.type("C:\\home\\rig\\saved.txt\n")
-    hands.wait(r"RIG saved saved\.txt")
+    if not brave:
+        hands.wait(r"RIG saved saved\.txt")
+    else:
+        time.sleep(3)
     hands.click(*page.download)
+    if brave:
+        # Brave asks where each download goes, unless told not to.
+        time.sleep(5)
+        hands.key("ctrl-a")
+        hands.type("C:\\home\\rig\\Downloads\\rig.bin\n")
     # That done, Chrome is started a second time (`beside`): it hands what it
     # was to open to the one running, and ends.
     # (In any order.)
@@ -828,7 +925,7 @@ def use_daily(hands):
     hands.key("ctrl-t")
     hands.wait(r"RIG hidden")
     time.sleep(3)
-    hands.type("https://10.0.2.2:%d/tab.html\n" % hands.port)
+    open_address(hands, page, "https://10.0.2.2:%d/tab.html" % hands.port)
     hands.wait(r"RIG another tab", 60)
     hands.picture("tabs")
     hands.key("ctrl-w")
@@ -840,7 +937,16 @@ def use_daily(hands):
     page = Page(hands)
     hands.picture("again")
     close()
+    if brave:
+        close_all(hands)  # it opened the last time's tab again too
     hands.wait(r"^\[AUTORUN\] exit 0x0", 60)
+
+
+def close_all(hands):
+    """Brave asks whether to close several tabs at once."""
+    time.sleep(3)
+    hands.picture("closing")
+    hands.key("ret")
 
 
 TABS = 10
@@ -848,14 +954,16 @@ TABS = 10
 minutes = 5
 
 
-def use_tabs(hands):
+def use_tabs(hands, brave=False):
     """Ten of busy.html in tabs, going from one to the next, for `minutes`:
     each goes on with its rounds, and none finds anything wrong."""
     page = Page(hands, 200)
     for n in range(2, TABS + 1):
         hands.key("ctrl-t")
+        # What's typed before the new tab is there goes to the old one.
+        hands.wait(r"RIG tab %d hidden" % (n - 1), 60)
         time.sleep(3)
-        hands.type("https://10.0.2.2:%d/busy.html#%d\n" % (hands.port, n))
+        open_address(hands, page, "https://10.0.2.2:%d/busy.html#%d" % (hands.port, n))
         hands.wait(r"RIG tab %d round 1\D" % n, 90)
 
     def rounds():
@@ -876,6 +984,8 @@ def use_tabs(hands):
         before = now
         hands.picture("tabs")
     hands.click(page.x + page.width - 23, max(page.window[1], 0) + 20)
+    if brave:
+        close_all(hands)
     hands.wait(r"^\[AUTORUN\] exit 0x0", 120)
 
 
@@ -898,7 +1008,7 @@ def boot(name, target, disk, options):
     serial = os.path.join(home, "serial.log")
     runs, port = [target.args, *target.then], None
     if "{port}" in runs[0]:
-        port, key = serve_https()
+        port, key = serve_https(home)
         fill = lambda args: args.format(port=port, key=key)
         runs = [fill(args) for args in runs]
     else:
