@@ -1125,12 +1125,14 @@ impl Linker {
         Ok(())
     }
 
-    /// Final page protection for every module: headers read-only; each section
-    /// read-only or writable, executable only if it is code.
-    fn protect_images<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&self, mem: &mut Mem<M, F>) {
+    /// Final page protection for the modules from `first` on: headers
+    /// read-only; each section read-only or writable, executable only if it is
+    /// code. (Those before it are the program's by now: what VirtualProtect
+    /// did to them stays.)
+    fn protect_images<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&self, mem: &mut Mem<M, F>, first: usize) {
         // What isn't in yet takes its real protection when it comes in.
         crate::nt::demand::images_linked();
-        for m in &self.modules {
+        for m in &self.modules[first..] {
             let pages = m.size.div_ceil(4096) as usize;
             // Per page: (writable, executable); pages no section covers stay read-only, NX.
             let mut want = alloc::vec![(false, false); pages];
@@ -1185,7 +1187,7 @@ impl Linker {
         self.initialized = order.clone();
         self.write_ldr(mem, ldr, &order)?;
         self.write_startup(mem, &order, peb)?;
-        self.protect_images(mem);
+        self.protect_images(mem, 0);
         let names: Vec<&str> = order.iter().map(|&i| self.modules[i].name.as_str()).collect();
         crate::trace_println!("[MODULES] linked {} module(s), init order: {}", self.modules.len(), names.join(", "));
         crate::trace_println!("[MODULES] imports: {} from modules, {} built-in, {} unresolved",
@@ -1288,7 +1290,7 @@ impl Linker {
         self.initialized.extend_from_slice(&order);
         let (ldr, init_order) = (self.ldr, self.initialized.clone());
         self.write_ldr(mem, ldr, &init_order).map_err(|_| nt_abi::status::NO_MEMORY)?;
-        self.protect_images(mem);
+        self.protect_images(mem, first);
         crate::trace_println!("[MODULES] LoadLibrary {}: {} module(s) loaded, {} init call(s)", n, order.len(), inits.len());
         Ok((self.modules[idx].base, inits))
     }

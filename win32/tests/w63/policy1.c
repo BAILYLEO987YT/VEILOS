@@ -245,6 +245,11 @@ void start(void) {
         who = "folders, each time";
         check("the system's only", !LoadLibraryExW(L"w1dep.dll", 0, 0x800) && GetLastError() == 126, GetLastError());
         check("not the system's", !LoadLibraryExW(L"winspool.drv", 0, 0x200) && GetLastError() == 126, GetLastError());
+        // What a program made of its own pages stays as other DLLs come in.
+        static const volatile U8 constant[1] = {7}; U32 old;
+        VirtualProtect((void *)constant, 1, 4, &old);
+        check("another DLL", LoadLibraryW(L"winspool.drv") != 0, GetLastError());
+        check("... leaves protections be", VirtualProtect((void *)constant, 1, old, &old) && old == 4, old);
         check("its own takes a path", !LoadLibraryExW(L"w1lib.dll", 0, 0x900) && GetLastError() == 87, GetLastError());
         check("its own", LoadLibraryExW(LIB, 0, 0x900) != 0, GetLastError());
         GetModuleFileNameW(GetModuleHandleW(L"w1dep.dll"), self, 300);

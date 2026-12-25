@@ -84,6 +84,7 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 41 | **Done.** No sections of images (`SEC_IMAGE`), which is how Chrome's browser lets its renderers have `chrome.dll` and nothing else that isn't Windows'. `NtQueryObject` didn't give an object's name either. | `chrome-sandbox`: every renderer's start failed, without a word; `policy1.exe`, `page1.exe` | B6 |
 | 42 | **Done.** Any program could stop the whole system: an odd address given to a system call, or `WriteFile(h, NULL, 0)`, hit a check of Rust's own in the kernel, which panicked. The CPU does both, so the kernel is built without those checks (`.cargo/config.toml`). And `OpenProcess` for process 0 gave the kernel's own. | Seen as Chrome's sandbox handed over an odd address; `ptr1.exe` | B6 |
 | 43 | **Done.** `WriteProcessMemory` wrote to a DLL's page that every program shares, so one that patched its own `ntdll` patched everybody's; and it wrote to shared memory that a program was only given to read, a sandboxed one too. The page is copied first now, and memory to read refuses. | The rig's `chrome-daily`: on its second start with a profile Chrome patches `ntdll` in itself, and every Chrome crashed at once. `view1.exe` (`win32/tests/w48`) | B6 |
+| 44 | **Done.** Each `LoadLibrary` put back the protection of every DLL's pages, not only the new one's, so what a program had made of its own with `VirtualProtect` was undone. | `chrome-daily`: Chrome's copy of a system call wasn't code any more once `advapi32.dll` had come in. `policy1.exe` | B6 |
 
 ## Approach
 
