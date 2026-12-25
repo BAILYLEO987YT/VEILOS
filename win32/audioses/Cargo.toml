@@ -1,0 +1,12 @@
+[package]
+name = "audioses"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS audioses.dll: WASAPI's audio clients, sessions and volumes, over the kernel's sound streams"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nt_abi = { path = "../nt_abi" }
+sndrt = { path = "../sndrt" }

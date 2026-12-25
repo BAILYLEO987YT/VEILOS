@@ -382,10 +382,12 @@ pub mod sys {
     /// target (0: the target's own) lends its depth and stencil buffers.
     pub const VEIL_GPU3D: u32 = BASE + 87;
     /// VEIL_SOUND(op, a, b, c): sound streams (src/nt/sound.rs). Ops: 0 open
-    /// (rate, bits << 8 | channels, handle out*), 1 write (stream,
-    /// SoundWrite*), 2 info (stream, SoundInfo* out), 3 control (stream,
-    /// 0 pause / 1 resume / 2 flush / 3 volume, value), 4 device
-    /// (SoundDevice* out). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
+    /// (rate, queue frames << 32 | bits << 8 | channels, handle out*), 1
+    /// write (stream, SoundWrite*), 2 info (stream, SoundInfo* out), 3
+    /// control (stream, 0 pause / 1 resume / 2 flush / 3 volume / 4 rate,
+    /// value), 4 device (SoundDevice* out), 5 position (stream,
+    /// SoundPosition* out), 6 device (SoundDeviceEx* out), 7 master volume
+    /// (0-100, muted). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
     pub const VEIL_SOUND: u32 = BASE + 88;
     /// VEIL_CRED(op, a, b, c): the signed-in user's saved credentials and
     /// DPAPI (src/security/credentials.rs). Ops: 0 seal, 1 open (ProtectArgs*), 2

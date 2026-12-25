@@ -205,7 +205,7 @@ impl State {
                         k_write(self.stream, src)
                     } else {
                         self.scratch.clear();
-                        self.fmt.convert(src, &mut self.scratch);
+                        self.fmt.convert(src, &[], &mut self.scratch);
                         k_write(self.stream, &self.scratch)
                     };
                     let took = n / out_block;

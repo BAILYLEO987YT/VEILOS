@@ -12,9 +12,10 @@
 // Silence is written when nothing plays.
 //
 // Programs play through streams (`Stream`, made by VEIL_SOUND in
-// nt/sound.rs): each has its own rate (1-192 kHz), 8 or 16 bits, mono or
-// stereo, a queue of up to about 250 ms and a volume. The mixer converts each
-// one to 48 kHz stereo (linear interpolation), adds them, applies the master
+// nt/sound.rs): each has its own rate (100 Hz to 200 kHz), 8 or 16 bits, mono
+// or stereo, a queue (about 250 ms, or what the opener asks for) and a volume.
+// The mixer converts each one to 48 kHz stereo (linear interpolation; one at
+// 48 kHz goes through as it is), adds them, applies the master
 // volume (the Quick Settings slider) and clips. Everything is integer: the
 // kernel doesn't use SSE.
 //
@@ -24,7 +25,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -95,6 +96,9 @@ pub struct StreamState {
     pub paused: bool,
     /// Q16 gains, left and right (0x10000 = full).
     pub gain: [i64; 2],
+    /// `MIXED`'s count just after the last frame of this stream went into
+    /// the mix: how far that frame still is from being heard.
+    last_out: u64,
 }
 
 impl StreamState {
@@ -123,6 +127,17 @@ impl StreamState {
         }
         self.len += n;
         n
+    }
+
+    /// Play at another rate from here on (IDirectSoundBuffer::SetFrequency,
+    /// IAudioClockAdjustment). What is queued keeps its frames.
+    pub fn set_rate(&mut self, rate: u32) -> bool {
+        if !RATES.contains(&rate) {
+            return false;
+        }
+        self.rate = rate;
+        self.step = ((rate as u64) << 32) / OUT_RATE as u64;
+        true
     }
 
     /// Drop everything queued (waveOutReset).
@@ -156,25 +171,45 @@ impl StreamState {
         Some(if self.channels == 1 { [s(0), s(0)] } else { [s(0), s(1)] })
     }
 
-    /// Add up to `out.len() / 2` frames of this stream at 48 kHz into `out`.
+    /// Add up to `out.len() / 2` frames of this stream at 48 kHz into `out`,
+    /// whose first frame is number `base` of the mix (`MIXED`).
     /// Stops early when the queue runs dry (the rest of it stays silent).
-    fn mix_into(&mut self, out: &mut [i32]) {
+    fn mix_into(&mut self, out: &mut [i32], base: u64) {
+        let n = self.mix_frames(out);
+        if n > 0 {
+            self.last_out = base + n as u64;
+        }
+    }
+
+    /// `mix_into`'s work. Returns the frames written.
+    fn mix_frames(&mut self, out: &mut [i32]) -> usize {
         if self.paused {
-            return;
+            return 0;
+        }
+        // Already at the mixer's rate: frame for frame, nothing to
+        // interpolate, and nothing held back when the queue runs dry.
+        if self.step == 1 << 32 && !self.primed {
+            for (i, o) in out.chunks_exact_mut(2).enumerate() {
+                let Some(f) = self.pop_frame() else { return i };
+                for c in 0..2 {
+                    o[c] += (f[c] as i64 * self.gain[c] >> 16) as i32;
+                }
+            }
+            return out.len() / 2;
         }
         if !self.primed {
-            let Some(f) = self.pop_frame() else { return };
+            let Some(f) = self.pop_frame() else { return 0 };
             self.cur = f;
             let Some(f) = self.pop_frame() else {
                 // One frame only: play it as is.
                 self.next = f;
                 self.primed = true;
-                return;
+                return 0;
             };
             self.next = f;
             self.primed = true;
         }
-        for o in out.chunks_exact_mut(2) {
+        for (i, o) in out.chunks_exact_mut(2).enumerate() {
             let t = (self.frac >> 16) as i64; // 0..65535
             for c in 0..2 {
                 let a = self.cur[c] as i64;
@@ -197,13 +232,26 @@ impl StreamState {
                         self.frac = 0;
                         // `next` was consumed already; start over from the
                         // next frame written.
-                        return;
+                        return i + 1;
                     }
                 }
             }
         }
+        out.len() / 2
     }
 }
+
+/// The rates a stream can have.
+const RATES: core::ops::RangeInclusive<u32> = 100..=200_000;
+/// The longest queue a stream can ask for: 2 s at 192 kHz, 16-bit stereo.
+const MAX_QUEUE_BYTES: usize = 2 * 192_000 * 4;
+/// What every stream's queue together may take of the kernel's heap.
+const MAX_TOTAL_QUEUE_BYTES: usize = 32 << 20;
+static QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Frames of the programs' mix made since boot, by whichever output they
+/// go to (the sound card, or Bluetooth headphones).
+static MIXED: AtomicU64 = AtomicU64::new(0);
 
 pub struct Stream {
     pub state: Mutex<StreamState>,
@@ -234,10 +282,12 @@ pub fn pull(out: &mut [i16]) {
     let mut acc = vec![0i32; out.len() & !1];
     without_interrupts(|| {
         let streams = STREAMS.lock();
+        let base = MIXED.load(Ordering::Relaxed);
         for s in streams.iter() {
-            s.state.lock().mix_into(&mut acc);
+            s.state.lock().mix_into(&mut acc, base);
         }
         mix_tone(&mut acc);
+        MIXED.store(base + acc.len() as u64 / 2, Ordering::Relaxed);
     });
     let master = master_gain();
     for (o, v) in out.iter_mut().zip(acc) {
@@ -250,14 +300,65 @@ pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
     without_interrupts(|| f(&mut s.state.lock()))
 }
 
-/// A new stream, added to the mixer. None for a format it doesn't take.
-pub fn open_stream(rate: u32, channels: u16, bits: u16) -> Option<Arc<Stream>> {
-    if !(1000..=192_000).contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
-        return None;
+/// Frames mixed that the output hasn't played yet, at 48 kHz. 0 for
+/// Bluetooth headphones: what they hold isn't known.
+fn unplayed() -> u64 {
+    if BLUETOOTH.load(Ordering::Relaxed) {
+        return 0;
+    }
+    without_interrupts(|| {
+        DEVICE.lock().as_ref().map_or(0, |h| {
+            let lpib = h.r32(h.sd + SD_LPIB) as usize % RING_BYTES;
+            let ahead = (h.write_pos + RING_BYTES - lpib) % RING_BYTES;
+            // More than the mixer ever keeps ahead: the controller passed
+            // it, and everything mixed has been played.
+            if ahead > LEAD_BYTES + CHUNK_FRAMES * 4 { 0 } else { ahead as u64 / 4 }
+        })
+    })
+}
+
+/// How far ahead of what is heard the mixer works, in milliseconds.
+pub fn latency_ms() -> u32 {
+    if BLUETOOTH.load(Ordering::Relaxed) { 0 } else { (LEAD_BYTES / 4 / (OUT_RATE as usize / 1000)) as u32 }
+}
+
+/// Where a stream is: bytes the mixer has taken from it, and how many of
+/// those have been heard.
+pub fn position(s: &Stream) -> (u64, u64) {
+    let unplayed = unplayed();
+    with_stream(s, |st| {
+        let played = MIXED.load(Ordering::Relaxed).saturating_sub(unplayed);
+        let left = st.last_out.saturating_sub(played) * st.rate as u64 / OUT_RATE as u64;
+        (st.consumed, st.consumed.saturating_sub(left * st.frame_bytes() as u64))
+    })
+}
+
+/// Why `open_stream` made none.
+pub enum OpenError {
+    /// A format or queue length it doesn't take.
+    Format,
+    /// The streams' share of memory is used up.
+    Memory,
+}
+
+/// A new stream, added to the mixer, with a queue of `frames` (0: about
+/// 250 ms, at least 8 KiB).
+pub fn open_stream(rate: u32, channels: u16, bits: u16, frames: u32) -> Result<Arc<Stream>, OpenError> {
+    if !RATES.contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
+        return Err(OpenError::Format);
     }
     let frame = channels as usize * bits as usize / 8;
-    // About 250 ms, at least 8 KiB.
-    let cap = ((rate as usize / 4) * frame).max(8192) / frame * frame;
+    let cap = match frames as usize {
+        0 => ((rate as usize / 4) * frame).max(8192) / frame * frame,
+        n => n * frame,
+    };
+    if cap > MAX_QUEUE_BYTES {
+        return Err(OpenError::Format);
+    }
+    if QUEUE_BYTES.fetch_add(cap, Ordering::Relaxed) + cap > MAX_TOTAL_QUEUE_BYTES {
+        QUEUE_BYTES.fetch_sub(cap, Ordering::Relaxed);
+        return Err(OpenError::Memory);
+    }
     let s = Arc::new(Stream {
         state: Mutex::new(StreamState {
             rate,
@@ -274,10 +375,11 @@ pub fn open_stream(rate: u32, channels: u16, bits: u16) -> Option<Arc<Stream>> {
             primed: false,
             paused: false,
             gain: [0x10000; 2],
+            last_out: 0,
         }),
     });
     without_interrupts(|| STREAMS.lock().push(s.clone()));
-    Some(s)
+    Ok(s)
 }
 
 /// Take a stream out of the mixer (its handle closed). Its memory is freed
@@ -288,6 +390,9 @@ pub fn close_stream(s: &Arc<Stream>) {
         let i = list.iter().position(|x| Arc::ptr_eq(x, s));
         i.map(|i| list.swap_remove(i))
     });
+    if removed.is_some() {
+        QUEUE_BYTES.fetch_sub(with_stream(s, |st| st.buf.len()), Ordering::Relaxed);
+    }
     drop(removed);
 }
 
@@ -613,10 +718,12 @@ impl Hda {
             let acc = &mut self.acc[..frames * 2];
             acc.fill(0);
             if !BLUETOOTH.load(Ordering::Relaxed) {
+                let base = MIXED.load(Ordering::Relaxed);
                 for s in streams.iter() {
-                    s.state.lock().mix_into(acc);
+                    s.state.lock().mix_into(acc, base);
                 }
                 mix_tone(acc);
+                MIXED.store(base + frames as u64, Ordering::Relaxed);
             }
             let mut pos = self.write_pos / 2; // in samples
             for &v in acc.iter() {

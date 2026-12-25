@@ -1,0 +1,8 @@
+[package]
+name = "sndrt"
+version = "0.1.0"
+edition = "2021"
+description = "What VEILOS's sound DLLs (winmm, mmdevapi, audioses, dsound) share: COM objects, kernel sound streams, sample formats"
+
+[dependencies]
+nt_abi = { path = "../nt_abi" }

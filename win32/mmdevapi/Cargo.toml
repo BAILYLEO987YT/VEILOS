@@ -1,0 +1,12 @@
+[package]
+name = "mmdevapi"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS mmdevapi.dll: the sound devices (MMDevice API), in front of audioses.dll"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nt_abi = { path = "../nt_abi" }
+sndrt = { path = "../sndrt" }

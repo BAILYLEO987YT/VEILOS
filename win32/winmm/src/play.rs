@@ -109,7 +109,7 @@ unsafe extern "system" fn player(p: usize) -> u32 {
 fn decode(wav: &[u8]) -> Option<Sound> {
     let (fmt, samples) = parse_wav(wav)?;
     let mut data = Vec::with_capacity(samples.len());
-    fmt.convert(samples, &mut data);
+    fmt.convert(samples, &[], &mut data);
     let out = Fmt { float: false, channels: fmt.out_channels(), rate: fmt.rate, bits: fmt.out_bits(), block: fmt.out_block() };
     Some(Sound { fmt: out, data })
 }
