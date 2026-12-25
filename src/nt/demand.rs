@@ -226,6 +226,11 @@ fn note(s: &Space, kind: char, start: u64, end: u64, protect: u32) {
 /// done to it.
 #[cfg(feature = "autorun")]
 pub fn tell(addr: u64) {
+    // Not a program's to touch. Nor has the last page an end to look up to.
+    if addr >= memory::USER_HALF_END {
+        crate::serial_println!("[DEMAND] {:#x}: not in a program's half", addr);
+        return;
+    }
     let Some(s) = current() else { return };
     let page = addr & !(PAGE - 1);
     let run = s.private.lock().get(page);
