@@ -1,0 +1,23 @@
+# The app's manifest: veilpack puts it into the program (sdk/README.md has
+# every key). The kernel reads it each time the app starts.
+
+name = "Counter (C)"
+# Your app's ID: reverse-domain, a-z 0-9 . - _ only. It names the app's
+# folder once installed (/home/<user>/apps/<id>/) and the user's window
+# override; the first install pins your signing key to it.
+id = "org.example.counter-c"
+version = "1.0"
+# The oldest ABI the app needs: 1.2 has the window calls. VEILOS kernels
+# older than this refuse to start it; newer ones all run it.
+abi = "1.2"
+# What the app may do, in both modes. Anything else it tries is refused and
+# logged (APPLOG in the terminal shows it).
+#   ui.script       open a window that ui.vsh defines
+#   ui.user_script  let the user restyle that window with an override
+#   files.read      read files (count.txt, in the app's own folder)
+#   files.write     write them
+abilities = ["ui.script", "ui.user_script", "files.read", "files.write"]
+ui = ["ui.vsh"]
+# A window app: no terminal window. What it writes with veil_console_write
+# goes to the kernel log instead (DMESG in the terminal).
+console = false

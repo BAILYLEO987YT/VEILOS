@@ -39,6 +39,8 @@ unsafe extern "system" {
     fn StretchBlt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> Bool;
 }
 
+use nt_abi::cursors::*;
+
 const RT_CURSOR: u16 = 1;
 const RT_BITMAP: u16 = 2;
 const RT_ICON: u16 = 3;
@@ -311,15 +313,18 @@ fn standard(id: u16, cursor: bool) -> Icon {
     };
     let mut hot = (0, 0);
     if cursor {
-        // An arrow (every cursor looks like one for now).
-        for y in 0..21i32 {
-            for x in 0..=y.min(12) {
-                let edge = x == 0 || x == y.min(12) || y == 20;
-                put(x, y, if edge { 0xFF00_0000 } else { 0xFFFF_FFFF });
+        // Those nobody draws (IDC_ICON and the like) are an arrow.
+        let pic = Picture::of(id).or(Picture::of(ARROW_ID));
+        if let Some(pic) = pic {
+            let (w, h) = pic.size();
+            for y in 0..h {
+                for x in 0..w {
+                    if let Some(c) = pic.at(x, y) {
+                        put(x, y, 0xFF00_0000 | c);
+                    }
+                }
             }
-        }
-        if matches!(id, 32513 | 32515) {
-            hot = (8, 8);
+            hot = pic.hot;
         }
     } else {
         let disc = |put: &mut dyn FnMut(i32, i32, u32), c: u32| {
@@ -399,7 +404,7 @@ fn standard(id: u16, cursor: bool) -> Icon {
     Icon { w: 32, h: 32, hotspot: hot, cursor, argb: px, shared: true }
 }
 
-fn standard_handle(id: u16, cursor: bool) -> u64 {
+pub fn standard_handle(id: u16, cursor: bool) -> u64 {
     // Aliases: IDI_HAND = IDI_ERROR, and so on, are the same numbers.
     if let Some(&(_, _, h)) = STANDARD.lock().iter().find(|e| e.0 == id && e.1 == cursor) {
         return h;
@@ -772,23 +777,94 @@ pub extern "system" fn DrawIcon(hdc: u64, x: i32, y: i32, hicon: u64) -> Bool {
 
 // -----| the pointer |-----
 
-static CURSOR: Lock<(u64, i32)> = Lock::new((0, 0));
+/// The one set (None yet: the arrow), and ShowCursor's count: hidden below 0.
+static CURSOR: Lock<(Option<u64>, i32)> = Lock::new((None, 0));
+/// The last one the kernel was given, and by which thread.
+static SHOWN: Lock<(u32, Option<u64>)> = Lock::new((0, None));
+
+/// Tell the kernel what the pointer is over this thread's windows.
+fn show_cursor() {
+    let shown = {
+        let c = CURSOR.lock();
+        if c.1 < 0 { 0 } else { c.0.unwrap_or_else(|| standard_handle(ARROW_ID, true)) }
+    };
+    let now = (unsafe { crate::GetCurrentThreadId() }, Some(shown));
+    if core::mem::replace(&mut *SHOWN.lock(), now) == now {
+        return;
+    }
+    let id = STANDARD.lock().iter().find(|e| e.1 && e.2 == shown).map(|e| e.0);
+    if let Some(id) = id.filter(|&id| Picture::of(id).is_some()) {
+        unsafe { crate::VeilUserCursor(id as u64, core::ptr::null()) };
+        return;
+    }
+    let picture = with_icon(shown, |i| (i.w, i.h, i.hotspot, i.argb.clone()));
+    let Some((w, h, hot, argb)) = picture else {
+        unsafe { crate::VeilUserCursor(if shown == 0 { 0 } else { ARROW_ID as u64 }, core::ptr::null()) };
+        return;
+    };
+    let image = CursorImage { w: w as u32, h: h as u32, hot_x: hot.0, hot_y: hot.1, argb: argb.as_ptr() as u64 };
+    if unsafe { crate::VeilUserCursor(0, &image) } < 0 {
+        // Too large to be a pointer here.
+        unsafe { crate::VeilUserCursor(ARROW_ID as u64, core::ptr::null()) };
+    }
+}
+
+/// WM_SETCURSOR's default: the parent's choice, then the class's over the
+/// client area, and arrows for what the edges do.
+pub fn default_set_cursor(hwnd: crate::Hwnd, over: u64, lp: i64) -> i64 {
+    let (parent, class) = {
+        let s = crate::state();
+        match s.get(hwnd) {
+            Some(w) => (w.parent, s.classes.get(w.class).map_or(0, |c| c.cursor)),
+            None => return 0,
+        }
+    };
+    if parent != 0 && crate::message::send(parent, 0x0020, over, lp) != 0 {
+        return 1;
+    }
+    let id = match lp as i16 {
+        1 => {
+            if class != 0 {
+                SetCursor(class);
+            }
+            return (class != 0) as i64;
+        }
+        10 | 11 => SIZE_WE_ID,
+        12 | 15 => SIZE_NS_ID,
+        13 | 17 => SIZE_NWSE_ID,
+        14 | 16 => SIZE_NESW_ID,
+        _ => ARROW_ID,
+    };
+    SetCursor(standard_handle(id, true));
+    1
+}
 
 #[no_mangle]
 pub extern "system" fn SetCursor(c: u64) -> u64 {
-    core::mem::replace(&mut CURSOR.lock().0, c)
+    let old = core::mem::replace(&mut CURSOR.lock().0, Some(c));
+    show_cursor();
+    old.unwrap_or_else(|| standard_handle(ARROW_ID, true))
 }
 
 #[no_mangle]
 pub extern "system" fn GetCursor() -> u64 {
     let c = CURSOR.lock().0;
-    if c == 0 { standard_handle(32512, true) } else { c }
+    c.unwrap_or_else(|| standard_handle(ARROW_ID, true))
+}
+
+/// Whether ShowCursor has it showing.
+pub fn cursor_showing() -> bool {
+    CURSOR.lock().1 >= 0
 }
 
 #[no_mangle]
 pub extern "system" fn ShowCursor(show: Bool) -> i32 {
-    let mut c = CURSOR.lock();
-    c.1 += if show != 0 { 1 } else { -1 };
-    c.1
+    let count = {
+        let mut c = CURSOR.lock();
+        c.1 += if show != 0 { 1 } else { -1 };
+        c.1
+    };
+    show_cursor();
+    count
 }
 

@@ -1,6 +1,10 @@
 //! Threads after the first (W6): where they start and how they end.
 //!
-//! The kernel starts a thread at `RtlUserThreadStart(start, param)`. Before
+//! The kernel starts a thread at `RtlUserThreadStart(start, param, extra)`.
+//! `extra` is 0 for CreateThread's threads, whose routine takes one argument
+//! and never reads the second register; a crew worker of a Windows program
+//! using the native bridge (NATIVE_ABI_DESIGN.md §8) gets its worker number
+//! there, as its entry is `entry(arg, worker)`. Before
 //! the start routine runs, the thread gets its own copy of every module's
 //! static TLS (`__declspec(thread)` data), and each module's TLS callbacks
 //! and each DLL's DllMain hear DLL_THREAD_ATTACH, in initialisation order.
@@ -10,6 +14,8 @@
 
 use core::ptr::read_unaligned;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use nt_abi::{status, NtStatus};
 
 const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;
@@ -26,12 +32,78 @@ static THREADS: AtomicU64 = AtomicU64::new(0);
 
 fn lock_tls() {
     while TLS_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
+        // Held while a DLL is loaded, perhaps by a thread waiting for this CPU.
+        unsafe { crate::NtYieldExecution() };
     }
 }
 
 fn unlock_tls() {
     TLS_LOCK.store(false, Ordering::Release);
+}
+
+// -----| the loader lock |-----
+//
+// PEB.LoaderLock: held while modules' code is told of processes, threads and
+// loads, from ntdll's own DllMain at startup until just before the program
+// starts. Programs look at its owner to tell whether they're in a DllMain
+// (chrome_elf does), so it's really taken, not only there to be found.
+
+static mut LOADER_LOCK: crate::sec::Lock = crate::sec::Lock::FREE;
+
+pub fn loader_lock() -> *mut u8 {
+    core::ptr::addr_of_mut!(LOADER_LOCK) as *mut u8
+}
+
+fn owns_loader_lock() -> bool {
+    unsafe { AtomicU64::from_ptr(loader_lock().add(16) as *mut u64) }.load(Ordering::Acquire) == crate::sec::thread_id()
+}
+
+const STATUS_INVALID_PARAMETER_1: NtStatus = 0xC000_00EFu32 as i32;
+const LDR_LOCK_LOADER_LOCK_FLAG_TRY_ONLY: u32 = 2;
+
+/// LdrLockLoaderLock(flags, disposition*, cookie*): disposition 1 taken, 2 not
+/// (only trying).
+#[no_mangle]
+pub unsafe extern "system" fn LdrLockLoaderLock(flags: u32, disposition: *mut u32, cookie: *mut u64) -> NtStatus {
+    if cookie.is_null() {
+        return 0xC000_00F1u32 as i32; // STATUS_INVALID_PARAMETER_3
+    }
+    let try_only = flags & LDR_LOCK_LOADER_LOCK_FLAG_TRY_ONLY != 0;
+    if try_only && disposition.is_null() {
+        return 0xC000_00F0u32 as i32; // STATUS_INVALID_PARAMETER_2
+    }
+    unsafe {
+        let taken = if try_only {
+            crate::sec::RtlTryEnterCriticalSection(loader_lock()) != 0
+        } else {
+            crate::sec::RtlEnterCriticalSection(loader_lock());
+            true
+        };
+        if !disposition.is_null() {
+            *disposition = if taken { 1 } else { 2 };
+        }
+        // Whose it is: LdrUnlockLoaderLock checks.
+        *cookie = if taken { crate::sec::thread_id() } else { 0 };
+    }
+    status::SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn LdrUnlockLoaderLock(_flags: u32, cookie: u64) -> NtStatus {
+    if cookie != 0 {
+        if cookie != crate::sec::thread_id() || !owns_loader_lock() {
+            return STATUS_INVALID_PARAMETER_1;
+        }
+        unsafe { crate::sec::RtlLeaveCriticalSection(loader_lock()) };
+    }
+    status::SUCCESS
+}
+
+/// The startup routine (src/exec/modules.rs) has told every module of the
+/// process, and starts the program next: the lock DllMain took is let go.
+#[no_mangle]
+pub unsafe extern "system" fn LdrVeilStartupDone() {
+    unsafe { crate::sec::RtlLeaveCriticalSection(loader_lock()) };
 }
 
 type DllEntry = unsafe extern "system" fn(u64, u32, usize) -> i32;
@@ -176,6 +248,7 @@ pub extern "system" fn LdrVeilTlsEnd() {
 /// TLS callbacks and DllMains, for `reason`: the DLLs in initialisation
 /// order, then the EXE's TLS callbacks (all reversed if `backwards`).
 fn notify(reason: u32, backwards: bool) {
+    unsafe { crate::sec::RtlEnterCriticalSection(loader_lock()) };
     let mut entries = [0u64; 128];
     let mut n = 0;
     modules(INIT_ORDER, |e| {
@@ -202,14 +275,15 @@ fn notify(reason: u32, backwards: bool) {
             unsafe { core::mem::transmute::<u64, DllEntry>(entry)(base, reason, 0) };
         }
     }
+    unsafe { crate::sec::RtlLeaveCriticalSection(loader_lock()) };
 }
 
 /// Where the kernel starts every thread after the first.
 #[no_mangle]
-pub unsafe extern "system" fn RtlUserThreadStart(start: u64, param: u64) -> ! {
+pub unsafe extern "system" fn RtlUserThreadStart(start: u64, param: u64, extra: u64) -> ! {
     attach();
-    let f: unsafe extern "system" fn(u64) -> u32 = unsafe { core::mem::transmute(start) };
-    let code = unsafe { f(param) };
+    let f: unsafe extern "system" fn(u64, u64) -> u32 = unsafe { core::mem::transmute(start) };
+    let code = unsafe { f(param, extra) };
     unsafe { RtlExitUserThread(code) }
 }
 

@@ -4,6 +4,18 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Baily Hyslop"]
 
+[features]
+# Start the program QEMU names at boot (src/sys/autorun.rs): for
+# tools/test_rig.py only, never for an image anyone else runs.
+autorun = []
+# File churn for the power-cut test (tools/fscrash/qemu.py). Never shipped.
+fs-crash-test = []
+# A build that panics when it is started as an update's trial, for testing
+# the way back (tools/update_test). Never shipped.
+update-test-panic = []
+# And one that stops there without a word.
+update-test-stall = []
+
 # -----| dependencies |-----
 [dependencies]
 # The kernel's side of bootloader 0.11 (BIOS and UEFI); the disk images are
@@ -11,6 +23,9 @@ authors = ["Baily Hyslop"]
 bootloader_api = "0.11.17"
 # Syscall numbers and layouts shared with VEILOS's ntdll.dll (win32/).
 nt_abi = { path = "win32/nt_abi" }
+# Native app ABI numbers and manifest format, shared with veil.dll and
+# veilpack (NATIVE_ABI_DESIGN.md).
+veil_abi = { path = "win32/veil_abi" }
 conquer-once = { version = "0.2.0", default-features = false }
 crossbeam-queue = { version = "0.3.11", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.4", default-features = false, features = ["alloc"] }
@@ -38,6 +53,8 @@ smoltcp = { version = "0.13", default-features = false, features = [
     "socket-icmp",
     "socket-dhcpv4",
     "socket-dns",
+    "iface-max-addr-count-4",
+    "iface-neighbor-cache-count-32",
     "assembler-max-segment-count-4",
     "dns-max-name-size-255",
     "dns-max-result-count-4",
@@ -46,8 +63,20 @@ smoltcp = { version = "0.13", default-features = false, features = [
 embedded-tls = { version = "0.18", default-features = false, features = ["alloc"] }
 embedded-io = { version = "0.7", default-features = false }
 rand_core = { version = "0.6", default-features = false }
+# Mesh trust (net/mesh_trust.rs): signed announcements. Already built for embedded-tls.
+ed25519-dalek = { version = "2.2", default-features = false }
 x509-cert = { version = "0.2.5", default-features = false }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+# HTTPS with verified certificates (net/https.rs), for updates: rustls without
+# a built-in crypto provider (net/https/crypto.rs is one, from the crates
+# below) and Mozilla's root certificates.
+rustls = { version = "0.23", default-features = false }
+webpki-roots = "1"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
+veil-revocation = { path = "win32/secur32/revocation" }
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 # Wi-Fi WPA2 (wpa.rs): HMAC-SHA1 for the PMK, PTK and EAPOL MICs; AES for key unwrap.
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
 aes = { version = "0.8", default-features = false }

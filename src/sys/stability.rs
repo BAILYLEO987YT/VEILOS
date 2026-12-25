@@ -166,7 +166,7 @@ impl KernelFuzzer {
                 if let Some(proc) = PROCESSOR.lock().get_active() {
                     let obj = OBJECT_MANAGER.lock().create_event(None, rng.next_bool(), rng.next_bool());
                     let h   = proc.handles.lock().allocate_event(obj, EVENT_ALL_ACCESS);
-                    let _ = proc.handles.lock().close(h);
+                    let _ = proc.close_handle(h);
                 }
             }
 
@@ -254,8 +254,7 @@ impl SyscallFuzzer {
             0x4B, 0x52, 0x53,
             // Win32 User
             0x4001, 0x4002, 0x4003, 0x4006, 0x4007, 0x400C, 0x4010,
-            // VEILOS native
-            0x5001, 0x5002, 0x5010, 0x5020, 0x5021,
+            // (Native app calls go to their own subsystem from N1, not this one.)
         ];
 
         let adversarial_args: &[u64] = &[
@@ -273,7 +272,7 @@ impl SyscallFuzzer {
                     // We catch any STATUS_NOT_IMPLEMENTED / STATUS_INVALID_PARAMETER —
                     // those are valid. What we must NOT see is a kernel panic.
                     use crate::nt::subsystem::{WindowsSubsystem, Subsystem};
-                    let ws = WindowsSubsystem;
+                    let ws = WindowsSubsystem::new();
                     let ret = ws.handle_syscall(id, a0, a1, 0, 0);
 
                     // Verify: return value must be a valid NTSTATUS (top nibble 0xC = error, 0x0 = success, etc.)
@@ -337,7 +336,7 @@ impl MemorySafetyAuditor {
         self.last_run_iter.fetch_add(1, Ordering::Relaxed);
 
         use crate::sched::process::PROCESSOR;
-        use crate::nt::memory::{VadType, VadState};
+        use crate::nt::memory::VadType;
         use x86_64::structures::paging::PageTableFlags;
 
         let pm = PROCESSOR.lock();
@@ -345,35 +344,31 @@ impl MemorySafetyAuditor {
             let vad = proc.vad.lock();
 
             for entry in vad.iter_entries() {
-                if entry.state != VadState::Committed { continue; }
-
-                // W^X check: writable + executable simultaneously is suspicious.
-                if entry.is_writable() {
-                    let flags = crate::nt::memory::nt_protect_to_page_flags(entry.protect);
-                    // x86_64 uses NO_EXECUTE bit; if NOT set the page IS executable.
-                    let is_exec = !flags.contains(PageTableFlags::NO_EXECUTE);
-                    if is_exec && entry.is_writable() && entry.vad_type == VadType::Private {
-                        findings.push(AuditFinding {
-                            severity: AuditSeverity::Warning,
-                            pid:      proc.pid,
-                            addr:     entry.base,
-                            message:  alloc::format!(
-                                "W+X page at {:#x} (protect={:#x}) — possible code injection surface",
-                                entry.base, entry.protect),
-                        });
+                if entry.vad_type == VadType::Private {
+                    for (at, _, protect) in crate::nt::demand::runs_in(proc.cr3, entry.base, entry.end()) {
+                        // W^X check: writable + executable simultaneously is suspicious.
+                        // x86_64 uses NO_EXECUTE bit; if NOT set the page IS executable.
+                        let flags = crate::nt::memory::nt_protect_to_page_flags(protect);
+                        if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(PageTableFlags::NO_EXECUTE) {
+                            findings.push(AuditFinding {
+                                severity: AuditSeverity::Warning,
+                                pid:      proc.pid,
+                                addr:     at,
+                                message:  alloc::format!(
+                                    "W+X page at {:#x} (protect={:#x}) — possible code injection surface",
+                                    at, protect),
+                            });
+                        }
+                        // This is expected — stacks have a guard page. Log as info.
+                        if protect & crate::nt::memory::PAGE_GUARD != 0 {
+                            findings.push(AuditFinding {
+                                severity: AuditSeverity::Info,
+                                pid:      proc.pid,
+                                addr:     at,
+                                message:  alloc::format!("Guard page present at {:#x}", at),
+                            });
+                        }
                     }
-                }
-
-                // Guard page present on stack (bottom of committed region)?
-                // We look for VAD entries tagged with PAGE_GUARD within 4 KiB of the stack top.
-                if entry.has_guard() && entry.vad_type == VadType::Private {
-                    // This is expected — stacks have a guard page. Log as info.
-                    findings.push(AuditFinding {
-                        severity: AuditSeverity::Info,
-                        pid:      proc.pid,
-                        addr:     entry.base,
-                        message:  alloc::format!("Guard page present at {:#x}", entry.base),
-                    });
                 }
 
                 // CoW sections: check the backing section is still valid.

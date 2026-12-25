@@ -9,4 +9,3 @@ crate-type = ["cdylib"]
 
 [dependencies]
 nt_abi = { path = "../nt_abi" }
-sndrt = { path = "../sndrt" }

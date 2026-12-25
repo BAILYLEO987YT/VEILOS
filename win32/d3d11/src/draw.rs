@@ -508,11 +508,20 @@ fn setup(d: &mut Device) -> Option<(Out, Vm<'static>, Inputs, Vec<[Option<(usize
         Some(v) => (Some(v.res), sub_of(v)),
         None => (None, 0),
     };
-    if color.is_none() && depth.is_none() {
+    // With nothing to draw into, vertices may still be streamed out (`draw`
+    // then rasterizes nothing; any target does).
+    let streams = crate::shader::of(d.state.stages[crate::context::STAGE_GS].shader).is_some_and(|g| g.so.is_some());
+    if color.is_none() && depth.is_none() && !streams {
         return None;
     }
     let target = match color {
         Some(c) => resource(c).target(csub),
+        None if depth.is_none() => {
+            if d.scratch.1 == 0 {
+                d.scratch = ((1, 1), gfx3d::create_target(1, 1));
+            }
+            d.scratch.1
+        }
         None => {
             // Depth only: a colour target of the depth's size, never shown.
             let r = resource(depth?);
@@ -553,7 +562,11 @@ fn setup(d: &mut Device) -> Option<(Out, Vm<'static>, Inputs, Vec<[Option<(usize
         Some(StateObj::Rasterizer(r)) => *r,
         _ => RasterizerDesc::default_state(),
     };
-    let vp = *d.state.viewports.first()?;
+    let vp = match d.state.viewports.first() {
+        Some(v) => *v,
+        None if streams => [0.0; 6],
+        None => return None,
+    };
     let mut flags = k::F_PERSPECTIVE;
     if depth.is_some() && ds.depth != 0 {
         flags |= k::F_DEPTH_TEST;
@@ -1061,7 +1074,8 @@ fn draw(this: *mut Com, count: u32, instances: u32, start_instance: u32, index: 
     let gso = crate::shader::of(d.state.stages[crate::context::STAGE_GS].shader).map(|g| unsafe { &*(g as *const crate::shader::ShaderObj) });
     let gs = gso.filter(|g| g.sh.kind == 2).and_then(|g| Vm::new(&g.sh).map(|v| (v, g)));
     let so = gso.filter(|g| g.so.is_some());
-    let raster = so.and_then(|s| s.so.as_ref()).is_none_or(|s| s.rasterized == 0);
+    let into = view(d.state.rtvs[0]).is_some() || view(d.state.dsv).is_some();
+    let raster = into && !d.state.viewports.is_empty() && so.and_then(|s| s.so.as_ref()).is_none_or(|s| s.rasterized == 0);
     let env = StageEnv { cbs: &cbs };
     let mut regs = vm.regs(32, 32);
     let hs_cbs = stage_cbs(d, crate::context::STAGE_HS);

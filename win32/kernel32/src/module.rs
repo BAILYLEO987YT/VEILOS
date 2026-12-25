@@ -174,10 +174,14 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, _f
     let mut base = 0u64;
     let mut inits = [InitCall::default(); 64];
     let mut count = 0u32;
+    // Held until the new modules have run their DllMains, as on Windows.
+    let mut cookie = 0u64;
+    unsafe { crate::LdrLockLoaderLock(0, core::ptr::null_mut(), &mut cookie) };
     unsafe { crate::LdrVeilTlsBegin() };
     let s = unsafe { crate::VeilLoadDll(name.as_ptr(), name.len(), &mut base, inits.as_mut_ptr(), inits.len(), &mut count) };
     unsafe { crate::LdrVeilTlsEnd() };
     if !status::is_success(s) {
+        unsafe { crate::LdrUnlockLoaderLock(0, cookie) };
         fail(s);
         return 0;
     }
@@ -186,6 +190,7 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, _f
         let entry: DllEntry = unsafe { core::mem::transmute(call.routine as usize) };
         unsafe { entry(call.module, 1, 0) };
     }
+    unsafe { crate::LdrUnlockLoaderLock(0, cookie) };
     base
 }
 

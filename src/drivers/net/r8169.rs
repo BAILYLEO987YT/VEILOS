@@ -3,8 +3,8 @@
 // =============================================================================
 //
 // The NIC on most consumer motherboards that don't have Intel's. Registers
-// through the MMIO BAR (BAR2 on PCIe parts, BAR1 on the PCI RTL8169), 64
-// receive and 64 transmit descriptors of 2 KiB buffers in one DMA block
+// through the MMIO BAR (BAR2 on PCIe parts, BAR1 on the PCI RTL8169), 512
+// receive and 256 transmit descriptors of 2 KiB buffers in one DMA block
 // below 4 GiB, polled (interrupts masked), as e1000.rs.
 //
 // Start-up follows what every RTL8168 revision accepts: reset, unlock the
@@ -24,10 +24,23 @@
 //     rtl_hw_init_8168g does (wait for the FIFOs to drain, RX/TX off,
 //     MCU.NOW_IS_OOB cleared, the MAC OCP 0xE8DE handshake), and ungates
 //     receive (MISC.RXDV_GATED_EN) once the rings are set up.
+// The RTL8106E (XID 0x449, 100 Mb/s, in cheap laptops) is reached like the
+// older chips but has the newer ones' power saving, turned off here too: the
+// PHY's (ALDPS), the PCIe link's (ASPM, clock request), and Energy Efficient
+// Ethernet. The FIFO split and pause thresholds of the 8168G, and the
+// receive options of each, are the values Linux gives them.
 // Linux also applies per-revision PHY and "EPHY" tweaks and PHY firmware;
 // none are here. The PHY is reset to its defaults, every speed advertised,
 // and auto-negotiation restarted at every start. The chip revision (XID) and the
 // PHY's status are logged and shown by NET STATUS.
+//
+// Under load (found with two real PCs sending each other 8 MiB at once):
+//   * a "frames to send" request (TPPOLL) made while the chip finishes the
+//     last ones can be lost, so it's made again for as long as frames wait;
+//   * the main loop may not look for 10 ms or more, 80 full frames at
+//     100 Mb/s, so the receive ring is long; and the chip's events are
+//     acknowledged, an overflow above all;
+//   * a chip that still stops sending or receiving is started again.
 //
 // QEMU emulates none of these chips: this is tested on real hardware.
 
@@ -64,6 +77,13 @@ const MCU_LINK_LIST_RDY: u8 = 1 << 1;
 const MISC: u64 = 0xF0;
 const MISC_RXDV_GATED_EN: u32 = 1 << 19;
 const TXCFG_EMPTY: u32 = 1 << 11;
+const ERIDR: u64 = 0x70; // extended registers (8168E-VL+, 8106E): data...
+const ERIAR: u64 = 0x74; // ...and address
+const CONFIG2: u64 = 0x53; // bit 7: PCIe clock request
+const CONFIG3: u64 = 0x54; // bit 1: ready for PCIe L2/L3
+const CONFIG5: u64 = 0x56; // bit 0: ASPM
+const DLLPR: u64 = 0xD0; // 8106E: bit 6, a PHY power saving mode
+const XID_8106E: u32 = 0x449;
 const OCPDR: u64 = 0xB0; // MAC registers through OCP (8168G+)
 
 // MII registers.
@@ -87,8 +107,20 @@ const DESC_FS: u32 = 1 << 29;
 const DESC_LS: u32 = 1 << 28;
 const RX_RES: u32 = 1 << 21; // receive error summary
 
-const RX_DESC: usize = 64;
-const TX_DESC: usize = 64;
+const RX_DESC: usize = 512;
+const TX_DESC: usize = 256;
+
+/// Events (ISR): no receive descriptor free, the receive FIFO overflowed.
+const EV_RX_OVERFLOW: u16 = 1 << 4 | 1 << 6;
+/// Frames waiting this long with none going out: the transmitter stopped.
+const TX_STALL_MS: u64 = 1_000;
+/// Nothing received for this long since an overflow, or for the longer time
+/// without one: the receiver stopped (or the network is quiet; starting
+/// again then costs a few ms, once until something is received again).
+const RX_STALL_MS: u64 = 2_000;
+const RX_QUIET_MS: u64 = 20_000;
+/// The chip isn't started again more often than this.
+const RESTART_GAP_MS: u64 = 5_000;
 const BUF: usize = 2048;
 
 const RX_DESCS_AT: usize = 0;
@@ -120,6 +152,16 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
         .find_map(|&i| dev.bar(i).mem_base().filter(|&b| b != 0).map(|b| (i, b)))
         .ok_or("no memory BAR")?;
     dev.enable_for_driver();
+    // No PCIe link power saving (ASPM L0s/L1, clock request): these chips
+    // are known to stall with it. (PCI Express capability, Link Control.)
+    if let Some(cap) = dev.find_capability(0x10) {
+        let a = dev.address();
+        let link = a.read_u16(cap + 0x10);
+        if link & 0x103 != 0 {
+            a.write_u16(cap + 0x10, link & !0x103);
+            crate::serial_println!("[RTL] PCIe link power saving off (Link Control was {:#06x})", link);
+        }
+    }
     map_mmio(base, (dev.bar(bar).size as u64).max(0x1000));
     crate::serial_println!("[RTL] {:02x}:{:02x}.{} {:04x}:{:04x} registers at {:#x} (BAR{})",
         dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, base, bar);
@@ -155,6 +197,26 @@ pub struct Rtl {
     tx_count: u64,
     rx_errors: u64,
     link_was_up: bool,
+    said_rx: bool,
+    /// TxConfig as it was found.
+    txc: u32,
+    /// The oldest frame not known to be sent, and when one last was (or the
+    /// ring was last empty).
+    tx_done: usize,
+    tx_moved: u64,
+    /// The ring was full and didn't move: drop frames without waiting.
+    tx_jammed: bool,
+    tx_dropped: u64,
+    /// The receiver overflowed since the chip was started. Frames already
+    /// in the chip may still come after it stopped, so a frame doesn't
+    /// clear this.
+    overflowed: bool,
+    /// Something was received since the chip was started, and when last.
+    heard: bool,
+    last_rx: u64,
+    overflows: u64,
+    restarts: u64,
+    restarted: u64,
 }
 
 // MMIO and DMA memory owned by this NIC, used under the network lock.
@@ -193,9 +255,12 @@ impl Rtl {
         let (dma_phys, dma) = crate::mm::memory::DmaRegion::new(DMA_BYTES).ok_or("no DMA memory")?.leak();
         let mut nic = Self {
             base, mac: EthernetAddress([0; 6]), xid: 0, dma_phys, dma,
-            rx_next: 0, tx_next: 0, rx_count: 0, tx_count: 0, rx_errors: 0, link_was_up: false,
+            rx_next: 0, tx_next: 0, rx_count: 0, tx_count: 0, rx_errors: 0, link_was_up: false, said_rx: false,
+            txc: 0, tx_done: 0, tx_moved: 0, tx_jammed: false, tx_dropped: 0,
+            overflowed: false, heard: false, last_rx: 0, overflows: 0, restarts: 0, restarted: 0,
         };
         let txc = nic.r32(TX_CONFIG);
+        nic.txc = txc;
         nic.xid = (txc >> 20) & 0xFCF;
         let mac: [u8; 6] = core::array::from_fn(|i| nic.r8(IDR0 + i as u64));
         if mac == [0; 6] || mac == [0xFF; 6] {
@@ -203,6 +268,7 @@ impl Rtl {
         }
         nic.mac = EthernetAddress(mac);
         let newer = is_8168g_or_later(nic.xid);
+        let is_8106e = nic.xid & 0x7CF == XID_8106E;
         if newer {
             // The PHY's PLL on (Linux: rtl_pll_power_up for MAC version 40+).
             nic.w8(PMCH, nic.r8(PMCH) | 0xC0);
@@ -210,55 +276,7 @@ impl Rtl {
             nic.leave_oob();
         }
 
-        // Interrupts off; reset.
-        nic.w16(IMR, 0);
-        nic.w16(ISR, 0xFFFF);
-        nic.w8(CHIP_CMD, CMD_RESET);
-        if !crate::arch::time::spin_until(100_000, || nic.r8(CHIP_CMD) & CMD_RESET == 0) {
-            return Err(format!("reset didn't finish (chip XID {:#x})", nic.xid));
-        }
-
-        // The rings: every receive descriptor the NIC's, with its buffer.
-        for i in 0..RX_DESC {
-            nic.give_rx(i);
-        }
-        for i in 0..TX_DESC {
-            let d = nic.desc(TX_DESCS_AT, i);
-            unsafe {
-                d.write_volatile(if i == TX_DESC - 1 { DESC_EOR } else { 0 });
-                d.add(1).write_volatile(0);
-                (d.add(2) as *mut u64).write_volatile(0);
-            }
-        }
-
-        nic.w8(CFG9346, 0xC0); // unlock the config registers
-        nic.w16(CPLUS_CMD, nic.r16(CPLUS_CMD) & !(1 << 6)); // no VLAN tag stripping
-        nic.w16(RX_MAX_SIZE, BUF as u16);
-        nic.w8(MAX_TX_PACKET, 0x3B);
-        let tx = nic.dma_phys + TX_DESCS_AT as u64;
-        let rx = nic.dma_phys + RX_DESCS_AT as u64;
-        nic.w32(TNPDS, tx as u32);
-        nic.w32(TNPDS + 4, (tx >> 32) as u32);
-        nic.w32(RDSAR, rx as u32);
-        nic.w32(RDSAR + 4, (rx >> 32) as u32);
-        nic.w8(CHIP_CMD, CMD_RX_ENABLE | CMD_TX_ENABLE);
-        // Receive: unlimited DMA burst; broadcast, multicast (every group: the
-        // filter all ones) and our own address. The top bits differ by
-        // generation: a FIFO threshold before the 8168G, then 128-descriptor
-        // interrupts, multiple-descriptor fetch and early-receive off (as
-        // Linux's rtl_init_rxcfg). Transmit: standard gap, unlimited burst.
-        let accept = 1 << 3 | 1 << 2 | 1 << 1;
-        let rxcfg = if newer { 1 << 15 | 1 << 14 | 1 << 11 | 7 << 8 } else { 7 << 13 | 7 << 8 };
-        nic.w32(RX_CONFIG, rxcfg | accept);
-        for i in 0..8 {
-            nic.w8(MAR0 + i, 0xFF);
-        }
-        nic.w32(TX_CONFIG, (txc & !0x0300_0700) | 3 << 24 | 7 << 8);
-        nic.w8(CFG9346, 0x00); // lock
-        if newer {
-            // Frames may reach the rings now (Linux: rtl_disable_rxdvgate).
-            nic.w32(MISC, nic.r32(MISC) & !MISC_RXDV_GATED_EN);
-        }
+        nic.start()?;
 
         // The PHY: who it is (proves the register path works), as it was
         // left (what it advertised), then reset to its defaults with ALDPS
@@ -277,10 +295,16 @@ impl Rtl {
             if let Some(v) = nic.ocp_read(OCP_ALDPS) {
                 nic.ocp_write(OCP_ALDPS, v & !(1 << 2));
             }
+        } else if is_8106e {
+            nic.phy_write(0x18, 0x0310); // ALDPS off
+            crate::arch::time::delay_ms(100);
         }
         // 10/100 half and full, symmetric and asymmetric pause; 1000 half and full.
         nic.phy_write(ANAR, 0x0DE1);
-        nic.phy_write(GBCR, 0x0300);
+        // (Not on a 100 Mb/s chip: its BMSR says it has no gigabit register.)
+        if nic.phy_read(BMSR).is_some_and(|v| v & 1 << 8 != 0) {
+            nic.phy_write(GBCR, 0x0300);
+        }
         let bmcr = nic.phy_read(BMCR).unwrap_or(0);
         nic.phy_write(BMCR, (bmcr & !BMCR_PDOWN) | BMCR_ANENABLE | BMCR_ANRESTART);
         // Auto-negotiation takes up to about 3 s at gigabit; allow more.
@@ -292,6 +316,149 @@ impl Rtl {
             nic.mac, nic.link_text(), nic.r8(PHY_STATUS), nic.phy_read(BMSR), nic.phy_read(ANAR), nic.phy_read(ANLPAR)
         );
         Ok(nic)
+    }
+
+    /// Reset the chip and start it with empty rings. The PHY, and so the
+    /// link, is left alone.
+    fn start(&mut self) -> Result<(), String> {
+        let newer = is_8168g_or_later(self.xid);
+        // Interrupts off; reset.
+        self.w16(IMR, 0);
+        self.w16(ISR, 0xFFFF);
+        self.w8(CHIP_CMD, CMD_RESET);
+        if !crate::arch::time::spin_until(100_000, || self.r8(CHIP_CMD) & CMD_RESET == 0) {
+            return Err(format!("reset didn't finish (chip XID {:#x})", self.xid));
+        }
+
+        // Whatever was in the rings is gone.
+        self.rx_next = 0;
+        self.tx_next = 0;
+        self.tx_done = 0;
+        self.tx_moved = crate::arch::time::now_ms();
+        self.tx_jammed = false;
+        self.overflowed = false;
+        self.heard = false;
+        self.last_rx = self.tx_moved;
+        // The rings: every receive descriptor the NIC's, with its buffer.
+        for i in 0..RX_DESC {
+            self.give_rx(i);
+        }
+        for i in 0..TX_DESC {
+            let d = self.desc(TX_DESCS_AT, i);
+            unsafe {
+                d.write_volatile(if i == TX_DESC - 1 { DESC_EOR } else { 0 });
+                d.add(1).write_volatile(0);
+                (d.add(2) as *mut u64).write_volatile(0);
+            }
+        }
+
+        self.w8(CFG9346, 0xC0); // unlock the config registers
+        self.w16(CPLUS_CMD, self.r16(CPLUS_CMD) & !(1 << 6)); // no VLAN tag stripping
+        self.w16(RX_MAX_SIZE, BUF as u16);
+        self.w8(MAX_TX_PACKET, if newer { 0x27 } else { 0x3F });
+        let is_8106e = self.xid & 0x7CF == XID_8106E;
+        if newer || is_8106e {
+            self.w8(CONFIG5, self.r8(CONFIG5) & !1);
+            self.w8(CONFIG2, self.r8(CONFIG2) & !(1 << 7));
+            self.w8(CONFIG3, self.r8(CONFIG3) & !(1 << 1));
+        }
+        if newer {
+            // FIFO split (fixed, then dynamic), pause thresholds, and the
+            // packet filter off and on again.
+            self.eri_write(0xC8, 0xF, 0x0008_0002);
+            self.eri_write(0xE8, 0xF, 0x0010_0006);
+            self.eri_write(0xCC, 0x1, 0x38);
+            self.eri_write(0xD0, 0x1, 0x48);
+            let filter = self.eri_read(0xDC);
+            self.eri_write(0xDC, 0xF, filter & !1);
+            self.eri_write(0xDC, 0xF, filter | 1);
+            self.eri_write(0x2F8, 0x3, 0x1D8F);
+            self.eri_write(0xC0, 0x3, 0);
+            self.eri_write(0xB8, 0x3, 0);
+        } else if is_8106e {
+            // Out of the link's power saving while there's work; no EEE.
+            self.w32(MISC, (self.r32(MISC) | 0x0080_2800) & !(1 << 16));
+            self.w8(MCU, self.r8(MCU) | 0x0C);
+            self.w8(DLLPR, self.r8(DLLPR) & !(1 << 6));
+            self.eri_write(0x1D0, 0x3, 0);
+            self.eri_write(0x1B0, 0x3, 0);
+        }
+        let tx = self.dma_phys + TX_DESCS_AT as u64;
+        let rx = self.dma_phys + RX_DESCS_AT as u64;
+        self.w32(TNPDS, tx as u32);
+        self.w32(TNPDS + 4, (tx >> 32) as u32);
+        self.w32(RDSAR, rx as u32);
+        self.w32(RDSAR + 4, (rx >> 32) as u32);
+        self.w8(CHIP_CMD, CMD_RX_ENABLE | CMD_TX_ENABLE);
+        // Receive: unlimited DMA burst; broadcast, multicast (every group: the
+        // filter all ones) and our own address. The top bits differ by
+        // generation: a FIFO threshold before the 8168G, then 128-descriptor
+        // interrupts, multiple-descriptor fetch and early-receive off (as
+        // Linux's rtl_init_rxcfg). Transmit: standard gap, unlimited burst.
+        let accept = 1 << 3 | 1 << 2 | 1 << 1;
+        let rxcfg = if newer {
+            1 << 15 | 1 << 14 | 1 << 11 | 7 << 8
+        } else if is_8106e {
+            1 << 15 | 7 << 8
+        } else {
+            7 << 13 | 7 << 8
+        };
+        self.w32(RX_CONFIG, rxcfg | accept);
+        for i in 0..8 {
+            self.w8(MAR0 + i, 0xFF);
+        }
+        // (Bit 7: the FIFO split managed by the chip, 8168E-VL and later.)
+        let auto_fifo = if newer { 1 << 7 } else { 0 };
+        self.w32(TX_CONFIG, (self.txc & !0x0300_0700) | 3 << 24 | 7 << 8 | auto_fifo);
+        self.w8(CFG9346, 0x00); // lock
+        if newer {
+            // Frames may reach the rings now (Linux: rtl_disable_rxdvgate).
+            self.w32(MISC, self.r32(MISC) & !MISC_RXDV_GATED_EN);
+        }
+        Ok(())
+    }
+
+    /// Start a chip that has stopped sending or receiving again.
+    fn restart(&mut self, why: &str) {
+        let now = crate::arch::time::now_ms();
+        if self.restarts != 0 && now - self.restarted < RESTART_GAP_MS {
+            return;
+        }
+        self.restarted = now;
+        self.restarts += 1;
+        if self.restarts.is_power_of_two() {
+            crate::serial_println!(
+                "[RTL] {}: starting the chip again (time {}; events {:#06x}, command {:#04x}, {} overflow(s))",
+                why, self.restarts, self.r16(ISR), self.r8(CHIP_CMD), self.overflows
+            );
+        }
+        if is_8168g_or_later(self.xid) {
+            // Nothing more in, and the FIFOs drained (Linux: rtl_hw_reset).
+            self.w32(MISC, self.r32(MISC) | MISC_RXDV_GATED_EN);
+            crate::arch::time::delay_us(2_000);
+            crate::arch::time::spin_until(4_000, || self.r8(MCU) & MCU_RXTX_EMPTY == MCU_RXTX_EMPTY);
+        }
+        if let Err(e) = self.start() {
+            crate::serial_println!("[RTL] {}", e);
+        }
+    }
+
+    /// See which frames have gone out, and ask again for the rest: a request
+    /// made while the chip was finishing a frame may have been lost.
+    fn push_tx(&mut self) {
+        let from = self.tx_done;
+        while self.tx_done != self.tx_next
+            && unsafe { self.desc(TX_DESCS_AT, self.tx_done).read_volatile() } & DESC_OWN == 0
+        {
+            self.tx_done = (self.tx_done + 1) % TX_DESC;
+        }
+        if self.tx_done != from || self.tx_done == self.tx_next {
+            self.tx_moved = crate::arch::time::now_ms();
+            self.tx_jammed = false;
+        }
+        if self.tx_done != self.tx_next {
+            self.w8(TPPOLL, 0x40);
+        }
     }
 
     fn link_text(&self) -> String {
@@ -315,7 +482,19 @@ impl Rtl {
         }
     }
 
-    /// A PHY register through OCP (8168G and later).
+    /// An extended (ERI) register; `bytes` says which of its four to write.
+    fn eri_write(&self, reg: u32, bytes: u32, value: u32) {
+        self.w32(ERIDR, value);
+        self.w32(ERIAR, 1 << 31 | bytes << 12 | reg);
+        crate::arch::time::spin_until(10_000, || self.r32(ERIAR) & (1 << 31) == 0);
+    }
+
+    fn eri_read(&self, reg: u32) -> u32 {
+        self.w32(ERIAR, 0xF << 12 | reg);
+        crate::arch::time::spin_until(10_000, || self.r32(ERIAR) & (1 << 31) != 0);
+        self.r32(ERIDR)
+    }
+
     /// A MAC register through OCP (8168G and later; Linux's r8168_mac_ocp_*).
     fn mac_ocp_read(&self, reg: u32) -> u16 {
         self.w32(OCPDR, reg << 15);
@@ -351,6 +530,7 @@ impl Rtl {
         );
     }
 
+    /// A PHY register through OCP (8168G and later).
     fn ocp_read(&self, addr: u32) -> Option<u16> {
         self.w32(GPHY_OCP, addr << 15);
         let mut v = 0;
@@ -404,6 +584,13 @@ impl crate::net::network::Nic for Rtl {
             self.link_was_up = up;
             crate::serial_println!("[RTL] link {}", self.link_text());
         }
+        // Acknowledge what the chip reports, before looking: what comes
+        // after is reported again. (All ones: it isn't there.)
+        let events = self.r16(ISR);
+        if events != 0 && events != 0xFFFF {
+            self.w16(ISR, events);
+        }
+        let before = self.rx_count;
         loop {
             let d = self.desc(RX_DESCS_AT, self.rx_next);
             let status = unsafe { d.read_volatile() };
@@ -419,11 +606,44 @@ impl crate::net::network::Nic for Rtl {
                 pkt.len = n;
                 out.push(pkt);
                 self.rx_count += 1;
+                if !self.said_rx {
+                    self.said_rx = true;
+                    crate::serial_println!("[RTL] first frame received ({} bytes)", n);
+                }
             } else {
                 self.rx_errors += 1;
+                if self.rx_errors.is_power_of_two() {
+                    crate::serial_println!("[RTL] {} bad frame(s) received, the last {:#010x}", self.rx_errors, status);
+                }
             }
             self.give_rx(self.rx_next);
             self.rx_next = (self.rx_next + 1) % RX_DESC;
+        }
+        self.push_tx();
+
+        let now = crate::arch::time::now_ms();
+        if events != 0xFFFF && events & EV_RX_OVERFLOW != 0 {
+            self.overflows += 1;
+            if self.overflows.is_power_of_two() {
+                crate::serial_println!("[RTL] {} receive overflow(s), events {:#06x}", self.overflows, events);
+            }
+            self.overflowed = true;
+        }
+        if self.rx_count != before {
+            self.heard = true;
+            self.last_rx = now;
+        }
+        let quiet = now - self.last_rx;
+        if !up {
+            // Nothing moves without a link; count from when it's back.
+            self.tx_moved = now;
+            self.last_rx = now;
+        } else if self.tx_done != self.tx_next && now - self.tx_moved > TX_STALL_MS {
+            self.restart("nothing is being sent");
+        } else if self.overflowed && quiet > RX_STALL_MS {
+            self.restart("nothing received since an overflow");
+        } else if self.heard && quiet > RX_QUIET_MS {
+            self.restart("nothing received for a while");
         }
     }
 
@@ -433,12 +653,27 @@ impl crate::net::network::Nic for Rtl {
         }
         let i = self.tx_next;
         let d = self.desc(TX_DESCS_AT, i);
-        // Still the NIC's from the last time round the ring: wait briefly.
-        if unsafe { d.read_volatile() } & DESC_OWN != 0
-            && !crate::arch::time::spin_until(10_000, || unsafe { d.read_volatile() } & DESC_OWN == 0)
-        {
-            crate::serial_println!("[RTL] TX ring full; frame dropped");
-            return;
+        // Full (one is kept free, so that full and empty differ): wait
+        // briefly, asking again.
+        let next = (i + 1) % TX_DESC;
+        if next == self.tx_done {
+            self.push_tx();
+        }
+        if next == self.tx_done {
+            let waited = !self.tx_jammed && crate::arch::time::spin_until(10_000, || {
+                self.push_tx();
+                crate::arch::time::delay_us(20);
+                next != self.tx_done
+            });
+            if !waited {
+                // Not again for each frame until something goes out.
+                self.tx_jammed = true;
+                self.tx_dropped += 1;
+                if self.tx_dropped.is_power_of_two() {
+                    crate::serial_println!("[RTL] transmit ring full; {} frame(s) dropped", self.tx_dropped);
+                }
+                return;
+            }
         }
         // Short frames padded to the Ethernet minimum (the chip doesn't).
         let len = frame.len().max(60);
@@ -453,7 +688,10 @@ impl crate::net::network::Nic for Rtl {
             d.write_volatile(DESC_OWN | eor | DESC_FS | DESC_LS | len as u32);
         }
         self.w8(TPPOLL, 0x40); // normal-priority queue: go
-        self.tx_next = (i + 1) % TX_DESC;
+        if self.tx_done == i {
+            self.tx_moved = crate::arch::time::now_ms();
+        }
+        self.tx_next = next;
         self.tx_count += 1;
     }
 
@@ -470,8 +708,8 @@ impl crate::net::network::Nic for Rtl {
     }
 
     fn detail(&self) -> String {
-        format!("chip XID {:#x}, {}, PHY status {:#04x}, BMSR {:04x?}, partner {:04x?}, MCU {:#04x}, rx errors {}",
+        format!("chip XID {:#x}, {}, PHY status {:#04x}, BMSR {:04x?}, partner {:04x?}, MCU {:#04x}, rx errors {}, overflows {}, tx dropped {}, restarts {}",
             self.xid, self.link_text(), self.r8(PHY_STATUS), self.phy_read(BMSR), self.phy_read(ANLPAR),
-            self.r8(MCU), self.rx_errors)
+            self.r8(MCU), self.rx_errors, self.overflows, self.tx_dropped, self.restarts)
     }
 }

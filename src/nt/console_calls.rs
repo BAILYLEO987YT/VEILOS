@@ -74,17 +74,16 @@ fn end_of(proc: &Process, h: u64) -> Option<End> {
 fn output(proc: &Process, h: u64) -> Result<Arc<BufferObj>, NtStatus> {
     match end_of(proc, h) {
         Some(End::Output(b)) => Ok(b),
-        // The console itself, where an output handle is wanted: its active buffer.
-        Some(End::Input(c)) => Ok(c.active()),
-        None => Err(status::INVALID_HANDLE),
+        _ => Err(status::INVALID_HANDLE),
     }
 }
 
+/// Not for an output handle: programs tell the two apart by asking (libuv
+/// asks GetNumberOfConsoleInputEvents, and won't write to what answers).
 fn input(proc: &Process, h: u64) -> Result<Arc<Console>, NtStatus> {
     match end_of(proc, h) {
         Some(End::Input(c)) => Ok(c),
-        Some(End::Output(b)) => b.console.upgrade().ok_or(status::INVALID_HANDLE),
-        None => Err(status::INVALID_HANDLE),
+        _ => Err(status::INVALID_HANDLE),
     }
 }
 
@@ -118,9 +117,9 @@ pub fn call(proc: &Process, op: u64, h: u64, a: u64, b: u64) -> NtStatus {
 }
 
 /// A handle to a pipe end, reading or writing.
-fn pipe_end(proc: &Process, h: u64, write: bool) -> Result<Arc<crate::nt::process::PipeEnd>, NtStatus> {
+fn pipe_end(proc: &Process, h: u64, write: bool) -> Result<Arc<crate::nt::pipe::PipeEnd>, NtStatus> {
     match crate::nt::process::object(proc, h) {
-        Some(KernelObjectRef::Pipe(end)) if end.write == write => Ok(end),
+        Some(KernelObjectRef::Pipe(end)) if if write { end.writable } else { end.readable } => Ok(end),
         Some(_) => Err(status::INVALID_PARAMETER),
         None => Err(status::INVALID_HANDLE),
     }
@@ -362,8 +361,8 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             let output = pipe_end(proc, a, true)?;
             // Ends of its own: the host may close its handles.
             let con = Console::new_pty(
-                crate::nt::process::PipeEnd::reader(input.pipe.clone()),
-                crate::nt::process::PipeEnd::writer(output.pipe.clone()),
+                input.another(),
+                output.another(),
                 w,
                 hgt,
             );
@@ -377,7 +376,7 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
             }
             if op == OP_PTY_CLOSE {
                 con.close_pty();
-                proc.handles.lock().close(h as u32);
+                proc.close_handle(h as u32);
                 return Ok(());
             }
             let (w, hgt) = coord(a);
@@ -435,7 +434,8 @@ fn run(proc: &Process, op: u64, h: u64, a: u64, b: u64, c: u64, d: u64) -> Resul
         // (any console handle, out*)
         OP_NEW_BUFFER => {
             let con = match end_of(proc, h) {
-                Some(_) => input(proc, h)?,
+                Some(End::Input(c)) => c,
+                Some(End::Output(b)) => b.console.upgrade().ok_or(status::INVALID_HANDLE)?,
                 None => proc.current_console().ok_or(status::INVALID_HANDLE)?,
             };
             let buf = con.new_buffer();

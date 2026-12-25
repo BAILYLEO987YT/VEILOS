@@ -198,6 +198,7 @@ pub fn tick() -> bool {
             *guard = None;
             finish_flags();
             drop(guard);
+            crate::sys::recovery::safe_next(false);
             crate::serial_println!("[SESSION] {:?} cancelled", action);
             let title = alloc::format!("{} cancelled", action.verb());
             crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, &title, &why);
@@ -299,6 +300,10 @@ fn step(e: &mut Ending) -> Next {
                     crate::nt::user::forget(t);
                 }
                 crate::gui::file_ops::cancel_all();
+                if e.action != Action::SignOut {
+                    crate::sys::install::cancel();
+                }
+                crate::native::package::cancel();
                 begin_end(e);
                 return Next::Wait;
             }
@@ -333,9 +338,34 @@ fn step(e: &mut Ending) -> Next {
                             if e.waiting_for.is_none() {
                                 crate::serial_println!("[SESSION] waiting for a file copy");
                             }
-                            e.waiting_for = Some(String::from("a file copy to finish"));
+                            e.waiting_for = Some(String::from("work on files to finish"));
                             return Next::Wait;
                         }
+                    }
+                    // So does a package being checked or installed
+                    // (native/package.rs): a check stops at its next chunk;
+                    // putting the files in place is quick and finishes.
+                    if crate::native::package::busy() {
+                        if !e.interactive {
+                            crate::serial_println!("[SESSION] a package check is cancelled");
+                            crate::native::package::cancel();
+                        } else {
+                            if e.waiting_for.is_none() {
+                                crate::serial_println!("[SESSION] waiting for a package install");
+                            }
+                            e.waiting_for = Some(String::from("an app's install to finish"));
+                            return Next::Wait;
+                        }
+                    }
+                    // So does an install or update of another disk (sys::install):
+                    // stopped halfway, that disk doesn't start.
+                    // Signing out doesn't stop it.
+                    if e.action != Action::SignOut && crate::sys::install::busy() {
+                        if e.interactive {
+                            e.waiting_for = Some(String::from("VEILOS to finish installing"));
+                            return Next::Wait;
+                        }
+                        crate::sys::install::cancel();
                     }
                     begin_end(e);
                     return Next::Wait;
@@ -404,8 +434,10 @@ fn step(e: &mut Ending) -> Next {
             e.consoles.retain(|&pid| {
                 crate::sched::process::PROCESSOR.lock().find(pid).is_some_and(|p| p.is_alive())
             });
-            // A cancelled copy stops within a chunk (file_ops).
-            let copying = crate::gui::file_ops::busy();
+            // A cancelled copy stops within a chunk (file_ops), a cancelled
+            // package check too (native/package.rs).
+            let copying = crate::gui::file_ops::busy() || crate::native::package::busy()
+                || (e.action != Action::SignOut && crate::sys::install::busy());
             if (e.ending.is_empty() && e.consoles.is_empty() && !copying) || anyway || now.saturating_sub(e.since) >= END_MS {
                 for &(token, _) in &e.ending {
                     crate::nt::user::forget(token);

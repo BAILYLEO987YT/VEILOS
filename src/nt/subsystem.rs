@@ -79,6 +79,9 @@ fn crt_free(base: u64) -> bool {
             }
         }
     }
+    // The program's other threads, on other CPUs, may still have the pages
+    // in their TLBs; the range can be handed out again once they've flushed.
+    let _ = crate::mm::address_space::flush_everywhere(crate::mm::address_space::active());
     true
 }
 
@@ -96,6 +99,16 @@ pub trait Subsystem: Send + Sync {
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64;
     /// Optional: called on every scheduler tick to allow the subsystem to perform background work.
     fn tick(&self) -> Option<&'static str> { None }
+    /// The process is being torn down (loader::on_process_exit): release
+    /// what the subsystem holds for it (a native app's open files).
+    fn on_exit(&self, _proc: &crate::sched::process::Process) {}
+    /// A process nobody sees (a mesh kernel run for another node,
+    /// net/mesh_kernel.rs): its end doesn't move the keyboard focus.
+    fn is_background(&self) -> bool { false }
+    /// Its native side: a native app's own subsystem, or a Windows
+    /// program's bridge (NATIVE_ABI_DESIGN.md §8). What takes part in a mode
+    /// switch (native::mode) and has a manifest's profiles.
+    fn veil(&self) -> Option<&crate::native::VeilSubsystem> { None }
 }
 
 // -----| kernel / nul subsystem |-----
@@ -112,27 +125,42 @@ impl Subsystem for NoopSubsystem {
 
 
 // -----| native veilos subsystem |-----
-
-pub struct NativeSubsystem;
-
-impl Subsystem for NativeSubsystem {
-    fn get_type(&self) -> SubsystemType { SubsystemType::VeilosNative }
-
-    fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, _arg3: u64) -> u64 {
-        // Route all VEILOS native syscalls (0x5000–0x5FFF) to the SDK dispatcher.
-        if id >= 0x5000 && id <= 0x5FFF {
-            return crate::userland::toolchain::dispatch_native_syscall(id, arg0, arg1, arg2);
-        }
-        match id {
-            1 => { println!("[NATIVE] sys_write: buffer at {:#X}", arg0); 0 }
-            _ => { println!("[NATIVE] Unknown syscall: {:#x}", id); u64::MAX }
-        }
-    }
-}
+//
+// Native apps (NATIVE_ABI_DESIGN.md) run with native::VeilSubsystem.
 
 // -----| windows nt subsystem |-----
 
-pub struct WindowsSubsystem;
+/// A Windows program. With a `.veil` manifest (veilpack pack --windows) it
+/// also has `bridge`: the native calls it may make (NATIVE_ABI_DESIGN.md §8),
+/// checked against its manifest as a native app's are.
+pub struct WindowsSubsystem {
+    bridge: Option<crate::native::VeilSubsystem>,
+}
+
+impl WindowsSubsystem {
+    /// A Windows program without a manifest: no native calls.
+    pub const fn new() -> Self {
+        Self { bridge: None }
+    }
+
+    /// A Windows program whose manifest says it is `app`.
+    pub fn with_bridge(app: crate::native::App, placed: Option<crate::native::hw::Placed>) -> Self {
+        Self { bridge: Some(crate::native::VeilSubsystem::new_bridge(app, placed)) }
+    }
+}
+
+/// A native call from a Windows program without a manifest: refused
+/// (VEIL_DENIED) and logged under the program's file name.
+fn native_call_without_manifest(id: u64) -> u64 {
+    // The PROCESSOR guard ends with this statement: nothing below runs
+    // under it.
+    let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() else {
+        return veil_abi::status::DENIED as u64;
+    };
+    let program = proc.linker.lock().as_ref().and_then(|l| l.exe_name()).unwrap_or_else(|| proc.name.clone());
+    crate::native::log::refused_no_manifest(&proc, &program, id);
+    veil_abi::status::DENIED as u64
+}
 
 /// Allocate a zeroed page for a threadpool object stub.
 /// Returns a pointer to 4096 zeroed bytes so callers can safely
@@ -222,6 +250,14 @@ impl Subsystem for WindowsSubsystem {
     fn get_type(&self) -> SubsystemType { SubsystemType::WindowsNT }
 
     fn handle_syscall(&self, id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
+
+        // ---- The native calls (veil.dll), through the bridge ----
+        if veil_abi::is_veil_call(id) {
+            return match &self.bridge {
+                Some(b) => b.handle_syscall(id, arg0, arg1, arg2, arg3),
+                None => native_call_without_manifest(id),
+            };
+        }
 
         // ---- NT system services for VEILOS's ntdll.dll ----
         if crate::nt::syscalls::handles(id) {
@@ -334,6 +370,8 @@ impl Subsystem for WindowsSubsystem {
                 // VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)
                 let size = arg1 as usize;
                 if size == 0 { return 0; }
+                // An address the program chose: never the kernel's.
+                if arg0 != 0 && !crate::nt::memory::user_may_map(arg0, size) { return 0; }
                 let mut mapper = unsafe { crate::mm::memory::get_mapper() };
                 let mut fa     = crate::mm::memory::GlobalFrameAllocator;
                 let num_pages = core::cmp::max((size + 4095) / 4096, 1);
@@ -1820,7 +1858,12 @@ impl Subsystem for WindowsSubsystem {
             0x112E => {
                 // OutputDebugStringA/W (one ID): the serial log is the debugger.
                 // A wide string shows up as a zero second byte.
-                crate::serial_println!("[WIN32] OutputDebugString: {}", read_debug_string(arg0));
+                // Not from a program holding secret memory (sec.secret): the
+                // log ends up in crash reports.
+                let pid = unsafe { (*crate::sched::kthread::current_user()).pid };
+                if !crate::native::grants::holds_secret(pid) {
+                    crate::serial_println!("[WIN32] OutputDebugString: {}", read_debug_string(arg0));
+                }
                 0
             }
             0x112F => {
@@ -1948,7 +1991,8 @@ impl Subsystem for WindowsSubsystem {
                 // abort() / terminate()
                 crate::serial_println!("[CRT] abort() called — terminating process");
                 if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                    proc.terminate(-1);
+                    // Its threads stop (the caller on its way out of this call).
+                    crate::nt::process::kill_process(&proc, -1);
                 }
                 crate::arch::interrupts::USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
                 0
@@ -2323,7 +2367,7 @@ impl Subsystem for WindowsSubsystem {
             0x9110 => {       // terminate → terminate process, don't freeze kernel
                 crate::serial_println!("[CRT] terminate() called");
                 if let Some(proc) = crate::sched::process::PROCESSOR.lock().get_active() {
-                    proc.terminate(-3);
+                    crate::nt::process::kill_process(&proc, -3);
                 }
                 crate::arch::interrupts::USER_PROCESS_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
                 unsafe { crate::exec::loader::return_from_usermode() }
@@ -2360,6 +2404,18 @@ impl Subsystem for WindowsSubsystem {
                 objects::STATUS_NOT_IMPLEMENTED
             }
         }
+    }
+
+    // Its app windows close, its mesh jobs are called off and its end is
+    // logged, as for a native app.
+    fn on_exit(&self, proc: &crate::sched::process::Process) {
+        if let Some(b) = &self.bridge {
+            b.on_exit(proc);
+        }
+    }
+
+    fn veil(&self) -> Option<&crate::native::VeilSubsystem> {
+        self.bridge.as_ref()
     }
 }
 

@@ -304,7 +304,14 @@ character (carets at `len() * 8`, fixed centring offsets).
 username, display name, uid, role, enabled, hidden, auto-login,
 must-change-password, sign-in steps (section 3), back-off state, created and
 last-sign-in times, extra and removed capabilities, key-slot choices.
-Saved on every change. Old 6-field lines are recognised and trigger the
+Saved on every change, twice: `/etc/users2.vdb`, then its copy
+`/etc/users2.bak`, each with a checksum (`security/kept.rs`; the same for
+`/etc/owners.vdb` and `owners.bak`). A file that is damaged, unreadable or
+gone is replaced from the other, and the damaged one kept as `*.bad`. Only
+when none was ever written is it a new install. With both damaged nobody can
+sign in, the sign-in screen says so, and nothing is written; with both owner
+tables damaged, files outside the homes are for administrators only until
+given back with `CHOWN`. `UPDATE` never copies any of them. Old 6-field lines are recognised and trigger the
 upgrade step (section 6).
 
 **Usernames.** `[a-z0-9._-]`, 1–32 characters, starting with a letter,
@@ -362,6 +369,11 @@ belongs to that user.
 called by the Windows file layer (replacing `require_change`), the desktop,
 the kernel's apps and VSH. It applies in both modes; Performance Mode no
 longer opens `/system` or `/etc`. Lookups are cached by prefix.
+A Windows program's file handle also carries the access it was opened with;
+both have to allow a change, and neither stands in for the other
+(`nt/file.rs`). A handle asked for with `MAXIMUM_ALLOWED` gets what its user
+may do, no more. Watching a folder with all in it tells nothing of folders
+its user can't list. `win32/tests/path1` checks these.
 
 **Lists follow the same rule.** For a non-admin, `users()` in VSH and the
 `USERS` command show only their own account; other users' settings and

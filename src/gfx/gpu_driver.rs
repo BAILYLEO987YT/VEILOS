@@ -471,7 +471,7 @@ impl GpuDevice {
 
                 // Reserve a region in the process VAD.
                 let virt_base = proc.vad.lock()
-                    .virtual_alloc(self.bar1_phys, map_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    .virtual_alloc(0, map_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
                     .map_err(|_| "VAD allocation failed for VRAM")?;
 
                 // Now wire up the physical BAR1 pages (identity-mapped in the kernel).
@@ -737,7 +737,8 @@ pub fn primary() -> Option<Arc<GpuDevice>> {
 
 /// Submit a command to the primary GPU, honouring the current policy mode.
 pub fn submit(pid: u32, cmd: GpuCommand) {
-    let mode = crate::security::policy::POLICY.lock().get_mode();
+    // The submitting program's own mode (NATIVE_ABI_DESIGN.md §10).
+    let mode = crate::security::policy::mode_of(pid);
     match mode {
         PolicyMode::Performance => {
             if let Some(gpu) = primary() {

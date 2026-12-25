@@ -1,5 +1,12 @@
 // -----| VEILOS TLS Layer |-----
 //
+// NOT USABLE AS IT IS, and it says so: embedded-tls's UnsecureProvider checks
+// no certificate, so a handshake here would talk to anyone. TlsSession::connect
+// therefore refuses before sending a byte (CertVerifyFailed), and an empty
+// certificate store trusts nothing. Nothing in the kernel calls this. A kernel
+// client that verifies the server is a separate module, net/https; certificate
+// revocation for it is win32/secur32/revocation.
+//
 // Phase 13 remaining items implemented here:
 //
 //   [x] TLS 1.3                    — embedded-tls 0.18 blocking API.
@@ -39,9 +46,7 @@
 //     Vec<TrustedCert> loaded from /certs/*.der at boot.
 //     Implements embedded-tls's CertificateVerifier trait so the TLS
 //     handshake rejects certificates not in the store.
-//     In "trust-all" mode (no certs loaded) it uses embedded-tls's
-//     built-in UnsecureProvider which skips verification — appropriate
-//     for testing and Performance Mode.
+//     With no certificates loaded it accepts none.
 //
 //   UnsecureRng
 //     A simple deterministic RNG seeded from the PIT tick counter.
@@ -53,7 +58,6 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use alloc::vec;
 use alloc::string::String;
 use alloc::collections::BTreeMap;
 use spin::Mutex;
@@ -63,8 +67,6 @@ use core::sync::atomic::Ordering;
 use embedded_tls::{
     blocking::TlsConnection,
     Aes128GcmSha256,
-    TlsContext, TlsConfig,
-    UnsecureProvider,
 };
 use embedded_io::{Read as EioRead, Write as EioWrite, ErrorType};
 
@@ -274,13 +276,13 @@ impl TrustedCert {
 pub struct CertStore {
     certs: Vec<TrustedCert>,
     /// If true, all server certificates are accepted without verification.
-    /// Enabled when the store is empty or in Performance Mode.
+    /// Nothing turns it on.
     pub trust_all: bool,
 }
 
 impl CertStore {
     pub const fn new() -> Self {
-        Self { certs: Vec::new(), trust_all: true }
+        Self { certs: Vec::new(), trust_all: false }
     }
 
     /// Load all .der files from a VFS directory into the store.
@@ -288,7 +290,7 @@ impl CertStore {
         let entries = match crate::fs::vfs::VFS.list_dir(dir) {
             Ok(e)  => e,
             Err(_) => {
-                println!("[TLS] No certificate directory at {} — trust-all mode.", dir);
+                println!("[TLS] No certificate directory at {}: no server is trusted.", dir);
                 return;
             }
         };
@@ -318,10 +320,9 @@ impl CertStore {
         }
 
         if loaded > 0 {
-            self.trust_all = false;
             println!("[TLS] Certificate store: {} cert(s) loaded.", loaded);
         } else {
-            println!("[TLS] Certificate store: empty — trust-all mode active.");
+            println!("[TLS] Certificate store: empty, no server is trusted.");
         }
     }
 
@@ -331,7 +332,6 @@ impl CertStore {
             Some(cert) => {
                 println!("[TLS] Pinned cert: {}", cert.subject_cn);
                 self.certs.push(cert);
-                self.trust_all = false;
                 true
             }
             None => false,
@@ -345,7 +345,7 @@ impl CertStore {
 
     /// Verify a server certificate chain.
     /// For now: checks that the leaf cert fingerprint matches a pinned cert,
-    /// or accepts all if trust_all is set.
+    /// or accepts all if trust_all is set. An empty store matches nothing.
     pub fn verify(&self, der_chain: &[&[u8]]) -> bool {
         if self.trust_all { return true; }
         if der_chain.is_empty() { return false; }
@@ -388,41 +388,14 @@ pub struct TlsSession {
 }
 
 impl TlsSession {
-    /// Perform a TLS 1.3 handshake over an already-connected TCP socket.
-    ///
-    /// `handle` must have been opened with `NetworkStack::open_tcp()` and
-    /// connected via `tcp_connect()` before calling this.
-    pub fn connect(pid: u32, handle: SocketHandle, server_name: &str) -> TlsResult<Self> {
+    /// Refuses: the handshake this module can do doesn't check who the server
+    /// is (see the top of the file). It used to do it all the same.
+    pub fn connect(pid: u32, _handle: SocketHandle, server_name: &str) -> TlsResult<Self> {
         // Capability check.
         CapabilityChecker::gate(pid, Capability::NetConnect)
             .map_err(|_| TlsSessionError::PermissionDenied)?;
-
-        let mut record_read_buf  = vec![0u8; RECORD_BUF_SIZE];
-        let mut record_write_buf = vec![0u8; RECORD_BUF_SIZE];
-        let socket = SmoltcpSocket { handle, pid };
-        let rng = KernelRng::new();
-
-        let config = TlsConfig::new().with_server_name(server_name);
-        let provider = UnsecureProvider::new::<Aes128GcmSha256>(rng);
-
-        let mut conn: TlsConnection<SmoltcpSocket, Aes128GcmSha256> =
-            TlsConnection::new(socket, &mut record_read_buf, &mut record_write_buf);
-
-        conn.open(TlsContext::new(&config, provider))
-            .map_err(|e| {
-                println!("[TLS] Handshake failed: {:?}", e);
-                TlsSessionError::HandshakeFailed
-            })?;
-
-        println!("[TLS] Handshake OK: {} (pid={})", server_name, pid);
-
-        Ok(Self {
-            pid,
-            handle,
-            server_name:      String::from(server_name),
-            record_read_buf,
-            record_write_buf,
-        })
+        println!("[TLS] {}: refused, this client can't verify a server's certificate", server_name);
+        Err(TlsSessionError::CertVerifyFailed)
     }
 
     /// Send plaintext data over the TLS session.
@@ -525,68 +498,16 @@ lazy_static! {
 // -----| Part 7 — Public API |-----
 // =====================================================================
 
-/// Open a TCP socket, connect it to `remote`, and perform a TLS 1.3 handshake.
-/// Returns a TlsSession on success.
-///
-/// Convenience wrapper that handles the open+connect+handshake sequence.
+/// Would connect to `remote_ip` and do a TLS 1.3 handshake. Refuses, before
+/// any connection: see TlsSession::connect.
 pub fn tls_connect(
-    pid:         u32,
-    remote_ip:   smoltcp::wire::IpAddress,
-    remote_port: u16,
-    local_port:  u16,
-    server_name: &str,
+    pid:          u32,
+    _remote_ip:   smoltcp::wire::IpAddress,
+    _remote_port: u16,
+    _local_port:  u16,
+    server_name:  &str,
 ) -> TlsResult<TlsSession> {
-    use smoltcp::wire::IpEndpoint;
-
-    // Allocate TCP socket.
-    let handle = {
-        let mut net = NETWORK.lock();
-        let stack = net.as_mut().ok_or(TlsSessionError::NetworkNotReady)?;
-        stack.open_tcp(pid).map_err(|_| TlsSessionError::TcpError)?
-    };
-
-    // Connect.
-    {
-        let mut net = NETWORK.lock();
-        let stack = net.as_mut().ok_or(TlsSessionError::NetworkNotReady)?;
-        let remote = IpEndpoint::new(remote_ip, remote_port);
-        stack.tcp_connect(handle, remote, local_port)
-            .map_err(|_| TlsSessionError::TcpError)?;
-    }
-
-    // Wait for TCP connection to be established using a wall-clock timeout
-    // so behaviour is identical across CPUs of different speeds.
-    {
-        use core::sync::atomic::Ordering;
-        const CONNECT_TIMEOUT_MS: u64 = 5_000;
-        let start = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
-        loop {
-            crate::net::network::poll();
-            {
-                let net = NETWORK.lock();
-                if let Some(stack) = net.as_ref() {
-                    let sock = stack.sockets.get::<smoltcp::socket::tcp::Socket>(handle);
-                    if sock.is_active() { break; }
-                    if !sock.is_open() {
-                        // Socket was closed before connecting — bail.
-                        break;
-                    }
-                }
-            }
-            let elapsed = crate::arch::interrupts::TICKS.load(Ordering::Relaxed)
-                .wrapping_sub(start);
-            if elapsed >= CONNECT_TIMEOUT_MS { break; }
-            core::hint::spin_loop();
-        }
-    }
-
-    // TLS handshake.
-    let session = TlsSession::connect(pid, handle, server_name)?;
-
-    // Register in the session table.
-    TLS_SESSIONS.lock().register(pid, server_name, handle);
-
-    Ok(session)
+    TlsSession::connect(pid, SocketHandle::default(), server_name)
 }
 
 // =====================================================================
@@ -614,9 +535,5 @@ pub fn init() {
     // Load trusted root certificates from /certs/ on the VFS.
     CERT_STORE.lock().load_from_vfs("/certs");
 
-    println!("[TLS] TLS 1.3 layer online (embedded-tls 0.18, AES-128-GCM-SHA256).");
-    println!("[TLS]   Certificate store: {} cert(s).", CERT_STORE.lock().cert_count());
-    println!("[TLS]   Trust-all mode: {}",
-        if CERT_STORE.lock().trust_all { "ON (no certs loaded)" } else { "OFF" });
-    println!("[TLS]   RNG: xorshift64 seeded from PIT (replace with RDRAND for production)");
+    println!("[TLS] Old kernel TLS client: off, it can't verify servers ({} cert(s) in /certs).", CERT_STORE.lock().cert_count());
 }

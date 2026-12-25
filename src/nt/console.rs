@@ -106,7 +106,13 @@ impl BufferObj {
                     pty.render(&console);
                     return;
                 }
-                console.to_serial(&String::from_utf16_lossy(units));
+                // Output from a program holding secret memory (sec.secret)
+                // isn't copied to the kernel log, which crash reports keep:
+                // it may be the secret.
+                let writer = unsafe { (*crate::sched::kthread::current_user()).pid };
+                if !crate::native::grants::holds_secret(writer) {
+                    console.to_serial(&String::from_utf16_lossy(units));
+                }
                 crate::userland::apps::TERMINAL_OUTPUT.store(true, Ordering::Release);
             }
         }
@@ -169,7 +175,7 @@ impl Console {
     /// CreatePseudoConsole: a console `width` by `height` (and no history,
     /// as Windows' are) whose host reads its screen from `output` and types
     /// into `input`.
-    pub fn new_pty(input: Arc<crate::nt::process::PipeEnd>, output: Arc<crate::nt::process::PipeEnd>, width: usize, height: usize) -> Arc<Self> {
+    pub fn new_pty(input: Arc<crate::nt::pipe::PipeEnd>, output: Arc<crate::nt::pipe::PipeEnd>, width: usize, height: usize) -> Arc<Self> {
         let (width, height) = (width.clamp(1, 1000), height.clamp(1, 1000));
         let c = Self::new(0);
         *c.active().buf.lock() = ScreenBuffer::new(width, height, height);

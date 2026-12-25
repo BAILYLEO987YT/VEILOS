@@ -23,6 +23,7 @@ pub enum Kind {
     Video,
     /// A disk or volume image.
     Disk,
+    Pdf,
     Other,
 }
 
@@ -45,10 +46,11 @@ pub fn kind_of(name: &str, is_dir: bool) -> Kind {
         "DLL" | "SYS" | "DRV" | "OCX" | "CPL" => Kind::Library,
         "VSH" | "BAT" | "CMD" | "SH" | "PS1" => Kind::Script,
         "ZIP" | "7Z" | "RAR" | "TAR" | "GZ" | "XZ" | "BZ2" | "CAB" | "MSI" => Kind::Archive,
-        "WAV" | "MP3" | "OGG" | "FLAC" | "MID" | "MIDI" => Kind::Audio,
+        "WAV" | "MP3" | "OGG" | "OGA" | "FLAC" | "MID" | "MIDI" => Kind::Audio,
         "VMV" | "MP4" | "AVI" | "MKV" | "WEBM" | "MOV" => Kind::Video,
         // Not "BIN": that's any binary data, not only disk images.
         "IMG" | "ISO" | "VHD" | "VHDX" | "VOL" => Kind::Disk,
+        "PDF" => Kind::Pdf,
         _ => Kind::Other,
     }
 }
@@ -70,6 +72,7 @@ pub fn type_label(name: &str, is_dir: bool) -> String {
         "BAT" | "CMD" => "Batch file",
         "JPG" | "JPEG" => "JPEG image",
         "VMV" => "VMV video",
+        "PDF" => "PDF document",
         "" => return String::from("File"),
         _ => "",
     };
@@ -186,6 +189,16 @@ pub fn draw(r: &Renderer, kind: Kind, x: i32, y: i32, size: i32, p: ColorPalette
             fill(3, 5, 10, 7, Color { r: 200, g: 204, b: 214 });
             fill(4, 6, 8, 2, Color { r: 170, g: 176, b: 190 });
             fill(10, 10, 2, 1, p.success);
+        }
+        Kind::Pdf => {
+            // Lines of text, and a red band across the foot.
+            page();
+            fill(5, 5, 5, 1, LINE);
+            fill(5, 7, 6, 1, LINE);
+            fill(2, 9, 12, 4, Color { r: 206, g: 54, b: 50 });
+            fill(4, 10, 2, 2, PAGE);
+            fill(7, 10, 2, 2, PAGE);
+            fill(10, 10, 2, 2, PAGE);
         }
         Kind::Other => page(),
     }

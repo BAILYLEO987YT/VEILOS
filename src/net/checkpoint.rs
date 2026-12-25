@@ -6,17 +6,14 @@
 //
 // Storage model
 // -------------
-//   Checkpoints are written to the DFS-visible path:
+//   Checkpoints are written with the local VFS, on the node that ran the
+//   step (whether the job was offloaded to it or not), at:
 //
-//       /net/<local_node_hex>/tmp/<job_id_hex>_<step>.ckpt
+//       /tmp/<job_id_hex>_<step>.ckpt
 //
-//   The "local node" here is the *executing* node — the one that actually
-//   ran the step.  The OffloadBroker on the originating node can read them
-//   back via DistributedFs::read_file() using that path.
-//
-//   If the job runs locally (no offload) the same path is used but
-//   DistributedFs::write_file falls back to the local VFS directly,
-//   so the same API works in both cases.
+//   Paired nodes' DFS only reaches a node's shared folder (/mesh, native
+//   ABI N5), so read_checkpoint_remote can't reach /tmp: nothing calls it,
+//   and N6 returns a job's output over the link instead.
 //
 // File format
 // -----------
@@ -96,7 +93,9 @@ impl CheckpointManager {
         Self::deserialise(&raw).map(|(_, _, payload)| payload)
     }
 
-    /// Read a checkpoint from a *remote* node via the DFS layer.
+    /// Read a checkpoint from a *remote* node via the DFS layer. Unused:
+    /// DFS serves only a node's /mesh folder, and checkpoints are in /tmp,
+    /// so this finds nothing (see the note at the top).
     ///
     /// `from_node_hex` is the 16-char hex NodeId string of the node
     /// that ran the step (and therefore wrote the checkpoint).

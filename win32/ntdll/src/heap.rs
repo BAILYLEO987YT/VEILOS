@@ -11,7 +11,7 @@
 //! is mapped. Requests of BIG_LIMIT or more get their own mapping, released
 //! on free. A spinlock serialises each heap.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use nt_abi::{status, CURRENT_PROCESS};
 
 use crate::{NtAllocateVirtualMemory, NtFreeVirtualMemory};
@@ -71,7 +71,13 @@ pub struct Heap {
     segments: usize,
     /// The page protection of every mapping this heap makes.
     protect: u32,
+    /// The heap made before it that's still there (under `HEAPS_LOCK`).
+    older: *mut Heap,
 }
+
+/// The newest of the process's heaps, each pointing at an older one.
+static NEWEST: AtomicPtr<Heap> = AtomicPtr::new(core::ptr::null_mut());
+static HEAPS_LOCK: AtomicBool = AtomicBool::new(false);
 
 fn round_up(n: usize) -> usize {
     (n + ALIGN - 1) & !(ALIGN - 1)
@@ -102,6 +108,22 @@ unsafe fn unmap(base: usize) {
 /// Holds a heap's lock; a raw pointer so the heap can still be mutated
 /// while it's held.
 struct Guard(*const AtomicBool);
+impl Guard {
+    fn take(lock: &AtomicBool) -> Self {
+        let mut spins = 0u32;
+        while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            // Another thread holds it: let it run (it may share this CPU).
+            spins += 1;
+            if spins > 64 {
+                unsafe { crate::NtYieldExecution() };
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        Self(lock)
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         unsafe { (*self.0).store(false, Ordering::Release) };
@@ -127,9 +149,25 @@ impl Heap {
                 // The first segment holds this header; destroy frees it last.
                 segments: 0,
                 protect,
+                older: core::ptr::null_mut(),
             });
+            let _guard = Guard::take(&HEAPS_LOCK);
+            (*heap).older = NEWEST.load(Ordering::Relaxed);
+            NEWEST.store(heap, Ordering::Relaxed);
         }
         heap
+    }
+
+    /// Call `f(index, heap)` for each of the process's heaps; how many.
+    pub fn each(mut f: impl FnMut(u32, *mut Heap)) -> u32 {
+        let _guard = Guard::take(&HEAPS_LOCK);
+        let (mut n, mut h) = (0, NEWEST.load(Ordering::Relaxed));
+        while !h.is_null() {
+            f(n, h);
+            n += 1;
+            h = unsafe { (*h).older };
+        }
+        n
     }
 
     /// Remember an extra segment for `destroy`: its first word links to the
@@ -140,17 +178,7 @@ impl Heap {
     }
 
     fn lock(&self) -> Guard {
-        let mut spins = 0u32;
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            // Another thread holds it: let it run (it may share this CPU).
-            spins += 1;
-            if spins > 64 {
-                unsafe { crate::NtYieldExecution() };
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        Guard(&self.lock)
+        Guard::take(&self.lock)
     }
 
     pub unsafe fn alloc(&mut self, size: usize, flags: u32) -> *mut u8 {
@@ -317,6 +345,22 @@ impl Heap {
     /// Release every segment. Big blocks still allocated keep their own
     /// mappings until the process exits.
     pub unsafe fn destroy(heap: *mut Heap) {
+        {
+            let _guard = Guard::take(&HEAPS_LOCK);
+            let older = unsafe { (*heap).older };
+            if NEWEST.load(Ordering::Relaxed) == heap {
+                NEWEST.store(older, Ordering::Relaxed);
+            }
+            let mut h = NEWEST.load(Ordering::Relaxed);
+            while !h.is_null() {
+                unsafe {
+                    if (*h).older == heap {
+                        (*h).older = older;
+                    }
+                    h = (*h).older;
+                }
+            }
+        }
         let mut seg = unsafe { (*heap).segments };
         while seg != 0 {
             let prev = unsafe { *(seg as *const usize) };

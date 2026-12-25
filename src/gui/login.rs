@@ -159,6 +159,9 @@ fn last_user() -> Option<String> {
 
 /// The look for `account` (None: no account chosen yet).
 fn look_for(account: Option<&str>) -> Look {
+    if crate::sys::recovery::safe_mode() {
+        return Look::builtin();
+    }
     let home = |name: &str| users::USER_DB.lock().find(name)
         .filter(|u| u.role != UserRole::Guest)
         .map(|u| format!("{}/login.vsh", u.home_dir));
@@ -263,6 +266,8 @@ enum Screen {
     Other { name: Field, steps: Vec<Field> },
     /// Signed in; first: a password the role needs, the saved-key choices.
     Setup(SetupState),
+    /// The accounts can't be read: nobody signs in.
+    Damaged,
     /// The session is locked.
     Locked { fields: Vec<Field> },
 }
@@ -444,6 +449,7 @@ pub fn enter_login() {
     match setup {
         Setup::Wizard => set_screen(Screen::Wizard(Wizard::new(false)), None),
         Setup::Upgrade => set_screen(Screen::Upgrade { sel: 0 }, None),
+        Setup::Damaged => set_screen(Screen::Damaged, None),
         Setup::Done => {
             let tiles = tile_accounts();
             if tiles.len() == 1 && !any_hidden() {
@@ -607,7 +613,7 @@ const MISSES_KEPT: usize = 32;
 /// A sign-in to a name that is no account: the same time spent (a check
 /// per secret typed), the same back-off and the same answers as a wrong
 /// secret for a real one.
-fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, KeyProof), AuthError> {
+pub fn no_such_account(name: &str, secrets: &[&str]) -> Result<(String, KeyProof), AuthError> {
     let name = name.to_ascii_lowercase();
     let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
     let mut misses = MISSES.lock();
@@ -933,6 +939,7 @@ fn primary(ui: &mut Ui) {
         Screen::Other { .. } => try_sign_in(ui),
         Screen::Setup(_) => setup_next(ui),
         Screen::Locked { .. } => try_unlock(ui),
+        Screen::Damaged => {}
     }
     DIRTY.store(true, Ordering::Release);
 }
@@ -1297,8 +1304,27 @@ pub fn paint(ms: u64) {
 
     let mut account_on_strip: Option<String> = None;
     let mut primary_label = "Sign in";
+    let mut primary_btn = Btn::Primary;
     let mut show_back = false;
     match &ui.screen {
+        Screen::Damaged => {
+            title("The accounts can't be read", y);
+            y += 36;
+            for line in [
+                "The accounts file and its copy are both damaged,",
+                "so nobody can sign in. Nothing has been changed.",
+                "",
+                "Restart to try again. If this comes back, the disk",
+                "may be failing: copy your files off it from another",
+                "system. Deleting /etc/users2.vdb and /etc/users2.bak",
+                "from there makes VEILOS set up new accounts.",
+            ] {
+                text::draw(Face::Ui, line, x, y, look.dim);
+                y += 20;
+            }
+            primary_label = "Restart";
+            primary_btn = Btn::Restart;
+        }
         Screen::Wizard(wz) => {
             let page = wz.page;
             let upgrade = wz.upgrade;
@@ -1564,7 +1590,7 @@ pub fn paint(ms: u64) {
         ui.button(x, by, 110, 32, "Back", false, Btn::Back);
         ui.button(x + w - 180, by, 180, 32, primary_label, true, Btn::Primary);
     } else {
-        ui.button(x, by, w, 32, primary_label, true, Btn::Primary);
+        ui.button(x, by, w, 32, primary_label, true, primary_btn);
     }
     if matches!(ui.screen, Screen::Locked { .. }) {
         ui.button(card_x, card_y + card_h + 14, CARD_W / 2 - 6, 30, "Sign out", false, Btn::SignOut);
@@ -1586,5 +1612,6 @@ pub fn paint(ms: u64) {
         text::draw(Face::Ui, &s, ox + sw - aw - 14, 11, rgb(230, 236, 255));
     }
 
+    crate::sys::recovery::paint_marker();
     commit_dirty_rect(0, 0, full_w as usize, full_h as usize);
 }

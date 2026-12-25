@@ -1,21 +1,26 @@
 // -----| Sound: Intel HD Audio and the mixer |-----
 //
-// One output device, the first Intel High Definition Audio controller (PCI
-// class 04:03) with a codec that has an output pin: what QEMU's `intel-hda`
-// with `hda-output` or `hda-duplex` is, and what most PCs since 2004 have.
+// Intel High Definition Audio controllers (PCI class 04:03) with a codec that
+// has an output pin: what QEMU's `intel-hda` with `hda-output` or `hda-duplex`
+// is, and what most PCs since 2004 have. A graphics card's own (HDMI and
+// DisplayPort sound) is set up once a Windows display driver runs the card,
+// since that driver tells the codec about the monitor. Sound goes to one
+// device at a time (`ACTIVE`); the others play silence.
 //
 // The controller plays a ring of 48 kHz, 16-bit stereo samples in a loop
 // (`RING_BYTES`, four buffer descriptors). The mixer keeps the part of the
 // ring just ahead of the controller's read position (LPIB) filled
 // (`LEAD_BYTES`, 80 ms). It runs from the timer interrupt every few
 // milliseconds on whichever CPU gets there, so it never allocates or frees.
-// Silence is written when nothing plays.
+// Silence is written when nothing plays. When a program is late with more
+// sound the mixer waits for it rather than leave a gap, as long as enough is
+// still ahead (`LOW_BYTES`): a WASAPI program has only 22 ms queued, less than
+// is mixed at once after the timer was held up.
 //
 // Programs play through streams (`Stream`, made by VEIL_SOUND in
-// nt/sound.rs): each has its own rate (100 Hz to 200 kHz), 8 or 16 bits, mono
-// or stereo, a queue (about 250 ms, or what the opener asks for) and a volume.
-// The mixer converts each one to 48 kHz stereo (linear interpolation; one at
-// 48 kHz goes through as it is), adds them, applies the master
+// nt/sound.rs): each has its own rate (1-192 kHz), 8 or 16 bits, mono or
+// stereo, a queue of up to about 250 ms and a volume. The mixer converts each
+// one to 48 kHz stereo (linear interpolation), adds them, applies the master
 // volume (the Quick Settings slider) and clips. Everything is integer: the
 // kernel doesn't use SSE.
 //
@@ -25,7 +30,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -93,13 +98,28 @@ pub struct StreamState {
     next: [i32; 2],
     /// `next` holds a frame (false at the start and after a reset).
     primed: bool,
+    /// It ran dry (or never had anything) and nothing has come since: the
+    /// mixer doesn't wait for it.
+    quiet: bool,
     pub paused: bool,
     /// Q16 gains, left and right (0x10000 = full).
     pub gain: [i64; 2],
-    /// `MIXED`'s count just after the last frame of this stream went into
-    /// the mix: how far that frame still is from being heard.
-    last_out: u64,
+    /// Set each time `period` more output frames have been mixed while the
+    /// stream isn't paused, fed or not (WASAPI's event-driven streams).
+    event: Option<Arc<crate::nt::objects::EventObject>>,
+    period: u32,
+    since: u32,
+    /// Output frames mixed since the stream opened, paused or not.
+    mixed: u64,
+    /// The last mixes: `mixed` and `consumed` after each, oldest at
+    /// `past_at`. What `heard` looks back through.
+    past: [(u64, u64); PAST],
+    past_at: usize,
 }
+
+/// Mixes come at least 4 ms apart, so this many reach back past what the
+/// device has yet to play (80 ms).
+const PAST: usize = 32;
 
 impl StreamState {
     pub fn frame_bytes(&self) -> usize {
@@ -126,18 +146,42 @@ impl StreamState {
             tail = (tail + run) % cap;
         }
         self.len += n;
+        self.quiet &= n == 0;
         n
     }
 
-    /// Play at another rate from here on (IDirectSoundBuffer::SetFrequency,
-    /// IAudioClockAdjustment). What is queued keeps its frames.
-    pub fn set_rate(&mut self, rate: u32) -> bool {
-        if !RATES.contains(&rate) {
-            return false;
+    /// Bytes of the stream that had been played when `ahead` more output
+    /// frames than now were mixed (the ones the device hasn't got to).
+    fn heard(&self, ahead: u64) -> u64 {
+        let at = self.mixed.saturating_sub(ahead);
+        let mut after = (self.mixed, self.consumed);
+        for i in 1..=PAST {
+            let p = self.past[(self.past_at + PAST - i) % PAST];
+            if p.0 <= at {
+                let (frames, bytes) = (after.0 - p.0, after.1 - p.1);
+                let fb = self.frame_bytes() as u64;
+                let part = if frames == 0 { bytes } else { bytes * (at - p.0) / frames };
+                return p.1 + part / fb * fb;
+            }
+            after = p;
         }
-        self.rate = rate;
-        self.step = ((rate as u64) << 32) / OUT_RATE as u64;
-        true
+        after.1
+    }
+
+    /// What every mix does to the stream: its share of `out`, then its event.
+    fn play(&mut self, out: &mut [i32]) {
+        self.mix_into(out);
+        let frames = out.len() / 2;
+        self.mixed += frames as u64;
+        self.past[self.past_at] = (self.mixed, self.consumed);
+        self.past_at = (self.past_at + 1) % PAST;
+        if let Some(e) = self.event.as_ref().filter(|_| !self.paused) {
+            self.since += frames as u32;
+            if self.since >= self.period {
+                self.since %= self.period;
+                e.set();
+            }
+        }
     }
 
     /// Drop everything queued (waveOutReset).
@@ -145,6 +189,7 @@ impl StreamState {
         self.head = 0;
         self.len = 0;
         self.primed = false;
+        self.quiet = true;
         self.frac = 0;
     }
 
@@ -171,45 +216,41 @@ impl StreamState {
         Some(if self.channels == 1 { [s(0), s(0)] } else { [s(0), s(1)] })
     }
 
-    /// Add up to `out.len() / 2` frames of this stream at 48 kHz into `out`,
-    /// whose first frame is number `base` of the mix (`MIXED`).
-    /// Stops early when the queue runs dry (the rest of it stays silent).
-    fn mix_into(&mut self, out: &mut [i32], base: u64) {
-        let n = self.mix_frames(out);
-        if n > 0 {
-            self.last_out = base + n as u64;
+    /// How many output frames it has before it runs dry; None if the mixer
+    /// needn't care.
+    fn ready(&self) -> Option<u64> {
+        if self.paused || self.quiet {
+            return None;
         }
+        let queued = (self.len / self.frame_bytes()) as u64;
+        // The frames it can still step past: `mix_into` holds two of them.
+        let steps = if self.primed { queued + 1 } else { queued.saturating_sub(1) };
+        Some((steps << 32).saturating_sub(self.frac + 1) / self.step)
     }
 
-    /// `mix_into`'s work. Returns the frames written.
-    fn mix_frames(&mut self, out: &mut [i32]) -> usize {
+    /// Add up to `out.len() / 2` frames of this stream at 48 kHz into `out`.
+    /// Stops early when the queue runs dry (the rest of it stays silent).
+    fn mix_into(&mut self, out: &mut [i32]) {
         if self.paused {
-            return 0;
-        }
-        // Already at the mixer's rate: frame for frame, nothing to
-        // interpolate, and nothing held back when the queue runs dry.
-        if self.step == 1 << 32 && !self.primed {
-            for (i, o) in out.chunks_exact_mut(2).enumerate() {
-                let Some(f) = self.pop_frame() else { return i };
-                for c in 0..2 {
-                    o[c] += (f[c] as i64 * self.gain[c] >> 16) as i32;
-                }
-            }
-            return out.len() / 2;
+            return;
         }
         if !self.primed {
-            let Some(f) = self.pop_frame() else { return 0 };
+            let Some(f) = self.pop_frame() else {
+                self.quiet = true;
+                return;
+            };
             self.cur = f;
             let Some(f) = self.pop_frame() else {
                 // One frame only: play it as is.
                 self.next = f;
                 self.primed = true;
-                return 0;
+                self.quiet = true;
+                return;
             };
             self.next = f;
             self.primed = true;
         }
-        for (i, o) in out.chunks_exact_mut(2).enumerate() {
+        for o in out.chunks_exact_mut(2) {
             let t = (self.frac >> 16) as i64; // 0..65535
             for c in 0..2 {
                 let a = self.cur[c] as i64;
@@ -229,29 +270,17 @@ impl StreamState {
                         // Starved: hold the position until more arrives.
                         self.cur = self.next;
                         self.primed = false;
+                        self.quiet = true;
                         self.frac = 0;
                         // `next` was consumed already; start over from the
                         // next frame written.
-                        return i + 1;
+                        return;
                     }
                 }
             }
         }
-        out.len() / 2
     }
 }
-
-/// The rates a stream can have.
-const RATES: core::ops::RangeInclusive<u32> = 100..=200_000;
-/// The longest queue a stream can ask for: 2 s at 192 kHz, 16-bit stereo.
-const MAX_QUEUE_BYTES: usize = 2 * 192_000 * 4;
-/// What every stream's queue together may take of the kernel's heap.
-const MAX_TOTAL_QUEUE_BYTES: usize = 32 << 20;
-static QUEUE_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-/// Frames of the programs' mix made since boot, by whichever output they
-/// go to (the sound card, or Bluetooth headphones).
-static MIXED: AtomicU64 = AtomicU64::new(0);
 
 pub struct Stream {
     pub state: Mutex<StreamState>,
@@ -282,12 +311,10 @@ pub fn pull(out: &mut [i16]) {
     let mut acc = vec![0i32; out.len() & !1];
     without_interrupts(|| {
         let streams = STREAMS.lock();
-        let base = MIXED.load(Ordering::Relaxed);
         for s in streams.iter() {
-            s.state.lock().mix_into(&mut acc, base);
+            s.state.lock().play(&mut acc);
         }
         mix_tone(&mut acc);
-        MIXED.store(base + acc.len() as u64 / 2, Ordering::Relaxed);
     });
     let master = master_gain();
     for (o, v) in out.iter_mut().zip(acc) {
@@ -300,65 +327,45 @@ pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
     without_interrupts(|| f(&mut s.state.lock()))
 }
 
-/// Frames mixed that the output hasn't played yet, at 48 kHz. 0 for
-/// Bluetooth headphones: what they hold isn't known.
-fn unplayed() -> u64 {
-    if BLUETOOTH.load(Ordering::Relaxed) {
-        return 0;
-    }
+/// Signal `event` every `period` of the stream's frames from now on.
+/// The one it had is let go here, never in the interrupt.
+pub fn set_event(s: &Stream, event: Arc<crate::nt::objects::EventObject>, period: u32) {
+    let old = with_stream(s, |st| {
+        st.period = ((period as u64 * OUT_RATE as u64 / st.rate as u64) as u32).max(1);
+        st.since = 0;
+        st.event.replace(event)
+    });
+    drop(old);
+}
+
+/// Bytes of the stream that have come out of the device. (Bluetooth's own
+/// delay isn't known, so there it's what has been sent.)
+pub fn heard(s: &Stream) -> u64 {
     without_interrupts(|| {
-        DEVICE.lock().as_ref().map_or(0, |h| {
-            let lpib = h.r32(h.sd + SD_LPIB) as usize % RING_BYTES;
-            let ahead = (h.write_pos + RING_BYTES - lpib) % RING_BYTES;
-            // More than the mixer ever keeps ahead: the controller passed
-            // it, and everything mixed has been played.
-            if ahead > LEAD_BYTES + CHUNK_FRAMES * 4 { 0 } else { ahead as u64 / 4 }
-        })
+        // The order the mixer takes them in.
+        let list = DEVICES.lock();
+        let active = ACTIVE.load(Ordering::Relaxed);
+        let ahead = match list.iter().find(|h| h.up && h.base == active) {
+            Some(h) if !BLUETOOTH.load(Ordering::Relaxed) => h.ahead() as u64 / 4,
+            _ => 0,
+        };
+        s.state.lock().heard(ahead)
     })
 }
 
-/// How far ahead of what is heard the mixer works, in milliseconds.
-pub fn latency_ms() -> u32 {
-    if BLUETOOTH.load(Ordering::Relaxed) { 0 } else { (LEAD_BYTES / 4 / (OUT_RATE as usize / 1000)) as u32 }
-}
-
-/// Where a stream is: bytes the mixer has taken from it, and how many of
-/// those have been heard.
-pub fn position(s: &Stream) -> (u64, u64) {
-    let unplayed = unplayed();
-    with_stream(s, |st| {
-        let played = MIXED.load(Ordering::Relaxed).saturating_sub(unplayed);
-        let left = st.last_out.saturating_sub(played) * st.rate as u64 / OUT_RATE as u64;
-        (st.consumed, st.consumed.saturating_sub(left * st.frame_bytes() as u64))
-    })
-}
-
-/// Why `open_stream` made none.
-pub enum OpenError {
-    /// A format or queue length it doesn't take.
-    Format,
-    /// The streams' share of memory is used up.
-    Memory,
-}
-
-/// A new stream, added to the mixer, with a queue of `frames` (0: about
-/// 250 ms, at least 8 KiB).
-pub fn open_stream(rate: u32, channels: u16, bits: u16, frames: u32) -> Result<Arc<Stream>, OpenError> {
-    if !RATES.contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
-        return Err(OpenError::Format);
+/// A new stream, added to the mixer, with room for `room` frames (at most two
+/// seconds; 0: about 250 ms): more for one whose filler may wait long for its
+/// turn on a CPU. None for a format it doesn't take.
+pub fn open_stream(rate: u32, channels: u16, bits: u16, room: u32) -> Option<Arc<Stream>> {
+    if !(1000..=192_000).contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
+        return None;
     }
     let frame = channels as usize * bits as usize / 8;
-    let cap = match frames as usize {
+    let cap = match room {
+        // About 250 ms, at least 8 KiB.
         0 => ((rate as usize / 4) * frame).max(8192) / frame * frame,
-        n => n * frame,
+        n => n.min(rate * 2) as usize * frame,
     };
-    if cap > MAX_QUEUE_BYTES {
-        return Err(OpenError::Format);
-    }
-    if QUEUE_BYTES.fetch_add(cap, Ordering::Relaxed) + cap > MAX_TOTAL_QUEUE_BYTES {
-        QUEUE_BYTES.fetch_sub(cap, Ordering::Relaxed);
-        return Err(OpenError::Memory);
-    }
     let s = Arc::new(Stream {
         state: Mutex::new(StreamState {
             rate,
@@ -373,13 +380,19 @@ pub fn open_stream(rate: u32, channels: u16, bits: u16, frames: u32) -> Result<A
             cur: [0; 2],
             next: [0; 2],
             primed: false,
+            quiet: true,
             paused: false,
             gain: [0x10000; 2],
-            last_out: 0,
+            event: None,
+            period: 1,
+            since: 0,
+            mixed: 0,
+            past: [(0, 0); PAST],
+            past_at: 0,
         }),
     });
     without_interrupts(|| STREAMS.lock().push(s.clone()));
-    Ok(s)
+    Some(s)
 }
 
 /// Take a stream out of the mixer (its handle closed). Its memory is freed
@@ -390,9 +403,6 @@ pub fn close_stream(s: &Arc<Stream>) {
         let i = list.iter().position(|x| Arc::ptr_eq(x, s));
         i.map(|i| list.swap_remove(i))
     });
-    if removed.is_some() {
-        QUEUE_BYTES.fetch_sub(with_stream(s, |st| st.buf.len()), Ordering::Relaxed);
-    }
     drop(removed);
 }
 
@@ -437,6 +447,9 @@ const BDL_ENTRIES: usize = 4;
 const RING_BYTES: usize = BDL_ENTRIES * 16384;
 /// How far ahead of the controller the mixer keeps the ring filled.
 const LEAD_BYTES: usize = 80 * (OUT_RATE as usize / 1000) * 4;
+/// With no more than this ahead the mixer goes on whether or not every
+/// stream has something: 40 ms, which its own lateness mustn't use up.
+const LOW_BYTES: usize = LEAD_BYTES / 2;
 /// Frames mixed per pass at most.
 const CHUNK_FRAMES: usize = 1024;
 
@@ -447,6 +460,8 @@ pub enum OutKind {
     Speaker,
     Headphones,
     Digital,
+    /// HDMI or DisplayPort: there only while a monitor that takes sound is.
+    Hdmi,
     Other,
 }
 
@@ -465,10 +480,30 @@ struct Output {
     plugged: bool,
     /// Sound goes to it now.
     on: bool,
+    /// Its converter.
+    dac: u32,
+    /// HDMI: the pin sense last read (bit 31: a monitor, bit 30: its ELD is
+    /// valid), and whether the monitor is on DisplayPort.
+    sensed: u32,
+    dp: bool,
+}
+
+impl Output {
+    /// Can be chosen: an HDMI output only with a monitor that takes sound.
+    fn there(&self) -> bool {
+        self.kind != OutKind::Hdmi || self.plugged
+    }
 }
 
 struct Hda {
     base: u64,
+    /// A graphics card's sound function.
+    gpu: bool,
+    /// Set up and playing (its display driver may have stopped).
+    up: bool,
+    /// Verbs unanswered in a row: a card's codec that stops answering isn't
+    /// asked any more.
+    unanswered: u32,
     outputs: Vec<Output>,
     /// The output stream descriptor's registers.
     sd: u64,
@@ -490,7 +525,10 @@ struct Hda {
 // The raw pointers are DMA memory owned by the driver for the kernel's life.
 unsafe impl Send for Hda {}
 
-static DEVICE: Mutex<Option<Hda>> = Mutex::new(None);
+static DEVICES: Mutex<Vec<Hda>> = Mutex::new(Vec::new());
+
+/// The device sound goes to (its `base`).
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 impl Hda {
     fn r8(&self, o: u64) -> u8 { unsafe { core::ptr::read_volatile((self.base + o) as *const u8) } }
@@ -502,6 +540,9 @@ impl Hda {
 
     /// Send one verb and wait for its answer.
     fn cmd(&mut self, verb: u32) -> Option<u32> {
+        if self.gpu && self.unanswered >= 4 {
+            return None;
+        }
         self.corb_wp = (self.corb_wp + 1) % 256;
         unsafe { core::ptr::write_volatile(self.corb.add(self.corb_wp as usize), verb) };
         self.w16(CORBWP, self.corb_wp);
@@ -509,6 +550,7 @@ impl Hda {
             let ok = crate::arch::time::spin_until(20_000, || (self.r16(RIRBWP) & 0xFF) != self.rirb_rp);
             if !ok {
                 crate::serial_println!("[AUDIO] verb {:#010x}: no answer", verb);
+                self.unanswered += 1;
                 return None;
             }
             self.rirb_rp = (self.rirb_rp + 1) % 256;
@@ -518,6 +560,7 @@ impl Hda {
             if e & (1 << 36) != 0 {
                 continue; // unsolicited
             }
+            self.unanswered = 0;
             return Some(e as u32);
         }
     }
@@ -626,6 +669,15 @@ impl Hda {
             return false;
         };
         self.verb(afg, 0x705, 0); // D0
+        if self.gpu {
+            // Until it's there (its actual state, bits 4-7).
+            for _ in 0..20 {
+                if (self.verb(afg, 0xF05, 0) >> 4) & 0xF == 0 {
+                    break;
+                }
+                crate::arch::time::delay_ms(5);
+            }
+        }
         let ws = self.param(afg, 0x04);
         let (wstart, wcount) = ((ws >> 16) & 0xFF, ws & 0xFF);
         let mut dacs: Vec<u32> = Vec::new();
@@ -646,6 +698,21 @@ impl Hda {
                 continue;
             }
             self.enable_path(&path);
+            // HDMI (bit 7) or DisplayPort (bit 24) on a digital pin.
+            if pincaps & (1 << 7 | 1 << 24) != 0 && self.param(nid, 0x09) & (1 << 9) != 0 {
+                let dac = path.last().unwrap().0;
+                self.verb(nid, 0x707, 0); // off until chosen
+                self.verb(dac, 0x70D, 0x01); // the converter's digital side on
+                crate::serial_println!("[AUDIO] HDMI/DisplayPort pin {} (caps {:#x}, config {:#010x}) <- converter {}", nid, pincaps, config, dac);
+                self.outputs.push(Output {
+                    nid, kind: OutKind::Hdmi, name: alloc::string::String::from("HDMI"), ctl: 0,
+                    senses: true, plugged: false, on: false, dac, sensed: 0, dp: false,
+                });
+                if !dacs.contains(&dac) {
+                    dacs.push(dac);
+                }
+                continue;
+            }
             let device = (config >> 20) & 0xF;
             let hp = if device == 2 && pincaps & (1 << 3) != 0 { 0x80 } else { 0 };
             self.verb(nid, 0x707, 0x40 | hp); // output enabled
@@ -676,12 +743,13 @@ impl Hda {
                 OutKind::Speaker => "Speakers",
                 OutKind::Headphones => "Headphones",
                 OutKind::Digital => "Digital out",
+                OutKind::Hdmi => "HDMI",
                 OutKind::Other => "Output",
             };
             let senses = jack && pincaps & (1 << 2) != 0 && (config >> 8) & 1 == 0;
             self.outputs.push(Output {
                 nid, kind, name: alloc::format!("{}{}", base, place), ctl: hp,
-                senses, plugged: false, on: true,
+                senses, plugged: false, on: true, dac, sensed: 0, dp: false,
             });
             if !dacs.contains(&dac) {
                 dacs.push(dac);
@@ -698,13 +766,19 @@ impl Hda {
         true
     }
 
-    /// Fill the ring up to `LEAD_BYTES` ahead of the controller.
-    fn mix(&mut self) {
+    /// Bytes mixed that the controller hasn't played yet.
+    fn ahead(&self) -> usize {
         let lpib = self.r32(self.sd + SD_LPIB) as usize % RING_BYTES;
-        let mut ahead = (self.write_pos + RING_BYTES - lpib) % RING_BYTES;
+        (self.write_pos + RING_BYTES - lpib) % RING_BYTES
+    }
+
+    /// Fill the ring up to `LEAD_BYTES` ahead of the controller: with the
+    /// streams if this is the device sound goes to (`active`), else silence.
+    fn mix(&mut self, active: bool) {
+        let mut ahead = self.ahead();
         if ahead > LEAD_BYTES + CHUNK_FRAMES * 4 {
             // The controller passed us (a long stall): start again just ahead.
-            self.write_pos = (lpib + 64 * 4) % RING_BYTES;
+            self.write_pos = (self.r32(self.sd + SD_LPIB) as usize + 64 * 4) % RING_BYTES;
             ahead = 64 * 4;
         }
         let mut need = LEAD_BYTES.saturating_sub(ahead) / 4;
@@ -713,17 +787,19 @@ impl Hda {
         }
         let master = master_gain();
         let streams = STREAMS.lock();
+        if active && !BLUETOOTH.load(Ordering::Relaxed) {
+            let ready = streams.iter().filter_map(|s| s.state.lock().ready()).min().unwrap_or(u64::MAX);
+            need = need.min((LOW_BYTES.saturating_sub(ahead) / 4).max(ready.min(need as u64) as usize));
+        }
         while need > 0 {
             let frames = need.min(CHUNK_FRAMES);
             let acc = &mut self.acc[..frames * 2];
             acc.fill(0);
-            if !BLUETOOTH.load(Ordering::Relaxed) {
-                let base = MIXED.load(Ordering::Relaxed);
+            if active && !BLUETOOTH.load(Ordering::Relaxed) {
                 for s in streams.iter() {
-                    s.state.lock().mix_into(acc, base);
+                    s.state.lock().play(acc);
                 }
                 mix_tone(acc);
-                MIXED.store(base + frames as u64, Ordering::Relaxed);
             }
             let mut pos = self.write_pos / 2; // in samples
             for &v in acc.iter() {
@@ -783,9 +859,6 @@ fn mix_tone(acc: &mut [i32]) {
 
 /// From the timer interrupt: top the ring up every 4 ms or so.
 pub fn tick(now_ms: u64) {
-    if !PRESENT.load(Ordering::Relaxed) {
-        return;
-    }
     let last = LAST_MIX_MS.load(Ordering::Relaxed);
     if now_ms.wrapping_sub(last) < 4 {
         return;
@@ -793,9 +866,10 @@ pub fn tick(now_ms: u64) {
     if LAST_MIX_MS.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    if let Some(mut dev) = DEVICE.try_lock() {
-        if let Some(h) = dev.as_mut() {
-            h.mix();
+    if let Some(mut list) = DEVICES.try_lock() {
+        let active = ACTIVE.load(Ordering::Relaxed);
+        for h in list.iter_mut().filter(|h| h.up) {
+            h.mix(h.base == active);
         }
     }
 }
@@ -808,7 +882,7 @@ pub fn tick(now_ms: u64) {
 pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     name: "hda",
     class: crate::hal::DeviceClass::Multimedia,
-    matches: |dev| dev.class == 0x04 && dev.subclass == 0x03 && !(is_gpu_audio(dev) && other_hda_exists(dev)),
+    matches: |dev| dev.class == 0x04 && dev.subclass == 0x03 && (!is_gpu_audio(dev) || GPU_DISPLAY.load(Ordering::Relaxed) != 0),
     probe,
     remove: None,
     suspend: Some(suspend),
@@ -824,14 +898,36 @@ fn is_gpu_audio(dev: &PciDevice) -> bool {
         .is_some()
 }
 
-/// Another HDA controller that isn't a graphics card's: the chipset's
-/// onboard sound, with the speaker and headphone jacks. VEILOS drives one
-/// sound device, and that one is preferred, whatever the order the PCI
-/// scan found them in (a GPU behind a root port comes first on Intel boards).
-fn other_hda_exists(dev: &PciDevice) -> bool {
-    crate::hal::pci::find(|d| d.class == 0x04 && d.subclass == 0x03 && (d.bus, d.device, d.function) != (dev.bus, dev.device, dev.function))
-        .iter()
-        .any(|d| !is_gpu_audio(d))
+/// Whether a Windows display driver runs a graphics card: 0 no, 1 since just
+/// now (`poll` sets up the cards' sound), 2 yes.
+static GPU_DISPLAY: AtomicU8 = AtomicU8::new(0);
+
+/// A Windows display driver has set its mode (nt/dxgk): the card's sound can
+/// be set up. Done from the GUI loop, a moment later.
+pub fn gpu_display_started() {
+    GPU_DISPLAY.store(1, Ordering::Relaxed);
+}
+
+/// The display driver is about to stop: the card's sound stops first.
+pub fn gpu_display_stopping() {
+    if GPU_DISPLAY.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    without_interrupts(|| {
+        let mut list = DEVICES.lock();
+        for h in list.iter_mut().filter(|h| h.gpu && h.up) {
+            h.w8(h.sd + SD_CTL, 0x00);
+            h.up = false;
+            h.outputs.clear();
+        }
+        route_all(&mut list);
+    });
+    // Offered again (also one that failed) when a display driver next starts.
+    for d in crate::hal::devices() {
+        if d.driver == Some(DRIVER.name) && is_gpu_audio(&d.pci) {
+            crate::hal::release(d.id, None);
+        }
+    }
 }
 
 fn map_mmio(phys: u64, bytes: u64) {
@@ -853,21 +949,52 @@ fn map_mmio(phys: u64, bytes: u64) {
 
 fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
     use alloc::string::String;
-    if DEVICE.lock().is_some() {
-        return Err(String::from("only one sound device is used"));
-    }
+    let gpu = is_gpu_audio(dev);
     let base = dev.bar(0).mem_base().ok_or_else(|| String::from("no BAR0"))?;
+    if gpu {
+        let a = dev.address();
+        // It slept in D3hot, which may have cleared its BAR.
+        if a.read_u32(0x10) & !0xF != base as u32 & !0xF {
+            crate::serial_println!("[AUDIO] BAR0 was {:#x}: set to {:#x} again", a.read_u32(0x10), base);
+            let flags = a.read_u32(0x10) & 0xF;
+            a.write_u32(0x10, base as u32 & !0xF | flags);
+            if flags & 0x6 == 0x4 {
+                a.write_u32(0x14, (base >> 32) as u32);
+            }
+        }
+        if dev.vendor_id == 0x10DE {
+            // NVIDIA: its DMA snoops the CPU's caches (streams in and out,
+            // and the rest).
+            a.write_u8(0x4C, a.read_u8(0x4C) | 1);
+            a.write_u8(0x4D, a.read_u8(0x4D) | 1);
+            a.write_u8(0x4E, a.read_u8(0x4E) | 0x0F);
+        }
+    }
     dev.enable_for_driver();
     map_mmio(base, 0x4000);
 
     // CORB (1 KiB), RIRB (2 KiB), BDL (256 B) in one page; the ring apart.
-    let ctl = crate::mm::memory::DmaRegion::new(4096).ok_or_else(|| String::from("no DMA memory"))?;
-    let ring = crate::mm::memory::DmaRegion::new(RING_BYTES).ok_or_else(|| String::from("no DMA memory"))?;
-    let (ctl_phys, ctl_ptr) = ctl.leak();
-    let (ring_phys, ring_ptr) = ring.leak();
+    // A card's sound set up again keeps the memory it had.
+    let old = without_interrupts(|| {
+        let mut list = DEVICES.lock();
+        let i = list.iter().position(|h| h.base == base);
+        i.map(|i| list.swap_remove(i))
+    });
+    let (ctl_phys, ctl_ptr, ring_phys, ring_ptr) = match old {
+        Some(h) => (h.ctl_phys, h.corb as *mut u8, h.ring_phys, h.ring as *mut u8),
+        None => {
+            let ctl = crate::mm::memory::DmaRegion::new(4096).ok_or_else(|| String::from("no DMA memory"))?;
+            let ring = crate::mm::memory::DmaRegion::new(RING_BYTES).ok_or_else(|| String::from("no DMA memory"))?;
+            let (c, r) = (ctl.leak(), ring.leak());
+            (c.0, c.1, r.0, r.1)
+        }
+    };
 
     let mut h = Hda {
         base,
+        gpu,
+        up: true,
+        unanswered: 0,
         outputs: Vec::new(),
         sd: 0,
         corb: ctl_ptr as *mut u32,
@@ -886,16 +1013,24 @@ fn probe(dev: &PciDevice) -> Result<(), alloc::string::String> {
         "[AUDIO] HD Audio at {:#x}: {} in / {} out streams, playing 48 kHz 16-bit stereo",
         base, iss, oss
     );
-    h.route();
-    *DEVICE.lock() = Some(h);
-    PRESENT.store(true, Ordering::Relaxed);
+    without_interrupts(|| {
+        let mut list = DEVICES.lock();
+        // Onboard sound first in the list of outputs, then cards'.
+        let at = if gpu { list.len() } else { list.iter().position(|h| h.gpu).unwrap_or(list.len()) };
+        list.insert(at, h);
+        for h in list.iter_mut().filter(|h| h.up) {
+            h.sense();
+        }
+        route_all(&mut list);
+    });
     Ok(())
 }
 
 /// Before S3: the output stream stopped (no DMA while powered off).
-fn suspend(_dev: &PciDevice) {
+fn suspend(dev: &PciDevice) {
+    let base = dev.bar(0).mem_base();
     without_interrupts(|| {
-        if let Some(h) = DEVICE.lock().as_mut() {
+        if let Some(h) = DEVICES.lock().iter_mut().find(|h| h.up && Some(h.base) == base) {
             let sd = h.sd;
             h.w8(sd + SD_CTL, 0x00);
         }
@@ -903,19 +1038,25 @@ fn suspend(_dev: &PciDevice) {
 }
 
 /// After S3: controller, codec and stream set up again, on the same memory.
-fn resume(_dev: &PciDevice) -> Result<(), alloc::string::String> {
+fn resume(dev: &PciDevice) -> Result<(), alloc::string::String> {
+    let base = dev.bar(0).mem_base();
     without_interrupts(|| {
-        let mut g = DEVICE.lock();
-        let h = g.as_mut().ok_or_else(|| alloc::string::String::from("not set up"))?;
+        let mut list = DEVICES.lock();
+        let h = list.iter_mut().find(|h| Some(h.base) == base).ok_or_else(|| alloc::string::String::from("not set up"))?;
         h.corb_wp = 0;
         h.rirb_rp = 0;
         h.write_pos = 0;
         // The codec forgot its pins: found and set up again by `bring_up`
         // (all on), then routed as chosen (headphones, speakers).
         h.outputs.clear();
-        bring_up(h)?;
-        h.route();
-        Ok(())
+        h.unanswered = 0;
+        let r = bring_up(h);
+        h.up = r.is_ok();
+        if h.up {
+            h.sense();
+        }
+        route_all(&mut list);
+        r.map(|_| ())
     })
 }
 
@@ -938,6 +1079,11 @@ fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
         return Err(String::from("controller stays in reset"));
     }
     crate::arch::time::delay_ms(2); // codecs announce themselves within 521 us
+    if h.gpu {
+        // A card's may take longer after its display driver's start.
+        crate::arch::time::spin_until(100_000, || h.r16(STATESTS) != 0);
+        crate::arch::time::delay_ms(1);
+    }
     let codecs = h.r16(STATESTS);
     if codecs == 0 {
         return Err(String::from("no codec"));
@@ -1018,7 +1164,7 @@ fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
     h.w32(sd + SD_BDPU, (bdl_phys >> 32) as u32);
     h.w8(sd + SD_STS, 0x1C);
     h.w8(sd + 0x02, (STREAM_TAG << 4) as u8);
-    h.mix(); // silence ahead before it starts
+    h.mix(false); // silence ahead before it starts
     h.w8(sd + SD_CTL, 0x02); // run
     Ok((iss, oss))
 }
@@ -1028,13 +1174,17 @@ fn bring_up(h: &mut Hda) -> Result<(u16, u16), alloc::string::String> {
 // =====================================================================
 //
 // Automatic, as Windows does it: headphones when a pair is plugged in (the
-// speakers go quiet), otherwise every other output. Or one output, chosen
-// (`set_output`). Jacks that sense a plug are asked twice a second, from
+// speakers go quiet), otherwise every other output of the onboard sound (a
+// monitor's HDMI only if there's no onboard sound). Or one output, chosen
+// (`set_output`), by its name: a monitor that comes back is used again, and
+// until then it's as automatic. Jacks that sense a plug are asked twice a second, from
 // the GUI loop (`poll`): codec commands wait for their answers, which the
 // timer interrupt mustn't.
 
-/// 0: automatic; n: the output n - 1.
-static OUTPUT_CHOICE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+const AUTOMATIC: &str = "Automatic";
+
+/// The chosen output's name; None for automatic.
+static CHOICE: Mutex<Option<alloc::string::String>> = Mutex::new(None);
 
 impl Hda {
     /// Ask the jacks that can tell whether something is plugged in.
@@ -1045,6 +1195,10 @@ impl Hda {
                 continue;
             }
             let nid = self.outputs[i].nid;
+            if self.outputs[i].kind == OutKind::Hdmi {
+                changed |= self.sense_hdmi(i);
+                continue;
+            }
             let plugged = self.verb(nid, 0xF09, 0) & (1 << 31) != 0;
             if plugged != self.outputs[i].plugged {
                 self.outputs[i].plugged = plugged;
@@ -1054,20 +1208,108 @@ impl Hda {
         changed
     }
 
-    /// Turn each output on or off as the choice says.
-    fn route(&mut self) {
-        self.sense();
-        let choice = OUTPUT_CHOICE.load(Ordering::Relaxed);
+    /// An HDMI pin: whether a monitor that takes sound is there, by what the
+    /// display driver told the codec (the ELD).
+    fn sense_hdmi(&mut self, i: usize) -> bool {
+        let nid = self.outputs[i].nid;
+        let Some(s) = self.cmd((self.codec << 28) | (nid << 20) | (0xF09 << 8)) else { return false };
+        let s = s & (3 << 30);
+        if s == self.outputs[i].sensed {
+            return false;
+        }
+        let (monitor, valid) = (s & (1 << 31) != 0, s & (1 << 30) != 0);
+        let eld = if monitor && valid { self.read_eld(nid) } else { Vec::new() };
+        let at = |i: usize| eld.get(i).copied().unwrap_or(0);
+        // Baseline block: the name's length (byte 4), the connection type
+        // (byte 5, bits 2-3) and how many formats it takes (bits 4-7), the
+        // name (from byte 20).
+        let (len, dp, formats) = ((at(4) & 0x1F) as usize, (at(5) >> 2) & 3 == 1, at(5) >> 4);
+        let monitor_name: alloc::string::String =
+            eld.iter().skip(20).take(len).take_while(|&&c| c != 0).map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
+        crate::serial_println!("[AUDIO] pin {}: monitor {}, ELD {} ({} bytes): \"{}\", {} format(s), {}",
+            nid, monitor, valid, eld.len(), monitor_name.trim(), formats, if dp { "DisplayPort" } else { "HDMI" });
+        let kind = if dp { "DisplayPort" } else { "HDMI" };
+        let o = &mut self.outputs[i];
+        o.sensed = s;
+        o.dp = dp;
+        // A monitor whose ELD hasn't come is offered too: it may take sound.
+        o.plugged = monitor && (!valid || formats > 0);
+        o.name = match monitor_name.trim() {
+            "" => alloc::string::String::from(kind),
+            n => alloc::format!("{} ({})", kind, n),
+        };
+        // Set up again for this monitor when it's next routed to.
+        if o.on {
+            o.on = false;
+            self.verb(nid, 0x707, 0);
+        }
+        true
+    }
+
+    /// The monitor's EDID-Like Data on pin `nid`.
+    fn read_eld(&mut self, nid: u32) -> Vec<u8> {
+        // The buffer's size (0 on some cards: 128).
+        let size = match self.verb(nid, 0xF2E, 0x08) & 0xFF {
+            0 => 128,
+            n => n,
+        };
+        let mut eld = Vec::new();
+        for i in 0..size {
+            let b = self.verb(nid, 0xF2F, i);
+            if b & (1 << 31) == 0 {
+                break; // not valid (any more)
+            }
+            eld.push(b as u8);
+        }
+        eld
+    }
+
+    /// Two channels of PCM to the monitor on HDMI output `i`: the
+    /// converter's channels, their places, and the audio infoframe.
+    fn start_hdmi(&mut self, i: usize) {
+        let (nid, dac, dp) = (self.outputs[i].nid, self.outputs[i].dac, self.outputs[i].dp);
+        self.verb(nid, 0x705, 0); // D0
+        self.verb(dac, 0x705, 0);
+        self.verb(dac, 0x72D, 1); // channels - 1
+        for slot in 0..8 {
+            let channel = if slot < 2 { slot } else { 0xF };
+            self.verb(nid, 0x734, channel << 4 | slot);
+        }
+        // CEA-861 audio infoframe: 2 channels, the rest as the stream says.
+        let mut frame = [0u8; 14];
+        if dp {
+            frame[..4].copy_from_slice(&[0x84, 0x1B, 0x11 << 2, 1]);
+        } else {
+            frame[..3].copy_from_slice(&[0x84, 0x01, 0x0A]);
+            frame[4] = 1;
+            frame[3] = frame.iter().fold(0u8, |a, &b| a.wrapping_sub(b));
+        }
+        self.verb(nid, 0x730, 0);
+        self.verb(nid, 0x732, 0x00); // not sent while it changes
+        self.verb(nid, 0x730, 0);
+        for b in frame {
+            self.verb(nid, 0x731, b as u32);
+        }
+        self.verb(nid, 0x730, 0);
+        self.verb(nid, 0x732, 0xC0); // sent with every frame
+    }
+
+    /// Turn each output on or off: as the choice (an output's name, or None
+    /// for automatic) says on the device sound goes to, else off.
+    fn route(&mut self, active: bool, choice: Option<&str>) {
         let headphones_in = self.outputs.iter().any(|o| o.kind == OutKind::Headphones && o.senses && o.plugged);
         for i in 0..self.outputs.len() {
             let o = &self.outputs[i];
-            let on = match choice {
-                0 if headphones_in => o.kind == OutKind::Headphones && o.plugged,
-                0 => o.kind != OutKind::Headphones || !o.senses,
-                n => n - 1 == i,
+            let on = active && o.there() && match choice {
+                None if headphones_in => o.kind == OutKind::Headphones && o.plugged,
+                None => o.kind != OutKind::Headphones || !o.senses,
+                Some(n) => o.name == n,
             };
             if on != o.on {
                 let (nid, ctl) = (o.nid, o.ctl);
+                if on && o.kind == OutKind::Hdmi {
+                    self.start_hdmi(i);
+                }
                 self.verb(nid, 0x707, if on { 0x40 | ctl } else { 0 });
                 self.outputs[i].on = on;
                 crate::serial_println!("[AUDIO] {} {}", self.outputs[i].name, if on { "on" } else { "off" });
@@ -1076,34 +1318,100 @@ impl Hda {
     }
 }
 
-/// The outputs: (name, sound goes there now).
+/// Decide which device sound goes to, and turn every output on or off.
+fn route_all(list: &mut Vec<Hda>) {
+    name_outputs(list);
+    let choice = CHOICE.lock().clone();
+    let has = |h: &Hda, n: &str| h.up && h.outputs.iter().any(|o| o.there() && o.name == n);
+    let chosen = choice.as_deref().and_then(|n| list.iter().find(|h| has(h, n)));
+    let usable = |h: &&Hda| h.up && h.outputs.iter().any(|o| o.there());
+    let to = chosen
+        .or_else(|| list.iter().find(|h| !h.gpu && usable(h)))
+        .or_else(|| list.iter().find(usable));
+    let (base, choice) = (to.map_or(0, |h| h.base), if chosen.is_some() { choice.as_deref() } else { None });
+    ACTIVE.store(base, Ordering::Relaxed);
+    PRESENT.store(base != 0, Ordering::Relaxed);
+    for h in list.iter_mut().filter(|h| h.up) {
+        h.route(h.base == base, choice);
+    }
+}
+
+/// Give outputs with the same name a number each, so a name says which.
+fn name_outputs(list: &mut Vec<Hda>) {
+    let mut seen: Vec<alloc::string::String> = Vec::new();
+    for o in list.iter_mut().filter(|h| h.up).flat_map(|h| h.outputs.iter_mut()).filter(|o| o.there()) {
+        if seen.contains(&o.name) {
+            let n = (2..).find(|n| !seen.contains(&alloc::format!("{} {}", o.name, n))).unwrap_or(2);
+            o.name = alloc::format!("{} {}", o.name, n);
+        }
+        seen.push(o.name.clone());
+    }
+}
+
+/// The outputs that can be chosen: (name, sound goes there now).
 pub fn outputs() -> Vec<(alloc::string::String, bool)> {
-    without_interrupts(|| DEVICE.lock().as_ref().map(|h| h.outputs.iter().map(|o| (o.name.clone(), o.on)).collect()))
-        .unwrap_or_default()
+    without_interrupts(|| {
+        DEVICES.lock().iter().filter(|h| h.up).flat_map(|h| h.outputs.iter()).filter(|o| o.there()).map(|o| (o.name.clone(), o.on)).collect()
+    })
+}
+
+fn choice() -> Option<alloc::string::String> {
+    without_interrupts(|| CHOICE.lock().clone())
+}
+
+/// What the cards' HDMI sound is doing, for the log.
+pub fn log_hdmi() {
+    let lines: Vec<alloc::string::String> = without_interrupts(|| {
+        let mut out = Vec::new();
+        for h in DEVICES.lock().iter_mut().filter(|h| h.gpu) {
+            let (a, wall) = (h.r32(h.sd + SD_LPIB), crate::arch::interrupts::TICKS.load(Ordering::Relaxed));
+            out.push(alloc::format!("[AUDIO] card's sound at {:#x}: up {}, control {:#x}, status {:#x}, position {} at {} ms, sound goes there {}",
+                h.base, h.up, h.r8(h.sd + SD_CTL), h.r8(h.sd + SD_STS), a, wall, ACTIVE.load(Ordering::Relaxed) == h.base));
+            for i in 0..h.outputs.len() {
+                let (nid, dac, on) = (h.outputs[i].nid, h.outputs[i].dac, h.outputs[i].on);
+                let (sense, ctl, power) = (h.verb(nid, 0xF09, 0), h.verb(nid, 0xF07, 0), h.verb(nid, 0xF05, 0));
+                let (fmt, tag, digital, channels) = (h.verb4(dac, 0xA, 0), h.verb(dac, 0xF06, 0), h.verb(dac, 0xF0D, 0), h.verb(dac, 0xF2D, 0));
+                let (amp, sent) = (h.verb4(nid, 0xB, 0xA000), h.verb(nid, 0xF32, 0));
+                out.push(alloc::format!("[AUDIO]   pin {} \"{}\" on {}: sense {:#x}, control {:#x}, power {:#x}, amplifier {:#x}, infoframe {:#x}; converter {}: format {:#x}, stream {:#x}, digital {:#x}, channels {}",
+                    nid, h.outputs[i].name, on, sense, ctl, power, amp, sent, dac, fmt, tag, digital, channels + 1));
+            }
+        }
+        out
+    });
+    for l in lines {
+        crate::serial_println!("{}", l);
+    }
+}
+
+/// Is a card's sound set up?
+pub fn hdmi_present() -> bool {
+    without_interrupts(|| DEVICES.lock().iter().any(|h| h.gpu && h.up))
 }
 
 /// 0 for automatic, or 1 + the output's index.
 pub fn output_choice() -> usize {
-    OUTPUT_CHOICE.load(Ordering::Relaxed)
+    let Some(name) = choice() else { return 0 };
+    outputs().iter().position(|o| o.0 == name).map_or(0, |i| i + 1)
 }
 
 /// The choice's name.
 pub fn output_choice_name() -> alloc::string::String {
     match output_choice() {
-        0 => alloc::string::String::from("Automatic"),
-        n => outputs().get(n - 1).map(|o| o.0.clone()).unwrap_or_else(|| alloc::string::String::from("Automatic")),
+        0 => alloc::string::String::from(AUTOMATIC),
+        n => outputs().get(n - 1).map(|o| o.0.clone()).unwrap_or_else(|| alloc::string::String::from(AUTOMATIC)),
     }
+}
+
+fn choose(name: Option<alloc::string::String>) {
+    without_interrupts(|| {
+        *CHOICE.lock() = name;
+        route_all(&mut DEVICES.lock());
+    });
 }
 
 /// Choose: 0 automatic, n the output n - 1 (past the last: automatic).
 pub fn set_output(n: usize) {
-    let count = without_interrupts(|| DEVICE.lock().as_ref().map_or(0, |h| h.outputs.len()));
-    OUTPUT_CHOICE.store(if n > count { 0 } else { n }, Ordering::Relaxed);
-    without_interrupts(|| {
-        if let Some(h) = DEVICE.lock().as_mut() {
-            h.route();
-        }
-    });
+    choose(if n == 0 { None } else { outputs().get(n - 1).map(|o| o.0.clone()) });
     note_change();
 }
 
@@ -1120,9 +1428,14 @@ fn note_change() {
     CHANGED_MS.store(crate::arch::interrupts::TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
+/// The choice as it's kept, whether or not that output is there now.
+fn kept_choice() -> alloc::string::String {
+    choice().unwrap_or_else(|| alloc::string::String::from(AUTOMATIC))
+}
+
 /// After the disks mount: the volume, mute and output kept.
 pub fn load_settings() {
-    let mut out_name = alloc::string::String::from("Automatic");
+    let mut out_name = None;
     if let Some(text) = crate::fs::vfs::VFS.read_file(CFG).ok().and_then(|b| alloc::string::String::from_utf8(b).ok()) {
         let mut lines = text.lines();
         if lines.next() == Some("VSN1") {
@@ -1134,38 +1447,39 @@ pub fn load_settings() {
                         }
                     }
                     Some(("muted", v)) => set_muted(v == "1"),
-                    Some(("output", v)) => out_name = alloc::string::String::from(v),
+                    Some(("output", v)) if v != AUTOMATIC => out_name = Some(alloc::string::String::from(v)),
                     _ => {}
                 }
             }
         }
     }
-    // The output by its name (the device may have changed since).
-    let n = outputs().iter().position(|o| o.0 == out_name).map_or(0, |i| i + 1);
-    OUTPUT_CHOICE.store(n, Ordering::Relaxed);
-    without_interrupts(|| {
-        if let Some(h) = DEVICE.lock().as_mut() {
-            h.route();
-        }
-    });
-    *SAVED.lock() = Some((get_volume(), muted(), output_choice_name()));
+    // The output by its name (a monitor's may come later).
+    choose(out_name);
+    *SAVED.lock() = Some((get_volume(), muted(), kept_choice()));
 }
 
 /// From the GUI loop: the jacks twice a second (headphones plugged in or
 /// out), and the settings kept a second after they last changed.
 pub fn poll(now_ms: u64) {
     static LAST_SENSE: AtomicU64 = AtomicU64::new(0);
-    if present() && now_ms.wrapping_sub(LAST_SENSE.load(Ordering::Relaxed)) >= 500 {
+    // A display driver has started: its card's sound.
+    if GPU_DISPLAY.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        crate::hal::bind(crate::hal::DeviceClass::Multimedia);
+    }
+    if now_ms.wrapping_sub(LAST_SENSE.load(Ordering::Relaxed)) >= 500 {
         LAST_SENSE.store(now_ms, Ordering::Relaxed);
         without_interrupts(|| {
-            if let Some(h) = DEVICE.lock().as_mut() {
-                if h.outputs.iter().any(|o| o.senses) && h.sense() {
-                    h.route();
-                }
+            let mut list = DEVICES.lock();
+            let mut changed = false;
+            for h in list.iter_mut().filter(|h| h.up) {
+                changed |= h.sense();
+            }
+            if changed {
+                route_all(&mut list);
             }
         });
     }
-    let now = (get_volume(), muted(), output_choice_name());
+    let now = (get_volume(), muted(), kept_choice());
     let mut saved = SAVED.lock();
     let Some(was) = saved.as_ref() else { return };
     if *was == now {
@@ -1187,7 +1501,10 @@ pub fn describe() -> alloc::string::String {
     if !present() {
         return alloc::string::String::from("no sound device");
     }
-    let lpib = without_interrupts(|| DEVICE.lock().as_ref().map(|h| h.r32(h.sd + SD_LPIB)).unwrap_or(0));
+    let lpib = without_interrupts(|| {
+        let active = ACTIVE.load(Ordering::Relaxed);
+        DEVICES.lock().iter().find(|h| h.up && h.base == active).map(|h| h.r32(h.sd + SD_LPIB)).unwrap_or(0)
+    });
     let n = without_interrupts(|| STREAMS.lock().len());
     let on: Vec<alloc::string::String> = outputs().into_iter().filter(|o| o.1).map(|o| o.0).collect();
     format!("HD Audio, volume {}%{}, output {} (now: {}), {} stream(s), position {}",

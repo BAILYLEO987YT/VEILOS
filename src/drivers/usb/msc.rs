@@ -31,6 +31,8 @@ pub struct UsbMsc {
     /// Where it is plugged in, and its size: after sleep, the device found
     /// there with this size is this disk again (`attach_after_wake`).
     path: String,
+    /// Vendor and product, for sys::disk_info.
+    model: String,
     sectors: u64,
     tag: u32,
     /// CBW at +0, CSW at +512.
@@ -38,6 +40,8 @@ pub struct UsbMsc {
     cmd: *mut u8,
     buf_phys: u64,
     buf: *mut u8,
+    /// It answered that it has no SYNCHRONIZE CACHE (see `flush`).
+    no_sync: bool,
 }
 
 // DMA buffers owned by this device, used under the disk's lock.
@@ -95,6 +99,7 @@ fn attach_named(ctrl: Arc<Mutex<Controller>>, found: MscFound, name: String) {
         Ok((dev, sectors)) => {
             KNOWN.lock().push((dev.path.clone(), sectors));
             crate::println!("     - USB disk {}: {} MiB", name, sectors / 2048);
+            crate::sys::disk_info::note(&name, &dev.model);
             crate::fs::block::mount_disk(crate::fs::block::Disk::new(Box::new(dev), name, sectors));
         }
         Err(e) => crate::serial_println!("[USB] {}: {}", name, e),
@@ -105,7 +110,7 @@ impl UsbMsc {
     fn new(ctrl: Arc<Mutex<Controller>>, f: MscFound) -> Result<(Self, u64), String> {
         let (cmd_phys, cmd) = crate::mm::memory::DmaRegion::new(1024).ok_or("no DMA memory")?.leak();
         let (buf_phys, buf) = crate::mm::memory::DmaRegion::new(CHUNK).ok_or("no DMA memory")?.leak();
-        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf };
+        let mut dev = Self { ctrl, slot: f.slot, generation: f.generation, bulk_in: f.bulk_in, bulk_out: f.bulk_out, path: f.path, model: String::new(), sectors: 0, tag: 1, cmd_phys, cmd, buf_phys, buf, no_sync: false };
 
         let inq = dev.scsi_in(&[0x12, 0, 0, 0, 36, 0], 36)?;
         let text = |r: core::ops::Range<usize>| String::from_utf8_lossy(&inq[r.start.min(inq.len())..r.end.min(inq.len())]).trim().into();
@@ -147,6 +152,7 @@ impl UsbMsc {
         if block as usize != SECTOR {
             return Err(format!("{}-byte sectors aren't supported yet", block));
         }
+        dev.model = format!("{} {}", vendor, product);
         dev.sectors = last + 1;
         Ok((dev, last + 1))
     }
@@ -245,6 +251,10 @@ impl UsbMsc {
 }
 
 impl crate::fs::block::Transport for UsbMsc {
+    fn present(&mut self) -> bool {
+        self.ctrl.lock().slot_alive(self.slot, self.generation)
+    }
+
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
         for (i, chunk) in buf.chunks_mut(CHUNK).enumerate() {
             let at = lba + (i * CHUNK / SECTOR) as u64;
@@ -274,5 +284,23 @@ impl crate::fs::block::Transport for UsbMsc {
             }
         }
         true
+    }
+
+    /// SYNCHRONIZE CACHE (10): the device's own cache to its medium. Many
+    /// sticks don't have the command; one that says so (sense key 5, illegal
+    /// request) is written to without it from then on, and the log says it.
+    fn flush(&mut self) -> bool {
+        if self.no_sync {
+            return true;
+        }
+        let Err(e) = self.scsi(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, false, None) else { return true };
+        let sense = self.scsi_in(&[0x03, 0, 0, 0, 18, 0], 18).unwrap_or_default();
+        if sense.len() > 2 && sense[2] & 0x0F == 5 {
+            crate::serial_println!("[USB] this disk has no SYNCHRONIZE CACHE: what its own cache holds can't be forced out");
+            self.no_sync = true;
+            return true;
+        }
+        crate::serial_println!("[USB] flush: {}", e);
+        false
     }
 }

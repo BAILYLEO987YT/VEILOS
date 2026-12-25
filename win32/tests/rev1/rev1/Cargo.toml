@@ -1,0 +1,19 @@
+[package]
+name = "rev1"
+version = "0.1.0"
+edition = "2021"
+description = "Certificate revocation through Schannel and crypt32, as programs ask for it"
+
+[dependencies]
+# Generated from Windows' own metadata: the structures are Microsoft's.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Not part of the VEILOS workspaces.
+[workspace]

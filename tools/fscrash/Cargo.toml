@@ -1,0 +1,17 @@
+[package]
+name = "fscrash"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Power-cut test for the kernel's FAT driver, journal and block layer, built
+# from the kernel's own source files (build.rs). Not part of the kernel's
+# build: run tools/fscrash/run.sh, or see CRASH_SAFETY_DESIGN.md.
+[workspace]
+
+[dependencies]
+spin = "0.9"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

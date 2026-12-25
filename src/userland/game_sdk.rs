@@ -46,7 +46,6 @@ use alloc::string::String;
 use crate::println;
 use crate::security::capability::{Capability, CapabilityChecker};
 use crate::gfx::gpu_driver::GpuCommand;
-use crate::security::policy::{POLICY, PolicyMode};
 
 // =====================================================================
 // -----| Part 1 - Policy-Transparent GPU Handle |-----
@@ -70,8 +69,8 @@ impl GpuHandle {
     /// Submit a raw GPU command. Never panics — returns a typed error on
     /// permission denial so the game can handle it gracefully.
     pub fn submit(&self, cmd: GpuCommand) -> SdkResult<()> {
-        if POLICY.lock().get_mode() == PolicyMode::Performance {
-            // Performance Mode: no capability check, no scheduler overhead.
+        if crate::security::policy::performance_of(self.pid) {
+            // Performance Mode (the game's own): no capability check, no scheduler overhead.
             crate::gfx::gpu_driver::submit(self.pid, cmd);
         } else {
             // Security Mode: check GpuSubmit capability, then schedule normally.
@@ -102,7 +101,7 @@ impl GpuHandle {
     /// Get a direct pointer to GPU VRAM (Performance Mode only).
     /// Returns Err(NotInPerfMode) in Security Mode — use upload_surface instead.
     pub fn vram_ptr(&self) -> SdkResult<*mut u8> {
-        if POLICY.lock().get_mode() != PolicyMode::Performance {
+        if !crate::security::policy::performance_of(self.pid) {
             return Err(SdkError::NotInPerfMode);
         }
         CapabilityChecker::gate(self.pid, Capability::GpuDirectMap)

@@ -219,11 +219,6 @@ pub extern "system" fn SetProcessWorkingSetSize(_p: Handle, _min: usize, _max: u
 }
 
 #[no_mangle]
-pub extern "system" fn QueryInformationJobObject(_job: Handle, _class: u32, _info: *mut u8, _len: u32, _ret: *mut u32) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
 pub extern "system" fn Process32First(_snap: Handle, _entry: *mut u8) -> Bool {
     crate::SetLastError(18);
     0
@@ -286,8 +281,6 @@ pub unsafe extern "system" fn QueryUnbiasedInterruptTime(out: *mut u64) -> Bool 
 #[no_mangle]
 pub extern "system" fn GetBinaryTypeW(_name: *const u16, _kind: *mut u32) -> Bool { unsupported() }
 #[no_mangle]
-pub extern "system" fn CallNamedPipeA(_name: *const u8, _in: *const u8, _in_len: u32, _out: *mut u8, _out_len: u32, _read: *mut u32, _timeout: u32) -> Bool { unsupported() }
-#[no_mangle]
 pub extern "system" fn SetComputerNameExW(_format: u32, _name: *const u16) -> Bool { unsupported() }
 #[no_mangle]
 pub extern "system" fn SetSystemTime(_time: *const u8) -> Bool {
@@ -349,10 +342,18 @@ pub unsafe extern "system" fn VirtualAlloc2(process: Handle, address: usize, siz
     }
 }
 
-/// Discarded pages keep their contents here; that's allowed.
+/// The contents of these committed pages can go; the memory is free for others
+/// until they're written again.
 #[no_mangle]
-pub extern "system" fn DiscardVirtualMemory(_base: usize, _size: usize) -> u32 {
-    0
+pub unsafe extern "system" fn DiscardVirtualMemory(base: usize, size: usize) -> u32 {
+    const MEM_RESET: u32 = 0x8_0000;
+    const PAGE_READWRITE: u32 = 4;
+    if base & 0xFFF != 0 || size & 0xFFF != 0 || size == 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let (mut base, mut len) = (base, size);
+    let s = unsafe { crate::NtAllocateVirtualMemory(nt_abi::CURRENT_PROCESS, &mut base, 0, &mut len, MEM_RESET, PAGE_READWRITE) };
+    if status::is_success(s) { 0 } else { unsafe { crate::RtlNtStatusToDosError(s) } }
 }
 
 #[no_mangle]

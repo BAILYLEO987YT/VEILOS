@@ -79,6 +79,9 @@ pub struct Head {
     /// the framebuffer the head showed before (the crash screen still
     /// draws there).
     pub wddm: Option<usize>,
+    /// Which of that driver's outputs (its VidPN source) shows it: 0 for
+    /// the head it took over, others are heads it brought.
+    pub source: usize,
     pub direct: Framebuffer,
     /// Its mode registers (Bochs DISPI), if its mode can be set.
     regs: Option<Dispi>,
@@ -112,10 +115,10 @@ pub fn describe_heads() -> alloc::vec::Vec<alloc::string::String> {
 
 // -----| heads Windows display drivers present (nt/dxgk) |-----
 
-/// System-memory copies of heads a Windows driver presents: (adapter, the
-/// copy's address, its stride in pixels). Kept apart from `HEADS` because
+/// System-memory copies of heads a Windows driver presents: (adapter,
+/// source, the copy's address, its stride in pixels). Kept apart from `HEADS` because
 /// dxgk::present reads it while `HEADS` is locked.
-static SHADOWS: Mutex<alloc::vec::Vec<(usize, u64, usize)>> = Mutex::new(alloc::vec::Vec::new());
+static SHADOWS: Mutex<alloc::vec::Vec<(usize, usize, u64, usize)>> = Mutex::new(alloc::vec::Vec::new());
 
 /// The framebuffer of the head showing memory in `ranges` (an adapter's
 /// memory resources): the adapter's POST display, if VEILOS shows one.
@@ -138,7 +141,7 @@ pub fn hand_over(adapter: usize, ranges: &[(u64, u64)], post: Option<u64>) -> Op
     let mut copy = alloc::vec![0u32; fb.stride * fb.height];
     unsafe { core::ptr::copy_nonoverlapping(fb.base_addr as *const u32, copy.as_mut_ptr(), copy.len()) };
     let addr = copy.leak().as_mut_ptr() as u64;
-    SHADOWS.lock().push((adapter, addr, fb.stride));
+    SHADOWS.lock().push((adapter, 0, addr, fb.stride));
     head.fb.base_addr = addr;
     head.wddm = Some(adapter);
     let mut first = FRAMEBUFFER.lock();
@@ -181,7 +184,7 @@ fn map_display_memory(phys: u64, bytes: u64, stride: usize, width: usize) -> Res
 /// last drew.
 pub fn give_back(adapter: usize, back: Option<crate::nt::dxgk::Display>) {
     let mut heads = HEADS.lock();
-    let Some(head) = heads.iter_mut().find(|h| h.wddm == Some(adapter)) else { return };
+    let Some(head) = heads.iter_mut().find(|h| h.wddm == Some(adapter) && h.source == 0) else { return };
     let mut fb = head.direct;
     if let Some(b) = back.filter(|b| b.width as usize == fb.width && b.height as usize == fb.height && b.phys != 0) {
         // A physical address: NVIDIA hands back a framebuffer of its own
@@ -221,16 +224,72 @@ pub fn give_back(adapter: usize, back: Option<crate::nt::dxgk::Display>) {
     crate::serial_println!("[GRAPHICS] Windows display adapter {} gave its head back", adapter);
 }
 
-/// The system-memory copy adapter `adapter` presents from: (address, stride).
-pub fn shadow_of(adapter: usize) -> Option<(u64, usize)> {
-    SHADOWS.lock().iter().find(|s| s.0 == adapter).map(|s| (s.1, s.2))
+/// The system-memory copy adapter `adapter` presents `source` from:
+/// (address, stride).
+pub fn shadow_of(adapter: usize, source: usize) -> Option<(u64, usize)> {
+    SHADOWS.lock().iter().find(|s| (s.0, s.1) == (adapter, source)).map(|s| (s.2, s.3))
+}
+
+/// Heads that Windows drivers bring (outputs past the first) or take away:
+/// done by the GUI loop (`apply_pending`), like a change from Settings,
+/// since the logical display's size changes with them.
+enum HeadChange {
+    Add(Head),
+    RemoveOf(usize),
+}
+
+static HEAD_CHANGES: Mutex<alloc::vec::Vec<HeadChange>> = Mutex::new(alloc::vec::Vec::new());
+
+/// Windows display adapter `adapter` shows `source` too, at `w`x`h`: a new
+/// head, right of the others unless the settings say otherwise.
+pub fn add_driver_head(adapter: usize, source: usize, w: usize, h: usize) {
+    let first = HEADS.lock().iter().find(|h| h.wddm == Some(adapter)).map(|h| h.location.clone());
+    // Named after the head the driver took over, so the settings know it.
+    let location = alloc::format!("{}/{}", first.unwrap_or_else(|| alloc::format!("adapter{}", adapter)), source + 1);
+    let addr = alloc::vec![0u32; w * h].leak().as_mut_ptr() as u64;
+    let fb = Framebuffer { base_addr: addr, width: w, height: h, stride: w };
+    SHADOWS.lock().push((adapter, source, addr, w));
+    crate::serial_println!("[GRAPHICS] Windows display adapter {} brings a display: {} {}x{}", adapter, location, w, h);
+    HEAD_CHANGES.lock().push(HeadChange::Add(Head {
+        fb, x: 0, vram_base: addr, vram_size: w * h * 4, location, wddm: Some(adapter), source, direct: fb, regs: None, max: (w, h),
+    }));
+}
+
+/// The adapter is stopping: the heads it brought go. (Their copies are left
+/// allocated, as in `give_back`.)
+pub fn remove_driver_heads(adapter: usize) {
+    SHADOWS.lock().retain(|s| s.0 != adapter || s.1 == 0);
+    HEAD_CHANGES.lock().push(HeadChange::RemoveOf(adapter));
+}
+
+/// Make the changes drivers asked for. True if a head came or went.
+fn change_heads() -> bool {
+    let changes = core::mem::take(&mut *HEAD_CHANGES.lock());
+    let mut heads = HEADS.lock();
+    let mut any = false;
+    for c in changes {
+        match c {
+            HeadChange::Add(h) => {
+                heads.push(h);
+                any = true;
+            }
+            HeadChange::RemoveOf(a) => {
+                let n = heads.len();
+                heads.retain(|h| h.wddm != Some(a) || h.source == 0);
+                any |= heads.len() != n;
+            }
+        }
+    }
+    any
 }
 
 /// The desktop changed part of `head` (head coordinates): if a Windows
 /// driver presents it, present that part.
 pub fn presented(head: &Head, x: usize, y: usize, w: usize, h: usize) {
     if let Some(a) = head.wddm {
-        crate::nt::dxgk::present(a, x, y, w, h);
+        crate::nt::dxgk::present(a, head.source, x, y, w, h);
+    } else {
+        crate::gfx::fw_copy::present(head.fb.base_addr, x, y, w, h);
     }
 }
 
@@ -414,7 +473,7 @@ fn probe_display(dev: &pci::PciDevice) -> Result<(), alloc::string::String> {
     crate::gfx::vga_buffer::stop_drawing();
     fb.clear(Color { r: 20, g: 20, b: 35 });
     let mut heads = HEADS.lock();
-    heads.push(Head { fb, x: 0, vram_base: phys_addr as u64, vram_size, location, wddm: None, direct: fb, regs: Some(regs), max });
+    heads.push(Head { fb, x: 0, vram_base: phys_addr as u64, vram_size, location, wddm: None, source: 0, direct: fb, regs: Some(regs), max });
     // Where it goes (the settings' order) and the logical display's size:
     // everything sized from the screen (back buffer, clip, layout, mouse)
     // follows it from here on.
@@ -448,8 +507,8 @@ fn resume_display(dev: &pci::PciDevice) -> Result<(), alloc::string::String> {
 
 /// Make the framebuffer the firmware (UEFI GOP, or VBE on BIOS) set up the
 /// display head, when no driver knows the adapter. The mode can't change: it
-/// is whatever the firmware chose. Only 32-bit BGRX is drawn by the desktop;
-/// anything else stays the boot console's.
+/// is whatever the firmware chose. 32-bit BGRX is drawn on directly; other
+/// formats the boot console draws go through a copy (fw_copy.rs).
 pub fn bind_firmware_framebuffer() {
     use x86_64::structures::paging::Translate;
     let Some(fw) = crate::gfx::vga_buffer::firmware_framebuffer() else {
@@ -457,8 +516,22 @@ pub fn bind_firmware_framebuffer() {
         return;
     };
     if fw.bytes_per_pixel != 4 || fw.pixels != crate::gfx::vga_buffer::Pixels::Bgr {
-        crate::serial_println!("[GRAPHICS] firmware framebuffer is {:?} at {} bytes/pixel: the desktop can't draw it",
-            fw.pixels, fw.bytes_per_pixel);
+        if fw.bytes_per_pixel == 2 {
+            crate::serial_println!("[GRAPHICS] firmware framebuffer is {:?} at 2 bytes/pixel: the desktop can't draw it", fw.pixels);
+            return;
+        }
+        crate::gfx::vga_buffer::stop_drawing();
+        let fb = crate::gfx::fw_copy::attach(fw);
+        let mut heads = HEADS.lock();
+        heads.push(Head {
+            fb, x: 0, vram_base: fb.base_addr, vram_size: fw.width * fw.height * 4, location: alloc::string::String::from("firmware (converted)"),
+            wddm: None, source: 0, direct: fb, regs: None, max: (fw.width, fw.height),
+        });
+        let (tw, th) = arrange(&mut heads, &config());
+        drop(heads);
+        crate::gui::ui::set_screen_size(tw, th);
+        crate::serial_println!("[GRAPHICS] firmware framebuffer {}x{}, {:?} at {} bytes/pixel: drawn through a copy (fixed mode)",
+            fw.width, fw.height, fw.pixels, fw.bytes_per_pixel);
         return;
     }
     let mapper = unsafe { crate::mm::memory::get_mapper() };
@@ -481,7 +554,7 @@ pub fn bind_firmware_framebuffer() {
     let mut heads = HEADS.lock();
     heads.push(Head {
         fb, x: 0, vram_base: phys, vram_size: size as usize, location: alloc::string::String::from("firmware"),
-        wddm: None, direct: fb, regs: None, max: (fw.width, fw.height),
+        wddm: None, source: 0, direct: fb, regs: None, max: (fw.width, fw.height),
     });
     let (tw, th) = arrange(&mut heads, &config());
     drop(heads);
@@ -760,6 +833,10 @@ impl DisplayConfig {
 static CONFIG: Mutex<Option<DisplayConfig>> = Mutex::new(None);
 
 fn config() -> DisplayConfig {
+    // Safe mode: the firmware's mode, as it is.
+    if crate::sys::recovery::safe_mode() {
+        return DisplayConfig::default();
+    }
     let mut g = CONFIG.lock();
     if g.is_none() {
         let cfg = crate::fs::vfs::VFS.read_file(DISPLAY_CONFIG_PATH).ok()
@@ -1074,12 +1151,18 @@ pub fn revert() {
 /// From the GUI loop, before it draws: make a change asked for, and undo
 /// one not kept in time. True if the displays changed.
 pub fn apply_pending(now_ms: u64) -> bool {
+    // A driver's display came or went: the heads placed again, as the
+    // settings in use have them.
+    let moved = change_heads();
+    if moved {
+        let _ = apply(&config());
+    }
     let expired = CONFIRM.lock().as_ref().is_some_and(|(_, at)| now_ms >= *at);
     if expired {
         crate::serial_println!("[GRAPHICS] display change not kept: undoing it");
         revert();
     }
-    let Some((cfg, ask)) = PENDING.lock().take() else { return false };
+    let Some((cfg, ask)) = PENDING.lock().take() else { return moved };
     let before = current();
     match apply(&cfg) {
         Ok(()) => {

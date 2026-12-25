@@ -258,8 +258,9 @@ pub extern "system" fn QueueUserWorkItem(f: u64, context: u64, _flags: u32) -> B
 static SLIST: AtomicBool = AtomicBool::new(false);
 
 fn locked<R>(f: impl FnOnce() -> R) -> R {
+    let mut spins = 0;
     while SLIST.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
+        crate::sync::wait_a_turn(&mut spins);
     }
     let r = f();
     SLIST.store(false, Ordering::Release);

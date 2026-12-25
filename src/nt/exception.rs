@@ -131,6 +131,7 @@ unsafe extern "C" fn kernel_entry() {
         "push r13",
         "push r14",
         "push r15",
+        "cld", // see common_entry
         "sub rsp, 512",
         "fxsave [rsp]",
         // A breakpoint probe (ntos/probe.rs): log it and resume the driver.
@@ -198,6 +199,10 @@ unsafe extern "C" fn common_entry() {
         "push r13",
         "push r14",
         "push r15",
+        // The interrupted code may be copying backwards (`std`). With the flag
+        // still set, zeroing a new page would clear the frame before it.
+        // (IRETQ gives the flag back; `extern "x86-interrupt"` does the same.)
+        "cld",
         "sub rsp, 512",
         "fxsave [rsp]",
         "mov rdi, rsp",
@@ -265,7 +270,9 @@ fn describe(t: &Trap, fx: &[u8; 512]) -> (u32, u64, [u64; 2], u32) {
             }
         }
         14 => {
-            let cr2 = x86_64::registers::control::Cr2::read().as_u64();
+            // Raw: `Cr2::read` panics on a non-canonical address, which a
+            // program can touch (QEMU's TCG reports those as page faults).
+            let cr2 = x86_64::registers::control::Cr2::read_raw();
             // Read 0, write 1, execute (DEP) 8.
             let kind = if t.error & 0x10 != 0 {
                 8
@@ -303,7 +310,7 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
     // SMAP (smp.rs): delivering reads the TEB and writes the record onto the
     // thread's stack. The interrupted context's flags come back with IRETQ.
     crate::arch::smp::user_access_begin();
-    // A page of an image or view not read from its file yet: try again.
+    // A page that isn't in yet (nt/demand.rs): try again.
     if t.vector == 14 && t.error & 1 == 0 && crate::nt::demand::fault_in(x86_64::registers::control::Cr2::read_raw()) {
         return;
     }
@@ -317,59 +324,56 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
         }
     }
     let dispatcher = proc.as_ref().map_or(0, |p| p.exception_dispatcher.load(Ordering::Acquire));
-    let (code, address, params, nparams) = describe(t, fx);
+    let (mut code, address, params, nparams) = describe(t, fx);
+    // A guard page's first touch is reported, once.
+    if t.vector == 14 && t.error & 1 == 0 {
+        match crate::nt::demand::touch(x86_64::registers::control::Cr2::read_raw(), true) {
+            crate::nt::demand::Touch::Mapped => return,
+            crate::nt::demand::Touch::Guard => code = 0x8000_0001, // STATUS_GUARD_PAGE_VIOLATION
+            crate::nt::demand::Touch::Refused => {}
+        }
+    }
     let pid = proc.as_ref().map_or(0, |p| p.pid);
 
     let base = (t.rsp.wrapping_sub(FRAME_SIZE)) & !0xF;
     if dispatcher == 0 || !crate::mm::memory::user_ptr_ok(base, FRAME_SIZE as usize) {
+        // Why it can't take it: a native app (no ntdll) has no dispatcher.
+        let why = if dispatcher == 0 {
+            alloc::string::String::from("no exception dispatcher (a native app, or ntdll not started)")
+        } else {
+            alloc::format!("no room on its stack (rsp {:#x})", t.rsp)
+        };
+        let what = if code == STATUS_ACCESS_VIOLATION && nparams == 2 {
+            let kind = match params[0] { 1 => "write to", 8 => "execute at", _ => "read from" };
+            alloc::format!(" ({} {:#x})", kind, params[1])
+        } else {
+            alloc::string::String::new()
+        };
         crate::serial_println!(
-            "[EXCEPTION] pid {} {:#010x} at {:#x}: no room on its stack (rsp {:#x}) — ending it",
-            pid, code, address, t.rsp
+            "[EXCEPTION] pid {} {:#010x}{} at {:#x}: {} — ending it",
+            pid, code, what, address, why
         );
+        // The whole process ends, not just this thread (see
+        // interrupts::end_faulting_process).
         if let Some(p) = proc {
-            p.terminate(code as i32);
+            crate::nt::process::kill_process(&p, code as i32);
         }
         interrupts::USER_PROCESS_ACTIVE.store(false, Ordering::Relaxed);
         unsafe { crate::exec::loader::return_from_usermode() }
     }
     crate::serial_println!("[EXCEPTION] pid {} {:#010x} at {:#x} -> dispatcher", pid, code, address);
-    let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { *(t.rsp as *const u64) } } else { 0 };
-    crate::serial_println!(
-        "[EXCEPTION]   data {:#x} error {:#x} rsp {:#x} [rsp] {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r11 {:#x}",
-        params[1], t.error, t.rsp, top, t.rax, t.rcx, t.rdx, t.r8, t.r11
-    );
-    // Likely return addresses (in an image) further up the stack.
-    {
-        let mut trail = alloc::string::String::new();
-        for i in 1..2048 {
-            if !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
-                break;
-            }
-            let v = unsafe { *((t.rsp + i * 8) as *const u64) };
-            if (0x1_4000_0000..0x1_5000_0000).contains(&v) || (0x2_0000_0000..0x3_0000_0000).contains(&v) {
-                trail.push_str(&alloc::format!(" {:#x}", v));
-            }
-        }
-        crate::serial_println!("[EXCEPTION]   stack:{}", trail);
-        crate::serial_println!(
-            "[EXCEPTION]   rbx {:#x} rbp {:#x} rsi {:#x} rdi {:#x} r9 {:#x} r10 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
-            t.rbx, t.rbp, t.rsi, t.rdi, t.r9, t.r10, t.r12, t.r13, t.r14, t.r15
-        );
-        // The words at rsp as they are, for what the trail leaves out.
-        let mut raw = alloc::string::String::new();
-        for i in 0..24 {
-            if !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
-                break;
-            }
-            raw.push_str(&alloc::format!(" {:x}", unsafe { *((t.rsp + i * 8) as *const u64) }));
-        }
-        crate::serial_println!("[EXCEPTION]   raw:{}", raw);
-        if crate::mm::memory::user_ptr_ok(t.rip, 16) {
-            let code = unsafe { core::slice::from_raw_parts(t.rip as *const u8, 16) };
-            crate::serial_println!("[EXCEPTION]   code at rip: {:02x?}", code);
+    // A program holding secret memory (sec.secret) has its registers and
+    // stack words left out of the log: they may hold copies of it, and the
+    // log ends up in crash reports.
+    if proc.as_ref().is_some_and(|p| p.vad.lock().has_secret()) {
+        crate::serial_println!("[EXCEPTION]   registers and stack not logged: the program holds secret memory");
+    } else {
+        log_context(t, params[1]);
+        #[cfg(feature = "autorun")]
+        if t.vector == 14 {
+            crate::nt::demand::tell(params[1]);
         }
     }
-
     unsafe {
         core::ptr::write_bytes(base as *mut u8, 0, FRAME_SIZE as usize);
         let c = base + CONTEXT;
@@ -402,10 +406,66 @@ extern "C" fn deliver(fx: &[u8; 512], t: &mut Trap) {
             core::ptr::write_unaligned((m + 8 * i as u64) as *mut u64, *v);
         }
     }
-    // Back to user mode in the dispatcher, single-stepping off.
+    // Back to user mode in the dispatcher, single-stepping off, and strings
+    // going forwards, as compiled code takes for granted.
     t.rip = dispatcher;
     t.rsp = base;
-    t.rflags &= !0x100;
+    t.rflags &= !0x500;
+}
+
+/// Do the bytes before `at` make a call instruction (E8 and a distance, or
+/// FF /2 with its operand)?
+fn after_call(at: u64) -> bool {
+    if at < 8 || !crate::mm::memory::user_ptr_ok(at - 7, 7) {
+        return false;
+    }
+    let b = unsafe { core::slice::from_raw_parts((at - 7) as *const u8, 7) };
+    b[2] == 0xE8 || [5, 4, 3, 1, 0].iter().any(|&k| b[k] == 0xFF && b[k + 1] & 0x38 == 0x10)
+}
+
+/// The registers and the stack around a delivered exception, for the log.
+fn log_context(t: &Trap, data: u64) {
+    let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { *(t.rsp as *const u64) } } else { 0 };
+    crate::serial_println!(
+        "[EXCEPTION]   data {:#x} error {:#x} rsp {:#x} [rsp] {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r11 {:#x}",
+        data, t.error, t.rsp, top, t.rax, t.rcx, t.rdx, t.r8, t.r11
+    );
+    // Return addresses further up the stack: in a module, after a call.
+    {
+        let mut trail = alloc::string::String::new();
+        let mut found = 0;
+        let proc = crate::sched::process::PROCESSOR.try_lock().and_then(|p| p.get_active());
+        let linker = proc.as_ref().and_then(|p| p.linker.try_lock());
+        for i in 0..2048 {
+            if found == 40 || !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
+                break;
+            }
+            let v = unsafe { *((t.rsp + i * 8) as *const u64) };
+            let Some((name, offset)) = linker.as_ref().and_then(|l| l.as_ref()).and_then(|l| l.module_at(v)) else { continue };
+            if after_call(v) {
+                trail.push_str(&alloc::format!(" {}+{:#x}", name, offset));
+                found += 1;
+            }
+        }
+        crate::serial_println!("[EXCEPTION]   stack:{}", trail);
+        crate::serial_println!(
+            "[EXCEPTION]   rbx {:#x} rbp {:#x} rsi {:#x} rdi {:#x} r9 {:#x} r10 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
+            t.rbx, t.rbp, t.rsi, t.rdi, t.r9, t.r10, t.r12, t.r13, t.r14, t.r15
+        );
+        // The words at rsp as they are, for what the trail leaves out.
+        let mut raw = alloc::string::String::new();
+        for i in 0..24 {
+            if !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
+                break;
+            }
+            raw.push_str(&alloc::format!(" {:x}", unsafe { *((t.rsp + i * 8) as *const u64) }));
+        }
+        crate::serial_println!("[EXCEPTION]   raw:{}", raw);
+        if crate::mm::memory::user_ptr_ok(t.rip, 16) {
+            let code = unsafe { core::slice::from_raw_parts(t.rip as *const u8, 16) };
+            crate::serial_println!("[EXCEPTION]   code at rip: {:02x?}", code);
+        }
+    }
 }
 
 /// Windows grows a thread's stack as it's touched: its reservation runs from

@@ -822,13 +822,14 @@ deny   kernel.pagetable
 
 pub struct PolicyEngine {
     pub profiles:     Vec<AppPolicy>,
-    /// Per-process saved Security profile name (restored on mode switch back).
-    saved_profiles:   Vec<(u32, String)>,
+    /// The own sets of the processes elevated by Performance Mode (put
+    /// back when they leave it).
+    saved_caps:       Vec<(alloc::sync::Weak<crate::sched::process::Process>, crate::security::capability::CapabilitySet)>,
 }
 
 impl PolicyEngine {
     pub const fn new() -> Self {
-        Self { profiles: Vec::new(), saved_profiles: Vec::new() }
+        Self { profiles: Vec::new(), saved_caps: Vec::new() }
     }
 
     /// Register a named profile.
@@ -860,47 +861,59 @@ impl PolicyEngine {
         Ok(())
     }
 
-    /// Called when the system switches to Performance Mode.
-    /// Saves the current profile name and upgrades capabilities.
+    /// Performance Mode for `pid`: what the "performance" profile adds
+    /// (device access), on top of the program's own set. The bits a role
+    /// limits (security::mode::WIN32_BY_ROLE) are added only where the
+    /// program has them already: Performance Mode doesn't give a user what
+    /// their role doesn't. Its own set is kept to put back.
     pub fn on_performance_mode(&mut self, pid: u32) {
-        // Save current profile name for restoration.
-        if !self.saved_profiles.iter().any(|(p, _)| *p == pid) {
-            self.saved_profiles.push((pid, String::from("win32")));
-        }
-        let _ = self.apply_profile(pid, "performance");
-        // Also bump the revocation fence so old Security tokens expire.
+        use crate::sched::process::PROCESSOR;
+        let Some(proc) = PROCESSOR.lock().find(pid) else { return };
+        let Some(extra) = self.get("performance").map(|p| p.to_capability_set()) else { return };
+        self.saved_caps.retain(|(w, _)| w.strong_count() != 0);
+        let mut caps = proc.capabilities.lock();
+        let at = match self.saved_caps.iter().position(|(w, _)| w.as_ptr() == alloc::sync::Arc::as_ptr(&proc)) {
+            Some(i) => i,
+            None => {
+                self.saved_caps.push((alloc::sync::Arc::downgrade(&proc), caps.clone()));
+                self.saved_caps.len() - 1
+            }
+        };
+        let own = &self.saved_caps[at].1;
+        let limited = crate::security::mode::WIN32_BY_ROLE;
+        caps.permitted = own.permitted | (extra.permitted & !limited);
+        caps.effective = own.effective | (extra.effective & !limited & caps.permitted);
+        drop(caps);
+        // Old Security tokens expire.
         crate::security::capability::REVOCATION_TABLE.lock().bump_fence();
         println!("[POLICY] Performance Mode: capabilities elevated for pid={}", pid);
     }
 
-    /// Called when the system switches back to Security Mode.
+    /// `pid` leaves Performance Mode: its own set back, if it was elevated.
     pub fn on_security_mode(&mut self, pid: u32) {
-        let saved = self.saved_profiles.iter()
-            .find(|(p, _)| *p == pid)
-            .map(|(_, n)| n.clone())
-            .unwrap_or_else(|| String::from("win32"));
-        let _ = self.apply_profile(pid, &saved);
-        println!("[POLICY] Security Mode: capabilities restored for pid={} (profile='{}')", pid, saved);
+        self.saved_caps.retain(|(w, _)| w.strong_count() != 0);
+        let Some(i) = self.saved_caps.iter().position(|(w, _)| w.upgrade().is_some_and(|p| p.pid == pid)) else { return };
+        let (w, own) = self.saved_caps.swap_remove(i);
+        if let Some(proc) = w.upgrade() {
+            *proc.capabilities.lock() = own;
+            println!("[POLICY] Security Mode: capabilities restored for pid={}", pid);
+        }
     }
 
-    /// Hot-update: recompile a profile from text and re-apply to all processes using it.
+    /// The processes elevated now (those still running).
+    pub fn elevated(&self) -> Vec<u32> {
+        self.saved_caps.iter().filter_map(|(w, _)| w.upgrade()).map(|p| p.pid).collect()
+    }
+
+    /// Hot-update: recompile a profile from text and register it. Running
+    /// programs keep their sets (made from their role at their start, not
+    /// from a profile); one elevated later gets the new "performance".
     pub fn hot_update(&mut self, profile_text: &str) -> Result<usize, String> {
         let new_profile = PolicyCompiler::compile(profile_text)?;
         let name = new_profile.name.clone();
         self.register(new_profile);
-
-        // Re-apply to any process currently using this profile.
-        let affected: Vec<u32> = self.saved_profiles.iter()
-            .filter(|(_, n)| *n == name)
-            .map(|(pid, _)| *pid)
-            .collect();
-
-        let count = affected.len();
-        for pid in affected {
-            let _ = self.apply_profile(pid, &name);
-        }
-        println!("[POLICY] Hot-updated profile '{}', re-applied to {} process(es)", name, count);
-        Ok(count)
+        println!("[POLICY] Hot-updated profile '{}'", name);
+        Ok(0)
     }
 }
 

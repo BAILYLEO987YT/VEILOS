@@ -10,6 +10,7 @@
 
 mod exception;
 mod heap;
+mod registry;
 mod rtl;
 mod sec;
 mod thread;
@@ -97,7 +98,7 @@ syscall_stubs! {
     VeilClipSet, ZwVeilClipSet => sys::VEIL_CLIP_SET;
     VeilClipGet, ZwVeilClipGet => sys::VEIL_CLIP_GET;
     VeilReg, ZwVeilReg => sys::VEIL_REG;
-    VeilMapView, ZwVeilMapView => sys::VEIL_MAP_VIEW;
+    NtFlushVirtualMemory, ZwFlushVirtualMemory => sys::NT_FLUSH_VIRTUAL_MEMORY;
     VeilNameObject, ZwVeilNameObject => sys::VEIL_NAME_OBJECT;
     VeilOpenNamed, ZwVeilOpenNamed => sys::VEIL_OPEN_NAMED;
     VeilWaitAddress, ZwVeilWaitAddress => sys::VEIL_WAIT_ADDRESS;
@@ -105,7 +106,6 @@ syscall_stubs! {
     VeilPipe, ZwVeilPipe => sys::VEIL_PIPE;
     VeilMutex, ZwVeilMutex => sys::VEIL_MUTEX;
     VeilSysInfo, ZwVeilSysInfo => sys::VEIL_SYSINFO;
-    VeilUnmapView, ZwVeilUnmapView => sys::VEIL_UNMAP_VIEW;
     VeilUserCreateWindow, ZwVeilUserCreateWindow => sys::VEIL_USER_CREATE_WINDOW;
     VeilUserDestroyWindow, ZwVeilUserDestroyWindow => sys::VEIL_USER_DESTROY_WINDOW;
     VeilUserShowWindow, ZwVeilUserShowWindow => sys::VEIL_USER_SHOW_WINDOW;
@@ -119,6 +119,32 @@ syscall_stubs! {
     VeilUserQuery, ZwVeilUserQuery => sys::VEIL_USER_QUERY;
     VeilUserReply, ZwVeilUserReply => sys::VEIL_USER_REPLY;
     VeilUserDrop, ZwVeilUserDrop => sys::VEIL_USER_DROP;
+    VeilUserSecure, ZwVeilUserSecure => sys::VEIL_USER_SECURE;
+    VeilUserLook, ZwVeilUserLook => sys::VEIL_USER_LOOK;
+    VeilUserInfo, ZwVeilUserInfo => sys::VEIL_USER_INFO;
+    VeilUserSurface, ZwVeilUserSurface => sys::VEIL_USER_SURFACE;
+    VeilUserOpenSurface, ZwVeilUserOpenSurface => sys::VEIL_USER_OPEN_SURFACE;
+    VeilUserDrag, ZwVeilUserDrag => sys::VEIL_USER_DRAG;
+    VeilUserShape, ZwVeilUserShape => sys::VEIL_USER_SHAPE;
+    VeilUserAt, ZwVeilUserAt => sys::VEIL_USER_AT;
+    VeilUserCursor, ZwVeilUserCursor => sys::VEIL_USER_CURSOR;
+    VeilUserMouse, ZwVeilUserMouse => sys::VEIL_USER_MOUSE;
+    VeilUserRaw, ZwVeilUserRaw => sys::VEIL_USER_RAW;
+    VeilUserWait, ZwVeilUserWait => sys::VEIL_USER_WAIT;
+    VeilUserSent, ZwVeilUserSent => sys::VEIL_USER_SENT;
+    NtCreateJobObject, ZwCreateJobObject => sys::NT_CREATE_JOB_OBJECT;
+    NtOpenJobObject, ZwOpenJobObject => sys::NT_OPEN_JOB_OBJECT;
+    NtAssignProcessToJobObject, ZwAssignProcessToJobObject => sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT;
+    NtSetInformationJobObject, ZwSetInformationJobObject => sys::NT_SET_INFORMATION_JOB_OBJECT;
+    NtQueryInformationJobObject, ZwQueryInformationJobObject => sys::NT_QUERY_INFORMATION_JOB_OBJECT;
+    NtTerminateJobObject, ZwTerminateJobObject => sys::NT_TERMINATE_JOB_OBJECT;
+    VeilSetInformationThread, ZwVeilSetInformationThread => sys::NT_SET_INFORMATION_THREAD;
+    VeilSetInformationProcess, ZwVeilSetInformationProcess => sys::NT_SET_INFORMATION_PROCESS;
+    NtIsProcessInJob, ZwIsProcessInJob => sys::NT_IS_PROCESS_IN_JOB;
+    NtLockFile, ZwLockFile => sys::NT_LOCK_FILE;
+    NtUnlockFile, ZwUnlockFile => sys::NT_UNLOCK_FILE;
+    NtNotifyChangeDirectoryFile, ZwNotifyChangeDirectoryFile => sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE;
+    VeilUserLayer, ZwVeilUserLayer => sys::VEIL_USER_LAYER;
     VeilClipPublish, ZwVeilClipPublish => sys::VEIL_CLIP_PUBLISH;
     VeilClipFormats, ZwVeilClipFormats => sys::VEIL_CLIP_FORMATS;
     VeilClipRead, ZwVeilClipRead => sys::VEIL_CLIP_READ;
@@ -127,6 +153,20 @@ syscall_stubs! {
     VeilSound, ZwVeilSound => sys::VEIL_SOUND;
     VeilCred, ZwVeilCred => sys::VEIL_CRED;
     VeilD3dkmt, ZwVeilD3dkmt => sys::VEIL_D3DKMT;
+    VeilWinsta, ZwVeilWinsta => sys::VEIL_WINSTA;
+    VeilProcessInfo, ZwVeilProcessInfo => sys::VEIL_PROCESS_INFO;
+    NtOpenThread, ZwOpenThread => sys::NT_OPEN_THREAD;
+    NtQuerySection, ZwQuerySection => sys::NT_QUERY_SECTION;
+    NtCreateIoCompletion, ZwCreateIoCompletion => sys::NT_CREATE_IO_COMPLETION;
+    NtSetIoCompletion, ZwSetIoCompletion => sys::NT_SET_IO_COMPLETION;
+    NtRemoveIoCompletionEx, ZwRemoveIoCompletionEx => sys::NT_REMOVE_IO_COMPLETION_EX;
+    NtCancelIoFile, ZwCancelIoFile => sys::NT_CANCEL_IO_FILE;
+    NtCancelIoFileEx, ZwCancelIoFileEx => sys::NT_CANCEL_IO_FILE_EX;
+    NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile => sys::NT_CANCEL_SYNCHRONOUS_IO_FILE;
+    NtFsControlFile, ZwFsControlFile => sys::NT_FS_CONTROL_FILE;
+    VeilIoDone, ZwVeilIoDone => sys::VEIL_IO_DONE;
+    VeilToken, ZwVeilToken => sys::VEIL_TOKEN;
+    NtCompareObjects, ZwCompareObjects => sys::NT_COMPARE_OBJECTS;
 }
 
 #[unsafe(naked)]
@@ -189,13 +229,27 @@ pub unsafe extern "system" fn ZwFreeVirtualMemory(_process: u64, _base: *mut usi
 pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
     match s {
         status::SUCCESS => 0,                   // ERROR_SUCCESS
-        status::TIMEOUT => 258,                 // WAIT_TIMEOUT
+        status::TIMEOUT => 1460,                // ERROR_TIMEOUT
         status::DISK_FULL => 112,               // ERROR_DISK_FULL
+        status::SECTION_TOO_BIG => 8,           // ERROR_NOT_ENOUGH_MEMORY
+        status::SECTION_PROTECTION => 87,       // ERROR_INVALID_PARAMETER
+        status::MAPPED_FILE_SIZE_ZERO => 1006,  // ERROR_FILE_INVALID
+        status::NOT_MAPPED_DATA => 487,         // ERROR_INVALID_ADDRESS
+        status::USER_MAPPED_FILE => 1224,       // ERROR_USER_MAPPED_FILE
         s if s == 0xC000_00D4u32 as NtStatus => 17,  // STATUS_NOT_SAME_DEVICE
-        s if s == 0xC000_00ACu32 as NtStatus => 231, // STATUS_PIPE_NOT_AVAILABLE: ERROR_PIPE_BUSY
-        s if s == 0xC000_00B3u32 as NtStatus => 536, // STATUS_PIPE_LISTENING
-        s if s == 0xC000_00B2u32 as NtStatus => 535, // STATUS_PIPE_CONNECTED
-        s if s == 0xC000_00B5u32 as NtStatus => 121, // STATUS_IO_TIMEOUT: ERROR_SEM_TIMEOUT
+        status::PIPE_NOT_AVAILABLE | status::INSTANCE_NOT_AVAILABLE | status::PIPE_BUSY => 231, // ERROR_PIPE_BUSY
+        status::CONNECTION_RESET => 64,         // ERROR_NETNAME_DELETED
+        status::CONNECTION_REFUSED => 1225,     // ERROR_CONNECTION_REFUSED
+        status::NETWORK_UNREACHABLE => 1231,    // ERROR_NETWORK_UNREACHABLE
+        status::INVALID_CONNECTION => 1229,     // ERROR_CONNECTION_INVALID
+        status::PIPE_LISTENING => 536,          // ERROR_PIPE_LISTENING
+        status::PIPE_CONNECTED => 535,          // ERROR_PIPE_CONNECTED
+        status::PIPE_DISCONNECTED => 233,       // ERROR_PIPE_NOT_CONNECTED
+        status::PIPE_CLOSING | status::PIPE_EMPTY => 232, // ERROR_NO_DATA
+        status::INVALID_PIPE_STATE | status::INVALID_READ_MODE => 230, // ERROR_BAD_PIPE
+        status::IO_TIMEOUT => 121,              // ERROR_SEM_TIMEOUT
+        status::INSUFFICIENT_RESOURCES => 1450, // ERROR_NO_SYSTEM_RESOURCES
+        status::ABANDONED_WAIT_0 => 735,        // ERROR_ABANDONED_WAIT_0
         s if s == 0xC000_0046u32 as NtStatus => 288, // STATUS_MUTANT_NOT_OWNED: ERROR_NOT_OWNER
         s if s == 0xC000_0120u32 as NtStatus => 995, // STATUS_CANCELLED: ERROR_OPERATION_ABORTED
         s if s == 0xC000_0604u32 as NtStatus => 1655, // STATUS_DYNAMIC_CODE_BLOCKED (W^X)
@@ -207,6 +261,16 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::NOT_IMPLEMENTED => 1,           // ERROR_INVALID_FUNCTION
         s if s == 0xC000_0010u32 as NtStatus => 1,   // STATUS_INVALID_DEVICE_REQUEST (a driver refused the IOCTL)
         s if s == 0x8000_0005u32 as NtStatus => 234, // STATUS_BUFFER_OVERFLOW: ERROR_MORE_DATA
+        s if s == 0xC000_000Bu32 as NtStatus => 87,  // STATUS_INVALID_CID (no such thread)
+        s if s == 0xC000_0098u32 as NtStatus => 1006, // STATUS_FILE_INVALID
+        s if s == 0xC000_017Cu32 as NtStatus => 1018, // STATUS_KEY_DELETED
+        // Virtual memory: STATUS_CONFLICTING_ADDRESSES, STATUS_NOT_COMMITTED,
+        // STATUS_FREE_VM_NOT_AT_BASE, STATUS_MEMORY_NOT_ALLOCATED: ERROR_INVALID_ADDRESS
+        s if [0xC000_0018u32, 0xC000_002D, 0xC000_009F, 0xC000_00A0].contains(&(s as u32)) => 487,
+        // STATUS_UNABLE_TO_FREE_VM, STATUS_INVALID_PAGE_PROTECTION: ERROR_INVALID_PARAMETER
+        s if [0xC000_001Au32, 0xC000_0045].contains(&(s as u32)) => 87,
+        s if s == 0xC000_0061u32 as NtStatus => 1314, // STATUS_PRIVILEGE_NOT_HELD
+        s if s == 0xC000_012Du32 as NtStatus => 1455, // STATUS_COMMITMENT_LIMIT
         status::INVALID_INFO_CLASS => 87,       // ERROR_INVALID_PARAMETER
         status::INVALID_HANDLE => 6,            // ERROR_INVALID_HANDLE
         status::OBJECT_TYPE_MISMATCH => 6,      // ERROR_INVALID_HANDLE
@@ -227,6 +291,16 @@ pub extern "system" fn RtlNtStatusToDosError(s: NtStatus) -> u32 {
         status::PROCEDURE_NOT_FOUND => 127,     // ERROR_PROC_NOT_FOUND
         status::PIPE_BROKEN => 109,             // ERROR_BROKEN_PIPE
         status::INVALID_IMAGE_FORMAT => 193,    // ERROR_BAD_EXE_FORMAT
+        status::INFO_LENGTH_MISMATCH => 24,     // ERROR_BAD_LENGTH
+        status::NOT_SUPPORTED => 50,            // ERROR_NOT_SUPPORTED
+        status::QUOTA_EXCEEDED => 1816,         // ERROR_NOT_ENOUGH_QUOTA
+        status::PROCESS_IS_TERMINATING => 5,    // ERROR_ACCESS_DENIED
+        status::SHARING_VIOLATION => 32,        // ERROR_SHARING_VIOLATION
+        status::FILE_LOCK_CONFLICT | status::LOCK_NOT_GRANTED => 33, // ERROR_LOCK_VIOLATION
+        status::DELETE_PENDING => 5,            // ERROR_ACCESS_DENIED
+        status::RANGE_NOT_LOCKED => 158,        // ERROR_NOT_LOCKED
+        status::INVALID_LOCK_RANGE => 307,      // ERROR_INVALID_LOCK_RANGE
+        status::NOTIFY_ENUM_DIR => 1022,        // ERROR_NOTIFY_ENUM_DIR
         status::PENDING => 997,                 // ERROR_IO_PENDING
         _ => 317,                               // ERROR_MR_MID_NOT_FOUND
     }
@@ -290,6 +364,22 @@ pub extern "system" fn RtlValidateHeap(_heap: *mut Heap, _flags: u32, _p: *mut u
     1
 }
 
+/// The process heap.
+pub(crate) fn process_heap() -> *mut Heap {
+    unsafe { *((*(teb().add(layout::TEB_PEB) as *const *mut u8)).add(layout::PEB_PROCESS_HEAP) as *const *mut Heap) }
+}
+
+/// RtlGetProcessHeaps(count, heaps*): how many heaps the process has, and as
+/// many of them as fit.
+#[no_mangle]
+pub unsafe extern "system" fn RtlGetProcessHeaps(count: u32, heaps: *mut *mut Heap) -> u32 {
+    Heap::each(|i, h| {
+        if i < count {
+            unsafe { *heaps.add(i as usize) = h };
+        }
+    })
+}
+
 /// This thread's TEB.
 fn teb() -> *mut u8 {
     let t: *mut u8;
@@ -307,6 +397,10 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
             *(peb.add(layout::PEB_PROCESS_HEAP) as *mut *mut Heap) = Heap::create(0);
             // PEB.FastPebLock: ntdll's own, as on Windows (sec.rs).
             *(peb.add(0x38) as *mut *mut u8) = sec::fast_peb_lock();
+            // PEB.LoaderLock, held until the startup routine is done with the
+            // DllMains (LdrVeilStartupDone).
+            *(peb.add(0x110) as *mut *mut u8) = thread::loader_lock();
+            sec::RtlEnterCriticalSection(thread::loader_lock());
         }
     }
     1

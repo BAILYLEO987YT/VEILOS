@@ -9,7 +9,6 @@ use crate::util::{wstr, WBuf};
 use crate::{check, fail, Bool, Handle};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 
@@ -203,7 +202,7 @@ const COPY_CHUNK: usize = 64 * 1024;
 
 #[no_mangle]
 pub unsafe extern "system" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: Bool) -> Bool {
-    let src = unsafe { crate::file::CreateFileW(from, 0x8000_0000, 1, 0, 3, 0, 0) };
+    let src = unsafe { crate::file::CreateFileW(from, 0x8000_0000, 7, 0, 3, 0, 0) };
     if src == crate::INVALID_HANDLE_VALUE {
         return 0;
     }
@@ -252,7 +251,6 @@ const MOVEFILE_REPLACE_EXISTING: u32 = 1;
 const MOVEFILE_COPY_ALLOWED: u32 = 2;
 const STATUS_NOT_SAME_DEVICE: NtStatus = 0xC000_00D4u32 as NtStatus;
 
-/// No rename in the file system yet: a file moves by copy and delete.
 #[no_mangle]
 pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> Bool {
     let attrs = unsafe { crate::file::GetFileAttributesW(from) };
@@ -713,20 +711,8 @@ pub extern "system" fn GetFileSecurityW(_name: *const u16, _info: u32, _sd: *mut
 }
 
 #[no_mangle]
-pub extern "system" fn GetSecurityDescriptorOwner(_sd: *const u8, _owner: *mut usize, _defaulted: *mut Bool) -> Bool {
-    crate::SetLastError(ERROR_NOT_SUPPORTED);
-    0
-}
-
-#[no_mangle]
 pub extern "system" fn RevertToSelf() -> Bool {
     1
-}
-
-#[no_mangle]
-pub extern "system" fn OpenThread(_access: u32, _inherit: Bool, _tid: u32) -> Handle {
-    crate::SetLastError(ERROR_ACCESS_DENIED);
-    0
 }
 
 /// Every process is in the one processor group, group 0.

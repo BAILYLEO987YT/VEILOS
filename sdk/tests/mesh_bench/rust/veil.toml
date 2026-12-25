@@ -1,0 +1,8 @@
+# mesh_bench: times work done here against work shared with paired nodes
+# (NATIVE_ABI_DESIGN.md §5), as MESH_OFFLOAD_POLICY allows.
+name = "mesh_bench"
+id = "org.veilos.tests.mesh_bench"
+version = "1.0"
+abi = "1.3"
+abilities = ["crew", "mesh"]
+placement = "default"

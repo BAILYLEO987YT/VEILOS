@@ -5,7 +5,7 @@
 //! streams (src/nt/sound.rs), one per open waveOut device and one for
 //! PlaySound. The kernel takes 8- or 16-bit PCM, mono or stereo, at any rate
 //! from 1 to 192 kHz; other PCM (24/32-bit, float, more channels) is
-//! converted first (`sndrt`'s `fmt.rs`, shared with WASAPI and DirectSound). There is one output device and no input.
+//! converted here first (`fmt.rs`). There is one output device and no input.
 
 #![no_std]
 
@@ -14,7 +14,7 @@ extern crate alloc;
 #[path = "../../dllrt.rs"]
 mod dllrt;
 
-use sndrt::fmt;
+mod fmt;
 mod play;
 mod wave;
 
@@ -180,6 +180,13 @@ no_device! {
     midiOutGetDevCapsA(a, b, c) => MMSYSERR_BADDEVICEID;
     midiOutGetDevCapsW(a, b, c) => MMSYSERR_BADDEVICEID;
     midiInOpen(a, b, c, d, e) => MMSYSERR_BADDEVICEID;
+    midiInGetDevCapsW(a, b, c) => MMSYSERR_BADDEVICEID;
+    midiInClose(a) => MMSYSERR_INVALHANDLE;
+    midiInStart(a) => MMSYSERR_INVALHANDLE;
+    midiInReset(a) => MMSYSERR_INVALHANDLE;
+    midiInAddBuffer(a, b, c) => MMSYSERR_INVALHANDLE;
+    midiInPrepareHeader(a, b, c) => MMSYSERR_INVALHANDLE;
+    midiInUnprepareHeader(a, b, c) => MMSYSERR_INVALHANDLE;
     auxGetDevCapsA(a, b, c) => MMSYSERR_BADDEVICEID;
     auxGetDevCapsW(a, b, c) => MMSYSERR_BADDEVICEID;
     mixerOpen(a, b, c, d, e) => MMSYSERR_BADDEVICEID;

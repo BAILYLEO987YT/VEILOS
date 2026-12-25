@@ -127,6 +127,11 @@ pub fn init_cpu(bsp: bool) {
     }
 }
 
+/// The base (non-turbo) clock in MHz, from MSR_PLATFORM_INFO (0 if unknown).
+pub fn base_mhz() -> u32 {
+    BASE_MHZ.load(Ordering::Relaxed)
+}
+
 /// One line on speed and idle.
 pub fn summary() -> alloc::string::String {
     let hint = MWAIT_HINT.load(Ordering::Relaxed);

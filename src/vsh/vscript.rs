@@ -170,6 +170,10 @@ impl Host for KernelHost {
     /// deadlock against the engine lock the way the old long-held VFS lock
     /// could.
     fn read_file(&mut self, path: &str) -> Result<String, String> {
+        if let Some(text) = crate::sys::recovery::builtin_file(path) {
+            return Ok(text);
+        }
+        may_read(path)?;
         let bytes = match crate::fs::vfs::VFS.read_file(path) {
             Ok(b) => b,
             Err(_) => return Err(format!("cannot read '{}'", path)),
@@ -184,6 +188,16 @@ impl Host for KernelHost {
 // =====================================================================
 // -----| `set NAME = value` system settings |-----
 // =====================================================================
+
+/// A script reaches files as the signed-in user (with nobody signed in,
+/// the system: /config.vsh).
+fn may_read(path: &str) -> Result<(), String> {
+    if crate::security::access::user_may_quiet(path, crate::security::access::Op::Read) {
+        Ok(())
+    } else {
+        Err(format!("'{}': permission denied", path))
+    }
+}
 
 fn want_str<'a>(name: &str, v: &'a VValue) -> Result<&'a str, String> {
     match v {
@@ -248,11 +262,13 @@ fn apply_system_setting(name: &str, v: &VValue) -> Result<(), String> {
         }
         "DESKTOP_DIR" => {
             let s = want_str(name, v)?;
+            may_read(s)?;
             crate::gui::desktop::DESKTOP_BG.lock().set_desktop_dir(s);
             Ok(())
         }
         "WALLPAPER_PATH" => {
             let s = want_str(name, v)?;
+            may_read(s)?;
             let shown = {
                 let mut bg = crate::gui::desktop::DESKTOP_BG.lock();
                 bg.set_wallpaper(s);
@@ -402,6 +418,77 @@ fn palette_slot<'a>(p: &'a mut ColorPalette, key: &str) -> Option<&'a mut Color>
     }
 }
 
+/// Bumped each time the system theme changes (`set THEME`, a shell started or
+/// stopped): app windows (native/ui.rs) take the new one on their next frame.
+pub static THEME_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn theme_changed() {
+    THEME_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
+/// An app's `set APP_THEME = {...}` (native/ui.rs): each key must be one of
+/// the theme contract's, with a value of its type. `high_contrast` is the
+/// system's alone.
+pub fn check_app_theme_key(k: &str, v: &VValue) -> Result<(), String> {
+    let mut p = ColorPalette::veil();
+    if palette_slot(&mut p, k).is_some() || k == "surface_sunken" || k == "on_accent" {
+        return theme_color(k, v).map(|_| ());
+    }
+    match k {
+        "border_radius" => want_int("APP_THEME[border_radius]", v, 0, 64).map(|_| ()),
+        "font_family" => want_str("APP_THEME[font_family]", v).map(|_| ()),
+        "font_size" => want_int("APP_THEME[font_size]", v, 4, 128).map(|_| ()),
+        "high_contrast" => Err(String::from("high_contrast is the system's setting, not an app's")),
+        _ => Err(format!("'{}' is not a theme key", k)),
+    }
+}
+
+/// `base` with the colours an app's theme (checked keys) gives: what its
+/// window's frame is drawn in. None if it gives none.
+pub fn palette_with(base: ColorPalette, theme: &BTreeMap<String, VValue>) -> Option<ColorPalette> {
+    let mut p = base;
+    let mut any = false;
+    for (k, v) in theme {
+        if let (Some(slot), Ok(c)) = (palette_slot(&mut p, k), theme_color(k, v)) {
+            *slot = c;
+            any = true;
+        }
+    }
+    any.then_some(p)
+}
+
+/// The system theme as a THEME object with the contract's keys, made from
+/// the palette in use: for app windows when no script has set THEME.
+pub fn theme_object_from_palette() -> BTreeMap<String, VValue> {
+    let (p, radius) = {
+        let t = ACTIVE_THEME.lock();
+        (t.palette, t.corner_radius)
+    };
+    let c = |c: Color| VValue::Color(crate::vsh::vsh_lang::Rgba { r: c.r, g: c.g, b: c.b, a: 255 });
+    let mut o = BTreeMap::new();
+    o.insert(String::from("background"), c(p.background));
+    o.insert(String::from("foreground"), c(p.text_primary));
+    o.insert(String::from("foreground_dim"), c(p.text_secondary));
+    o.insert(String::from("text_disabled"), c(p.text_disabled));
+    o.insert(String::from("accent"), c(p.accent));
+    o.insert(String::from("accent_hover"), c(p.accent_hover));
+    o.insert(String::from("accent_press"), c(p.accent_press));
+    o.insert(String::from("on_accent"), c(Color { r: 255, g: 255, b: 255 }));
+    o.insert(String::from("danger"), c(p.danger));
+    o.insert(String::from("warning"), c(p.warning));
+    o.insert(String::from("success"), c(p.success));
+    o.insert(String::from("border"), c(p.border));
+    o.insert(String::from("surface_raised"), c(p.surface));
+    o.insert(String::from("surface_sunken"), c(p.background));
+    o.insert(String::from("titlebar"), c(p.titlebar));
+    o.insert(String::from("titlebar_text"), c(p.titlebar_text));
+    o.insert(String::from("selection"), c(p.selection));
+    o.insert(String::from("border_radius"), VValue::Integer(radius as i64));
+    o.insert(String::from("font_family"), VValue::String(String::from("default")));
+    o.insert(String::from("font_size"), VValue::Integer(14));
+    o
+}
+
 /// Validate the whole THEME object first, then apply it. A theme replaces the
 /// palette (unspecified colors come from the Veil palette, as before), so a
 /// bad object changes nothing.
@@ -450,5 +537,6 @@ fn apply_theme_object(obj: &BTreeMap<String, VValue>) -> Result<(), String> {
     crate::gui::text::set_ui_font(&family, size_px as u32);
     crate::gui::gui_toolkit::set_high_contrast(if high_contrast { Some(&p) } else { None });
     crate::gui::desktop::DESKTOP_WM.lock().z_order_dirty = true;
+    theme_changed();
     Ok(())
 }

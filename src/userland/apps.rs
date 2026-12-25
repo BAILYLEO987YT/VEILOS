@@ -167,12 +167,16 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
             let details = crate::userland::log_viewer::owns(id)
                 && crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock().is_some_and(|mut lv| lv.wheel_details(rect, x, y, by));
             let _ = details
+                || crate::userland::pdf_viewer::wheel(id, wheel)
                 || wheel_in(&FILE_MANAGER_POOL, id, rect, by)
                 || wheel_in(&TEXT_EDITOR_POOL, id, rect, by)
                 || wheel_in(&TERMINAL_POOL, id, rect, by)
                 || wheel_in(&CLIPBOARD_VIEWER_POOL, id, rect, by)
                 || wheel_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, by)
-                || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by);
+                || wheel_in(&crate::userland::music_player::MUSIC_POOL, id, rect, by)
+                || wheel_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, by)
+                || wheel_in(&crate::userland::installer::INSTALLER_POOL, id, rect, by);
         }
     }
     drag_in(&FILE_MANAGER_POOL, y, left);
@@ -211,7 +215,13 @@ pub fn scroll_pointer(x: i32, y: i32, left: bool, wheel: i32) {
     }
     drag_in(&CLIPBOARD_VIEWER_POOL, y, left);
     drag_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, y, left);
+    drag_in(&crate::userland::music_player::MUSIC_POOL, y, left);
+    crate::userland::music_player::drag(x, left);
+    drag_in(&crate::userland::pdf_viewer::PDF_POOL, y, left);
+    crate::userland::pdf_viewer::drag(x, y, left);
     drag_in(&crate::userland::task_manager::TASK_MANAGER_POOL, y, left);
+    drag_in(&crate::userland::installer::INSTALLER_POOL, y, left);
+    drag_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, y, left);
 }
 
 /// A click in a window's content: true if a scroll bar took it.
@@ -222,7 +232,11 @@ pub fn scroll_bar_click(id: u32, x: i32, y: i32) -> bool {
         || click_in(&TERMINAL_POOL, id, rect, x, y)
         || click_in(&CLIPBOARD_VIEWER_POOL, id, rect, x, y)
         || click_in(&crate::userland::log_viewer::LOG_VIEWER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::music_player::MUSIC_POOL, id, rect, x, y)
+        || click_in(&crate::userland::pdf_viewer::PDF_POOL, id, rect, x, y)
         || click_in(&crate::userland::task_manager::TASK_MANAGER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::installer::INSTALLER_POOL, id, rect, x, y)
+        || click_in(&crate::userland::zip_viewer::ZIP_VIEWER_POOL, id, rect, x, y)
 }
 
 pub use crate::userland::text_editor::TextEditorState;
@@ -337,9 +351,7 @@ pub fn ask_editor_to_save(id: u32) {
     if asked_now {
         let mut wm = DESKTOP_WM.lock();
         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-            if w.state == crate::gui::desktop::WindowState::Minimized {
-                w.state = crate::gui::desktop::WindowState::Normal;
-            }
+            w.unminimize();
             w.dirty = true;
         }
         wm.focus(id);
@@ -379,6 +391,12 @@ pub fn pointer_over_text(id: u32, rect: Rect, x: i32, y: i32) -> Option<bool> {
     }
     if crate::userland::log_viewer::owns(id) {
         return Some(crate::userland::log_viewer::LOG_VIEWER_POOL[0].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+        return Some(crate::userland::pdf_viewer::PDF_POOL[idx].try_lock()?.over_text(rect, x, y));
+    }
+    if let Some(zip) = crate::userland::zip_viewer::of(id) {
+        return Some(zip.try_lock()?.over_text(rect, x, y));
     }
     if let Some(idx) = fm_slot_for_window(id) {
         let fm = FILE_MANAGER_POOL[idx].try_lock()?;
@@ -441,7 +459,10 @@ impl MediaViewer {
     pub fn prepare(&mut self) {
         let upper = self.path.to_uppercase();
         if upper.ends_with(".GIF") {
-            if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&self.media_data) {
+            if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&self.media_data, crate::mm::allocator::heap_size() / 16) {
+                if !decoded.complete {
+                    crate::serial_println!("[MEDIA] {}: only its first {} frames fit in memory", self.path, decoded.frames.len());
+                }
                 self.frame_count = decoded.frames.len() as u32;
                 self.is_animated = self.frame_count > 1;
                 if self.is_animated {
@@ -1507,6 +1528,68 @@ fn refresh_file_managers_at(dir: &str, except: Option<usize>) {
     }
 }
 
+/// Folders that changed, still to be read again (`refresh_changed`).
+static STALE: Mutex<(Vec<String>, bool)> = Mutex::new((Vec::new(), false));
+
+/// Read again what shows a folder something changed in (a program, the
+/// terminal or another PC saved a file there): the File Managers and the
+/// desktop. At most twice a second, and never while someone is in the middle
+/// of something there: rows would move under the mouse. True: draw again.
+pub fn refresh_changed(button_down: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    use crate::arch::interrupts::TICKS;
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const EVERY_MS: u64 = 500;
+    const DOUBLE_CLICK_MS: u64 = 600;
+    let now = TICKS.load(Ordering::Relaxed);
+    if button_down || now.saturating_sub(LAST.load(Ordering::Relaxed)) < EVERY_MS {
+        return false;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let mut stale = STALE.lock();
+    let (new, more) = crate::fs::vfs::take_changed();
+    stale.1 |= more;
+    for d in new {
+        if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(&d)) { stale.0.push(d); }
+    }
+    if stale.0.is_empty() && !stale.1 { return false; }
+    let (dirs, all) = core::mem::take(&mut *stale);
+    let changed = |dir: &str| {
+        let dir = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
+        all || dirs.iter().any(|d| d.eq_ignore_ascii_case(dir))
+    };
+    let mut shown = false;
+    let mut later = |dir: &str| if !stale.0.iter().any(|s| s.eq_ignore_ascii_case(dir)) { stale.0.push(String::from(dir)) };
+    match crate::gui::desktop::DESKTOP_BG.try_lock() {
+        Some(mut bg) => {
+            let dir = bg.get_desktop_dir();
+            if changed(&dir) {
+                if bg.rename.is_some() || bg.panel.is_some() || now.saturating_sub(bg.selected_at) < DOUBLE_CLICK_MS {
+                    later(&dir);
+                } else {
+                    bg.reload();
+                    shown = true;
+                }
+            }
+        }
+        None => dirs.iter().for_each(|d| later(d)),
+    }
+    for slot in FILE_MANAGER_POOL.iter() {
+        let Some(mut fm) = slot.try_lock() else {
+            dirs.iter().for_each(|d| later(d));
+            continue;
+        };
+        if fm.window_id == 0 || fm.in_bin() || !changed(&fm.cwd) { continue; }
+        if fm.modal() || fm.thumb_grab.is_some() || now.saturating_sub(fm.last_click_ms) < DOUBLE_CLICK_MS {
+            later(&fm.cwd);
+        } else {
+            fm.refresh();
+            shown = true;
+        }
+    }
+    shown
+}
+
 const FM_ROW_H: i32 = 22;
 const FM_ADDRESS_H: u32 = 28;
 const FM_STATUS_H: u32 = 20;
@@ -1651,7 +1734,7 @@ pub const LABEL_LINE_H: i32 = 15;
 
 /// A size for the list's Size column: KB from 1 KB, as Explorer shows it,
 /// MB and GB with a decimal under 10.
-fn list_size(n: u64) -> String {
+pub(crate) fn list_size(n: u64) -> String {
     const K: u64 = 1024;
     if n < K { return alloc::format!("{} B", n); }
     if n < K * K { return alloc::format!("{} KB", (n + K - 1) / K); }
@@ -2905,9 +2988,13 @@ impl FileManagerState {
             if single.is_some_and(|i| crate::gui::open_with::can_choose(&self.entry_path(i))) {
                 items.push(item("Open with...", A::OpenWith, true));
             }
+            if let Some(i) = single {
+                items.extend(crate::gui::open_with::mode_item(&self.entry_path(i)));
+            }
             if let Some(i) = single.filter(|&i| !self.entries[i].is_dir && crate::gui::personal::is_wallpaper(&self.entries[i].name)) {
                 items.push(item("Set as wallpaper", A::SetWallpaper(self.entry_path(i)), true));
             }
+            items.extend(crate::gui::archive_ops::menu_items(&paths));
             items.push(item("Cut", A::Cut, may_delete));
             items.push(item("Copy", A::Copy, true));
             if let Some(i) = single.filter(|&i| self.entries[i].is_dir) {
@@ -3401,8 +3488,20 @@ pub fn open_file_absolute(path: &str, name: &str) {
 /// command line; `label` names it in the notifications. A console program
 /// gets a terminal window for its output. False if it couldn't start.
 pub fn run_program(exe: &str, args: &str, label: &str) -> bool {
+    run_program_in(exe, args, label, None)
+}
+
+/// The same, held in `mode` (Open in Security/Performance Mode); None: in
+/// the system's mode. Performance Mode needs the right to enter it.
+pub fn run_program_in(exe: &str, args: &str, label: &str, mode: Option<crate::security::policy::PolicyMode>) -> bool {
+    if mode == Some(crate::security::policy::PolicyMode::Performance) {
+        if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+            notify(NotifCategory::Warning, "Couldn't start", &alloc::format!("{} in Performance Mode: {}", label, e));
+            return false;
+        }
+    }
     let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-    match crate::exec::loader::load_and_spawn_pe_with_args(exe, args, &mut frame_allocator) {
+    match crate::exec::loader::load_and_spawn_pe_in(exe, args, mode, &mut frame_allocator) {
         Ok(process) => {
             notify(NotifCategory::Success, "Started", label);
             // A console program's window: its output appears here. The
@@ -3652,14 +3751,22 @@ impl TerminalEmulator {
     /// RUN: start a Windows program. A console program runs in this
     /// terminal (its output appears here, typed lines go to it); a GUI
     /// program opens its own window.
-    fn run_program(&mut self, path: &str, args: &str) {
+    /// RUN [SECURITY|PERFORMANCE] path args: `mode` held in that mode (as
+    /// Open in Security/Performance Mode), else the system's.
+    fn run_program(&mut self, path: &str, args: &str, mode: Option<crate::security::policy::PolicyMode>) {
         if !crate::security::access::user_may(path, crate::security::access::Op::Read) {
             self.history.push(alloc::format!("ERROR: '{}': permission denied", path));
             return;
         }
+        if mode == Some(crate::security::policy::PolicyMode::Performance) {
+            if let Err(e) = crate::security::users::authorize(crate::security::users::Action::EnterPerformanceMode) {
+                self.history.push(alloc::format!("  RUN PERFORMANCE: {}", e));
+                return;
+            }
+        }
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut frame_allocator = crate::mm::memory::GlobalFrameAllocator;
-        match crate::exec::loader::load_and_spawn_pe_with_args(path, args, &mut frame_allocator) {
+        match crate::exec::loader::load_and_spawn_pe_in(path, args, mode, &mut frame_allocator) {
             Ok(process) => match &process.console {
                 // It hasn't run yet (it's queued on the executor this runs
                 // on), so nothing it writes is missed.
@@ -3969,7 +4076,9 @@ impl TerminalEmulator {
 
     pub fn tick(&mut self, ms: u64) {
         // A DRIVER LOAD finished in the background (terminal.rs).
-        let done = crate::task::terminal::take_driver_output();
+        let mut done = crate::task::terminal::take_driver_output();
+        // A PKG INFO or INSTALL finished (native/package.rs).
+        done.extend(crate::native::package::take_lines());
         if !done.is_empty() {
             self.history.extend(done);
             TERMINAL_OUTPUT.store(true, core::sync::atomic::Ordering::Release);
@@ -4169,9 +4278,19 @@ impl TerminalEmulator {
                 self.history.push(alloc::format!("> {}", echo));
                 if first == "RUN" && cmd.len() > 4 {
                     // As typed: arguments keep their case.
-                    let rest = String::from(self.input_buf.trim()[4..].trim());
+                    let mut rest = String::from(self.input_buf.trim()[4..].trim());
+                    // RUN SECURITY|PERFORMANCE path: held in that mode.
+                    use crate::security::policy::PolicyMode;
+                    let mut mode = None;
+                    for (word, m) in [("SECURITY", PolicyMode::Security), ("PERFORMANCE", PolicyMode::Performance)] {
+                        let first = rest.split_whitespace().next().unwrap_or("");
+                        if first.eq_ignore_ascii_case(word) && rest.len() > word.len() {
+                            mode = Some(m);
+                            rest = String::from(rest[word.len()..].trim());
+                        }
+                    }
                     let (path, args) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
-                    self.run_program(&path.to_ascii_lowercase(), args.trim());
+                    self.run_program(&path.to_ascii_lowercase(), args.trim(), mode);
                 } else {
                     crate::task::terminal::execute_command_pub(&cmd, &mut self.history);
                 }
@@ -4946,10 +5065,15 @@ impl AppLauncher {
                         notify(NotifCategory::Info, "Profiler", if state { "Started" } else { "Stopped" });
                     }
                     "Packages" => {
-                        let reg = crate::userland::pkgmgr::PACKAGE_REGISTRY.lock();
-                        let n   = reg.list_installed().len();
-                        drop(reg);
-                        notify(NotifCategory::Info, "Packages", &alloc::format!("{} installed", n));
+                        match crate::native::package::list() {
+                            Ok(l) => {
+                                let n = l.iter().filter(|r| r.installed).count();
+                                notify(NotifCategory::Info, "Packages", &alloc::format!("{} app(s) installed for you", n));
+                            }
+                            Err(e) => {
+                                notify(NotifCategory::Info, "Packages", &e);
+                            }
+                        }
                     }
                     "Clipboard" => {
                         open_clipboard_viewer(200, 150, 400, 500, 0);
@@ -5164,14 +5288,144 @@ pub fn clipboard_viewer_slot_for_window(id: u32) -> Option<usize> {
 // -----| Mesh Manager |-----
 // =====================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshButton {
+    Scan,
+    Pair,
+    Disconnect,
+    /// The selected node's role.
+    Role(crate::net::distributed::NodeType),
+    /// This PC's MESH SHARE and MESH GAIN, a step at a time.
+    Share,
+    Gain,
+}
+
+impl MeshButton {
+    fn label(self) -> alloc::string::String {
+        use crate::sched::scheduler::OffloadPolicy;
+        match self {
+            Self::Scan => "Scan".into(),
+            Self::Pair => "Pair".into(),
+            Self::Disconnect => "Disconnect".into(),
+            Self::Role(r) => alloc::format!("Set {:?}", r),
+            Self::Share => match crate::net::mesh_kernel::policy() {
+                OffloadPolicy::Ask => "Share: ask".into(),
+                OffloadPolicy::Always => "Share: all".into(),
+                OffloadPolicy::Disabled => "Share: off".into(),
+            },
+            Self::Gain => match crate::net::mesh_config::gain() {
+                0 => "Gain: any".into(),
+                g => alloc::format!("Gain: {}%", g),
+            },
+        }
+    }
+}
+
 pub struct MeshManagerState {
     pub window_id: u32,
+    /// The node the buttons act on; None is this PC.
     pub selected_node: Option<crate::net::distributed::NodeId>,
 }
 
 impl MeshManagerState {
     pub const fn new() -> Self {
         Self { window_id: 0, selected_node: None }
+    }
+
+    /// The sidebar's buttons, for painting and for clicks.
+    fn buttons(cx: i32, cy: i32) -> [(Rect, MeshButton); 10] {
+        use crate::net::distributed::NodeType;
+        let all = [
+            MeshButton::Scan,
+            MeshButton::Pair,
+            MeshButton::Disconnect,
+            MeshButton::Role(NodeType::Compute),
+            MeshButton::Role(NodeType::Storage),
+            MeshButton::Role(NodeType::Delegate),
+            MeshButton::Role(NodeType::Tenant),
+            MeshButton::Role(NodeType::Controller),
+            MeshButton::Share,
+            MeshButton::Gain,
+        ];
+        let mut i = 0;
+        all.map(|b| {
+            i += 1;
+            // (The two settings beside the nodes, so a tiled window's height
+            // is enough.)
+            if i > 8 {
+                (Rect::new(cx + 380, cy + 36 + (i - 9) * 34, 110, 24), b)
+            } else {
+                (Rect::new(cx + 5, cy + 10 + (i - 1) * 34, 110, 24), b)
+            }
+        })
+    }
+
+    fn press(&mut self, b: MeshButton) {
+        use crate::net::distributed::NODE_MESH;
+        use crate::sched::scheduler::OffloadPolicy;
+        if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain) {
+            if let Err(e) = crate::net::mesh_pair::may_manage() {
+                notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't change that: {}.", e));
+                return;
+            }
+        }
+        match b {
+            MeshButton::Scan => {
+                let mesh = NODE_MESH.lock();
+                let count = mesh.peer_count();
+                mesh.search_cluster();
+                drop(mesh);
+                notify(NotifCategory::Info, "Mesh", &alloc::format!("Scanning... {} peers known", count));
+            }
+            MeshButton::Pair => {
+                // Pair with the selected node (net/mesh_pair.rs): both machines
+                // then show a code (gui/pair_dialog.rs).
+                let node = self.selected_node.and_then(|id| NODE_MESH.lock().peers.get(&id).map(|n| (n.ip, n.identity.map(|k| k.dh))));
+                match node {
+                    None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
+                    Some((ip, key)) => {
+                        if let Err(e) = crate::net::mesh_pair::start(ip, key) {
+                            notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
+                        }
+                    }
+                }
+            }
+            MeshButton::Disconnect => match self.selected_node {
+                Some(target) => {
+                    NODE_MESH.lock().send_cluster_disconnect(&target);
+                    notify(NotifCategory::Info, "Mesh", "Disconnect sent.");
+                }
+                None => { notify(NotifCategory::Warning, "Mesh", "Select another node first."); }
+            },
+            // The rules (who may change what, and that a Controller is
+            // always left) are change_role's.
+            MeshButton::Role(role) => {
+                let r = NODE_MESH.lock().change_role(self.selected_node, role);
+                match r {
+                    Ok(m) => notify(NotifCategory::Info, "Mesh", &m),
+                    Err(e) => notify(NotifCategory::Warning, "Mesh", &e),
+                };
+            }
+            MeshButton::Share => {
+                let next = match crate::net::mesh_kernel::policy() {
+                    OffloadPolicy::Ask => OffloadPolicy::Always,
+                    OffloadPolicy::Always => OffloadPolicy::Disabled,
+                    OffloadPolicy::Disabled => OffloadPolicy::Ask,
+                };
+                notify(NotifCategory::Info, "Mesh", crate::task::terminal::set_mesh_share(next));
+            }
+            MeshButton::Gain => {
+                let next = match crate::net::mesh_config::gain() {
+                    0..=9 => 10,
+                    10..=19 => 20,
+                    20..=29 => 30,
+                    30..=49 => 50,
+                    50..=99 => 100,
+                    _ => 0,
+                };
+                notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_gain(next));
+            }
+        }
     }
 
     pub fn paint(&self) {
@@ -5194,38 +5448,27 @@ impl MeshManagerState {
         r.fill_rect(Rect::new(cx, cy, sb_w as u32, ch), p.surface);
         r.stroke_rect(Rect::new(cx, cy, sb_w as u32, ch), p.border);
 
-        // Buttons
-        let btn_scan = Rect::new(cx + 10, cy + 10, 100, 24);
-        r.fill_rect(btn_scan, p.accent);
-        r.draw_text("Scan", btn_scan.x + (btn_scan.w as i32 - r.text_width("Scan")) / 2, btn_scan.y + 8, p.text_primary);
-
-        let btn_disc = Rect::new(cx + 10, cy + 44, 100, 24);
-        r.fill_rect(btn_disc, p.accent);
-        r.draw_text("Disconnect", btn_disc.x + (btn_disc.w as i32 - r.text_width("Disconnect")) / 2, btn_disc.y + 8, p.text_primary);
-
-        let btn_type_c = Rect::new(cx + 10, cy + 78, 100, 24);
-        r.fill_rect(btn_type_c, p.accent);
-        r.draw_text("Set Compute", btn_type_c.x + (btn_type_c.w as i32 - r.text_width("Set Compute")) / 2, btn_type_c.y + 8, p.text_primary);
-
-        let btn_type_s = Rect::new(cx + 10, cy + 112, 100, 24);
-        r.fill_rect(btn_type_s, p.accent);
-        r.draw_text("Set Storage", btn_type_s.x + (btn_type_s.w as i32 - r.text_width("Set Storage")) / 2, btn_type_s.y + 8, p.text_primary);
-
-        let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
-        r.fill_rect(btn_type_d, p.accent);
-        r.draw_text("Set Delegate", btn_type_d.x + (btn_type_d.w as i32 - r.text_width("Set Delegate")) / 2, btn_type_d.y + 8, p.text_primary);
-
-        let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
-        r.fill_rect(btn_type_ctrl, p.accent);
-        r.draw_text("Promote me", btn_type_ctrl.x + (btn_type_ctrl.w as i32 - r.text_width("Promote me")) / 2, btn_type_ctrl.y + 8, p.text_primary);
-
-        let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
-        r.fill_rect(btn_type_t, p.accent);
-        r.draw_text("Set Tenant", btn_type_t.x + (btn_type_t.w as i32 - r.text_width("Set Tenant")) / 2, btn_type_t.y + 8, p.text_primary);
-
-        let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
-        let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
-        r.draw_text(mode_str, cx + 10, cy + 244, p.text_secondary);
+        // Buttons. Those that can't act on the selected node are dimmed.
+        let (mine, controller, target) = {
+            let mesh = crate::net::distributed::NODE_MESH.lock();
+            let target = match self.selected_node {
+                None => alloc::string::String::from("This PC"),
+                Some(id) => mesh.peers.get(&id).map(|p| p.hostname.clone()).unwrap_or_else(|| alloc::string::String::from("(gone)")),
+            };
+            (self.selected_node.is_none(), mesh.local_type == crate::net::distributed::NodeType::Controller, target)
+        };
+        for (rect, b) in Self::buttons(cx, cy) {
+            let on = match b {
+                MeshButton::Role(_) => mine || controller,
+                MeshButton::Pair | MeshButton::Disconnect => !mine,
+                _ => true,
+            };
+            let label = b.label();
+            r.fill_rect(rect, if on { p.accent } else { p.background });
+            r.draw_text(&label, rect.x + (rect.w as i32 - r.text_width(&label)) / 2, rect.y + 8, if on { p.text_primary } else { p.text_secondary });
+        }
+        r.draw_text("Acting on:", cx + 10, cy + 286, p.text_secondary);
+        r.draw_text(&target, cx + 10, cy + 302, p.text_primary);
 
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
@@ -5237,25 +5480,17 @@ impl MeshManagerState {
         
         // Draw Local Node
         let l_id = mesh.local_id.to_hex();
-        let local_type_str = match mesh.local_type {
-            crate::net::distributed::NodeType::Delegate => "Delegate",
-            crate::net::distributed::NodeType::Compute  => "Compute",
-            crate::net::distributed::NodeType::Offload  => "Offload",
-            crate::net::distributed::NodeType::Storage  => "Storage",
-            crate::net::distributed::NodeType::Controller => "Controller",
-            crate::net::distributed::NodeType::Hub      => "Hub",
-            crate::net::distributed::NodeType::Tenant   => "Tenant",
-            crate::net::distributed::NodeType::Unknown  => "Unknown",
-        };
-        r.fill_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.surface);
-        r.stroke_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.border);
-        r.draw_text(&alloc::format!("Local: {}", local_type_str), mc_x + 15, mc_y + 45, p.text_primary);
-        r.draw_text(&l_id, mc_x + 15, mc_y + 60, p.text_secondary);
+        let lr = Rect::new(mc_x + 10, mc_y + 36, 240, 50);
+        r.fill_rect(lr, if self.selected_node.is_none() { p.selection } else { p.surface });
+        r.stroke_rect(lr, p.border);
+        r.draw_text(&alloc::format!("This PC: {:?}", mesh.local_type), lr.x + 5, lr.y + 5, p.text_primary);
+        r.draw_text(&mesh.hostname, lr.x + 5, lr.y + 20, p.text_secondary);
+        r.draw_text(&l_id, lr.x + 5, lr.y + 35, p.text_secondary);
 
         // Draw Peers
         let mut py = mc_y + 100;
         for (id, peer) in mesh.peers.iter() {
-            let pr = Rect::new(mc_x + 10, py, 200, 50);
+            let pr = Rect::new(mc_x + 10, py, 240, 50);
             
             // Highlight selected
             if Some(*id) == self.selected_node {
@@ -5265,20 +5500,11 @@ impl MeshManagerState {
             }
             r.stroke_rect(pr, p.border);
 
-            let type_str = match peer.node_type {
-                crate::net::distributed::NodeType::Delegate => "Delegate",
-                crate::net::distributed::NodeType::Compute  => "Compute",
-                crate::net::distributed::NodeType::Offload  => "Offload",
-                crate::net::distributed::NodeType::Storage  => "Storage",
-                crate::net::distributed::NodeType::Controller => "Controller",
-                crate::net::distributed::NodeType::Hub      => "Hub",
-                crate::net::distributed::NodeType::Tenant   => "Tenant",
-                crate::net::distributed::NodeType::Unknown  => "Unknown",
-            };
-
-            r.draw_text(type_str, pr.x + 5, pr.y + 5, p.text_primary);
-            r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 20, p.text_secondary);
-            r.draw_text(&alloc::format!("Caps: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
+            r.draw_text(&alloc::format!("{:?}", peer.node_type), pr.x + 5, pr.y + 5, p.text_primary);
+            let (trust, tc) = if peer.paired { ("paired", p.success) } else { ("not paired", p.warning) };
+            r.draw_text(trust, pr.x + pr.w as i32 - r.text_width(trust) - 5, pr.y + 5, tc);
+            r.draw_text(&peer.hostname, pr.x + 5, pr.y + 20, p.text_primary);
+            r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 35, p.text_secondary);
             
             py += 60;
         }
@@ -5291,98 +5517,8 @@ impl MeshManagerState {
         let cy = win.rect.y + 36;
         drop(wm);
 
-        let btn_scan = Rect::new(cx + 10, cy + 10, 100, 24);
-        let btn_disc = Rect::new(cx + 10, cy + 44, 100, 24);
-        let btn_type_c = Rect::new(cx + 10, cy + 78, 100, 24);
-        let btn_type_s = Rect::new(cx + 10, cy + 112, 100, 24);
-        let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
-        let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
-        let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
-
-        if btn_scan.contains(mx, my) {
-            let count = crate::net::distributed::NODE_MESH.lock().peer_count();
-            crate::net::distributed::NODE_MESH.lock().search_cluster();
-            notify(NotifCategory::Info, "Mesh", &alloc::format!("Scanning... {} peers known", count));
-            return;
-        }
-
-        if btn_disc.contains(mx, my) {
-            if let Some(target) = self.selected_node {
-                crate::net::distributed::NODE_MESH.lock().send_cluster_disconnect(&target);
-                notify(NotifCategory::Info, "Mesh", "Disconnect sent.");
-            } else {
-                notify(NotifCategory::Warning, "Mesh", "No node selected.");
-            }
-            return;
-        }
-
-        // Role change buttons. Behavior depends on our own current role:
-        //  - Controller: acts on the selected peer, via the existing
-        //    request/confirm flow (the peer must accept).
-        //  - Anyone else: acts on ourselves immediately (no confirmation
-        //    needed — it's your own role), regardless of what's selected.
-        //    A non-Controller can never target another node's role directly;
-        //    the only lever it has over the Controller role specifically is
-        //    REQUEST PROMOTION below.
-        let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
-
-        if btn_type_c.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Compute);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Compute");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Compute);
-                notify(NotifCategory::Success, "Mesh", "You are now Compute");
-            }
-            return;
-        }
-        if btn_type_s.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Storage);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Storage");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Storage);
-                notify(NotifCategory::Success, "Mesh", "You are now Storage");
-            }
-            return;
-        }
-        if btn_type_d.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Delegate);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Delegate");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Delegate);
-                notify(NotifCategory::Success, "Mesh", "You are now Delegate");
-            }
-            return;
-        }
-
-        // REQUEST PROMOTION — always self-directed. This is the only way a
-        // non-Controller node can ever change who holds the Controller role;
-        // there is deliberately no "SET CONTROLLER" that targets some other
-        // selected peer, since that would let a controlled node dethrone the
-        // controller in favor of a third node with nobody left in charge.
-        if btn_type_ctrl.contains(mx, my) {
-            crate::net::distributed::NODE_MESH.lock().send_promotion_request();
-            return;
-        }
-
-        if btn_type_t.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Tenant);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Tenant");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Tenant);
-                notify(NotifCategory::Success, "Mesh", "You are now Tenant");
-            }
+        if let Some((_, b)) = Self::buttons(cx, cy).into_iter().find(|(r, _)| r.contains(mx, my)) {
+            self.press(b);
             return;
         }
 
@@ -5391,10 +5527,14 @@ impl MeshManagerState {
         let mc_x = cx + sb_w;
         let mc_y = cy;
         
+        if Rect::new(mc_x + 10, mc_y + 36, 240, 50).contains(mx, my) {
+            self.selected_node = None;
+            return;
+        }
         let mesh = crate::net::distributed::NODE_MESH.lock();
         let mut py = mc_y + 100;
         for (id, _) in mesh.peers.iter() {
-            let pr = Rect::new(mc_x + 10, py, 200, 50);
+            let pr = Rect::new(mc_x + 10, py, 240, 50);
             if pr.contains(mx, my) {
                 self.selected_node = Some(*id);
                 return;
@@ -5449,6 +5589,9 @@ pub fn init() {
 /// Load and execute /config.vsh, then fire the 'start' event.
 /// Called exactly once from gui_refresh_task() after the VFS is mounted.
 pub fn load_config_vsh() {
+    if crate::sys::recovery::safe_mode() {
+        return crate::sys::recovery::start_safe_shell();
+    }
     let config_bytes = crate::fs::vfs::VFS.read_file("/config.vsh");
     match config_bytes {
         Ok(bytes) => {

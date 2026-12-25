@@ -8,176 +8,84 @@
 //! typed in or selected (the Text Editor's text, a terminal, a File
 //! Manager's address and rename boxes), and the arrow everywhere else.
 //!
-//! Windows programs' own pointers (SetCursor) aren't shown: user32 keeps
-//! the one set without telling the kernel, so over a program's window the
-//! pointer is the arrow (and its frame's resize arrows).
+//! Over a Windows program's window it's the one the program chose
+//! (SetCursor): a standard one, a picture of its own, or none.
 //!
 //! Runs in the GUI task.
 
-use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::gui::desktop::WindowHit;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum Shape {
-    Arrow,
-    IBeam,
-    /// Left-right, up-down, and the two diagonals.
-    SizeWE,
-    SizeNS,
-    SizeNWSE,
-    SizeNESW,
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use nt_abi::cursors::{self, Picture};
+use spin::Mutex;
+
+/// A program's own picture for the pointer (SetCursor).
+pub struct Image {
+    pub w: i32,
+    pub h: i32,
+    pub hot: (i32, i32),
+    /// 0xAARRGGBB, straight alpha.
+    pub argb: Vec<u32>,
 }
 
-impl Shape {
-    fn from_u8(v: u8) -> Shape {
-        match v {
-            1 => Shape::IBeam,
-            2 => Shape::SizeWE,
-            3 => Shape::SizeNS,
-            4 => Shape::SizeNWSE,
-            5 => Shape::SizeNESW,
-            _ => Shape::Arrow,
+#[derive(Clone)]
+pub enum Look {
+    /// One of `nt_abi::cursors`' pictures.
+    Standard(u16),
+    Image(Arc<Image>),
+    /// Hidden, as a program has it over its window while it plays.
+    Hidden,
+}
+
+impl Look {
+    fn same(&self, other: &Look) -> bool {
+        match (self, other) {
+            (Look::Standard(a), Look::Standard(b)) => a == b,
+            (Look::Image(a), Look::Image(b)) => Arc::ptr_eq(a, b),
+            (Look::Hidden, Look::Hidden) => true,
+            _ => false,
         }
     }
 
-    /// The pointer over a window's frame there.
-    fn for_hit(hit: WindowHit) -> Option<Shape> {
-        Some(match hit {
-            WindowHit::ResizeLeft | WindowHit::ResizeRight => Shape::SizeWE,
-            WindowHit::ResizeTop | WindowHit::ResizeBottom => Shape::SizeNS,
-            WindowHit::ResizeTopLeft | WindowHit::ResizeBottomRight => Shape::SizeNWSE,
-            WindowHit::ResizeTopRight | WindowHit::ResizeBottomLeft => Shape::SizeNESW,
-            _ => return None,
-        })
-    }
-}
-
-// -----| the pictures |-----
-//
-// `X` is black, `o` white, a space shows what's under the pointer. Each
-// has the point that is the pointer's position (its hot spot).
-
-const ARROW: &[&str] = &[
-    "X           ",
-    "XX          ",
-    "XoX         ",
-    "XooX        ",
-    "XoooX       ",
-    "XooooX      ",
-    "XoooooX     ",
-    "XooooooX    ",
-    "XoooooooX   ",
-    "XooooooooX  ",
-    "XoooooooooX ",
-    "XooooooXXXXX",
-    "XoooXooX    ",
-    "XooXXooX    ",
-    "XoX  XooX   ",
-    "XX   XooX   ",
-    "X     XooX  ",
-    "      XooX  ",
-    "       XX   ",
-];
-
-const IBEAM: &[&str] = &[
-    "XXXX XXXX",
-    "XoooXoooX",
-    "XXXXoXXXX",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "   XoX   ",
-    "XXXXoXXXX",
-    "XoooXoooX",
-    "XXXX XXXX",
-];
-
-/// Left-right; up-down is the same turned.
-const SIZE_WE: &[&str] = &[
-    "    X           X    ",
-    "   XX           XX   ",
-    "  XoX           XoX  ",
-    " XooXXXXXXXXXXXXXooX ",
-    "XoooooooooooooooooooX",
-    " XooXXXXXXXXXXXXXooX ",
-    "  XoX           XoX  ",
-    "   XX           XX   ",
-    "    X           X    ",
-];
-
-/// Top-left to bottom-right; the other diagonal is the same mirrored.
-const SIZE_NWSE: &[&str] = &[
-    "XXXXXXX      ",
-    "XoooooX      ",
-    "XooooXX      ",
-    "XoooXX       ",
-    "XooXoXX      ",
-    "XoXXXoXX     ",
-    "XXX XXoXX XXX",
-    "     XXoXXXoX",
-    "      XXoXooX",
-    "       XXoooX",
-    "      XXooooX",
-    "      XoooooX",
-    "      XXXXXXX",
-];
-
-struct Picture {
-    rows: &'static [&'static str],
-    /// The hot spot, in the picture as drawn.
-    hot: (i32, i32),
-    /// Drawn turned a quarter (rows become columns), or mirrored.
-    turned: bool,
-    mirrored: bool,
-}
-
-impl Picture {
-    fn of(shape: Shape) -> Picture {
-        let p = |rows, hot, turned, mirrored| Picture { rows, hot, turned, mirrored };
-        match shape {
-            Shape::Arrow => p(ARROW, (0, 0), false, false),
-            Shape::IBeam => p(IBEAM, (4, 8), false, false),
-            Shape::SizeWE => p(SIZE_WE, (10, 4), false, false),
-            Shape::SizeNS => p(SIZE_WE, (4, 10), true, false),
-            Shape::SizeNWSE => p(SIZE_NWSE, (6, 6), false, false),
-            Shape::SizeNESW => p(SIZE_NWSE, (6, 6), false, true),
-        }
-    }
-
-    fn size(&self) -> (i32, i32) {
-        let w = self.rows.iter().map(|r| r.len()).max().unwrap_or(0) as i32;
-        let h = self.rows.len() as i32;
-        if self.turned { (h, w) } else { (w, h) }
-    }
-
-    /// The colour at (x, y) of the picture as drawn; None where it's clear.
-    fn at(&self, x: i32, y: i32) -> Option<u32> {
-        let (w, _) = self.size();
-        let x = if self.mirrored { w - 1 - x } else { x };
-        let (col, row) = if self.turned { (y, x) } else { (x, y) };
-        match self.rows.get(row as usize)?.as_bytes().get(col as usize)? {
-            b'X' => Some(0x00_00_00),
-            b'o' => Some(0xFF_FF_FF),
-            _ => None,
+    /// Its size and hot spot.
+    fn size(&self) -> ((i32, i32), (i32, i32)) {
+        match self {
+            Look::Standard(id) => Picture::of(*id).map_or(((0, 0), (0, 0)), |p| (p.size(), p.hot)),
+            Look::Image(i) => ((i.w, i.h), i.hot),
+            Look::Hidden => ((0, 0), (0, 0)),
         }
     }
 }
 
-static SHAPE: AtomicU8 = AtomicU8::new(Shape::Arrow as u8);
+const ARROW: Look = Look::Standard(cursors::ARROW_ID);
+
+/// The pointer over a window's frame there.
+fn for_hit(hit: WindowHit) -> Option<Look> {
+    Some(Look::Standard(match hit {
+        WindowHit::ResizeLeft | WindowHit::ResizeRight => cursors::SIZE_WE_ID,
+        WindowHit::ResizeTop | WindowHit::ResizeBottom => cursors::SIZE_NS_ID,
+        WindowHit::ResizeTopLeft | WindowHit::ResizeBottomRight => cursors::SIZE_NWSE_ID,
+        WindowHit::ResizeTopRight | WindowHit::ResizeBottomLeft => cursors::SIZE_NESW_ID,
+        _ => return None,
+    }))
+}
+
+static LOOK: Mutex<Look> = Mutex::new(ARROW);
+/// A program chose another: it's worked out again without a move.
+static CHOSEN: AtomicBool = AtomicBool::new(false);
 /// Where it was last drawn: x, y, width, height (width 0: nowhere).
 static DRAWN: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
 
-pub fn shape() -> Shape {
-    Shape::from_u8(SHAPE.load(Ordering::Relaxed))
+pub fn chosen() {
+    CHOSEN.store(true, Ordering::Release);
+}
+
+/// Whether one was, since last asked.
+pub fn take_chosen() -> bool {
+    CHOSEN.swap(false, Ordering::AcqRel)
 }
 
 /// The area the pointer was last drawn over (x, y, w, h), on the desktop
@@ -200,12 +108,39 @@ pub fn erase() {
 /// displays: as big as the rest there (the scale, the magnifier: each
 /// picture pixel `z` x `z` of the display's).
 pub fn draw(x: usize, y: usize) {
-    let pic = Picture::of(shape());
-    let (w, h) = pic.size();
+    let look = LOOK.lock().clone();
+    let ((w, h), hot) = look.size();
     // Where it covers, on the desktop: what `erase` puts back.
-    let (lx, ly) = (x as i32 - pic.hot.0, y as i32 - pic.hot.1);
+    let (lx, ly) = (x as i32 - hot.0, y as i32 - hot.1);
     for (i, v) in [lx, ly, w, h].into_iter().enumerate() {
         DRAWN[i].store(v, Ordering::Relaxed);
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    // Its pixels, blended with what's there (the back buffer never has the
+    // pointer).
+    let picture = if let Look::Standard(id) = &look { Picture::of(*id) } else { None };
+    let mut pixels: Vec<Option<u32>> = Vec::with_capacity((w * h) as usize);
+    let under = match &look {
+        Look::Image(i) if i.argb.iter().any(|p| !matches!(p >> 24, 0 | 255)) => crate::gui::ui::shown_at(lx, ly, w, h),
+        _ => None,
+    };
+    for i in 0..(w * h) as usize {
+        pixels.push(match &look {
+            Look::Image(image) => match (image.argb[i], under.as_ref()) {
+                (p, _) if p >> 24 == 255 => Some(p & 0xFF_FFFF),
+                (p, _) if p >> 24 == 0 => None,
+                (p, Some(under)) => {
+                    let a = p >> 24;
+                    let mix = |s: u32| ((p >> s & 0xFF) * a + (under[i] >> s & 0xFF) * (255 - a)) / 255;
+                    Some(mix(16) << 16 | mix(8) << 8 | mix(0))
+                }
+                // What's under it can't be had now.
+                (p, None) => (p >> 24 >= 128).then_some(p & 0xFF_FFFF),
+            },
+            _ => picture.as_ref().and_then(|p| p.at(i as i32 % w, i as i32 / w)),
+        });
     }
     for head in crate::gfx::graphics::HEADS.lock().iter() {
         let fb = &head.fb;
@@ -227,7 +162,7 @@ pub fn draw(x: usize, y: usize) {
         }
         for py in y0..y1 {
             for px in x0..x1 {
-                if let Some(c) = pic.at((px - ox) / k, (py - oy) / k) {
+                if let Some(c) = pixels[((py - oy) / k * w + (px - ox) / k) as usize] {
                     let off = py as usize * fb.stride + px as usize;
                     unsafe { *((fb.base_addr + off as u64 * 4) as *mut u32) = c; }
                 }
@@ -242,26 +177,37 @@ pub fn draw(x: usize, y: usize) {
 /// Work out the shape for the pointer at (x, y). True if it changed (it
 /// is to be drawn again even if the pointer didn't move).
 pub fn update(x: i32, y: i32) -> bool {
-    let Some(s) = shape_at(x, y) else { return false };
-    SHAPE.swap(s as u8, Ordering::Relaxed) != s as u8
+    let Some(new) = look_at(x, y) else { return false };
+    let mut look = LOOK.lock();
+    let changed = !look.same(&new);
+    *look = new;
+    changed
 }
 
 /// None: something it depends on is busy right now (the shape stays).
-fn shape_at(x: i32, y: i32) -> Option<Shape> {
+fn look_at(x: i32, y: i32) -> Option<Look> {
     use crate::gui::desktop::{DesktopPhase, DESKTOP_PHASE, DESKTOP_WM, NOTIF_SYS, CONTEXT_MENU};
     if DesktopPhase::from_u8(DESKTOP_PHASE.load(Ordering::Acquire)) != DesktopPhase::Desktop {
-        return Some(Shape::Arrow);
+        return Some(ARROW);
+    }
+    // A DirectInput program has the mouse to itself.
+    if crate::nt::raw_input::mouse_kept() {
+        return Some(Look::Hidden);
     }
     let wm = DESKTOP_WM.try_lock()?;
     // Resizing: the resize arrows wherever the pointer goes; moving a
     // window: the arrow.
     if wm.resizing_id.is_some() {
-        return Some(Shape::for_hit(wm.resize_hit).unwrap_or(Shape::Arrow));
+        return Some(for_hit(wm.resize_hit).unwrap_or(ARROW));
     }
     if wm.dragging_id.is_some() {
-        return Some(Shape::Arrow);
+        return Some(ARROW);
     }
     drop(wm);
+    // A button held down in a program's window: its pointer, wherever it goes.
+    if let Some(look) = crate::nt::user::pointer_held()? {
+        return Some(look);
+    }
     // What is above the windows: menus, questions, the shell's taskbar and
     // menus, the notifications.
     if CONTEXT_MENU.try_lock()?.visible
@@ -272,10 +218,10 @@ fn shape_at(x: i32, y: i32) -> Option<Shape> {
         || crate::gui::search::contains(x, y)
         || crate::vsh::shell::over(x, y)?
     {
-        return Some(Shape::Arrow);
+        return Some(ARROW);
     }
     if !crate::gui::notif_center::is_open() && NOTIF_SYS.try_lock()?.over_toast(x, y) {
-        return Some(Shape::Arrow);
+        return Some(ARROW);
     }
     // The window on top there.
     let (id, rect, hit) = {
@@ -284,16 +230,19 @@ fn shape_at(x: i32, y: i32) -> Option<Shape> {
             WindowHit::None => None,
             hit => Some((w.id, w.rect.clone(), hit)),
         }) else {
-            return Some(Shape::Arrow);
+            return Some(ARROW);
         };
         (id, rect, hit)
     };
-    if let Some(s) = Shape::for_hit(hit) {
+    if let Some(s) = for_hit(hit) {
         return Some(s);
     }
     if hit != WindowHit::Content {
-        return Some(Shape::Arrow);
+        return Some(ARROW);
+    }
+    if let Some(look) = crate::nt::user::pointer_over(id)? {
+        return Some(look);
     }
     let text = crate::userland::apps::pointer_over_text(id, rect, x, y)?;
-    Some(if text { Shape::IBeam } else { Shape::Arrow })
+    Some(if text { Look::Standard(cursors::IBEAM_ID) } else { ARROW })
 }

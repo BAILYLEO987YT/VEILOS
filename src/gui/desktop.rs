@@ -95,9 +95,11 @@ fn button_this_poll(left: bool, held: bool, last: bool) -> (bool, bool) {
     }
 }
 static LAST_RMB: AtomicBool = AtomicBool::new(false);
+/// The left button was let go and the window manager hasn't heard yet.
+static RELEASED: AtomicBool = AtomicBool::new(false);
 
-/// Screen brightness, 0-100 (the Quick Settings slider). With no backlight to
-/// drive, below 100 the picture is dimmed on its way to the screen
+/// Screen brightness, 0-100 (the Quick Settings slider). It sets a laptop's
+/// backlight (gfx/backlight.rs); with none to drive, below 100 the picture is dimmed on its way to the screen
 /// (`ui::commit_dirty_rect`), never below 10%.
 pub static BRIGHTNESS: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(100);
 static LAST_MX: AtomicU32  = AtomicU32::new(0);
@@ -185,16 +187,117 @@ pub struct DesktopWindow {
     /// The built-in app it's a window of ("terminal"), whose last place
     /// the next one opens at (gui::window_places); empty for others.
     pub app: &'static str,
+    /// Its frame's colours, when not the theme's (a native app's
+    /// APP_THEME, native/ui.rs).
+    pub palette: Option<crate::gui::gui_toolkit::ColorPalette>,
+    /// Its outline (gui::shape): a rectangle, rounded corners or a mask. A
+    /// maximized window is a rectangle whatever this is (effective_shape).
+    pub shape: crate::gui::shape::WindowShape,
+    /// No title bar, border or buttons from the desktop: the window's
+    /// content is all of it, and draws its own (a native app's
+    /// WINDOW_FRAME = "none" or "script", or a Windows program whose client
+    /// area takes in its title bar, as browsers' do). Unlike `frameless`, it is an
+    /// ordinary window otherwise: a taskbar button, focus, Alt+F4, resizing
+    /// from its edges.
+    pub scripted_frame: bool,
+    /// Minimized (or hidden): it was maximized, and is again after.
+    was_maximized: bool,
 }
 
+/// Moves each time a window is minimized, maximized or brought back: whoever
+/// has to hear of it (nt/user.rs) looks when it has.
+pub static STATE_CHANGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 impl DesktopWindow {
+    fn change_state(&mut self, to: WindowState) {
+        self.state = to;
+        self.dirty = true;
+        STATE_CHANGES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        crate::sched::futex::wake(crate::nt::io::key_of(&STATE_CHANGES), u32::MAX);
+    }
+
+    pub fn minimize(&mut self) {
+        if self.state != WindowState::Minimized {
+            self.was_maximized = self.state == WindowState::Maximized;
+            self.change_state(WindowState::Minimized);
+        }
+    }
+
+    /// Back from minimized or hidden, as it was before.
+    pub fn unminimize(&mut self) {
+        if self.state == WindowState::Minimized {
+            self.change_state(WindowState::Normal);
+            if core::mem::take(&mut self.was_maximized) {
+                self.rect = maximized_rect(display_of(&self.rect));
+                self.change_state(WindowState::Maximized);
+            }
+        }
+    }
+
+    pub fn maximize(&mut self) {
+        self.unminimize();
+        if self.state == WindowState::Normal {
+            self.saved_rect = self.rect;
+            // The display it's on, not all of them.
+            self.rect = maximized_rect(display_of(&self.rect));
+            self.change_state(WindowState::Maximized);
+        }
+    }
+
+    /// Back to its own size and place, from minimized or maximized.
+    pub fn restore(&mut self) {
+        self.unminimize();
+        if self.state == WindowState::Maximized {
+            self.rect = self.saved_rect;
+            self.change_state(WindowState::Normal);
+        }
+    }
+
+    /// Its own place, whatever it's at now.
+    pub fn normal_rect(&self) -> Rect {
+        if self.state == WindowState::Maximized || self.was_maximized { self.saved_rect } else { self.rect }
+    }
+
     pub fn new(id: u32, title: &str, x: i32, y: i32, w: u32, h: u32, pid: u32) -> Self {
         let rect = Rect::new(x, y, w, h);
         Self {
             id, title: String::from(title), rect, saved_rect: rect,
             state: WindowState::Normal, z_order: 0, resizable: true,
             owner_pid: pid, root: None, dirty: true, frameless: false, taskbar: true, app: "",
+            palette: None,
+            shape: crate::gui::shape::WindowShape::Rect,
+            scripted_frame: false,
+            was_maximized: false,
         }
+    }
+
+    /// Where its content goes: inside the border and below the title bar,
+    /// or all of it for a frameless window or one that draws its own frame.
+    pub fn content_rect(&self) -> Rect {
+        if self.frameless || self.scripted_frame {
+            return self.rect;
+        }
+        let title_h = ACTIVE_THEME.lock().titlebar_height;
+        Rect::new(self.rect.x + 1, self.rect.y + title_h as i32, self.rect.w.saturating_sub(2), self.rect.h.saturating_sub(title_h))
+    }
+
+    /// The shape it's drawn and hit-tested with, if it isn't a rectangle: a
+    /// maximized window fills its display edge to edge, as a rectangle.
+    pub fn effective_shape(&self) -> Option<&crate::gui::shape::WindowShape> {
+        if self.frameless || self.state == WindowState::Maximized || self.shape.is_rect() {
+            None
+        } else {
+            Some(&self.shape)
+        }
+    }
+
+    /// How much of its own height stays on screen when it's dragged, so it
+    /// can be grabbed again: the title bar, or for a window that draws its
+    /// own frame (whose drag areas are its own), up to the same height of
+    /// its top.
+    pub fn grip_height(&self) -> i32 {
+        let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+        if self.scripted_frame { title_h.min(self.rect.h as i32) } else { title_h }
     }
 
     pub fn set_content(&mut self, widget: Box<dyn Widget>) {
@@ -205,7 +308,7 @@ impl DesktopWindow {
     pub fn paint(&self, r: &Renderer) {
         if self.state == WindowState::Minimized { return; }
         let t = ACTIVE_THEME.lock();
-        let p = t.palette;
+        let p = self.palette.unwrap_or(t.palette);
         let title_h = t.titlebar_height;
         drop(t);
 
@@ -215,9 +318,24 @@ impl DesktopWindow {
             return;
         }
 
-        // Shadow
-        r.fill_rect(Rect::new(self.rect.x + 4, self.rect.y + 4, self.rect.w, self.rect.h),
-            Color { r: 0, g: 0, b: 0 });
+        // Shadow: a shaped window's is drawn in its shape, after it
+        // (gui::shape::composite, from paint_desktop).
+        let cut = crate::nt::user::has_shape(self.id);
+        let shaped = self.effective_shape().is_some() || cut;
+        if !shaped {
+            r.fill_rect(Rect::new(self.rect.x + 4, self.rect.y + 4, self.rect.w, self.rect.h),
+                Color { r: 0, g: 0, b: 0 });
+        }
+
+        // A window that draws its own frame: its content is all of it.
+        if self.scripted_frame {
+            if !cut {
+                r.fill_rect(self.rect, p.background);
+            }
+            crate::nt::user::set_content_rect(self.id, self.rect.x, self.rect.y, self.rect.w, self.rect.h);
+            if let Some(ref root) = self.root { root.paint(r); }
+            return;
+        }
 
         // Frame border
         r.stroke_rect(self.rect, p.border);
@@ -266,7 +384,8 @@ impl DesktopWindow {
             return WindowHit::None;
         }
         if self.frameless {
-            return if self.rect.contains(x, y) { WindowHit::Content } else { WindowHit::None };
+            let there = self.rect.contains(x, y) && crate::nt::user::takes_mouse(self.id, x, y);
+            return if there { WindowHit::Content } else { WindowHit::None };
         }
         if !self.rect.contains(x, y) {
             if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized {
@@ -290,6 +409,16 @@ impl DesktopWindow {
             }
             return WindowHit::None;
         }
+        // A point its shape doesn't cover (less than half of the pixel) isn't
+        // the window's: the click goes to what shows through there.
+        if let Some(shape) = self.effective_shape() {
+            if shape.coverage(x - self.rect.x, y - self.rect.y, self.rect.w, self.rect.h) < 128 {
+                return WindowHit::None;
+            }
+        }
+        if self.scripted_frame && !crate::nt::user::takes_mouse(self.id, x, y) {
+            return WindowHit::None;
+        }
         let t = ACTIVE_THEME.lock();
         let title_h = t.titlebar_height as i32;
         drop(t);
@@ -298,13 +427,16 @@ impl DesktopWindow {
         let max_x   = close_x - 26;
         let min_x   = max_x   - 26;
 
-        if y >= btn_y && y < btn_y + 20 {
+        // A window that draws its own frame has no buttons or title bar
+        // from the desktop (its scripts' elements are its own).
+        if !self.scripted_frame && y >= btn_y && y < btn_y + 20 {
             if x >= close_x && x < close_x + 20 { return WindowHit::Close; }
             if x >= max_x   && x < max_x + 20   { return WindowHit::MaximizeRestore; }
             if x >= min_x   && x < min_x + 20   { return WindowHit::Minimize; }
         }
 
-        if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized {
+        if self.resizable && self.state != WindowState::Minimized && self.state != WindowState::Maximized
+            && !crate::nt::user::keeps_pointer(self.id, x, y) {
             let margin = 6;
             let rx = self.rect.x;
             let ry = self.rect.y;
@@ -325,7 +457,7 @@ impl DesktopWindow {
             if near_bottom { return WindowHit::ResizeBottom; }
         }
 
-        if y >= self.rect.y && y < self.rect.y + title_h { return WindowHit::TitleBar; }
+        if !self.scripted_frame && y >= self.rect.y && y < self.rect.y + title_h { return WindowHit::TitleBar; }
         WindowHit::Content
     }
 }
@@ -455,6 +587,19 @@ pub fn displays_changed() {
         w.dirty = true;
     }
     wm.z_order_dirty = true;
+}
+
+/// Put window `w` in tile `t`: filling it, or, for a window of a fixed size
+/// (a masked one), its own size, centred in the tile (from its top left if
+/// it is bigger).
+fn place_in_tile(w: &mut DesktopWindow, t: Rect) {
+    if w.resizable {
+        w.rect = t;
+    } else {
+        w.rect.x = t.x + ((t.w as i32 - w.rect.w as i32) / 2).max(0);
+        w.rect.y = t.y + ((t.h as i32 - w.rect.h as i32) / 2).max(0);
+    }
+    w.dirty = true;
 }
 
 /// `r` on display `d`: smaller if it's bigger (when it may be resized),
@@ -732,9 +877,25 @@ impl DesktopWindowManager {
         let id = NEXT_WIN_ID.fetch_add(1, Ordering::Relaxed);
         let max_z = self.windows.iter().map(|w| w.z_order).max().unwrap_or(0);
         let mut win = DesktopWindow::new(id, title, x, y, w, h, pid);
-        win.z_order = max_z + 1;
-        self.windows.push(win);
-        self.focused_id = Some(id);
+        // While another program's password is being typed, a new window
+        // opens behind the one it's typed in, without the focus
+        // (security/secure_input.rs).
+        let focused_z = self.focused_id.and_then(|f| self.windows.iter().find(|w| w.id == f)).map(|w| w.z_order);
+        match focused_z {
+            Some(fz) if !crate::security::secure_input::may_take_focus(pid) => {
+                for w in self.windows.iter_mut().filter(|w| w.z_order >= fz) {
+                    w.z_order += 1;
+                }
+                win.z_order = fz;
+                self.windows.push(win);
+                crate::security::secure_input::refused(pid, "taking the focus with a new window");
+            }
+            _ => {
+                win.z_order = max_z + 1;
+                self.windows.push(win);
+                self.focused_id = Some(id);
+            }
+        }
         self.z_order_dirty = true;
         id
     }
@@ -756,6 +917,11 @@ impl DesktopWindowManager {
             if let Some(win) = self.windows.iter().find(|w| w.id == id) {
                 crate::nt::win32_user::watch_close(win.owner_pid);
             }
+            return;
+        }
+        // A native app's window (native/ui.rs): a Close event, and the app
+        // decides; pressed again before it has read that, the app is ended.
+        if crate::native::ui::close_requested(id) {
             return;
         }
         // A Text Editor with unsaved changes asks first (Save, Don't save,
@@ -802,7 +968,7 @@ impl DesktopWindowManager {
                 // Non-Win32 window: just terminate the owning process.
                 if pid > 0 {
                     if let Some(proc) = crate::sched::process::PROCESSOR.lock().find(pid) {
-                        proc.terminate(0);
+                        crate::nt::process::kill_process(&proc, 0);
                     }
                 }
             }
@@ -862,7 +1028,7 @@ impl DesktopWindowManager {
 
     pub fn minimize(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.state = WindowState::Minimized;
+            w.minimize();
         }
         if self.focused_id == Some(id) {
             self.focus_next(id);
@@ -892,17 +1058,14 @@ impl DesktopWindowManager {
 
     pub fn maximize_restore(&mut self, id: u32) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+            // A window of a fixed size (a masked one: its mask is its size)
+            // isn't maximized.
+            if !w.resizable && w.state == WindowState::Normal {
+                return;
+            }
             match w.state {
-                WindowState::Maximized => {
-                    w.rect  = w.saved_rect;
-                    w.state = WindowState::Normal;
-                }
-                WindowState::Normal => {
-                    w.saved_rect = w.rect;
-                    // The display it's on, not all of them.
-                    w.rect  = maximized_rect(display_of(&w.rect));
-                    w.state = WindowState::Maximized;
-                }
+                WindowState::Maximized => w.restore(),
+                WindowState::Normal => w.maximize(),
                 _ => {}
             }
         }
@@ -920,6 +1083,11 @@ impl DesktopWindowManager {
             WindowHit::Content => Some(Some(w.id)),
             _ => Some(None),
         }).flatten()
+    }
+
+    /// The window on top at (x, y), whichever part of it is there.
+    pub fn top_at(&self, x: i32, y: i32) -> Option<u32> {
+        self.windows.iter().rev().find(|w| w.hit_test(x, y) != WindowHit::None).map(|w| w.id)
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32) -> PendingClick {
@@ -953,23 +1121,12 @@ impl DesktopWindowManager {
                         return PendingClick::None;
                     }
                     self.last_title_press = Some((id, now, x, y));
-                    // Read drag offsets BEFORE calling self.focus() which mutates z_order.
-                    let rect_x = self.windows[i].rect.x;
-                    let rect_y = self.windows[i].rect.y;
-                    self.focus(id);
-                    self.dragging_id   = Some(id);
-                    self.drag_offset_x = x - rect_x;
-                    self.drag_offset_y = y - rect_y;
+                    self.start_drag(id, x, y);
                     return PendingClick::None;
                 }
                 WindowHit::ResizeLeft | WindowHit::ResizeRight | WindowHit::ResizeTop | WindowHit::ResizeBottom |
                 WindowHit::ResizeTopLeft | WindowHit::ResizeTopRight | WindowHit::ResizeBottomLeft | WindowHit::ResizeBottomRight => {
-                    self.focus(id);
-                    self.resizing_id = Some(id);
-                    self.resize_hit = hit;
-                    self.resize_start_rect = self.windows[i].rect.clone();
-                    self.resize_start_mx = x;
-                    self.resize_start_my = y;
+                    self.start_resize(id, hit, x, y);
                     return PendingClick::None;
                 }
                 WindowHit::Content => {
@@ -984,10 +1141,60 @@ impl DesktopWindowManager {
         PendingClick::None
     }
 
+    /// Window `id` follows the pointer from (x, y) until the button is let
+    /// go, focused.
+    pub fn start_drag(&mut self, id: u32, x: i32, y: i32) {
+        // Read drag offsets BEFORE calling self.focus() which mutates z_order.
+        let Some(w) = self.windows.iter().find(|w| w.id == id) else { return };
+        let (rect_x, rect_y) = (w.rect.x, w.rect.y);
+        self.focus(id);
+        self.dragging_id   = Some(id);
+        self.drag_offset_x = x - rect_x;
+        self.drag_offset_y = y - rect_y;
+    }
+
+    /// Window `id`'s edge or corner `hit` follows the pointer from (x, y)
+    /// until the button is let go.
+    pub fn start_resize(&mut self, id: u32, hit: WindowHit, x: i32, y: i32) {
+        let Some(rect) = self.windows.iter().find(|w| w.id == id).map(|w| w.rect) else { return };
+        self.focus(id);
+        self.resizing_id = Some(id);
+        self.resize_hit = hit;
+        self.resize_start_rect = rect;
+        self.resize_start_mx = x;
+        self.resize_start_my = y;
+    }
+
+    /// A press at (x, y) on a part of window `id` that its own scripts made
+    /// a drag area (a native app's frame drawn by script: native/ui.rs). It
+    /// does what a press on a title bar does: drags the window, and a second
+    /// press soon after at the same spot maximizes or restores it.
+    pub fn begin_drag(&mut self, id: u32, x: i32, y: i32) {
+        if self.windows.iter().all(|w| w.id != id) {
+            return;
+        }
+        let now = crate::arch::interrupts::TICKS.load(Ordering::Relaxed);
+        let double = self.last_title_press.is_some_and(|(wid, at, px, py)|
+            wid == id && now.saturating_sub(at) < 500 && (x - px).abs() <= 4 && (y - py).abs() <= 4);
+        if double {
+            self.last_title_press = None;
+            self.focus(id);
+            self.maximize_restore(id);
+            return;
+        }
+        self.last_title_press = Some((id, now, x, y));
+        self.start_drag(id, x, y);
+    }
+
     /// The left button let go at (x, y): ends a drag or resize, and carries
     /// out a caption button pressed if it's let go over that same button of
     /// the same window, with no other window on top of it there.
     pub fn on_mouse_up(&mut self, x: i32, y: i32) {
+        // As far as where it was let go: this poll's move may not have been
+        // seen yet.
+        if self.dragging_id.is_some() || self.resizing_id.is_some() {
+            self.on_mouse_move(x, y);
+        }
         self.dragging_id = None;
         self.resizing_id = None;
         let Some((id, hit)) = self.pressed_button.take() else { return };
@@ -1056,8 +1263,7 @@ impl DesktopWindowManager {
             // Already at the grid's edge that way: fill the cell it's in (a
             // window dragged or resized loose used to stay as it was).
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-                w.rect = Rect::new(old_tx, old_ty, old_tw, old_th);
-                w.dirty = true;
+                place_in_tile(w, Rect::new(old_tx, old_ty, old_tw, old_th));
             }
             return true;
         }
@@ -1081,21 +1287,13 @@ impl DesktopWindowManager {
             }
             if let Some(sid) = swap_id {
                 if let Some(sw) = self.windows.iter_mut().find(|w| w.id == sid) {
-                    sw.rect.x = old_tx;
-                    sw.rect.y = old_ty;
-                    sw.rect.w = old_tw;
-                    sw.rect.h = old_th;
-                    sw.dirty = true;
+                    place_in_tile(sw, Rect::new(old_tx, old_ty, old_tw, old_th));
                 }
             }
         }
 
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.rect.x = tx;
-            w.rect.y = ty;
-            w.rect.w = tw;
-            w.rect.h = th;
-            w.dirty = true;
+            place_in_tile(w, Rect::new(tx, ty, tw, th));
         }
         
         true
@@ -1119,8 +1317,7 @@ impl DesktopWindowManager {
                     }
                     let full_w = w.rect.w.max(1) as i64;
                     ox = (ox as i64 * w.saved_rect.w as i64 / full_w) as i32;
-                    w.rect = w.saved_rect;
-                    w.state = WindowState::Normal;
+                    w.restore();
                     self.drag_offset_x = ox;
                 }
                 let mut nx = x - ox;
@@ -1155,11 +1352,11 @@ impl DesktopWindowManager {
                 
                 // Keep enough of the title bar on screen to grab it again.
                 const GRIP: i32 = 48;
-                let title_h = ACTIVE_THEME.lock().titlebar_height as i32;
+                let grip_h = w.grip_height();
                 let max_x = (screen_w() as i32 - GRIP).max(0);
                 let min_x = (GRIP - w.rect.w as i32).min(max_x);
                 w.rect.x = nx.clamp(min_x, max_x);
-                w.rect.y = ny.min(bottom - title_h).max(top);
+                w.rect.y = ny.min(bottom - grip_h).max(top);
                 w.dirty  = true;
             }
         } else if let Some(id) = self.resizing_id {
@@ -1403,7 +1600,10 @@ impl DesktopBackground {
                     crate::serial_println!("[DESKTOP] Successfully read wallpaper file, {} bytes.", data.len());
                     let upper = path.to_uppercase();
                     if upper.ends_with(".GIF") {
-                        if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&data) {
+                        if let Some(decoded) = crate::gfx::gif_decoder::decode_gif(&data, crate::mm::allocator::heap_size() / 16) {
+                            if !decoded.complete {
+                                crate::serial_println!("[DESKTOP] {}: only its first {} frames fit in memory", path, decoded.frames.len());
+                            }
                             self.wallpaper_path = Some(path.clone());
                             self.frame_count = decoded.frames.len() as u32;
                             self.is_animated = self.frame_count > 1;
@@ -2159,6 +2359,14 @@ pub enum ContextAction {
     /// Settings' Personalise page.
     SetWallpaper(alloc::string::String),
     Personalise,
+    /// Extract a zip, or make one (gui::archive_ops).
+    Archive(crate::gui::archive_ops::Menu),
+    /// A program's menu: run it held in the other mode than the system's
+    /// (native::mode, NATIVE_ABI_DESIGN.md §10).
+    OpenInMode(alloc::string::String, crate::security::policy::PolicyMode),
+    /// Open a file, folder or program by its path, as a double-click does
+    /// (a Start pin's menu).
+    OpenPath(alloc::string::String),
 }
 
 pub struct ContextMenuItem {
@@ -2500,6 +2708,8 @@ pub struct PendingRoleDialog {
     pub visible: bool,
     /// The ID of the node that initiated the request.
     pub requestor_id: NodeId,
+    /// Its name, to show.
+    pub requestor_name: alloc::string::String,
     /// The IP address the response should be sent to.
     pub target_ip: Ipv4Address,
     /// The role type being requested.
@@ -2513,15 +2723,17 @@ impl PendingRoleDialog {
         Self {
             visible: false,
             requestor_id: crate::net::distributed::NodeId([0; 8]),
+            requestor_name: alloc::string::String::new(),
             target_ip: Ipv4Address::new(0, 0, 0, 0),
             proposed_type: crate::net::distributed::NodeType::Unknown,
             expires: 0,
         }
     }
 
-    pub fn show_request(&mut self, requestor: crate::net::distributed::NodeId, responder_ip: Ipv4Address, proposed: crate::net::distributed::NodeType) {
+    pub fn show_request(&mut self, requestor: crate::net::distributed::NodeId, name: alloc::string::String, responder_ip: Ipv4Address, proposed: crate::net::distributed::NodeType) {
         self.visible = true;
         self.requestor_id = requestor;
+        self.requestor_name = name;
         self.target_ip = responder_ip;
         self.proposed_type = proposed;
         // 10 minute timeout (600000 ms)
@@ -2536,34 +2748,19 @@ impl PendingRoleDialog {
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
             // This is a promotion request: the requestor wants to become
             // Controller, and by confirming we're the one ceding the role.
-            // Only meaningful if we actually still are the Controller —
-            // otherwise (e.g. we already got demoted by someone else since
-            // this dialog opened) confirming would create two Controllers.
-            let mut mesh = crate::net::distributed::NODE_MESH.lock();
-            if mesh.local_type != crate::net::distributed::NodeType::Controller {
-                drop(mesh);
-                crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, false);
-                crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "Can't concede — you're not the Controller anymore.");
-                return;
+            // This PC stays the Controller until the other one says it has
+            // taken over, so a lost message can't leave the mesh without one.
+            let ok = crate::net::distributed::NODE_MESH.lock().concede_to(&self.requestor_id, self.target_ip);
+            if ok {
+                crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Handing over the Controller role.");
+            } else {
+                crate::gui::desktop::notify(NotifCategory::Warning, "Mesh", "This PC isn't the Controller any more.");
             }
-            mesh.local_type = crate::net::distributed::NodeType::Tenant;
-            mesh.update_capabilities_for_type();
-            drop(mesh);
-            crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(self.target_ip, &self.requestor_id, true);
-            crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
-            crate::gui::desktop::notify(NotifCategory::Info, "Mesh", "Ceded Controller role — demoted to Tenant.");
             return;
         }
 
         // Normal case: we're being asked to adopt a role ourselves.
-        crate::net::distributed::NODE_MESH.lock().send_cluster_role_response(
-            self.target_ip,
-            &self.requestor_id,
-            true,
-        );
-        crate::net::distributed::NODE_MESH.lock().local_type = self.proposed_type;
-        crate::net::distributed::NODE_MESH.lock().update_capabilities_for_type();
-        crate::net::distributed::NODE_MESH.lock().send_lan_announcement();
+        crate::net::distributed::NODE_MESH.lock().accept_role(&self.requestor_id, self.target_ip, self.proposed_type);
         crate::gui::desktop::notify(NotifCategory::Success, "Mesh", "Role accepted");
     }
 
@@ -2622,9 +2819,6 @@ impl PendingRoleDialog {
         let cx = mx.max(0) as usize + (mw as usize).saturating_sub(dlg_w) / 2;
         let cy = (mh as usize).saturating_sub(dlg_h) / 2;
 
-        // Background overlay (dark semi-transparent)
-        draw_rect_atomic(0, 0, sw, sh, Color { r: 0, g: 0, b: 0 });
-        
         // Dialog background with border
         draw_rect_atomic(cx, cy, dlg_w, dlg_h, p.surface);
         // Border (accent color) - top and bottom edges
@@ -2647,11 +2841,11 @@ impl PendingRoleDialog {
         };
         ui_text("Role request", cx + 12, cy + 12, p.accent);
         if self.proposed_type == crate::net::distributed::NodeType::Controller {
-            ui_text("Wants to become Controller", cx + 16, cy + 32, p.text_primary);
-            ui_text("(you would become Tenant)", cx + 16, cy + 48, p.text_secondary);
+            ui_text(&alloc::format!("{} wants to be the Controller", self.requestor_name), cx + 16, cy + 32, p.text_primary);
+            ui_text(&alloc::format!("(this PC would become {:?})", crate::net::mesh_config::resting_role()), cx + 16, cy + 48, p.text_secondary);
         } else {
-            ui_text(&alloc::format!("Wants you to become: {}", type_str), cx + 16, cy + 32, p.text_primary);
-            ui_text(&alloc::format!("From: {}", self.requestor_id.to_hex()), cx + 16, cy + 48, p.text_secondary);
+            ui_text(&alloc::format!("Make this PC {}?", type_str), cx + 16, cy + 32, p.text_primary);
+            ui_text(&alloc::format!("Asked by {}", self.requestor_name), cx + 16, cy + 48, p.text_secondary);
         }
 
         // Buttons
@@ -2769,6 +2963,7 @@ pub fn session_started(name: &str, how: &str) {
     crate::gui::personal::start_session(home.clone());
     crate::gui::clipboard::CLIPBOARD.lock().start_session(if guest { None } else { home });
     crate::security::access::seclog_line(name, how);
+    crate::security::access::show_warnings(name);
     // Their own script and the `login` event (vsh::shell, from the GUI loop).
     crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Login(String::from(name)));
 }
@@ -2796,6 +2991,7 @@ fn remove_contents(dir: &str) {
 pub fn sign_out() {
     // A copy still going was asked about (session_end); stop what's left.
     crate::gui::file_ops::cancel_all();
+    crate::native::package::cancel();
     // An Open with question is about this user's file.
     crate::gui::open_with::close();
     // Every window and the program behind it (pid 0: the kernel's own apps).
@@ -2857,6 +3053,7 @@ pub fn sign_out() {
     crate::security::users::SESSION.lock().logout();
     crate::gui::login::enter_login();
     DESKTOP_PHASE.store(DesktopPhase::Login as u8, Ordering::Release);
+    crate::nt::raw_input::forget();
 }
 
 /// Lock the desktop from anywhere (e.g. Super+L shortcut).
@@ -2873,6 +3070,7 @@ pub fn lock_desktop() {
         crate::security::access::seclog("locked the screen");
         crate::gui::login::enter_lock();
         DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+        crate::nt::raw_input::forget();
         crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
     }
 }
@@ -2900,16 +3098,10 @@ fn clip_to_window(window_id: u32) {
     let wm = DESKTOP_WM.lock();
     if let Some(win) = wm.windows.iter().find(|w| w.id == window_id) {
         if win.state == WindowState::Minimized { return; }
-        let t = crate::gui::gui_toolkit::ACTIVE_THEME.lock();
-        let title_h = t.titlebar_height as i32;
-        drop(t);
-        // Content rect: inset 1px for frame, below title bar.
-        let cx = win.rect.x + 1;
-        let cy = win.rect.y + title_h;
-        let cw = win.rect.w.saturating_sub(2);
-        let ch = win.rect.h.saturating_sub(title_h as u32);
+        // Inside the border and below the title bar (DesktopWindow::content_rect).
+        let c = win.content_rect();
         drop(wm);
-        crate::gui::ui::clip_set(cx, cy, cw, ch);
+        crate::gui::ui::clip_set(c.x, c.y, c.w, c.h);
     }
 }
 
@@ -2941,6 +3133,15 @@ pub fn dispatch_pending_click(click: PendingClick) {
         PendingClick::AppContent { window_id, x, y } => (window_id, x, y, false),
         PendingClick::RightClick { window_id, x, y } => (window_id, x, y, true),
     };
+
+    // A native app's window (native/ui.rs): its elements take the press;
+    // it has no Copy/Cut/Paste menu of the desktop's.
+    if crate::native::ui::owns(window_id) {
+        if !is_right {
+            crate::native::ui::press(window_id, x, y);
+        }
+        return;
+    }
 
     let button = if is_right { crate::nt::user::WM_RBUTTONDOWN } else { crate::nt::user::WM_LBUTTONDOWN };
     if crate::nt::user::deliver(window_id, button, 0, (y as u16 as u64) << 16 | x as u16 as u64) {
@@ -2986,8 +3187,16 @@ pub fn dispatch_pending_click(click: PendingClick) {
         crate::userland::apps::TERMINAL_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::log_viewer::owns(window_id) {
         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::music_player::owns(window_id) {
+        crate::userland::music_player::MUSIC_POOL[0].lock().handle_click(x, y);
+    } else if let Some(idx) = crate::userland::pdf_viewer::slot(window_id) {
+        crate::userland::pdf_viewer::PDF_POOL[idx].lock().handle_click(x, y);
     } else if crate::userland::task_manager::owns(window_id) {
         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().handle_click(x, y);
+    } else if crate::userland::installer::owns(window_id) {
+        crate::userland::installer::INSTALLER_POOL[0].lock().handle_click(x, y);
+    } else if let Some(zip) = crate::userland::zip_viewer::of(window_id) {
+        zip.lock().handle_click(x, y);
     } else {
         // Check if it's a Win32 window.
         crate::nt::win32_user::dispatch_veilos_input(
@@ -3007,10 +3216,16 @@ pub fn dispatch_pending_click(click: PendingClick) {
 fn run_context_action(action: ContextAction, source: Option<u32>) {
     // The Start menu's pins: the same from any menu.
     match &action {
+        ContextAction::Archive(menu) => return crate::gui::archive_ops::run_menu(menu.clone()),
         ContextAction::PinStart(path) => return crate::userland::start_pins::pin(path),
         ContextAction::UnpinStart(path) => return crate::userland::start_pins::unpin(path),
         ContextAction::SetWallpaper(path) => return crate::gui::personal::set_wallpaper(path),
         ContextAction::Personalise => return crate::vsh::shell::open_settings_page("personalise"),
+        ContextAction::OpenInMode(path, mode) => return crate::gui::open_with::open_in_mode(path, *mode),
+        ContextAction::OpenPath(path) => {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            return crate::userland::apps::open_file_absolute(path, name);
+        }
         _ => {}
     }
     // The desktop's own menus.
@@ -3068,6 +3283,7 @@ pub fn poll_input() {
 
     let (mx, my, wheel) = {
         let mut state = crate::task::mouse::MOUSE_STATE.lock();
+        state.catch_up();
         (state.x as usize, state.y as usize, core::mem::replace(&mut state.wheel, 0))
     };
     // A press since the last poll is a press now, even if the button is up
@@ -3082,6 +3298,9 @@ pub fn poll_input() {
     let wheel = if crate::gui::notif_center::wheel(mx as i32, my as i32, wheel)
         || crate::gui::flyout::wheel(mx as i32, my as i32, wheel) { 0 } else { wheel };
     crate::nt::user::mouse_tick(mx as i32, my as i32, mb, rmb, wheel);
+    // Native apps' windows (native/ui.rs): hover, and a held press's moves
+    // and release, before anything below can return.
+    crate::native::ui::pointer_tick(mx as i32, my as i32, held_l);
     crate::userland::apps::scroll_pointer(mx as i32, my as i32, mb, wheel);
 
     let last_mx = LAST_MX.load(Ordering::Relaxed);
@@ -3164,6 +3383,10 @@ pub fn poll_input() {
     if crate::vsh::shell::pointer_hook(mx as i32, my as i32, mb, last_mb) {
         return;
     }
+    // A right press on one of them (a Start pin's menu) too.
+    if rmb && !last_rmb && crate::vsh::shell::right_pointer_hook(mx as i32, my as i32) {
+        return;
+    }
 
     // 1. Clicks and window buttons.
     let pending_click = if rmb && !last_rmb {
@@ -3200,6 +3423,18 @@ pub fn poll_input() {
             PendingClick::None
         }
     } else if mb && !last_mb {
+            // A mesh pairing's dialog takes presses on itself.
+            if crate::gui::pair_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does a package's install dialog.
+            if crate::gui::install_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
+            // So does the follow-or-stay popup after a mode switch.
+            if crate::gui::mode_dialog::handle_click(mx as i32, my as i32) {
+                return;
+            }
             // Check pending role dialog first (it captures all clicks when visible)
             if PENDING_ROLE_DIALOG.lock().visible {
                 if let Some(mut dlg) = PENDING_ROLE_DIALOG.try_lock() {
@@ -3234,9 +3469,7 @@ pub fn poll_input() {
                 if let Some(id) = is_open {
                     if let Some(mut wm) = DESKTOP_WM.try_lock() {
                         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == id) {
-                            if w.state == WindowState::Minimized {
-                                w.state = WindowState::Normal;
-                            }
+                            w.unminimize();
                         }
                         wm.focus(id);
                     }
@@ -3252,9 +3485,7 @@ pub fn poll_input() {
                     if let Some(mut wm) = DESKTOP_WM.try_lock() {
                         if let Some(w) = wm.windows.iter_mut().find(|w| w.id == win_id) {
                             // Restore if minimized, otherwise just focus.
-                            if w.state == WindowState::Minimized {
-                                w.state = WindowState::Normal;
-                            }
+                            w.unminimize();
                         }
                         wm.focus(win_id);
                     }
@@ -3262,6 +3493,9 @@ pub fn poll_input() {
                 PendingClick::None
             }
         } else if let Some(mut wm) = DESKTOP_WM.try_lock() {
+            if RELEASED.swap(false, Ordering::Relaxed) {
+                wm.on_mouse_up(mx as i32, my as i32);
+            }
             // on_mouse_down also returns None for a window's title bar,
             // buttons and borders: only a click on no window is the desktop's.
             let over_window = wm.window_at(mx as i32, my as i32);
@@ -3332,7 +3566,13 @@ pub fn poll_input() {
                     }
                 }
             }
+            RELEASED.store(true, Ordering::Relaxed);
+        }
+        if RELEASED.load(Ordering::Relaxed) {
+            // (Busy on another CPU: the next poll does it, or the window
+            // would go on following the pointer.)
             if let Some(mut wm) = DESKTOP_WM.try_lock() {
+                RELEASED.store(false, Ordering::Relaxed);
                 wm.on_mouse_up(mx as i32, my as i32);
             }
         }
@@ -3636,6 +3876,10 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
             if crate::nt::user::owns(id) {
                 return;
             }
+            // A native app's window: a KEY event (native/ui.rs).
+            if crate::native::ui::raw_key(id, key) {
+                return;
+            }
             // The focused app's own keys: arrows, Home/End, Page Up/Down,
             // Delete. (Moving windows between tiles is Win+arrows.)
             if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
@@ -3648,8 +3892,16 @@ pub fn dispatch_raw_key(key: pc_keyboard::KeyCode) {
                 crate::userland::apps::TERMINAL_POOL[idx].lock().on_raw(key);
             } else if crate::userland::log_viewer::owns(id) {
                 crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::music_player::owns(id) {
+                crate::userland::music_player::MUSIC_POOL[0].lock().on_raw(key);
+            } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_raw(key);
             } else if crate::userland::task_manager::owns(id) {
                 crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_raw(key);
+            } else if crate::userland::installer::owns(id) {
+                crate::userland::installer::INSTALLER_POOL[0].lock().on_raw(key);
+            } else if let Some(zip) = crate::userland::zip_viewer::of(id) {
+                zip.lock().on_raw(key);
             }
         }
     }
@@ -3662,6 +3914,8 @@ pub fn editor_ctrl(c: char) {
     if let Some(id) = focused {
         if let Some(idx) = crate::userland::apps::text_editor_slot_for_window(id) {
             crate::userland::apps::TEXT_EDITOR_POOL[idx].lock().ctrl_key(c);
+        } else if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+            crate::userland::pdf_viewer::PDF_POOL[idx].lock().ctrl_key(c);
         }
     }
 }
@@ -3780,8 +4034,24 @@ pub fn dispatch_key(ch: char) {
                     crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().on_key(ch);
                     return;
                 }
+                if crate::userland::music_player::owns(id) {
+                    crate::userland::music_player::MUSIC_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if let Some(idx) = crate::userland::pdf_viewer::slot(id) {
+                    crate::userland::pdf_viewer::PDF_POOL[idx].lock().on_key(ch);
+                    return;
+                }
                 if crate::userland::task_manager::owns(id) {
                     crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if crate::userland::installer::owns(id) {
+                    crate::userland::installer::INSTALLER_POOL[0].lock().on_key(ch);
+                    return;
+                }
+                if let Some(zip) = crate::userland::zip_viewer::of(id) {
+                    zip.lock().on_key(ch);
                     return;
                 }
                 if let Some(idx) = crate::userland::apps::terminal_slot_for_window(id) {
@@ -3799,6 +4069,10 @@ pub fn dispatch_key(ch: char) {
                 if let Some(idx) = crate::userland::apps::fm_slot_for_window(id) {
                     // Typing a new name, answering the delete question, Delete.
                     crate::userland::apps::FILE_MANAGER_POOL[idx].lock().on_key(ch);
+                    return;
+                }
+                // A native app's window: a KEY event (native/ui.rs).
+                if crate::native::ui::key(id, ch) {
                     return;
                 }
                 if crate::nt::user::deliver(id, crate::nt::user::WM_CHAR, ch as u64, 0) {
@@ -3933,6 +4207,7 @@ pub fn paint_desktop(ms: u64) {
             crate::vsh::shell::queue_session_event(crate::vsh::shell::SessionEvent::Locked(name));
             crate::gui::login::enter_lock();
             DESKTOP_PHASE.store(DesktopPhase::Locked as u8, Ordering::Release);
+            crate::nt::raw_input::forget();
             crate::gui::login::paint(ms);
             return;
         }
@@ -4032,12 +4307,24 @@ pub fn paint_desktop(ms: u64) {
 
                 for win_id in sorted_ids {
                     // 1. Draw window chrome (frame, title bar, background).
-                    {
+                    //    A shaped window (gui::shape): what is under the parts
+                    //    it covers only partly is kept first.
+                    let shaped = {
                         let wm = DESKTOP_WM.lock();
+                        let mut shaped = None;
                         if let Some(win) = wm.windows.iter().find(|w| w.id == win_id) {
+                            if let Some(shape) = win.effective_shape() {
+                                // A system frame's border follows the corners.
+                                let border = (!win.scripted_frame).then(|| {
+                                    win.palette.unwrap_or_else(|| ACTIVE_THEME.lock().palette).border
+                                });
+                                crate::gui::shape::save(win.rect, shape);
+                                shaped = Some((win.rect, shape.clone(), border));
+                            }
                             win.paint(&wm.renderer);
                         }
-                    }
+                        shaped
+                    };
 
                     // 2. Draw app content clipped to the window's content area.
                     clip_to_window(win_id);
@@ -4057,10 +4344,24 @@ pub fn paint_desktop(ms: u64) {
                         crate::userland::apps::MESH_MANAGER_POOL[idx].lock().paint();
                     } else if crate::userland::log_viewer::owns(win_id) {
                         crate::userland::log_viewer::LOG_VIEWER_POOL[0].lock().paint();
+                    } else if crate::userland::music_player::owns(win_id) {
+                        crate::userland::music_player::MUSIC_POOL[0].lock().paint();
+                    } else if let Some(idx) = crate::userland::pdf_viewer::slot(win_id) {
+                        crate::userland::pdf_viewer::PDF_POOL[idx].lock().paint();
                     } else if crate::userland::task_manager::owns(win_id) {
                         crate::userland::task_manager::TASK_MANAGER_POOL[0].lock().paint();
+                    } else if crate::userland::installer::owns(win_id) {
+                        crate::userland::installer::INSTALLER_POOL[0].lock().paint();
+                    } else if let Some(zip) = crate::userland::zip_viewer::of(win_id) {
+                        zip.lock().paint();
+                    } else if crate::native::ui::paint(win_id) {
+                        // A native app's window, drawn from its scripts.
                     }
                     crate::gui::ui::clip_reset();
+                    // 3. A shaped window's edge, cut-away parts and shadow.
+                    if let Some((rect, shape, border)) = shaped {
+                        crate::gui::shape::composite(rect, &shape, border);
+                    }
                 }
             }
             // Everything else in the shell: above windows, below notifications/menus.
@@ -4107,6 +4408,12 @@ pub fn paint_desktop(ms: u64) {
                 PENDING_ROLE_DIALOG.lock().check_timeout();
                 PENDING_ROLE_DIALOG.lock().paint();
             }
+            // A mesh pairing's code (gui::pair_dialog).
+            crate::gui::pair_dialog::paint();
+            // A package's install dialog (gui::install_dialog).
+            crate::gui::install_dialog::paint();
+            // The follow-or-stay popup after a mode switch.
+            crate::gui::mode_dialog::paint();
 
             // Drag and drop visual indicator
             {
@@ -4136,6 +4443,7 @@ pub fn paint_desktop(ms: u64) {
                 }
             }
             crate::gfx::render2d_kernel::paint_test_card_if_enabled();
+            crate::sys::recovery::paint_marker();
             // NOTE: no commit_back_buffer() or draw_cursor_hw() here.
             // gui_refresh_task does ONE commit + cursor draw after this returns.
         }

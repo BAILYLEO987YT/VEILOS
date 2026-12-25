@@ -18,15 +18,21 @@ use super::{NtStatus, STATUS_SUCCESS, STATUS_TIMEOUT};
 pub const PASSIVE_LEVEL: u8 = 0;
 pub const DISPATCH_LEVEL: u8 = 2;
 
+#[cfg(target_os = "none")]
 pub fn irql() -> u8 {
     let v: u64;
     unsafe { core::arch::asm!("mov {}, cr8", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v as u8
 }
 
+#[cfg(target_os = "none")]
 pub fn set_irql(l: u8) {
     unsafe { core::arch::asm!("mov cr8, {}", in(reg) l as u64, options(nomem, nostack, preserves_flags)) };
 }
+
+/// tools/hosttests: CR8 can't be touched there.
+#[cfg(not(target_os = "none"))]
+pub use crate::shims::{irql, set_irql};
 
 pub extern "win64" fn KeGetCurrentIrql() -> u8 {
     irql()
@@ -126,6 +132,14 @@ pub extern "win64" fn KeReleaseInStackQueuedSpinLockFromDpcLevel(handle: *mut u8
 //
 // DISPATCHER_HEADER (0x18 bytes): Type (u8) at 0, Size (u8, in dwords) at
 // 2, SignalState (i32) at 4, WaitListHead (LIST_ENTRY) at 8.
+//
+// The state is in the driver's own memory, with no room for anything of
+// VEILOS's beside it, so what keeps changes apart is one lock for all of
+// them, Windows' dispatcher lock: a wait for all of several objects looks at
+// every one and takes every one under it, so nobody sees or gets some of
+// them, and there is never anything to give back. Every change to a state
+// that a wait can take goes through it (timers' too: dpc.rs). Threads'
+// objects don't need it: they are signalled once, and a wait leaves them so.
 
 const NOTIFICATION_EVENT: u8 = 0;
 const SYNCHRONIZATION_EVENT: u8 = 1;
@@ -149,12 +163,28 @@ fn signal(obj: *mut u8) -> &'static AtomicI32 {
     unsafe { &*(obj.add(4) as *const AtomicI32) }
 }
 
+static DISPATCHER: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Run `f` holding the dispatcher lock. With interrupts off, as interrupt
+/// routines signal objects too; `f` takes no other lock and waits for nothing.
+fn dispatcher<R>(f: impl FnOnce() -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _held = DISPATCHER.lock();
+        f()
+    })
+}
+
+/// Set an event's or a timer's state; the previous one.
+pub fn set_signal(obj: *mut u8, state: i32) -> i32 {
+    dispatcher(|| signal(obj).swap(state, Ordering::AcqRel))
+}
+
 pub extern "win64" fn KeInitializeEvent(ev: *mut u8, kind: u32, state: u8) {
     header_init(ev, kind as u8, 0x18, state as i32);
 }
 
 pub extern "win64" fn KeSetEvent(ev: *mut u8, _increment: i32, _wait: u8) -> i32 {
-    let was = signal(ev).swap(1, Ordering::AcqRel);
+    let was = set_signal(ev, 1);
     if let Some(e) = super::ob::tied_event(ev) {
         e.set(); // a program's event (ob.rs)
     }
@@ -165,14 +195,14 @@ pub extern "win64" fn KeResetEvent(ev: *mut u8) -> i32 {
     if let Some(e) = super::ob::tied_event(ev) {
         e.reset();
     }
-    signal(ev).swap(0, Ordering::AcqRel)
+    set_signal(ev, 0)
 }
 
 pub extern "win64" fn KeClearEvent(ev: *mut u8) {
     if let Some(e) = super::ob::tied_event(ev) {
         e.reset();
     }
-    signal(ev).store(0, Ordering::Release);
+    set_signal(ev, 0);
 }
 
 pub extern "win64" fn KeReadStateEvent(ev: *mut u8) -> i32 {
@@ -187,12 +217,15 @@ pub extern "win64" fn KeInitializeSemaphore(sem: *mut u8, count: i32, limit: i32
 
 pub extern "win64" fn KeReleaseSemaphore(sem: *mut u8, _increment: i32, adjustment: i32, _wait: u8) -> i32 {
     let limit = unsafe { (sem.add(0x18) as *const i32).read() };
-    let s = signal(sem);
-    let old = s.fetch_add(adjustment, Ordering::AcqRel);
-    if old + adjustment > limit {
-        s.fetch_sub(adjustment, Ordering::AcqRel);
-    }
-    old
+    dispatcher(|| {
+        let s = signal(sem);
+        let old = s.load(Ordering::Acquire);
+        // Over the limit, the count stays as it was.
+        if let Some(new) = old.checked_add(adjustment).filter(|&n| n <= limit) {
+            s.store(new, Ordering::Release);
+        }
+        old
+    })
 }
 
 /// KMUTANT: header, then MutantListEntry (0x18), OwnerThread (0x28), Abandoned
@@ -210,61 +243,73 @@ fn mutant_owner(m: *mut u8) -> &'static AtomicU64 {
     unsafe { &*(m.add(MUTANT_OWNER) as *const AtomicU64) }
 }
 
-/// Take a mutex if it's free, or again if this thread owns it.
-fn mutant_take(m: *mut u8) -> bool {
-    let me = crate::arch::smp::current_thread();
-    let s = signal(m);
-    if s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-        mutant_owner(m).store(me, Ordering::Release);
-        return true;
-    }
-    // Only the owner changes the count while it's held.
-    if mutant_owner(m).load(Ordering::Acquire) == me && s.load(Ordering::Acquire) <= 0 {
-        s.fetch_sub(1, Ordering::AcqRel);
-        return true;
-    }
-    false
-}
-
 /// KeReleaseMutex: one hold less; free once the last is given back. The
 /// previous SignalState.
 pub extern "win64" fn KeReleaseMutex(m: *mut u8, _wait: u8) -> i32 {
-    let s = signal(m);
-    let old = s.load(Ordering::Acquire);
-    if old >= 1 {
-        return old; // not held (Windows bugchecks: MUTANT_NOT_OWNED)
-    }
-    if old == 0 {
-        mutant_owner(m).store(0, Ordering::Release);
-    }
-    s.fetch_add(1, Ordering::AcqRel)
+    dispatcher(|| {
+        let s = signal(m);
+        let old = s.load(Ordering::Acquire);
+        if old >= 1 {
+            return old; // not held (Windows bugchecks: MUTANT_NOT_OWNED)
+        }
+        if old == 0 {
+            mutant_owner(m).store(0, Ordering::Release);
+        }
+        s.store(old + 1, Ordering::Release);
+        old
+    })
 }
 
 pub extern "win64" fn KeReadStateMutex(m: *mut u8) -> i32 {
     signal(m).load(Ordering::Acquire)
 }
 
+/// Would a wait for `obj` be over? (Only a look: `take_all` ends it.)
+fn signalled(obj: *mut u8) -> bool {
+    let state = signal(obj).load(Ordering::Acquire);
+    match unsafe { obj.read() } {
+        SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => state == 1,
+        // Free, or this thread's already.
+        MUTANT => state > 0 || mutant_owner(obj).load(Ordering::Acquire) == crate::arch::smp::current_thread(),
+        _ => state > 0,
+    }
+}
+
+/// What ending a wait does to `obj`, seen signalled since the dispatcher
+/// lock was taken.
+fn satisfy(obj: *mut u8) {
+    let s = signal(obj);
+    let state = s.load(Ordering::Relaxed);
+    match unsafe { obj.read() } {
+        SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => s.store(0, Ordering::Release),
+        MUTANT => {
+            if state > 0 {
+                mutant_owner(obj).store(crate::arch::smp::current_thread(), Ordering::Release);
+            }
+            s.store(state - 1, Ordering::Release);
+        }
+        // (Its last count may have gone to the same semaphore, named twice.)
+        SEMAPHORE if state > 0 => s.store(state - 1, Ordering::Release),
+        _ => {}
+    }
+}
+
+/// Take every one of `objs` if all are signalled at once, else change none.
+fn take_all(objs: &[*mut u8]) -> bool {
+    let ready = || objs.iter().all(|&o| signalled(o));
+    // A look first without the lock: most of a waiting thread's find nothing.
+    ready() && dispatcher(|| {
+        let all = ready();
+        if all {
+            objs.iter().for_each(|&o| satisfy(o));
+        }
+        all
+    })
+}
+
 /// Take the object if it's signalled; true if this wait is satisfied.
 fn try_take(obj: *mut u8) -> bool {
-    let kind = unsafe { obj.read() };
-    let s = signal(obj);
-    match kind {
-        NOTIFICATION_EVENT => s.load(Ordering::Acquire) > 0,
-        MUTANT => mutant_take(obj),
-        // Satisfying a wait on these consumes a signal.
-        SYNCHRONIZATION_EVENT | SYNCHRONIZATION_TIMER => s.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
-        SEMAPHORE => {
-            let mut v = s.load(Ordering::Acquire);
-            while v > 0 {
-                match s.compare_exchange(v, v - 1, Ordering::AcqRel, Ordering::Relaxed) {
-                    Ok(_) => return true,
-                    Err(now) => v = now,
-                }
-            }
-            false
-        }
-        _ => s.load(Ordering::Acquire) > 0,
-    }
+    take_all(&[obj])
 }
 
 /// A Windows timeout (100 ns units; negative = relative, positive =
@@ -479,7 +524,8 @@ fn note_timeout(obj: *mut u8, timeout: *const i64) {
 }
 
 /// WaitAny (1): the index of the object that ended the wait; WaitAll (0):
-/// STATUS_SUCCESS once every one could be taken (taken one at a time).
+/// STATUS_SUCCESS once all are signalled at the same time, and only then is
+/// any of them taken.
 pub extern "win64" fn KeWaitForMultipleObjects(
     count: u32,
     objs: *const *mut u8,
@@ -508,19 +554,7 @@ pub extern "win64" fn KeWaitForMultipleObjects(
         );
         if st == STATUS_SUCCESS { which as NtStatus } else { st }
     } else {
-        let mut taken = alloc::vec![false; objs.len()];
-        wait_until(
-            || {
-                for (i, &o) in objs.iter().enumerate() {
-                    if !taken[i] && try_take(o) {
-                        taken[i] = true;
-                    }
-                }
-                taken.iter().all(|&t| t)
-            },
-            timeout,
-            objs.first().map_or(0, |&o| o as u64),
-        )
+        wait_until(|| take_all(objs), timeout, objs.first().map_or(0, |&o| o as u64))
     }
 }
 

@@ -1,0 +1,401 @@
+good-ocsp plain: ok
+good-ocsp cached-only: 80092013
+good-ocsp chain: ok
+good-ocsp chain-1.2: ok
+good-ocsp end: ok
+good-ocsp no-root: ok
+good-ocsp soft: ok
+good-ocsp ignore-offline: ok
+good-ocsp ignore-none: ok
+good-ocsp cached-after: ok
+good-ocsp manual: ok
+good-ocsp crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+good-ocsp crypt32 chain: 0 0/0 0/- base 0@-1 ssl 0@-1
+good-ocsp CertVerifyRevocation: good, dated 1
+good-ocsp also: stores: empty true
+good-ocsp also: stores: system refused true
+good-ocsp also: engine trusting none: 1 10000
+good-ocsp also: stores: root added 1
+good-ocsp also: engine trusting the root: 1 0
+good-ocsp also: stores: root added 0
+good-ocsp also: stores: again 80092005
+good-ocsp also: algorithms: two places true
+good-ocsp also: algorithms: chain with a bent one trusted false
+good-ocsp also: in the year 2000: 1
+good-ocsp time: in bounds
+revoked-ocsp plain: ok
+revoked-ocsp cached-only: 80092013
+revoked-ocsp chain: 80092010
+revoked-ocsp chain-1.2: 80092010
+revoked-ocsp end: 80092010
+revoked-ocsp no-root: 80092010
+revoked-ocsp soft: 80092010
+revoked-ocsp ignore-offline: 80092010
+revoked-ocsp ignore-none: 80092010
+revoked-ocsp cached-after: 80092010
+revoked-ocsp manual: ok
+revoked-ocsp crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+revoked-ocsp crypt32 chain: 4 4/80092010 0/- base 80092010@0 ssl 80092010@0
+revoked-ocsp CertVerifyRevocation: 80092010 reason 1 last error 80092010
+revoked-ocsp time: in bounds
+expired-ocsp plain: ok
+expired-ocsp cached-only: 80092013
+expired-ocsp chain: 80092013
+expired-ocsp chain-1.2: 80092013
+expired-ocsp end: 80092013
+expired-ocsp no-root: 80092013
+expired-ocsp soft: ok
+expired-ocsp ignore-offline: ok
+expired-ocsp ignore-none: 80092013
+expired-ocsp cached-after: 80092013
+expired-ocsp manual: ok
+expired-ocsp crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+expired-ocsp crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+expired-ocsp CertVerifyRevocation: 80092013 reason 0 last error 80092013
+expired-ocsp time: in bounds
+wrong-ocsp plain: ok
+wrong-ocsp cached-only: 80092013
+wrong-ocsp chain: 80092013
+wrong-ocsp chain-1.2: 80092013
+wrong-ocsp end: 80092013
+wrong-ocsp no-root: 80092013
+wrong-ocsp soft: ok
+wrong-ocsp ignore-offline: ok
+wrong-ocsp ignore-none: 80092013
+wrong-ocsp cached-after: 80092013
+wrong-ocsp manual: ok
+wrong-ocsp crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+wrong-ocsp crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+wrong-ocsp CertVerifyRevocation: 80092013 reason 0 last error 80092013
+wrong-ocsp time: in bounds
+wrong-nonce plain: ok
+wrong-nonce cached-only: 80092013
+wrong-nonce chain: 80092013
+wrong-nonce chain-1.2: 80092013
+wrong-nonce end: 80092013
+wrong-nonce no-root: 80092013
+wrong-nonce soft: ok
+wrong-nonce ignore-offline: ok
+wrong-nonce ignore-none: 80092013
+wrong-nonce cached-after: 80092013
+wrong-nonce manual: ok
+wrong-nonce crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+wrong-nonce crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+wrong-nonce CertVerifyRevocation: 80092013 reason 0 last error 80092013
+wrong-nonce time: in bounds
+unknown-ocsp plain: ok
+unknown-ocsp cached-only: 80092013
+unknown-ocsp chain: 80092012
+unknown-ocsp chain-1.2: 80092012
+unknown-ocsp end: 80092012
+unknown-ocsp no-root: 80092012
+unknown-ocsp soft: ok
+unknown-ocsp ignore-offline: 80092012
+unknown-ocsp ignore-none: ok
+unknown-ocsp cached-after: 80092013
+unknown-ocsp manual: ok
+unknown-ocsp crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+unknown-ocsp crypt32 chain: 1000040 1000040/80092012 0/- base 80092012@0 ssl 80092012@0
+unknown-ocsp CertVerifyRevocation: 80092012 reason 0 last error 80092012
+unknown-ocsp time: in bounds
+delegated-ocsp plain: ok
+delegated-ocsp cached-only: 80092013
+delegated-ocsp chain: ok
+delegated-ocsp chain-1.2: ok
+delegated-ocsp end: ok
+delegated-ocsp no-root: ok
+delegated-ocsp soft: ok
+delegated-ocsp ignore-offline: ok
+delegated-ocsp ignore-none: ok
+delegated-ocsp cached-after: ok
+delegated-ocsp manual: ok
+delegated-ocsp crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+delegated-ocsp crypt32 chain: 0 0/0 0/- base 0@-1 ssl 0@-1
+delegated-ocsp CertVerifyRevocation: good, dated 1
+delegated-ocsp time: in bounds
+refused plain: ok
+refused cached-only: 80092013
+refused chain: 80092013
+refused chain-1.2: 80092013
+refused end: 80092013
+refused no-root: 80092013
+refused soft: ok
+refused ignore-offline: ok
+refused ignore-none: 80092013
+refused cached-after: 80092013
+refused manual: ok
+refused crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+refused crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+refused CertVerifyRevocation: 80092013 reason 0 last error 80092013
+refused time: in bounds
+silent plain: ok
+silent cached-only: 80092013
+silent chain: 80092013
+silent chain-1.2: 80092013
+silent end: 80092013
+silent no-root: 80092013
+silent soft: ok
+silent ignore-offline: ok
+silent ignore-none: 80092013
+silent cached-after: 80092013
+silent manual: ok
+silent crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+silent crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+silent CertVerifyRevocation: 80092013 reason 0 last error 80092013
+silent time: in bounds
+good-crl plain: ok
+good-crl cached-only: 80092013
+good-crl chain: ok
+good-crl chain-1.2: ok
+good-crl end: ok
+good-crl no-root: ok
+good-crl soft: ok
+good-crl ignore-offline: ok
+good-crl ignore-none: ok
+good-crl cached-after: ok
+good-crl manual: ok
+good-crl crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+good-crl crypt32 chain: 0 0/0 0/- base 0@-1 ssl 0@-1
+good-crl CertVerifyRevocation: good, dated 1
+good-crl time: in bounds
+revoked-crl plain: ok
+revoked-crl cached-only: 80092013
+revoked-crl chain: 80092010
+revoked-crl chain-1.2: 80092010
+revoked-crl end: 80092010
+revoked-crl no-root: 80092010
+revoked-crl soft: 80092010
+revoked-crl ignore-offline: 80092010
+revoked-crl ignore-none: 80092010
+revoked-crl cached-after: 80092010
+revoked-crl manual: ok
+revoked-crl crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+revoked-crl crypt32 chain: 4 4/80092010 0/- base 80092010@0 ssl 80092010@0
+revoked-crl CertVerifyRevocation: 80092010 reason 1 last error 80092010
+revoked-crl time: in bounds
+expired-crl plain: ok
+expired-crl cached-only: 80092013
+expired-crl chain: 80092013
+expired-crl chain-1.2: 80092013
+expired-crl end: 80092013
+expired-crl no-root: 80092013
+expired-crl soft: ok
+expired-crl ignore-offline: ok
+expired-crl ignore-none: 80092013
+expired-crl cached-after: 80092013
+expired-crl manual: ok
+expired-crl crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+expired-crl crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+expired-crl CertVerifyRevocation: 80092013 reason 0 last error 80092013
+expired-crl time: in bounds
+wrong-crl plain: ok
+wrong-crl cached-only: 80092013
+wrong-crl chain: 80092013
+wrong-crl chain-1.2: 80092013
+wrong-crl end: 80092013
+wrong-crl no-root: 80092013
+wrong-crl soft: ok
+wrong-crl ignore-offline: ok
+wrong-crl ignore-none: 80092013
+wrong-crl cached-after: 80092013
+wrong-crl manual: ok
+wrong-crl crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+wrong-crl crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+wrong-crl CertVerifyRevocation: 80092013 reason 0 last error 80092013
+wrong-crl time: in bounds
+https-crl plain: ok
+https-crl cached-only: 80092013
+https-crl chain: 80092013
+https-crl chain-1.2: 80092013
+https-crl end: 80092013
+https-crl no-root: 80092013
+https-crl soft: ok
+https-crl ignore-offline: ok
+https-crl ignore-none: 80092013
+https-crl cached-after: 80092013
+https-crl manual: ok
+https-crl crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+https-crl crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+https-crl CertVerifyRevocation: 80092013 reason 0 last error 80092013
+https-crl time: in bounds
+fallback plain: ok
+fallback cached-only: 80092013
+fallback chain: ok
+fallback chain-1.2: ok
+fallback end: ok
+fallback no-root: ok
+fallback soft: ok
+fallback ignore-offline: ok
+fallback ignore-none: ok
+fallback cached-after: ok
+fallback manual: ok
+fallback crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+fallback crypt32 chain: 0 0/0 0/- base 0@-1 ssl 0@-1
+fallback CertVerifyRevocation: good, dated 1
+fallback time: in bounds
+no-source plain: ok
+no-source cached-only: 80092012
+no-source chain: 80092012
+no-source chain-1.2: 80092012
+no-source end: 80092012
+no-source no-root: 80092012
+no-source soft: ok
+no-source ignore-offline: 80092012
+no-source ignore-none: ok
+no-source cached-after: 80092012
+no-source manual: ok
+no-source crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+no-source crypt32 chain: 1000040 1000040/80092012 0/- base 80092012@0 ssl 80092012@0
+no-source CertVerifyRevocation: 80092012 reason 0 last error 80092012
+no-source time: in bounds
+stapled-good plain: ok
+stapled-good cached-only: ok
+stapled-good chain: ok
+stapled-good chain-1.2: ok
+stapled-good end: ok
+stapled-good no-root: ok
+stapled-good soft: ok
+stapled-good ignore-offline: ok
+stapled-good ignore-none: ok
+stapled-good cached-after: ok
+stapled-good manual: ok
+stapled-good crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+stapled-good crypt32 chain: 0 0/0 0/- base 0@-1 ssl 0@-1
+stapled-good CertVerifyRevocation: good, dated 1
+stapled-good time: in bounds
+stapled-revoked plain: ok
+stapled-revoked cached-only: 80092010
+stapled-revoked chain: 80092010
+stapled-revoked chain-1.2: 80092010
+stapled-revoked end: 80092010
+stapled-revoked no-root: 80092010
+stapled-revoked soft: 80092010
+stapled-revoked ignore-offline: 80092010
+stapled-revoked ignore-none: 80092010
+stapled-revoked cached-after: 80092010
+stapled-revoked manual: ok
+stapled-revoked crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+stapled-revoked crypt32 chain: 4 4/80092010 0/- base 80092010@0 ssl 80092010@0
+stapled-revoked CertVerifyRevocation: 80092010 reason 1 last error 80092010
+stapled-revoked time: in bounds
+stapled-expired plain: ok
+stapled-expired cached-only: 80092013
+stapled-expired chain: 80092013
+stapled-expired chain-1.2: 80092013
+stapled-expired end: 80092013
+stapled-expired no-root: 80092013
+stapled-expired soft: ok
+stapled-expired ignore-offline: ok
+stapled-expired ignore-none: 80092013
+stapled-expired cached-after: 80092013
+stapled-expired manual: ok
+stapled-expired crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+stapled-expired crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+stapled-expired CertVerifyRevocation: 80092013 reason 0 last error 80092013
+stapled-expired time: in bounds
+stapled-wrong plain: ok
+stapled-wrong cached-only: 80092013
+stapled-wrong chain: 80092013
+stapled-wrong chain-1.2: 80092013
+stapled-wrong end: 80092013
+stapled-wrong no-root: 80092013
+stapled-wrong soft: ok
+stapled-wrong ignore-offline: ok
+stapled-wrong ignore-none: 80092013
+stapled-wrong cached-after: 80092013
+stapled-wrong manual: ok
+stapled-wrong crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+stapled-wrong crypt32 chain: 1000040 1000040/80092013 0/- base 80092013@0 ssl 80092013@0
+stapled-wrong CertVerifyRevocation: 80092013 reason 0 last error 80092013
+stapled-wrong time: in bounds
+middle-good plain: ok
+middle-good cached-only: 80092013
+middle-good chain: ok
+middle-good chain-1.2: ok
+middle-good end: ok
+middle-good no-root: ok
+middle-good soft: ok
+middle-good ignore-offline: ok
+middle-good ignore-none: ok
+middle-good cached-after: ok
+middle-good manual: ok
+middle-good crypt32 plain: 0 0/- 0/- 0/- base 0@-1 ssl 0@-1
+middle-good crypt32 chain: 0 0/0 0/0 0/- base 0@-1 ssl 0@-1
+middle-good CertVerifyRevocation: good, dated 1
+middle-good time: in bounds
+middle-revoked plain: ok
+middle-revoked cached-only: 80092013
+middle-revoked chain: 80092010
+middle-revoked chain-1.2: 80092010
+middle-revoked end: ok
+middle-revoked no-root: 80092010
+middle-revoked soft: 80092010
+middle-revoked ignore-offline: 80092010
+middle-revoked ignore-none: 80092010
+middle-revoked cached-after: 80092010
+middle-revoked manual: ok
+middle-revoked crypt32 plain: 0 0/- 0/- 0/- base 0@-1 ssl 0@-1
+middle-revoked crypt32 chain: 4 0/0 4/80092010 0/- base 80092010@1 ssl 80092010@1
+middle-revoked CertVerifyRevocation: good, dated 1
+middle-revoked time: in bounds
+expired plain: 80090328
+expired cached-only: 80090328
+expired chain: 80090328
+expired chain-1.2: 80090328
+expired end: 80090328
+expired no-root: 80090328
+expired soft: 80090328
+expired ignore-offline: 80090328
+expired ignore-none: 80090328
+expired cached-after: 80090328
+expired manual: ok
+expired crypt32 plain: 1 1/- 0/- base 800b0101@0 ssl 800b0101@0
+expired crypt32 chain: 1000041 1000041/80092012 0/- base 800b0101@0 ssl 800b0101@0
+expired CertVerifyRevocation: 80092012 reason 0 last error 80092012
+expired time: in bounds
+wrong-name plain: 80090322
+wrong-name cached-only: 80090322
+wrong-name chain: 80090322
+wrong-name chain-1.2: 80090322
+wrong-name end: 80090322
+wrong-name no-root: 80090322
+wrong-name soft: 80090322
+wrong-name ignore-offline: 80090322
+wrong-name ignore-none: 80090322
+wrong-name cached-after: 80090322
+wrong-name manual: ok
+wrong-name crypt32 plain: 0 0/- 0/- base 0@-1 ssl 0@-1
+wrong-name crypt32 chain: 1000040 1000040/80092012 0/- base 80092012@0 ssl 80092012@0
+wrong-name CertVerifyRevocation: 80092012 reason 0 last error 80092012
+wrong-name time: in bounds
+untrusted plain: 80090325
+untrusted cached-only: 80090325
+untrusted chain: 80090325
+untrusted chain-1.2: 80090325
+untrusted end: 80090325
+untrusted no-root: 80090325
+untrusted soft: 80090325
+untrusted ignore-offline: 80090325
+untrusted ignore-none: 80090325
+untrusted cached-after: 80090325
+untrusted manual: ok
+untrusted crypt32 plain: 10000 0/- base 800b010a@-1 ssl 800b010a@-1
+untrusted crypt32 chain: 1010040 1000040/80092013 base 800b010a@-1 ssl 800b010a@-1
+untrusted CertVerifyRevocation: 80092012 reason 0 last error 80092012
+untrusted time: in bounds
+client-only plain: 80090327
+client-only cached-only: 80090327
+client-only chain: 80090327
+client-only chain-1.2: 80090327
+client-only end: 80090327
+client-only no-root: 80090327
+client-only soft: 80090327
+client-only ignore-offline: 80090327
+client-only ignore-none: 80090327
+client-only cached-after: 80090327
+client-only manual: ok
+client-only crypt32 plain: 10 10/- 0/- base 800b0110@0 ssl 800b0110@0
+client-only crypt32 chain: 1000050 1000050/80092012 0/- base 800b0110@0 ssl 800b0110@0
+client-only CertVerifyRevocation: 80092012 reason 0 last error 80092012
+client-only time: in bounds
+done

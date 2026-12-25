@@ -184,6 +184,7 @@ impl Ctx {
 
 #[no_mangle]
 pub extern "system" fn glRenderMode(mode: u32) -> i32 {
+    legacy!();
     outside(|c| {
         if !matches!(mode, GL_RENDER | GL_FEEDBACK | GL_SELECT) {
             c.err(GL_INVALID_ENUM);
@@ -222,6 +223,7 @@ pub extern "system" fn glRenderMode(mode: u32) -> i32 {
 
 #[no_mangle]
 pub extern "system" fn glSelectBuffer(size: i32, buffer: *mut u32) {
+    legacy!();
     outside(|c| {
         if size < 0 {
             return c.err(GL_INVALID_VALUE);
@@ -236,6 +238,7 @@ pub extern "system" fn glSelectBuffer(size: i32, buffer: *mut u32) {
 
 #[no_mangle]
 pub extern "system" fn glFeedbackBuffer(size: i32, kind: u32, buffer: *mut f32) {
+    legacy!();
     outside(|c| {
         if size < 0 {
             return c.err(GL_INVALID_VALUE);
@@ -254,6 +257,7 @@ pub extern "system" fn glFeedbackBuffer(size: i32, kind: u32, buffer: *mut f32) 
 
 #[no_mangle]
 pub extern "system" fn glPassThrough(token: f32) {
+    legacy!();
     rec!(glPassThrough(token));
     outside(|c| {
         if c.select.mode == GL_FEEDBACK {
@@ -278,12 +282,14 @@ fn names(f: impl FnOnce(&mut Ctx)) {
 
 #[no_mangle]
 pub extern "system" fn glInitNames() {
+    legacy!();
     rec!(glInitNames());
     names(|c| c.select.names.clear())
 }
 
 #[no_mangle]
 pub extern "system" fn glPushName(name: u32) {
+    legacy!();
     rec!(glPushName(name));
     names(|c| {
         if c.select.names.len() >= 64 {
@@ -296,6 +302,7 @@ pub extern "system" fn glPushName(name: u32) {
 
 #[no_mangle]
 pub extern "system" fn glPopName() {
+    legacy!();
     rec!(glPopName());
     names(|c| {
         if c.select.names.pop().is_none() {
@@ -306,6 +313,7 @@ pub extern "system" fn glPopName() {
 
 #[no_mangle]
 pub extern "system" fn glLoadName(name: u32) {
+    legacy!();
     rec!(glLoadName(name));
     names(|c| match c.select.names.last_mut() {
         Some(n) => *n = name,

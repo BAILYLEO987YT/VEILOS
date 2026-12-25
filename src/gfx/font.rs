@@ -5,12 +5,13 @@
 // no floating point, like render2d.rs; the kernel glue is in render2d_kernel.rs.
 //
 //   Font::parse(bytes)            parse a .ttf (never panics on corrupt data)
+//   Font::parse_face(bytes, n)    the same, borrowed or owned, font n of a collection
 //   rasterize(font, gid, size)    exact-area anti-aliased coverage bitmap
 //   GlyphCache                    bitmaps cached per (font, glyph, size, subpixel)
 //   layout / measure / draw_text  advances + kerning + optional tabular digits
 //   FontLibrary                   pick a face by family / weight / italic
 //
-// Supported: TrueType outlines (.ttf, TrueType collections use the first font),
+// Supported: TrueType outlines (.ttf, .ttc),
 // cmap formats 4/6/12, composite glyphs, `kern` table and GPOS pair kerning,
 // colour bitmap glyphs (CBDT/CBLC, Noto Color Emoji's: PNGs, decoded by the
 // host's `set_png_decoder`), and font fallback: a character the face lacks
@@ -25,6 +26,7 @@
 // Glyphs get 4 horizontal sub-pixel phases (0, 1/4, 1/2, 3/4 px) so spacing
 // stays even at small sizes.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
@@ -138,7 +140,9 @@ struct CmapSel {
 }
 
 pub struct Font {
-    data: Vec<u8>,
+    data: Cow<'static, [u8]>,
+    /// Where its table directory starts (not at 0 in a collection).
+    base: usize,
     id: u32,
     pub units_per_em: u16,
     num_glyphs: u16,
@@ -184,11 +188,11 @@ struct Strike {
 
 /// One colour glyph's bitmap: the PNG (absolute range), its bearings in
 /// pixels at `ppem`.
-struct Bitmap {
-    ppem: u16,
+pub struct Bitmap {
+    pub ppem: u16,
     png: (usize, usize),
-    bearing_x: i32,
-    bearing_y: i32,
+    pub bearing_x: i32,
+    pub bearing_y: i32,
 }
 
 /// Raw outline in font units: points as (x, y, on_curve) plus contour end indices.
@@ -251,14 +255,24 @@ fn decode_name(d: &[u8], name: (usize, usize), id: u16) -> Option<String> {
 impl Font {
     /// Parse a TrueType font. Takes ownership of the file bytes.
     pub fn parse(data: Vec<u8>) -> Result<Font, FontError> {
+        Self::parse_face(Cow::Owned(data), 0)
+    }
+
+    /// Font `index` of a collection, or a file's only one (index 0).
+    pub fn parse_face(data: Cow<'static, [u8]>, index: u32) -> Result<Font, FontError> {
         let d = &data[..];
         if d.len() < 12 {
             return Err(FontError::TooShort);
         }
         let mut base = 0usize;
         if rd32(d, 0) == Some(0x7474_6366) {
-            // 'ttcf': a collection, use the first font.
-            base = rd32(d, 12).ok_or(FontError::TooShort)? as usize;
+            // 'ttcf': a collection.
+            if index >= rd32(d, 8).ok_or(FontError::TooShort)?.min(65536) {
+                return Err(FontError::Corrupt);
+            }
+            base = rd32(d, 12 + 4 * index as usize).ok_or(FontError::TooShort)? as usize;
+        } else if index != 0 {
+            return Err(FontError::Corrupt);
         }
         match rd32(d, base).ok_or(FontError::TooShort)? {
             0x0001_0000 | 0x7472_7565 => {}
@@ -357,7 +371,8 @@ impl Font {
         };
 
         let mut font = Font {
-            data: Vec::new(),
+            data: Cow::Borrowed(&[]),
+            base,
             id: NEXT_FONT_ID.fetch_add(1, Ordering::Relaxed),
             units_per_em,
             num_glyphs,
@@ -534,9 +549,27 @@ impl Font {
         self.colour.is_some()
     }
 
+    /// A table's bytes, as they are in the file.
+    pub fn table(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let num = rd16(&self.data, self.base + 4)? as usize;
+        let (at, len) = find_table(&self.data, self.base, num, tag)?;
+        self.data.get(at..at + len)
+    }
+
+    /// One of the `name` table's strings, in English if it has that.
+    pub fn name(&self, id: u16) -> Option<String> {
+        let num = rd16(&self.data, self.base + 4)? as usize;
+        decode_name(&self.data, find_table(&self.data, self.base, num, b"name")?, id)
+    }
+
+    /// A colour bitmap's PNG file.
+    pub fn png(&self, b: &Bitmap) -> Option<&[u8]> {
+        self.data.get(b.png.0..b.png.0 + b.png.1)
+    }
+
     /// Glyph `gid`'s colour bitmap from the strike nearest `size_px` (the
     /// smallest at least that big, else the biggest).
-    fn bitmap(&self, gid: u16, size_px: u32) -> Option<Bitmap> {
+    pub fn bitmap(&self, gid: u16, size_px: u32) -> Option<Bitmap> {
         let c = self.colour.as_ref()?;
         let d = &self.data[..];
         let fits: Vec<&Strike> = c.strikes.iter().filter(|s| gid >= s.start && gid <= s.end).collect();
@@ -1225,8 +1258,17 @@ pub fn rasterize(font: &Font, gid: u16, size_q6: u32, sub_q8: i32) -> Option<Gly
         .iter()
         .map(|&(x, y, on)| (font.scale_q6(x as i64, q8) + sub_q8, -font.scale_q6(y as i64, q8), on))
         .collect();
+    fill(&pts, &outline.ends, MAX_BITMAP_SIDE)
+}
+
+/// The coverage of contours given in Q8 pixels, y growing downward
+/// (non-zero winding). None if it's bigger than `max_side` or corrupt.
+pub fn fill(pts: &[(i32, i32, bool)], ends: &[usize], max_side: i32) -> Option<Glyph> {
+    if pts.is_empty() {
+        return Some(Glyph::empty());
+    }
     let (mut minx, mut maxx, mut miny, mut maxy) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-    for &(x, y, _) in &pts {
+    for &(x, y, _) in pts {
         minx = minx.min(x);
         maxx = maxx.max(x);
         miny = miny.min(y);
@@ -1240,7 +1282,7 @@ pub fn rasterize(font: &Font, gid: u16, size_q6: u32, sub_q8: i32) -> Option<Gly
     if w <= 0 || h <= 0 {
         return Some(Glyph::empty());
     }
-    if w > MAX_BITMAP_SIDE || h > MAX_BITMAP_SIDE {
+    if w > max_side || h > max_side {
         return None;
     }
     let stride = w as usize + 2;
@@ -1248,7 +1290,7 @@ pub fn rasterize(font: &Font, gid: u16, size_q6: u32, sub_q8: i32) -> Option<Gly
     {
         let mut line = |a: (i32, i32), b: (i32, i32)| draw_line(&mut acc, stride, h as usize, a, b);
         let mut start = 0usize;
-        for &e in &outline.ends {
+        for &e in ends {
             if e >= pts.len() || e < start {
                 return None;
             }
@@ -1276,7 +1318,7 @@ fn colour_glyph(font: &Font, gid: u16, size_q6: u32) -> Option<Glyph> {
     let size_px = (size_q6 + 63) / 64;
     let bm = font.bitmap(gid, size_px)?;
     let decode = png_decoder()?;
-    let (pw, ph, src) = decode(font.data.get(bm.png.0..bm.png.0 + bm.png.1)?)?;
+    let (pw, ph, src) = decode(font.png(&bm)?)?;
     let (pw, ph) = (pw as i64, ph as i64);
     if pw <= 0 || ph <= 0 || src.len() < (pw * ph) as usize {
         return None;
@@ -1526,6 +1568,32 @@ pub fn cell_width(c: char) -> usize {
         _ => 1,
     }
 }
+
+/// The family that stands in for one of Windows' that VEILOS doesn't have
+/// (dwrite and gdi32), or None. The Liberation faces (/FONTS/LIBERATION) are
+/// as wide, letter for letter, as the first three; the others are only alike.
+#[allow(dead_code)] // the kernel sets no text in them
+pub fn stand_in(name: &str) -> Option<&'static str> {
+    STAND_INS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| *s)
+}
+
+/// (Windows' family, the one that stands in for it.)
+#[allow(dead_code)]
+pub const STAND_INS: [(&str, &str); 13] = [
+    ("Arial", "Liberation Sans"),
+    ("Times New Roman", "Liberation Serif"),
+    ("Courier New", "Liberation Mono"),
+    ("Helvetica", "Liberation Sans"),
+    ("Times", "Liberation Serif"),
+    ("Courier", "Liberation Mono"),
+    ("Segoe UI", "Liberation Sans"),
+    ("Tahoma", "Liberation Sans"),
+    ("Verdana", "Liberation Sans"),
+    ("Microsoft Sans Serif", "Liberation Sans"),
+    ("Georgia", "Liberation Serif"),
+    ("Consolas", "Cascadia Mono"),
+    ("Lucida Console", "Cascadia Mono"),
+];
 
 /// Shown as an emoji (from a colour face) unless asked otherwise: the
 /// pictographs from U+1F000 on, and regional indicator flags.

@@ -11,7 +11,6 @@ use crate::{Bool, Handle};
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_TOKEN: u32 = 1008;
-const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -69,17 +68,64 @@ pub unsafe extern "system" fn ReleaseSemaphore(h: Handle, count: i32, prev: *mut
 
 // -----| the token |-----
 
-/// The process token: a pseudo handle the other token calls know.
-const TOKEN: Handle = (-5i64) as u64;
-
 #[no_mangle]
-pub unsafe extern "system" fn OpenProcessToken(_process: Handle, _access: u32, out: *mut Handle) -> Bool {
+pub unsafe extern "system" fn OpenProcessToken(process: Handle, access: u32, out: *mut Handle) -> Bool {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtOpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    }
     if out.is_null() {
         crate::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsafe { *out = TOKEN };
-    1
+    crate::check(unsafe { NtOpenProcessToken(process, access, out) })
+}
+
+/// Whether `h` is a token (or stands for one), for calls that take one.
+fn is_token(h: Handle) -> bool {
+    let (mut kind, mut n) = (0u32, 0u32);
+    unsafe { GetTokenInformation(h, 8, &mut kind as *mut u32 as *mut u8, 4, &mut n) != 0 } // TokenType
+}
+
+/// Tokens here all stand for the same thing, the account, with no
+/// privileges. So a token with privileges taken out is another of them;
+/// one with groups turned off or restricting SIDs added can't be had yet.
+#[no_mangle]
+pub unsafe extern "system" fn CreateRestrictedToken(
+    token: Handle,
+    flags: u32,
+    disable_count: u32,
+    _disable: *const u8,
+    _delete_count: u32,
+    _delete: *const u8,
+    restrict_count: u32,
+    _restrict: *const u8,
+    out: *mut Handle,
+) -> Bool {
+    const DISABLE_MAX_PRIVILEGE: u32 = 1;
+    if out.is_null() || !is_token(token) {
+        return 0;
+    }
+    if flags & !DISABLE_MAX_PRIVILEGE != 0 || disable_count != 0 || restrict_count != 0 {
+        let line = alloc::format!("[ADVAPI32] CreateRestrictedToken(flags {flags:#x}, {disable_count} disabled, {restrict_count} restricting) isn't implemented yet\0");
+        unsafe { crate::process::OutputDebugStringA(line.as_ptr()) };
+        crate::SetLastError(50); // ERROR_NOT_SUPPORTED
+        return 0;
+    }
+    unsafe { OpenProcessToken(u64::MAX, 0xF_01FF, out) }
+}
+
+/// Another primary token; threads don't impersonate, so no tokens for that.
+#[no_mangle]
+pub unsafe extern "system" fn DuplicateTokenEx(token: Handle, access: u32, _attributes: usize, _level: u32, kind: u32, out: *mut Handle) -> Bool {
+    if out.is_null() || !is_token(token) {
+        return 0;
+    }
+    if kind != 1 {
+        crate::SetLastError(50);
+        return 0;
+    }
+    unsafe { OpenProcessToken(u64::MAX, access, out) }
 }
 
 /// Threads don't impersonate.
@@ -93,7 +139,7 @@ pub unsafe extern "system" fn OpenThreadToken(_thread: Handle, _access: u32, _se
 }
 
 /// The user's SID: S-1-5-21-1000-1000-1000-1001, as a local account.
-const USER_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0];
+use nt_abi::USER_SID;
 /// Medium integrity: S-1-16-8192.
 const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
 
@@ -123,37 +169,63 @@ pub unsafe extern "system" fn GetTokenInformation(token: Handle, class: u32, out
     }
 }
 
+/// The account this program runs as, and its home folder ("C:\\home\\ann").
+/// `out` gets the folder (up to MAX_PATH units with its NUL); the name's
+/// length, with that in `name`.
+fn account(name: &mut [u16; 257], home: &mut [u16; 260]) -> (usize, usize) {
+    let mut text = [0u16; 512];
+    unsafe { crate::VeilSysInfo(6, text.as_mut_ptr() as u64, 1024) };
+    let mut parts = text.split(|&u| u == 0);
+    let mut take = |to: &mut [u16]| {
+        let part = parts.next().unwrap_or(&[]);
+        let n = part.len().min(to.len() - 1);
+        to[..n].copy_from_slice(&part[..n]);
+        n
+    };
+    (take(name), take(home))
+}
+
+/// The home folder, into `out` (MAX_PATH units); its length. For shell32.
 #[no_mangle]
-pub unsafe extern "system" fn GetUserNameW(out: *mut u16, size: *mut u32) -> Bool {
-    let name: &[u16] = &[b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16];
-    if size.is_null() {
-        return 0;
-    }
-    let cap = unsafe { *size } as usize;
-    unsafe { *size = (name.len() + 1) as u32 };
-    if out.is_null() || cap <= name.len() {
-        crate::SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
-        *out.add(name.len()) = 0;
-    }
-    1
+pub unsafe extern "system" fn VeilHomeFolder(out: *mut u16) -> u32 {
+    let mut home = [0u16; 260];
+    let (_, n) = account(&mut [0; 257], &mut home);
+    unsafe { core::ptr::copy_nonoverlapping(home.as_ptr(), out, n + 1) };
+    n as u32
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn GetUserNameA(out: *mut u8, size: *mut u32) -> Bool {
+pub unsafe extern "system" fn GetUserNameW(out: *mut u16, size: *mut u32) -> Bool {
     if size.is_null() {
         return 0;
     }
+    let mut name = [0u16; 257];
+    let (n, _) = account(&mut name, &mut [0; 260]);
     let cap = unsafe { *size } as usize;
-    unsafe { *size = 5 };
-    if out.is_null() || cap < 5 {
+    unsafe { *size = (n + 1) as u32 };
+    if out.is_null() || cap <= n {
         crate::SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    unsafe { core::ptr::copy_nonoverlapping(b"user\0".as_ptr(), out, 5) };
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), out, n + 1) };
+    1
+}
+
+/// Account names are ASCII (users::validate_username).
+#[no_mangle]
+pub unsafe extern "system" fn GetUserNameA(out: *mut u8, size: *mut u32) -> Bool {
+    let mut w = [0u16; 257];
+    if size.is_null() {
+        return 0;
+    }
+    let cap = unsafe { *size };
+    let given = if out.is_null() { core::ptr::null_mut() } else { w.as_mut_ptr() };
+    if unsafe { *size = cap.min(257); GetUserNameW(given, size) } == 0 {
+        return 0;
+    }
+    for i in 0..unsafe { *size } as usize {
+        unsafe { *out.add(i) = w[i] as u8 };
+    }
     1
 }
 
@@ -387,21 +459,6 @@ pub unsafe extern "system" fn GetFileInformationByHandle(h: Handle, out: *mut u8
     1
 }
 
-/// Another process's modules aren't visible: this process's only.
-#[no_mangle]
-pub unsafe extern "system" fn K32GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, size: u32) -> u32 {
-    if process != u64::MAX && process != 0 {
-        crate::SetLastError(ERROR_ACCESS_DENIED);
-        return 0;
-    }
-    unsafe { crate::module::GetModuleFileNameW(module, out, size) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, size: u32) -> u32 {
-    unsafe { K32GetModuleFileNameExW(process, module, out, size) }
-}
-
 /// No encrypting file system.
 #[no_mangle]
 pub extern "system" fn DecryptFileW(_name: *const u16, _r: u32) -> Bool {
@@ -482,7 +539,7 @@ pub extern "system" fn DocumentPropertiesW(_hwnd: u64, _h: Handle, _name: *const
 
 /// A SID's parts: revision, sub-authority count, six authority bytes, then the
 /// sub-authorities.
-unsafe fn sid_len(sid: *const u8) -> usize {
+pub(crate) unsafe fn sid_len(sid: *const u8) -> usize {
     8 + 4 * unsafe { *sid.add(1) } as usize
 }
 
@@ -657,6 +714,11 @@ pub unsafe extern "system" fn GetNamedSecurityInfoW(name: *const u16, kind: u32,
     if unsafe { crate::file::GetFileAttributesW(name) } == u32::MAX {
         return crate::GetLastError();
     }
+    unsafe { user_descriptor(owner, group, dacl, sacl, descriptor) }
+}
+
+/// A security descriptor owned by the user with no DACL, and pointers into it.
+pub(crate) unsafe fn user_descriptor(owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
     // A self-relative SECURITY_DESCRIPTOR: revision, control, then offsets to
     // owner, group, SACL and DACL.
     let size = 20 + USER_SID.len();

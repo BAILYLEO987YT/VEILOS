@@ -109,6 +109,10 @@ pub fn unpin(path: &str) {
 /// A pin's label: its name, without the extension for a program
 /// ("notepad.exe": "notepad"), as Windows shows a program's shortcut.
 pub fn label_of(path: &str) -> String {
+    // An installed app's program: the app's name (native::package).
+    if let Some(name) = crate::native::package::label_for(path) {
+        return name;
+    }
     let name = match path.trim_end_matches('/').rsplit('/').next() {
         Some(n) if !n.is_empty() => n,
         _ => "/",

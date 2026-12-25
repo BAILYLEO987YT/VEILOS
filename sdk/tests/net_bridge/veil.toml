@@ -1,0 +1,15 @@
+# net_bridge: step N9's test of sec.endpoints and perf.flows for a Windows
+# program (NATIVE_ABI_DESIGN.md §8, §10): its Winsock connections are held to
+# the endpoints it declares in Security Mode, and skip the firewall in
+# Performance Mode.
+name = "Windows network test"
+id = "org.veilos.tests.net_bridge"
+version = "1.0"
+abi = "1.10"
+endpoints = ["tcp 10.0.2.2:7001", "tcp echo.test:7002"]
+
+[mode.security]
+grants = ["sec.endpoints"]
+
+[mode.performance]
+grants = ["perf.flows"]

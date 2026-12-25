@@ -1,0 +1,6 @@
+[package]
+name = "x86_64"
+version = "0.14.99"
+edition = "2024"
+publish = false
+description = "tools/hosttests: what src/hal/pci.rs uses of the x86_64 crate, over a PCI bus in memory"

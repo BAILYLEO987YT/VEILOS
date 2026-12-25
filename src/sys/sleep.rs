@@ -435,6 +435,9 @@ pub fn unavailable() -> Option<String> {
     if !stuck.is_empty() {
         return Some(format!("these disks' drivers can't wake them yet: {}", stuck.join(", ")));
     }
+    if crate::sys::install::busy() {
+        return Some(String::from("VEILOS is being installed or updated on another disk; wait for it to finish"));
+    }
     if crate::nt::dxgk::adapters_running() {
         return Some(String::from("a Windows display driver is running; it can't be put to sleep yet"));
     }
@@ -631,7 +634,9 @@ fn save_log_later() {
 fn save_log() {
     let text = crate::sys::klog::text();
     match crate::fs::vfs::VFS.write_file(LOG, text.as_bytes()) {
-        Ok(()) => crate::fs::block::flush_all(),
+        Ok(()) => {
+            crate::fs::block::flush_all();
+        }
         Err(e) => crate::serial_println!("[SLEEP] {} not saved: {:?}", LOG, e),
     }
 }

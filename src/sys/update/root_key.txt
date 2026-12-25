@@ -1,0 +1,5 @@
+# The public half of the owner's offline key for signing VEILOS releases:
+# 64 hex digits on a line of their own. No such line: releases aren't signed,
+# and VEILOS relies on HTTPS and the published hash alone.
+# With one, VEILOS takes no online update that isn't signed.
+# How to make it: tools/release_key.py, UPDATE_DESIGN.md "Signing".

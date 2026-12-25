@@ -25,6 +25,10 @@
 //! calls poll(): it shows the card once a job has run SHOW_AFTER_MS, reads
 //! again the folders a running copy writes to now and then, and when a job
 //! ends says how it went and reads every folder involved again.
+//!
+//! Other work on files that takes a while (making and unpacking zips:
+//! archive_ops) is a Task: one more job in the same queue, with the same
+//! card and Cancel.
 
 use alloc::format;
 use alloc::string::String;
@@ -88,6 +92,21 @@ struct Outcome {
     cancelled: bool,
     /// The first thing that went wrong: (title, text).
     problem: Option<(&'static str, String)>,
+    /// A Task's own notifications, in place of the above.
+    notes: Vec<Note>,
+}
+
+/// A notification: what kind, its title and its text.
+pub type Note = (crate::gui::desktop::NotifCategory, &'static str, String);
+
+/// Work on files other than copying them.
+pub trait Task: Send + Sync {
+    /// What it's doing, for its card: "Extracting x.zip".
+    fn doing(&self) -> String;
+    /// The title of what it reports about a file (Fail::Problem).
+    fn title(&self) -> &'static str;
+    /// Do it, on the worker thread; how it went, to be said.
+    fn run(&self, job: &Job) -> Vec<Note>;
 }
 
 impl Outcome {
@@ -118,6 +137,37 @@ pub struct Job {
     /// The file being copied now.
     current: Mutex<String>,
     outcome: Mutex<Option<Outcome>>,
+    /// Not a copy or a move: this.
+    task: Option<Arc<dyn Task>>,
+}
+
+/// What a Task's run uses of its job.
+impl Job {
+    pub fn permit(&self) -> Permit {
+        self.permit
+    }
+    /// It's clear how much there is to do: the bar starts.
+    pub fn begin(&self, files: u64, bytes: u64) {
+        self.total_files.store(files, Ordering::Relaxed);
+        self.total_bytes.store(bytes, Ordering::Relaxed);
+        self.copy_ms.store(now_ms(), Ordering::Release);
+        self.set_phase(Phase::Copying);
+    }
+    /// `name` is being worked on.
+    pub fn at_file(&self, name: &str) {
+        *self.current.lock() = String::from(name);
+    }
+    /// How many bytes are.
+    pub fn done(&self) -> u64 {
+        self.done_bytes.load(Ordering::Relaxed)
+    }
+    /// `bytes` more are done: cancelled meanwhile? Other threads get their
+    /// turn here.
+    pub fn advance(&self, bytes: u64) -> bool {
+        self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        crate::sched::kthread::yield_if_slice_used(4);
+        self.cancelled()
+    }
 }
 
 impl Job {
@@ -127,7 +177,7 @@ impl Job {
     fn set_phase(&self, p: Phase) {
         self.phase.store(p as u8, Ordering::Release);
     }
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
 }
@@ -151,6 +201,16 @@ pub fn start(paths: Vec<String>, dest: String, is_cut: bool, clash: Clash, title
     if paths.is_empty() {
         return;
     }
+    queue(paths, dest, is_cut, clash, title, verb, None);
+}
+
+/// Do `task` when the jobs before it are done, as the signed-in user; it
+/// changes the folder `dest`.
+pub fn start_task(task: Arc<dyn Task>, dest: String) {
+    queue(Vec::new(), dest, false, Clash::KeepBoth, task.title(), "", Some(task));
+}
+
+fn queue(paths: Vec<String>, dest: String, is_cut: bool, clash: Clash, title: &'static str, verb: &'static str, task: Option<Arc<dyn Task>>) {
     let job = Arc::new(Job {
         paths,
         dest,
@@ -169,6 +229,7 @@ pub fn start(paths: Vec<String>, dest: String, is_cut: bool, clash: Clash, title
         copy_ms: AtomicU64::new(0),
         current: Mutex::new(String::new()),
         outcome: Mutex::new(None),
+        task,
     });
     JOBS.lock().push(job);
     if !WORKER.swap(true, Ordering::AcqRel) {
@@ -208,6 +269,16 @@ fn start_worker() {
                 }
             }
         };
+        if let Some(task) = &job.task {
+            crate::serial_println!("[FILES] {}", task.doing());
+            let notes = task.run(&job);
+            for (_, title, text) in &notes {
+                crate::serial_println!("[FILES] {}: {}", title, text);
+            }
+            *job.outcome.lock() = Some(Outcome { notes, ..Outcome::default() });
+            job.set_phase(Phase::Finished);
+            continue;
+        }
         crate::serial_println!("[COPY] {} {} item(s) to {}", if job.is_cut { "moving" } else { "copying" }, job.paths.len(), job.dest);
         let outcome = run(&job);
         crate::serial_println!("[COPY] done {}, skipped {}, failed {}, inside failed {}{}; {} bytes",
@@ -216,9 +287,14 @@ fn start_worker() {
         *job.outcome.lock() = Some(outcome);
         job.set_phase(Phase::Finished);
     };
+    spawn_away("file copy", work);
+}
+
+/// Run `work` on a thread of its own, off the desktop's CPU if it can be.
+pub(crate) fn spawn_away(name: &'static str, work: impl FnOnce() + Send + 'static) {
     match worker_cpu() {
-        0 => { crate::sched::kthread::spawn("file copy", work); }
-        cpu => { crate::sched::kthread::spawn_on(cpu, "file copy", work); }
+        0 => { crate::sched::kthread::spawn(name, work); }
+        cpu => { crate::sched::kthread::spawn_on(cpu, name, work); }
     }
 }
 
@@ -238,26 +314,28 @@ struct Item {
 }
 
 /// Why a file wasn't copied.
-enum Fail {
+pub(crate) enum Fail {
     Cancelled,
     /// (notification title, what happened)
     Problem(&'static str, String),
 }
 
-fn access(text: String) -> Fail {
+pub(crate) fn access(text: String) -> Fail {
     Fail::Problem("Access", text)
 }
 
 /// Writing `path` failed with `e`: a full disk says so.
-fn unwritable(job: &Job, path: &str, e: VfsError) -> Fail {
+pub(crate) fn unwritable(job: &Job, path: &str, e: VfsError) -> Fail {
     if e == VfsError::NoSpace {
         Fail::Problem(job.title, format!("There isn't enough space on the disk for {}", name_of(path)))
+    } else if e == VfsError::InUse {
+        Fail::Problem(job.title, format!("{} is a running program: close it first", name_of(path)))
     } else {
         Fail::Problem(job.title, format!("{} couldn't be written", path))
     }
 }
 
-fn name_of(path: &str) -> &str {
+pub(crate) fn name_of(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 
@@ -274,10 +352,11 @@ pub(crate) fn free_name(path: &str, is_dir: bool) -> Option<String> {
 }
 
 /// Is `path` `dir` or inside it?
-fn within(path: &str, dir: &str) -> bool {
-    let (p, d) = (path.trim_end_matches('/'), dir.trim_end_matches('/'));
+pub(crate) fn within(path: &str, dir: &str) -> bool {
+    // As bytes: `dir`'s length can fall inside a character of `path`.
+    let (p, d) = (path.trim_end_matches('/').as_bytes(), dir.trim_end_matches('/').as_bytes());
     p.eq_ignore_ascii_case(d)
-        || (p.len() > d.len() && p[..d.len()].eq_ignore_ascii_case(d) && (d.is_empty() || p.as_bytes()[d.len()] == b'/'))
+        || (p.len() > d.len() && p[..d.len()].eq_ignore_ascii_case(d) && (d.is_empty() || p[d.len()] == b'/'))
 }
 
 fn run(job: &Job) -> Outcome {
@@ -433,7 +512,7 @@ fn prepare(job: &Job, src: &str, o: &mut Outcome) -> Result<Option<Item>, Fail> 
 
 /// The new copy at `new` takes the place of `old`. If that fails the new
 /// one stays, under its own name.
-fn swap_in(job: &Job, new: &str, old: &str) -> Result<(), Fail> {
+pub(crate) fn swap_in(job: &Job, new: &str, old: &str) -> Result<(), Fail> {
     if VFS.delete_file(old).is_err() || VFS.rename(new, old).is_err() {
         return Err(Fail::Problem(job.title, format!("{} couldn't be replaced; the new copy is {}", old, name_of(new))));
     }
@@ -674,6 +753,7 @@ pub fn poll(ms: u64) -> bool {
     for job in &finished {
         report(job);
     }
+    let listed = crate::userland::zip_viewer::poll();
     if !running.is_empty() && ms.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) >= REFRESH_MS {
         LAST_REFRESH.store(ms, Ordering::Relaxed);
         for dest in &running {
@@ -684,13 +764,21 @@ pub fn poll(ms: u64) -> bool {
     if repaint {
         LAST_REPAINT.store(ms, Ordering::Relaxed);
     }
-    !finished.is_empty() || repaint
+    !finished.is_empty() || repaint || listed
 }
 
 /// A job ended: say how it went, and read again every folder it changed.
 fn report(job: &Job) {
     use crate::gui::desktop::{notify, NotifCategory};
     let Some(o) = job.outcome.lock().take() else { return };
+    if job.task.is_some() {
+        for (kind, title, text) in &o.notes {
+            notify(*kind, title, text);
+        }
+        crate::userland::apps::refresh_file_managers_in(&job.dest);
+        crate::userland::apps::refresh_file_managers_in(&parent_dir(&job.dest));
+        return;
+    }
     let noun = |n: usize| match (o.folders, n) {
         (true, 1) => String::from("1 item"),
         (true, n) => format!("{} items", n),
@@ -792,14 +880,18 @@ pub fn paint() {
         r.fill_rect(Rect::new(c.x, c.y, 4, c.h), p.accent);
         let doing = if job.is_cut { "Moving" } else { "Copying" };
         let n = job.paths.len();
-        let what = if n == 1 { String::from(name_of(&job.paths[0])) } else { format!("{} items", n) };
+        let what = if let [one] = &job.paths[..] { String::from(name_of(one)) } else { format!("{} items", n) };
         let to = if job.dest == "/" { "/" } else { name_of(&job.dest) };
         let (total, done) = (job.total_bytes.load(Ordering::Relaxed), job.done_bytes.load(Ordering::Relaxed));
         let pct = if total == 0 { 0 } else { (done.min(total) * 100 / total) as u32 };
         let phase = job.phase();
         let pct_text = if phase == Phase::Copying { format!("{}%", pct) } else { String::new() };
         let room = c.w as i32 - 24 - 30 - r.text_width(&pct_text) - 8;
-        let title = r.fit_text(&format!("{} {} to {}", doing, what, to), room);
+        let title = match &job.task {
+            Some(task) => task.doing(),
+            None => format!("{} {} to {}", doing, what, to),
+        };
+        let title = r.fit_text(&title, room);
         r.draw_text(&title, c.x + 14, c.y + 10, p.text_primary);
         let pw = r.text_width(&pct_text);
         r.draw_text(&pct_text, cancel_rect(c).x - 8 - pw, c.y + 10, p.text_secondary);
@@ -823,7 +915,7 @@ pub fn paint() {
             (String::from("Cancelling..."), String::new())
         } else {
             match phase {
-                Phase::Waiting => (String::from("Waiting for the copy before it"), String::new()),
+                Phase::Waiting => (String::from("Waiting for the one before it"), String::new()),
                 Phase::Preparing => {
                     let files = job.total_files.load(Ordering::Relaxed);
                     (String::from("Getting ready..."),

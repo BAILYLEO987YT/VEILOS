@@ -26,9 +26,9 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
-const LOG: &str = "/var/log/crash.log";
+pub const LOG: &str = "/var/log/crash.log";
 const LOG_BYTES: usize = 64 * 1024;
-const MAGIC: &[u8] = b"VEILOS CRASH REPORT\n";
+pub const MAGIC: &[u8] = b"VEILOS CRASH REPORT\n";
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static TARGET: Mutex<Option<(Arc<crate::fs::block::Disk>, Vec<u64>)>> = Mutex::new(None);
@@ -152,7 +152,7 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
 
     paint(
         b"VEILOS RAN INTO A PROBLEM AND STOPPED.",
-        &[b"THE REPORT BELOW WAS SAVED TO /VAR/LOG/CRASH.LOG AND IS KEPT AT THE NEXT START.", b"PRESS ANY KEY TO RESTART."],
+        &[b"THE REPORT BELOW WAS SAVED TO /VAR/LOG/CRASH.LOG AND IS KEPT AT THE NEXT START.", b"PRESS ANY KEY TO RESTART. PRESS F8 A FEW TIMES WHILE VEILOS STARTS FOR RECOVERY AND SAFE MODE."],
         &r.bytes()[..shown],
     );
 
@@ -222,6 +222,7 @@ pub fn paint_banner(lines: &[&[u8]]) {
                 x += 9;
             }
         }
+        crate::gfx::fw_copy::present(fb.base_addr, 0, 0, fb.width, 2 + 12 * lines.len());
     }
 }
 
@@ -300,5 +301,6 @@ fn paint(headline: &[u8], notes: &[&[u8]], report: &[u8]) {
                 break;
             }
         }
+        crate::gfx::fw_copy::present(fb.base_addr, 0, 0, fb.width, fb.height);
     }
 }

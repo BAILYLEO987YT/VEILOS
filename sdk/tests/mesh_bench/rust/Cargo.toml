@@ -1,0 +1,18 @@
+[package]
+name = "mesh_bench"
+version = "1.0.0"
+edition = "2021"
+description = "Is sharing work with paired nodes faster? Times it for three kinds of work"
+
+[dependencies]
+veil = { path = "../../../veil" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+# Not part of the kernel's or win32's build.
+[workspace]

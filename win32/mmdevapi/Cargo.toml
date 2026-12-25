@@ -2,11 +2,10 @@
 name = "mmdevapi"
 version = "0.1.0"
 edition = "2021"
-description = "VEILOS mmdevapi.dll: the sound devices (MMDevice API), in front of audioses.dll"
+description = "VEILOS mmdevapi.dll: WASAPI (sound endpoints, audio clients and sessions) over the kernel's sound streams"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 nt_abi = { path = "../nt_abi" }
-sndrt = { path = "../sndrt" }

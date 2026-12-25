@@ -54,6 +54,7 @@ fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
     let name = format!("nvme{}", NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
     crate::println!("     - {} {}: {} MiB", name, model, sectors / 2048);
     crate::serial_println!("[NVME] {:02x}:{:02x}.{} {}: {}, {} sectors", dev.bus, dev.device, dev.function, name, model, sectors);
+    crate::sys::disk_info::note(&name, &model);
     crate::fs::block::mount_disk(crate::fs::block::Disk::new(Box::new(nvme), name, sectors));
     Ok(())
 }

@@ -1,5 +1,4 @@
 use crate::nt::subsystem::Subsystem;
-use crate::security::policy::PolicyMode;
 use crate::nt::objects::HandleTable;
 use crate::nt::memory::VadSpace;
 use crate::security::capability::CapabilitySet;
@@ -8,7 +7,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub struct Registers {
     pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64,
@@ -39,10 +38,11 @@ pub struct Process {
     /// Its program's file name ("notepad.exe"), "kernel" for PID 0.
     pub name:        alloc::string::String,
     pub subsystem:   Box<dyn Subsystem>,
-    pub policy_mode: PolicyMode,
 
     /// Per-process handle table (NT kernel objects).
     pub handles: Mutex<HandleTable>,
+    /// Its I/O that hasn't finished (nt/io.rs).
+    pub io: alloc::sync::Arc<crate::nt::io::ProcessIo>,
     /// Virtual Address Descriptor space (NT memory manager).
     pub vad: Mutex<VadSpace>,
     /// Capability set — defines what this process is allowed to do.
@@ -64,12 +64,15 @@ pub struct Process {
     /// Per-process NT environment (TEB/PEB/_initterm trampolines).
     /// These used to be `static mut` globals shared by every process.
     pub nt_env: Mutex<crate::exec::loader::NtEnv>,
-    /// "dll!name" of each import nothing provided (modules.rs), and whether
-    /// a call to it has been logged yet.
-    pub unresolved_imports: Mutex<Vec<(alloc::string::String, bool)>>,
+    /// The missing imports (by syscall id, modules.rs) it has called: with
+    /// `missing_calls_return_zero`, each is logged once.
+    pub missing_calls_seen: Mutex<alloc::collections::BTreeSet<u64>>,
     /// VEILOS_MISSING_CALLS=zero in its environment: a call to an import
     /// nothing provides returns 0 (and is logged) instead of ending it.
     pub missing_calls_return_zero: core::sync::atomic::AtomicBool,
+    /// The first raw input event it may read (nt::raw_input), with bit 32 set
+    /// once it has asked for any.
+    pub raw_input_start: AtomicU64,
     /// VEILOS_TRACE_SYSCALLS=1 in its environment: its system calls are logged.
     pub trace_syscalls: core::sync::atomic::AtomicBool,
     /// VEILOS_TRACE_NET=1: only its socket calls and waits (quiet enough to
@@ -87,6 +90,11 @@ pub struct Process {
     pub exception_dispatcher: core::sync::atomic::AtomicU64,
     /// ntdll's RtlUserThreadStart, where threads after the first begin.
     pub thread_entry: core::sync::atomic::AtomicU64,
+    /// Bit n: CPU n. Where its threads not pinned to a CPU start (a native
+    /// app's placement, NATIVE_ABI_DESIGN.md §9); 0: anywhere.
+    pub placed_cpus: core::sync::atomic::AtomicU64,
+    /// Its priority class (nt_abi::priority, nt/priority.rs).
+    pub priority_class: core::sync::atomic::AtomicU8,
     /// kernel32's CtrlRoutine: where a console control event (Ctrl+C,
     /// Ctrl+Break) starts a thread in this process, as on Windows.
     pub ctrl_routine: core::sync::atomic::AtomicU64,
@@ -106,9 +114,31 @@ pub struct Process {
 
     // -----| Lifecycle |-----
     pub exit_code: Mutex<Option<i32>>,
+
+    /// Its window station and first desktop (nt/winsta.rs), once it matters.
+    pub place: Mutex<Option<crate::nt::winsta::Place>>,
+    /// The innermost job it's in (nt/job.rs).
+    pub job: Mutex<Option<alloc::sync::Arc<crate::nt::job::Job>>>,
+}
+
+/// The process whose system call the running thread is in: the reference
+/// interrupts::syscall_dispatch holds for the call in the thread's record
+/// (kthread::UserCtx::syscall_proc). Valid until the call returns or leaves
+/// by loader::return_from_usermode: a subsystem's handler borrows it rather
+/// than taking a reference of its own, which a call that doesn't return
+/// (an exit) would never let go. None outside a system call.
+pub fn syscall_process<'a>() -> Option<&'a Arc<Process>> {
+    // Only this thread writes the slot, and not while the call runs.
+    unsafe { (*crate::sched::kthread::current_user()).syscall_proc.as_ref() }
 }
 
 impl Process {
+    /// Close a handle: what it referred to is let go after the table's lock.
+    pub fn close_handle(&self, handle: crate::nt::objects::Handle) -> bool {
+        let entry = self.handles.lock().take(handle);
+        entry.is_some()
+    }
+
     /// The console the process is attached to now (FreeConsole, AllocConsole).
     pub fn current_console(&self) -> Option<alloc::sync::Arc<crate::nt::console::Console>> {
         match &*self.console_now.lock() {
@@ -131,8 +161,8 @@ impl Process {
             pid,
             name: alloc::string::String::from(name),
             subsystem,
-            policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles:        Mutex::new(HandleTable::new()),
+            io:             crate::nt::io::ProcessIo::new(l4_frame.start_address().as_u64()),
             vad:            Mutex::new(VadSpace::new()),
             capabilities:   Mutex::new(caps),
             syscall_filter: Mutex::new(filter),
@@ -144,14 +174,17 @@ impl Process {
             registers:   Mutex::new(Registers::zeroed()),
             mapped_pages: Mutex::new(alloc::vec::Vec::new()),
             nt_env:      Mutex::new(crate::exec::loader::NtEnv::default()),
-            unresolved_imports: Mutex::new(alloc::vec::Vec::new()),
+            missing_calls_seen: Mutex::new(alloc::collections::BTreeSet::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
+            raw_input_start: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console:     None,
             linker:      Mutex::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
+            placed_cpus: core::sync::atomic::AtomicU64::new(0),
+            priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -161,6 +194,8 @@ impl Process {
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code:   Mutex::new(None),
+            place:       Mutex::new(None),
+            job:         Mutex::new(None),
         }
     }
 
@@ -169,12 +204,17 @@ impl Process {
         use crate::security::sandbox::FilterAction;
         use crate::nt::objects::STATUS_ACCESS_DENIED;
 
+        // A native call (veil_abi) is refused with the native ABI's status.
+        let denied = if veil_abi::is_veil_call(id) { veil_abi::status::DENIED as u64 } else { STATUS_ACCESS_DENIED };
         let action = self.syscall_filter.lock().evaluate(id);
         match action {
-            FilterAction::Deny  => return STATUS_ACCESS_DENIED,
+            FilterAction::Deny  => return denied,
             FilterAction::Kill  => {
-                self.terminate(-1);
-                return STATUS_ACCESS_DENIED;
+                // Every thread stops, not just the caller's process record:
+                // a process kept until its last thread is out (reap_zombies)
+                // would otherwise run on with working system calls.
+                crate::nt::process::kill_process(self, -1);
+                return denied;
             }
             FilterAction::Audit => {
                 crate::security::sandbox::audit(self.pid, 0, 0, 0,
@@ -214,8 +254,8 @@ impl ProcessManager {
             pid: 0,
             name: alloc::string::String::from("kernel"),
             subsystem: Box::new(NoopSubsystem),
-            policy_mode: crate::security::policy::POLICY.lock().get_mode(),
             handles: Mutex::new(HandleTable::new()),
+            io: crate::nt::io::ProcessIo::new(0),
             vad: Mutex::new(VadSpace::new()),
             capabilities: Mutex::new(CapabilitySet::new(CAP_KERNEL)),
             syscall_filter: Mutex::new(SyscallFilter::permissive()),
@@ -227,14 +267,17 @@ impl ProcessManager {
             registers: Mutex::new(Registers::zeroed()),
             mapped_pages: Mutex::new(alloc::vec::Vec::new()),
             nt_env: Mutex::new(crate::exec::loader::NtEnv::default()),
-            unresolved_imports: Mutex::new(alloc::vec::Vec::new()),
+            missing_calls_seen: Mutex::new(alloc::collections::BTreeSet::new()),
             missing_calls_return_zero: core::sync::atomic::AtomicBool::new(false),
             trace_syscalls: core::sync::atomic::AtomicBool::new(false),
+            raw_input_start: AtomicU64::new(0),
             trace_net: core::sync::atomic::AtomicBool::new(false),
             console: None,
             linker: Mutex::new(None),
             exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
             thread_entry: core::sync::atomic::AtomicU64::new(0),
+            placed_cpus: core::sync::atomic::AtomicU64::new(0),
+            priority_class: core::sync::atomic::AtomicU8::new(nt_abi::priority::NORMAL),
             ctrl_routine: core::sync::atomic::AtomicU64::new(0),
             console_now: Mutex::new(None),
             threads: Mutex::new(alloc::vec::Vec::new()),
@@ -244,6 +287,8 @@ impl ProcessManager {
             parent_pid: core::sync::atomic::AtomicU32::new(0),
             uid: core::sync::atomic::AtomicU32::new(0),
             exit_code: Mutex::new(None),
+            place: Mutex::new(None),
+            job: Mutex::new(None),
         });
         self.processes.push(kernel_process);
         crate::println!("[PROC] Kernel process (PID 0) registered with CAP_KERNEL");
@@ -289,25 +334,38 @@ impl ProcessManager {
     }
 
     pub fn reap_zombies(&mut self) {
+        // A process is reaped once it has ended and its last thread is out:
+        // an exit code is set before its threads stop (they stop at their
+        // next chance), and until then they still make system calls, which
+        // find their process here.
+        let gone = |p: &Arc<Process>| !p.is_alive() && p.live_threads.load(core::sync::atomic::Ordering::Acquire) == 0;
         // Revoke all tokens for terminated processes before removing them.
-        for p in self.processes.iter().filter(|p| !p.is_alive()) {
+        for p in self.processes.iter().filter(|p| gone(p)) {
             crate::security::capability::TOKEN_REGISTRY.lock().revoke_all_for(p.pid);
-
             // Drop any worker threads still attributed to this pid, otherwise
             // THREAD_MANAGER keeps handing stale tids to the Win32 layer.
             if let Some(mut tm) = THREAD_MANAGER.try_lock() {
                 tm.remove_threads_for_pid(p.pid);
             }
 
-            // Close NT handles so the object manager can drop refcounts.
-            if let Some(mut h) = p.handles.try_lock() { h.close_all(); }
+            // Close NT handles so the object manager can drop refcounts. A
+            // file closed here may still have data to write (its directory
+            // entry is written at its last close): in the program's mode,
+            // write-through if it ran in Security Mode, whatever the system's.
+            let handles = p.handles.try_lock().map(|mut h| h.take_all());
+            crate::sched::kthread::acting_for(p.pid, || drop(handles));
+
+            // Its own mode, if it had one, and any switch it was in
+            // (native::mode; takes no PROCESSOR lock). After the handles:
+            // until then its mode is still its own.
+            crate::native::mode::process_gone(p.pid);
 
             // Pages and page tables are released by loader::on_process_exit,
             // which runs on the process's own CPU with its CR3 still active.
             // This reaper runs on the kernel's page tables, where the
             // process's pages were never mapped.
         }
-        self.processes.retain(|p| p.is_alive());
+        self.processes.retain(|p| !gone(p));
         if let Some(pid) = self.current_pid {
             if self.find(pid).is_none() { self.current_pid = None; }
         }

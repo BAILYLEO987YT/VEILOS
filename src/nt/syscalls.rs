@@ -11,7 +11,6 @@
 // other threads while they wait and end the process if it's killed meanwhile.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use nt_abi::{status, sys, IoStatusBlock, NtStatus, CURRENT_PROCESS};
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
@@ -43,8 +42,28 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     }
     let s = match id as u32 {
         sys::NT_TERMINATE_PROCESS => terminate_process(&proc, a0, a1 as NtStatus),
-        sys::NT_WRITE_FILE => io(&proc, a0, true),
-        sys::NT_READ_FILE => io(&proc, a0, false),
+        sys::NT_WRITE_FILE => io(&proc, a0, a1, a2, a3, true),
+        sys::NT_READ_FILE => io(&proc, a0, a1, a2, a3, false),
+        sys::NT_CREATE_IO_COMPLETION => {
+            if ptr_ok(a0, 8) {
+                let port = KernelObjectRef::Port(Arc::new(crate::nt::io::PortHandle::new()));
+                let h = proc.handles.lock().allocate_ref(port, a1 as u32, 0);
+                unsafe { *(a0 as *mut u64) = h as u64 };
+                status::SUCCESS
+            } else {
+                status::ACCESS_VIOLATION
+            }
+        }
+        sys::NT_SET_IO_COMPLETION => crate::nt::io::set_completion(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_REMOVE_IO_COMPLETION_EX => crate::nt::io::remove_completions(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
+        sys::NT_CANCEL_IO_FILE => crate::nt::io::cancel_io(&proc, a0, 0, a1, true),
+        sys::NT_CANCEL_IO_FILE_EX => crate::nt::io::cancel_io(&proc, a0, a1, a2, false),
+        sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => crate::nt::io::cancel_synchronous(&proc, a0, a1, a2),
+        sys::NT_FS_CONTROL_FILE => fs_control(&proc, a0, a1, a2, a3),
+        sys::NT_FLUSH_VIRTUAL_MEMORY => crate::nt::section::flush_view(&proc, a0, a1, a2, a3),
+        sys::NT_COMPARE_OBJECTS => crate::nt::objects::compare(&proc, a0, a1),
+        sys::VEIL_TOKEN => crate::nt::objects::token(&proc, a0, a1, a2),
+        sys::VEIL_IO_DONE => crate::nt::io::io_done(&proc, a0, a1, a2, a3, stack(4).unwrap_or(0)),
         sys::NT_CLOSE => close(&proc, a0),
         sys::NT_DELAY_EXECUTION => delay_execution(a1),
         sys::NT_ALLOCATE_VIRTUAL_MEMORY => allocate_vm(&proc, a0, a1, a3),
@@ -59,26 +78,47 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         sys::NT_QUERY_INFORMATION_FILE => {
             let class = stack(4).unwrap_or(0) as u32;
-            let r = match crate::nt::ipc::pipe_query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
+            let r = match crate::nt::pipe::query(&proc, a0, a1, a2, a3 as u32 as usize, class) {
                 Some(r) => r,
-                None => with_file(&proc, a0, |f| crate::nt::file::query_information(f, a1, a2, a3 as u32 as usize, class)),
+                None => with_file(&proc, a0, |f| crate::nt::file::query_information(f, access_of(&proc, a0), a1, a2, a3 as u32 as usize, class)),
             };
             if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
                 crate::serial_println!("[FILE] pid {}: query {:#x} class {} -> {:#x}", proc.pid, a0, class, r as u32);
             }
             r
         }
-        sys::NT_SET_INFORMATION_FILE => with_file(&proc, a0, |f| {
-            crate::nt::file::set_information(f, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32)
-        }),
-        sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, crate::nt::file::query_directory),
+        sys::NT_SET_INFORMATION_FILE => set_file(&proc, a0, a1, a2, a3 as u32 as usize, stack(4).unwrap_or(0) as u32),
+        sys::NT_QUERY_DIRECTORY_FILE => with_file(&proc, a0, |f| crate::nt::file::query_directory(&proc, f)),
         sys::NT_QUERY_ATTRIBUTES_FILE => {
             let r = crate::nt::file::query_attributes(a0, a1);
             trace_name(&proc, "attributes", a0, r);
             r
         }
-        sys::NT_DELETE_FILE => crate::nt::file::delete(a0),
-        sys::NT_FLUSH_BUFFERS_FILE => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
+        sys::NT_DELETE_FILE => crate::nt::file::delete(&proc, a0),
+        sys::NT_CREATE_JOB_OBJECT => crate::nt::job::create(&proc, a0, a1, a2, false),
+        sys::NT_OPEN_JOB_OBJECT => crate::nt::job::create(&proc, a0, a1, a2, true),
+        sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => crate::nt::job::assign(&proc, a0, a1),
+        sys::NT_SET_INFORMATION_JOB_OBJECT => crate::nt::job::set(&proc, a0, a1 as u32, a2, a3 as u32 as usize),
+        sys::NT_QUERY_INFORMATION_JOB_OBJECT => crate::nt::job::query(&proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
+        sys::NT_TERMINATE_JOB_OBJECT => crate::nt::job::terminate(&proc, a0, a1 as i32),
+        sys::NT_SET_INFORMATION_THREAD => crate::nt::priority::set_thread(&proc, a0, a1 as u32, a2, a3 as u32),
+        sys::NT_SET_INFORMATION_PROCESS => crate::nt::priority::set_process(&proc, a0, a1 as u32, a2, a3 as u32),
+        sys::NT_IS_PROCESS_IN_JOB => crate::nt::job::holds(&proc, a0, a1),
+        sys::NT_LOCK_FILE => match object(&proc, a0) {
+            Some(KernelObjectRef::File(f)) => crate::nt::file::lock(&proc, f, access_of(&proc, a0), a1, a2, a3),
+            Some(_) => status::INVALID_DEVICE_REQUEST,
+            None => status::INVALID_HANDLE,
+        },
+        sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE => match object(&proc, a0) {
+            Some(KernelObjectRef::File(f)) => crate::nt::file::notify_change(&proc, f, access_of(&proc, a0), a1, a2, a3),
+            Some(_) => status::INVALID_DEVICE_REQUEST,
+            None => status::INVALID_HANDLE,
+        },
+        sys::NT_UNLOCK_FILE => with_file(&proc, a0, |f| crate::nt::file::unlock(&proc, f, a1, a2, a3)),
+        sys::NT_FLUSH_BUFFERS_FILE => match object(&proc, a0) {
+            Some(KernelObjectRef::Pipe(end)) => crate::nt::pipe::flush(&proc, end, a1),
+            _ => with_file(&proc, a0, |f| crate::nt::file::flush(f, a1)),
+        },
         sys::NT_DEVICE_IO_CONTROL_FILE => match object(&proc, a0) {
             Some(KernelObjectRef::Device(d)) => crate::nt::ntos::io::program_device_control(
                 &d,
@@ -127,6 +167,10 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::NT_RESUME_THREAD => crate::nt::process::resume_thread(&proc, a0, a1),
         sys::NT_DUPLICATE_OBJECT => crate::nt::process::duplicate(&proc, a0, a1, a2, a3),
         sys::NT_OPEN_PROCESS => crate::nt::process::open_process(&proc, a0, a2, a3),
+        sys::NT_OPEN_THREAD => crate::nt::process::open_thread(&proc, a0, a2, a3),
+        sys::NT_QUERY_SECTION => crate::nt::section::query_section(&proc, a0, a1, a2, a3),
+        sys::VEIL_PROCESS_INFO => crate::nt::process::process_info(&proc, a0, a1, a2, a3),
+        sys::VEIL_WINSTA => crate::nt::winsta::call(&proc, a0, a1, a2, a3),
         sys::VEIL_SOCKET => crate::nt::socket::call(&proc, a0, a1, a2, a3),
         sys::VEIL_CONSOLE => crate::nt::console_calls::call(&proc, a0, a1, a2, a3),
         sys::VEIL_GPU3D => crate::nt::gpu3d::call(&proc, a0, a1, a2, a3),
@@ -135,7 +179,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_D3DKMT => crate::nt::dxgk::kmt::call(&proc, a0, a1),
         sys::VEIL_CREATE_THREAD => crate::nt::process::create_thread(&proc, a0, a1, a2, a3),
         sys::VEIL_CREATE_PROCESS => crate::nt::process::create_process(&proc, a0, a1),
-        sys::VEIL_CREATE_PIPE => crate::nt::process::create_pipe(&proc, a0, a1, a2),
+        sys::VEIL_CREATE_PIPE => crate::nt::pipe::create_anonymous(&proc, a0, a1, a2),
         sys::NT_QUERY_VOLUME_INFORMATION_FILE => crate::nt::process::query_volume(&proc, a0, a1, a2, a3),
         sys::NT_SET_INFORMATION_OBJECT => {
             // ObjectHandleFlagInformation { Inherit: u8, ProtectFromClose: u8 }
@@ -165,25 +209,12 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             },
             _ => status::INVALID_HANDLE,
         },
-        sys::NT_QUERY_OBJECT => {
-            if a1 as u32 != 4 || (a3 as u32) < 2 || !ptr_ok(a2, 2) {
-                status::INVALID_PARAMETER
-            } else {
-                match u32::try_from(a0).ok().and_then(|h| proc.handles.lock().inheritable(h)) {
-                    Some(inherit) => {
-                        unsafe {
-                            *(a2 as *mut u8) = inherit as u8;
-                            *((a2 + 1) as *mut u8) = 0;
-                        }
-                        status::SUCCESS
-                    }
-                    None => status::INVALID_HANDLE,
-                }
-            }
-        }
+        sys::NT_QUERY_OBJECT => crate::nt::objects::query(&proc, a0, a1 as u32, a2, a3 as u32 as usize, stack(4).unwrap_or(0)),
         sys::VEIL_DEBUG_PRINT => {
             let n = (a1 as usize).min(1024);
-            if ptr_ok(a0, n) {
+            // Not from a program holding secret memory (sec.secret): the
+            // log ends up in crash reports.
+            if ptr_ok(a0, n) && !crate::native::grants::holds_secret(proc.pid) {
                 let text = unsafe { core::slice::from_raw_parts(a0 as *const u8, n) };
                 crate::serial_println!("[DEBUG {}] {}", proc.pid, alloc::string::String::from_utf8_lossy(text).trim_end());
             }
@@ -195,18 +226,32 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
             status::SUCCESS
         }
-        sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(proc.pid as u32, a0, a1),
-        sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(a0),
-        sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(a0, a1),
-        sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(a0, a1),
-        sys::VEIL_USER_SET_POS => crate::nt::user::set_pos(a0, a1, a2),
+        sys::VEIL_USER_CREATE_WINDOW => crate::nt::user::create_window(&proc, a0, a1),
+        sys::VEIL_USER_DESTROY_WINDOW => crate::nt::user::destroy_window(proc.pid as u32, a0),
+        sys::VEIL_USER_SHOW_WINDOW => crate::nt::user::show_window(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SET_TEXT => crate::nt::user::set_text(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SET_POS => crate::nt::user::set_pos(proc.pid as u32, a0, a1, a2),
         sys::VEIL_USER_GET_POS => crate::nt::user::get_pos(a0, a1),
-        sys::VEIL_USER_PRESENT => crate::nt::user::present(a0, a1, a2, a3),
-        sys::VEIL_USER_POST => crate::nt::user::post(a0, a1, a2, a3),
+        sys::VEIL_USER_PRESENT => crate::nt::user::present(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_USER_POST => crate::nt::user::post(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_USER_GET_MESSAGE => crate::nt::user::get_message(a0, a1, a2, a3),
-        sys::VEIL_USER_TIMER => crate::nt::user::timer(a0, a1, a2),
-        sys::VEIL_USER_QUERY => crate::nt::user::query(a0, a1),
+        sys::VEIL_USER_TIMER => crate::nt::user::timer(proc.pid as u32, a0, a1, a2),
+        sys::VEIL_USER_QUERY => crate::nt::user::query(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SECURE => crate::nt::user::set_secure(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_LOOK => crate::nt::user::set_look(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_INFO => crate::nt::user::info(a0, a1),
+        sys::VEIL_USER_SURFACE => crate::nt::user::set_surface(&proc, a0, a1),
+        sys::VEIL_USER_OPEN_SURFACE => crate::nt::user::open_surface(&proc, a0, a1),
+        sys::VEIL_USER_DRAG => crate::nt::user::drag(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_LAYER => crate::nt::user::set_layer(proc.pid as u32, a0, a1, a2, a3),
+        sys::VEIL_USER_SHAPE => crate::nt::user::set_shape(proc.pid as u32, a0, a1, a2),
+        sys::VEIL_USER_MOUSE => crate::nt::user::set_mouse(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_WAIT => crate::nt::process::wait_or_message(&proc, a0, a1, a2 as u32 != 0, a3 as u32),
+        sys::VEIL_USER_RAW => crate::nt::user::set_raw(proc.pid as u32, a0, a1, a2),
+        sys::VEIL_USER_CURSOR => crate::nt::user::set_pointer(a0, a1),
+        sys::VEIL_USER_AT => crate::nt::user::at(a0 as i32, a1 as i32, a2),
         sys::VEIL_USER_REPLY => crate::nt::user::reply(proc.pid as u32, a0, a1),
+        sys::VEIL_USER_SENT => crate::nt::sent::call(&proc, a0, a1, a2, a3),
         sys::VEIL_USER_DROP => crate::nt::user::take_drop(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_PUBLISH => crate::nt::clip::publish(proc.pid as u32, a0, a1, a2, a3),
         sys::VEIL_CLIP_FORMATS => crate::nt::clip::formats(proc.pid as u32, a0, a1, a2, a3),
@@ -215,15 +260,13 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         sys::VEIL_CLIP_SET => crate::nt::user::clip_set(proc.pid as u32, a0, a1),
         sys::VEIL_CLIP_GET => crate::nt::user::clip_get(proc.pid as u32, a0, a1, a2),
         sys::VEIL_REG => crate::nt::registry::call(proc.pid as u32, a0),
-        sys::VEIL_MAP_VIEW => map_view(&proc, a0, a1, a2, a3),
         sys::VEIL_NAME_OBJECT => crate::nt::ipc::name_object(&proc, a0, a1, a2),
         sys::VEIL_OPEN_NAMED => crate::nt::ipc::open_named(&proc, a0, a1, a2),
-        sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(a0, a1, a2, a3),
-        sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(a0),
-        sys::VEIL_PIPE => crate::nt::ipc::pipe_call(&proc, a0, a1, a2, a3),
+        sys::VEIL_WAIT_ADDRESS => crate::nt::ipc::wait_address(&proc, a0, a1, a2, a3),
+        sys::VEIL_WAKE_ADDRESS => crate::nt::ipc::wake_address(&proc, a0),
+        sys::VEIL_PIPE => crate::nt::pipe::call(&proc, a0, a1, a2, a3),
         sys::VEIL_MUTEX => crate::nt::ipc::mutex_call(&proc, a0, a1, a2),
         sys::VEIL_SYSINFO => crate::nt::ipc::sys_info(a0, a1, a2),
-        sys::VEIL_UNMAP_VIEW => unmap_view(&proc, a0),
         sys::VEIL_LOAD_DLL => load_dll(&proc, a0, a1, a2, a3),
         sys::VEIL_GET_PROC_ADDRESS => get_proc_address(&proc, a0, a1, a2),
         _ => status::NOT_IMPLEMENTED,
@@ -235,7 +278,7 @@ fn dispatch_inner(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
 /// Security Mode (security/mode.rs): the capability a call needs, checked before
 /// it runs. Opening files is checked in nt_file::create_file, sockets in
 /// nt/socket.rs.
-fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<(), NtStatus> {
+fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, _a2: u64, a3: u64) -> Result<(), NtStatus> {
     use crate::security::capability::Capability as C;
     use crate::security::mode::{require, require_on};
     // The process a handle names, when it isn't this one.
@@ -260,30 +303,12 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         crate::security::mode::wx_check(proc, p as u32)?;
     }
     match id {
-        sys::NT_DELETE_FILE => {
-            require(proc, C::FsModify, "deleting a file")?;
-            match crate::nt::file::read_object_name(a0).and_then(|n| crate::nt::file::vfs_path(&n)) {
-                Some(path) => crate::security::mode::require_access(proc, &path, crate::security::access::Op::Delete),
-                None => Ok(()),
-            }
-        }
+        // Whose file it is, these check themselves (nt/file.rs), on the name
+        // they then use: read here as well, it could change in between.
+        sys::NT_DELETE_FILE => require(proc, C::FsModify, "deleting a file"),
         sys::NT_SET_INFORMATION_FILE => match stack(4).unwrap_or(0) as u32 {
-            // Rename or link: FILE_RENAME_INFORMATION { flags, root, length @16, name @20 },
-            // and the place it goes may be a system folder.
-            10 | 11 | 65 | 72 => {
-                require(proc, C::FsModify, "renaming or deleting a file")?;
-                let (info, len) = (a2, a3 as usize);
-                if len >= 20 && ptr_ok(info, len) {
-                    let n = (unsafe { *((info + 16) as *const u32) } as usize).min(len - 20) / 2;
-                    let name: alloc::string::String = char::decode_utf16(
-                        unsafe { core::slice::from_raw_parts((info + 20) as *const u16, n) }.iter().copied(),
-                    ).map(|c| c.unwrap_or('?')).collect();
-                    if let Some(path) = crate::nt::file::vfs_path(&name) {
-                        crate::security::mode::require_change(proc, &path)?;
-                    }
-                }
-                Ok(())
-            }
+            // Rename or link.
+            10 | 11 | 65 | 72 => require(proc, C::FsModify, "renaming or deleting a file"),
             13 | 64 => require(proc, C::FsModify, "renaming or deleting a file"),
             // Times and attributes, allocation, end of file.
             4 | 19 | 20 => require(proc, C::FsWrite, "changing a file"),
@@ -292,6 +317,17 @@ fn permitted(proc: &Arc<Process>, id: u32, a0: u64, a1: u64, a2: u64, a3: u64) -
         sys::VEIL_CREATE_PROCESS => require(proc, C::ProcFork, "starting a program"),
         sys::NT_TERMINATE_PROCESS => match other(a0) {
             Some(pid) => require_on(proc, pid, C::ProcKill, "ending another program"),
+            None => Ok(()),
+        },
+        // A thread another process's id led to (NtOpenThread).
+        sys::NT_TERMINATE_THREAD | sys::NT_RESUME_THREAD => match object(proc, a0) {
+            Some(KernelObjectRef::Thread(t)) if t.pid != proc.pid => {
+                require_on(proc, t.pid, C::ProcKill, "ending or starting another program's thread")
+            }
+            _ => Ok(()),
+        },
+        sys::VEIL_PROCESS_INFO if matches!(a0, nt_abi::pinfo::MAPPED_FILE | nt_abi::pinfo::WORKING_SET) => match other(a1) {
+            Some(pid) => require_on(proc, pid, C::ProcTrace, "another program's memory"),
             None => Ok(()),
         },
         sys::NT_ALLOCATE_VIRTUAL_MEMORY
@@ -350,6 +386,11 @@ fn object(proc: &Process, handle: u64) -> Option<KernelObjectRef> {
     proc.handles.lock().get_ref(h).cloned()
 }
 
+/// The access `handle` was given.
+fn access_of(proc: &Process, handle: u64) -> u32 {
+    u32::try_from(handle).ok().and_then(|h| proc.handles.lock().access(h)).unwrap_or(0)
+}
+
 fn with_file(proc: &Process, handle: u64, f: impl FnOnce(&crate::nt::file::FileObject) -> NtStatus) -> NtStatus {
     match object(proc, handle) {
         Some(KernelObjectRef::File(file)) => f(&file),
@@ -358,14 +399,80 @@ fn with_file(proc: &Process, handle: u64, f: impl FnOnce(&crate::nt::file::FileO
     }
 }
 
-/// NtReadFile / NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext,
-/// IoStatusBlock, Buffer, Length, ByteOffset, Key). Synchronous.
-fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
-    // Stack arguments first: the per-CPU user RSP they're read through is
-    // another thread's once this one waits.
-    let (Some(iosb), Some(buffer), Some(length)) = (stack(4), stack(5), stack(6)) else {
+/// NtSetInformationFile: what's asked of the file's I/O (its completion
+/// port), then of the pipe or file itself.
+fn set_file(proc: &Process, h: u64, iosb: u64, info: u64, length: usize, class: u32) -> NtStatus {
+    let Some(obj) = object(proc, h) else { return status::INVALID_HANDLE };
+    if let Some(s) = crate::nt::io::file_io(&obj).and_then(|io| io.set_information(proc, info, length, class)) {
+        if ptr_ok(iosb, 16) {
+            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: 0 } };
+        }
+        return s;
+    }
+    match obj {
+        KernelObjectRef::File(f) => crate::nt::file::set_information(proc, &f, access_of(proc, h), iosb, info, length, class),
+        KernelObjectRef::Pipe(p) if class == nt_abi::file::PIPE_INFORMATION => crate::nt::pipe::set_modes(&p, iosb, info, length),
+        KernelObjectRef::Pipe(_) => status::INVALID_PARAMETER,
+        _ => status::OBJECT_TYPE_MISMATCH,
+    }
+}
+
+/// NtFsControlFile(file, event, apc, apc_context, iosb*, code, in*,
+/// in_length, out*, out_length).
+fn fs_control(proc: &Process, h: u64, event: u64, apc: u64, context: u64) -> NtStatus {
+    let (Some(iosb), Some(code), Some(input), Some(in_len), Some(output), Some(out_len)) =
+        (stack(4), stack(5), stack(6), stack(7), stack(8), stack(9))
+    else {
         return status::ACCESS_VIOLATION;
     };
+    if apc != 0 {
+        return status::NOT_IMPLEMENTED;
+    }
+    let who = crate::nt::pipe::Caller { iosb, event, context };
+    crate::nt::pipe::control(proc, h, who, code as u32, (input, in_len as u32 as usize), (output, out_len as u32 as usize))
+}
+
+/// NtReadFile / NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext,
+/// IoStatusBlock, Buffer, Length, ByteOffset, Key). Only a pipe's can wait
+/// (nt/pipe.rs); everything else is done when this returns, and the event and
+/// the file's completion port are told so. Completion routines aren't run.
+fn io(proc: &Process, handle: u64, event: u64, apc: u64, context: u64, writing: bool) -> NtStatus {
+    // Stack arguments first: the per-CPU user RSP they're read through is
+    // another thread's once this one waits.
+    let Some(iosb) = stack(4) else { return status::ACCESS_VIOLATION };
+    if apc != 0 {
+        return status::NOT_IMPLEMENTED;
+    }
+    let obj = match object(proc, handle) {
+        Some(o) => o,
+        None => return status::INVALID_HANDLE,
+    };
+    if event == 0 && context == 0 || matches!(obj, KernelObjectRef::Pipe(_)) {
+        return io_on(proc, obj, handle, crate::nt::pipe::Caller { iosb, event, context }, writing);
+    }
+    let file = crate::nt::io::file_io(&obj);
+    let event = match crate::nt::io::begin_event(proc, event) {
+        Ok(e) => e,
+        Err(s) => return s,
+    };
+    let s = io_on(proc, obj, handle, crate::nt::pipe::Caller { iosb, event: 0, context: 0 }, writing);
+    let n = if ptr_ok(iosb, 16) { unsafe { (*(iosb as *const IoStatusBlock)).information } } else { 0 };
+    match file {
+        Some(f) => f.ended_now(event.as_deref(), context, s, n),
+        None => {
+            if let Some(e) = event {
+                e.set();
+            }
+        }
+    }
+    s
+}
+
+fn io_on(proc: &Process, obj: KernelObjectRef, handle: u64, who: crate::nt::pipe::Caller, writing: bool) -> NtStatus {
+    // Stack arguments first: the per-CPU user RSP they're read through is
+    // another thread's once this one waits.
+    let iosb = who.iosb;
+    let (Some(buffer), Some(length)) = (stack(5), stack(6)) else { return status::ACCESS_VIOLATION };
     let offset = stack(7).unwrap_or(0);
     let length = length as u32 as usize;
     if !ptr_ok(buffer, length) || !ptr_ok(iosb, core::mem::size_of::<IoStatusBlock>()) {
@@ -374,42 +481,42 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
     if writing && proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         let at = if ptr_ok(offset, 8) { unsafe { *(offset as *const i64) } } else { -99 };
         let n = length.min(40);
-        let text: alloc::string::String = unsafe { core::slice::from_raw_parts(buffer as *const u8, n) }
-            .iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
+        // Secret memory (sec.secret) stays out of the trace.
+        let text: alloc::string::String = if proc.vad.lock().is_secret(buffer, n as u64) {
+            alloc::string::String::from("(secret memory)")
+        } else {
+            unsafe { core::slice::from_raw_parts(buffer as *const u8, n) }
+                .iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect()
+        };
         crate::serial_println!("[IO] pid {}: write {:#x} {} bytes at {} {:?}", proc.pid, handle, length, at, text);
     }
-    match object(proc, handle) {
-        Some(KernelObjectRef::File(f)) if writing => crate::nt::file::write(&f, iosb, buffer, length, offset),
-        Some(KernelObjectRef::File(f)) => crate::nt::file::read(&f, iosb, buffer, length, offset),
-        Some(KernelObjectRef::Null) => {
+    let access = access_of(proc, handle);
+    match obj {
+        KernelObjectRef::File(f) if writing => crate::nt::file::write(&f, access, iosb, buffer, length, offset),
+        KernelObjectRef::File(f) => crate::nt::file::read(&f, access, iosb, buffer, length, offset),
+        KernelObjectRef::Null => {
             let (s, n) = if writing { (status::SUCCESS, length) } else { (status::END_OF_FILE, 0) };
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
             s
         }
-        Some(KernelObjectRef::Duplex(end)) => {
-            let (s, n) = end.io(buffer, length, writing);
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
-            s
-        }
-        Some(KernelObjectRef::Pipe(end)) => {
-            let (s, n) = crate::nt::process::pipe_io(&end, buffer, length, writing);
-            unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: s as u32 as u64, information: n as u64 } };
-            s
-        }
-        Some(KernelObjectRef::ConsoleBuffer(b)) if writing => {
+        // (A pipe opened the other way answers for itself.)
+        KernelObjectRef::Pipe(end) if access & if writing { nt_abi::file::WRITE_DATA } else { nt_abi::file::READ_DATA } == 0
+            && if writing { end.writable } else { end.readable } => status::ACCESS_DENIED,
+        KernelObjectRef::Pipe(end) => crate::nt::pipe::read_write(proc, end, who, buffer, length, writing),
+        KernelObjectRef::ConsoleBuffer(b) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
             b.write_utf8(&data);
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: length as u64 } };
             status::SUCCESS
         }
-        Some(KernelObjectRef::ConsoleBuffer(_)) => 0xC000_0010u32 as NtStatus, // STATUS_INVALID_DEVICE_REQUEST
-        Some(KernelObjectRef::Console(console)) if writing => {
+        KernelObjectRef::ConsoleBuffer(_) => 0xC000_0010u32 as NtStatus, // STATUS_INVALID_DEVICE_REQUEST
+        KernelObjectRef::Console(console) if writing => {
             let data = unsafe { core::slice::from_raw_parts(buffer as *const u8, length) }.to_vec();
             console.write(&data);
             unsafe { *(iosb as *mut IoStatusBlock) = IoStatusBlock { status: 0, information: length as u64 } };
             status::SUCCESS
         }
-        Some(KernelObjectRef::Console(console)) => {
+        KernelObjectRef::Console(console) => {
             if length == 0 {
                 return status::SUCCESS;
             }
@@ -433,8 +540,7 @@ fn io(proc: &Process, handle: u64, writing: bool) -> NtStatus {
             }
             status::SUCCESS
         }
-        Some(_) => status::OBJECT_TYPE_MISMATCH,
-        None => status::INVALID_HANDLE,
+        _ => status::OBJECT_TYPE_MISMATCH,
     }
 }
 
@@ -459,9 +565,8 @@ fn delay_execution(interval: u64) -> NtStatus {
         }
         return status::SUCCESS;
     }
-    while crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) < until {
+    if let Err(crate::sched::futex::Waited::Stopped) = crate::sched::futex::wait_any(&[], || None::<()>, Some(until)) {
         crate::exec::loader::kill_if_requested();
-        wait_a_little();
     }
     status::SUCCESS
 }
@@ -481,6 +586,13 @@ pub struct WaitNote {
 impl WaitNote {
     pub fn new(what: &'static str) -> Self {
         Self { what, rsp: crate::arch::smp::current_syscall_user_rsp(), next_ms: crate::arch::time::now_ms() + 15_000, every_ms: 30_000 }
+    }
+
+    /// How long (in TICKS) to sleep at most: until the deadline, or the next note.
+    pub fn until(&self, deadline: Option<u64>) -> u64 {
+        let now = crate::arch::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let note = now + self.next_ms.saturating_sub(crate::arch::time::now_ms()).max(1);
+        deadline.map_or(note, |d| d.min(note))
     }
 
     pub fn tick(&mut self) {
@@ -522,8 +634,11 @@ pub fn wait_a_little() {
 
 /// NtClose(Handle). Closing a file's last handle writes it back.
 fn close(proc: &Process, handle: u64) -> NtStatus {
+    if crate::nt::registry::is_key_handle(handle) {
+        return if crate::nt::registry::close_handle(proc.pid, handle) { status::SUCCESS } else { status::INVALID_HANDLE };
+    }
     match u32::try_from(handle) {
-        Ok(h) if proc.handles.lock().close(h) => status::SUCCESS,
+        Ok(h) if proc.close_handle(h) => status::SUCCESS,
         _ => status::INVALID_HANDLE,
     }
 }
@@ -557,15 +672,14 @@ fn allocate_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64) -> NtS
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(alloc_type), Some(protect)) = (stack(4), stack(5)) else { return status::ACCESS_VIOLATION };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
-    let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_alloc(base, size as usize, alloc_type as u32, protect as u32));
+    let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().allocate(base, size as usize, alloc_type as u32, protect as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc {:#x}+{:#x} type {:#x} protect {:#x} -> {:x?}", target.pid, base, size, alloc_type, protect, r);
     }
     match r {
-        Ok(addr) => {
-            let end = (base.max(addr) + size + 0xFFF) & !0xFFF;
+        Ok((addr, size)) => {
             write_u64(base_ptr, addr);
-            write_u64(size_ptr, end - addr);
+            write_u64(size_ptr, size);
             status::SUCCESS
         }
         Err(e) => st(e),
@@ -608,16 +722,15 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
                 None => return Err(status::NO_MEMORY as u32 as u64),
             }
         }
-        vad.virtual_alloc(base, size as usize, alloc_type, protect)
+        vad.allocate(base, size as usize, alloc_type, protect)
     });
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
         crate::serial_println!("[VM] pid {}: alloc-ex {:#x}+{:#x} type {:#x} protect {:#x} wanted {:x?} -> {:x?}", target.pid, base, size, alloc_type, protect, wanted, r);
     }
     match r {
-        Ok(addr) => {
-            let end = (base.max(addr) + size + 0xFFF) & !0xFFF;
+        Ok((addr, size)) => {
             write_u64(base_ptr, addr);
-            write_u64(size_ptr, end - addr);
+            write_u64(size_ptr, size);
             status::SUCCESS
         }
         Err(e) => st(e),
@@ -628,18 +741,20 @@ fn allocate_vm_ex(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, all
 fn free_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, free_type: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
-    let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_free(base, size as usize, free_type as u32));
+    let r = crate::mm::address_space::with(target.cr3, || target.vad.lock().free(base, size as usize, free_type as u32));
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r);
+        crate::serial_println!("[VM] pid {}: free {:#x}+{:#x} type {:#x} -> {:x?}", target.pid, base, size, free_type, r.as_ref().map(|_| ()));
     }
     match r {
-        Ok(()) => status::SUCCESS,
+        Ok((base, size)) => {
+            write_u64(base_ptr, base);
+            write_u64(size_ptr, size);
+            status::SUCCESS
+        }
         Err(e) => st(e),
     }
 }
 
-/// NtProtectVirtualMemory(ProcessHandle, BaseAddress*, RegionSize*,
-/// NewProtect, OldProtect*).
 /// For a traced process: the object name an OBJECT_ATTRIBUTES gives, and what came of it.
 fn trace_name(proc: &Process, what: &str, oa: u64, r: NtStatus) {
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
@@ -648,48 +763,26 @@ fn trace_name(proc: &Process, what: &str, oa: u64, r: NtStatus) {
     }
 }
 
-/// VEIL_MAP_VIEW(file, offset, size, flags | out*): flags on the stack.
-fn map_view(proc: &Process, file: u64, offset: u64, size: u64, out: u64) -> NtStatus {
-    let flags = stack(4).unwrap_or(0);
-    if !ptr_ok(out, 8) || size == 0 || offset & 0xFFF != 0 {
-        return if ptr_ok(out, 8) { status::INVALID_PARAMETER } else { status::ACCESS_VIOLATION };
-    }
-    let shared = match proc.handles.lock().get_ref(file as u32) {
-        Some(KernelObjectRef::File(f)) => f.shared(),
-        _ => None,
-    };
-    let Some(shared) = shared else { return status::INVALID_HANDLE };
-    let Some(base) = proc.vad.lock().reserve_view(size as usize) else { return status::NO_MEMORY };
-    crate::nt::demand::add_view(base, size, shared, offset, flags & 1 != 0, flags & 2 != 0);
-    unsafe { *(out as *mut u64) = base };
-    status::SUCCESS
-}
-
-/// VEIL_UNMAP_VIEW(addr): not one of these views if it fails.
-fn unmap_view(proc: &Process, addr: u64) -> NtStatus {
-    match crate::nt::demand::remove_view(addr) {
-        Some((base, _)) => {
-            proc.vad.lock().forget(base);
-            status::SUCCESS
-        }
-        None => status::INVALID_PARAMETER,
-    }
-}
-
+/// NtProtectVirtualMemory(ProcessHandle, BaseAddress*, RegionSize*,
+/// NewProtect, OldProtect*).
 fn protect_vm(proc: &Arc<Process>, h: u64, base_ptr: u64, size_ptr: u64, new: u64) -> NtStatus {
     let Some(target) = vm_target(proc, h) else { return status::INVALID_HANDLE };
     let old_ptr = stack(4).unwrap_or(0);
     let (Some(base), Some(size)) = (read_u64(base_ptr), read_u64(size_ptr)) else { return status::ACCESS_VIOLATION };
     let r = crate::mm::address_space::with(target.cr3, || {
         // Pages not read from their file yet would lose the new protection.
-        crate::nt::demand::fault_range(base, size);
-        target.vad.lock().virtual_protect(base, size as usize, new as u32)
+        if target.vad.lock().is_mapped_range(base, size as usize) {
+            crate::nt::demand::fault_range(base, size.saturating_add(base & 0xFFF));
+        }
+        target.vad.lock().protect(base, size as usize, new as u32)
     });
     if proc.trace_syscalls.load(core::sync::atomic::Ordering::Relaxed) {
-        crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r);
+        crate::serial_println!("[VM] pid {}: protect {:#x}+{:#x} to {:#x} -> {:x?}", target.pid, base, size, new, r.as_ref().map(|(old, _, _)| *old));
     }
     match r {
-        Ok(old) => {
+        Ok((old, base, size)) => {
+            write_u64(base_ptr, base);
+            write_u64(size_ptr, size);
             if ptr_ok(old_ptr, 4) {
                 unsafe { *(old_ptr as *mut u32) = old };
             }
@@ -713,7 +806,9 @@ fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtS
     if !ptr_ok(out, 48) {
         return status::ACCESS_VIOLATION;
     }
-    let m = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_query(addr));
+    let Some(m) = crate::mm::address_space::with(target.cr3, || target.vad.lock().virtual_query(addr)) else {
+        return status::INVALID_PARAMETER;
+    };
     unsafe {
         let p = out as *mut u8;
         core::ptr::write_bytes(p, 0, 48);
@@ -736,7 +831,7 @@ fn query_vm(proc: &Arc<Process>, h: u64, addr: u64, class: u64, out: u64) -> NtS
 /// NtSetEvent / NtResetEvent(EventHandle, PreviousState*).
 fn set_event(proc: &Process, h: u64, prev: u64, set: bool) -> NtStatus {
     let Some(KernelObjectRef::Event(ev)) = object(proc, h) else { return status::INVALID_HANDLE };
-    let was = ev.signaled.load(core::sync::atomic::Ordering::Acquire);
+    let was = ev.is_signaled();
     if set { ev.set() } else { ev.reset() }
     if ptr_ok(prev, 4) {
         unsafe { *(prev as *mut i32) = was as i32 };
@@ -821,8 +916,8 @@ fn get_proc_address(proc: &Process, base: u64, name: u64, out: u64) -> NtStatus 
         None => {
             // Rare, and the name is what's needed to add it.
             crate::trace_println!(
-                "[MODULES] pid {}: GetProcAddress({:#x}, {}) not found",
-                proc.pid, base, symbol.as_deref().map_or(alloc::format!("#{}", name), |s| alloc::string::String::from(s))
+                "[MODULES] pid {}: GetProcAddress({}, {}) not found",
+                proc.pid, linker.module_at(base).map_or(alloc::format!("{:#x}", base), |m| alloc::string::String::from(m.0)), symbol.as_deref().map_or(alloc::format!("#{}", name), |s| alloc::string::String::from(s))
             );
             status::PROCEDURE_NOT_FOUND
         }

@@ -135,7 +135,7 @@ programs reach drivers the way they do on Windows.
 |---|---|---|
 | Loader | `image.rs` | Maps a `.sys` into the upper half (PML4 slot 448, shared by every address space), relocates it, binds imports by name (a missing import refuses the load and lists every missing name), sets the /GS cookie, gives each section its own page rights (NX unless executable, read-only unless writable; CR0.WP on), runs `DriverEntry`. `DriverUnload` runs, then the image, `DRIVER_OBJECT` and extension are freed; a driver can be loaded again |
 | Exports | `exports.rs` | 422 functions (ntoskrnl 399, hal 4, ksecdd 15, netio 4) and 13 data exports (object types, `KdDebugger*`, `SeExports`, the `Mm*` address limits). `MmGetSystemRoutineAddress` looks names up in the same tables |
-| Kernel core | `ke.rs`, `dpc.rs`, `ps.rs` | IRQL as CR8 (as the WDK's inlines expect), spinlocks and queued spinlocks, events, semaphores, mutexes, waits with timeouts, kernel queues; DPCs, one-shot and periodic timers; system threads; work items. Waits below DISPATCH_LEVEL pause (another thread, or HLT) rather than spin. Time from the TSC |
+| Kernel core | `ke.rs`, `dpc.rs`, `ps.rs` | IRQL as CR8 (as the WDK's inlines expect), spinlocks and queued spinlocks, events, semaphores, mutexes, waits with timeouts (every change to an object's state is under one dispatcher lock, so a wait for all of several takes every one or changes none: `tools/hosttests/tests/waits.rs`), kernel queues; DPCs, one-shot and periodic timers; system threads; work items. Waits below DISPATCH_LEVEL pause (another thread, or HLT) rather than spin. Time from the TSC |
 | Per-CPU state | `src/arch/smp.rs` | VEILOS's per-CPU block carries the KPCR/KPRCB fields drivers read through GS (Self, CurrentPrcb, Number, CurrentThread, ProcessorIndex) at Windows' offsets; kernel threads and DPCs run with GS on it |
 | Exceptions | `seh.rs` | `__try`/`__except`/`__finally` in drivers: CPU faults inside driver code and raised exceptions dispatch through the driver's `.pdata`; nothing handling one is bug check 0x1E |
 | Memory | `pool.rs`, `mm.rs` | Pool (always zeroed), lookaside lists; MDLs (build, probe and lock, map into system space or into the calling program, partial, pages for an MDL); contiguous memory under a limit and boundary; `MmMapIoSpace(Ex)` cached, write-combining or uncached; physical addresses |
@@ -554,7 +554,7 @@ the following:
   `CryptQueryObject` on the file's embedded signature, the signer info,
   `CertFindCertificateInStore`, and a test that the signer's name starts
   "NVIDIA ". It resolves `WinVerifyTrust` but doesn't call it.
-  - Both are real now, in secur32 (`certs.rs`, `trust.rs`); crypt32.dll and
+  - Both are real now, in `win32/secur32` (`certs.rs`, `trust.rs`; its DLL is `sspicli.dll` since 2026-12-22, and `secur32.dll` forwards there); crypt32.dll and
     a new `wintrust.dll` forward there.
   - `WinVerifyTrust` checks the Authenticode image hash, the signer's
     signature over its attributes, and the chain to a code-signing root, for
@@ -1215,7 +1215,114 @@ Tests:
   buffer) pass 12 of 12. Both of `dx5`'s streamed buffers equal WARP's.
   `dx4 gpu` also passes 12 of 12 again, with no crash after W6d's SSE fix.
 
-Still not on the GPU: unordered access views on the graphics stages.
+Left for W6f: unordered access views on the graphics stages.
+
+### W6f: unordered access views in draws, and append buffers' counts (2026-12-22)
+
+On the GPU path `d3d11.dll` now also has:
+
+- **Unordered access views on the drawing stages.** They go to the driver
+  with the render targets (`pfnSetRenderTargets`), in the slots after them:
+  the views set, their starting counts, and the range of slots that
+  changed, emptied ones included. A draw may have no render target at all.
+- **Starting counts** for append and counter views, for draws and
+  dispatches. Like a stream output offset, a count goes to the driver once,
+  with the next draw or dispatch, and the view then goes on from there. On
+  a deferred context only the first command recorded after the call has it.
+- **CopyStructureCount** (`pfnCopyStructureCount`), also on deferred
+  contexts.
+- **Windows' binding rules**, checked against Windows itself:
+  `OMSetRenderTargets` takes every drawing-stage view off, and the longer
+  call empties the slots outside its range. Setting an unordered access
+  view takes off shader resource views, and the other pipeline's unordered
+  access views, that share a subresource with it. A shader resource view of
+  something set for writing isn't set.
+
+Two mistakes in earlier slices came up on the way:
+
+- A draw or dispatch that read one level of a texture and wrote another
+  didn't tell the driver that the level it read had just been written
+  (`pfnShaderResourceViewReadAfterWriteHazard`).
+- Setting the same stream output offset twice in a row, with a draw
+  between, was taken as no change, so the second draw appended.
+
+The software renderer still has no unordered access views in draws, and
+its append buffers no counts.
+
+Tests:
+
+- **`dxg3`** (`win32/tests/w43`), for GPUs only. It passes on Windows, on a
+  GPU and on WARP.
+- **QEMU:** `dx1`-`dx7` pass 84 of 84 on the software renderer, and `dxg1`
+  passes. `dxg3` fails cleanly with no GPU, and with K4, which unloads.
+- **GTX 745 (2026-12-22):** `dxg3` passes all nine checks, and `dx4 gpu` and
+  `dx5 gpu` pass 12 of 12 again.
+
+## A second monitor
+
+A Windows display driver can show up to two outputs of its adapter
+(`MAX_OUTPUTS`, `dxgk/mod.rs`), each with its own part of the desktop:
+
+- **Which outputs.** The monitors connected when the driver loads, no more
+  than the driver has sources. The one whose EDID prefers the firmware's
+  mode is source 0 and keeps that mode. The next is source 1, in the mode
+  its own EDID prefers, or 1920x1080 if that needs over 16 MiB (a 4K TV). A
+  second monitor without an EDID isn't shown. There is no hot-plug yet.
+- **Mode set** (`vidpn.rs`, `vidmm.rs`). One VidPN has a path per output.
+  Each path's modes are pinned in turn, since one can narrow the next, and
+  `SetTimingsFromVidPn` gets all the paths at once (`CommitVidPn` is called
+  once per source). Each source has its own primary, one after the other in
+  video memory. If two outputs don't work together, the first is shown
+  alone.
+- **Presents** (`gpummu.rs`). Each output has its own staging surface and
+  primary in the present engine's address space, now two leaf tables.
+- **Desktop** (`gfx/graphics.rs`). Source 1 is a new head, placed right of
+  the others unless `/etc/display.cfg` says otherwise. The GUI loop adds it
+  and takes it away when the driver stops, as it does a change made in
+  Settings.
+
+WDDM 1.x drivers (`gpu.rs`) still show one output.
+
+Tests (2026-12-22):
+
+- **QEMU:** `k3two.sys` is K3 built with a second, 800x600 output, whose
+  picture goes to a spare part of QEMU's video memory where a test can read
+  it. The desktop spans both outputs, `DISPLAYS` lists both, and unloading
+  leaves one display. Loading it again works. K3 and K4 still load, show the
+  desktop and unload.
+- **GTX 745 with one monitor:** works as before; `dxg3` passes 9 of 9 and
+  `dx4 gpu` 12 of 12.
+- **Not tried yet:** two monitors on the GTX 745. The two-path
+  `SetTimingsFromVidPn` and the present engine's second output have never
+  run on hardware, and QEMU doesn't reach them.
+
+## HDMI and DisplayPort sound
+
+A graphics card's sound is an HD Audio function of its own (01:00.1 on the
+GTX 745), which VEILOS's own driver plays on (`drivers/audio.rs`):
+
+- **When.** Once a full WDDM driver has set its mode (`gpu_display_started`),
+  the GUI loop wakes the function and binds it. Until then it's left asleep,
+  so the display driver's start is as it was without it. It stops before the
+  display driver does.
+- **Which monitor.** The display driver tells the card's codec about the
+  monitor (the ELD: its name, how it's connected, the formats it takes). An
+  output is listed only while a monitor that takes sound is there.
+- **Playing.** 48 kHz 16-bit stereo, with the audio infoframe set by the
+  codec's HDMI verbs.
+- **Choosing.** Sound goes to one device at a time, the onboard one unless
+  another is chosen (`SOUND OUTPUT`, or the volume flyout). The choice is
+  kept by the output's name, so it's used again when that monitor is back.
+
+Tests (2026-12-22):
+
+- **GTX 745:** `SOUND TEST` was heard from the headphone jack of an HDMI
+  monitor (Lenovo T24i-2L), and the log shows the card playing at 48 kHz.
+- **QEMU:** with two sound cards, each recorded to a file, the test tone is
+  only in the chosen one's, left then right.
+- **Not tried yet:** DisplayPort, plugging the monitor in or out while
+  running, unloading NVIDIA's driver and sleep with HDMI sound on. Surround
+  sound and compressed formats aren't there.
 
 ## W1 record
 
