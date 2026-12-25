@@ -112,9 +112,10 @@ ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
 
 # Programs in containers may read and run these, as what's in C:\\Program Files:
 # what an installer sets up, or icacls /grant "*S-1-15-2-2:(OI)(CI)(RX)". Chrome's
-# network process isn't started in its container otherwise, there or on Windows.
+# network process isn't started in its container otherwise, there or on Windows,
+# and Edge, whose pages are in containers too, shows none.
 ACCESS = ("# VEILOS access lists - path, how (- or c cut off, o open), entries (a|d flags rights sid), label (flags policy level)\n"
-          "/rig/chrome\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n")
+          + "".join("/rig/%s\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n" % b for b in ("chrome", "edge", "brave")))
 
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # A child process gives up when the browser hasn't answered it for 15 seconds,
@@ -232,7 +233,8 @@ TARGETS = {
 
 # Edge and Brave are Chromium with parts of their own: the same checks.
 for _name, _called, _run, _dll in (("edge", "Microsoft Edge", "/rig/edge/msedge.exe", "msedge.dll"), ("brave", "Brave", "/rig/brave/brave.exe", "chrome.dll")):
-    for _of in [n for n in TARGETS if n.startswith("chrome")]:
+    # (rend1.exe, which chrome-renderer runs, starts Chrome.)
+    for _of in [n for n in TARGETS if n.startswith("chrome") and n != "chrome-renderer"]:
         _t = TARGETS[_of]
         TARGETS[_of.replace("chrome", _name)] = dataclasses.replace(
             _t, about=_t.about.replace("Chromium", _called), run=_run, needs=_name,
@@ -242,19 +244,25 @@ for _name, _called, _run, _dll in (("edge", "Microsoft Edge", "/rig/edge/msedge.
 # (1.101.68, on Linux too). So the page's own script says it's there, and
 # there's no way to show brave-local's page, which has none.
 del TARGETS["brave-local"]
-TARGETS["brave"] = dataclasses.replace(TARGETS["brave"], about="Brave, headless: load a page", args=TARGETS["brave"].args.replace("--dump-dom ", ""),
-                                       expect=(r'"rig page 42", source: file:///C:/rig/page\.html',), stays=True)
-TARGETS["brave-https"] = dataclasses.replace(TARGETS["brave-https"], about="Brave, headless: load a page over HTTPS",
-                                             args=re.sub(r"--screenshot=\S+ ", "", TARGETS["brave-https"].args), stays=True, files=(), check=None)
+for _name, _about in ("brave", "Brave, headless: load a page"), ("brave-sandbox", "the same with its sandbox"):
+    TARGETS[_name] = dataclasses.replace(TARGETS[_name], about=_about, args=TARGETS[_name].args.replace("--dump-dom ", ""),
+                                         expect=(r'"rig page 42", source: file:///C:/rig/page\.html',), stays=True)
+for _name, _about in ("brave-https", "Brave, headless: load a page over HTTPS"), ("brave-sandbox-https", "the same with its sandbox"):
+    TARGETS[_name] = dataclasses.replace(TARGETS[_name], about=_about, args=re.sub(r"--screenshot=\S+ ", "", TARGETS[_name].args), stays=True, files=(), check=None)
 # Brave has no showSaveFilePicker, by its makers' choice: a link is saved.
 _t = TARGETS["brave-daily"]
 TARGETS["brave-daily"] = dataclasses.replace(_t, drive=lambda hands: use_daily(hands, brave=True), check=lambda home: kept(home, DOWNLOAD),
                                              steps=tuple(s for s in _t.steps if s[0] != "saving a file"))
 TARGETS["brave-tabs"] = dataclasses.replace(TARGETS["brave-tabs"], drive=lambda hands: use_tabs(hands, brave=True))
+# Brave's network process has no container unless it's asked for
+# (--enable-features=NetworkServiceSandbox): the other processes' sandbox is
+# what there is to see.
+for _name in [n for n in TARGETS if n.startswith("brave-sandbox")]:
+    TARGETS[_name] = dataclasses.replace(TARGETS[_name], logged=(r"\[SANDBOX\] pid \d+: refused ",))
 # Brave tells sites a wrong place for their page on the screen, by which the
 # rig clicks. Only that protection is off here.
 for _name in [n for n in TARGETS if n.startswith("brave")]:
-    _args = lambda args: args.replace(CHROME_FLAGS, CHROME_FLAGS + " --disable-features=BraveBlockScreenFingerprinting")
+    _args = lambda args: args.replace(" --no-first-run", " --disable-features=BraveBlockScreenFingerprinting --no-first-run")
     _t = TARGETS[_name]
     TARGETS[_name] = dataclasses.replace(_t, args=_args(_t.args), then=tuple(map(_args, _t.then)), beside=tuple(map(_args, _t.beside)))
 
@@ -659,6 +667,25 @@ class Page:
             setattr(self, name, (self.x + int(x), self.y + int(y)))
 
 
+def new_tab(hands, hidden):
+    """Open a tab and wait until it can be typed in; `hidden` is what the one
+    before logs as it's covered: what's typed earlier goes to that one."""
+    # Edge's new tab page is a site's. When it can't be had, as here, Edge
+    # shows a page of its own instead, and starts the address bar afresh:
+    # what was typed by then is gone.
+    gave_up = lambda: len(re.findall(r"ERROR[^\n]* https://ntp\.msn\.com/edge/ntp", hands.log()))
+    before = gave_up()
+    hands.key("ctrl-t")
+    hands.wait(hidden, 60)
+    if re.search(r"^run=.*/msedge\.exe$", open(os.path.join(hands.home, "request")).read(), re.M):
+        end = time.monotonic() + 60
+        while gave_up() == before:
+            if time.monotonic() > end:
+                raise Stuck("Edge's new tab page doesn't give up on its site")
+            time.sleep(0.3)
+    time.sleep(3)
+
+
 def open_address(hands, page, address):
     """Type an address and open it, with Enter only once the address bar has
     taken all of it: Chromium that's still behind may open an address from
@@ -922,9 +949,7 @@ def use_daily(hands, brave=False):
     hands.wait(r"RIG visible")
     hands.picture("downloaded")
     # A tab of its own, and back.
-    hands.key("ctrl-t")
-    hands.wait(r"RIG hidden")
-    time.sleep(3)
+    new_tab(hands, r"RIG hidden")
     open_address(hands, page, "https://10.0.2.2:%d/tab.html" % hands.port)
     hands.wait(r"RIG another tab", 60)
     hands.picture("tabs")
@@ -959,10 +984,7 @@ def use_tabs(hands, brave=False):
     each goes on with its rounds, and none finds anything wrong."""
     page = Page(hands, 200)
     for n in range(2, TABS + 1):
-        hands.key("ctrl-t")
-        # What's typed before the new tab is there goes to the old one.
-        hands.wait(r"RIG tab %d hidden" % (n - 1), 60)
-        time.sleep(3)
+        new_tab(hands, r"RIG tab %d hidden" % (n - 1))
         open_address(hands, page, "https://10.0.2.2:%d/busy.html#%d" % (hands.port, n))
         hands.wait(r"RIG tab %d round 1\D" % n, 90)
 
