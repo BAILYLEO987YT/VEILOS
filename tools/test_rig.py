@@ -13,7 +13,7 @@ and says how far it got and what stopped it (BROWSER_DESIGN.md, stage B0):
 Exit status: 0 if every target did what it should.
 
 It builds a kernel that starts what QEMU tells it to (tools/build.sh
---autorun), downloads the pinned browser builds the targets need (about 720 MB
+--autorun), downloads the pinned browser builds the targets need (about 1.3 GB
 for all of them, checked against the hashes below), and makes a disk of them
 and storage/. All of it is kept in target/rig/; each run's whole serial log
 and last screen are in target/rig/runs/TARGET/.

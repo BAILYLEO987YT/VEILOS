@@ -114,7 +114,7 @@ The estimates are rough guesses, scaled from this repository's own history (Win3
 | **B2: memory and IPC ✅** | Per-page commit state, frames on first touch, release that visits only committed pages. Completion ports in the kernel. Real pipe modes and transactions. Node's three failures, which needed pending socket I/O (#9). | A memory test matches Windows; Node's `fork` works; a parent and child exchange 10,000 messages | 1-2 weeks |
 | **B3: a page, no window ✅** | `dwrite.dll` over the existing font engine: collections, matching, fallback, metrics, outlines, glyph bitmaps. `GetAdaptersAddresses`. The absent load-time imports, and security descriptors from text (SDDL). | Headless `--dump-dom` of a local file, then of an HTTPS site, then `--screenshot` with correct text | 1-2 weeks |
 | **B4: a window ✅** | #11, #20 to #25, shared image pages. `UpdateLayeredWindow`, regions, frames that programs draw themselves, and which window takes the mouse. Drawing in another process's window. Pointer shapes, pointer lock, raw input, `ToUnicodeEx`. None of the COM classes Chrome asks for turned out to be needed. | `content_shell`, then Chrome, shows a page; mouse, keyboard and scrolling work | 1-2 weeks |
-| **B5: daily use** (all three browsers do the "working" list; and an hour with ten tabs; #33 is open) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
+| **B5: daily use** (**done, 2026-12-25**, in the test rig: all three browsers do the "working" list, and had an hour with ten tabs) | File locks, `ReplaceFileW`, sharing modes, folder watching, job objects, WASAPI sound, file dialogs, #28 to #32. Then Edge and Brave. | The "working" list above, in all three; ten tabs for an hour | 2-3 weeks |
 | **B6: sandbox** | #14, restricted and AppContainer tokens, integrity levels, separate desktops, thread contexts, mitigation policies | Chrome runs without `--no-sandbox`, and a renderer can't open the user's files | 2-4 weeks |
 | **B7: after** | An Electron app; compositing on the GPU; installers (`setup.exe`); Firefox | Each on its own | not sized |
 
@@ -177,7 +177,7 @@ How far each target gets, and what stops it (`--list` names them, `--help` says 
 python3 tools/test_rig.py
 ```
 
-It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
+It downloads the pinned builds the first time, about 1.3 GB. On 2026-12-22:
 
 | Target | Result |
 |---|---|
@@ -189,7 +189,7 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `keys1` | Each key's character comes with it, though the program looks late (#52) |
 | `chrome-window` | All of that in Chrome's own window, then a context menu, sizing by the corner, moving by the tab strip, maximizing and restoring, minimizing and back from the taskbar, and closing, each checked to the pixel |
 | `chrome-daily` | (2026-12-23) Plays a tone and a sound file, which are checked in what the sound card got; opens and saves a file through the dialogs; downloads one; a second Chrome hands over its page; a second tab; closed and started again, with its cookie, local storage and database intact |
-| `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. **Fails now and then:** see #33. The last nine runs of 3 minutes passed, and so did one of an hour: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
+| `chrome-tabs` | (2026-12-23) Ten tabs that draw, download, check and store, for `--minutes`. On QEMU 8.1 to 8.2.5, 9.0.0 and 9.0.1 it fails now and then, by their fault: see #33. On 11.2.0, `chrome-tabs`, `edge-tabs` and `brave-tabs` passed together, with the other browser targets (2026-12-25). An hour passed too: 3,285 rounds of work, at least 325 in each tab (2026-12-24) |
 | `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
 | `chrome-sandbox-window` | (2026-12-25) `chrome-window` with the sandbox: all of it |
 | `desk1` | (2026-12-25) What a low program may do on the user's desktop: passes |
