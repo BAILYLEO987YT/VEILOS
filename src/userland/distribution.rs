@@ -198,7 +198,7 @@ KEY MODULES
   nt/objects.rs   — NT kernel objects (events, mutexes, semaphores, sections)
   nt/memory.rs    — VAD tree, VirtualAlloc/Free/Protect, CoW, guard pages
   nt/thread.rs    — Thread priorities, APCs, alertable waits, fibers
-  win32_user.rs   — HWND, message queues, timers, GDI stubs
+  nt/user.rs      — Windows programs' windows, message queues, timers
   gpu_driver.rs   — Command ring, VRAM allocator, GPU scheduler
   gfx_api.rs      — D3D9/10/11/12 → Vulkan IR → GpuCommand translation
   compositor.rs   — Surfaces, swapchains, vsync, dirty tracking

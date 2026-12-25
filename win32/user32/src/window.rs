@@ -312,6 +312,7 @@ unsafe fn create(ex: u32, class: Name, name: u64, style: u32, x: i32, y: i32, w:
             look: Default::default(),
             layer: None,
             glass: false,
+            touch: None,
             region: 0,
             surface: Default::default(),
             dirty: None,
@@ -1122,6 +1123,69 @@ pub extern "system" fn IsWindowVisible(hwnd: Hwnd) -> Bool {
 pub extern "system" fn IsIconic(hwnd: Hwnd) -> Bool {
     let own = state().get(hwnd).map(|w| w.minimized);
     own.unwrap_or_else(|| other(hwnd).is_some_and(|i| i.look.style & WS_MINIMIZE != 0)) as Bool
+}
+
+/// `hwnd` isn't this program's window: say why (another's, or none).
+fn not_own(hwnd: Hwnd) -> Bool {
+    crate::set_error(if IsWindow(hwnd) != 0 { 5 } else { crate::ERROR_INVALID_WINDOW_HANDLE });
+    0
+}
+
+/// Minimize it. (It isn't closed: DestroyWindow does that.)
+#[no_mangle]
+pub extern "system" fn CloseWindow(hwnd: Hwnd) -> Bool {
+    if state().get(hwnd).is_none() {
+        return not_own(hwnd);
+    }
+    ShowWindow(hwnd, 6); // SW_MINIMIZE
+    1
+}
+
+/// Bring a minimized window back, and to the front.
+#[no_mangle]
+pub extern "system" fn OpenIcon(hwnd: Hwnd) -> Bool {
+    let Some(minimized) = state().get(hwnd).map(|w| w.minimized) else { return not_own(hwnd) };
+    if minimized {
+        ShowWindow(hwnd, 9); // SW_RESTORE
+    }
+    1
+}
+
+// -----| touch |-----
+//
+// There's no touch screen driver, so a window that asks for WM_TOUCH gets
+// none, as on a PC without one (GetSystemMetrics(SM_DIGITIZER) is 0). What it
+// asked for is kept.
+
+#[no_mangle]
+pub extern "system" fn RegisterTouchWindow(hwnd: Hwnd, flags: u32) -> Bool {
+    const TWF_FINETOUCH: u32 = 1;
+    const TWF_WANTPALM: u32 = 2;
+    if flags & !(TWF_FINETOUCH | TWF_WANTPALM) != 0 {
+        crate::set_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    set_touch(hwnd, Some(flags))
+}
+
+fn set_touch(hwnd: Hwnd, touch: Option<u32>) -> Bool {
+    // (`not_own` looks at the windows again: not while they're held here.)
+    let own = state().get_mut(hwnd).map(|w| w.touch = touch).is_some();
+    if own { 1 } else { not_own(hwnd) }
+}
+
+#[no_mangle]
+pub extern "system" fn UnregisterTouchWindow(hwnd: Hwnd) -> Bool {
+    set_touch(hwnd, None)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn IsTouchWindow(hwnd: Hwnd, flags: *mut u32) -> Bool {
+    let touch = state().get(hwnd).and_then(|w| w.touch);
+    if !flags.is_null() {
+        unsafe { *flags = touch.unwrap_or(0) };
+    }
+    touch.is_some() as Bool
 }
 
 #[no_mangle]

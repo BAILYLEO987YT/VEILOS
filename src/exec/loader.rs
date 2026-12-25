@@ -8,26 +8,13 @@ use alloc::sync::Arc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-// -----| per-process user-mode trampoline addresses |-----
-//
-// These used to be `static mut` globals written AFTER resolve_imports() had
-// already linked the IAT.  That had two consequences:
-//   • on the first launch they were still 0, so `_initterm` fell through to
-//     the null stub and the CRT's C++ initialiser table never ran;
-//   • on later launches they pointed into the *previous* process's TEB pool,
-//     which reap_zombies may already have unmapped → fault during CRT init.
-//
-// They are now built BEFORE the IAT is linked and passed down explicitly.
+/// Where a process's own parts of the Windows environment are.
 #[derive(Clone, Copy, Default)]
 pub struct NtEnv {
     pub teb_base:       u64,
     pub peb_base:       u64,
     pub ldr_base:       u64,
     pub params_base:    u64,
-    pub initterm:       u64,
-    pub initterm_e:     u64,
-    pub argc_ptr:       u64,
-    pub argv_ptr:       u64,
 }
 
 // -----| pe loader implementation |-----
@@ -539,13 +526,7 @@ fn load_and_spawn_pe_inner(
 
     // -----| NT Environment Setup |-----
     //
-    // Allocate 5 pages for the per-process NT environment:
-    //   Page 0  (teb_base + 0x0000) : TEB  (Thread Environment Block)
-    //   Page 1  (teb_base + 0x1000) : PEB  (Process Environment Block)
-    //   Page 2  (teb_base + 0x2000) : PEB_LDR_DATA + RTL_USER_PROCESS_PARAMETERS
-    //   Page 3  (teb_base + 0x3000) : _initterm user-mode trampoline code
-    //   Page 4  (teb_base + 0x4000) : __argc/__argv stubs (static data)
-    //
+    // The process's TEB, PEB and what they lead to, in ENV_PAGES pages (below).
     // Additionally, a shared KUSER_SHARED_DATA page is mapped at the canonical
     // Windows address (0x7FFE_0000) if not already present.
 
@@ -553,16 +534,14 @@ fn load_and_spawn_pe_inner(
     // while a previous process still has it mapped is exactly the class of bug
     // that made relaunching an app unpredictable.  Frames are reclaimed on
     // teardown (see memory::deallocate_frame); only the 48-bit address space
-    // is consumed, at 20 KiB per launch.
+    // is consumed, a few pages per launch.
     // Layout (ENV_PAGES pages; pool slots never reused):
     //   +0x0000 TEB (two pages: TLS slots sit at 0x1480)
     //   +0x2000 PEB
     //   +0x3000 PEB_LDR_DATA
-    //   +0x4000 _initterm / _initterm_e user-mode code
-    //   +0x5000 __argc / __argv data
-    //   +0x6000 RTL_USER_PROCESS_PARAMETERS, its strings after PARAMS_SIZE
-    //   +0x7000 environment block (two pages)
-    const ENV_PAGES: u64 = 9;
+    //   +0x4000 RTL_USER_PROCESS_PARAMETERS, its strings after PARAMS_SIZE
+    //   +0x5000 environment block (two pages)
+    const ENV_PAGES: u64 = 7;
     let teb_base = alloc_teb_range(ENV_PAGES);
     for i in 0..ENV_PAGES {
         let page  = Page::containing_address(VirtAddr::new(teb_base + i * 0x1000));
@@ -575,15 +554,11 @@ fn load_and_spawn_pe_inner(
         mapped_pages.push(page.start_address().as_u64());
         unsafe { core::ptr::write_bytes((teb_base + i * 0x1000) as *mut u8, 0, 4096); }
     }
-    // The _initterm page holds code: written below while still RW + NX, then
-    // made read-execute.
 
     let peb_base = teb_base + 0x2000;
     let ldr_base = teb_base + 0x3000;
-    let initterm_code_base = teb_base + 0x4000;
-    let argv_data_base = teb_base + 0x5000;
-    let params_base = teb_base + 0x6000;
-    let env_base = teb_base + 0x7000;
+    let params_base = teb_base + 0x4000;
+    let env_base = teb_base + 0x5000;
     {
         let mut vad = process.vad.lock();
         vad.record_image(teb_base, (ENV_PAGES * 0x1000) as usize);
@@ -795,126 +770,19 @@ fn load_and_spawn_pe_inner(
     // in mapped_pages: it outlives the process.
     crate::nt::kusd::map_into(mapper, frame_allocator)?;
 
-    // -----| _initterm user-mode trampoline |-----
-    // Writes a small piece of x86_64 machine code at initterm_code_base that
-    // implements _initterm(PVFV *begin, PVFV *end) in user mode:
-    //
-    //   _initterm:                   ; rcx=begin, rdx=end
-    //       push rbx
-    //       push rsi
-    //       mov  rsi, rcx            ; rsi = begin
-    //       mov  rbx, rdx            ; rbx = end
-    //   .loop:
-    //       cmp  rsi, rbx
-    //       jae  .done
-    //       mov  rax, [rsi]
-    //       test rax, rax
-    //       jz   .skip
-    //       call rax
-    //   .skip:
-    //       add  rsi, 8
-    //       jmp  .loop
-    //   .done:
-    //       pop  rsi
-    //       pop  rbx
-    //       ret
-    //
-    //   _initterm_e:                 ; rcx=begin, rdx=end (returns 0)
-    //       push rbx
-    //       push rsi
-    //       mov  rsi, rcx
-    //       mov  rbx, rdx
-    //   .loop_e:
-    //       cmp  rsi, rbx
-    //       jae  .done_e
-    //       mov  rax, [rsi]
-    //       test rax, rax
-    //       jz   .skip_e
-    //       call rax
-    //   .skip_e:
-    //       add  rsi, 8
-    //       jmp  .loop_e
-    //   .done_e:
-    //       xor  eax, eax
-    //       pop  rsi
-    //       pop  rbx
-    //       ret
-    unsafe {
-        let c = initterm_code_base as *mut u8;
-
-        // Correct bytecode for _initterm(PVFV *begin, PVFV *end)
-        let initterm_fn: [u8; 31] = [
-            0x53,                               // 0: push rbx
-            0x56,                               // 1: push rsi
-            0x48, 0x89, 0xCE,                   // 2: mov rsi, rcx
-            0x48, 0x89, 0xD3,                   // 5: mov rbx, rdx
-            // .loop @ offset 8:
-            0x48, 0x39, 0xDE,                   // 8:  cmp rsi, rbx
-            0x73, 0x10,                         // 11: jae .done (+16, target=29)
-            0x48, 0x8B, 0x06,                   // 13: mov rax, [rsi]
-            0x48, 0x85, 0xC0,                   // 16: test rax, rax
-            0x74, 0x02,                         // 19: jz .skip (+2, target=23)
-            0xFF, 0xD0,                         // 21: call rax
-            // .skip @ offset 23:
-            0x48, 0x83, 0xC6, 0x08,             // 23: add rsi, 8
-            0xEB, 0xEB,                         // 27: jmp .loop (-21, target=8)
-            // .done @ offset 29:
-            0x5E,                               // 29: pop rsi
-            0x5B,                               // 30: pop rbx
-        ];
-        core::ptr::copy_nonoverlapping(initterm_fn.as_ptr(), c, initterm_fn.len());
-        core::ptr::write_volatile(c.add(31), 0xC3); // ret
-
-        // _initterm_e at offset 0x40 (same logic, but xor eax before ret)
-        core::ptr::copy_nonoverlapping(initterm_fn.as_ptr(), c.add(0x40), initterm_fn.len());
-        core::ptr::write_volatile(c.add(0x40 + 29), 0x5E); // pop rsi
-        core::ptr::write_volatile(c.add(0x40 + 30), 0x5B); // pop rbx
-        core::ptr::write_volatile(c.add(0x40 + 31), 0x31); // xor eax, eax
-        core::ptr::write_volatile(c.add(0x40 + 32), 0xC0);
-        core::ptr::write_volatile(c.add(0x40 + 33), 0xC3); // ret
-    }
-    // Read-execute from here on (W^X): nothing writes this page again.
-    unsafe {
-        let _ = mapper.update_flags(Page::containing_address(VirtAddr::new(initterm_code_base)),
-            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE).map(|f| f.flush());
-    }
-
-    // -----| __p___argc / __p___argv data stubs |-----
-    // __p___argc returns a pointer to an int containing argc (= 1)
-    // __p___argv returns a pointer to a char** containing a single empty arg
-    unsafe {
-        let d = argv_data_base as *mut u8;
-        // offset 0x00: argc = 1
-        (d.add(0x00) as *mut i32).write_unaligned(1);
-        // offset 0x08: argv[0] → pointer to the string at offset 0x20
-        (d.add(0x08) as *mut u64).write_unaligned(argv_data_base + 0x20);
-        // offset 0x10: argv[1] = NULL (terminator)
-        (d.add(0x10) as *mut u64).write_unaligned(0);
-        // offset 0x20: "VEILAPP\0"
-        let name = b"VEILAPP\0";
-        core::ptr::copy_nonoverlapping(name.as_ptr(), d.add(0x20), name.len());
-    }
-
-    // Collect everything the IAT linker needs into a per-process value.
     let env = NtEnv {
         teb_base,
         peb_base,
         ldr_base,
         params_base,
-        initterm:   initterm_code_base,
-        initterm_e: initterm_code_base + 0x40,
-        argc_ptr:   argv_data_base,          // &argc
-        argv_ptr:   argv_data_base + 0x08,   // &argv
     };
     *process.nt_env.lock() = env;
 
     crate::trace_println!("[LOADER] TEB={:#X}  PEB={:#X}  Ldr={:#X}  KUSD=0x7FFE0000", teb_base, peb_base, ldr_base);
-    crate::trace_println!("[LOADER] _initterm={:#X}  _initterm_e={:#X}", initterm_code_base, initterm_code_base + 0x40);
 
     // ── 3c. Load DLLs and bind every import ─────────────────────────────────
-    // Runs HERE, after the NT environment is built: `_initterm`/`_initterm_e`
-    // link against this process's own trampoline page, and TLS and PEB.Ldr
-    // need the TEB and PEB. Also protects each section (read-only, NX).
+    // Runs HERE, after the NT environment is built: TLS and PEB.Ldr need the
+    // TEB and PEB. Also protects each section (read-only, NX).
     // A mesh kernel run: its sink (veil_abi::MeshSink, `write` filled in
     // once veil.dll is loaded) and its input, in pages of its own, charged
     // to its budget; the startup routine calls the kernel with them.
@@ -949,10 +817,6 @@ fn load_and_spawn_pe_inner(
         }
         None => None,
     };
-    linker.set_user_mode_overrides(crate::exec::modules::UserModeOverrides {
-        initterm: env.initterm,
-        initterm_e: env.initterm_e,
-    });
     {
         let mut mem = crate::exec::modules::Mem { mapper: &mut *mapper, fa: &mut *frame_allocator, pages: &mut *mapped_pages };
         linker.link(&mut mem, teb_base, peb_base, ldr_base)?;
@@ -1253,24 +1117,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
     // A drag it started is over (nt::clip).
     crate::nt::clip::process_gone(process.pid as u32);
 
-    // 2. Tear down Win32 windows owned by this process so the desktop
-    //    doesn't keep rendering stale frames.
-    //
-    //    try_lock, not lock: if a syscall handler died holding WIN32_USER we
-    //    must not spin here forever.  release_leaked_locks() above should have
-    //    freed it, but belt and braces.
-    if let Some(mut w32) = crate::nt::win32_user::WIN32_USER.try_lock() {
-        let owned: alloc::vec::Vec<u32> = w32.windows.iter()
-            .filter(|w| w.owning_pid == process.pid as u32)
-            .map(|w| w.hwnd)
-            .collect();
-        for hwnd in owned {
-            w32.destroy_window(hwnd);
-        }
-    } else {
-        crate::trace_println!("[EXIT] WIN32_USER busy — window teardown deferred");
-    }
-
+    // 2. Its windows, registry handles, desktops and display objects.
     crate::nt::user::process_exited(process.pid);
     crate::nt::registry::process_exited(process.pid as u32);
     crate::nt::winsta::process_exited(process);
@@ -1415,7 +1262,7 @@ pub unsafe fn return_from_usermode() -> ! {
 
     // Release anything the abandoned kernel frame was holding.  This is the
     // fix for "app crashes → desktop freezes": a bad user pointer inside a
-    // syscall used to leave WIN32_USER (or PROCESSOR, or the heap) locked.
+    // syscall used to leave WINDOWS (or PROCESSOR, or the heap) locked.
     lock_guard::release_all_for_cpu(cpu_id);
 
     let user = crate::sched::kthread::current_user();
@@ -1470,7 +1317,7 @@ pub fn release_leaked_locks() {
 // `return_from_usermode()` is a raw `jmp` — no unwinding, no Drop.  Any
 // spin::Mutex held by the syscall handler at that moment stays locked for
 // the rest of the boot.  In practice that meant one bad pointer from a
-// Win32 app permanently wedged WIN32_USER and the desktop stopped drawing
+// Win32 app permanently wedged WINDOWS and the desktop stopped drawing
 // windows (or the timer ISR spun on it with interrupts off, which looks
 // like a total freeze).
 //

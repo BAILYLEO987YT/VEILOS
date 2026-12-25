@@ -7,7 +7,7 @@ drops the connection with a reset. When the
 client shuts down its sending side, the server answers "SEEN END" and closes.
 UDP 47019: each datagram comes back reversed.
 Run it with python, leave it running, stop it with Ctrl+C."""
-import socket, socketserver, struct, sys, threading, time
+import os, socket, socketserver, struct, sys, threading, time
 
 PORT = 47019
 
@@ -40,7 +40,8 @@ class Tcp(socketserver.StreamRequestHandler):
                 return
             elif cmd == b'RESET':
                 # Linger on, for no time: closing sends RST, not FIN.
-                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('HH', 1, 0))
+                # Windows has two shorts here, the others two ints.
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('HH' if os.name == 'nt' else 'ii', 1, 0))
                 self.connection.close()
                 return
 

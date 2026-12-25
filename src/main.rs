@@ -565,9 +565,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Phase 13 (TLS): load certificate store + initialise TLS layer.
     crate::net::tls::init();
 
-    // Phase 14: anti-cheat compatibility layer.
-    crate::security::anticheat::init();
-
     // Phase 16: distributed VEILOS (node mesh, DFS, remote exec, cloud gaming).
     crate::net::distributed::init();
 
@@ -596,14 +593,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     crate::sys::recovery::step("subsystems");
-    serial_println!("[BOOT] >> exec::dll::init ...");
-    crate::exec::dll::init();
     serial_println!("[BOOT] >> nt::objects::init ...");
     crate::nt::objects::init();
     serial_println!("[BOOT] >> nt::thread::init ...");
     crate::nt::thread::init();
-    serial_println!("[BOOT] >> nt::win32_user::init ...");
-    crate::nt::win32_user::init();
     serial_println!("[BOOT] >> security::sandbox::init ...");
     crate::security::sandbox::init();
     serial_println!("[BOOT] >> gfx::gpu_driver::init ...");
@@ -1574,7 +1567,7 @@ async fn gui_refresh_task() {
         crate::hal::hotplug::poll();
 
         // An app the user closed that kept running without windows.
-        crate::nt::win32_user::check_close_watch();
+        crate::nt::user::check_close_watch();
 
         // ---- frame-time diagnostics ----
         if ui_dirty {

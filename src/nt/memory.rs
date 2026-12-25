@@ -34,11 +34,10 @@ use crate::mm::address_space::past_kernel_slot;
 use crate::nt::demand;
 use crate::nt::objects::{
     SectionObject,
-    STATUS_SUCCESS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
+    STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
     STATUS_ACCESS_DENIED,
     PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE, PAGE_EXECUTE_RW,
 };
-use crate::println;
 
 const STATUS_CONFLICTING_ADDRESSES: u64 = 0xC000_0018;
 const STATUS_UNABLE_TO_FREE_VM: u64 = 0xC000_001A;
@@ -830,87 +829,6 @@ pub fn nt_protect_to_page_flags(protect: u32) -> PageTableFlags {
 // =====================================================================
 // -----| NT Syscall Dispatcher |-----
 // =====================================================================
-
-pub fn dispatch_nt_memory_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
-    use crate::sched::process::PROCESSOR;
-
-    let process = match PROCESSOR.lock().get_active() {
-        Some(p) => p,
-        None    => { println!("[NTMEM] Memory syscall {:#x} with no active process!", syscall_id); return STATUS_ACCESS_DENIED; }
-    };
-
-    match syscall_id {
-
-        // NtAllocateVirtualMemory (0x18)
-        // arg0=addr_hint, arg1=size, arg2=alloc_type, arg3=protect
-        0x0018 => {
-            let hint    = arg0;
-            let size    = arg1 as usize;
-            let atype   = arg2 as u32;
-            let protect = arg3 as u32;
-
-            match process.vad.lock().virtual_alloc(hint, size, atype, protect) {
-                Ok(addr) => {
-                    println!("[NTMEM] NtAllocateVirtualMemory: {:#X} ({} bytes)", addr, size);
-                    addr
-                }
-                Err(e) => { println!("[NTMEM] NtAllocateVirtualMemory failed: {:#X}", e); e }
-            }
-        }
-
-        // NtFreeVirtualMemory (0x1E)
-        // arg0=addr, arg1=size, arg2=free_type
-        0x001E => {
-            let addr      = arg0;
-            let size      = arg1 as usize;
-            let free_type = arg2 as u32;
-            match process.vad.lock().virtual_free(addr, size, free_type) {
-                Ok(_)  => { println!("[NTMEM] NtFreeVirtualMemory: {:#X}", addr); STATUS_SUCCESS }
-                Err(e) => { println!("[NTMEM] NtFreeVirtualMemory failed: {:#X}", e); e }
-            }
-        }
-
-        // NtProtectVirtualMemory (0x50)
-        // arg0=addr, arg1=size, arg2=new_protect
-        0x0050 => {
-            let addr        = arg0;
-            let size        = arg1 as usize;
-            let new_protect = arg2 as u32;
-            match process.vad.lock().virtual_protect(addr, size, new_protect) {
-                Ok(old) => {
-                    println!("[NTMEM] NtProtectVirtualMemory: {:#X} protect {:#x}->{:#x}", addr, old, new_protect);
-                    STATUS_SUCCESS
-                }
-                Err(e) => { println!("[NTMEM] NtProtectVirtualMemory failed: {:#X}", e); e }
-            }
-        }
-
-        // NtQueryVirtualMemory (0x23)
-        // arg0=addr  (returns MemoryBasicInformation conceptually; we log it)
-        0x0023 => {
-            let addr = arg0;
-            let Some(mbi) = process.vad.lock().virtual_query(addr) else { return STATUS_INVALID_PARAMETER };
-            println!("[NTMEM] NtQueryVirtualMemory {:#X}: state={:#x} protect={:#x} size={}",
-                addr, mbi.state, mbi.protect, mbi.region_size);
-            STATUS_SUCCESS
-        }
-
-        // NtMapViewOfSection (0x28): the NT call is nt/section.rs now.
-        0x0028 => crate::nt::objects::STATUS_NOT_IMPLEMENTED,
-
-        // NtUnmapViewOfSection (0x2A)
-        // arg0=addr
-        0x002A => {
-            let addr = arg0;
-            match process.vad.lock().unmap_view_of_section(addr) {
-                Ok(_)  => STATUS_SUCCESS,
-                Err(e) => e,
-            }
-        }
-
-        _ => crate::nt::objects::STATUS_NOT_IMPLEMENTED,
-    }
-}
 
 // =====================================================================
 // -----| Alignment helpers |-----

@@ -232,7 +232,7 @@ pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 /// USER_ACCESSIBLE.  This is what stops a bad pointer from a Win32 app
 /// turning into a kernel page fault — which, because the fault handler
 /// long-jumps out of the syscall, would leak every spinlock the handler
-/// was holding (WIN32_USER, PROCESSOR, the heap, ...) and wedge the desktop.
+/// was holding (WINDOWS, PROCESSOR, the heap, ...) and wedge the desktop.
 pub fn user_ptr_ok(ptr: u64, len: usize) -> bool {
     if ptr == 0 || len == 0 { return false; }
     if ptr < 0x1000 { return false; }                      // null page

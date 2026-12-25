@@ -826,6 +826,13 @@ pub extern "system" fn SetLocalTime(_st: *const u16) -> Bool {
     0
 }
 
+/// Stopping another process in its debugger: no process has one here.
+#[no_mangle]
+pub extern "system" fn DebugBreakProcess(_process: Handle) -> Bool {
+    crate::SetLastError(50); // ERROR_NOT_SUPPORTED
+    0
+}
+
 #[no_mangle]
 pub extern "system" fn DebugBreak() {
     unsafe { core::arch::asm!("int3") };

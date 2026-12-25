@@ -40,7 +40,7 @@ missing! {
     CloseTouchInputHandle -> 0, GetPointerDevice -> 0, GetPointerInfo -> 0, GetPointerInputTransform -> 0, GetPointerPenInfo -> 0, GetPointerType -> 0, RegisterPointerDeviceNotifications -> 0,
     // Windows.
     PrintWindow -> 0, SetWindowDisplayAffinity -> 0, FlashWindowEx -> 0,
-    IsWindowArranged -> 0, RegisterShellHookWindow -> 0, DeregisterShellHookWindow -> 0,
+    IsWindowArranged -> 0, ArrangeIconicWindows -> 0, RegisterShellHookWindow -> 0, DeregisterShellHookWindow -> 0,
     // Where a popup window would go.
     CalculatePopupWindowPosition -> 0,
     // Icons in files: how many it got.
@@ -86,19 +86,6 @@ pub unsafe extern "system" fn ChangeWindowMessageFilterEx(hwnd: Hwnd, _msg: u32,
 #[no_mangle]
 pub unsafe extern "system" fn PhysicalToLogicalPointForPerMonitorDPI(hwnd: Hwnd, point: *mut [i32; 2]) -> Bool {
     (!point.is_null() && (hwnd == 0 || crate::window::IsWindow(hwnd) != 0)) as Bool
-}
-
-/// Restores a minimized window, and activates it.
-#[no_mangle]
-pub extern "system" fn OpenIcon(hwnd: Hwnd) -> Bool {
-    const SW_RESTORE: i32 = 9;
-    if crate::window::IsWindow(hwnd) == 0 {
-        return 0;
-    }
-    if crate::window::IsIconic(hwnd) != 0 {
-        crate::window::ShowWindow(hwnd, SW_RESTORE);
-    }
-    1
 }
 
 // -----| dwmapi |-----
