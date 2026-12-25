@@ -783,6 +783,9 @@ fn tell_mouse(m: &mut Msg, old: bool) {
         m.lparam = client_lparam(&win, x, y);
     }
     mouse.tell(win.pid, m.pt_x, m.pt_y);
+    if m.message == WM_MOUSEMOVE {
+        mouse.took_move(current_tid(), m.pt_x, m.pt_y);
+    }
 }
 
 /// VEIL_USER_MOUSE(what, at*).
@@ -913,7 +916,8 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
     let Some(mut t) = TRACK.try_lock() else { return };
     let before = core::mem::replace(&mut t.buttons, (left, right));
     raw_mouse(before, left, right, wheel);
-    let moved = t.last != (x, y) || crate::task::mouse::MOUSE_STATE.lock().untold();
+    let stirred = crate::task::mouse::MOUSE_STATE.lock().stirred();
+    let moved = stirred || t.last != (x, y);
     t.last = (x, y);
     let buttons = left as u64 | (right as u64) << 1 | modifier_keys();
     if let Some((vid, up)) = t.capture {
@@ -1949,6 +1953,7 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
     let remove = flags & 1 != 0;
     let timers = flags & 2 == 0;
     let tid = current_tid();
+    crate::task::mouse::done_with_move(tid);
     let timeout = timeout as u32;
     let until = if timeout == u32::MAX { None } else { Some(now() + timeout as u64) };
     let wanted = |m: &Msg| (filter == 0 || m.hwnd == filter) && (min == 0 && max == 0 || (m.message >= min && m.message <= max));
@@ -2100,9 +2105,8 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
     let v: [i32; 2] = match what as u32 {
         0 => [crate::gui::ui::screen_w() as i32, crate::gui::ui::screen_h() as i32],
         1 => {
-            let mut m = crate::task::mouse::MOUSE_STATE.lock();
-            let (x, y) = (m.x, m.y);
-            m.tell(pid, x, y);
+            let keeps = CLIPPER.load(Ordering::Acquire) == pid;
+            let (x, y) = crate::task::mouse::MOUSE_STATE.lock().asked(pid, current_tid(), keeps);
             [x, y]
         }
         w if w & 0xFF == 2 => {
