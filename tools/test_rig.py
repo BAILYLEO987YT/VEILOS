@@ -316,19 +316,19 @@ def make_disk(needs, adds):
 DOWNLOAD = b"".join(hashlib.sha256(b"rig %d" % i).digest() for i in range(8 * 1024))
 
 
-def serve_https():
-    """tools/rig over HTTPS: (its port, its key's hash for Chrome). The
+def serve_https(home):
+    """tools/rig over HTTPS, for the run in `home`: (its port, its key's hash for Chrome). The
     certificate is made anew each time, and Chrome is told of this one key:
     with any other it would refuse the page. What it's asked, and when, is
-    in server.log: each connection by its port."""
-    key, cert = os.path.join(RIG, "https.key"), os.path.join(RIG, "https.pem")
+    in its server.log: each connection by its port."""
+    key, cert = os.path.join(home, "https.key"), os.path.join(home, "https.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
                     "-subj", "/CN=VEILOS test rig", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     public = subprocess.run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], check=True, stdout=subprocess.PIPE).stdout
     der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public, check=True, stdout=subprocess.PIPE).stdout
 
-    log = open(os.path.join(RIG, "server.log"), "w", buffering=1)
+    log = open(os.path.join(home, "server.log"), "w", buffering=1)
 
     class Logged(http.server.SimpleHTTPRequestHandler):
         def log_message(self, what, *args):
@@ -910,7 +910,7 @@ def boot(name, target, disk, options):
     serial = os.path.join(home, "serial.log")
     runs, port = [target.args, *target.then], None
     if "{port}" in runs[0]:
-        port, key = serve_https()
+        port, key = serve_https(home)
         fill = lambda args: args.format(port=port, key=key)
         runs = [fill(args) for args in runs]
     else:
