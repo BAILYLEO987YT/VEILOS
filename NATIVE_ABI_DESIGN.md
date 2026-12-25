@@ -95,7 +95,7 @@ fixed forever once released.
 - Every number is `VEIL_BASE + n`, where `VEIL_BASE` is a block no Windows
   process uses (checked in N0 against `nt_abi::sys::BASE..END`,
   `exec::modules::UNRESOLVED_SYSCALL_BASE` = `0x0100_0000`, the console range
-  `0x4001..0x401F` and the anti-cheat ids). One numbering for both kinds of
+  `0x4001..0x401F` and the old anti-cheat ids). One numbering for both kinds of
   process means the same `veil.dll` works in a native app and, through the
   bridge, in a Windows one (§8). The old `0x5000` stub range is not reused,
   so nothing half-built is reachable by accident.

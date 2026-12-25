@@ -117,51 +117,6 @@ pub fn get<T: Copy + Default>(src: u64) -> Option<T> {
 
 // -----| for calls that take what a program says |-----
 
-use crate::mm::memory::user_ptr_ok;
-
-/// An address a program gave, for a `T`, looked at each time it's used: what
-/// isn't the program's own memory reads as `T`'s default and isn't written.
-/// Any address will do, odd ones too. (For the older system calls, which
-/// have no error to give for a bad one; the NT ones check first and say so.)
-#[derive(Clone, Copy)]
-pub struct User<T>(u64, core::marker::PhantomData<T>);
-
-impl<T: Copy + Default> User<T> {
-    pub fn at(addr: u64) -> User<T> {
-        User(addr, core::marker::PhantomData)
-    }
-
-    /// The `n`th after this one.
-    pub fn add(self, n: usize) -> User<T> {
-        User::at(self.0.wrapping_add((n as u64).wrapping_mul(core::mem::size_of::<T>() as u64)))
-    }
-
-    pub fn cast<U: Copy + Default>(self) -> User<U> {
-        User::at(self.0)
-    }
-
-    pub fn get(self) -> T {
-        if !user_ptr_ok(self.0, core::mem::size_of::<T>()) {
-            return T::default();
-        }
-        get(self.0).unwrap_or_default()
-    }
-
-    pub fn put(self, value: T) {
-        if user_ptr_ok(self.0, core::mem::size_of::<T>()) {
-            put(self.0, value);
-        }
-    }
-
-    /// All of `list`, from here on, or none of it.
-    pub fn put_all(self, list: &[T]) {
-        let len = core::mem::size_of_val(list);
-        if user_ptr_ok(self.0, len) {
-            write(self.0, unsafe { core::slice::from_raw_parts(list.as_ptr() as *const u8, len) });
-        }
-    }
-}
-
 // What a call has checked with `user_ptr_ok`, or has no bytes: x86 doesn't
 // mind an odd address, nor any address for nothing, but a Rust slice or
 // reference made of one is undefined.

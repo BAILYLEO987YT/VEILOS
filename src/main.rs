@@ -565,9 +565,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Phase 13 (TLS): load certificate store + initialise TLS layer.
     crate::net::tls::init();
 
-    // Phase 14: anti-cheat compatibility layer.
-    crate::security::anticheat::init();
-
     // Phase 16: distributed VEILOS (node mesh, DFS, remote exec, cloud gaming).
     crate::net::distributed::init();
 
