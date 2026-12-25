@@ -1277,31 +1277,17 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if let Some(mut vad) = process.vad.try_lock() { vad.release_all(); }
     process.linker.lock().take();
 
-    // 5. Re-focus the boot terminal so keyboard/mouse input is routed to a
-    //    live kernel window rather than landing on the Settings window
-    //    (not for a process nobody saw: a mesh kernel run).
-    // Not while another program's password is being typed
-    // (security/secure_input.rs).
-    let term_vid = if process.subsystem.is_background() || !crate::security::secure_input::may_take_focus(process.pid) { 0 } else {
-        crate::userland::apps::TERMINAL_POOL[0].try_lock()
-            .map(|t| t.window_id)
-            .unwrap_or(0)
-    };
-    if term_vid != 0 {
-        if let Some(mut wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
-            if wm.windows.iter().any(|w| w.id == term_vid) {
-                wm.focus(term_vid);
-            }
-        }
-    }
+    // The keyboard stays where it is. If a window of this program had it, it
+    // went to the topmost one left when that window was closed (above); if
+    // not, somebody is typing in another program.
 
-    // 6. Release the address space.  reap_zombies() will also run, but doing
+    // 5. Release the address space.  reap_zombies() will also run, but doing
     //    it here means the frames are back on the free list immediately —
     //    relaunching the same EXE no longer has to wait up to a second for
     //    the reaper, and no longer collides with its own stale mapping.
     release_process_memory(process);
 
-    // 7. Drop the page tables. release_process_memory needed them active; now
+    // 6. Drop the page tables. release_process_memory needed them active; now
     //    move this CPU (and this thread's record) back to the kernel's tables.
     crate::sched::kthread::set_current_cr3(0);
     crate::mm::address_space::activate(0);
