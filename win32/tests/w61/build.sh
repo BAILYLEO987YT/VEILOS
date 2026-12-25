@@ -1,8 +1,7 @@
 #!/bin/sh
-# Build the W61 test, token1.exe (access tokens, and
-# breaking out of a sandbox made with them), and copy it to
-# storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses no C
-# runtime and no SDK. Run from anywhere.
+# Build the W61 test, tsf1.exe (the Text Services Framework as a browser uses it),
+# and copy it to storage/tests. Needs clang, lld-link and llvm-dlltool only: it
+# uses no C runtime and no SDK. Run from anywhere.
 set -e
 cd "$(dirname "$0")"
 OUT=../../../storage/tests
@@ -10,16 +9,12 @@ mkdir -p build "$OUT"
 # The DLL each IMP function comes from; kernel32 unless it's said here.
 dll() {
     case $1 in
-        Nt*|Rtl*|Ldr*) echo ntdll ;;
-        Reg*|*Token*|*Sid*|Revert*|Impersonate*|AccessCheck|CreateProcessAsUser*|*Security*|*Acl*|*Ace|BuildTrustee*) echo advapi32 ;;
         Co*) echo ole32 ;;
-        Av*) echo avrt ;;
-        *Window*|*Desktop*|GetUserObject*) echo user32 ;;
-        WSA*|*sock*|bind|listen|shutdown|getpeername) echo ws2_32 ;;
-        *) echo kernel32 ;;
+        GetStdHandle|WriteFile|ExitProcess|GetLastError|SetLastError|GetModuleHandleW|GetCommandLineW|Sleep|GetTickCount) echo kernel32 ;;
+        *) echo user32 ;;
     esac
 }
-for t in token1; do
+for t in tsf1; do
     mkdir -p "build/$t"
     rm -f "build/$t"/*
     for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9]*\)(.*/\1/p' $t.c); do
@@ -32,7 +27,7 @@ for t in token1; do
         llvm-dlltool -m i386:x86-64 -d "$def" -l "${def%.def}.lib"
         LIBS="$LIBS ${def%.def}.lib"
     done
-    clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -fno-builtin -fshort-wchar -c $t.c -o build/$t/$t.obj
+    clang --target=x86_64-pc-windows-msvc -O2 -Wall -Wno-deprecated-non-prototype -ffreestanding -fno-builtin -fshort-wchar -c $t.c -o build/$t/$t.obj
     lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/$t/$t.exe build/$t/$t.obj $LIBS
     cp build/$t/$t.exe "$OUT/"
 done

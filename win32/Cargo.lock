@@ -72,6 +72,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "msctf"
+version = "0.1.0"
+dependencies = [
+ "nt_abi",
+]
+
+[[package]]
 name = "nt_abi"
 version = "0.1.0"
 

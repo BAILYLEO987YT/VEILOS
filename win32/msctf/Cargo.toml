@@ -1,0 +1,11 @@
+[package]
+name = "msctf"
+version = "0.1.0"
+edition = "2021"
+description = "VEILOS msctf.dll: the Text Services Framework, with the keyboard layout as its only text service"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nt_abi = { path = "../nt_abi" }

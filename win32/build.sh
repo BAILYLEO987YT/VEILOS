@@ -30,13 +30,13 @@ link_dll() { next_base; lld /nologo /Brepro /DLL /NOENTRY /NODEFAULTLIB /MACHINE
 OUT=target/x86_64-pc-windows-msvc/release
 # Each DLL's preferred base, so it's at the same address in every process (the
 # MSYS2 runtime relies on that, as on Windows): 16 MiB apart from 0x7E0000000000.
-# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F, dinput8 0x60, xinput1_4 0x61, d3d10 0x62, dwrite 0x63 and mmdevapi 0x64 (their build.rs), secur32 0x0A, and the
+# The Cargo-built ones have 0x00..0x09, opengl32 0x0B, d3d9 0x0C, d3d11 0x0D, winmm 0x0E, veil 0x0F, dinput8 0x60, xinput1_4 0x61, d3d10 0x62, dwrite 0x63, mmdevapi 0x64 and msctf 0x65 (their build.rs), secur32 0x0A, and the
 # ones made here count on from 0x10.
 BASE_N=16
 next_base() { BASE=$(printf '0x%x' $((0x7E0000000000 + BASE_N * 0x1000000))); BASE_N=$((BASE_N + 1)); }
 cargo build --release
 # veil.dll is the native app ABI (NATIVE_ABI_DESIGN.md), not a Windows DLL.
-for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm mmdevapi d3d9 d3d11 d3d10 dinput8 xinput1_4 dwrite veil; do
+for dll in ntdll kernel32 ucrtbase gdi32 user32 comctl32 shell32 comdlg32 riched20 ws2_32 opengl32 winmm mmdevapi msctf d3d9 d3d11 d3d10 dinput8 xinput1_4 dwrite veil; do
     cp "$OUT/$dll.dll" "$SYSTEM/$dll.dll"
 done
 
