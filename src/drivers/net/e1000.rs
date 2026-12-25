@@ -61,6 +61,13 @@ const STATUS_LU: u32 = 1 << 1;
 const STATUS_LAN_INIT_DONE: u32 = 1 << 9;
 const SWFLAG: u32 = 1 << 5;
 
+// Wake-up: control, filters (bit 1: a magic packet), status.
+const WUC: u64 = 0x5800;
+const WUFC: u64 = 0x5808;
+const WUS: u64 = 0x5810;
+const WUC_PME_EN: u32 = 1 << 1;
+const WUFC_MAG: u32 = 1 << 1;
+
 const RX_DESC: usize = 512;
 const TX_DESC: usize = 64;
 const BUF: usize = 2048;
@@ -107,8 +114,12 @@ pub const DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: |d| d.vendor_id == 0x8086 && family(d.device_id).is_some(),
     probe,
     remove: None,
-    suspend: None,
-    resume: None,
+    suspend: Some(|d| {
+        if crate::net::network::suspend_nic(d.bar(0).mem_base().unwrap_or(0)) {
+            crate::hal::wake::arm(d);
+        }
+    }),
+    resume: Some(|d| crate::net::network::resume_nic(d.bar(0).mem_base().unwrap_or(0))),
 };
 
 fn probe(dev: &crate::hal::pci::PciDevice) -> Result<(), String> {
@@ -177,16 +188,7 @@ impl E1000 {
             base, family, mac: EthernetAddress([0; 6]), dma_phys, dma,
             rx_next: 0, tx_next: 0, rx_count: 0, tx_count: 0, link_was_up: false,
         };
-        nic.w(IMC, 0xFFFF_FFFF);
-        if family == Family::Pch {
-            nic.pch_phy_power_up();
-        }
-        nic.reset();
-        nic.mac = nic.read_mac().ok_or("no MAC address (RAL0 empty and no EEPROM)")?;
-        nic.setup_rings();
-        // Link up: auto speed detection, out of reset and out of loss-of-signal inversion.
-        let ctrl = nic.r(CTRL);
-        nic.w(CTRL, (ctrl | CTRL_SLU | CTRL_ASDE) & !(CTRL_LRST | CTRL_ILOS | CTRL_PHY_RST));
+        nic.start()?;
         let up = crate::arch::time::spin_until(3_000_000, || nic.r(STATUS) & STATUS_LU != 0);
         if !up && family == Family::Pch {
             // Restart auto-negotiation on the PHY (BMCR: AN enable + restart).
@@ -202,6 +204,22 @@ impl E1000 {
             if nic.link_was_up { format!(" at {} Mb/s", nic.speed()) } else { String::new() }
         );
         Ok(nic)
+    }
+
+    /// Reset the chip and start it with empty rings; the link comes up by
+    /// itself.
+    fn start(&mut self) -> Result<(), String> {
+        self.w(IMC, 0xFFFF_FFFF);
+        if self.family == Family::Pch {
+            self.pch_phy_power_up();
+        }
+        self.reset();
+        self.mac = self.read_mac().ok_or("no MAC address (RAL0 empty and no EEPROM)")?;
+        self.setup_rings();
+        // Link up: auto speed detection, out of reset and out of loss-of-signal inversion.
+        let ctrl = self.r(CTRL);
+        self.w(CTRL, (ctrl | CTRL_SLU | CTRL_ASDE) & !(CTRL_LRST | CTRL_ILOS | CTRL_PHY_RST));
+        Ok(())
     }
 
     fn speed(&self) -> u32 {
@@ -290,6 +308,11 @@ impl E1000 {
     }
 
     fn setup_rings(&mut self) {
+        self.rx_next = 0;
+        self.tx_next = 0;
+        for i in 0..TX_DESC {
+            unsafe { (self.desc(TX_DESCS_AT, i).add(8) as *mut u64).write_volatile(0) };
+        }
         for i in 0..128 {
             self.w(MTA + i * 4, 0);
         }
@@ -390,6 +413,35 @@ impl crate::net::network::Nic for E1000 {
 
     fn key(&self) -> u64 {
         self.base
+    }
+
+    fn can_wake(&self) -> bool {
+        // The chipset's (Pch) wakes through its PHY, which isn't set up here.
+        self.family != Family::Pch
+    }
+
+    fn suspend(&mut self, wake: bool) -> bool {
+        self.w(IMC, 0xFFFF_FFFF);
+        self.w(TCTL, 0);
+        let wake = wake && self.can_wake();
+        if wake {
+            self.w(WUS, 0xFFFF_FFFF);
+            self.w(WUFC, WUFC_MAG);
+            self.w(WUC, WUC_PME_EN);
+        } else {
+            self.w(RCTL, 0);
+            self.w(WUFC, 0);
+            self.w(WUC, 0);
+        }
+        crate::arch::time::delay_ms(2);
+        wake
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self.w(WUC, 0);
+        self.w(WUFC, 0);
+        self.link_was_up = false;
+        self.start()
     }
 
     fn kind(&self) -> &'static str {

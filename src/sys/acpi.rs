@@ -406,8 +406,9 @@ impl Host for Machine {
 
 // -----| General-purpose events |-----
 
-/// The FADT's event registers: (first event, status port, bytes of status).
-struct Gpes {
+/// The FADT's event registers: (first event, status port, bytes of status;
+/// as many bytes of enables follow).
+pub struct Gpes {
     blocks: Vec<(u32, u16, u16)>,
 }
 
@@ -425,17 +426,124 @@ impl Gpes {
         Some((Port::new(port + ((n - first) / 8) as u16), 1 << ((n - first) % 8)))
     }
 
-    fn is_set(&self, n: u32) -> bool {
+    fn from_fadt(fadt: &[u8]) -> Self {
+        let block = |legacy: usize, gas: usize, len: usize| -> Option<(u16, u16)> {
+            let n = *fadt.get(len)? as u16 / 2;
+            // The 64-bit field when it is there and names a port.
+            let port = if fadt.get(gas) == Some(&1) && u64_at(fadt, gas + 4) != 0 { u64_at(fadt, gas + 4) as u16 } else { u32_at(fadt, legacy) as u16 };
+            (port != 0 && n != 0).then_some((port, n))
+        };
+        let mut blocks = Vec::new();
+        if let Some((port, n)) = block(80, 220, 92) {
+            blocks.push((0, port, n));
+        }
+        if let Some((port, n)) = block(84, 232, 93) {
+            blocks.push((fadt.get(94).copied().unwrap_or(0) as u32, port, n));
+        }
+        Gpes { blocks }
+    }
+
+    /// The enable register with event `n`: its port number.
+    pub fn enable_number(&self, n: u32) -> u16 {
+        self.blocks.iter().find(|b| n >= b.0 && n < b.0 + b.2 as u32 * 8).map_or(0, |b| b.1 + b.2 + ((n - b.0) / 8) as u16)
+    }
+
+    pub fn enable_port(&self, n: u32) -> Option<(Port<u8>, u8)> {
+        let (_, bit) = self.port(n)?;
+        Some((Port::new(self.enable_number(n)), bit))
+    }
+
+    /// Every enable register's port.
+    pub fn enable_ports(&self) -> Vec<u16> {
+        self.blocks.iter().flat_map(|b| (0..b.2).map(move |i| b.1 + b.2 + i)).collect()
+    }
+
+    /// The events whose bit is on in the registers `skip` lengths in.
+    fn bits(&self, skip: u16) -> Vec<u32> {
+        let mut v = Vec::new();
+        for &(first, port, len) in &self.blocks {
+            for i in 0..len {
+                // SAFETY: registers the FADT names; reading changes nothing.
+                let byte = unsafe { Port::<u8>::new(port + len * skip + i).read() };
+                v.extend((0..8).filter(|b| byte & 1 << b != 0).map(|b| first + i as u32 * 8 + b));
+            }
+        }
+        v
+    }
+
+    pub fn set(&self) -> Vec<u32> {
+        self.bits(0)
+    }
+
+    pub fn enabled(&self) -> Vec<u32> {
+        self.bits(1)
+    }
+
+    pub fn is_set(&self, n: u32) -> bool {
         // SAFETY: a status register the FADT names.
         self.port(n).is_some_and(|(mut p, bit)| unsafe { p.read() } & bit != 0)
     }
 
-    fn clear(&self, n: u32) {
+    pub fn clear(&self, n: u32) {
         if let Some((mut p, bit)) = self.port(n) {
             // SAFETY: as above; writing 1 clears that bit alone.
             unsafe { p.write(bit) };
         }
     }
+}
+
+/// This PC's event registers (none without an FADT).
+pub fn gpes() -> Gpes {
+    crate::arch::smp::acpi_table(b"FACP").map(table).map_or(Gpes { blocks: Vec::new() }, Gpes::from_fadt)
+}
+
+/// The PCI devices with a `_PRW`: where (device and function of each step
+/// from bus 0), the event that carries their wake signal, and the deepest
+/// sleep it works from.
+static WAKERS: Mutex<Vec<(Vec<(u8, u8)>, u32, u8)>> = Mutex::new(Vec::new());
+
+/// The events that say the PCI device at `path`, or a bridge above it, wants
+/// the PC awake, and that work in S3.
+pub fn wake_events(path: &[(u8, u8)]) -> Vec<u32> {
+    let mut v: Vec<u32> = WAKERS.lock().iter().filter(|w| w.2 >= 3 && path.starts_with(&w.0)).map(|w| w.1).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Read every PCI device's `_PRW`.
+fn find_wakers(i: &mut Interp<Machine>) {
+    let mut found = Vec::new();
+    for n in 0..i.node_count() {
+        if !i.is_device(n) || i.child(n, "_PRW").is_none() {
+            continue;
+        }
+        // Up to the PCI root, an `_ADR` at each step.
+        let (mut at, mut path, mut root) = (n, Vec::new(), false);
+        while at != 0 && path.len() < 16 {
+            if i.has_id(at, "PNP0A08") || i.has_id(at, "PNP0A03") {
+                root = true;
+                break;
+            }
+            let Some(Ok(Object::Int(adr))) = i.call(at, "_ADR", &[]) else { break };
+            path.push(((adr >> 16) as u8, adr as u8));
+            at = i.parent(at);
+        }
+        if !root || path.is_empty() {
+            continue;
+        }
+        path.reverse();
+        if let Some(Ok(Object::Pkg(p))) = i.call(n, "_PRW", &[]) {
+            if let [Object::Int(event), Object::Int(deepest), ..] = p.borrow()[..] {
+                found.push((path, event as u32, deepest as u8));
+            }
+        }
+    }
+    let mut events: Vec<u32> = found.iter().map(|w| w.1).collect();
+    events.sort_unstable();
+    events.dedup();
+    crate::serial_println!("[ACPI] {} PCI device(s) may wake the PC, by events {:x?}", found.len(), events);
+    *WAKERS.lock() = found;
 }
 
 // -----| The thread |-----
@@ -499,6 +607,8 @@ fn run() -> String {
     }
     crate::serial_println!("[ACPI] {} table(s), {} objects, {} problem(s)", tables.len(), i.node_count(), i.problems);
 
+    find_wakers(&mut i);
+
     // Only a laptop has any of these. Elsewhere, leave the firmware alone.
     let has = |i: &mut Interp<Machine>, id: &str| (0..i.node_count()).any(|n| i.is_device(n) && i.has_id(n, id));
     let laptop = ["PNP0C0A", "PNP0C0D", "PNP0C09"].iter().any(|id| has(&mut i, id));
@@ -538,22 +648,9 @@ struct Pc {
 
 impl Pc {
     fn new(i: Interp<Machine>, fadt: &[u8]) -> Self {
-        let block = |legacy: usize, gas: usize, len: usize| -> Option<(u16, u16)> {
-            let n = *fadt.get(len)? as u16 / 2;
-            // The 64-bit field when it is there and names a port.
-            let port = if fadt.get(gas) == Some(&1) && u64_at(fadt, gas + 4) != 0 { u64_at(fadt, gas + 4) as u16 } else { u32_at(fadt, legacy) as u16 };
-            (port != 0 && n != 0).then_some((port, n))
-        };
-        let mut blocks = Vec::new();
-        if let Some((port, n)) = block(80, 220, 92) {
-            blocks.push((0, port, n));
-        }
-        if let Some((port, n)) = block(84, 232, 93) {
-            blocks.push((fadt.get(94).copied().unwrap_or(0) as u32, port, n));
-        }
         Pc {
             i,
-            gpes: Gpes { blocks },
+            gpes: Gpes::from_fadt(fadt),
             events: Vec::new(),
             ec: None,
             battery: Vec::new(),

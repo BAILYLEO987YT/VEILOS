@@ -466,11 +466,21 @@ pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
     if who.root {
         return true;
     }
-    if who.uid == u32::MAX && op != Op::Read {
-        return false; // nobody (a mesh command) only reads
-    }
     let at = Place::of(path);
     let p = &at.path;
+    if who.uid == u32::MAX && op != Op::Read {
+        // Nobody only reads, but for a mesh command's files in the shared
+        // folder: a paired node may write those anyway (DistributedFs).
+        let ok = op == Op::Write
+            && REMOTE.load(core::sync::atomic::Ordering::Acquire)
+            && at.inside(MESH_SHARED)
+            && !at.is(MESH_SHARED)
+            && crate::fs::vfs::VFS.same_volume(p, MESH_SHARED);
+        if ok {
+            seclog_as(0, &format!("mesh: a paired PC's command writes {}", p));
+        }
+        return ok;
+    }
     if sensitive(p) {
         let ok = op == Op::Read && who.admin;
         if ok {

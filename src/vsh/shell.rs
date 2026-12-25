@@ -1346,6 +1346,7 @@ pub fn power_off() {
     use x86_64::instructions::port::Port;
     crate::serial_println!("[SHELL] shutdown requested");
     save_for_power_off();
+    let devices = crate::hal::wake::before_power_off();
     // ACPI S5 from the FADT and DSDT (power.rs): any PC.
     crate::sys::power::acpi_power_off();
     // SAFETY: these ports are the ACPI PM1a control registers of QEMU (newer, older)
@@ -1355,6 +1356,7 @@ pub fn power_off() {
         Port::<u16>::new(0xB004).write(0x2000);
         Port::<u16>::new(0x4004).write(0x3400);
     }
+    crate::hal::wake::still_on(&devices);
     crate::gui::desktop::notify(crate::gui::desktop::NotifCategory::Warning, "Shut down", "Power-off is not supported on this machine yet");
 }
 

@@ -248,6 +248,19 @@ pub trait Nic: Send {
     /// What identifies the device for hot-removal (its BAR0).
     fn key(&self) -> u64;
     fn kind(&self) -> &'static str;
+    /// Could a magic packet for its MAC wake the PC from S3?
+    fn can_wake(&self) -> bool {
+        false
+    }
+    /// Before S3: stop sending, receiving and DMA. `wake`: stay powered
+    /// enough to hear a magic packet for its MAC. True: it will.
+    fn suspend(&mut self, _wake: bool) -> bool {
+        false
+    }
+    /// After S3 took its power: set it up again, without waiting for a link.
+    fn resume(&mut self) -> Result<(), alloc::string::String> {
+        Err(alloc::string::String::from("can't be woken yet; unusable until restart"))
+    }
     /// More about its state, for NET STATUS (chip revision, PHY...).
     fn detail(&self) -> alloc::string::String {
         alloc::string::String::new()
@@ -276,6 +289,13 @@ impl Nic for VirtioNet {
     }
     fn kind(&self) -> &'static str {
         "virtio-net"
+    }
+    fn suspend(&mut self, _wake: bool) -> bool {
+        self.stop();
+        false
+    }
+    fn resume(&mut self) -> Result<(), alloc::string::String> {
+        self.start_again().map_err(alloc::string::String::from)
     }
 }
 
@@ -309,6 +329,11 @@ struct Member {
     /// Its address is one of the interface's (not standing by).
     in_use: bool,
     up: bool,
+    /// Between `suspend_nic` and `resume_nic`: its registers aren't touched.
+    asleep: bool,
+    /// The address it made up (link-local) before sleeping: used again as
+    /// soon as its link is back, while DHCP is asked.
+    before: Option<Net>,
 }
 
 pub struct LogicalNic {
@@ -335,7 +360,7 @@ impl LogicalNic {
 
     fn push(&mut self, nic: alloc::boxed::Box<dyn Nic>) {
         let mac = nic.mac();
-        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false });
+        self.members.push(Member { nic, mac, lease: None, net: None, in_use: false, up: false, asleep: false, before: None });
     }
 
     /// Add another NIC, with a network of its own.
@@ -354,12 +379,56 @@ impl LogicalNic {
         true
     }
 
+    /// Send a magic packet (Wake-on-LAN) for `mac` on every network: six
+    /// 0xFF, then the MAC 16 times, in a broadcast frame.
+    fn send_magic(&mut self, mac: &[u8; 6]) {
+        for m in self.members.iter_mut().filter(|m| m.up && !m.asleep) {
+            let mut f = [0u8; 14 + 6 + 96];
+            f[..6].fill(0xFF);
+            f[6..12].copy_from_slice(&m.mac.0);
+            f[12..14].copy_from_slice(&[0x08, 0x42]);
+            f[14..20].fill(0xFF);
+            for c in f[20..].chunks_exact_mut(6) {
+                c.copy_from_slice(mac);
+            }
+            m.nic.transmit(&f);
+        }
+    }
+
+    /// Before S3: stop the member with BAR0 `key`. True: a magic packet
+    /// for its MAC will wake the PC.
+    fn suspend_member(&mut self, key: u64) -> bool {
+        let Some(m) = self.members.iter_mut().find(|m| m.nic.key() == key) else { return false };
+        // With no cable in, nothing can reach it: no need to keep it powered.
+        let wanted = crate::hal::wake::wanted();
+        let wake = m.nic.suspend(wanted && m.nic.link_up());
+        m.asleep = true;
+        wake
+    }
+
+    /// After S3: the member with BAR0 `key` again. Its link counts as down
+    /// until it is seen up, and it asks for its address again: hours may
+    /// have gone by.
+    fn resume_member(&mut self, key: u64) -> Result<(), alloc::string::String> {
+        let Some(m) = self.members.iter_mut().find(|m| m.nic.key() == key) else {
+            return Err(alloc::string::String::from("not one of the network's cards"));
+        };
+        m.up = false;
+        m.lease = None;
+        let was = m.net.take();
+        self.changed |= was.is_some();
+        m.before = was.filter(|n| n.source == AddrSource::Fallback);
+        m.nic.resume()?;
+        m.asleep = false;
+        Ok(())
+    }
+
     /// Follow each member's link, and get it an address: `given` (one set
     /// by hand) for the first cable with a link, or Wi-Fi without one;
     /// DHCP's for the rest.
     fn drive_members(&mut self, now: u64, given: Option<(Ipv4Cidr, Option<Ipv4Address>)>) {
         for (i, m) in self.members.iter_mut().enumerate() {
-            let up = m.nic.link_up();
+            let up = !m.asleep && m.nic.link_up();
             if up != m.up {
                 m.up = up;
                 m.lease = None;
@@ -385,7 +454,9 @@ impl LogicalNic {
             }
             if m.lease.is_none() {
                 m.lease = Some(crate::net::lease::Lease::new(m.mac, now));
-                self.changed |= m.net.take().is_some();
+                let before = m.before.take();
+                self.changed |= m.net.is_some() || before.is_some();
+                m.net = before;
             }
             let lease = m.lease.as_mut().unwrap();
             match lease.poll(now, &mut out) {
@@ -443,7 +514,7 @@ impl LogicalNic {
 
     /// Poll every member and gather what they received.
     pub fn poll_rx(&mut self) {
-        for m in self.members.iter_mut() {
+        for m in self.members.iter_mut().filter(|m| !m.asleep) {
             m.nic.poll_rx(&mut self.scratch);
             for mut p in self.scratch.drain(..) {
                 let f = &mut p.data[..p.len];
@@ -489,7 +560,7 @@ impl LogicalNic {
             .and_then(|a| self.members.iter().position(|m| m.in_use && m.net.as_ref().is_some_and(|n| n.ip.address().octets() == a)))
             .unwrap_or(self.main);
         // No member: the frame is dropped, as on a cable pulled out.
-        if let Some(m) = self.members.get_mut(i) {
+        if let Some(m) = self.members.get_mut(i).filter(|m| !m.asleep) {
             frame[6..12].copy_from_slice(&m.mac.0);
             if arp {
                 frame[22..28].copy_from_slice(&m.mac.0);
@@ -513,7 +584,7 @@ impl LogicalNic {
                     n.ip.address(), n.ip.prefix_len(), n.source.name(),
                     if m.in_use { "" } else { ", standing by" }));
             }
-            let detail = m.nic.detail();
+            let detail = if m.asleep { alloc::string::String::from("didn't come back from sleep") } else { m.nic.detail() };
             if !detail.is_empty() {
                 out.push(alloc::format!("         {}", detail));
             }
@@ -1498,8 +1569,12 @@ pub const VIRTIO_NET_DRIVER: crate::hal::Driver = crate::hal::Driver {
     matches: is_virtio_net,
     probe: probe_virtio_net,
     remove: Some(remove_virtio_net),
-    suspend: None,
-    resume: None,
+    suspend: Some(|d| {
+        if let Some(io) = d.bar(0).io_port() {
+            suspend_nic(io as u64);
+        }
+    }),
+    resume: Some(|d| resume_nic(d.bar(0).io_port().map_or(0, |io| io as u64))),
 };
 
 /// Hot-removal: the NIC leaves the logical NIC (dropping it resets the
@@ -1555,6 +1630,34 @@ pub fn attach_nic(nic: alloc::boxed::Box<dyn Nic>) {
     crate::serial_println!("[NET] Network stack online. Awaiting DHCP...");
     println!("[NET]   IPv4 + IPv6, TCP, UDP, ICMP via smoltcp 0.13");
     println!("[NET]   DHCP client, DNS resolver, NTP client, Firewall");
+}
+
+/// The MACs a magic packet could wake this PC by, if it slept now.
+pub fn wake_macs() -> Vec<[u8; 6]> {
+    NETWORK.lock().as_ref().map_or(Vec::new(), |s| {
+        s.device.members.iter().filter(|m| m.up && !m.asleep && m.nic.can_wake()).map(|m| m.mac.0).collect()
+    })
+}
+
+/// Send a magic packet for `mac` on every network this PC is on.
+pub fn send_magic(mac: &[u8; 6]) {
+    if let Some(s) = NETWORK.lock().as_mut() {
+        s.device.send_magic(mac);
+    }
+}
+
+/// A NIC driver's `suspend`: stop the card whose BAR0 is `key`. True: it
+/// stays awake enough for a magic packet to wake the PC.
+pub fn suspend_nic(key: u64) -> bool {
+    NETWORK.lock().as_mut().is_some_and(|s| s.device.suspend_member(key))
+}
+
+/// A NIC driver's `resume`: the card set up again, and its address asked for.
+pub fn resume_nic(key: u64) -> Result<(), alloc::string::String> {
+    match NETWORK.lock().as_mut() {
+        Some(s) => s.device.resume_member(key),
+        None => Err(alloc::string::String::from("no network stack")),
+    }
 }
 
 /// Drive the network stack forward. Call this from a background async task

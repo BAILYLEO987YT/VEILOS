@@ -258,6 +258,24 @@ impl VirtioNet {
         Ok(net)
     }
 
+    /// Reset the device: it lets go of the rings.
+    pub fn stop(&mut self) {
+        unsafe { Port::<u8>::new(self.io_base + 0x12).write(0) };
+    }
+
+    /// After the device lost its state (S3): everything set up again.
+    pub fn start_again(&mut self) -> Result<(), &'static str> {
+        self.stop();
+        let mut new = Self::new(self.io_base)?;
+        (new.rx_count, new.tx_count) = (self.rx_count, self.tx_count);
+        // The old one's memory goes, but not through its Drop, which would
+        // reset the device just started.
+        let mut old = core::mem::ManuallyDrop::new(core::mem::replace(self, new));
+        old.dma.clear();
+        old.rx_queue = Vec::new();
+        Ok(())
+    }
+
     /// Link state. Devices that don't report it are assumed up.
     pub fn link_up(&self) -> bool {
         // Legacy config space: MAC at +0x14..0x1A, status (u16) at +0x1A; bit 0 = link up.

@@ -16,6 +16,7 @@ pub mod mce;
 pub mod power;
 pub mod recovery;
 pub mod sleep;
+pub mod sleeptest;
 pub mod wakevga;
 pub mod sampler;
 pub mod stability;

@@ -617,12 +617,20 @@ impl FrameBitmap {
     }
 }
 
+/// Did UEFI firmware start this PC? (Its memory map has kinds of region only
+/// UEFI names.) Known from boot, whatever is written below 1 MiB later.
+pub fn uefi_boot() -> bool {
+    UEFI_BOOT.load(Ordering::Relaxed)
+}
+static UEFI_BOOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Build the frame bitmap from the bootloader memory map. Call once, after
 /// `init` (the bitmap is reached through the physical-memory mapping) and
 /// before anything allocates a frame.
 pub fn init_frame_allocator(memory_map: &'static [bootloader_api::info::MemoryRegion]) {
     use bootloader_api::info::MemoryRegionKind;
     let offset = get_phys_mem_offset();
+    UEFI_BOOT.store(memory_map.iter().any(|r| matches!(r.kind, MemoryRegionKind::UnknownUefi(_))), Ordering::Relaxed);
 
     // Page-aligned usable ranges.
     let mut usable = [(0u64, 0u64); MAX_USABLE_RANGES];

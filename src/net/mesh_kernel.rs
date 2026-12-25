@@ -572,15 +572,19 @@ pub fn submit(
             .filter_map(|n| n.identity.map(|id| (n.id, n.ip, id.dh, n.hostname.clone())))
             .collect()
     };
-    if nodes.is_empty() {
-        return None;
-    }
     let kind = Kind {
         module: module.hash,
         export: export.clone(),
         input: input.len().checked_ilog2().unwrap_or(0),
         here_ns,
     };
+    // One that's asleep joins in once it's up.
+    crate::net::mesh_sleep::work_wanted(here_ns.saturating_mul(pieces) / 1_000_000, |id| {
+        load_of(&mut LOADS.lock(), id).worth(&kind, pieces, t)
+    });
+    if nodes.is_empty() {
+        return None;
+    }
     // The one with the most room (in proportion), reserved.
     let (node, ip, dh, name) = {
         let mut loads = LOADS.lock();
@@ -1365,6 +1369,11 @@ fn serve() {
     for p in kills {
         crate::nt::process::kill_process(&p, KILLED);
     }
+}
+
+/// Is there shared work here, this PC's or another's?
+pub fn working() -> bool {
+    !FLIGHTS.lock().is_empty() || SERVER.lock().running() > 0
 }
 
 /// Both sides, a step at a time (distributed::tick, with no lock held).
