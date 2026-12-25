@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 use alloc::sync::Arc;
 use alloc::collections::BTreeMap;
 use x86_64::structures::paging::PageTableFlags;
+use crate::mm::address_space::past_kernel_slot;
 use crate::nt::demand;
 use crate::nt::objects::{
     SectionObject,
@@ -169,19 +170,6 @@ const USER_SPACE_START: u64 = 0x0001_0000_0000;
 const GRANULARITY: u64 = 0x1_0000;
 const USER_SPACE_END:   u64 = 0x0000_7FFF_FFFF_F000; // Top of user address space
 
-/// True if any of [base, base + size) is in a slot shared with the kernel.
-/// The range must be in the user half.
-fn spans_kernel_slot(base: u64, size: u64) -> bool {
-    let mut p = base & !0x3FFF_FFFF;
-    while p < base + size {
-        if crate::mm::address_space::is_kernel_slot(p) {
-            return true;
-        }
-        p += 0x4000_0000;
-    }
-    false
-}
-
 /// `base` rounded down and `size` up to whole pages (as a program gave them),
 /// if that range is inside the user address space.
 fn user_range(base: u64, size: usize) -> Option<(u64, usize)> {
@@ -196,7 +184,7 @@ fn user_range(base: u64, size: usize) -> Option<(u64, usize)> {
 /// address alone: in the user address space, and in no slot shared with the
 /// kernel.
 pub fn user_may_map(base: u64, size: usize) -> bool {
-    user_range(base, size).is_some_and(|(b, s)| !spans_kernel_slot(b, s as u64))
+    user_range(base, size).is_some_and(|(b, s)| past_kernel_slot(b, s as u64).is_none())
 }
 
 impl VadSpace {
@@ -392,8 +380,8 @@ impl VadSpace {
             if at + size > USER_SPACE_END { return None; }
             if let Some(blocker) = self.last_in(at, at + size) {
                 at = align_up_u64(blocker.end(), GRANULARITY);
-            } else if spans_kernel_slot(at, size) {
-                at = (at & !0x3FFF_FFFF) + 0x4000_0000;
+            } else if let Some(next) = past_kernel_slot(at, size) {
+                at = next;
             } else {
                 self.next_alloc = at + size;
                 return Some(at);
@@ -426,7 +414,7 @@ impl VadSpace {
             if at < lowest || at + size > limit {
                 return None;
             }
-            if self.is_free(at, size as usize) && !spans_kernel_slot(at, size) {
+            if self.is_free(at, size as usize) && past_kernel_slot(at, size).is_none() {
                 return Some(at);
             }
             if top_down {
@@ -479,7 +467,7 @@ impl VadSpace {
                 // There or nowhere, from the 64 KiB boundary before it.
                 let base = align_down(addr, GRANULARITY);
                 let (base, size) = user_range(base, size.saturating_add((addr - base) as usize)).ok_or(STATUS_INVALID_PARAMETER)?;
-                if base < USER_SPACE_START || spans_kernel_slot(base, size as u64) || !self.is_free(base, size) {
+                if base < USER_SPACE_START || past_kernel_slot(base, size as u64).is_some() || !self.is_free(base, size) {
                     return Err(STATUS_CONFLICTING_ADDRESSES);
                 }
                 (base, size)
@@ -691,7 +679,7 @@ impl VadSpace {
             // The kernel's slots aren't for programs, which look for free
             // room this way and then ask for it.
             let next = self.entries.range(page..).next().map_or(USER_SPACE_END, |(&b, _)| b);
-            let slot = |p: u64| p < USER_SPACE_START || spans_kernel_slot(p, 1);
+            let slot = |p: u64| p < USER_SPACE_START || past_kernel_slot(p, 1).is_some();
             let taken = slot(page);
             let mut end = page;
             while end < next && slot(end) == taken {

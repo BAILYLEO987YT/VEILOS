@@ -5288,14 +5288,144 @@ pub fn clipboard_viewer_slot_for_window(id: u32) -> Option<usize> {
 // -----| Mesh Manager |-----
 // =====================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshButton {
+    Scan,
+    Pair,
+    Disconnect,
+    /// The selected node's role.
+    Role(crate::net::distributed::NodeType),
+    /// This PC's MESH SHARE and MESH GAIN, a step at a time.
+    Share,
+    Gain,
+}
+
+impl MeshButton {
+    fn label(self) -> alloc::string::String {
+        use crate::sched::scheduler::OffloadPolicy;
+        match self {
+            Self::Scan => "Scan".into(),
+            Self::Pair => "Pair".into(),
+            Self::Disconnect => "Disconnect".into(),
+            Self::Role(r) => alloc::format!("Set {:?}", r),
+            Self::Share => match crate::net::mesh_kernel::policy() {
+                OffloadPolicy::Ask => "Share: ask".into(),
+                OffloadPolicy::Always => "Share: all".into(),
+                OffloadPolicy::Disabled => "Share: off".into(),
+            },
+            Self::Gain => match crate::net::mesh_config::gain() {
+                0 => "Gain: any".into(),
+                g => alloc::format!("Gain: {}%", g),
+            },
+        }
+    }
+}
+
 pub struct MeshManagerState {
     pub window_id: u32,
+    /// The node the buttons act on; None is this PC.
     pub selected_node: Option<crate::net::distributed::NodeId>,
 }
 
 impl MeshManagerState {
     pub const fn new() -> Self {
         Self { window_id: 0, selected_node: None }
+    }
+
+    /// The sidebar's buttons, for painting and for clicks.
+    fn buttons(cx: i32, cy: i32) -> [(Rect, MeshButton); 10] {
+        use crate::net::distributed::NodeType;
+        let all = [
+            MeshButton::Scan,
+            MeshButton::Pair,
+            MeshButton::Disconnect,
+            MeshButton::Role(NodeType::Compute),
+            MeshButton::Role(NodeType::Storage),
+            MeshButton::Role(NodeType::Delegate),
+            MeshButton::Role(NodeType::Tenant),
+            MeshButton::Role(NodeType::Controller),
+            MeshButton::Share,
+            MeshButton::Gain,
+        ];
+        let mut i = 0;
+        all.map(|b| {
+            i += 1;
+            // (The two settings beside the nodes, so a tiled window's height
+            // is enough.)
+            if i > 8 {
+                (Rect::new(cx + 380, cy + 36 + (i - 9) * 34, 110, 24), b)
+            } else {
+                (Rect::new(cx + 5, cy + 10 + (i - 1) * 34, 110, 24), b)
+            }
+        })
+    }
+
+    fn press(&mut self, b: MeshButton) {
+        use crate::net::distributed::NODE_MESH;
+        use crate::sched::scheduler::OffloadPolicy;
+        if matches!(b, MeshButton::Role(_) | MeshButton::Share | MeshButton::Gain) {
+            if let Err(e) = crate::net::mesh_pair::may_manage() {
+                notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't change that: {}.", e));
+                return;
+            }
+        }
+        match b {
+            MeshButton::Scan => {
+                let mesh = NODE_MESH.lock();
+                let count = mesh.peer_count();
+                mesh.search_cluster();
+                drop(mesh);
+                notify(NotifCategory::Info, "Mesh", &alloc::format!("Scanning... {} peers known", count));
+            }
+            MeshButton::Pair => {
+                // Pair with the selected node (net/mesh_pair.rs): both machines
+                // then show a code (gui/pair_dialog.rs).
+                let node = self.selected_node.and_then(|id| NODE_MESH.lock().peers.get(&id).map(|n| (n.ip, n.identity.map(|k| k.dh))));
+                match node {
+                    None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
+                    Some((ip, key)) => {
+                        if let Err(e) = crate::net::mesh_pair::start(ip, key) {
+                            notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
+                        }
+                    }
+                }
+            }
+            MeshButton::Disconnect => match self.selected_node {
+                Some(target) => {
+                    NODE_MESH.lock().send_cluster_disconnect(&target);
+                    notify(NotifCategory::Info, "Mesh", "Disconnect sent.");
+                }
+                None => { notify(NotifCategory::Warning, "Mesh", "Select another node first."); }
+            },
+            // The rules (who may change what, and that a Controller is
+            // always left) are change_role's.
+            MeshButton::Role(role) => {
+                let r = NODE_MESH.lock().change_role(self.selected_node, role);
+                match r {
+                    Ok(m) => notify(NotifCategory::Info, "Mesh", &m),
+                    Err(e) => notify(NotifCategory::Warning, "Mesh", &e),
+                };
+            }
+            MeshButton::Share => {
+                let next = match crate::net::mesh_kernel::policy() {
+                    OffloadPolicy::Ask => OffloadPolicy::Always,
+                    OffloadPolicy::Always => OffloadPolicy::Disabled,
+                    OffloadPolicy::Disabled => OffloadPolicy::Ask,
+                };
+                notify(NotifCategory::Info, "Mesh", crate::task::terminal::set_mesh_share(next));
+            }
+            MeshButton::Gain => {
+                let next = match crate::net::mesh_config::gain() {
+                    0..=9 => 10,
+                    10..=19 => 20,
+                    20..=29 => 30,
+                    30..=49 => 50,
+                    50..=99 => 100,
+                    _ => 0,
+                };
+                notify(NotifCategory::Info, "Mesh", &crate::task::terminal::set_mesh_gain(next));
+            }
+        }
     }
 
     pub fn paint(&self) {
@@ -5318,42 +5448,27 @@ impl MeshManagerState {
         r.fill_rect(Rect::new(cx, cy, sb_w as u32, ch), p.surface);
         r.stroke_rect(Rect::new(cx, cy, sb_w as u32, ch), p.border);
 
-        // Buttons
-        let btn_scan = Rect::new(cx + 10, cy + 10, 100, 24);
-        r.fill_rect(btn_scan, p.accent);
-        r.draw_text("Scan", btn_scan.x + (btn_scan.w as i32 - r.text_width("Scan")) / 2, btn_scan.y + 8, p.text_primary);
-
-        let btn_disc = Rect::new(cx + 10, cy + 44, 100, 24);
-        r.fill_rect(btn_disc, p.accent);
-        r.draw_text("Disconnect", btn_disc.x + (btn_disc.w as i32 - r.text_width("Disconnect")) / 2, btn_disc.y + 8, p.text_primary);
-
-        let btn_type_c = Rect::new(cx + 10, cy + 78, 100, 24);
-        r.fill_rect(btn_type_c, p.accent);
-        r.draw_text("Set Compute", btn_type_c.x + (btn_type_c.w as i32 - r.text_width("Set Compute")) / 2, btn_type_c.y + 8, p.text_primary);
-
-        let btn_type_s = Rect::new(cx + 10, cy + 112, 100, 24);
-        r.fill_rect(btn_type_s, p.accent);
-        r.draw_text("Set Storage", btn_type_s.x + (btn_type_s.w as i32 - r.text_width("Set Storage")) / 2, btn_type_s.y + 8, p.text_primary);
-
-        let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
-        r.fill_rect(btn_type_d, p.accent);
-        r.draw_text("Set Delegate", btn_type_d.x + (btn_type_d.w as i32 - r.text_width("Set Delegate")) / 2, btn_type_d.y + 8, p.text_primary);
-
-        let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
-        r.fill_rect(btn_type_ctrl, p.accent);
-        r.draw_text("Promote me", btn_type_ctrl.x + (btn_type_ctrl.w as i32 - r.text_width("Promote me")) / 2, btn_type_ctrl.y + 8, p.text_primary);
-
-        let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
-        r.fill_rect(btn_type_t, p.accent);
-        r.draw_text("Set Tenant", btn_type_t.x + (btn_type_t.w as i32 - r.text_width("Set Tenant")) / 2, btn_type_t.y + 8, p.text_primary);
-
-        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
-        r.fill_rect(btn_pair, p.accent);
-        r.draw_text("Pair", btn_pair.x + (btn_pair.w as i32 - r.text_width("Pair")) / 2, btn_pair.y + 8, p.text_primary);
-
-        let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
-        let mode_str = if is_controller { "Mode: target peer" } else { "Mode: self only" };
-        r.draw_text(mode_str, cx + 10, cy + 280, p.text_secondary);
+        // Buttons. Those that can't act on the selected node are dimmed.
+        let (mine, controller, target) = {
+            let mesh = crate::net::distributed::NODE_MESH.lock();
+            let target = match self.selected_node {
+                None => alloc::string::String::from("This PC"),
+                Some(id) => mesh.peers.get(&id).map(|p| p.hostname.clone()).unwrap_or_else(|| alloc::string::String::from("(gone)")),
+            };
+            (self.selected_node.is_none(), mesh.local_type == crate::net::distributed::NodeType::Controller, target)
+        };
+        for (rect, b) in Self::buttons(cx, cy) {
+            let on = match b {
+                MeshButton::Role(_) => mine || controller,
+                MeshButton::Pair | MeshButton::Disconnect => !mine,
+                _ => true,
+            };
+            let label = b.label();
+            r.fill_rect(rect, if on { p.accent } else { p.background });
+            r.draw_text(&label, rect.x + (rect.w as i32 - r.text_width(&label)) / 2, rect.y + 8, if on { p.text_primary } else { p.text_secondary });
+        }
+        r.draw_text("Acting on:", cx + 10, cy + 286, p.text_secondary);
+        r.draw_text(&target, cx + 10, cy + 302, p.text_primary);
 
         // Main content area - Node Visualization
         let mc_x = cx + sb_w;
@@ -5365,25 +5480,17 @@ impl MeshManagerState {
         
         // Draw Local Node
         let l_id = mesh.local_id.to_hex();
-        let local_type_str = match mesh.local_type {
-            crate::net::distributed::NodeType::Delegate => "Delegate",
-            crate::net::distributed::NodeType::Compute  => "Compute",
-            crate::net::distributed::NodeType::Offload  => "Offload",
-            crate::net::distributed::NodeType::Storage  => "Storage",
-            crate::net::distributed::NodeType::Controller => "Controller",
-            crate::net::distributed::NodeType::Hub      => "Hub",
-            crate::net::distributed::NodeType::Tenant   => "Tenant",
-            crate::net::distributed::NodeType::Unknown  => "Unknown",
-        };
-        r.fill_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.surface);
-        r.stroke_rect(Rect::new(mc_x + 10, mc_y + 40, 150, 40), p.border);
-        r.draw_text(&alloc::format!("Local: {}", local_type_str), mc_x + 15, mc_y + 45, p.text_primary);
-        r.draw_text(&l_id, mc_x + 15, mc_y + 60, p.text_secondary);
+        let lr = Rect::new(mc_x + 10, mc_y + 36, 240, 50);
+        r.fill_rect(lr, if self.selected_node.is_none() { p.selection } else { p.surface });
+        r.stroke_rect(lr, p.border);
+        r.draw_text(&alloc::format!("This PC: {:?}", mesh.local_type), lr.x + 5, lr.y + 5, p.text_primary);
+        r.draw_text(&mesh.hostname, lr.x + 5, lr.y + 20, p.text_secondary);
+        r.draw_text(&l_id, lr.x + 5, lr.y + 35, p.text_secondary);
 
         // Draw Peers
         let mut py = mc_y + 100;
         for (id, peer) in mesh.peers.iter() {
-            let pr = Rect::new(mc_x + 10, py, 200, 50);
+            let pr = Rect::new(mc_x + 10, py, 240, 50);
             
             // Highlight selected
             if Some(*id) == self.selected_node {
@@ -5393,22 +5500,11 @@ impl MeshManagerState {
             }
             r.stroke_rect(pr, p.border);
 
-            let type_str = match peer.node_type {
-                crate::net::distributed::NodeType::Delegate => "Delegate",
-                crate::net::distributed::NodeType::Compute  => "Compute",
-                crate::net::distributed::NodeType::Offload  => "Offload",
-                crate::net::distributed::NodeType::Storage  => "Storage",
-                crate::net::distributed::NodeType::Controller => "Controller",
-                crate::net::distributed::NodeType::Hub      => "Hub",
-                crate::net::distributed::NodeType::Tenant   => "Tenant",
-                crate::net::distributed::NodeType::Unknown  => "Unknown",
-            };
-
-            r.draw_text(type_str, pr.x + 5, pr.y + 5, p.text_primary);
+            r.draw_text(&alloc::format!("{:?}", peer.node_type), pr.x + 5, pr.y + 5, p.text_primary);
             let (trust, tc) = if peer.paired { ("paired", p.success) } else { ("not paired", p.warning) };
             r.draw_text(trust, pr.x + pr.w as i32 - r.text_width(trust) - 5, pr.y + 5, tc);
-            r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 20, p.text_secondary);
-            r.draw_text(&alloc::format!("Caps: {:#010x}", peer.capabilities), pr.x + 5, pr.y + 35, p.text_secondary);
+            r.draw_text(&peer.hostname, pr.x + 5, pr.y + 20, p.text_primary);
+            r.draw_text(&id.to_hex(), pr.x + 5, pr.y + 35, p.text_secondary);
             
             py += 60;
         }
@@ -5421,114 +5517,8 @@ impl MeshManagerState {
         let cy = win.rect.y + 36;
         drop(wm);
 
-        let btn_scan = Rect::new(cx + 10, cy + 10, 100, 24);
-        let btn_disc = Rect::new(cx + 10, cy + 44, 100, 24);
-        let btn_type_c = Rect::new(cx + 10, cy + 78, 100, 24);
-        let btn_type_s = Rect::new(cx + 10, cy + 112, 100, 24);
-        let btn_type_d = Rect::new(cx + 10, cy + 146, 100, 24);
-        let btn_type_ctrl = Rect::new(cx + 10, cy + 180, 100, 24);
-        let btn_type_t = Rect::new(cx + 10, cy + 214, 100, 24);
-        let btn_pair = Rect::new(cx + 10, cy + 248, 100, 24);
-
-        if btn_pair.contains(mx, my) {
-            // Pair with the selected node (net/mesh_pair.rs): both machines
-            // then show a code (gui/pair_dialog.rs).
-            let ip = self.selected_node.and_then(|id| crate::net::distributed::NODE_MESH.lock().peers.get(&id).map(|n| (n.ip, n.identity.map(|k| k.dh))));
-            match ip {
-                None => { notify(NotifCategory::Warning, "Mesh", "Select a node to pair with."); }
-                Some((ip, key)) => {
-                    if let Err(e) = crate::net::mesh_pair::start(ip, key) {
-                        notify(NotifCategory::Warning, "Mesh", &alloc::format!("Can't pair: {}.", e));
-                    }
-                }
-            }
-            return;
-        }
-
-        if btn_scan.contains(mx, my) {
-            let count = crate::net::distributed::NODE_MESH.lock().peer_count();
-            crate::net::distributed::NODE_MESH.lock().search_cluster();
-            notify(NotifCategory::Info, "Mesh", &alloc::format!("Scanning... {} peers known", count));
-            return;
-        }
-
-        if btn_disc.contains(mx, my) {
-            if let Some(target) = self.selected_node {
-                crate::net::distributed::NODE_MESH.lock().send_cluster_disconnect(&target);
-                notify(NotifCategory::Info, "Mesh", "Disconnect sent.");
-            } else {
-                notify(NotifCategory::Warning, "Mesh", "No node selected.");
-            }
-            return;
-        }
-
-        // Role change buttons. Behavior depends on our own current role:
-        //  - Controller: acts on the selected peer, via the existing
-        //    request/confirm flow (the peer must accept).
-        //  - Anyone else: acts on ourselves immediately (no confirmation
-        //    needed — it's your own role), regardless of what's selected.
-        //    A non-Controller can never target another node's role directly;
-        //    the only lever it has over the Controller role specifically is
-        //    REQUEST PROMOTION below.
-        let is_controller = crate::net::distributed::NODE_MESH.lock().local_type == crate::net::distributed::NodeType::Controller;
-
-        if btn_type_c.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Compute);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Compute");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Compute);
-                notify(NotifCategory::Success, "Mesh", "You are now Compute");
-            }
-            return;
-        }
-        if btn_type_s.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Storage);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Storage");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Storage);
-                notify(NotifCategory::Success, "Mesh", "You are now Storage");
-            }
-            return;
-        }
-        if btn_type_d.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Delegate);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Delegate");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Delegate);
-                notify(NotifCategory::Success, "Mesh", "You are now Delegate");
-            }
-            return;
-        }
-
-        // REQUEST PROMOTION — always self-directed. This is the only way a
-        // non-Controller node can ever change who holds the Controller role;
-        // there is deliberately no "SET CONTROLLER" that targets some other
-        // selected peer, since that would let a controlled node dethrone the
-        // controller in favor of a third node with nobody left in charge.
-        if btn_type_ctrl.contains(mx, my) {
-            crate::net::distributed::NODE_MESH.lock().send_promotion_request();
-            return;
-        }
-
-        if btn_type_t.contains(mx, my) {
-            if is_controller {
-                if let Some(target) = self.selected_node {
-                    crate::net::distributed::NODE_MESH.lock().send_cluster_role_request(&target, crate::net::distributed::NodeType::Tenant);
-                    notify(NotifCategory::Info, "Mesh", "Sent role request: Tenant");
-                } else { notify(NotifCategory::Warning, "Mesh", "No node selected."); }
-            } else {
-                crate::net::distributed::NODE_MESH.lock().set_local_type_immediate(crate::net::distributed::NodeType::Tenant);
-                notify(NotifCategory::Success, "Mesh", "You are now Tenant");
-            }
+        if let Some((_, b)) = Self::buttons(cx, cy).into_iter().find(|(r, _)| r.contains(mx, my)) {
+            self.press(b);
             return;
         }
 
@@ -5537,10 +5527,14 @@ impl MeshManagerState {
         let mc_x = cx + sb_w;
         let mc_y = cy;
         
+        if Rect::new(mc_x + 10, mc_y + 36, 240, 50).contains(mx, my) {
+            self.selected_node = None;
+            return;
+        }
         let mesh = crate::net::distributed::NODE_MESH.lock();
         let mut py = mc_y + 100;
         for (id, _) in mesh.peers.iter() {
-            let pr = Rect::new(mc_x + 10, py, 200, 50);
+            let pr = Rect::new(mc_x + 10, py, 240, 50);
             if pr.contains(mx, my) {
                 self.selected_node = Some(*id);
                 return;

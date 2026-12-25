@@ -913,7 +913,7 @@ pub fn mouse_tick(x: i32, y: i32, left: bool, right: bool, wheel: i32) {
     let Some(mut t) = TRACK.try_lock() else { return };
     let before = core::mem::replace(&mut t.buttons, (left, right));
     raw_mouse(before, left, right, wheel);
-    let moved = t.last != (x, y);
+    let moved = t.last != (x, y) || crate::task::mouse::MOUSE_STATE.lock().untold();
     t.last = (x, y);
     let buttons = left as u64 | (right as u64) << 1 | modifier_keys();
     if let Some((vid, up)) = t.capture {
