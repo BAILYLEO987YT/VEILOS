@@ -447,7 +447,7 @@ pub fn regcalls(d: &[u8]) {
             data: data.as_mut_ptr() as u64, data_len: if op == nt_abi::reg::RENAME { len as u32 / 2 } else { len as u32 }, index: flags >> 1,
             out_name: out_name.as_mut_ptr() as u64, out_name_cap: 64, ..RegCall::default()
         };
-        if call(1, &mut c as *mut RegCall as u64) == 0 && matches!(op, 1 | 2) {
+        if call(1, &mut c as *mut RegCall as u64, &|_, _| true) == 0 && matches!(op, 1 | 2) {
             handles.push(c.out_key);
         }
     }

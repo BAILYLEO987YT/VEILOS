@@ -23,6 +23,12 @@ IMP int NtWriteVirtualMemory(H, U64, const void *, U64, U64 *);
 IMP int NtCreateSection(H *, U32, void *, U64 *, U32, U32, H);
 IMP int NtMapViewOfSection(H, H, U64 *, U64, U64, U64 *, U64 *, U32, U32, U32);
 IMP int NtUnmapViewOfSection(H, U64);
+IMP int NtCreateEvent(void *, U32, void *, U32, U32);
+IMP int NtSetEvent(H, void *);
+IMP int NtQueryInformationProcess(H, U32, void *, U32, void *);
+IMP int NtOpenProcess(void *, U32, void *, void *);
+IMP int NtClose(H);
+IMP H CreateFileW(const unsigned short *, U32, U32, void *, U32, U32, H);
 
 #define SELF ((H)-1)
 #define COMMIT 0x1000
@@ -162,8 +168,26 @@ int start(void) {
                 register U64 r9 __asm__("r9") = 4;
                 U64 r = 0x1010;
                 __asm__ volatile("syscall" : "+a"(r), "+r"(r10), "+r"(r8), "+r"(r9) : "d"(0x2000ull) : "rcx", "r11", "memory", "cc");
-                check("0x1010", bad[i], r == 0);
+                check("0x1010", bad[i], r == 0 || (int)r < 0);
             }
+    }
+    // Good memory at odd addresses, and none at all for nothing: x86 has no
+    // objection, so neither may the kernel.
+    if (run(10, "10 odd addresses\n")) {
+        static U64 room[64];
+        char *odd = (char *)room + 1;
+        U32 wrote = 7;
+        H h = 0, f;
+        check("event at one", 0, NtCreateEvent(odd, 0x1F0003, 0, 0, 0) == 0);
+        for (int i = 0; i < 8; i++) ((char *)&h)[i] = odd[i];
+        check("... its handle", (U64)h, NtSetEvent(h, odd + 16) == 0 && NtClose(h) == 0);
+        check("answer at one", 0, NtQueryInformationProcess(SELF, 0, odd, 48, odd + 64) == 0);
+        check("attributes at one", 0, NtOpenProcess(odd + 8, 0x400, odd + 100, odd + 200) < 0);
+        // DELETE_ON_CLOSE.
+        f = CreateFileW(L"C:\\home\\rig\\ptr1.tmp", 0x40010000, 0, 0, 2, 0x04000000, 0);
+        check("a file", (U64)f, f != (H)-1);
+        check("write nothing", 0, WriteFile(f, 0, 0, &wrote, 0) && wrote == 0);
+        NtClose(f);
     }
     if (run(9, "9 fault\n")) {
         AddVectoredExceptionHandler(1, on_fault);

@@ -37,6 +37,15 @@ fn image_base() -> u64 {
 }
 
 /// The module called `name` ("kernel32", "KERNEL32.DLL", "C:\x\a.dll").
+fn is_kernel_base(name: &[u16]) -> bool {
+    let is = |s: &str| {
+        let mut w = WBuf::new();
+        w.push_str(s);
+        eq_ignore_case(name, w.as_slice())
+    };
+    is("kernelbase") || is("kernelbase.dll")
+}
+
 fn find(name: &[u16]) -> Option<u64> {
     let file = match name.iter().rposition(|&u| u == b'\\' as u16 || u == b'/' as u16) {
         Some(i) => &name[i + 1..],
@@ -65,6 +74,9 @@ pub unsafe extern "system" fn GetModuleHandleW(name: *const u16) -> Handle {
     }
     match find(unsafe { wstr(name) }) {
         Some(b) => b,
+        // In every process on Windows, as kernel32 needs it. Here it's the
+        // other way round, so it comes in once somebody asks.
+        None if is_kernel_base(unsafe { wstr(name) }) => unsafe { LoadLibraryExW(name, 0, nt_abi::dll_dirs::SYSTEM) },
         None => {
             crate::SetLastError(126); // ERROR_MOD_NOT_FOUND
             0
@@ -164,8 +176,80 @@ pub unsafe extern "system" fn GetModuleFileNameA(module: Handle, buffer: *mut u8
 
 type DllEntry = unsafe extern "system" fn(u64, u32, usize) -> i32;
 
+/// Where DLLs are looked for when LoadLibrary isn't told
+/// (SetDefaultDllDirectories); 0: the system's folder and the program's.
+static DLL_DIRS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `flags` with LOAD_LIBRARY_SEARCH_DEFAULT_DIRS taken apart.
+fn dll_dirs(flags: u32) -> u32 {
+    use nt_abi::dll_dirs::*;
+    let flags = flags & ALL;
+    if flags & DEFAULT != 0 { flags & !DEFAULT | APPLICATION | USER | SYSTEM } else { flags }
+}
+
+/// SetDefaultDllDirectories(flags): DLLs are never looked for in the current
+/// directory or PATH; this gives up the program's own folder as well, or the
+/// system's, for DLLs loaded from now on by name.
 #[no_mangle]
-pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, _flags: u32) -> Handle {
+pub extern "system" fn SetDefaultDllDirectories(flags: u32) -> Bool {
+    use nt_abi::dll_dirs::*;
+    if flags == 0 || flags & !(ALL & !OF_THE_DLL) != 0 {
+        return fail(status::INVALID_PARAMETER);
+    }
+    DLL_DIRS.store(dll_dirs(flags), core::sync::atomic::Ordering::Relaxed);
+    1
+}
+
+/// A section of the DLL `name` as an image, made as Windows' loader makes one
+/// for every DLL. Under the signature policy the system won't make it here; in
+/// a sandbox this call may be answered by the program that set the sandbox up,
+/// with a section of its own (Chromium does, for chrome.dll). 0: there's none.
+fn image_section(name: &[u16], dirs: u32) -> Handle {
+    const FILE_EXECUTE: u32 = 0x20;
+    const PAGE_EXECUTE: u32 = 0x10;
+    const SEC_IMAGE: u32 = 0x100_0000;
+    /// To look at, read and run.
+    const ACCESS: u32 = 1 | 4 | 8;
+    let mut path = WBuf::new();
+    if name.contains(&(b'\\' as u16)) || name.contains(&(b'/' as u16)) {
+        path.extend(name);
+    } else {
+        if dirs != 0 && dirs & nt_abi::dll_dirs::APPLICATION == 0 {
+            return 0;
+        }
+        module_file_name(0, |full| {
+            let folder = full.iter().rposition(|&c| c == b'\\' as u16).map_or(0, |i| i + 1);
+            path.extend(&full[..folder]);
+            1
+        });
+        path.extend(name);
+        if !name.contains(&(b'.' as u16)) {
+            path.push_str(".dll");
+        }
+    }
+    unsafe {
+        let file = crate::file::CreateFileW(path.as_ptr(), FILE_EXECUTE, 5, 0, 3, 0, 0);
+        if file == crate::INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut section = 0;
+        let s = crate::mapping::NtCreateSection(&mut section, ACCESS, core::ptr::null(), core::ptr::null(), PAGE_EXECUTE, SEC_IMAGE, file);
+        crate::NtClose(file);
+        if status::is_success(s) { section } else { 0 }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, flags: u32) -> Handle {
+    const ALTERED_SEARCH_PATH: u32 = 8;
+    let mut dirs = dll_dirs(flags);
+    if dirs == 0 {
+        dirs = DLL_DIRS.load(core::sync::atomic::Ordering::Relaxed);
+        // The older way to ask for the DLL's own folder.
+        if dirs != 0 && flags & ALTERED_SEARCH_PATH != 0 && unsafe { wstr(name) }.get(1) == Some(&(b':' as u16)) {
+            dirs |= nt_abi::dll_dirs::OF_THE_DLL;
+        }
+    }
     let name = unsafe { wstr(name) };
     if name.is_empty() {
         fail(status::INVALID_PARAMETER);
@@ -178,7 +262,16 @@ pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _file: Handle, _f
     let mut cookie = 0u64;
     unsafe { crate::LdrLockLoaderLock(0, core::ptr::null_mut(), &mut cookie) };
     unsafe { crate::LdrVeilTlsBegin() };
-    let s = unsafe { crate::VeilLoadDll(name.as_ptr(), name.len(), &mut base, inits.as_mut_ptr(), inits.len(), &mut count) };
+    let mut load = |image| unsafe { crate::VeilLoadDll(name.as_ptr(), name.len(), &mut base, inits.as_mut_ptr(), inits.len(), &mut count, dirs as usize, image) };
+    let mut s = load(0);
+    if s == status::INVALID_IMAGE_HASH {
+        // Not one this program may load by itself (the signature policy).
+        let image = image_section(name, dirs);
+        if image != 0 {
+            s = load(image);
+            crate::NtClose(image);
+        }
+    }
     unsafe { crate::LdrVeilTlsEnd() };
     if !status::is_success(s) {
         unsafe { crate::LdrUnlockLoaderLock(0, cookie) };

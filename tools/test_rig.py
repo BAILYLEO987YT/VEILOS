@@ -84,6 +84,9 @@ class Target:
     beside: tuple = ()
     # It did what it should when all of these are in what it logged.
     expect: tuple = ()
+    # And these are in the whole log, what the system says included, and not.
+    logged: tuple = ()
+    unwanted: tuple = ()
     # It doesn't end by itself: that's when it's done.
     stays: bool = False
     # On the way there, in order: (what it got to, what the log then says).
@@ -107,12 +110,23 @@ class Target:
 ACCOUNTS = ("# VEILOS users v2 - do not edit by hand\n@setup=done\n"
             "user=rig\trole=Standard\tuid=1000\thome=/home/rig\tflags=eak\tsteps=\n")
 
+# Programs in containers may read and run these, as what's in C:\\Program Files:
+# what an installer sets up, or icacls /grant "*S-1-15-2-2:(OI)(CI)(RX)". Chrome's
+# network process isn't started in its container otherwise, there or on Windows.
+ACCESS = ("# VEILOS access lists - path, how (- or c cut off, o open), entries (a|d flags rights sid), label (flags policy level)\n"
+          "/rig/chrome\t-\ta 3 1200a9 010200000000000f0200000002000000\t\n")
+
 BROWSER_FLAGS = "--no-sandbox --disable-gpu --enable-logging=stderr --user-data-dir=C:\\home\\rig\\profile"
 # A child process gives up when the browser hasn't answered it for 15 seconds,
 # which start-up takes on a busy machine that emulates the CPU.
 BROWSER_FLAGS += " --ipc-connection-timeout=120"
 # What Chrome does by itself once it's up has nothing to do with the page.
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
+# With the sandbox: as people run it.
+SANDBOX_FLAGS = CHROME_FLAGS.replace("--no-sandbox ", "")
+# Its network process has a container then. When that doesn't start or ends,
+# Chrome says little, and goes on with one that nothing holds.
+CONTAINED = dict(logged=(r"\[SANDBOX\] pid \d+ is in container ",), unwanted=(r"Network service crashed",))
 # The rig's own site, and the one key it has.
 SITE = " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
@@ -121,6 +135,9 @@ TARGETS = {
     "ptr1": Target(
         "bad addresses given to the kernel (win32/tests/w57): the rig's own check",
         "/tests/ptr1.exe", expect=(r"ptr1: pass",)),
+    "old1": Target(
+        "system calls by number: the old ones refused, the others given bad addresses (win32/tests/w69)",
+        "/tests/old1.exe", expect=(r"old1: pass",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",
@@ -132,6 +149,9 @@ TARGETS = {
     "lock1": Target(
         "a locked pointer: every move is heard (win32/tests/w49)",
         "/tests/lock1.exe", drive=lambda hands: use_lock1(hands), expect=(r"lock1: presses 1",)),
+    "desk1": Target(
+        "what a low program may do on the user's desktop (win32/tests/w65)",
+        "/tests/desk1.exe", drive=lambda hands: use_desk1(hands), expect=(r"desk1: all passed",)),
     "tsf1": Target(
         "the Text Services Framework, and keys typed through it (win32/tests/w61)",
         "/tests/tsf1.exe", "keys", drive=lambda hands: use_tsf1(hands), expect=(r"tsf1: ok",)),
@@ -152,11 +172,27 @@ TARGETS = {
         "/rig/chrome/chrome.exe", "--headless --dump-dom " + CHROME_FLAGS + " file:///C:/rig/page.html",
         needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-sandbox": Target(
+        "the same with its sandbox (stage B6)",
+        "/rig/chrome/chrome.exe", "--headless --dump-dom " + SANDBOX_FLAGS + " file:///C:/rig/page.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
+    "chrome-renderer": Target(
+        "what one of its sandboxed renderers can reach (win32/tests/w64)",
+        "/tests/rend1.exe", needs="chrome", expect=(r"rend1: all passed",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("a renderer gave up its rights", r"rend1: found a renderer"))),
     "chrome-https": Target(
         "Chromium, headless: load a page over HTTPS, and draw it",
         "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + CHROME_FLAGS
         + SITE + "/type.html",
         needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
+        files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
+    "chrome-sandbox-https": Target(
+        "the same with its sandbox (stage B6): the network process in its container gets the page",
+        "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + SANDBOX_FLAGS
+        + SITE + "/type.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
         files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
     "chrome-local": Target(
@@ -168,6 +204,12 @@ TARGETS = {
         "Chromium in a window: typing, clicking, scrolling, menus, moving, sizing and closing it",
         "/rig/chrome/chrome.exe", CHROME_FLAGS + " file:///C:/rig/window.html",
         needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
+               ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
+    "chrome-sandbox-window": Target(
+        "the same with its sandbox (stage B6)",
+        "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/window.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
     "chrome-daily": Target(
@@ -304,7 +346,11 @@ def make_disk(needs, adds):
     accounts = os.path.join(RIG, "users2.vdb")
     with open(accounts, "w", newline="\n") as f:
         f.write(ACCOUNTS)
-    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "4G", "--add", SOURCES + "=/rig", "--add", accounts + "=/etc/users2.vdb"]
+    access = os.path.join(RIG, "access.vdb")
+    with open(access, "w", newline="\n") as f:
+        f.write(ACCESS)
+    command = [sys.executable, os.path.join(REPO, "tools", "mkdisk.py"), disk, "--size", "4G", "--add", SOURCES + "=/rig", "--add", accounts + "=/etc/users2.vdb",
+               "--add", access + "=/etc/access.vdb"]
     for name in needs:
         command += ["--add", "%s=%s" % (fetch(name), DOWNLOADS[name][3])]
     for spec in adds:
@@ -737,6 +783,18 @@ def use_lock1(hands):
         raise Stuck("; ".join(wrong))
 
 
+def use_desk1(hands):
+    """desk1.exe: K is pressed while each of its three programs looks for it."""
+    for _ in range(3):
+        hands.wait(r"desk1: press$", 60)
+        said = lambda: hands.log().count("desk1: enough")
+        before = said()
+        for _ in range(120):
+            if said() > before:
+                break
+            hands.key("k")
+
+
 def use_chrome(hands):
     """Chrome's own window: what's in it, and moving, sizing and closing it."""
     hands.wait(r"RIG ready", 200)
@@ -822,12 +880,14 @@ def use_daily(hands, brave=False):
     # That done, Chrome is started a second time (`beside`): it hands what it
     # was to open to the one running, and ends.
     # (In any order.)
-    since, ends = hands.seen, []
-    for sign in (r"^\[AUTORUN\] beside 0x0", r"RIG hidden", r"RIG another tab #beside"):
+    since = hands.seen
+    hands.wait(r"^\[AUTORUN\] beside 0x0", 60)
+    last = hands.seen
+    for sign in (r"RIG hidden", r"RIG another tab #beside"):
         hands.seen = since
         hands.wait(sign, 60)
-        ends.append(hands.seen)
-    hands.seen = max(ends)
+        last = max(last, hands.seen)
+    hands.seen = last
     hands.picture("beside")
     hands.key("ctrl-w")
     hands.wait(r"RIG visible")
@@ -1079,6 +1139,8 @@ def judge(name, target, text, timed_out, stuck):
     if not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
+    wrong += ["the log doesn't say " + e for e in target.logged if not re.search(e, text)]
+    wrong += ["the log says " + e for e in target.unwanted if re.search(e, text)]
     wrong += stuck
     ok = ok and not wrong and "\n[RIG] QEMU crashed: " not in text
 

@@ -305,12 +305,6 @@ refused! {
 
 // -----| tokens and access lists |-----
 
-/// Tokens with restricting SIDs can't be had (CreateRestrictedToken).
-#[no_mangle]
-pub extern "system" fn IsTokenRestricted(_token: Handle) -> Bool {
-    error(0)
-}
-
 #[no_mangle]
 pub unsafe extern "system" fn GetSidIdentifierAuthority(sid: *mut u8) -> *mut u8 {
     crate::SetLastError(0);

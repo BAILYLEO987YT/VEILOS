@@ -132,6 +132,11 @@ pub struct LaunchOptions {
     /// follow. None: its parent's mode if the parent is held, else it
     /// follows the system's.
     pub mode: Option<crate::security::policy::PolicyMode>,
+    /// The token it runs with (security/token.rs). None: a copy of its
+    /// parent's.
+    pub token: Option<Arc<crate::security::token::Token>>,
+    /// The mitigation policies it starts with.
+    pub mitigations: crate::security::mitigation::Wanted,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -375,12 +380,12 @@ fn load_and_spawn_pe_inner(
     unsafe {
         // NULL return address at [launch_rsp] — the entry function will never
         // actually ret, but the slot must be accessible or the prolog faults.
-        *(launch_rsp as *mut u64) = 0;
+        (launch_rsp as *mut u64).write_unaligned(0);
         // Zero the shadow-space slots too so stale data can't confuse the CRT.
-        *((launch_rsp + 8)  as *mut u64) = 0;
-        *((launch_rsp + 16) as *mut u64) = 0;
-        *((launch_rsp + 24) as *mut u64) = 0;
-        *((launch_rsp + 32) as *mut u64) = 0;
+        ((launch_rsp + 8)  as *mut u64).write_unaligned(0);
+        ((launch_rsp + 16) as *mut u64).write_unaligned(0);
+        ((launch_rsp + 24) as *mut u64).write_unaligned(0);
+        ((launch_rsp + 32) as *mut u64).write_unaligned(0);
     }
     crate::trace_println!(
         "[LOADER] Stack: base={:#X} top={:#X} launch_rsp={:#X} (ABI-adjusted, -40 bytes)",
@@ -463,6 +468,11 @@ fn load_and_spawn_pe_inner(
     // Security Mode: the parent's capabilities, or the signed-in user's (security/mode.rs).
     *process_inner.capabilities.lock() = crate::security::mode::caps_for_new(options.parent_pid);
     process_inner.uid.store(crate::security::access::uid_for_new(options.parent_pid), core::sync::atomic::Ordering::Relaxed);
+    {
+        let parent = (options.parent_pid != 0).then(|| PROCESSOR.lock().find(options.parent_pid)).flatten();
+        crate::security::token::start(&process_inner, options.token.clone(), parent.as_deref());
+        options.mitigations.apply(&process_inner);
+    }
     if options.kernel.is_some() {
         // A mesh kernel run is nobody's: no user here asked for it, and it
         // holds no capability (its abilities are none as well).
@@ -476,7 +486,7 @@ fn load_and_spawn_pe_inner(
             .then(|| PROCESSOR.lock().find(options.parent_pid))
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
-        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance);
+        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance && !options.mitigations.random_places());
         let mut vad = process_inner.vad.lock();
         *vad = stack;
         vad.set_bottom_up(offset);
@@ -600,32 +610,32 @@ fn load_and_spawn_pe_inner(
     unsafe {
         use nt_abi::layout::*;
         let p = peb_base as *mut u8;
-        *(p.add(0x08) as *mut u64) = u64::MAX;          // Mutant
+        (p.add(0x08) as *mut u64).write_unaligned(u64::MAX);          // Mutant
         // FastPebLock: a CRITICAL_SECTION (kernel32's layout) in the PEB's own
         // page, past the PEB. Programs lock it to change the current
         // directory in the process parameters (Cygwin does).
         let lock = peb_base + 0xF00;
         core::ptr::write_bytes(lock as *mut u8, 0, 40);
-        *((lock + 8) as *mut i32) = -1;                  // LockCount
-        *(p.add(0x38) as *mut u64) = lock;
-        *(p.add(PEB_IMAGE_BASE) as *mut u64) = mapped_image_base;
-        *(p.add(PEB_LDR) as *mut u64) = ldr_base;
-        *(p.add(PEB_PROCESS_PARAMETERS) as *mut u64) = params_base;
-        *(p.add(0x118) as *mut u32) = 10;              // OSMajorVersion
-        *(p.add(0x11C) as *mut u32) = 0;               // OSMinorVersion
-        *(p.add(0x120) as *mut u16) = 19041;           // OSBuildNumber
-        *(p.add(0x122) as *mut u16) = 2;               // OSPlatformId = VER_PLATFORM_WIN32_NT
-        *(p.add(0xB8) as *mut u32) = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed); // NumberOfProcessors
+        ((lock + 8) as *mut i32).write_unaligned(-1);                  // LockCount
+        (p.add(0x38) as *mut u64).write_unaligned(lock);
+        (p.add(PEB_IMAGE_BASE) as *mut u64).write_unaligned(mapped_image_base);
+        (p.add(PEB_LDR) as *mut u64).write_unaligned(ldr_base);
+        (p.add(PEB_PROCESS_PARAMETERS) as *mut u64).write_unaligned(params_base);
+        (p.add(0x118) as *mut u32).write_unaligned(10);              // OSMajorVersion
+        (p.add(0x11C) as *mut u32).write_unaligned(0);               // OSMinorVersion
+        (p.add(0x120) as *mut u16).write_unaligned(19041);           // OSBuildNumber
+        (p.add(0x122) as *mut u16).write_unaligned(2);               // OSPlatformId = VER_PLATFORM_WIN32_NT
+        (p.add(0xB8) as *mut u32).write_unaligned(crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed)); // NumberOfProcessors
         // ImageSubsystem and its version, from the optional header: cmd.exe
         // reads a child's to decide whether to wait for it (not for GUI ones).
         let img = mapped_image_base;
         if crate::mm::memory::user_ptr_ok(img, 0x40) {
-            let nt = img + *((img + 0x3C) as *const u32) as u64;
+            let nt = img + ((img + 0x3C) as *const u32).read_unaligned() as u64;
             let opt = nt + 0x18;
             if crate::mm::memory::user_ptr_ok(opt, 0x48) {
-                *(p.add(0x128) as *mut u32) = *((opt + 0x44) as *const u16) as u32; // ImageSubsystem
-                *(p.add(0x12C) as *mut u32) = *((opt + 0x30) as *const u16) as u32; // ImageSubsystemMajorVersion
-                *(p.add(0x130) as *mut u32) = *((opt + 0x32) as *const u16) as u32; // ImageSubsystemMinorVersion
+                (p.add(0x128) as *mut u32).write_unaligned(((opt + 0x44) as *const u16).read_unaligned() as u32); // ImageSubsystem
+                (p.add(0x12C) as *mut u32).write_unaligned(((opt + 0x30) as *const u16).read_unaligned() as u32); // ImageSubsystemMajorVersion
+                (p.add(0x130) as *mut u32).write_unaligned(((opt + 0x32) as *const u16).read_unaligned() as u32); // ImageSubsystemMinorVersion
             }
         }
     }
@@ -633,11 +643,11 @@ fn load_and_spawn_pe_inner(
     // -----| PEB_LDR_DATA |----- (modules.rs fills the lists)
     unsafe {
         let l = ldr_base as *mut u8;
-        *(l.add(0x00) as *mut u32) = 0x58;
-        *(l.add(0x04) as *mut u32) = 1;
+        (l.add(0x00) as *mut u32).write_unaligned(0x58);
+        (l.add(0x04) as *mut u32).write_unaligned(1);
         for head in [0x10usize, 0x20, 0x30] {
-            *(l.add(head) as *mut u64) = ldr_base + head as u64;
-            *(l.add(head + 8) as *mut u64) = ldr_base + head as u64;
+            (l.add(head) as *mut u64).write_unaligned(ldr_base + head as u64);
+            (l.add(head + 8) as *mut u64).write_unaligned(ldr_base + head as u64);
         }
     }
 
@@ -665,26 +675,26 @@ fn load_and_spawn_pe_inner(
     unsafe {
         use nt_abi::layout::*;
         let pp = params_base as *mut u8;
-        *(pp.add(0x00) as *mut u32) = PARAMS_SIZE as u32; // MaximumLength
-        *(pp.add(0x04) as *mut u32) = PARAMS_SIZE as u32; // Length
-        *(pp.add(0x08) as *mut u32) = 1;                  // Flags: PROCESS_PARAMETERS_NORMALIZED
+        (pp.add(0x00) as *mut u32).write_unaligned(PARAMS_SIZE as u32); // MaximumLength
+        (pp.add(0x04) as *mut u32).write_unaligned(PARAMS_SIZE as u32); // Length
+        (pp.add(0x08) as *mut u32).write_unaligned(1);                  // Flags: PROCESS_PARAMETERS_NORMALIZED
         let mut next = params_base + PARAMS_SIZE as u64;
         // A UNICODE_STRING at `field` holding `text`, with room for `capacity` units.
         let mut put = |field: usize, text: &str, capacity: usize| {
             let units: Vec<u16> = text.encode_utf16().collect();
             let cap = capacity.max(units.len() + 1);
             core::ptr::copy_nonoverlapping(units.as_ptr(), next as *mut u16, units.len());
-            *(pp.add(field) as *mut u16) = (units.len() * 2) as u16;
-            *(pp.add(field + 2) as *mut u16) = (cap * 2) as u16;
-            *(pp.add(field + 8) as *mut u64) = next;
+            (pp.add(field) as *mut u16).write_unaligned((units.len() * 2) as u16);
+            (pp.add(field + 2) as *mut u16).write_unaligned((cap * 2) as u16);
+            (pp.add(field + 8) as *mut u64).write_unaligned(next);
             next += (cap as u64 * 2 + 15) & !15;
         };
         put(PARAMS_CURRENT_DIRECTORY, &exe_dir, 261);
         put(PARAMS_IMAGE_PATH_NAME, &dos_path, 0);
         core::ptr::copy_nonoverlapping(line_units.as_ptr(), line_base as *mut u16, line_units.len());
-        *(pp.add(PARAMS_COMMAND_LINE) as *mut u16) = (line_units.len() * 2) as u16;
-        *(pp.add(PARAMS_COMMAND_LINE + 2) as *mut u16) = ((line_units.len() + 1) * 2) as u16;
-        *(pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64) = line_base;
+        (pp.add(PARAMS_COMMAND_LINE) as *mut u16).write_unaligned((line_units.len() * 2) as u16);
+        (pp.add(PARAMS_COMMAND_LINE + 2) as *mut u16).write_unaligned(((line_units.len() + 1) * 2) as u16);
+        (pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64).write_unaligned(line_base);
 
         // Environment: "NAME=value\0" ... "\0".
         let (user, home) = crate::nt::ipc::profile_of(process.uid.load(core::sync::atomic::Ordering::Relaxed));
@@ -716,8 +726,8 @@ fn load_and_spawn_pe_inner(
             let n = block.len();
             core::ptr::copy_nonoverlapping(block.as_ptr(), at, n);
             at = at.add(n);
-            *at = 0;
-            *at.add(1) = 0;
+            at.write_unaligned(0);
+            at.add(1).write_unaligned(0);
         } else {
             // TEMP and USERPROFILE name folders: they have to be there
             // (Cygwin mounts /tmp on TEMP). Already there is fine.
@@ -728,17 +738,17 @@ fn load_and_spawn_pe_inner(
             }
             for v in vars.iter().chain(&options.extra_env) {
                 for u in v.encode_utf16() {
-                    *at = u;
+                    at.write_unaligned(u);
                     at = at.add(1);
                 }
-                *at = 0;
+                at.write_unaligned(0);
                 at = at.add(1);
             }
-            *at = 0;
+            at.write_unaligned(0);
             at = at.add(1);
         }
-        *(pp.add(PARAMS_ENVIRONMENT) as *mut u64) = env_base;
-        *(pp.add(PARAMS_ENVIRONMENT_SIZE) as *mut u64) = at as u64 - env_base;
+        (pp.add(PARAMS_ENVIRONMENT) as *mut u64).write_unaligned(env_base);
+        (pp.add(PARAMS_ENVIRONMENT_SIZE) as *mut u64).write_unaligned(at as u64 - env_base);
     }
 
     // Inherited handles first, so they keep their values.
@@ -748,16 +758,16 @@ fn load_and_spawn_pe_inner(
     unsafe {
         use nt_abi::layout::{PARAMS_RUNTIME_DATA, PARAMS_WINDOW_FLAGS};
         let pp = params_base as *mut u8;
-        *(pp.add(PARAMS_WINDOW_FLAGS) as *mut u32) = options.startup_flags;
+        (pp.add(PARAMS_WINDOW_FLAGS) as *mut u32).write_unaligned(options.startup_flags);
         // lpReserved2 goes in the params page's spare room, past the strings
         // (the page's last 1 KiB).
         let n = options.runtime_data.len().min(1024);
         if n > 0 {
             let at = params_base + 0x1000 - 1024;
             core::ptr::copy_nonoverlapping(options.runtime_data.as_ptr(), at as *mut u8, n);
-            *(pp.add(PARAMS_RUNTIME_DATA) as *mut u16) = n as u16;
-            *(pp.add(PARAMS_RUNTIME_DATA + 2) as *mut u16) = n as u16;
-            *(pp.add(PARAMS_RUNTIME_DATA + 8) as *mut u64) = at;
+            (pp.add(PARAMS_RUNTIME_DATA) as *mut u16).write_unaligned(n as u16);
+            (pp.add(PARAMS_RUNTIME_DATA + 2) as *mut u16).write_unaligned(n as u16);
+            (pp.add(PARAMS_RUNTIME_DATA + 8) as *mut u64).write_unaligned(at);
         }
     }
 
@@ -776,7 +786,7 @@ fn load_and_spawn_pe_inner(
                 (None, None) => None,
             };
             let h = object.map_or(0, |(o, access)| handles.allocate_ref(o, access, 0));
-            unsafe { *((params_base as usize + offset) as *mut u64) = h as u64 };
+            unsafe { ((params_base as usize + offset) as *mut u64).write_unaligned(h as u64) };
         }
     }
 
@@ -875,11 +885,11 @@ fn load_and_spawn_pe_inner(
     unsafe {
         let d = argv_data_base as *mut u8;
         // offset 0x00: argc = 1
-        *(d.add(0x00) as *mut i32) = 1;
+        (d.add(0x00) as *mut i32).write_unaligned(1);
         // offset 0x08: argv[0] → pointer to the string at offset 0x20
-        *(d.add(0x08) as *mut u64) = argv_data_base + 0x20;
+        (d.add(0x08) as *mut u64).write_unaligned(argv_data_base + 0x20);
         // offset 0x10: argv[1] = NULL (terminator)
-        *(d.add(0x10) as *mut u64) = 0;
+        (d.add(0x10) as *mut u64).write_unaligned(0);
         // offset 0x20: "VEILAPP\0"
         let name = b"VEILAPP\0";
         core::ptr::copy_nonoverlapping(name.as_ptr(), d.add(0x20), name.len());
@@ -960,7 +970,7 @@ fn load_and_spawn_pe_inner(
         if let Some(sink) = kernel_sink {
             let write = linker.module_export(&mut mem, veil_abi::DLL_NAME, veil_abi::MESH_OUTPUT_EXPORT)
                 .ok_or("this node's veil.dll can't take a mesh kernel's output (it's older than the kernel)")?;
-            unsafe { *(sink as *mut veil_abi::MeshSink) = veil_abi::MeshSink { write, ctx: 0 } };
+            unsafe { (sink as *mut veil_abi::MeshSink).write_unaligned(veil_abi::MeshSink { write, ctx: 0 }) };
         }
     }
     *process.place.lock() = options.place.clone();
@@ -993,7 +1003,7 @@ fn load_and_spawn_pe_inner(
             PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
             false,
         );
-        unsafe { *(at as *mut veil_abi::CellStart) = c.start_block(view) };
+        unsafe { (at as *mut veil_abi::CellStart).write_unaligned(c.start_block(view)) };
     }
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);
@@ -1413,6 +1423,8 @@ pub unsafe fn return_from_usermode() -> ! {
     // Never its last reference: the thread's start routine holds another
     // until it has run thread_stopped.
     drop(unsafe { (*user).syscall_proc.take() });
+    // Nobody looks for its registers on this stack from now on.
+    crate::nt::suspend::gone(user);
     if crate::sched::kthread::current_pid() == 0 || !unsafe { (*user).jump_valid } {
         // Nothing to return to.  Jumping would be worse than stopping.
         crate::trace_println!(
@@ -1582,12 +1594,17 @@ pub unsafe fn launch_into_usermode(entry: u64, stack_top: u64, teb_base: u64) {
 /// Enter ring 3 at `entry` with RSP `stack_top`, GS_BASE `teb_base`, and
 /// RCX/RDX/R8 holding the first three arguments.
 pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64, arg2: u64) {
+    unsafe { launch_with_registers(&crate::nt::suspend::Registers::at(entry, stack_top, [arg0, arg1, arg2]), teb_base) }
+}
+
+/// Enter ring 3 with these registers and GS_BASE `teb_base`.
+pub unsafe fn launch_with_registers(registers: &crate::nt::suspend::Registers, teb_base: u64) {
     unsafe {
-    let sel = crate::arch::gdt::get_selectors();
-    let ucs = sel.user_code_selector.0 as u64;
-    let uds = sel.user_data_selector.0 as u64;
+    let uds = crate::arch::gdt::get_selectors().user_data_selector.0 as u64;
     let user = crate::sched::kthread::current_user();
     let ctx_ptr = (*user).jump.as_mut_ptr();
+    // Popped from the stack below: a copy of its own, in this frame.
+    let registers = registers.clone();
 
     // Syscalls and interrupts from ring 3 enter on this thread's own stack,
     // below this frame (which the long jump returns to).
@@ -1605,8 +1622,8 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
     crate::arch::smp::reset_kernel_gs_base();
 
     crate::trace_println!(
-        "[LOADER] iretq   entry={:#X}  rsp={:#X}  CS={:#X}  DS={:#X}  gs.base={:#X}",
-        entry, stack_top, ucs, uds, teb_base
+        "[LOADER] iretq   entry={:#X}  rsp={:#X}  gs.base={:#X}",
+        registers.trap.rip, registers.trap.rsp, teb_base
     );
     core::arch::asm!(
         "mov [rdi + 0], rbx",
@@ -1618,36 +1635,30 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "mov [rdi + 48], rsp",
         "lea rax, [rip + 2f]",
         "mov [rdi + 56], rax",
-        
+
         "mov ds, si",
         "mov es, si",
         "mov gs, si",
-        
+
         "mov ecx, 0xC0000101",
         "mov eax, r14d",
         "mov rdx, r14",
         "shr rdx, 32",
         "wrmsr",
-        // The entry point's first three arguments (r8 is already the third).
-        "mov rcx, r12",
-        "mov rdx, r13",
 
-        "push rsi",
-        "push r10",
-        "push 0x202",
-        "push r9",
-        "push r11",
+        // As exception::common_entry's way back.
+        "mov rsp, r15",
+        "fxrstor [rsp]",
+        "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+        "add rsp, 16",
         "iretq",
         "2:",
         in("rdi") ctx_ptr,
         in("rsi") uds,
-        in("r8") arg2,
-        in("r9") ucs,
-        in("r10") stack_top,
-        in("r11") entry,
         in("r14") teb_base,
-        in("r12") arg0,
-        in("r13") arg1,
+        in("r15") &registers,
         out("rax") _,
         out("rcx") _,
         out("rdx") _,

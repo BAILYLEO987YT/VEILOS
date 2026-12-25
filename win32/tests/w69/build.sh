@@ -1,32 +1,14 @@
 #!/bin/sh
-# Build the W69 test, keys1.exe (keys and their characters, taken as a browser
-# does), and copy it to storage/tests. Needs clang, lld-link and llvm-dlltool only: it
-# uses no C runtime and no SDK. Run from anywhere.
+# Build the W69 test, old1.exe (bad addresses given to the kernel), and copy
+# it to storage/tests. Needs clang, lld-link and llvm-dlltool only: it uses
+# no C runtime and no SDK. Run from anywhere.
 set -e
 cd "$(dirname "$0")"
 OUT=../../../storage/tests
 mkdir -p build "$OUT"
-# The DLL each IMP function comes from; kernel32 unless it's said here.
-dll() {
-    case $1 in
-        GetStdHandle|WriteFile|ExitProcess|GetLastError|SetLastError|GetModuleHandleW|GetCommandLineW|Sleep|GetTickCount) echo kernel32 ;;
-        *) echo user32 ;;
-    esac
-}
-for t in keys1; do
-    mkdir -p "build/$t"
-    rm -f "build/$t"/*
-    for f in $(sed -n 's/^ *IMP [^(]*[ *]\([A-Za-z0-9]*\)(.*/\1/p' $t.c); do
-        d=$(dll "$f")
-        [ -f "build/$t/$d.def" ] || printf 'LIBRARY %s.dll\nEXPORTS\n' "$d" > "build/$t/$d.def"
-        echo " $f" >> "build/$t/$d.def"
-    done
-    LIBS=
-    for def in "build/$t"/*.def; do
-        llvm-dlltool -m i386:x86-64 -d "$def" -l "${def%.def}.lib"
-        LIBS="$LIBS ${def%.def}.lib"
-    done
-    clang --target=x86_64-pc-windows-msvc -O2 -Wall -Wno-deprecated-non-prototype -ffreestanding -fno-builtin -fshort-wchar -c $t.c -o build/$t/$t.obj
-    lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/$t/$t.exe build/$t/$t.obj $LIBS
-    cp build/$t/$t.exe "$OUT/"
-done
+printf 'LIBRARY kernel32.dll\nEXPORTS\n GetStdHandle\n WriteFile\n ExitProcess\n GetCommandLineA\n GetModuleHandleA\n GetProcAddress\n LoadLibraryA\n CreateFileW\n' > build/kernel32.def
+printf 'LIBRARY ntdll.dll\nEXPORTS\n NtAllocateVirtualMemory\n NtFreeVirtualMemory\n NtProtectVirtualMemory\n NtReadVirtualMemory\n NtWriteVirtualMemory\n NtCreateSection\n NtMapViewOfSection\n NtUnmapViewOfSection\n NtCreateEvent\n NtCreateDirectoryObject\n NtQueryObject\n NtSetEvent\n NtQueryInformationProcess\n NtOpenProcess\n NtClose\n' > build/ntdll.def
+for d in kernel32 ntdll; do llvm-dlltool -m i386:x86-64 -d build/$d.def -l build/$d.lib; done
+clang --target=x86_64-pc-windows-msvc -O2 -Wall -ffreestanding -fno-builtin -fshort-wchar -c old1.c -o build/old1.obj
+lld-link /nologo /Brepro /subsystem:console /entry:start /out:build/old1.exe build/old1.obj build/kernel32.lib build/ntdll.lib
+cp build/old1.exe "$OUT/"

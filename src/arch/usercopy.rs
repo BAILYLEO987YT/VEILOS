@@ -114,3 +114,105 @@ pub fn get<T: Copy + Default>(src: u64) -> Option<T> {
     let bytes = unsafe { core::slice::from_raw_parts_mut(&mut v as *mut T as *mut u8, core::mem::size_of::<T>()) };
     read(src, bytes).then_some(v)
 }
+
+// -----| for calls that take what a program says |-----
+
+use crate::mm::memory::user_ptr_ok;
+
+/// An address a program gave, for a `T`, looked at each time it's used: what
+/// isn't the program's own memory reads as `T`'s default and isn't written.
+/// Any address will do, odd ones too. (For the older system calls, which
+/// have no error to give for a bad one; the NT ones check first and say so.)
+#[derive(Clone, Copy)]
+pub struct User<T>(u64, core::marker::PhantomData<T>);
+
+impl<T: Copy + Default> User<T> {
+    pub fn at(addr: u64) -> User<T> {
+        User(addr, core::marker::PhantomData)
+    }
+
+    /// The `n`th after this one.
+    pub fn add(self, n: usize) -> User<T> {
+        User::at(self.0.wrapping_add((n as u64).wrapping_mul(core::mem::size_of::<T>() as u64)))
+    }
+
+    pub fn cast<U: Copy + Default>(self) -> User<U> {
+        User::at(self.0)
+    }
+
+    pub fn get(self) -> T {
+        if !user_ptr_ok(self.0, core::mem::size_of::<T>()) {
+            return T::default();
+        }
+        get(self.0).unwrap_or_default()
+    }
+
+    pub fn put(self, value: T) {
+        if user_ptr_ok(self.0, core::mem::size_of::<T>()) {
+            put(self.0, value);
+        }
+    }
+
+    /// All of `list`, from here on, or none of it.
+    pub fn put_all(self, list: &[T]) {
+        let len = core::mem::size_of_val(list);
+        if user_ptr_ok(self.0, len) {
+            write(self.0, unsafe { core::slice::from_raw_parts(list.as_ptr() as *const u8, len) });
+        }
+    }
+}
+
+/// `len` bytes of the program's at `dst` set to `byte`, if all are its own.
+pub fn fill(dst: u64, byte: u8, len: usize) {
+    if user_ptr_ok(dst, len) {
+        unsafe { core::ptr::write_bytes(dst as *mut u8, byte, len) };
+    }
+}
+
+/// `len` bytes from `src` to `dst`, both the program's own, overlapping or not.
+pub fn copy(dst: u64, src: u64, len: usize) {
+    if user_ptr_ok(src, len) && user_ptr_ok(dst, len) {
+        unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, len) };
+    }
+}
+
+// What a call has checked with `user_ptr_ok`, or has no bytes: x86 doesn't
+// mind an odd address, nor any address for nothing, but a Rust slice or
+// reference made of one is undefined.
+
+/// `n` of `T` at `src`, copied out.
+///
+/// # Safety
+/// They can be read, and any bytes make a `T`.
+pub unsafe fn list<T: Copy>(src: u64, n: usize) -> alloc::vec::Vec<T> {
+    let mut v = alloc::vec::Vec::with_capacity(n);
+    unsafe {
+        core::ptr::copy_nonoverlapping(src as *const u8, v.as_mut_ptr() as *mut u8, n * core::mem::size_of::<T>());
+        v.set_len(n);
+    }
+    v
+}
+
+/// `list` copied to `dst`.
+///
+/// # Safety
+/// It can be written there.
+pub unsafe fn put_list<T: Copy>(dst: u64, list: &[T]) {
+    unsafe { core::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, dst as *mut u8, core::mem::size_of_val(list)) };
+}
+
+/// The `len` bytes at `src`, where they are.
+///
+/// # Safety
+/// They can be read for as long as the slice is used.
+pub unsafe fn bytes<'a>(src: u64, len: usize) -> &'a [u8] {
+    if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(src as *const u8, len) } }
+}
+
+/// The same, to write to.
+///
+/// # Safety
+/// They can be written for as long as the slice is used, by nothing else.
+pub unsafe fn bytes_mut<'a>(dst: u64, len: usize) -> &'a mut [u8] {
+    if len == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(dst as *mut u8, len) } }
+}

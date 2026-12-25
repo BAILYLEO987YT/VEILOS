@@ -1,9 +1,10 @@
 //! Security descriptors and access lists (advapi32 forwards here): made, read
 //! and changed for real, in Windows' layouts.
 //!
-//! What's set on a window station or desktop is kept by the kernel and given
-//! back, but nothing checks an access list yet (BROWSER_DESIGN.md, B6). Files
-//! and other objects keep none: setting one there fails and says so.
+//! What's set on a window station or desktop is kept by the kernel, given back,
+//! and holds for sandboxed programs (src/security/token.rs). A file's or
+//! folder's list holds for every program (src/security/file_acl.rs). Other
+//! objects keep none set later: that fails and says so.
 
 use alloc::vec::Vec;
 use core::ptr::{null, null_mut, read_unaligned, write_unaligned};
@@ -23,11 +24,16 @@ const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344;
 const ERROR_INVALID_ACL: u32 = 1336;
 const ERROR_INVALID_SID: u32 = 1337;
 
+const SE_FILE_OBJECT: u32 = 1;
+const SE_KERNEL_OBJECT: u32 = 6;
 const SE_WINDOW_OBJECT: u32 = 7;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn VeilWinsta(op: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u32;
+    fn NtQuerySecurityObject(h: Handle, info: u32, sd: *mut u8, length: u32, needed: *mut u32) -> NtStatus;
+    fn NtSetSecurityObject(h: Handle, info: u32, sd: *const u8) -> NtStatus;
+    fn RtlNtStatusToDosError(s: NtStatus) -> u32;
     fn RtlCreateSecurityDescriptor(sd: *mut u8, revision: u32) -> NtStatus;
     fn RtlSetOwnerSecurityDescriptor(sd: *mut u8, owner: *const u8, defaulted: u8) -> NtStatus;
     fn RtlSetGroupSecurityDescriptor(sd: *mut u8, group: *const u8, defaulted: u8) -> NtStatus;
@@ -550,13 +556,12 @@ fn stored(h: Handle) -> Result<Vec<u8>, u32> {
 /// the user's and has no list.
 #[no_mangle]
 pub unsafe extern "system" fn GetSecurityInfo(h: Handle, kind: u32, info: u32, owner: *mut *const u8, group: *mut *const u8, dacl: *mut *const u8, sacl: *mut *const u8, descriptor: *mut *mut u8) -> u32 {
-    const SE_FILE_OBJECT: u32 = 1;
-    const SE_KERNEL_OBJECT: u32 = 6;
     let data = match kind {
         SE_WINDOW_OBJECT => match stored(h) {
             Ok(d) => d,
             Err(e) => return e,
         },
+        SE_FILE_OBJECT | SE_KERNEL_OBJECT if let Ok(d) = of_file(h, info) => d,
         SE_FILE_OBJECT | SE_KERNEL_OBJECT => {
             let mut flags = 0u32;
             let pseudo = h == crate::CURRENT_PROCESS || h == crate::GetCurrentThread();
@@ -571,6 +576,14 @@ pub unsafe extern "system" fn GetSecurityInfo(h: Handle, kind: u32, info: u32, o
         if data.is_empty() {
             return user_descriptor(owner, group, dacl as *mut usize, sacl as *mut usize, descriptor);
         }
+        hand_out(&data, info, owner, group, dacl, sacl, descriptor)
+    }
+}
+
+/// `data`, a self-relative descriptor, for the caller to free, and where the
+/// parts `info` names are in it.
+unsafe fn hand_out(data: &[u8], info: u32, owner: *mut *const u8, group: *mut *const u8, dacl: *mut *const u8, sacl: *mut *const u8, descriptor: *mut *mut u8) -> u32 {
+    unsafe {
         // Without somewhere to put it, the pointers would be to nothing.
         if descriptor.is_null() {
             return ERROR_INVALID_PARAMETER;
@@ -590,11 +603,162 @@ pub unsafe extern "system" fn GetSecurityInfo(h: Handle, kind: u32, info: u32, o
     0
 }
 
+/// A file's or folder's descriptor, by its handle.
+fn of_file(h: Handle, info: u32) -> Result<Vec<u8>, u32> {
+    let mut data = alloc::vec![0u8; 512];
+    loop {
+        let mut needed = 0u32;
+        match unsafe { NtQuerySecurityObject(h, info & (OWNER | GROUP | DACL | LABEL), data.as_mut_ptr(), data.len() as u32, &mut needed) } {
+            0 => {
+                data.truncate(needed as usize);
+                return Ok(data);
+            }
+            nt_abi::status::BUFFER_TOO_SMALL if needed as usize > data.len() => data.resize(needed as usize, 0),
+            s => return Err(unsafe { RtlNtStatusToDosError(s) }),
+        }
+    }
+}
+
+const READ_CONTROL: u32 = 0x2_0000;
+const WRITE_DAC: u32 = 0x4_0000;
+const WRITE_OWNER: u32 = 0x8_0000;
+
+/// The access setting these parts takes.
+fn writing(info: u32) -> u32 {
+    READ_CONTROL | if info & DACL != 0 { WRITE_DAC } else { 0 } | if info & LABEL != 0 { WRITE_OWNER } else { 0 }
+}
+
+const PROTECTED_AND_NOT: u32 = 0xA000_0000;
+
+/// `f` with the file or folder `name` open just for its descriptor: its error.
+unsafe fn with_file(name: *const u16, access: u32, f: impl FnOnce(Handle) -> u32) -> u32 {
+    if name.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match crate::file::open_exactly(unsafe { crate::util::wstr(name) }, access) {
+        Ok(h) => {
+            let e = f(h);
+            unsafe { crate::NtClose(h) };
+            e
+        }
+        Err(s) => unsafe { RtlNtStatusToDosError(s) },
+    }
+}
+
+/// Set a file's access list and label, all of what can be set of its
+/// descriptor.
+unsafe fn set_file(h: Handle, info: u32, dacl: *const u8, sacl: *const u8) -> u32 {
+    if info & !(DACL | LABEL | PROTECTED_AND_NOT) != 0 {
+        let line = alloc::format!("[KERNEL32] setting a file's security: parts {info:#x} aren't all kept: refused\0");
+        unsafe { crate::process::OutputDebugStringA(line.as_ptr()) };
+        return if info & SACL != 0 { ERROR_PRIVILEGE_NOT_HELD } else { ERROR_NOT_SUPPORTED };
+    }
+    if info & DACL != 0 && !dacl.is_null() && unsafe { IsValidAcl(dacl) } == 0 || info & LABEL != 0 && !sacl.is_null() && unsafe { IsValidAcl(sacl) } == 0 {
+        return ERROR_INVALID_ACL;
+    }
+    let mut abs = [0u64; 5];
+    let abs = abs.as_mut_ptr() as *mut u8;
+    unsafe {
+        RtlCreateSecurityDescriptor(abs, 1);
+        if info & DACL != 0 {
+            RtlSetDaclSecurityDescriptor(abs, 1, dacl, 0);
+        }
+        if info & LABEL != 0 {
+            RtlSetSaclSecurityDescriptor(abs, 1, sacl, 0);
+        }
+        match NtSetSecurityObject(h, info, abs) {
+            0 => 0,
+            s => RtlNtStatusToDosError(s),
+        }
+    }
+}
+
+/// GetNamedSecurityInfoW, of a file or folder. The caller frees `descriptor`
+/// with LocalFree; the pointers are into it.
+#[no_mangle]
+pub unsafe extern "system" fn GetNamedSecurityInfoW(name: *const u16, kind: u32, info: u32, owner: *mut *const u8, group: *mut *const u8, dacl: *mut *const u8, sacl: *mut *const u8, descriptor: *mut *mut u8) -> u32 {
+    if kind != SE_FILE_OBJECT {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut data = Vec::new();
+    let e = unsafe {
+        with_file(name, READ_CONTROL, |h| match of_file(h, info) {
+            Ok(d) => {
+                data = d;
+                0
+            }
+            Err(e) => e,
+        })
+    };
+    if e != 0 { e } else { unsafe { hand_out(&data, info, owner, group, dacl, sacl, descriptor) } }
+}
+
+/// SetNamedSecurityInfoW, of a file or folder: its access list.
+#[no_mangle]
+pub unsafe extern "system" fn SetNamedSecurityInfoW(name: *const u16, kind: u32, info: u32, _owner: *const u8, _group: *const u8, dacl: *const u8, sacl: *const u8) -> u32 {
+    if kind != SE_FILE_OBJECT {
+        return ERROR_NOT_SUPPORTED;
+    }
+    unsafe { with_file(name, writing(info), |h| set_file(h, info, dacl, sacl)) }
+}
+
+/// GetFileSecurityW(name, information, descriptor*, length, needed*).
+#[no_mangle]
+pub unsafe extern "system" fn GetFileSecurityW(name: *const u16, info: u32, sd: *mut u8, length: u32, needed: *mut u32) -> Bool {
+    let e = unsafe {
+        with_file(name, READ_CONTROL, |h| {
+            let mut n = 0u32;
+            let s = NtQuerySecurityObject(h, info, sd, length, &mut n);
+            if !needed.is_null() {
+                *needed = n;
+            }
+            if s == 0 { 0 } else { RtlNtStatusToDosError(s) }
+        })
+    };
+    crate::SetLastError(e);
+    (e == 0) as Bool
+}
+
+/// SetFileSecurityW(name, information, descriptor*).
+#[no_mangle]
+pub unsafe extern "system" fn SetFileSecurityW(name: *const u16, info: u32, sd: *const u8) -> Bool {
+    let e = unsafe {
+        with_file(name, writing(info), |h| match NtSetSecurityObject(h, info, sd) {
+            0 => 0,
+            s => RtlNtStatusToDosError(s),
+        })
+    };
+    crate::SetLastError(e);
+    (e == 0) as Bool
+}
+
+/// GetKernelObjectSecurity(object, information, descriptor*, length, needed*):
+/// a file's or token's.
+#[no_mangle]
+pub unsafe extern "system" fn GetKernelObjectSecurity(h: Handle, info: u32, sd: *mut u8, length: u32, needed: *mut u32) -> Bool {
+    let mut n = 0u32;
+    let s = unsafe { NtQuerySecurityObject(h, info, sd, length, &mut n) };
+    if !needed.is_null() {
+        unsafe { *needed = n };
+    }
+    crate::check(s)
+}
+
+/// SetKernelObjectSecurity(object, information, descriptor*): the same.
+#[no_mangle]
+pub unsafe extern "system" fn SetKernelObjectSecurity(h: Handle, info: u32, sd: *const u8) -> Bool {
+    crate::check(unsafe { NtSetSecurityObject(h, info, sd) })
+}
+
 /// SetSecurityInfo: the parts `info` names, on a window station or desktop.
 /// The one list kept in the SACL is the label: auditing needs a privilege no
 /// program has.
 #[no_mangle]
 pub unsafe extern "system" fn SetSecurityInfo(h: Handle, kind: u32, info: u32, owner: *const u8, group: *const u8, dacl: *const u8, sacl: *const u8) -> u32 {
+    if kind == SE_FILE_OBJECT || kind == SE_KERNEL_OBJECT {
+        // (A token; other kernel objects' can't be changed, and it's said.)
+        return unsafe { set_file(h, info, dacl, sacl) };
+    }
     if kind != SE_WINDOW_OBJECT {
         return ERROR_NOT_SUPPORTED;
     }

@@ -337,8 +337,8 @@ fn buffers_of(at: u64, count: u64) -> Res<Vec<(u64, usize)>> {
     }
     let mut list = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let len = unsafe { *((at + i * 16) as *const u32) } as usize;
-        let p = unsafe { *((at + i * 16 + 8) as *const u64) };
+        let len = unsafe { ((at + i * 16) as *const u32).read_unaligned() } as usize;
+        let p = unsafe { ((at + i * 16 + 8) as *const u64).read_unaligned() };
         if len > 0 && !ptr_ok(p, len) {
             return Err(WSAEFAULT);
         }
