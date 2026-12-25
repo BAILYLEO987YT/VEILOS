@@ -514,7 +514,7 @@ class Hands:
     def input(self, *events):
         tell_qemu(self.home, {"execute": "input-send-event", "arguments": {"events": list(events)}})
 
-    def by(self, dx, dy, step=100):
+    def by(self, dx, dy, step=100, pause=0.03):
         """A mouse moves by distances: in steps small enough for its packets."""
         steps = max(1, -(-max(abs(dx), abs(dy)) // step))
         x = y = 0
@@ -522,7 +522,7 @@ class Hands:
             nx, ny = dx * i // steps, dy * i // steps
             self.input({"type": "rel", "data": {"axis": "x", "value": nx - x}}, {"type": "rel", "data": {"axis": "y", "value": ny - y}})
             x, y = nx, ny
-            time.sleep(0.03)
+            time.sleep(pause)
 
     def move(self, x, y, step=100):
         if self.at is None:
@@ -678,8 +678,9 @@ def use_lock(hands, page):
         for _ in range(4):
             # Chrome puts the pointer back only when it's near the edge of the
             # page, which stops it, as on Windows: a hand that jumped over
-            # what's left would lose the rest. (lock1 is the harder test.)
-            hands.by(-300, 40, step=20)
+            # what's left would lose the rest, as would one too fast for a
+            # Chrome that's kept waiting. (lock1 is the harder test.)
+            hands.by(-300, 40, step=20, pause=0.1)
             time.sleep(0.5)
         hands.type("M")
         m = hands.wait(r"RIG moved (-?\d+) (-?\d+) in")
@@ -852,6 +853,8 @@ def use_tabs(hands, brave=False):
     page = Page(hands, 200)
     for n in range(2, TABS + 1):
         hands.key("ctrl-t")
+        # What's typed before the new tab is there goes to the old one.
+        hands.wait(r"RIG tab %d hidden" % (n - 1), 60)
         time.sleep(3)
         hands.type("https://10.0.2.2:%d/busy.html#%d\n" % (hands.port, n))
         hands.wait(r"RIG tab %d round 1\D" % n, 90)
