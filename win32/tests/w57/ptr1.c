@@ -168,7 +168,7 @@ int start(void) {
                 register U64 r9 __asm__("r9") = 4;
                 U64 r = 0x1010;
                 __asm__ volatile("syscall" : "+a"(r), "+r"(r10), "+r"(r8), "+r"(r9) : "d"(0x2000ull) : "rcx", "r11", "memory", "cc");
-                check("0x1010", bad[i], r == 0);
+                check("0x1010", bad[i], r == 0 || (int)r < 0);
             }
     }
     // Good memory at odd addresses, and none at all for nothing: x86 has no

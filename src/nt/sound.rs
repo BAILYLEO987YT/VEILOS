@@ -77,7 +77,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 return status::INVALID_PARAMETER;
             };
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Sound(Arc::new(SoundHandle(s))), 0x001F_0003, 0);
-            unsafe { *(c as *mut u64) = h as u64 };
+            unsafe { (c as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         // Write: a = stream, b = SoundWrite*.

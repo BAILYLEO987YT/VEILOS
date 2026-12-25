@@ -480,7 +480,7 @@ fn after_call(at: u64) -> bool {
 
 /// The registers and the stack around a delivered exception, for the log.
 fn log_context(t: &Trap, data: u64) {
-    let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { *(t.rsp as *const u64) } } else { 0 };
+    let top = if crate::mm::memory::user_ptr_ok(t.rsp, 8) { unsafe { (t.rsp as *const u64).read_unaligned() } } else { 0 };
     crate::serial_println!(
         "[EXCEPTION]   data {:#x} error {:#x} rsp {:#x} [rsp] {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r11 {:#x}",
         data, t.error, t.rsp, top, t.rax, t.rcx, t.rdx, t.r8, t.r11
@@ -495,7 +495,7 @@ fn log_context(t: &Trap, data: u64) {
             if found == 40 || !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
                 break;
             }
-            let v = unsafe { *((t.rsp + i * 8) as *const u64) };
+            let v = unsafe { ((t.rsp + i * 8) as *const u64).read_unaligned() };
             let Some((name, offset)) = linker.as_ref().and_then(|l| l.as_ref()).and_then(|l| l.module_at(v)) else { continue };
             if after_call(v) {
                 trail.push_str(&alloc::format!(" {}+{:#x}", name, offset));
@@ -513,7 +513,7 @@ fn log_context(t: &Trap, data: u64) {
             if !crate::mm::memory::user_ptr_ok(t.rsp + i * 8, 8) {
                 break;
             }
-            raw.push_str(&alloc::format!(" {:x}", unsafe { *((t.rsp + i * 8) as *const u64) }));
+            raw.push_str(&alloc::format!(" {:x}", unsafe { ((t.rsp + i * 8) as *const u64).read_unaligned() }));
         }
         crate::serial_println!("[EXCEPTION]   raw:{}", raw);
         if crate::mm::memory::user_ptr_ok(t.rip, 16) {

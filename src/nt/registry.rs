@@ -407,7 +407,7 @@ fn read_str(p: u64, n: u32) -> Option<Vec<u16>> {
     if n as usize > MAX_NAME || !ptr_ok(p, n as usize * 2) {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts(p as *const u16, n as usize) }.to_vec())
+    Some(unsafe { crate::arch::usercopy::list(p, n as usize) })
 }
 
 fn write_name(c: &mut RegCall, name: &[u16]) -> i32 {
@@ -423,8 +423,8 @@ fn write_name(c: &mut RegCall, name: &[u16]) -> i32 {
         return ERROR_NOACCESS;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(name.as_ptr(), c.out_name as *mut u16, name.len());
-        *(c.out_name as *mut u16).add(name.len()) = 0;
+        crate::arch::usercopy::put_list(c.out_name, name);
+        (c.out_name as *mut u16).add(name.len()).write_unaligned(0);
     }
     ERROR_SUCCESS
 }

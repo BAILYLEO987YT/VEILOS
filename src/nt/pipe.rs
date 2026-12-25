@@ -718,7 +718,7 @@ fn create(proc: &Process, args: u64, out: u64) -> NtStatus {
     if !ptr_ok(args, core::mem::size_of::<np::PipeCreate>()) || !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let c = unsafe { *(args as *const np::PipeCreate) };
+    let c = unsafe { (args as *const np::PipeCreate).read_unaligned() };
     let name = if c.name == 0 {
         String::new()
     } else {
@@ -963,7 +963,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                 return status::ACCESS_VIOLATION;
             }
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Null, 0x0012_019F, 0);
-            unsafe { *(a as *mut u64) = h as u64 };
+            unsafe { (a as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         // Redirected or not: its input (CONIN$) or active screen buffer (CONOUT$).
@@ -974,7 +974,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             let Some(console) = proc.current_console() else { return status::INVALID_HANDLE };
             let object = if b == 1 { KernelObjectRef::ConsoleBuffer(console.active()) } else { KernelObjectRef::Console(console) };
             let h = proc.handles.lock().allocate_ref(object, 0x0012_019F, 0);
-            unsafe { *(a as *mut u64) = h as u64 };
+            unsafe { (a as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         np::PROCESS_ID => {
@@ -987,7 +987,7 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
                     if pid == 0 {
                         return status::PIPE_DISCONNECTED;
                     }
-                    unsafe { *(b as *mut u32) = pid };
+                    unsafe { (b as *mut u32).write_unaligned(pid) };
                     status::SUCCESS
                 }
                 Err(s) => s,
@@ -1255,7 +1255,7 @@ pub fn set_modes(end: &PipeEnd, iosb: u64, info: u64, length: usize) -> NtStatus
     if length < 8 || !ptr_ok(info, 8) {
         return status::INVALID_PARAMETER;
     }
-    let (whole, no_wait) = unsafe { (*(info as *const u32), *((info + 4) as *const u32)) };
+    let (whole, no_wait) = unsafe { ((info as *const u32).read_unaligned(), ((info + 4) as *const u32).read_unaligned()) };
     if whole > 1 || no_wait > 1 || (whole == 1 && !end.named.messages) {
         return status::INVALID_PARAMETER;
     }

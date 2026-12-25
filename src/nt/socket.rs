@@ -377,7 +377,7 @@ fn own_ip() -> [u8; 4] {
 
 fn write_out(p: u64, v: u64) {
     if p != 0 && ptr_ok(p, 8) {
-        unsafe { *(p as *mut u64) = v };
+        unsafe { (p as *mut u64).write_unaligned(v) };
     }
 }
 
@@ -1113,7 +1113,7 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
     }
     let mut sockets = Vec::with_capacity(count);
     for i in 0..count {
-        let h = unsafe { *((list + i as u64 * 16) as *const u64) };
+        let h = unsafe { ((list + i as u64 * 16) as *const u64).read_unaligned() };
         sockets.push(socket_of(proc, h)?);
     }
     let deadline = if timeout == u64::MAX { None } else { Some(now() + timeout) };
@@ -1121,9 +1121,9 @@ fn poll(proc: &Process, list: u64, count: usize, timeout: u64) -> Res<usize> {
         let mut n = 0;
         for (i, s) in sockets.iter().enumerate() {
             let p = list + i as u64 * 16;
-            let wanted = unsafe { *((p + 8) as *const u32) };
+            let wanted = unsafe { ((p + 8) as *const u32).read_unaligned() };
             let got = readiness(s) & (wanted | POLL_ERROR | POLL_HUP);
-            unsafe { *((p + 12) as *mut u32) = got };
+            unsafe { ((p + 12) as *mut u32).write_unaligned(got) };
             n += (got != 0) as usize;
         }
         (n > 0).then_some(Ok(n))

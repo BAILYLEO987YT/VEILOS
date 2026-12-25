@@ -1042,21 +1042,20 @@ impl Linker {
             code.extend_from_slice(&exe.entry.to_le_bytes());
             code.extend_from_slice(&[0xFF, 0xD0]); // call rax
         }
-        // The entry point returned: ExitProcess(eax) through the built-in,
-        // or for a native app veil_exit(eax).
+        // The entry point returned: NtTerminateProcess(-1, eax), or for a
+        // native app veil_exit(eax).
         let exit_id = if self.native {
+            code.extend_from_slice(&[0x41, 0x89, 0xC2]); // mov r10d, eax
             veil_abi::call::EXIT as u32
         } else {
-            crate::exec::dll::DLL_REGISTRY.lock().get_dll("kernel32.dll")
-                .and_then(|d| d.symbols.iter().find(|s| s.name == "ExitProcess").map(|s| s.syscall_id as u32))
-                .ok_or("no built-in ExitProcess")?
+            code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+            code.extend_from_slice(&[0x49, 0x83, 0xCA, 0xFF]); // or r10, -1
+            nt_abi::sys::NT_TERMINATE_PROCESS
         };
-        code.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
-        code.extend_from_slice(&[0x49, 0x89, 0xCA]); // mov r10, rcx
         code.extend_from_slice(&[0xB8]); // mov eax, imm32
         code.extend_from_slice(&exit_id.to_le_bytes());
         code.extend_from_slice(&[0x0F, 0x05]); // syscall
-        code.extend_from_slice(&[0x0F, 0x0B]); // ud2: ExitProcess doesn't return
+        code.extend_from_slice(&[0x0F, 0x0B]); // ud2: neither returns
         let addr = self.init.alloc(mem, code.len() as u64, 16)?;
         debug_assert_eq!(addr, INIT_ENTRY);
         unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len()) };
@@ -1068,7 +1067,7 @@ impl Linker {
     fn utf16<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, s: &str) -> Result<(u64, u16), &'static str> {
         let units: Vec<u16> = s.encode_utf16().collect();
         let buf = self.data_alloc(mem, (units.len() as u64 + 1) * 2)?;
-        unsafe { core::ptr::copy_nonoverlapping(units.as_ptr(), buf as *mut u16, units.len()) };
+        unsafe { crate::arch::usercopy::put_list(buf, &units) };
         Ok((buf, (units.len() * 2) as u16))
     }
 
@@ -1347,6 +1346,13 @@ impl Linker {
         }
         r
     }
+}
+
+/// Was the built-in function behind the old system call `id` linked into the
+/// current process? Only names no DLL of ours exports are (`builtin_address`):
+/// few are left, and the other old numbers aren't for programs to call.
+pub fn links_builtin(proc: &crate::sched::process::Process, id: u64) -> bool {
+    u32::try_from(id).is_ok_and(|id| proc.linker.lock().as_ref().is_some_and(|l| l.thunk_by_id.contains_key(&id)))
 }
 
 /// The "dll!name" behind a missing import's syscall in the current process,

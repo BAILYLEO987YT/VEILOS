@@ -296,7 +296,7 @@ pub fn create_thread(proc: &Arc<Process>, start: u64, param: u64, flags: u64, re
     match spawn_thread(proc, start, param, flags) {
         Ok(t) => {
             let h = proc.handles.lock().allocate_ref(KernelObjectRef::Thread(t.clone()), 0x001F_FFFF, 0);
-            unsafe { *(result as *mut ThreadResult) = ThreadResult { handle: h as u64, tid: t.tid as u64 } };
+            unsafe { (result as *mut ThreadResult).write_unaligned(ThreadResult { handle: h as u64, tid: t.tid as u64 }) };
             status::SUCCESS
         }
         Err(s) => s,
@@ -443,7 +443,7 @@ pub fn resume_thread(proc: &Arc<Process>, handle: u64, prev: u64) -> NtStatus {
     let Some(KernelObjectRef::Thread(t)) = object_or_self(proc, handle) else { return status::INVALID_HANDLE };
     let was = resume(&t);
     if ptr_ok(prev, 4) {
-        unsafe { *(prev as *mut u32) = was };
+        unsafe { (prev as *mut u32).write_unaligned(was) };
     }
     status::SUCCESS
 }
@@ -712,9 +712,9 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
         if !ptr_ok(out, 2) {
             return status::ACCESS_VIOLATION;
         }
-        unsafe { *(out as *mut [u8; 2]) = [0, p.priority_class.load(Ordering::Relaxed)] };
+        unsafe { (out as *mut [u8; 2]).write_unaligned([0, p.priority_class.load(Ordering::Relaxed)]) };
         if ptr_ok(ret_len, 4) {
-            unsafe { *(ret_len as *mut u32) = 2 };
+            unsafe { (ret_len as *mut u32).write_unaligned(2) };
         }
         return status::SUCCESS;
     }
@@ -753,7 +753,7 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
             }
         }
         if ptr_ok(ret_len, 4) {
-            unsafe { *(ret_len as *mut u32) = info.len() as u32 };
+            unsafe { (ret_len as *mut u32).write_unaligned(info.len() as u32) };
         }
         if (length as usize) < info.len() {
             return status::INFO_LENGTH_MISMATCH;
@@ -777,15 +777,15 @@ pub fn query_process(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: 
     unsafe {
         let o = out as *mut u64;
         core::ptr::write_bytes(o as *mut u8, 0, 48);
-        *o = exit as u32 as u64;
-        *o.add(1) = p.nt_env.lock().peb_base;
-        *o.add(2) = 1;
-        *o.add(3) = 8;
-        *o.add(4) = p.pid as u64;
-        *o.add(5) = p.parent_pid.load(Ordering::Relaxed) as u64;
+        o.write_unaligned(exit as u32 as u64);
+        o.add(1).write_unaligned(p.nt_env.lock().peb_base);
+        o.add(2).write_unaligned(1);
+        o.add(3).write_unaligned(8);
+        o.add(4).write_unaligned(p.pid as u64);
+        o.add(5).write_unaligned(p.parent_pid.load(Ordering::Relaxed) as u64);
     }
     if ptr_ok(ret_len, 4) {
-        unsafe { *(ret_len as *mut u32) = 48 };
+        unsafe { (ret_len as *mut u32).write_unaligned(48) };
     }
     status::SUCCESS
 }
@@ -829,7 +829,7 @@ pub fn read_memory(proc: &Arc<Process>, h: u64, addr: u64, buf: u64, size: u64) 
         done += n as u64;
     }
     if ptr_ok(read_out, 8) {
-        unsafe { *(read_out as *mut u64) = done };
+        unsafe { (read_out as *mut u64).write_unaligned(done) };
     }
     result
 }
@@ -867,16 +867,16 @@ pub fn query_thread(proc: &Arc<Process>, h: u64, class: u64, out: u64, length: u
     unsafe {
         let o = out as *mut u64;
         core::ptr::write_bytes(o as *mut u8, 0, 48);
-        *o = exit as u32 as u64;
-        *o.add(1) = t.teb;
-        *o.add(2) = t.pid as u64;
-        *o.add(3) = t.tid as u64;
-        *o.add(4) = 1;
-        *(o.add(5) as *mut u32) = crate::sched::process::PROCESSOR.lock().find(t.pid).map_or(0, |p| crate::nt::priority::level(&p, &t)) as u32;
-        *((o.add(5) as *mut i32).add(1)) = t.priority.base();
+        o.write_unaligned(exit as u32 as u64);
+        o.add(1).write_unaligned(t.teb);
+        o.add(2).write_unaligned(t.pid as u64);
+        o.add(3).write_unaligned(t.tid as u64);
+        o.add(4).write_unaligned(1);
+        (o.add(5) as *mut u32).write_unaligned(crate::sched::process::PROCESSOR.lock().find(t.pid).map_or(0, |p| crate::nt::priority::level(&p, &t)) as u32);
+        (o.add(5) as *mut i32).add(1).write_unaligned(t.priority.base());
     }
     if ptr_ok(ret_len, 4) {
-        unsafe { *(ret_len as *mut u32) = 48 };
+        unsafe { (ret_len as *mut u32).write_unaligned(48) };
     }
     status::SUCCESS
 }
@@ -890,7 +890,7 @@ pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64,
     if !ptr_ok(out, 8) || !ptr_ok(client_id, 16) {
         return status::ACCESS_VIOLATION;
     }
-    let pid = unsafe { *(client_id as *const u64) } as u32;
+    let pid = unsafe { (client_id as *const u64).read_unaligned() } as u32;
     // The kernel's own isn't for programs (Windows' answer for its idle one).
     if pid == 0 {
         return status::INVALID_PARAMETER;
@@ -904,14 +904,14 @@ pub fn open_process(proc: &Arc<Process>, out: u64, access: u32, attributes: u64,
     };
     let Some(target) = found else { return status::INVALID_PARAMETER };
     // OBJECT_ATTRIBUTES.Attributes; OBJ_INHERIT.
-    let inherit = ptr_ok(attributes, 48) && unsafe { *((attributes + 24) as *const u32) } & 2 != 0;
+    let inherit = ptr_ok(attributes, 48) && unsafe { ((attributes + 24) as *const u32).read_unaligned() } & 2 != 0;
     let kept = if inherit { 0 } else { crate::nt::objects::HANDLE_NO_INHERIT };
     let access = match crate::security::token::open_process(proc, &target, crate::security::token::Rights::PROCESS, access) {
         Ok(a) => a,
         Err(s) => return s,
     };
     let h = proc.handles.lock().allocate_ref(KernelObjectRef::Process(target), access, kept);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     status::SUCCESS
 }
 
@@ -1107,7 +1107,7 @@ pub fn duplicate(proc: &Arc<Process>, src_proc: u64, src: u64, dst_proc: u64, ou
         source.close_handle(src as u32);
     }
     if ptr_ok(out, 8) {
-        unsafe { *(out as *mut u64) = h as u64 };
+        unsafe { (out as *mut u64).write_unaligned(h as u64) };
     }
     status::SUCCESS
 }
@@ -1293,7 +1293,7 @@ pub fn create_process(proc: &Arc<Process>, params: u64, result: u64) -> NtStatus
     let ph = handles.allocate_ref(KernelObjectRef::Process(child.clone()), 0x001F_FFFF, 0);
     let th = handles.allocate_ref(KernelObjectRef::Thread(main.clone()), 0x001F_FFFF, 0);
     unsafe {
-        *(result as *mut ProcessResult) = ProcessResult { process: ph as u64, thread: th as u64, pid: child.pid as u64, tid: main.tid as u64 };
+        (result as *mut ProcessResult).write_unaligned(ProcessResult { process: ph as u64, thread: th as u64, pid: child.pid as u64, tid: main.tid as u64 });
     }
     crate::serial_println!("[NT] pid {} started pid {} ({})", proc.pid, child.pid, path);
     status::SUCCESS
@@ -1377,7 +1377,7 @@ pub fn query_volume(proc: &Arc<Process>, h: u64, iosb: u64, out: u64, length: u6
     }
     unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), out as *mut u8, info.len()) };
     if ptr_ok(iosb, 16) {
-        unsafe { *(iosb as *mut nt_abi::IoStatusBlock) = nt_abi::IoStatusBlock { status: st as u32 as u64, information: info.len() as u64 } };
+        unsafe { (iosb as *mut nt_abi::IoStatusBlock).write_unaligned(nt_abi::IoStatusBlock { status: st as u32 as u64, information: info.len() as u64 }) };
     }
     st
 }

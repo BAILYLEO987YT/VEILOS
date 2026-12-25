@@ -557,7 +557,7 @@ pub fn take_drop(pid: u32, token: u64, buf: u64, cap: u64, chars_out: u64) -> Nt
     };
     let n = drops[i].files.len();
     if ptr_ok(chars_out, 4) {
-        unsafe { *(chars_out as *mut u32) = n as u32 };
+        unsafe { (chars_out as *mut u32).write_unaligned(n as u32) };
     }
     if buf == 0 {
         return status::SUCCESS;
@@ -568,7 +568,7 @@ pub fn take_drop(pid: u32, token: u64, buf: u64, cap: u64, chars_out: u64) -> Nt
     if !ptr_ok(buf, n * 2) {
         return status::ACCESS_VIOLATION;
     }
-    unsafe { core::ptr::copy_nonoverlapping(drops[i].files.as_ptr(), buf as *mut u16, n) };
+    unsafe { crate::arch::usercopy::put_list(buf, &drops[i].files[..n]) };
     drops.remove(i);
     status::SUCCESS
 }
@@ -1431,7 +1431,7 @@ pub fn create_window(proc: &crate::sched::process::Process, params: u64, out: u6
         }
     }
     WINDOWS.lock().push(win);
-    unsafe { *(out as *mut u64) = hwnd as u64 };
+    unsafe { (out as *mut u64).write_unaligned(hwnd as u64) };
     crate::serial_println!("[USER] pid {} window {:#x} '{}' {}x{} flags {:#x}", pid, hwnd, title, cw, ch, p.flags);
     status::SUCCESS
 }
@@ -1581,7 +1581,7 @@ pub fn get_pos(hwnd: u64, out: u64) -> NtStatus {
     if !ptr_ok(out, core::mem::size_of::<WindowPlace>()) {
         return status::ACCESS_VIOLATION;
     }
-    unsafe { *(out as *mut WindowPlace) = *win.reported.lock() };
+    unsafe { (out as *mut WindowPlace).write_unaligned(*win.reported.lock()) };
     status::SUCCESS
 }
 
@@ -1637,11 +1637,11 @@ pub fn open_surface(proc: &Arc<crate::sched::process::Process>, hwnd: u64, surfa
     let Some((section, mut r)) = win.shared.lock().clone() else { return status::INVALID_HANDLE };
     let out = surface as *mut SurfaceRef;
     r.section = 0;
-    if unsafe { (*out).serial } != r.serial {
+    if unsafe { out.read_unaligned().serial } != r.serial {
         // SECTION_QUERY | SECTION_MAP_WRITE | SECTION_MAP_READ
         r.section = proc.handles.lock().allocate_ref(crate::nt::objects::KernelObjectRef::Section(section), 7, 0) as u64;
     }
-    unsafe { *out = r };
+    unsafe { out.write_unaligned(r) };
     status::SUCCESS
 }
 
@@ -1710,7 +1710,7 @@ pub fn info(hwnd: u64, out: u64) -> NtStatus {
         None => (0, place, 0),
     };
     let i = WindowInfo { look: *win.look.lock(), place, normal, pid: win.pid, tid: win.tid, state, order };
-    unsafe { *(out as *mut WindowInfo) = i };
+    unsafe { (out as *mut WindowInfo).write_unaligned(i) };
     status::SUCCESS
 }
 
@@ -1778,7 +1778,7 @@ pub fn at(x: i32, y: i32, out: u64) -> NtStatus {
         return status::ACCESS_VIOLATION;
     }
     let vid = crate::gui::desktop::DESKTOP_WM.lock().top_at(x, y);
-    unsafe { *(out as *mut u64) = vid.and_then(by_vid).map_or(0, |w| w.hwnd as u64) };
+    unsafe { (out as *mut u64).write_unaligned(vid.and_then(by_vid).map_or(0, |w| w.hwnd as u64)) };
     status::SUCCESS
 }
 
@@ -1848,8 +1848,9 @@ pub fn present(pid: u32, hwnd: u64, pixels: u64, stride: u64, rect: u64) -> NtSt
     }
     let sw = s.w as usize;
     for y in y0..y1 {
-        let src = unsafe { core::slice::from_raw_parts((pixels as *const u32).add(y * stride + x0), x1 - x0) };
-        s.pixels[y * sw + x0..y * sw + x1].copy_from_slice(src);
+        let to = &mut s.pixels[y * sw + x0..y * sw + x1];
+        // (As bytes: the program's buffer may be at an odd address.)
+        unsafe { core::ptr::copy_nonoverlapping((pixels + (y * stride + x0) as u64 * 4) as *const u8, to.as_mut_ptr() as *mut u8, to.len() * 4) };
     }
     drop(s);
     if let Some(mut wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
@@ -2015,7 +2016,7 @@ pub fn get_message(out: u64, timeout: u64, flags: u64, filter: u64) -> NtStatus 
     if is_mouse(&m) {
         tell_mouse(&mut m, old);
     }
-    unsafe { *(out as *mut Msg) = m };
+    unsafe { (out as *mut Msg).write_unaligned(m) };
     status::SUCCESS
 }
 
@@ -2058,8 +2059,8 @@ pub fn clip_set(pid: u32, text: u64, chars: u64) -> NtStatus {
     if !ptr_ok(text, n * 2) {
         return status::ACCESS_VIOLATION;
     }
-    let units = unsafe { core::slice::from_raw_parts(text as *const u16, n) };
-    let s: String = char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+    let units = unsafe { crate::arch::usercopy::list::<u16>(text, n) };
+    let s: String = char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect();
     crate::gui::clipboard::CLIPBOARD.lock().copy_text(s, pid, false);
     status::SUCCESS
 }
@@ -2075,17 +2076,17 @@ pub fn clip_get(pid: u32, buf: u64, cap: u64, chars_out: u64) -> NtStatus {
     };
     let units: Vec<u16> = text.encode_utf16().collect();
     if ptr_ok(chars_out, 4) {
-        unsafe { *(chars_out as *mut u32) = units.len() as u32 };
+        unsafe { (chars_out as *mut u32).write_unaligned(units.len() as u32) };
     }
     if ptr_ok(seq_out, 4) {
-        unsafe { *(seq_out as *mut u32) = crate::gui::clipboard::SEQUENCE.load(Ordering::Relaxed) };
+        unsafe { (seq_out as *mut u32).write_unaligned(crate::gui::clipboard::SEQUENCE.load(Ordering::Relaxed)) };
     }
     if buf != 0 {
         let n = units.len().min(cap as usize);
         if !ptr_ok(buf, n * 2) {
             return status::ACCESS_VIOLATION;
         }
-        unsafe { core::ptr::copy_nonoverlapping(units.as_ptr(), buf as *mut u16, n) };
+        unsafe { crate::arch::usercopy::put_list(buf, &units[..n]) };
     }
     status::SUCCESS
 }
@@ -2176,7 +2177,7 @@ pub fn query(pid: u32, what: u64, out: u64) -> NtStatus {
             }
         }
     };
-    unsafe { *(out as *mut [i32; 2]) = v };
+    unsafe { (out as *mut [i32; 2]).write_unaligned(v) };
     status::SUCCESS
 }
 

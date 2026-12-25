@@ -124,6 +124,9 @@ TARGETS = {
     "ptr1": Target(
         "bad addresses given to the kernel (win32/tests/w57): the rig's own check",
         "/tests/ptr1.exe", expect=(r"ptr1: pass",)),
+    "old1": Target(
+        "system calls by number: the old ones refused, the others given bad addresses (win32/tests/w69)",
+        "/tests/old1.exe", expect=(r"old1: pass",)),
     "node": Target(
         "Node 26: V8, workers, sockets, pipes and child processes, without a browser",
         "/rig/node/node.exe", "C:\\rig\\node.js", needs="node",

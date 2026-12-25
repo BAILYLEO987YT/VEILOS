@@ -59,13 +59,13 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             let free = crate::mm::memory::free_frame_count() as u64 * 4096;
             let total = crate::mm::memory::total_frame_count() as u64 * 4096;
             unsafe {
-                *(out as *mut u64) = total.max(free);
-                *(out as *mut u64).add(1) = free;
+                (out as *mut u64).write_unaligned(total.max(free));
+                (out as *mut u64).add(1).write_unaligned(free);
                 if size >= 40 {
                     let own = crate::nt::demand::committed_bytes(crate::mm::address_space::active());
-                    *(out as *mut u64).add(2) = crate::nt::commit::limit();
-                    *(out as *mut u64).add(3) = crate::nt::commit::committed();
-                    *(out as *mut u64).add(4) = own;
+                    (out as *mut u64).add(2).write_unaligned(crate::nt::commit::limit());
+                    (out as *mut u64).add(3).write_unaligned(crate::nt::commit::committed());
+                    (out as *mut u64).add(4).write_unaligned(own);
                 }
             }
             status::SUCCESS
@@ -232,8 +232,8 @@ fn read_unicode_string(us: u64) -> Option<String> {
     if len > NAME_MAX || (len > 0 && !ptr_ok(buf, len * 2)) {
         return None;
     }
-    let units = unsafe { core::slice::from_raw_parts(buf as *const u16, len) };
-    Some(char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('?')).collect())
+    let units = unsafe { crate::arch::usercopy::list::<u16>(buf, len) };
+    Some(char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect())
 }
 
 /// The name OBJECT_ATTRIBUTES give (ObjectName under RootDirectory, if a
@@ -329,7 +329,7 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
     };
     drop(table);
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     if proc.trace_syscalls.load(Ordering::Relaxed) {
         let name = attr_name(proc, attrs).ok().and_then(|(n, _)| n).unwrap_or_default();
         // Who asked: code addresses among the caller's first stack words.
@@ -385,7 +385,7 @@ pub fn open_by_attrs(proc: &Process, out: u64, access: u64, attrs: u64, kind: u3
     };
     let access = if kind == KIND_SECTION { crate::nt::section::map_generic(access as u32) as u64 } else { access };
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     status::SUCCESS
 }
 
@@ -399,7 +399,7 @@ pub fn create_link(proc: &Process, out: u64, access: u64, attrs: u64, target: u6
     if len > NAME_MAX || (len > 0 && !ptr_ok(buf, len * 2)) {
         return status::ACCESS_VIOLATION;
     }
-    let units = unsafe { core::slice::from_raw_parts(buf as *const u16, len) }.to_vec();
+    let units = unsafe { crate::arch::usercopy::list::<u16>(buf, len) };
     create_named(proc, out, access, attrs, KIND_LINK, move || {
         KernelObjectRef::Link(Arc::new(crate::nt::objects::LinkObject { target: units }))
     })
@@ -421,7 +421,7 @@ pub fn query_link(proc: &Process, h: u64, target: u64, ret: u64) -> NtStatus {
         return status::BUFFER_TOO_SMALL;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(link.target.as_ptr(), buf as *mut u16, link.target.len());
+        crate::arch::usercopy::put_list(buf, &link.target);
         core::ptr::write_unaligned(target as *mut u16, bytes as u16);
     }
     status::SUCCESS
@@ -577,7 +577,7 @@ pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64, access: u32) -
         Some((k, _, d)) if token::may_open(proc, &d, rights_of(k), access, &name).is_err() => status::ACCESS_DENIED,
         Some((_, obj, _)) => {
             let h = proc.handles.lock().allocate_ref(obj, rights_of(kind as u32).map(access), 0);
-            unsafe { *(out as *mut u64) = h as u64 };
+            unsafe { (out as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
     }
@@ -743,7 +743,7 @@ pub fn mutex_call(proc: &Process, op: u64, a: u64, b: u64) -> NtStatus {
                 m.try_acquire(MutexObject::current_owner());
             }
             let h = proc.handles.lock().allocate_mutex(m, 0x1F_0001);
-            unsafe { *(b as *mut u64) = h as u64 };
+            unsafe { (b as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         1 => match crate::nt::process::object(proc, a) {

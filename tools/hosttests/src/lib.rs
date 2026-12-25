@@ -23,6 +23,8 @@ pub mod engine;
 pub mod images;
 pub mod targets;
 
+#[path = "../../../src/arch/usercopy.rs"]
+pub mod usercopy;
 pub mod gfx;
 pub mod fs;
 pub mod exec;

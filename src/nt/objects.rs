@@ -1096,10 +1096,10 @@ pub fn dispatch_nt_object_syscall(syscall_id: u64, arg0: u64, arg1: u64, arg2: u
                 // null-terminated ASCII or UTF-16LE string.
                 // We read it as ASCII (byte-by-byte, stopping at NUL or NUL-word).
                 let name = {
-                    let ptr = arg0 as *const u8;
+                    let ptr = crate::arch::usercopy::User::<u8>::at(arg0);
                     let mut s = alloc::string::String::new();
                     for i in 0..256usize {
-                        let b = unsafe { *ptr.add(i) };
+                        let b = ptr.add(i).get();
                         if b == 0 { break; }
                         // Skip the high byte of UTF-16LE pairs (every odd byte = 0x00
                         // for ASCII-range names).

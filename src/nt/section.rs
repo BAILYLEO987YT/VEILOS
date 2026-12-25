@@ -290,7 +290,7 @@ pub fn flush_view(proc: &Arc<Process>, process: u64, base_ptr: u64, size_ptr: u6
         Some(Err(_)) => status::DISK_FULL,
         _ => status::SUCCESS,
     };
-    unsafe { *(iosb as *mut nt_abi::IoStatusBlock) = nt_abi::IoStatusBlock { status: s as u32 as u64, information: 0 } };
+    unsafe { (iosb as *mut nt_abi::IoStatusBlock).write_unaligned(nt_abi::IoStatusBlock { status: s as u32 as u64, information: 0 }) };
     s
 }
 
@@ -356,8 +356,8 @@ pub fn map_view(proc: &Arc<Process>, section: u64, process: u64, base_ptr: u64) 
     match mapped {
         Ok(base) => {
             unsafe {
-                *(base_ptr as *mut u64) = base;
-                *(size_ptr as *mut u64) = size;
+                (base_ptr as *mut u64).write_unaligned(base);
+                (size_ptr as *mut u64).write_unaligned(size);
             }
             status::SUCCESS
         }
@@ -421,7 +421,7 @@ pub fn write_memory(proc: &Arc<Process>, process: u64, addr: u64, buf: u64, size
         done += n as u64;
     }
     if ptr_ok(written_out, 8) {
-        unsafe { *(written_out as *mut u64) = done };
+        unsafe { (written_out as *mut u64).write_unaligned(done) };
     }
     result
 }
