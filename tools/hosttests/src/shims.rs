@@ -144,6 +144,9 @@ pub mod mm {
         pub fn user_ptr_ok(p: u64, len: usize) -> bool {
             p != 0 && len != 0
         }
+        pub fn user_ptr_writable(p: u64, len: usize) -> bool {
+            user_ptr_ok(p, len)
+        }
         pub struct DmaRegion;
         impl DmaRegion {
             pub fn new(_bytes: usize) -> Option<Self> {
@@ -163,6 +166,9 @@ pub mod nt {
         /// The callers here pass their own buffers.
         pub fn ptr_ok(p: u64, len: usize) -> bool {
             len == 0 || p != 0
+        }
+        pub fn out_ok(p: u64, len: usize) -> bool {
+            ptr_ok(p, len)
         }
     }
     pub mod kusd {

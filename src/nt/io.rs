@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_abi::{status, CompletionEntry, NtStatus};
 use spin::Mutex;
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::objects::{EventObject, KernelObjectRef};
 use crate::sched::futex::{self, Key, Waited};
 use crate::sched::process::Process;
@@ -123,7 +123,7 @@ pub fn remove_completions(proc: &Process, h: u64, entries: u64, count: u64, remo
     if count == 0 {
         return status::INVALID_PARAMETER;
     }
-    if !ptr_ok(entries, count * size) || !ptr_ok(removed, 4) {
+    if !out_ok(entries, count * size) || !out_ok(removed, 4) {
         return status::ACCESS_VIOLATION;
     }
     let until = crate::nt::syscalls::deadline(timeout);
@@ -466,13 +466,13 @@ impl Request {
             s.open.remove(&self.id);
             crate::mm::address_space::with(owner.cr3, || {
                 for (at, bytes) in data {
-                    if !ptr_ok(at, bytes.len()) || !crate::arch::usercopy::write(at, &bytes) {
+                    if !out_ok(at, bytes.len()) || !crate::arch::usercopy::write(at, &bytes) {
                         st = status::ACCESS_VIOLATION;
                     }
                 }
                 // The status last: a program polling it (HasOverlappedIoCompleted)
                 // then finds the rest there.
-                if ptr_ok(self.iosb, 16) {
+                if out_ok(self.iosb, 16) {
                     crate::arch::usercopy::put(self.iosb + 8, information);
                     core::sync::atomic::fence(Ordering::Release);
                     crate::arch::usercopy::put(self.iosb, st as u32 as u64);
@@ -519,7 +519,7 @@ impl Request {
 // -----| cancelling |-----
 
 fn write_iosb(iosb: u64, st: NtStatus) {
-    if ptr_ok(iosb, 16) {
+    if out_ok(iosb, 16) {
         crate::arch::usercopy::put(iosb, [st as u32 as u64, 0u64]);
     }
 }

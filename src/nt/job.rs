@@ -26,7 +26,7 @@ use core::sync::atomic::Ordering;
 use nt_abi::{job as abi, status, CompletionEntry, NtStatus};
 use spin::Mutex;
 
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::io::Port;
 use crate::nt::objects::KernelObjectRef;
 use crate::sched::process::Process;
@@ -321,7 +321,7 @@ fn rights(access: u32) -> u32 {
 pub fn create(proc: &Process, out: u64, access: u64, attrs: u64, open: bool) -> NtStatus {
     const OBJ_OPENIF: u32 = 0x80;
     const OBJ_INHERIT: u32 = 2;
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
     let (name, flags) = match crate::nt::ipc::attr_name(proc, attrs) {
@@ -567,10 +567,10 @@ pub fn query(proc: &Process, h: u64, class: u32, out: u64, length: usize, needed
     if length < buf.len().max(least) {
         return status::INFO_LENGTH_MISMATCH;
     }
-    if !ptr_ok(out, buf.len()) || !crate::arch::usercopy::write(out, &buf) {
+    if !out_ok(out, buf.len()) || !crate::arch::usercopy::write(out, &buf) {
         return status::ACCESS_VIOLATION;
     }
-    if ptr_ok(needed, 4) {
+    if out_ok(needed, 4) {
         crate::arch::usercopy::put(needed, buf.len() as u32);
     }
     st

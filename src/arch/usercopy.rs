@@ -117,9 +117,10 @@ pub fn get<T: Copy + Default>(src: u64) -> Option<T> {
 
 // -----| for calls that take what a program says |-----
 
-// What a call has checked with `user_ptr_ok`, or has no bytes: x86 doesn't
-// mind an odd address, nor any address for nothing, but a Rust slice or
-// reference made of one is undefined.
+// What a call has checked with `user_ptr_ok` (to write to it, with
+// `user_ptr_writable`), or has no bytes: x86 doesn't mind an odd address, nor
+// any address for nothing, but a Rust slice or reference made of one is
+// undefined.
 
 /// `n` of `T` at `src`, copied out.
 ///

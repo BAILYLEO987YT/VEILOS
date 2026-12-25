@@ -45,7 +45,7 @@ use nt_abi::{status, sys, NtStatus, CURRENT_PROCESS, CURRENT_THREAD, USER_SID};
 use spin::Mutex;
 
 use crate::arch::interrupts::syscall_stack_arg as stack;
-use crate::mm::memory::user_ptr_ok as ptr_ok;
+use crate::mm::memory::{user_ptr_ok as ptr_ok, user_ptr_writable as out_ok};
 use crate::nt::objects::{KernelObjectRef, HANDLE_NO_INHERIT};
 use crate::nt::process::object;
 use crate::sched::process::Process;
@@ -951,7 +951,7 @@ fn read_groups(p: u64) -> Result<Vec<(Sid, u32)>, NtStatus> {
 }
 
 fn write<T: Copy>(p: u64, v: T) -> Result<(), NtStatus> {
-    if !ptr_ok(p, core::mem::size_of::<T>()) {
+    if !out_ok(p, core::mem::size_of::<T>()) {
         return Err(status::ACCESS_VIOLATION);
     }
     unsafe { core::ptr::write_unaligned(p as *mut T, v) };
@@ -984,7 +984,7 @@ fn token_at(proc: &Process, h: u64, need: u32) -> Result<Arc<Token>, NtStatus> {
 }
 
 fn give(proc: &Process, t: Arc<Token>, access: u32, attributes: u32, out: u64) -> Result<(), NtStatus> {
-    if !ptr_ok(out, 8) {
+    if !out_ok(out, 8) {
         return Err(status::ACCESS_VIOLATION);
     }
     let access = if access & MAXIMUM_ALLOWED != 0 { Rights::TOKEN.all } else { Rights::TOKEN.map(access) };
@@ -1308,7 +1308,7 @@ fn query_security(proc: &Process, h: u64, info: u32, out: u64, length: usize) ->
     if length < b.len() {
         return Err(status::BUFFER_TOO_SMALL);
     }
-    if !ptr_ok(out, b.len()) {
+    if !out_ok(out, b.len()) {
         return Err(status::ACCESS_VIOLATION);
     }
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, b.len()) };
@@ -1520,7 +1520,7 @@ fn query(proc: &Process, h: u64, class: u32, out: u64, length: usize) -> Result<
     if length < a.data.len() || out == 0 {
         return Err(status::BUFFER_TOO_SMALL);
     }
-    if !ptr_ok(out, a.data.len()) {
+    if !out_ok(out, a.data.len()) {
         return Err(status::ACCESS_VIOLATION);
     }
     unsafe { core::ptr::copy_nonoverlapping(a.data.as_ptr(), out as *mut u8, a.data.len()) };

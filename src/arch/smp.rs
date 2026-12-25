@@ -335,9 +335,19 @@ pub fn enable_sse() {
         );
         core::arch::asm!("fninit", options(nostack, nomem));
     }
+    enable_write_protect();
     enable_xsave();
     enable_smep();
     enable_smap();
+}
+
+/// CR0.WP: the kernel can't write to a read-only page either. The bootloader
+/// turns it on for the first CPU alone, so on every other one a system call
+/// given an address in read-only memory wrote there, in pages every program
+/// shares (a DLL's code) too.
+fn enable_write_protect() {
+    use x86_64::registers::control::{Cr0, Cr0Flags};
+    unsafe { Cr0::update(|f| f.insert(Cr0Flags::WRITE_PROTECT)) };
 }
 
 /// SMAP is on (every CPU that has it turns it on in `enable_sse`).

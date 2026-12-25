@@ -55,6 +55,8 @@ IMP int CloseWindow(H);
 IMP int OpenIcon(H);
 IMP int ClipCursor(const int *);
 IMP int GetClipCursor(int *);
+IMP void *VirtualAlloc(void *, U64, U32, U32);
+IMP int VirtualProtect(void *, U64, U32, U32 *);
 IMP int GetSystemMetrics(int);
 IMP int RegisterTouchWindow(H, U32);
 IMP int UnregisterTouchWindow(H);
@@ -175,6 +177,20 @@ static void windows(void) {
     check("the pointer goes anywhere", GetClipCursor(r) && !r[0] && !r[1] && r[2] == GetSystemMetrics(78) && r[3] == GetSystemMetrics(79), r[2]);
     check("keep it in", ClipCursor(in) && GetClipCursor(r) && r[0] == 120 && r[1] == 130 && r[2] == 220 && r[3] == 240, r[0]);
     check("let it go", ClipCursor(0) && GetClipCursor(r) && !r[0] && r[2] == GetSystemMetrics(78), r[0]);
+    // Its answer goes where the program may write, or nowhere: two pages, of
+    // which the second may only be read.
+    U8 *pages = VirtualAlloc(0, 0x2000, 0x3000, 4); U32 was;
+    int *whole = (int *)(pages + 0x1000), *half = (int *)(pages + 0xFF8);
+    for (int i = 0; i < 4; i++) whole[i] = half[i] = 77;
+    VirtualProtect(whole, 0x1000, 2, &was);
+    SetLastError(0);
+    check("not to what's read-only", !GetClipCursor(whole) && GetLastError() == 998, GetLastError());
+    check("... nor half of it", !GetClipCursor(half) && GetLastError() == 998, GetLastError());
+    int kept = 1;
+    for (int i = 0; i < 4; i++) kept &= whole[i] == 77 && half[i] == 77;
+    check("... which is as it was", kept, whole[0]);
+    VirtualProtect(whole, 0x1000, 4, &was);
+    check("... and to it once it's writable", GetClipCursor(whole) && whole[2] == GetSystemMetrics(78), whole[2]);
     check("touch: not asked for", !IsTouchWindow(w, &flags) && !flags, flags);
     check("... asked for", RegisterTouchWindow(w, 2) && IsTouchWindow(w, &flags) && flags == 2, flags);
     check("... not so", !RegisterTouchWindow(w, 8) && GetLastError() == 87, GetLastError());

@@ -22,7 +22,7 @@ use spin::Mutex;
 use nt_abi::{kmt, status, NtStatus};
 
 use super::{ddi, note, wr, Ddi, ADAPTERS, STATUS_NOT_SUPPORTED};
-use crate::nt::file::ptr_ok;
+use crate::nt::file::{out_ok, ptr_ok};
 use crate::nt::ntos::ke;
 use crate::sched::process::Process;
 
@@ -111,7 +111,7 @@ pub(super) fn read_args(p: u64, len: usize) -> Option<Vec<u8>> {
 }
 
 pub(super) fn write_user(p: u64, data: &[u8]) -> bool {
-    if !ptr_ok(p, data.len()) {
+    if !out_ok(p, data.len()) {
         return false;
     }
     crate::arch::smp::user_access(|| unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len()) });
@@ -219,7 +219,7 @@ fn enum_adapters(pid: u32, p: u64, size: usize, num: usize, list: usize) -> NtSt
             write_user(p, &a);
             return status::BUFFER_TOO_SMALL;
         }
-        if !ptr_ok(out, found.len() * 0x14) {
+        if !out_ok(out, found.len() * 0x14) {
             return status::ACCESS_VIOLATION;
         }
         let mut infos = vec![0u8; found.len() * 0x14];
