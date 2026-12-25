@@ -570,6 +570,12 @@ kernel*: a function in a native module with a fixed shape,
     `veil_mesh_close(job)` calls a job off.
   - `veil_mesh_output(data, len)` exists only in a kernel's process: it
     appends to the output (up to 8 MiB; past that the job fails TOO_BIG).
+  - `veil_mesh_prepare(timeout_ms, uint32_t *ready)` (ABI 1.14) says work is
+    coming: it wakes the paired PCs asleep that work may wake, and waits for
+    them if asked to. Sharing never waits by itself: the job starts here at
+    once and a PC that wakes takes from what is left, since holding a job up
+    for 10 to 20 s only pays when it is much longer than that, which the app
+    knows and the system doesn't. Rust: `veil::mesh::prepare`.
   - A kernel is an export of the app's exe:
     `int32_t kernel(const uint8_t *input, uint64_t len, VeilMeshSink *sink)`,
     writing its output through `sink->write(sink->ctx, data, len)`. 0 means
@@ -697,8 +703,10 @@ kernel*: a function in a native module with a fixed shape,
     most; then work leaves it alone for 5 minutes.
   - A magic packet isn't signed: anyone on that cable's network can wake the
     PC, and nothing more.
-  - On the test PC waking took 19.5 s until it was heard (the link was back
-    after about 10), so a short job is over before it can help.
+  - On the test PC waking took 17 to 22 s until it was heard, so a short job
+    is over before it can help, unless the app waits (`veil_mesh_prepare`).
+    5 s of that was the other PC asking DHCP again, as its link drops when
+    the sleeping card changes speed; it now keeps the address it had made up.
 - *Policy*: `MESH SHARE ASK|ALL|OFF` (or the mesh manager), kept across
   restarts; until it's set, `MESH_OFFLOAD_POLICY` (default "ask"), whose
   "disabled" always holds. Under "off" nothing leaves. Under "all" every app

@@ -8,6 +8,7 @@
 //!   - an app's shared work would go to it (mesh_kernel::submit), if there
 //!     is enough of it: waking takes 5 to 10 s, so the work starts here, and
 //!     the pieces left when the PC is up go to it like to any other;
+//!   - an app says work is coming (veil_mesh_prepare), and may wait for it;
 //!   - a command names it (EXEC, DFSGET...), or MESH WAKE.
 //!
 //! Work wakes only a PC that sleeps by itself (MESH SLEEP set there): one
@@ -212,6 +213,19 @@ pub fn work_wanted(total_ms: u64, mut worth: impl FnMut(NodeId) -> bool) {
             start(s, "there is work for it");
         }
     }
+}
+
+/// Work is coming (veil_mesh_prepare): wake every PC that work may wake.
+pub fn work_coming() {
+    let t = now();
+    for s in ASLEEP.lock().iter_mut().filter(|s| s.for_work && s.since == 0 && t >= s.pause && s.caps & CAP_EXEC != 0) {
+        start(s, "work for it is coming");
+    }
+}
+
+/// How many PCs that take work were asked to wake and haven't yet.
+pub fn waking() -> usize {
+    ASLEEP.lock().iter().filter(|s| s.since != 0 && s.caps & CAP_EXEC != 0).count()
 }
 
 /// From the main loop: send the magic packets due, and give up on a PC that

@@ -331,8 +331,8 @@ struct Member {
     up: bool,
     /// Between `suspend_nic` and `resume_nic`: its registers aren't touched.
     asleep: bool,
-    /// The address it made up (link-local) before sleeping: used again as
-    /// soon as its link is back, while DHCP is asked.
+    /// The address it made up (link-local) before sleeping or losing its
+    /// link: used again as soon as the link is back, while DHCP is asked.
     before: Option<Net>,
 }
 
@@ -417,7 +417,9 @@ impl LogicalNic {
         m.lease = None;
         let was = m.net.take();
         self.changed |= was.is_some();
-        m.before = was.filter(|n| n.source == AddrSource::Fallback);
+        if let Some(n) = was.filter(|n| n.source == AddrSource::Fallback) {
+            m.before = Some(n);
+        }
         m.nic.resume()?;
         m.asleep = false;
         Ok(())
@@ -432,7 +434,14 @@ impl LogicalNic {
             if up != m.up {
                 m.up = up;
                 m.lease = None;
-                self.changed |= m.net.take().is_some();
+                let was = m.net.take();
+                self.changed |= was.is_some();
+                // A link that comes back (the PC at the other end went to
+                // sleep or woke) goes on with the address it had made up,
+                // while DHCP is asked again, rather than after waiting.
+                if let Some(n) = was.filter(|n| n.source == AddrSource::Fallback) {
+                    m.before = Some(n);
+                }
                 crate::serial_println!("[NET] logical NIC: member {} ({}) link {}", i, m.nic.kind(), if up { "up" } else { "down" });
             }
         }

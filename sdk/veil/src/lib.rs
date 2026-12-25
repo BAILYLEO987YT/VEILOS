@@ -128,6 +128,7 @@ pub mod ffi {
         pub fn veil_mesh_read(job: Handle, buf: *mut u8, len: u64) -> Status;
         pub fn veil_mesh_close(job: Handle) -> Status;
         pub fn veil_mesh_output(data: *const u8, len: u64) -> Status;
+        pub fn veil_mesh_prepare(timeout_ms: u64, ready: *mut u32) -> Status;
         pub fn veil_ui_open(spec: *const WindowSpec, out: *mut Handle) -> Status;
         pub fn veil_ui_close(window: Handle) -> Status;
         pub fn veil_ui_set(window: Handle, name: *const u8, name_len: u64, value: *const Value) -> Status;
@@ -945,6 +946,25 @@ pub mod mesh {
     pub struct Kernel {
         pub export: &'static str,
         pub entry: super::ffi::MeshKernelFn,
+    }
+
+    /// Work for paired nodes is coming: wakes those asleep and waits up to
+    /// `timeout_ms` for them (0: don't wait). Without the `mesh` ability or
+    /// the user's leave, no node is ready. Waking takes 10 to 20 s: call it
+    /// early, or only wait for work much longer than that.
+    pub fn prepare(timeout_ms: u64) -> Nodes {
+        let mut ready = 0;
+        let s = unsafe { super::ffi::veil_mesh_prepare(timeout_ms, &mut ready) };
+        Nodes { ready, waking: s == veil_abi::status::TIMEOUT }
+    }
+
+    /// What [`prepare`] found.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Nodes {
+        /// Nodes that can take work now.
+        pub ready: u32,
+        /// Others are still waking.
+        pub waking: bool,
     }
 
     /// What a kernel's export does: `f` on the input, its output to the

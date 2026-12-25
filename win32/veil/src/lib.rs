@@ -77,6 +77,7 @@ veil_stubs! {
     veil_mesh_read => MESH_READ;
     veil_mesh_close => MESH_CLOSE;
     veil_mesh_output => MESH_OUTPUT;
+    veil_mesh_prepare => MESH_PREPARE;
     veil_sys_version => SYS_VERSION;
     veil_sys_has => SYS_HAS;
     veil_sys_topology => SYS_TOPOLOGY;
