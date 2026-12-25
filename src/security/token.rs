@@ -16,7 +16,7 @@
 // these is *reduced*, and a process with one is *confined*:
 //
 //   - What it opens is checked against an access list: the object's own, where
-//     it keeps one (named objects, window stations, desktops, processes), or
+//     it keeps one (files, named objects, stations, desktops, processes, tokens), or
 //     what Windows would have there (`file_descriptor`, `key_descriptor`).
 //     This is on top of the account's own rules (security/access.rs), never
 //     instead of them.
@@ -524,6 +524,10 @@ pub fn start(process: &Process, given: Option<Arc<Token>>, parent: Option<&Proce
     };
     *process.security.lock() = parent.map_or_else(Token::for_user, effective).default_descriptor();
     process.confined.store(token.reduced(), Ordering::Release);
+    if let Some(c) = &token.container {
+        let how = if c.less { ", less privileged," } else { "" };
+        crate::serial_println!("[SANDBOX] pid {} is in container {}{} with {} capabilities", process.pid, sid_text(&c.sid), how, c.capabilities.len());
+    }
     *process.token.lock() = token;
 }
 

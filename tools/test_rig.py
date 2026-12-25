@@ -73,6 +73,9 @@ class Target:
     beside: tuple = ()
     # It did what it should when all of these are in what it logged.
     expect: tuple = ()
+    # And these are in the whole log, what the system says included, and not.
+    logged: tuple = ()
+    unwanted: tuple = ()
     # It doesn't end by itself: that's when it's done.
     stays: bool = False
     # On the way there, in order: (what it got to, what the log then says).
@@ -110,6 +113,9 @@ BROWSER_FLAGS += " --ipc-connection-timeout=120"
 CHROME_FLAGS = BROWSER_FLAGS + " --no-first-run --disable-component-update --disable-background-networking --disable-extensions"
 # With the sandbox: as people run it.
 SANDBOX_FLAGS = CHROME_FLAGS.replace("--no-sandbox ", "")
+# Its network process has a container then. When that doesn't start or ends,
+# Chrome says little, and goes on with one that nothing holds.
+CONTAINED = dict(logged=(r"\[SANDBOX\] pid \d+ is in container ",), unwanted=(r"Network service crashed",))
 # The rig's own site, and the one key it has.
 SITE = " --ignore-certificate-errors-spki-list={key} https://10.0.2.2:{port}"
 NODE_CHECKS = ("console.log", "jit", "wasm", "fs", "timer", "worker", "tcp", "pipe", "fork")
@@ -149,7 +155,7 @@ TARGETS = {
     "chrome-sandbox": Target(
         "the same with its sandbox (stage B6)",
         "/rig/chrome/chrome.exe", "--headless --dump-dom " + SANDBOX_FLAGS + " file:///C:/rig/page.html",
-        needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"<p id=\"p\">rig page 42</p>",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "),)),
     "chrome-renderer": Target(
         "what one of its sandboxed renderers can reach (win32/tests/w64)",
@@ -160,6 +166,13 @@ TARGETS = {
         "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + CHROME_FLAGS
         + SITE + "/type.html",
         needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
+        steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
+        files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
+    "chrome-sandbox-https": Target(
+        "the same with its sandbox (stage B6): the network process in its container gets the page",
+        "/rig/chrome/chrome.exe", "--headless --screenshot=C:\\home\\rig\\page.png --window-size=800,600 " + SANDBOX_FLAGS
+        + SITE + "/type.html",
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"rig type https: secure true, sum 42",), timeout=400,
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"rig type https")),
         files=("/home/rig/page.png",), check=lambda home: drawn(os.path.join(home, "page.png"))),
     "chrome-local": Target(
@@ -176,7 +189,7 @@ TARGETS = {
     "chrome-sandbox-window": Target(
         "the same with its sandbox (stage B6)",
         "/rig/chrome/chrome.exe", SANDBOX_FLAGS + " file:///C:/rig/window.html",
-        needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
+        **CONTAINED, needs="chrome", stdout=True, expect=(r"RIG went to #there", r"RIG hidden"), timeout=400, drive=lambda hands: use_chrome(hands),
         steps=(("chrome.dll loaded", r"\[MODULES\] chrome\.dll at "), ("the page loaded", r"RIG ready"), ("typing", r"RIG entered"),
                ("clicking", r"RIG went to"), ("scrolling", r"RIG scrolled to 0"), ("minimizing", r"RIG hidden"))),
     "chrome-daily": Target(
@@ -1030,6 +1043,8 @@ def judge(name, target, text, timed_out, stuck):
     if not target.expect:
         ok = "[AUTORUN] exit 0x0" in text and not panicked
     wrong = target.check(os.path.join(RIG, "runs", name)) if target.check else []
+    wrong += ["the log doesn't say " + e for e in target.logged if not re.search(e, text)]
+    wrong += ["the log says " + e for e in target.unwanted if re.search(e, text)]
     wrong += stuck
     ok = ok and not wrong and "\n[RIG] QEMU crashed: " not in text
 

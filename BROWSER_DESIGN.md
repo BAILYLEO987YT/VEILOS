@@ -87,6 +87,9 @@ Before B1. Since B3, none that `chrome.exe`, `chrome.dll` or `content_shell.exe`
 | 44 | **Done.** Each `LoadLibrary` put back the protection of every DLL's pages, not only the new one's, so what a program had made of its own with `VirtualProtect` was undone. | `chrome-daily`: Chrome's copy of a system call wasn't code any more once `advapi32.dll` had come in. `policy1.exe` | B6 |
 | 45 | **Done.** With its sandbox on, Chrome's window took the mouse and keyboard but stayed white: its GPU process, of low integrity by then, was refused every question about a window, since the user's desktop counted as medium. It's for low programs too now, as on Windows; what's typed into other programs' windows is kept from them. | The rig's `chrome-sandbox-window`; `desk1.exe` (`win32/tests/w65`, a target too, as the rig presses the keys) | B6 |
 | 46 | **Done.** Making a window that isn't shown took the keyboard away from the one in front. `OpenClipboard` worked for a program that may not have the clipboard, which then filled a copy of its own. | `desk1.exe` | B6 |
+| 48 | **Done.** No AppContainers: making a token for one failed, so Chrome ran its network process with no sandbox. | The rig's `chrome-sandbox`: "Network service crashed"; `box1.exe` (`win32/tests/w66`) | B6 |
+| 49 | **Done.** An access list couldn't be set on a file, and `NtSetSecurityObject` said it had been. | `chrome-sandbox`: "Failed to grant sandbox access"; `acl1.exe` (`win32/tests/w67`) | B6 |
+| 50 | **Done.** A token had no access list of its own: a process could always open its own token, and Chrome, which adds the container to the list, gave up. | `chrome-sandbox`: the network process was never started; `token1.exe` | B6 |
 
 ## Approach
 
@@ -122,6 +125,9 @@ What stands (B6, begun 2026-12-24), each part tested by trying to get past it fr
 | Part | What it does | Where |
 |---|---|---|
 | **Tokens** | Restricted tokens (SIDs that only deny, restricting SIDs), integrity levels, impersonation, and `AccessCheck`, decided as Windows does. A process with a reduced token is *confined*: files, the registry, named objects, processes, threads, pipes, sockets, the screen and the clipboard are checked against an access list, and only system calls that have been gone through are open to it. The rest are refused, VEILOS's older and native ones included | `security/token.rs`; `token1.exe` |
+| **AppContainers** | A program in one reaches what an access list opens to its container, to one of its capabilities or to every container, *and* to the user: Windows' own folders, and what it was given. Its named objects are apart from the user's, and it has the network only by capability (the internet, what's near, or none). A "less privileged" one isn't counted among every container | `security/token.rs`, `kernel32/src/container.rs`; `box1.exe` |
+| **Access lists on files** | A list or integrity label set on a file or folder is kept (`/etc/access.vdb`, twice, with a checksum), comes down to what's in it, moves with it, and holds every Windows program | `security/file_acl.rs`; `acl1.exe` |
+| **Access lists on tokens** | Who may open a token goes by its own list, for a process's own too | `security/token.rs`; `token1.exe` |
 | **Handles** | What a process's or thread's handle allows is what it was opened or duplicated for, for every program | `token::handle_rights` |
 | **The user's desktop** | A program of low integrity has windows there and sees where others are. It can't change or close them, send them anything, draw in them (but in those of a program that started it), have the clipboard, or read the keys unless its own window is in front. An untrusted one has nothing of it | `nt/winsta.rs`, `nt/user.rs`; `desk1.exe` |
 | **Jobs** | Memory for each process; other programs' windows, the clipboard, desktops | `nt/job.rs`; `job1.exe` |
@@ -129,19 +135,21 @@ What stands (B6, begun 2026-12-24), each part tested by trying to get past it fr
 | **DLL folders** | Which folders DLLs come from, for the program or one call | `exec/modules.rs`; `policy1.exe` |
 | **Stopped threads** | `SuspendThread`, `GetThreadContext`, `SetThreadContext`, `NtSuspendProcess` | `nt/suspend.rs`; `thread1.exe` |
 
-Stricter than Windows, on purpose: a program of lower integrity can't end one of higher (there, `PROCESS_TERMINATE` counts as executing).
+Stricter than Windows, on purpose: a program of lower integrity can't end one of higher (there, `PROCESS_TERMINATE` counts as executing). An object with no access list at all, and the user's desktop, are closed to AppContainers.
 
 What doesn't hold yet, or isn't there:
 
-- An access list on a file fails to be set, as before, so Chrome says it can't give its network process its folders. What a sandbox may do to a file goes by whose the file is.
+- Lists on files are for Windows programs. VEILOS's own (the terminal, the file manager, native apps) go by the account and `GRANT` as before. Neither shows the other's. A file's owner can't be set through Windows' calls, nor auditing; both say so.
+- If both copies of the lists are damaged, they're set aside and the user is told; files then go by whose they are.
 - Access lists given to named events, mutexes, semaphores and pipes as they're made are kept, but only confined processes are held to them. A job's and an existing object's aren't.
 - A registry key's handle doesn't say what it's for, so a confined process is checked at each use, more strictly than on Windows.
-- AppContainer tokens fail. Chrome says "Network service crashed", then runs its network process without a sandbox. Its renderers don't need one.
+- With the capability for what's near (`privateNetworkClientServer`), a container reaches this machine's own ports too. Windows closes those.
+- Chrome's network process has its container only if containers may read Chrome's folder. An installer sees to that, and so does the rig (`ACCESS` in `test_rig.py`), as `icacls /grant "*S-1-15-2-2:(OI)(CI)(RX)"` would; `C:\Program Files` begins that way. Where Chrome is unpacked anywhere else, it logs "Sandbox cannot access executable", then "Network service crashed", and runs that process with no sandbox, as it does on Windows.
 - What a program loads as it starts (its EXE's own imports) is its parent's choice: the signature policy counts from then on.
 - A section of an image can be made, handed over and loaded from, but not mapped as a view.
 - AVX's upper halves aren't in a thread's context (asking fails), nor hardware breakpoints.
 
-**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it, and in its own window (`chrome-sandbox-window`) everything `chrome-window` checks works. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. `chrome-renderer` starts a program with a renderer's own token, and it can't read, change, look at or delete the user's files, list their folder, read Chrome's profile or the page's file, open the browser or another program, run one, write to the registry or open a socket. (It has the token and the limits on system calls, not the renderer's mitigation policies: `policy1.exe` tests those.) Left: AppContainers, for its network process.
+**Where Chrome is without `--no-sandbox`** (the rig's `chrome-sandbox`, 2026-12-25): it loads a page, runs its script and prints it, and in its own window (`chrome-sandbox-window`) everything `chrome-window` checks works. Its renderers and its storage process run with reduced tokens, on a desktop of their own, in jobs, with their system calls patched and their policies on. `chrome-renderer` starts a program with a renderer's own token, and it can't read, change, look at or delete the user's files, list their folder, read Chrome's profile or the page's file, open the browser or another program, run one, write to the registry or open a socket. (It has the token and the limits on system calls, not the renderer's mitigation policies: `policy1.exe` tests those.) Its network process runs in an AppContainer with 9 capabilities, and gets a page over HTTPS from there (`chrome-sandbox-https`); all three targets fail if it isn't in one, or ends.
 
 ## Risks
 
@@ -173,12 +181,13 @@ It downloads the pinned builds the first time, about 720 MB. On 2026-12-22:
 | `chrome-sandbox` | (2026-12-25) `chrome` without `--no-sandbox`: the same, from sandboxed renderers. See "The sandbox" for what isn't yet |
 | `chrome-sandbox-window` | (2026-12-25) `chrome-window` with the sandbox: all of it |
 | `desk1` | (2026-12-25) What a low program may do on the user's desktop: passes |
+| `chrome-sandbox-https` | (2026-12-25) `chrome-https` with the sandbox: the network process fetches the page from its AppContainer |
 | `chrome-renderer` | (2026-12-25) What a renderer's token can reach of the user's: nothing. See "The sandbox" |
 | `chrome-local` | (2026-12-23) `--headless` load of a page from 127.0.0.1 |
 | `chrome` | `--headless --dump-dom` of a file: prints the page as its script left it, and exits with 0 |
 | `chrome-https` | `--headless --screenshot` of a page over HTTPS, from a server the rig starts. The picture is checked: a box, ink where each line is, and where the sans, serif and monospaced lines end. (Run once by hand against a real site, https://pypi.org: drawn correctly. The build machine's gateway re-signs traffic, so its certificate was allowed by key) |
 
-The Chrome targets take 1 to 4 minutes each; `--cpus 4` helps. Each logs what it goes without, among them: sandbox access lists on its profile folders and restricted tokens (B6), sound devices (B5), changes to the network and to the hosts file, the system proxy settings, and USB and touch devices.
+The Chrome targets take 1 to 4 minutes each; `--cpus 4` helps. Each logs what it goes without, among them: sound devices (B5), changes to the network and to the hosts file, the system proxy settings, and USB and touch devices.
 
 What a program's window still can't do, each failing and saying so: hot keys for the whole system (`RegisterHotKey`), input made up by a program (`SendInput`, which could press VEILOS's own buttons), touch and pens, a glass frame part of the way into a window, `RIDEV_NOLEGACY`, and hiding a window from screenshots. Only the program in front may move or hold the pointer.
 
