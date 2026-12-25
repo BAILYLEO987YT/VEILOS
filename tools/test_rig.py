@@ -693,7 +693,8 @@ def use_lock1(hands):
     """lock1.exe: every move is heard, however busy the program is, and at
     the very edge of where it keeps the pointer."""
     wrong = []
-    for how in ("by its messages", "by asking where the pointer is"):
+    for how in ("by its messages", "by asking where the pointer is",
+                "by its messages, asking too", "by asking at each message"):
         hands.wait(r"lock1: ready", 120)
         for _ in range(5):
             hands.by(-300, 40)
