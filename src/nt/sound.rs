@@ -1,8 +1,8 @@
 // -----| Sound streams for Win32 programs |-----
 //
 // VEIL_SOUND(op, a, b, c): what winmm.dll (waveOut, PlaySound),
-// mmdevapi.dll (WASAPI) and kernel32's Beep stand on. A stream is a handle object; closing its last
-// handle (or the process ending) takes it out of the mixer (audio.rs).
+// mmdevapi.dll (WASAPI), dsound.dll and kernel32's Beep stand on. A stream
+// is a handle object; closing its last handle (or the process ending) takes it out of the mixer (audio.rs).
 
 use alloc::sync::Arc;
 
@@ -120,20 +120,25 @@ pub fn call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
             status::SUCCESS
         }
         // Control: a = stream, b = what, c = value. 0 pause, 1 resume,
-        // 2 flush the queue, 3 volume (c = left | right << 16, 0-0xFFFF).
+        // 2 flush the queue, 3 volume (c = left | right << 16, 0-0xFFFF),
+        // 4 rate (c = 100-200,000 a second).
         3 => {
             let Some(s) = stream(proc, a) else { return status::INVALID_HANDLE };
-            crate::drivers::audio::with_stream(&s.0, |st| match b {
-                0 => st.paused = true,
-                1 => st.paused = false,
-                2 => st.flush(),
-                3 => {
-                    let g = |v: u64| -> i64 { let v = (v & 0xFFFF) as i64; if v == 0xFFFF { 0x10000 } else { v } };
-                    st.gain = [g(c), g(c >> 16)];
+            let ok = crate::drivers::audio::with_stream(&s.0, |st| {
+                match b {
+                    0 => st.paused = true,
+                    1 => st.paused = false,
+                    2 => st.flush(),
+                    3 => {
+                        let g = |v: u64| -> i64 { let v = (v & 0xFFFF) as i64; if v == 0xFFFF { 0x10000 } else { v } };
+                        st.gain = [g(c), g(c >> 16)];
+                    }
+                    4 => return u32::try_from(c).is_ok_and(|rate| st.set_rate(rate)),
+                    _ => return false,
                 }
-                _ => {}
+                true
             });
-            if b > 3 { status::INVALID_PARAMETER } else { status::SUCCESS }
+            if ok { status::SUCCESS } else { status::INVALID_PARAMETER }
         }
         // Device: a = SoundDevice* out.
         4 => {
