@@ -99,17 +99,26 @@ pub struct LaunchOptions {
     pub current_dir: Option<String>,
     /// Its environment block (default: the system's).
     pub environment: Option<Vec<u16>>,
+    /// "NAME=value"s added to the system's block (not to `environment`).
+    pub extra_env: Vec<String>,
     pub console: ConsoleChoice,
-    /// The objects its standard handles refer to (default: its console's).
-    pub std_objects: Option<[Option<crate::nt::objects::KernelObjectRef>; 3]>,
+    /// The objects its standard handles refer to, and the access each has to
+    /// its own (default: its console's).
+    pub std_objects: Option<[Option<(crate::nt::objects::KernelObjectRef, u32)>; 3]>,
     /// Its first thread waits for NtResumeThread.
     pub suspended: bool,
+    /// Its priority class (nt_abi::priority; 0: normal).
+    pub priority_class: u8,
     pub parent_pid: u32,
     /// The caller's handles, copied to the same values (bInheritHandles).
     pub inherited: Option<crate::nt::objects::HandleTable>,
     /// STARTUPINFO's dwFlags and lpReserved2 bytes, for GetStartupInfo.
     pub startup_flags: u32,
     pub runtime_data: Vec<u8>,
+    /// Its window station and desktop (default: what's on the screen).
+    pub place: Option<crate::nt::winsta::Place>,
+    /// Its place in a job (default: none).
+    pub job: spin::Mutex<crate::nt::job::Place>,
     /// Run a mesh kernel of this native module for another node
     /// (net/mesh_kernel.rs): no abilities, a memory budget, started at the
     /// kernel's export with its input instead of at the entry point.
@@ -123,6 +132,11 @@ pub struct LaunchOptions {
     /// follow. None: its parent's mode if the parent is held, else it
     /// follows the system's.
     pub mode: Option<crate::security::policy::PolicyMode>,
+    /// The token it runs with (security/token.rs). None: a copy of its
+    /// parent's.
+    pub token: Option<Arc<crate::security::token::Token>>,
+    /// The mitigation policies it starts with.
+    pub mitigations: crate::security::mitigation::Wanted,
 }
 
 /// Load `path` into a fresh address space with `options` and queue its
@@ -301,15 +315,14 @@ fn load_and_spawn_pe_inner(
     let proc_idx = PROC_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     
     // What the EXE reserves (SizeOfStackReserve; MSYS2 programs ask for 2 MiB),
-    // at least Windows' default 1 MiB, at most 64 MiB. The top 64 KiB is
-    // committed up front; the rest comes in as zero pages when touched.
+    // at least Windows' default 1 MiB, at most 64 MiB. It comes in as zero
+    // pages when touched.
     let reserve = {
         let opt = u32::from_le_bytes(data[0x3C..0x40].try_into().map_err(|_| "truncated PE")?) as usize + 24;
         let pe32plus = data.get(opt..opt + 2) == Some(&[0x0B, 0x02][..]);
         let r = if pe32plus { data.get(opt + 72..opt + 80).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0) } else { 0 };
         r.clamp(0x10_0000, 0x400_0000).next_multiple_of(0x1_0000)
     };
-    const COMMITTED_PAGES: u64 = 16;
     let stack_size = reserve;
     // A mesh kernel run's or a cell's image and stack come out of its
     // memory budget first (its .bss is in SizeOfImage).
@@ -327,14 +340,10 @@ fn load_and_spawn_pe_inner(
     }
     // Security Mode: a random place in the slot (aslr.rs).
     let stack_base = 0x7000_0000_0000 + (proc_idx * 0x1000_0000) + crate::mm::aslr::stack_offset(0x1000_0000, stack_size, performance);
-    crate::nt::demand::add_zero(stack_base, stack_size - COMMITTED_PAGES * 4096);
-
-    for i in (stack_size / 4096 - COMMITTED_PAGES)..stack_size / 4096 {
-        let page = Page::containing_address(VirtAddr::new(stack_base + (i as u64 * 4096)));
-        let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-        let frame = memory::allocate_frame().ok_or("No frames for stack")?;
-        memory::map_page(page, frame, stack_flags, mapper, frame_allocator);
-        mapped_pages.push(page.start_address().as_u64());
+    // The process itself comes later, and takes the range into its VAD then.
+    let mut stack = crate::nt::memory::VadSpace::new();
+    if !stack.record_stack(stack_base, stack_size as usize) {
+        return Err("No memory for stack");
     }
     let stack_top = stack_base + stack_size;
 
@@ -371,12 +380,12 @@ fn load_and_spawn_pe_inner(
     unsafe {
         // NULL return address at [launch_rsp] — the entry function will never
         // actually ret, but the slot must be accessible or the prolog faults.
-        *(launch_rsp as *mut u64) = 0;
+        (launch_rsp as *mut u64).write_unaligned(0);
         // Zero the shadow-space slots too so stale data can't confuse the CRT.
-        *((launch_rsp + 8)  as *mut u64) = 0;
-        *((launch_rsp + 16) as *mut u64) = 0;
-        *((launch_rsp + 24) as *mut u64) = 0;
-        *((launch_rsp + 32) as *mut u64) = 0;
+        ((launch_rsp + 8)  as *mut u64).write_unaligned(0);
+        ((launch_rsp + 16) as *mut u64).write_unaligned(0);
+        ((launch_rsp + 24) as *mut u64).write_unaligned(0);
+        ((launch_rsp + 32) as *mut u64).write_unaligned(0);
     }
     crate::trace_println!(
         "[LOADER] Stack: base={:#X} top={:#X} launch_rsp={:#X} (ABI-adjusted, -40 bytes)",
@@ -459,6 +468,11 @@ fn load_and_spawn_pe_inner(
     // Security Mode: the parent's capabilities, or the signed-in user's (security/mode.rs).
     *process_inner.capabilities.lock() = crate::security::mode::caps_for_new(options.parent_pid);
     process_inner.uid.store(crate::security::access::uid_for_new(options.parent_pid), core::sync::atomic::Ordering::Relaxed);
+    {
+        let parent = (options.parent_pid != 0).then(|| PROCESSOR.lock().find(options.parent_pid)).flatten();
+        crate::security::token::start(&process_inner, options.token.clone(), parent.as_deref());
+        options.mitigations.apply(&process_inner);
+    }
     if options.kernel.is_some() {
         // A mesh kernel run is nobody's: no user here asked for it, and it
         // holds no capability (its abilities are none as well).
@@ -472,8 +486,10 @@ fn load_and_spawn_pe_inner(
             .then(|| PROCESSOR.lock().find(options.parent_pid))
             .flatten()
             .map(|p| p.vad.lock().bottom_up_offset());
-        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance);
-        process_inner.vad.lock().set_bottom_up(offset);
+        let offset = crate::mm::aslr::bottom_up_offset(parent, crate::mm::aslr::high_entropy(&data), performance && !options.mitigations.random_places());
+        let mut vad = process_inner.vad.lock();
+        *vad = stack;
+        vad.set_bottom_up(offset);
     }
     crate::security::mode::audit_start(options.parent_pid, pid, &alloc::format!("starts pid {} ({})", pid, path));
     process_inner.stack_base = stack_base;
@@ -571,7 +587,6 @@ fn load_and_spawn_pe_inner(
     {
         let mut vad = process.vad.lock();
         vad.record_image(teb_base, (ENV_PAGES * 0x1000) as usize);
-        vad.record_image(stack_base, stack_size as usize);
     }
 
     // -----| TEB |-----
@@ -595,32 +610,32 @@ fn load_and_spawn_pe_inner(
     unsafe {
         use nt_abi::layout::*;
         let p = peb_base as *mut u8;
-        *(p.add(0x08) as *mut u64) = u64::MAX;          // Mutant
+        (p.add(0x08) as *mut u64).write_unaligned(u64::MAX);          // Mutant
         // FastPebLock: a CRITICAL_SECTION (kernel32's layout) in the PEB's own
         // page, past the PEB. Programs lock it to change the current
         // directory in the process parameters (Cygwin does).
         let lock = peb_base + 0xF00;
         core::ptr::write_bytes(lock as *mut u8, 0, 40);
-        *((lock + 8) as *mut i32) = -1;                  // LockCount
-        *(p.add(0x38) as *mut u64) = lock;
-        *(p.add(PEB_IMAGE_BASE) as *mut u64) = mapped_image_base;
-        *(p.add(PEB_LDR) as *mut u64) = ldr_base;
-        *(p.add(PEB_PROCESS_PARAMETERS) as *mut u64) = params_base;
-        *(p.add(0x118) as *mut u32) = 10;              // OSMajorVersion
-        *(p.add(0x11C) as *mut u32) = 0;               // OSMinorVersion
-        *(p.add(0x120) as *mut u16) = 19041;           // OSBuildNumber
-        *(p.add(0x122) as *mut u16) = 2;               // OSPlatformId = VER_PLATFORM_WIN32_NT
-        *(p.add(0xB8) as *mut u32) = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed); // NumberOfProcessors
+        ((lock + 8) as *mut i32).write_unaligned(-1);                  // LockCount
+        (p.add(0x38) as *mut u64).write_unaligned(lock);
+        (p.add(PEB_IMAGE_BASE) as *mut u64).write_unaligned(mapped_image_base);
+        (p.add(PEB_LDR) as *mut u64).write_unaligned(ldr_base);
+        (p.add(PEB_PROCESS_PARAMETERS) as *mut u64).write_unaligned(params_base);
+        (p.add(0x118) as *mut u32).write_unaligned(10);              // OSMajorVersion
+        (p.add(0x11C) as *mut u32).write_unaligned(0);               // OSMinorVersion
+        (p.add(0x120) as *mut u16).write_unaligned(19041);           // OSBuildNumber
+        (p.add(0x122) as *mut u16).write_unaligned(2);               // OSPlatformId = VER_PLATFORM_WIN32_NT
+        (p.add(0xB8) as *mut u32).write_unaligned(crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed)); // NumberOfProcessors
         // ImageSubsystem and its version, from the optional header: cmd.exe
         // reads a child's to decide whether to wait for it (not for GUI ones).
         let img = mapped_image_base;
         if crate::mm::memory::user_ptr_ok(img, 0x40) {
-            let nt = img + *((img + 0x3C) as *const u32) as u64;
+            let nt = img + ((img + 0x3C) as *const u32).read_unaligned() as u64;
             let opt = nt + 0x18;
             if crate::mm::memory::user_ptr_ok(opt, 0x48) {
-                *(p.add(0x128) as *mut u32) = *((opt + 0x44) as *const u16) as u32; // ImageSubsystem
-                *(p.add(0x12C) as *mut u32) = *((opt + 0x30) as *const u16) as u32; // ImageSubsystemMajorVersion
-                *(p.add(0x130) as *mut u32) = *((opt + 0x32) as *const u16) as u32; // ImageSubsystemMinorVersion
+                (p.add(0x128) as *mut u32).write_unaligned(((opt + 0x44) as *const u16).read_unaligned() as u32); // ImageSubsystem
+                (p.add(0x12C) as *mut u32).write_unaligned(((opt + 0x30) as *const u16).read_unaligned() as u32); // ImageSubsystemMajorVersion
+                (p.add(0x130) as *mut u32).write_unaligned(((opt + 0x32) as *const u16).read_unaligned() as u32); // ImageSubsystemMinorVersion
             }
         }
     }
@@ -628,11 +643,11 @@ fn load_and_spawn_pe_inner(
     // -----| PEB_LDR_DATA |----- (modules.rs fills the lists)
     unsafe {
         let l = ldr_base as *mut u8;
-        *(l.add(0x00) as *mut u32) = 0x58;
-        *(l.add(0x04) as *mut u32) = 1;
+        (l.add(0x00) as *mut u32).write_unaligned(0x58);
+        (l.add(0x04) as *mut u32).write_unaligned(1);
         for head in [0x10usize, 0x20, 0x30] {
-            *(l.add(head) as *mut u64) = ldr_base + head as u64;
-            *(l.add(head + 8) as *mut u64) = ldr_base + head as u64;
+            (l.add(head) as *mut u64).write_unaligned(ldr_base + head as u64);
+            (l.add(head + 8) as *mut u64).write_unaligned(ldr_base + head as u64);
         }
     }
 
@@ -660,35 +675,38 @@ fn load_and_spawn_pe_inner(
     unsafe {
         use nt_abi::layout::*;
         let pp = params_base as *mut u8;
-        *(pp.add(0x00) as *mut u32) = PARAMS_SIZE as u32; // MaximumLength
-        *(pp.add(0x04) as *mut u32) = PARAMS_SIZE as u32; // Length
-        *(pp.add(0x08) as *mut u32) = 1;                  // Flags: PROCESS_PARAMETERS_NORMALIZED
+        (pp.add(0x00) as *mut u32).write_unaligned(PARAMS_SIZE as u32); // MaximumLength
+        (pp.add(0x04) as *mut u32).write_unaligned(PARAMS_SIZE as u32); // Length
+        (pp.add(0x08) as *mut u32).write_unaligned(1);                  // Flags: PROCESS_PARAMETERS_NORMALIZED
         let mut next = params_base + PARAMS_SIZE as u64;
         // A UNICODE_STRING at `field` holding `text`, with room for `capacity` units.
         let mut put = |field: usize, text: &str, capacity: usize| {
             let units: Vec<u16> = text.encode_utf16().collect();
             let cap = capacity.max(units.len() + 1);
             core::ptr::copy_nonoverlapping(units.as_ptr(), next as *mut u16, units.len());
-            *(pp.add(field) as *mut u16) = (units.len() * 2) as u16;
-            *(pp.add(field + 2) as *mut u16) = (cap * 2) as u16;
-            *(pp.add(field + 8) as *mut u64) = next;
+            (pp.add(field) as *mut u16).write_unaligned((units.len() * 2) as u16);
+            (pp.add(field + 2) as *mut u16).write_unaligned((cap * 2) as u16);
+            (pp.add(field + 8) as *mut u64).write_unaligned(next);
             next += (cap as u64 * 2 + 15) & !15;
         };
         put(PARAMS_CURRENT_DIRECTORY, &exe_dir, 261);
         put(PARAMS_IMAGE_PATH_NAME, &dos_path, 0);
         core::ptr::copy_nonoverlapping(line_units.as_ptr(), line_base as *mut u16, line_units.len());
-        *(pp.add(PARAMS_COMMAND_LINE) as *mut u16) = (line_units.len() * 2) as u16;
-        *(pp.add(PARAMS_COMMAND_LINE + 2) as *mut u16) = ((line_units.len() + 1) * 2) as u16;
-        *(pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64) = line_base;
+        (pp.add(PARAMS_COMMAND_LINE) as *mut u16).write_unaligned((line_units.len() * 2) as u16);
+        (pp.add(PARAMS_COMMAND_LINE + 2) as *mut u16).write_unaligned(((line_units.len() + 1) * 2) as u16);
+        (pp.add(PARAMS_COMMAND_LINE + 8) as *mut u64).write_unaligned(line_base);
 
         // Environment: "NAME=value\0" ... "\0".
+        let (user, home) = crate::nt::ipc::profile_of(process.uid.load(core::sync::atomic::Ordering::Relaxed));
         let cpus = crate::arch::smp::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
         let vars = [
             String::from("ALLUSERSPROFILE=C:\\ProgramData"),
+            alloc::format!("APPDATA={}\\AppData\\Roaming", home),
             String::from("COMPUTERNAME=VEILOS"),
             String::from("ComSpec=C:\\cmd.exe"),
             String::from("HOMEDRIVE=C:"),
-            String::from("HOMEPATH=\\home"),
+            alloc::format!("HOMEPATH={}", &home[2..]),
+            alloc::format!("LOCALAPPDATA={}\\AppData\\Local", home),
             alloc::format!("NUMBER_OF_PROCESSORS={}", cpus),
             String::from("OS=Windows_NT"),
             String::from("Path=C:\\SYSTEM;C:\\"),
@@ -699,8 +717,8 @@ fn load_and_spawn_pe_inner(
             String::from("SystemRoot=C:\\"),
             String::from("TEMP=C:\\tmp"),
             String::from("TMP=C:\\tmp"),
-            String::from("USERNAME=user"),
-            String::from("USERPROFILE=C:\\home"),
+            alloc::format!("USERNAME={}", user),
+            alloc::format!("USERPROFILE={}", home),
             String::from("windir=C:\\"),
         ];
         let mut at = env_base as *mut u16;
@@ -708,8 +726,8 @@ fn load_and_spawn_pe_inner(
             let n = block.len();
             core::ptr::copy_nonoverlapping(block.as_ptr(), at, n);
             at = at.add(n);
-            *at = 0;
-            *at.add(1) = 0;
+            at.write_unaligned(0);
+            at.add(1).write_unaligned(0);
         } else {
             // TEMP and USERPROFILE name folders: they have to be there
             // (Cygwin mounts /tmp on TEMP). Already there is fine.
@@ -718,19 +736,19 @@ fn load_and_spawn_pe_inner(
                     let _ = crate::fs::vfs::VFS.create_dir(dir);
                 }
             }
-            for v in vars.iter() {
+            for v in vars.iter().chain(&options.extra_env) {
                 for u in v.encode_utf16() {
-                    *at = u;
+                    at.write_unaligned(u);
                     at = at.add(1);
                 }
-                *at = 0;
+                at.write_unaligned(0);
                 at = at.add(1);
             }
-            *at = 0;
+            at.write_unaligned(0);
             at = at.add(1);
         }
-        *(pp.add(PARAMS_ENVIRONMENT) as *mut u64) = env_base;
-        *(pp.add(PARAMS_ENVIRONMENT_SIZE) as *mut u64) = at as u64 - env_base;
+        (pp.add(PARAMS_ENVIRONMENT) as *mut u64).write_unaligned(env_base);
+        (pp.add(PARAMS_ENVIRONMENT_SIZE) as *mut u64).write_unaligned(at as u64 - env_base);
     }
 
     // Inherited handles first, so they keep their values.
@@ -740,16 +758,16 @@ fn load_and_spawn_pe_inner(
     unsafe {
         use nt_abi::layout::{PARAMS_RUNTIME_DATA, PARAMS_WINDOW_FLAGS};
         let pp = params_base as *mut u8;
-        *(pp.add(PARAMS_WINDOW_FLAGS) as *mut u32) = options.startup_flags;
+        (pp.add(PARAMS_WINDOW_FLAGS) as *mut u32).write_unaligned(options.startup_flags);
         // lpReserved2 goes in the params page's spare room, past the strings
         // (the page's last 1 KiB).
         let n = options.runtime_data.len().min(1024);
         if n > 0 {
             let at = params_base + 0x1000 - 1024;
             core::ptr::copy_nonoverlapping(options.runtime_data.as_ptr(), at as *mut u8, n);
-            *(pp.add(PARAMS_RUNTIME_DATA) as *mut u16) = n as u16;
-            *(pp.add(PARAMS_RUNTIME_DATA + 2) as *mut u16) = n as u16;
-            *(pp.add(PARAMS_RUNTIME_DATA + 8) as *mut u64) = at;
+            (pp.add(PARAMS_RUNTIME_DATA) as *mut u16).write_unaligned(n as u16);
+            (pp.add(PARAMS_RUNTIME_DATA + 2) as *mut u16).write_unaligned(n as u16);
+            (pp.add(PARAMS_RUNTIME_DATA + 8) as *mut u64).write_unaligned(at);
         }
     }
 
@@ -763,12 +781,12 @@ fn load_and_spawn_pe_inner(
             let object = match (&options.std_objects, &process.console) {
                 (Some(objects), _) => objects[i].clone(),
                 // Input: the console; output and errors: its active screen buffer.
-                (None, Some(console)) if i == 0 => Some(crate::nt::objects::KernelObjectRef::Console(console.clone())),
-                (None, Some(console)) => Some(crate::nt::objects::KernelObjectRef::ConsoleBuffer(console.active())),
+                (None, Some(console)) if i == 0 => Some((crate::nt::objects::KernelObjectRef::Console(console.clone()), 0x001F_01FF)),
+                (None, Some(console)) => Some((crate::nt::objects::KernelObjectRef::ConsoleBuffer(console.active()), 0x001F_01FF)),
                 (None, None) => None,
             };
-            let h = object.map_or(0, |o| handles.allocate_ref(o, 0x001F_01FF, 0));
-            unsafe { *((params_base as usize + offset) as *mut u64) = h as u64 };
+            let h = object.map_or(0, |(o, access)| handles.allocate_ref(o, access, 0));
+            unsafe { ((params_base as usize + offset) as *mut u64).write_unaligned(h as u64) };
         }
     }
 
@@ -867,11 +885,11 @@ fn load_and_spawn_pe_inner(
     unsafe {
         let d = argv_data_base as *mut u8;
         // offset 0x00: argc = 1
-        *(d.add(0x00) as *mut i32) = 1;
+        (d.add(0x00) as *mut i32).write_unaligned(1);
         // offset 0x08: argv[0] → pointer to the string at offset 0x20
-        *(d.add(0x08) as *mut u64) = argv_data_base + 0x20;
+        (d.add(0x08) as *mut u64).write_unaligned(argv_data_base + 0x20);
         // offset 0x10: argv[1] = NULL (terminator)
-        *(d.add(0x10) as *mut u64) = 0;
+        (d.add(0x10) as *mut u64).write_unaligned(0);
         // offset 0x20: "VEILAPP\0"
         let name = b"VEILAPP\0";
         core::ptr::copy_nonoverlapping(name.as_ptr(), d.add(0x20), name.len());
@@ -952,9 +970,10 @@ fn load_and_spawn_pe_inner(
         if let Some(sink) = kernel_sink {
             let write = linker.module_export(&mut mem, veil_abi::DLL_NAME, veil_abi::MESH_OUTPUT_EXPORT)
                 .ok_or("this node's veil.dll can't take a mesh kernel's output (it's older than the kernel)")?;
-            unsafe { *(sink as *mut veil_abi::MeshSink) = veil_abi::MeshSink { write, ctx: 0 } };
+            unsafe { (sink as *mut veil_abi::MeshSink).write_unaligned(veil_abi::MeshSink { write, ctx: 0 }) };
         }
     }
+    *process.place.lock() = options.place.clone();
     // Its first thread (its stack and TEB belong to the process).
     process.threads.lock().push(Arc::new(crate::nt::process::ThreadObj::new(
         pid,
@@ -984,9 +1003,8 @@ fn load_and_spawn_pe_inner(
             PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
             false,
         );
-        unsafe { *(at as *mut veil_abi::CellStart) = c.start_block(view) };
+        unsafe { (at as *mut veil_abi::CellStart).write_unaligned(c.start_block(view)) };
     }
-    *process.unresolved_imports.lock() = linker.unresolved.iter().map(|n| (n.clone(), false)).collect();
     // Kept for LoadLibrary / GetProcAddress.
     *process.linker.lock() = Some(linker);
 
@@ -1007,6 +1025,11 @@ fn load_and_spawn_pe_inner(
 
     // 8. Spawn the Process Execution Task onto the Async Executor.
     crate::trace_println!("[LOADER] Spawning Execution Fiber for Pid={}...", pid);
+    if options.priority_class != 0 {
+        process.priority_class.store(options.priority_class, core::sync::atomic::Ordering::Relaxed);
+    }
+    // In its job before it runs a thing.
+    core::mem::take(&mut *options.job.lock()).take(&process);
     if !options.suspended {
         process.live_threads.store(1, core::sync::atomic::Ordering::Release);
         crate::userland::vnr::spawn_fiber(process_execution_task(process.clone(), teb_base));
@@ -1224,6 +1247,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
     if process.is_alive() {
         process.terminate(0);
     }
+    crate::nt::job::count_time(process);
     // Its CPU-time slot goes back (the Task Manager's figures).
     crate::sched::kthread::forget_cpu_time(process.pid);
     // A drag it started is over (nt::clip).
@@ -1249,6 +1273,7 @@ pub fn on_process_exit(process: &Arc<Process>) {
 
     crate::nt::user::process_exited(process.pid);
     crate::nt::registry::process_exited(process.pid as u32);
+    crate::nt::winsta::process_exited(process);
     crate::nt::dxgk::kmt::process_exited(process.pid as u32, process.exit_code.try_lock().and_then(|c| *c));
 
     // The adaptive scheduler learns from the session that started at launch
@@ -1270,38 +1295,27 @@ pub fn on_process_exit(process: &Arc<Process>) {
     }
     // A native app's files (native/file.rs) are closed and written back.
     process.subsystem.on_exit(process);
-    match process.handles.try_lock() {
-        Some(mut h) => { h.close_all(); }
-        None => crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid),
+    // Its unfinished I/O first: none of it ends in its memory from here on.
+    process.io.close();
+    let handles = process.handles.try_lock().map(|mut h| h.take_all());
+    if handles.is_none() {
+        crate::trace_println!("[EXIT] pid {}: handle table busy, handles left open", process.pid);
     }
+    drop(handles);
     if let Some(mut vad) = process.vad.try_lock() { vad.release_all(); }
     process.linker.lock().take();
 
-    // 5. Re-focus the boot terminal so keyboard/mouse input is routed to a
-    //    live kernel window rather than landing on the Settings window
-    //    (not for a process nobody saw: a mesh kernel run).
-    // Not while another program's password is being typed
-    // (security/secure_input.rs).
-    let term_vid = if process.subsystem.is_background() || !crate::security::secure_input::may_take_focus(process.pid) { 0 } else {
-        crate::userland::apps::TERMINAL_POOL[0].try_lock()
-            .map(|t| t.window_id)
-            .unwrap_or(0)
-    };
-    if term_vid != 0 {
-        if let Some(mut wm) = crate::gui::desktop::DESKTOP_WM.try_lock() {
-            if wm.windows.iter().any(|w| w.id == term_vid) {
-                wm.focus(term_vid);
-            }
-        }
-    }
+    // The keyboard stays where it is. If a window of this program had it, it
+    // went to the topmost one left when that window was closed (above); if
+    // not, somebody is typing in another program.
 
-    // 6. Release the address space.  reap_zombies() will also run, but doing
+    // 5. Release the address space.  reap_zombies() will also run, but doing
     //    it here means the frames are back on the free list immediately —
     //    relaunching the same EXE no longer has to wait up to a second for
     //    the reaper, and no longer collides with its own stale mapping.
     release_process_memory(process);
 
-    // 7. Drop the page tables. release_process_memory needed them active; now
+    // 6. Drop the page tables. release_process_memory needed them active; now
     //    move this CPU (and this thread's record) back to the kernel's tables.
     crate::sched::kthread::set_current_cr3(0);
     crate::mm::address_space::activate(0);
@@ -1409,6 +1423,8 @@ pub unsafe fn return_from_usermode() -> ! {
     // Never its last reference: the thread's start routine holds another
     // until it has run thread_stopped.
     drop(unsafe { (*user).syscall_proc.take() });
+    // Nobody looks for its registers on this stack from now on.
+    crate::nt::suspend::gone(user);
     if crate::sched::kthread::current_pid() == 0 || !unsafe { (*user).jump_valid } {
         // Nothing to return to.  Jumping would be worse than stopping.
         crate::trace_println!(
@@ -1578,12 +1594,17 @@ pub unsafe fn launch_into_usermode(entry: u64, stack_top: u64, teb_base: u64) {
 /// Enter ring 3 at `entry` with RSP `stack_top`, GS_BASE `teb_base`, and
 /// RCX/RDX/R8 holding the first three arguments.
 pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u64, arg0: u64, arg1: u64, arg2: u64) {
+    unsafe { launch_with_registers(&crate::nt::suspend::Registers::at(entry, stack_top, [arg0, arg1, arg2]), teb_base) }
+}
+
+/// Enter ring 3 with these registers and GS_BASE `teb_base`.
+pub unsafe fn launch_with_registers(registers: &crate::nt::suspend::Registers, teb_base: u64) {
     unsafe {
-    let sel = crate::arch::gdt::get_selectors();
-    let ucs = sel.user_code_selector.0 as u64;
-    let uds = sel.user_data_selector.0 as u64;
+    let uds = crate::arch::gdt::get_selectors().user_data_selector.0 as u64;
     let user = crate::sched::kthread::current_user();
     let ctx_ptr = (*user).jump.as_mut_ptr();
+    // Popped from the stack below: a copy of its own, in this frame.
+    let registers = registers.clone();
 
     // Syscalls and interrupts from ring 3 enter on this thread's own stack,
     // below this frame (which the long jump returns to).
@@ -1601,8 +1622,8 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
     crate::arch::smp::reset_kernel_gs_base();
 
     crate::trace_println!(
-        "[LOADER] iretq   entry={:#X}  rsp={:#X}  CS={:#X}  DS={:#X}  gs.base={:#X}",
-        entry, stack_top, ucs, uds, teb_base
+        "[LOADER] iretq   entry={:#X}  rsp={:#X}  gs.base={:#X}",
+        registers.trap.rip, registers.trap.rsp, teb_base
     );
     core::arch::asm!(
         "mov [rdi + 0], rbx",
@@ -1614,36 +1635,30 @@ pub unsafe fn launch_into_usermode_with(entry: u64, stack_top: u64, teb_base: u6
         "mov [rdi + 48], rsp",
         "lea rax, [rip + 2f]",
         "mov [rdi + 56], rax",
-        
+
         "mov ds, si",
         "mov es, si",
         "mov gs, si",
-        
+
         "mov ecx, 0xC0000101",
         "mov eax, r14d",
         "mov rdx, r14",
         "shr rdx, 32",
         "wrmsr",
-        // The entry point's first three arguments (r8 is already the third).
-        "mov rcx, r12",
-        "mov rdx, r13",
 
-        "push rsi",
-        "push r10",
-        "push 0x202",
-        "push r9",
-        "push r11",
+        // As exception::common_entry's way back.
+        "mov rsp, r15",
+        "fxrstor [rsp]",
+        "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+        "add rsp, 16",
         "iretq",
         "2:",
         in("rdi") ctx_ptr,
         in("rsi") uds,
-        in("r8") arg2,
-        in("r9") ucs,
-        in("r10") stack_top,
-        in("r11") entry,
         in("r14") teb_base,
-        in("r12") arg0,
-        in("r13") arg1,
+        in("r15") &registers,
         out("rax") _,
         out("rcx") _,
         out("rdx") _,

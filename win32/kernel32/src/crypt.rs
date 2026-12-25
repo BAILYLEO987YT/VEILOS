@@ -13,6 +13,14 @@ const ERROR_MORE_DATA: u32 = 234;
 /// Any non-zero value: a provider holds nothing.
 const PROVIDER: Handle = 0x5645_494C;
 
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Hash::new(true);
+    h.update(data);
+    let mut out = [0u8; 32];
+    h.digest(&mut out);
+    out
+}
+
 struct Hash {
     sha256: bool,
     state: [u32; 8],

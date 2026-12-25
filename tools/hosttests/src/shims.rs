@@ -31,6 +31,7 @@ pub fn log(a: core::fmt::Arguments) {
 }
 
 pub mod arch {
+    pub use crate::usercopy;
     pub mod smp {
         pub static CPU_ONLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         pub fn cpu_index() -> usize {
@@ -139,6 +140,10 @@ pub mod mm {
         pub fn get_phys_mem_offset() -> PhysOffset {
             PhysOffset
         }
+        /// The callers here pass their own buffers.
+        pub fn user_ptr_ok(p: u64, len: usize) -> bool {
+            p != 0 && len != 0
+        }
         pub struct DmaRegion;
         impl DmaRegion {
             pub fn new(_bytes: usize) -> Option<Self> {
@@ -167,6 +172,17 @@ pub mod nt {
         }
     }
     pub use crate::kernel::{ntos, registry};
+    // Nobody watches a folder here.
+    pub mod watch {
+        pub const ADDED: u32 = 1;
+        pub const REMOVED: u32 = 2;
+        pub const SIZE: u32 = 0x08;
+        pub const LAST_WRITE: u32 = 0x10;
+        pub fn any() -> bool { false }
+        pub fn named(_: u32, _: &str, _: bool) {}
+        pub fn modified(_: &str, _: u32) {}
+        pub fn renamed(_: &str, _: &str, _: bool) {}
+    }
 }
 
 pub mod sched {

@@ -48,7 +48,7 @@ fn registry_as_deep_as_it_goes() {
     for levels in [100, 500, 8000] {
         let name: Vec<u16> = "a\\".repeat(levels).encode_utf16().collect();
         let mut c = nt_abi::reg::RegCall { op: nt_abi::reg::CREATE, key: 0x8000_0002, name: name.as_ptr() as u64, name_len: name.len() as u32, ..Default::default() };
-        if registry::call(1, &raw mut c as u64) == 0 {
+        if registry::call(1, &raw mut c as u64, &|_, _| true) == 0 {
             deep = levels;
         }
     }

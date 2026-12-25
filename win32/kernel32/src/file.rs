@@ -18,7 +18,12 @@ const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-const SYNCHRONIZE: u32 = 0x0010_0000;
+/// What CreateFile adds to the access asked for: SYNCHRONIZE and
+/// FILE_READ_ATTRIBUTES.
+const ALWAYS: u32 = 0x0010_0080;
+/// FILE_SHARE_READ, WRITE and DELETE: what the functions here that open a file
+/// themselves let others do meanwhile.
+const SHARE_ALL: u32 = 7;
 
 fn is_sep(u: u16) -> bool {
     u == b'\\' as u16 || u == b'/' as u16
@@ -106,13 +111,23 @@ fn with_name<R>(name: &[u16], f: impl FnOnce(&ObjectAttributes) -> R) -> R {
     f(&oa)
 }
 
+/// NtOpenFile on a DOS path, a file's or a folder's, with just this access.
+pub(crate) fn open_exactly(name: &[u16], access: u32) -> Result<Handle, NtStatus> {
+    with_name(name, |oa| {
+        let mut h: Handle = 0;
+        let mut iosb = IoStatusBlock::default();
+        let s = unsafe { crate::NtCreateFile(&mut h, access, oa, &mut iosb, core::ptr::null(), 0, SHARE_ALL, nf::OPEN, 0, 0, 0) };
+        if status::is_success(s) { Ok(h) } else { Err(s) }
+    })
+}
+
 /// NtCreateFile on a DOS path: (handle, IO_STATUS_BLOCK.Information).
-fn open(name: &[u16], access: u32, disposition: u32, options: u32) -> Result<(Handle, u64), NtStatus> {
+fn open(name: &[u16], access: u32, share: u32, disposition: u32, options: u32) -> Result<(Handle, u64), NtStatus> {
     with_name(name, |oa| {
         let mut h: Handle = 0;
         let mut iosb = IoStatusBlock::default();
         let s = unsafe {
-            crate::NtCreateFile(&mut h, access | SYNCHRONIZE, oa, &mut iosb, core::ptr::null(), 0, 7, disposition, options, 0, 0)
+            crate::NtCreateFile(&mut h, access | ALWAYS, oa, &mut iosb, core::ptr::null(), 0, share, disposition, options, 0, 0)
         };
         if status::is_success(s) { Ok((h, iosb.information)) } else { Err(s) }
     })
@@ -141,7 +156,7 @@ pub fn rename_handle(h: Handle, to: &[u16], replace: bool) -> NtStatus {
 
 /// Move what's at `from` (a file or directory) to `to`.
 pub fn rename_path(from: &[u16], to: &[u16], replace: bool) -> NtStatus {
-    match open(from, nf::DELETE, nf::OPEN, 0) {
+    match open(from, nf::DELETE, SHARE_ALL, nf::OPEN, 0) {
         Ok((h, _)) => {
             let s = rename_handle(h, to, replace);
             unsafe { crate::NtClose(h) };
@@ -162,7 +177,7 @@ fn console_name(name: &[u16]) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share: u32, security: usize, creation: u32, flags: u32, _template: Handle) -> Handle {
+pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: u32, security: usize, creation: u32, flags: u32, _template: Handle) -> Handle {
     let name = unsafe { wstr(name) };
     if console_name(name) {
         // A handle of its own, whatever stdout points at: git opens CONOUT$ to
@@ -179,8 +194,8 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share:
         crate::SetLastError(0);
         return h;
     }
-    if crate::fiber::pipe_name(name) {
-        return crate::fiber::pipe_client(name.as_ptr(), security);
+    if crate::pipe::is_name(name) {
+        return crate::pipe::open(name.as_ptr(), access, flags, security);
     }
     if is_ascii_name(name, "NUL") || is_ascii_name(name, "\\\\.\\NUL") || is_ascii_name(name, "\\\\?\\NUL") {
         let mut h: Handle = 0;
@@ -211,7 +226,7 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share:
         };
         let mut h: Handle = 0;
         let mut iosb = IoStatusBlock::default();
-        let s = unsafe { crate::NtCreateFile(&mut h, access | SYNCHRONIZE, &oa, &mut iosb, core::ptr::null(), 0, 7, nf::OPEN, 0, 0, 0) };
+        let s = unsafe { crate::NtCreateFile(&mut h, access | ALWAYS, &oa, &mut iosb, core::ptr::null(), 0, share, nf::OPEN, 0, 0, 0) };
         if !status::is_success(s) {
             fail(s);
             return INVALID_HANDLE_VALUE;
@@ -232,10 +247,11 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, _share:
         }
     };
     let mut options = if flags & FILE_FLAG_BACKUP_SEMANTICS != 0 { 0 } else { nf::NON_DIRECTORY_FILE };
+    options |= crate::pipe::sync_option(flags);
     if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
         options |= nf::DELETE_ON_CLOSE;
     }
-    match open(name, access, disposition, options) {
+    match open(name, access, share, disposition, options) {
         Ok((h, info)) => {
             crate::process::apply_inherit(h, security);
             // CREATE_ALWAYS / OPEN_ALWAYS on an existing file: ERROR_ALREADY_EXISTS.
@@ -280,6 +296,7 @@ fn position(h: Handle) -> Result<u64, NtStatus> {
     let s = unsafe { crate::NtQueryInformationFile(h, &mut iosb, &mut pos as *mut u64 as *mut u8, 8, nf::POSITION_INFORMATION) };
     if status::is_success(s) { Ok(pos) } else { Err(s) }
 }
+
 
 fn set_info(h: Handle, class: u32, value: u64) -> NtStatus {
     let mut iosb = IoStatusBlock::default();
@@ -441,7 +458,7 @@ pub unsafe extern "system" fn GetFileAttributesExW(name: *const u16, _level: u32
     let size = if attrs & nf::ATTRIBUTE_DIRECTORY != 0 {
         0
     } else {
-        match open(name, nf::READ_DATA, nf::OPEN, nf::NON_DIRECTORY_FILE) {
+        match open(name, nf::READ_DATA, SHARE_ALL, nf::OPEN, nf::NON_DIRECTORY_FILE) {
             Ok((h, _)) => {
                 let n = file_size(h).unwrap_or(0);
                 unsafe { crate::NtClose(h) };
@@ -505,7 +522,7 @@ pub unsafe extern "system" fn RemoveDirectoryA(name: *const u8) -> Bool {
 
 #[no_mangle]
 pub unsafe extern "system" fn CreateDirectoryW(name: *const u16, _security: usize) -> Bool {
-    match open(unsafe { wstr(name) }, nf::READ_DATA, nf::CREATE, nf::DIRECTORY_FILE) {
+    match open(unsafe { wstr(name) }, nf::READ_DATA, SHARE_ALL, nf::CREATE, nf::DIRECTORY_FILE) {
         Ok((h, _)) => {
             unsafe { crate::NtClose(h) };
             1
@@ -682,7 +699,7 @@ pub unsafe extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut u8)
         crate::SetLastError(error);
         return INVALID_HANDLE_VALUE;
     }
-    let h = match open(dir, nf::READ_DATA, nf::OPEN, nf::DIRECTORY_FILE) {
+    let h = match open(dir, nf::READ_DATA, SHARE_ALL, nf::OPEN, nf::DIRECTORY_FILE) {
         Ok((h, _)) => h,
         Err(st) => {
             fail(st);

@@ -1,7 +1,6 @@
 // -----| native calls: the process and its memory |-----
 
 use veil_abi::{ability, prot, status, Status};
-use x86_64::structures::paging::PageTableFlags as F;
 
 use super::{log, mesh::Budget, put, App};
 use crate::sched::process::Process;
@@ -18,22 +17,20 @@ pub fn exit(proc: &Process, app: &App, code: i32) -> ! {
 /// only keeps the size arithmetic from overflowing.
 const MAX_ALLOC: u64 = 1 << 40;
 
-/// A VEIL_PROT_* value as a PAGE_* value (what the VAD records, and what
-/// a Windows program's VirtualQuery would show) and page-table flags. Memory
+/// A VEIL_PROT_* value as a PAGE_* value. Memory
 /// is always readable (no-access pages would be unmapped yet still own their
 /// frames). Data is never executable (NX), and writable code is refused
 /// while the app runs in Security Mode (W^X); writing code and then making
 /// it executable stays allowed.
-fn protection(proc: &Process, app: &App, protect: u32) -> Result<(u32, F), Status> {
+fn protection(proc: &Process, app: &App, protect: u32) -> Result<u32, Status> {
     if protect & !(prot::READ | prot::WRITE | prot::EXECUTE) != 0 || protect & prot::READ == 0 {
         return Err(status::INVALID_ARGUMENT);
     }
-    let base = F::PRESENT | F::USER_ACCESSIBLE;
     match (protect & prot::WRITE != 0, protect & prot::EXECUTE != 0) {
-        (false, false) => Ok((0x02, base | F::NO_EXECUTE)),           // PAGE_READONLY
-        (true, false) => Ok((0x04, base | F::WRITABLE | F::NO_EXECUTE)), // PAGE_READWRITE
-        (false, true) => Ok((0x20, base)),                             // PAGE_EXECUTE_READ
-        (true, true) if app.performance() => Ok((0x40, base | F::WRITABLE)), // PAGE_EXECUTE_READWRITE
+        (false, false) => Ok(0x02), // PAGE_READONLY
+        (true, false) => Ok(0x04), // PAGE_READWRITE
+        (false, true) => Ok(0x20), // PAGE_EXECUTE_READ
+        (true, true) if app.performance() => Ok(0x40), // PAGE_EXECUTE_READWRITE
         (true, true) => {
             log::refused_wx(proc, app);
             Err(status::DENIED)
@@ -71,7 +68,7 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&Budget>, size: u64, pro
     if secret && protect & prot::EXECUTE != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
-    let (nt_protect, flags) = protection(proc, app, protect & !prot::SECRET)?;
+    let nt_protect = protection(proc, app, protect & !prot::SECRET)?;
     if secret && !super::grants::note_secret(proc.pid) {
         return Err(status::NO_MEMORY);
     }
@@ -82,26 +79,23 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&Budget>, size: u64, pro
             return Err(status::NO_MEMORY);
         }
     }
-    let mut stale = crate::nt::memory::StaleTlb::new();
     let made = {
         let mut vad = proc.vad.lock();
         // perf.memory: whole 2 MiB of it in 2 MiB pages, where free 2 MiB
         // runs of memory are left (nt/memory.rs alloc_private_large).
         let made = if app.abilities() & ability::PERF_MEMORY != 0 && size >= crate::mm::memory::LARGE_PAGE {
-            vad.alloc_private_large(size as usize, nt_protect, flags, &mut stale).map(|(b, large)| {
+            vad.alloc_private_large(size as usize, nt_protect).map(|(b, large)| {
                 crate::trace_println!("[NATIVE] pid {}: {} bytes at {:#x}, {} in 2 MiB pages", proc.pid, size, b, large);
                 b
             })
         } else {
-            vad.alloc_private(size as usize, nt_protect, flags)
+            vad.alloc_private(size as usize, nt_protect)
         };
         if let (true, Ok(b)) = (secret, &made) {
             vad.mark_secret(*b, size);
         }
         made
     };
-    // Page tables a 2 MiB page replaced, once every CPU has forgotten them.
-    stale.finish(proc.cr3);
     let base = match made {
         Ok(b) => b,
         Err(e) => {
@@ -123,15 +117,9 @@ pub fn mem_alloc(proc: &Process, app: &App, run: Option<&Budget>, size: u64, pro
 /// veil_mem_free(base): only a region veil_mem_alloc gave (the loader's
 /// image, stack and environment pages are its own).
 pub fn mem_free(proc: &Process, run: Option<&Budget>, base: u64) -> Result<Status, Status> {
-    let (size, frames) = proc.vad.lock().free_private(base).map_err(vad_status)?;
+    let size = proc.vad.lock().free_private(base).map_err(vad_status)?;
     if let Some(r) = run {
         r.release((size as u64).next_multiple_of(4096));
-    }
-    // The app's other threads, on other CPUs, may have the pages in their
-    // TLBs: they forget them before the frames can go to anyone else.
-    crate::arch::smp::tlb_shootdown(proc.cr3, base, base + size as u64);
-    for f in frames {
-        crate::mm::memory::deallocate_frame(f);
     }
     Ok(status::OK)
 }
@@ -191,9 +179,7 @@ pub fn mem_protect(proc: &Process, app: &App, base: u64, size: u64, protect: u32
     if size == 0 || size > MAX_ALLOC {
         return Err(status::INVALID_ARGUMENT);
     }
-    let (nt_protect, flags) = protection(proc, app, protect)?;
-    proc.vad.lock().protect_private(base, size as usize, nt_protect, flags).map_err(vad_status)?;
-    // A permission taken away holds on the other CPUs once they've flushed.
-    crate::arch::smp::tlb_shootdown(proc.cr3, base, base + size.next_multiple_of(4096));
+    let nt_protect = protection(proc, app, protect)?;
+    proc.vad.lock().protect_private(base, size as usize, nt_protect).map_err(vad_status)?;
     Ok(status::OK)
 }

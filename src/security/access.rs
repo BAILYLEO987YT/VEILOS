@@ -194,9 +194,9 @@ fn norm(path: &str) -> String {
 }
 
 /// A path to look the table's entries up by.
-struct Place {
+pub(super) struct Place {
     /// As `norm` has it.
-    path: String,
+    pub(super) path: String,
     /// What to compare instead, on a volume that ignores the case of more
     /// than ASCII letters (vfs::case_key). Entries are kept as `norm` has
     /// them, and folded only to compare: their volume may not be there.
@@ -204,7 +204,7 @@ struct Place {
 }
 
 impl Place {
-    fn of(path: &str) -> Place {
+    pub(super) fn of(path: &str) -> Place {
         let path = norm(path);
         let key = crate::fs::vfs::VFS.case_key(&path);
         Place { path, key }
@@ -220,7 +220,7 @@ impl Place {
     }
 
     /// Is this place the entry's, or inside it?
-    fn inside(&self, entry: &str) -> bool {
+    pub(super) fn inside(&self, entry: &str) -> bool {
         match self.key {
             None => under(&self.path, entry),
             Some(_) => under(self.mine(), &self.theirs(entry)),
@@ -228,14 +228,14 @@ impl Place {
     }
 
     /// Is the entry's path this place, or inside it?
-    fn holds(&self, entry: &str) -> bool {
+    pub(super) fn holds(&self, entry: &str) -> bool {
         match self.key {
             None => under(entry, &self.path),
             Some(_) => under(&self.theirs(entry), self.mine()),
         }
     }
 
-    fn is(&self, entry: &str) -> bool {
+    pub(super) fn is(&self, entry: &str) -> bool {
         match self.key {
             None => self.path == entry,
             Some(_) => self.mine() == self.theirs(entry),
@@ -377,6 +377,7 @@ impl Owners {
 
 /// Load (or make) the ownership table. After users::init.
 pub fn init() {
+    crate::security::file_acl::init();
     let mut o = OWNERS.lock();
     o.load();
     // Tables made before the mesh's shared folder existed: mark it shared
@@ -463,8 +464,26 @@ static LOGGED: Mutex<BTreeSet<(u32, u32, String)>> = Mutex::new(BTreeSet::new())
 /// May `who` do `op` to `path`? Admin access to another user's files is
 /// allowed and logged (once per user, owner and top folder a session).
 pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
+    let (ok, as_admin) = decide(who, path, op);
+    if let Some((owner, p)) = as_admin {
+        log_admin_access(who, owner, &p);
+    }
+    ok
+}
+
+/// May `who` see what is in the folder at `path`? Nothing is logged: asked
+/// for each change a program is watching for (nt/watch.rs), those made while
+/// the table or the log is being written too.
+pub fn may_list(who: Actor, path: &str) -> bool {
+    decide(who, path, Op::Read).0
+}
+
+/// The answer, and where only being an admin made it yes: whose it is and its
+/// path, for the log. /etc is answered without the table, which is kept there
+/// (`save` holds its lock).
+fn decide(who: Actor, path: &str, op: Op) -> (bool, Option<(u32, String)>) {
     if who.root {
-        return true;
+        return (true, None);
     }
     let at = Place::of(path);
     let p = &at.path;
@@ -479,17 +498,14 @@ pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
         if ok {
             seclog_as(0, &format!("mesh: a paired PC's command writes {}", p));
         }
-        return ok;
+        return (ok, None);
     }
     if sensitive(p) {
         let ok = op == Op::Read && who.admin;
-        if ok {
-            log_admin_access(who, u32::MAX, p);
-        }
-        return ok;
+        return (ok, ok.then(|| (u32::MAX, p.clone())));
     }
     if protected(p) {
-        return op == Op::Read;
+        return (op == Op::Read, None);
     }
     let (owner, grants) = {
         let mut o = OWNERS.lock();
@@ -498,21 +514,46 @@ pub fn may_access(who: Actor, path: &str, op: Op) -> bool {
         (owner, grants)
     };
     match owner {
-        Owner::Shared => true,
-        Owner::System => op == Op::Read || who.admin,
-        Owner::User(uid) if uid == who.uid => true,
+        Owner::Shared => (true, None),
+        Owner::System => (op == Op::Read || who.admin, None),
+        Owner::User(uid) if uid == who.uid => (true, None),
         Owner::User(uid) => {
             if let Some(&(_, rw)) = grants.iter().find(|(g, _)| *g == who.uid) {
                 if op == Op::Read || rw {
-                    return true;
+                    return (true, None);
                 }
             }
-            if who.admin {
-                log_admin_access(who, uid, p);
-                return true;
-            }
-            false
+            (who.admin, who.admin.then(|| (uid, p.clone())))
         }
+    }
+}
+
+/// How a file is kept, whoever asks: what a sandbox's token is checked
+/// against (security/token.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeping {
+    /// VEILOS's own and the system's: everybody reads it.
+    System,
+    /// Everybody's.
+    Shared,
+    /// Some user's, or only for administrators.
+    Private,
+}
+
+pub fn kept(path: &str) -> Keeping {
+    let at = Place::of(path);
+    if sensitive(&at.path) {
+        return Keeping::Private;
+    }
+    if protected(&at.path) {
+        return Keeping::System;
+    }
+    let mut o = OWNERS.lock();
+    o.load();
+    match o.effective(&at).0 {
+        Owner::System => Keeping::System,
+        Owner::Shared => Keeping::Shared,
+        Owner::User(_) => Keeping::Private,
     }
 }
 
@@ -648,6 +689,7 @@ pub fn note_created(uid: u32, path: &str) {
 
 /// A file or folder was deleted: drop its entries (and those under it).
 pub fn note_deleted(path: &str) {
+    crate::security::file_acl::deleted(path);
     let at = Place::of(path);
     let mut o = OWNERS.lock();
     if !o.loaded {
@@ -673,6 +715,7 @@ pub fn set_default_owner(uid: u32) {
 
 /// A file or folder was renamed: its entries (and those under it) follow.
 pub fn note_renamed(from: &str, to: &str) {
+    crate::security::file_acl::renamed(from, to);
     let (at, t) = (Place::of(from), norm(to));
     let depth = at.path.matches('/').count();
     let mut o = OWNERS.lock();

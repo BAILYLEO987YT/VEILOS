@@ -19,6 +19,18 @@ fn yield_cpu() {
     unsafe { crate::NtYieldExecution() };
 }
 
+/// Once round a loop that waits for another thread to let go of a lock:
+/// `spins` counts them. After a while each gives up the CPU, which the thread
+/// that holds the lock may be waiting for (it may be a less urgent one).
+pub(crate) fn wait_a_turn(spins: &mut u32) {
+    *spins += 1;
+    if *spins > 64 {
+        yield_cpu();
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 // -----| critical sections |-----
 
 /// RTL_CRITICAL_SECTION (40 bytes): DebugInfo, LockCount, RecursionCount,
@@ -241,15 +253,14 @@ pub unsafe extern "system" fn InitOnceInitialize(once: *mut u64) {
 // -----| events and waits |-----
 
 #[no_mangle]
-pub extern "system" fn CreateEventW(_security: usize, manual_reset: Bool, initial: Bool, name: *const u16) -> Handle {
+pub extern "system" fn CreateEventW(security: usize, manual_reset: Bool, initial: Bool, name: *const u16) -> Handle {
     if let Some(found) = crate::named_existing(name, crate::KIND_EVENT) {
         return found;
     }
     let mut h: Handle = 0;
     let s = unsafe { crate::NtCreateEvent(&mut h, EVENT_ALL_ACCESS, core::ptr::null(), if manual_reset != 0 { 0 } else { 1 }, (initial != 0) as u8) };
     if status::is_success(s) {
-        crate::name_new(h, name, crate::KIND_EVENT);
-        h
+        crate::name_new(h, name, crate::KIND_EVENT, security)
     } else {
         fail(s);
         0
@@ -266,8 +277,8 @@ pub unsafe extern "system" fn CreateEventA(security: usize, manual_reset: Bool, 
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn OpenEventW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    crate::open_named(name, crate::KIND_EVENT)
+pub unsafe extern "system" fn OpenEventW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    crate::open_named(name, crate::KIND_EVENT, access)
 }
 
 #[no_mangle]
@@ -397,6 +408,12 @@ pub extern "system" fn FlsFree(index: u32) -> Bool {
 #[no_mangle]
 pub extern "system" fn FlsGetValue(index: u32) -> usize {
     TlsGetValue(index)
+}
+
+/// FlsGetValue that leaves the last error alone (Windows 11 24H2).
+#[no_mangle]
+pub extern "system" fn FlsGetValue2(index: u32) -> usize {
+    if index as usize >= layout::TLS_MINIMUM_AVAILABLE { 0 } else { unsafe { *slot(index) } }
 }
 
 #[no_mangle]

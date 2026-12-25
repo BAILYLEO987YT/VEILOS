@@ -369,6 +369,11 @@ belongs to that user.
 called by the Windows file layer (replacing `require_change`), the desktop,
 the kernel's apps and VSH. It applies in both modes; Performance Mode no
 longer opens `/system` or `/etc`. Lookups are cached by prefix.
+A Windows program's file handle also carries the access it was opened with;
+both have to allow a change, and neither stands in for the other
+(`nt/file.rs`). A handle asked for with `MAXIMUM_ALLOWED` gets what its user
+may do, no more. Watching a folder with all in it tells nothing of folders
+its user can't list. `win32/tests/path1` checks these.
 
 **Lists follow the same rule.** For a non-admin, `users()` in VSH and the
 `USERS` command show only their own account; other users' settings and

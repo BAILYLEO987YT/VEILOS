@@ -46,22 +46,6 @@ pub unsafe extern "system" fn GetThreadDescription(_thread: Handle, out: *mut *m
     0
 }
 
-/// Register contents of another thread: not kept (threads can't be suspended yet).
-#[no_mangle]
-pub extern "system" fn GetThreadContext(_thread: Handle, _context: *mut u8) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
-pub extern "system" fn GetPriorityClass(_process: Handle) -> u32 {
-    0x20 // NORMAL_PRIORITY_CLASS
-}
-
-#[no_mangle]
-pub extern "system" fn SetPriorityClass(_process: Handle, _class: u32) -> Bool {
-    1
-}
-
 /// Everything runs in session 1 (the interactive one).
 #[no_mangle]
 pub unsafe extern "system" fn ProcessIdToSessionId(_pid: u32, session: *mut u32) -> Bool {
@@ -78,19 +62,6 @@ pub unsafe extern "system" fn GetProcessIoCounters(_process: Handle, counters: *
         unsafe { core::ptr::write_bytes(counters, 0, 48) };
     }
     1
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn IsProcessInJob(_process: Handle, _job: Handle, result: *mut Bool) -> Bool {
-    if !result.is_null() {
-        unsafe { *result = 0 };
-    }
-    1
-}
-
-#[no_mangle]
-pub extern "system" fn CreateJobObjectA(sa: usize, _name: *const u8) -> Handle {
-    crate::toolchain::CreateJobObjectW(sa, core::ptr::null())
 }
 
 #[no_mangle]
@@ -220,12 +191,6 @@ pub unsafe extern "system" fn CreateDirectoryExW(_template: *const u16, name: *c
     unsafe { crate::file::CreateDirectoryW(name, sa) }
 }
 
-/// Watching folders (fs.watch): not yet.
-#[no_mangle]
-pub extern "system" fn ReadDirectoryChangesW(_dir: Handle, _buf: *mut u8, _len: u32, _subtree: Bool, _filter: u32, _ret: *mut u32, _ov: *mut u8, _routine: u64) -> Bool {
-    unsupported()
-}
-
 #[no_mangle]
 pub extern "system" fn OpenFileById(_volume: Handle, _id: *const u8, _access: u32, _share: u32, _sa: usize, _flags: u32) -> Handle {
     unsupported();
@@ -242,12 +207,6 @@ pub extern "system" fn ReadFileEx(_h: Handle, _buf: *mut u8, _len: u32, _ov: *mu
 #[no_mangle]
 pub extern "system" fn WriteFileEx(_h: Handle, _buf: *const u8, _len: u32, _ov: *mut u8, _routine: u64) -> Bool {
     unsupported()
-}
-
-#[no_mangle]
-pub extern "system" fn QueryDosDeviceW(_name: *const u16, _out: *mut u16, _size: u32) -> u32 {
-    unsupported();
-    0
 }
 
 #[no_mangle]
@@ -270,23 +229,6 @@ pub extern "system" fn FindVolumeClose(_find: Handle) -> Bool {
 #[no_mangle]
 pub extern "system" fn VirtualUnlock(_base: usize, _size: usize) -> Bool {
     1
-}
-
-// -----| named pipes: what isn't kept |-----
-
-#[no_mangle]
-pub extern "system" fn GetNamedPipeClientProcessId(_pipe: Handle, _pid: *mut u32) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
-pub extern "system" fn GetNamedPipeServerProcessId(_pipe: Handle, _pid: *mut u32) -> Bool {
-    unsupported()
-}
-
-#[no_mangle]
-pub extern "system" fn GetNamedPipeHandleStateA(_pipe: Handle, _state: *mut u32, _instances: *mut u32, _count: *mut u32, _timeout: *mut u32, _user: *mut u8, _size: u32) -> Bool {
-    unsupported()
 }
 
 // -----| resources: no updating, no enumerating |-----

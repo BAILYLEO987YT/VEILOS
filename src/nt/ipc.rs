@@ -1,43 +1,37 @@
 // =============================================================================
-// VEILOS: named objects, address waits and named pipes (WIN32_DESIGN.md, S1)
+// VEILOS: named objects and address waits (WIN32_DESIGN.md, S1)
 // =============================================================================
 //
 // Named objects: one table of (name, kind) -> object, shared by every process.
 // An entry holds a reference of its own, and goes once it's the only one left.
 //
-// Address waits (WaitOnAddress): a table of sequence numbers hashed by address.
-// A waiter reads the number, compares the memory, and sleeps until the number
-// moves; a wake moves it. Colliding addresses just wake early, which the API
-// allows callers to see anyway.
-//
-// Named pipes: an instance is two of nt_process's byte pipes, one each way. Its
-// server end exists from creation, and a client takes the oldest instance
-// nobody has connected to. Messages aren't kept apart: pipes are byte streams.
+// Address waits (WaitOnAddress) sleep in the scheduler's address waits
+// (sched/futex.rs), as a native app's veil_wait does. Pipes are nt/pipe.rs's.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 use nt_abi::{status, NtStatus};
 use spin::Mutex;
 
 use crate::nt::file::ptr_ok;
 use crate::nt::objects::KernelObjectRef;
-use crate::nt::process::{new_pipe, pipe_available, Pipe, PipeEnd};
 use crate::sched::process::Process;
+use crate::security::token::{self, Descriptor, Rights};
 
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = status::OBJECT_NAME_NOT_FOUND;
 const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as NtStatus;
-const STATUS_PIPE_NOT_AVAILABLE: NtStatus = 0xC000_00ACu32 as NtStatus;
-const STATUS_PIPE_LISTENING: NtStatus = 0xC000_00B3u32 as NtStatus;
-const STATUS_PIPE_CONNECTED: NtStatus = 0xC000_00B2u32 as NtStatus;
-const STATUS_IO_TIMEOUT: NtStatus = 0xC000_00B5u32 as NtStatus;
 const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 const NAME_MAX: usize = 520;
+/// The longest whole name, that of the directories it's in included: with what
+/// `full_name` puts before it, it fits a UNICODE_STRING (65,534 bytes).
+const PATH_MAX: usize = 32_000;
+const NAME_TOO_LONG: NtStatus = 0xC000_0106u32 as NtStatus;
 
 /// A NUL-terminated UTF-16 string from the caller.
-fn read_name(p: u64) -> Option<String> {
+pub fn read_name(p: u64) -> Option<String> {
     let mut units = Vec::new();
     while units.len() < NAME_MAX {
         let a = p + units.len() as u64 * 2;
@@ -69,8 +63,14 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             let free = crate::mm::memory::free_frame_count() as u64 * 4096;
             let total = crate::mm::memory::total_frame_count() as u64 * 4096;
             unsafe {
-                *(out as *mut u64) = total.max(free);
-                *(out as *mut u64).add(1) = free;
+                (out as *mut u64).write_unaligned(total.max(free));
+                (out as *mut u64).add(1).write_unaligned(free);
+                if size >= 40 {
+                    let own = crate::nt::demand::committed_bytes(crate::mm::address_space::active());
+                    (out as *mut u64).add(2).write_unaligned(crate::nt::commit::limit());
+                    (out as *mut u64).add(3).write_unaligned(crate::nt::commit::committed());
+                    (out as *mut u64).add(4).write_unaligned(own);
+                }
             }
             status::SUCCESS
         }
@@ -119,7 +119,34 @@ pub fn sys_info(op: u64, out: u64, size: u64) -> NtStatus {
             unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out as *mut u8, 12) };
             status::SUCCESS
         }
+        // The network adapter.
+        7 if size as usize == core::mem::size_of::<nt_abi::net::Adapter>() => {
+            let adapter = crate::net::network::adapter();
+            unsafe { core::ptr::write_unaligned(out as *mut nt_abi::net::Adapter, adapter) };
+            status::SUCCESS
+        }
+        // The account it runs as, and that one's home.
+        6 => {
+            let Some(p) = crate::sched::process::PROCESSOR.lock().get_active() else { return status::INVALID_HANDLE };
+            let (name, home) = profile_of(p.uid.load(core::sync::atomic::Ordering::Relaxed));
+            let text: Vec<u16> = alloc::format!("{}\0{}\0", name, home).encode_utf16().collect();
+            if text.len() * 2 > size as usize {
+                return 0xC000_0023u32 as NtStatus; // STATUS_BUFFER_TOO_SMALL
+            }
+            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr() as *const u8, out as *mut u8, text.len() * 2) };
+            status::SUCCESS
+        }
         _ => status::INVALID_PARAMETER,
+    }
+}
+
+/// An account's name and home folder, as Windows programs see them. Programs
+/// started with nobody signed in have the folder all homes are in.
+pub fn profile_of(uid: u32) -> (String, String) {
+    let db = crate::security::users::USER_DB.lock();
+    match db.users.iter().find(|u| u.uid == uid && uid != 0) {
+        Some(u) => (u.username.clone(), alloc::format!("C:{}", u.home_dir.replace('/', "\\"))),
+        None => (String::from("user"), String::from("C:\\home")),
     }
 }
 
@@ -130,7 +157,18 @@ fn fill_random(out: &mut [u8]) {
 
 // -----| named objects |-----
 
-static NAMED: Mutex<BTreeMap<String, (u32, KernelObjectRef)>> = Mutex::new(BTreeMap::new());
+/// With each, who may open it (only a sandbox is held to that so far:
+/// security/token.rs).
+static NAMED: Mutex<BTreeMap<String, (u32, KernelObjectRef, Descriptor)>> = Mutex::new(BTreeMap::new());
+
+/// What the access rights of a kind of object mean.
+fn rights_of(kind: u32) -> Rights {
+    match kind {
+        KIND_SECTION => Rights::SECTION,
+        KIND_DIRECTORY | KIND_LINK => Rights::DIRECTORY,
+        _ => Rights::SYNC,
+    }
+}
 
 fn still_held(o: &KernelObjectRef) -> bool {
     match o {
@@ -198,8 +236,8 @@ fn read_unicode_string(us: u64) -> Option<String> {
     if len > NAME_MAX || (len > 0 && !ptr_ok(buf, len * 2)) {
         return None;
     }
-    let units = unsafe { core::slice::from_raw_parts(buf as *const u16, len) };
-    Some(char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('?')).collect())
+    let units = unsafe { crate::arch::usercopy::list::<u16>(buf, len) };
+    Some(char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect())
 }
 
 /// The name OBJECT_ATTRIBUTES give (ObjectName under RootDirectory, if a
@@ -232,7 +270,27 @@ pub fn attr_name(proc: &Process, attrs: u64) -> Result<(Option<String>, u32), Nt
     } else {
         name
     };
-    Ok((Some(canonical(&full)), flags))
+    let whole = own_name(proc, &full);
+    if whole.encode_utf16().count() > PATH_MAX {
+        return Err(NAME_TOO_LONG);
+    }
+    Ok((Some(whole), flags))
+}
+
+/// `canonical`, for a name `proc` gives: an AppContainer's are its own, but
+/// for those it says are global (or whole).
+fn own_name(proc: &Process, name: &str) -> String {
+    let is_global = ["Global\\", "\\BaseNamedObjects\\Global\\"].iter().any(|p| name.get(..p.len()).is_some_and(|n| n.eq_ignore_ascii_case(p)));
+    let c = canonical(name);
+    match token::names_of(proc) {
+        Some(own) if !c.is_empty() && !is_global && !c.starts_with(&own) => own + &c,
+        _ => c,
+    }
+}
+
+/// Whether its security descriptor lets nobody open it.
+fn guarded(o: &KernelObjectRef) -> bool {
+    matches!(o, KernelObjectRef::Section(s) if s.guarded)
 }
 
 /// Create an object of `kind` (made by `make`), named as `attrs` say. A name
@@ -246,16 +304,31 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
         Ok(n) => n,
         Err(s) => return s,
     };
+    // (attr_name has seen that all of `attrs` is there.)
+    let descriptor = if attrs == 0 { 0 } else { unsafe { core::ptr::read_unaligned((attrs + 32) as *const u64) } };
+    let named = name.as_ref().is_some_and(|n| !n.is_empty());
+    let descriptor = match if named { token::descriptor_for_new(proc, descriptor) } else { Ok(Descriptor::default()) } {
+        Ok(d) => d,
+        Err(s) => return s,
+    };
     let mut table = NAMED.lock();
     let (obj, st) = match name {
         Some(name) if !name.is_empty() => {
-            table.retain(|_, (_, o)| still_held(o));
+            table.retain(|_, (_, o, _)| still_held(o));
             match table.get(&name) {
-                Some((k, o)) if *k == kind && flags & OBJ_OPENIF != 0 => (o.clone(), STATUS_OBJECT_NAME_EXISTS),
+                Some((k, o, d)) if *k == kind && flags & OBJ_OPENIF != 0 => {
+                    if guarded(o) {
+                        return status::ACCESS_DENIED;
+                    }
+                    if let Err(s) = token::may_open(proc, d, rights_of(kind), access as u32, &name) {
+                        return s;
+                    }
+                    (o.clone(), STATUS_OBJECT_NAME_EXISTS)
+                }
                 Some(_) => return STATUS_OBJECT_NAME_COLLISION,
                 None => {
                     let o = make();
-                    table.insert(name, (kind, o.clone()));
+                    table.insert(name, (kind, o.clone(), descriptor));
                     (o, status::SUCCESS)
                 }
             }
@@ -264,7 +337,7 @@ pub fn create_named(proc: &Process, out: u64, access: u64, attrs: u64, kind: u32
     };
     drop(table);
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     if proc.trace_syscalls.load(Ordering::Relaxed) {
         let name = attr_name(proc, attrs).ok().and_then(|(n, _)| n).unwrap_or_default();
         // Who asked: code addresses among the caller's first stack words.
@@ -307,15 +380,20 @@ pub fn open_by_attrs(proc: &Process, out: u64, access: u64, attrs: u64, kind: u3
         KernelObjectRef::Directory(Arc::new(crate::nt::objects::DirectoryObject { name }))
     } else {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         match table.get(&name) {
             None => return STATUS_OBJECT_NAME_NOT_FOUND,
-            Some((k, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
-            Some((_, o)) => o.clone(),
+            Some((k, _, _)) if *k != kind => return STATUS_OBJECT_TYPE_MISMATCH,
+            Some((_, o, _)) if guarded(o) => return status::ACCESS_DENIED,
+            Some((_, o, d)) => match token::may_open(proc, d, rights_of(kind), access as u32, &name) {
+                Ok(()) => o.clone(),
+                Err(s) => return s,
+            },
         }
     };
+    let access = if kind == KIND_SECTION { crate::nt::section::map_generic(access as u32) as u64 } else { access };
     let h = proc.handles.lock().allocate_ref(obj, access as u32, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
+    unsafe { (out as *mut u64).write_unaligned(h as u64) };
     status::SUCCESS
 }
 
@@ -329,7 +407,7 @@ pub fn create_link(proc: &Process, out: u64, access: u64, attrs: u64, target: u6
     if len > NAME_MAX || (len > 0 && !ptr_ok(buf, len * 2)) {
         return status::ACCESS_VIOLATION;
     }
-    let units = unsafe { core::slice::from_raw_parts(buf as *const u16, len) }.to_vec();
+    let units = unsafe { crate::arch::usercopy::list::<u16>(buf, len) };
     create_named(proc, out, access, attrs, KIND_LINK, move || {
         KernelObjectRef::Link(Arc::new(crate::nt::objects::LinkObject { target: units }))
     })
@@ -351,7 +429,7 @@ pub fn query_link(proc: &Process, h: u64, target: u64, ret: u64) -> NtStatus {
         return status::BUFFER_TOO_SMALL;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(link.target.as_ptr(), buf as *mut u16, link.target.len());
+        crate::arch::usercopy::put_list(buf, &link.target);
         core::ptr::write_unaligned(target as *mut u16, bytes as u16);
     }
     status::SUCCESS
@@ -393,10 +471,10 @@ pub fn query_directory(proc: &Process, h: u64, buf: u64, len: u64, single: u64, 
     let prefix = if dir.name.is_empty() { String::new() } else { alloc::format!("{}\\", dir.name).to_ascii_lowercase() };
     let entries: Vec<(Vec<u16>, &'static str)> = {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         table
             .iter()
-            .filter_map(|(name, (kind, _))| {
+            .filter_map(|(name, (kind, _, _))| {
                 let lower = name.to_ascii_lowercase();
                 let rest = lower.strip_prefix(prefix.as_str()).map(|_| &name[prefix.len()..])?;
                 (!rest.is_empty() && !rest.contains('\\')).then(|| (rest.encode_utf16().collect(), type_name(*kind)))
@@ -465,34 +543,49 @@ pub fn create_directory(proc: &Process, out: u64, access: u64, attrs: u64) -> Nt
     })
 }
 
-/// VEIL_NAME_OBJECT(handle, name*, kind): give the object at `handle` a name.
-pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64) -> NtStatus {
-    let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
+/// The name `o` goes by, if it has one.
+pub fn name_of(o: &KernelObjectRef) -> Option<String> {
+    NAMED.lock().iter().find(|(_, (_, held, _))| held.same(o)).map(|(name, _)| name.clone())
+}
+
+/// VEIL_NAME_OBJECT(handle, name*, kind, descriptor*): give the object at
+/// `handle` a name, and say who may open it.
+pub fn name_object(proc: &Process, h: u64, name: u64, kind: u64, descriptor: u64) -> NtStatus {
+    let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
     let Some(obj) = crate::nt::process::object(proc, h) else { return status::INVALID_HANDLE };
+    let descriptor = match token::descriptor_for_new(proc, descriptor) {
+        Ok(d) => d,
+        Err(s) => return s,
+    };
     let mut table = NAMED.lock();
-    table.retain(|_, (_, o)| still_held(o));
-    table.insert(name, (kind as u32, obj));
+    table.retain(|_, (_, o, _)| still_held(o));
+    // A sandbox doesn't take a name others may be using.
+    if token::confined(proc) && table.contains_key(&name) {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    table.insert(name, (kind as u32, obj, descriptor));
     status::SUCCESS
 }
 
-/// VEIL_OPEN_NAMED(name*, kind, out*). A name held by another kind of object
+/// VEIL_OPEN_NAMED(name*, kind, out*, access). A name held by another kind of object
 /// is STATUS_OBJECT_TYPE_MISMATCH.
-pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64) -> NtStatus {
+pub fn open_named(proc: &Process, name: u64, kind: u64, out: u64, access: u32) -> NtStatus {
     if !ptr_ok(out, 8) {
         return status::ACCESS_VIOLATION;
     }
-    let Some(name) = read_name(name).map(|n| canonical(&n)) else { return status::ACCESS_VIOLATION };
+    let Some(name) = read_name(name).map(|n| own_name(proc, &n)) else { return status::ACCESS_VIOLATION };
     let found = {
         let mut table = NAMED.lock();
-        table.retain(|_, (_, o)| still_held(o));
+        table.retain(|_, (_, o, _)| still_held(o));
         table.get(&name).cloned()
     };
     match found {
         None => STATUS_OBJECT_NAME_NOT_FOUND,
-        Some((k, _)) if k != kind as u32 => STATUS_OBJECT_TYPE_MISMATCH,
-        Some((_, obj)) => {
-            let h = proc.handles.lock().allocate_ref(obj, 0x1F_0003, 0);
-            unsafe { *(out as *mut u64) = h as u64 };
+        Some((k, _, _)) if k != kind as u32 => STATUS_OBJECT_TYPE_MISMATCH,
+        Some((k, _, d)) if token::may_open(proc, &d, rights_of(k), access, &name).is_err() => status::ACCESS_DENIED,
+        Some((_, obj, _)) => {
+            let h = proc.handles.lock().allocate_ref(obj, rights_of(kind as u32).map(access), 0);
+            unsafe { (out as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
     }
@@ -554,7 +647,7 @@ pub fn query_event(proc: &Process, h: u64, class: u64, out: u64, length: u64, re
     if class != 0 {
         return status::INVALID_INFO_CLASS;
     }
-    answer(out, length, ret, e.auto_reset as i32, e.signaled.load(Ordering::Acquire) as i32)
+    answer(out, length, ret, e.auto_reset as i32, e.is_signaled() as i32)
 }
 
 /// NtQuerySemaphore(h, SemaphoreBasicInformation, info*, length, ret*): count, maximum.
@@ -597,9 +690,10 @@ pub fn set_timer(proc: &Process, h: u64, due: u64) -> NtStatus {
     } else {
         (d as u64).saturating_sub(crate::nt::kusd::system_time()).div_ceil(10_000)
     };
-    let was = t.fired.swap(false, Ordering::AcqRel);
+    let was = t.fired.put(false);
     t.period.store(period.max(0) as u32, Ordering::Release);
     t.due.store((now + ms).max(1), Ordering::Release);
+    crate::sched::futex::wake(crate::nt::io::key_of(&t.due), u32::MAX);
     if ptr_ok(prev, 1) {
         unsafe { *(prev as *mut u8) = was as u8 };
     }
@@ -657,7 +751,7 @@ pub fn mutex_call(proc: &Process, op: u64, a: u64, b: u64) -> NtStatus {
                 m.try_acquire(MutexObject::current_owner());
             }
             let h = proc.handles.lock().allocate_mutex(m, 0x1F_0001);
-            unsafe { *(b as *mut u64) = h as u64 };
+            unsafe { (b as *mut u64).write_unaligned(h as u64) };
             status::SUCCESS
         }
         1 => match crate::nt::process::object(proc, a) {
@@ -673,15 +767,9 @@ pub fn mutex_call(proc: &Process, op: u64, a: u64, b: u64) -> NtStatus {
 
 // -----| address waits |-----
 
-const WAKE_SLOTS: usize = 256;
-static WAKES: [AtomicU64; WAKE_SLOTS] = [const { AtomicU64::new(0) }; WAKE_SLOTS];
-
-fn slot(addr: u64) -> &'static AtomicU64 {
-    &WAKES[((addr >> 3) ^ (addr >> 11)) as usize % WAKE_SLOTS]
-}
-
 /// VEIL_WAIT_ADDRESS(addr, compare*, size, ms; u64::MAX: forever).
-pub fn wait_address(addr: u64, compare: u64, size: u64, ms: u64) -> NtStatus {
+pub fn wait_address(proc: &Process, addr: u64, compare: u64, size: u64, ms: u64) -> NtStatus {
+    use crate::sched::futex::{self, Waited};
     let size = size as usize;
     if !matches!(size, 1 | 2 | 4 | 8) {
         return status::INVALID_PARAMETER;
@@ -689,333 +777,37 @@ pub fn wait_address(addr: u64, compare: u64, size: u64, ms: u64) -> NtStatus {
     if !ptr_ok(addr, size) || !ptr_ok(compare, size) {
         return status::ACCESS_VIOLATION;
     }
-    let seq = slot(addr);
-    let seen = seq.load(Ordering::SeqCst);
-    let same = unsafe {
-        core::slice::from_raw_parts(addr as *const u8, size) == core::slice::from_raw_parts(compare as *const u8, size)
+    let mut old = [0u8; 8];
+    if !crate::arch::usercopy::read(compare, &mut old[..size]) {
+        return status::ACCESS_VIOLATION;
+    }
+    let same = || {
+        let mut now = [0u8; 8];
+        crate::arch::usercopy::read(addr, &mut now[..size]).then(|| now == old)
     };
-    if !same {
-        return status::SUCCESS;
-    }
-    let until = (ms != u64::MAX).then(|| crate::arch::time::now_ms().saturating_add(ms));
+    let until = (ms != u64::MAX).then(|| crate::arch::interrupts::TICKS.load(Ordering::Relaxed).saturating_add(ms));
     let mut note = crate::nt::syscalls::WaitNote::new("WaitOnAddress");
-    while seq.load(Ordering::SeqCst) == seen {
-        if until.is_some_and(|t| crate::arch::time::now_ms() >= t) {
-            return STATUS_TIMEOUT;
+    let key = futex::Key { space: proc.pid, addr };
+    loop {
+        match futex::wait(key, same, Some(note.until(until))) {
+            Err(()) => return status::ACCESS_VIOLATION,
+            Ok(Waited::Woken | Waited::Changed) => return status::SUCCESS,
+            Ok(Waited::Stopped) => {
+                crate::exec::loader::kill_if_requested();
+                return status::SUCCESS;
+            }
+            Ok(Waited::TimedOut) => {
+                if until.is_some_and(|t| crate::arch::interrupts::TICKS.load(Ordering::Relaxed) >= t) {
+                    return STATUS_TIMEOUT;
+                }
+                note.tick();
+            }
         }
-        crate::exec::loader::kill_if_requested();
-        note.tick();
-        crate::nt::syscalls::wait_a_little();
     }
-    status::SUCCESS
 }
 
 /// VEIL_WAKE_ADDRESS(addr).
-pub fn wake_address(addr: u64) -> NtStatus {
-    slot(addr).fetch_add(1, Ordering::SeqCst);
+pub fn wake_address(proc: &Process, addr: u64) -> NtStatus {
+    crate::sched::futex::wake(crate::sched::futex::Key { space: proc.pid, addr }, u32::MAX);
     status::SUCCESS
-}
-
-// -----| named pipes |-----
-
-/// Both directions of one connection.
-struct Stream {
-    client_to_server: Arc<Pipe>,
-    server_to_client: Arc<Pipe>,
-}
-
-impl Stream {
-    fn new(capacity: u64) -> Self {
-        Self { client_to_server: new_pipe(capacity), server_to_client: new_pipe(capacity) }
-    }
-}
-
-const LISTENING: u8 = 0;
-const CONNECTED: u8 = 1;
-const DISCONNECTED: u8 = 2;
-
-pub struct Instance {
-    name: String,
-    capacity: u64,
-    stream: Mutex<Stream>,
-    state: AtomicU8,
-}
-
-/// A handle to one side of an instance.
-pub struct DuplexEnd {
-    instance: Arc<Instance>,
-    is_server: bool,
-    /// (read, write).
-    ends: Mutex<(Arc<PipeEnd>, Arc<PipeEnd>)>,
-}
-
-impl DuplexEnd {
-    fn server(instance: Arc<Instance>) -> Self {
-        let ends = {
-            let s = instance.stream.lock();
-            (PipeEnd::reader(s.client_to_server.clone()), PipeEnd::writer(s.server_to_client.clone()))
-        };
-        Self { instance, is_server: true, ends: Mutex::new(ends) }
-    }
-
-    fn client(instance: Arc<Instance>) -> Self {
-        let ends = {
-            let s = instance.stream.lock();
-            (PipeEnd::reader(s.server_to_client.clone()), PipeEnd::writer(s.client_to_server.clone()))
-        };
-        Self { instance, is_server: false, ends: Mutex::new(ends) }
-    }
-
-    /// Read or write this side: (status, bytes).
-    pub fn io(&self, buffer: u64, length: usize, writing: bool) -> (NtStatus, usize) {
-        if self.is_server && self.instance.state.load(Ordering::Acquire) != CONNECTED {
-            return (STATUS_PIPE_LISTENING, 0);
-        }
-        let (read, write) = self.ends.lock().clone();
-        crate::nt::process::pipe_io(if writing { &write } else { &read }, buffer, length, writing)
-    }
-
-    fn available(&self) -> usize {
-        pipe_available(&self.ends.lock().0.pipe)
-    }
-}
-
-static PIPES: Mutex<Vec<alloc::sync::Weak<Instance>>> = Mutex::new(Vec::new());
-
-fn find_listening(name: &str) -> (bool, Option<Arc<Instance>>) {
-    let mut pipes = PIPES.lock();
-    pipes.retain(|w| w.strong_count() != 0);
-    let mut exists = false;
-    for w in pipes.iter() {
-        let Some(i) = w.upgrade() else { continue };
-        if !i.name.eq_ignore_ascii_case(name) {
-            continue;
-        }
-        exists = true;
-        if i.state.load(Ordering::Acquire) == LISTENING {
-            return (true, Some(i));
-        }
-    }
-    (exists, None)
-}
-
-fn put_end(proc: &Process, end: DuplexEnd, out: u64) {
-    let h = proc.handles.lock().allocate_ref(KernelObjectRef::Duplex(Arc::new(end)), 0x0012_019F, 0);
-    unsafe { *(out as *mut u64) = h as u64 };
-}
-
-/// NtQueryInformationFile on a pipe end (named or anonymous): pipe
-/// information (23), local pipe information (24: quotas, data waiting, free
-/// space; the MSYS2 runtime checks its signal pipe's space so), access (8)
-/// and standard information (5). None: not a pipe.
-pub fn pipe_query(proc: &Process, h: u64, iosb: u64, out: u64, length: usize, class: u32) -> Option<NtStatus> {
-    // (bytes to read, read capacity, bytes queued to write, write capacity, server?, connected?, readable, writable)
-    // ..., and whether the other end is gone (FILE_PIPE_CLOSING_STATE).
-    let (avail, rcap, queued, wcap, server, connected, readable, writable, closing) = match crate::nt::process::object(proc, h)? {
-        KernelObjectRef::Duplex(d) => {
-            let (r, w) = { let e = d.ends.lock(); (e.0.clone(), e.1.clone()) };
-            let (a, rc) = r.pipe.fill();
-            let (q, wc) = w.pipe.fill();
-            let closing = r.pipe.one_side_gone() || w.pipe.one_side_gone();
-            (a, rc, q, wc, d.is_server, d.instance.state.load(Ordering::Acquire) == CONNECTED, true, true, closing)
-        }
-        KernelObjectRef::Pipe(end) => {
-            let (n, cap) = end.pipe.fill();
-            let closing = end.pipe.one_side_gone();
-            if end.write { (0, cap, n, cap, false, true, false, true, closing) } else { (n, cap, 0, cap, true, true, true, false, closing) }
-        }
-        _ => return None,
-    };
-    let mut info: Vec<u8> = Vec::new();
-    let mut put = |v: u32| info.extend_from_slice(&v.to_le_bytes());
-    match class {
-        23 => {
-            put(0); // ReadMode: byte stream
-            put(0); // CompletionMode: queue operation
-        }
-        24 => {
-            put(0); // NamedPipeType: byte stream
-            put(2); // NamedPipeConfiguration: full duplex
-            put(1); // MaximumInstances
-            put(1); // CurrentInstances
-            put(rcap as u32); // InboundQuota
-            put(avail as u32); // ReadDataAvailable
-            put(wcap as u32); // OutboundQuota
-            put(wcap.saturating_sub(queued) as u32); // WriteQuotaAvailable
-            put(if closing { 4 } else if connected { 3 } else { 2 }); // NamedPipeState: closing / connected / listening
-            put(server as u32); // NamedPipeEnd
-        }
-        8 => {
-            let mut a = 0x0010_0000u32 | 0x0002_0000; // SYNCHRONIZE | READ_CONTROL
-            if readable { a |= 0x0012_0089; }
-            if writable { a |= 0x0012_0116; }
-            put(a);
-        }
-        5 => {
-            info.extend_from_slice(&(rcap as u64).to_le_bytes()); // AllocationSize
-            info.extend_from_slice(&(avail as u64).to_le_bytes()); // EndOfFile
-            info.extend_from_slice(&1u32.to_le_bytes()); // NumberOfLinks
-            info.extend_from_slice(&[0, 0, 0, 0]); // DeletePending, Directory
-        }
-        _ => return Some(status::INVALID_INFO_CLASS),
-    }
-    if length < info.len() {
-        return Some(status::BUFFER_TOO_SMALL);
-    }
-    if !ptr_ok(out, info.len()) {
-        return Some(status::ACCESS_VIOLATION);
-    }
-    unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), out as *mut u8, info.len()) };
-    if ptr_ok(iosb, 16) {
-        unsafe { *(iosb as *mut nt_abi::IoStatusBlock) = nt_abi::IoStatusBlock { status: 0, information: info.len() as u64 } };
-    }
-    Some(status::SUCCESS)
-}
-
-fn duplex(proc: &Process, h: u64) -> Option<Arc<DuplexEnd>> {
-    match crate::nt::process::object(proc, h) {
-        Some(KernelObjectRef::Duplex(d)) => Some(d),
-        _ => None,
-    }
-}
-
-/// VEIL_PIPE(op, a, b, c).
-pub fn pipe_call(proc: &Process, op: u64, a: u64, b: u64, c: u64) -> NtStatus {
-    match op {
-        // Create a server end: name* (0: nameless), out*, buffer size.
-        0 => {
-            if !ptr_ok(b, 8) {
-                return status::ACCESS_VIOLATION;
-            }
-            let name = if a == 0 {
-                String::new()
-            } else {
-                match read_name(a) {
-                    Some(n) => n,
-                    None => return status::ACCESS_VIOLATION,
-                }
-            };
-            let capacity = c.max(4096);
-            let instance = Arc::new(Instance { name, capacity, stream: Mutex::new(Stream::new(capacity)), state: AtomicU8::new(LISTENING) });
-            if a != 0 {
-                PIPES.lock().push(Arc::downgrade(&instance));
-            }
-            put_end(proc, DuplexEnd::server(instance), b);
-            status::SUCCESS
-        }
-        // Connect as a client by name: name*, out*.
-        1 => {
-            if !ptr_ok(b, 8) {
-                return status::ACCESS_VIOLATION;
-            }
-            let Some(name) = read_name(a) else { return status::ACCESS_VIOLATION };
-            match find_listening(&name) {
-                (false, _) => STATUS_OBJECT_NAME_NOT_FOUND,
-                (true, None) => STATUS_PIPE_NOT_AVAILABLE,
-                (true, Some(i)) => {
-                    i.state.store(CONNECTED, Ordering::Release);
-                    put_end(proc, DuplexEnd::client(i), b);
-                    status::SUCCESS
-                }
-            }
-        }
-        // ConnectNamedPipe(server): waits for a client.
-        2 => {
-            let Some(d) = duplex(proc, a) else { return status::INVALID_HANDLE };
-            let _ = d.instance.state.compare_exchange(DISCONNECTED, LISTENING, Ordering::AcqRel, Ordering::Acquire);
-            if d.instance.state.load(Ordering::Acquire) == CONNECTED {
-                return STATUS_PIPE_CONNECTED;
-            }
-            while d.instance.state.load(Ordering::Acquire) != CONNECTED {
-                crate::exec::loader::kill_if_requested();
-                crate::nt::syscalls::wait_a_little();
-            }
-            status::SUCCESS
-        }
-        // ConnectNamedPipe without the wait: has a client come?
-        9 => {
-            let Some(d) = duplex(proc, a) else { return status::INVALID_HANDLE };
-            let _ = d.instance.state.compare_exchange(DISCONNECTED, LISTENING, Ordering::AcqRel, Ordering::Acquire);
-            if d.instance.state.load(Ordering::Acquire) == CONNECTED { STATUS_PIPE_CONNECTED } else { STATUS_PIPE_LISTENING }
-        }
-        // DisconnectNamedPipe(server): new streams; no client until ConnectNamedPipe.
-        3 => {
-            let Some(d) = duplex(proc, a) else { return status::INVALID_HANDLE };
-            if !d.is_server {
-                return status::INVALID_PARAMETER;
-            }
-            let ends = {
-                let mut s = d.instance.stream.lock();
-                *s = Stream::new(d.instance.capacity);
-                (PipeEnd::reader(s.client_to_server.clone()), PipeEnd::writer(s.server_to_client.clone()))
-            };
-            *d.ends.lock() = ends;
-            d.instance.state.store(DISCONNECTED, Ordering::Release);
-            status::SUCCESS
-        }
-        // PeekNamedPipe(handle, available*).
-        4 => {
-            if !ptr_ok(b, 4) {
-                return status::ACCESS_VIOLATION;
-            }
-            let n = match crate::nt::process::object(proc, a) {
-                Some(KernelObjectRef::Duplex(d)) => d.available(),
-                Some(KernelObjectRef::Pipe(e)) => pipe_available(&e.pipe),
-                _ => return status::INVALID_HANDLE,
-            };
-            unsafe { *(b as *mut u32) = n as u32 };
-            status::SUCCESS
-        }
-        // WaitNamedPipe(name*, ms): for an instance to be free.
-        5 => {
-            let Some(name) = read_name(a) else { return status::ACCESS_VIOLATION };
-            let until = crate::arch::time::now_ms().saturating_add(b);
-            loop {
-                match find_listening(&name) {
-                    (false, _) => return STATUS_OBJECT_NAME_NOT_FOUND,
-                    (true, Some(_)) => return status::SUCCESS,
-                    (true, None) => {}
-                }
-                if crate::arch::time::now_ms() >= until {
-                    return STATUS_IO_TIMEOUT;
-                }
-                crate::exec::loader::kill_if_requested();
-                crate::nt::syscalls::wait_a_little();
-            }
-        }
-        // A new handle to this process's console, redirected or not: out*,
-        // then 0 for its input (CONIN$) or 1 for its active screen buffer (CONOUT$).
-        8 => {
-            if !ptr_ok(a, 8) {
-                return status::ACCESS_VIOLATION;
-            }
-            let Some(console) = proc.current_console() else { return status::INVALID_HANDLE };
-            let object = if b == 1 { KernelObjectRef::ConsoleBuffer(console.active()) } else { KernelObjectRef::Console(console) };
-            let h = proc.handles.lock().allocate_ref(object, 0x0012_019F, 0);
-            unsafe { *(a as *mut u64) = h as u64 };
-            status::SUCCESS
-        }
-        // A handle to the NUL device: out*.
-        7 => {
-            if !ptr_ok(a, 8) {
-                return status::ACCESS_VIOLATION;
-            }
-            let h = proc.handles.lock().allocate_ref(KernelObjectRef::Null, 0x0012_019F, 0);
-            unsafe { *(a as *mut u64) = h as u64 };
-            status::SUCCESS
-        }
-        // Connect as a client to the instance of a server handle: server, out*.
-        6 => {
-            if !ptr_ok(b, 8) {
-                return status::ACCESS_VIOLATION;
-            }
-            let Some(d) = duplex(proc, a) else { return status::INVALID_HANDLE };
-            if d.instance.state.swap(CONNECTED, Ordering::AcqRel) != LISTENING {
-                return STATUS_PIPE_NOT_AVAILABLE;
-            }
-            put_end(proc, DuplexEnd::client(d.instance.clone()), b);
-            status::SUCCESS
-        }
-        _ => status::INVALID_PARAMETER,
-    }
 }

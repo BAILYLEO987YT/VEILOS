@@ -33,7 +33,7 @@ cp build/kmt2.exe "$OUT/"
 cp build/k4umd11.dll "$OUT/"
 (timeout 60 ./build/kmt2.exe >build/kmt2.out 2>build/kmt2.err; echo "exit $?" >>build/kmt2.out) || true
 # trust1 checks signatures as programs and NVIDIA's driver loader do, with
-# Windows' crypt32/wintrust or with the secur32.dll named first.
+# Windows' crypt32/wintrust or with the DLL named first (sspicli.dll).
 "$VC/bin/Hostx64/x64/cl.exe" /nologo /O2 /W3 /MD /D_CRT_SECURE_NO_WARNINGS trust1.c /Fobuild/trust1.obj /Febuild/trust1.exe /link /SUBSYSTEM:CONSOLE
 cp build/trust1.exe "$OUT/"
 # tls1 loads tls1dll.dll (static C++ runtime, as NVIDIA builds) and checks

@@ -91,6 +91,8 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetStartupInfoW(info: *mut u8);
     fn Sleep(ms: u32);
+    fn LockFile(h: Handle, lo: u32, hi: u32, n_lo: u32, n_hi: u32) -> i32;
+    fn UnlockFile(h: Handle, lo: u32, hi: u32, n_lo: u32, n_hi: u32) -> i32;
 }
 
 // -----| errno |-----
@@ -156,7 +158,7 @@ pub extern "C" fn _set_errno(value: i32) -> i32 {
 
 // -----| invalid parameters |-----
 
-type InvalidParameterHandler = Option<unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize)>;
+pub type InvalidParameterHandler = Option<unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize)>;
 static mut INVALID_PARAMETER_HANDLER: InvalidParameterHandler = None;
 
 #[no_mangle]
@@ -169,11 +171,23 @@ pub unsafe extern "C" fn _get_invalid_parameter_handler() -> InvalidParameterHan
     unsafe { INVALID_PARAMETER_HANDLER }
 }
 
-/// An invalid parameter: the program's handler if it set one, else (as the
-/// release CRT does) set EINVAL and let the function return its error.
+/// The calling thread's own handler, which comes before the program's.
+#[no_mangle]
+pub unsafe extern "C" fn _set_thread_local_invalid_parameter_handler(new: InvalidParameterHandler) -> InvalidParameterHandler {
+    core::mem::replace(&mut threads::this().invalid_parameter, new)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn _get_thread_local_invalid_parameter_handler() -> InvalidParameterHandler {
+    threads::this().invalid_parameter
+}
+
+/// An invalid parameter: the thread's handler or else the program's if it
+/// set one, else (as the release CRT does) set EINVAL and let the function
+/// return its error.
 pub fn invalid_parameter() {
     set_errno(errno::EINVAL);
-    if let Some(h) = unsafe { INVALID_PARAMETER_HANDLER } {
+    if let Some(h) = threads::this().invalid_parameter.or(unsafe { INVALID_PARAMETER_HANDLER }) {
         unsafe { h(core::ptr::null(), core::ptr::null(), core::ptr::null(), 0, 0) };
     }
 }

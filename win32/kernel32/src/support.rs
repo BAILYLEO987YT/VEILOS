@@ -11,7 +11,6 @@ use crate::{Bool, Handle};
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_TOKEN: u32 = 1008;
-const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -23,7 +22,7 @@ unsafe extern "system" {
 // -----| semaphores |-----
 
 #[no_mangle]
-pub unsafe extern "system" fn CreateSemaphoreExW(_sa: usize, initial: i32, max: i32, name: *const u16, _flags: u32, access: u32) -> Handle {
+pub unsafe extern "system" fn CreateSemaphoreExW(sa: usize, initial: i32, max: i32, name: *const u16, _flags: u32, access: u32) -> Handle {
     if let Some(found) = crate::named_existing(name, crate::KIND_SEMAPHORE) {
         return found;
     }
@@ -33,8 +32,7 @@ pub unsafe extern "system" fn CreateSemaphoreExW(_sa: usize, initial: i32, max: 
         crate::fail(s);
         return 0;
     }
-    crate::name_new(h, name, crate::KIND_SEMAPHORE);
-    h
+    crate::name_new(h, name, crate::KIND_SEMAPHORE, sa)
 }
 
 #[no_mangle]
@@ -52,8 +50,8 @@ pub unsafe extern "system" fn CreateSemaphoreA(sa: usize, initial: i32, max: i32
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn OpenSemaphoreW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
-    crate::open_named(name, crate::KIND_SEMAPHORE)
+pub unsafe extern "system" fn OpenSemaphoreW(access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    crate::open_named(name, crate::KIND_SEMAPHORE, access)
 }
 
 #[no_mangle]
@@ -69,31 +67,21 @@ pub unsafe extern "system" fn ReleaseSemaphore(h: Handle, count: i32, prev: *mut
 
 // -----| the token |-----
 
-/// The process token: a pseudo handle the other token calls know.
-const TOKEN: Handle = (-5i64) as u64;
-
 #[no_mangle]
-pub unsafe extern "system" fn OpenProcessToken(_process: Handle, _access: u32, out: *mut Handle) -> Bool {
+pub unsafe extern "system" fn OpenProcessToken(process: Handle, access: u32, out: *mut Handle) -> Bool {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtOpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    }
     if out.is_null() {
         crate::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsafe { *out = TOKEN };
-    1
-}
-
-/// Threads don't impersonate.
-#[no_mangle]
-pub unsafe extern "system" fn OpenThreadToken(_thread: Handle, _access: u32, _self: Bool, out: *mut Handle) -> Bool {
-    if !out.is_null() {
-        unsafe { *out = 0 };
-    }
-    crate::SetLastError(ERROR_NO_TOKEN);
-    0
+    crate::check(unsafe { NtOpenProcessToken(process, access, out) })
 }
 
 /// The user's SID: S-1-5-21-1000-1000-1000-1001, as a local account.
-const USER_SID: [u8; 28] = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0];
+use nt_abi::USER_SID;
 /// Medium integrity: S-1-16-8192.
 const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0];
 
@@ -123,37 +111,63 @@ pub unsafe extern "system" fn GetTokenInformation(token: Handle, class: u32, out
     }
 }
 
+/// The account this program runs as, and its home folder ("C:\\home\\ann").
+/// `out` gets the folder (up to MAX_PATH units with its NUL); the name's
+/// length, with that in `name`.
+fn account(name: &mut [u16; 257], home: &mut [u16; 260]) -> (usize, usize) {
+    let mut text = [0u16; 512];
+    unsafe { crate::VeilSysInfo(6, text.as_mut_ptr() as u64, 1024) };
+    let mut parts = text.split(|&u| u == 0);
+    let mut take = |to: &mut [u16]| {
+        let part = parts.next().unwrap_or(&[]);
+        let n = part.len().min(to.len() - 1);
+        to[..n].copy_from_slice(&part[..n]);
+        n
+    };
+    (take(name), take(home))
+}
+
+/// The home folder, into `out` (MAX_PATH units); its length. For shell32.
 #[no_mangle]
-pub unsafe extern "system" fn GetUserNameW(out: *mut u16, size: *mut u32) -> Bool {
-    let name: &[u16] = &[b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16];
-    if size.is_null() {
-        return 0;
-    }
-    let cap = unsafe { *size } as usize;
-    unsafe { *size = (name.len() + 1) as u32 };
-    if out.is_null() || cap <= name.len() {
-        crate::SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
-        *out.add(name.len()) = 0;
-    }
-    1
+pub unsafe extern "system" fn VeilHomeFolder(out: *mut u16) -> u32 {
+    let mut home = [0u16; 260];
+    let (_, n) = account(&mut [0; 257], &mut home);
+    unsafe { core::ptr::copy_nonoverlapping(home.as_ptr(), out, n + 1) };
+    n as u32
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn GetUserNameA(out: *mut u8, size: *mut u32) -> Bool {
+pub unsafe extern "system" fn GetUserNameW(out: *mut u16, size: *mut u32) -> Bool {
     if size.is_null() {
         return 0;
     }
+    let mut name = [0u16; 257];
+    let (n, _) = account(&mut name, &mut [0; 260]);
     let cap = unsafe { *size } as usize;
-    unsafe { *size = 5 };
-    if out.is_null() || cap < 5 {
+    unsafe { *size = (n + 1) as u32 };
+    if out.is_null() || cap <= n {
         crate::SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    unsafe { core::ptr::copy_nonoverlapping(b"user\0".as_ptr(), out, 5) };
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), out, n + 1) };
+    1
+}
+
+/// Account names are ASCII (users::validate_username).
+#[no_mangle]
+pub unsafe extern "system" fn GetUserNameA(out: *mut u8, size: *mut u32) -> Bool {
+    let mut w = [0u16; 257];
+    if size.is_null() {
+        return 0;
+    }
+    let cap = unsafe { *size };
+    let given = if out.is_null() { core::ptr::null_mut() } else { w.as_mut_ptr() };
+    if unsafe { *size = cap.min(257); GetUserNameW(given, size) } == 0 {
+        return 0;
+    }
+    for i in 0..unsafe { *size } as usize {
+        unsafe { *out.add(i) = w[i] as u8 };
+    }
     1
 }
 
@@ -231,18 +245,58 @@ pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
     matches!(feature, 3 | 6 | 7 | 8 | 10 | 12 | 13 | 17 | 23) as Bool
 }
 
-/// No mitigations: the policy structure all zero.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSetInformationProcess(process: Handle, class: u32, info: *const u8, len: u32) -> i32;
+    fn NtQueryInformationProcess(process: Handle, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+}
+
+/// What a mitigation policy says of a process: its flags (and for DEP, that
+/// it's for good).
 #[no_mangle]
-pub unsafe extern "system" fn GetProcessMitigationPolicy(_p: Handle, _policy: u32, out: *mut u8, size: usize) -> Bool {
-    if !out.is_null() {
-        unsafe { core::ptr::write_bytes(out, 0, size) };
+pub unsafe extern "system" fn GetProcessMitigationPolicy(process: Handle, policy: u32, out: *mut u8, size: usize) -> Bool {
+    if out.is_null() || size < 4 {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if policy as usize == nt_abi::mitigation::OPTIONS_MASK {
+        if size != 8 && size != 16 {
+            crate::SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(nt_abi::mitigation::KEPT.as_ptr() as *const u8, out, size) };
+        return 1;
+    }
+    let mut info = [policy, 0u32];
+    let s = unsafe { NtQueryInformationProcess(process, nt_abi::mitigation::CLASS, info.as_mut_ptr() as *mut u8, 8, core::ptr::null_mut()) };
+    if s != 0 {
+        return crate::fail(s);
+    }
+    unsafe {
+        core::ptr::write_bytes(out, 0, size);
+        (out as *mut u32).write_unaligned(info[1]);
+        if policy as usize == nt_abi::mitigation::DEP && size > 4 {
+            *out.add(4) = 1;
+        }
     }
     1
 }
 
+/// Turn a policy on for this program, for good. One the kernel doesn't keep
+/// fails (src/security/mitigation.rs).
 #[no_mangle]
-pub extern "system" fn SetProcessMitigationPolicy(_policy: u32, _p: usize, _size: usize) -> Bool {
-    1
+pub unsafe extern "system" fn SetProcessMitigationPolicy(policy: u32, flags: *const u32, size: usize) -> Bool {
+    // (Policies with numbers from Windows only: ntdll's own isn't one.)
+    if flags.is_null() || size < 4 || policy as usize >= nt_abi::mitigation::HEAP {
+        crate::SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_policy(policy, unsafe { flags.read_unaligned() })
+}
+
+pub(crate) fn set_policy(policy: u32, flags: u32) -> Bool {
+    let info = [policy, flags];
+    crate::check(unsafe { NtSetInformationProcess(u64::MAX as Handle, nt_abi::mitigation::CLASS, info.as_ptr() as *const u8, 8) })
 }
 
 // -----| text |-----
@@ -387,21 +441,6 @@ pub unsafe extern "system" fn GetFileInformationByHandle(h: Handle, out: *mut u8
     1
 }
 
-/// Another process's modules aren't visible: this process's only.
-#[no_mangle]
-pub unsafe extern "system" fn K32GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, size: u32) -> u32 {
-    if process != u64::MAX && process != 0 {
-        crate::SetLastError(ERROR_ACCESS_DENIED);
-        return 0;
-    }
-    unsafe { crate::module::GetModuleFileNameW(module, out, size) }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, size: u32) -> u32 {
-    unsafe { K32GetModuleFileNameExW(process, module, out, size) }
-}
-
 /// No encrypting file system.
 #[no_mangle]
 pub extern "system" fn DecryptFileW(_name: *const u16, _r: u32) -> Bool {
@@ -482,7 +521,7 @@ pub extern "system" fn DocumentPropertiesW(_hwnd: u64, _h: Handle, _name: *const
 
 /// A SID's parts: revision, sub-authority count, six authority bytes, then the
 /// sub-authorities.
-unsafe fn sid_len(sid: *const u8) -> usize {
+pub(crate) unsafe fn sid_len(sid: *const u8) -> usize {
     8 + 4 * unsafe { *sid.add(1) } as usize
 }
 
@@ -555,17 +594,6 @@ pub unsafe extern "system" fn IsWellKnownSid(sid: *const u8, kind: u32) -> Bool 
     };
     let n = unsafe { sid_len(sid) };
     (n == want.len() && unsafe { core::slice::from_raw_parts(sid, n) } == want) as Bool
-}
-
-/// The one user is in no group a program would ask about, but is itself.
-#[no_mangle]
-pub unsafe extern "system" fn CheckTokenMembership(_token: Handle, sid: *const u8, member: *mut Bool) -> Bool {
-    if sid.is_null() || member.is_null() {
-        crate::SetLastError(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    unsafe { *member = EqualSid(sid, USER_SID.as_ptr()) };
-    1
 }
 
 /// "S-1-5-18", returning its length.
@@ -645,18 +673,8 @@ pub unsafe extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *
     1
 }
 
-/// FAT keeps no owners, so everything belongs to the user: the owner and group
-/// of any file that exists are the user's SID, and there is no DACL. The caller
-/// frees `descriptor` with LocalFree; the SID pointers point into it.
-#[no_mangle]
-pub unsafe extern "system" fn GetNamedSecurityInfoW(name: *const u16, kind: u32, _info: u32, owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
-    const SE_FILE_OBJECT: u32 = 1;
-    if kind != SE_FILE_OBJECT || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    if unsafe { crate::file::GetFileAttributesW(name) } == u32::MAX {
-        return crate::GetLastError();
-    }
+/// A security descriptor owned by the user with no DACL, and pointers into it.
+pub(crate) unsafe fn user_descriptor(owner: *mut *const u8, group: *mut *const u8, dacl: *mut usize, sacl: *mut usize, descriptor: *mut *mut u8) -> u32 {
     // A self-relative SECURITY_DESCRIPTOR: revision, control, then offsets to
     // owner, group, SACL and DACL.
     let size = 20 + USER_SID.len();

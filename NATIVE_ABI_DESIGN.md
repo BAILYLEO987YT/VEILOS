@@ -63,7 +63,7 @@ app.
 | `NativeSubsystem`, `dispatch_native_syscall` | `nt/subsystem.rs`, `userland/toolchain.rs` | **Deleted in N0.** They routed `0x5000..=0x5FFF` to a stub that read user buffers without `user_ptr_ok`, and no process was ever created with them. `toolchain.rs` now only reports the real SDK (terminal `SDK INFO`, `SDK CALLS`), from `veil_abi`. |
 | Native app PEs | `exec/loader.rs`, `src/native/` | Since N1 the loader reads a `0x5645` PE's manifest, links it to `veil.dll` alone, and creates its process with `native::VeilSubsystem` (§3). |
 | Executable loading | `exec/loader.rs`, `exec/executable.rs` | PE only (relocation, ASLR, W^X, DLL imports). `ElfFile::parse` exists but only prints. |
-| User threads | `nt/process.rs` `start_thread` / `run_thread_here` | A new thread goes on `smp::AP_WORK_QUEUE`, the least-loaded AP takes it, and it **never moves CPU again** (`sched/kthread.rs` header). No way to ask for a CPU. |
+| User threads | `nt/process.rs` `start_thread` / `run_thread_here` | A new thread goes on `smp::AP_WORK_QUEUE`, the least-loaded AP takes it, and it moves only when it waits for its turn while another AP has nothing to do (`sched/kthread.rs` header); an app with a placement keeps its threads where they started. No way to ask for a CPU. |
 | Kernel worker pool | `sched/workers.rs` `for_each(n, f)` | Spreads *kernel* closures over every CPU (3.7× on 4 CPUs, `HAL_DESIGN.md` 7B). Runs kernel code only; can't run user code. |
 | CPU topology | `arch/smp.rs` | CPU count and APIC IDs only. No core / SMT-sibling / package information. |
 | Mesh | `net/distributed.rs`, `net/task_capsule.rs` | Discovery, DFS, capsules, an offload broker (`sched/scheduler.rs`, `MESH_OFFLOAD_POLICY`). A capsule's "work" is the first line of its input run as a **terminal command** (`handle_task_capsule` → `execute_remote_command`). **No peer authentication**: nothing in `distributed.rs` verifies who a node is. |
@@ -306,10 +306,9 @@ N× on N CPUs in QEMU (4 CPUs: ≥3.5×), and no desktop stutter while it runs.
   `arch/usercopy.rs`, whose loads and stores are listed with a resume point
   that the page fault handler jumps to, so a buffer freed by another thread
   between check and copy is `VEIL_BAD_POINTER`, not a kernel fault.
-  `veil_mem_protect` and `veil_mem_free` call `smp::tlb_shootdown` (an IPI
-  to every other CPU, which flushes the range if it runs on that address
-  space, and a wait until each has), and a free returns the frames only
-  after it.
+  `veil_mem_protect` and `veil_mem_free` make every CPU running the app
+  forget the pages before they return (`smp::flush_others`: an NMI to each,
+  and a wait until each has), and the frames go back only after that.
 - *Ending a process with several threads*, fixed on the way (all of these
   showed up as hangs in `crew_bench`):
   - A fault in one thread ended the process with `terminate` only: the reaper

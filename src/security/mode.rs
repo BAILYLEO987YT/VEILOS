@@ -244,6 +244,9 @@ pub fn system_path(path: &str) -> bool {
 pub fn require_access(proc: &Process, path: &str, op: crate::security::access::Op) -> Result<(), NtStatus> {
     use crate::security::access::{self, Op};
     if access::may_access(access::process_actor(proc), path, op) {
+        // A sandbox's token may allow less than its account. (It's said in
+        // the log only: programs try, and mean to be refused.)
+        crate::security::token::may_file(proc, path, op)?;
         if op != Op::Read && system_path(path) {
             audit(proc.pid, &alloc::format!("changes {}", path));
         }
@@ -294,7 +297,7 @@ pub fn user_may_change(path: &str, deleting: bool) -> bool {
 const DYNAMIC_CODE_BLOCKED: NtStatus = 0xC000_0604u32 as i32;
 const WX_EXEMPT: &[&str] = &[
     "claude.exe", "node.exe", "bun.exe", "deno.exe", "java.exe", "javaw.exe", "dotnet.exe",
-    "firefox.exe", "chrome.exe", "msedge.exe", "electron.exe", "code.exe",
+    "firefox.exe", "chrome.exe", "msedge.exe", "brave.exe", "content_shell.exe", "electron.exe", "code.exe",
 ];
 static WX_FILE: Mutex<Option<alloc::vec::Vec<alloc::string::String>>> = Mutex::new(None);
 

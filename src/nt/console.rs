@@ -175,7 +175,7 @@ impl Console {
     /// CreatePseudoConsole: a console `width` by `height` (and no history,
     /// as Windows' are) whose host reads its screen from `output` and types
     /// into `input`.
-    pub fn new_pty(input: Arc<crate::nt::process::PipeEnd>, output: Arc<crate::nt::process::PipeEnd>, width: usize, height: usize) -> Arc<Self> {
+    pub fn new_pty(input: Arc<crate::nt::pipe::PipeEnd>, output: Arc<crate::nt::pipe::PipeEnd>, width: usize, height: usize) -> Arc<Self> {
         let (width, height) = (width.clamp(1, 1000), height.clamp(1, 1000));
         let c = Self::new(0);
         *c.active().buf.lock() = ScreenBuffer::new(width, height, height);

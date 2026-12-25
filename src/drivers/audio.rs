@@ -12,11 +12,14 @@
 // ring just ahead of the controller's read position (LPIB) filled
 // (`LEAD_BYTES`, 80 ms). It runs from the timer interrupt every few
 // milliseconds on whichever CPU gets there, so it never allocates or frees.
-// Silence is written when nothing plays.
+// Silence is written when nothing plays. When a program is late with more
+// sound the mixer waits for it rather than leave a gap, as long as enough is
+// still ahead (`LOW_BYTES`): a WASAPI program has only 22 ms queued, less than
+// is mixed at once after the timer was held up.
 //
 // Programs play through streams (`Stream`, made by VEIL_SOUND in
-// nt/sound.rs): each has its own rate (1-192 kHz), 8 or 16 bits, mono or
-// stereo, a queue of up to about 250 ms and a volume. The mixer converts each
+// nt/sound.rs): each has its own rate (1-192 kHz; DirectSound may change it
+// to 100 Hz-200 kHz while it plays), 8 or 16 bits, mono or stereo, a queue of up to about 250 ms and a volume. The mixer converts each
 // one to 48 kHz stereo (linear interpolation), adds them, applies the master
 // volume (the Quick Settings slider) and clips. Everything is integer: the
 // kernel doesn't use SSE.
@@ -95,10 +98,28 @@ pub struct StreamState {
     next: [i32; 2],
     /// `next` holds a frame (false at the start and after a reset).
     primed: bool,
+    /// It ran dry (or never had anything) and nothing has come since: the
+    /// mixer doesn't wait for it.
+    quiet: bool,
     pub paused: bool,
     /// Q16 gains, left and right (0x10000 = full).
     pub gain: [i64; 2],
+    /// Set each time `period` more output frames have been mixed while the
+    /// stream isn't paused, fed or not (WASAPI's event-driven streams).
+    event: Option<Arc<crate::nt::objects::EventObject>>,
+    period: u32,
+    since: u32,
+    /// Output frames mixed since the stream opened, paused or not.
+    mixed: u64,
+    /// The last mixes: `mixed` and `consumed` after each, oldest at
+    /// `past_at`. What `heard` looks back through.
+    past: [(u64, u64); PAST],
+    past_at: usize,
 }
+
+/// Mixes come at least 4 ms apart, so this many reach back past what the
+/// device has yet to play (80 ms).
+const PAST: usize = 32;
 
 impl StreamState {
     pub fn frame_bytes(&self) -> usize {
@@ -125,7 +146,53 @@ impl StreamState {
             tail = (tail + run) % cap;
         }
         self.len += n;
+        self.quiet &= n == 0;
         n
+    }
+
+    /// Bytes of the stream that had been played when `ahead` more output
+    /// frames than now were mixed (the ones the device hasn't got to).
+    fn heard(&self, ahead: u64) -> u64 {
+        let at = self.mixed.saturating_sub(ahead);
+        let mut after = (self.mixed, self.consumed);
+        for i in 1..=PAST {
+            let p = self.past[(self.past_at + PAST - i) % PAST];
+            if p.0 <= at {
+                let (frames, bytes) = (after.0 - p.0, after.1 - p.1);
+                let fb = self.frame_bytes() as u64;
+                let part = if frames == 0 { bytes } else { bytes * (at - p.0) / frames };
+                return p.1 + part / fb * fb;
+            }
+            after = p;
+        }
+        after.1
+    }
+
+    /// What every mix does to the stream: its share of `out`, then its event.
+    fn play(&mut self, out: &mut [i32]) {
+        self.mix_into(out);
+        let frames = out.len() / 2;
+        self.mixed += frames as u64;
+        self.past[self.past_at] = (self.mixed, self.consumed);
+        self.past_at = (self.past_at + 1) % PAST;
+        if let Some(e) = self.event.as_ref().filter(|_| !self.paused) {
+            self.since += frames as u32;
+            if self.since >= self.period {
+                self.since %= self.period;
+                e.set();
+            }
+        }
+    }
+
+    /// Play what's queued, and what comes, at another rate
+    /// (IDirectSoundBuffer::SetFrequency). False for one it doesn't take.
+    pub fn set_rate(&mut self, rate: u32) -> bool {
+        if !(100..=200_000).contains(&rate) {
+            return false;
+        }
+        self.rate = rate;
+        self.step = ((rate as u64) << 32) / OUT_RATE as u64;
+        true
     }
 
     /// Drop everything queued (waveOutReset).
@@ -133,6 +200,7 @@ impl StreamState {
         self.head = 0;
         self.len = 0;
         self.primed = false;
+        self.quiet = true;
         self.frac = 0;
     }
 
@@ -159,6 +227,18 @@ impl StreamState {
         Some(if self.channels == 1 { [s(0), s(0)] } else { [s(0), s(1)] })
     }
 
+    /// How many output frames it has before it runs dry; None if the mixer
+    /// needn't care.
+    fn ready(&self) -> Option<u64> {
+        if self.paused || self.quiet {
+            return None;
+        }
+        let queued = (self.len / self.frame_bytes()) as u64;
+        // The frames it can still step past: `mix_into` holds two of them.
+        let steps = if self.primed { queued + 1 } else { queued.saturating_sub(1) };
+        Some((steps << 32).saturating_sub(self.frac + 1) / self.step)
+    }
+
     /// Add up to `out.len() / 2` frames of this stream at 48 kHz into `out`.
     /// Stops early when the queue runs dry (the rest of it stays silent).
     fn mix_into(&mut self, out: &mut [i32]) {
@@ -166,12 +246,16 @@ impl StreamState {
             return;
         }
         if !self.primed {
-            let Some(f) = self.pop_frame() else { return };
+            let Some(f) = self.pop_frame() else {
+                self.quiet = true;
+                return;
+            };
             self.cur = f;
             let Some(f) = self.pop_frame() else {
                 // One frame only: play it as is.
                 self.next = f;
                 self.primed = true;
+                self.quiet = true;
                 return;
             };
             self.next = f;
@@ -197,6 +281,7 @@ impl StreamState {
                         // Starved: hold the position until more arrives.
                         self.cur = self.next;
                         self.primed = false;
+                        self.quiet = true;
                         self.frac = 0;
                         // `next` was consumed already; start over from the
                         // next frame written.
@@ -243,7 +328,7 @@ pub fn pull(out: &mut [i16]) {
     without_interrupts(|| {
         let streams = STREAMS.lock();
         for s in streams.iter() {
-            s.state.lock().mix_into(&mut acc);
+            s.state.lock().play(&mut acc);
         }
         mix_tone(&mut acc);
     });
@@ -258,20 +343,45 @@ pub fn with_stream<R>(s: &Stream, f: impl FnOnce(&mut StreamState) -> R) -> R {
     without_interrupts(|| f(&mut s.state.lock()))
 }
 
-/// A new stream, added to the mixer. None for a format it doesn't take.
-pub fn open_stream(rate: u32, channels: u16, bits: u16) -> Option<Arc<Stream>> {
-    open_stream_with(rate, channels, bits, 250)
+/// Signal `event` every `period` of the stream's frames from now on.
+/// The one it had is let go here, never in the interrupt.
+pub fn set_event(s: &Stream, event: Arc<crate::nt::objects::EventObject>, period: u32) {
+    let old = with_stream(s, |st| {
+        st.period = ((period as u64 * OUT_RATE as u64 / st.rate as u64) as u32).max(1);
+        st.since = 0;
+        st.event.replace(event)
+    });
+    drop(old);
 }
 
-/// The same, with room for about `ms` of sound (open_stream has 250): for
-/// one whose filler may wait longer than that for its turn on a CPU.
-pub fn open_stream_with(rate: u32, channels: u16, bits: u16, ms: usize) -> Option<Arc<Stream>> {
+/// Bytes of the stream that have come out of the device. (Bluetooth's own
+/// delay isn't known, so there it's what has been sent.)
+pub fn heard(s: &Stream) -> u64 {
+    without_interrupts(|| {
+        // The order the mixer takes them in.
+        let list = DEVICES.lock();
+        let active = ACTIVE.load(Ordering::Relaxed);
+        let ahead = match list.iter().find(|h| h.up && h.base == active) {
+            Some(h) if !BLUETOOTH.load(Ordering::Relaxed) => h.ahead() as u64 / 4,
+            _ => 0,
+        };
+        s.state.lock().heard(ahead)
+    })
+}
+
+/// A new stream, added to the mixer, with room for `room` frames (at most two
+/// seconds; 0: about 250 ms): more for one whose filler may wait long for its
+/// turn on a CPU. None for a format it doesn't take.
+pub fn open_stream(rate: u32, channels: u16, bits: u16, room: u32) -> Option<Arc<Stream>> {
     if !(1000..=192_000).contains(&rate) || !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) {
         return None;
     }
     let frame = channels as usize * bits as usize / 8;
-    // At least 8 KiB.
-    let cap = ((rate as usize * ms / 1000) * frame).max(8192) / frame * frame;
+    let cap = match room {
+        // About 250 ms, at least 8 KiB.
+        0 => ((rate as usize / 4) * frame).max(8192) / frame * frame,
+        n => n.min(rate * 2) as usize * frame,
+    };
     let s = Arc::new(Stream {
         state: Mutex::new(StreamState {
             rate,
@@ -286,8 +396,15 @@ pub fn open_stream_with(rate: u32, channels: u16, bits: u16, ms: usize) -> Optio
             cur: [0; 2],
             next: [0; 2],
             primed: false,
+            quiet: true,
             paused: false,
             gain: [0x10000; 2],
+            event: None,
+            period: 1,
+            since: 0,
+            mixed: 0,
+            past: [(0, 0); PAST],
+            past_at: 0,
         }),
     });
     without_interrupts(|| STREAMS.lock().push(s.clone()));
@@ -346,6 +463,9 @@ const BDL_ENTRIES: usize = 4;
 const RING_BYTES: usize = BDL_ENTRIES * 16384;
 /// How far ahead of the controller the mixer keeps the ring filled.
 const LEAD_BYTES: usize = 80 * (OUT_RATE as usize / 1000) * 4;
+/// With no more than this ahead the mixer goes on whether or not every
+/// stream has something: 40 ms, which its own lateness mustn't use up.
+const LOW_BYTES: usize = LEAD_BYTES / 2;
 /// Frames mixed per pass at most.
 const CHUNK_FRAMES: usize = 1024;
 
@@ -662,14 +782,19 @@ impl Hda {
         true
     }
 
+    /// Bytes mixed that the controller hasn't played yet.
+    fn ahead(&self) -> usize {
+        let lpib = self.r32(self.sd + SD_LPIB) as usize % RING_BYTES;
+        (self.write_pos + RING_BYTES - lpib) % RING_BYTES
+    }
+
     /// Fill the ring up to `LEAD_BYTES` ahead of the controller: with the
     /// streams if this is the device sound goes to (`active`), else silence.
     fn mix(&mut self, active: bool) {
-        let lpib = self.r32(self.sd + SD_LPIB) as usize % RING_BYTES;
-        let mut ahead = (self.write_pos + RING_BYTES - lpib) % RING_BYTES;
+        let mut ahead = self.ahead();
         if ahead > LEAD_BYTES + CHUNK_FRAMES * 4 {
             // The controller passed us (a long stall): start again just ahead.
-            self.write_pos = (lpib + 64 * 4) % RING_BYTES;
+            self.write_pos = (self.r32(self.sd + SD_LPIB) as usize + 64 * 4) % RING_BYTES;
             ahead = 64 * 4;
         }
         let mut need = LEAD_BYTES.saturating_sub(ahead) / 4;
@@ -678,13 +803,17 @@ impl Hda {
         }
         let master = master_gain();
         let streams = STREAMS.lock();
+        if active && !BLUETOOTH.load(Ordering::Relaxed) {
+            let ready = streams.iter().filter_map(|s| s.state.lock().ready()).min().unwrap_or(u64::MAX);
+            need = need.min((LOW_BYTES.saturating_sub(ahead) / 4).max(ready.min(need as u64) as usize));
+        }
         while need > 0 {
             let frames = need.min(CHUNK_FRAMES);
             let acc = &mut self.acc[..frames * 2];
             acc.fill(0);
             if active && !BLUETOOTH.load(Ordering::Relaxed) {
                 for s in streams.iter() {
-                    s.state.lock().mix_into(acc);
+                    s.state.lock().play(acc);
                 }
                 mix_tone(acc);
             }

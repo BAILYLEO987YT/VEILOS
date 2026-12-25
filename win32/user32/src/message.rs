@@ -6,6 +6,7 @@
 //! for windows with an update rectangle. Order: posted and input messages,
 //! then WM_PAINT, then WM_TIMER, as on Windows.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::vec::Vec;
 use nt_abi::Msg;
 
@@ -35,6 +36,8 @@ pub const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_NCCALCSIZE: u32 = 0x0083;
+pub const WM_SETCURSOR: u32 = 0x0020;
+const WM_INPUT: u32 = 0x00FF;
 pub const WM_NCHITTEST: u32 = 0x0084;
 pub const WM_NCPAINT: u32 = 0x0085;
 pub const WM_NCACTIVATE: u32 = 0x0086;
@@ -201,44 +204,84 @@ fn convert_str(p: u64, from_unicode: bool) -> Vec<u8> {
     }
 }
 
+/// SendMessage's work, for any program's window. The error if it wasn't
+/// delivered.
+fn send_any(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: Option<u32>) -> Result<i64, u32> {
+    if state().get(hwnd).is_some() {
+        return Ok(call(hwnd, msg, wp, lp, unicode));
+    }
+    crate::sent::send(hwnd, msg, wp, lp, flags, ms)
+}
+
+fn send_message(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> i64 {
+    send_any(hwnd, msg, wp, lp, unicode, 0, None).unwrap_or_else(|e| {
+        crate::set_error(e);
+        0
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn SendMessageW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
-    call(hwnd, msg, wp, lp, true)
+    send_message(hwnd, msg, wp, lp, true)
 }
 
 #[no_mangle]
 pub extern "system" fn SendMessageA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
-    call(hwnd, msg, wp, lp, false)
+    send_message(hwnd, msg, wp, lp, false)
+}
+
+fn send_notify(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> Bool {
+    if state().get(hwnd).is_some() {
+        call(hwnd, msg, wp, lp, unicode);
+        return 1;
+    }
+    if hwnd == HWND_BROADCAST {
+        return 1;
+    }
+    match crate::sent::notify(hwnd, msg, wp, lp) {
+        Ok(()) => 1,
+        Err(e) => {
+            crate::set_error(e);
+            0
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn SendNotifyMessageW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Bool {
-    call(hwnd, msg, wp, lp, true);
-    1
+    send_notify(hwnd, msg, wp, lp, true)
 }
 
 #[no_mangle]
 pub extern "system" fn SendNotifyMessageA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Bool {
-    call(hwnd, msg, wp, lp, false);
-    1
+    send_notify(hwnd, msg, wp, lp, false)
+}
+
+/// 0 with the error if it wasn't answered in time (ERROR_TIMEOUT), or there's
+/// no such window.
+unsafe fn send_timeout(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool, flags: u32, ms: u32, result: *mut i64) -> i64 {
+    // (Said to go to every window, as before: it goes to none.)
+    let r = if hwnd == HWND_BROADCAST { Ok(0) } else { send_any(hwnd, msg, wp, lp, unicode, flags, Some(ms)) };
+    if !result.is_null() {
+        unsafe { *result = r.unwrap_or(0) };
+    }
+    match r {
+        Ok(_) => 1,
+        Err(e) => {
+            crate::set_error(e);
+            0
+        }
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, _flags: u32, _ms: u32, result: *mut i64) -> i64 {
-    let r = call(hwnd, msg, wp, lp, true);
-    if !result.is_null() {
-        unsafe { *result = r };
-    }
-    1
+pub unsafe extern "system" fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: u32, result: *mut i64) -> i64 {
+    unsafe { send_timeout(hwnd, msg, wp, lp, true, flags, ms, result) }
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn SendMessageTimeoutA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, _flags: u32, _ms: u32, result: *mut i64) -> i64 {
-    let r = call(hwnd, msg, wp, lp, false);
-    if !result.is_null() {
-        unsafe { *result = r };
-    }
-    1
+pub unsafe extern "system" fn SendMessageTimeoutA(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, flags: u32, ms: u32, result: *mut i64) -> i64 {
+    unsafe { send_timeout(hwnd, msg, wp, lp, false, flags, ms, result) }
 }
 
 #[no_mangle]
@@ -259,16 +302,6 @@ pub extern "system" fn VeilCallProc(proc: usize, proc_unicode: Bool, hwnd: Hwnd,
     call_proc(proc, proc_unicode != 0, hwnd, msg, wp, lp, from_unicode != 0)
 }
 
-#[no_mangle]
-pub extern "system" fn InSendMessage() -> Bool {
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn ReplyMessage(_result: i64) -> Bool {
-    0
-}
-
 // -----| posting |-----
 
 const HWND_BROADCAST: Hwnd = 0xFFFF;
@@ -280,8 +313,15 @@ fn post(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> Bool {
     let tid = if hwnd == 0 {
         0
     } else {
-        match state().get(hwnd) {
-            Some(w) => w.tid,
+        let own = state().get(hwnd).map(|w| w.tid);
+        // Another program's, as on Windows, but not what points to something
+        // in this one.
+        match own.or_else(|| crate::sent::owner(hwnd).map(|o| o.1)) {
+            Some(_) if own.is_none() && msg == 0x004A => {
+                crate::set_error(1159); // ERROR_MESSAGE_SYNC_ONLY
+                return 0;
+            }
+            Some(tid) => tid,
             None => {
                 crate::set_error(crate::ERROR_INVALID_WINDOW_HANDLE);
                 return 0;
@@ -356,31 +396,40 @@ fn private(m: &Msg) -> bool {
     }
 }
 
+/// Wait for anything, or `ms`.
+pub fn wait_for_any(ms: u32) {
+    kernel_get(&mut Msg::default(), ms, 0, 0, 0, 0);
+}
+
+const HTTRANSPARENT: i64 = -1;
+const HTCLIENT: i64 = 1;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MOUSEHOVER: u32 = 0x02A1;
 
-/// The last click: (window, message, time, x, y).
+/// The last click taken from the queue: (window, message, time, x, y).
 static LAST_CLICK: crate::dllrt::Lock<(Hwnd, u32, u32, i32, i32)> = crate::dllrt::Lock::new((0, 0, 0, 0, 0));
 
 /// A second click soon, in the same place, on a window of a CS_DBLCLKS class
-/// is a double click. (GetDoubleClickTime: 500 ms; SM_CXDOUBLECLK: 4.)
-fn double_click(m: &mut Msg, x: i32, y: i32) {
+/// (or anywhere on a window's frame) is a double click. (GetDoubleClickTime: 500 ms; SM_CXDOUBLECLK: 4.)
+fn double_click(m: &mut Msg, x: i32, y: i32, frame: bool, taken: bool) {
     if !matches!(m.message, 0x0201 | 0x0204 | 0x0207) {
         return;
     }
     let dblclks = {
         let s = state();
-        s.get(m.hwnd).is_some_and(|w| s.classes[w.class].style & 0x8 != 0)
+        frame || s.get(m.hwnd).is_some_and(|w| s.classes[w.class].style & 0x8 != 0)
     };
     let mut last = LAST_CLICK.lock();
     let again = dblclks && last.0 == m.hwnd && last.1 == m.message && m.time.wrapping_sub(last.2) <= 500 && (x - last.3).abs() <= 2 && (y - last.4).abs() <= 2;
+    let now = if again { (0, 0, 0, 0, 0) } else { (m.hwnd, m.message, m.time, x, y) };
     if again {
         m.message += 2;
-        *last = (0, 0, 0, 0, 0);
-    } else {
-        *last = (m.hwnd, m.message, m.time, x, y);
+    }
+    // One only looked at comes again.
+    if taken {
+        *last = now;
     }
 }
 
@@ -416,52 +465,77 @@ fn mouse_gone(now: Hwnd) {
     }
 }
 
-/// Input for a top-level window goes to the child under the mouse, or to
-/// the window with the keyboard focus.
 /// Input for a top-level window (mouse positions in its pixels) goes to
-/// the child under the mouse, as a non-client message over a window's
-/// non-client part (its scroll bars), or to the window with the keyboard
-/// focus.
-fn route(m: &mut Msg) {
+/// the child under the mouse that takes it there (WM_NCHITTEST), as a
+/// non-client message unless that's its client area, or to the window with
+/// the keyboard focus.
+fn route(m: &mut Msg, taken: bool) {
     if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.message) {
         let (sx, sy) = ((m.lparam & 0xFFFF) as i16 as i32, ((m.lparam >> 16) & 0xFFFF) as i16 as i32);
-        let (target, cx, cy, inside) = {
+        let root = m.hwnd;
+        // Which window, without those that let the mouse through.
+        let find = |through: &[Hwnd]| {
             let s = state();
-            let Some(root) = s.get(m.hwnd) else { return };
-            let i = root.inset();
+            let r = s.get(root)?;
+            let i = r.inset();
             let (rx, ry) = (sx - i[0], sy - i[1]);
-            let in_root = rx >= 0 && ry >= 0 && rx < root.client_w() && ry < root.client_h();
-            let target = if s.capture != 0 && s.root(s.capture) == m.hwnd {
-                s.capture
-            } else if in_root {
-                crate::window::child_at(&s, m.hwnd, rx, ry)
+            Some(if s.capture != 0 && s.root(s.capture) == root {
+                (s.capture, true)
+            } else if rx >= 0 && ry >= 0 && rx < r.client_w() && ry < r.client_h() {
+                (crate::window::child_not_in(&s, root, rx, ry, through), false)
             } else {
-                m.hwnd
-            };
-            let (ox, oy) = s.client_origin(target);
-            let (cx, cy) = (sx - ox, sy - oy);
-            let w = s.get(target).unwrap();
-            let inside = s.capture == target || (cx >= 0 && cy >= 0 && cx < w.client_w() && cy < w.client_h());
-            (target, cx, cy, inside)
+                (root, false)
+            })
         };
-        m.hwnd = target;
+        let Some((mut target, captured)) = find(&[]) else { return };
         // The wheel says where on the screen, and goes to the window under it.
         if m.message == WM_MOUSEWHEEL {
+            m.hwnd = target;
             m.lparam = ((m.pt_y as u16 as u64) << 16) | m.pt_x as u16 as u64;
             return;
         }
+        // On the screen, from where in the window.
+        let (px, py) = match state().get(root) {
+            Some(r) => (r.x + r.frame()[0] + sx, r.y + r.frame()[1] + sy),
+            None => return,
+        };
+        let screen = ((py as u16 as u64) << 16) | px as u16 as u64;
+        let mut hit = HTCLIENT;
+        if !captured {
+            let mut through = Vec::new();
+            loop {
+                hit = send(target, WM_NCHITTEST, 0, screen as i64);
+                if hit != HTTRANSPARENT || target == root {
+                    break;
+                }
+                through.push(target);
+                match find(&through) {
+                    Some((t, _)) => target = t,
+                    None => return,
+                }
+            }
+        }
+        m.hwnd = target;
         if m.message == WM_MOUSEMOVE {
             mouse_gone(target);
         }
-        if inside {
+        let (ox, oy) = state().client_origin(target);
+        let (cx, cy) = (sx - ox, sy - oy);
+        // The pointer over it: the program's to choose, each time it moves.
+        if taken && !captured {
+            send(target, WM_SETCURSOR, target, (m.message as i64) << 16 | hit as u16 as i64);
+        }
+        double_click(m, cx, cy, hit != HTCLIENT, taken);
+        if hit == HTCLIENT {
             m.lparam = ((cy as u16 as u64) << 16) | cx as u16 as u64;
-            double_click(m, cx, cy);
         } else {
             // WM_NC*: the hit-test code, and the screen position.
             m.message -= 0x160;
-            m.wparam = crate::window::nc_hit(target, m.pt_x, m.pt_y);
-            m.lparam = ((m.pt_y as u16 as u64) << 16) | m.pt_x as u16 as u64;
+            m.wparam = hit as u64;
+            m.lparam = screen;
         }
+    } else if m.message == WM_INPUT {
+        m.hwnd = crate::rawinput::target(m.hwnd, m.lparam);
     } else if (WM_KEYDOWN..=0x0109).contains(&m.message) {
         let s = state();
         let tid = unsafe { crate::GetCurrentThreadId() };
@@ -649,6 +723,8 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
         while kernel_get(&mut m, 0, 1 | 2, 0, nt_abi::clip::drag::VEIL_OLEDRAG, nt_abi::clip::drag::VEIL_OLEDRAG) {
             crate::ole::drag_question(&m);
         }
+        // What other programs have sent (SendMessage), whatever the filter.
+        crate::sent::handle_all();
         let flags = if remove { 1 } else { 0 };
         // Posted messages and input.
         if kernel_get(&mut m, 0, flags | 2, hwnd, min, max) {
@@ -663,19 +739,19 @@ fn next(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool, wait: bool)
             }
             // A steady stream of messages still shows progress.
             crate::paint::present_if_due();
-            return deliver(out, m);
+            return deliver(out, m, remove);
         }
         // Painting.
         if in_range(WM_PAINT, min, max) {
             if let Some(h) = paint_due(hwnd) {
                 m = Msg { hwnd: h, message: WM_PAINT, ..Msg::default() };
-                return deliver(out, m);
+                return deliver(out, m, remove);
             }
         }
         // Timers.
         if in_range(WM_TIMER, min, max) && kernel_get(&mut m, 0, flags, hwnd, WM_TIMER, WM_TIMER) {
             crate::paint::present_if_due();
-            return deliver(out, m);
+            return deliver(out, m, remove);
         }
         // Nothing left to do: what's drawn is finished, show it. All of it at
         // once, so a window never appears half painted.
@@ -710,8 +786,8 @@ pub(crate) fn pump_while_dragging() -> Option<i32> {
     None
 }
 
-fn deliver(out: *mut Msg, mut m: Msg) -> bool {
-    route(&mut m);
+fn deliver(out: *mut Msg, mut m: Msg, taken: bool) -> bool {
+    route(&mut m, taken);
     crate::keyboard::track(&m);
     if m.message == WM_TIMER {
         let s = state();
@@ -723,7 +799,23 @@ fn deliver(out: *mut Msg, mut m: Msg) -> bool {
     if !out.is_null() {
         unsafe { *out = m };
     }
+    if taken && matches!(m.message, WM_KEYDOWN | WM_KEYUP) {
+        // The text framework hears of keys first, as on Windows.
+        let told = TEXT_KEYS.load(Ordering::Acquire);
+        if told != 0 {
+            unsafe { core::mem::transmute::<usize, extern "system" fn(u32, u64, i64)>(told)(m.message, m.wparam as u64, m.lparam as i64) };
+        }
+    }
     true
+}
+
+/// Who to tell of the keys that threads take from their queues: msctf.dll,
+/// which calls this once a program asks to trace them.
+static TEXT_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "system" fn VeilTextKeys(told: usize) {
+    TEXT_KEYS.store(told, Ordering::Release);
 }
 
 fn get(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> Bool {
@@ -847,7 +939,7 @@ pub extern "system" fn DispatchMessageA(m: *const Msg) -> i64 {
     dispatch(m, false)
 }
 
-/// Input (or an object) to wake for: wait in small steps, looking at both.
+/// Sleep until there's input or an object to wake for.
 #[no_mangle]
 pub unsafe extern "system" fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const u64, ms: u32, _mask: u32, flags: u32) -> u32 {
     const WAIT_TIMEOUT: u32 = 258;
@@ -864,10 +956,22 @@ pub unsafe extern "system" fn MsgWaitForMultipleObjectsEx(n: u32, handles: *cons
                 return r;
             }
         }
-        if ms != u32::MAX && unsafe { GetTickCount() }.wrapping_sub(start) >= ms {
-            return WAIT_TIMEOUT;
+        let mut left = u32::MAX;
+        if ms != u32::MAX {
+            let gone = unsafe { GetTickCount() }.wrapping_sub(start);
+            if gone >= ms {
+                return WAIT_TIMEOUT;
+            }
+            left = ms - gone;
         }
-        unsafe { Sleep(5) };
+        let r = unsafe { crate::VeilUserWait(n, handles, wait_all as u32, left.min(check_hover())) };
+        if (0..n as i32).contains(&r) {
+            return r as u32;
+        }
+        if r < 0 {
+            // (It says what's wrong with the handles.)
+            return unsafe { WaitForMultipleObjects(n, handles, wait_all, 0) };
+        }
     }
 }
 
@@ -876,10 +980,42 @@ pub unsafe extern "system" fn MsgWaitForMultipleObjects(n: u32, handles: *const 
     unsafe { MsgWaitForMultipleObjectsEx(n, handles, ms, mask, all as u32 & 1) }
 }
 
+/// Milliseconds; `double_click` goes by it.
+#[no_mangle]
+pub extern "system" fn GetDoubleClickTime() -> u32 {
+    500
+}
+
+/// Drivers' extra information about input: none is kept.
+#[no_mangle]
+pub extern "system" fn GetMessageExtraInfo() -> i64 {
+    0
+}
+
+/// What kinds of message (QS_*) wait for the calling thread, without taking or
+/// answering any: in the high half those there are, in the low half those
+/// that came since it last looked, which aren't told apart.
+#[no_mangle]
+pub extern "system" fn GetQueueStatus(flags: u32) -> u32 {
+    let has = |min: u32, max: u32| kernel_get(&mut Msg::default(), 0, 0, 0, min, max);
+    let posted = || has(1, 0x00FF) || has(0x010A, 0x0112) || has(0x0114, WM_MOUSEFIRST - 1) || has(WM_MOUSELAST + 1, 0x0311) || has(0x0313, 0xFFFF);
+    let kinds: [(u32, &dyn Fn() -> bool); 8] = [
+        (0x01, &|| has(WM_KEYDOWN, 0x0109)),
+        (0x02, &|| has(WM_MOUSEFIRST, WM_MOUSEFIRST)),
+        (0x04, &|| has(WM_MOUSEFIRST + 1, WM_MOUSELAST)),
+        (0x08, &posted),
+        (0x10, &|| has(WM_TIMER, WM_TIMER)),
+        (0x20, &|| paint_due(0).is_some()),
+        (0x40, &|| has(VEIL_WAKE, VEIL_MOUSE_LEFT)),
+        (0x80, &|| has(0x0312, 0x0312)), // WM_HOTKEY
+    ];
+    let there = kinds.iter().filter(|k| flags & k.0 != 0 && k.1()).fold(0, |s, k| s | k.0);
+    there << 16 | there
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetTickCount() -> u32;
-    fn Sleep(ms: u32);
     fn WaitForMultipleObjects(n: u32, handles: *const u64, all: Bool, ms: u32) -> u32;
     fn GlobalAlloc(flags: u32, size: usize) -> *mut u8;
     fn GlobalLock(h: *mut u8) -> *mut u8;
@@ -1106,6 +1242,48 @@ pub fn kill_timers(hwnd: Hwnd, ids: &[u64]) {
 const SWP_NOCLIENTSIZE: u32 = 0x0800;
 const SWP_NOCLIENTMOVE: u32 = 0x1000;
 
+/// A button of a window's own title bar (HTMINBUTTON, HTMAXBUTTON, HTCLOSE)
+/// was pressed: hold the mouse until it's let go, and act if that's over the
+/// same button. The program never sees the release, as on Windows: Chrome's
+/// frame acts on one it does see, and passes it on here.
+fn track_button(hwnd: Hwnd, button: u64) {
+    crate::window::SetCapture(hwnd);
+    let mut m = Msg::default();
+    let at = loop {
+        if GetMessageW(&mut m, 0, 0, 0) == 0 {
+            PostQuitMessage(m.wparam as i32);
+            break None;
+        }
+        match m.message {
+            0x0202 | 0x00A2 => break Some((m.pt_x, m.pt_y)),
+            0x0200 | 0x00A0 => {}
+            _ => {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        // Something else took the mouse, or the window went.
+        if crate::window::GetCapture() != hwnd {
+            break None;
+        }
+    };
+    if crate::window::GetCapture() == hwnd {
+        crate::window::ReleaseCapture();
+    }
+    let Some((x, y)) = at else { return };
+    let lp = ((y as u16 as i64) << 16) | x as u16 as i64;
+    if send(hwnd, WM_NCHITTEST, 0, lp) as u64 != button {
+        return;
+    }
+    let command = match button {
+        8 => 0xF020,
+        9 if crate::window::IsZoomed(hwnd) != 0 => 0xF120,
+        9 => 0xF030,
+        _ => 0xF060,
+    };
+    send(hwnd, WM_SYSCOMMAND, command, lp);
+}
+
 pub fn def_window_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) -> i64 {
     match msg {
         WM_NCCREATE => {
@@ -1204,6 +1382,9 @@ pub fn def_window_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) ->
                 0xF120 => {
                     crate::window::ShowWindow(hwnd, 9);
                 }
+                // SC_MOVE, SC_SIZE: from the mouse, with what it's on.
+                0xF010 if wp & 0xF == 2 => crate::window::drag(hwnd, 2),
+                0xF000 if matches!(wp & 0xF, 1..=8) => crate::window::drag(hwnd, (wp as u32 & 0xF) + 9),
                 // SC_KEYMENU: lParam the key.
                 0xF100 => crate::menu::key_menu(hwnd, lp as u16),
                 _ => {}
@@ -1233,9 +1414,32 @@ pub fn def_window_proc(hwnd: Hwnd, msg: u32, wp: u64, lp: i64, unicode: bool) ->
             0
         }
         0x0132..=0x0138 => crate::controls::default_ctl_color(wp, msg) as i64,
+        WM_SETCURSOR => crate::image::default_set_cursor(hwnd, wp, lp),
         WM_NCHITTEST => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
             crate::window::nc_hit(hwnd, x, y) as i64
+        }
+        // The title bar and the edges of a window with its own frame: move
+        // and size it.
+        0x00A1 if wp == 2 => {
+            send(hwnd, WM_SYSCOMMAND, 0xF012, lp);
+            0
+        }
+        0x00A1 if (10..=17).contains(&wp) => {
+            send(hwnd, WM_SYSCOMMAND, 0xF000 + wp - 9, lp);
+            0
+        }
+        // And double-clicked: maximize or restore.
+        0x00A3 if wp == 2 => {
+            if state().get(hwnd).is_some_and(|w| w.style & 0x0001_0000 != 0) {
+                send(hwnd, WM_SYSCOMMAND, if crate::window::IsZoomed(hwnd) != 0 { 0xF120 } else { 0xF030 }, lp);
+            }
+            0
+        }
+        // Its buttons act when let go.
+        0x00A1 if matches!(wp, 8 | 9 | 20) => {
+            track_button(hwnd, wp);
+            0
         }
         // A click on the menu bar.
         0x00A1 if wp == 5 => {

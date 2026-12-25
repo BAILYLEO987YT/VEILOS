@@ -28,6 +28,11 @@ pub static mut __argc: i32 = 0;
 pub static mut __argv: *mut *mut u8 = core::ptr::null_mut();
 #[no_mangle]
 pub static mut __wargv: *mut *mut u16 = core::ptr::null_mut();
+/// Where older programs' startup code keeps main's third argument (msvcrt's).
+#[no_mangle]
+pub static mut __initenv: *mut *mut u8 = core::ptr::null_mut();
+#[no_mangle]
+pub static mut __winitenv: *mut *mut u16 = core::ptr::null_mut();
 #[no_mangle]
 pub static mut _environ: *mut *mut u8 = core::ptr::null_mut();
 #[no_mangle]

@@ -10,7 +10,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn GetTickCount() -> u32;
+    pub(crate) fn GetTickCount() -> u32;
     fn SetLastError(e: u32);
 }
 
@@ -24,7 +24,7 @@ pub unsafe extern "system" fn GetCursorInfo(info: *mut u8) -> Bool {
     let mut p = [0i32; 2];
     crate::paint::GetCursorPos(&mut p);
     unsafe {
-        (info.add(4) as *mut u32).write_unaligned(1);
+        (info.add(4) as *mut u32).write_unaligned(crate::image::cursor_showing() as u32);
         (info.add(8) as *mut u64).write_unaligned(crate::image::GetCursor());
         (info.add(16) as *mut i32).write_unaligned(p[0]);
         (info.add(20) as *mut i32).write_unaligned(p[1]);

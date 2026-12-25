@@ -111,8 +111,10 @@ pub extern "system" fn HeapValidate(_heap: Handle, _flags: u32, _p: *mut u8) -> 
 }
 
 #[no_mangle]
-pub extern "system" fn HeapSetInformation(_heap: Handle, _class: u32, _info: usize, _length: usize) -> Bool {
-    1
+pub extern "system" fn HeapSetInformation(_heap: Handle, class: u32, _info: usize, _length: usize) -> Bool {
+    const TERMINATE_ON_CORRUPTION: u32 = 1;
+    // (Class 0 asks for a faster heap: there's one kind.)
+    if class == TERMINATE_ON_CORRUPTION { crate::support::set_policy(nt_abi::mitigation::HEAP as u32, 1) } else { 1 }
 }
 
 // Local and Global memory, from the process heap. A fixed block's handle
@@ -141,8 +143,9 @@ static MOVEABLE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 
 fn moveable<R>(f: impl FnOnce(&mut [Moveable; MOVEABLE_SLOTS]) -> R) -> R {
     use core::sync::atomic::Ordering;
+    let mut spins = 0;
     while MOVEABLE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
+        crate::sync::wait_a_turn(&mut spins);
     }
     let r = f(unsafe { &mut *core::ptr::addr_of_mut!(MOVEABLE) });
     MOVEABLE_LOCK.store(false, Ordering::Release);

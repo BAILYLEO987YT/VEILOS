@@ -206,7 +206,8 @@ pub fn is_mapped(addr: u64) -> bool {
     let offset = match phys_mem_offset() { Some(o) => o, None => return false };
     let l4 = unsafe { active_level_4_table(offset) };
     let mapper = unsafe { OffsetPageTable::new(l4, offset) };
-    mapper.translate_addr(VirtAddr::new(addr)).is_some()
+    // `addr` can be anything a program or driver had in a register.
+    VirtAddr::try_new(addr).is_ok_and(|va| mapper.translate_addr(va).is_some())
 }
 
 /// Where `addr` is mapped in the active tables: its physical address and
@@ -216,11 +217,14 @@ pub fn translate_with_flags(addr: u64) -> Option<(u64, x86_64::structures::pagin
     let offset = phys_mem_offset()?;
     let l4 = unsafe { active_level_4_table(offset) };
     let mapper = unsafe { OffsetPageTable::new(l4, offset) };
-    match mapper.translate(VirtAddr::new(addr)) {
+    match mapper.translate(VirtAddr::try_new(addr).ok()?) {
         TranslateResult::Mapped { frame, offset, flags } => Some((frame.start_address().as_u64() + offset, flags)),
         _ => None,
     }
 }
+
+/// One past the last canonical address of the lower (user) half.
+pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
 /// Validate a user-mode buffer before the kernel dereferences it.
 ///
@@ -233,8 +237,9 @@ pub fn user_ptr_ok(ptr: u64, len: usize) -> bool {
     if ptr == 0 || len == 0 { return false; }
     if ptr < 0x1000 { return false; }                      // null page
     let end = match ptr.checked_add(len as u64) { Some(e) => e, None => return false };
-    // Reject non-canonical / kernel-half addresses outright.
-    if end >= 0xFFFF_8000_0000_0000 { return false; }
+    // User memory is the lower half. Above it are the non-canonical addresses,
+    // which `VirtAddr::new` panics on, then the kernel's half.
+    if end > USER_HALF_END { return false; }
 
     let offset = match phys_mem_offset() { Some(o) => o, None => return false };
 
@@ -575,26 +580,38 @@ impl FrameBitmap {
         None
     }
 
+    /// The first frame in `from .. to` that is free, or (`free` false) taken;
+    /// `to` if none is. Whole bitmap words at a time.
+    fn first(&self, free: bool, from: usize, to: usize) -> usize {
+        let mut at = from;
+        while at < to {
+            let word = if free { self.words[at / 64] } else { !self.words[at / 64] };
+            let rest = word >> (at % 64);
+            if rest != 0 {
+                return (at + rest.trailing_zeros() as usize).min(to);
+            }
+            at = (at / 64 + 1) * 64;
+        }
+        to
+    }
+
     /// First run of `count` free frames that starts on an `align`-frame
-    /// boundary and ends below `limit` (exclusive physical address).
+    /// boundary and ends below `limit` (exclusive physical address). The
+    /// lock is held meanwhile, and all of what's in use may lie before it.
     fn alloc_run(&mut self, count: usize, align: usize, limit: u64) -> Option<usize> {
         let max_frame = ((limit / 4096) as usize).min(self.frames);
         let mut start = 0;
-        while start + count <= max_frame {
-            if start % align != 0 {
-                start = (start / align + 1) * align;
-                continue;
+        loop {
+            start = self.first(true, start, max_frame).next_multiple_of(align);
+            let end = start.checked_add(count).filter(|&e| e <= max_frame)?;
+            let used = self.first(false, start, end);
+            if used == end {
+                for f in start..end { self.set_free(f, false); }
+                self.free -= count;
+                return Some(start);
             }
-            match (start..start + count).find(|&f| !self.is_free(f)) {
-                Some(used) => start = used + 1,
-                None => {
-                    for f in start..start + count { self.set_free(f, false); }
-                    self.free -= count;
-                    return Some(start);
-                }
-            }
+            start = used + 1;
         }
-        None
     }
 
     /// An aligned run of `LARGE_FRAMES` free frames (a 2 MiB page's) in
@@ -767,8 +784,39 @@ pub fn free_frame_count() -> usize {
 /// Allocate one 4 KiB frame. Frames freed through `deallocate_frame` come
 /// back zeroed; never-used frames hold whatever was there at boot.
 pub fn allocate_frame() -> Option<PhysFrame> {
-    with_frames(|b| b.alloc_one()).flatten()
-        .map(|f| PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
+    let f = with_frames(|b| b.alloc_one()).flatten()?;
+    #[cfg(feature = "autorun")]
+    freed::check(f as u64);
+    Some(PhysFrame::containing_address(x86_64::PhysAddr::new(f as u64 * 4096)))
+}
+
+/// In the test rig's builds: a freed frame is zeros until it's handed out
+/// again, or something wrote to memory that wasn't its own any more (a CPU
+/// that still remembered the page, or a device).
+#[cfg(feature = "autorun")]
+mod freed {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// The frames freed since the start, a bit each, up to 16 GiB.
+    static FREED: [AtomicU64; 1 << 16] = [const { AtomicU64::new(0) }; 1 << 16];
+
+    pub fn note(frame: u64) {
+        if let Some(w) = FREED.get(frame as usize / 64) {
+            w.fetch_or(1 << (frame % 64), Ordering::Release);
+        }
+    }
+
+    pub fn check(frame: u64) {
+        let Some(w) = FREED.get(frame as usize / 64) else { return };
+        if w.fetch_and(!(1 << (frame % 64)), Ordering::AcqRel) & 1 << (frame % 64) == 0 {
+            return;
+        }
+        let Some(offset) = super::phys_mem_offset() else { return };
+        let words = unsafe { core::slice::from_raw_parts((offset + frame * 4096).as_ptr::<u64>(), 512) };
+        if let Some(i) = words.iter().position(|&w| w != 0) {
+            let n = words.iter().filter(|&&w| w != 0).count();
+            crate::serial_println!("[CHECK] frame {:#x} was written to after it was freed: {} words, the first at {:#x}: {:x?}", frame * 4096, n, i * 8, &words[i..(i + 8).min(512)]);
+        }
+    }
 }
 
 /// Return a frame to the allocator. It is zeroed first, so one process's data
@@ -793,6 +841,8 @@ pub fn deallocate_frame(frame: PhysFrame<Size4KiB>) {
     // handed out meanwhile.
     if let Some(offset) = phys_mem_offset() {
         unsafe { core::ptr::write_bytes((offset + addr).as_mut_ptr::<u8>(), 0, 4096); }
+        #[cfg(feature = "autorun")]
+        freed::note(addr / 4096);
     }
     with_frames(|b| {
         b.set_free((addr / 4096) as usize, true);

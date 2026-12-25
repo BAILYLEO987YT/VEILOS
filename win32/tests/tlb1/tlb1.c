@@ -1,7 +1,7 @@
 /* tlb1: the Windows-side twin of sdk/tests/crew_bench/tlb_probe.c. Checks
  * that NtFreeVirtualMemory and NtProtectVirtualMemory reach every CPU
- * running the process (the TLB shootdown, nt/memory.rs StaleTlb), not just
- * the one that made the call.
+ * running the process (smp::flush_others), not just the one that made the
+ * call.
  *
  * A second thread (on another CPU: VEILOS puts each new thread on the least
  * loaded one, nt/process.rs start_thread) touches a page, so the page's
@@ -132,6 +132,14 @@ void start(void) {
         OutputDebugStringA("tlb1: FAIL: VirtualFree failed");
         ExitProcess(2);
     }
+#if defined(MODE_FREE)
+    /* Its address stays empty: a free address is handed out again, and the
+     * reader would rightly find the new memory there. */
+    if (VirtualAlloc(p, 4096, MEM_RESERVE, PAGE_READWRITE) != p) {
+        OutputDebugStringA("tlb1: FAIL: couldn't reserve the page again");
+        ExitProcess(2);
+    }
+#endif
     /* Put the memory to other use: freed frames go back to the allocator,
      * and new allocations take them. */
     for (int i = 0; i < 16; i++) {

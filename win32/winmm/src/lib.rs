@@ -180,6 +180,13 @@ no_device! {
     midiOutGetDevCapsA(a, b, c) => MMSYSERR_BADDEVICEID;
     midiOutGetDevCapsW(a, b, c) => MMSYSERR_BADDEVICEID;
     midiInOpen(a, b, c, d, e) => MMSYSERR_BADDEVICEID;
+    midiInGetDevCapsW(a, b, c) => MMSYSERR_BADDEVICEID;
+    midiInClose(a) => MMSYSERR_INVALHANDLE;
+    midiInStart(a) => MMSYSERR_INVALHANDLE;
+    midiInReset(a) => MMSYSERR_INVALHANDLE;
+    midiInAddBuffer(a, b, c) => MMSYSERR_INVALHANDLE;
+    midiInPrepareHeader(a, b, c) => MMSYSERR_INVALHANDLE;
+    midiInUnprepareHeader(a, b, c) => MMSYSERR_INVALHANDLE;
     auxGetDevCapsA(a, b, c) => MMSYSERR_BADDEVICEID;
     auxGetDevCapsW(a, b, c) => MMSYSERR_BADDEVICEID;
     mixerOpen(a, b, c, d, e) => MMSYSERR_BADDEVICEID;

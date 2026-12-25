@@ -45,34 +45,49 @@ impl Sec {
 
 // -----| pages, from the file |-----
 
-/// Per page RVA: where its relocation entries are in the file, and how many.
-pub type Relocs = BTreeMap<u32, (u64, u32)>;
+/// An image's relocation table, kept while the image is: every page brought
+/// in needs its own entries and those of the page before it, and reading them
+/// from the file each time made thousands of small reads of a large image.
+#[derive(Default)]
+pub struct Relocs {
+    table: Vec<u8>,
+    /// Per page RVA: where its entries start in the table, and how many bytes.
+    index: BTreeMap<u32, (usize, usize)>,
+}
+
+impl Relocs {
+    /// The entries of the page at `rva`: type << 12 | offset in the page.
+    fn of(&self, rva: u32) -> impl Iterator<Item = u16> + '_ {
+        let (at, n) = self.index.get(&rva).copied().unwrap_or((0, 0));
+        self.table[at..at + n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
+    }
+}
 
 /// Relocation entries one page can have: an entry for each of its bytes, and
-/// one to pad the block. A block that claims more is damaged (and reading
-/// it, when the page faults, would take what memory it claims).
+/// one to pad the block. A block that claims more is damaged.
 const MAX_ENTRIES: u32 = PAGE as u32 + 1;
 /// Blocks in a table: one for each page 32 bits reach.
 const MAX_BLOCKS: u32 = 1 << 20;
 
-/// The contents of the page at `rva` into `bytes` (a zeroed page): headers
-/// and sections from the file, moved by `delta`.
-pub fn fill_page(file: &impl ImageFile, headers: u32, sections: &[Sec], delta: u64, relocs: &Relocs, rva: u32, bytes: &mut [u8]) {
-    if rva < headers {
-        let n = (headers - rva).min(PAGE as u32) as usize;
-        let _ = file.read_at(rva as u64, &mut bytes[..n]);
-    }
+/// The parts of the page at `rva` that are in the file: (where in the page,
+/// where in the file, how many bytes). The rest is zeros.
+pub fn in_file(headers: u32, sections: &[Sec], rva: u32) -> impl Iterator<Item = (usize, u64, usize)> + '_ {
     let page = rva as u64;
-    for s in sections.iter().filter(|s| s.on_page(rva)) {
-        // Only what's in the file; the rest stays zero.
+    let head = (rva < headers).then(|| (0, page, ((headers - rva) as u64).min(PAGE) as usize));
+    head.into_iter().chain(sections.iter().filter_map(move |s| {
         let raw = if s.vsize != 0 { s.raw_size.min(s.vsize) } else { s.raw_size };
         let lo = s.va as u64;
         let start = lo.max(page);
         let end = (lo + raw as u64).min(page + PAGE);
-        if start < end {
-            let from = s.raw_ptr as u64 + (start - lo);
-            let _ = file.read_at(from, &mut bytes[(start - page) as usize..(end - page) as usize]);
-        }
+        (start < end).then(|| ((start - page) as usize, s.raw_ptr as u64 + (start - lo), (end - start) as usize))
+    }))
+}
+
+/// The contents of the page at `rva` into `bytes` (a zeroed page): headers
+/// and sections from the file, moved by `delta`.
+pub fn fill_page(file: &impl ImageFile, headers: u32, sections: &[Sec], delta: u64, relocs: &Relocs, rva: u32, bytes: &mut [u8]) {
+    for (at, from, n) in in_file(headers, sections, rva) {
+        let _ = file.read_at(from, &mut bytes[at..at + n]);
     }
     if delta != 0 {
         apply_relocs(file, sections, relocs, delta, rva, bytes);
@@ -83,68 +98,78 @@ fn rva_to_file(sections: &[Sec], rva: u32) -> Option<u64> {
     sections.iter().find(|s| rva >= s.va && rva - s.va < s.raw_size).map(|s| s.raw_ptr as u64 + (rva - s.va) as u64)
 }
 
-/// Walk the relocation table once for where each page's entries are.
+/// Read the relocation table, and find each page's entries in it.
 pub fn index_relocs(file: &impl ImageFile, sections: &[Sec], dir: Option<(u32, u32)>) -> Relocs {
-    let mut index = BTreeMap::new();
-    let Some((rva, size)) = dir else { return index };
-    let Some(start) = rva_to_file(sections, rva) else { return index };
-    let mut off = 0u64;
+    // The header can claim any size: read on only while the file goes on.
+    const PIECE: usize = 1 << 16;
+    // And it's the kernel's memory: 32 million places to move is more than
+    // any program has (Chromium's 350 MB chrome.dll: about a million).
+    const MAX_TABLE: usize = 64 << 20;
+    let mut r = Relocs::default();
+    let Some((rva, size)) = dir else { return r };
+    let Some(start) = rva_to_file(sections, rva) else { return r };
+    let size = (size as usize).min(MAX_TABLE);
+    while r.table.len() < size {
+        let at = r.table.len();
+        let want = (size - at).min(PIECE);
+        if r.table.try_reserve(want).is_err() {
+            return Relocs::default();
+        }
+        r.table.resize(at + want, 0);
+        let got = file.read_at(start + at as u64, &mut r.table[at..]).unwrap_or(0);
+        r.table.truncate(at + got);
+        if got < want {
+            break;
+        }
+    }
+    let mut off = 0;
     for _ in 0..MAX_BLOCKS {
-        if off + 8 > size as u64 {
-            break;
-        }
-        let mut h = [0u8; 8];
-        if !matches!(file.read_at(start + off, &mut h), Some(8)) {
-            break;
-        }
+        let Some(h) = r.table.get(off..off + 8) else { break };
         let page = u32::from_le_bytes(h[0..4].try_into().unwrap());
         let block = u32::from_le_bytes(h[4..8].try_into().unwrap());
         if block < 8 || (block - 8) / 2 > MAX_ENTRIES {
             break;
         }
-        index.insert(page, (start + off + 8, (block - 8) / 2));
-        off += block as u64;
+        let end = (off + block as usize).min(r.table.len());
+        r.index.insert(page, (off + 8, (end - off - 8) & !1));
+        off += block as usize;
     }
-    index
+    r
 }
 
-fn apply_relocs(file: &impl ImageFile, sections: &[Sec], relocs: &Relocs, delta: u64, rva: u32, bytes: &mut [u8]) {
+/// Move what's in the page at `rva` by `delta`.
+pub fn apply_relocs(file: &impl ImageFile, sections: &[Sec], relocs: &Relocs, delta: u64, rva: u32, bytes: &mut [u8]) {
     const HIGHLOW: u16 = 3;
     const DIR64: u16 = 10;
-    if let Some(&(at, n)) = relocs.get(&rva) {
-        for e in entries(file, at, n) {
-            let off = (e & 0xFFF) as usize;
-            match e >> 12 {
-                DIR64 if off + 8 <= bytes.len() => {
-                    let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()).wrapping_add(delta);
-                    bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
-                }
-                // Starts here and ends on the next page: this page's part.
-                DIR64 => {
-                    if let Some(v) = moved_value(file, sections, rva + off as u32, delta) {
-                        let n = bytes.len() - off;
-                        bytes[off..].copy_from_slice(&v.to_le_bytes()[..n]);
-                    }
-                }
-                HIGHLOW if off + 4 <= bytes.len() => {
-                    let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()).wrapping_add(delta as u32);
-                    bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                _ => {}
+    for e in relocs.of(rva) {
+        let off = (e & 0xFFF) as usize;
+        match e >> 12 {
+            DIR64 if off + 8 <= bytes.len() => {
+                let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()).wrapping_add(delta);
+                bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
             }
+            // Starts here and ends on the next page: this page's part.
+            DIR64 => {
+                if let Some(v) = moved_value(file, sections, rva + off as u32, delta) {
+                    let n = bytes.len() - off;
+                    bytes[off..].copy_from_slice(&v.to_le_bytes()[..n]);
+                }
+            }
+            HIGHLOW if off + 4 <= bytes.len() => {
+                let v = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()).wrapping_add(delta as u32);
+                bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            _ => {}
         }
     }
     // Started on the page before and ends on this one: this page's part.
-    if rva >= PAGE as u32 {
-        if let Some(&(at, n)) = relocs.get(&(rva - PAGE as u32)) {
-            for e in entries(file, at, n) {
-                let off = (e & 0xFFF) as usize;
-                if e >> 12 == DIR64 && off + 8 > PAGE as usize {
-                    if let Some(v) = moved_value(file, sections, rva - PAGE as u32 + off as u32, delta) {
-                        let n = off + 8 - PAGE as usize;
-                        bytes[..n].copy_from_slice(&v.to_le_bytes()[8 - n..]);
-                    }
-                }
+    let Some(before) = rva.checked_sub(PAGE as u32) else { return };
+    for e in relocs.of(before) {
+        let off = (e & 0xFFF) as usize;
+        if e >> 12 == DIR64 && off + 8 > PAGE as usize {
+            if let Some(v) = moved_value(file, sections, before + off as u32, delta) {
+                let n = off + 8 - PAGE as usize;
+                bytes[..n].copy_from_slice(&v.to_le_bytes()[8 - n..]);
             }
         }
     }
@@ -155,12 +180,6 @@ fn moved_value(file: &impl ImageFile, sections: &[Sec], rva: u32, delta: u64) ->
     let mut b = [0u8; 8];
     let from = rva_to_file(sections, rva)?;
     matches!(file.read_at(from, &mut b), Some(8)).then(|| u64::from_le_bytes(b).wrapping_add(delta))
-}
-
-fn entries(file: &impl ImageFile, at: u64, n: u32) -> Vec<u16> {
-    let mut raw = alloc::vec![0u8; n as usize * 2];
-    let _ = file.read_at(at, &mut raw);
-    raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
 // -----| tables, in the mapped image |-----

@@ -16,13 +16,30 @@
 //   • Kernel code switches only where it chooses to (`yield_now`), at points
 //     where it holds nothing: the executor between task polls, or when idle.
 //
+// Priorities are Windows' levels (`NORMAL_LEVEL` 8, a time-critical thread
+// 15). The highest Ready one runs, of equals the one that has waited longest;
+// one that becomes Ready above the running thread's takes the CPU from it at the next
+// interrupt from ring 3 (the wake's own, `smp::wake_cpu`, or the 1 ms tick).
+// One kept waiting by higher ones for `STARVED_MS` gets a slice whatever its
+// level; for `FORGOTTEN_MS`, one is as urgent as any.
+//
 // User threads. A thread running a Windows process carries what used to be
 // per CPU (`UserCtx`): the kernel stack that syscalls and ring-3 interrupts
 // enter on, the long-jump context back to its launch point, its process and
 // a kill flag. A switch installs the next thread's kernel stack in the TSS
 // (RSP0) and the per-CPU block (syscall entry), and swaps GS_BASE and
 // KERNEL_GS_BASE, which hold the user TEB on one side or the other. So any
-// number of processes can share a CPU. Threads never move between CPUs.
+// number of processes can share a CPU.
+//
+// Moving. A thread stays on the CPU it started on, except that one of a
+// Windows program (`movable`) that waits for its turn is taken by a CPU with
+// nothing to do, or, if it's urgent, by one running something less so
+// (`take_waiting`): a system call can't be interrupted, so a thread that
+// plays sound could else wait 50 ms behind one that reads a file. It's taken
+// only from where nothing remembers its CPU (`at_rest`): interrupted in ring
+// 3, or asleep in `block`, whose callers hold no lock and must ask again
+// which CPU they're on. All of a CPU's that it then has is the per-CPU
+// block's address in its saved GS bases.
 //
 // Blocking. A thread can sleep until something wakes it (`block` /
 // `unblock`, used by sched/futex.rs) or a deadline passes: it is then
@@ -119,6 +136,30 @@ unsafe fn save_fpu(area: *mut u8) {
     }
 }
 
+/// The level of a thread nobody gave another: a normal thread of a normal
+/// program, and the kernel's own.
+pub const NORMAL_LEVEL: u8 = 8;
+/// The highest a program's thread can have (time critical). Windows' real-time
+/// levels above it need a privilege programs here don't have.
+pub const TOP_LEVEL: u8 = 15;
+/// A Ready thread that has waited `STARVED_MS` is as urgent as this: above
+/// all but time-critical ones, which are to be quick, and once one of those
+/// has kept a CPU for its whole slice, above it too.
+const STARVED_LEVEL: u8 = TOP_LEVEL - 1;
+const STARVED_MS: u64 = 300;
+/// One that has waited this long is as urgent as any: two time-critical
+/// threads that spin, waiting for something it holds, would otherwise take
+/// turns above it for ever.
+const FORGOTTEN_MS: u64 = 1000;
+/// ... or this long, for a kernel thread: a CPU's own loop starts threads and
+/// helps draw the desktop.
+const KERNEL_STARVED_MS: u64 = 30;
+/// From this level on a thread that wakes on a busy CPU goes to another at
+/// once (Windows' time-critical ones, and those that play sound)...
+const URGENT_LEVEL: u8 = 13;
+/// ... and others, once they have waited this long.
+const SETTLED_MS: u64 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Ready,
@@ -142,6 +183,8 @@ pub struct UserCtx {
     pub dying: usize,
     /// Its Windows thread id.
     pub tid: u32,
+    /// Address of its thread's `nt::suspend::Stop` (0: none).
+    pub stop: usize,
     /// A kernel thread doing a program's work for it (closing a finished
     /// program's files, `acting_for`): whose mode its disk writes take
     /// (0: its own). Only this thread reads or writes it.
@@ -162,7 +205,7 @@ pub struct UserCtx {
 
 impl UserCtx {
     const fn new(pid: u32) -> Self {
-        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
+        UserCtx { jump: [0; 8], jump_valid: false, kernel_rsp: 0, pid, kill: false, dying: 0, tid: 0, stop: 0, acting_for: 0, write_policy: WRITE_BY_MODE, syscall_proc: None }
     }
 }
 
@@ -175,6 +218,7 @@ pub const WRITE_THROUGH: u8 = 1;
 pub const WRITE_BACK: u8 = 2;
 
 struct Thread {
+    /// 0 for a CPU's boot thread; else the CPU it started on << 48 | a count.
     id: u64,
     name: &'static str,
     state: State,
@@ -205,12 +249,51 @@ struct Thread {
     /// ...or the one its handle names, for a driver's system thread
     /// (PsCreateSystemThread sets it): the two are one object on Windows.
     nt_override: u64,
+    /// TSC cycles it has run for, up to when it was last switched away from.
+    cycles: u64,
+    /// Its priority: 1 to `TOP_LEVEL`.
+    level: u8,
+    /// While Ready: the TICKS it became so at.
+    ready_at: u64,
+    /// It may be moved to another CPU...
+    movable: bool,
+    /// ...and was last switched away from where it can be: in ring 3 by the
+    /// timer, or in `block`.
+    at_rest: bool,
+    /// (`block` it was.)
+    slept: bool,
 }
 
 impl Thread {
     /// Can it be switched to at `now` (TICKS)?
     fn runnable(&self, now: u64) -> bool {
         self.state == State::Ready || (self.state == State::Blocked && now >= self.wake_at)
+    }
+
+    /// Waiting for its turn, may it go to another CPU (`take_waiting`)? One
+    /// that has just woken stays: most waits are shorter than a move is
+    /// worth (moving them all made Chrome start a tenth slower).
+    fn can_be_taken(&self, now: u64) -> bool {
+        self.movable
+            && self.at_rest
+            && self.runnable(now)
+            && (!self.slept || self.level >= URGENT_LEVEL || now.saturating_sub(self.since()) >= SETTLED_MS)
+            && unsafe { (&raw const self.saved.rsp).read_volatile() } != 0
+    }
+
+    /// The TICKS it has been waiting for its CPU from, if it's runnable.
+    fn since(&self) -> u64 {
+        if self.state == State::Ready { self.ready_at } else { self.wake_at }
+    }
+
+    /// The level it's chosen by at `now`, if it's runnable.
+    fn urgency(&self, now: u64) -> u8 {
+        let limit = if self.user.pid == 0 { KERNEL_STARVED_MS } else { STARVED_MS };
+        match now.saturating_sub(self.since()) {
+            waited if waited >= FORGOTTEN_MS => TOP_LEVEL,
+            waited if waited >= limit => self.level.max(STARVED_LEVEL),
+            _ => self.level,
+        }
     }
 }
 
@@ -267,8 +350,10 @@ struct CpuThreads {
     threads: Vec<Box<Thread>>,
     /// Index of the running thread in `threads`.
     current: usize,
-    /// TICKS when the running thread was switched in.
+    /// TICKS when the running thread was switched in...
     slice_start: u64,
+    /// ... and the level it was chosen by, which is its for that slice.
+    slice_level: u8,
     /// The TSC when it was switched in (its process's CPU time, `cpu_time`).
     switched_tsc: u64,
     next_id: u64,
@@ -279,7 +364,7 @@ struct CpuThreads {
 
 impl CpuThreads {
     const fn new() -> Self {
-        Self { threads: Vec::new(), current: 0, slice_start: 0, switched_tsc: 0, next_id: 1, wakes: 0 }
+        Self { threads: Vec::new(), current: 0, slice_start: 0, slice_level: NORMAL_LEVEL, switched_tsc: 0, next_id: 1, wakes: 0 }
     }
 
     fn ensure_boot_thread(&mut self) {
@@ -301,29 +386,47 @@ impl CpuThreads {
                 wakeup: false,
                 nt: NtThread::new(),
                 nt_override: 0,
+                cycles: 0,
+                level: NORMAL_LEVEL,
+                ready_at: 0,
+                movable: false,
+                at_rest: false,
+                slept: false,
             }));
             self.current = 0;
         }
     }
 
-    /// Next Ready thread after the current one, round-robin.
-    fn next_ready(&self) -> Option<usize> {
+    /// The most urgent thread `may` allows that can run, other than the
+    /// current one: of equals, the one that has waited longest, so they take
+    /// turns whoever comes in between.
+    fn best(&self, may: impl Fn(&Thread) -> bool) -> Option<usize> {
         let n = self.threads.len();
         let now = now_ms();
-        (1..n).map(|k| (self.current + k) % n).find(|&i| self.threads[i].runnable(now))
+        let mut best: Option<(u8, u64, usize)> = None;
+        for i in (1..n).map(|k| (self.current + k) % n) {
+            let t = &self.threads[i];
+            if t.runnable(now) && may(t) {
+                let (urgency, since) = (t.urgency(now), t.since());
+                if best.is_none_or(|b| urgency > b.0 || urgency == b.0 && since < b.1) {
+                    best = Some((urgency, since, i));
+                }
+            }
+        }
+        best.map(|b| b.2)
     }
 
-    /// Next Ready thread worth switching to from an idle one: one with
+    /// The thread to run next, if there's another.
+    fn next_ready(&self) -> Option<usize> {
+        self.best(|_| true)
+    }
+
+    /// The thread worth switching to from an idle one: one with
     /// work, or a polling one that hasn't looked since the CPU last woke.
     /// (Polling threads handing the CPU round between themselves would
     /// keep it busy forever and never let it sleep.)
     fn next_worth_running(&self) -> Option<usize> {
-        let n = self.threads.len();
-        let now = now_ms();
-        (1..n).map(|k| (self.current + k) % n).find(|&i| {
-            let t = &self.threads[i];
-            t.runnable(now) && (!t.polling || t.seen != self.wakes)
-        })
+        self.best(|t| !t.polling || t.seen != self.wakes)
     }
 }
 
@@ -390,6 +493,20 @@ pub fn cpu_time(pid: u32) -> u64 {
         });
     }
     t
+}
+
+/// Program thread `id`'s time on the CPUs so far, in TSC cycles (0: no such
+/// thread, or it has ended).
+pub fn thread_time(id: u64) -> u64 {
+    if id == 0 {
+        return 0;
+    }
+    on_every_cpu(|_, ct| {
+        let i = ct.threads.iter().position(|t| t.id == id)?;
+        let now = if i == ct.current && ct.switched_tsc != 0 { rdtsc().saturating_sub(ct.switched_tsc) } else { 0 };
+        Some(ct.threads[i].cycles + now)
+    })
+    .unwrap_or(0)
 }
 
 /// The process has ended: its slot is free for another.
@@ -530,13 +647,24 @@ unsafe fn reschedule_until(cpu: usize, becomes: State, idle: bool, wake_at: u64)
         let tsc = rdtsc();
         let pid = ct.threads[cur].user.pid;
         if pid != 0 && ct.switched_tsc != 0 {
-            add_cpu_time(pid, tsc.wrapping_sub(ct.switched_tsc));
+            let ran = tsc.wrapping_sub(ct.switched_tsc);
+            add_cpu_time(pid, ran);
+            ct.threads[cur].cycles += ran;
         }
         ct.switched_tsc = tsc;
+        let now = now_ms();
+        ct.slice_level = ct.threads[next].urgency(now);
         ct.threads[cur].state = becomes;
+        ct.threads[cur].ready_at = now;
+        // Not to be taken by another CPU until `switch_context` has saved it
+        // all: it writes this last.
+        unsafe { (&raw mut ct.threads[cur].saved.rsp).write_volatile(0) };
+        ct.threads[cur].slept = becomes == State::Blocked;
+        ct.threads[cur].at_rest |= becomes == State::Blocked;
+        ct.threads[next].at_rest = false;
         ct.threads[next].state = State::Running;
         ct.current = next;
-        ct.slice_start = now_ms();
+        ct.slice_start = now;
         // Kernel memory (including every thread's stack) is mapped in every
         // address space, so switching tables before the stack is safe.
         crate::mm::address_space::activate(ct.threads[next].cr3);
@@ -719,6 +847,12 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
         wakeup: false,
         nt: NtThread::new(),
         nt_override: 0,
+        cycles: 0,
+        level: NORMAL_LEVEL,
+        ready_at: now_ms(),
+        movable: false,
+        at_rest: false,
+        slept: false,
     });
     // Start from this CPU's current FPU/SSE control state (MXCSR, x87 CW).
     unsafe { save_fpu(thread.saved.fx.as_mut_ptr()) };
@@ -726,13 +860,15 @@ fn spawn_for(cpu: usize, name: &'static str, cr3: u64, pid: u32, stack_size: usi
     without_interrupts(|| {
         let mut ct = CPUS[cpu].lock();
         ct.ensure_boot_thread();
-        thread.id = ct.next_id;
+        // Its CPU is in it, so no other thread has it.
+        let n = ct.next_id;
         ct.next_id += 1;
-        let id = thread.id;
+        let id = (cpu as u64) << 48 | n;
+        thread.id = id;
         // A driver queuing work items in a loop spawns thousands: past the
         // first LOGGED_THREADS, one in a thousand is logged.
-        if id < LOGGED_THREADS || id % 1000 == 0 {
-            crate::trace_println!("[KTHREAD] CPU {}: spawned thread {} '{}'", cpu, id, name);
+        if n < LOGGED_THREADS || n % 1000 == 0 {
+            crate::trace_println!("[KTHREAD] CPU {}: spawned thread {} '{}'", cpu, n, name);
         }
         ct.threads.push(thread);
         id
@@ -807,33 +943,48 @@ pub fn block(until: Option<u64>) {
     // No switch means a wake was pending (now used up): the CPU's boot
     // thread can always run, so there is always a thread to switch to.
     without_interrupts(|| unsafe { reschedule_until(cpu, State::Blocked, false, until.unwrap_or(u64::MAX)) });
-    reap(cpu);
+    // It may have been moved: this is another CPU's list to tidy then.
+    reap(crate::arch::smp::cpu_index());
 }
 
-/// Wake thread `id` on CPU `cpu` from `block` (or make its next `block`
-/// return at once). Nothing happens if it has ended.
+/// Wake thread `id`, last known to be on CPU `cpu`, from `block` (or make its
+/// next `block` return at once). Nothing happens if it has ended.
 pub fn unblock(cpu: usize, id: u64) {
     if cpu >= MAX_CPUS {
         return;
     }
-    let readied = without_interrupts(|| {
-        let mut ct = CPUS[cpu].lock();
-        match ct.threads.iter_mut().find(|t| t.id == id) {
-            Some(t) => {
-                t.wakeup = true;
-                if t.state == State::Blocked {
-                    t.state = State::Ready;
-                    true
-                } else {
-                    false
-                }
+    // Whether it was asleep, and whether it's to go to another CPU at once
+    // if its own is busy.
+    let wake = |ct: &mut CpuThreads| {
+        let busy = ct.threads.get(ct.current).is_some_and(|t| t.id != 0);
+        let t = ct.threads.iter_mut().find(|t| t.id == id)?;
+        t.wakeup = true;
+        let slept = t.state == State::Blocked;
+        if slept {
+            t.state = State::Ready;
+            t.ready_at = now_ms();
+            if busy && t.movable && t.level >= URGENT_LEVEL {
+                URGENT_AT.store(t.ready_at, AtomicOrdering::Relaxed);
             }
-            None => false,
         }
-    });
-    if readied && cpu != crate::arch::smp::cpu_index() {
+        Some((slept, busy && t.movable && t.level >= URGENT_LEVEL))
+    };
+    let mut on = cpu;
+    let mut found = without_interrupts(|| wake(&mut CPUS[cpu].lock()));
+    // (A boot thread's id is 0 on every CPU; it's never moved.)
+    if found.is_none() && id != 0 {
+        found = on_every_cpu(|c, ct| {
+            on = c;
+            wake(ct)
+        });
+    }
+    let Some((true, may_go)) = found else { return };
+    if on != crate::arch::smp::cpu_index() {
         // It may be halted with nothing else to do.
-        crate::arch::smp::wake_cpu(cpu);
+        crate::arch::smp::wake_cpu(on);
+    }
+    if may_go {
+        crate::arch::smp::wake_idle_ap();
     }
 }
 
@@ -876,7 +1027,8 @@ pub fn others_ready() -> bool {
 }
 
 /// Called from the timer ISR (interrupts off, no locks held) when it
-/// interrupted ring 3: switch away once the thread's slice is used up.
+/// interrupted ring 3: switch away once the thread's slice is used up and
+/// another as urgent waits, or at once for a more urgent one.
 pub fn preempt_from_timer() {
     let cpu = crate::arch::smp::cpu_index();
     let fg = FOREGROUND_PID.load(core::sync::atomic::Ordering::Relaxed);
@@ -890,13 +1042,127 @@ pub fn preempt_from_timer() {
     } else {
         USER_SLICE_MS
     };
-    let due = {
-        let ct = CPUS[cpu].lock();
-        now_ms().wrapping_sub(ct.slice_start) >= slice
-    };
-    if due {
-        unsafe { reschedule(cpu, State::Ready, false) };
+    // Something urgent may be stuck behind a system call on another CPU.
+    if cpu != 0 && now_ms().wrapping_sub(URGENT_AT.load(AtomicOrdering::Relaxed)) < URGENT_MS {
+        let running = {
+            let ct = CPUS[cpu].lock();
+            ct.threads.get(ct.current).map_or(0, |t| t.level).max(ct.slice_level)
+        };
+        take_waiting(running.max(URGENT_LEVEL - 1));
     }
+    let due = {
+        let mut ct = CPUS[cpu].lock();
+        // Time has passed, so threads that sleep or wait may look again. A
+        // CPU that a program keeps busy never halts, and `woke` alone would
+        // leave them waiting for as long as it runs.
+        ct.wakes += 1;
+        let now = now_ms();
+        let used = now.wrapping_sub(ct.slice_start) >= slice;
+        let mine = ct.threads.get(ct.current).map_or(NORMAL_LEVEL, |t| t.level);
+        let other = ct.next_ready().map_or(0, |i| ct.threads[i].urgency(now));
+        let due = if used { other >= mine.min(STARVED_LEVEL) } else { other > ct.slice_level.max(mine) };
+        let current = ct.current;
+        if let Some(t) = ct.threads.get_mut(current) {
+            t.at_rest = due;
+        }
+        due
+    };
+    if due && !unsafe { reschedule(cpu, State::Ready, false) } {
+        // Nobody to switch to after all: it runs on.
+        let mut ct = CPUS[cpu].lock();
+        let current = ct.current;
+        ct.threads[current].at_rest = false;
+    }
+}
+
+/// Let thread `id`, just started and still on the CPU it began on, be moved
+/// to one with nothing to do (`take_waiting`).
+pub fn let_move(id: u64) {
+    let cpu = (id >> 48) as usize;
+    without_interrupts(|| {
+        if let Some(t) = CPUS[cpu].lock().threads.iter_mut().find(|t| t.id == id) {
+            t.movable = true;
+        }
+    });
+}
+
+/// TICKS when an urgent thread last woke on a busy CPU: for a
+/// while after, others look whether it still waits there.
+static URGENT_AT: AtomicU64 = AtomicU64::new(0);
+const URGENT_MS: u64 = 100;
+
+/// Counts the threads moved, so that whoever looks for one on every CPU in
+/// turn can tell that it may have slipped past (`on_every_cpu`).
+static MOVES: AtomicU64 = AtomicU64::new(0);
+
+/// Look at every CPU's threads until `look` finds something; again, if a
+/// thread moved meanwhile. `look` has a CPU's list locked and interrupts off.
+fn on_every_cpu<R>(mut look: impl FnMut(usize, &mut CpuThreads) -> Option<R>) -> Option<R> {
+    loop {
+        let moves = MOVES.load(AtomicOrdering::Acquire);
+        for (c, cpu) in CPUS.iter().enumerate() {
+            if let Some(r) = without_interrupts(|| look(c, &mut cpu.lock())) {
+                return Some(r);
+            }
+        }
+        if MOVES.load(AtomicOrdering::Acquire) == moves {
+            return None;
+        }
+    }
+}
+
+/// For an AP: take over the thread that most needs a CPU of those waiting
+/// their turn on another, if it's more urgent than `above` (0 when this one
+/// has nothing to do). True: it's on this CPU now, to be run.
+pub fn take_waiting(above: u8) -> bool {
+    use crate::arch::smp;
+    let me = smp::cpu_index();
+    let online = smp::CPU_ONLINE.load(AtomicOrdering::Acquire) & !(1u64 << me);
+    without_interrupts(|| {
+        // One CPU at a time does this, so two never wait for each other's
+        // lists; and CPUs aren't reserved meanwhile (native/hw.rs).
+        let Some(_placing) = smp::PLACING.try_lock() else { return false };
+        if smp::reserved_by(me) != 0 {
+            return false;
+        }
+        let now = now_ms();
+        let mut best: Option<(u8, u64, usize, u64)> = None;
+        for c in (0..MAX_CPUS).filter(|&c| online & (1u64 << c) != 0) {
+            let Some(ct) = CPUS[c].try_lock() else { continue };
+            // One that has nothing else to do is about to run it itself.
+            let idle = ct.threads.get(ct.current).is_none_or(|t| t.id == 0);
+            for t in ct.threads.iter().filter(|t| t.can_be_taken(now)) {
+                let (urgency, since) = (t.urgency(now), t.since());
+                if urgency <= above || idle && now.saturating_sub(since) < 2 {
+                    continue;
+                }
+                if best.is_none_or(|b| urgency > b.0 || urgency == b.0 && since < b.1) {
+                    best = Some((urgency, since, c, t.id));
+                }
+            }
+        }
+        let Some((_, _, from, id)) = best else { return false };
+        let mut there = CPUS[from].lock();
+        // (It may have had its turn since.)
+        let Some(i) = there.threads.iter().position(|t| t.id == id && t.can_be_taken(now)) else { return false };
+        let mut t = there.threads.remove(i);
+        if i < there.current {
+            there.current -= 1;
+        }
+        let (old, new) = (smp::percpu_base(from), smp::percpu_base(me));
+        for base in [&mut t.gs_base, &mut t.kernel_gs_base] {
+            if *base == old {
+                *base = new;
+            }
+        }
+        let mut here = CPUS[me].lock();
+        here.ensure_boot_thread();
+        here.threads.push(t);
+        MOVES.fetch_add(1, AtomicOrdering::AcqRel);
+        smp::USER_THREADS[from].fetch_sub(1, AtomicOrdering::AcqRel);
+        smp::USER_THREADS[me].fetch_add(1, AtomicOrdering::AcqRel);
+        true
+    })
 }
 
 /// A thread on a CPU's list, as `threads_on` describes it.
@@ -949,12 +1215,15 @@ pub fn current_user() -> *mut UserCtx {
     })
 }
 
-/// The running thread's id (unique on its CPU's list; with the CPU, unique).
+/// The running thread's id (a boot thread's is its CPU << 48).
 pub fn current_id() -> u64 {
     let cpu = crate::arch::smp::cpu_index();
     without_interrupts(|| {
         let ct = CPUS[cpu].lock();
-        ct.threads.get(ct.current).map_or(0, |t| t.id) | (cpu as u64) << 48
+        match ct.threads.get(ct.current) {
+            Some(t) if t.id != 0 => t.id,
+            _ => (cpu as u64) << 48,
+        }
     })
 }
 
@@ -1054,25 +1323,37 @@ pub fn kill_pid(pid: u32) {
 /// in `block` so they see it.
 fn kill_where(which: impl Fn(&Thread) -> bool) {
     let me = crate::arch::smp::cpu_index();
-    for (c, cpu) in CPUS.iter().enumerate() {
-        let readied = without_interrupts(|| {
-            let mut readied = false;
-            for t in cpu.lock().threads.iter_mut() {
-                if which(t) {
-                    t.user.kill = true;
-                    t.wakeup = true;
-                    if t.state == State::Blocked {
-                        t.state = State::Ready;
-                        readied = true;
-                    }
-                }
+    on_every_cpu(|c, ct| {
+        let mut readied = false;
+        for t in ct.threads.iter_mut().filter(|t| which(t)) {
+            t.user.kill = true;
+            t.wakeup = true;
+            if t.state == State::Blocked {
+                t.state = State::Ready;
+                t.ready_at = now_ms();
+                readied = true;
             }
-            readied
-        });
+        }
         if readied && c != me {
             crate::arch::smp::wake_cpu(c);
         }
+        None::<()>
+    });
+}
+
+/// Give thread `id` (any CPU) the priority `level`, from now on.
+pub fn set_level(id: u64, level: u8) {
+    if id == 0 {
+        return;
     }
+    on_every_cpu(|_, ct| {
+        let i = ct.threads.iter().position(|t| t.id == id)?;
+        ct.threads[i].level = level.clamp(1, TOP_LEVEL);
+        if i == ct.current {
+            ct.slice_level = ct.threads[i].level;
+        }
+        Some(())
+    });
 }
 
 /// Ask thread `id` (any CPU) to stop.
@@ -1109,8 +1390,9 @@ fn reap(cpu: usize) {
         dead
     });
     for t in &dead {
-        if t.id < LOGGED_THREADS || t.id % 1000 == 0 {
-            crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, t.id, t.name);
+        let n = t.id & 0xFFFF_FFFF_FFFF;
+        if n < LOGGED_THREADS || n % 1000 == 0 {
+            crate::trace_println!("[KTHREAD] CPU {}: reaped thread {} '{}'", cpu, n, t.name);
         }
     }
     // Their thread objects are kept a while; the rest is dropped here, with

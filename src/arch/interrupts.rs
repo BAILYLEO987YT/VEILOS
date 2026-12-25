@@ -155,24 +155,21 @@ lazy_static! {
         }
         
         // ── Hardware interrupt handlers ───────────────────────────────────────
-        idt[InterruptIndex::Timer.as_usize()]
-            .set_handler_fn(timer_interrupt_handler);
+        // (The timers', from a program, by nt/exception.rs's stubs too.)
+        unsafe { idt[InterruptIndex::Timer.as_usize()].set_handler_addr(addr(nx::timer)) };
         idt[InterruptIndex::Keyboard.as_usize()]
             .set_handler_fn(keyboard_interrupt_handler);
         idt[InterruptIndex::Mouse.as_usize()]
             .set_handler_fn(mouse_interrupt_handler);
 
         // ── LAPIC-local interrupts (APs' timer + spurious) ────────────────────
-        idt[AP_TIMER_VECTOR as usize]
-            .set_handler_fn(ap_timer_interrupt_handler);
+        unsafe { idt[AP_TIMER_VECTOR as usize].set_handler_addr(addr(nx::ap_timer)) };
         idt[SPURIOUS_VECTOR as usize]
             .set_handler_fn(spurious_interrupt_handler);
         idt[USB_VECTOR as usize]
             .set_handler_fn(usb_interrupt_handler);
         idt[DPC_VECTOR as usize]
             .set_handler_fn(dpc_interrupt_handler);
-        idt[crate::arch::smp::TLB_VECTOR as usize]
-            .set_handler_fn(tlb_interrupt_handler);
         macro_rules! driver_vectors {
             ($($v:literal),*) => { $( idt[$v].set_handler_fn(driver_interrupt_handler::<$v>); )* };
         }
@@ -303,7 +300,11 @@ pub unsafe extern "C" fn syscall_entry() {
         // Rust dispatcher uses — without this, any SIMD work in the kernel
         // (memcpy, formatting, ...) silently corrupts the app's XMM6–15.
         // 10 × 16 bytes keeps RSP 16-aligned for the `call` below.
-        "sub rsp, 160",
+        // Above them, the control words of the FPU and SSE (nt/suspend.rs's
+        // CallFrame is this whole layout).
+        "sub rsp, 176",
+        "stmxcsr [rsp + 160]",
+        "fnstcw [rsp + 168]",
         "movaps [rsp + 0*16], xmm6",
         "movaps [rsp + 1*16], xmm7",
         "movaps [rsp + 2*16], xmm8",
@@ -321,6 +322,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov r8,  r9",
         "mov rsi, r10",
         "mov rdi, rax",
+        "mov r9, rsp",
         "call {dispatch}",
         // Return value is in RAX.
 
@@ -335,7 +337,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "movaps xmm13, [rsp + 7*16]",
         "movaps xmm14, [rsp + 8*16]",
         "movaps xmm15, [rsp + 9*16]",
-        "add rsp, 160",
+        "add rsp, 176",
 
         // ── restore user registers (reverse push order) ─────────────────────
         "pop r15",
@@ -431,8 +433,12 @@ pub fn syscall_trace() -> bool {
 
 /// Pure Rust syscall dispatcher — called from the naked stub above with a valid
 /// kernel stack.  Arguments follow Windows x64 ABI (rescued by thunk + asm):
-///   id=RDI, a0=RSI, a1=RDX, a2=RCX, a3=R8  →  return value in RAX.
-extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+///   id=RDI, a0=RSI, a1=RDX, a2=RCX, a3=R8, frame=R9  →  return value in RAX.
+/// `frame` is what the stub saved.
+extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64, frame: &mut crate::nt::suspend::CallFrame) -> u64 {
+    // Out of the program: it can be stopped from here on (nt/suspend.rs).
+    let user = crate::sched::kthread::current_user();
+    crate::nt::suspend::enter_call(user, frame);
     // SMAP (smp.rs): a system call works on the caller's memory. The flag is
     // the caller's again after SYSRET (R11), and each thread keeps its own.
     crate::arch::smp::user_access_begin();
@@ -474,7 +480,6 @@ extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u
         // that ends by return_from_usermode never comes back here to drop
         // it. The thread's own start routine holds the process too, so it
         // outlives the call either way.
-        let user = crate::sched::kthread::current_user();
         let process: *const crate::sched::process::Process = alloc::sync::Arc::as_ptr(&proc);
         let outer = unsafe { (*user).syscall_proc.replace(proc) };
         let result = unsafe { &*process }.handle_syscall(id, a0, a1, a2, a3);
@@ -488,9 +493,18 @@ extern "C" fn syscall_dispatch(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u
         // call can end normally after the request, e.g. a join woken because
         // the thread it waited for was the one that died.
         crate::exec::loader::kill_if_requested();
+        // STATUS_INVALID_HANDLE, for a program with strict handles.
+        if result as u32 == 0xC000_0008 && crate::nt::syscalls::handles(id) {
+            let own = crate::sched::process::PROCESSOR.lock().get_active();
+            if own.is_some_and(|p| crate::security::mitigation::bad_handle(&p, id as u32, a0, a1)) {
+                crate::nt::suspend::raise(user, frame, result as u32);
+            }
+        }
+        crate::nt::suspend::leave_call(user, frame, result);
         result
     } else {
         crate::println!("\n[SYSCALL] ERROR: No active process for dispatch (id={})!", id);
+        crate::nt::suspend::leave_call(user, frame, u64::MAX);
         u64::MAX // Return sentinel error value
     }
 }
@@ -707,6 +721,8 @@ pub(crate) extern "x86-interrupt" fn breakpoint_handler(
 /// An NMI: at a kernel panic, the panicking CPU stops every other one with
 /// it (smp::stop_others), and they halt here for good.
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    // Pages were taken away from the program this CPU runs (smp.rs).
+    crate::arch::smp::answer_flush();
     // A panic elsewhere stops this CPU, before anything the watchdog asked
     // for (a sample left pending would otherwise answer this NMI).
     if crate::sys::crash::stopping() {
@@ -761,7 +777,8 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
 {
     use x86_64::registers::control::Cr2;
 
-    let faulting_addr = Cr2::read();
+    // Raw: `Cr2::read` panics on a non-canonical address (see exception.rs).
+    let faulting_addr = Cr2::read_raw();
     let in_user_mode = (stack_frame.code_segment & 0x3) == 3;
     // SMAP (smp.rs): kernel code reading or writing a present user page with
     // RFLAGS.AC clear. Logged. In Security Mode, with a program to blame, it
@@ -777,10 +794,10 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         && error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
         && !error_code.contains(PageFaultErrorCode::USER_MODE)
         && !error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH)
-        && faulting_addr.as_u64() < 0x0000_8000_0000_0000
+        && faulting_addr < 0x0000_8000_0000_0000
         && stack_frame.cpu_flags & (1 << 18) == 0
     {
-        crate::arch::smp::smap_violation(stack_frame.instruction_pointer.as_u64(), faulting_addr.as_u64());
+        crate::arch::smp::smap_violation(stack_frame.instruction_pointer.as_u64(), faulting_addr);
         let enforce = crate::exec::loader::has_exec_context() && !crate::security::policy::performance_here();
         if !enforce {
             unsafe { stack_frame.as_mut().update(|f| f.cpu_flags |= 1 << 18) };
@@ -790,15 +807,15 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     }
     // The kernel touching a page of an image or view that isn't in yet.
     if !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
-        && faulting_addr.as_u64() < 0x0000_8000_0000_0000
-        && crate::nt::demand::fault_in(faulting_addr.as_u64())
+        && faulting_addr < 0x0000_8000_0000_0000
+        && crate::nt::demand::fault_in(faulting_addr)
     {
         return;
     }
     // A copy to or from an app's memory (arch/usercopy.rs) that met a page
     // another of the app's threads unmapped after the pointer was checked:
     // the copy returns an error instead.
-    if !in_user_mode && faulting_addr.as_u64() < 0x0000_8000_0000_0000 {
+    if !in_user_mode && faulting_addr < 0x0000_8000_0000_0000 {
         if let Some(fixup) = crate::arch::usercopy::fixup_for(stack_frame.instruction_pointer.as_u64()) {
             unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fixup)) };
             return;
@@ -817,7 +834,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     let recoverable = in_user_mode || crate::exec::loader::has_exec_context();
 
     crate::serial_println!("EXCEPTION: PAGE FAULT");
-    crate::serial_println!("Accessed Address: {:?}", faulting_addr);
+    crate::serial_println!("Accessed Address: {:#x}", faulting_addr);
     crate::serial_println!("Error Code: {:?}", error_code);
     crate::serial_println!("User Mode: {}  Recoverable: {}", in_user_mode, recoverable);
     crate::serial_println!("{:#?}", stack_frame);
@@ -832,7 +849,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
         // The serial log above gives us the crash address (RIP) and the
         // faulting address (CR2) so we can diagnose what the process was
         // trying to access.
-        crate::serial_println!("[FAULT] PAGE FAULT at RIP={:#X} accessing {:#X?}  (in_user_mode={})",
+        crate::serial_println!("[FAULT] PAGE FAULT at RIP={:#X} accessing {:#X}  (in_user_mode={})",
             stack_frame.instruction_pointer.as_u64(), faulting_addr, in_user_mode);
         
         let rip = stack_frame.instruction_pointer.as_u64();
@@ -859,7 +876,7 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     // clock alive — the difference between a debuggable "something is dead"
     // state and a totally unresponsive black box.
     println!("EXCEPTION: PAGE FAULT (no active process — fatal)");
-    println!("Accessed Address: {:?}", faulting_addr);
+    println!("Accessed Address: {:#x}", faulting_addr);
     println!("Error Code: {:?}", error_code);
     println!("{:#?}", stack_frame);
     unsafe { core::arch::asm!("sti"); }
@@ -1044,20 +1061,18 @@ impl core::future::Future for SleepFuture {
 /// `hlt` so its worker loop runs again; if it interrupted a user process whose
 /// slice is used up, it switches back to that loop (same rule as the BSP timer:
 /// only ring 3 is ever preempted).
-extern "x86-interrupt" fn ap_timer_interrupt_handler(stack_frame: InterruptStackFrame) {
+pub extern "x86-interrupt" fn ap_timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    ap_timer_tick(false);
+}
+
+pub fn ap_timer_tick(from_program: bool) {
     crate::arch::smp::lapic_eoi();
     crate::sys::watchdog::ap_tick();
     crate::arch::cpupower::sample();
-    if stack_frame.code_segment & 0x3 == 3 {
+    if from_program {
         crate::exec::loader::kill_if_requested();
         crate::sched::kthread::preempt_from_timer();
     }
-}
-
-/// Another CPU changed page tables this CPU may have cached (smp::tlb_shootdown).
-extern "x86-interrupt" fn tlb_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    crate::arch::smp::lapic_eoi();
-    crate::arch::smp::tlb_service();
 }
 
 /// A Windows driver's DPC was queued at DISPATCH_LEVEL or above and IRQL
@@ -1120,12 +1135,15 @@ pub fn check_tick_source() {
     crate::serial_println!("[TIME] no PIT interrupt in 50 ms: the BSP ticks from its LAPIC timer");
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(
-    stack_frame: InterruptStackFrame)
-{
+pub extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStackFrame) {
+    timer_tick(stack_frame.instruction_pointer.as_u64(), false);
+}
+
+/// The first CPU's tick, which interrupted the code at `rip`.
+pub fn timer_tick(rip: u64, from_program: bool) {
     TIMER_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::serial_tick();
-    crate::sys::sampler::sample(stack_frame.instruction_pointer.as_u64());
+    crate::sys::sampler::sample(rip);
     crate::arch::cpupower::sample();
     
     let tick = if crate::arch::time::is_calibrated() {
@@ -1143,7 +1161,7 @@ extern "x86-interrupt" fn timer_interrupt_handler(
     crate::drivers::usb::tick(tick);
     crate::nt::ntos::tick(crate::arch::time::now_ms());
     crate::sys::power::poll_button();
-    crate::security::entropy::stir(stack_frame.instruction_pointer.as_u64());
+    crate::security::entropy::stir(rip);
 
     // Wake any SleepFutures whose deadline has been reached.
     // retain() walks the Vec once, calling wake_by_ref() on expired entries
@@ -1181,8 +1199,7 @@ extern "x86-interrupt" fn timer_interrupt_handler(
     // Kernel threads switch cooperatively (see kthread). The switch happens
     // last, after EOI, with nothing held: the interrupted thread resumes here
     // when it is switched back in and returns through this frame's iretq.
-    let interrupted_user_mode = (stack_frame.code_segment & 0x3) == 3;
-    if interrupted_user_mode {
+    if from_program {
         LAST_USER_MODE_TICK.store(tick, Ordering::Relaxed);
         crate::exec::loader::kill_if_requested();
         crate::sched::kthread::preempt_from_timer();

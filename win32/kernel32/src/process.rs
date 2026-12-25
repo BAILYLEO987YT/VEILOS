@@ -19,6 +19,9 @@ unsafe extern "system" {
     fn VeilCreatePipe(read: *mut Handle, write: *mut Handle, size: u64) -> NtStatus;
     fn NtTerminateThread(thread: Handle, code: NtStatus) -> NtStatus;
     fn NtResumeThread(thread: Handle, previous: *mut u32) -> NtStatus;
+    fn NtSuspendThread(thread: Handle, previous: *mut u32) -> NtStatus;
+    fn NtGetContextThread(thread: Handle, context: *mut u8) -> NtStatus;
+    fn NtSetContextThread(thread: Handle, context: *const u8) -> NtStatus;
     fn NtWaitForMultipleObjects(count: u32, handles: *const Handle, kind: u32, alertable: u8, timeout: *const i64) -> NtStatus;
     fn NtQueryInformationProcess(process: Handle, class: u32, info: *mut u8, length: u32, ret: *mut u32) -> NtStatus;
     fn NtQueryInformationThread(thread: Handle, class: u32, info: *mut u8, length: u32, ret: *mut u32) -> NtStatus;
@@ -78,14 +81,32 @@ pub extern "system" fn ResumeThread(thread: Handle) -> u32 {
     prev
 }
 
-/// Suspending a running thread isn't supported: report it as not suspended.
+/// The thread runs none of the program's code once this returns.
 #[no_mangle]
-pub extern "system" fn SuspendThread(_thread: Handle) -> u32 {
-    0
+pub extern "system" fn SuspendThread(thread: Handle) -> u32 {
+    let mut prev = 0;
+    let s = unsafe { NtSuspendThread(thread, &mut prev) };
+    if s != status::SUCCESS {
+        fail(s);
+        return u32::MAX;
+    }
+    prev
+}
+
+/// The registers `context`'s flags name, of a thread that's suspended (one that
+/// isn't is stopped for a moment).
+#[no_mangle]
+pub unsafe extern "system" fn GetThreadContext(thread: Handle, context: *mut u8) -> Bool {
+    crate::check(unsafe { NtGetContextThread(thread, context) })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn SetThreadContext(thread: Handle, context: *const u8) -> Bool {
+    crate::check(unsafe { NtSetContextThread(thread, context) })
 }
 
 /// THREAD_BASIC_INFORMATION: exit status, TEB, process and thread ids.
-fn thread_info(thread: Handle) -> Option<[u64; 6]> {
+pub(crate) fn thread_info(thread: Handle) -> Option<[u64; 6]> {
     let mut info = [0u64; 6];
     let s = unsafe { NtQueryInformationThread(thread, 0, info.as_mut_ptr() as *mut u8, 48, core::ptr::null_mut()) };
     if s != status::SUCCESS {
@@ -126,16 +147,6 @@ pub extern "system" fn GetThreadId(thread: Handle) -> u32 {
 #[no_mangle]
 pub extern "system" fn GetProcessIdOfThread(thread: Handle) -> u32 {
     thread_info(thread).map_or(0, |i| i[2] as u32)
-}
-
-#[no_mangle]
-pub extern "system" fn GetThreadPriority(_thread: Handle) -> i32 {
-    0 // THREAD_PRIORITY_NORMAL
-}
-
-#[no_mangle]
-pub extern "system" fn SetThreadPriority(_thread: Handle, _priority: i32) -> Bool {
-    1
 }
 
 #[no_mangle]
@@ -355,6 +366,22 @@ pub unsafe extern "system" fn CreateProcessW(
     startup: *const u8,
     info: *mut u8,
 ) -> Bool {
+    unsafe { create(0, application, command_line, inherit, flags, environment, current_dir, startup, info) }
+}
+
+/// Start a program with `token` (0: like the caller's).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn create(
+    token: Handle,
+    application: *const u16,
+    command_line: *mut u16,
+    inherit: Bool,
+    flags: u32,
+    environment: *const u8,
+    current_dir: *const u16,
+    startup: *const u8,
+    info: *mut u8,
+) -> Bool {
     // The program.
     let mut image = WBuf::new();
     let found = if !application.is_null() {
@@ -419,6 +446,40 @@ pub unsafe extern "system" fn CreateProcessW(
     } else {
         0
     };
+    // Which handles it inherits, if not all, and the jobs it starts in.
+    let given = |which: usize| {
+        let list = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 && !startup.is_null() { unsafe { *(startup.add(104) as *const *const u8) } } else { core::ptr::null() };
+        unsafe { array_attribute(list, which) }
+    };
+    let (handles, handle_count) = given(PROC_THREAD_ATTRIBUTE_HANDLE_LIST);
+    let (jobs, job_count) = given(PROC_THREAD_ATTRIBUTE_JOB_LIST);
+    // What it gives up from the start: one or two numbers, or (the second) one
+    // of 32 bits.
+    let mitigations = match given(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY) {
+        (0, _) => [0; 2],
+        (p, n) => unsafe { [*(p as *const u64), if n > 1 { *(p as *const u64).add(1) } else { 0 }] },
+    };
+    let no_children = match given(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY) {
+        (0, _) => 0,
+        // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED; not OVERRIDE, 2.
+        (p, _) => (unsafe { *(p as *const u32) } & 3 == 1) as u64,
+    };
+    // An AppContainer to start it in, and whether as a less privileged one.
+    let mut boxed: Handle = 0;
+    if let (what @ 1.., _) = given(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES) {
+        let s = unsafe { crate::container::boxed(token, what as *const u8, &mut boxed) };
+        if s != status::SUCCESS {
+            if !owned_env.is_null() {
+                if environment.is_null() { crate::env::FreeEnvironmentStringsW(owned_env) } else { crate::util::free(owned_env as *mut u8); 1 };
+            }
+            return fail(s);
+        }
+    }
+    let less_privileged = match given(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY) {
+        (0, _) => 0,
+        // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT.
+        (p, _) => (unsafe { *(p as *const u32) } & 1) as u64,
+    };
     // There, the caller's console handles mean nothing: the program gets the
     // pseudo-console's (redirected ones pass on, as on Windows).
     let std_handles = if pseudo != 0 && !use_given {
@@ -441,9 +502,21 @@ pub unsafe extern "system" fn CreateProcessW(
         runtime_data: if startup.is_null() { 0 } else { unsafe { *(startup.add(72) as *const u64) } },
         runtime_size: if startup.is_null() { 0 } else { (unsafe { *(startup.add(66) as *const u16) }) as u64 },
         console: pseudo,
+        handles,
+        handle_count,
+        jobs,
+        job_count,
+        token: if boxed != 0 { boxed } else { token } as u64,
+        mitigations,
+        no_children,
+        less_privileged,
+        desktop: if startup.is_null() { 0 } else { unsafe { *(startup.add(16) as *const u64) } }, // lpDesktop
     };
     let mut result = ProcessResult::default();
     let s = unsafe { VeilCreateProcess(&params, &mut result) };
+    if boxed != 0 {
+        unsafe { crate::NtClose(boxed) };
+    }
     if !owned_env.is_null() {
         if environment.is_null() {
             crate::env::FreeEnvironmentStringsW(owned_env);
@@ -481,6 +554,23 @@ pub unsafe extern "system" fn CreateProcessA(
     let app = (!application.is_null()).then(|| unsafe { crate::util::widen(application) });
     let mut line = (!command_line.is_null()).then(|| unsafe { crate::util::widen(command_line) });
     let dir = (!current_dir.is_null()).then(|| unsafe { crate::util::widen(current_dir) });
+    // STARTUPINFOA is STARTUPINFOW but for its strings; of those lpDesktop, at
+    // 16, is the one that's used. (An EX one is 112 bytes.)
+    let desktop;
+    let mut info_w = [0u64; 14];
+    let startup = if startup.is_null() {
+        startup
+    } else {
+        unsafe {
+            let size = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 { 112 } else { 104 };
+            core::ptr::copy_nonoverlapping(startup, info_w.as_mut_ptr() as *mut u8, size);
+            if info_w[2] != 0 {
+                desktop = crate::util::widen(info_w[2] as *const u8);
+                info_w[2] = desktop.as_ptr() as u64;
+            }
+        }
+        info_w.as_ptr() as *const u8
+    };
     unsafe {
         CreateProcessW(
             app.as_ref().map_or(core::ptr::null(), |a| a.as_ptr()),
@@ -625,11 +715,38 @@ pub extern "system" fn NeedCurrentDirectoryForExePathA(_name: *const u8) -> Bool
 // -----| process/thread attribute lists (STARTUPINFOEX) |-----
 //
 // Kept as given: a 24-byte header (room, used) and 24 bytes per attribute
-// (number, size, value). Only the pseudo-console changes how VEILOS starts a
-// program; the others (parent process, handle list, ...) are kept and unused.
+// (number, size, value). The pseudo-console, the handle list and the job list
+// change how VEILOS starts a program; the others (parent process, mitigation
+// policy, ...) are kept and unused.
 
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
+const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
+const PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
+const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+const PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: usize = 0x0002_000F;
+/// Which CPUs it's best on: hints, and VEILOS has its own ways.
+const PROC_THREAD_ATTRIBUTE_PREFERRED_NODE: usize = 0x0002_0004;
+const PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY: usize = 0x0003_0003;
+const PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0005;
+/// COMPONENT_KTM: no kernel transactions. There are none.
+const PROC_THREAD_ATTRIBUTE_COMPONENT_FILTER: usize = 0x0002_001A;
+
+/// An attribute that's an array of handles: where it is and how many.
+unsafe fn array_attribute(list: *const u8, which: usize) -> (u64, u64) {
+    if list.is_null() {
+        return (0, 0);
+    }
+    let used = unsafe { *(list.add(4) as *const u32) } as usize;
+    (0..used)
+        .find_map(|i| unsafe {
+            let e = list.add(24 + i * 24) as *const u64;
+            (*e as usize == which).then(|| (*e.add(2), *e.add(1) / 8))
+        })
+        .unwrap_or((0, 0))
+}
 
 /// An attribute's value in a list (the pointer-sized value itself).
 unsafe fn attribute(list: *const u8, which: usize) -> Option<u64> {
@@ -663,6 +780,19 @@ pub unsafe extern "system" fn InitializeProcThreadAttributeList(list: *mut u8, c
 pub unsafe extern "system" fn UpdateProcThreadAttribute(list: *mut u8, _flags: u32, which: usize, value: *const u8, size: usize, _previous: *mut u8, _ret: *mut usize) -> Bool {
     if list.is_null() {
         crate::SetLastError(87);
+        return 0;
+    }
+    // One that isn't kept is refused: whoever asks may count on it.
+    if !matches!(
+        which,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE | PROC_THREAD_ATTRIBUTE_HANDLE_LIST | PROC_THREAD_ATTRIBUTE_JOB_LIST
+            | PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES | PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY
+            | PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY | PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY | PROC_THREAD_ATTRIBUTE_COMPONENT_FILTER
+            | PROC_THREAD_ATTRIBUTE_PREFERRED_NODE | PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY | PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR
+    ) {
+        let line = alloc::format!("[KERNEL32] UpdateProcThreadAttribute({which:#x}) isn't implemented yet\0");
+        unsafe { OutputDebugStringA(line.as_ptr()) };
+        crate::SetLastError(50); // ERROR_NOT_SUPPORTED
         return 0;
     }
     let (room, used) = unsafe { (*(list as *const u32) as usize, *(list.add(4) as *const u32) as usize) };

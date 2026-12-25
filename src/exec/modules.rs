@@ -103,8 +103,10 @@ impl<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>> Mem<'_, M, F> {
 
     fn protect(&mut self, va: u64, flags: PageTableFlags) {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+        // Whose the page is stays as it was (nt/demand.rs).
+        let owned = memory::translate_with_flags(va).map_or(PageTableFlags::empty(), |(_, f)| f & crate::nt::demand::OWNED);
         unsafe {
-            let _ = self.mapper.update_flags(page, flags).map(|f| f.flush());
+            let _ = self.mapper.update_flags(page, flags | owned).map(|f| f.flush());
         }
     }
 }
@@ -213,6 +215,15 @@ pub struct UserModeOverrides {
 pub struct Linker {
     modules: Vec<Module>,
     exe_dir: String,
+    /// Which folders the DLL being loaded, and what it needs, may come from
+    /// (nt_abi::dll_dirs; 0: the system's and the program's), and the folder
+    /// of the DLL itself, if that's one of them.
+    dirs: u32,
+    dll_dir: Option<String>,
+    /// The file of the image section the caller has, which lets it load that
+    /// one; and why a DLL that's there wasn't loaded.
+    vouched: Option<Arc<SharedFile>>,
+    refused: Option<nt_abi::NtStatus>,
     dll_next: u64,
     /// Ranges the process already uses besides modules (its VAD, for loads
     /// at run time): a DLL's preferred base must be clear of them too.
@@ -274,6 +285,18 @@ pub fn api_set_host(name: &str) -> Option<&'static str> {
     } else if n.starts_with("ext-ms-win-") {
         // Optional extensions (branding, shell helpers): not provided yet.
         return None;
+    } else if n.starts_with("api-ms-win-mm-time-") {
+        "winmm.dll"
+    } else if n.starts_with("api-ms-win-rtcore-ntuser-") {
+        "user32.dll"
+    } else if let Some(n) = n.strip_prefix("api-ms-win-downlevel-") {
+        // These say whose they are. Chromium gets CommandLineToArgvW from the
+        // shell32 one, and takes a set without it as an empty command line.
+        *["shell32", "shlwapi", "user32", "advapi32", "ole32", "version"]
+            .iter()
+            .zip(&["shell32.dll", "shlwapi.dll", "user32.dll", "advapi32.dll", "ole32.dll", "version.dll"])
+            .find(|(host, _)| n.starts_with(**host))?
+            .1
     } else {
         "kernel32.dll"
     })
@@ -290,11 +313,11 @@ fn api_set_ordinal(dll: &str, ordinal: u16) -> Option<&'static str> {
 }
 
 /// Whether a module's ordinals are Windows' own: a program's own DLLs, and
-/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32,
+/// those of ours numbered to match (comctl32, ws2_32, wsock32, oleaut32, shlwapi, uxtheme, shell32, winspool, d3d12, mmdevapi,
 /// xinput1_4, xinput1_3).
 fn ordinals_are_windows(m: &Module) -> bool {
     !m.path.to_ascii_lowercase().starts_with("/system/")
-        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "xinput1_4.dll" | "xinput1_3.dll")
+        || matches!(m.name.as_str(), "comctl32.dll" | "ws2_32.dll" | "wsock32.dll" | "oleaut32.dll" | "shlwapi.dll" | "uxtheme.dll" | "shell32.dll" | "winspool.drv" | "d3d12.dll" | "mmdevapi.dll" | "dsound.dll" | "xinput1_4.dll" | "xinput1_3.dll")
 }
 
 /// Lower-case, with ".dll" added when there's no extension.
@@ -325,6 +348,12 @@ pub fn read_headers(file: &SharedFile) -> Result<Vec<u8>, &'static str> {
 }
 
 impl Linker {
+    /// The module an address is in, and how far into it.
+    pub fn module_at(&self, address: u64) -> Option<(&str, u64)> {
+        let m = self.modules.iter().find(|m| (m.base..m.base + m.size as u64).contains(&address))?;
+        Some((&m.name, address - m.base))
+    }
+
     /// Where each of its modules was loaded from (the files it runs, which
     /// must not change under it: the package installer checks).
     pub fn module_paths(&self) -> Vec<String> {
@@ -339,6 +368,10 @@ impl Linker {
         Linker {
             modules: Vec::new(),
             exe_dir,
+            dirs: 0,
+            dll_dir: None,
+            vouched: None,
+            refused: None,
             dll_next: DLL_REGION,
             taken: Vec::new(),
             init: Bump::new(INIT_ENTRY, INIT_ENTRY + INIT_REGION_SIZE),
@@ -436,6 +469,11 @@ impl Linker {
         self.modules.iter().find(|m| m.is_exe).map(|m| m.name.clone())
     }
 
+    /// Where the program was loaded from ("/tests/w1test.exe").
+    pub fn exe_path(&self) -> Option<String> {
+        self.modules.iter().find(|m| m.is_exe).map(|m| m.path.clone())
+    }
+
     /// Is a module of this (lower-case) name loaded?
     pub fn has_module(&self, name: &str) -> bool {
         self.modules.iter().any(|m| m.name == name)
@@ -447,20 +485,30 @@ impl Linker {
         self.modules.len() - 1
     }
 
-    /// The DLL file for `name`: /SYSTEM first, then the EXE's folder. A
-    /// native app gets veil.dll from /SYSTEM and nothing else there (the
-    /// Windows DLLs live there too), and its own DLLs from its folder.
+    /// The DLL file for `name`: /SYSTEM first, then the folder of the DLL
+    /// being loaded if that was asked for, then the EXE's folder; only those
+    /// the program still looks in (`dirs`). A native app gets veil.dll from
+    /// /SYSTEM and nothing else there (the Windows DLLs live there too), and
+    /// its own DLLs from its folder.
     fn find_dll_file(&self, name: &str) -> Option<(String, Arc<SharedFile>, Vec<u8>, ImageHold)> {
         let system_only = ["/SYSTEM"];
         let own_only = [self.exe_dir.as_str()];
-        let both = ["/SYSTEM", self.exe_dir.as_str()];
+        let looked_in = |dir| self.dirs == 0 || self.dirs & dir != 0;
+        let windows: Vec<&str> = [
+            looked_in(nt_abi::dll_dirs::SYSTEM).then_some("/SYSTEM"),
+            self.dll_dir.as_deref(),
+            looked_in(nt_abi::dll_dirs::APPLICATION).then_some(self.exe_dir.as_str()),
+        ].into_iter().flatten().collect();
         let dirs: &[&str] = match (self.native, name == veil_abi::DLL_NAME) {
-            (false, _) => &both,
+            (false, _) => &windows,
             (true, true) => &system_only,
             (true, false) => &own_only,
         };
         for &dir in dirs {
             let path = if dir.ends_with('/') { format!("{}{}", dir, name) } else { format!("{}/{}", dir, name) };
+            if !crate::security::token::may_load(&path) {
+                continue;
+            }
             if let Ok(file) = crate::nt::file::open_mapped(&path) {
                 // Sealed before anything is read from it (load_found).
                 let sealed = ImageHold::new(file.clone());
@@ -490,10 +538,30 @@ impl Linker {
         if let Some(i) = self.modules.iter().position(loaded) {
             return Ok(Some(i));
         }
+        if !crate::security::token::may_load(path) {
+            return Ok(None);
+        }
         let Ok(file) = crate::nt::file::open_mapped(path) else { return Ok(None) };
         let sealed = ImageHold::new(file.clone());
         let Ok(data) = read_headers(&file) else { return Ok(None) };
         self.load_found(mem, name, String::from(path), file, data, sealed)
+    }
+
+    /// Load the file of the caller's image section.
+    fn load_vouched<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>) -> Result<Option<usize>, nt_abi::NtStatus> {
+        let Some(file) = self.vouched.clone() else { return Ok(None) };
+        let path = file.path();
+        if let Some(i) = self.modules.iter().position(|m| m.path.eq_ignore_ascii_case(&path)) {
+            return Ok(Some(i));
+        }
+        let name = normalize(path.rsplit('/').next().unwrap_or(&path));
+        let sealed = ImageHold::new(file.clone());
+        let data = read_headers(&file).map_err(|_| nt_abi::status::INVALID_IMAGE_FORMAT)?;
+        match self.load_found(mem, &name, path, file, data, sealed) {
+            Ok(Some(i)) => Ok(Some(i)),
+            Ok(None) => Err(self.refused.unwrap_or(nt_abi::status::INVALID_IMAGE_FORMAT)),
+            Err(_) => Err(nt_abi::status::NO_MEMORY),
+        }
     }
 
     /// Map the DLL file that was found, and bind what it imports. `_sealed`
@@ -515,6 +583,11 @@ impl Linker {
             let chars = u16::from_le_bytes(data[pe_off + 22..pe_off + 24].try_into().map_err(|_| "truncated PE header")?);
             (size, chars & 0x0001 != 0)
         };
+        let vouched = self.vouched.as_ref().is_some_and(|v| Arc::ptr_eq(v, &file));
+        if let Err(s) = crate::security::mitigation::image_allowed(&path, stripped, vouched) {
+            self.refused = Some(s);
+            return Ok(None);
+        }
         let base = if stripped {
             let lo = pe.image_base;
             if !self.base_free(lo, size) {
@@ -554,7 +627,7 @@ impl Linker {
     /// The DLLs module `idx`'s exports forward to, loaded now as its
     /// dependencies: then they're linked, given TLS indexes and initialized
     /// with it, rather than turning up unprepared when GetProcAddress
-    /// follows a forwarder (crypt32 to secur32, whose Rust runtime uses TLS).
+    /// follows a forwarder (crypt32 to sspicli, whose Rust runtime uses TLS).
     fn load_forward_targets<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, idx: usize) -> Result<(), &'static str> {
         let (image, dir, range) = {
             let m = &self.modules[idx];
@@ -926,6 +999,12 @@ impl Linker {
                 calls += 1;
             }
         }
+        // The loader lock ntdll's DllMain took is let go.
+        if let Some(done) = self.module_export(mem, "ntdll.dll", "LdrVeilStartupDone") {
+            code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+            code.extend_from_slice(&done.to_le_bytes());
+            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        }
         // APCs queued during the DllMains run now, before the entry point, as
         // Windows' loader runs them (Cygwin starts its signal thread so).
         // A native app has no kernel32 (and no APCs).
@@ -963,21 +1042,20 @@ impl Linker {
             code.extend_from_slice(&exe.entry.to_le_bytes());
             code.extend_from_slice(&[0xFF, 0xD0]); // call rax
         }
-        // The entry point returned: ExitProcess(eax) through the built-in,
-        // or for a native app veil_exit(eax).
+        // The entry point returned: NtTerminateProcess(-1, eax), or for a
+        // native app veil_exit(eax).
         let exit_id = if self.native {
+            code.extend_from_slice(&[0x41, 0x89, 0xC2]); // mov r10d, eax
             veil_abi::call::EXIT as u32
         } else {
-            crate::exec::dll::DLL_REGISTRY.lock().get_dll("kernel32.dll")
-                .and_then(|d| d.symbols.iter().find(|s| s.name == "ExitProcess").map(|s| s.syscall_id as u32))
-                .ok_or("no built-in ExitProcess")?
+            code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+            code.extend_from_slice(&[0x49, 0x83, 0xCA, 0xFF]); // or r10, -1
+            nt_abi::sys::NT_TERMINATE_PROCESS
         };
-        code.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax
-        code.extend_from_slice(&[0x49, 0x89, 0xCA]); // mov r10, rcx
         code.extend_from_slice(&[0xB8]); // mov eax, imm32
         code.extend_from_slice(&exit_id.to_le_bytes());
         code.extend_from_slice(&[0x0F, 0x05]); // syscall
-        code.extend_from_slice(&[0x0F, 0x0B]); // ud2: ExitProcess doesn't return
+        code.extend_from_slice(&[0x0F, 0x0B]); // ud2: neither returns
         let addr = self.init.alloc(mem, code.len() as u64, 16)?;
         debug_assert_eq!(addr, INIT_ENTRY);
         unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len()) };
@@ -989,7 +1067,7 @@ impl Linker {
     fn utf16<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, s: &str) -> Result<(u64, u16), &'static str> {
         let units: Vec<u16> = s.encode_utf16().collect();
         let buf = self.data_alloc(mem, (units.len() as u64 + 1) * 2)?;
-        unsafe { core::ptr::copy_nonoverlapping(units.as_ptr(), buf as *mut u16, units.len()) };
+        unsafe { crate::arch::usercopy::put_list(buf, &units) };
         Ok((buf, (units.len() * 2) as u16))
     }
 
@@ -1046,12 +1124,14 @@ impl Linker {
         Ok(())
     }
 
-    /// Final page protection for every module: headers read-only; each section
-    /// read-only or writable, executable only if it is code.
-    fn protect_images<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&self, mem: &mut Mem<M, F>) {
+    /// Final page protection for the modules from `first` on: headers
+    /// read-only; each section read-only or writable, executable only if it is
+    /// code. (Those before it are the program's by now: what VirtualProtect
+    /// did to them stays.)
+    fn protect_images<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&self, mem: &mut Mem<M, F>, first: usize) {
         // What isn't in yet takes its real protection when it comes in.
         crate::nt::demand::images_linked();
-        for m in &self.modules {
+        for m in &self.modules[first..] {
             let pages = m.size.div_ceil(4096) as usize;
             // Per page: (writable, executable); pages no section covers stay read-only, NX.
             let mut want = alloc::vec![(false, false); pages];
@@ -1106,7 +1186,7 @@ impl Linker {
         self.initialized = order.clone();
         self.write_ldr(mem, ldr, &order)?;
         self.write_startup(mem, &order, peb)?;
-        self.protect_images(mem);
+        self.protect_images(mem, 0);
         let names: Vec<&str> = order.iter().map(|&i| self.modules[i].name.as_str()).collect();
         crate::trace_println!("[MODULES] linked {} module(s), init order: {}", self.modules.len(), names.join(", "));
         crate::trace_println!("[MODULES] imports: {} from modules, {} built-in, {} unresolved",
@@ -1114,17 +1194,39 @@ impl Linker {
         Ok(())
     }
 
-    /// LoadLibrary: load `name` (a file name or path; the folder is ignored,
-    /// DLLs are found as at startup) into the running process. Returns its
-    /// base and the init calls (TLS callbacks, then DllMain, dependencies
-    /// first) for the caller to run in user mode.
-    pub fn load_at_runtime<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str) -> Result<(u64, Vec<(u64, u64)>), nt_abi::NtStatus> {
+    /// LoadLibrary: load `name` (a file name or path) into the running
+    /// process, it and what it needs from the folders `dirs` says
+    /// (nt_abi::dll_dirs; 0: as at startup). `image`: the file itself, which
+    /// the caller has a section of. Returns its base and the init calls (TLS
+    /// callbacks, then DllMain, dependencies first) for the caller to run in
+    /// user mode.
+    pub fn load_at_runtime<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str, dirs: u32, image: Option<Arc<SharedFile>>) -> Result<(u64, Vec<(u64, u64)>), nt_abi::NtStatus> {
+        if dirs & nt_abi::dll_dirs::OF_THE_DLL != 0 {
+            let path = crate::nt::file::vfs_path(name).filter(|_| name.contains(['\\', '/']));
+            let Some(path) = path else { return Err(nt_abi::status::INVALID_PARAMETER) };
+            self.dll_dir = path.rfind('/').map(|i| String::from(&path[..i.max(1)]));
+        }
+        self.dirs = dirs;
+        self.vouched = image;
+        self.refused = None;
+        let r = self.load_from_dirs(mem, name);
+        self.dirs = 0;
+        self.dll_dir = None;
+        self.vouched = None;
+        match (r, self.refused) {
+            (Err(nt_abi::status::DLL_NOT_FOUND), Some(why)) => Err(why),
+            (r, _) => r,
+        }
+    }
+
+    fn load_from_dirs<M: Mapper<Size4KiB>, F: FrameAllocator<Size4KiB>>(&mut self, mem: &mut Mem<M, F>, name: &str) -> Result<(u64, Vec<(u64, u64)>), nt_abi::NtStatus> {
         let file = name.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(name);
         let n = normalize(file);
         let first = self.modules.len();
         // A full path means that file. If nothing is there (C:\Windows\System32
         // doesn't exist here), the name is looked for as usual.
         let exact = match crate::nt::file::vfs_path(name) {
+            _ if self.vouched.is_some() => self.load_vouched(mem)?,
             Some(path) if file.len() != name.len() => self.load_dll_at(mem, &path, &n).map_err(|_| nt_abi::status::NO_MEMORY)?,
             _ => None,
         };
@@ -1187,7 +1289,7 @@ impl Linker {
         self.initialized.extend_from_slice(&order);
         let (ldr, init_order) = (self.ldr, self.initialized.clone());
         self.write_ldr(mem, ldr, &init_order).map_err(|_| nt_abi::status::NO_MEMORY)?;
-        self.protect_images(mem);
+        self.protect_images(mem, first);
         crate::trace_println!("[MODULES] LoadLibrary {}: {} module(s) loaded, {} init call(s)", n, order.len(), inits.len());
         Ok((self.modules[idx].base, inits))
     }
@@ -1246,23 +1348,27 @@ impl Linker {
     }
 }
 
-/// `dll!name` of unresolved stub `id` for the current process, the first time
-/// it is called (later calls return None, so each is logged once).
-/// The "dll!name" behind a missing import's syscall, whether or not it was
-/// called before.
-pub fn unresolved_name(id: u64) -> Option<String> {
-    let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
-    let names = proc.unresolved_imports.lock();
-    names.get((id - UNRESOLVED_SYSCALL_BASE) as usize).map(|e| e.0.clone())
+/// Was the built-in function behind the old system call `id` linked into the
+/// current process? Only names no DLL of ours exports are (`builtin_address`):
+/// few are left, and the other old numbers aren't for programs to call.
+pub fn links_builtin(proc: &crate::sched::process::Process, id: u64) -> bool {
+    u32::try_from(id).is_ok_and(|id| proc.linker.lock().as_ref().is_some_and(|l| l.thunk_by_id.contains_key(&id)))
 }
 
+/// The "dll!name" behind a missing import's syscall in the current process,
+/// from the linker's own list: DLLs loaded while it runs add to it.
+pub fn unresolved_name(id: u64) -> Option<String> {
+    let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
+    let linker = proc.linker.lock();
+    linker.as_ref()?.unresolved.get((id - UNRESOLVED_SYSCALL_BASE) as usize).cloned()
+}
+
+/// The same the first time it's called; later calls return None, so each is
+/// logged once.
 pub fn unresolved_call(id: u64) -> Option<String> {
     let proc = crate::sched::process::PROCESSOR.lock().get_active()?;
-    let mut names = proc.unresolved_imports.lock();
-    let entry = names.get_mut((id - UNRESOLVED_SYSCALL_BASE) as usize)?;
-    if entry.1 {
+    if !proc.missing_calls_seen.lock().insert(id) {
         return None;
     }
-    entry.1 = true;
-    Some(entry.0.clone())
+    unresolved_name(id)
 }

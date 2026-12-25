@@ -113,6 +113,12 @@ pub extern "system" fn MapVirtualKeyW(code: u32, kind: u32) -> u32 {
     ask(query::MAP_VK | kind << 8 | code << 16)[0] as u32
 }
 
+/// With the layout in use, whichever is given.
+#[no_mangle]
+pub extern "system" fn MapVirtualKeyExW(code: u32, kind: u32, _layout: u64) -> u32 {
+    MapVirtualKeyW(code, kind)
+}
+
 #[no_mangle]
 pub extern "system" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
     MapVirtualKeyW(code, kind)
@@ -134,6 +140,79 @@ pub extern "system" fn VkKeyScanA(ch: u8) -> i16 {
         return -1;
     }
     VkKeyScanW(ch as u16)
+}
+
+/// The dead key ToUnicode was last given, waiting for the letter it goes on.
+static DEAD: Lock<Option<char>> = Lock::new(None);
+
+/// What `vk` types with the keys in `keys` down, in `layout`: how many UTF-16
+/// units went to `out`; -1 for a dead key (its own character in `out`).
+#[no_mangle]
+pub unsafe extern "system" fn ToUnicodeEx(vk: u32, scan: u32, keys: *const u8, out: *mut u16, size: i32, flags: u32, layout: u64) -> i32 {
+    const KEEP_STATE: u32 = 4;
+    if keys.is_null() || out.is_null() || size <= 0 || vk > 0xFF || scan & 0x8000 != 0 {
+        return 0; // (A key let go types nothing.)
+    }
+    let key = |k: usize| unsafe { *keys.add(k) };
+    let down = |k: usize| key(k) & 0x80 != 0;
+    let shift = down(VK_SHIFT) || down(0xA0) || down(0xA1);
+    let ctrl = down(VK_CONTROL) || down(0xA2) || down(0xA3);
+    let alt = down(VK_MENU) || down(0xA4) || down(0xA5);
+    let caps = key(0x14) & 1 != 0;
+    let i = nt_abi::kbd::by_hkl(layout as u32).unwrap_or_else(active);
+    let altgr = ctrl && alt;
+    if altgr && !LAYOUTS[i.min(LAYOUTS.len() - 1)].altgr {
+        return 0;
+    }
+    let (ch, dead) = match vk {
+        // The numeric keypad: the same everywhere.
+        0x60..=0x69 => (b'0' as u32 + vk - 0x60, false),
+        0x6A | 0x6B | 0x6D | 0x6F => (b"*+,-./"[vk as usize - 0x6A] as u32, false),
+        // Ctrl alone types control characters.
+        0x08 if ctrl && !alt => (0x7F, false),
+        0x0D if ctrl && !alt => (0x0A, false),
+        _ => {
+            let state = if shift { query::SHIFT } else { 0 } | if altgr { query::ALTGR } else { 0 } | if caps { query::CAPS } else { 0 };
+            let [ch, dead] = ask(query::CHAR | vk << 8 | state << 16 | (i as u32) << 24);
+            match char::from_u32(ch as u32) {
+                Some(c) if ctrl && !alt => match c.to_ascii_uppercase() {
+                    c @ ('A'..='Z' | '[' | '\\' | ']') => (c as u32 & 0x1F, false),
+                    ' ' => (0x20, false),
+                    _ => (0, false),
+                },
+                _ => (ch as u32, dead != 0),
+            }
+        }
+    };
+    let Some(ch) = char::from_u32(ch).filter(|&c| c != '\0') else { return 0 };
+    let mut waiting = DEAD.lock();
+    let before = *waiting;
+    if flags & KEEP_STATE == 0 {
+        *waiting = if dead && before.is_none() { Some(ch) } else { None };
+    }
+    let (first, second) = match before {
+        None => (ch, None),
+        Some(d) if ch == ' ' && !dead => (d, None),
+        Some(d) => match nt_abi::kbd::combine(d, ch) {
+            Some(c) if !dead => (c, None),
+            _ if ch.is_control() => (ch, None),
+            _ => (d, Some(ch)),
+        },
+    };
+    unsafe { *out = first as u16 };
+    match second {
+        Some(c) if size > 1 => {
+            unsafe { *out.add(1) = c as u16 };
+            2
+        }
+        _ if dead && before.is_none() => -1,
+        _ => 1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn ToUnicode(vk: u32, scan: u32, keys: *const u8, out: *mut u16, size: i32, flags: u32) -> i32 {
+    unsafe { ToUnicodeEx(vk, scan, keys, out, size, flags, 0) }
 }
 
 #[no_mangle]

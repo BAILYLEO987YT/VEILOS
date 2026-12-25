@@ -8,6 +8,8 @@
 
 #![no_std]
 
+pub mod cursors;
+pub mod raw;
 pub mod tz;
 pub mod kbd;
 pub mod raw_input;
@@ -40,6 +42,31 @@ pub mod colour_query {
     /// [the text size in percent (Settings, accessibility: 100 to 200), 0]:
     /// the fonts SystemParametersInfo gives are this much bigger.
     pub const TEXT_SIZE: u32 = 12;
+}
+
+/// The network adapter (VEIL_SYSINFO op 7).
+pub mod net {
+    pub const MAX_DNS: usize = 4;
+
+    /// The one adapter programs see, whichever card is behind it. No address
+    /// yet: `address` is 0.0.0.0. The same for the gateway.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Adapter {
+        /// Is there a network card at all?
+        pub present: u8,
+        /// Is its cable in, or its Wi-Fi joined?
+        pub up: u8,
+        pub wifi: u8,
+        pub dhcp: u8,
+        pub mac: [u8; 6],
+        pub prefix: u8,
+        pub dns_count: u8,
+        pub address: [u8; 4],
+        pub gateway: [u8; 4],
+        pub dns: [[u8; 4]; MAX_DNS],
+        pub mtu: u32,
+    }
 }
 
 /// The clipboard and drag-and-drop between programs (VEIL_CLIP_*, VEIL_DRAG).
@@ -173,6 +200,7 @@ pub mod status {
     pub const NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
     pub const PARTIAL_COPY: NtStatus = 0x8000_000Du32 as i32;
     pub const NOT_IMPLEMENTED: NtStatus = 0xC000_0002u32 as i32;
+    pub const INFO_LENGTH_MISMATCH: NtStatus = 0xC000_0004u32 as i32;
     pub const INVALID_INFO_CLASS: NtStatus = 0xC000_0003u32 as i32;
     pub const ACCESS_VIOLATION: NtStatus = 0xC000_0005u32 as i32;
     pub const INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
@@ -185,15 +213,67 @@ pub mod status {
     pub const OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
     pub const OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
     pub const OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
+    /// A section would be larger than its file, which it can't make longer.
+    pub const SECTION_TOO_BIG: NtStatus = 0xC000_0040u32 as i32;
+    /// A view would allow what its section doesn't.
+    pub const SECTION_PROTECTION: NtStatus = 0xC000_004Eu32 as i32;
+    /// The file has nothing to map.
+    pub const MAPPED_FILE_SIZE_ZERO: NtStatus = 0xC000_011Eu32 as i32;
+    pub const NOT_MAPPED_DATA: NtStatus = 0xC000_0088u32 as i32;
+    /// The file can't be cut short while it's mapped.
+    pub const USER_MAPPED_FILE: NtStatus = 0xC000_0243u32 as i32;
     pub const DISK_FULL: NtStatus = 0xC000_007Fu32 as i32;
     pub const OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
     pub const FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as i32;
     pub const DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101u32 as i32;
     pub const NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
     pub const DLL_NOT_FOUND: NtStatus = 0xC000_0135u32 as i32;
+    /// It isn't signed as it has to be (the signature policy).
+    pub const INVALID_IMAGE_HASH: NtStatus = 0xC000_0428u32 as i32;
     pub const PROCEDURE_NOT_FOUND: NtStatus = 0xC000_007Au32 as i32;
     pub const PENDING: NtStatus = 0x0000_0103;
     pub const PIPE_BROKEN: NtStatus = 0xC000_014Bu32 as i32;
+    pub const ABANDONED_WAIT_0: NtStatus = 0x0000_0080;
+    pub const BUFFER_OVERFLOW: NtStatus = 0x8000_0005u32 as i32;
+    pub const INVALID_DEVICE_REQUEST: NtStatus = 0xC000_0010u32 as i32;
+    pub const INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
+    pub const INSTANCE_NOT_AVAILABLE: NtStatus = 0xC000_00ABu32 as i32;
+    pub const PIPE_NOT_AVAILABLE: NtStatus = 0xC000_00ACu32 as i32;
+    pub const INVALID_PIPE_STATE: NtStatus = 0xC000_00ADu32 as i32;
+    pub const CONNECTION_RESET: NtStatus = 0xC000_020Du32 as i32;
+    pub const CONNECTION_REFUSED: NtStatus = 0xC000_0236u32 as i32;
+    pub const NETWORK_UNREACHABLE: NtStatus = 0xC000_023Cu32 as i32;
+    pub const INVALID_CONNECTION: NtStatus = 0xC000_0140u32 as i32;
+    pub const PIPE_BUSY: NtStatus = 0xC000_00AEu32 as i32;
+    pub const PIPE_DISCONNECTED: NtStatus = 0xC000_00B0u32 as i32;
+    pub const PIPE_CLOSING: NtStatus = 0xC000_00B1u32 as i32;
+    pub const PIPE_CONNECTED: NtStatus = 0xC000_00B2u32 as i32;
+    pub const PIPE_LISTENING: NtStatus = 0xC000_00B3u32 as i32;
+    pub const INVALID_READ_MODE: NtStatus = 0xC000_00B4u32 as i32;
+    pub const IO_TIMEOUT: NtStatus = 0xC000_00B5u32 as i32;
+    pub const PIPE_EMPTY: NtStatus = 0xC000_00D9u32 as i32;
+    pub const CANCELLED: NtStatus = 0xC000_0120u32 as i32;
+    pub const NOT_FOUND: NtStatus = 0xC000_0225u32 as i32;
+    pub const OBJECT_NAME_EXISTS: NtStatus = 0x4000_0000;
+    pub const NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
+    /// A job has as many processes as it may.
+    pub const QUOTA_EXCEEDED: NtStatus = 0xC000_0044u32 as i32;
+    pub const PROCESS_IS_TERMINATING: NtStatus = 0xC000_010Au32 as i32;
+    /// NtIsProcessInJob's answers.
+    pub const PROCESS_NOT_IN_JOB: NtStatus = 0x0000_0123;
+    pub const PROCESS_IN_JOB: NtStatus = 0x0000_0124;
+    /// Another handle's share mode doesn't allow this one, or the other way.
+    pub const SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as i32;
+    /// Reading or writing what another handle has locked.
+    pub const FILE_LOCK_CONFLICT: NtStatus = 0xC000_0054u32 as i32;
+    pub const LOCK_NOT_GRANTED: NtStatus = 0xC000_0055u32 as i32;
+    pub const DELETE_PENDING: NtStatus = 0xC000_0056u32 as i32;
+    pub const RANGE_NOT_LOCKED: NtStatus = 0xC000_007Eu32 as i32;
+    pub const INVALID_LOCK_RANGE: NtStatus = 0xC000_01A1u32 as i32;
+    /// The watched folder's handle has closed.
+    pub const NOTIFY_CLEANUP: NtStatus = 0x0000_010B;
+    /// More changed than there was room to say.
+    pub const NOTIFY_ENUM_DIR: NtStatus = 0x0000_010C;
     pub const INVALID_IMAGE_FORMAT: NtStatus = 0xC000_007Bu32 as i32;
 
     /// True for success and informational codes.
@@ -229,7 +309,8 @@ pub mod sys {
     pub const NT_YIELD_EXECUTION: u32 = BASE + 20;
     /// VEILOS-specific: load a DLL into the calling process
     /// (name: *const u16, name_chars, base_out: *mut u64,
-    ///  inits: *mut InitCall, inits_capacity, inits_count_out: *mut u32).
+    ///  inits: *mut InitCall, inits_capacity, inits_count_out: *mut u32,
+    ///  where to look (`dll_dirs`), a section of the file as an image or 0).
     /// The caller runs the returned init calls (TLS callbacks, DllMain).
     pub const VEIL_LOAD_DLL: u32 = BASE + 21;
     /// VEILOS-specific: an export of a loaded module, following forwarders
@@ -272,7 +353,9 @@ pub mod sys {
     pub const VEIL_USER_CREATE_WINDOW: u32 = BASE + 36;
     /// VEIL_USER_DESTROY_WINDOW(hwnd).
     pub const VEIL_USER_DESTROY_WINDOW: u32 = BASE + 37;
-    /// VEIL_USER_SHOW_WINDOW(hwnd, show: 0 hide, 1 show, 2 minimize, 3 maximize, 4 show without focus).
+    /// VEIL_USER_SHOW_WINDOW(hwnd, show: 0 hide, 1 show, 2 minimize, 3 maximize,
+    /// 4 show without focus, 5 back to its own size and place). Shown again
+    /// (1, 4), a window that was maximized still is.
     pub const VEIL_USER_SHOW_WINDOW: u32 = BASE + 38;
     /// VEIL_USER_SET_TEXT(hwnd, title: *const u16).
     pub const VEIL_USER_SET_TEXT: u32 = BASE + 39;
@@ -305,25 +388,23 @@ pub mod sys {
     pub const VEIL_CLIP_GET: u32 = BASE + 50;
     /// VEIL_REG(call: *mut reg::RegCall): the registry; returns a Win32 error.
     pub const VEIL_REG: u32 = BASE + 51;
-    /// VEIL_MAP_VIEW(file, offset, size, out*, flags): a view of a file brought
-    /// in as it's touched. Flags: 1 private copy, writable; 2 executable.
-    pub const VEIL_MAP_VIEW: u32 = BASE + 52;
-    /// VEIL_UNMAP_VIEW(addr).
-    pub const VEIL_UNMAP_VIEW: u32 = BASE + 53;
-    /// VEIL_NAME_OBJECT(handle, name*, kind). Kinds: 1 event, 2 mutex, 3 semaphore.
+    // (52 and 53 were for views of files, which are sections' now.)
+    /// VEIL_NAME_OBJECT(handle, name*, kind, SECURITY_DESCRIPTOR* or 0). Kinds: 1 event, 2 mutex, 3 semaphore.
     pub const VEIL_NAME_OBJECT: u32 = BASE + 54;
-    /// VEIL_OPEN_NAMED(name*, kind, out*).
+    /// VEIL_OPEN_NAMED(name*, kind, out*, access).
     pub const VEIL_OPEN_NAMED: u32 = BASE + 55;
     /// VEIL_WAIT_ADDRESS(addr, compare*, size, ms).
     pub const VEIL_WAIT_ADDRESS: u32 = BASE + 56;
     /// VEIL_WAKE_ADDRESS(addr).
     pub const VEIL_WAKE_ADDRESS: u32 = BASE + 57;
-    /// VEIL_PIPE(op, a, b, c): named pipes (src/nt/ipc.rs).
+    /// VEIL_PIPE(op, a, b, c): named pipes (src/nt/pipe.rs).
     pub const VEIL_PIPE: u32 = BASE + 58;
     /// VEIL_MUTEX(op, a, b): create (owned, out*) or release (handle).
     pub const VEIL_MUTEX: u32 = BASE + 59;
     /// VEIL_SYSINFO(op, out*, size). Op 0: random bytes. Op 1: [total, free] memory.
-    /// Op 5: a SYSTEM_POWER_STATUS.
+    /// Op 5: a SYSTEM_POWER_STATUS. Op 6: the account the program runs as,
+    /// "name\0home folder\0" in UTF-16 (the folder as C:\...), if that fits.
+    /// Op 7: the network adapter (net::Adapter).
     pub const VEIL_SYSINFO: u32 = BASE + 60;
     /// NtOpenProcess(handle*, access, attributes*, client_id*).
     pub const NT_OPEN_PROCESS: u32 = BASE + 61;
@@ -384,10 +465,11 @@ pub mod sys {
     /// target (0: the target's own) lends its depth and stencil buffers.
     pub const VEIL_GPU3D: u32 = BASE + 87;
     /// VEIL_SOUND(op, a, b, c): sound streams (src/nt/sound.rs). Ops: 0 open
-    /// (rate, bits << 8 | channels, handle out*), 1 write (stream,
+    /// (rate, frames of room << 32 | bits << 8 | channels, handle out*), 1 write (stream,
     /// SoundWrite*), 2 info (stream, SoundInfo* out), 3 control (stream,
-    /// 0 pause / 1 resume / 2 flush / 3 volume, value), 4 device
-    /// (SoundDevice* out). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
+    /// 0 pause / 1 resume / 2 flush / 3 volume / 4 rate, value), 4 device
+    /// (SoundDevice* out), 5 event (stream, event, frames between signals), 6
+    /// heard (stream, u64* out: bytes played). STATUS_DEVICE_DOES_NOT_EXIST with no sound device.
     pub const VEIL_SOUND: u32 = BASE + 88;
     /// VEIL_CRED(op, a, b, c): the signed-in user's saved credentials and
     /// DPAPI (src/security/credentials.rs). Ops: 0 seal, 1 open (ProtectArgs*), 2
@@ -433,7 +515,323 @@ pub mod sys {
     /// (on 0). While that window is the desktop's focused one, the kernel
     /// keeps the keys from other programs (security/secure_input.rs).
     pub const VEIL_USER_SECURE: u32 = BASE + 98;
-    pub const END: u32 = BASE + 99;
+    /// VEIL_WINSTA(op, a, b, c, d, e): window stations and desktops
+    /// (src/nt/winsta.rs). Ops: `winsta::*`; returns a Win32 error.
+    pub const VEIL_WINSTA: u32 = BASE + 99;
+    /// NtOpenThread(handle*, access, attributes*, client_id*).
+    pub const NT_OPEN_THREAD: u32 = BASE + 100;
+    /// NtQuerySection(section, class, info*, length, return_length*).
+    pub const NT_QUERY_SECTION: u32 = BASE + 101;
+    /// VEIL_PROCESS_INFO(op, handle, out*, size, arg): what's asked about a
+    /// process or thread with no NtQuery class of its own here. Ops: `pinfo::*`.
+    pub const VEIL_PROCESS_INFO: u32 = BASE + 102;
+    /// NtCreateIoCompletion(handle*, access, attributes*, threads).
+    pub const NT_CREATE_IO_COMPLETION: u32 = BASE + 103;
+    /// NtSetIoCompletion(port, key, context, status, information).
+    pub const NT_SET_IO_COMPLETION: u32 = BASE + 104;
+    /// NtRemoveIoCompletionEx(port, entries*, count, removed*, timeout*,
+    /// alertable). Alertable waits are kernel32's (APCs are kept there).
+    pub const NT_REMOVE_IO_COMPLETION_EX: u32 = BASE + 105;
+    /// NtCancelIoFile(file, iosb*): the calling thread's requests.
+    pub const NT_CANCEL_IO_FILE: u32 = BASE + 106;
+    /// NtCancelIoFileEx(file, request iosb* (0: all), iosb*).
+    pub const NT_CANCEL_IO_FILE_EX: u32 = BASE + 107;
+    /// NtCancelSynchronousIoFile(thread, request iosb*, iosb*).
+    pub const NT_CANCEL_SYNCHRONOUS_IO_FILE: u32 = BASE + 108;
+    /// NtFsControlFile(file, event, apc, apc_context, iosb*, code, in*,
+    /// in_length, out*, out_length).
+    pub const NT_FS_CONTROL_FILE: u32 = BASE + 109;
+    /// VEIL_IO_DONE(file, event, context, status, information): an operation
+    /// a DLL did itself (a socket's, a file lock's) has finished before
+    /// returning: the event is set and the file's completion port told, as
+    /// for one the kernel did.
+    pub const VEIL_IO_DONE: u32 = BASE + 110;
+    /// NtOpenProcessToken(process, access, out*) (the kernel's
+    /// security/token.rs, with the rest of the token calls below).
+    pub const NT_OPEN_PROCESS_TOKEN: u32 = BASE + 111;
+    /// NtCompareObjects(first, second): SUCCESS or NOT_SAME_OBJECT.
+    pub const NT_COMPARE_OBJECTS: u32 = BASE + 112;
+    /// NtFlushVirtualMemory(process, base*, size*, iosb*): what a view changed
+    /// goes to its file.
+    pub const NT_FLUSH_VIRTUAL_MEMORY: u32 = BASE + 113;
+    /// VEIL_USER_LOOK(hwnd, look: *const WindowLook): what the desktop and
+    /// other programs should know of the caller's window.
+    pub const VEIL_USER_LOOK: u32 = BASE + 114;
+    /// VEIL_USER_INFO(hwnd, info: *mut WindowInfo): of any top-level window.
+    pub const VEIL_USER_INFO: u32 = BASE + 115;
+    /// VEIL_USER_SURFACE(hwnd, surface: *const SurfaceRef): the section the
+    /// caller's window's pixels are in.
+    pub const VEIL_USER_SURFACE: u32 = BASE + 116;
+    /// VEIL_USER_OPEN_SURFACE(hwnd, surface: *mut SurfaceRef): a handle to
+    /// it, for the window's program and those it started. `serial` going in
+    /// is the one already had (0: none): if it's still that, no handle.
+    pub const VEIL_USER_OPEN_SURFACE: u32 = BASE + 117;
+    /// VEIL_USER_DRAG(hwnd, hit): the desktop moves (HTCAPTION) or resizes
+    /// (HTLEFT to HTBOTTOMRIGHT) the caller's window with the pointer until
+    /// the button is let go. 0: is it still? (PENDING, or not SUCCESS.)
+    pub const VEIL_USER_DRAG: u32 = BASE + 118;
+    /// VEIL_USER_LAYER(hwnd, LAYER_* flags, alpha, colour key pixel): how the
+    /// caller's window is blended with what's under it.
+    pub const VEIL_USER_LAYER: u32 = BASE + 119;
+    /// VEIL_USER_SHAPE(hwnd, rects: *const [i32; 4], count): the parts of the
+    /// caller's window's pixels that show and take the mouse (null: all).
+    pub const VEIL_USER_SHAPE: u32 = BASE + 120;
+    /// VEIL_USER_AT(x, y, hwnd: *mut u64): the program window on top there on
+    /// the screen; 0 if none is, or something of the desktop's.
+    pub const VEIL_USER_AT: u32 = BASE + 121;
+    /// VEIL_USER_CURSOR(id, image: *const cursors::CursorImage): the pointer
+    /// over the calling thread's windows: a standard one, `image` if that's
+    /// given, or none (0).
+    pub const VEIL_USER_CURSOR: u32 = BASE + 122;
+    /// VEIL_USER_MOUSE(what, at: *const [i32; 4]): 0 puts the pointer at
+    /// at[0], at[1]; 1 keeps it inside the rectangle (null: anywhere). For
+    /// the program in front only.
+    pub const VEIL_USER_MOUSE: u32 = BASE + 123;
+    /// VEIL_USER_RAW(device: raw::MOUSE or KEYBOARD, how: raw::OFF, IN_FRONT
+    /// or ALWAYS, hwnd): WM_INPUT for the calling process, to `hwnd`, or (0)
+    /// to its window in front.
+    pub const VEIL_USER_RAW: u32 = BASE + 124;
+    /// VEIL_USER_WAIT(count, handles, all, timeout_ms): sleep until one of the
+    /// objects (or all of them) is signalled, as NtWaitForMultipleObjects
+    /// has it, or there's something in the thread's message queue (count).
+    pub const VEIL_USER_WAIT: u32 = BASE + 125;
+    /// NtLockFile, NtUnlockFile, NtNotifyChangeDirectoryFile, as on NT.
+    pub const NT_LOCK_FILE: u32 = BASE + 126;
+    pub const NT_UNLOCK_FILE: u32 = BASE + 127;
+    pub const NT_NOTIFY_CHANGE_DIRECTORY_FILE: u32 = BASE + 128;
+    /// Job objects, as on NT.
+    pub const NT_CREATE_JOB_OBJECT: u32 = BASE + 129;
+    pub const NT_OPEN_JOB_OBJECT: u32 = BASE + 130;
+    pub const NT_ASSIGN_PROCESS_TO_JOB_OBJECT: u32 = BASE + 131;
+    pub const NT_SET_INFORMATION_JOB_OBJECT: u32 = BASE + 132;
+    pub const NT_QUERY_INFORMATION_JOB_OBJECT: u32 = BASE + 133;
+    pub const NT_TERMINATE_JOB_OBJECT: u32 = BASE + 134;
+    pub const NT_IS_PROCESS_IN_JOB: u32 = BASE + 135;
+    /// NtSetInformationThread(handle, class (priority::THREAD_*), info*, length).
+    pub const NT_SET_INFORMATION_THREAD: u32 = BASE + 136;
+    /// NtSetInformationProcess(handle, priority::PROCESS_PRIORITY_CLASS, info*, length).
+    pub const NT_SET_INFORMATION_PROCESS: u32 = BASE + 137;
+    /// VEIL_USER_SENT(op, a, b, c, [d]): messages between programs' windows
+    /// (`sent`).
+    pub const VEIL_USER_SENT: u32 = BASE + 138;
+    /// NtOpenProcessTokenEx(process, access, attributes, out*).
+    pub const NT_OPEN_PROCESS_TOKEN_EX: u32 = BASE + 139;
+    /// NtOpenThreadToken(thread, access, as_self, out*).
+    pub const NT_OPEN_THREAD_TOKEN: u32 = BASE + 140;
+    /// NtOpenThreadTokenEx(thread, access, as_self, attributes, out*).
+    pub const NT_OPEN_THREAD_TOKEN_EX: u32 = BASE + 141;
+    /// NtDuplicateToken(token, access, attributes*, effective_only, type, out*).
+    pub const NT_DUPLICATE_TOKEN: u32 = BASE + 142;
+    /// NtFilterToken(token, flags, disable*, delete*, restrict*, out*).
+    pub const NT_FILTER_TOKEN: u32 = BASE + 143;
+    /// NtQueryInformationToken(token, class, out*, length, needed*).
+    pub const NT_QUERY_INFORMATION_TOKEN: u32 = BASE + 144;
+    /// NtSetInformationToken(token, class, info*, length).
+    pub const NT_SET_INFORMATION_TOKEN: u32 = BASE + 145;
+    /// NtAccessCheck(descriptor*, token, wanted, mapping*, privileges*,
+    /// length*, granted*, answer*).
+    pub const NT_ACCESS_CHECK: u32 = BASE + 146;
+    /// NtSuspendThread(thread, previous count*) (the kernel's nt/suspend.rs,
+    /// with the four after it).
+    pub const NT_SUSPEND_THREAD: u32 = BASE + 147;
+    /// NtGetContextThread(thread, context*).
+    pub const NT_GET_CONTEXT_THREAD: u32 = BASE + 148;
+    /// NtSetContextThread(thread, context*).
+    pub const NT_SET_CONTEXT_THREAD: u32 = BASE + 149;
+    /// NtSuspendProcess(process).
+    pub const NT_SUSPEND_PROCESS: u32 = BASE + 150;
+    /// NtResumeProcess(process).
+    pub const NT_RESUME_PROCESS: u32 = BASE + 151;
+    /// NtOpenFile(out*, access, attributes*, iosb*, share, options).
+    pub const NT_OPEN_FILE: u32 = BASE + 152;
+    /// NtQueryFullAttributesFile(attributes*, FILE_NETWORK_OPEN_INFORMATION*).
+    pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = BASE + 153;
+    /// NtCreateLowBoxToken(out*, token, access, attributes*, package_sid,
+    /// capability_count, capabilities*, handle_count, handles*).
+    pub const NT_CREATE_LOW_BOX_TOKEN: u32 = BASE + 154;
+    /// NtQuerySecurityObject(file or token, information, descriptor*, length, needed*).
+    pub const NT_QUERY_SECURITY_OBJECT: u32 = BASE + 155;
+    /// NtSetSecurityObject(file or token, information, descriptor*).
+    pub const NT_SET_SECURITY_OBJECT: u32 = BASE + 156;
+    pub const END: u32 = BASE + 157;
+}
+
+/// VEIL_USER_SENT's ops: SendMessage to another process's window, and the
+/// message-only windows others can find. Names are NUL-terminated UTF-16.
+pub mod sent {
+    /// (hwnd or 0, class*, title*, out: *mut u64): a new message-only window
+    /// of the calling thread's (its handle), or the new title of one.
+    pub const NAME: u64 = 1;
+    /// (hwnd): it's destroyed.
+    pub const GONE: u64 = 2;
+    /// (after or 0, class* or 0, title* or 0, out: *mut u64): another
+    /// process's message-only window.
+    pub const FIND: u64 = 3;
+    /// (hwnd, out: *mut [u32; 3]): its process, its thread, and whether the
+    /// program isn't responding.
+    pub const OWNER: u64 = 4;
+    /// (hwnd, message: *const Sent, token: *mut u64 or 0 for no answer).
+    pub const ASK: u64 = 5;
+    /// (token, message: *mut Sent, data*): a VEIL_SENT's message.
+    pub const TAKE: u64 = 6;
+    /// (token, result): what the window's procedure returned.
+    pub const ANSWER: u64 = 7;
+    /// (token, result: *mut u64): STATUS_PENDING until it's answered;
+    /// INVALID_HANDLE if the program has ended.
+    pub const RESULT: u64 = 8;
+    /// (token): nobody waits for the answer any more.
+    pub const FORGET: u64 = 9;
+
+    /// A private message to user32: another program sends window `hwnd` a
+    /// message (wParam: the token, lParam: the length of its data).
+    pub const VEIL_SENT: u32 = 0x7FFF_0006;
+    /// ... and an answer has come, or won't (wParam: the token).
+    pub const VEIL_ANSWERED: u32 = 0x7FFF_0007;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Sent {
+        pub message: u32,
+        pub pad: u32,
+        pub wparam: u64,
+        /// WM_COPYDATA: COPYDATASTRUCT's dwData.
+        pub lparam: u64,
+        /// WM_COPYDATA's data.
+        pub data: u64,
+        pub len: u64,
+    }
+}
+
+/// The segment whose limit is `CPU_SEGMENT_LIMIT` plus the number of the CPU
+/// that asks (src/arch/gdt.rs), as ring 3 names it.
+pub const CPU_SEGMENT: u16 = 7 << 3 | 3;
+pub const CPU_SEGMENT_LIMIT: u32 = 0xC5A00;
+
+/// Priorities: what NtSetInformationThread and NtSetInformationProcess keep.
+pub mod priority {
+    /// ThreadBasePriority: an i32, -2 to 2, or 16 and -16 for the ends.
+    pub const THREAD_BASE_PRIORITY: u32 = 3;
+    /// VEILOS's own: an i32, the level a thread has while it plays sound (0:
+    /// none).
+    pub const THREAD_MEDIA: u32 = 0x5645_0001;
+    /// ProcessPriorityClass, for setting and asking: two bytes, the second
+    /// one of the classes below.
+    pub const PROCESS_PRIORITY_CLASS: u32 = 18;
+    pub const IDLE: u8 = 1;
+    pub const NORMAL: u8 = 2;
+    pub const HIGH: u8 = 3;
+    pub const REALTIME: u8 = 4;
+    pub const BELOW_NORMAL: u8 = 5;
+    pub const ABOVE_NORMAL: u8 = 6;
+    /// What CreateProcess, GetPriorityClass and SetPriorityClass call them.
+    pub const FLAGS: [(u32, u8); 6] =
+        [(0x20, NORMAL), (0x40, IDLE), (0x80, HIGH), (0x100, REALTIME), (0x4000, BELOW_NORMAL), (0x8000, ABOVE_NORMAL)];
+}
+
+/// Mitigation policies (PROCESS_MITIGATION_POLICY): NtSetInformationProcess and
+/// NtQueryInformationProcess with class `CLASS` take [which, flags].
+pub mod mitigation {
+    pub const CLASS: u32 = 52;
+    pub const DEP: usize = 0;
+    pub const ASLR: usize = 1;
+    pub const DYNAMIC_CODE: usize = 2;
+    pub const STRICT_HANDLES: usize = 3;
+    /// Those that are win32k's on Windows.
+    pub const SYSTEM_CALLS: usize = 4;
+    /// ProcessMitigationOptionsMask: `KEPT`, for programs that ask first.
+    pub const OPTIONS_MASK: usize = 5;
+    pub const EXTENSION_POINTS: usize = 6;
+    pub const CONTROL_FLOW: usize = 7;
+    pub const SIGNATURES: usize = 8;
+    pub const FONTS: usize = 9;
+    pub const IMAGE_LOAD: usize = 10;
+    pub const CHILD_PROCESSES: usize = 13;
+    pub const BRANCHES: usize = 14;
+    pub const SHADOW_STACKS: usize = 15;
+    /// VEILOS's own number, for ntdll: end if the heap is damaged.
+    pub const HEAP: usize = 31;
+    pub const COUNT: usize = 32;
+
+    /// The bits of PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY's two numbers that
+    /// mean something here: DEP, and four for each of the others but control
+    /// flow guard (40). None of the second number's.
+    pub const KEPT: [u64; 2] = [0x3333_3033_3333_3307, 0];
+
+    pub const ASLR_BOTTOM_UP: u32 = 1;
+    pub const ASLR_FORCE_RELOCATE: u32 = 2;
+    pub const ASLR_HIGH_ENTROPY: u32 = 4;
+    pub const ASLR_NO_STRIPPED: u32 = 8;
+}
+
+/// Tokens (NtSetInformationThread).
+pub mod token {
+    /// ThreadImpersonationToken: a token's handle, or 0 to stop.
+    pub const THREAD_IMPERSONATION: u32 = 5;
+}
+
+/// The one user's SID, as text (the registry's name for their keys).
+pub const USER_SID_TEXT: &str = "S-1-5-21-1000-1000-1000-1001";
+/// The same in binary: revision 1, five sub-authorities, authority 5.
+pub const USER_SID: [u8; 28] = [
+    1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE8, 3, 0, 0, 0xE9, 3, 0, 0,
+];
+
+/// VEIL_WINSTA's ops. Names are NUL-terminated UTF-16; `inherit` is whether
+/// child processes get the handle.
+pub mod winsta {
+    /// (out*): the calling process's window station.
+    pub const PROCESS_STATION: u64 = 1;
+    /// (station).
+    pub const SET_PROCESS_STATION: u64 = 2;
+    /// (name* or 0, only_new, inherit, out*: [handle, existed]).
+    pub const CREATE_STATION: u64 = 3;
+    /// (name*, inherit, out*).
+    pub const OPEN_STATION: u64 = 4;
+    /// (station).
+    pub const CLOSE_STATION: u64 = 5;
+    /// (name*, inherit, out*: [handle, existed]): in the process's station.
+    pub const CREATE_DESKTOP: u64 = 6;
+    /// (name*, inherit, out*): in the process's station.
+    pub const OPEN_DESKTOP: u64 = 7;
+    /// (inherit, out*): the one that gets the user's input.
+    pub const OPEN_INPUT_DESKTOP: u64 = 8;
+    /// (desktop).
+    pub const CLOSE_DESKTOP: u64 = 9;
+    /// (thread_id, out*).
+    pub const THREAD_DESKTOP: u64 = 10;
+    /// (desktop): the calling thread's from now on.
+    pub const SET_THREAD_DESKTOP: u64 = 11;
+    /// (object, UOI_* class, out*, size, needed*).
+    pub const INFO: u64 = 12;
+    /// (object, out*, size, needed*): the self-relative security descriptor
+    /// SET_SECURITY kept; needs 0 bytes if none was.
+    pub const GET_SECURITY: u64 = 13;
+    /// (object, descriptor*, size): kept, not enforced.
+    pub const SET_SECURITY: u64 = 14;
+    /// (station or 0, index, out*, units): the name of a station's desktop,
+    /// or of a station; ERROR_NO_MORE_ITEMS past the last.
+    pub const ENUM: u64 = 15;
+    /// (desktop).
+    pub const SWITCH_DESKTOP: u64 = 16;
+}
+
+/// VEIL_PROCESS_INFO's ops.
+pub mod pinfo {
+    /// u64: the handles process `handle` has open.
+    pub const HANDLE_COUNT: u64 = 1;
+    /// u64: the time stamp counter cycles process `handle` has run for.
+    pub const PROCESS_CYCLES: u64 = 2;
+    /// u64: the same for thread `handle`.
+    pub const THREAD_CYCLES: u64 = 3;
+    /// UTF-16, NUL-terminated: the file mapped at address `arg` in process
+    /// `handle`, as a path in the VEILOS tree.
+    pub const MAPPED_FILE: u64 = 4;
+    /// [address, attributes] pairs, filled in: PSAPI_WORKING_SET_EX_INFORMATION.
+    pub const WORKING_SET: u64 = 5;
+    /// [handles, processes, threads], u64 each, over the whole system.
+    pub const TOTALS: u64 = 6;
+    /// UTF-16, NUL-terminated: process `handle`'s program, as MAPPED_FILE.
+    pub const IMAGE_FILE: u64 = 7;
 }
 
 /// VEIL_D3DKMT's ops, each named for the D3DKMT call (and structure) it is.
@@ -477,6 +875,107 @@ pub const CURRENT_PROCESS: u64 = u64::MAX;
 /// The pseudo-handle for "this thread" (NtCurrentThread()).
 pub const CURRENT_THREAD: u64 = u64::MAX - 1;
 
+/// One completion a port hands out: FILE_IO_COMPLETION_INFORMATION, laid
+/// out as Win32's OVERLAPPED_ENTRY.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CompletionEntry {
+    pub key: u64,
+    /// The request's ApcContext (its OVERLAPPED).
+    pub context: u64,
+    pub status: u64,
+    pub information: u64,
+}
+
+/// VEIL_SOCKET's overlapped operations (src/nt/sockio.rs).
+pub mod socket {
+    /// The op: (socket, SocketIo*). STATUS_PENDING: it goes on.
+    pub const IO: u64 = 15;
+
+    pub const ACCEPT: u32 = 0;
+    pub const CONNECT: u32 = 1;
+    pub const RECV: u32 = 2;
+    pub const SEND: u32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SocketIo {
+        pub kind: u32,
+        /// MSG_* flags.
+        pub flags: u32,
+        /// WSABUFs: for CONNECT what to send once connected; for ACCEPT two
+        /// that get its own address and the client's.
+        pub buffers: u64,
+        pub count: u64,
+        /// sockaddr*: where to (CONNECT, SEND; 0: the peer), or what gets
+        /// where from (RECV; 0: not wanted), and its length (int*).
+        pub address: u64,
+        pub address_length: u64,
+        /// ACCEPT: the new socket that becomes the connection.
+        pub accept: u64,
+        pub iosb: u64,
+        pub event: u64,
+        pub context: u64,
+    }
+}
+
+/// Named pipes (src/nt/pipe.rs).
+pub mod pipe {
+    // VEIL_PIPE's operations.
+    /// (PipeCreate*, handle out*): a server end.
+    pub const CREATE: u64 = 0;
+    /// (name*, handle out*, access | options << 32): a client end.
+    pub const OPEN: u64 = 1;
+    /// (name*, milliseconds; 0: the pipe's own default, u64::MAX: for ever).
+    pub const WAIT: u64 = 5;
+    /// (server handle, handle out*, access | options << 32): a client end of
+    /// that very instance.
+    pub const OPEN_CLIENT_OF: u64 = 6;
+    /// (handle out*): the NUL device.
+    pub const NUL: u64 = 7;
+    /// (handle out*, 0: input or 1: output): the process's console.
+    pub const CONSOLE: u64 = 8;
+    /// (handle, pid out*, 0: the client's or 1: the server's).
+    pub const PROCESS_ID: u64 = 10;
+
+    /// What NtCreateNamedPipeFile is given.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct PipeCreate {
+        /// "\\\\.\\pipe\\name", NUL-terminated UTF-16; 0: a pipe with no name.
+        pub name: u64,
+        /// The handle the name was relative to, which must be the pipe
+        /// folder's (0: none).
+        pub folder: u64,
+        /// Its SECURITY_DESCRIPTOR (0: its maker's default).
+        pub security: u64,
+        pub access: u32,
+        /// FILE_SHARE_READ: clients may read; FILE_SHARE_WRITE: they may write.
+        pub share: u32,
+        pub disposition: u32,
+        pub options: u32,
+        /// 1: messages; 0: bytes.
+        pub message_type: u32,
+        /// 1: the server's end reads whole messages.
+        pub message_read: u32,
+        /// 1: calls don't wait (PIPE_NOWAIT).
+        pub no_wait: u32,
+        /// u32::MAX: no limit.
+        pub max_instances: u32,
+        pub in_quota: u32,
+        pub out_quota: u32,
+        /// WaitNamedPipe's default, in 100 ns units.
+        pub timeout: u64,
+    }
+
+    // FSCTL_PIPE_*
+    pub const FSCTL_DISCONNECT: u32 = 0x11_0004;
+    pub const FSCTL_LISTEN: u32 = 0x11_0008;
+    pub const FSCTL_WAIT: u32 = 0x11_0018;
+    pub const FSCTL_PEEK: u32 = 0x11_400C;
+    pub const FSCTL_TRANSCEIVE: u32 = 0x11_C017;
+}
+
 /// VEIL_CREATE_THREAD's result.
 #[repr(C)]
 #[derive(Default)]
@@ -515,6 +1014,68 @@ pub struct ProcessParams {
     /// A pseudo-console (the caller's handle to it, from CreatePseudoConsole;
     /// 0: none): the program's console, instead of the caller's.
     pub console: u64,
+    /// STARTUPINFO's lpDesktop ("station\\desktop"), or 0: the caller's.
+    pub desktop: u64,
+    /// With `inherit_handles`: just these of them (an array and how many;
+    /// 0: all).
+    pub handles: u64,
+    pub handle_count: u64,
+    /// Jobs to start it in, each inside the one before.
+    pub jobs: u64,
+    pub job_count: u64,
+    /// The token it runs with (CreateProcessAsUser; 0: a copy of the
+    /// caller's).
+    pub token: u64,
+    /// Mitigation policies it starts with (PROC_THREAD_ATTRIBUTE_
+    /// MITIGATION_POLICY's two numbers), and whether it may start no others.
+    pub mitigations: [u64; 2],
+    pub no_children: u64,
+    /// Its token is an AppContainer's, which isn't to have what's for every
+    /// container (PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT).
+    pub less_privileged: u64,
+}
+
+/// Job objects (NtSetInformationJobObject and friends).
+pub mod job {
+    // Access rights
+    pub const ASSIGN_PROCESS: u32 = 1;
+    pub const SET_ATTRIBUTES: u32 = 2;
+    pub const QUERY: u32 = 4;
+    pub const TERMINATE: u32 = 8;
+    // JOBOBJECTINFOCLASS
+    pub const BASIC_ACCOUNTING: u32 = 1;
+    pub const BASIC_LIMIT: u32 = 2;
+    pub const PROCESS_ID_LIST: u32 = 3;
+    pub const BASIC_UI: u32 = 4;
+    pub const COMPLETION_PORT: u32 = 7;
+    pub const EXTENDED_LIMIT: u32 = 9;
+    // JOBOBJECT_BASIC_LIMIT_INFORMATION, which the extended one starts with
+    pub const LIMIT_FLAGS: usize = 16;
+    pub const LIMIT_ACTIVE_PROCESSES: usize = 40;
+    pub const BASIC_LIMIT_SIZE: usize = 64;
+    pub const LIMIT_PROCESS_MEMORY: usize = 112;
+    pub const EXTENDED_LIMIT_SIZE: usize = 144;
+    // JOB_OBJECT_LIMIT_*
+    pub const ACTIVE_PROCESS: u32 = 0x0008;
+    pub const PROCESS_MEMORY: u32 = 0x0100;
+    pub const DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0400;
+    pub const BREAKAWAY_OK: u32 = 0x0800;
+    pub const SILENT_BREAKAWAY_OK: u32 = 0x1000;
+    pub const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    // JOB_OBJECT_UILIMIT_*: other programs' windows, the clipboard, system
+    // settings, the display's, global atoms, desktops, ending the session.
+    pub const UI_HANDLES: u32 = 0x01;
+    pub const UI_READ_CLIPBOARD: u32 = 0x02;
+    pub const UI_WRITE_CLIPBOARD: u32 = 0x04;
+    pub const UI_DESKTOP: u32 = 0x40;
+    pub const UI_ALL: u32 = 0xFF;
+    // JOB_OBJECT_MSG_*
+    pub const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
+    pub const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+    pub const MSG_NEW_PROCESS: u32 = 6;
+    pub const MSG_EXIT_PROCESS: u32 = 7;
+    pub const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+    pub const MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
 }
 
 /// VEIL_USER_CREATE_WINDOW's parameters: the window's title, screen
@@ -551,6 +1112,8 @@ pub mod reg {
     pub const INFO: u32 = 10;
     pub const FLUSH: u32 = 11;
     pub const RENAME: u32 = 12;
+    /// CREATE's `flags` going in: only the path's last key may be made.
+    pub const CREATE_LAST_ONLY: u32 = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -594,6 +1157,57 @@ pub struct WindowPlace {
     pub h: u32,
 }
 
+/// What user32 knows of a top-level window and the kernel doesn't.
+#[repr(C)]
+#[derive(Default, Clone, Copy, PartialEq)]
+pub struct WindowLook {
+    /// Its window rectangle around its pixels, and its client area inside
+    /// them: left, top, right, bottom.
+    pub frame: [i32; 4],
+    pub inset: [i32; 4],
+    pub owner: u64,
+    pub style: u32,
+    pub ex_style: u32,
+    /// It draws its own title bar and borders: none from the desktop.
+    pub bare: u32,
+    pub reserved: u32,
+}
+
+/// A top-level window, for any program.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WindowInfo {
+    pub look: WindowLook,
+    /// Its pixels on the screen.
+    pub place: WindowPlace,
+    pub pid: u32,
+    pub tid: u32,
+    /// On the desktop: 0 normal, 1 minimized (or hidden), 2 maximized.
+    pub state: u32,
+    /// Its place in the desktop's stack: the higher, the nearer the top.
+    pub order: i32,
+    /// Where they are when it's neither minimized nor maximized.
+    pub normal: WindowPlace,
+}
+
+/// A window's pixels, 0xAARRGGBB, `stride` to a row, in a section.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct SurfaceRef {
+    pub section: u64,
+    pub stride: u32,
+    pub rows: u32,
+    /// Another one each time the window gets a new section.
+    pub serial: u32,
+    pub reserved: u32,
+}
+
+/// VEIL_USER_LAYER's flags, LWA_COLORKEY and LWA_ALPHA's values and one for
+/// UpdateLayeredWindow's ULW_ALPHA: pixels with alpha, premultiplied.
+pub const LAYER_KEY: u32 = 1;
+pub const LAYER_ALPHA: u32 = 2;
+pub const LAYER_PIXELS: u32 = 4;
+
 /// MSG, as Windows lays it out.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -626,6 +1240,19 @@ pub struct IoStatusBlock {
     pub status: u64,
     /// Bytes transferred, or a FILE_* disposition result.
     pub information: u64,
+}
+
+/// Where VEIL_LOAD_DLL looks: LoadLibraryEx's LOAD_LIBRARY_SEARCH_* flags.
+pub mod dll_dirs {
+    /// The folder of the DLL being loaded, for what it needs.
+    pub const OF_THE_DLL: u32 = 0x100;
+    pub const APPLICATION: u32 = 0x200;
+    /// Those of AddDllDirectory, which there is none of: no folder.
+    pub const USER: u32 = 0x400;
+    pub const SYSTEM: u32 = 0x800;
+    /// The three above.
+    pub const DEFAULT: u32 = 0x1000;
+    pub const ALL: u32 = 0x1F00;
 }
 
 /// One init call returned by VEIL_LOAD_DLL: `routine(module, DLL_PROCESS_ATTACH, 0)`.
@@ -669,6 +1296,8 @@ pub mod file {
     // CreateOptions
     pub const DIRECTORY_FILE: u32 = 0x0001;
     pub const NON_DIRECTORY_FILE: u32 = 0x0040;
+    pub const SYNCHRONOUS_IO_ALERT: u32 = 0x0010;
+    pub const SYNCHRONOUS_IO_NONALERT: u32 = 0x0020;
     pub const DELETE_ON_CLOSE: u32 = 0x1000;
     // IO_STATUS_BLOCK.Information after a create
     pub const SUPERSEDED: u64 = 0;
@@ -700,6 +1329,15 @@ pub mod file {
     pub const RENAME_INFORMATION: u32 = 10;
     pub const DISPOSITION_INFORMATION: u32 = 13;
     pub const POSITION_INFORMATION: u32 = 14;
+    pub const MODE_INFORMATION: u32 = 16;
+    pub const PIPE_INFORMATION: u32 = 23;
+    pub const PIPE_LOCAL_INFORMATION: u32 = 24;
+    /// { port handle, key }: bind the file to a completion port.
+    pub const COMPLETION_INFORMATION: u32 = 30;
+    /// SetFileCompletionNotificationModes' flags.
+    pub const IO_COMPLETION_NOTIFICATION_INFORMATION: u32 = 41;
+    /// The same as 30, but over a binding there is (or off, with port 0).
+    pub const REPLACE_COMPLETION_INFORMATION: u32 = 61;
     pub const ALLOCATION_INFORMATION: u32 = 19;
     pub const END_OF_FILE_INFORMATION: u32 = 20;
     /// FILE_DIRECTORY_INFORMATION's fixed part (the name follows at 64).

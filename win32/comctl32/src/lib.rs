@@ -55,6 +55,7 @@ pub(crate) type Bool = i32;
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
     pub(crate) fn RegisterClassExW(wc: *const u8) -> u16;
+    fn LoadCursorW(instance: u64, name: *const u16) -> u64;
     pub(crate) fn DefWindowProcW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64;
     pub(crate) fn SendMessageW(hwnd: Hwnd, msg: u32, wp: u64, lp: i64) -> i64;
     pub(crate) fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> i64;
@@ -320,7 +321,9 @@ pub(crate) fn register(name: &str, proc: usize, cursor_arrow: bool) {
     wc[0..4].copy_from_slice(&80u32.to_le_bytes());
     wc[4..8].copy_from_slice(&0x400Bu32.to_le_bytes());
     wc[8..16].copy_from_slice(&(proc as u64).to_le_bytes());
-    let _ = cursor_arrow;
+    if cursor_arrow {
+        wc[40..48].copy_from_slice(&unsafe { LoadCursorW(0, 32512 as *const u16) }.to_le_bytes());
+    }
     wc[64..72].copy_from_slice(&(class.as_ptr() as u64).to_le_bytes());
     unsafe { RegisterClassExW(wc.as_ptr()) };
 }

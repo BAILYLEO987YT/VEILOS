@@ -1,4 +1,6 @@
 //! Pixels: a `Canvas` is a 32bpp (0x00RRGGBB) target with a clip rectangle,
+//! (GDI draws with a top byte of 0, and copies whatever is there: to a
+//! program it's the pixel's alpha),
 //! and these are the shapes GDI draws on it, with GDI's rules for which
 //! pixels a shape covers (right and bottom edges excluded, the last point
 //! of a line not drawn).
@@ -41,6 +43,11 @@ impl Canvas {
         self.contains(x, y).then(|| unsafe { *self.at(x, y) } & 0x00FF_FFFF)
     }
 
+    /// The pixel with its top byte.
+    pub fn get_all(&self, x: i32, y: i32) -> Option<u32> {
+        self.contains(x, y).then(|| unsafe { *self.at(x, y) })
+    }
+
     pub fn put(&self, x: i32, y: i32, p: u32, rop2: u32) {
         if self.contains(x, y) {
             let at = self.at(x, y);
@@ -76,6 +83,9 @@ pub const R2_COPYPEN: u32 = 13;
 
 /// Binary raster operation `rop2` (R2_*) of pen `p` and destination `d`.
 pub fn mix2(rop2: u32, p: u32, d: u32) -> u32 {
+    if rop2 == R2_COPYPEN {
+        return p;
+    }
     // R2 codes 1..16 are the 16 functions of (P, D): bit (P<<1 | D) of
     // code - 1, as in the ternary codes.
     let code = (rop2.clamp(1, 16) - 1) as u8;
@@ -87,7 +97,7 @@ pub fn mix2(rop2: u32, p: u32, d: u32) -> u32 {
             r |= pp & dd;
         }
     }
-    r & 0x00FF_FFFF
+    r
 }
 
 /// Ternary raster operation (the high word's low byte of a ROP3 code) of
@@ -97,7 +107,7 @@ pub fn mix3(code: u8, p: u32, s: u32, d: u32) -> u32 {
         0xCC => s,
         0xF0 => p,
         0x00 => 0,
-        0xFF => 0x00FF_FFFF,
+        0xFF => !0,
         _ => {
             let mut r = 0u32;
             for i in 0..8u32 {
@@ -108,7 +118,7 @@ pub fn mix3(code: u8, p: u32, s: u32, d: u32) -> u32 {
                     r |= pp & ss & dd;
                 }
             }
-            r & 0x00FF_FFFF
+            r
         }
     }
 }

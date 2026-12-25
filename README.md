@@ -34,7 +34,7 @@ For the full vision, see [VEILOS_DESIGN.md](VEILOS_DESIGN.md).
 You don't need Rust. Every push to `main` is built and boot-tested in CI, then published as a zip.
 
 1. Download **[VEILOS.zip](https://github.com/BAILYLEO987YT/VEILOS/releases/latest/download/VEILOS.zip)** and unzip it.
-2. Install [QEMU](https://www.qemu.org/download/) (`brew install qemu` on macOS, `sudo apt install qemu-system-x86` on Debian/Ubuntu).
+2. Install [QEMU](https://www.qemu.org/download/) (`brew install qemu` on macOS, `sudo apt install qemu-system-x86` on Debian/Ubuntu). Versions 8.1 to 8.2.5, 9.0.0 and 9.0.1 (Ubuntu 24.04 has 8.2.2) have a bug that can crash Chrome and other programs that compile code as they run; newer ones don't.
 3. Run it:
    - **Windows:** double-click `run-windows.bat`
    - **macOS / Linux:** `sh run.sh`
@@ -64,7 +64,7 @@ Most of this is checked in QEMU. VEILOS also runs on one real "test PC" (i7-6700
 | **Devices** | USB keyboards, mice and hubs with hot-plug, Intel HD Audio, Bluetooth headphones, PCIe hot-plug |
 | **Networking** | DHCP or static IPv4, TCP/UDP, DNS and TLS over virtio-net, Intel and Realtek (RTL8106E, RTL8168G) Ethernet, and WPA2 Wi-Fi on Intel 7265/3165 and Qualcomm QCA9377 cards. A cable and Wi-Fi work at the same time, each with its own address |
 
-**The biggest gaps:** no web browser yet, no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
+**The biggest gaps:** no web browser for everyday use yet (Chromium runs in a window, but without its sandbox or sound), no crash-safe filesystem (a power cut can damage the disk), and ordinary Windows installers are untested (programs that only need copying do run).
 
 ## Building from source
 
@@ -112,7 +112,7 @@ Nothing reaches `main` or the release until the branch is merged. To build the s
 
 ### Windows system DLLs
 
-VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It's written for Git Bash on Windows and needs LLVM (`clang-cl`, `lld-link`) installed. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (a few tests cause an error on purpose and pass when it happens; for the rest, no errors is a pass).
+VEILOS's own `ntdll.dll`, `kernel32.dll`, `user32.dll` and the rest are built from the [`win32/`](win32) workspace. Prebuilt copies are committed to [`storage/system`](storage/system), so you only need to rebuild them if you change that code. [`win32/build.sh`](win32/build.sh) does it. It needs LLVM (`clang`, `lld-link`) and runs on Linux, or in Git Bash on Windows; only `sspicli.dll` needs the Windows SDK, and the committed one is kept without it. The Win32 test programs are under [`win32/tests`](win32/tests), with prebuilt binaries in [`storage/tests`](storage/tests) (a few tests cause an error on purpose and pass when it happens; for the rest, no errors is a pass).
 
 ### Native VEILOS apps
 
@@ -137,7 +137,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [`storage/`](storage) | The disk contents VEILOS boots with: system DLLs, config and themes, fonts, wallpapers, test programs |
 | [`sdk/`](sdk) | The native app SDK: the guide, C and Rust templates, the `veil` Rust crate, `veil.h` and `veil.lib`, examples and test apps |
 | [`docs/`](docs) | Pictures for this page |
-| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, launcher scripts that ship in the zip, `veilpack` (the native app packager) |
+| [`tools/`](tools) | Disk-image builder, release packaging and boot-test scripts, the rig that runs Windows programs in QEMU and says how far they got (`test_rig.py`), launcher scripts that ship in the zip, `veilpack` (the native app packager) |
 | [`.github/workflows/`](.github/workflows) | CI: builds, boots the result in QEMU, and publishes the latest release |
 
 ### The kernel (`src/`)
@@ -170,6 +170,7 @@ The build scripts run on Linux and in Git Bash on Windows (C needs LLVM; Rust li
 | [V1_CHECKLIST.md](V1_CHECKLIST.md) | What works and what's left before VEILOS could be someone's everyday system, and the idea list's progress | Kept current |
 | [WIN32_DESIGN.md](WIN32_DESIGN.md) | How Windows programs run: the loader, the NT syscall ABI, the DLLs and the graphics stack | Built |
 | [WDDM_DESIGN.md](WDDM_DESIGN.md) | Running the GPU vendors' own Windows drivers: the kernel driver host, dxgkrnl, video memory, Direct3D on the GPU | In progress |
+| [BROWSER_DESIGN.md](BROWSER_DESIGN.md) | Running Chrome, Edge and Brave: what was measured, the blockers, and the stages | Plan |
 | [ACCOUNTS_DESIGN.md](ACCOUNTS_DESIGN.md) | Accounts, sign-in and permissions: the wizard, login and lock screens, sign-in methods, saved keys, file ownership, the security log | Built |
 | [HAL_DESIGN.md](HAL_DESIGN.md) | The hardware abstraction layer: device registry, multi-CPU and multi-device rendering, hot-plug, power states | Built; several GPUs planned |
 | [NATIVE_ABI_DESIGN.md](NATIVE_ABI_DESIGN.md) | The native app ABI: named versioned system calls, crews (all-CPU work splitting), mesh offload, apps styled and laid out by VSH, a mode and grants per program, signed packages | Built; GPU placement and `perf.gpu` wait for WDDM, shadow stacks for CET |
